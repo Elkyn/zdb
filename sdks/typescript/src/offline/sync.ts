@@ -26,7 +26,7 @@ import {
 } from "../types.ts";
 import { normalizeFilterOp, normalizeSortDirection } from "../wire.ts";
 import { ZdbClient } from "../client.ts";
-import type { MutationOptions, WatchCallback, WatchEvent, ZdbTransport } from "../builder.ts";
+import type { AuthChangeListener, AuthChangePhase, MutationOptions, WatchCallback, WatchEvent, ZdbTransport } from "../builder.ts";
 import {
   BoundaryRegistryTs,
   NormalizedRecordCache,
@@ -212,8 +212,27 @@ export class OfflineZdbClient implements ZdbTransport {
     return this.cache.getIdentityBinding();
   }
 
+  private readonly authListeners = new Set<AuthChangeListener>();
+
   getAuthGeneration(): number {
     return this.cache.getAuthGeneration();
+  }
+
+  onAuthChange(listener: AuthChangeListener): () => void {
+    this.authListeners.add(listener);
+    return () => {
+      this.authListeners.delete(listener);
+    };
+  }
+
+  private emitAuthChange(gen: number, phase: AuthChangePhase): void {
+    for (const listener of [...this.authListeners]) {
+      try {
+        listener(gen, phase);
+      } catch {
+        // Ignore listener errors during auth transitions
+      }
+    }
   }
 
   private getEffectiveIdentity(): OfflineIdentityBinding | null {
@@ -224,7 +243,9 @@ export class OfflineZdbClient implements ZdbTransport {
 
   private advanceAuthGeneration(): number {
     this.outbox.advanceGeneration();
-    return this.cache.advanceAuthGeneration();
+    const nextGen = this.cache.advanceAuthGeneration();
+    this.emitAuthChange(nextGen, "pending");
+    return nextGen;
   }
 
   private captureSession(): CapturedOfflineSession {
@@ -399,6 +420,7 @@ export class OfflineZdbClient implements ZdbTransport {
       );
     }
     await this.reconcileAuthenticatedIdentity(resp, token, startGen);
+    this.emitAuthChange(this.cache.getAuthGeneration(), "ready");
     return resp;
   }
 

@@ -46,9 +46,14 @@ export interface WatchOptions {
   cursor?: Cursor;
 }
 
+export type AuthChangePhase = "pending" | "ready";
+export type AuthChangeListener = (generation: number, phase: AuthChangePhase) => void;
+
 export interface ZdbTransport {
   readonly defaultClientId: string;
   nextMutationId(): string;
+  getAuthGeneration?(): number;
+  onAuthChange?(listener: AuthChangeListener): () => void;
   executeQuery(req: QueryRequest): Promise<QueryResponse>;
   executeExplain(req: QueryRequest): Promise<ExplainReport>;
   executeMutate(env: MutationEnvelope): Promise<MutationReceipt>;

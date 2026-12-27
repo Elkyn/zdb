@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useMemo, useSyncExternalStore } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useSyncExternalStore } from "react";
 import type { ZdbTransport } from "../../typescript/src/builder.ts";
 import type { MutationReceipt } from "../../typescript/src/types.ts";
 import {
@@ -19,6 +19,7 @@ export interface ZdbProviderProps {
 
 export function ZdbProvider({ client, children }: ZdbProviderProps): React.ReactElement {
   const store = useMemo(() => new ZdbReactiveStore(client), [client]);
+  useEffect(() => () => store.dispose(), [store]);
   return React.createElement(ZdbStoreContext.Provider, { value: store }, children);
 }
 

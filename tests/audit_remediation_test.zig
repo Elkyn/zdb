@@ -2972,3 +2972,285 @@ test "Pass 2 #1: Raft follower fails closed on sync_pull_req and subscribe_req (
         try testing.expectEqual(wire.MsgType.subscribe_ack, (try wire.FrameHeader.decode(lresp)).msg_type);
     }
 }
+
+// =============================================================================
+// Codex Security Daybreak Blue (Pass 3 — gpt-6.1-sol) Remediation Tests
+// =============================================================================
+
+test "Pass 3 #1: Split HTTP POST with large body growth does not trigger header-slice use-after-free" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/p3_http_uaf", .{&tmp.sub_path});
+    defer testing.allocator.free(data_path);
+
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=single-node",
+        "--listen=127.0.0.1:0",
+        "--data-dir",
+        data_path,
+        "--allow-anonymous-dev",
+    }, null);
+    defer cfg.deinit();
+
+    const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+    defer rt.destroy();
+    var srv = try HttpWsServer.bind(rt);
+    const port = srv.bound_port;
+    const srv_th = try std.Thread.spawn(.{}, HttpWsServer.serve, .{&srv});
+    defer {
+        srv.deinit();
+        srv_th.join();
+    }
+
+    // Build a 128 KiB wire Ping frame so reading the HTTP body forces multiple `raw_buf` reallocations
+    // AFTER `parseHttpHead` has already parsed `req.method`, `req.path_no_query`, etc.
+    const big_payload = try testing.allocator.alloc(u8, 128 * 1024);
+    defer testing.allocator.free(big_payload);
+    @memset(big_payload, 'P');
+    const ping_frame = try wire.encodeFrame(testing.allocator, .ping, 0, 777, big_payload);
+    defer testing.allocator.free(ping_frame);
+
+    const headers = try std.fmt.allocPrint(
+        testing.allocator,
+        "POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ping_frame.len},
+    );
+    defer testing.allocator.free(headers);
+
+    const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
+    const s = try addr.connect(testing.io, .{ .mode = .stream });
+    defer s.close(testing.io);
+
+    // Send headers FIRST, pause briefly so server parses headers into small `raw_buf`, then stream body!
+    try sendAllTcp(s, testing.io, headers);
+    _ = std.posix.poll(&.{}, 30) catch {};
+    var off: usize = 0;
+    while (off < ping_frame.len) {
+        const end = @min(ping_frame.len, off + 8192);
+        try sendAllTcp(s, testing.io, ping_frame[off..end]);
+        off = end;
+    }
+
+    var rx: std.ArrayList(u8) = .empty;
+    defer rx.deinit(testing.allocator);
+    var tmp_buf: [4096]u8 = undefined;
+    while (true) {
+        var iov = [_][]u8{&tmp_buf};
+        const n = s.read(testing.io, &iov) catch break;
+        if (n == 0) break;
+        try rx.appendSlice(testing.allocator, tmp_buf[0..n]);
+    }
+    const hend = std.mem.find(u8, rx.items, "\r\n\r\n") orelse return error.InvalidHttpResponse;
+    try testing.expect(std.mem.find(u8, rx.items[0..hend], "200 OK") != null);
+    const body = rx.items[hend + 4 ..];
+    const rhdr = try wire.FrameHeader.decode(body);
+    try testing.expectEqual(wire.MsgType.pong, rhdr.msg_type);
+    try testing.expectEqual(@as(u32, 777), rhdr.request_id);
+}
+
+test "Pass 3 #2: ChangeJournal.scanFromBounded enforces event and byte budgets cleanly" {
+    var rng = io_mod.Rng.init(3002);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "p3_journal_budget", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var tr = SecurityVersionTracker.init(1);
+    var ms = MembershipStore.init(testing.allocator, &tr);
+    defer ms.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tr, .{}, clock.clock());
+    defer pe.deinit();
+
+    // Write 10 journal events
+    for (0..10) |i| {
+        const mid = try std.fmt.allocPrint(testing.allocator, "jb-{d}", .{i});
+        defer testing.allocator.free(mid);
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "n", .value = .{ .int64 = @intCast(i) } }});
+        defer doc.deinit(testing.allocator);
+        const r = try pe.mutate(.{
+            .client_id = "c",
+            .mutation_id = mid,
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p1"),
+            .payload = doc,
+        }, null);
+        defer r.deinit(testing.allocator);
+        try testing.expect(r == .ok);
+    }
+
+    // Paginate with max_events = 3 -> bounded chunks, zero skipped revisions!
+    var cursor: u64 = 0;
+    var total_events: usize = 0;
+    var saw_truncated = false;
+    for (0..10) |_| {
+        const res = try partition.ChangeJournal.scanFromBounded(testing.allocator, &lsm, "acme", cursor, null, .{
+            .max_events = 3,
+            .max_bytes = 1024 * 1024,
+            .max_scanned_keys = 100,
+        });
+        defer res.deinit(testing.allocator);
+        total_events += res.events.len;
+        cursor = res.last_revision;
+        if (res.truncated) {
+            saw_truncated = true;
+            try testing.expectEqual(@as(usize, 3), res.events.len);
+        } else {
+            break;
+        }
+    }
+    try testing.expect(saw_truncated);
+    try testing.expectEqual(@as(usize, 10), total_events);
+}
+
+test "Pass 3 #5: RealtimeEngine Class B and Class C subscriptions stop delivering after JWT exp" {
+    var rng = io_mod.Rng.init(3005);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "p3_bc_exp", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/docs/$id", "orgId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/docs/$id",
+        .can_get = "auth.authenticated",
+        .can_list = "auth.authenticated",
+        .can_create = "auth.authenticated",
+        .can_update = "auth.authenticated",
+    });
+    var tr = SecurityVersionTracker.init(1);
+    var ms = MembershipStore.init(testing.allocator, &tr);
+    defer ms.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tr, .{}, clock.clock());
+    defer pe.deinit();
+
+    var rt_eng = zdb_core.realtime.RealtimeEngine.init(testing.allocator, &pe, .{});
+    defer rt_eng.deinit();
+    try rt_eng.attachListener();
+    try rt_eng.registerConnection(1, "acme");
+
+    const exp_claims = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "exp", .value = .{ .int64 = 1_700_000_005 } },
+    });
+    defer exp_claims.deinit(testing.allocator);
+    const bob = AuthContext{
+        .uid = "bob",
+        .claims = exp_claims,
+        .security_version = 1,
+        .authenticated = true,
+        .exp_sec = 1_700_000_005,
+    };
+
+    const col_path = try Path.parse("/orgs/acme/docs");
+    const sub_b = try rt_eng.subscribeClassB(1, .{ .collection_path = col_path, .limit = 10 }, bob, null);
+    defer sub_b.deinit(testing.allocator);
+    try testing.expect(sub_b == .ok);
+
+    const sub_c = try rt_eng.subscribeClassC(1, .{ .collection_path = col_path, .count_only = true }, bob, null);
+    defer sub_c.deinit(testing.allocator);
+    try testing.expect(sub_c == .ok);
+
+    // Advance clock PAST Bob's JWT exp (1_700_000_005 -> +10s)
+    clock.advanceNs(10 * std.time.ns_per_s);
+
+    const new_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "secret", .value = .{ .string = "CREATED_AFTER_EXPIRY" } },
+    });
+    defer new_doc.deinit(testing.allocator);
+    const m = try pe.mutate(.{
+        .client_id = "alice",
+        .mutation_id = "m-post-exp-bc",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/docs/d_after"),
+        .payload = new_doc,
+    }, null);
+    defer m.deinit(testing.allocator);
+
+    try rt_eng.tick();
+    const drained = try rt_eng.drainConnection(testing.allocator, 1);
+    defer drained.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), drained.items.len);
+}
+
+test "Pass 3 #7: Exact point-get and RefResolver return uniform absent/not_found (no 1-bit existence oracle)" {
+    var rng = io_mod.Rng.init(3007);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "p3_no_oracle", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/vault/$id", "orgId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/vault/$id",
+        .can_get = "record.owner == auth.uid",
+        .can_list = "record.owner == auth.uid",
+        .can_create = "newRecord.owner == auth.uid",
+        .can_update = "record.owner == auth.uid",
+    });
+    var tr = SecurityVersionTracker.init(1);
+    var ms = MembershipStore.init(testing.allocator, &tr);
+    defer ms.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tr, .{}, clock.clock());
+    defer pe.deinit();
+
+    const empty_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer empty_claims.deinit(testing.allocator);
+    const alice = AuthContext{ .uid = "alice", .claims = empty_claims, .security_version = 1, .authenticated = true };
+    const bob = AuthContext{ .uid = "bob", .claims = empty_claims, .security_version = 1, .authenticated = true };
+
+    const doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "owner", .value = .{ .string = "alice" } },
+        .{ .key = "secret", .value = .{ .string = "HIDDEN" } },
+    });
+    defer doc.deinit(testing.allocator);
+    const r = try pe.mutate(.{
+        .client_id = "alice",
+        .mutation_id = "seed-hidden",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/vault/exists"),
+        .payload = doc,
+    }, alice);
+    defer r.deinit(testing.allocator);
+    try testing.expect(r == .ok);
+
+    // Bob's exact get on existing private record vs missing record MUST both return `.absent`!
+    const v_exists = try pe.get(try Path.parse("/orgs/acme/vault/exists"), bob, null);
+    defer v_exists.deinit(testing.allocator);
+    const v_missing = try pe.get(try Path.parse("/orgs/acme/vault/missing"), bob, null);
+    defer v_missing.deinit(testing.allocator);
+    try testing.expectEqual(Value.absent, v_exists);
+    try testing.expectEqual(Value.absent, v_missing);
+
+    // RefResolver.getMany MUST return identical `.not_found` for both!
+    const refs = try query.RefResolver.getMany(
+        testing.allocator,
+        &pe,
+        &.{ try Path.parse("/orgs/acme/vault/exists"), try Path.parse("/orgs/acme/vault/missing") },
+        bob,
+        null,
+    );
+    defer query.RefResolver.freeResults(testing.allocator, refs);
+    try testing.expectEqual(@as(usize, 2), refs.len);
+    try testing.expectEqual(query.RefStatus.not_found, refs[0].status);
+    try testing.expectEqual(query.RefStatus.not_found, refs[1].status);
+}

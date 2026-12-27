@@ -31,6 +31,7 @@ const QueryOrderBy = query.QueryOrderBy;
 const CostBudget = query.CostBudget;
 const Executor = query.Executor;
 
+const ClassAEngine = class_a.ClassAEngine;
 pub const SubscriptionKind = class_a.SubscriptionKind;
 pub const ResyncSignal = class_a.ResyncSignal;
 pub const SubscriptionClass = sub_idx_mod.SubscriptionClass;
@@ -242,12 +243,17 @@ pub const RealtimeEngine = struct {
                 return .{ .resync = resync };
             }
 
-            const raw_events = ChangeJournal.scanFrom(
+            const scan_res = ChangeJournal.scanFromBounded(
                 self.allocator,
                 self.partition_engine.lsm,
                 part_id,
                 cur.revision,
                 null,
+                .{
+                    .max_events = ClassAEngine.max_replay_events,
+                    .max_bytes = ClassAEngine.max_replay_bytes,
+                    .max_scanned_keys = ClassAEngine.max_replay_scanned_keys,
+                },
             ) catch |err| switch (err) {
                 error.CursorExpired => return .{ .resync = .{
                     .code = .cursor_expired,
@@ -256,7 +262,15 @@ pub const RealtimeEngine = struct {
                 } },
                 else => return err,
             };
-            defer ChangeJournal.freeEvents(self.allocator, raw_events);
+            defer scan_res.deinit(self.allocator);
+            if (scan_res.truncated) {
+                return .{ .resync = .{
+                    .code = .force_resync,
+                    .reason = .backpressure,
+                    .message = "change journal replay budget exceeded; full resync required",
+                } };
+            }
+            const raw_events = scan_res.events;
 
             const sub_id = try self.registerActiveSub(
                 conn_id,
@@ -355,7 +369,30 @@ pub const RealtimeEngine = struct {
                 var it = try self.partition_engine.lsm.iterator(range.start, range.end, snap.seq);
                 defer it.deinit();
 
+                var scanned_keys: usize = 0;
+                var snap_bytes: usize = 0;
                 while (try it.next()) |kv| {
+                    if (scanned_keys >= ClassAEngine.max_snapshot_scanned_keys or snapshot_items.items.len >= ClassAEngine.max_snapshot_records) {
+                        for (snapshot_items.items) |r| r.deinit(self.allocator);
+                        snapshot_items.deinit(self.allocator);
+                        return .{ .resync = .{
+                            .code = .query_too_expensive,
+                            .reason = .backpressure,
+                            .message = "subscription snapshot scan budget exceeded; narrow path or paginate",
+                        } };
+                    }
+                    const entry_bytes = kv.key.len + kv.value.len;
+                    if (snapshot_items.items.len > 0 and (entry_bytes > ClassAEngine.max_snapshot_bytes or snap_bytes > ClassAEngine.max_snapshot_bytes - entry_bytes)) {
+                        for (snapshot_items.items) |r| r.deinit(self.allocator);
+                        snapshot_items.deinit(self.allocator);
+                        return .{ .resync = .{
+                            .code = .query_too_expensive,
+                            .reason = .backpressure,
+                            .message = "subscription snapshot byte budget exceeded; narrow path or paginate",
+                        } };
+                    }
+                    scanned_keys += 1;
+
                     const parsed = try partition.partition_engine.decodeRecordKey(self.allocator, kv.key);
                     defer {
                         self.allocator.free(parsed.partition_id);
@@ -377,6 +414,7 @@ pub const RealtimeEngine = struct {
                             continue;
                         }
                     }
+                    snap_bytes +|= entry_bytes;
                     try snapshot_items.append(self.allocator, rec);
                     owned = false;
                 }
@@ -401,12 +439,17 @@ pub const RealtimeEngine = struct {
         errdefer _ = self.unsubscribe(sub_id);
 
         const sub = self.subs.get(sub_id).?;
-        const replay_raw = ChangeJournal.scanFrom(
+        const replay_scan = ChangeJournal.scanFromBounded(
             self.allocator,
             self.partition_engine.lsm,
             part_id,
             snap_rev,
             null,
+            .{
+                .max_events = ClassAEngine.max_replay_events,
+                .max_bytes = ClassAEngine.max_replay_bytes,
+                .max_scanned_keys = ClassAEngine.max_replay_scanned_keys,
+            },
         ) catch |err| switch (err) {
             error.CursorExpired => {
                 _ = self.unsubscribe(sub_id);
@@ -420,7 +463,18 @@ pub const RealtimeEngine = struct {
             },
             else => return err,
         };
-        defer ChangeJournal.freeEvents(self.allocator, replay_raw);
+        defer replay_scan.deinit(self.allocator);
+        if (replay_scan.truncated) {
+            _ = self.unsubscribe(sub_id);
+            for (snapshot_items.items) |r| r.deinit(self.allocator);
+            snapshot_items.deinit(self.allocator);
+            return .{ .resync = .{
+                .code = .force_resync,
+                .reason = .backpressure,
+                .message = "change journal replay budget exceeded during subscribe",
+            } };
+        }
+        const replay_raw = replay_scan.events;
 
         var deltas: std.ArrayList(ChangeEvent) = .empty;
         errdefer {
@@ -525,13 +579,18 @@ pub const RealtimeEngine = struct {
         sub.last_revision = attachment.snapshot_revision;
         sub.has_last_event = attachment.snapshot_revision > 0;
 
-        // Replay R+1..live that committed concurrently with snapshot
-        const replay_raw = ChangeJournal.scanFrom(
+        // Replay R+1..live that committed concurrently with snapshot (bounded)
+        const replay_scan = ChangeJournal.scanFromBounded(
             self.allocator,
             self.partition_engine.lsm,
             part_id,
             attachment.snapshot_revision,
             null,
+            .{
+                .max_events = ClassAEngine.max_replay_events,
+                .max_bytes = ClassAEngine.max_replay_bytes,
+                .max_scanned_keys = ClassAEngine.max_replay_scanned_keys,
+            },
         ) catch |err| switch (err) {
             error.CursorExpired => {
                 attachment.deinit(self.allocator);
@@ -545,7 +604,18 @@ pub const RealtimeEngine = struct {
             },
             else => return err,
         };
-        defer ChangeJournal.freeEvents(self.allocator, replay_raw);
+        defer replay_scan.deinit(self.allocator);
+        if (replay_scan.truncated) {
+            attachment.deinit(self.allocator);
+            att_owned = false;
+            _ = self.unsubscribe(sub_id);
+            return .{ .resync = .{
+                .code = .force_resync,
+                .reason = .backpressure,
+                .message = "change journal replay budget exceeded during Class B subscribe",
+            } };
+        }
+        const replay_raw = replay_scan.events;
 
         var view_deltas: std.ArrayList(ViewDelta) = .empty;
         errdefer {
@@ -1064,12 +1134,17 @@ pub const RealtimeEngine = struct {
         );
     }
 
-    fn passesOutboundRls(self: *const RealtimeEngine, sub: *const ActiveSub, ev: ChangeEvent, cur_sec_ver: u64) bool {
-        const auth = sub.auth orelse return true;
+    fn isAuthExpired(self: *const RealtimeEngine, auth: AuthContext) bool {
         if (auth.effectiveExpSec()) |exp| {
             const now_sec = @divFloor(self.partition_engine.clock.nowNs(), std.time.ns_per_s);
-            if (now_sec >= exp) return false;
+            if (now_sec >= exp) return true;
         }
+        return false;
+    }
+
+    fn passesOutboundRls(self: *const RealtimeEngine, sub: *const ActiveSub, ev: ChangeEvent, cur_sec_ver: u64) bool {
+        const auth = sub.auth orelse return true;
+        if (self.isAuthExpired(auth)) return false;
         const doc_opt: ?Value = switch (ev.op) {
             .delete => if (ev.before_indexed_fields == .object) ev.before_indexed_fields else null,
             .insert, .update => if (ev.after_or_delta == .object) ev.after_or_delta else null,
@@ -1101,6 +1176,7 @@ pub const RealtimeEngine = struct {
     fn passesViewDeltaRls(self: *const RealtimeEngine, sub: *const ActiveSub, vd: ViewDelta, cur_sec_ver: u64) bool {
         if (vd.kind == .exit) return true; // exit notification removes item from client view; carries no payload
         const auth = sub.auth orelse return true;
+        if (self.isAuthExpired(auth)) return false;
         const doc_opt: ?Value = if (vd.full_payload) |fp|
             fp
         else if (vd.record) |r|
@@ -1122,6 +1198,7 @@ pub const RealtimeEngine = struct {
 
     fn passesClassCRls(self: *const RealtimeEngine, sub: *const ActiveSub, ev: ChangeEvent, cur_sec_ver: u64) bool {
         const auth = sub.auth orelse return true;
+        if (self.isAuthExpired(auth)) return false;
         const doc_opt: ?Value = switch (ev.op) {
             .delete => if (ev.before_indexed_fields == .object) ev.before_indexed_fields else null,
             .insert, .update => if (ev.after_or_delta == .object) ev.after_or_delta else null,
@@ -1141,6 +1218,7 @@ pub const RealtimeEngine = struct {
 
     fn passesInvalidateRls(self: *const RealtimeEngine, sub: *const ActiveSub, sig: InvalidateSignal, cur_sec_ver: u64) bool {
         const auth = sub.auth orelse return true;
+        if (self.isAuthExpired(auth)) return false;
         if (sig.trigger_path) |tp| {
             const res = security.filterOutboundEventForOp(
                 self.partition_engine.rls,

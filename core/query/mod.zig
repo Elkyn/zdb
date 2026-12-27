@@ -309,7 +309,7 @@ test "Query RLS injection before LIMIT, PageCursor pagination, OR cap, and RefRe
     );
     defer RefResolver.freeResults(testing.allocator, refs);
     try testing.expectEqual(@as(usize, 3), refs.len);
-    try testing.expectEqual(RefStatus.permission_denied, refs[0].status);
+    try testing.expectEqual(RefStatus.not_found, refs[0].status);
     try testing.expectEqual(RefStatus.ok, refs[1].status);
     try testing.expectEqual(RefStatus.not_found, refs[2].status);
 }
@@ -468,9 +468,9 @@ test "Query count_only with RLS, include_refs, absent vs null index scan, DROPPI
     try testing.expectEqual(@as(usize, 1), ne_res.ok.explain.rls_filtered);
     // Projection kept only `age`
     try testing.expectEqual(model.Value.absent, ne_res.ok.items[0].payload.getField("owner"));
-    // Included refs: u2 (permission_denied), u1 (ok)
+    // Included refs: u2 (not_found — hidden by RLS, zero existence oracle), u1 (ok)
     try testing.expectEqual(@as(usize, 2), ne_res.ok.included_refs.len);
-    try testing.expectEqual(RefStatus.permission_denied, ne_res.ok.included_refs[0].status);
+    try testing.expectEqual(RefStatus.not_found, ne_res.ok.included_refs[0].status);
     try testing.expectEqual(RefStatus.ok, ne_res.ok.included_refs[1].status);
 
     // 4. count_only applies RLS before count

@@ -485,21 +485,35 @@ pub const ZdbHandle = struct {
                 return .{ .status = fail.code, .frame = encodeErrFrame(hdr.request_id, fail.code, fail.message, detail) };
             },
             .ok => |res| {
+                const caller_is_admin = if (auth) |a| isAdminAuth(a) else self.allow_anonymous;
                 var out: std.ArrayList(u8) = .empty;
                 defer out.deinit(abi_alloc);
-                out.append(abi_alloc, @backingInt(res.explain.plan_kind)) catch return .{ .status = .internal_error, .frame = null };
-                if (res.explain.index_id) |iid| {
-                    out.append(abi_alloc, 1) catch return .{ .status = .internal_error, .frame = null };
-                    wire.writeU32Le(&out, abi_alloc, iid) catch return .{ .status = .internal_error, .frame = null };
+                if (caller_is_admin) {
+                    out.append(abi_alloc, @backingInt(res.explain.plan_kind)) catch return .{ .status = .internal_error, .frame = null };
+                    if (res.explain.index_id) |iid| {
+                        out.append(abi_alloc, 1) catch return .{ .status = .internal_error, .frame = null };
+                        wire.writeU32Le(&out, abi_alloc, iid) catch return .{ .status = .internal_error, .frame = null };
+                    } else {
+                        out.append(abi_alloc, 0) catch return .{ .status = .internal_error, .frame = null };
+                    }
+                    wire.writeBytes(&out, abi_alloc, res.explain.index_name orelse "") catch return .{ .status = .internal_error, .frame = null };
+                    wire.writeU64Le(&out, abi_alloc, res.explain.records_scanned) catch return .{ .status = .internal_error, .frame = null };
+                    wire.writeU64Le(&out, abi_alloc, res.explain.results_returned) catch return .{ .status = .internal_error, .frame = null };
+                    wire.writeU64Le(&out, abi_alloc, res.explain.rls_filtered) catch return .{ .status = .internal_error, .frame = null };
+                    wire.writeU64Le(&out, abi_alloc, res.explain.elapsed_us) catch return .{ .status = .internal_error, .frame = null };
+                    wire.writeU64Le(&out, abi_alloc, res.explain.estimated_cost) catch return .{ .status = .internal_error, .frame = null };
                 } else {
+                    // Redact forbidden-row-influenced diagnostics for non-admin callers
+                    // so hidden records cannot serve as a predicate/cardinality oracle (CWE-200/203).
+                    out.append(abi_alloc, @backingInt(query.PlanKind.primary_scan)) catch return .{ .status = .internal_error, .frame = null };
                     out.append(abi_alloc, 0) catch return .{ .status = .internal_error, .frame = null };
+                    wire.writeBytes(&out, abi_alloc, "") catch return .{ .status = .internal_error, .frame = null };
+                    wire.writeU64Le(&out, abi_alloc, res.explain.results_returned) catch return .{ .status = .internal_error, .frame = null };
+                    wire.writeU64Le(&out, abi_alloc, res.explain.results_returned) catch return .{ .status = .internal_error, .frame = null };
+                    wire.writeU64Le(&out, abi_alloc, 0) catch return .{ .status = .internal_error, .frame = null };
+                    wire.writeU64Le(&out, abi_alloc, 0) catch return .{ .status = .internal_error, .frame = null };
+                    wire.writeU64Le(&out, abi_alloc, 0) catch return .{ .status = .internal_error, .frame = null };
                 }
-                wire.writeBytes(&out, abi_alloc, res.explain.index_name orelse "") catch return .{ .status = .internal_error, .frame = null };
-                wire.writeU64Le(&out, abi_alloc, res.explain.records_scanned) catch return .{ .status = .internal_error, .frame = null };
-                wire.writeU64Le(&out, abi_alloc, res.explain.results_returned) catch return .{ .status = .internal_error, .frame = null };
-                wire.writeU64Le(&out, abi_alloc, res.explain.rls_filtered) catch return .{ .status = .internal_error, .frame = null };
-                wire.writeU64Le(&out, abi_alloc, res.explain.elapsed_us) catch return .{ .status = .internal_error, .frame = null };
-                wire.writeU64Le(&out, abi_alloc, res.explain.estimated_cost) catch return .{ .status = .internal_error, .frame = null };
                 const frame = wire.encodeFrame(abi_alloc, .explain_resp, 0, hdr.request_id, out.items) catch return .{ .status = .internal_error, .frame = null };
                 return .{ .status = .ok, .frame = frame };
             },
@@ -538,6 +552,22 @@ pub const ZdbHandle = struct {
 
         const enc = ffi_codec.encodeFfiValue(abi_alloc, val) catch return .{ .status = .internal_error, .bytes = null };
         return .{ .status = .ok, .bytes = enc };
+    }
+
+    fn isAdminAuth(auth: AuthContext) bool {
+        if (!auth.authenticated) return false;
+        if (auth.claims != .object) return false;
+        const admin = auth.claims.getField("admin");
+        if (admin == .boolean and admin.boolean) return true;
+        const role = auth.claims.getField("role");
+        if (role == .string and std.mem.eql(u8, role.string, "admin")) return true;
+        const roles = auth.claims.getField("roles");
+        if (roles == .array) {
+            for (roles.array) |r| {
+                if (r == .string and std.mem.eql(u8, r.string, "admin")) return true;
+            }
+        }
+        return false;
     }
 
     fn resolveAuth(self: *ZdbHandle, auth_raw: ?[]const u8, out_owned: *?AuthContext) !?AuthContext {
@@ -1742,9 +1772,10 @@ test "c_abi persists RLS policies, memberships, and security_version across clos
         defer testing.allocator.free(q_frame);
 
         var out_buf: ZdbBuffer = .{};
-        // bob is STILL denied direct point-get after reopen
+        // bob receives `.absent` (indistinguishable from missing doc, zero existence oracle) after reopen
         const doc_path = "/orgs/org1/posts/d1";
-        try testing.expectEqual(@backingInt(ErrorCode.permission_denied), zdb_get(handle, doc_path, bob_auth.ptr, bob_auth.len, &out_buf));
+        try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_get(handle, doc_path, bob_auth.ptr, bob_auth.len, &out_buf));
+        try testing.expect(out_buf.ptr != null and out_buf.len == 1 and out_buf.ptr.?[0] == @backingInt(model.ValueTag.absent));
         zdb_buffer_free(&out_buf);
 
         // bob's collection query returns 0 visible rows (filtered by persisted RLS)
@@ -1803,4 +1834,93 @@ test "Wave 1 (C-ABI): JWT secret blocks unsigned JSON auth bypass and zdb_pull_c
         zdb_open(dir_z.ptr, "{\"message_buckets\":5000000000}", &bad_handle),
     );
     try testing.expect(bad_handle == null);
+}
+
+test "Pass 3 #4: Native zdb_explain_auth redacts rls_filtered & records_scanned for non-admin callers" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_z = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}/p3_cabi_explain", .{&tmp.sub_path}, 0);
+    defer testing.allocator.free(dir_z);
+
+    var handle: ?*ZdbHandle = null;
+    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_open(dir_z.ptr, "{\"allow_anonymous\":false}", &handle));
+    defer zdb_close(handle);
+
+    const rules =
+        \\{"can_get":"record.public == true || record.owner == auth.uid","can_list":"record.public == true || record.owner == auth.uid","can_create":"auth.authenticated","can_update":"auth.authenticated"}
+    ;
+    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_register_policy(handle, "/orgs/$orgId/posts/$postId", rules));
+
+    const alice_auth = "{\"uid\":\"alice\",\"authenticated\":true,\"claims\":{}}";
+    const bob_auth = "{\"uid\":\"bob\",\"authenticated\":true,\"claims\":{}}";
+    const admin_auth = "{\"uid\":\"ops\",\"authenticated\":true,\"claims\":{\"role\":\"admin\"}}";
+
+    // Seed Alice's private record with a secret int64
+    var m_payload: std.ArrayList(u8) = .empty;
+    defer m_payload.deinit(testing.allocator);
+    try wire.writeBytes(&m_payload, testing.allocator, "alice");
+    try wire.writeBytes(&m_payload, testing.allocator, "m-sec");
+    try wire.writeU64Le(&m_payload, testing.allocator, 0);
+    try m_payload.append(testing.allocator, 0);
+    try m_payload.append(testing.allocator, @backingInt(MutationOp.set));
+    try wire.writeBytes(&m_payload, testing.allocator, "/orgs/acme/posts/s1");
+    const doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "owner", .value = .{ .string = "alice" } },
+        .{ .key = "public", .value = .{ .boolean = false } },
+        .{ .key = "secret_val", .value = .{ .int64 = 123456 } },
+    });
+    defer doc.deinit(testing.allocator);
+    try wire.encodeValue(&m_payload, testing.allocator, doc);
+    try wire.writeU64Le(&m_payload, testing.allocator, 0);
+    try wire.writeU64Le(&m_payload, testing.allocator, 0);
+    const m_frame = try wire.encodeFrame(testing.allocator, .mutate_req, 0, 1, m_payload.items);
+    defer testing.allocator.free(m_frame);
+
+    var out_buf: ZdbBuffer = .{};
+    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_mutate_auth(handle, m_frame.ptr, m_frame.len, alice_auth.ptr, alice_auth.len, &out_buf));
+    zdb_buffer_free(&out_buf);
+
+    // Build ExplainReq for /orgs/acme/secrets
+    var q_payload: std.ArrayList(u8) = .empty;
+    defer q_payload.deinit(testing.allocator);
+    try wire.writeBytes(&q_payload, testing.allocator, "/orgs/acme/posts");
+    try q_payload.append(testing.allocator, 0);
+    try wire.writeU32Le(&q_payload, testing.allocator, 0);
+    try wire.writeU32Le(&q_payload, testing.allocator, 0);
+    try wire.writeU32Le(&q_payload, testing.allocator, 0);
+    try wire.writeU32Le(&q_payload, testing.allocator, 0);
+    const q_frame = try wire.encodeFrame(testing.allocator, .explain_req, 0, 2, q_payload.items);
+    defer testing.allocator.free(q_frame);
+
+    // Non-admin Bob MUST see redacted diagnostics (records_scanned=0, rls_filtered=0)
+    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_explain_auth(handle, q_frame.ptr, q_frame.len, bob_auth.ptr, bob_auth.len, &out_buf));
+    defer zdb_buffer_free(&out_buf);
+    const bbytes = out_buf.ptr.?[0..out_buf.len];
+    var bpos: usize = wire.header_size;
+    bpos += 1; // plan_kind
+    if (bbytes[bpos] != 0) bpos += 5 else bpos += 1;
+    _ = try wire.readBytesSlice(bbytes, &bpos); // index_name
+    const b_scanned = try wire.readU64Le(bbytes, &bpos);
+    const b_returned = try wire.readU64Le(bbytes, &bpos);
+    const b_filtered = try wire.readU64Le(bbytes, &bpos);
+    try testing.expectEqual(@as(u64, 0), b_returned);
+    try testing.expectEqual(@as(u64, 0), b_scanned);
+    try testing.expectEqual(@as(u64, 0), b_filtered);
+
+    // Admin retains full diagnostics (records_scanned >= 1, rls_filtered == 1)
+    var adm_buf: ZdbBuffer = .{};
+    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_explain_auth(handle, q_frame.ptr, q_frame.len, admin_auth.ptr, admin_auth.len, &adm_buf));
+    defer zdb_buffer_free(&adm_buf);
+    const abytes = adm_buf.ptr.?[0..adm_buf.len];
+    var apos: usize = wire.header_size;
+    apos += 1;
+    if (abytes[apos] != 0) apos += 5 else apos += 1;
+    _ = try wire.readBytesSlice(abytes, &apos);
+    const a_scanned = try wire.readU64Le(abytes, &apos);
+    _ = try wire.readU64Le(abytes, &apos);
+    const a_filtered = try wire.readU64Le(abytes, &apos);
+    try testing.expect(a_scanned >= 1);
+    try testing.expectEqual(@as(u64, 1), a_filtered);
 }

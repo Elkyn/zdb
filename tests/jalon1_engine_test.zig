@@ -477,7 +477,8 @@ test "Jalon 1 Engine 2: Planner INDEX_REQUIRED, BUILDING exclusion, READY compos
     try testing.expectEqual(@as(usize, 3), direct_refs.len);
     try testing.expectEqual(RefStatus.ok, direct_refs[0].status);
     try testing.expect(direct_refs[0].record != null);
-    try testing.expectEqual(RefStatus.permission_denied, direct_refs[1].status);
+    // Protected private record reports `.not_found` identically to missing record (zero existence oracle)
+    try testing.expectEqual(RefStatus.not_found, direct_refs[1].status);
     try testing.expect(direct_refs[1].record == null);
     try testing.expectEqual(RefStatus.not_found, direct_refs[2].status);
     try testing.expect(direct_refs[2].record == null);
@@ -568,14 +569,14 @@ test "Jalon 1 Engine 3: TxExecutor single-partition OCC phantom range-read detec
 
     var start_buf: std.ArrayList(u8) = .empty;
     defer start_buf.deinit(testing.allocator);
-    try start_buf.append(testing.allocator, @intFromEnum(storage_codec.KeyFamily.index));
+    try start_buf.append(testing.allocator, @backingInt(storage_codec.KeyFamily.index));
     try storage_codec.encodeBytes(&start_buf, testing.allocator, "acme");
     try storage_codec.encodeU32Be(&start_buf, testing.allocator, 1);
     try storage_codec.encodeKeyValue(&start_buf, testing.allocator, .{ .int64 = 10 });
 
     var end_buf: std.ArrayList(u8) = .empty;
     defer end_buf.deinit(testing.allocator);
-    try end_buf.append(testing.allocator, @intFromEnum(storage_codec.KeyFamily.index));
+    try end_buf.append(testing.allocator, @backingInt(storage_codec.KeyFamily.index));
     try storage_codec.encodeBytes(&end_buf, testing.allocator, "acme");
     try storage_codec.encodeU32Be(&end_buf, testing.allocator, 1);
     try storage_codec.encodeKeyValue(&end_buf, testing.allocator, .{ .int64 = 50 });

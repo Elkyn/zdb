@@ -586,14 +586,17 @@ test "Jalon 4 Raft 4: Linearizable ReadIndex vs followerRead fast path and autom
         }
     }
     try testing.expect(ri2_ready);
-    try testing.expectError(error.PermissionDenied, nodes[li].pe.get(try Path.parse("/orgs/acme/posts/p1/title"), alice, null));
+    const revoked_leader_val = try nodes[li].pe.get(try Path.parse("/orgs/acme/posts/p1/title"), alice, null);
+    defer revoked_leader_val.deinit(testing.allocator);
+    try testing.expectEqual(Value.absent, revoked_leader_val);
 
-    // Heal follower -> catches up to security_version=3 and also denies Alice
+    // Heal follower -> catches up to security_version=3 and also hides record from Alice (`.absent`)
     net.healAll();
     try stepCluster(&nodes, &clk, 30, 5);
     const fr_after_heal = try nodes[fi].raft.followerRead(try Path.parse("/orgs/acme/posts/p1/title"), alice, .{
         .min_security_version = 3,
     });
     defer fr_after_heal.deinit(testing.allocator);
-    try testing.expectEqual(consensus.FollowerReadOutcome.permission_denied, fr_after_heal);
+    try testing.expect(fr_after_heal == .ok);
+    try testing.expectEqual(Value.absent, fr_after_heal.ok.value);
 }

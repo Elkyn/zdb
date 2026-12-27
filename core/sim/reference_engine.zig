@@ -185,7 +185,7 @@ pub const ReferenceEngine = struct {
 
         if (subject) |subj| {
             if (!self.checkRls(resolved.boundary_path, resolved.partition_id, rec.payload, subj, false)) {
-                return error.PermissionDenied;
+                return .absent;
             }
         }
 

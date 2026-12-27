@@ -1,4 +1,4 @@
-import { ZdbBuilder, type WatchEvent, type ZdbTransport } from "../../typescript/src/builder.ts";
+import { ZdbBuilder, type AuthChangePhase, type WatchEvent, type ZdbTransport } from "../../typescript/src/builder.ts";
 import {
   MutationOp,
   SubscriptionKind,
@@ -58,9 +58,80 @@ export class ZdbReactiveStore {
   readonly transport: ZdbTransport;
   private readonly queries = new Map<string, QuerySubEntry>();
   private readonly pendingMutations = new Map<string, PendingOptimistic>();
+  private authGeneration: number;
+  private unsubscribeAuthChange?: () => void;
 
   constructor(transport: ZdbTransport) {
     this.transport = transport;
+    this.authGeneration = typeof transport.getAuthGeneration === "function" ? transport.getAuthGeneration() : 0;
+    if (typeof transport.onAuthChange === "function") {
+      this.unsubscribeAuthChange = transport.onAuthChange((generation, phase) => {
+        this.handleAuthChange(generation, phase);
+      });
+    }
+  }
+
+  dispose(): void {
+    const unsubAuth = this.unsubscribeAuthChange;
+    this.unsubscribeAuthChange = undefined;
+    if (unsubAuth) unsubAuth();
+    this.authGeneration += 1;
+    this.pendingMutations.clear();
+    for (const entry of this.queries.values()) {
+      entry.active = false;
+      const unsub = entry.unsubscribeWs;
+      entry.unsubscribeWs = undefined;
+      if (unsub) void unsub().catch(() => {});
+      entry.serverRecords.clear();
+    }
+    this.queries.clear();
+  }
+
+  /**
+   * Explicitly purges all cached records, pending optimistic state, and live subscriptions
+   * across authentication identity transitions. Called automatically whenever the underlying
+   * transport emits `onAuthChange`.
+   */
+  resetForAuthChange(restartActive = false): void {
+    this.authGeneration += 1;
+    this.pendingMutations.clear();
+    for (const entry of this.queries.values()) {
+      const unsub = entry.unsubscribeWs;
+      entry.unsubscribeWs = undefined;
+      if (unsub) void unsub().catch(() => {});
+      entry.serverRecords.clear();
+      entry.loading = true;
+      entry.error = null;
+      this.recomputeSnapshot(entry);
+      if (restartActive && entry.active && entry.listeners.size > 0) {
+        void this.startQuery(entry, this.authGeneration);
+      }
+    }
+  }
+
+  private handleAuthChange(generation: number, phase: AuthChangePhase): void {
+    this.authGeneration = Math.max(this.authGeneration + 1, generation);
+    this.pendingMutations.clear();
+    for (const entry of this.queries.values()) {
+      const unsub = entry.unsubscribeWs;
+      entry.unsubscribeWs = undefined;
+      if (unsub) void unsub().catch(() => {});
+      entry.serverRecords.clear();
+      entry.loading = true;
+      entry.error = null;
+      this.recomputeSnapshot(entry);
+      if (phase === "ready" && entry.active && entry.listeners.size > 0) {
+        void this.startQuery(entry, this.authGeneration);
+      }
+    }
+  }
+
+  private syncTransportGeneration(): void {
+    if (typeof this.transport.getAuthGeneration !== "function") return;
+    const tGen = this.transport.getAuthGeneration();
+    if (tGen > this.authGeneration) {
+      this.handleAuthChange(tGen, "ready");
+    }
   }
 
   queryKey(collection: string, opts: ReactiveQueryOptions = {}): string {
@@ -76,16 +147,18 @@ export class ZdbReactiveStore {
   }
 
   getQuerySnapshot<T = Record<string, unknown>>(collection: string, opts: ReactiveQueryOptions = {}): ReactiveQueryState<T> {
+    this.syncTransportGeneration();
     const entry = this.getOrCreateQuery(collection, opts);
     return entry.cachedSnapshot as ReactiveQueryState<T>;
   }
 
   subscribeQuery(collection: string, opts: ReactiveQueryOptions, listener: () => void): () => void {
+    this.syncTransportGeneration();
     const entry = this.getOrCreateQuery(collection, opts);
     entry.listeners.add(listener);
     if (!entry.active) {
       entry.active = true;
-      void this.startQuery(entry);
+      void this.startQuery(entry, this.authGeneration);
     }
     return () => {
       entry.listeners.delete(listener);
@@ -104,6 +177,8 @@ export class ZdbReactiveStore {
     path: string,
     payload?: Record<string, unknown>,
   ): Promise<MutationReceipt> {
+    this.syncTransportGeneration();
+    const gen = this.authGeneration;
     const mutId = this.transport.nextMutationId();
     this.pendingMutations.set(mutId, { op, path, payload });
     this.recomputeAllSnapshots();
@@ -123,6 +198,9 @@ export class ZdbReactiveStore {
       });
 
       this.pendingMutations.delete(mutId);
+      if (gen !== this.authGeneration) {
+        return receipt;
+      }
       // Merge confirmed state immediately into matching cached collections
       for (const entry of this.queries.values()) {
         if (!path.startsWith(entry.collection + "/")) continue;
@@ -148,7 +226,9 @@ export class ZdbReactiveStore {
     } catch (err) {
       // Automatic optimistic rollback on server / RLS error
       this.pendingMutations.delete(mutId);
-      this.recomputeAllSnapshots();
+      if (gen === this.authGeneration) {
+        this.recomputeAllSnapshots();
+      }
       throw err;
     }
   }
@@ -173,18 +253,18 @@ export class ZdbReactiveStore {
     return entry;
   }
 
-  private async startQuery(entry: QuerySubEntry): Promise<void> {
-    await this.refreshQuery(entry);
-    if (!entry.active) return;
+  private async startQuery(entry: QuerySubEntry, expectedGen: number): Promise<void> {
+    await this.refreshQuery(entry, expectedGen);
+    if (!entry.active || expectedGen !== this.authGeneration) return;
 
     if (entry.opts.realtime !== false && typeof this.transport.subscribe === "function") {
       try {
         const sub = await this.transport.subscribe(
           entry.collection,
           SubscriptionKind.DIRECT_COLLECTION,
-          (ev: WatchEvent) => this.onWatchEvent(entry, ev),
+          (ev: WatchEvent) => this.onWatchEvent(entry, ev, expectedGen),
         );
-        if (!entry.active) {
+        if (!entry.active || expectedGen !== this.authGeneration) {
           void sub.unsubscribe().catch(() => {});
           return;
         }
@@ -195,7 +275,7 @@ export class ZdbReactiveStore {
     }
   }
 
-  private async refreshQuery(entry: QuerySubEntry): Promise<void> {
+  private async refreshQuery(entry: QuerySubEntry, expectedGen: number): Promise<void> {
     try {
       const b = new ZdbBuilder(this.transport, entry.collection);
       for (const w of entry.opts.where ?? []) b.where(w.field, w.op, w.value);
@@ -203,7 +283,7 @@ export class ZdbReactiveStore {
       if (entry.opts.limit != null) b.limit(entry.opts.limit);
 
       const res = await b.list();
-      if (!entry.active) return;
+      if (!entry.active || expectedGen !== this.authGeneration) return;
       entry.serverRecords.clear();
       for (const item of res.data) {
         if (!item.deleted) entry.serverRecords.set(item.path, item);
@@ -212,17 +292,19 @@ export class ZdbReactiveStore {
       entry.error = null;
       this.recomputeSnapshot(entry);
     } catch (err) {
-      if (!entry.active) return;
+      if (!entry.active || expectedGen !== this.authGeneration) return;
+      // Never retain prior records when a refresh fails (e.g., PERMISSION_DENIED after auth change)
+      entry.serverRecords.clear();
       entry.loading = false;
       entry.error = err instanceof Error ? err : new Error(String(err));
       this.recomputeSnapshot(entry);
     }
   }
 
-  private onWatchEvent(entry: QuerySubEntry, ev: WatchEvent): void {
-    if (!entry.active) return;
+  private onWatchEvent(entry: QuerySubEntry, ev: WatchEvent, expectedGen: number): void {
+    if (!entry.active || expectedGen !== this.authGeneration) return;
     if (ev.type === "resync") {
-      void this.refreshQuery(entry);
+      void this.refreshQuery(entry, expectedGen);
       return;
     }
     if (ev.type === "snapshot" && ev.snapshot) {

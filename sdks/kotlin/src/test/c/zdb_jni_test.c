@@ -439,10 +439,10 @@ int main(void) {
 
     jstring jp2 = (*env)->NewStringUTF(env, "/orgs/acme/posts/p2");
     jbyteArray gp2 = Java_dev_zdb_ZdbNative_nativeGet(env, NULL, handle, jp2, jauth);
-    assert(gp2 == NULL);
-    assert((*env)->ExceptionCheck(env));
-    assert(g_last_ex_code == ZDB_STATUS_PERMISSION_DENIED);
-    (*env)->ExceptionClear(env);
+    /* RLS-denied point-get returns ABSENT identically to missing record (zero existence oracle) */
+    assert(!(*env)->ExceptionCheck(env));
+    assert(gp2 != NULL && gp2->len == 1 && gp2->bytes[0] == 0 /* ABSENT */);
+    free_obj(gp2);
     free_obj(jp2);
     free_obj(jauth);
 

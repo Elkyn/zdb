@@ -2945,7 +2945,7 @@ test "RaftNode 3-node election, deterministic apply, ReadIndex, followerRead fal
         .min_security_version = 3,
     });
     defer fr_denied.deinit(testing.allocator);
-    try testing.expect(fr_denied == .permission_denied);
+    try testing.expect(fr_denied == .ok and fr_denied.ok.value == .absent);
 }
 
 test "RaftNode onAppendEntriesReq commit_index safety, prev_log_index=0 after snapshot, and InstallSnapshot suffix discard" {

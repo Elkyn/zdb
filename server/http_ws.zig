@@ -1278,60 +1278,72 @@ pub const ServerRuntime = struct {
             }
         }
 
-        self.engine_mutex.lockUncancelable(self.io);
-        defer self.engine_mutex.unlock(self.io);
-
-        const cur_epoch = self.partition_engine.databaseEpoch();
-        if (expected_epoch) |ee| {
-            if (ee != cur_epoch) {
-                return encodeErrorFrame(allocator, request_id, .force_resync, "database_epoch changed", "");
-            }
-        }
-
-        const cur_rev = try self.partition_engine.currentRevision(part_id, null);
-        const gc_floor = try self.partition_engine.gcFloorRevision(part_id, null);
-        const cur_sec_ver = self.partition_engine.currentSecurityVersion();
-
-        const raw_events = ChangeJournal.scanFrom(allocator, &self.lsm, part_id, after_rev, null) catch |err| switch (err) {
-            error.CursorExpired => return encodeErrorFrame(allocator, request_id, .cursor_expired, "change journal retention expired", ""),
-            else => return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), ""),
-        };
-        defer ChangeJournal.freeEvents(allocator, raw_events);
-
         var filtered: std.ArrayList(ChangeEvent) = .empty;
         defer {
             for (filtered.items) |fev| fev.deinit(allocator);
             filtered.deinit(allocator);
         }
 
-        const now_sec: i64 = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
-        for (raw_events) |ev| {
-            if (auth) |ctx| {
-                const exp_opt: ?i64 = ctx.effectiveExpSec();
-                // sync_pull enumerates partition-wide change history, so it MUST require `.list`
-                // authorization (never `.get`) and independently redact unauthorized `before_indexed_fields`.
-                const sanitized = try security.sanitizeOutboundChangeEvent(
-                    allocator,
-                    &self.rls,
-                    .list,
-                    ev,
-                    ctx,
-                    ctx.security_version,
-                    cur_sec_ver,
-                    self.membership_store.lookup(),
-                    exp_opt,
-                    now_sec,
-                ) orelse continue;
-                try filtered.append(allocator, sanitized);
-            } else {
-                try filtered.append(allocator, try ev.clone(allocator));
+        var cur_epoch: u64 = 0;
+        var resp_rev: u64 = 0;
+        var gc_floor: u64 = 0;
+        var cur_sec_ver: u64 = 0;
+
+        {
+            self.engine_mutex.lockUncancelable(self.io);
+            defer self.engine_mutex.unlock(self.io);
+
+            cur_epoch = self.partition_engine.databaseEpoch();
+            if (expected_epoch) |ee| {
+                if (ee != cur_epoch) {
+                    return encodeErrorFrame(allocator, request_id, .force_resync, "database_epoch changed", "");
+                }
+            }
+
+            const cur_rev = try self.partition_engine.currentRevision(part_id, null);
+            gc_floor = try self.partition_engine.gcFloorRevision(part_id, null);
+            cur_sec_ver = self.partition_engine.currentSecurityVersion();
+
+            const scan_res = ChangeJournal.scanFromBounded(allocator, &self.lsm, part_id, after_rev, null, .{}) catch |err| switch (err) {
+                error.CursorExpired => return encodeErrorFrame(allocator, request_id, .cursor_expired, "change journal retention expired", ""),
+                else => return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), ""),
+            };
+            defer scan_res.deinit(allocator);
+
+            // When truncated by scan budget, return the highest scanned revision so the caller can
+            // paginate forward without skipping events or holding `engine_mutex` across unbounded history.
+            resp_rev = if (scan_res.truncated) scan_res.last_revision else cur_rev;
+
+            const now_sec: i64 = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
+            for (scan_res.events) |ev| {
+                if (auth) |ctx| {
+                    const exp_opt: ?i64 = ctx.effectiveExpSec();
+                    // sync_pull enumerates partition-wide change history, so it MUST require `.list`
+                    // authorization (never `.get`) and independently redact unauthorized `before_indexed_fields`.
+                    const sanitized = try security.sanitizeOutboundChangeEvent(
+                        allocator,
+                        &self.rls,
+                        .list,
+                        ev,
+                        ctx,
+                        ctx.security_version,
+                        cur_sec_ver,
+                        self.membership_store.lookup(),
+                        exp_opt,
+                        now_sec,
+                    ) orelse continue;
+                    try filtered.append(allocator, sanitized);
+                } else {
+                    try filtered.append(allocator, try ev.clone(allocator));
+                }
             }
         }
 
+        // Wire serialization runs AFTER releasing `engine_mutex` so slow/large responses do not stall engine commits.
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
         try wire.writeU64Le(&out, allocator, cur_epoch);
-        try wire.writeU64Le(&out, allocator, cur_rev);
+        try wire.writeU64Le(&out, allocator, resp_rev);
         try wire.writeU64Le(&out, allocator, gc_floor);
         try wire.writeU64Le(&out, allocator, cur_sec_ver);
         try wire.writeU32Le(&out, allocator, @intCast(filtered.items.len));
@@ -2577,8 +2589,11 @@ pub const HttpWsServer = struct {
         }
 
         const hdr_end = header_end.?;
-        const head_bytes = raw_buf.items[0..hdr_end];
-        const req = parseHttpHead(head_bytes) catch {
+        // Duplicate the header bytes before reading the HTTP body so `raw_buf` growth/reallocation
+        // can NEVER invalidate borrowed header slices in `req` (CWE-416).
+        const head_copy = allocator.dupe(u8, raw_buf.items[0..hdr_end]) catch return;
+        defer allocator.free(head_copy);
+        const req = parseHttpHead(head_copy) catch {
             writeHttpResponse(stream, self.io, 400, "text/plain", "Bad Request") catch {};
             return;
         };

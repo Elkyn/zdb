@@ -10,17 +10,17 @@
 #   docker compose -f deploy/docker-compose.yml --profile single-node up --build
 
 services:
-  # Local S3/GCS-compatible archive endpoint (strictly local emulator, never live cloud)
+  # Local S3/GCS-compatible archive endpoint (strictly local loopback emulator, never live cloud)
   archive-emulator:
     image: minio/minio:RELEASE.2025-02-18T16-25-55Z
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
-      MINIO_ROOT_USER: zdbadmin
-      MINIO_ROOT_PASSWORD: zdbadminsecret
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER before starting archive-emulator}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD before starting archive-emulator}
       MINIO_DEFAULT_BUCKETS: zdb-backups
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - zdb-archive-data:/data
     healthcheck:
@@ -48,8 +48,6 @@ services:
       ZDB_CORE_RPC_ADDR: 0.0.0.0:9090
       ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
       ZDB_ARCHIVE_BUCKET: zdb-backups
-      ZDB_ARCHIVE_ACCESS_KEY: zdbadmin
-      ZDB_ARCHIVE_SECRET_KEY: zdbadminsecret
       ZDB_ARCHIVE_PATH_STYLE: "true"
       ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
       ZDB_JWT_ISSUER: https://auth.zdb.local/
@@ -119,8 +117,6 @@ services:
       ZDB_DATA_DIR: /var/lib/zdb
       ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
       ZDB_ARCHIVE_BUCKET: zdb-backups
-      ZDB_ARCHIVE_ACCESS_KEY: zdbadmin
-      ZDB_ARCHIVE_SECRET_KEY: zdbadminsecret
       ZDB_ARCHIVE_PATH_STYLE: "true"
       ZDB_JWT_ISSUER: https://auth.zdb.local/
       ZDB_JWT_AUDIENCE: zdb-api
@@ -155,8 +151,6 @@ services:
       ZDB_RAFT_PEERS: "1=zdb-core-1:9100,2=zdb-core-2:9100,3=zdb-core-3:9100"
       ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
       ZDB_ARCHIVE_BUCKET: zdb-backups
-      ZDB_ARCHIVE_ACCESS_KEY: zdbadmin
-      ZDB_ARCHIVE_SECRET_KEY: zdbadminsecret
       ZDB_ARCHIVE_PATH_STYLE: "true"
       ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
       ZDB_RAFT_SECRET: ${ZDB_RAFT_SECRET:-zdb-local-dev-raft-only-secret-change-in-prod-32b}
@@ -199,8 +193,6 @@ services:
       ZDB_RAFT_PEERS: "1=zdb-core-1:9100,2=zdb-core-2:9100,3=zdb-core-3:9100"
       ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
       ZDB_ARCHIVE_BUCKET: zdb-backups
-      ZDB_ARCHIVE_ACCESS_KEY: zdbadmin
-      ZDB_ARCHIVE_SECRET_KEY: zdbadminsecret
       ZDB_ARCHIVE_PATH_STYLE: "true"
       ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
       ZDB_RAFT_SECRET: ${ZDB_RAFT_SECRET:-zdb-local-dev-raft-only-secret-change-in-prod-32b}
@@ -243,8 +235,6 @@ services:
       ZDB_RAFT_PEERS: "1=zdb-core-1:9100,2=zdb-core-2:9100,3=zdb-core-3:9100"
       ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
       ZDB_ARCHIVE_BUCKET: zdb-backups
-      ZDB_ARCHIVE_ACCESS_KEY: zdbadmin
-      ZDB_ARCHIVE_SECRET_KEY: zdbadminsecret
       ZDB_ARCHIVE_PATH_STYLE: "true"
       ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
       ZDB_RAFT_SECRET: ${ZDB_RAFT_SECRET:-zdb-local-dev-raft-only-secret-change-in-prod-32b}

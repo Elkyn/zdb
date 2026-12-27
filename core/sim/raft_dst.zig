@@ -744,12 +744,12 @@ pub fn runRaftSeed(allocator: Allocator, seed: u64) !void {
         try std.testing.expectEqual(ref_snap.policies.len, n_snap.policies.len);
         try std.testing.expectEqual(ref_snap.indexes.len, n_snap.indexes.len);
 
-        // Verify Bob's followerRead is rejected after ACL revocation
+        // Verify Bob's followerRead returns `.absent` after ACL revocation (zero existence oracle)
         const bob_fr = try n.raft.followerRead(try Path.parse("/orgs/acme/posts/p_after_failover/score"), bob, .{
             .min_security_version = ref_snap.security_version,
         });
         defer bob_fr.deinit(allocator);
-        try std.testing.expectEqual(consensus.raft.FollowerReadOutcome.permission_denied, bob_fr);
+        try std.testing.expect(bob_fr == .ok and bob_fr.ok.value == .absent);
     }
 }
 

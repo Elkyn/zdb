@@ -14,6 +14,22 @@ pub const JournalError = error{
     OutOfMemory,
 };
 
+pub const ScanBudget = struct {
+    max_events: usize = 2048,
+    max_bytes: usize = 4 * 1024 * 1024,
+    max_scanned_keys: usize = 8192,
+};
+
+pub const BoundedScanResult = struct {
+    events: []ChangeEvent,
+    truncated: bool,
+    last_revision: u64,
+
+    pub fn deinit(self: BoundedScanResult, allocator: Allocator) void {
+        ChangeJournal.freeEvents(allocator, self.events);
+    }
+};
+
 pub const gc_floor_meta_key: []const u8 = "gc_floor_revision";
 pub const next_revision_meta_key: []const u8 = "next_revision";
 pub const next_tx_id_meta_key: []const u8 = "next_tx_id";
@@ -74,6 +90,79 @@ pub const ChangeJournal = struct {
         if (after_revision < gc_floor) {
             return error.CursorExpired;
         }
+    }
+
+    /// Scans `ChangeEvent`s for `partition_id` with `revision > after_revision` at `snapshot_seq`
+    /// subject to strict event, decoded-byte, and scanned-key budgets to prevent resource exhaustion.
+    pub fn scanFromBounded(
+        allocator: Allocator,
+        lsm: *const LsmEngine,
+        partition_id: []const u8,
+        after_revision: u64,
+        snapshot_seq: ?u64,
+        budget: ScanBudget,
+    ) anyerror!BoundedScanResult {
+        try checkRetention(allocator, lsm, partition_id, after_revision, snapshot_seq);
+
+        if (after_revision == std.math.maxInt(u64)) {
+            return .{
+                .events = try allocator.alloc(ChangeEvent, 0),
+                .truncated = false,
+                .last_revision = after_revision,
+            };
+        }
+
+        const start_rev = after_revision + 1;
+        const start_key = try storage_codec.encodeChangeJournalKey(allocator, partition_id, start_rev, 0);
+        defer allocator.free(start_key);
+
+        const end_key = try encodeJournalPartitionEndKey(allocator, partition_id);
+        defer allocator.free(end_key);
+
+        var it = try lsm.iterator(start_key, end_key, snapshot_seq);
+        defer it.deinit();
+
+        var events: std.ArrayList(ChangeEvent) = .empty;
+        errdefer {
+            for (events.items) |ev| ev.deinit(allocator);
+            events.deinit(allocator);
+        }
+
+        var scanned_keys: usize = 0;
+        var used_bytes: usize = 0;
+        var last_rev: u64 = after_revision;
+        var truncated = false;
+
+        while (try it.next()) |kv| {
+            if (scanned_keys >= budget.max_scanned_keys or events.items.len >= budget.max_events) {
+                truncated = true;
+                break;
+            }
+            const entry_bytes = kv.key.len + kv.value.len;
+            if (events.items.len > 0 and (entry_bytes > budget.max_bytes or used_bytes > budget.max_bytes - entry_bytes)) {
+                truncated = true;
+                break;
+            }
+            scanned_keys += 1;
+            used_bytes +|= entry_bytes;
+
+            const parsed = try decodeJournalKeySuffix(allocator, kv.key, partition_id);
+            const ev = try storage_codec.decodeChangeEventValue(
+                allocator,
+                partition_id,
+                parsed.revision,
+                parsed.ordinal,
+                kv.value,
+            );
+            last_rev = parsed.revision;
+            try events.append(allocator, ev);
+        }
+
+        return .{
+            .events = try events.toOwnedSlice(allocator),
+            .truncated = truncated,
+            .last_revision = last_rev,
+        };
     }
 
     /// Scans `ChangeEvent`s for `partition_id` with `revision > after_revision` at `snapshot_seq`.
@@ -182,7 +271,7 @@ pub const ChangeJournal = struct {
 fn encodeJournalPartitionEndKey(allocator: Allocator, partition_id: []const u8) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.append(allocator, @intFromEnum(storage_codec.KeyFamily.change_journal));
+    try buf.append(allocator, @backingInt(storage_codec.KeyFamily.change_journal));
     try storage_codec.encodeBytesNoTerm(&buf, allocator, partition_id);
     try buf.appendSlice(allocator, &.{ 0x00, 0x01 });
     return buf.toOwnedSlice(allocator);
@@ -193,7 +282,7 @@ fn decodeJournalKeySuffix(
     key: []const u8,
     expected_partition_id: []const u8,
 ) anyerror!struct { revision: u64, ordinal: u32 } {
-    if (key.len == 0 or key[0] != @intFromEnum(storage_codec.KeyFamily.change_journal)) {
+    if (key.len == 0 or key[0] != @backingInt(storage_codec.KeyFamily.change_journal)) {
         return error.InvalidEncoding;
     }
     var pos: usize = 1;

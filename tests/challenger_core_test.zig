@@ -590,18 +590,20 @@ test "Challenger 3: Security/RLS, JWT alg confusion, RefResolver isolation, and 
         const conf_tok = try security.signCompactJwt(
             alloc,
             \\{"alg":"HS256","kid":"rsa-1"}
-            ,
+        ,
             \\{"sub":"mallory","iss":"https://idp.test","aud":"zdb","exp":1700000600}
-            ,
+        ,
             .{ .HS256 = rsa_n },
         );
         defer alloc.free(conf_tok);
         try testing.expectError(error.AlgorithmMismatch, val.validate(conf_tok, clk.clock(), 1));
 
-        const h_b64 = try security.encodeBase64UrlAlloc(alloc, \\{"alg":"NoNe","kid":"rsa-1"}
+        const h_b64 = try security.encodeBase64UrlAlloc(alloc,
+            \\{"alg":"NoNe","kid":"rsa-1"}
         );
         defer alloc.free(h_b64);
-        const p_b64 = try security.encodeBase64UrlAlloc(alloc, \\{"sub":"mallory","iss":"https://idp.test","aud":"zdb","exp":1700000600}
+        const p_b64 = try security.encodeBase64UrlAlloc(alloc,
+            \\{"sub":"mallory","iss":"https://idp.test","aud":"zdb","exp":1700000600}
         );
         defer alloc.free(p_b64);
         const none_tok = try std.fmt.allocPrint(alloc, "{s}.{s}.", .{ h_b64, p_b64 });
@@ -611,9 +613,9 @@ test "Challenger 3: Security/RLS, JWT alg confusion, RefResolver isolation, and 
         const exp_tok = try security.signCompactJwt(
             alloc,
             \\{"alg":"HS256","kid":"hs-1"}
-            ,
+        ,
             \\{"sub":"alice","iss":"https://idp.test","aud":"zdb","exp":1700000000}
-            ,
+        ,
             .{ .HS256 = "secret-key" },
         );
         defer alloc.free(exp_tok);
@@ -745,7 +747,7 @@ test "Challenger 3: Security/RLS, JWT alg confusion, RefResolver isolation, and 
         }
         for (qres.ok.included_refs) |rr| {
             if (std.mem.eql(u8, rr.path.bytes, "/orgs/acme/users/bob")) {
-                try testing.expectEqual(query.RefStatus.permission_denied, rr.status);
+                try testing.expectEqual(query.RefStatus.not_found, rr.status);
                 try testing.expect(rr.record == null);
             }
         }

@@ -902,7 +902,11 @@ pub const GatewayServer = struct {
         }
 
         const hdr_end = header_end.?;
-        const req = parseHttpHead(raw_buf.items[0..hdr_end]) catch {
+        // Duplicate the header slice into an owned buffer before reading the body so
+        // `raw_buf` growth/reallocation can NEVER invalidate borrowed slices in `req` (CWE-416).
+        const head_copy = allocator.dupe(u8, raw_buf.items[0..hdr_end]) catch return;
+        defer allocator.free(head_copy);
+        const req = parseHttpHead(head_copy) catch {
             writeHttpResp(stream, self.io, 400, "text/plain", "Bad Request") catch {};
             return;
         };

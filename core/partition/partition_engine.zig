@@ -230,7 +230,9 @@ pub const PartitionEngine = struct {
 
         if (auth) |ctx| {
             if (!self.rls.canGet(resolved.boundary_path, ctx, rec.payload, self.membership)) {
-                return error.PermissionDenied;
+                // Return `.absent` identically to missing/deleted records so unauthorized
+                // point-gets cannot act as a 1-bit record-existence oracle (CWE-203).
+                return .absent;
             }
         }
 

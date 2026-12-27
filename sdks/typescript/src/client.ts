@@ -1,4 +1,4 @@
-import { ZdbBuilder, type WatchCallback, type ZdbTransport } from "./builder.ts";
+import { ZdbBuilder, type AuthChangeListener, type AuthChangePhase, type WatchCallback, type ZdbTransport } from "./builder.ts";
 import {
   ErrorCode,
   ZdbError,
@@ -75,6 +75,8 @@ export class ZdbClient implements ZdbTransport {
   private nextMutSeq = 1;
   private readonly pending = new Map<number, PendingRpc>();
   private readonly watchers = new Map<bigint, WatchCallback>();
+  private authGeneration = 0;
+  private readonly authListeners = new Set<AuthChangeListener>();
 
   constructor(opts: ZdbClientOptions) {
     this.url = opts.url;
@@ -86,6 +88,30 @@ export class ZdbClient implements ZdbTransport {
 
   getLastAuthResp(): AuthResp | null {
     return this.lastAuthResp;
+  }
+
+  getAuthGeneration(): number {
+    return this.authGeneration;
+  }
+
+  onAuthChange(listener: AuthChangeListener): () => void {
+    this.authListeners.add(listener);
+    return () => {
+      this.authListeners.delete(listener);
+    };
+  }
+
+  private emitAuthChange(phase: AuthChangePhase): number {
+    this.authGeneration += 1;
+    const gen = this.authGeneration;
+    for (const listener of [...this.authListeners]) {
+      try {
+        listener(gen, phase);
+      } catch {
+        // Listener error must not block auth transition
+      }
+    }
+    return gen;
   }
 
   nextMutationId(): string {
@@ -253,7 +279,15 @@ export class ZdbClient implements ZdbTransport {
   }
 
   async authenticate(token: string): Promise<AuthResp> {
+    const prevAuth = this.lastAuthResp;
+    const prevToken = this.initialToken;
     this.initialToken = token;
+    // Advance auth generation & clear prior watchers synchronously BEFORE sending AuthReq so
+    // cached UI stores (e.g., ZdbReactiveStore) purge prior-account data immediately.
+    if (prevAuth !== null || prevToken !== token) {
+      this.watchers.clear();
+      this.emitAuthChange("pending");
+    }
     const reqId = this.nextReqId++;
     const resp = await this.sendRpc(reqId, encodeAuthReq(reqId, token));
     if (resp.msgType !== MsgType.AUTH_RESP) {
@@ -261,6 +295,7 @@ export class ZdbClient implements ZdbTransport {
     }
     const auth = decodeAuthResp(resp.payload);
     this.lastAuthResp = auth;
+    this.emitAuthChange("ready");
     return auth;
   }
 

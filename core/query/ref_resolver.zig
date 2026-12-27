@@ -94,9 +94,11 @@ pub const RefResolver = struct {
             if (auth) |ctx| {
                 if (!engine.rls.canGet(resolved.boundary_path, ctx, rec.payload, engine.membership)) {
                     rec.deinit(allocator);
+                    // Report `.not_found` identically to absent/deleted targets so `include_refs`
+                    // cannot act as an existence oracle for protected records (CWE-203).
                     try out.append(allocator, .{
                         .path = cloned_path,
-                        .status = .permission_denied,
+                        .status = .not_found,
                         .record = null,
                     });
                     continue;

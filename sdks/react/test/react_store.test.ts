@@ -179,3 +179,98 @@ test("Wave 2 Regression (P1-10): ZdbReactiveStore filters optimistic records by 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Pass 3 #3: ZdbReactiveStore purges previous account records immediately on client.authenticate() switch", async () => {
+  const crypto = await import("node:crypto");
+  const jwtSecret = "react-pass3-account-switch-hs256-secret!";
+
+  const signJwt = (payload: Record<string, unknown>): string => {
+    const h = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT", kid: "default" })).toString("base64url");
+    const p = Buffer.from(JSON.stringify(payload)).toString("base64url");
+    const sig = crypto.createHmac("sha256", jwtSecret).update(`${h}.${p}`).digest("base64url");
+    return `${h}.${p}.${sig}`;
+  };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const adminToken = signJwt({ sub: "ops", role: "admin", exp: nowSec + 3600 });
+  const aliceToken = signJwt({ sub: "alice", exp: nowSec + 3600 });
+  const bobToken = signJwt({ sub: "bob", exp: nowSec + 3600 });
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zdb-react-auth-switch-"));
+  const port = 18100 + Math.floor(Math.random() * 800);
+  const proc = spawn(serverBin, [
+    "--mode=single-node",
+    `--listen=127.0.0.1:${port}`,
+    `--data-dir=${tmpDir}`,
+    `--jwt-hs256-secret=${jwtSecret}`,
+  ]);
+
+  try {
+    await waitForReady(port);
+
+    // Register owner-only RLS policy on /orgs/$orgId/posts/$postId
+    const rlsRes = await fetch(`http://127.0.0.1:${port}/admin/rls`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        pattern: "/orgs/$orgId/posts/$postId",
+        can_get: "record.owner == auth.uid || record.public == true",
+        can_list: "record.owner == auth.uid || record.public == true",
+        can_create: "newRecord.owner == auth.uid",
+        can_update: "record.owner == auth.uid",
+      }),
+    });
+    assert.equal(rlsRes.status, 200);
+
+    // Reuse a SINGLE ZdbClient + ZdbReactiveStore across Alice -> Bob account switch
+    const client = new ZdbClient({ url: `ws://127.0.0.1:${port}/ws`, clientId: "shared-browser" });
+    await client.connect();
+    await client.authenticate(aliceToken);
+
+    // Seed Alice's private note
+    await client.at("/orgs/acme/posts/n1").set({ owner: "alice", public: false, secret: "ALICE_PRIVATE_NOTE" });
+
+    const store = new ZdbReactiveStore(client);
+    const unsub = store.subscribeQuery("/orgs/acme/posts", { realtime: true }, () => {});
+
+    for (let i = 0; i < 40; i++) {
+      const s = store.getQuerySnapshot<{ secret: string }>("/orgs/acme/posts", { realtime: true });
+      if (!s.loading && s.items.length === 1) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const aliceSnap = store.getQuerySnapshot<{ secret: string }>("/orgs/acme/posts", { realtime: true });
+    assert.equal(aliceSnap.items.length, 1);
+    assert.equal(aliceSnap.items[0].data.secret, "ALICE_PRIVATE_NOTE");
+
+    // Switch identity to Bob on the SAME client while the React query listener remains active!
+    const authPromise = client.authenticate(bobToken);
+
+    // Synchronously BEFORE auth even finishes, Alice's protected records MUST already be purged!
+    const midSwitchSnap = store.getQuerySnapshot<{ secret: string }>("/orgs/acme/posts", { realtime: true });
+    assert.equal(midSwitchSnap.items.length, 0);
+    assert.equal(midSwitchSnap.loading, true);
+
+    await authPromise;
+
+    // Wait for Bob's fresh query to finish -> MUST see 0 items (never Alice's note!)
+    for (let i = 0; i < 40; i++) {
+      const s = store.getQuerySnapshot<{ secret: string }>("/orgs/acme/posts", { realtime: true });
+      if (!s.loading) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const bobSnap = store.getQuerySnapshot<{ secret: string }>("/orgs/acme/posts", { realtime: true });
+    assert.equal(bobSnap.error, null);
+    assert.equal(bobSnap.items.length, 0);
+
+    unsub();
+    store.dispose();
+    await client.close();
+  } finally {
+    proc.kill("SIGTERM");
+    await new Promise((r) => setTimeout(r, 150));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

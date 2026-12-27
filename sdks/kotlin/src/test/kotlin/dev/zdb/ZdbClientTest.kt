@@ -200,10 +200,9 @@ class ZdbClientTest {
                 val aliceAllowed = engine.getDirect("/orgs/acme/posts/p1", """{"uid":"alice","authenticated":true}""")
                 assertEquals(ZdbValue.Str("alice"), (aliceAllowed as ZdbValue.ObjectVal).fields["authorId"])
 
-                val denied = assertThrows(ZdbException::class.java) {
-                    engine.getDirect("/orgs/acme/posts/p2", """{"uid":"alice","authenticated":true}""")
-                }
-                assertEquals(ZdbStatus.PERMISSION_DENIED, denied.status)
+                // RLS-denied direct read returns Absent identically to missing record (zero existence oracle)
+                val hidden = engine.getDirect("/orgs/acme/posts/p2", """{"uid":"alice","authenticated":true}""")
+                assertEquals(ZdbValue.Absent, hidden)
 
                 // Offline outbox + optimistic overlay + generation/delete rejection
                 val p9 = db.at("/orgs/acme/posts/p9").set(ZdbValue.ObjectVal(mapOf("name" to ZdbValue.Str("Alice"))))

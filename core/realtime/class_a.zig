@@ -104,6 +104,13 @@ const Subscription = struct {
 /// - `Cursor` validation against `database_epoch` and `gc_floor_revision`
 /// - Live revocation & RLS outbound filtering via `RlsEngine` + `filterOutboundEvent`
 pub const ClassAEngine = struct {
+    pub const max_replay_events: usize = 2048;
+    pub const max_replay_bytes: usize = 4 * 1024 * 1024;
+    pub const max_replay_scanned_keys: usize = 8192;
+    pub const max_snapshot_scanned_keys: usize = 4096;
+    pub const max_snapshot_records: usize = 1024;
+    pub const max_snapshot_bytes: usize = 4 * 1024 * 1024;
+
     allocator: Allocator,
     partition_engine: *PartitionEngine,
     next_sub_id: u64 = 1,
@@ -219,13 +226,18 @@ pub const ClassAEngine = struct {
                 } };
             }
 
-            // Replay R+1..live from ChangeJournal
-            const raw_events = ChangeJournal.scanFrom(
+            // Replay R+1..live from ChangeJournal with strict resource budget
+            const scan_res = ChangeJournal.scanFromBounded(
                 self.allocator,
                 self.partition_engine.lsm,
                 part_id,
                 cur.revision,
                 null,
+                .{
+                    .max_events = max_replay_events,
+                    .max_bytes = max_replay_bytes,
+                    .max_scanned_keys = max_replay_scanned_keys,
+                },
             ) catch |err| switch (err) {
                 error.CursorExpired => return .{ .resync = .{
                     .code = .cursor_expired,
@@ -234,7 +246,15 @@ pub const ClassAEngine = struct {
                 } },
                 else => return err,
             };
-            defer ChangeJournal.freeEvents(self.allocator, raw_events);
+            defer scan_res.deinit(self.allocator);
+            if (scan_res.truncated) {
+                return .{ .resync = .{
+                    .code = .force_resync,
+                    .reason = .backpressure,
+                    .message = "change journal replay budget exceeded; full resync required",
+                } };
+            }
+            const raw_events = scan_res.events;
 
             const sub_id = try self.registerSubscription(
                 target_path,
@@ -319,7 +339,26 @@ pub const ClassAEngine = struct {
                 var it = try self.partition_engine.lsm.iterator(range.start, range.end, snap.seq);
                 defer it.deinit();
 
+                var scanned_keys: usize = 0;
+                var snap_bytes: usize = 0;
                 while (try it.next()) |kv| {
+                    if (scanned_keys >= max_snapshot_scanned_keys or snapshot_items.items.len >= max_snapshot_records) {
+                        return .{ .resync = .{
+                            .code = .query_too_expensive,
+                            .reason = .backpressure,
+                            .message = "subscription snapshot scan budget exceeded; narrow path or paginate",
+                        } };
+                    }
+                    const entry_bytes = kv.key.len + kv.value.len;
+                    if (snapshot_items.items.len > 0 and (entry_bytes > max_snapshot_bytes or snap_bytes > max_snapshot_bytes - entry_bytes)) {
+                        return .{ .resync = .{
+                            .code = .query_too_expensive,
+                            .reason = .backpressure,
+                            .message = "subscription snapshot byte budget exceeded; narrow path or paginate",
+                        } };
+                    }
+                    scanned_keys += 1;
+
                     const parsed = try partition.partition_engine.decodeRecordKey(self.allocator, kv.key);
                     defer {
                         self.allocator.free(parsed.partition_id);
@@ -341,6 +380,7 @@ pub const ClassAEngine = struct {
                             continue;
                         }
                     }
+                    snap_bytes +|= entry_bytes;
                     try snapshot_items.append(self.allocator, rec);
                     rec_owned = false;
                 }
@@ -358,13 +398,18 @@ pub const ClassAEngine = struct {
         );
         const sub = self.subscriptions.get(sub_id).?;
 
-        // Replay R+1..live that committed between snapshot R and live registration
-        const replay_raw = ChangeJournal.scanFrom(
+        // Replay R+1..live that committed between snapshot R and live registration (bounded)
+        const replay_scan = ChangeJournal.scanFromBounded(
             self.allocator,
             self.partition_engine.lsm,
             part_id,
             snap_rev,
             null,
+            .{
+                .max_events = max_replay_events,
+                .max_bytes = max_replay_bytes,
+                .max_scanned_keys = max_replay_scanned_keys,
+            },
         ) catch |err| switch (err) {
             error.CursorExpired => {
                 _ = self.unsubscribe(sub_id);
@@ -379,7 +424,16 @@ pub const ClassAEngine = struct {
                 return err;
             },
         };
-        defer ChangeJournal.freeEvents(self.allocator, replay_raw);
+        defer replay_scan.deinit(self.allocator);
+        if (replay_scan.truncated) {
+            _ = self.unsubscribe(sub_id);
+            return .{ .resync = .{
+                .code = .force_resync,
+                .reason = .backpressure,
+                .message = "change journal replay budget exceeded during subscribe",
+            } };
+        }
+        const replay_raw = replay_scan.events;
 
         var deltas: std.ArrayList(ChangeEvent) = .empty;
         errdefer {

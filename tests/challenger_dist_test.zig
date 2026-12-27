@@ -701,8 +701,10 @@ test "Challenger Raft-1: 16-seed 5-node asymmetric partition, double failover, I
         }
         try testing.expectEqual(@as(?ErrorCode, .record_deleted), ghost_err);
 
-        // Revoked Bob denied on L3
-        try testing.expectError(error.PermissionDenied, l3.pe.get(try Path.parse("/orgs/acme/posts/p1/score"), bob, null));
+        // Revoked Bob sees `.absent` on L3 (indistinguishable from missing record)
+        const revoked_bob_val = try l3.pe.get(try Path.parse("/orgs/acme/posts/p1/score"), bob, null);
+        defer revoked_bob_val.deinit(testing.allocator);
+        try testing.expectEqual(Value.absent, revoked_bob_val);
     }
 }
 

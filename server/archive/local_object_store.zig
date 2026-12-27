@@ -206,7 +206,10 @@ pub const LocalObjectStoreServer = struct {
         }
 
         const hend = hdr_end.?;
-        const req = parseHttpReq(raw_buf.items[0..hend]) catch {
+        // Duplicate headers before reading body so `raw_buf` growth cannot free slices held by `req` (CWE-416).
+        const head_copy = allocator.dupe(u8, raw_buf.items[0..hend]) catch return;
+        defer allocator.free(head_copy);
+        const req = parseHttpReq(head_copy) catch {
             writeHttpResp(stream, self.io, 400, "text/plain", "Bad Request", null, false) catch {};
             return;
         };
