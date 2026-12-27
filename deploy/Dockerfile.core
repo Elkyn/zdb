@@ -40,7 +40,13 @@ COPY server ./server
 COPY ffi ./ffi
 COPY bench ./bench
 
-RUN zig build server -Doptimize=ReleaseSafe --prefix /out
+RUN set -eu; \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) ZIG_TARGET="x86_64-linux-musl" ;; \
+      arm64) ZIG_TARGET="aarch64-linux-musl" ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    zig build server -Dtarget="${ZIG_TARGET}" -Doptimize=ReleaseFast --prefix /out
 
 FROM ${DEBIAN_BASE} AS runtime
 
@@ -62,6 +68,10 @@ ENV PORT=8080 \
     ZDB_HTTP_ADDR=0.0.0.0:8080 \
     ZDB_CORE_RPC_ADDR=0.0.0.0:9090 \
     ZDB_RAFT_ADDR=0.0.0.0:9100 \
+    ZDB_RAFT_GROUPS=1 \
+    ZDB_BACKUP_INTERVAL_SEC=0 \
+    ZDB_CLUSTER_SECRET="" \
+    ZDB_CLUSTER_SECRET_PREV="" \
     ZDB_METRICS_PATH=/metrics \
     ZDB_HEALTH_PATH=/healthz
 

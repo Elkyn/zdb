@@ -112,7 +112,19 @@ pub const SecureChannel = struct {
         stop: *const std.atomic.Value(bool),
         secret: []const u8,
     ) anyerror!SecureChannel {
-        if (secret.len == 0) return plaintext();
+        return handshakeResponderWithRotation(stream, io, stop, secret, "");
+    }
+
+    /// Responder handshake supporting zero-downtime key rotation (`--cluster-secret` + `--cluster-secret-prev`).
+    /// Verifies initiator HMAC against `secret` and, if configured, `prev_secret` in constant time.
+    pub fn handshakeResponderWithRotation(
+        stream: std.Io.net.Stream,
+        io: std.Io,
+        stop: *const std.atomic.Value(bool),
+        secret: []const u8,
+        prev_secret: []const u8,
+    ) anyerror!SecureChannel {
+        if (secret.len == 0 and prev_secret.len == 0) return plaintext();
 
         var hello_i: [handshake_msg_len]u8 = undefined;
         try readExactPollTimeout(stream, io, stop, &hello_i, 5000);
@@ -122,17 +134,30 @@ pub const SecureChannel = struct {
         const nonce_i = hello_i[36..52].*;
         const got_mac_i = hello_i[52..84].*;
 
-        var expected_mac_i: [32]u8 = undefined;
-        {
+        var matched_secret: ?[]const u8 = null;
+        if (secret.len > 0) {
+            var expected_primary: [32]u8 = undefined;
             var h = HmacSha256.init(secret);
             h.update("ZDB-ENC1-INIT");
             h.update(&pub_i);
             h.update(&nonce_i);
-            h.final(&expected_mac_i);
+            h.final(&expected_primary);
+            if (std.crypto.timing_safe.eql([32]u8, got_mac_i, expected_primary)) {
+                matched_secret = secret;
+            }
         }
-        if (!std.crypto.timing_safe.eql([32]u8, got_mac_i, expected_mac_i)) {
-            return error.ClusterAuthFailed;
+        if (matched_secret == null and prev_secret.len > 0) {
+            var expected_prev: [32]u8 = undefined;
+            var h = HmacSha256.init(prev_secret);
+            h.update("ZDB-ENC1-INIT");
+            h.update(&pub_i);
+            h.update(&nonce_i);
+            h.final(&expected_prev);
+            if (std.crypto.timing_safe.eql([32]u8, got_mac_i, expected_prev)) {
+                matched_secret = prev_secret;
+            }
         }
+        const active_secret = matched_secret orelse return error.ClusterAuthFailed;
 
         const kp = X25519.KeyPair.generate(io);
         var nonce_r: [16]u8 = undefined;
@@ -140,7 +165,7 @@ pub const SecureChannel = struct {
 
         var mac_r: [32]u8 = undefined;
         {
-            var h = HmacSha256.init(secret);
+            var h = HmacSha256.init(active_secret);
             h.update("ZDB-ENC1-RESP");
             h.update(&pub_i);
             h.update(&nonce_i);
@@ -158,7 +183,7 @@ pub const SecureChannel = struct {
         try writeAllStream(stream, io, &hello_r);
 
         const shared = X25519.scalarmult(kp.secret_key, pub_i) catch return error.KeyExchangeFailed;
-        const keys = deriveDirectionalKeys(secret, &nonce_i, &nonce_r, &shared);
+        const keys = deriveDirectionalKeys(active_secret, &nonce_i, &nonce_r, &shared);
 
         return .{
             .enabled = true,
@@ -410,5 +435,48 @@ test "SecureChannel X25519 + ChaCha20-Poly1305 mutual auth handshake and wrong-s
 
         th.join();
         try testing.expect(rctx.rejected);
+    }
+
+    // 3. Zero-downtime rotation: dual-secret responder accepts both new_secret and old_secret
+    {
+        const old_secret = "zdb-rotation-old-secret-v1";
+        const new_secret = "zdb-rotation-new-secret-v2";
+
+        const RotCtx = struct {
+            srv: *std.Io.net.Server,
+            io: std.Io,
+            alloc: Allocator,
+            ok_count: usize = 0,
+
+            fn run(ctx: *@This()) void {
+                for (0..2) |_| {
+                    const s = ctx.srv.accept(ctx.io) catch return;
+                    defer s.close(ctx.io);
+                    var stop = std.atomic.Value(bool).init(false);
+                    var ch = SecureChannel.handshakeResponderWithRotation(s, ctx.io, &stop, new_secret, old_secret) catch return;
+                    const msg = ch.recvRecord(ctx.alloc, s, ctx.io, &stop, 4096) catch return;
+                    defer ctx.alloc.free(msg);
+                    ch.sendRecord(ctx.alloc, s, ctx.io, msg) catch return;
+                    ctx.ok_count += 1;
+                }
+            }
+        };
+
+        var rctx = RotCtx{ .srv = &srv, .io = testing.io, .alloc = testing.allocator };
+        const th = try std.Thread.spawn(.{}, RotCtx.run, .{&rctx});
+
+        for ([_][]const u8{ old_secret, new_secret }) |sec| {
+            const c = try connect_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+            defer c.close(testing.io);
+            var ch = try SecureChannel.handshakeInitiator(c, testing.io, sec);
+            try ch.sendRecord(testing.allocator, c, testing.io, "rot-ok");
+            var stop = std.atomic.Value(bool).init(false);
+            const echo = try ch.recvRecord(testing.allocator, c, testing.io, &stop, 4096);
+            defer testing.allocator.free(echo);
+            try testing.expectEqualStrings("rot-ok", echo);
+        }
+
+        th.join();
+        try testing.expectEqual(@as(usize, 2), rctx.ok_count);
     }
 }

@@ -418,11 +418,12 @@ pub const CoreRpcServer = struct {
         defer slot.done.store(true, .release);
         const allocator = self.runtime.allocator;
 
-        const channel = SecureChannel.handshakeResponder(
+        const channel = SecureChannel.handshakeResponderWithRotation(
             stream,
             self.io,
             &self.stop_requested,
             self.runtime.config.cluster_secret,
+            self.runtime.config.cluster_secret_prev,
         ) catch {
             stream.close(self.io);
             return;

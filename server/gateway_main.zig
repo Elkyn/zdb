@@ -131,6 +131,7 @@ pub const GatewayServer = struct {
     core_clients: std.ArrayList(*CoreRpcClient) = .empty,
     endpoint_retry_after_ns: std.AutoHashMapUnmanaged(usize, i64) = .empty,
     preferred_leader_ep: ?[]u8 = null,
+    route_leaders: std.AutoHashMapUnmanaged(u64, []u8) = .empty,
     rr_counter: std.atomic.Value(usize) = .init(0),
 
     net_server: std.Io.net.Server,
@@ -231,6 +232,15 @@ pub const GatewayServer = struct {
         prefer_leader: bool,
         skip_eps: []const []const u8,
     ) !*CoreRpcClient {
+        return self.acquireClientForRoute(prefer_leader, null, skip_eps);
+    }
+
+    fn acquireClientForRoute(
+        self: *GatewayServer,
+        prefer_leader: bool,
+        route_hash: ?u64,
+        skip_eps: []const []const u8,
+    ) !*CoreRpcClient {
         var dead_to_release: std.ArrayList(*CoreRpcClient) = .empty;
         defer {
             for (dead_to_release.items) |dc| dc.release();
@@ -301,9 +311,13 @@ pub const GatewayServer = struct {
             return error.NoCoreEndpointAvailable;
         }
 
-        // 3. Pick preferred leader first when requested and not already skipped
+        // 3. Pick route-specific leader (Multi-Raft) or global preferred leader first when requested
         if (prefer_leader) {
-            if (self.preferred_leader_ep) |pref| {
+            const pref_opt: ?[]const u8 = if (route_hash) |rh|
+                (self.route_leaders.get(rh) orelse self.preferred_leader_ep)
+            else
+                self.preferred_leader_ep;
+            if (pref_opt) |pref| {
                 if (!sliceContainsEndpoint(skip_eps, pref)) {
                     for (self.core_clients.items) |c| {
                         if (std.mem.eql(u8, c.endpoint, pref)) {
@@ -334,6 +348,43 @@ pub const GatewayServer = struct {
         chosen.retain();
         self.clients_mutex.unlock(self.io);
         return chosen;
+    }
+
+    fn setRouteLeader(self: *GatewayServer, route_hash: ?u64, ep: []const u8) void {
+        if (route_hash) |rh| {
+            self.clients_mutex.lockUncancelable(self.io);
+            defer self.clients_mutex.unlock(self.io);
+            if (self.route_leaders.get(rh)) |cur| {
+                if (std.mem.eql(u8, cur, ep)) return;
+                self.allocator.free(cur);
+                _ = self.route_leaders.remove(rh);
+            }
+            if (self.route_leaders.count() >= 2048) {
+                var vit = self.route_leaders.valueIterator();
+                while (vit.next()) |v| self.allocator.free(v.*);
+                self.route_leaders.clearRetainingCapacity();
+            }
+            if (self.allocator.dupe(u8, ep)) |dup| {
+                self.route_leaders.put(self.allocator, rh, dup) catch self.allocator.free(dup);
+            } else |_| {}
+            return;
+        }
+        self.setPreferredLeader(ep);
+    }
+
+    fn clearRouteLeaderIf(self: *GatewayServer, route_hash: ?u64, ep: []const u8) void {
+        if (route_hash) |rh| {
+            self.clients_mutex.lockUncancelable(self.io);
+            defer self.clients_mutex.unlock(self.io);
+            if (self.route_leaders.get(rh)) |cur| {
+                if (std.mem.eql(u8, cur, ep)) {
+                    self.allocator.free(cur);
+                    _ = self.route_leaders.remove(rh);
+                }
+            }
+            return;
+        }
+        self.clearPreferredLeaderIf(ep);
     }
 
     fn setPreferredLeader(self: *GatewayServer, ep: []const u8) void {
@@ -529,6 +580,9 @@ pub const GatewayServer = struct {
         self.core_clients.deinit(self.allocator);
         self.endpoint_retry_after_ns.deinit(self.allocator);
         if (self.preferred_leader_ep) |pref| self.allocator.free(pref);
+        var rlit = self.route_leaders.valueIterator();
+        while (rlit.next()) |v| self.allocator.free(v.*);
+        self.route_leaders.deinit(self.allocator);
         self.clients_mutex.unlock(self.io);
 
         self.sub_to_conn.deinit(self.allocator);
@@ -1089,6 +1143,7 @@ pub const GatewayServer = struct {
             else => false,
         };
         const prefer_leader = is_leader_op or hdr.msg_type == .query_req or hdr.msg_type == .sync_pull_req;
+        const route_hash = extractWireRouteHash(hdr.msg_type, payload);
         const ep_count = @max(self.configuredEndpoints().len, 1);
         const max_rounds: usize = if (ep_count > 1) 40 else 2;
 
@@ -1110,13 +1165,13 @@ pub const GatewayServer = struct {
             var saw_not_leader_this_round = false;
             var attempts_this_round: usize = 0;
             while (attempts_this_round < ep_count + 1) : (attempts_this_round += 1) {
-                const client = self.acquireClientFiltered(prefer_leader, tried_not_leader.items) catch |err| switch (err) {
+                const client = self.acquireClientForRoute(prefer_leader, route_hash, tried_not_leader.items) catch |err| switch (err) {
                     error.AllEndpointsTried => break,
                     else => break,
                 };
                 if (client.callWireFrame(allocator, auth, frame_bytes)) |rf| {
                     if (isNotLeaderErrorFrame(rf)) {
-                        self.clearPreferredLeaderIf(client.endpoint);
+                        self.clearRouteLeaderIf(route_hash, client.endpoint);
                         if (allocator.dupe(u8, client.endpoint)) |ep_dup| {
                             tried_not_leader.append(allocator, ep_dup) catch allocator.free(ep_dup);
                         } else |_| {}
@@ -1127,7 +1182,7 @@ pub const GatewayServer = struct {
                         continue;
                     }
                     if (is_leader_op) {
-                        self.setPreferredLeader(client.endpoint);
+                        self.setRouteLeader(route_hash, client.endpoint);
                     }
                     client.release();
                     resp_frame_opt = rf;
@@ -1293,6 +1348,60 @@ pub const GatewayServer = struct {
 };
 
 // --- HTTP / Frame Helpers ---
+
+/// Extracts a deterministic Multi-Raft routing hash from a wire frame's target path or partition_id,
+/// allowing the Gateway to maintain per-partition leader stickiness without holding cluster topology state.
+fn extractWireRouteHash(msg_type: wire.MsgType, payload: []const u8) ?u64 {
+    var pos: usize = 0;
+    const raw_key: []const u8 = switch (msg_type) {
+        .mutate_req => blk: {
+            // client_id, mutation_id, base_rev(8), has_gen(1 + optional 8), op(1), path
+            _ = wire.readBytesSlice(payload, &pos) catch return null;
+            _ = wire.readBytesSlice(payload, &pos) catch return null;
+            if (pos + 9 > payload.len) return null;
+            pos += 8;
+            const has_gen = payload[pos] != 0;
+            pos += 1;
+            if (has_gen) {
+                if (pos + 8 > payload.len) return null;
+                pos += 8;
+            }
+            if (pos + 1 > payload.len) return null;
+            pos += 1; // op
+            break :blk wire.readBytesSlice(payload, &pos) catch return null;
+        },
+        .tx_req => {
+            // client_id, mutation_id, base_rev(8), partition_id
+            _ = wire.readBytesSlice(payload, &pos) catch return null;
+            _ = wire.readBytesSlice(payload, &pos) catch return null;
+            if (pos + 8 > payload.len) return null;
+            pos += 8;
+            const pid = wire.readBytesSlice(payload, &pos) catch return null;
+            return model.fnv1a64(pid);
+        },
+        .query_req => wire.readBytesSlice(payload, &pos) catch return null,
+        .sync_pull_req => {
+            const pid = wire.readBytesSlice(payload, &pos) catch return null;
+            return model.fnv1a64(pid);
+        },
+        else => return null,
+    };
+
+    // Hash the first two path segments (e.g. "/orgs/acme") as partition locality key
+    if (raw_key.len == 0 or raw_key[0] != '/') return model.fnv1a64(raw_key);
+    var slashes: usize = 0;
+    var cut: usize = raw_key.len;
+    for (raw_key, 0..) |ch, idx| {
+        if (ch == '/') {
+            slashes += 1;
+            if (slashes == 3) {
+                cut = idx;
+                break;
+            }
+        }
+    }
+    return model.fnv1a64(raw_key[0..cut]);
+}
 
 fn sliceContainsEndpoint(list: []const []const u8, ep: []const u8) bool {
     for (list) |item| {

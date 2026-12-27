@@ -4,6 +4,7 @@ const zdb_core = @import("core");
 const config_mod = @import("config.zig");
 const metrics_mod = @import("metrics.zig");
 const raft_net = @import("raft_net.zig");
+const archive = @import("archive/mod.zig");
 
 const model = zdb_core.model;
 const codec = zdb_core.codec;
@@ -174,6 +175,8 @@ pub const ServerRuntime = struct {
     partition_engine: PartitionEngine,
     class_a: ClassAEngine,
     raft_engine: ?*raft_net.CoreRaftEngine = null,
+    backup_stop: std.atomic.Value(bool) = .init(false),
+    backup_thread: ?std.Thread = null,
 
     metrics: MetricsRegistry = .{},
     engine_mutex: std.Io.Mutex = .init,
@@ -260,8 +263,10 @@ pub const ServerRuntime = struct {
         self.next_conn_id = .init(1);
         self.next_delta_req_id = .init(1_000_000);
         self.raft_engine = null;
+        self.backup_stop = .init(false);
+        self.backup_thread = null;
 
-        // Enable real multi-node TCP Raft consensus when running `--mode=core` with `--peers`
+        // Enable real multi-node TCP Raft / Multi-Raft consensus when running `--mode=core` with `--peers`
         if (cfg.mode == .core and cfg.peers.len > 0) {
             const raft_listen = if (cfg.raft_listen.len > 0) cfg.raft_listen else "127.0.0.1:0";
             const re = try raft_net.CoreRaftEngine.start(
@@ -272,6 +277,8 @@ pub const ServerRuntime = struct {
                 raft_listen,
                 cfg.peers,
                 cfg.cluster_secret,
+                cfg.cluster_secret_prev,
+                cfg.raft_groups,
                 self.clock.clock(),
                 &self.partition_engine,
                 &self.rls,
@@ -285,7 +292,51 @@ pub const ServerRuntime = struct {
             self.raft_engine = re;
         }
 
+        if (cfg.backup_interval_sec > 0) {
+            self.backup_thread = std.Thread.spawn(.{}, scheduledBackupLoop, .{self}) catch null;
+        }
+
         return self;
+    }
+
+    fn scheduledBackupLoop(self: *ServerRuntime) void {
+        const interval_ms: u64 = self.config.backup_interval_sec * 1000;
+        var elapsed_ms: u64 = 0;
+        var backup_seq: u64 = 1;
+        while (!self.backup_stop.load(.acquire)) {
+            _ = std.posix.poll(&.{}, 50) catch {};
+            elapsed_ms += 50;
+            if (elapsed_ms < interval_ms) continue;
+            elapsed_ms = 0;
+            if (self.backup_stop.load(.acquire)) break;
+
+            // In Raft mode, only the Group 0 leader runs scheduled backups
+            if (self.raft_engine) |re| {
+                if (re.status().role != .leader) continue;
+            }
+
+            const bucket = if (self.config.archive_bucket.len > 0) self.config.archive_bucket else "zdb-backups";
+            const name = std.fmt.allocPrint(self.allocator, "auto-{d}", .{backup_seq}) catch continue;
+            defer self.allocator.free(name);
+            backup_seq += 1;
+
+            var client = if (self.config.archive_endpoint.len > 0)
+                archive.ObjectStoreClient.initHttp(self.allocator, self.io, self.config.archive_endpoint, bucket) catch continue
+            else blk: {
+                const local_arch = std.fmt.allocPrint(self.allocator, "{s}/archive", .{self.config.data_dir}) catch continue;
+                defer self.allocator.free(local_arch);
+                break :blk archive.ObjectStoreClient.initLocalDir(self.allocator, self.io, local_arch, bucket) catch continue;
+            };
+            defer client.deinit();
+
+            self.engine_mutex.lockUncancelable(self.io);
+            const sum = archive.BackupManager.backupToStore(self.allocator, &self.lsm, &client, name) catch {
+                self.engine_mutex.unlock(self.io);
+                continue;
+            };
+            self.engine_mutex.unlock(self.io);
+            sum.deinit(self.allocator);
+        }
     }
 
     fn onRaftApplyBroadcast(ptr: *anyopaque) void {
@@ -294,6 +345,11 @@ pub const ServerRuntime = struct {
     }
 
     pub fn destroy(self: *ServerRuntime) void {
+        self.backup_stop.store(true, .release);
+        if (self.backup_thread) |bt| {
+            bt.join();
+            self.backup_thread = null;
+        }
         if (self.raft_engine) |re| {
             re.setOnApplyCallback(null);
             re.setOnCoreDeltasCallback(null);
@@ -643,7 +699,16 @@ fn isAdminAuth(auth: AuthContext) bool {
 
         const start_ns = self.clock.clock().nowNs();
         const outcome: partition.MutateOutcome = if (self.raft_engine) |re| blk: {
-            const wait_res = re.proposeAndAwaitMutation(env, auth, 5000) catch |err| {
+            const gid: u32 = if (re.groupCount() > 1) blk_g: {
+                self.engine_mutex.lockUncancelable(self.io);
+                const resolved_res = self.boundaries.resolve(allocator, env.path);
+                self.engine_mutex.unlock(self.io);
+                if (resolved_res) |resolved| {
+                    defer resolved.deinit(allocator);
+                    break :blk_g re.groupForPartition(resolved.partition_id);
+                } else |_| break :blk_g 0;
+            } else 0;
+            const wait_res = re.proposeAndAwaitMutationForGroup(gid, env, auth, 5000) catch |err| {
                 return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
             };
             switch (wait_res) {
@@ -705,7 +770,11 @@ fn isAdminAuth(auth: AuthContext) bool {
 
         const start_ns = self.clock.clock().nowNs();
         const outcome: partition.MutateOutcome = if (self.raft_engine) |re| blk: {
-            const wait_res = re.proposeAndAwaitMutation(dec.env, auth, 5000) catch |err| {
+            const gid: u32 = if (re.groupCount() > 1 and dec.env.tx != null)
+                re.groupForPartition(dec.env.tx.?.partition_id)
+            else
+                0;
+            const wait_res = re.proposeAndAwaitMutationForGroup(gid, dec.env, auth, 5000) catch |err| {
                 return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
             };
             switch (wait_res) {
@@ -1637,21 +1706,74 @@ pub const HttpWsServer = struct {
             const lstats = self.runtime.lsm.stats();
             self.runtime.engine_mutex.unlock(self.io);
 
-            var buf: [512]u8 = undefined;
-            const json = if (self.runtime.raft_engine) |re| blk: {
-                const rs = re.status();
+            if (self.runtime.raft_engine) |re| {
+                const groups = re.allGroupStatusesAlloc(allocator) catch return;
+                defer allocator.free(groups);
+                const rs = groups[0];
                 const lid = rs.leader_id orelse 0;
-                break :blk std.fmt.bufPrint(
-                    &buf,
-                    "{{\"ready\":true,\"database_epoch\":{d},\"current_seq\":{d},\"raft_role\":\"{s}\",\"raft_term\":{d},\"leader_id\":{d},\"applied_index\":{d}}}",
-                    .{ lstats.database_epoch, lstats.current_seq, @tagName(rs.role), rs.term, lid, rs.applied_index },
+
+                var jbuf: std.ArrayList(u8) = .empty;
+                defer jbuf.deinit(allocator);
+                jbuf.print(
+                    allocator,
+                    "{{\"ready\":true,\"database_epoch\":{d},\"current_seq\":{d},\"raft_role\":\"{s}\",\"raft_term\":{d},\"leader_id\":{d},\"applied_index\":{d},\"snapshot_index\":{d},\"raft_groups\":[",
+                    .{ lstats.database_epoch, lstats.current_seq, @tagName(rs.role), rs.term, lid, rs.applied_index, rs.snapshot_index },
                 ) catch return;
-            } else std.fmt.bufPrint(
-                &buf,
-                "{{\"ready\":true,\"database_epoch\":{d},\"current_seq\":{d}}}",
-                .{ lstats.database_epoch, lstats.current_seq },
-            ) catch return;
-            writeHttpResponse(stream, self.io, 200, "application/json", json) catch {};
+                for (groups, 0..) |g, gi| {
+                    if (gi > 0) jbuf.append(allocator, ',') catch return;
+                    jbuf.print(
+                        allocator,
+                        "{{\"group_id\":{d},\"role\":\"{s}\",\"term\":{d},\"leader_id\":{d},\"applied_index\":{d},\"snapshot_index\":{d}}}",
+                        .{ g.group_id, @tagName(g.role), g.term, g.leader_id orelse 0, g.applied_index, g.snapshot_index },
+                    ) catch return;
+                }
+                jbuf.appendSlice(allocator, "]}") catch return;
+                writeHttpResponse(stream, self.io, 200, "application/json", jbuf.items) catch {};
+            } else {
+                var buf: [256]u8 = undefined;
+                const json = std.fmt.bufPrint(
+                    &buf,
+                    "{{\"ready\":true,\"database_epoch\":{d},\"current_seq\":{d}}}",
+                    .{ lstats.database_epoch, lstats.current_seq },
+                ) catch return;
+                writeHttpResponse(stream, self.io, 200, "application/json", json) catch {};
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/raft/compact")) {
+            var http_auth: ?AuthContext = null;
+            defer if (http_auth) |a| a.deinit(allocator);
+            if (req.bearer_token) |tok| {
+                const sec_ver = self.runtime.security_tracker.currentVersion();
+                http_auth = self.runtime.jwt_validator.validate(tok, self.runtime.clock.clock(), sec_ver) catch {
+                    writeHttpResponse(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\"}") catch {};
+                    return;
+                };
+            }
+            const allowed = if (http_auth) |a| ServerRuntime.isAdminAuth(a) else self.runtime.config.allow_anonymous_dev;
+            if (!allowed) {
+                writeHttpResponse(stream, self.io, 403, "application/json", "{\"error\":\"permission_denied\"}") catch {};
+                return;
+            }
+            if (self.runtime.raft_engine) |re| {
+                var compacted: u32 = 0;
+                var last_snap: u64 = 0;
+                for (0..re.groupCount()) |gi| {
+                    const snap = re.compactGroupLog(@intCast(gi)) catch continue;
+                    last_snap = snap;
+                    compacted += 1;
+                }
+                var buf: [160]u8 = undefined;
+                const json = std.fmt.bufPrint(
+                    &buf,
+                    "{{\"ok\":true,\"compacted_groups\":{d},\"snapshot_index\":{d}}}",
+                    .{ compacted, last_snap },
+                ) catch return;
+                writeHttpResponse(stream, self.io, 200, "application/json", json) catch {};
+            } else {
+                writeHttpResponse(stream, self.io, 400, "application/json", "{\"error\":\"raft_not_enabled\"}") catch {};
+            }
             return;
         }
 

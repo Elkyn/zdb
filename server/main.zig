@@ -2106,3 +2106,402 @@ test "Encrypted 3-node TCP Raft cluster (--cluster-secret) + dynamic Admin RLS/M
         try testing.expectEqual(@intFromEnum(model.ErrorCode.permission_denied), code);
     }
 }
+
+test "Hot Raft log compaction + InstallSnapshot over encrypted TCP with zero-downtime secret rotation" {
+    const testing = std.testing;
+    const model = zdb_core.model;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var raft_ports: [3]u16 = undefined;
+    {
+        var tmp_srvs: [3]std.Io.net.Server = undefined;
+        var opened: usize = 0;
+        errdefer for (tmp_srvs[0..opened]) |*srv| srv.deinit(testing.io);
+        const loop_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+        for (0..3) |i| {
+            tmp_srvs[i] = try loop_addr.listen(testing.io, .{ .reuse_address = true });
+            raft_ports[i] = tmp_srvs[i].socket.address.getPort();
+            opened += 1;
+        }
+        for (&tmp_srvs) |*srv| srv.deinit(testing.io);
+    }
+
+    const old_secret = "zdb-rot-secret-v1";
+    const new_secret = "zdb-rot-secret-v2";
+    const peers_arg = try std.fmt.allocPrint(
+        testing.allocator,
+        "1@127.0.0.1:{d},2@127.0.0.1:{d},3@127.0.0.1:{d}",
+        .{ raft_ports[0], raft_ports[1], raft_ports[2] },
+    );
+    defer testing.allocator.free(peers_arg);
+
+    const NodeSlot = struct {
+        cfg: ServerConfig,
+        rt: *ServerRuntime,
+        alive: bool = true,
+        data_dir: []u8,
+        raft_listen: []u8,
+        node_id: []u8,
+    };
+
+    var nodes: [3]NodeSlot = undefined;
+    var started: usize = 0;
+    defer {
+        for (nodes[0..started]) |*n| {
+            if (n.alive) {
+                n.rt.destroy();
+                n.alive = false;
+            }
+            n.cfg.deinit();
+            testing.allocator.free(n.data_dir);
+            testing.allocator.free(n.raft_listen);
+            testing.allocator.free(n.node_id);
+        }
+    }
+
+    // Node 1 & 2 start with old_secret (+ accept new_secret); Node 3 starts with new_secret (+ accept old_secret)
+    // simulating an active rolling secret rotation across the 3-node cluster!
+    for (0..3) |i| {
+        const data_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/snap_node_{d}", .{ tmp.sub_path, i + 1 });
+        errdefer testing.allocator.free(data_dir);
+        const node_id = try std.fmt.allocPrint(testing.allocator, "core-{d}", .{i + 1});
+        errdefer testing.allocator.free(node_id);
+        const raft_listen = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{raft_ports[i]});
+        errdefer testing.allocator.free(raft_listen);
+
+        const primary_sec = if (i == 2) new_secret else old_secret;
+        const prev_sec = if (i == 2) old_secret else new_secret;
+
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+            "--mode=core",
+            "--listen=127.0.0.1:0",
+            "--core-rpc-listen=127.0.0.1:0",
+            "--raft-listen",
+            raft_listen,
+            "--peers",
+            peers_arg,
+            "--node-id",
+            node_id,
+            "--data-dir",
+            data_dir,
+            "--cluster-secret",
+            primary_sec,
+            "--cluster-secret-prev",
+            prev_sec,
+            "--allow-anonymous-dev",
+        }, null);
+        errdefer cfg.deinit();
+
+        const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+        nodes[i] = .{
+            .cfg = cfg,
+            .rt = rt,
+            .alive = true,
+            .data_dir = data_dir,
+            .raft_listen = raft_listen,
+            .node_id = node_id,
+        };
+        started += 1;
+    }
+
+    // 1. Wait for leader election across mixed-secret rotating cluster
+    var leader_idx: ?usize = null;
+    for (0..150) |_| {
+        for (0..3) |i| {
+            if (nodes[i].rt.raft_engine.?.status().role == .leader) {
+                leader_idx = i;
+                break;
+            }
+        }
+        if (leader_idx != null) break;
+        _ = std.posix.poll(&.{}, 20) catch {};
+    }
+    try testing.expect(leader_idx != null);
+
+    // 2. Stop one follower completely
+    const victim_idx: usize = (leader_idx.? + 1) % 3;
+    nodes[victim_idx].rt.destroy();
+    nodes[victim_idx].alive = false;
+
+    // 3. Commit 15 writes on the leader while victim is down, then compact the leader's Raft log!
+    const l_re = nodes[leader_idx.?].rt.raft_engine.?;
+    for (0..15) |k| {
+        const path_str = try std.fmt.allocPrint(testing.allocator, "/orgs/acme/posts/s{d}", .{k});
+        defer testing.allocator.free(path_str);
+        const mid = try std.fmt.allocPrint(testing.allocator, "snap-mut-{d}", .{k});
+        defer testing.allocator.free(mid);
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "seq", .value = .{ .int64 = @intCast(k) } },
+        });
+        defer doc.deinit(testing.allocator);
+
+        const res = try l_re.proposeAndAwaitMutation(.{
+            .client_id = "cli-snap",
+            .mutation_id = mid,
+            .op = .set,
+            .path = try model.Path.parse(path_str),
+            .payload = doc,
+        }, null, 5000);
+        try testing.expect(res == .committed);
+        res.committed.deinit(testing.allocator);
+    }
+
+    const snap_idx = try l_re.compactGroupLog(0);
+    try testing.expect(snap_idx >= 15);
+
+    // 4. Restart victim on its old data_dir — leader MUST stream InstallSnapshot over encrypted TCP!
+    nodes[victim_idx].rt = try ServerRuntime.create(testing.allocator, testing.io, nodes[victim_idx].cfg);
+    nodes[victim_idx].alive = true;
+
+    var caught_up = false;
+    for (0..200) |_| {
+        const vst = nodes[victim_idx].rt.raft_engine.?.status();
+        if (vst.applied_index >= snap_idx and vst.snapshots_installed >= 1) {
+            caught_up = true;
+            break;
+        }
+        _ = std.posix.poll(&.{}, 20) catch {};
+    }
+    try testing.expect(caught_up);
+
+    // 5. Verify all 15 records exist on the snapshot-recovered follower
+    nodes[victim_idx].rt.engine_mutex.lockUncancelable(testing.io);
+    defer nodes[victim_idx].rt.engine_mutex.unlock(testing.io);
+    for (0..15) |k| {
+        const path_str = try std.fmt.allocPrint(testing.allocator, "/orgs/acme/posts/s{d}", .{k});
+        defer testing.allocator.free(path_str);
+        const val = try nodes[victim_idx].rt.partition_engine.get(try model.Path.parse(path_str), null, null);
+        defer val.deinit(testing.allocator);
+        try testing.expect(val == .object);
+    }
+}
+
+test "Live Multi-Raft 3-node Core cluster (--raft-groups=4) + Gateway per-partition routing & failover" {
+    const testing = std.testing;
+    const model = zdb_core.model;
+    const wire = zdb_core.codec.wire_codec;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var raft_ports: [3]u16 = undefined;
+    {
+        var tmp_srvs: [3]std.Io.net.Server = undefined;
+        var opened: usize = 0;
+        errdefer for (tmp_srvs[0..opened]) |*srv| srv.deinit(testing.io);
+        const loop_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+        for (0..3) |i| {
+            tmp_srvs[i] = try loop_addr.listen(testing.io, .{ .reuse_address = true });
+            raft_ports[i] = tmp_srvs[i].socket.address.getPort();
+            opened += 1;
+        }
+        for (&tmp_srvs) |*srv| srv.deinit(testing.io);
+    }
+
+    const cluster_secret = "zdb-multiraft-secret-256b";
+    const peers_arg = try std.fmt.allocPrint(
+        testing.allocator,
+        "1@127.0.0.1:{d},2@127.0.0.1:{d},3@127.0.0.1:{d}",
+        .{ raft_ports[0], raft_ports[1], raft_ports[2] },
+    );
+    defer testing.allocator.free(peers_arg);
+
+    const NodeSlot = struct {
+        cfg: ServerConfig,
+        rt: *ServerRuntime,
+        core: *CoreNode,
+        thread: std.Thread,
+        alive: bool = true,
+        rpc_ep: []u8,
+    };
+
+    var nodes: [3]NodeSlot = undefined;
+    var started: usize = 0;
+    defer {
+        for (nodes[0..started]) |*n| {
+            if (n.alive) {
+                n.core.requestStop();
+                n.thread.join();
+                n.core.deinit();
+                n.rt.destroy();
+                n.alive = false;
+            }
+            testing.allocator.free(n.rpc_ep);
+            n.cfg.deinit();
+        }
+    }
+
+    for (0..3) |i| {
+        const data_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/mr_node_{d}", .{ tmp.sub_path, i + 1 });
+        defer testing.allocator.free(data_dir);
+        const node_id = try std.fmt.allocPrint(testing.allocator, "core-{d}", .{i + 1});
+        defer testing.allocator.free(node_id);
+        const raft_listen = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{raft_ports[i]});
+        defer testing.allocator.free(raft_listen);
+
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+            "--mode=core",
+            "--listen=127.0.0.1:0",
+            "--core-rpc-listen=127.0.0.1:0",
+            "--raft-listen",
+            raft_listen,
+            "--peers",
+            peers_arg,
+            "--raft-groups=4",
+            "--node-id",
+            node_id,
+            "--data-dir",
+            data_dir,
+            "--cluster-secret",
+            cluster_secret,
+            "--allow-anonymous-dev",
+        }, null);
+        errdefer cfg.deinit();
+
+        const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+        errdefer rt.destroy();
+        const core = try CoreNode.start(rt);
+        errdefer core.deinit();
+        const rpc_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{core.bound_rpc_port});
+        errdefer testing.allocator.free(rpc_ep);
+        const th = try std.Thread.spawn(.{}, CoreNode.serve, .{core});
+
+        nodes[i] = .{ .cfg = cfg, .rt = rt, .core = core, .thread = th, .alive = true, .rpc_ep = rpc_ep };
+        started += 1;
+    }
+
+    // 1. Wait until ALL 4 Raft groups elect a leader across the 3 nodes
+    var group_leaders = [_]?usize{ null, null, null, null };
+    for (0..200) |_| {
+        var elected: usize = 0;
+        for (0..4) |g| {
+            group_leaders[g] = null;
+            for (0..3) |n| {
+                if (nodes[n].rt.raft_engine.?.groupStatus(@intCast(g)).role == .leader) {
+                    group_leaders[g] = n;
+                    elected += 1;
+                    break;
+                }
+            }
+        }
+        if (elected == 4) break;
+        _ = std.posix.poll(&.{}, 20) catch {};
+    }
+    for (0..4) |g| try testing.expect(group_leaders[g] != null);
+
+    // Verify leaders are distributed across at least 2 distinct Core nodes (horizontal write sharding!)
+    var distinct_leader_nodes: usize = 0;
+    for (0..3) |n| {
+        for (0..4) |g| {
+            if (group_leaders[g] == n) {
+                distinct_leader_nodes += 1;
+                break;
+            }
+        }
+    }
+    try testing.expect(distinct_leader_nodes >= 2);
+
+    // 2. Start Gateway pointing at all 3 Core nodes
+    const core_eps = try std.fmt.allocPrint(testing.allocator, "{s},{s},{s}", .{ nodes[0].rpc_ep, nodes[1].rpc_ep, nodes[2].rpc_ep });
+    defer testing.allocator.free(core_eps);
+    var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=gateway",
+        "--listen=127.0.0.1:0",
+        "--core-endpoints",
+        core_eps,
+        "--cluster-secret",
+        cluster_secret,
+        "--allow-anonymous-dev",
+    }, null);
+    defer gw_cfg.deinit();
+
+    const gw = try GatewayServer.create(testing.allocator, testing.io, gw_cfg, .{});
+    const gw_thread = try std.Thread.spawn(.{}, GatewayServer.serve, .{gw});
+    defer {
+        gw.requestStop();
+        gw_thread.join();
+        gw.destroy();
+    }
+    const gw_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(gw.bound_port) };
+
+    // 3. Write across 6 distinct org partitions (spanning multiple Raft groups)
+    const orgs = [_][]const u8{ "org-a", "org-b", "org-c", "org-d", "org-e", "org-f" };
+    for (orgs, 0..) |org, idx| {
+        const path_str = try std.fmt.allocPrint(testing.allocator, "/orgs/{s}/posts/p1", .{org});
+        defer testing.allocator.free(path_str);
+        const mid = try std.fmt.allocPrint(testing.allocator, "mr-pre-{s}", .{org});
+        defer testing.allocator.free(mid);
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "org", .value = .{ .string = org } }});
+        defer doc.deinit(testing.allocator);
+
+        var mp: std.ArrayList(u8) = .empty;
+        defer mp.deinit(testing.allocator);
+        try wire.encodeMutationEnvelope(&mp, testing.allocator, .{
+            .client_id = "cli-mr",
+            .mutation_id = mid,
+            .op = .set,
+            .path = try model.Path.parse(path_str),
+            .payload = doc,
+        });
+        const mf = try wire.encodeFrame(testing.allocator, .mutate_req, 0, @intCast(600 + idx), mp.items);
+        defer testing.allocator.free(mf);
+        const resp = try postGatewayRpc(testing.allocator, testing.io, gw_addr, mf);
+        defer testing.allocator.free(resp);
+        try testing.expectEqual(wire.MsgType.mutate_resp, (try wire.FrameHeader.decode(resp)).msg_type);
+    }
+
+    // 4. Kill Node 0 (which leads at least one Raft group) and write p2 to ALL 6 orgs via the SAME Gateway!
+    nodes[0].core.requestStop();
+    nodes[0].thread.join();
+    nodes[0].core.deinit();
+    nodes[0].rt.destroy();
+    nodes[0].alive = false;
+
+    for (orgs, 0..) |org, idx| {
+        const path_str = try std.fmt.allocPrint(testing.allocator, "/orgs/{s}/posts/p2", .{org});
+        defer testing.allocator.free(path_str);
+        const mid = try std.fmt.allocPrint(testing.allocator, "mr-post-{s}", .{org});
+        defer testing.allocator.free(mid);
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "org", .value = .{ .string = org } }});
+        defer doc.deinit(testing.allocator);
+
+        var mp: std.ArrayList(u8) = .empty;
+        defer mp.deinit(testing.allocator);
+        try wire.encodeMutationEnvelope(&mp, testing.allocator, .{
+            .client_id = "cli-mr",
+            .mutation_id = mid,
+            .op = .set,
+            .path = try model.Path.parse(path_str),
+            .payload = doc,
+        });
+        const mf = try wire.encodeFrame(testing.allocator, .mutate_req, 0, @intCast(700 + idx), mp.items);
+        defer testing.allocator.free(mf);
+        const resp = try postGatewayRpc(testing.allocator, testing.io, gw_addr, mf);
+        defer testing.allocator.free(resp);
+        try testing.expectEqual(wire.MsgType.mutate_resp, (try wire.FrameHeader.decode(resp)).msg_type);
+    }
+
+    // 5. Verify ALL 6 orgs have both p1 and p2 queryable via Gateway
+    for (orgs, 0..) |org, idx| {
+        const col_str = try std.fmt.allocPrint(testing.allocator, "/orgs/{s}/posts", .{org});
+        defer testing.allocator.free(col_str);
+        var qp: std.ArrayList(u8) = .empty;
+        defer qp.deinit(testing.allocator);
+        try wire.writeBytes(&qp, testing.allocator, col_str);
+        try qp.append(testing.allocator, 0);
+        try wire.writeU32Le(&qp, testing.allocator, 0);
+        try wire.writeU32Le(&qp, testing.allocator, 0);
+        try wire.writeU32Le(&qp, testing.allocator, 0);
+        try wire.writeU32Le(&qp, testing.allocator, 0);
+        const qf = try wire.encodeFrame(testing.allocator, .query_req, 0, @intCast(800 + idx), qp.items);
+        defer testing.allocator.free(qf);
+
+        const resp = try postGatewayRpc(testing.allocator, testing.io, gw_addr, qf);
+        defer testing.allocator.free(resp);
+        try testing.expectEqual(wire.MsgType.query_resp, (try wire.FrameHeader.decode(resp)).msg_type);
+        try testing.expect(std.mem.find(u8, resp, "p1") != null);
+        try testing.expect(std.mem.find(u8, resp, "p2") != null);
+    }
+}

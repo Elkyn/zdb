@@ -36,10 +36,13 @@ pub const ServerConfig = struct {
     jwt_audience: []u8,
     jwt_hs256_secret: []u8,
     cluster_secret: []u8,
+    cluster_secret_prev: []u8,
     node_id: []u8,
     peers: [][]u8,
     core_endpoints: [][]u8,
     message_buckets: u32 = 8,
+    raft_groups: u32 = 1,
+    backup_interval_sec: u64 = 0,
     allow_anonymous_dev: bool = false,
     ws_max_pending_bytes: usize = 1048576,
     ws_max_subs_per_conn: usize = 256,
@@ -68,6 +71,8 @@ pub const ServerConfig = struct {
         errdefer allocator.free(jwt_hs256_secret);
         const cluster_secret = try allocator.dupe(u8, "");
         errdefer allocator.free(cluster_secret);
+        const cluster_secret_prev = try allocator.dupe(u8, "");
+        errdefer allocator.free(cluster_secret_prev);
         const node_id = try allocator.dupe(u8, "node-1");
         errdefer allocator.free(node_id);
 
@@ -84,6 +89,7 @@ pub const ServerConfig = struct {
             .jwt_audience = jwt_audience,
             .jwt_hs256_secret = jwt_hs256_secret,
             .cluster_secret = cluster_secret,
+            .cluster_secret_prev = cluster_secret_prev,
             .node_id = node_id,
             .peers = try allocator.alloc([]u8, 0),
             .core_endpoints = try allocator.alloc([]u8, 0),
@@ -102,6 +108,7 @@ pub const ServerConfig = struct {
         self.allocator.free(self.jwt_audience);
         self.allocator.free(self.jwt_hs256_secret);
         self.allocator.free(self.cluster_secret);
+        self.allocator.free(self.cluster_secret_prev);
         self.allocator.free(self.node_id);
         freeStringList(self.allocator, self.peers);
         freeStringList(self.allocator, self.core_endpoints);
@@ -194,6 +201,16 @@ pub const ServerConfig = struct {
         if (env.get("ZDB_CLUSTER_SECRET")) |v| {
             try replaceString(cfg.allocator, &cfg.cluster_secret, v);
         }
+        if (env.get("ZDB_CLUSTER_SECRET_PREV")) |v| {
+            try replaceString(cfg.allocator, &cfg.cluster_secret_prev, v);
+        }
+        if (env.get("ZDB_RAFT_GROUPS")) |v| {
+            const g = std.fmt.parseInt(u32, v, 10) catch return error.InvalidNumber;
+            cfg.raft_groups = if (g == 0) 1 else g;
+        }
+        if (env.get("ZDB_BACKUP_INTERVAL_SEC")) |v| {
+            cfg.backup_interval_sec = std.fmt.parseInt(u64, v, 10) catch return error.InvalidNumber;
+        }
         if (env.get("ZDB_ALLOW_ANONYMOUS_DEV")) |v| {
             cfg.allow_anonymous_dev = std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true");
         }
@@ -262,6 +279,13 @@ pub const ServerConfig = struct {
                 try replaceString(cfg.allocator, &cfg.jwt_hs256_secret, val);
             } else if (std.mem.eql(u8, key, "cluster-secret")) {
                 try replaceString(cfg.allocator, &cfg.cluster_secret, val);
+            } else if (std.mem.eql(u8, key, "cluster-secret-prev")) {
+                try replaceString(cfg.allocator, &cfg.cluster_secret_prev, val);
+            } else if (std.mem.eql(u8, key, "raft-groups")) {
+                const g = std.fmt.parseInt(u32, val, 10) catch return error.InvalidNumber;
+                cfg.raft_groups = if (g == 0) 1 else g;
+            } else if (std.mem.eql(u8, key, "backup-interval-sec")) {
+                cfg.backup_interval_sec = std.fmt.parseInt(u64, val, 10) catch return error.InvalidNumber;
             } else if (std.mem.eql(u8, key, "node-id")) {
                 try replaceString(cfg.allocator, &cfg.node_id, val);
             } else if (std.mem.eql(u8, key, "peers")) {
