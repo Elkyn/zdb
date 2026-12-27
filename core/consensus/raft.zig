@@ -56,10 +56,13 @@ pub const RaftRpcMessage = raft_transport.RaftRpcMessage;
 
 pub const RaftConfig = struct {
     group_id: []const u8 = "__raft__",
+    shard_group_index: u32 = 0,
+    shard_group_count: u32 = 1,
     election_timeout_min_ns: i64 = 150 * std.time.ns_per_ms,
     election_timeout_max_ns: i64 = 300 * std.time.ns_per_ms,
     heartbeat_interval_ns: i64 = 40 * std.time.ns_per_ms,
     max_entries_per_append: usize = 64,
+    snapshot_chunk_bytes: usize = 4 * 1024 * 1024,
     enable_pre_vote: bool = true,
     sync_writes: bool = true,
     auto_compact_threshold: u64 = 256,
@@ -85,6 +88,8 @@ pub const RaftCommandTag = enum(u8) {
     register_policy = 5,
     add_index = 6,
     set_index_state = 7,
+    register_boundary = 8,
+    drop_index = 9,
 };
 
 pub const DeleteSubtreeCmd = struct {
@@ -119,10 +124,23 @@ pub const SetIndexStateCmd = struct {
     state: IndexState,
 };
 
+pub const RegisterBoundaryCmd = struct {
+    pattern: []const u8,
+    partition_source: []const u8,
+    partition_is_literal: bool,
+    bucket_var: ?[]const u8 = null,
+    bucket_count: u32 = 0,
+};
+
+pub const DropIndexCmd = struct {
+    index_id: u32,
+};
+
 pub const RaftCommand = union(RaftCommandTag) {
     mutate: struct {
         env: MutationEnvelope,
         auth: ?AuthContext = null,
+        pre_authorized: bool = false,
     },
     delete_subtree: DeleteSubtreeCmd,
     grant_membership: GrantMembershipCmd,
@@ -130,6 +148,8 @@ pub const RaftCommand = union(RaftCommandTag) {
     register_policy: RegisterPolicyCmd,
     add_index: IndexDef,
     set_index_state: SetIndexStateCmd,
+    register_boundary: RegisterBoundaryCmd,
+    drop_index: DropIndexCmd,
 };
 
 pub const DecodedRaftCommand = struct {
@@ -145,11 +165,14 @@ pub fn encodeCommand(allocator: Allocator, cmd: RaftCommand) Allocator.Error![]u
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
 
-    try buf.append(allocator, @intFromEnum(std.meta.activeTag(cmd)));
+    try buf.append(allocator, @backingInt(std.meta.activeTag(cmd)));
     switch (cmd) {
         .mutate => |m| {
             try encodeFullMutationEnvelope(&buf, allocator, m.env);
             try encodeOptAuth(&buf, allocator, m.auth);
+            if (m.pre_authorized) {
+                try buf.append(allocator, 1);
+            }
         },
         .delete_subtree => |d| {
             try wire.writeBytes(&buf, allocator, d.prefix_path.bytes);
@@ -182,19 +205,29 @@ pub fn encodeCommand(allocator: Allocator, cmd: RaftCommand) Allocator.Error![]u
             try wire.writeU32Le(&buf, allocator, def.id);
             try wire.writeBytes(&buf, allocator, def.name);
             try wire.writeBytes(&buf, allocator, def.collection_pattern);
-            try buf.append(allocator, @intFromEnum(def.kind));
-            try buf.append(allocator, @intFromEnum(def.state));
+            try buf.append(allocator, @backingInt(def.kind));
+            try buf.append(allocator, @backingInt(def.state));
             try wire.writeU32Le(&buf, allocator, @intCast(def.max_array_index_elements));
             try wire.writeU32Le(&buf, allocator, @intCast(def.fields.len));
             for (def.fields) |f| {
                 try wire.writeBytes(&buf, allocator, f.name);
-                try buf.append(allocator, @intFromEnum(f.direction));
+                try buf.append(allocator, @backingInt(f.direction));
             }
         },
         .set_index_state => |s| {
             try wire.writeBytes(&buf, allocator, s.partition_id);
             try wire.writeU32Le(&buf, allocator, s.index_id);
-            try buf.append(allocator, @intFromEnum(s.state));
+            try buf.append(allocator, @backingInt(s.state));
+        },
+        .register_boundary => |rb| {
+            try wire.writeBytes(&buf, allocator, rb.pattern);
+            try wire.writeBytes(&buf, allocator, rb.partition_source);
+            try buf.append(allocator, @intFromBool(rb.partition_is_literal));
+            try writeOptBytes(&buf, allocator, rb.bucket_var);
+            try wire.writeU32Le(&buf, allocator, rb.bucket_count);
+        },
+        .drop_index => |di| {
+            try wire.writeU32Le(&buf, allocator, di.index_id);
         },
     }
     return buf.toOwnedSlice(allocator);
@@ -214,7 +247,12 @@ pub fn decodeCommand(backing_allocator: Allocator, bytes: []const u8) !DecodedRa
         .mutate => blk: {
             const env = try decodeFullMutationEnvelope(alloc, bytes, &pos);
             const auth = try decodeOptAuth(alloc, bytes, &pos);
-            break :blk .{ .mutate = .{ .env = env, .auth = auth } };
+            const pre_auth = if (pos < bytes.len) blk_pa: {
+                const b = bytes[pos] != 0;
+                pos += 1;
+                break :blk_pa b;
+            } else false;
+            break :blk .{ .mutate = .{ .env = env, .auth = auth, .pre_authorized = pre_auth } };
         },
         .delete_subtree => blk: {
             const pbytes = try wire.readBytesDup(bytes, &pos, alloc);
@@ -312,6 +350,26 @@ pub fn decodeCommand(backing_allocator: Allocator, bytes: []const u8) !DecodedRa
                 .index_id = id,
                 .state = state,
             } };
+        },
+        .register_boundary => blk: {
+            const pat = try wire.readBytesDup(bytes, &pos, alloc);
+            const psrc = try wire.readBytesDup(bytes, &pos, alloc);
+            if (pos >= bytes.len) return error.UnexpectedEof;
+            const is_lit = bytes[pos] != 0;
+            pos += 1;
+            const bvar = try readOptBytes(alloc, bytes, &pos);
+            const bcnt = try wire.readU32Le(bytes, &pos);
+            break :blk .{ .register_boundary = .{
+                .pattern = pat,
+                .partition_source = psrc,
+                .partition_is_literal = is_lit,
+                .bucket_var = bvar,
+                .bucket_count = bcnt,
+            } };
+        },
+        .drop_index => blk: {
+            const id = try wire.readU32Le(bytes, &pos);
+            break :blk .{ .drop_index = .{ .index_id = id } };
         },
     };
     if (pos != bytes.len) return error.InvalidEncoding;
@@ -432,6 +490,7 @@ pub const RaftNode = struct {
     membership_store: ?*MembershipStore,
     security_tracker: ?*SecurityVersionTracker,
     realtime_engine: ?*RealtimeEngine,
+    boundaries_mut: ?*model.BoundaryRegistry = null,
 
     log: RaftLog,
     role: Role = .follower,
@@ -456,11 +515,23 @@ pub const RaftNode = struct {
     leader_commit_observed: u64 = 0,
     leader_security_version_observed: u64 = 1,
 
-    // Snapshot cache for InstallSnapshot to lagging followers
+    // Snapshot cache & chunked transfer tracking for InstallSnapshot
     cached_snapshot: ?struct {
         index: u64,
         term: u64,
         encoded: []u8,
+    } = null,
+    peer_snap_progress: std.AutoHashMapUnmanaged(NodeId, struct {
+        index: u64,
+        term: u64,
+        offset: u64,
+        chunk_len: usize,
+        last_sent_ns: i64,
+    }) = .empty,
+    inbound_snap: ?struct {
+        index: u64,
+        term: u64,
+        buf: std.ArrayList(u8) = .empty,
     } = null,
 
     // Proposal outcomes & pending ReadIndex requests
@@ -539,6 +610,8 @@ pub const RaftNode = struct {
         self.peer_hb_ack_seq.deinit(self.allocator);
         self.peer_last_ack_ns.deinit(self.allocator);
         if (self.cached_snapshot) |cs| self.allocator.free(cs.encoded);
+        self.peer_snap_progress.deinit(self.allocator);
+        if (self.inbound_snap) |*isnap| isnap.buf.deinit(self.allocator);
         var rit = self.applied_results.valueIterator();
         while (rit.next()) |slot| slot.outcome.deinit(self.allocator);
         self.applied_results.deinit(self.allocator);
@@ -623,16 +696,80 @@ pub const RaftNode = struct {
         return self.proposeCommand(.{ .mutate = .{ .env = env, .auth = auth } });
     }
 
+    /// Validates an admin/control RaftCommand BEFORE appending to the Raft log so invalid
+    /// commands can never be committed and wedge the state machine.
+    pub fn validateCommand(self: *const RaftNode, cmd: RaftCommand) anyerror!void {
+        switch (cmd) {
+            .add_index => |def| {
+                if (def.id == 0 or def.name.len == 0 or def.collection_pattern.len == 0) {
+                    return error.InvalidIndexDef;
+                }
+                if (def.kind != .fulltext and def.fields.len == 0) {
+                    return error.InvalidIndexDef;
+                }
+                if (def.kind == .array_contains and def.fields.len != 1) {
+                    return error.InvalidIndexDef;
+                }
+            },
+            .set_index_state => |s| {
+                // Note: do not require `getIndex(s.index_id) != null` here because a caller may
+                // pipeline `add_index` followed immediately by `set_index_state` before apply.
+                if (s.index_id == 0) return error.InvalidIndexDef;
+            },
+            .drop_index => |di| {
+                if (di.index_id == 0) return error.InvalidIndexDef;
+            },
+            .register_policy => |rp| {
+                var compiled = try security.CompiledPolicy.compile(self.allocator, rp.policy);
+                compiled.deinit(self.allocator);
+            },
+            .register_boundary => |rb| {
+                if (rb.partition_source.len == 0) return error.InvalidPattern;
+                var check_reg = model.BoundaryRegistry.init(self.allocator);
+                defer check_reg.deinit();
+                try check_reg.addRule(
+                    rb.pattern,
+                    rb.partition_source,
+                    rb.partition_is_literal,
+                    rb.bucket_var,
+                    rb.bucket_count,
+                );
+            },
+            .mutate, .delete_subtree, .grant_membership, .revoke_membership => {},
+        }
+    }
+
     pub fn proposeCommand(self: *RaftNode, cmd: RaftCommand) anyerror!ProposalSubmitResult {
         if (self.role != .leader) {
             return .{ .not_leader = .{ .leader_hint = self.leader_id } };
         }
-        const encoded = try encodeCommand(self.allocator, cmd);
+        try self.validateCommand(cmd);
+
+        var eff_cmd = cmd;
+        // Multi-Raft RLS determinism (P0-3): when multiple independent Raft groups run concurrently,
+        // evaluate RLS deterministically on the leader BEFORE proposing so replicas cannot diverge
+        // based on relative ordering between g0 security updates and g1 data mutations.
+        if (self.config.shard_group_count > 1) {
+            switch (eff_cmd) {
+                .mutate => |*m| {
+                    if (m.auth) |auth_ctx| {
+                        if (!m.pre_authorized) {
+                            const allowed = try self.pe.checkMutationRls(m.env, auth_ctx);
+                            if (!allowed) return error.PermissionDenied;
+                            m.pre_authorized = true;
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+
+        const encoded = try encodeCommand(self.allocator, eff_cmd);
         defer self.allocator.free(encoded);
 
-        const kind: EntryKind = switch (cmd) {
+        const kind: EntryKind = switch (eff_cmd) {
             .grant_membership, .revoke_membership, .register_policy => .security_mutation,
-            .add_index, .set_index_state => .index_admin,
+            .add_index, .set_index_state, .register_boundary, .drop_index => .index_admin,
             .mutate, .delete_subtree => .command,
         };
 
@@ -915,6 +1052,7 @@ pub const RaftNode = struct {
         self.in_pre_vote = false;
         self.votes_received.clearRetainingCapacity();
         self.pending_reads.clearRetainingCapacity();
+        self.peer_snap_progress.clearRetainingCapacity();
         self.leader_id = null;
         self.resetElectionTimer();
     }
@@ -926,7 +1064,10 @@ pub const RaftNode = struct {
             return;
         }
 
-        if (self.config.enable_pre_vote and self.role == .follower and !self.in_pre_vote) {
+        // Pre-vote must stay in pre-vote on repeated timeouts until a quorum grants pre-vote;
+        // falling through to startRealElection() on timeout would allow a partitioned node to
+        // bump its term and disrupt the healthy leader upon healing.
+        if (self.config.enable_pre_vote and self.role == .follower) {
             self.in_pre_vote = true;
             self.votes_received.clearRetainingCapacity();
             try self.votes_received.put(self.allocator, self.node_id, {});
@@ -1268,22 +1409,125 @@ pub const RaftNode = struct {
         self.resetElectionTimer();
 
         if (req.last_included_index > self.applied_index and req.last_included_index > self.log.snapshotIndex()) {
-            const snap = try RaftSnapshot.decode(self.allocator, req.data);
+            // Support both single-chunk (offset==0, done==true) and multi-chunk streaming snapshots (> 32 MiB)
+            var full_bytes: []const u8 = req.data;
+            var assembled_now = false;
+            if (req.offset == 0 and req.done) {
+                if (self.inbound_snap) |*old| {
+                    old.buf.deinit(self.allocator);
+                    self.inbound_snap = null;
+                }
+                full_bytes = req.data;
+            } else {
+                if (req.offset == 0) {
+                    // Only reset buffer if this is a new snapshot or we haven't buffered chunk 0 yet
+                    if (self.inbound_snap == null or
+                        self.inbound_snap.?.index != req.last_included_index or
+                        self.inbound_snap.?.term != req.last_included_term)
+                    {
+                        if (self.inbound_snap) |*old| old.buf.deinit(self.allocator);
+                        self.inbound_snap = .{
+                            .index = req.last_included_index,
+                            .term = req.last_included_term,
+                            .buf = .empty,
+                        };
+                    }
+                }
+                if (self.inbound_snap == null or
+                    self.inbound_snap.?.index != req.last_included_index or
+                    self.inbound_snap.?.term != req.last_included_term)
+                {
+                    if (self.inbound_snap) |*old| {
+                        old.buf.deinit(self.allocator);
+                        self.inbound_snap = null;
+                    }
+                    try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                        .install_snapshot_resp = .{
+                            .term = self.log.currentTerm(),
+                            .last_included_index = req.last_included_index,
+                            .success = false,
+                            .next_offset = 0,
+                            .done = false,
+                        },
+                    });
+                    return;
+                }
+                const cur_len = self.inbound_snap.?.buf.items.len;
+                // Idempotent handling of duplicate/retransmitted chunks already buffered
+                if (req.offset < cur_len and req.offset + req.data.len <= cur_len and !req.done) {
+                    try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                        .install_snapshot_resp = .{
+                            .term = self.log.currentTerm(),
+                            .last_included_index = req.last_included_index,
+                            .success = true,
+                            .next_offset = cur_len,
+                            .done = false,
+                        },
+                    });
+                    return;
+                }
+                if (cur_len != req.offset) {
+                    if (self.inbound_snap) |*old| {
+                        old.buf.deinit(self.allocator);
+                        self.inbound_snap = null;
+                    }
+                    try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                        .install_snapshot_resp = .{
+                            .term = self.log.currentTerm(),
+                            .last_included_index = req.last_included_index,
+                            .success = false,
+                            .next_offset = 0,
+                            .done = false,
+                        },
+                    });
+                    return;
+                }
+                try self.inbound_snap.?.buf.appendSlice(self.allocator, req.data);
+                if (!req.done) {
+                    try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                        .install_snapshot_resp = .{
+                            .term = self.log.currentTerm(),
+                            .last_included_index = req.last_included_index,
+                            .success = true,
+                            .next_offset = self.inbound_snap.?.buf.items.len,
+                            .done = false,
+                        },
+                    });
+                    return;
+                }
+                full_bytes = self.inbound_snap.?.buf.items;
+                assembled_now = true;
+            }
+            defer if (assembled_now) {
+                if (self.inbound_snap) |*old| {
+                    old.buf.deinit(self.allocator);
+                    self.inbound_snap = null;
+                }
+            };
+
+            const snap = try RaftSnapshot.decode(self.allocator, full_bytes);
             defer snap.deinit(self.allocator);
 
-            try raft_snapshot.installSnapshotWithRls(
+            // Atomic scoped installation: commits snapshot KVs + RaftLog compaction + HardState
+            // in ONE single LSM WriteBatch and never modifies keys owned by other Multi-Raft groups.
+            try raft_snapshot.installSnapshotScopedAtomic(
                 self.allocator,
                 self.pe,
                 self.rls_engine,
                 self.membership_store,
                 self.security_tracker,
+                self.boundaries_mut,
+                &self.log,
                 &snap,
                 self.config.sync_writes,
+                self.config.shard_group_index,
+                self.config.shard_group_count,
             );
-            try self.log.compactUpTo(req.last_included_index, req.last_included_term);
             self.applied_index = @max(self.applied_index, req.last_included_index);
             self.commit_index = @max(self.commit_index, req.last_included_index);
-            self.leader_security_version_observed = @max(self.leader_security_version_observed, snap.security_version);
+            if (self.config.shard_group_count <= 1 or self.config.shard_group_index == 0) {
+                self.leader_security_version_observed = @max(self.leader_security_version_observed, snap.security_version);
+            }
             self.leader_commit_observed = @max(self.leader_commit_observed, req.last_included_index);
             self.snapshots_installed += 1;
 
@@ -1297,6 +1541,8 @@ pub const RaftNode = struct {
                 .term = self.log.currentTerm(),
                 .last_included_index = req.last_included_index,
                 .success = true,
+                .next_offset = req.offset + req.data.len,
+                .done = true,
             },
         });
     }
@@ -1308,14 +1554,40 @@ pub const RaftNode = struct {
         }
         if (self.role != .leader or resp.term != self.log.currentTerm()) return;
         try self.peer_last_ack_ns.put(self.allocator, from, self.clock.nowNs());
-        if (resp.success) {
-            const prev_match = self.match_index.get(from) orelse 0;
-            if (resp.last_included_index > prev_match) {
-                try self.match_index.put(self.allocator, from, resp.last_included_index);
-            }
-            try self.next_index.put(self.allocator, from, @max(prev_match, resp.last_included_index) + 1);
-            self.advanceLeaderCommitIndex();
+        if (!resp.success) {
+            // Reset chunk progress on follower mismatch so leader restarts cleanly from offset 0
+            _ = self.peer_snap_progress.remove(from);
+            return;
         }
+        if (!resp.done) {
+            // Intermediate chunk ACK: advance offset monotonically from follower's exact `next_offset`
+            // so duplicate/reordered ACKs can NEVER skip an un-acked chunk or falsely advance match_index.
+            if (self.peer_snap_progress.getPtr(from)) |prog| {
+                if (prog.index == resp.last_included_index) {
+                    if (resp.next_offset <= prog.offset) {
+                        return; // Stale duplicate ACK for an already-acknowledged chunk
+                    }
+                    const total_len: u64 = if (self.cached_snapshot) |cs|
+                        (if (cs.index == prog.index and cs.term == prog.term) cs.encoded.len else 0)
+                    else
+                        0;
+                    if (total_len > 0 and resp.next_offset < total_len) {
+                        prog.offset = resp.next_offset;
+                        prog.chunk_len = 0;
+                        prog.last_sent_ns = 0;
+                        try self.sendSnapshotToPeer(from);
+                    }
+                }
+            }
+            return;
+        }
+        _ = self.peer_snap_progress.remove(from);
+        const prev_match = self.match_index.get(from) orelse 0;
+        if (resp.last_included_index > prev_match) {
+            try self.match_index.put(self.allocator, from, resp.last_included_index);
+        }
+        try self.next_index.put(self.allocator, from, @max(prev_match, resp.last_included_index) + 1);
+        self.advanceLeaderCommitIndex();
     }
 
     fn onReadIndexReq(self: *RaftNode, from: NodeId, req: raft_transport.ReadIndexReq) anyerror!void {
@@ -1367,36 +1639,17 @@ pub const RaftNode = struct {
     }
 
     fn onClientProposalReq(self: *RaftNode, from: NodeId, req: raft_transport.ClientProposalReq) anyerror!void {
-        if (self.role != .leader) {
-            try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
-                .client_proposal_resp = .{
-                    .request_id = req.request_id,
-                    .ok = false,
-                    .leader_hint = self.leader_id,
-                    .log_index = 0,
-                    .revision = 0,
-                    .generation = 0,
-                    .error_code = @intFromEnum(ErrorCode.not_leader),
-                    .payload = &.{},
-                },
-            });
-            return;
-        }
-
-        const entry = try self.log.appendEntry(self.log.currentTerm(), req.kind, req.data);
-        try self.sendAppendEntriesToAll();
-        self.last_heartbeat_sent_ns = self.clock.nowNs();
-        self.advanceLeaderCommitIndex();
-
+        // Security (P0-5): never append raw unvalidated peer bytes directly into the Raft log.
+        // Client proposals must enter through validated leader RPCs (`proposeCommand`).
         try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
             .client_proposal_resp = .{
                 .request_id = req.request_id,
-                .ok = true,
-                .leader_hint = self.node_id,
-                .log_index = entry.index,
+                .ok = false,
+                .leader_hint = self.leader_id,
+                .log_index = 0,
                 .revision = 0,
                 .generation = 0,
-                .error_code = @intFromEnum(ErrorCode.ok),
+                .error_code = @backingInt(ErrorCode.permission_denied),
                 .payload = &.{},
             },
         });
@@ -1458,12 +1711,14 @@ pub const RaftNode = struct {
             true;
 
         if (need_rebuild) {
-            const snap = try raft_snapshot.captureSnapshot(
+            const snap = try raft_snapshot.captureSnapshotScoped(
                 self.allocator,
                 self.pe,
                 self.membership_store,
                 snap_idx,
                 snap_term,
+                self.config.shard_group_index,
+                self.config.shard_group_count,
             );
             defer snap.deinit(self.allocator);
             const encoded = try snap.encode(self.allocator);
@@ -1473,9 +1728,38 @@ pub const RaftNode = struct {
                 .term = snap_term,
                 .encoded = encoded,
             };
+            // Invalidate stale per-peer offsets when cached snapshot rolls forward
+            self.peer_snap_progress.clearRetainingCapacity();
         }
 
         const cs = self.cached_snapshot.?;
+        const now = self.clock.nowNs();
+        const resend_throttle_ns = self.config.heartbeat_interval_ns * 4;
+        var offset: u64 = 0;
+
+        if (self.peer_snap_progress.get(peer)) |prog| {
+            if (prog.index == cs.index and prog.term == cs.term) {
+                if (prog.last_sent_ns > 0 and (now - prog.last_sent_ns) < resend_throttle_ns) {
+                    return; // Avoid resending the same chunk every 40ms while in-flight
+                }
+                offset = prog.offset;
+            }
+        }
+
+        const chunk_max: usize = @max(@as(usize, 1024), self.config.snapshot_chunk_bytes);
+        const start: usize = @intCast(@min(offset, cs.encoded.len));
+        const end: usize = @min(start + chunk_max, cs.encoded.len);
+        const chunk = cs.encoded[start..end];
+        const done = (end >= cs.encoded.len);
+
+        try self.peer_snap_progress.put(self.allocator, peer, .{
+            .index = cs.index,
+            .term = cs.term,
+            .offset = start,
+            .chunk_len = chunk.len,
+            .last_sent_ns = now,
+        });
+
         self.snapshots_sent += 1;
         try raft_transport.sendRpc(self.allocator, self.network, self.node_id, peer, .{
             .install_snapshot_req = .{
@@ -1483,9 +1767,9 @@ pub const RaftNode = struct {
                 .leader_id = self.node_id,
                 .last_included_index = cs.index,
                 .last_included_term = cs.term,
-                .offset = 0,
-                .done = true,
-                .data = cs.encoded,
+                .offset = start,
+                .done = done,
+                .data = chunk,
             },
         });
     }
@@ -1597,10 +1881,34 @@ pub const RaftNode = struct {
                     try self.log.setAppliedIndex(next_idx);
                 },
                 .command, .security_mutation, .index_admin => {
-                    var dec = try decodeCommand(self.allocator, entry.data);
+                    var dec = decodeCommand(self.allocator, entry.data) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => {
+                            // Deterministic malformed entry: advance applied_index so group never wedges permanently
+                            self.applied_index = next_idx;
+                            try self.log.setAppliedIndex(next_idx);
+                            try self.recordAppliedResult(next_idx, entry.term, .{ .err = .invalid_argument });
+                            continue;
+                        },
+                    };
                     defer dec.deinit();
 
-                    const outcome_opt = try self.applyDecodedCommand(dec.cmd, next_idx);
+                    const outcome_opt = self.applyDecodedCommand(dec.cmd, next_idx) catch |err| switch (err) {
+                        error.IndexNotFound => {
+                            self.applied_index = next_idx;
+                            try self.log.setAppliedIndex(next_idx);
+                            try self.recordAppliedResult(next_idx, entry.term, .{ .err = .not_found });
+                            continue;
+                        },
+                        error.InvalidIndexDef, error.InvalidPattern, error.DuplicateIndexId, error.InvalidPath, error.InvalidUtf8 => {
+                            // Deterministic semantic rejection: advance applied_index cleanly instead of wedging Raft
+                            self.applied_index = next_idx;
+                            try self.log.setAppliedIndex(next_idx);
+                            try self.recordAppliedResult(next_idx, entry.term, .{ .err = .invalid_argument });
+                            continue;
+                        },
+                        else => return err,
+                    };
                     if (outcome_opt) |outcome| {
                         try self.recordAppliedResult(next_idx, entry.term, outcome);
                     }
@@ -1616,7 +1924,8 @@ pub const RaftNode = struct {
     fn applyDecodedCommand(self: *RaftNode, cmd: RaftCommand, entry_idx: u64) anyerror!?MutateOutcome {
         switch (cmd) {
             .mutate => |m| {
-                const outcome = try self.pe.mutate(m.env, m.auth);
+                const eff_auth: ?AuthContext = if (m.pre_authorized) null else m.auth;
+                const outcome = try self.pe.mutate(m.env, eff_auth);
                 self.applied_index = entry_idx;
                 try self.log.setAppliedIndex(entry_idx);
                 return outcome;
@@ -1773,6 +2082,10 @@ pub const RaftNode = struct {
                     const idx_val = try encodeIndexDefValue(self.allocator, def);
                     defer self.allocator.free(idx_val);
                     try wb.put(idx_key, idx_val);
+                    try self.pe.index_mgr.stageIndexDef(&wb, def);
+                    if (def.state == .ready) {
+                        _ = try self.pe.stageBackfillIndex(&wb, def);
+                    }
                 }
                 const next_hs = try self.log.stageAppliedIndexUpdate(&wb, entry_idx);
                 _ = try self.pe.lsm.applyWriteBatch(&wb, self.config.sync_writes);
@@ -1788,9 +2101,9 @@ pub const RaftNode = struct {
                 return null;
             },
             .set_index_state => |s| {
-                if (self.pe.index_mgr.getIndex(s.index_id) == null) {
+                const existing_def = self.pe.index_mgr.getIndex(s.index_id) orelse {
                     return error.IndexNotFound;
-                }
+                };
 
                 var wb = storage.WriteBatch.init(self.allocator);
                 defer wb.deinit();
@@ -1802,9 +2115,16 @@ pub const RaftNode = struct {
                 const raft_state_key = try encodeIndexStateStorageKey(self.allocator, self.config.group_id, s.index_id);
                 defer self.allocator.free(raft_state_key);
 
-                const state_val = [1]u8{@intFromEnum(s.state)};
+                const state_val = [1]u8{@backingInt(s.state)};
                 try wb.put(part_state_key, &state_val);
                 try wb.put(raft_state_key, &state_val);
+
+                var updated_def = existing_def;
+                updated_def.state = s.state;
+                try self.pe.index_mgr.stageIndexDef(&wb, updated_def);
+                if (s.state == .ready and existing_def.state != .ready) {
+                    _ = try self.pe.stageBackfillIndex(&wb, updated_def);
+                }
 
                 const next_hs = try self.log.stageAppliedIndexUpdate(&wb, entry_idx);
                 _ = try self.pe.lsm.applyWriteBatch(&wb, self.config.sync_writes);
@@ -1812,6 +2132,62 @@ pub const RaftNode = struct {
                 self.applied_index = entry_idx;
 
                 try self.pe.index_mgr.setIndexState(s.index_id, s.state);
+                return null;
+            },
+            .register_boundary => |rb| {
+                // Validate syntax BEFORE staging to LSM so a corrupt boundary is never persisted
+                {
+                    var check_reg = model.BoundaryRegistry.init(self.allocator);
+                    defer check_reg.deinit();
+                    try check_reg.addRule(
+                        rb.pattern,
+                        rb.partition_source,
+                        rb.partition_is_literal,
+                        rb.bucket_var,
+                        rb.bucket_count,
+                    );
+                }
+                var wb = storage.WriteBatch.init(self.allocator);
+                defer wb.deinit();
+                try partition.SecurityCatalog.stageBoundary(
+                    self.allocator,
+                    &wb,
+                    rb.pattern,
+                    rb.partition_source,
+                    rb.partition_is_literal,
+                    rb.bucket_var,
+                    rb.bucket_count,
+                );
+                const next_hs = try self.log.stageAppliedIndexUpdate(&wb, entry_idx);
+                _ = try self.pe.lsm.applyWriteBatch(&wb, self.config.sync_writes);
+                self.log.commitStagedHardState(next_hs);
+                self.applied_index = entry_idx;
+
+                if (self.boundaries_mut) |breg| {
+                    try breg.addOrReplaceRule(
+                        rb.pattern,
+                        rb.partition_source,
+                        rb.partition_is_literal,
+                        rb.bucket_var,
+                        rb.bucket_count,
+                    );
+                }
+                return null;
+            },
+            .drop_index => |di| {
+                var wb = storage.WriteBatch.init(self.allocator);
+                defer wb.deinit();
+                const idx_key = try encodeIndexDefStorageKey(self.allocator, self.config.group_id, di.index_id);
+                defer self.allocator.free(idx_key);
+                try wb.delete(idx_key);
+                try self.pe.index_mgr.stageDeleteIndexDef(&wb, di.index_id);
+
+                const next_hs = try self.log.stageAppliedIndexUpdate(&wb, entry_idx);
+                _ = try self.pe.lsm.applyWriteBatch(&wb, self.config.sync_writes);
+                self.log.commitStagedHardState(next_hs);
+                self.applied_index = entry_idx;
+
+                _ = self.pe.index_mgr.removeIndex(di.index_id);
                 return null;
             },
         }
@@ -1974,7 +2350,7 @@ pub const RaftNode = struct {
 fn encodeMetaRangeBound(allocator: Allocator, group_id: []const u8, meta_prefix: []const u8) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.append(allocator, @intFromEnum(storage_codec.KeyFamily.meta));
+    try buf.append(allocator, @backingInt(storage_codec.KeyFamily.meta));
     try storage_codec.encodeBytes(&buf, allocator, group_id);
     try storage_codec.encodeBytesNoTerm(&buf, allocator, meta_prefix);
     return buf.toOwnedSlice(allocator);
@@ -1990,7 +2366,7 @@ fn encodeAclMemberStorageKey(allocator: Allocator, group_id: []const u8, org_id:
 }
 
 fn decodeAclMemberStorageKey(allocator: Allocator, key: []const u8) !struct { org_id: []u8, uid: []u8 } {
-    if (key.len == 0 or key[0] != @intFromEnum(storage_codec.KeyFamily.meta)) return error.CorruptRaftState;
+    if (key.len == 0 or key[0] != @backingInt(storage_codec.KeyFamily.meta)) return error.CorruptRaftState;
     var pos: usize = 1;
     const gid = try storage_codec.decodeBytes(key, &pos, allocator);
     allocator.free(gid);
@@ -2058,7 +2434,7 @@ fn encodeIndexStateStorageKey(allocator: Allocator, group_id: []const u8, index_
 }
 
 fn decodeIndexStateKeyId(allocator: Allocator, key: []const u8) !u32 {
-    if (key.len == 0 or key[0] != @intFromEnum(storage_codec.KeyFamily.meta)) return error.CorruptRaftState;
+    if (key.len == 0 or key[0] != @backingInt(storage_codec.KeyFamily.meta)) return error.CorruptRaftState;
     var pos: usize = 1;
     const gid = try storage_codec.decodeBytes(key, &pos, allocator);
     allocator.free(gid);
@@ -2076,13 +2452,13 @@ fn encodeIndexDefValue(allocator: Allocator, def: IndexDef) Allocator.Error![]u8
     try wire.writeU32Le(&buf, allocator, def.id);
     try wire.writeBytes(&buf, allocator, def.name);
     try wire.writeBytes(&buf, allocator, def.collection_pattern);
-    try buf.append(allocator, @intFromEnum(def.kind));
-    try buf.append(allocator, @intFromEnum(def.state));
+    try buf.append(allocator, @backingInt(def.kind));
+    try buf.append(allocator, @backingInt(def.state));
     try wire.writeU32Le(&buf, allocator, @intCast(def.max_array_index_elements));
     try wire.writeU32Le(&buf, allocator, @intCast(def.fields.len));
     for (def.fields) |f| {
         try wire.writeBytes(&buf, allocator, f.name);
-        try buf.append(allocator, @intFromEnum(f.direction));
+        try buf.append(allocator, @backingInt(f.direction));
     }
     return buf.toOwnedSlice(allocator);
 }
@@ -2140,7 +2516,7 @@ fn encodeFullMutationEnvelope(buf: *std.ArrayList(u8), allocator: Allocator, env
         }
         try wire.writeU32Le(buf, allocator, @intCast(tx.ops.len));
         for (tx.ops) |op| {
-            try buf.append(allocator, @intFromEnum(op.op));
+            try buf.append(allocator, @backingInt(op.op));
             try wire.writeBytes(buf, allocator, op.path.bytes);
             if (op.record_generation) |g| {
                 try buf.append(allocator, 1);

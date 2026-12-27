@@ -53,6 +53,14 @@ interface PendingRpc {
   timer: ReturnType<typeof setTimeout>;
 }
 
+function generateUniqueToken(): string {
+  const g = globalThis as { crypto?: { randomUUID?: () => string } };
+  if (typeof g.crypto?.randomUUID === "function") {
+    return g.crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export class ZdbClient implements ZdbTransport {
   readonly url: string;
   readonly defaultClientId: string;
@@ -67,13 +75,13 @@ export class ZdbClient implements ZdbTransport {
 
   constructor(opts: ZdbClientOptions) {
     this.url = opts.url;
-    this.defaultClientId = opts.clientId ?? `ts-${Math.random().toString(36).slice(2, 10)}`;
+    this.defaultClientId = opts.clientId ?? `ts-${generateUniqueToken().slice(0, 12)}`;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 15_000;
     this.initialToken = opts.token;
   }
 
   nextMutationId(): string {
-    return `${this.defaultClientId}-${this.nextMutSeq++}`;
+    return `${this.defaultClientId}-m${this.nextMutSeq++}-${generateUniqueToken()}`;
   }
 
   async connect(): Promise<void> {

@@ -39,6 +39,7 @@ pub const CompactionThrottler = comp_mod.CompactionThrottler;
 
 pub const LsmError = StorageError || wal_mod.WalError || sst_mod.SstableError || man_mod.ManifestError || error{
     WriteStall,
+    EnginePoisoned,
 };
 
 pub const LsmConfig = struct {
@@ -129,6 +130,7 @@ pub const LsmEngine = struct {
     mem_seed_counter: u64 = 1,
     logical_bytes_written: u64 = 0,
     sst_bytes_written: u64 = 0,
+    poisoned: bool = false,
 
     pub fn open(
         allocator: Allocator,
@@ -153,6 +155,7 @@ pub const LsmEngine = struct {
         var wal = try Wal.open(allocator, io, wal_dir, .{
             .max_segment_bytes = config.wal_segment_bytes,
             .max_frame_bytes = config.wal_max_frame_bytes,
+            .min_segment_id = manifest.wal_min_segment,
         });
         errdefer if (!transferred) wal.close();
 
@@ -265,9 +268,10 @@ pub const LsmEngine = struct {
             self.active_mem.wal_min_seg = self.wal.active_segment_id;
             return;
         }
+        try self.imm_mems.ensureUnusedCapacity(self.allocator, 1);
         const next_mem = try self.allocNewMemTable();
         self.active_mem.mem.freeze();
-        try self.imm_mems.append(self.allocator, self.active_mem);
+        self.imm_mems.appendAssumeCapacity(self.active_mem);
         self.active_mem = .{
             .mem = next_mem,
             .wal_min_seg = self.wal.active_segment_id,
@@ -384,6 +388,7 @@ pub const LsmEngine = struct {
         range_deletes: []const RangeDelete,
         sync: bool,
     ) anyerror!u64 {
+        if (self.poisoned) return error.EnginePoisoned;
         const comp_cfg = self.config.compactionConfig();
         if (comp_mod.isWriteStalled(&self.manifest, comp_cfg)) {
             if (self.config.auto_compact_on_flush) {
@@ -406,13 +411,26 @@ pub const LsmEngine = struct {
             }
         }
 
+        // Pre-reserve range tombstone array capacity BEFORE WAL append
+        if (range_deletes.len > 0) {
+            try self.active_mem.mem.range_tombstones.ensureUnusedCapacity(
+                self.active_mem.mem.arena.allocator(),
+                range_deletes.len,
+            );
+        }
+
         const payload = try wal_mod.encodeBatchPayload(self.allocator, entries, range_deletes);
         defer self.allocator.free(payload);
 
         const seq = self.next_seq;
         try self.wal.appendFrame(seq, payload, sync);
 
-        // Apply in-memory after WAL append succeeds
+        // Once the frame is durable in WAL, advance `next_seq` immediately so `seq` can NEVER be reused,
+        // and fail-stop (poison engine) if in-memory publication subsequently fails (e.g. OOM), forcing
+        // clean WAL replay on reopen instead of serving inconsistent state.
+        self.next_seq = seq + 1;
+        errdefer self.poisoned = true;
+
         for (range_deletes) |rd| {
             try self.active_mem.mem.addRangeTombstone(rd.start_key, rd.end_key, seq);
             self.logical_bytes_written += rd.start_key.len + rd.end_key.len;
@@ -424,7 +442,6 @@ pub const LsmEngine = struct {
         }
 
         self.active_mem.max_seq = seq;
-        self.next_seq = seq + 1;
         return seq;
     }
 
@@ -463,6 +480,7 @@ pub const LsmEngine = struct {
         key: []const u8,
         snapshot_seq: ?u64,
     ) LsmError!?[]u8 {
+        if (self.poisoned) return error.EnginePoisoned;
         const snap = snapshot_seq orelse (self.next_seq - 1);
         if (snap == 0) return null;
 
@@ -524,6 +542,7 @@ pub const LsmEngine = struct {
         end_key: []const u8,
         snapshot_seq: ?u64,
     ) LsmError!SnapshotIterator {
+        if (self.poisoned) return error.EnginePoisoned;
         const snap = snapshot_seq orelse (self.next_seq - 1);
 
         var mems: std.ArrayList(*const MemTable) = .empty;
@@ -602,6 +621,7 @@ pub const LsmEngine = struct {
 
     /// Flushes active and immutable MemTables to L0 SSTables and persists Manifest atomically.
     pub fn flush(self: *LsmEngine) anyerror!void {
+        if (self.poisoned) return error.EnginePoisoned;
         try self.wal.syncActive();
         try self.rotateActiveMem();
         while (self.imm_mems.items.len > 0) {
@@ -613,6 +633,7 @@ pub const LsmEngine = struct {
     }
 
     pub fn compactStep(self: *LsmEngine) anyerror!CompactionStepOutcome {
+        if (self.poisoned) return error.EnginePoisoned;
         const res = try comp_mod.runCompactionStep(
             self.allocator,
             self.io,
@@ -632,6 +653,7 @@ pub const LsmEngine = struct {
     /// Creates a consistent MVCC checkpoint (flushing active memtable to immutable SSTables)
     /// returning the serialized Manifest and list of live SSTable relative paths for backup/archive.
     pub fn createCheckpoint(self: *LsmEngine, out_allocator: Allocator) anyerror!Checkpoint {
+        if (self.poisoned) return error.EnginePoisoned;
         const snap = try self.openSnapshot();
         defer self.releaseSnapshot(snap);
 

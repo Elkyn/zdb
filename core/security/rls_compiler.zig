@@ -737,6 +737,17 @@ fn evalComparison(
     // SPEC §3.1: any comparison involving an `absent` field evaluates to `false`.
     if (lv == .absent or rv == .absent) return false;
 
+    // Ordering comparisons (<, <=, >, >=) across incomparable types (e.g. `null <= 100`,
+    // `false <= 100`) must evaluate to `false` rather than using storage typeRank ordering.
+    // Note: `int64` and `float64` share typeRank 3 and remain mutually comparable.
+    switch (op) {
+        .lt, .lte, .gt, .gte => {
+            if (lv.typeRank() != rv.typeRank()) return false;
+            if (lv == .null or lv == .boolean or lv == .array or lv == .object) return false;
+        },
+        else => {},
+    }
+
     const ord = Value.compare(lv, rv);
     return switch (op) {
         .eq => ord == .eq,

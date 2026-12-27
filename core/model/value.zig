@@ -22,11 +22,14 @@ pub const Field = struct {
     value: Value,
 };
 
+pub const max_value_depth: usize = 64;
+
 pub const ValueError = error{
     InvalidUtf8,
     InvalidPath,
     NonCanonicalObject,
     AbsentInObject,
+    MaxDepthExceeded,
     OutOfMemory,
 };
 
@@ -117,6 +120,11 @@ pub const Value = union(ValueTag) {
     /// - references are valid Paths
     /// - objects have strictly ascending unique UTF-8 keys and no `absent` values
     pub fn validate(self: Value) ValueError!void {
+        return self.validateDepth(0);
+    }
+
+    fn validateDepth(self: Value, depth: usize) ValueError!void {
+        if (depth > max_value_depth) return error.MaxDepthExceeded;
         switch (self) {
             .absent, .null, .boolean, .int64, .float64, .timestamp, .bytes => {},
             .string => |s| {
@@ -127,7 +135,7 @@ pub const Value = union(ValueTag) {
             },
             .array => |items| {
                 for (items) |item| {
-                    try item.validate();
+                    try item.validateDepth(depth + 1);
                 }
             },
             .object => |fields| {
@@ -139,7 +147,7 @@ pub const Value = union(ValueTag) {
                         if (std.mem.order(u8, pk, f.key) != .lt) return error.NonCanonicalObject;
                     }
                     prev_key = f.key;
-                    try f.value.validate();
+                    try f.value.validateDepth(depth + 1);
                 }
             },
         }

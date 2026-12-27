@@ -42,7 +42,153 @@ pub const RestoreSummary = struct {
 
 const meta_magic: [8]u8 = "ZDBBAK01".*;
 
+pub const PreparedFile = struct {
+    rel_path: []u8,
+    bytes: []u8,
+
+    pub fn deinit(self: PreparedFile, allocator: Allocator) void {
+        allocator.free(self.rel_path);
+        allocator.free(self.bytes);
+    }
+};
+
+pub const PreparedBackup = struct {
+    backup_name: []u8,
+    database_epoch: u64,
+    checkpoint_seq: u64,
+    manifest_bytes: []u8,
+    sst_files: []PreparedFile,
+    wal_files: []PreparedFile,
+
+    pub fn deinit(self: PreparedBackup, allocator: Allocator) void {
+        allocator.free(self.backup_name);
+        allocator.free(self.manifest_bytes);
+        for (self.sst_files) |f| f.deinit(allocator);
+        allocator.free(self.sst_files);
+        for (self.wal_files) |f| f.deinit(allocator);
+        allocator.free(self.wal_files);
+    }
+};
+
 pub const BackupManager = struct {
+    /// Captures a consistent MVCC checkpoint and copies local MANIFEST/SST/WAL bytes into memory.
+    /// Designed to run briefly under `engine_mutex` so network uploads can proceed lock-free.
+    pub fn prepareBackupSnapshot(
+        allocator: Allocator,
+        lsm: *LsmEngine,
+        backup_name: []const u8,
+    ) !PreparedBackup {
+        const cp = try lsm.createCheckpoint(allocator);
+        defer cp.deinit(allocator);
+
+        const name_dup = try allocator.dupe(u8, backup_name);
+        errdefer allocator.free(name_dup);
+        const man_dup = try allocator.dupe(u8, cp.manifest_bytes);
+        errdefer allocator.free(man_dup);
+
+        var sst_files: std.ArrayList(PreparedFile) = .empty;
+        errdefer {
+            for (sst_files.items) |f| f.deinit(allocator);
+            sst_files.deinit(allocator);
+        }
+        for (cp.segment_paths) |rel| {
+            const rel_dup = try allocator.dupe(u8, rel);
+            errdefer allocator.free(rel_dup);
+            const bytes = try lsm.store.readSegmentBytes(allocator, rel);
+            errdefer allocator.free(bytes);
+            try sst_files.append(allocator, .{ .rel_path = rel_dup, .bytes = bytes });
+        }
+
+        const wal_names = try lsm.io.listDir(lsm.wal.dir, allocator);
+        defer io_mod.StorageIO.freeListDir(allocator, wal_names);
+
+        var wal_files: std.ArrayList(PreparedFile) = .empty;
+        errdefer {
+            for (wal_files.items) |f| f.deinit(allocator);
+            wal_files.deinit(allocator);
+        }
+        for (wal_names) |wname| {
+            if (!std.mem.endsWith(u8, wname, ".log")) continue;
+            const rel = try std.fmt.allocPrint(allocator, "wal/{s}", .{wname});
+            errdefer allocator.free(rel);
+            const disk_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ lsm.wal.dir, wname });
+            defer allocator.free(disk_rel);
+            const wbytes = try readStorageFileAll(allocator, lsm.io, disk_rel);
+            errdefer allocator.free(wbytes);
+            try wal_files.append(allocator, .{ .rel_path = rel, .bytes = wbytes });
+        }
+
+        return .{
+            .backup_name = name_dup,
+            .database_epoch = cp.database_epoch,
+            .checkpoint_seq = cp.seq,
+            .manifest_bytes = man_dup,
+            .sst_files = try sst_files.toOwnedSlice(allocator),
+            .wal_files = try wal_files.toOwnedSlice(allocator),
+        };
+    }
+
+    /// Uploads a previously prepared backup snapshot to `client` without requiring `engine_mutex`.
+    pub fn uploadBackupSnapshot(
+        allocator: Allocator,
+        prep: *const PreparedBackup,
+        client: *const ObjectStoreClient,
+    ) !BackupSummary {
+        try client.ensureBucket();
+        var total_bytes: u64 = 0;
+
+        {
+            const man_key = try std.fmt.allocPrint(allocator, "backups/{s}/MANIFEST", .{prep.backup_name});
+            defer allocator.free(man_key);
+            try client.putObject(man_key, prep.manifest_bytes);
+            total_bytes += prep.manifest_bytes.len;
+        }
+
+        const sst_paths = try allocator.alloc([]const u8, prep.sst_files.len);
+        defer allocator.free(sst_paths);
+        for (prep.sst_files, 0..) |f, i| {
+            const obj_key = try std.fmt.allocPrint(allocator, "backups/{s}/{s}", .{ prep.backup_name, f.rel_path });
+            defer allocator.free(obj_key);
+            try client.putObject(obj_key, f.bytes);
+            total_bytes += f.bytes.len;
+            sst_paths[i] = f.rel_path;
+        }
+
+        const wal_paths = try allocator.alloc([]u8, prep.wal_files.len);
+        defer allocator.free(wal_paths);
+        for (prep.wal_files, 0..) |f, i| {
+            const obj_key = try std.fmt.allocPrint(allocator, "backups/{s}/{s}", .{ prep.backup_name, f.rel_path });
+            defer allocator.free(obj_key);
+            try client.putObject(obj_key, f.bytes);
+            total_bytes += f.bytes.len;
+            wal_paths[i] = f.rel_path;
+        }
+
+        const desc_bytes = try encodeBackupMeta(
+            allocator,
+            prep.database_epoch,
+            prep.checkpoint_seq,
+            sst_paths,
+            wal_paths,
+        );
+        defer allocator.free(desc_bytes);
+        {
+            const meta_key = try std.fmt.allocPrint(allocator, "backups/{s}/backup_meta.bin", .{prep.backup_name});
+            defer allocator.free(meta_key);
+            try client.putObject(meta_key, desc_bytes);
+            total_bytes += desc_bytes.len;
+        }
+
+        return .{
+            .backup_name = try allocator.dupe(u8, prep.backup_name),
+            .database_epoch = prep.database_epoch,
+            .checkpoint_seq = prep.checkpoint_seq,
+            .sst_count = prep.sst_files.len,
+            .wal_count = prep.wal_files.len,
+            .total_bytes_uploaded = total_bytes,
+        };
+    }
+
     /// Creates a consistent MVCC checkpoint (flushing active memtable to immutable SSTables)
     /// and uploads `MANIFEST`, `SegmentStore` SSTables, and `WAL` segments to `client`
     /// under `backups/{backup_name}/`.
@@ -52,81 +198,9 @@ pub const BackupManager = struct {
         client: *const ObjectStoreClient,
         backup_name: []const u8,
     ) !BackupSummary {
-        try client.ensureBucket();
-
-        const cp = try lsm.createCheckpoint(allocator);
-        defer cp.deinit(allocator);
-
-        var total_bytes: u64 = 0;
-
-        // 1. Upload MANIFEST
-        {
-            const man_key = try std.fmt.allocPrint(allocator, "backups/{s}/MANIFEST", .{backup_name});
-            defer allocator.free(man_key);
-            try client.putObject(man_key, cp.manifest_bytes);
-            total_bytes += cp.manifest_bytes.len;
-        }
-
-        // 2. Upload all live SegmentStore SSTables
-        for (cp.segment_paths) |rel| {
-            const bytes = try lsm.store.readSegmentBytes(allocator, rel);
-            defer allocator.free(bytes);
-            const obj_key = try std.fmt.allocPrint(allocator, "backups/{s}/{s}", .{ backup_name, rel });
-            defer allocator.free(obj_key);
-            try client.putObject(obj_key, bytes);
-            total_bytes += bytes.len;
-        }
-
-        // 3. Upload active WAL segment files
-        const wal_names = try lsm.io.listDir(lsm.wal.dir, allocator);
-        defer io_mod.StorageIO.freeListDir(allocator, wal_names);
-
-        var wal_rel_paths: std.ArrayList([]u8) = .empty;
-        defer {
-            for (wal_rel_paths.items) |p| allocator.free(p);
-            wal_rel_paths.deinit(allocator);
-        }
-
-        for (wal_names) |wname| {
-            if (!std.mem.endsWith(u8, wname, ".wal")) continue;
-            const rel = try std.fmt.allocPrint(allocator, "wal/{s}", .{wname});
-            errdefer allocator.free(rel);
-            const disk_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ lsm.wal.dir, wname });
-            defer allocator.free(disk_rel);
-            const wbytes = try readStorageFileAll(allocator, lsm.io, disk_rel);
-            defer allocator.free(wbytes);
-
-            const obj_key = try std.fmt.allocPrint(allocator, "backups/{s}/{s}", .{ backup_name, rel });
-            defer allocator.free(obj_key);
-            try client.putObject(obj_key, wbytes);
-            total_bytes += wbytes.len;
-            try wal_rel_paths.append(allocator, rel);
-        }
-
-        // 4. Upload checkpoint descriptor `backup_meta.bin`
-        const desc_bytes = try encodeBackupMeta(
-            allocator,
-            cp.database_epoch,
-            cp.seq,
-            cp.segment_paths,
-            wal_rel_paths.items,
-        );
-        defer allocator.free(desc_bytes);
-        {
-            const meta_key = try std.fmt.allocPrint(allocator, "backups/{s}/backup_meta.bin", .{backup_name});
-            defer allocator.free(meta_key);
-            try client.putObject(meta_key, desc_bytes);
-            total_bytes += desc_bytes.len;
-        }
-
-        return .{
-            .backup_name = try allocator.dupe(u8, backup_name),
-            .database_epoch = cp.database_epoch,
-            .checkpoint_seq = cp.seq,
-            .sst_count = cp.segment_paths.len,
-            .wal_count = wal_rel_paths.items.len,
-            .total_bytes_uploaded = total_bytes,
-        };
+        const prep = try prepareBackupSnapshot(allocator, lsm, backup_name);
+        defer prep.deinit(allocator);
+        return uploadBackupSnapshot(allocator, &prep, client);
     }
 
     /// Downloads a backup from `client` into `target_data_dir`, verifies and opens `LsmEngine`,
@@ -255,8 +329,8 @@ fn collectKnownPartitions(allocator: Allocator, lsm: *const LsmEngine) ![]const 
     }
 
     const families = [_]u8{
-        @intFromEnum(storage_codec.KeyFamily.record),
-        @intFromEnum(storage_codec.KeyFamily.meta),
+        @backingInt(storage_codec.KeyFamily.record),
+        @backingInt(storage_codec.KeyFamily.meta),
     };
     for (families) |fam| {
         const start = [1]u8{fam};

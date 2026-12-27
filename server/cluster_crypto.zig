@@ -10,9 +10,12 @@ const handshake_magic = "ZENC".*;
 const handshake_msg_len: usize = 4 + 32 + 16 + 32; // magic + X25519 pub + nonce + HMAC-SHA256
 const tag_len: usize = ChaCha20Poly1305.tag_length; // 16
 
+pub const min_cluster_secret_len: usize = 32;
+
 pub const ClusterCryptoError = error{
     InvalidMagic,
     ClusterAuthFailed,
+    InsecureClusterSecret,
     KeyExchangeFailed,
     FrameTooLarge,
     NonceOverflow,
@@ -22,6 +25,24 @@ pub const ClusterCryptoError = error{
     InputOutput,
     OutOfMemory,
 };
+
+/// Returns true iff `listen` binds strictly to a loopback interface (`127.0.0.1`, `localhost`, `::1`, `[::1]`).
+pub fn isLoopbackListen(listen: []const u8) bool {
+    const trimmed = std.mem.trim(u8, listen, " \t\r\n");
+    if (trimmed.len == 0) return true;
+    if (std.mem.startsWith(u8, trimmed, "127.")) return true;
+    if (std.mem.startsWith(u8, trimmed, "localhost:") or std.mem.eql(u8, trimmed, "localhost")) return true;
+    if (std.mem.startsWith(u8, trimmed, "[::1]:") or std.mem.eql(u8, trimmed, "[::1]") or std.mem.eql(u8, trimmed, "::1")) return true;
+    return false;
+}
+
+/// Refuses to expose Core RPC or Raft listeners on non-loopback interfaces without a
+/// `cluster_secret` of at least `min_cluster_secret_len` (32) bytes.
+pub fn validateClusterSecretForAddress(listen: []const u8, secret: []const u8) error{InsecureClusterSecret}!void {
+    if (!isLoopbackListen(listen) and secret.len < min_cluster_secret_len) {
+        return error.InsecureClusterSecret;
+    }
+}
 
 /// Forward-secret, mutually-authenticated AEAD channel (`ZDB-ENC1`) for inter-node
 /// Raft (Core↔Core) and internal RPC (Gateway↔Core) traffic when `--cluster-secret` is set.
@@ -43,6 +64,14 @@ pub const SecureChannel = struct {
         return .{ .enabled = false };
     }
 
+    pub fn deinit(self: *SecureChannel) void {
+        std.crypto.secureZero(u8, &self.tx_key);
+        std.crypto.secureZero(u8, &self.rx_key);
+        self.enabled = false;
+        self.tx_nonce = 0;
+        self.rx_nonce = 0;
+    }
+
     pub fn handshakeInitiator(
         stream: std.Io.net.Stream,
         io: std.Io,
@@ -50,7 +79,8 @@ pub const SecureChannel = struct {
     ) anyerror!SecureChannel {
         if (secret.len == 0) return plaintext();
 
-        const kp = X25519.KeyPair.generate(io);
+        var kp = X25519.KeyPair.generate(io);
+        defer std.crypto.secureZero(u8, &kp.secret_key);
         var nonce_i: [16]u8 = undefined;
         io.random(&nonce_i);
 
@@ -94,7 +124,8 @@ pub const SecureChannel = struct {
             return error.ClusterAuthFailed;
         }
 
-        const shared = X25519.scalarmult(kp.secret_key, pub_r) catch return error.KeyExchangeFailed;
+        var shared = X25519.scalarmult(kp.secret_key, pub_r) catch return error.KeyExchangeFailed;
+        defer std.crypto.secureZero(u8, &shared);
         const keys = deriveDirectionalKeys(secret, &nonce_i, &nonce_r, &shared);
 
         return .{
@@ -159,7 +190,8 @@ pub const SecureChannel = struct {
         }
         const active_secret = matched_secret orelse return error.ClusterAuthFailed;
 
-        const kp = X25519.KeyPair.generate(io);
+        var kp = X25519.KeyPair.generate(io);
+        defer std.crypto.secureZero(u8, &kp.secret_key);
         var nonce_r: [16]u8 = undefined;
         io.random(&nonce_r);
 
@@ -182,7 +214,8 @@ pub const SecureChannel = struct {
 
         try writeAllStream(stream, io, &hello_r);
 
-        const shared = X25519.scalarmult(kp.secret_key, pub_i) catch return error.KeyExchangeFailed;
+        var shared = X25519.scalarmult(kp.secret_key, pub_i) catch return error.KeyExchangeFailed;
+        defer std.crypto.secureZero(u8, &shared);
         const keys = deriveDirectionalKeys(active_secret, &nonce_i, &nonce_r, &shared);
 
         return .{
@@ -273,9 +306,11 @@ fn deriveDirectionalKeys(
     salt_hash.update(nonce_i);
     salt_hash.update(nonce_r);
     var salt: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &salt);
     salt_hash.final(&salt);
 
-    const prk = HkdfSha256.extract(&salt, shared);
+    var prk = HkdfSha256.extract(&salt, shared);
+    defer std.crypto.secureZero(u8, &prk);
     var i2r: [32]u8 = undefined;
     var r2i: [32]u8 = undefined;
     HkdfSha256.expand(&i2r, "zdb-enc1-i2r", prk);

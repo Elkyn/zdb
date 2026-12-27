@@ -609,7 +609,7 @@ function renderSidebarCollections() {
     if (c !== "/" && !seen.has(c)) { seen.add(c); cols.push({ col: c, pat: b.pattern }); }
   }
   document.getElementById("sidebarCollections").innerHTML = cols.map(({ col, pat }) => `
-    <div class="col-shortcut ${cur === col ? "active" : ""}" title="${escapeHtml(pat)}" onclick="pickCollection('${escapeHtml(col)}','${escapeHtml(pat)}')">
+    <div class="col-shortcut ${cur === col ? "active" : ""}" title="${escapeHtml(pat)}" data-pick-col="${escapeHtml(col)}" data-pick-pat="${escapeHtml(pat)}">
       <span style="opacity:.6">▸</span> ${escapeHtml(col)}
     </div>
   `).join("");
@@ -633,7 +633,7 @@ function renderSchemaCards() {
           partition: <strong>${escapeHtml(b.partition_source)}</strong>${b.bucket_count ? ` · ${b.bucket_count} buckets` : ""}
         </div>
       </div>
-      <button class="btn btn-ghost btn-sm" onclick="pickCollection('${escapeHtml(patternToDefaultCollection(b.pattern))}','${escapeHtml(b.pattern)}')">Browse →</button>
+      <button class="btn btn-ghost btn-sm" data-pick-col="${escapeHtml(patternToDefaultCollection(b.pattern))}" data-pick-pat="${escapeHtml(b.pattern)}">Browse →</button>
     </div>
   `).join("") || '<div class="empty-state">No boundaries</div>';
 
@@ -720,7 +720,7 @@ function renderDocTable() {
   for (const it of rows) {
     const id = it.path.split("/").pop();
     const sel = it.path === state.selectedPath ? "selected" : "";
-    html += `<tr class="doc-row ${sel}" onclick="selectDocByPath('${escapeHtml(it.path)}')">
+    html += `<tr class="doc-row ${sel}" data-doc-path="${escapeHtml(it.path)}">
       <td><div class="doc-id">${escapeHtml(id)}</div></td>
       <td><div class="doc-preview">${escapeHtml(JSON.stringify(it.value))}</div></td>
       <td style="text-align:right;font-family:var(--mono);color:var(--dim)">#${it.revision}</td>
@@ -915,6 +915,18 @@ function renderSparkline() {
     <polyline points="${coords.join(" ")}" fill="none" stroke="#22d3ee" stroke-width="2" stroke-linejoin="round" />
   `;
 }
+
+document.addEventListener("click", (e) => {
+  const docRow = e.target.closest("[data-doc-path]");
+  if (docRow) {
+    selectDocByPath(docRow.getAttribute("data-doc-path"));
+    return;
+  }
+  const pickEl = e.target.closest("[data-pick-col]");
+  if (pickEl) {
+    pickCollection(pickEl.getAttribute("data-pick-col"), pickEl.getAttribute("data-pick-pat") || "");
+  }
+});
 
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {

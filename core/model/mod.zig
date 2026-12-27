@@ -16,6 +16,7 @@ pub const Value = value.Value;
 pub const ValueTag = value.ValueTag;
 pub const Field = value.Field;
 pub const ValueError = value.ValueError;
+pub const max_value_depth = value.max_value_depth;
 pub const buildCanonicalObject = value.buildCanonicalObject;
 
 pub const ErrorCode = record.ErrorCode;

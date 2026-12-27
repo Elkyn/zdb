@@ -23,11 +23,33 @@ const CoreRpcClient = core_rpc.CoreRpcClient;
 const max_http_header_bytes: usize = 32 * 1024;
 const max_http_body_bytes: usize = 4 * 1024 * 1024;
 const max_ws_frame_bytes: usize = 8 * 1024 * 1024;
+const http_read_timeout_ms: u32 = 15_000;
 
 pub const GatewayQuotaConfig = struct {
     max_ws_connections: usize = 10_000,
     max_subs_per_conn: usize = 256,
     max_pending_bytes_per_conn: usize = 1024 * 1024,
+};
+
+pub const CoreSubKey = struct {
+    endpoint_hash: u64,
+    sub_id: u64,
+};
+
+pub fn hashCoreEndpoint(endpoint: []const u8) u64 {
+    return std.hash.Wyhash.hash(0x5A44425F53554201, endpoint);
+}
+
+pub const GwSubEntry = struct {
+    endpoint: []u8,
+    endpoint_hash: u64,
+    core_sub_id: u64,
+    gw_sub_id: u64,
+};
+
+pub const SubRoute = struct {
+    conn: *GwWsConn,
+    gw_sub_id: u64,
 };
 
 pub const GwWsConn = struct {
@@ -36,8 +58,9 @@ pub const GwWsConn = struct {
     io: std.Io,
     write_mutex: std.Io.Mutex = .init,
     sub_mutex: std.Io.Mutex = .init,
-    sub_ids: std.ArrayList(u64) = .empty,
+    sub_ids: std.ArrayList(GwSubEntry) = .empty,
     auth: ?AuthContext = null,
+    auth_exp_sec: ?i64 = null,
 
     outbound_mutex: std.Io.Mutex = .init,
     outbound_cond: std.Io.Condition = .init,
@@ -69,6 +92,7 @@ pub const GwWsConn = struct {
     fn deinit(self: *GwWsConn, allocator: Allocator) void {
         for (self.outbound_queue.items) |item| allocator.free(item);
         self.outbound_queue.deinit(allocator);
+        for (self.sub_ids.items) |s| allocator.free(s.endpoint);
         self.sub_ids.deinit(allocator);
         if (self.auth) |a| a.deinit(allocator);
     }
@@ -79,10 +103,28 @@ pub const GwWsConn = struct {
         return self.sub_ids.items.len;
     }
 
-    fn addSubId(self: *GwWsConn, allocator: Allocator, sub_id: u64) Allocator.Error!void {
+    fn addSubId(self: *GwWsConn, allocator: Allocator, endpoint: []const u8, core_sub_id: u64, gw_sub_id: u64) Allocator.Error!void {
+        const ep_dup = try allocator.dupe(u8, endpoint);
+        errdefer allocator.free(ep_dup);
         self.sub_mutex.lockUncancelable(self.io);
         defer self.sub_mutex.unlock(self.io);
-        try self.sub_ids.append(allocator, sub_id);
+        try self.sub_ids.append(allocator, .{
+            .endpoint = ep_dup,
+            .endpoint_hash = hashCoreEndpoint(endpoint),
+            .core_sub_id = core_sub_id,
+            .gw_sub_id = gw_sub_id,
+        });
+    }
+
+    fn popSubByGwId(self: *GwWsConn, gw_sub_id: u64) ?GwSubEntry {
+        self.sub_mutex.lockUncancelable(self.io);
+        defer self.sub_mutex.unlock(self.io);
+        for (self.sub_ids.items, 0..) |s, idx| {
+            if (s.gw_sub_id == gw_sub_id) {
+                return self.sub_ids.swapRemove(idx);
+            }
+        }
+        return null;
     }
 
     fn sendWsBinary(self: *GwWsConn, payload: []const u8) !void {
@@ -140,8 +182,9 @@ pub const GatewayServer = struct {
 
     conns_mutex: std.Io.Mutex = .init,
     ws_conns: std.ArrayList(*GwWsConn) = .empty,
-    sub_to_conn: std.AutoHashMapUnmanaged(u64, *GwWsConn) = .empty,
+    sub_to_conn: std.AutoHashMapUnmanaged(CoreSubKey, SubRoute) = .empty,
     next_conn_id: std.atomic.Value(u64) = .init(1),
+    next_gw_sub_id: std.atomic.Value(u64) = .init(1),
 
     threads_mutex: std.Io.Mutex = .init,
     conn_threads: std.ArrayList(*WorkerSlot) = .empty,
@@ -437,13 +480,27 @@ pub const GatewayServer = struct {
         return c;
     }
 
-    fn onCoreDisconnect(ptr: *anyopaque, _: []const u8) void {
+    fn acquireClientByEndpoint(self: *GatewayServer, endpoint: []const u8) ?*CoreRpcClient {
+        self.clients_mutex.lockUncancelable(self.io);
+        defer self.clients_mutex.unlock(self.io);
+        for (self.core_clients.items) |c| {
+            if (std.mem.eql(u8, c.endpoint, endpoint) and c.isAlive()) {
+                c.retain();
+                return c;
+            }
+        }
+        return null;
+    }
+
+    fn onCoreDisconnect(ptr: *anyopaque, endpoint: []const u8) void {
         const self: *GatewayServer = @ptrCast(@alignCast(ptr));
         if (self.stop_requested.load(.acquire)) return;
 
-        // Collect all active subscriptions and notify affected WS clients to resync cleanly
+        const ep_hash = hashCoreEndpoint(endpoint);
+        // Collect subscriptions belonging ONLY to the disconnected Core endpoint
         const StaleSub = struct {
-            sub_id: u64,
+            key: CoreSubKey,
+            gw_sub_id: u64,
             conn: *GwWsConn,
         };
         var stale: std.ArrayList(StaleSub) = .empty;
@@ -455,36 +512,43 @@ pub const GatewayServer = struct {
         self.conns_mutex.lockUncancelable(self.io);
         var it = self.sub_to_conn.iterator();
         while (it.next()) |entry| {
-            if (entry.value_ptr.*.tryRetain()) {
+            if (entry.key_ptr.endpoint_hash != ep_hash) continue;
+            const route = entry.value_ptr.*;
+            if (route.conn.tryRetain()) {
                 stale.append(self.allocator, .{
-                    .sub_id = entry.key_ptr.*,
-                    .conn = entry.value_ptr.*,
+                    .key = entry.key_ptr.*,
+                    .gw_sub_id = route.gw_sub_id,
+                    .conn = route.conn,
                 }) catch {
-                    entry.value_ptr.*.release(self.allocator);
+                    route.conn.release(self.allocator);
                 };
             }
         }
-        self.sub_to_conn.clearRetainingCapacity();
+        for (stale.items) |s| {
+            _ = self.sub_to_conn.remove(s.key);
+        }
         const ws_cnt = self.ws_conns.items.len;
+        const rem_subs = self.sub_to_conn.count();
         self.conns_mutex.unlock(self.io);
-        self.metrics.setConnectionCounts(self.io, ws_cnt, 0);
+        self.metrics.setConnectionCounts(self.io, ws_cnt, rem_subs);
 
         for (stale.items) |s| {
             s.conn.sub_mutex.lockUncancelable(self.io);
-            for (s.conn.sub_ids.items, 0..) |sid, idx| {
-                if (sid == s.sub_id) {
-                    _ = s.conn.sub_ids.swapRemove(idx);
+            for (s.conn.sub_ids.items, 0..) |sub_entry, idx| {
+                if (sub_entry.endpoint_hash == s.key.endpoint_hash and sub_entry.core_sub_id == s.key.sub_id) {
+                    const removed = s.conn.sub_ids.swapRemove(idx);
+                    self.allocator.free(removed.endpoint);
                     break;
                 }
             }
             s.conn.sub_mutex.unlock(self.io);
 
-            // Push SUBSCRIBE_RESYNC (partition_moved) so client re-subscribes seamlessly
+            // Push SUBSCRIBE_RESYNC (partition_moved) using client-visible `gw_sub_id`
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(self.allocator);
-            if (wire.writeU64Le(&out, self.allocator, s.sub_id)) |_| {
-                if (wire.writeU16Le(&out, self.allocator, @intFromEnum(model.ErrorCode.force_resync))) |_| {
-                    if (out.append(self.allocator, @intFromEnum(wire.SubscribeResyncReason.partition_moved))) |_| {
+            if (wire.writeU64Le(&out, self.allocator, s.gw_sub_id)) |_| {
+                if (wire.writeU16Le(&out, self.allocator, @backingInt(model.ErrorCode.force_resync))) |_| {
+                    if (out.append(self.allocator, @backingInt(wire.SubscribeResyncReason.partition_moved))) |_| {
                         if (wire.writeBytes(&out, self.allocator, "core connection reset; resync required")) |_| {
                             if (wire.encodeFrame(self.allocator, .subscribe_resync, 0, 0, out.items)) |resync_frame| {
                                 s.conn.outbound_mutex.lockUncancelable(self.io);
@@ -544,6 +608,14 @@ pub const GatewayServer = struct {
             if ((fds[0].revents & std.posix.POLL.IN) == 0) continue;
 
             const stream = self.net_server.accept(self.io) catch continue;
+            self.threads_mutex.lockUncancelable(self.io);
+            const active_threads = self.conn_threads.items.len;
+            self.threads_mutex.unlock(self.io);
+            const max_threads = @max(self.quotas.max_ws_connections, 256);
+            if (active_threads >= max_threads) {
+                stream.close(self.io);
+                continue;
+            }
             const slot = self.allocator.create(WorkerSlot) catch {
                 stream.close(self.io);
                 continue;
@@ -592,14 +664,20 @@ pub const GatewayServer = struct {
         self.allocator.destroy(self);
     }
 
-    fn onCorePushDelta(ptr: *anyopaque, sub_id: u64, frame_bytes: []const u8) void {
+    fn onCorePushDelta(ptr: *anyopaque, endpoint: []const u8, sub_id: u64, frame_bytes: []const u8) void {
         const self: *GatewayServer = @ptrCast(@alignCast(ptr));
+        const key = CoreSubKey{
+            .endpoint_hash = hashCoreEndpoint(endpoint),
+            .sub_id = sub_id,
+        };
 
         self.conns_mutex.lockUncancelable(self.io);
-        const conn = self.sub_to_conn.get(sub_id) orelse {
+        const route = self.sub_to_conn.get(key) orelse {
             self.conns_mutex.unlock(self.io);
             return;
         };
+        const conn = route.conn;
+        const gw_sub_id = route.gw_sub_id;
         if (!conn.tryRetain()) {
             self.conns_mutex.unlock(self.io);
             return;
@@ -632,9 +710,9 @@ pub const GatewayServer = struct {
                 conn.resync_sent = true;
                 var out: std.ArrayList(u8) = .empty;
                 defer out.deinit(self.allocator);
-                if (wire.writeU64Le(&out, self.allocator, sub_id)) |_| {
-                    if (wire.writeU16Le(&out, self.allocator, @intFromEnum(model.ErrorCode.force_resync))) |_| {
-                        if (out.append(self.allocator, @intFromEnum(wire.SubscribeResyncReason.backpressure))) |_| {
+                if (wire.writeU64Le(&out, self.allocator, gw_sub_id)) |_| {
+                    if (wire.writeU16Le(&out, self.allocator, @backingInt(model.ErrorCode.force_resync))) |_| {
+                        if (out.append(self.allocator, @backingInt(wire.SubscribeResyncReason.backpressure))) |_| {
                             if (wire.writeBytes(&out, self.allocator, "gateway max_pending_bytes exceeded")) |_| {
                                 if (wire.encodeFrame(self.allocator, .subscribe_resync, 0, 0, out.items)) |resync_frame| {
                                     conn.outbound_queue.append(self.allocator, resync_frame) catch {
@@ -659,6 +737,10 @@ pub const GatewayServer = struct {
             conn.outbound_mutex.unlock(self.io);
             return;
         };
+        // Translate Core-local `sub_id` in SUBSCRIBE_DELTA payload header to Gateway-unique `gw_sub_id`
+        if (copy.len >= wire.header_size + 8) {
+            std.mem.writeInt(u64, copy[wire.header_size..][0..8], gw_sub_id, .little);
+        }
         conn.outbound_queue.append(self.allocator, copy) catch {
             self.allocator.free(copy);
             conn.outbound_mutex.unlock(self.io);
@@ -735,8 +817,13 @@ pub const GatewayServer = struct {
         var read_tmp: [4096]u8 = undefined;
         var header_end: ?usize = null;
 
+        const http_deadline_ns: i64 = self.clock.clock().nowNs() + @as(i64, http_read_timeout_ms) * std.time.ns_per_ms;
         while (header_end == null) {
             if (self.stop_requested.load(.acquire)) return;
+            if (self.clock.clock().nowNs() >= http_deadline_ns) {
+                writeHttpResp(stream, self.io, 408, "text/plain", "Request Timeout") catch {};
+                return;
+            }
             var fds = [_]std.posix.pollfd{.{
                 .fd = stream.socket.handle,
                 .events = std.posix.POLL.IN,
@@ -797,7 +884,20 @@ pub const GatewayServer = struct {
             writeHttpResp(stream, self.io, 413, "text/plain", "Payload Too Large") catch {};
             return;
         }
+        const body_deadline_ns: i64 = self.clock.clock().nowNs() + @as(i64, http_read_timeout_ms) * std.time.ns_per_ms;
         while (raw_buf.items.len < hdr_end + req.content_length) {
+            if (self.stop_requested.load(.acquire)) return;
+            if (self.clock.clock().nowNs() >= body_deadline_ns) {
+                writeHttpResp(stream, self.io, 408, "text/plain", "Request Timeout") catch {};
+                return;
+            }
+            var bfds = [_]std.posix.pollfd{.{
+                .fd = stream.socket.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const bready = std.posix.poll(&bfds, 50) catch return;
+            if (bready == 0) continue;
             var iov = [_][]u8{&read_tmp};
             const n = stream.read(self.io, &iov) catch return;
             if (n == 0) break;
@@ -918,7 +1018,7 @@ pub const GatewayServer = struct {
                 writeHttpResp(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"authentication required\"}") catch {};
                 return;
             }
-            const res = self.handleGatewayAdminSecurity(allocator, http_auth, @intFromEnum(act), body) catch {
+            const res = self.handleGatewayAdminSecurity(allocator, http_auth, @backingInt(act), body) catch {
                 writeHttpResp(stream, self.io, 503, "application/json", "{\"error\":\"core_rpc_failed\"}") catch {};
                 return;
             };
@@ -971,21 +1071,27 @@ pub const GatewayServer = struct {
 
             if (writer_thread) |wt| wt.join();
 
-            // Copy subscription IDs out under conn.sub_mutex so we never hold a lock during Core RPCs
+            // Copy subscription entries out under conn.sub_mutex so we never hold a lock during Core RPCs
             conn.sub_mutex.lockUncancelable(self.io);
-            const owned_sids = conn.sub_ids.toOwnedSlice(allocator) catch &.{};
+            const owned_subs = conn.sub_ids.toOwnedSlice(allocator) catch &.{};
             conn.sub_mutex.unlock(self.io);
-            defer if (owned_sids.len > 0) allocator.free(owned_sids);
+            defer {
+                for (owned_subs) |se| allocator.free(se.endpoint);
+                if (owned_subs.len > 0) allocator.free(owned_subs);
+            }
 
-            for (owned_sids) |sid| {
+            for (owned_subs) |se| {
                 self.conns_mutex.lockUncancelable(self.io);
-                _ = self.sub_to_conn.remove(sid);
+                _ = self.sub_to_conn.remove(.{
+                    .endpoint_hash = se.endpoint_hash,
+                    .sub_id = se.core_sub_id,
+                });
                 self.conns_mutex.unlock(self.io);
 
-                if (self.acquireClient()) |client| {
+                if (self.acquireClientByEndpoint(se.endpoint)) |client| {
                     defer client.release();
                     var payload: [8]u8 = undefined;
-                    std.mem.writeInt(u64, &payload, sid, .little);
+                    std.mem.writeInt(u64, &payload, se.core_sub_id, .little);
                     if (wire.encodeFrame(allocator, .unsubscribe_req, 0, 0, &payload)) |f| {
                         defer allocator.free(f);
                         if (client.callWireFrame(allocator, conn.auth, f)) |r| {
@@ -994,7 +1100,7 @@ pub const GatewayServer = struct {
                             self.evictClient(client);
                         }
                     } else |_| {}
-                } else |_| {}
+                }
             }
 
             self.conns_mutex.lockUncancelable(self.io);
@@ -1052,6 +1158,16 @@ pub const GatewayServer = struct {
                     0xA => {},
                     0x1, 0x2, 0x0 => {
                         if (parsed.fin and frag_buf.items.len == 0) {
+                            if (conn.auth != null) {
+                                if (conn.auth_exp_sec) |exp_sec| {
+                                    const now_sec = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
+                                    if (now_sec > exp_sec + 30) {
+                                        if (conn.auth) |old| old.deinit(allocator);
+                                        conn.auth = null;
+                                        conn.auth_exp_sec = null;
+                                    }
+                                }
+                            }
                             const resp = self.handleGatewayWireFrame(allocator, msg_payload, conn, null) catch return;
                             defer allocator.free(resp);
                             conn.sendWsBinary(resp) catch return;
@@ -1062,6 +1178,16 @@ pub const GatewayServer = struct {
                                 return;
                             }
                             if (parsed.fin) {
+                                if (conn.auth != null) {
+                                    if (conn.auth_exp_sec) |exp_sec| {
+                                        const now_sec = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
+                                        if (now_sec > exp_sec + 30) {
+                                            if (conn.auth) |old| old.deinit(allocator);
+                                            conn.auth = null;
+                                            conn.auth_exp_sec = null;
+                                        }
+                                    }
+                                }
                                 const resp = self.handleGatewayWireFrame(allocator, frag_buf.items, conn, null) catch return;
                                 defer allocator.free(resp);
                                 frag_buf.clearRetainingCapacity();
@@ -1132,13 +1258,11 @@ pub const GatewayServer = struct {
         // 3. Enforce authentication & admin authorization
         const auth: ?AuthContext = if (ws_conn) |c|
             c.auth
-        else if (http_auth) |a|
-            a
-        else if (self.config.allow_anonymous_dev)
-            null
-        else {
+        else
+            http_auth;
+        if (auth == null and !self.config.allow_anonymous_dev) {
             return http_ws.encodeErrorFrame(allocator, hdr.request_id, .permission_denied, "authentication required", "");
-        };
+        }
 
         if (hdr.msg_type == .admin_index_req or hdr.msg_type == .admin_backup_req) {
             if (!core_rpc.isAdminAuth(auth, self.config.allow_anonymous_dev)) {
@@ -1156,6 +1280,44 @@ pub const GatewayServer = struct {
             }
         }
 
+        if (hdr.msg_type == .unsubscribe_req and ws_conn != null and payload.len >= 8) {
+            const unsub_gw_id = std.mem.readInt(u64, payload[0..8], .little);
+            const conn = ws_conn.?;
+            if (conn.popSubByGwId(unsub_gw_id)) |se| {
+                defer allocator.free(se.endpoint);
+                self.conns_mutex.lockUncancelable(self.io);
+                _ = self.sub_to_conn.remove(.{
+                    .endpoint_hash = se.endpoint_hash,
+                    .sub_id = se.core_sub_id,
+                });
+                const ws_cnt = self.ws_conns.items.len;
+                const sub_cnt = self.sub_to_conn.count();
+                self.conns_mutex.unlock(self.io);
+                self.metrics.setConnectionCounts(self.io, ws_cnt, sub_cnt);
+
+                if (self.acquireClientByEndpoint(se.endpoint)) |client| {
+                    defer client.release();
+                    var core_unsub_payload: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &core_unsub_payload, se.core_sub_id, .little);
+                    if (wire.encodeFrame(allocator, .unsubscribe_req, 0, hdr.request_id, &core_unsub_payload)) |core_frame| {
+                        defer allocator.free(core_frame);
+                        if (client.callWireFrame(allocator, auth, core_frame)) |rf| {
+                            // Rewrite response payload's sub_id back to client-visible `unsub_gw_id`
+                            if (rf.len >= wire.header_size + 8) {
+                                std.mem.writeInt(u64, rf[wire.header_size..][0..8], unsub_gw_id, .little);
+                            }
+                            return rf;
+                        } else |_| {
+                            self.evictClient(client);
+                        }
+                    } else |_| {}
+                }
+            }
+            var out_unsub: [8]u8 = undefined;
+            std.mem.writeInt(u64, &out_unsub, unsub_gw_id, .little);
+            return wire.encodeFrame(allocator, .pong, 0, hdr.request_id, &out_unsub);
+        }
+
         // 5. Forward over TCP to Core endpoint via CoreRpcClient with automatic reconnect,
         //    leader stickiness, AND transparent Raft leader failover (including riding out brief elections).
         const start_ns = self.clock.clock().nowNs();
@@ -1169,6 +1331,8 @@ pub const GatewayServer = struct {
         const max_rounds: usize = if (ep_count > 1) 40 else 2;
 
         var resp_frame_opt: ?[]u8 = null;
+        var resp_endpoint: ?[]u8 = null;
+        defer if (resp_endpoint) |ep| allocator.free(ep);
         var last_not_leader_frame: ?[]u8 = null;
         defer if (last_not_leader_frame) |f| allocator.free(f);
 
@@ -1205,6 +1369,7 @@ pub const GatewayServer = struct {
                     if (is_leader_op) {
                         self.setRouteLeader(route_hash, client.endpoint);
                     }
+                    resp_endpoint = allocator.dupe(u8, client.endpoint) catch null;
                     client.release();
                     resp_frame_opt = rf;
                     break :outer;
@@ -1242,11 +1407,20 @@ pub const GatewayServer = struct {
                 self.metrics.recordQuery(self.io, 1, 1);
             } else if (rhdr.msg_type == .subscribe_ack and ws_conn != null) {
                 if (resp_frame.len >= wire.header_size + 8) {
-                    const sub_id = std.mem.readInt(u64, resp_frame[wire.header_size..][0..8], .little);
+                    const core_sub_id = std.mem.readInt(u64, resp_frame[wire.header_size..][0..8], .little);
+                    const gw_sub_id = self.next_gw_sub_id.fetchAdd(1, .monotonic);
+                    std.mem.writeInt(u64, resp_frame[wire.header_size..][0..8], gw_sub_id, .little);
+                    const ep = resp_endpoint orelse "";
                     const conn = ws_conn.?;
-                    conn.addSubId(allocator, sub_id) catch {};
+                    conn.addSubId(allocator, ep, core_sub_id, gw_sub_id) catch {};
                     self.conns_mutex.lockUncancelable(self.io);
-                    self.sub_to_conn.put(allocator, sub_id, conn) catch {};
+                    self.sub_to_conn.put(allocator, .{
+                        .endpoint_hash = hashCoreEndpoint(ep),
+                        .sub_id = core_sub_id,
+                    }, .{
+                        .conn = conn,
+                        .gw_sub_id = gw_sub_id,
+                    }) catch {};
                     const ws_cnt = self.ws_conns.items.len;
                     const sub_cnt = self.sub_to_conn.count();
                     self.conns_mutex.unlock(self.io);
@@ -1351,10 +1525,13 @@ pub const GatewayServer = struct {
         defer allocator.free(subject_dup);
 
         if (ws_conn) |conn| {
+            const exp_val = auth_ctx.claims.getField("exp");
+            const exp_sec: ?i64 = if (exp_val == .int64) exp_val.int64 else null;
             const cloned = try auth_ctx.clone(allocator);
             auth_ctx.deinit(allocator);
             if (conn.auth) |old| old.deinit(allocator);
             conn.auth = cloned;
+            conn.auth_exp_sec = exp_sec;
         } else {
             auth_ctx.deinit(allocator);
         }
@@ -1436,7 +1613,7 @@ fn isNotLeaderErrorFrame(frame_bytes: []const u8) bool {
     if (hdr.msg_type != .error_resp) return false;
     if (frame_bytes.len < wire.header_size + 2) return false;
     const code = std.mem.readInt(u16, frame_bytes[wire.header_size..][0..2], .little);
-    return code == @intFromEnum(model.ErrorCode.not_leader);
+    return code == @backingInt(model.ErrorCode.not_leader);
 }
 
 fn writeAll(stream: std.Io.net.Stream, io: std.Io, data: []const u8) !void {
@@ -1453,18 +1630,27 @@ fn writeHttpResp(stream: std.Io.net.Stream, io: std.Io, status: u16, content_typ
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
         else => "Error",
     };
-    var hdr_buf: [512]u8 = undefined;
-    const hdr = try std.fmt.bufPrint(
-        &hdr_buf,
-        "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-        .{ status, reason, content_type, body.len },
-    );
+    const is_html = std.mem.startsWith(u8, content_type, "text/html");
+    var hdr_buf: [1024]u8 = undefined;
+    const hdr = if (is_html)
+        try std.fmt.bufPrint(
+            &hdr_buf,
+            "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
+            .{ status, reason, content_type, body.len },
+        )
+    else
+        try std.fmt.bufPrint(
+            &hdr_buf,
+            "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
+            .{ status, reason, content_type, body.len },
+        );
     var wbuf: [4096]u8 = undefined;
     var w = stream.writer(io, &wbuf);
     try w.interface.writeAll(hdr);

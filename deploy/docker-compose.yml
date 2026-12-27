@@ -51,10 +51,10 @@ services:
       ZDB_ARCHIVE_ACCESS_KEY: zdbadmin
       ZDB_ARCHIVE_SECRET_KEY: zdbadminsecret
       ZDB_ARCHIVE_PATH_STYLE: "true"
+      ZDB_CLUSTER_SECRET: ${ZDB_CLUSTER_SECRET:-zdb-local-dev-cluster-secret-change-in-prod-32b}
       ZDB_METRICS_PATH: /metrics
     ports:
       - "8081:8080"
-      - "9090:9090"
     volumes:
       - zdb-core-data:/var/lib/zdb
     depends_on:
@@ -78,6 +78,7 @@ services:
       PORT: "8080"
       ZDB_MODE: gateway
       ZDB_CORE_ENDPOINTS: zdb-core:9090
+      ZDB_CLUSTER_SECRET: ${ZDB_CLUSTER_SECRET:-zdb-local-dev-cluster-secret-change-in-prod-32b}
       ZDB_HEALTH_PATH: /healthz
       ZDB_METRICS_PATH: /metrics
       ZDB_WS_IDLE_TIMEOUT_SEC: "3600"
@@ -154,6 +155,7 @@ services:
       ZDB_ARCHIVE_ACCESS_KEY: zdbadmin
       ZDB_ARCHIVE_SECRET_KEY: zdbadminsecret
       ZDB_ARCHIVE_PATH_STYLE: "true"
+      ZDB_CLUSTER_SECRET: ${ZDB_CLUSTER_SECRET:-zdb-local-dev-cluster-secret-change-in-prod-32b}
     ports:
       - "18081:8080"
     volumes:
@@ -192,6 +194,7 @@ services:
       ZDB_ARCHIVE_ACCESS_KEY: zdbadmin
       ZDB_ARCHIVE_SECRET_KEY: zdbadminsecret
       ZDB_ARCHIVE_PATH_STYLE: "true"
+      ZDB_CLUSTER_SECRET: ${ZDB_CLUSTER_SECRET:-zdb-local-dev-cluster-secret-change-in-prod-32b}
     ports:
       - "18082:8080"
     volumes:
@@ -230,6 +233,7 @@ services:
       ZDB_ARCHIVE_ACCESS_KEY: zdbadmin
       ZDB_ARCHIVE_SECRET_KEY: zdbadminsecret
       ZDB_ARCHIVE_PATH_STYLE: "true"
+      ZDB_CLUSTER_SECRET: ${ZDB_CLUSTER_SECRET:-zdb-local-dev-cluster-secret-change-in-prod-32b}
     ports:
       - "18083:8080"
     volumes:
@@ -255,6 +259,7 @@ services:
       PORT: "8080"
       ZDB_MODE: gateway
       ZDB_CORE_ENDPOINTS: zdb-core-1:9090,zdb-core-2:9090,zdb-core-3:9090
+      ZDB_CLUSTER_SECRET: ${ZDB_CLUSTER_SECRET:-zdb-local-dev-cluster-secret-change-in-prod-32b}
       ZDB_HEALTH_PATH: /healthz
       ZDB_METRICS_PATH: /metrics
       ZDB_WS_IDLE_TIMEOUT_SEC: "3600"

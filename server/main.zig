@@ -389,7 +389,7 @@ test "Localhost HTTP + RFC 6455 Binary WebSocket server end-to-end" {
         const jwt = try security.signCompactJwt(
             testing.allocator,
             \\{"alg":"HS256","typ":"JWT","kid":"default"}
-            ,
+        ,
             claims_json,
             .{ .HS256 = hmac_secret },
         );
@@ -486,11 +486,11 @@ test "Localhost HTTP + RFC 6455 Binary WebSocket server end-to-end" {
             try p.append(testing.allocator, 0x08); // has_limit
             try wire.writeU32Le(&p, testing.allocator, 1); // 1 filter
             try wire.writeBytes(&p, testing.allocator, "status");
-            try p.append(testing.allocator, @intFromEnum(wire.FilterOp.eq));
+            try p.append(testing.allocator, @backingInt(wire.FilterOp.eq));
             try wire.encodeValue(&p, testing.allocator, .{ .string = "open" });
             try wire.writeU32Le(&p, testing.allocator, 1); // 1 order_by
             try wire.writeBytes(&p, testing.allocator, "score");
-            try p.append(testing.allocator, @intFromEnum(model.SortDirection.desc));
+            try p.append(testing.allocator, @backingInt(model.SortDirection.desc));
             try wire.writeU32Le(&p, testing.allocator, 10); // limit
             try wire.writeU32Le(&p, testing.allocator, 0); // projection
             try wire.writeU32Le(&p, testing.allocator, 0); // include_refs
@@ -742,7 +742,7 @@ test "Jalon 3 end-to-end localhost Core <-> Gateway split + LocalObjectStore HTT
     const jwt = try security.signCompactJwt(
         testing.allocator,
         \\{"alg":"HS256","typ":"JWT","kid":"default"}
-        ,
+    ,
         claims_json,
         .{ .HS256 = hmac_secret },
     );
@@ -880,7 +880,22 @@ test "Jalon 3 end-to-end localhost Core <-> Gateway split + LocalObjectStore HTT
     var rpc_client = try core_rpc.CoreRpcClient.connect(testing.allocator, testing.io, core_rpc_ep, null);
     defer rpc_client.deinit();
 
-    const bres = try rpc_client.triggerBackup("e2e-snap-1");
+    // Unauthenticated backup RPC must be rejected
+    const unauth_bres = try rpc_client.triggerBackup("e2e-snap-unauth");
+    try testing.expect(!unauth_bres.ok);
+
+    // Admin-authenticated backup RPC succeeds
+    const admin_claims = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "admin", .value = .{ .boolean = true } },
+    });
+    defer admin_claims.deinit(testing.allocator);
+    const admin_auth = security.AuthContext{
+        .uid = "ops-admin",
+        .claims = admin_claims,
+        .security_version = 1,
+        .authenticated = true,
+    };
+    const bres = try rpc_client.triggerBackupWithAuth(admin_auth, "e2e-snap-1");
     try testing.expect(bres.ok);
     try testing.expectEqual(@as(u64, 1), bres.epoch);
     try testing.expect(bres.sst_count >= 1);
@@ -1005,7 +1020,7 @@ test "Wave 2: Gateway & Core enforce admin privileges on admin_index_req and adm
     const alice_jwt = try security.signCompactJwt(
         testing.allocator,
         \\{"alg":"HS256","typ":"JWT","kid":"default"}
-        ,
+    ,
         alice_claims,
         .{ .HS256 = hmac_secret },
     );
@@ -1020,7 +1035,7 @@ test "Wave 2: Gateway & Core enforce admin privileges on admin_index_req and adm
     const admin_jwt = try security.signCompactJwt(
         testing.allocator,
         \\{"alg":"HS256","typ":"JWT","kid":"default"}
-        ,
+    ,
         admin_claims,
         .{ .HS256 = hmac_secret },
     );
@@ -1051,7 +1066,7 @@ test "Wave 2: Gateway & Core enforce admin privileges on admin_index_req and adm
         const hdr = try wire.FrameHeader.decode(body);
         try testing.expectEqual(wire.MsgType.error_resp, hdr.msg_type);
         const code = std.mem.readInt(u16, body[wire.header_size..][0..2], .little);
-        try testing.expectEqual(@intFromEnum(model.ErrorCode.permission_denied), code);
+        try testing.expectEqual(@backingInt(model.ErrorCode.permission_denied), code);
     }
 
     // 2. Direct CoreRpcServer also rejects non-admin AuthContext
@@ -1074,7 +1089,7 @@ test "Wave 2: Gateway & Core enforce admin privileges on admin_index_req and adm
         const hdr = try wire.FrameHeader.decode(resp);
         try testing.expectEqual(wire.MsgType.error_resp, hdr.msg_type);
         const code = std.mem.readInt(u16, resp[wire.header_size..][0..2], .little);
-        try testing.expectEqual(@intFromEnum(model.ErrorCode.permission_denied), code);
+        try testing.expectEqual(@backingInt(model.ErrorCode.permission_denied), code);
     }
 
     // 3. Gateway allows admin JWT for admin_backup_req
@@ -1203,7 +1218,7 @@ test "Wave 2: GatewayServer loads JWKS from file:// jwks_url and enforces backpr
     const jwt = try security.signCompactJwt(
         testing.allocator,
         \\{"alg":"HS256","typ":"JWT","kid":"jwks-k1"}
-        ,
+    ,
         claims,
         .{ .HS256 = secret },
     );
@@ -1211,9 +1226,8 @@ test "Wave 2: GatewayServer loads JWKS from file:// jwks_url and enforces backpr
 
     const ws = try gw_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
     defer ws.close(testing.io);
-    try sendAll(ws, testing.io,
-        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
-            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    try sendAll(ws, testing.io, "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
 
     var rx_buf: std.ArrayList(u8) = .empty;
     defer rx_buf.deinit(testing.allocator);
@@ -1280,7 +1294,7 @@ test "Wave 2: GatewayServer loads JWKS from file:// jwks_url and enforces backpr
                 var pos: usize = wire.header_size;
                 _ = try wire.readU64Le(resp, &pos);
                 const err_code = try wire.readU16Le(resp, &pos);
-                try testing.expectEqual(@intFromEnum(model.ErrorCode.force_resync), err_code);
+                try testing.expectEqual(@backingInt(model.ErrorCode.force_resync), err_code);
                 got_resync = true;
             }
         }
@@ -1338,9 +1352,8 @@ test "Gateway auto-reconnects after Core restart, notifies WS resync, and Core r
     // Connect a WS client to Gateway, register dynamic index #7, write a record, and subscribe
     const ws = try gw_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
     defer ws.close(testing.io);
-    try sendAll(ws, testing.io,
-        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
-            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    try sendAll(ws, testing.io, "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
     var rx_buf: std.ArrayList(u8) = .empty;
     defer rx_buf.deinit(testing.allocator);
     const hdr_end = try readUntilHttpEnd(&rx_buf, testing.allocator, ws, testing.io);
@@ -1354,12 +1367,12 @@ test "Gateway auto-reconnects after Core restart, notifies WS resync, and Core r
         try wire.writeU32Le(&p, testing.allocator, 7);
         try wire.writeBytes(&p, testing.allocator, "posts_score_desc");
         try wire.writeBytes(&p, testing.allocator, "/orgs/$orgId/posts/$postId");
-        try p.append(testing.allocator, @intFromEnum(model.IndexKind.scalar));
-        try p.append(testing.allocator, @intFromEnum(model.IndexState.ready));
+        try p.append(testing.allocator, @backingInt(model.IndexKind.scalar));
+        try p.append(testing.allocator, @backingInt(model.IndexState.ready));
         try wire.writeU32Le(&p, testing.allocator, 64);
         try wire.writeU32Le(&p, testing.allocator, 1);
         try wire.writeBytes(&p, testing.allocator, "score");
-        try p.append(testing.allocator, @intFromEnum(model.SortDirection.desc));
+        try p.append(testing.allocator, @backingInt(model.SortDirection.desc));
 
         const f = try wire.encodeFrame(testing.allocator, .admin_index_req, 0, 10, p.items);
         defer testing.allocator.free(f);
@@ -1693,12 +1706,12 @@ test "3-node TCP Raft Core cluster + Gateway transparent leader failover with ze
         try wire.writeU32Le(&p, testing.allocator, 9);
         try wire.writeBytes(&p, testing.allocator, "posts_amount_desc");
         try wire.writeBytes(&p, testing.allocator, "/orgs/$orgId/posts/$postId");
-        try p.append(testing.allocator, @intFromEnum(model.IndexKind.scalar));
-        try p.append(testing.allocator, @intFromEnum(model.IndexState.ready));
+        try p.append(testing.allocator, @backingInt(model.IndexKind.scalar));
+        try p.append(testing.allocator, @backingInt(model.IndexState.ready));
         try wire.writeU32Le(&p, testing.allocator, 64);
         try wire.writeU32Le(&p, testing.allocator, 1);
         try wire.writeBytes(&p, testing.allocator, "amount");
-        try p.append(testing.allocator, @intFromEnum(model.SortDirection.desc));
+        try p.append(testing.allocator, @backingInt(model.SortDirection.desc));
 
         const f = try wire.encodeFrame(testing.allocator, .admin_index_req, 0, 100, p.items);
         defer testing.allocator.free(f);
@@ -1800,7 +1813,7 @@ test "3-node TCP Raft Core cluster + Gateway transparent leader failover with ze
         try wire.writeU32Le(&qp, testing.allocator, 0); // filters
         try wire.writeU32Le(&qp, testing.allocator, 1); // order_by = amount DESC (uses Raft-replicated index #9!)
         try wire.writeBytes(&qp, testing.allocator, "amount");
-        try qp.append(testing.allocator, @intFromEnum(model.SortDirection.desc));
+        try qp.append(testing.allocator, @backingInt(model.SortDirection.desc));
         try wire.writeU32Le(&qp, testing.allocator, 0); // projections
         try wire.writeU32Le(&qp, testing.allocator, 0); // ref_includes
         const qf = try wire.encodeFrame(testing.allocator, .query_req, 0, 400, qp.items);
@@ -2055,7 +2068,7 @@ test "Encrypted 3-node TCP Raft cluster (--cluster-secret) + dynamic Admin RLS/M
         defer testing.allocator.free(bob_resp);
         try testing.expectEqual(wire.MsgType.error_resp, (try wire.FrameHeader.decode(bob_resp)).msg_type);
         const code = std.mem.readInt(u16, bob_resp[wire.header_size..][0..2], .little);
-        try testing.expectEqual(@intFromEnum(model.ErrorCode.permission_denied), code);
+        try testing.expectEqual(@backingInt(model.ErrorCode.permission_denied), code);
 
         const alice_resp = try postGatewayRpcWithBearer(testing.allocator, testing.io, gw_addr, mf, alice_jwt);
         defer testing.allocator.free(alice_resp);
@@ -2103,7 +2116,7 @@ test "Encrypted 3-node TCP Raft cluster (--cluster-secret) + dynamic Admin RLS/M
         defer testing.allocator.free(alice_resp);
         try testing.expectEqual(wire.MsgType.error_resp, (try wire.FrameHeader.decode(alice_resp)).msg_type);
         const code = std.mem.readInt(u16, alice_resp[wire.header_size..][0..2], .little);
-        try testing.expectEqual(@intFromEnum(model.ErrorCode.permission_denied), code);
+        try testing.expectEqual(@backingInt(model.ErrorCode.permission_denied), code);
     }
 }
 

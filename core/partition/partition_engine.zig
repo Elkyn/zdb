@@ -514,6 +514,123 @@ pub const PartitionEngine = struct {
         return .{ .ok = try receipt.clone(self.allocator) };
     }
 
+    /// Stages secondary index entries (`0x02`) for all existing live records in family `0x01`
+    /// matching `def.collection_pattern` so newly activated indexes never omit historical data.
+    pub fn stageBackfillIndex(self: *PartitionEngine, wb: *WriteBatch, def: model.IndexDef) anyerror!usize {
+        if (def.kind == .fulltext or def.state == .dropping) return 0;
+        const start_key = [_]u8{@backingInt(storage_codec.KeyFamily.record)};
+        const end_key = [_]u8{@backingInt(storage_codec.KeyFamily.record) + 1};
+
+        var it = try self.lsm.iterator(&start_key, &end_key, null);
+        defer it.deinit();
+
+        var indexed_count: usize = 0;
+        var scratch_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch_arena.deinit();
+
+        while (try it.next()) |kv| {
+            _ = scratch_arena.reset(.retain_capacity);
+            const scratch = scratch_arena.allocator();
+            const parsed = decodeRecordKey(scratch, kv.key) catch continue;
+            if (!BoundaryRegistry.matchPatternExact(def.collection_pattern, parsed.path)) continue;
+            const rec = storage_codec.decodeRecordValue(scratch, parsed.partition_id, parsed.path, kv.value) catch continue;
+            if (rec.deleted) continue;
+
+            const keys = index_mod.IndexManager.buildRecordIndexKeys(
+                scratch,
+                parsed.partition_id,
+                parsed.path,
+                rec.payload,
+                def,
+            ) catch continue;
+            for (keys) |ik| {
+                try wb.put(ik, &.{});
+                indexed_count += 1;
+            }
+        }
+        return indexed_count;
+    }
+
+    pub fn backfillIndex(self: *PartitionEngine, def: model.IndexDef) anyerror!usize {
+        var wb = WriteBatch.init(self.allocator);
+        defer wb.deinit();
+        const count = try self.stageBackfillIndex(&wb, def);
+        if (count > 0) {
+            _ = try self.lsm.applyWriteBatch(&wb, self.sync_wal);
+        }
+        return count;
+    }
+
+    /// Evaluates RLS write authorization for a non-tx mutation without mutating storage.
+    /// Used in Multi-Raft mode so leaders can freeze RLS decisions deterministically before proposing.
+    pub fn checkMutationRls(self: *PartitionEngine, env: MutationEnvelope, auth: AuthContext) anyerror!bool {
+        if (env.op == .tx) {
+            // Check every sub-op in tx
+            const txp = env.tx orelse return false;
+            for (txp.ops) |sub| {
+                const sub_env = MutationEnvelope{
+                    .client_id = env.client_id,
+                    .mutation_id = env.mutation_id,
+                    .op = sub.op,
+                    .path = sub.path,
+                    .payload = sub.payload,
+                    .cas_expected_revision = sub.cas_expected_revision,
+                    .cas_expected_generation = sub.cas_expected_generation,
+                };
+                if (!try self.checkMutationRls(sub_env, auth)) return false;
+            }
+            return true;
+        }
+        // Enforce incoming mutation payload limit BEFORE any cloning/merging
+        if (env.op != .delete and env.payload != .absent) {
+            model.enforcePayloadLimit(env.payload, self.record_config) catch {
+                return error.RecordTooLarge;
+            };
+        }
+
+        const resolved = self.boundaries.resolve(self.allocator, env.path) catch return false;
+        defer resolved.deinit(self.allocator);
+
+        const existing = try self.getEnvelopeDirect(resolved.partition_id, resolved.boundary_path, null);
+        defer if (existing) |e| e.deinit(self.allocator);
+        const prev_live = if (existing) |ex| !ex.deleted else false;
+        const prev_payload: Value = if (prev_live) existing.?.payload else Value{ .object = &.{} };
+        const is_boundary = resolved.subpath.len == 0;
+
+        if (env.op == .delete and is_boundary) {
+            return self.rls.canDelete(resolved.boundary_path, auth, if (prev_live) prev_payload else null, self.membership);
+        }
+        if (prev_live) {
+            const candidate = switch (env.op) {
+                .set, .compare_and_set => if (is_boundary)
+                    (if (env.payload == .object) try env.payload.clone(self.allocator) else return false)
+                else
+                    setSubpath(self.allocator, prev_payload, resolved.subpath, env.payload) catch return false,
+                .patch => if (env.payload == .object)
+                    patchSubpath(self.allocator, prev_payload, resolved.subpath, env.payload.object) catch return false
+                else
+                    return false,
+                .increment => incrementSubpath(self.allocator, prev_payload, resolved.subpath, env.payload) catch return false,
+                .delete => setSubpath(self.allocator, prev_payload, resolved.subpath, .absent) catch return false,
+                .tx => unreachable,
+            };
+            defer candidate.deinit(self.allocator);
+            return self.rls.canUpdate(resolved.boundary_path, auth, prev_payload, candidate, self.membership);
+        } else {
+            if (env.op == .patch or env.op == .delete) return error.NotFound;
+            const candidate = switch (env.op) {
+                .set, .compare_and_set => if (is_boundary)
+                    (if (env.payload == .object) try env.payload.clone(self.allocator) else return false)
+                else
+                    setSubpath(self.allocator, prev_payload, resolved.subpath, env.payload) catch return false,
+                .increment => incrementSubpath(self.allocator, prev_payload, resolved.subpath, env.payload) catch return false,
+                else => unreachable,
+            };
+            defer candidate.deinit(self.allocator);
+            return self.rls.canCreate(resolved.boundary_path, auth, candidate, self.membership);
+        }
+    }
+
     pub fn mutate(self: *PartitionEngine, env: MutationEnvelope, auth: ?AuthContext) anyerror!MutateOutcome {
         env.validateEnvelope() catch return .{ .err = .invalid_argument };
 
@@ -780,6 +897,13 @@ pub const PartitionEngine = struct {
         var new_gen: u64 = undefined;
         var new_deleted: bool = false;
         var change_op: ChangeOp = undefined;
+
+        // Enforce incoming mutation payload size limit BEFORE any cloning/merging work
+        if (sub.op != .delete and sub.payload != .absent) {
+            model.enforcePayloadLimit(sub.payload, self.record_config) catch {
+                return .{ .err = .record_too_large };
+            };
+        }
 
         switch (sub.op) {
             .tx => return .{ .err = .invalid_argument },
@@ -1150,7 +1274,7 @@ pub fn decodeRecordKey(
     allocator: Allocator,
     key: []const u8,
 ) anyerror!struct { partition_id: []u8, path: Path } {
-    if (key.len == 0 or key[0] != @intFromEnum(storage_codec.KeyFamily.record)) {
+    if (key.len == 0 or key[0] != @backingInt(storage_codec.KeyFamily.record)) {
         return error.InvalidEncoding;
     }
     var pos: usize = 1;
@@ -1215,14 +1339,7 @@ fn patchSubpath(
 ) error{ TypeMismatch, NotFound, OutOfMemory }!Value {
     if (subpath.len == 0) {
         if (root != .object) return error.TypeMismatch;
-        var cur = try root.clone(allocator);
-        errdefer cur.deinit(allocator);
-        for (patch_fields) |pf| {
-            const next = try replaceFieldInObject(allocator, cur.object, pf.key, pf.value);
-            cur.deinit(allocator);
-            cur = next;
-        }
-        return cur;
+        return mergeObjectFieldsLinear(allocator, root.object, patch_fields);
     }
     if (root != .object) return error.TypeMismatch;
     const slash = std.mem.findScalar(u8, subpath, '/');
@@ -1236,6 +1353,106 @@ fn patchSubpath(
     const updated_child = try patchSubpath(allocator, child, tail, patch_fields);
     defer updated_child.deinit(allocator);
     return replaceFieldInObject(allocator, root.object, head, updated_child);
+}
+
+/// Linear O(N + M log M) sorted merge of canonical `base_fields` with `patch_fields`.
+/// Duplicate keys in `patch_fields` resolve last-write-wins; `.absent` values remove the field.
+fn mergeObjectFieldsLinear(
+    allocator: Allocator,
+    base_fields: []const Field,
+    patch_fields: []const Field,
+) Allocator.Error!Value {
+    const IndexedPatch = struct {
+        field: Field,
+        orig_idx: usize,
+    };
+    const sorted_patches = try allocator.alloc(IndexedPatch, patch_fields.len);
+    defer allocator.free(sorted_patches);
+    for (patch_fields, 0..) |pf, idx| {
+        sorted_patches[idx] = .{ .field = pf, .orig_idx = idx };
+    }
+    std.mem.sort(IndexedPatch, sorted_patches, {}, struct {
+        fn lessThan(_: void, a: IndexedPatch, b: IndexedPatch) bool {
+            const ord = std.mem.order(u8, a.field.key, b.field.key);
+            if (ord != .eq) return ord == .lt;
+            return a.orig_idx < b.orig_idx;
+        }
+    }.lessThan);
+
+    // Deduplicate sorted_patches keeping the last occurrence per key
+    var dedup_len: usize = 0;
+    for (sorted_patches) |ip| {
+        if (dedup_len > 0 and std.mem.eql(u8, sorted_patches[dedup_len - 1].field.key, ip.field.key)) {
+            sorted_patches[dedup_len - 1] = ip;
+        } else {
+            sorted_patches[dedup_len] = ip;
+            dedup_len += 1;
+        }
+    }
+    const patches = sorted_patches[0..dedup_len];
+
+    var out: std.ArrayList(Field) = .empty;
+    errdefer {
+        for (out.items) |f| {
+            allocator.free(f.key);
+            f.value.deinit(allocator);
+        }
+        out.deinit(allocator);
+    }
+    try out.ensureTotalCapacity(allocator, base_fields.len + patches.len);
+
+    var bi: usize = 0;
+    var pi: usize = 0;
+    while (bi < base_fields.len and pi < patches.len) {
+        const bf = base_fields[bi];
+        const pf = patches[pi].field;
+        switch (std.mem.order(u8, bf.key, pf.key)) {
+            .lt => {
+                const k = try allocator.dupe(u8, bf.key);
+                errdefer allocator.free(k);
+                const v = try bf.value.clone(allocator);
+                out.appendAssumeCapacity(.{ .key = k, .value = v });
+                bi += 1;
+            },
+            .gt => {
+                if (pf.value != .absent) {
+                    const k = try allocator.dupe(u8, pf.key);
+                    errdefer allocator.free(k);
+                    const v = try pf.value.clone(allocator);
+                    out.appendAssumeCapacity(.{ .key = k, .value = v });
+                }
+                pi += 1;
+            },
+            .eq => {
+                if (pf.value != .absent) {
+                    const k = try allocator.dupe(u8, pf.key);
+                    errdefer allocator.free(k);
+                    const v = try pf.value.clone(allocator);
+                    out.appendAssumeCapacity(.{ .key = k, .value = v });
+                }
+                bi += 1;
+                pi += 1;
+            },
+        }
+    }
+    while (bi < base_fields.len) : (bi += 1) {
+        const bf = base_fields[bi];
+        const k = try allocator.dupe(u8, bf.key);
+        errdefer allocator.free(k);
+        const v = try bf.value.clone(allocator);
+        out.appendAssumeCapacity(.{ .key = k, .value = v });
+    }
+    while (pi < patches.len) : (pi += 1) {
+        const pf = patches[pi].field;
+        if (pf.value != .absent) {
+            const k = try allocator.dupe(u8, pf.key);
+            errdefer allocator.free(k);
+            const v = try pf.value.clone(allocator);
+            out.appendAssumeCapacity(.{ .key = k, .value = v });
+        }
+    }
+
+    return .{ .object = try out.toOwnedSlice(allocator) };
 }
 
 fn incrementSubpath(

@@ -129,6 +129,17 @@ export class PersistentOutbox {
   async enqueue(input: OutboxEnqueueInput): Promise<OutboxEntry> {
     const existing = this.entriesMap.get(input.mutationId);
     if (existing) {
+      const incomingPayload = cloneValue(input.payload === undefined ? ABSENT : input.payload);
+      const sameLogicalMutation =
+        existing.clientId === input.clientId &&
+        existing.op === input.op &&
+        existing.path === input.path &&
+        bytesEqual(encodeJsonBytes(existing.payload), encodeJsonBytes(incomingPayload));
+      if (!sameLogicalMutation) {
+        throw new Error(
+          `Outbox mutationId collision for "${input.mutationId}": existing mutation (${existing.op} ${existing.path}) differs from incoming (${input.op} ${input.path})`,
+        );
+      }
       return this.cloneEntry(existing);
     }
     const now = input.createdAtMs ?? Date.now();
@@ -296,4 +307,12 @@ export class PersistentOutbox {
       payload: cloneValue(entry.payload),
     };
   }
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }

@@ -463,7 +463,9 @@ pub const BoundaryRegistry = struct {
         if (seg_len == 0) return error.NoMatchingBoundary;
 
         // 1. Explicit rule whose parent collection prefix matches `target_path`
-        for (self.rules.items) |rule| {
+        //    (pick the most specific matching rule by literal_count, matching `resolve()`).
+        var best_rule_idx: ?usize = null;
+        for (self.rules.items, 0..) |rule, idx| {
             if (rule.segments.len != seg_len + 1) continue;
             var matched = true;
             for (rule.segments[0..seg_len], 0..) |rseg, i| {
@@ -478,6 +480,16 @@ pub const BoundaryRegistry = struct {
                 }
             }
             if (!matched) continue;
+            if (best_rule_idx) |bi| {
+                if (rule.literal_count > self.rules.items[bi].literal_count) {
+                    best_rule_idx = idx;
+                }
+            } else {
+                best_rule_idx = idx;
+            }
+        }
+        if (best_rule_idx) |bi| {
+            const rule = self.rules.items[bi];
             if (rule.partition_is_literal) return allocator.dupe(u8, rule.partition_source);
             for (rule.segments[0..seg_len], 0..) |rseg, i| {
                 switch (rseg) {

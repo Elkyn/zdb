@@ -203,8 +203,8 @@ pub const IndexManager = struct {
         try buf.append(allocator, index_def_codec_version);
         var hdr: [10]u8 = undefined;
         std.mem.writeInt(u32, hdr[0..4], def.id, .little);
-        hdr[4] = @intFromEnum(def.kind);
-        hdr[5] = @intFromEnum(def.state);
+        hdr[4] = @backingInt(def.kind);
+        hdr[5] = @backingInt(def.state);
         std.mem.writeInt(u32, hdr[6..10], @intCast(def.max_array_index_elements), .little);
         try buf.appendSlice(allocator, &hdr);
 
@@ -223,7 +223,7 @@ pub const IndexManager = struct {
             std.mem.writeInt(u32, &len4, @intCast(f.name.len), .little);
             try buf.appendSlice(allocator, &len4);
             try buf.appendSlice(allocator, f.name);
-            try buf.append(allocator, @intFromEnum(f.direction));
+            try buf.append(allocator, @backingInt(f.direction));
         }
 
         return buf.toOwnedSlice(allocator);
@@ -294,6 +294,24 @@ pub const IndexManager = struct {
             .state = state,
             .max_array_index_elements = if (max_arr > 0) max_arr else model.default_max_array_index_elements,
         };
+    }
+
+    pub fn stageIndexDef(self: *const IndexManager, wb: *WriteBatch, def: IndexDef) Allocator.Error!void {
+        const meta_name = try std.fmt.allocPrint(self.allocator, "{s}{d:0>10}", .{ index_def_meta_prefix, def.id });
+        defer self.allocator.free(meta_name);
+        const key = try storage_codec.encodeMetaKey(self.allocator, catalog_partition_id, meta_name);
+        defer self.allocator.free(key);
+        const encoded = try encodeIndexDefAlloc(self.allocator, def);
+        defer self.allocator.free(encoded);
+        try wb.put(key, encoded);
+    }
+
+    pub fn stageDeleteIndexDef(self: *const IndexManager, wb: *WriteBatch, index_id: u32) Allocator.Error!void {
+        const meta_name = try std.fmt.allocPrint(self.allocator, "{s}{d:0>10}", .{ index_def_meta_prefix, index_id });
+        defer self.allocator.free(meta_name);
+        const key = try storage_codec.encodeMetaKey(self.allocator, catalog_partition_id, meta_name);
+        defer self.allocator.free(key);
+        try wb.delete(key);
     }
 
     /// Durably persists a full `IndexDef` under `0x05 | "__catalog__" | "index_def:<id>"`
@@ -372,7 +390,7 @@ pub const IndexManager = struct {
         defer self.allocator.free(meta_name);
         const key = try storage_codec.encodeMetaKey(self.allocator, partition_id, meta_name);
         defer self.allocator.free(key);
-        const val = [1]u8{@intFromEnum(state)};
+        const val = [1]u8{@backingInt(state)};
         return lsm.applyBatch(&.{.{ .key = key, .value = &val }}, &.{}, true);
     }
 
@@ -524,7 +542,7 @@ pub const IndexManager = struct {
         key: []const u8,
         def: IndexDef,
     ) anyerror!Path {
-        if (key.len == 0 or key[0] != @intFromEnum(storage_codec.KeyFamily.index)) {
+        if (key.len == 0 or key[0] != @backingInt(storage_codec.KeyFamily.index)) {
             return error.InvalidEncoding;
         }
         var pos: usize = 1;
@@ -557,7 +575,7 @@ pub const IndexManager = struct {
         key: []const u8,
         def: IndexDef,
     ) anyerror!struct { values: []Value, path: Path } {
-        if (key.len == 0 or key[0] != @intFromEnum(storage_codec.KeyFamily.index)) {
+        if (key.len == 0 or key[0] != @backingInt(storage_codec.KeyFamily.index)) {
             return error.InvalidEncoding;
         }
         var pos: usize = 1;

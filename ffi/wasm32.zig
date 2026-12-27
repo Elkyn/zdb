@@ -364,7 +364,7 @@ fn reconcileOverlayImpl(input: []const u8) !u64 {
             tmp_val.deinit(allocator);
             _ = try wire.readU64Le(input, &pos);
             _ = try wire.readU64Le(input, &pos);
-            op_statuses[i] = @intFromEnum(ErrorCode.invalid_path);
+            op_statuses[i] = @backingInt(ErrorCode.invalid_path);
             continue;
         };
         const payload = try wire.decodeValue(input, &pos, allocator);
@@ -382,7 +382,7 @@ fn reconcileOverlayImpl(input: []const u8) !u64 {
             cas_rev,
             cas_gen,
         );
-        op_statuses[i] = @intFromEnum(code);
+        op_statuses[i] = @backingInt(code);
     }
 
     // Sort reconciled records deterministically by path ASC
@@ -617,12 +617,18 @@ fn applyOverlayMutation(
             }
         },
     }
-    errdefer new_payload.deinit(allocator);
+    var payload_owned = true;
+    errdefer if (payload_owned) new_payload.deinit(allocator);
 
     const new_rev: u64 = if (existing_opt) |ex| ex.revision + 1 else 1;
+    const pid_dup = try allocator.dupe(u8, resolved.partition_id);
+    errdefer allocator.free(pid_dup);
+    const path_dup = try resolved.boundary_path.clone(allocator);
+    errdefer path_dup.deinit(allocator);
+    payload_owned = false;
     const new_rec = RecordEnvelope{
-        .partition_id = try allocator.dupe(u8, resolved.partition_id),
-        .path = try resolved.boundary_path.clone(allocator),
+        .partition_id = pid_dup,
+        .path = path_dup,
         .revision = new_rev,
         .generation = new_gen,
         .deleted = new_deleted,

@@ -46,9 +46,13 @@ function encodeAdminAddIndexFrame(idx, reqId = 1) {
   writeBytes(chunks, idx.name);
   writeBytes(chunks, idx.collection_pattern);
   const kindMap = { scalar: 0, composite: 1, array_contains: 2, fulltext: 3 };
-  const stateMap = { building: 0, ready: 1, disabled: 2 };
+  const stateMap = { building: 0, ready: 1, dropping: 2 };
   const dirMap = { asc: 0, desc: 1 };
-  chunks.push(Buffer.from([kindMap[idx.kind || "scalar"] ?? 0, stateMap[idx.state || "ready"] ?? 1]));
+  const rawState = idx.state || "ready";
+  if (!(rawState in stateMap)) {
+    throw new Error(`Invalid index state "${rawState}" for index ${idx.name}; expected building|ready|dropping`);
+  }
+  chunks.push(Buffer.from([kindMap[idx.kind || "scalar"] ?? 0, stateMap[rawState]]));
   const maxArr = Buffer.alloc(4);
   maxArr.writeUInt32LE(idx.max_array_index_elements || 64, 0);
   chunks.push(maxArr);
@@ -101,13 +105,25 @@ async function cmdApply() {
     });
     const buf = Buffer.from(await r.arrayBuffer());
     if (!r.ok || buf.length < 16) throw new Error(`Index ${idx.name} failed (${r.status})`);
+    const magic = buf.readUInt16LE(0);
+    if (magic !== 0x5A44) throw new Error(`Index ${idx.name}: invalid wire magic 0x${magic.toString(16)}`);
     const msgType = buf.readUInt8(3);
+    const respReqId = buf.readUInt32LE(8);
+    if (respReqId !== reqId - 1) throw new Error(`Index ${idx.name}: mismatched request_id ${respReqId}`);
     if (msgType === 19) {
       console.log(`  [index]      #${idx.id} ${idx.name} (${idx.collection_pattern}) -> OK`);
     } else if (msgType === 255) {
-      const code = buf.readUInt16LE(16);
-      // Duplicate / already exists is idempotent
-      console.log(`  [index]      #${idx.id} ${idx.name} -> server code ${code} (skipped/existing)`);
+      const code = buf.length >= 18 ? buf.readUInt16LE(16) : -1;
+      let errMsg = "";
+      if (buf.length >= 22) {
+        const mlen = buf.readUInt32LE(18);
+        if (buf.length >= 22 + mlen) {
+          errMsg = buf.subarray(22, 22 + mlen).toString("utf8");
+        }
+      }
+      throw new Error(`Index #${idx.id} ${idx.name} rejected by server (code=${code}): ${errMsg || "unknown error"}`);
+    } else {
+      throw new Error(`Index #${idx.id} ${idx.name}: unexpected response msgType=${msgType}`);
     }
   }
 
@@ -140,14 +156,17 @@ async function cmdApply() {
 
 async function cmdSchema() {
   const r = await fetch(`${baseUrl}/admin/schema`, { headers: authHeaders(null) });
+  if (!r.ok) throw new Error(`GET /admin/schema failed (${r.status}): ${await r.text()}`);
   console.log(JSON.stringify(await r.json(), null, 2));
 }
 
 async function cmdHealth() {
-  const [h, rd] = await Promise.all([
-    fetch(`${baseUrl}/healthz`).then((r) => r.json()),
-    fetch(`${baseUrl}/readyz`).then((r) => r.json()),
+  const [hr, rdr] = await Promise.all([
+    fetch(`${baseUrl}/healthz`),
+    fetch(`${baseUrl}/readyz`),
   ]);
+  if (!hr.ok || !rdr.ok) throw new Error(`Health check failed (healthz=${hr.status}, readyz=${rdr.status})`);
+  const [h, rd] = await Promise.all([hr.json(), rdr.json()]);
   console.log(JSON.stringify({ healthz: h, readyz: rd }, null, 2));
 }
 
@@ -167,6 +186,7 @@ async function cmdQuery() {
     headers: authHeaders(),
     body: JSON.stringify({ collection, order_by, limit }),
   });
+  if (!r.ok) throw new Error(`POST /admin/query failed (${r.status}): ${await r.text()}`);
   console.log(JSON.stringify(await r.json(), null, 2));
 }
 
@@ -175,6 +195,7 @@ async function cmdCompact() {
     method: "POST",
     headers: authHeaders(),
   });
+  if (!r.ok) throw new Error(`POST /admin/raft/compact failed (${r.status}): ${await r.text()}`);
   console.log(JSON.stringify(await r.json(), null, 2));
 }
 

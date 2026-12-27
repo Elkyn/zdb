@@ -23,6 +23,7 @@ const HttpWsServer = http_ws.HttpWsServer;
 pub const rpc_magic: u32 = 0x5A435250; // "ZCRP"
 pub const rpc_header_size: usize = 24;
 const max_rpc_packet_bytes: usize = 16 * 1024 * 1024;
+const max_rpc_connections: usize = 512;
 
 pub const CoreRpcOp = enum(u8) {
     wire_req = 1,
@@ -48,7 +49,7 @@ pub const RpcHeader = struct {
     pub fn encode(self: RpcHeader) [rpc_header_size]u8 {
         var buf: [rpc_header_size]u8 = undefined;
         std.mem.writeInt(u32, buf[0..4], self.magic, .little);
-        buf[4] = @intFromEnum(self.op);
+        buf[4] = @backingInt(self.op);
         buf[5] = self.flags;
         std.mem.writeInt(u16, buf[6..8], self.reserved, .little);
         std.mem.writeInt(u64, buf[8..16], self.rpc_id, .little);
@@ -313,6 +314,7 @@ const CorePeerConn = struct {
     }
 
     fn deinit(self: *CorePeerConn, allocator: Allocator) void {
+        self.channel.deinit();
         self.sub_ids.deinit(allocator);
     }
 };
@@ -332,6 +334,10 @@ pub const CoreRpcServer = struct {
     next_delta_req_id: std.atomic.Value(u32) = .init(2_000_000),
 
     pub fn bind(runtime: *ServerRuntime) !CoreRpcServer {
+        try cluster_crypto.validateClusterSecretForAddress(
+            runtime.config.core_rpc_listen,
+            runtime.config.cluster_secret,
+        );
         const addr = try archive.local_object_store.parseListenAddress(runtime.config.core_rpc_listen);
         const net_server = try addr.listen(runtime.io, .{
             .reuse_address = true,
@@ -395,6 +401,13 @@ pub const CoreRpcServer = struct {
             if ((fds[0].revents & std.posix.POLL.IN) == 0) continue;
 
             const stream = self.net_server.accept(self.io) catch continue;
+            self.threads_mutex.lockUncancelable(self.io);
+            const active_conns = self.conn_threads.items.len;
+            self.threads_mutex.unlock(self.io);
+            if (active_conns >= max_rpc_connections) {
+                stream.close(self.io);
+                continue;
+            }
             const slot = self.runtime.allocator.create(WorkerSlot) catch {
                 stream.close(self.io);
                 continue;
@@ -484,6 +497,14 @@ pub const CoreRpcServer = struct {
                     sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .ping_resp, pkt.hdr.rpc_id, &.{}, &resp_buf) catch break;
                 },
                 .admin_backup_req => {
+                    const auth = decodeAuthContext(allocator, pkt.auth_bytes) catch null;
+                    defer if (auth) |a| a.deinit(allocator);
+                    if (!isAdminAuth(auth, self.runtime.config.allow_anonymous_dev)) {
+                        const denied = encodeBackupResp(allocator, false, 0, 0);
+                        defer allocator.free(denied);
+                        sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .admin_backup_resp, pkt.hdr.rpc_id, &.{}, denied) catch break;
+                        continue;
+                    }
                     var pos: usize = 0;
                     const backup_name = wire.readBytesSlice(pkt.payload, &pos) catch "manual";
                     const resp = self.handleBackupRpc(allocator, backup_name);
@@ -620,8 +641,8 @@ pub const CoreRpcServer = struct {
                 var out: std.ArrayList(u8) = .empty;
                 defer out.deinit(allocator);
                 try wire.writeU64Le(&out, allocator, 0);
-                try wire.writeU16Le(&out, allocator, @intFromEnum(sig.code));
-                try out.append(allocator, @intFromEnum(sig.reason));
+                try wire.writeU16Le(&out, allocator, @backingInt(sig.code));
+                try out.append(allocator, @backingInt(sig.reason));
                 try wire.writeBytes(&out, allocator, sig.message);
                 return wire.encodeFrame(allocator, .subscribe_resync, 0, request_id, out.items);
             },
@@ -688,11 +709,16 @@ pub const CoreRpcServer = struct {
         defer client.deinit();
 
         self.runtime.engine_mutex.lockUncancelable(self.io);
-        const sum = archive.BackupManager.backupToStore(allocator, &self.runtime.lsm, &client, backup_name) catch {
+        const prep = archive.BackupManager.prepareBackupSnapshot(allocator, &self.runtime.lsm, backup_name) catch {
             self.runtime.engine_mutex.unlock(self.io);
             return encodeBackupResp(allocator, false, 0, 0);
         };
         self.runtime.engine_mutex.unlock(self.io);
+        defer prep.deinit(allocator);
+
+        const sum = archive.BackupManager.uploadBackupSnapshot(allocator, &prep, &client) catch {
+            return encodeBackupResp(allocator, false, 0, 0);
+        };
         defer sum.deinit(allocator);
 
         return encodeBackupResp(allocator, true, sum.database_epoch, @intCast(sum.sst_count));
@@ -860,7 +886,7 @@ pub const CoreNode = struct {
 
 pub const DeltaCallback = struct {
     ptr: *anyopaque,
-    onDelta: *const fn (ptr: *anyopaque, sub_id: u64, frame_bytes: []const u8) void,
+    onDelta: *const fn (ptr: *anyopaque, endpoint: []const u8, sub_id: u64, frame_bytes: []const u8) void,
 };
 
 pub const DisconnectCallback = struct {
@@ -991,6 +1017,7 @@ pub const CoreRpcClient = struct {
         self.pending.deinit(self.allocator);
         self.pending_mutex.unlock(self.io);
 
+        self.channel.deinit();
         self.stream.close(self.io);
         self.allocator.free(self.endpoint);
         self.allocator.destroy(self);
@@ -1043,11 +1070,24 @@ pub const CoreRpcClient = struct {
         return .{ .status_code = status_code, .body = body };
     }
 
-    pub fn triggerBackup(self: *CoreRpcClient, backup_name: []const u8) !struct { ok: bool, epoch: u64, sst_count: u32 } {
+    pub const BackupRpcResult = struct { ok: bool, epoch: u64, sst_count: u32 };
+
+    pub fn triggerBackup(self: *CoreRpcClient, backup_name: []const u8) !BackupRpcResult {
+        return self.triggerBackupWithAuth(null, backup_name);
+    }
+
+    pub fn triggerBackupWithAuth(
+        self: *CoreRpcClient,
+        auth: ?AuthContext,
+        backup_name: []const u8,
+    ) !BackupRpcResult {
+        const auth_bytes = try encodeAuthContextAlloc(self.allocator, auth);
+        defer self.allocator.free(auth_bytes);
+
         var req: std.ArrayList(u8) = .empty;
         defer req.deinit(self.allocator);
         try wire.writeBytes(&req, self.allocator, backup_name);
-        const raw = try self.doRpc(.admin_backup_req, &.{}, req.items);
+        const raw = try self.doRpc(.admin_backup_req, auth_bytes, req.items);
         defer self.allocator.free(raw);
         if (raw.len < 13) return error.InvalidResponse;
         return .{
@@ -1093,7 +1133,7 @@ pub const CoreRpcClient = struct {
 
             if (pkt.hdr.op == .push_delta) {
                 if (self.delta_cb) |cb| {
-                    cb.onDelta(cb.ptr, pkt.hdr.rpc_id, pkt.payload);
+                    cb.onDelta(cb.ptr, self.endpoint, pkt.hdr.rpc_id, pkt.payload);
                 }
                 pkt.deinit(self.allocator);
                 continue;

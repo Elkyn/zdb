@@ -60,6 +60,7 @@ pub const SimStorageIO = struct {
     dirs: std.StringHashMapUnmanaged(void) = .empty,
     handles: std.AutoHashMapUnmanaged(FileHandle, OpenHandle) = .empty,
     next_handle: FileHandle = 1,
+    dir_sync_count: u64 = 0,
 
     pub fn init(allocator: Allocator, rng: *Rng, faults: StorageFaultConfig) SimStorageIO {
         return .{
@@ -102,6 +103,7 @@ pub const SimStorageIO = struct {
                 .remove = removeImpl,
                 .listDir = listDirImpl,
                 .mkdirAll = mkdirAllImpl,
+                .syncDir = syncDirImpl,
             },
         };
     }
@@ -369,6 +371,11 @@ pub const SimStorageIO = struct {
             }
         }
         return out.toOwnedSlice(allocator);
+    }
+
+    fn syncDirImpl(ptr: *anyopaque, _: []const u8) StorageError!void {
+        const self: *SimStorageIO = @ptrCast(@alignCast(ptr));
+        self.dir_sync_count += 1;
     }
 
     fn mkdirAllImpl(ptr: *anyopaque, path: []const u8) StorageError!void {

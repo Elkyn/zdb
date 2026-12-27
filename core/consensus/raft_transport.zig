@@ -98,6 +98,8 @@ pub const InstallSnapshotResp = struct {
     term: u64,
     last_included_index: u64,
     success: bool,
+    next_offset: u64 = 0,
+    done: bool = true,
 };
 
 pub const ReadIndexReq = struct {
@@ -177,7 +179,7 @@ pub fn encodeRpc(allocator: Allocator, msg: RaftRpcMessage) Allocator.Error![]u8
 
     try wire.writeU32Le(&buf, allocator, rpc_magic);
     try buf.append(allocator, rpc_version);
-    try buf.append(allocator, @intFromEnum(std.meta.activeTag(msg)));
+    try buf.append(allocator, @backingInt(std.meta.activeTag(msg)));
 
     switch (msg) {
         .request_vote_req => |m| {
@@ -204,7 +206,7 @@ pub fn encodeRpc(allocator: Allocator, msg: RaftRpcMessage) Allocator.Error![]u8
             for (m.entries) |e| {
                 try wire.writeU64Le(&buf, allocator, e.index);
                 try wire.writeU64Le(&buf, allocator, e.term);
-                try buf.append(allocator, @intFromEnum(e.kind));
+                try buf.append(allocator, @backingInt(e.kind));
                 try wire.writeBytes(&buf, allocator, e.data);
             }
         },
@@ -229,6 +231,8 @@ pub fn encodeRpc(allocator: Allocator, msg: RaftRpcMessage) Allocator.Error![]u8
             try wire.writeU64Le(&buf, allocator, m.term);
             try wire.writeU64Le(&buf, allocator, m.last_included_index);
             try buf.append(allocator, @intFromBool(m.success));
+            try wire.writeU64Le(&buf, allocator, m.next_offset);
+            try buf.append(allocator, @intFromBool(m.done));
         },
         .read_index_req => |m| {
             try wire.writeU64Le(&buf, allocator, m.request_id);
@@ -243,7 +247,7 @@ pub fn encodeRpc(allocator: Allocator, msg: RaftRpcMessage) Allocator.Error![]u8
         },
         .client_proposal_req => |m| {
             try wire.writeU64Le(&buf, allocator, m.request_id);
-            try buf.append(allocator, @intFromEnum(m.kind));
+            try buf.append(allocator, @backingInt(m.kind));
             try wire.writeBytes(&buf, allocator, m.data);
         },
         .client_proposal_resp => |m| {
@@ -398,11 +402,19 @@ pub fn decodeRpc(allocator: Allocator, bytes: []const u8) TransportError!RaftRpc
             const term = readU64(body, &pos) catch return error.UnexpectedEof;
             const lii = readU64(body, &pos) catch return error.UnexpectedEof;
             const success = try readBool(body, &pos);
+            var next_offset: u64 = 0;
+            var done: bool = true;
+            if (pos < body.len) {
+                next_offset = readU64(body, &pos) catch return error.UnexpectedEof;
+                done = try readBool(body, &pos);
+            }
             if (pos != body.len) return error.InvalidEncoding;
             return .{ .install_snapshot_resp = .{
                 .term = term,
                 .last_included_index = lii,
                 .success = success,
+                .next_offset = next_offset,
+                .done = done,
             } };
         },
         .read_index_req => {

@@ -238,7 +238,11 @@ export class OfflineZdbClient implements ZdbTransport {
   }
 
   nextMutationId(): string {
-    return `${this.defaultClientId}-m${this.nextMutSeq++}`;
+    const uid =
+      typeof globalThis.crypto?.randomUUID === "function"
+        ? globalThis.crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}-${Math.random().toString(36).slice(2, 10)}`;
+    return `${this.defaultClientId}-m${this.nextMutSeq++}-${uid}`;
   }
 
   getCache(): NormalizedRecordCache {

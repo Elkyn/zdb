@@ -168,7 +168,7 @@ pub const SstableBuilder = struct {
         var hdr: [17]u8 = undefined;
         std.mem.writeInt(u32, hdr[0..4], @intCast(entry.key.len), .little);
         std.mem.writeInt(u64, hdr[4..12], entry.seq, .little);
-        hdr[12] = @intFromEnum(entry.kind);
+        hdr[12] = @backingInt(entry.kind);
         std.mem.writeInt(u32, hdr[13..17], @intCast(val_slice.len), .little);
 
         try self.raw_block.appendSlice(self.allocator, &hdr);
@@ -321,6 +321,7 @@ pub const SstableBuilder = struct {
         self.offset += footer_bytes;
         try self.io.fsync(self.handle);
         self.io.close(self.handle);
+        try self.io.syncDir(std.fs.path.dirname(self.path) orelse ".");
         self.finished = true;
 
         return .{

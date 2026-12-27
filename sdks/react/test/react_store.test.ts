@@ -93,3 +93,89 @@ test("ZdbReactiveStore: 0ms optimistic mutations + live multi-client WebSocket s
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Wave 2 Regression (P1-10): ZdbReactiveStore filters optimistic records by where, supports multi-field orderBy and bigint queryKey", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zdb-react-where-"));
+  const port = 17900 + Math.floor(Math.random() * 1000);
+  const proc = spawn(serverBin, [
+    "--mode=single-node",
+    `--listen=127.0.0.1:${port}`,
+    `--data-dir=${tmpDir}`,
+    "--allow-anonymous-dev",
+  ]);
+
+  try {
+    await waitForReady(port);
+    const client = new ZdbClient({ url: `ws://127.0.0.1:${port}/ws`, clientId: "react-where" });
+    await client.connect();
+
+    // Register the composite index required by ZDB's zero-unindexed-scan policy
+    await client.registerIndex({
+      id: 101,
+      name: "idx_active_count_group_rank",
+      collectionPattern: "/orgs/$orgId/posts/$postId",
+      kind: 0,
+      fields: [
+        { name: "active", direction: "asc" },
+        { name: "count", direction: "asc" },
+        { name: "group", direction: "asc" },
+        { name: "rank", direction: "asc" },
+      ],
+      state: 1,
+    });
+
+    // Seed initial doc before subscribing so refreshQuery exercises b.list() / res.data
+    await client.at("/orgs/acme/posts/p1").set({ active: true, group: 1, rank: 20, count: 10n });
+    await client.at("/orgs/acme/posts/p2").set({ active: true, group: 1, rank: 10, count: 10n });
+    await client.at("/orgs/acme/posts/p3").set({ active: false, group: 1, rank: 1, count: 10n });
+
+    const store = new ZdbReactiveStore(client);
+    const opts = {
+      where: [
+        { field: "active", op: "==" as const, value: true },
+        { field: "count", op: "==" as const, value: 10n },
+      ],
+      orderBy: [
+        { field: "group", direction: "asc" as const },
+        { field: "rank", direction: "asc" as const },
+      ],
+      realtime: false,
+    };
+
+    // queryKey must handle bigint without throwing TypeError
+    const qk = store.queryKey("/orgs/acme/posts", opts);
+    assert.ok(qk.includes("10n"));
+
+    const unsub = store.subscribeQuery("/orgs/acme/posts", opts, () => {});
+    for (let i = 0; i < 40; i++) {
+      const s = store.getQuerySnapshot("/orgs/acme/posts", opts);
+      if (!s.loading) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    const loaded = store.getQuerySnapshot<{ rank: number }>("/orgs/acme/posts", opts);
+    assert.equal(loaded.error, null);
+    assert.equal(loaded.items.length, 2);
+    assert.equal(loaded.items[0].path, "/orgs/acme/posts/p2");
+    assert.equal(loaded.items[1].path, "/orgs/acme/posts/p1");
+
+    // Optimistic mutation with active: false MUST NOT appear in active == true query!
+    const mutP = store.mutateOptimistic("set", "/orgs/acme/posts/p4", {
+      active: false,
+      group: 1,
+      rank: 5,
+      count: 10n,
+    });
+    const afterOpt = store.getQuerySnapshot("/orgs/acme/posts", opts);
+    assert.equal(afterOpt.items.length, 2);
+    assert.ok(!afterOpt.items.some((it) => it.path === "/orgs/acme/posts/p4"));
+    await mutP;
+
+    unsub();
+    client.close();
+  } finally {
+    proc.kill("SIGTERM");
+    await new Promise((r) => setTimeout(r, 150));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

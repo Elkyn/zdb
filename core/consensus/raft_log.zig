@@ -409,15 +409,24 @@ pub const RaftLog = struct {
         owned.deinit(self.allocator);
     }
 
-    /// Compacts log entries `<= snap_index` atomically, advancing `snapshot_index` and `snapshot_term`.
-    /// Per Raft Section 7 (InstallSnapshot rule 6-7): only retains entries `> snap_index` if `termAt(snap_index) == snap_term`;
-    /// otherwise (including `snap_index > lastIndex()` or conflicting term at `snap_index`), discards the entire log
-    /// and resets `snapshot_index` / `snapshot_term` / `raft_applied_index` atomically.
-    pub fn compactUpTo(self: *RaftLog, snap_index: u64, snap_term: u64) anyerror!void {
-        if (snap_index <= self.hard_state.snapshot_index) return;
+    pub const StagedCompaction = struct {
+        active: bool = false,
+        drop_count: usize = 0,
+        next_hs: HardState = .{},
+    };
 
-        var wb = WriteBatch.init(self.allocator);
-        defer wb.deinit();
+    /// Stages log compaction, `HardState` (`snapshot_index`, `snapshot_term`, `raft_applied_index`),
+    /// and `raft_applied_index` metadata into `wb` so snapshot data installation and Raft compaction
+    /// commit in a single atomic `WriteBatch`.
+    pub fn stageCompactUpTo(
+        self: *const RaftLog,
+        wb: *WriteBatch,
+        snap_index: u64,
+        snap_term: u64,
+    ) Allocator.Error!StagedCompaction {
+        if (snap_index <= self.hard_state.snapshot_index) {
+            return .{ .active = false };
+        }
 
         const retain_suffix = if (self.termAt(snap_index)) |t| t == snap_term else false;
         const drop_count: usize = if (retain_suffix) blk: {
@@ -444,20 +453,42 @@ pub const RaftLog = struct {
         if (next_hs.raft_applied_index < snap_index) {
             next_hs.raft_applied_index = snap_index;
         }
-        try self.stageHardState(&wb, next_hs);
-        try self.stageAppliedIndexMeta(&wb, next_hs.raft_applied_index);
+        try self.stageHardState(wb, next_hs);
+        try self.stageAppliedIndexMeta(wb, next_hs.raft_applied_index);
 
-        _ = try self.lsm.applyWriteBatch(&wb, self.sync_writes);
+        return .{
+            .active = true,
+            .drop_count = drop_count,
+            .next_hs = next_hs,
+        };
+    }
 
-        for (self.entries.items[0..drop_count]) |e| e.deinit(self.allocator);
-        if (drop_count >= self.entries.items.len) {
+    pub fn commitStagedCompaction(self: *RaftLog, staged: StagedCompaction) void {
+        if (!staged.active) return;
+        for (self.entries.items[0..staged.drop_count]) |e| e.deinit(self.allocator);
+        if (staged.drop_count >= self.entries.items.len) {
             self.entries.clearRetainingCapacity();
-        } else if (drop_count > 0) {
-            const rem = self.entries.items.len - drop_count;
-            std.mem.copyForwards(LogEntry, self.entries.items[0..rem], self.entries.items[drop_count..]);
+        } else if (staged.drop_count > 0) {
+            const rem = self.entries.items.len - staged.drop_count;
+            std.mem.copyForwards(LogEntry, self.entries.items[0..rem], self.entries.items[staged.drop_count..]);
             self.entries.shrinkRetainingCapacity(rem);
         }
-        self.hard_state = next_hs;
+        self.hard_state = staged.next_hs;
+    }
+
+    /// Compacts log entries `<= snap_index` atomically, advancing `snapshot_index` and `snapshot_term`.
+    /// Per Raft Section 7 (InstallSnapshot rule 6-7): only retains entries `> snap_index` if `termAt(snap_index) == snap_term`;
+    /// otherwise (including `snap_index > lastIndex()` or conflicting term at `snap_index`), discards the entire log
+    /// and resets `snapshot_index` / `snapshot_term` / `raft_applied_index` atomically.
+    pub fn compactUpTo(self: *RaftLog, snap_index: u64, snap_term: u64) anyerror!void {
+        if (snap_index <= self.hard_state.snapshot_index) return;
+
+        var wb = WriteBatch.init(self.allocator);
+        defer wb.deinit();
+
+        const staged = try self.stageCompactUpTo(&wb, snap_index, snap_term);
+        _ = try self.lsm.applyWriteBatch(&wb, self.sync_writes);
+        self.commitStagedCompaction(staged);
     }
 
     /// Finds the first log index in `term` (for fast AppendEntries conflict backtracking).
@@ -494,7 +525,7 @@ fn encodeLogKey(allocator: Allocator, group_id: []const u8, index: u64) Allocato
 fn encodeLogRangeStart(allocator: Allocator, group_id: []const u8) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.append(allocator, @intFromEnum(storage_codec.KeyFamily.meta));
+    try buf.append(allocator, @backingInt(storage_codec.KeyFamily.meta));
     try storage_codec.encodeBytes(&buf, allocator, group_id);
     try storage_codec.encodeBytesNoTerm(&buf, allocator, log_key_prefix);
     return buf.toOwnedSlice(allocator);
@@ -503,7 +534,7 @@ fn encodeLogRangeStart(allocator: Allocator, group_id: []const u8) Allocator.Err
 fn encodeLogRangeEnd(allocator: Allocator, group_id: []const u8) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.append(allocator, @intFromEnum(storage_codec.KeyFamily.meta));
+    try buf.append(allocator, @backingInt(storage_codec.KeyFamily.meta));
     try storage_codec.encodeBytes(&buf, allocator, group_id);
     try storage_codec.encodeBytesNoTerm(&buf, allocator, log_key_prefix);
     try buf.append(allocator, 0xFF);
@@ -511,7 +542,7 @@ fn encodeLogRangeEnd(allocator: Allocator, group_id: []const u8) Allocator.Error
 }
 
 fn decodeLogIndexFromKey(allocator: Allocator, key: []const u8, expected_group_id: []const u8) anyerror!u64 {
-    if (key.len == 0 or key[0] != @intFromEnum(storage_codec.KeyFamily.meta)) {
+    if (key.len == 0 or key[0] != @backingInt(storage_codec.KeyFamily.meta)) {
         return error.CorruptRaftState;
     }
     var pos: usize = 1;
@@ -529,7 +560,7 @@ fn decodeLogIndexFromKey(allocator: Allocator, key: []const u8, expected_group_i
 fn encodeLogEntryValue(allocator: Allocator, e: LogEntry) Allocator.Error![]u8 {
     const out = try allocator.alloc(u8, 9 + e.data.len);
     std.mem.writeInt(u64, out[0..8], e.term, .little);
-    out[8] = @intFromEnum(e.kind);
+    out[8] = @backingInt(e.kind);
     if (e.data.len > 0) @memcpy(out[9..], e.data);
     return out;
 }

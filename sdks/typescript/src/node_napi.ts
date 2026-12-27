@@ -94,7 +94,8 @@ export class ZdbEmbeddedClient implements ZdbTransport {
 
     const cfgJson = Object.keys(cfgPayload).length > 0 ? JSON.stringify(cfgPayload) : undefined;
     const handle = addon.open(dataDir, cfgJson);
-    return new ZdbEmbeddedClient(addon, handle, opts.clientId ?? "napi-local");
+    const defaultId = opts.clientId ?? `napi-${globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`}`;
+    return new ZdbEmbeddedClient(addon, handle, defaultId);
   }
 
   static valueCompare(a: ZdbValue, b: ZdbValue, addonPath?: string): -1 | 0 | 1 {
@@ -125,7 +126,11 @@ export class ZdbEmbeddedClient implements ZdbTransport {
   }
 
   nextMutationId(): string {
-    return `${this.defaultClientId}-${this.nextMutSeq++}`;
+    const uid =
+      typeof globalThis.crypto?.randomUUID === "function"
+        ? globalThis.crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    return `${this.defaultClientId}-m${this.nextMutSeq++}-${uid}`;
   }
 
   at(docPath: string): ZdbBuilder {

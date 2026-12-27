@@ -17,6 +17,7 @@ pub const magic_bytes: u16 = 0x5A44;
 pub const protocol_version: u8 = 1;
 pub const header_size: usize = 16;
 pub const max_decode_elements: u32 = 16_777_216;
+pub const max_value_depth: usize = 64;
 
 pub const MsgType = enum(u8) {
     auth_req = 1,
@@ -65,7 +66,7 @@ pub const FrameHeader = struct {
         var buf: [header_size]u8 = undefined;
         std.mem.writeInt(u16, buf[0..2], self.magic, .little);
         buf[2] = self.version;
-        buf[3] = @intFromEnum(self.msg_type);
+        buf[3] = @backingInt(self.msg_type);
         std.mem.writeInt(u16, buf[4..6], self.flags, .little);
         std.mem.writeInt(u16, buf[6..8], self.reserved, .little);
         std.mem.writeInt(u32, buf[8..12], self.request_id, .little);
@@ -270,7 +271,7 @@ pub fn readBytesDup(input: []const u8, pos: *usize, allocator: Allocator) WireEr
 // --- Canonical Wire Value Encoding (LE) ---
 
 pub fn encodeValue(buf: *std.ArrayList(u8), allocator: Allocator, val: Value) Allocator.Error!void {
-    try buf.append(allocator, @intFromEnum(std.meta.activeTag(val)));
+    try buf.append(allocator, @backingInt(std.meta.activeTag(val)));
     switch (val) {
         .absent, .null => {},
         .boolean => |b| try buf.append(allocator, @intFromBool(b)),
@@ -297,6 +298,11 @@ pub fn encodeValue(buf: *std.ArrayList(u8), allocator: Allocator, val: Value) Al
 }
 
 pub fn decodeValue(input: []const u8, pos: *usize, allocator: Allocator) WireError!Value {
+    return decodeValueDepth(input, pos, allocator, 0);
+}
+
+fn decodeValueDepth(input: []const u8, pos: *usize, allocator: Allocator, depth: usize) WireError!Value {
+    if (depth > max_value_depth) return error.InvalidEncoding;
     if (pos.* >= input.len) return error.UnexpectedEof;
     const raw_tag = input[pos.*];
     pos.* += 1;
@@ -342,7 +348,7 @@ pub fn decodeValue(input: []const u8, pos: *usize, allocator: Allocator) WireErr
                 allocator.free(out);
             }
             for (0..count) |i| {
-                out[i] = try decodeValue(input, pos, allocator);
+                out[i] = try decodeValueDepth(input, pos, allocator, depth + 1);
                 init_count += 1;
             }
             return .{ .array = out };
@@ -364,7 +370,7 @@ pub fn decodeValue(input: []const u8, pos: *usize, allocator: Allocator) WireErr
                 if (!std.unicode.utf8ValidateSlice(kslice)) return error.InvalidUtf8;
                 const kdup = try allocator.dupe(u8, kslice);
                 errdefer allocator.free(kdup);
-                const val = try decodeValue(input, pos, allocator);
+                const val = try decodeValueDepth(input, pos, allocator, depth + 1);
                 out[i] = .{ .key = kdup, .value = val };
                 init_count += 1;
             }
@@ -486,7 +492,7 @@ pub fn encodeFrame(
 }
 
 pub fn encodeErrorResp(buf: *std.ArrayList(u8), allocator: Allocator, err: ErrorResp) Allocator.Error!void {
-    try writeU16Le(buf, allocator, @intFromEnum(err.code));
+    try writeU16Le(buf, allocator, @backingInt(err.code));
     try writeBytes(buf, allocator, err.message);
     try writeBytes(buf, allocator, err.detail);
 }
@@ -514,7 +520,7 @@ pub fn encodeMutationEnvelope(buf: *std.ArrayList(u8), allocator: Allocator, env
     } else {
         try buf.append(allocator, 0);
     }
-    try buf.append(allocator, @intFromEnum(env.op));
+    try buf.append(allocator, @backingInt(env.op));
     try writeBytes(buf, allocator, env.path.bytes);
     try encodeValue(buf, allocator, env.payload);
     try writeU64Le(buf, allocator, env.cas_expected_revision);
@@ -524,7 +530,7 @@ pub fn encodeMutationEnvelope(buf: *std.ArrayList(u8), allocator: Allocator, env
 pub fn encodeMutationReceipt(buf: *std.ArrayList(u8), allocator: Allocator, r: MutationReceipt) Allocator.Error!void {
     try writeU64Le(buf, allocator, r.revision);
     try writeU64Le(buf, allocator, r.generation);
-    try writeU16Le(buf, allocator, @intFromEnum(r.status));
+    try writeU16Le(buf, allocator, @backingInt(r.status));
     try encodeValue(buf, allocator, r.result);
 }
 
@@ -600,17 +606,17 @@ test "WireCodec frame header, value, cursor, and page cursor roundtrips" {
 test "WireCodec rejects truncated untrusted u32 counts before allocating" {
     const testing = std.testing;
     // Value.array with count = 0xFFFFFFFF
-    const bad_arr = [_]u8{ @intFromEnum(ValueTag.array), 0xFF, 0xFF, 0xFF, 0xFF };
+    const bad_arr = [_]u8{ @backingInt(ValueTag.array), 0xFF, 0xFF, 0xFF, 0xFF };
     var pos: usize = 0;
     try testing.expectError(error.InvalidEncoding, decodeValue(&bad_arr, &pos, testing.allocator));
 
     // Value.array with count = 1000 on 5-byte input -> UnexpectedEof
-    const trunc_arr = [_]u8{ @intFromEnum(ValueTag.array), 0xE8, 0x03, 0x00, 0x00 };
+    const trunc_arr = [_]u8{ @backingInt(ValueTag.array), 0xE8, 0x03, 0x00, 0x00 };
     pos = 0;
     try testing.expectError(error.UnexpectedEof, decodeValue(&trunc_arr, &pos, testing.allocator));
 
     // Value.object with count = 1000 on 5-byte input -> UnexpectedEof
-    const trunc_obj = [_]u8{ @intFromEnum(ValueTag.object), 0xE8, 0x03, 0x00, 0x00 };
+    const trunc_obj = [_]u8{ @backingInt(ValueTag.object), 0xE8, 0x03, 0x00, 0x00 };
     pos = 0;
     try testing.expectError(error.UnexpectedEof, decodeValue(&trunc_obj, &pos, testing.allocator));
 

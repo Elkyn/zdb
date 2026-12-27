@@ -185,6 +185,20 @@ pub fn build(b: *std.Build) void {
     });
     const run_challenger_dist_tests = b.addRunArtifact(challenger_dist_tests);
 
+    const audit_remediation_tests = b.addTest(.{
+        .name = "zdb-audit-remediation-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/audit_remediation_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core", .module = core_mod },
+                .{ .name = "server", .module = server_test_mod },
+            },
+        }),
+    });
+    const run_audit_remediation_tests = b.addRunArtifact(audit_remediation_tests);
+
     const c_abi_tests = b.addTest(.{
         .name = "zdb-c-abi-tests",
         .root_module = b.createModule(.{
@@ -212,6 +226,7 @@ pub fn build(b: *std.Build) void {
     test_all.dependOn(&run_jalon5_blackbox_tests.step);
     test_all.dependOn(&run_challenger_core_tests.step);
     test_all.dependOn(&run_challenger_dist_tests.step);
+    test_all.dependOn(&run_audit_remediation_tests.step);
 
     // --- Server Binary ---
     const server_exe = b.addExecutable(.{

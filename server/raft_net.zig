@@ -102,6 +102,15 @@ const OutPeerConn = struct {
     channel: SecureChannel,
 };
 
+const OutboundFrame = struct {
+    group_id: u32,
+    from: NodeId,
+    to: NodeId,
+    payload: []u8,
+};
+
+const max_outbound_queue_frames: usize = 4096;
+
 /// Real multi-machine TCP `NetworkIO` transport for `zdb-server --mode=core`.
 /// Supports multiplexing 1..N Multi-Raft groups over a single TCP listener (`--raft-listen`)
 /// and shared peer connections, with optional `ZDB-ENC1` AEAD encryption & zero-downtime key rotation.
@@ -122,6 +131,11 @@ pub const PeerTcpRaftNetwork = struct {
     queue_mutex: std.Io.Mutex = .init,
     inbound_by_group: std.AutoHashMapUnmanaged(u32, std.ArrayList(NetMessage)) = .empty,
 
+    out_queue_mutex: std.Io.Mutex = .init,
+    out_queue_cond: std.Io.Condition = .init,
+    out_queue: std.ArrayList(OutboundFrame) = .empty,
+    sender_thread: ?std.Thread = null,
+
     out_mutex: std.Io.Mutex = .init,
     out_streams: std.AutoHashMapUnmanaged(NodeId, OutPeerConn) = .empty,
     peer_retry_after_ns: std.AutoHashMapUnmanaged(NodeId, i64) = .empty,
@@ -140,6 +154,7 @@ pub const PeerTcpRaftNetwork = struct {
         cluster_secret: []const u8,
         cluster_secret_prev: []const u8,
     ) !*PeerTcpRaftNetwork {
+        try cluster_crypto.validateClusterSecretForAddress(raft_listen, cluster_secret);
         const addr = try archive.local_object_store.parseListenAddress(raft_listen);
         var srv = try addr.listen(io, .{ .reuse_address = true, .kernel_backlog = 64 });
         errdefer srv.deinit(io);
@@ -175,23 +190,41 @@ pub const PeerTcpRaftNetwork = struct {
         }
 
         self.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
+        self.sender_thread = try std.Thread.spawn(.{}, senderLoop, .{self});
         return self;
     }
 
     pub fn destroy(self: *PeerTcpRaftNetwork) void {
         self.stop_requested.store(true, .release);
 
+        self.out_queue_mutex.lockUncancelable(self.io);
+        self.out_queue_cond.broadcast(self.io);
+        self.out_queue_mutex.unlock(self.io);
+
         self.out_mutex.lockUncancelable(self.io);
         var sit = self.out_streams.valueIterator();
         while (sit.next()) |oc| {
             oc.stream.shutdown(self.io, .both) catch {};
+        }
+        self.out_mutex.unlock(self.io);
+
+        if (self.sender_thread) |t| t.join();
+        if (self.accept_thread) |t| t.join();
+
+        self.out_queue_mutex.lockUncancelable(self.io);
+        for (self.out_queue.items) |f| self.allocator.free(f.payload);
+        self.out_queue.deinit(self.allocator);
+        self.out_queue_mutex.unlock(self.io);
+
+        self.out_mutex.lockUncancelable(self.io);
+        var sit2 = self.out_streams.valueIterator();
+        while (sit2.next()) |oc| {
+            oc.channel.deinit();
             oc.stream.close(self.io);
         }
         self.out_streams.deinit(self.allocator);
         self.peer_retry_after_ns.deinit(self.allocator);
         self.out_mutex.unlock(self.io);
-
-        if (self.accept_thread) |t| t.join();
 
         self.threads_mutex.lockUncancelable(self.io);
         const slots = self.conn_threads.toOwnedSlice(self.allocator) catch &.{};
@@ -271,6 +304,13 @@ pub const PeerTcpRaftNetwork = struct {
             if ((fds[0].revents & std.posix.POLL.IN) == 0) continue;
 
             const stream = self.server.accept(self.io) catch continue;
+            self.threads_mutex.lockUncancelable(self.io);
+            const active_raft_conns = self.conn_threads.items.len;
+            self.threads_mutex.unlock(self.io);
+            if (active_raft_conns >= 256) {
+                stream.close(self.io);
+                continue;
+            }
             const slot = self.allocator.create(ConnSlot) catch {
                 stream.close(self.io);
                 continue;
@@ -300,6 +340,7 @@ pub const PeerTcpRaftNetwork = struct {
             self.cluster_secret,
             self.cluster_secret_prev,
         ) catch return;
+        defer ch.deinit();
 
         while (!self.stop_requested.load(.acquire)) {
             if (ch.enabled) {
@@ -329,9 +370,64 @@ pub const PeerTcpRaftNetwork = struct {
         }
     }
 
+    /// Non-blocking outbound enqueue so `RaftNode.step()` never performs blocking TCP I/O
+    /// while `engine_mutex` is held. A dedicated `senderLoop` thread drains frames to peers.
     fn sendForGroup(self: *PeerTcpRaftNetwork, group_id: u32, from: NodeId, to: NodeId, payload: []const u8) NetworkError!void {
         if (self.stop_requested.load(.acquire)) return;
-        const ep = self.peer_endpoints.get(to) orelse return error.InvalidNode;
+        if (!self.peer_endpoints.contains(to)) return error.InvalidNode;
+
+        const dup = self.allocator.dupe(u8, payload) catch return error.OutOfMemory;
+        self.out_queue_mutex.lockUncancelable(self.io);
+        if (self.out_queue.items.len >= max_outbound_queue_frames) {
+            const oldest = self.out_queue.orderedRemove(0);
+            self.allocator.free(oldest.payload);
+        }
+        self.out_queue.append(self.allocator, .{
+            .group_id = group_id,
+            .from = from,
+            .to = to,
+            .payload = dup,
+        }) catch {
+            self.out_queue_mutex.unlock(self.io);
+            self.allocator.free(dup);
+            return error.OutOfMemory;
+        };
+        self.out_queue_cond.signal(self.io);
+        self.out_queue_mutex.unlock(self.io);
+    }
+
+    fn senderLoop(self: *PeerTcpRaftNetwork) void {
+        var batch: std.ArrayList(OutboundFrame) = .empty;
+        defer {
+            for (batch.items) |f| self.allocator.free(f.payload);
+            batch.deinit(self.allocator);
+        }
+
+        while (true) {
+            self.out_queue_mutex.lockUncancelable(self.io);
+            while (self.out_queue.items.len == 0 and !self.stop_requested.load(.acquire)) {
+                self.out_queue_cond.waitUncancelable(self.io, &self.out_queue_mutex);
+            }
+            if (self.stop_requested.load(.acquire)) {
+                self.out_queue_mutex.unlock(self.io);
+                return;
+            }
+            std.mem.swap(std.ArrayList(OutboundFrame), &batch, &self.out_queue);
+            self.out_queue_mutex.unlock(self.io);
+
+            for (batch.items) |f| {
+                if (!self.stop_requested.load(.acquire)) {
+                    self.sendFrameBlocking(f.group_id, f.from, f.to, f.payload);
+                }
+                self.allocator.free(f.payload);
+            }
+            batch.clearRetainingCapacity();
+        }
+    }
+
+    fn sendFrameBlocking(self: *PeerTcpRaftNetwork, group_id: u32, from: NodeId, to: NodeId, payload: []const u8) void {
+        if (self.stop_requested.load(.acquire)) return;
+        const ep = self.peer_endpoints.get(to) orelse return;
 
         var hdr: [tcp_raft_hdr_len]u8 = undefined;
         std.mem.writeInt(u32, hdr[0..4], group_id, .little);
@@ -344,8 +440,6 @@ pub const PeerTcpRaftNetwork = struct {
         const now_ns = self.clock.nowNs();
         const backoff_ns: i64 = 200 * std.time.ns_per_ms;
 
-        // Best-effort Raft RPC delivery: a dead/unreachable peer must never abort
-        // broadcasts (`RequestVote`/`AppendEntries`) to surviving peers.
         for (0..2) |_| {
             const conn_ptr = self.out_streams.getPtr(to) orelse blk: {
                 if (self.peer_retry_after_ns.get(to)) |retry_after| {
@@ -359,6 +453,11 @@ pub const PeerTcpRaftNetwork = struct {
                     self.peer_retry_after_ns.put(self.allocator, to, now_ns + backoff_ns) catch {};
                     return;
                 };
+                // Bound blocking TCP send/handshake I/O so a single blackhole peer cannot wedge
+                // `senderLoop` and starve heartbeats to healthy peers or block `destroy()`.
+                const tv = std.posix.timeval{ .sec = 2, .usec = 0 };
+                std.posix.setsockopt(s.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+                std.posix.setsockopt(s.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
                 const ch = SecureChannel.handshakeInitiator(s, self.io, self.cluster_secret) catch {
                     s.close(self.io);
                     self.peer_retry_after_ns.put(self.allocator, to, now_ns + backoff_ns) catch {};
@@ -366,15 +465,17 @@ pub const PeerTcpRaftNetwork = struct {
                 };
                 _ = self.peer_retry_after_ns.remove(to);
                 self.out_streams.put(self.allocator, to, .{ .stream = s, .channel = ch }) catch {
+                    var ch_mut = ch;
+                    ch_mut.deinit();
                     s.close(self.io);
-                    return error.OutOfMemory;
+                    return;
                 };
                 break :blk self.out_streams.getPtr(to).?;
             };
 
             const send_ok = blk_send: {
                 if (conn_ptr.channel.enabled) {
-                    const plain = self.allocator.alloc(u8, tcp_raft_hdr_len + payload.len) catch return error.OutOfMemory;
+                    const plain = self.allocator.alloc(u8, tcp_raft_hdr_len + payload.len) catch return;
                     defer self.allocator.free(plain);
                     @memcpy(plain[0..tcp_raft_hdr_len], &hdr);
                     if (payload.len > 0) @memcpy(plain[tcp_raft_hdr_len..], payload);
@@ -389,11 +490,12 @@ pub const PeerTcpRaftNetwork = struct {
             };
             if (send_ok) return;
             if (self.out_streams.fetchRemove(to)) |kv| {
-                kv.value.stream.close(self.io);
+                var oc = kv.value;
+                oc.channel.deinit();
+                oc.stream.close(self.io);
             }
         }
         self.peer_retry_after_ns.put(self.allocator, to, now_ns + backoff_ns) catch {};
-        return;
     }
 
     fn writeFrame(w: anytype, hdr: []const u8, payload: []const u8) !void {
@@ -489,6 +591,14 @@ pub const RaftStatus = struct {
     snapshot_index: u64 = 0,
     snapshots_installed: u64 = 0,
     raft_port: u16,
+    healthy: bool = true,
+    consecutive_step_errors: u32 = 0,
+};
+
+pub const ReadBarrierResult = union(enum) {
+    ready,
+    not_leader: ?NodeId,
+    timeout,
 };
 
 pub const ProposeWaitResult = union(enum) {
@@ -515,6 +625,8 @@ const RaftGroupSlot = struct {
     rng: Rng,
     raft: RaftNode,
     last_applied: u64 = 0,
+    consecutive_step_errors: u32 = 0,
+    last_step_err: ?[]const u8 = null,
 };
 
 /// Live Multi-Raft consensus runner attached to `ServerRuntime` in `--mode=core` when `--peers` is configured.
@@ -551,6 +663,7 @@ pub const CoreRaftEngine = struct {
         rls: *security.RlsEngine,
         ms: *security.MembershipStore,
         tracker: *security.SecurityVersionTracker,
+        boundaries_mut: ?*model.BoundaryRegistry,
     ) !*CoreRaftEngine {
         const self_id = parseNodeId(node_id_str);
         const num_groups: u32 = if (num_groups_raw == 0) 1 else num_groups_raw;
@@ -640,6 +753,8 @@ pub const CoreRaftEngine = struct {
                 all_ids,
                 .{
                     .group_id = gname,
+                    .shard_group_index = gid,
+                    .shard_group_count = num_groups,
                     .election_timeout_min_ns = min_timeout_ms * std.time.ns_per_ms,
                     .election_timeout_max_ns = max_timeout_ms * std.time.ns_per_ms,
                     .heartbeat_interval_ns = 40 * std.time.ns_per_ms,
@@ -654,6 +769,7 @@ pub const CoreRaftEngine = struct {
                 tracker,
                 null,
             );
+            groups[gi].raft.boundaries_mut = boundaries_mut;
             groups[gi].last_applied = groups[gi].raft.applied_index;
             init_groups += 1;
         }
@@ -707,6 +823,7 @@ pub const CoreRaftEngine = struct {
 
     pub fn groupForPartition(self: *const CoreRaftEngine, partition_id: []const u8) u32 {
         if (self.groups.len <= 1) return 0;
+        if (std.mem.startsWith(u8, partition_id, "__")) return 0;
         return @intCast(model.fnv1a64(partition_id) % self.groups.len);
     }
 
@@ -730,6 +847,8 @@ pub const CoreRaftEngine = struct {
             .snapshot_index = r.log.snapshotIndex(),
             .snapshots_installed = r.snapshots_installed,
             .raft_port = self.net.bound_port,
+            .healthy = self.groups[idx].consecutive_step_errors < 3,
+            .consecutive_step_errors = self.groups[idx].consecutive_step_errors,
         };
     }
 
@@ -749,9 +868,53 @@ pub const CoreRaftEngine = struct {
                 .snapshot_index = gs.raft.log.snapshotIndex(),
                 .snapshots_installed = gs.raft.snapshots_installed,
                 .raft_port = self.net.bound_port,
+                .healthy = gs.consecutive_step_errors < 3,
+                .consecutive_step_errors = gs.consecutive_step_errors,
             };
         }
         return out;
+    }
+
+    /// Executes a linearizable Raft `ReadIndex` barrier on `group_id` (leader quorum heartbeat +
+    /// waiting until `applied_index >= read_index` in the same term).
+    pub fn awaitLinearizableRead(self: *CoreRaftEngine, group_id: u32, timeout_ms: u64) anyerror!ReadBarrierResult {
+        const gidx: usize = if (group_id < self.groups.len) group_id else 0;
+
+        self.engine_mutex.lockUncancelable(self.io);
+        const start_res = self.groups[gidx].raft.startReadIndex() catch |err| {
+            self.engine_mutex.unlock(self.io);
+            return err;
+        };
+        const rid = switch (start_res) {
+            .not_leader => |nl| {
+                self.engine_mutex.unlock(self.io);
+                return .{ .not_leader = nl.leader_hint };
+            },
+            .started => |s| s.request_id,
+        };
+        self.engine_mutex.unlock(self.io);
+
+        const max_iters: usize = @max(@as(usize, 1), @as(usize, @intCast(timeout_ms / 2)));
+        for (0..max_iters) |_| {
+            if (self.stop_requested.load(.acquire)) return .{ .not_leader = null };
+
+            self.engine_mutex.lockUncancelable(self.io);
+            self.groups[gidx].raft.step() catch |err| {
+                self.groups[gidx].consecutive_step_errors +|= 1;
+                self.groups[gidx].last_step_err = @errorName(err);
+            };
+            const polled = self.groups[gidx].raft.pollReadIndex(rid);
+            self.engine_mutex.unlock(self.io);
+
+            switch (polled) {
+                .ready => return .ready,
+                .not_leader => |nl| return .{ .not_leader = nl.leader_hint },
+                .pending => {
+                    _ = std.posix.poll(&.{}, 2) catch {};
+                },
+            }
+        }
+        return .timeout;
     }
 
     /// Compacts Raft log up to `applied_index` for `group_id` (forcing `InstallSnapshot` for lagging followers).
@@ -804,6 +967,15 @@ pub const CoreRaftEngine = struct {
         self.engine_mutex.lockUncancelable(self.io);
         const submit = self.groups[gidx].raft.proposeCommand(cmd) catch |err| {
             self.engine_mutex.unlock(self.io);
+            if (err == error.PermissionDenied) {
+                return .{ .committed = .{ .err = .permission_denied } };
+            }
+            if (err == error.NotFound) {
+                return .{ .committed = .{ .err = .not_found } };
+            }
+            if (err == error.RecordTooLarge) {
+                return .{ .committed = .{ .err = .record_too_large } };
+            }
             return err;
         };
         const prop = switch (submit) {
@@ -868,10 +1040,27 @@ pub const CoreRaftEngine = struct {
             const cur_term = r.currentTerm();
             const leader_hint = r.leader_id;
             const term_at = r.log.termAt(prop.index);
+            const snap_idx = r.log.snapshotIndex();
+            const applied_err: ?model.ErrorCode = if (r.applied_results.get(prop.index)) |slot|
+                (if (slot.term == prop.term and slot.outcome == .err) slot.outcome.err else null)
+            else
+                null;
             self.engine_mutex.unlock(self.io);
 
             if (applied_idx >= prop.index) {
-                if (term_at == null or term_at.? == prop.term) {
+                if (applied_err) |ec| {
+                    return switch (ec) {
+                        .not_found => error.IndexNotFound,
+                        else => error.InvalidArgument,
+                    };
+                }
+                if (term_at) |t| {
+                    if (t == prop.term) return .applied;
+                    return .{ .not_leader = leader_hint };
+                }
+                // If log was compacted past `prop.index`, only report `.applied` if we remained
+                // leader in the exact same term; otherwise the index may have been replaced by a snapshot!
+                if (role == .leader and cur_term == prop.term and snap_idx >= prop.index) {
                     return .applied;
                 }
                 return .{ .not_leader = leader_hint };
@@ -889,7 +1078,14 @@ pub const CoreRaftEngine = struct {
             var any_applied = false;
             self.engine_mutex.lockUncancelable(self.io);
             for (self.groups) |*gs| {
-                gs.raft.step() catch {};
+                if (gs.raft.step()) |_| {
+                    gs.consecutive_step_errors = 0;
+                    gs.last_step_err = null;
+                } else |err| {
+                    gs.consecutive_step_errors +|= 1;
+                    gs.last_step_err = @errorName(err);
+                    std.debug.print("zdb-raft group={d} step error: {s}\n", .{ gs.group_id, @errorName(err) });
+                }
                 if (gs.raft.applied_index > gs.last_applied) {
                     gs.last_applied = gs.raft.applied_index;
                     any_applied = true;

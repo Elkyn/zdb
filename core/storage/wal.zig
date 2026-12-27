@@ -15,13 +15,15 @@ pub const WalError = StorageError || error{
 
 pub const wal_magic: [8]u8 = "ZDBWAL01".*;
 pub const wal_header_bytes: u64 = 16;
-pub const frame_header_bytes: usize = 16; // len: u32 | crc32c: u32 | seq: u64
+pub const frame_header_bytes: usize = 16; // len_and_flags: u32 | crc32c: u32 | seq: u64
+pub const frame_flag_synced: u32 = 0x8000_0000;
 pub const default_max_segment_bytes: u64 = 16 * 1024 * 1024;
 pub const default_max_frame_bytes: u32 = 32 * 1024 * 1024;
 
 pub const WalConfig = struct {
     max_segment_bytes: u64 = default_max_segment_bytes,
     max_frame_bytes: u32 = default_max_frame_bytes,
+    min_segment_id: u64 = 1,
 };
 
 pub const BatchEntry = struct {
@@ -326,18 +328,23 @@ pub const Wal = struct {
         const segs = try self.listSegments(allocator);
         defer freeSegments(allocator, segs);
 
+        const floor_seg = @max(@as(u64, 1), config.min_segment_id);
         if (segs.len == 0) {
-            try self.createSegment(1);
+            try self.createSegment(floor_seg);
         } else {
             const last = segs[segs.len - 1];
-            const path = try self.segmentPath(allocator, last.id);
-            defer allocator.free(path);
-            const h = try io.open(path, .{ .read = true, .write = true, .create = false });
-            errdefer io.close(h);
-            const sz = try io.fileSize(h);
-            self.active_segment_id = last.id;
-            self.active_handle = h;
-            self.active_offset = sz;
+            if (last.id < floor_seg) {
+                try self.createSegment(floor_seg);
+            } else {
+                const path = try self.segmentPath(allocator, last.id);
+                defer allocator.free(path);
+                const h = try io.open(path, .{ .read = true, .write = true, .create = false });
+                errdefer io.close(h);
+                const sz = try io.fileSize(h);
+                self.active_segment_id = last.id;
+                self.active_handle = h;
+                self.active_offset = sz;
+            }
         }
         return self;
     }
@@ -407,6 +414,7 @@ pub const Wal = struct {
         std.mem.writeInt(u64, hdr[8..16], seg_id, .little);
         try self.io.pwriteAll(h, &hdr, 0);
         try self.io.fsync(h);
+        try self.io.syncDir(self.dir);
         self.bytes_written += wal_header_bytes;
 
         if (self.active_handle) |old_h| {
@@ -450,12 +458,13 @@ pub const Wal = struct {
         var pos: usize = 0;
         for (frames) |f| {
             const payload_len: u32 = @intCast(f.payload.len);
-            std.mem.writeInt(u32, buf[pos..][0..4], payload_len, .little);
+            const raw_len: u32 = payload_len | (if (sync) frame_flag_synced else 0);
+            std.mem.writeInt(u32, buf[pos..][0..4], raw_len, .little);
             std.mem.writeInt(u64, buf[pos + 8 ..][0..8], f.seq, .little);
             @memcpy(buf[pos + frame_header_bytes .. pos + frame_header_bytes + f.payload.len], f.payload);
 
             var hasher = Crc32c.init();
-            hasher.update(buf[pos..][0..4]); // len
+            hasher.update(buf[pos..][0..4]); // raw_len (len + sync flag)
             hasher.update(buf[pos + 8 .. pos + frame_header_bytes + f.payload.len]); // seq + payload
             const crc = hasher.final();
             std.mem.writeInt(u32, buf[pos + 4 ..][0..4], crc, .little);
@@ -492,6 +501,9 @@ pub const Wal = struct {
         ctx: anytype,
         comptime onFrame: fn (ctx: @TypeOf(ctx), seq: u64, payload: []const u8) anyerror!void,
     ) anyerror!u64 {
+        if (self.active_segment_id < min_segment_id) {
+            return error.CorruptWal;
+        }
         const segs = try self.listSegments(self.allocator);
         defer freeSegments(self.allocator, segs);
 
@@ -511,16 +523,17 @@ pub const Wal = struct {
 
             const file_size = try self.io.fileSize(h);
             if (file_size < wal_header_bytes) {
-                // Incomplete header on crash before first fsync
-                if (is_active) {
-                    var hdr: [wal_header_bytes]u8 = undefined;
-                    @memcpy(hdr[0..8], &wal_magic);
-                    std.mem.writeInt(u64, hdr[8..16], seg.id, .little);
-                    try self.io.truncate(h, 0);
-                    try self.io.pwriteAll(h, &hdr, 0);
-                    try self.io.fsync(h);
-                    self.active_offset = wal_header_bytes;
+                if (!is_active) {
+                    return error.CorruptWal;
                 }
+                // Incomplete header on crash before first fsync
+                var hdr: [wal_header_bytes]u8 = undefined;
+                @memcpy(hdr[0..8], &wal_magic);
+                std.mem.writeInt(u64, hdr[8..16], seg.id, .little);
+                try self.io.truncate(h, 0);
+                try self.io.pwriteAll(h, &hdr, 0);
+                try self.io.fsync(h);
+                self.active_offset = wal_header_bytes;
                 continue;
             }
 
@@ -545,7 +558,9 @@ pub const Wal = struct {
                     break;
                 }
 
-                const payload_len = std.mem.readInt(u32, fhdr[0..4], .little);
+                const raw_len = std.mem.readInt(u32, fhdr[0..4], .little);
+                const is_synced_frame = (raw_len & frame_flag_synced) != 0;
+                const payload_len = raw_len & ~frame_flag_synced;
                 const expected_crc = std.mem.readInt(u32, fhdr[4..8], .little);
                 const seq = std.mem.readInt(u64, fhdr[8..16], .little);
 
@@ -567,6 +582,20 @@ pub const Wal = struct {
                 hasher.update(fhdr[8..16]);
                 hasher.update(payload);
                 if (hasher.final() != expected_crc) {
+                    // Distinguish mid-segment corruption of durable commits from un-fsynced
+                    // power-loss torn/reordered writes at the active tail:
+                    // - Historical rotated segments: any CRC error is fatal CorruptWal.
+                    // - Active segment with bytes following this frame (`frame_end < file_size`):
+                    //   * If this frame OR the immediately following frame was written with `sync=true`,
+                    //     fsync completed for this offset — CRC mismatch is guaranteed mid-file
+                    //     disk corruption and must return CorruptWal rather than truncating commits.
+                    //   * If neither frame was synced, power-loss block reordering may leave torn
+                    //     un-fsynced bytes before another un-fsynced write; truncate cleanly to offset.
+                    const frame_end = offset + frame_header_bytes + payload_len;
+                    const has_following_synced_frame = self.hasValidFollowingSyncedFrame(h, frame_end, file_size);
+                    if (!is_active or (frame_end < file_size and (is_synced_frame or has_following_synced_frame))) {
+                        return error.CorruptWal;
+                    }
                     truncated = true;
                     break;
                 }
@@ -591,6 +620,38 @@ pub const Wal = struct {
         }
 
         return max_seq;
+    }
+
+    /// Walks forward from `start_offset` to detect whether any subsequent frame in the segment
+    /// is a valid `sync=true` commit (valid CRC32C + `frame_flag_synced`). If so, `fsync()`
+    /// completed at or after `start_offset`, proving an earlier CRC failure is mid-file corruption.
+    fn hasValidFollowingSyncedFrame(self: *Wal, h: FileHandle, start_offset: u64, file_size: u64) bool {
+        var scan_off = start_offset;
+        while (scan_off + frame_header_bytes <= file_size) {
+            var nfhdr: [frame_header_bytes]u8 = undefined;
+            const nn = self.io.preadAll(h, &nfhdr, scan_off) catch return false;
+            if (nn != frame_header_bytes) return false;
+            const nraw = std.mem.readInt(u32, nfhdr[0..4], .little);
+            const n_synced = (nraw & frame_flag_synced) != 0;
+            const n_len = nraw & ~frame_flag_synced;
+            const n_crc = std.mem.readInt(u32, nfhdr[4..8], .little);
+            if (n_len > self.config.max_frame_bytes or scan_off + frame_header_bytes + n_len > file_size) {
+                return false;
+            }
+            const npayload = self.allocator.alloc(u8, n_len) catch return false;
+            defer self.allocator.free(npayload);
+            const npr = self.io.preadAll(h, npayload, scan_off + frame_header_bytes) catch return false;
+            if (npr != n_len) return false;
+
+            var nhasher = Crc32c.init();
+            nhasher.update(nfhdr[0..4]);
+            nhasher.update(nfhdr[8..16]);
+            nhasher.update(npayload);
+            if (nhasher.final() != n_crc) return false;
+            if (n_synced) return true;
+            scan_off += frame_header_bytes + n_len;
+        }
+        return false;
     }
 
     /// Removes obsolete WAL segments strictly older than `min_keep_segment_id`.

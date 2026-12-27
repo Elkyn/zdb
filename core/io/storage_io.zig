@@ -39,6 +39,7 @@ pub const StorageIO = struct {
         remove: *const fn (ptr: *anyopaque, path: []const u8) StorageError!void,
         listDir: *const fn (ptr: *anyopaque, path: []const u8, allocator: Allocator) StorageError![][]u8,
         mkdirAll: *const fn (ptr: *anyopaque, path: []const u8) StorageError!void,
+        syncDir: *const fn (ptr: *anyopaque, path: []const u8) StorageError!void,
     };
 
     pub fn open(self: StorageIO, path: []const u8, flags: OpenFlags) StorageError!FileHandle {
@@ -102,6 +103,10 @@ pub const StorageIO = struct {
 
     pub fn mkdirAll(self: StorageIO, path: []const u8) StorageError!void {
         return self.vtable.mkdirAll(self.ptr, path);
+    }
+
+    pub fn syncDir(self: StorageIO, path: []const u8) StorageError!void {
+        return self.vtable.syncDir(self.ptr, path);
     }
 
     pub fn freeListDir(allocator: Allocator, entries: [][]u8) void {

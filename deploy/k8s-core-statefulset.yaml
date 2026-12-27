@@ -137,6 +137,11 @@ spec:
               value: http://archive-emulator.zdb.svc.cluster.local:9000
             - name: ZDB_ARCHIVE_BUCKET
               value: zdb-backups
+            - name: ZDB_CLUSTER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: zdb-cluster-secret
+                  key: cluster-secret
             - name: ZDB_METRICS_PATH
               value: /metrics
           livenessProbe:
@@ -177,3 +182,28 @@ spec:
         resources:
           requests:
             storage: 100Gi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: zdb-core-internal-only
+  namespace: zdb
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: zdb
+      app.kubernetes.io/component: core
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: zdb
+      ports:
+        - protocol: TCP
+          port: 9090
+        - protocol: TCP
+          port: 9100
+        - protocol: TCP
+          port: 8080

@@ -226,16 +226,15 @@ pub const SecurityCatalog = struct {
     }
 
     /// Durably persists a dynamic record boundary rule under `0x05 | "__catalog__" | "boundary:<pattern>"`.
-    pub fn persistBoundary(
+    pub fn stageBoundary(
         allocator: Allocator,
-        lsm: *LsmEngine,
+        wb: *WriteBatch,
         pattern: []const u8,
         partition_source: []const u8,
         partition_is_literal: bool,
         bucket_var: ?[]const u8,
         bucket_count: u32,
-        sync: bool,
-    ) anyerror!u64 {
+    ) Allocator.Error!void {
         const meta_name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ boundary_prefix, pattern });
         defer allocator.free(meta_name);
         const key = try storage_codec.encodeMetaKey(allocator, catalog_partition_id, meta_name);
@@ -252,9 +251,22 @@ pub const SecurityCatalog = struct {
         try appendStr(&val, allocator, partition_source);
         try appendOptStr(&val, allocator, bucket_var);
 
+        try wb.put(key, val.items);
+    }
+
+    pub fn persistBoundary(
+        allocator: Allocator,
+        lsm: *LsmEngine,
+        pattern: []const u8,
+        partition_source: []const u8,
+        partition_is_literal: bool,
+        bucket_var: ?[]const u8,
+        bucket_count: u32,
+        sync: bool,
+    ) anyerror!u64 {
         var wb = WriteBatch.init(allocator);
         defer wb.deinit();
-        try wb.put(key, val.items);
+        try stageBoundary(allocator, &wb, pattern, partition_source, partition_is_literal, bucket_var, bucket_count);
         return lsm.applyWriteBatch(&wb, sync);
     }
 

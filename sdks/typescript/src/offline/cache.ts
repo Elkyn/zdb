@@ -42,9 +42,11 @@ interface ParsedRule {
 
 export class BoundaryRegistryTs {
   private readonly rules: ParsedRule[] = [];
+  public autoBoundary = true;
 
   static createDefault(messageBuckets = 8): BoundaryRegistryTs {
     const reg = new BoundaryRegistryTs();
+    reg.autoBoundary = true;
     reg.addRule({
       pattern: "/orgs/$orgId",
       partitionSource: "orgId",
@@ -122,7 +124,21 @@ export class BoundaryRegistryTs {
       }
     }
 
-    if (!best) return null;
+    if (!best) {
+      if (this.autoBoundary && pathSegs.length >= 2) {
+        const docDepth = (pathSegs.length & 1) === 0 ? pathSegs.length : pathSegs.length - 1;
+        const partitionId = pathSegs[0];
+        const boundaryPath = "/" + pathSegs.slice(0, docDepth).join("/");
+        const subpath = pathSegs.slice(docDepth).join("/");
+        return {
+          partitionId,
+          boundaryPath,
+          subpath,
+          rulePattern: "/auto",
+        };
+      }
+      return null;
+    }
 
     let partBase: string | null = best.def.partitionIsLiteral ? best.def.partitionSource : null;
     let bucketVal: string | null = null;
@@ -686,6 +702,9 @@ export class NormalizedRecordCache {
     }
 
     const existing = this.records.get(ev.recordPath);
+    if (existing && ev.revision < existing.revision) {
+      return;
+    }
     if (ev.op === ChangeOp.DELETE) {
       const tomb: RecordEnvelope = {
         partitionId: ev.partitionId,

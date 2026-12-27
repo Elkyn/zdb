@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const storage_io = @import("storage_io.zig");
 const network_io = @import("network_io.zig");
@@ -50,6 +51,7 @@ pub const PosixStorageIO = struct {
                 .remove = removeImpl,
                 .listDir = listDirImpl,
                 .mkdirAll = mkdirAllImpl,
+                .syncDir = syncDirImpl,
             },
         };
     }
@@ -121,10 +123,31 @@ pub const PosixStorageIO = struct {
         return file.writePositional(self.io, &.{data}, offset) catch |err| mapError(err);
     }
 
+    fn fsyncFd(fd: std.posix.fd_t) StorageError!void {
+        if (builtin.os.tag == .macos) {
+            const F_FULLFSYNC: c_int = 51;
+            const rc = std.posix.system.fcntl(fd, F_FULLFSYNC, @as(usize, 0));
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => return,
+                .OPNOTSUPP, .NOSYS, .INVAL, .NOTTY => {}, // Fallback to fsync on filesystems that don't support F_FULLFSYNC
+                .NOSPC => return error.NoSpaceLeft,
+                .ACCES, .PERM => return error.AccessDenied,
+                else => return error.InputOutput,
+            }
+        }
+        const rc = std.posix.system.fsync(fd);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return,
+            .NOSPC => return error.NoSpaceLeft,
+            .ACCES, .PERM => return error.AccessDenied,
+            else => return error.InputOutput,
+        }
+    }
+
     fn fsyncImpl(ptr: *anyopaque, handle: FileHandle) StorageError!void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
         const file = self.files.get(handle) orelse return error.InvalidHandle;
-        file.sync(self.io) catch |err| return mapError(err);
+        try fsyncFd(file.handle);
     }
 
     fn truncateImpl(ptr: *anyopaque, handle: FileHandle, new_len: u64) StorageError!void {
@@ -139,24 +162,26 @@ pub const PosixStorageIO = struct {
         return file.length(self.io) catch |err| return mapError(err);
     }
 
-    fn syncParentDir(self: *PosixStorageIO, rel_path: []const u8) void {
-        const parent_opt = std.fs.path.dirname(rel_path);
-        if (parent_opt) |parent| {
-            if (parent.len > 0 and !std.mem.eql(u8, parent, ".")) {
-                var dir = self.base_dir.openDir(self.io, parent, .{}) catch return;
-                defer dir.close(self.io);
-                _ = std.posix.system.fsync(dir.handle);
-                return;
-            }
+    fn syncDirImpl(ptr: *anyopaque, path: []const u8) StorageError!void {
+        const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
+        if (path.len == 0 or std.mem.eql(u8, path, ".")) {
+            return fsyncFd(self.base_dir.handle);
         }
-        _ = std.posix.system.fsync(self.base_dir.handle);
+        var dir = self.base_dir.openDir(self.io, path, .{}) catch |err| return mapError(err);
+        defer dir.close(self.io);
+        return fsyncFd(dir.handle);
+    }
+
+    fn syncParentDir(self: *PosixStorageIO, rel_path: []const u8) StorageError!void {
+        const parent = std.fs.path.dirname(rel_path) orelse ".";
+        return syncDirImpl(self, parent);
     }
 
     fn renameImpl(ptr: *anyopaque, old_path: []const u8, new_path: []const u8) StorageError!void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
         self.base_dir.rename(old_path, self.base_dir, new_path, self.io) catch |err| return mapError(err);
-        // fsync parent directory so atomic renames (e.g. MANIFEST.tmp -> MANIFEST) survive power loss on ext4/XFS
-        self.syncParentDir(new_path);
+        // fsync parent directory so atomic renames (e.g. MANIFEST.tmp -> MANIFEST) survive power loss
+        try self.syncParentDir(new_path);
     }
 
     fn removeImpl(ptr: *anyopaque, path: []const u8) StorageError!void {

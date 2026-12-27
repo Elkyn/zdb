@@ -105,6 +105,18 @@ pub const Manifest = struct {
 
         const h = io.open(path, .{ .read = true }) catch |err| switch (err) {
             error.FileNotFound => {
+                // Fail-closed if MANIFEST is missing while existing SSTable files are present on disk,
+                // preventing silent deletion of all SSTs as orphans.
+                const sst_dir = try std.fmt.allocPrint(allocator, "{s}/sst", .{base_dir});
+                defer allocator.free(sst_dir);
+                if (io.listDir(sst_dir, allocator)) |entries| {
+                    defer StorageIO.freeListDir(allocator, entries);
+                    for (entries) |name| {
+                        if (std.mem.endsWith(u8, name, ".sst")) {
+                            return error.CorruptManifest;
+                        }
+                    }
+                } else |_| {}
                 try m.save();
                 return m;
             },
@@ -237,6 +249,7 @@ pub const Manifest = struct {
         try self.io.fsync(h);
         self.io.close(h);
         try self.io.rename(tmp, final);
+        try self.io.syncDir(self.base_dir);
     }
 
     pub fn allocSstId(self: *Manifest) u64 {

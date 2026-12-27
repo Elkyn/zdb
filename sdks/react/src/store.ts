@@ -64,7 +64,15 @@ export class ZdbReactiveStore {
   }
 
   queryKey(collection: string, opts: ReactiveQueryOptions = {}): string {
-    return JSON.stringify({ collection, ...opts });
+    return JSON.stringify(
+      {
+        collection,
+        where: opts.where ?? [],
+        orderBy: opts.orderBy ?? [],
+        limit: opts.limit ?? null,
+      },
+      (_k, v) => (typeof v === "bigint" ? `${v.toString()}n` : v),
+    );
   }
 
   getQuerySnapshot<T = Record<string, unknown>>(collection: string, opts: ReactiveQueryOptions = {}): ReactiveQueryState<T> {
@@ -194,10 +202,10 @@ export class ZdbReactiveStore {
       for (const ob of entry.opts.orderBy ?? []) b.orderBy(ob.field, ob.direction ?? "asc");
       if (entry.opts.limit != null) b.limit(entry.opts.limit);
 
-      const res = await b.get();
+      const res = await b.list();
       if (!entry.active) return;
       entry.serverRecords.clear();
-      for (const item of res.items) {
+      for (const item of res.data) {
         if (!item.deleted) entry.serverRecords.set(item.path, item);
       }
       entry.loading = false;
@@ -231,16 +239,13 @@ export class ZdbReactiveStore {
           entry.serverRecords.delete(d.recordPath);
         } else {
           const prev = entry.serverRecords.get(d.recordPath);
-          const nextPayload =
-            d.op === 1 && prev && typeof prev.payload === "object" && prev.payload !== null && typeof d.afterOrDelta === "object" && d.afterOrDelta !== null
-              ? { ...(prev.payload as Record<string, unknown>), ...(d.afterOrDelta as Record<string, unknown>) }
-              : d.afterOrDelta;
+          if (prev && d.revision < prev.revision) continue;
           entry.serverRecords.set(d.recordPath, {
             path: d.recordPath,
             revision: d.revision,
             generation: d.generation,
             deleted: false,
-            payload: nextPayload,
+            payload: d.afterOrDelta,
           });
         }
       }
@@ -282,17 +287,24 @@ export class ZdbReactiveStore {
       }
     }
 
-    const items = Array.from(merged.values());
+    let items = Array.from(merged.values());
+    if (entry.opts.where && entry.opts.where.length > 0) {
+      items = items.filter((item) => matchesWhereClauses(item.data, entry.opts.where!));
+    }
     if (entry.opts.orderBy && entry.opts.orderBy.length > 0) {
-      const ob = entry.opts.orderBy[0];
-      const mult = ob.direction === "desc" ? -1 : 1;
+      const orderBys = entry.opts.orderBy;
       items.sort((a, b) => {
-        const av = a.data?.[ob.field];
-        const bv = b.data?.[ob.field];
-        if (av === bv) return a.path.localeCompare(b.path);
-        if (av == null) return -1 * mult;
-        if (bv == null) return 1 * mult;
-        return (av < bv ? -1 : 1) * mult;
+        for (const ob of orderBys) {
+          const mult = ob.direction === "desc" ? -1 : 1;
+          const av = getNestedField(a.data, ob.field);
+          const bv = getNestedField(b.data, ob.field);
+          if (av === bv) continue;
+          if (av == null) return -1 * mult;
+          if (bv == null) return 1 * mult;
+          if (av < bv) return -1 * mult;
+          if (av > bv) return 1 * mult;
+        }
+        return a.path.localeCompare(b.path);
       });
     }
 
@@ -305,4 +317,94 @@ export class ZdbReactiveStore {
 
     for (const fn of entry.listeners) fn();
   }
+}
+
+function getNestedField(obj: unknown, fieldPath: string): unknown {
+  if (obj == null || typeof obj !== "object") return undefined;
+  const parts = fieldPath.split(".");
+  let cur: unknown = obj;
+  for (const part of parts) {
+    if (cur == null || typeof cur !== "object") return undefined;
+    cur = (cur as Record<string, unknown>)[part];
+  }
+  return cur;
+}
+
+function isNumeric(v: unknown): v is number | bigint {
+  return (typeof v === "number" && !Number.isNaN(v)) || typeof v === "bigint";
+}
+
+function compareOrderable(a: unknown, b: unknown): number | null {
+  if (a == null || b == null) return null;
+  if (isNumeric(a) && isNumeric(b)) {
+    if (a < b) return -1;
+    if (a > b) return 1;
+    return 0;
+  }
+  if (typeof a === "string" && typeof b === "string") {
+    if (a < b) return -1;
+    if (a > b) return 1;
+    return 0;
+  }
+  return null;
+}
+
+function valuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (isNumeric(a) && isNumeric(b)) return a == b;
+  return false;
+}
+
+function matchesWhereClauses(
+  data: unknown,
+  clauses: NonNullable<ReactiveQueryOptions["where"]>,
+): boolean {
+  for (const c of clauses) {
+    const v = getNestedField(data, c.field);
+    // ZDB SPEC §3.1: any comparison involving an absent (undefined) field evaluates to false.
+    if (v === undefined) return false;
+    switch (c.op) {
+      case "==":
+        if (!valuesEqual(v, c.value)) return false;
+        break;
+      case "!=":
+        if (valuesEqual(v, c.value)) return false;
+        break;
+      case "<": {
+        const cmp = compareOrderable(v, c.value);
+        if (cmp === null || cmp >= 0) return false;
+        break;
+      }
+      case "<=": {
+        const cmp = compareOrderable(v, c.value);
+        if (cmp === null || cmp > 0) return false;
+        break;
+      }
+      case ">": {
+        const cmp = compareOrderable(v, c.value);
+        if (cmp === null || cmp <= 0) return false;
+        break;
+      }
+      case ">=": {
+        const cmp = compareOrderable(v, c.value);
+        if (cmp === null || cmp < 0) return false;
+        break;
+      }
+      case "in":
+        if (!Array.isArray(c.value) || !c.value.some((x) => valuesEqual(v, x))) return false;
+        break;
+      case "array-contains":
+        if (!Array.isArray(v) || !v.some((x) => valuesEqual(x, c.value))) return false;
+        break;
+      case "array-contains-any":
+        if (!Array.isArray(v) || !Array.isArray(c.value) || !c.value.some((x) => v.some((y) => valuesEqual(y, x)))) return false;
+        break;
+      case "prefix":
+        if (typeof v !== "string" || typeof c.value !== "string" || !v.startsWith(c.value)) return false;
+        break;
+      default:
+        break;
+    }
+  }
+  return true;
 }

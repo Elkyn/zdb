@@ -81,10 +81,14 @@ function serializeForJson(val: unknown): unknown {
     return val.map((item) => serializeForJson(item));
   }
   if (typeof val === "object") {
+    const rec = val as Record<string, unknown>;
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    for (const [k, v] of Object.entries(rec)) {
       if (v === undefined) continue;
       out[k] = serializeForJson(v);
+    }
+    if (Object.prototype.hasOwnProperty.call(rec, "__zdbJson")) {
+      return { __zdbJson: "escapedObj", v: out };
     }
     return out;
   }
@@ -117,6 +121,14 @@ function deserializeFromJson(raw: unknown): unknown {
         return zdbRef(rec.path as string);
       case "ts":
         return zdbTimestamp(BigInt(rec.micros as string));
+      case "escapedObj": {
+        const inner = (rec.v ?? {}) as Record<string, unknown>;
+        const restored: Record<string, ZdbValue> = {};
+        for (const [k, v] of Object.entries(inner)) {
+          restored[k] = deserializeFromJson(v) as ZdbValue;
+        }
+        return restored;
+      }
       default:
         break;
     }
@@ -438,10 +450,23 @@ function wrapIdbRequest<T>(req: IdbRequestLike<T>): Promise<T> {
   });
 }
 
+function waitIdbTxComplete(tx: IdbTransactionLike): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(new Error("IndexedDB transaction failed"));
+    tx.onabort = () => reject(new Error("IndexedDB transaction aborted"));
+  });
+}
+
 export class IndexedDbStorageAdapter implements StorageBackend {
   private readonly dbName: string;
   private readonly idbFactory: IdbFactoryLike;
   private dbPromise: Promise<IdbDatabaseLike> | null = null;
+
+  static forUser(userId: string, baseName = "zdb_offline_v1", idbFactory?: IdbFactoryLike): IndexedDbStorageAdapter {
+    const safeUser = encodeURIComponent(userId || "anon");
+    return new IndexedDbStorageAdapter(`${baseName}__${safeUser}`, idbFactory);
+  }
 
   constructor(dbName = "zdb_offline_v1", idbFactory?: IdbFactoryLike) {
     this.dbName = dbName;
@@ -487,8 +512,9 @@ export class IndexedDbStorageAdapter implements StorageBackend {
   async set(ns: StorageNamespace, key: string, value: Uint8Array): Promise<void> {
     const db = await this.openDb();
     const tx = db.transaction(ns, "readwrite");
+    const done = waitIdbTxComplete(tx);
     const store = tx.objectStore(ns);
-    await wrapIdbRequest(store.put(value.slice(), key));
+    await Promise.all([wrapIdbRequest(store.put(value.slice(), key)), done]);
     if (ns === "records" || ns === "queryCoverage") {
       await refreshIntegrityManifest(this);
     }
@@ -497,8 +523,9 @@ export class IndexedDbStorageAdapter implements StorageBackend {
   async delete(ns: StorageNamespace, key: string): Promise<void> {
     const db = await this.openDb();
     const tx = db.transaction(ns, "readwrite");
+    const done = waitIdbTxComplete(tx);
     const store = tx.objectStore(ns);
-    await wrapIdbRequest(store.delete(key));
+    await Promise.all([wrapIdbRequest(store.delete(key)), done]);
     if (ns === "records" || ns === "queryCoverage") {
       await refreshIntegrityManifest(this);
     }
@@ -533,7 +560,8 @@ export class IndexedDbStorageAdapter implements StorageBackend {
   async clearNamespace(ns: StorageNamespace): Promise<void> {
     const db = await this.openDb();
     const tx = db.transaction(ns, "readwrite");
-    await wrapIdbRequest(tx.objectStore(ns).clear());
+    const done = waitIdbTxComplete(tx);
+    await Promise.all([wrapIdbRequest(tx.objectStore(ns).clear()), done]);
     if (ns === "records" || ns === "queryCoverage") {
       await refreshIntegrityManifest(this);
     }
@@ -542,9 +570,11 @@ export class IndexedDbStorageAdapter implements StorageBackend {
   async clearAll(): Promise<void> {
     const db = await this.openDb();
     const tx = db.transaction([...STORAGE_NAMESPACES], "readwrite");
-    for (const ns of STORAGE_NAMESPACES) {
-      await wrapIdbRequest(tx.objectStore(ns).clear());
-    }
+    const done = waitIdbTxComplete(tx);
+    await Promise.all([
+      ...STORAGE_NAMESPACES.map((ns) => wrapIdbRequest(tx.objectStore(ns).clear())),
+      done,
+    ]);
   }
 
   async checkIntegrityOrReset(): Promise<IntegrityReport> {

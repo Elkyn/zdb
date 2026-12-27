@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import http from "node:http";
 import { fileURLToPath } from "node:url";
 import {
   ABSENT,
@@ -34,6 +35,8 @@ import {
   OpfsStorageAdapter,
   WasmWorkerClient,
   attachWasmWorkerPort,
+  decodeJsonBytes,
+  encodeJsonBytes,
   type OfflineTransport,
   type TransferableWorkerLike,
   type WorkerPortLike,
@@ -567,16 +570,22 @@ test("Browser cache eviction recovery for Memory, IndexedDB, and OPFS adapters",
           },
           transaction(names: string | string[]) {
             void names;
-            return {
-              objectStore: (n: string) => makeStore(n),
-              oncomplete: null,
-              onerror: null,
-              onabort: null,
+            const tx = {
+              objectStore: (n: string) => makeStore(n, tx),
+              oncomplete: null as ((ev: unknown) => void) | null,
+              onerror: null as ((ev: unknown) => void) | null,
+              onabort: null as ((ev: unknown) => void) | null,
+              _pending: 0,
+              _scheduled: false,
             };
+            return tx;
           },
           close() {},
         };
-        function makeStore(name: string) {
+        function makeStore(
+          name: string,
+          tx?: { oncomplete: ((ev: unknown) => void) | null; _pending: number; _scheduled: boolean },
+        ) {
           const map = idbStores.get(name)!;
           const makeReq = <T>(fn: () => T) => {
             const r = {
@@ -585,9 +594,19 @@ test("Browser cache eviction recovery for Memory, IndexedDB, and OPFS adapters",
               onsuccess: null as ((ev: unknown) => void) | null,
               onerror: null as ((ev: unknown) => void) | null,
             };
+            if (tx) tx._pending++;
             queueMicrotask(() => {
               r.result = fn();
               r.onsuccess?.({});
+              if (tx) {
+                tx._pending--;
+                if (tx._pending === 0 && !tx._scheduled) {
+                  tx._scheduled = true;
+                  queueMicrotask(() => {
+                    if (tx._pending === 0) tx.oncomplete?.({});
+                  });
+                }
+              }
             });
             return r;
           };
@@ -1214,4 +1233,204 @@ test("Regression (Shard 6 Finding 7): reconnect() Step 5 applies wasmBridge.reco
   await wasmClient.close();
   channel.port1.close();
   channel.port2.close();
+});
+
+test("Wave 2 Regression (P0-B, P1-09, P1-11, __zdbJson, IDB tx.oncomplete): restart unique mutationId, N-API restart, auto-boundary, JSON tag safety, IDB oncomplete & CLI exit code", async () => {
+  // 1. Offline restart with identical clientId + same storage MUST preserve BOTH writes
+  const sharedStorage = new MemoryPersistenceAdapter();
+  const c1 = new OfflineZdbClient({ clientId: "fixed-device", storage: sharedStorage, online: false });
+  await c1.init();
+  await c1.at("/orgs/a").set({ name: "First" });
+  assert.equal(c1.getOutbox().pendingCount(), 1);
+  await c1.close();
+
+  const c2 = new OfflineZdbClient({ clientId: "fixed-device", storage: sharedStorage, online: false });
+  await c2.init();
+  await c2.at("/orgs/b").set({ name: "Second" });
+  assert.equal(c2.getOutbox().pendingCount(), 2);
+
+  // 2. Outbox collision with different payload throws; identical retry is idempotent
+  const existing = c2.getOutbox().getPending()[0];
+  const retrySame = await c2.getOutbox().enqueue({
+    clientId: existing.clientId,
+    mutationId: existing.mutationId,
+    baseRevision: existing.baseRevision,
+    op: existing.op,
+    path: existing.path,
+    payload: existing.payload,
+  });
+  assert.equal(retrySame.mutationId, existing.mutationId);
+  await assert.rejects(
+    () =>
+      c2.getOutbox().enqueue({
+        clientId: existing.clientId,
+        mutationId: existing.mutationId,
+        baseRevision: 0n,
+        op: MutationOp.SET,
+        path: "/orgs/different",
+        payload: { name: "Collision" },
+      }),
+    /collision/i,
+  );
+
+  // 3. Offline auto_boundary parity: schemaless `/books/1` succeeds locally (never INVALID_PATH 19)
+  const bookReceipt = await c2.at("/books/1").set({ title: "Dune" });
+  assert.equal(bookReceipt.status, ErrorCode.OK);
+  const bookDoc = await c2.at("/books/1").get();
+  assert.equal((bookDoc.data as Record<string, unknown>).title, "Dune");
+  await c2.close();
+
+  // 4. N-API embedded restart with default or fixed clientId never drops second write via receipt dedup
+  const napiDir = await fs.mkdtemp(path.join(os.tmpdir(), "zdb-napi-restart-"));
+  try {
+    const e1 = ZdbEmbeddedClient.open(napiDir, { clientId: "fixed-napi" });
+    await e1.at("/orgs/acme/posts/p1").set({ v: "session-1" });
+    e1.close();
+
+    const e2 = ZdbEmbeddedClient.open(napiDir, { clientId: "fixed-napi" });
+    await e2.at("/orgs/acme/posts/p1").set({ v: "session-2" });
+    const got = await e2.at("/orgs/acme/posts/p1").get();
+    assert.equal((got.data as Record<string, unknown>).v, "session-2");
+    e2.close();
+  } finally {
+    await fs.rm(napiDir, { recursive: true, force: true });
+  }
+
+  // 5. __zdbJson tag injection in user data roundtrips safely
+  const hostile = { __zdbJson: "bigint", v: "not-a-bigint-at-all", nested: { __zdbJson: "ref", path: 123 } };
+  const decoded = decodeJsonBytes<Record<string, unknown>>(encodeJsonBytes(hostile));
+  assert.deepEqual(decoded, hostile);
+
+  // 6. IndexedDbStorageAdapter waits for tx.oncomplete and rejects on tx.onabort
+  const idbStores = new Map<string, Map<string, unknown>>();
+  let abortWrites = false;
+  let onCompleteFired = false;
+  const factory = {
+    open(_name: string) {
+      const req = {
+        result: null as unknown,
+        error: null,
+        onsuccess: null as ((ev: unknown) => void) | null,
+        onerror: null as ((ev: unknown) => void) | null,
+        onupgradeneeded: null as ((ev: unknown) => void) | null,
+      };
+      queueMicrotask(() => {
+        const db = {
+          objectStoreNames: { contains: (n: string) => idbStores.has(n) },
+          createObjectStore(n: string) {
+            idbStores.set(n, new Map());
+            return makeStore(n);
+          },
+          transaction(_names: string | string[], mode: "readonly" | "readwrite") {
+            const tx = {
+              objectStore: (n: string) => makeStore(n, tx, mode),
+              oncomplete: null as ((ev: unknown) => void) | null,
+              onerror: null as ((ev: unknown) => void) | null,
+              onabort: null as ((ev: unknown) => void) | null,
+            };
+            return tx;
+          },
+          close() {},
+        };
+        function makeStore(
+          name: string,
+          tx?: { oncomplete: ((ev: unknown) => void) | null; onabort: ((ev: unknown) => void) | null },
+          mode?: "readonly" | "readwrite",
+        ) {
+          const map = idbStores.get(name)!;
+          const makeReq = <T>(fn: () => T) => {
+            const r = {
+              result: undefined as unknown as T,
+              error: null,
+              onsuccess: null as ((ev: unknown) => void) | null,
+              onerror: null as ((ev: unknown) => void) | null,
+            };
+            queueMicrotask(() => {
+              r.result = fn();
+              r.onsuccess?.({});
+              if (tx && mode === "readwrite") {
+                setTimeout(() => {
+                  if (abortWrites) {
+                    tx.onabort?.({});
+                  } else {
+                    onCompleteFired = true;
+                    tx.oncomplete?.({});
+                  }
+                }, 5);
+              }
+            });
+            return r;
+          };
+          return {
+            get: (k: string) => makeReq(() => map.get(k)),
+            put: (v: unknown, k?: string) => makeReq(() => { map.set(k!, v); return k; }),
+            delete: (k: string) => makeReq(() => { map.delete(k); return undefined; }),
+            clear: () => makeReq(() => { map.clear(); return undefined; }),
+            openCursor: () => {
+              const r = { result: null, error: null, onsuccess: null as ((ev: unknown) => void) | null, onerror: null };
+              queueMicrotask(() => r.onsuccess?.({}));
+              return r;
+            },
+          };
+        }
+        req.result = db;
+        req.onupgradeneeded?.({});
+        req.onsuccess?.({});
+      });
+      return req;
+    },
+  };
+  const idb = IndexedDbStorageAdapter.forUser("alice", "zdb_test_tx", factory);
+  await idb.set("outbox", "k1", new Uint8Array([9]));
+  assert.equal(onCompleteFired, true);
+  abortWrites = true;
+  await assert.rejects(() => idb.set("outbox", "k2", new Uint8Array([8])), /aborted/i);
+
+  // 7. CLI `zdb.mjs apply` exits non-zero on server ErrorResp (e.g. PERMISSION_DENIED code 13)
+  const cliDir = await fs.mkdtemp(path.join(os.tmpdir(), "zdb-cli-err-"));
+  const zdbJsonPath = path.join(cliDir, "zdb.json");
+  await fs.writeFile(
+    zdbJsonPath,
+    JSON.stringify({
+      indexes: [
+        {
+          id: 1,
+          name: "idx_perm",
+          collection_pattern: "/orgs/$orgId/posts/$postId",
+          kind: "scalar",
+          state: "ready",
+          fields: [{ name: "status", direction: "asc" }],
+        },
+      ],
+    }),
+  );
+  const srv = http.createServer((_req, res) => {
+    // Wire ErrorResp frame: magic 0x5A44, ver 1, msgType 255, reqId 100, payload=[code=13 (u16 LE), msgLen=6, "denied"]
+    const msg = Buffer.from("denied");
+    const payload = Buffer.alloc(2 + 4 + msg.length);
+    payload.writeUInt16LE(13, 0);
+    payload.writeUInt32LE(msg.length, 2);
+    msg.copy(payload, 6);
+    const hdr = Buffer.alloc(16);
+    hdr.writeUInt16LE(0x5A44, 0);
+    hdr.writeUInt8(1, 2);
+    hdr.writeUInt8(255, 3);
+    hdr.writeUInt32LE(100, 8);
+    hdr.writeUInt32LE(payload.length, 12);
+    res.writeHead(200, { "Content-Type": "application/octet-stream" });
+    res.end(Buffer.concat([hdr, payload]));
+  });
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const addr = srv.address() as { port: number };
+  try {
+    const cliPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../cli/zdb.mjs");
+    const exitCode = await new Promise<number>((resolve) => {
+      const child = spawn(process.execPath, [cliPath, "apply", "-f", zdbJsonPath, "--url", `http://127.0.0.1:${addr.port}`]);
+      child.on("close", (code) => resolve(code ?? 1));
+    });
+    assert.notEqual(exitCode, 0, "CLI must exit non-zero on PERMISSION_DENIED ErrorResp");
+  } finally {
+    srv.close();
+    await fs.rm(cliDir, { recursive: true, force: true });
+  }
 });

@@ -241,6 +241,7 @@ pub const Executor = struct {
 
         var records_scanned: usize = 0;
         var rls_filtered: usize = 0;
+        var streamed_count: usize = 0;
 
         for (plan.scan_ranges) |sr| {
             var it = try engine.lsm.iterator(sr.start_key, sr.end_key, snap.seq);
@@ -261,6 +262,15 @@ pub const Executor = struct {
                 var rec: RecordEnvelope = undefined;
                 if (sr.index_def) |idx_meta| {
                     const path = try IndexManager.decodeIndexKeyPath(scratch, kv.key, idx_meta.asDef());
+                    if (!path.hasPrefix(plan.collection_path) or path.eql(plan.collection_path)) {
+                        continue;
+                    }
+                    if (plan.shallow) {
+                        if (path.depth() != base_depth + 1) continue;
+                    } else if (plan.depth) |md| {
+                        const d = path.depth();
+                        if (d < base_depth or (d - base_depth) > md) continue;
+                    }
                     if (needs_dedup and seen_paths.contains(path.bytes)) continue;
 
                     const rec_opt = try engine.getEnvelopeDirectWithAllocator(scratch, plan.partition_id, path, snap.seq);
@@ -313,6 +323,16 @@ pub const Executor = struct {
                     }
                 }
 
+                if (plan.count_only) {
+                    if (page_cursor) |pc| {
+                        if (compareRecordToCursor(rec, eff_sort_fields, pc) != .gt) {
+                            continue;
+                        }
+                    }
+                    streamed_count += 1;
+                    continue;
+                }
+
                 const owned_rec = try rec.clone(allocator);
                 errdefer owned_rec.deinit(allocator);
                 try candidates.append(allocator, owned_rec);
@@ -325,6 +345,28 @@ pub const Executor = struct {
             if (can_early_stop and candidates.items.len > eff_limit) {
                 break;
             }
+        }
+
+        if (plan.count_only) {
+            const end_ns = engine.clock.nowNs();
+            const elapsed_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
+            return .{ .ok = .{
+                .items = try allocator.alloc(RecordEnvelope, 0),
+                .count = streamed_count,
+                .next_page_cursor = null,
+                .snapshot_revision = cur_rev,
+                .included_refs = try allocator.alloc(RefResult, 0),
+                .explain = .{
+                    .plan_kind = plan.plan_kind,
+                    .index_id = plan.primary_index_id,
+                    .index_name = if (plan.primary_index_name) |n| try allocator.dupe(u8, n) else null,
+                    .records_scanned = records_scanned,
+                    .results_returned = 0,
+                    .rls_filtered = rls_filtered,
+                    .elapsed_us = elapsed_us,
+                    .estimated_cost = plan.estimated_cost,
+                },
+            } };
         }
 
         // In-memory sort + cursor skip if multi-range or array_contains with order_by
@@ -349,33 +391,6 @@ pub const Executor = struct {
                 }
                 candidates.items.len = write_idx;
             }
-        }
-
-        const total_count = candidates.items.len;
-
-        if (plan.count_only) {
-            for (candidates.items) |r| r.deinit(allocator);
-            candidates.deinit(allocator);
-            candidates_owned = false;
-            const end_ns = engine.clock.nowNs();
-            const elapsed_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
-            return .{ .ok = .{
-                .items = try allocator.alloc(RecordEnvelope, 0),
-                .count = total_count,
-                .next_page_cursor = null,
-                .snapshot_revision = cur_rev,
-                .included_refs = try allocator.alloc(RefResult, 0),
-                .explain = .{
-                    .plan_kind = plan.plan_kind,
-                    .index_id = plan.primary_index_id,
-                    .index_name = if (plan.primary_index_name) |n| try allocator.dupe(u8, n) else null,
-                    .records_scanned = records_scanned,
-                    .results_returned = 0,
-                    .rls_filtered = rls_filtered,
-                    .elapsed_us = elapsed_us,
-                    .estimated_cost = plan.estimated_cost,
-                },
-            } };
         }
 
         const has_more = candidates.items.len > eff_limit;

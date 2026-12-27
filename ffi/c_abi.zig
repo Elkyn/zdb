@@ -48,7 +48,10 @@ const SecurityVersionTracker = security.SecurityVersionTracker;
 
 const abi_alloc: Allocator = std.heap.smp_allocator;
 
+const handle_magic: u64 = 0x5A4442484E444C45;
+
 pub const ZdbHandle = struct {
+    magic: u64 = handle_magic,
     allocator: Allocator,
     threaded: std.Io.Threaded,
     mutex: std.Io.Mutex = .init,
@@ -102,13 +105,15 @@ pub const ZdbHandle = struct {
                     if (v == .bool) allow_anon = v.bool;
                 }
                 if (obj.get("message_buckets")) |v| {
-                    if (v == .integer and v.integer > 0) msg_buckets = @intCast(v.integer);
+                    if (v != .integer or v.integer <= 0) return error.InvalidArgument;
+                    msg_buckets = std.math.cast(u32, v.integer) orelse return error.InvalidArgument;
                 }
                 if (obj.get("sync_wal")) |v| {
                     if (v == .bool) sync_wal = v.bool;
                 }
                 if (obj.get("max_payload_bytes")) |v| {
-                    if (v == .integer and v.integer > 0) max_payload = @intCast(v.integer);
+                    if (v != .integer or v.integer <= 0) return error.InvalidArgument;
+                    max_payload = std.math.cast(usize, v.integer) orelse return error.InvalidArgument;
                 }
                 if (obj.get("jwt_hs256_secret")) |v| {
                     if (v == .string and v.string.len > 0) jwt_secret = try abi_alloc.dupe(u8, v.string);
@@ -122,6 +127,7 @@ pub const ZdbHandle = struct {
             }
         }
 
+        self.magic = handle_magic;
         self.allocator = abi_alloc;
         self.threaded = .init_single_threaded;
         self.mutex = .init;
@@ -136,6 +142,7 @@ pub const ZdbHandle = struct {
         errdefer self.base_dir.close(io);
 
         self.storage_io = io_mod.PosixStorageIO.init(abi_alloc, io, self.base_dir);
+        errdefer self.storage_io.deinit();
         self.clock = io_mod.RealClock.init(io);
         self.lsm = try LsmEngine.open(abi_alloc, self.storage_io.storageIO(), self.clock.clock(), ".", .{});
         errdefer self.lsm.close();
@@ -190,6 +197,8 @@ pub const ZdbHandle = struct {
     }
 
     pub fn close(self: *ZdbHandle) void {
+        if (self.magic != handle_magic) return;
+        self.magic = 0;
         const io = self.threaded.io();
         self.partition_engine.deinit();
         self.jwks.deinit();
@@ -478,7 +487,7 @@ pub const ZdbHandle = struct {
             .ok => |res| {
                 var out: std.ArrayList(u8) = .empty;
                 defer out.deinit(abi_alloc);
-                out.append(abi_alloc, @intFromEnum(res.explain.plan_kind)) catch return .{ .status = .internal_error, .frame = null };
+                out.append(abi_alloc, @backingInt(res.explain.plan_kind)) catch return .{ .status = .internal_error, .frame = null };
                 if (res.explain.index_id) |iid| {
                     out.append(abi_alloc, 1) catch return .{ .status = .internal_error, .frame = null };
                     wire.writeU32Le(&out, abi_alloc, iid) catch return .{ .status = .internal_error, .frame = null };
@@ -546,6 +555,9 @@ pub const ZdbHandle = struct {
     fn parseAuthBytes(self: *ZdbHandle, raw: []const u8) !AuthContext {
         const trimmed = std.mem.trim(u8, raw, " \t\r\n");
         if (trimmed.len > 0 and trimmed[0] == '{') {
+            // Security: when a JWT secret is configured, reject arbitrary unsigned JSON AuthContext
+            // to prevent callers from forging uid/claims bypassing JWT verification.
+            if (self.jwt_secret_owned != null) return error.InvalidAuth;
             var parsed = try std.json.parseFromSlice(std.json.Value, abi_alloc, trimmed, .{});
             defer parsed.deinit();
             if (parsed.value != .object) return error.InvalidAuth;
@@ -604,7 +616,8 @@ pub const ZdbHandle = struct {
 
             var max_arr: usize = model.default_max_array_index_elements;
             if (obj.get("max_array_index_elements")) |mv| {
-                if (mv == .integer and mv.integer > 0) max_arr = @intCast(mv.integer);
+                if (mv != .integer or mv.integer <= 0) return .invalid_argument;
+                max_arr = std.math.cast(usize, mv.integer) orelse return .invalid_argument;
             }
 
             const fields_v = obj.get("fields") orelse return .invalid_argument;
@@ -623,8 +636,9 @@ pub const ZdbHandle = struct {
                 fields[i] = .{ .name = fn_v.string, .direction = dir };
             }
 
+            const idx_id = std.math.cast(u32, id_v.integer) orelse return .invalid_argument;
             const new_def = IndexDef{
-                .id = @intCast(id_v.integer),
+                .id = idx_id,
                 .name = name_v.string,
                 .collection_pattern = pat_v.string,
                 .kind = kind,
@@ -758,10 +772,30 @@ pub const ZdbHandle = struct {
         return .ok;
     }
 
-    pub fn pullChanges(self: *ZdbHandle, partition_id: []const u8, after_rev: u64) struct { status: ErrorCode, frame: ?[]u8 } {
+    pub const FrameResult = struct { status: ErrorCode, frame: ?[]u8 };
+
+    pub fn pullChanges(self: *ZdbHandle, partition_id: []const u8, after_rev: u64) FrameResult {
+        return self.pullChangesWithAuth(partition_id, after_rev, null);
+    }
+
+    pub fn pullChangesWithAuth(
+        self: *ZdbHandle,
+        partition_id: []const u8,
+        after_rev: u64,
+        auth_raw: ?[]const u8,
+    ) FrameResult {
         const io = self.threaded.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+
+        var owned_auth: ?AuthContext = null;
+        defer if (owned_auth) |a| a.deinit(abi_alloc);
+        const auth_opt = self.resolveAuth(auth_raw, &owned_auth) catch {
+            return .{
+                .status = .permission_denied,
+                .frame = encodeErrFrame(0, .permission_denied, "authentication required", ""),
+            };
+        };
 
         const cur_epoch = self.partition_engine.databaseEpoch();
         const cur_rev = self.partition_engine.currentRevision(partition_id, null) catch return .{ .status = .internal_error, .frame = null };
@@ -780,14 +814,43 @@ pub const ZdbHandle = struct {
         };
         defer ChangeJournal.freeEvents(abi_alloc, events);
 
+        var filtered: std.ArrayList(ChangeEvent) = .empty;
+        defer filtered.deinit(abi_alloc);
+
+        for (events) |ev| {
+            var out_ev = ev;
+            if (auth_opt) |ctx| {
+                const doc_opt: ?Value = switch (ev.op) {
+                    .delete => if (ev.before_indexed_fields == .object) ev.before_indexed_fields else null,
+                    .insert, .update => if (ev.after_or_delta == .object) ev.after_or_delta else null,
+                };
+                const res = security.filterOutboundEvent(
+                    &self.rls,
+                    ev.record_path,
+                    doc_opt,
+                    ctx,
+                    ctx.security_version,
+                    cur_sec_ver,
+                    self.membership_store.lookup(),
+                );
+                if (res != .allow) continue;
+                if (ev.op == .update and ev.before_indexed_fields == .object) {
+                    if (!self.rls.canGet(ev.record_path, ctx, ev.before_indexed_fields, self.membership_store.lookup())) {
+                        out_ev.before_indexed_fields = .absent;
+                    }
+                }
+            }
+            filtered.append(abi_alloc, out_ev) catch return .{ .status = .internal_error, .frame = null };
+        }
+
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(abi_alloc);
         wire.writeU64Le(&out, abi_alloc, cur_epoch) catch return .{ .status = .internal_error, .frame = null };
         wire.writeU64Le(&out, abi_alloc, cur_rev) catch return .{ .status = .internal_error, .frame = null };
         wire.writeU64Le(&out, abi_alloc, gc_floor) catch return .{ .status = .internal_error, .frame = null };
         wire.writeU64Le(&out, abi_alloc, cur_sec_ver) catch return .{ .status = .internal_error, .frame = null };
-        wire.writeU32Le(&out, abi_alloc, @intCast(events.len)) catch return .{ .status = .internal_error, .frame = null };
-        for (events) |ev| {
+        wire.writeU32Le(&out, abi_alloc, @intCast(filtered.items.len)) catch return .{ .status = .internal_error, .frame = null };
+        for (filtered.items) |ev| {
             encodeWireChangeEvent(&out, abi_alloc, ev) catch return .{ .status = .internal_error, .frame = null };
         }
         const frame = wire.encodeFrame(abi_alloc, .sync_pull_resp, 0, 0, out.items) catch return .{ .status = .internal_error, .frame = null };
@@ -841,19 +904,19 @@ pub export fn zdb_open(
     config_json_or_null: ?[*:0]const u8,
     out: ?*?*ZdbHandle,
 ) callconv(.c) u16 {
-    const dir_ptr = data_dir orelse return @intFromEnum(ErrorCode.invalid_argument);
-    const out_ptr = out orelse return @intFromEnum(ErrorCode.invalid_argument);
+    const dir_ptr = data_dir orelse return @backingInt(ErrorCode.invalid_argument);
+    const out_ptr = out orelse return @backingInt(ErrorCode.invalid_argument);
     out_ptr.* = null;
 
     const dir_slice = std.mem.span(dir_ptr);
     const cfg_slice: ?[]const u8 = if (config_json_or_null) |p| std.mem.span(p) else null;
 
     const h = ZdbHandle.open(dir_slice, cfg_slice) catch |err| switch (err) {
-        error.InvalidArgument => return @intFromEnum(ErrorCode.invalid_argument),
-        else => return @intFromEnum(ErrorCode.internal_error),
+        error.InvalidArgument => return @backingInt(ErrorCode.invalid_argument),
+        else => return @backingInt(ErrorCode.internal_error),
     };
     out_ptr.* = h;
-    return @intFromEnum(ErrorCode.ok);
+    return @backingInt(ErrorCode.ok);
 }
 
 pub export fn zdb_close(handle: ?*ZdbHandle) callconv(.c) void {
@@ -879,18 +942,18 @@ pub export fn zdb_mutate_auth(
     auth_len: usize,
     out: ?*ZdbBuffer,
 ) callconv(.c) u16 {
-    const h = handle orelse return @intFromEnum(ErrorCode.invalid_argument);
-    const req_ptr = wire_req orelse return @intFromEnum(ErrorCode.invalid_argument);
-    const out_buf = out orelse return @intFromEnum(ErrorCode.invalid_argument);
+    const h = handle orelse return @backingInt(ErrorCode.invalid_argument);
+    const req_ptr = wire_req orelse return @backingInt(ErrorCode.invalid_argument);
+    const out_buf = out orelse return @backingInt(ErrorCode.invalid_argument);
     out_buf.* = .{};
 
     const auth_slice: ?[]const u8 = if (auth_ctx_or_null) |ap| if (auth_len > 0) ap[0..auth_len] else null else null;
     const res = h.executeMutateWithAuth(req_ptr[0..req_len], auth_slice);
     if (res.frame) |frame| {
         defer abi_alloc.free(frame);
-        writeBufferArena(out_buf, frame) catch return @intFromEnum(ErrorCode.internal_error);
+        writeBufferArena(out_buf, frame) catch return @backingInt(ErrorCode.internal_error);
     }
-    return @intFromEnum(res.status);
+    return @backingInt(res.status);
 }
 
 pub export fn zdb_query(
@@ -910,18 +973,18 @@ pub export fn zdb_query_auth(
     auth_len: usize,
     out: ?*ZdbBuffer,
 ) callconv(.c) u16 {
-    const h = handle orelse return @intFromEnum(ErrorCode.invalid_argument);
-    const req_ptr = wire_req orelse return @intFromEnum(ErrorCode.invalid_argument);
-    const out_buf = out orelse return @intFromEnum(ErrorCode.invalid_argument);
+    const h = handle orelse return @backingInt(ErrorCode.invalid_argument);
+    const req_ptr = wire_req orelse return @backingInt(ErrorCode.invalid_argument);
+    const out_buf = out orelse return @backingInt(ErrorCode.invalid_argument);
     out_buf.* = .{};
 
     const auth_slice: ?[]const u8 = if (auth_ctx_or_null) |ap| if (auth_len > 0) ap[0..auth_len] else null else null;
     const res = h.executeQueryWithAuth(req_ptr[0..req_len], auth_slice);
     if (res.frame) |frame| {
         defer abi_alloc.free(frame);
-        writeBufferArena(out_buf, frame) catch return @intFromEnum(ErrorCode.internal_error);
+        writeBufferArena(out_buf, frame) catch return @backingInt(ErrorCode.internal_error);
     }
-    return @intFromEnum(res.status);
+    return @backingInt(res.status);
 }
 
 pub export fn zdb_explain(
@@ -941,18 +1004,18 @@ pub export fn zdb_explain_auth(
     auth_len: usize,
     out: ?*ZdbBuffer,
 ) callconv(.c) u16 {
-    const h = handle orelse return @intFromEnum(ErrorCode.invalid_argument);
-    const req_ptr = wire_req orelse return @intFromEnum(ErrorCode.invalid_argument);
-    const out_buf = out orelse return @intFromEnum(ErrorCode.invalid_argument);
+    const h = handle orelse return @backingInt(ErrorCode.invalid_argument);
+    const req_ptr = wire_req orelse return @backingInt(ErrorCode.invalid_argument);
+    const out_buf = out orelse return @backingInt(ErrorCode.invalid_argument);
     out_buf.* = .{};
 
     const auth_slice: ?[]const u8 = if (auth_ctx_or_null) |ap| if (auth_len > 0) ap[0..auth_len] else null else null;
     const res = h.executeExplainWithAuth(req_ptr[0..req_len], auth_slice);
     if (res.frame) |frame| {
         defer abi_alloc.free(frame);
-        writeBufferArena(out_buf, frame) catch return @intFromEnum(ErrorCode.internal_error);
+        writeBufferArena(out_buf, frame) catch return @backingInt(ErrorCode.internal_error);
     }
-    return @intFromEnum(res.status);
+    return @backingInt(res.status);
 }
 
 pub export fn zdb_get(
@@ -962,18 +1025,18 @@ pub export fn zdb_get(
     auth_len: usize,
     out: ?*ZdbBuffer,
 ) callconv(.c) u16 {
-    const h = handle orelse return @intFromEnum(ErrorCode.invalid_argument);
-    const p_ptr = path orelse return @intFromEnum(ErrorCode.invalid_argument);
-    const out_buf = out orelse return @intFromEnum(ErrorCode.invalid_argument);
+    const h = handle orelse return @backingInt(ErrorCode.invalid_argument);
+    const p_ptr = path orelse return @backingInt(ErrorCode.invalid_argument);
+    const out_buf = out orelse return @backingInt(ErrorCode.invalid_argument);
     out_buf.* = .{};
 
     const auth_slice: ?[]const u8 = if (auth_ctx_or_null) |ap| ap[0..auth_len] else null;
     const res = h.executeGet(std.mem.span(p_ptr), auth_slice);
     if (res.bytes) |b| {
         defer abi_alloc.free(b);
-        writeBufferArena(out_buf, b) catch return @intFromEnum(ErrorCode.internal_error);
+        writeBufferArena(out_buf, b) catch return @backingInt(ErrorCode.internal_error);
     }
-    return @intFromEnum(res.status);
+    return @backingInt(res.status);
 }
 
 pub export fn zdb_register_index(
@@ -981,9 +1044,9 @@ pub export fn zdb_register_index(
     index_def_wire_or_json: ?[*]const u8,
     def_len: usize,
 ) callconv(.c) u16 {
-    const h = handle orelse return @intFromEnum(ErrorCode.invalid_argument);
-    const ptr = index_def_wire_or_json orelse return @intFromEnum(ErrorCode.invalid_argument);
-    return @intFromEnum(h.registerIndex(ptr[0..def_len]));
+    const h = handle orelse return @backingInt(ErrorCode.invalid_argument);
+    const ptr = index_def_wire_or_json orelse return @backingInt(ErrorCode.invalid_argument);
+    return @backingInt(h.registerIndex(ptr[0..def_len]));
 }
 
 pub export fn zdb_register_policy(
@@ -991,10 +1054,10 @@ pub export fn zdb_register_policy(
     pattern: ?[*:0]const u8,
     rules_json: ?[*:0]const u8,
 ) callconv(.c) u16 {
-    const h = handle orelse return @intFromEnum(ErrorCode.invalid_argument);
-    const p_ptr = pattern orelse return @intFromEnum(ErrorCode.invalid_argument);
-    const r_ptr = rules_json orelse return @intFromEnum(ErrorCode.invalid_argument);
-    return @intFromEnum(h.registerPolicy(std.mem.span(p_ptr), std.mem.span(r_ptr)));
+    const h = handle orelse return @backingInt(ErrorCode.invalid_argument);
+    const p_ptr = pattern orelse return @backingInt(ErrorCode.invalid_argument);
+    const r_ptr = rules_json orelse return @backingInt(ErrorCode.invalid_argument);
+    return @backingInt(h.registerPolicy(std.mem.span(p_ptr), std.mem.span(r_ptr)));
 }
 
 pub export fn zdb_pull_changes(
@@ -1003,28 +1066,28 @@ pub export fn zdb_pull_changes(
     after_rev: u64,
     out: ?*ZdbBuffer,
 ) callconv(.c) u16 {
-    const h = handle orelse return @intFromEnum(ErrorCode.invalid_argument);
-    const pid_ptr = partition_id orelse return @intFromEnum(ErrorCode.invalid_argument);
-    const out_buf = out orelse return @intFromEnum(ErrorCode.invalid_argument);
+    const h = handle orelse return @backingInt(ErrorCode.invalid_argument);
+    const pid_ptr = partition_id orelse return @backingInt(ErrorCode.invalid_argument);
+    const out_buf = out orelse return @backingInt(ErrorCode.invalid_argument);
     out_buf.* = .{};
 
     const res = h.pullChanges(std.mem.span(pid_ptr), after_rev);
     if (res.frame) |frame| {
         defer abi_alloc.free(frame);
-        writeBufferArena(out_buf, frame) catch return @intFromEnum(ErrorCode.internal_error);
+        writeBufferArena(out_buf, frame) catch return @backingInt(ErrorCode.internal_error);
     }
-    return @intFromEnum(res.status);
+    return @backingInt(res.status);
 }
 
 pub export fn zdb_stats_json(handle: ?*ZdbHandle, out: ?*ZdbBuffer) callconv(.c) u16 {
-    const h = handle orelse return @intFromEnum(ErrorCode.invalid_argument);
-    const out_buf = out orelse return @intFromEnum(ErrorCode.invalid_argument);
+    const h = handle orelse return @backingInt(ErrorCode.invalid_argument);
+    const out_buf = out orelse return @backingInt(ErrorCode.invalid_argument);
     out_buf.* = .{};
 
-    const json = h.statsJson() catch return @intFromEnum(ErrorCode.internal_error);
+    const json = h.statsJson() catch return @backingInt(ErrorCode.internal_error);
     defer abi_alloc.free(json);
-    writeBufferArena(out_buf, json) catch return @intFromEnum(ErrorCode.internal_error);
-    return @intFromEnum(ErrorCode.ok);
+    writeBufferArena(out_buf, json) catch return @backingInt(ErrorCode.internal_error);
+    return @backingInt(ErrorCode.ok);
 }
 
 pub export fn zdb_value_compare(
@@ -1034,13 +1097,13 @@ pub export fn zdb_value_compare(
     b_len: usize,
     out_cmp: ?*i32,
 ) callconv(.c) u16 {
-    const ap = a_enc orelse return @intFromEnum(ErrorCode.invalid_argument);
-    const bp = b_enc orelse return @intFromEnum(ErrorCode.invalid_argument);
-    const cmp_ptr = out_cmp orelse return @intFromEnum(ErrorCode.invalid_argument);
+    const ap = a_enc orelse return @backingInt(ErrorCode.invalid_argument);
+    const bp = b_enc orelse return @backingInt(ErrorCode.invalid_argument);
+    const cmp_ptr = out_cmp orelse return @backingInt(ErrorCode.invalid_argument);
 
-    const va = ffi_codec.decodeFfiValue(abi_alloc, ap[0..a_len]) catch return @intFromEnum(ErrorCode.invalid_argument);
+    const va = ffi_codec.decodeFfiValue(abi_alloc, ap[0..a_len]) catch return @backingInt(ErrorCode.invalid_argument);
     defer va.deinit(abi_alloc);
-    const vb = ffi_codec.decodeFfiValue(abi_alloc, bp[0..b_len]) catch return @intFromEnum(ErrorCode.invalid_argument);
+    const vb = ffi_codec.decodeFfiValue(abi_alloc, bp[0..b_len]) catch return @backingInt(ErrorCode.invalid_argument);
     defer vb.deinit(abi_alloc);
 
     cmp_ptr.* = switch (Value.compare(va, vb)) {
@@ -1048,7 +1111,7 @@ pub export fn zdb_value_compare(
         .eq => 0,
         .gt => 1,
     };
-    return @intFromEnum(ErrorCode.ok);
+    return @backingInt(ErrorCode.ok);
 }
 
 pub export fn zdb_bucket_fnv1a(id: ?[*]const u8, id_len: usize, n: u32) callconv(.c) u32 {
@@ -1230,7 +1293,7 @@ fn encodeQueryRespPayload(
     try wire.writeU32Le(buf, allocator, @intCast(included_refs.len));
     for (included_refs) |rr| {
         try wire.writeBytes(buf, allocator, rr.path.bytes);
-        try buf.append(allocator, @intFromEnum(rr.status));
+        try buf.append(allocator, @backingInt(rr.status));
         if (rr.record) |rec| {
             try buf.append(allocator, 1);
             try encodeWireRecordEnvelope(buf, allocator, rec);
@@ -1256,7 +1319,7 @@ fn encodeWireChangeEvent(buf: *std.ArrayList(u8), allocator: Allocator, ev: Chan
     try wire.writeU64Le(buf, allocator, ev.tx_id);
     try wire.writeBytes(buf, allocator, ev.mutation_id);
     try wire.writeBytes(buf, allocator, ev.record_path.bytes);
-    try buf.append(allocator, @intFromEnum(ev.op));
+    try buf.append(allocator, @backingInt(ev.op));
     try wire.writeU32Le(buf, allocator, @intCast(ev.changed_fields.len));
     for (ev.changed_fields) |cf| {
         try wire.writeBytes(buf, allocator, cf);
@@ -1446,6 +1509,11 @@ fn checkDecodeCount(input: []const u8, pos: usize, count: u32, min_elem_bytes: u
 }
 
 fn jsonToModelValue(allocator: Allocator, jv: std.json.Value) !Value {
+    return jsonToModelValueDepth(allocator, jv, 0);
+}
+
+fn jsonToModelValueDepth(allocator: Allocator, jv: std.json.Value, depth: usize) !Value {
+    if (depth > model.max_value_depth) return error.InvalidAuth;
     return switch (jv) {
         .null => .null,
         .bool => |b| .{ .boolean = b },
@@ -1465,7 +1533,7 @@ fn jsonToModelValue(allocator: Allocator, jv: std.json.Value) !Value {
                 allocator.free(elems);
             }
             for (arr.items, 0..) |item, i| {
-                elems[i] = try jsonToModelValue(allocator, item);
+                elems[i] = try jsonToModelValueDepth(allocator, item, depth + 1);
                 init_len += 1;
             }
             break :blk .{ .array = elems };
@@ -1485,7 +1553,7 @@ fn jsonToModelValue(allocator: Allocator, jv: std.json.Value) !Value {
             while (it.next()) |entry| {
                 const k = try allocator.dupe(u8, entry.key_ptr.*);
                 errdefer allocator.free(k);
-                const v = try jsonToModelValue(allocator, entry.value_ptr.*);
+                const v = try jsonToModelValueDepth(allocator, entry.value_ptr.*, depth + 1);
                 kvs[idx] = .{ .key = k, .value = v };
                 idx += 1;
                 init_len += 1;
@@ -1523,14 +1591,14 @@ test "c_abi zdb_mutate_auth, zdb_query_auth, zdb_explain_auth and DoS count guar
     defer testing.allocator.free(tmp_z);
 
     var handle: ?*ZdbHandle = null;
-    try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_open(tmp_z.ptr, "{\"allow_anonymous\":false}", &handle));
+    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_open(tmp_z.ptr, "{\"allow_anonymous\":false}", &handle));
     defer zdb_close(handle);
 
     // Register permissive policy for authenticated users with claims.role == "member"
     const policy_rules =
         \\{"can_get":"auth.authenticated == true && auth.claims.role == \"member\"","can_list":"auth.authenticated == true && auth.claims.role == \"member\"","can_create":"auth.authenticated == true && auth.claims.role == \"member\"","can_update":"auth.authenticated == true && auth.claims.role == \"member\"","can_delete":"auth.authenticated == true && auth.claims.role == \"member\""}
     ;
-    try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_register_policy(handle, "/orgs/$orgId/posts/$postId", policy_rules));
+    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_register_policy(handle, "/orgs/$orgId/posts/$postId", policy_rules));
 
     // Build MutateReq wire frame
     var m_payload: std.ArrayList(u8) = .empty;
@@ -1539,7 +1607,7 @@ test "c_abi zdb_mutate_auth, zdb_query_auth, zdb_explain_auth and DoS count guar
     try wire.writeBytes(&m_payload, testing.allocator, "mut-1");
     try wire.writeU64Le(&m_payload, testing.allocator, 0);
     try m_payload.append(testing.allocator, 0); // no record_generation
-    try m_payload.append(testing.allocator, @intFromEnum(MutationOp.set));
+    try m_payload.append(testing.allocator, @backingInt(MutationOp.set));
     try wire.writeBytes(&m_payload, testing.allocator, "/orgs/o1/posts/p1");
     const doc = try model.buildCanonicalObject(testing.allocator, &.{
         .{ .key = "title", .value = .{ .string = "hello" } },
@@ -1553,12 +1621,12 @@ test "c_abi zdb_mutate_auth, zdb_query_auth, zdb_explain_auth and DoS count guar
 
     // Unauthenticated zdb_mutate fails with permission_denied
     var out_buf: ZdbBuffer = .{};
-    try testing.expectEqual(@intFromEnum(ErrorCode.permission_denied), zdb_mutate(handle, m_frame.ptr, m_frame.len, &out_buf));
+    try testing.expectEqual(@backingInt(ErrorCode.permission_denied), zdb_mutate(handle, m_frame.ptr, m_frame.len, &out_buf));
     zdb_buffer_free(&out_buf);
 
     // Authenticated zdb_mutate_auth succeeds
     const auth_json = "{\"uid\":\"u1\",\"authenticated\":true,\"claims\":{\"role\":\"member\"}}";
-    try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_mutate_auth(handle, m_frame.ptr, m_frame.len, auth_json.ptr, auth_json.len, &out_buf));
+    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_mutate_auth(handle, m_frame.ptr, m_frame.len, auth_json.ptr, auth_json.len, &out_buf));
     zdb_buffer_free(&out_buf);
 
     // Build QueryReq wire frame (collection /orgs/o1/posts)
@@ -1574,15 +1642,15 @@ test "c_abi zdb_mutate_auth, zdb_query_auth, zdb_explain_auth and DoS count guar
     defer testing.allocator.free(q_frame);
 
     // Unauthenticated zdb_query / zdb_explain fail
-    try testing.expectEqual(@intFromEnum(ErrorCode.permission_denied), zdb_query(handle, q_frame.ptr, q_frame.len, &out_buf));
+    try testing.expectEqual(@backingInt(ErrorCode.permission_denied), zdb_query(handle, q_frame.ptr, q_frame.len, &out_buf));
     zdb_buffer_free(&out_buf);
-    try testing.expectEqual(@intFromEnum(ErrorCode.permission_denied), zdb_explain(handle, q_frame.ptr, q_frame.len, &out_buf));
+    try testing.expectEqual(@backingInt(ErrorCode.permission_denied), zdb_explain(handle, q_frame.ptr, q_frame.len, &out_buf));
     zdb_buffer_free(&out_buf);
 
     // Authenticated zdb_query_auth / zdb_explain_auth succeed
-    try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_query_auth(handle, q_frame.ptr, q_frame.len, auth_json.ptr, auth_json.len, &out_buf));
+    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_query_auth(handle, q_frame.ptr, q_frame.len, auth_json.ptr, auth_json.len, &out_buf));
     zdb_buffer_free(&out_buf);
-    try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_explain_auth(handle, q_frame.ptr, q_frame.len, auth_json.ptr, auth_json.len, &out_buf));
+    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_explain_auth(handle, q_frame.ptr, q_frame.len, auth_json.ptr, auth_json.len, &out_buf));
     zdb_buffer_free(&out_buf);
 
     // DoS guard: QueryReq with fcount = 0xFFFFFFFF fails fast with invalid_argument
@@ -1593,7 +1661,7 @@ test "c_abi zdb_mutate_auth, zdb_query_auth, zdb_explain_auth and DoS count guar
     try wire.writeU32Le(&dos_payload, testing.allocator, 0xFFFF_FFFF);
     const dos_frame = try wire.encodeFrame(testing.allocator, .query_req, 0, 3, dos_payload.items);
     defer testing.allocator.free(dos_frame);
-    try testing.expectEqual(@intFromEnum(ErrorCode.invalid_argument), zdb_query_auth(handle, dos_frame.ptr, dos_frame.len, auth_json.ptr, auth_json.len, &out_buf));
+    try testing.expectEqual(@backingInt(ErrorCode.invalid_argument), zdb_query_auth(handle, dos_frame.ptr, dos_frame.len, auth_json.ptr, auth_json.len, &out_buf));
     zdb_buffer_free(&out_buf);
 }
 
@@ -1613,13 +1681,13 @@ test "c_abi persists RLS policies, memberships, and security_version across clos
     // 1. Open, grant membership + register RLS policy, write doc d1 as alice, close
     {
         var handle: ?*ZdbHandle = null;
-        try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_open(tmp_z.ptr, "{\"allow_anonymous\":false}", &handle));
+        try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_open(tmp_z.ptr, "{\"allow_anonymous\":false}", &handle));
         defer zdb_close(handle);
 
         const rules =
             \\{"memberships":[{"org_id":"org1","uid":"alice","role":"editor"}],"can_get":"isMember($orgId)","can_list":"isMember($orgId)","can_create":"isMember($orgId)","can_update":"isMember($orgId)","can_delete":"isMember($orgId)"}
         ;
-        try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_register_policy(handle, "/orgs/$orgId/posts/$postId", rules));
+        try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_register_policy(handle, "/orgs/$orgId/posts/$postId", rules));
         sec_ver_before = handle.?.security_tracker.currentVersion();
         try testing.expect(sec_ver_before > 1);
 
@@ -1629,7 +1697,7 @@ test "c_abi persists RLS policies, memberships, and security_version across clos
         try wire.writeBytes(&m_payload, testing.allocator, "mut-d1");
         try wire.writeU64Le(&m_payload, testing.allocator, 0);
         try m_payload.append(testing.allocator, 0);
-        try m_payload.append(testing.allocator, @intFromEnum(MutationOp.set));
+        try m_payload.append(testing.allocator, @backingInt(MutationOp.set));
         try wire.writeBytes(&m_payload, testing.allocator, "/orgs/org1/posts/d1");
         const doc = try model.buildCanonicalObject(testing.allocator, &.{
             .{ .key = "body", .value = .{ .string = "persisted-rls" } },
@@ -1642,16 +1710,16 @@ test "c_abi persists RLS policies, memberships, and security_version across clos
         defer testing.allocator.free(m_frame);
 
         var out_buf: ZdbBuffer = .{};
-        try testing.expectEqual(@intFromEnum(ErrorCode.permission_denied), zdb_mutate_auth(handle, m_frame.ptr, m_frame.len, bob_auth.ptr, bob_auth.len, &out_buf));
+        try testing.expectEqual(@backingInt(ErrorCode.permission_denied), zdb_mutate_auth(handle, m_frame.ptr, m_frame.len, bob_auth.ptr, bob_auth.len, &out_buf));
         zdb_buffer_free(&out_buf);
-        try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_mutate_auth(handle, m_frame.ptr, m_frame.len, alice_auth.ptr, alice_auth.len, &out_buf));
+        try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_mutate_auth(handle, m_frame.ptr, m_frame.len, alice_auth.ptr, alice_auth.len, &out_buf));
         zdb_buffer_free(&out_buf);
     }
 
     // 2. Reopen on the SAME data_dir WITHOUT calling zdb_register_policy again!
     {
         var handle: ?*ZdbHandle = null;
-        try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_open(tmp_z.ptr, "{\"allow_anonymous\":false}", &handle));
+        try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_open(tmp_z.ptr, "{\"allow_anonymous\":false}", &handle));
         defer zdb_close(handle);
 
         try testing.expectEqual(sec_ver_before, handle.?.security_tracker.currentVersion());
@@ -1670,25 +1738,63 @@ test "c_abi persists RLS policies, memberships, and security_version across clos
         var out_buf: ZdbBuffer = .{};
         // bob is STILL denied direct point-get after reopen
         const doc_path = "/orgs/org1/posts/d1";
-        try testing.expectEqual(@intFromEnum(ErrorCode.permission_denied), zdb_get(handle, doc_path, bob_auth.ptr, bob_auth.len, &out_buf));
+        try testing.expectEqual(@backingInt(ErrorCode.permission_denied), zdb_get(handle, doc_path, bob_auth.ptr, bob_auth.len, &out_buf));
         zdb_buffer_free(&out_buf);
 
         // bob's collection query returns 0 visible rows (filtered by persisted RLS)
-        try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_query_auth(handle, q_frame.ptr, q_frame.len, bob_auth.ptr, bob_auth.len, &out_buf));
+        try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_query_auth(handle, q_frame.ptr, q_frame.len, bob_auth.ptr, bob_auth.len, &out_buf));
         try testing.expect(out_buf.ptr != null and out_buf.len > 0);
         try testing.expect(std.mem.find(u8, out_buf.ptr.?[0..out_buf.len], "persisted-rls") == null);
         zdb_buffer_free(&out_buf);
 
         // alice is STILL allowed point-get and collection query after reopen and sees d1
-        try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_get(handle, doc_path, alice_auth.ptr, alice_auth.len, &out_buf));
+        try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_get(handle, doc_path, alice_auth.ptr, alice_auth.len, &out_buf));
         try testing.expect(out_buf.ptr != null and out_buf.len > 0);
         try testing.expect(std.mem.find(u8, out_buf.ptr.?[0..out_buf.len], "persisted-rls") != null);
         zdb_buffer_free(&out_buf);
 
-        try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_query_auth(handle, q_frame.ptr, q_frame.len, alice_auth.ptr, alice_auth.len, &out_buf));
+        try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_query_auth(handle, q_frame.ptr, q_frame.len, alice_auth.ptr, alice_auth.len, &out_buf));
         try testing.expect(out_buf.ptr != null and out_buf.len > 0);
         const slice = out_buf.ptr.?[0..out_buf.len];
         try testing.expect(std.mem.find(u8, slice, "persisted-rls") != null);
         zdb_buffer_free(&out_buf);
     }
+}
+
+test "Wave 1 (C-ABI): JWT secret blocks unsigned JSON auth bypass and zdb_pull_changes enforces auth" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_z = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}/cabi_jwt_sec", .{&tmp.sub_path}, 0);
+    defer testing.allocator.free(dir_z);
+
+    var handle: ?*ZdbHandle = null;
+    const cfg = "{\"allow_anonymous\":false,\"jwt_hs256_secret\":\"super-secret-hs256-key-for-cabi-test\"}";
+    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_open(dir_z.ptr, cfg, &handle));
+    defer zdb_close(handle);
+
+    // Forged unsigned JSON auth context MUST be rejected when jwt_hs256_secret is configured
+    const forged_json = "{\"uid\":\"admin\",\"authenticated\":true,\"claims\":{\"admin\":true}}";
+    var out_buf: ZdbBuffer = .{};
+    try testing.expectEqual(
+        @backingInt(ErrorCode.permission_denied),
+        zdb_get(handle, "/orgs/acme/posts/p1", forged_json.ptr, forged_json.len, &out_buf),
+    );
+    zdb_buffer_free(&out_buf);
+
+    // Unauthenticated zdb_pull_changes MUST be rejected when allow_anonymous is false
+    try testing.expectEqual(
+        @backingInt(ErrorCode.permission_denied),
+        zdb_pull_changes(handle, "acme", 0, &out_buf),
+    );
+    zdb_buffer_free(&out_buf);
+
+    // Invalid integer overflow in config JSON is rejected cleanly
+    var bad_handle: ?*ZdbHandle = null;
+    try testing.expectEqual(
+        @backingInt(ErrorCode.invalid_argument),
+        zdb_open(dir_z.ptr, "{\"message_buckets\":5000000000}", &bad_handle),
+    );
+    try testing.expect(bad_handle == null);
 }
