@@ -3,214 +3,655 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ZDB Studio — Realtime Tree & Cluster Console</title>
+<title>ZDB Studio</title>
 <style>
   :root {
-    --bg: #0b0e14; --panel: #131924; --border: #232d3f; --text: #e6edf3;
-    --muted: #8b949e; --accent: #58a6ff; --ok: #3fb950; --warn: #d29922; --err: #f85149;
+    --bg: #07090e;
+    --bg-elev: #0d1119;
+    --panel: #111622;
+    --panel-2: #161d2c;
+    --hover: #1c2436;
+    --border: rgba(255,255,255,0.08);
+    --border-strong: rgba(255,255,255,0.15);
+    --text: #eef2f8;
+    --muted: #8a95a8;
+    --dim: #5c667a;
+    --brand: #6366f1;
+    --brand-2: #818cf8;
+    --cyan: #22d3ee;
+    --ok: #10b981;
+    --warn: #f59e0b;
+    --err: #ef4444;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    --sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
-  header { display: flex; align-items: center; justify-content: space-between; padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--panel); gap: 12px; flex-wrap: wrap; }
-  .brand { font-weight: 700; font-size: 16px; letter-spacing: 0.4px; display: flex; align-items: center; gap: 10px; }
-  .pill { font-size: 12px; padding: 3px 9px; border-radius: 999px; background: #1c2638; border: 1px solid var(--border); color: var(--muted); }
-  .pill.ok { color: var(--ok); border-color: #264d32; background: #102418; }
-  .pill.err { color: var(--err); border-color: #5c2222; background: #261214; }
-  .controls { display: flex; gap: 8px; align-items: center; }
-  input, select, textarea, button {
-    background: #0d121b; color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 7px 10px; font-size: 13px; font-family: inherit;
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px; -webkit-font-smoothing: antialiased; }
+
+  /* Shell Layout */
+  .app { display: grid; grid-template-columns: 232px 1fr; grid-template-rows: 52px 1fr; height: 100vh; overflow: hidden; }
+  .topbar {
+    grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 16px; background: rgba(13,17,25,0.92); backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border); gap: 12px; z-index: 20;
   }
-  textarea, pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-  button { cursor: pointer; background: #1f6feb; border-color: #388bfd; font-weight: 600; }
-  button.secondary { background: #1b2230; border-color: var(--border); font-weight: 500; }
-  button:hover { filter: brightness(1.1); }
-  main { display: grid; grid-template-columns: 320px 1fr; gap: 16px; padding: 16px; max-width: 1440px; margin: 0 auto; }
-  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 16px; }
-  .card h2 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
-  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  .stat { background: #0d121b; border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
-  .stat .k { font-size: 11px; color: var(--muted); }
-  .stat .v { font-size: 18px; font-weight: 700; margin-top: 2px; }
-  .list-item { padding: 7px 9px; border-radius: 6px; border: 1px solid var(--border); background: #0d121b; margin-bottom: 6px; font-size: 12px; cursor: pointer; }
-  .list-item:hover { border-color: var(--accent); }
-  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
-  pre { background: #090d14; border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow: auto; max-height: 420px; font-size: 12px; margin: 8px 0 0; }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
-  th { color: var(--muted); font-weight: 600; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 14px; letter-spacing: -0.01em; }
+  .logo {
+    width: 26px; height: 26px; border-radius: 7px; display: grid; place-items: center;
+    background: linear-gradient(135deg, #6366f1 0%, #22d3ee 100%); color: #fff; font-weight: 800; font-size: 13px;
+    box-shadow: 0 0 20px rgba(99,102,241,0.35);
+  }
+  .top-center { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .top-right { display: flex; align-items: center; gap: 8px; }
+
+  .sidebar {
+    background: var(--bg-elev); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; padding: 12px 10px; gap: 4px; overflow-y: auto;
+  }
+  .nav-section { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--dim); padding: 12px 10px 4px; }
+  .nav-btn {
+    display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 10px;
+    border-radius: 7px; border: 1px solid transparent; background: transparent; color: var(--muted);
+    font-size: 13px; font-weight: 500; cursor: pointer; text-align: left; transition: all .12s ease;
+  }
+  .nav-btn:hover { background: var(--panel); color: var(--text); }
+  .nav-btn.active { background: rgba(99,102,241,0.14); color: #fff; border-color: rgba(99,102,241,0.35); }
+  .nav-btn .ico { width: 16px; text-align: center; opacity: 0.85; }
+  .nav-btn .badge { margin-left: auto; font-size: 11px; padding: 1px 6px; border-radius: 99px; background: var(--panel-2); color: var(--muted); font-family: var(--mono); }
+
+  .col-shortcut {
+    display: flex; align-items: center; gap: 7px; padding: 6px 10px; border-radius: 6px;
+    color: var(--muted); cursor: pointer; font-size: 12px; font-family: var(--mono);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: all .1s;
+  }
+  .col-shortcut:hover { background: var(--panel); color: var(--text); }
+  .col-shortcut.active { background: var(--panel-2); color: var(--cyan); }
+
+  .content { overflow: hidden; display: flex; flex-direction: column; background: radial-gradient(ellipse at top right, rgba(99,102,241,0.06), transparent 55%), var(--bg); }
+  .view { display: none; height: 100%; overflow: auto; }
+  .view.active { display: flex; flex-direction: column; }
+
+  /* Pills, Badges, Inputs, Buttons */
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 500;
+    padding: 3px 9px; border-radius: 999px; background: var(--panel); border: 1px solid var(--border); color: var(--muted);
+    font-family: var(--mono);
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); }
+  .pill.ok { color: #6ee7b7; border-color: rgba(16,185,129,0.3); background: rgba(16,185,129,0.09); }
+  .pill.ok .dot { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .pill.err { color: #fca5a5; border-color: rgba(239,68,68,0.35); background: rgba(239,68,68,0.1); }
+  .pill.err .dot { background: var(--err); }
+  .pill.brand { color: #c7d2fe; border-color: rgba(99,102,241,0.35); background: rgba(99,102,241,0.12); }
+  .pill.cyan { color: #67e8f9; border-color: rgba(34,211,238,0.3); background: rgba(34,211,238,0.08); }
+  .pill.warn { color: #fcd34d; border-color: rgba(245,158,11,0.35); background: rgba(245,158,11,0.1); }
+
+  input, select, textarea {
+    background: var(--bg-elev); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 7px 10px; font-size: 12.5px; font-family: inherit; outline: none;
+    transition: border-color .12s, box-shadow .12s;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--brand); box-shadow: 0 0 0 3px rgba(99,102,241,0.16); }
+  textarea, code, pre { font-family: var(--mono); }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 7px 12px; border-radius: 7px; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; border: 1px solid transparent; transition: all .12s ease; white-space: nowrap;
+  }
+  .btn-primary { background: linear-gradient(180deg, #6366f1, #4f46e5); color: #fff; border-color: rgba(255,255,255,0.12); box-shadow: 0 1px 2px rgba(0,0,0,0.4); }
+  .btn-primary:hover { filter: brightness(1.1); }
+  .btn-ghost { background: var(--panel); color: var(--text); border-color: var(--border); font-weight: 500; }
+  .btn-ghost:hover { background: var(--hover); border-color: var(--border-strong); }
+  .btn-danger { background: rgba(239,68,68,0.12); color: #fca5a5; border-color: rgba(239,68,68,0.3); }
+  .btn-danger:hover { background: rgba(239,68,68,0.22); }
+  .btn-sm { padding: 4px 9px; font-size: 11.5px; }
+
+  /* Explorer Split Pane */
+  .explorer-bar {
+    display: flex; align-items: center; gap: 8px; padding: 12px 16px;
+    border-bottom: 1px solid var(--border); background: rgba(13,17,25,0.65); flex-wrap: wrap;
+  }
+  .explain-strip {
+    display: flex; align-items: center; gap: 8px; padding: 7px 16px;
+    border-bottom: 1px solid var(--border); background: rgba(17,22,34,0.55); flex-wrap: wrap; min-height: 36px;
+  }
+  .explorer-split { display: grid; grid-template-columns: 1fr 440px; flex: 1; min-height: 0; }
+  @media (max-width: 1100px) { .explorer-split { grid-template-columns: 1fr; } .inspector { border-left: none !important; border-top: 1px solid var(--border); } }
+
+  .doc-list-pane { overflow-y: auto; padding: 12px 16px; }
+  .doc-table { width: 100%; border-collapse: separate; border-spacing: 0; }
+  .doc-table th {
+    position: sticky; top: 0; background: var(--bg); text-align: left; font-size: 11px; font-weight: 600;
+    text-transform: uppercase; letter-spacing: 0.06em; color: var(--dim); padding: 8px 10px;
+    border-bottom: 1px solid var(--border); z-index: 2;
+  }
+  .doc-table td { padding: 9px 10px; border-bottom: 1px solid rgba(255,255,255,0.045); vertical-align: middle; }
+  .doc-row { cursor: pointer; transition: background .08s; }
+  .doc-row:hover td { background: rgba(255,255,255,0.025); }
+  .doc-row.selected td { background: rgba(99,102,241,0.12); }
+  .doc-id { font-family: var(--mono); color: var(--cyan); font-weight: 600; font-size: 12px; }
+  .doc-preview { font-family: var(--mono); font-size: 11.5px; color: var(--muted); max-width: 440px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .inspector {
+    border-left: 1px solid var(--border); background: var(--bg-elev);
+    display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  }
+  .inspector-head {
+    padding: 12px 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .inspector-body { padding: 14px; display: flex; flex-direction: column; gap: 10px; flex: 1; min-height: 0; overflow-y: auto; }
+  .json-editor {
+    flex: 1; min-height: 240px; width: 100%; resize: none; line-height: 1.55; font-size: 12.5px;
+    background: #080b12; border: 1px solid var(--border); border-radius: 8px; padding: 12px; color: #dbeafe; tab-size: 2;
+  }
+
+  /* Page Padding for Schema / Security / Cluster */
+  .page { padding: 20px 24px; max-width: 1280px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+  .page-header { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .page-title { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; margin: 0; }
+  .page-sub { font-size: 12.5px; color: var(--muted); margin: 3px 0 0; }
+
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 11px; padding: 16px; }
+  .card-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 12px; display: flex; justify-content: space-between; align-items: center; }
+
+  .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+  @media (max-width: 980px) { .grid-4 { grid-template-columns: repeat(2, 1fr); } .grid-2 { grid-template-columns: 1fr; } }
+
+  .kpi {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 11px; padding: 14px 16px;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .kpi-label { font-size: 11.5px; color: var(--muted); font-weight: 500; }
+  .kpi-val { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; font-family: var(--mono); }
+  .kpi-sub { font-size: 11px; color: var(--dim); font-family: var(--mono); }
+
+  .pat-tokens { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; font-family: var(--mono); font-size: 12px; }
+  .tok-lit { color: var(--text); }
+  .tok-param { color: var(--brand-2); background: rgba(99,102,241,0.16); padding: 1px 6px; border-radius: 5px; font-weight: 600; }
+  .tok-sep { color: var(--dim); }
+
+  .item-card {
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 8px;
+    padding: 11px 13px; display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px;
+  }
+  .item-card:hover { border-color: var(--border-strong); }
+
+  .raft-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+  .raft-card { background: var(--bg-elev); border: 1px solid var(--border); border-radius: 9px; padding: 12px; }
+  .raft-card.leader { border-color: rgba(16,185,129,0.45); background: linear-gradient(180deg, rgba(16,185,129,0.08), var(--bg-elev)); }
+
+  .form-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+  .field-label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
+  .empty-state { text-align: center; padding: 48px 20px; color: var(--muted); }
+
+  /* Toast */
+  .toasts { position: fixed; bottom: 18px; right: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 100; }
+  .toast {
+    padding: 10px 14px; border-radius: 8px; font-size: 12.5px; font-weight: 500;
+    background: var(--panel-2); border: 1px solid var(--border-strong); color: var(--text);
+    box-shadow: 0 10px 30px rgba(0,0,0,0.45); animation: fadeUp .16s ease;
+  }
+  .toast.ok { border-color: rgba(16,185,129,0.5); color: #a7f3d0; }
+  .toast.err { border-color: rgba(239,68,68,0.55); color: #fecaca; }
+  @keyframes fadeUp { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
 </style>
 </head>
 <body>
-<header>
-  <div class="brand">
-    <span>⚡ ZDB Studio</span>
-    <span id="statusPill" class="pill">connecting…</span>
-    <span id="metaPill" class="pill">epoch - · seq -</span>
-  </div>
-  <div class="controls">
-    <input id="tokenInput" type="password" placeholder="Admin/User Bearer JWT (optional in dev)" style="width:260px" />
-    <button class="secondary" onclick="refreshAll()">Refresh</button>
-  </div>
-</header>
+<div class="app">
+  <!-- TOPBAR -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">Z</div>
+      <span>ZDB Studio</span>
+      <span id="statusPill" class="pill"><span class="dot"></span>connecting…</span>
+    </div>
 
-<main>
-  <section>
-    <div class="card">
-      <h2>Cluster &amp; Metrics</h2>
-      <div class="grid-2">
-        <div class="stat"><div class="k">Database Epoch</div><div class="v" id="stEpoch">-</div></div>
-        <div class="stat"><div class="k">LSM Seq</div><div class="v" id="stSeq">-</div></div>
-        <div class="stat"><div class="k">Security Version</div><div class="v" id="stSec">-</div></div>
-        <div class="stat"><div class="k">Active WS / Subs</div><div class="v" id="stWs">-</div></div>
+    <div class="top-center">
+      <span id="metaEpoch" class="pill">epoch -</span>
+      <span id="metaSeq" class="pill">seq -</span>
+      <span id="metaSec" class="pill brand">sec_ver -</span>
+      <span id="metaWs" class="pill cyan">ws 0 · subs 0</span>
+    </div>
+
+    <div class="top-right">
+      <input id="tokenInput" type="password" placeholder="Bearer JWT (optional in dev)" style="width:210px;padding:5px 9px;font-size:12px" onchange="saveToken()" />
+      <button id="liveBtn" class="btn btn-ghost btn-sm" onclick="toggleLive()">● Live 2s</button>
+      <button class="btn btn-ghost btn-sm" onclick="refreshAll(true)">↻ Refresh</button>
+    </div>
+  </header>
+
+  <!-- SIDEBAR -->
+  <aside class="sidebar">
+    <div class="nav-section">Workspace</div>
+    <button class="nav-btn active" data-tab="explorer" onclick="switchTab('explorer')">
+      <span class="ico">▤</span> Data Explorer <span class="badge" id="navDocCount">0</span>
+    </button>
+    <button class="nav-btn" data-tab="schema" onclick="switchTab('schema')">
+      <span class="ico">◈</span> Schema &amp; Indexes <span class="badge" id="navIdxCount">0</span>
+    </button>
+    <button class="nav-btn" data-tab="security" onclick="switchTab('security')">
+      <span class="ico">⛨</span> Security &amp; RLS
+    </button>
+    <button class="nav-btn" data-tab="cluster" onclick="switchTab('cluster')">
+      <span class="ico">◉</span> Cluster &amp; Metrics
+    </button>
+
+    <div class="nav-section">Collections</div>
+    <div id="sidebarCollections"></div>
+
+    <div style="margin-top:auto;padding:10px;border-top:1px solid var(--border);font-size:11px;color:var(--dim)">
+      <div>Shortcuts</div>
+      <div style="margin-top:4px"><code style="color:var(--muted)">⌘/Ctrl+Enter</code> Run / Save</div>
+    </div>
+  </aside>
+
+  <!-- MAIN CONTENT -->
+  <main class="content">
+    <!-- TAB 1: DATA EXPLORER -->
+    <section id="view-explorer" class="view active">
+      <div class="explorer-bar">
+        <input id="qCol" value="/orgs/acme/posts" style="flex:2;min-width:220px;font-family:var(--mono)" placeholder="/workspaces/demo/tasks" />
+        <input id="qOrderField" placeholder="order_by field" style="width:150px;font-family:var(--mono)" />
+        <select id="qOrderDir" style="width:86px">
+          <option value="desc">DESC</option>
+          <option value="asc">ASC</option>
+        </select>
+        <input id="qLimit" type="number" value="50" min="1" max="500" style="width:74px;font-family:var(--mono)" title="Limit" />
+        <input id="qSearch" placeholder="Filter visible…" style="width:150px" oninput="renderDocTable()" />
+        <button class="btn btn-primary" onclick="runQuery()">▶ Run Query</button>
+        <button class="btn btn-ghost" onclick="newDocument()">+ New Doc</button>
       </div>
-      <div id="raftGroupsWrap" style="margin-top:10px"></div>
-    </div>
 
-    <div class="card">
-      <h2>Boundaries <button class="secondary" style="padding:3px 7px;font-size:11px" onclick="toggleForm('bForm')">+ Add</button></h2>
-      <div id="bForm" style="display:none;margin-bottom:10px">
-        <div class="row"><input id="bPat" placeholder="/workspaces/$wsId/tasks/$taskId" style="width:100%" /></div>
-        <div class="row"><input id="bPart" placeholder="partition var (e.g. wsId)" style="flex:1" /><button onclick="addBoundary()">Save</button></div>
+      <div id="explainStrip" class="explain-strip">
+        <span class="pill">Ready — click Run Query or pick a collection on the left</span>
       </div>
-      <div id="boundariesList"></div>
-    </div>
 
-    <div class="card">
-      <h2>Secondary Indexes</h2>
-      <div id="indexesList"></div>
-    </div>
-  </section>
+      <div class="explorer-split">
+        <div class="doc-list-pane" id="docListPane">
+          <div class="empty-state">Loading collection…</div>
+        </div>
 
-  <section>
-    <div class="card">
-      <h2>Query &amp; EXPLAIN Explorer</h2>
-      <div class="row">
-        <input id="qCol" value="/orgs/acme/posts" style="flex:2" placeholder="Collection path (e.g. /orgs/acme/posts)" />
-        <input id="qOrderField" placeholder="order_by field (optional)" style="flex:1" />
-        <select id="qOrderDir"><option value="desc">DESC</option><option value="asc">ASC</option></select>
-        <input id="qLimit" type="number" value="50" style="width:78px" />
-        <button onclick="runQuery()">Run Query</button>
+        <div class="inspector">
+          <div class="inspector-head">
+            <div style="min-width:0">
+              <div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:0.06em;font-weight:700">Document Inspector</div>
+              <div id="inspMeta" style="font-size:11.5px;color:var(--muted);font-family:var(--mono);margin-top:2px">Select or create a document</div>
+            </div>
+            <div style="display:flex;gap:6px">
+              <button class="btn btn-ghost btn-sm" onclick="formatEditorJson()">Format</button>
+              <button class="btn btn-danger btn-sm" onclick="deleteActiveDoc()">Delete</button>
+            </div>
+          </div>
+          <div class="inspector-body">
+            <div>
+              <label class="field-label">Document Path</label>
+              <input id="mPath" style="width:100%;font-family:var(--mono)" placeholder="/orgs/acme/posts/doc-1" />
+            </div>
+            <div style="display:flex;flex-direction:column;flex:1;min-height:0">
+              <label class="field-label">JSON Payload</label>
+              <textarea id="mBody" class="json-editor" spellcheck="false">{
+  "title": "Hello ZDB",
+  "status": "active",
+  "priority": 1
+}</textarea>
+            </div>
+            <div style="display:flex;gap:8px;justify-content:flex-end">
+              <button class="btn btn-ghost" onclick="commitDoc('patch')">Patch Fields</button>
+              <button class="btn btn-primary" onclick="commitDoc('set')">Save Document (SET)</button>
+            </div>
+          </div>
+        </div>
       </div>
-      <div id="explainBar" class="row" style="font-size:12px;color:var(--muted)"></div>
-      <pre id="queryOut">Click "Run Query" to inspect records and EXPLAIN plan…</pre>
-    </div>
+    </section>
 
-    <div class="card">
-      <h2>Write / Patch Document</h2>
-      <div class="row">
-        <input id="mPath" value="/orgs/acme/posts/hello-1" style="flex:2" placeholder="/orgs/acme/posts/p1" />
-        <select id="mOp"><option value="set">SET</option><option value="patch">PATCH</option><option value="delete">DELETE</option></select>
-        <button onclick="runMutate()">Commit</button>
-      </div>
-      <textarea id="mBody" rows="4" style="width:100%">{"title":"Hello from ZDB Studio","score":100}</textarea>
-      <pre id="mutateOut" style="max-height:140px;display:none"></pre>
-    </div>
+    <!-- TAB 2: SCHEMA & INDEXES -->
+    <section id="view-schema" class="view">
+      <div class="page">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Schema, Boundaries &amp; Secondary Indexes</h1>
+            <p class="page-sub">Dynamic record boundaries and explicit indexes persisted in <code>0x05 | "__catalog__"</code>.</p>
+          </div>
+        </div>
 
-    <div class="card">
-      <h2>Dynamic RLS Policy</h2>
-      <div class="row">
-        <input id="rlsPat" value="/orgs/$orgId/posts/$postId" style="flex:1" />
-        <button onclick="saveRls()">Apply RLS</button>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title">Record Boundaries <span class="pill" id="bCountPill">0</span></div>
+            <div id="boundariesCards"></div>
+            <div style="border-top:1px solid var(--border);margin-top:14px;padding-top:14px">
+              <div class="field-label">Register Dynamic Boundary</div>
+              <div class="form-row">
+                <input id="bPat" placeholder="/workspaces/$wsId/tasks/$taskId" style="flex:2;font-family:var(--mono)" />
+                <input id="bPart" placeholder="partition var (e.g. wsId)" style="flex:1;font-family:var(--mono)" />
+                <button class="btn btn-primary" onclick="addBoundary()">+ Add Boundary</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">Secondary Indexes <span class="pill" id="iCountPill">0</span></div>
+            <div id="indexesCards"></div>
+            <div style="border-top:1px solid var(--border);margin-top:14px;padding-top:14px">
+              <div class="field-label">Create Secondary Index (via Binary RPC / Raft)</div>
+              <div class="form-row">
+                <input id="idxId" type="number" placeholder="ID (e.g. 201)" style="width:110px;font-family:var(--mono)" />
+                <input id="idxName" placeholder="name (e.g. tasks_prio_asc)" style="flex:1;font-family:var(--mono)" />
+              </div>
+              <div class="form-row">
+                <input id="idxPat" placeholder="/workspaces/$wsId/tasks/$taskId" style="flex:2;font-family:var(--mono)" />
+                <input id="idxField" placeholder="field (e.g. priority)" style="flex:1;font-family:var(--mono)" />
+                <select id="idxDir" style="width:82px"><option value="asc">ASC</option><option value="desc">DESC</option></select>
+                <button class="btn btn-primary" onclick="createIndex()">+ Create</button>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
-      <textarea id="rlsBody" rows="3" style="width:100%">{"can_get":"isMember($orgId)","can_list":"isMember($orgId)","can_create":"isMember($orgId)","can_update":"isMember($orgId)","can_delete":"isMember($orgId)"}</textarea>
-      <pre id="rlsOut" style="max-height:110px;display:none"></pre>
-    </div>
-  </section>
-</main>
+    </section>
+
+    <!-- TAB 3: SECURITY & RLS -->
+    <section id="view-security" class="view">
+      <div class="page">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Row-Level Security &amp; Org Memberships</h1>
+            <p class="page-sub">Live policy updates &amp; instant revocations replicated across Raft with monotonic <code>security_version</code>.</p>
+          </div>
+          <span class="pill brand" id="secVerBig">security_version: -</span>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title">
+              <span>RLS Policy Editor</span>
+              <div style="display:flex;gap:6px">
+                <button class="btn btn-ghost btn-sm" onclick="applyRlsPreset('org')">Org Members</button>
+                <button class="btn btn-ghost btn-sm" onclick="applyRlsPreset('public')">Public Read</button>
+                <button class="btn btn-ghost btn-sm" onclick="applyRlsPreset('owner')">Owner Only</button>
+              </div>
+            </div>
+            <div style="margin-bottom:10px">
+              <label class="field-label">Record Pattern</label>
+              <input id="rlsPat" value="/orgs/$orgId/posts/$postId" style="width:100%;font-family:var(--mono)" />
+            </div>
+            <div class="grid-2" style="gap:10px;margin-bottom:12px">
+              <div><label class="field-label">can_get</label><input id="rlsGet" value="isMember($orgId)" style="width:100%;font-family:var(--mono)" /></div>
+              <div><label class="field-label">can_list</label><input id="rlsList" value="isMember($orgId)" style="width:100%;font-family:var(--mono)" /></div>
+              <div><label class="field-label">can_create</label><input id="rlsCreate" value="isMember($orgId)" style="width:100%;font-family:var(--mono)" /></div>
+              <div><label class="field-label">can_update</label><input id="rlsUpdate" value="isMember($orgId)" style="width:100%;font-family:var(--mono)" /></div>
+              <div style="grid-column:1 / -1"><label class="field-label">can_delete</label><input id="rlsDelete" value="isMember($orgId)" style="width:100%;font-family:var(--mono)" /></div>
+            </div>
+            <button class="btn btn-primary" onclick="saveRls()">Apply RLS Policy</button>
+          </div>
+
+          <div class="card">
+            <div class="card-title">Organization Memberships (Grant / Instant Revoke)</div>
+            <div style="margin-bottom:10px">
+              <label class="field-label">Organization ID</label>
+              <input id="memOrg" value="acme" style="width:100%;font-family:var(--mono)" />
+            </div>
+            <div class="grid-2" style="gap:10px;margin-bottom:12px">
+              <div><label class="field-label">User ID (JWT sub)</label><input id="memUid" value="alice" style="width:100%;font-family:var(--mono)" /></div>
+              <div><label class="field-label">Role</label><input id="memRole" value="editor" style="width:100%;font-family:var(--mono)" /></div>
+            </div>
+            <div style="display:flex;gap:8px">
+              <button class="btn btn-primary" onclick="grantMembership()">Grant Membership</button>
+              <button class="btn btn-danger" onclick="revokeMembership()">Revoke Immediately</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: CLUSTER & METRICS -->
+    <section id="view-cluster" class="view">
+      <div class="page">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Cluster Consensus &amp; Realtime Telemetry</h1>
+            <p class="page-sub">Live status from <code>/readyz</code> and <code>/metrics?format=json</code>.</p>
+          </div>
+          <button class="btn btn-ghost" onclick="compactRaft()">⚡ Compact Raft Logs</button>
+        </div>
+
+        <div class="grid-4">
+          <div class="kpi"><div class="kpi-label">Database Epoch</div><div class="kpi-val" id="kEpoch">-</div><div class="kpi-sub">PITR / restore guard</div></div>
+          <div class="kpi"><div class="kpi-label">LSM Sequence</div><div class="kpi-val" id="kSeq">-</div><div class="kpi-sub">durable WAL seq</div></div>
+          <div class="kpi"><div class="kpi-label">Commits / Queries</div><div class="kpi-val" id="kOps">-</div><div class="kpi-sub" id="kLat">p50 - µs · p99 - µs</div></div>
+          <div class="kpi"><div class="kpi-label">WebSockets / Subs</div><div class="kpi-val" id="kWs">-</div><div class="kpi-sub" id="kPending">pending 0 B</div></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title"><span>Multi-Raft Groups Topology</span><span class="pill" id="raftSummaryPill">Standalone / Single-Node</span></div>
+          <div id="raftGrid" class="raft-grid"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title"><span>Live Latency Sparkline (Studio Query µs)</span><span class="pill cyan" id="sparkLatest">- µs</span></div>
+          <svg id="sparkSvg" width="100%" height="90" viewBox="0 0 600 90" preserveAspectRatio="none" style="background:#080b12;border:1px solid var(--border);border-radius:8px"></svg>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Raw Engine Metrics</div>
+          <pre id="rawMetrics" style="margin:0;max-height:240px;overflow:auto;font-size:11.5px;color:var(--muted)"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div class="toasts" id="toasts"></div>
 
 <script>
-function authHeaders(json = true) {
+const state = {
+  tab: "explorer",
+  live: true,
+  items: [],
+  selectedPath: null,
+  boundaries: [],
+  indexes: [],
+  latHistory: [],
+};
+
+// Restore token from sessionStorage
+const savedTok = sessionStorage.getItem("zdb_studio_jwt");
+if (savedTok) document.getElementById("tokenInput").value = savedTok;
+
+function saveToken() {
+  sessionStorage.setItem("zdb_studio_jwt", document.getElementById("tokenInput").value.trim());
+  toast("Bearer token updated", "ok");
+  refreshAll(true);
+}
+
+function toast(msg, kind = "ok") {
+  const wrap = document.getElementById("toasts");
+  const el = document.createElement("div");
+  el.className = "toast " + kind;
+  el.textContent = msg;
+  wrap.appendChild(el);
+  setTimeout(() => el.remove(), 3200);
+}
+
+function authHeaders(contentType = "application/json") {
   const h = {};
-  if (json) h["Content-Type"] = "application/json";
+  if (contentType) h["Content-Type"] = contentType;
   const t = document.getElementById("tokenInput").value.trim();
   if (t) h["Authorization"] = "Bearer " + t;
   return h;
 }
 
-async function fetchJson(url, opts = {}) {
+async function apiJson(url, opts = {}) {
+  const t0 = performance.now();
   const r = await fetch(url, opts);
+  const rttMs = performance.now() - t0;
   const txt = await r.text();
-  try { return { status: r.status, data: JSON.parse(txt) }; }
-  catch { return { status: r.status, data: { raw: txt } }; }
+  let data;
+  try { data = JSON.parse(txt); } catch { data = { raw: txt }; }
+  return { ok: r.ok, status: r.status, data, rttMs };
 }
 
-async function refreshAll() {
+function switchTab(tab) {
+  state.tab = tab;
+  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+  document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + tab));
+  if (tab === "cluster") renderSparkline();
+}
+
+function toggleLive() {
+  state.live = !state.live;
+  document.getElementById("liveBtn").textContent = state.live ? "● Live 2s" : "○ Paused";
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+}
+
+function renderPatternTokens(pat) {
+  return '<div class="pat-tokens">' + pat.split("/").filter(Boolean).map(seg =>
+    `<span class="tok-sep">/</span><span class="${seg.startsWith("$") ? "tok-param" : "tok-lit"}">${escapeHtml(seg)}</span>`
+  ).join("") + '</div>';
+}
+
+function patternToDefaultCollection(pat) {
+  const segs = pat.split("/").filter(Boolean);
+  if (segs.length < 2) return "/";
+  const parent = segs.slice(0, segs.length - 1);
+  return "/" + parent.map(s => {
+    if (!s.startsWith("$")) return s;
+    if (s.toLowerCase().includes("ws")) return "demo";
+    return "acme";
+  }).join("/");
+}
+
+async function refreshAll(alsoQuery = false) {
   const [ready, metrics, schema] = await Promise.all([
-    fetchJson("/readyz"),
-    fetchJson("/metrics?format=json"),
-    fetchJson("/admin/schema", { headers: authHeaders(false) }),
+    apiJson("/readyz"),
+    apiJson("/metrics?format=json"),
+    apiJson("/admin/schema", { headers: authHeaders(null) }),
   ]);
 
   const pill = document.getElementById("statusPill");
-  if (ready.status === 200 && ready.data.ready) {
-    pill.textContent = ready.data.raft_role ? ("RAFT " + ready.data.raft_role.toUpperCase()) : "READY";
+  if (ready.ok && ready.data.ready) {
+    const label = ready.data.raft_role ? `RAFT ${ready.data.raft_role.toUpperCase()}` : (ready.data.mode ? ready.data.mode.toUpperCase() : "READY");
+    pill.innerHTML = `<span class="dot"></span>${label}`;
     pill.className = "pill ok";
   } else {
-    pill.textContent = "UNAVAILABLE";
+    pill.innerHTML = `<span class="dot"></span>OFFLINE`;
     pill.className = "pill err";
   }
-  document.getElementById("stEpoch").textContent = ready.data.database_epoch ?? "-";
-  document.getElementById("stSeq").textContent = ready.data.current_seq ?? "-";
-  document.getElementById("metaPill").textContent = `epoch ${ready.data.database_epoch ?? "-"} · seq ${ready.data.current_seq ?? "-"}`;
 
-  if (metrics.status === 200) {
-    const ws = metrics.data.active_ws_connections ?? 0;
-    const subs = metrics.data.active_subscriptions ?? 0;
-    document.getElementById("stWs").textContent = `${ws} / ${subs}`;
+  document.getElementById("metaEpoch").textContent = `epoch ${ready.data.database_epoch ?? "-"}`;
+  document.getElementById("metaSeq").textContent = `seq ${ready.data.current_seq ?? "-"}`;
+  document.getElementById("kEpoch").textContent = ready.data.database_epoch ?? "-";
+  document.getElementById("kSeq").textContent = ready.data.current_seq ?? "-";
+
+  if (metrics.ok) {
+    const m = metrics.data;
+    const ws = m.active_ws_connections ?? 0;
+    const subs = m.active_subscriptions ?? 0;
+    document.getElementById("metaWs").textContent = `ws ${ws} · subs ${subs}`;
+    document.getElementById("kWs").textContent = `${ws} / ${subs}`;
+    document.getElementById("kOps").textContent = `${m.commits_total ?? 0} / ${m.queries_total ?? 0}`;
+    document.getElementById("kLat").textContent = `commit p50 ${m.commit_latency_p50_us ?? 0} µs · p99 ${m.commit_latency_p99_us ?? 0} µs`;
+    document.getElementById("kPending").textContent = `pending ${m.pending_socket_bytes ?? 0} B`;
+    document.getElementById("rawMetrics").textContent = JSON.stringify(m, null, 2);
   }
 
-  const rgWrap = document.getElementById("raftGroupsWrap");
+  // Raft Topology
+  const raftGrid = document.getElementById("raftGrid");
+  const raftPill = document.getElementById("raftSummaryPill");
   if (Array.isArray(ready.data.raft_groups) && ready.data.raft_groups.length > 0) {
-    let html = "<table><tr><th>Grp</th><th>Role</th><th>Term</th><th>Leader</th><th>Applied</th></tr>";
-    for (const g of ready.data.raft_groups) {
-      html += `<tr><td>g${g.group_id}</td><td>${g.role}</td><td>${g.term}</td><td>#${g.leader_id}</td><td>${g.applied_index}</td></tr>`;
-    }
-    html += "</table>";
-    rgWrap.innerHTML = html;
+    raftPill.textContent = `${ready.data.raft_groups.length} Raft Group(s)`;
+    raftPill.className = "pill ok";
+    raftGrid.innerHTML = ready.data.raft_groups.map(g => `
+      <div class="raft-card ${g.role === "leader" ? "leader" : ""}">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <strong style="font-family:var(--mono)">Group #${g.group_id}</strong>
+          <span class="pill ${g.role === "leader" ? "ok" : ""}">${g.role.toUpperCase()}</span>
+        </div>
+        <div style="font-family:var(--mono);font-size:11.5px;color:var(--muted);line-height:1.7">
+          term: <strong style="color:var(--text)">${g.term}</strong> · leader: <strong style="color:var(--text)">#${g.leader_id}</strong><br/>
+          applied: <strong style="color:var(--cyan)">${g.applied_index}</strong> · snap: ${g.snapshot_index ?? 0}
+        </div>
+      </div>
+    `).join("");
   } else {
-    rgWrap.innerHTML = "";
+    raftPill.textContent = ready.data.mode === "gateway" ? "Stateless Gateway" : "Single-Node Mode";
+    raftPill.className = "pill";
+    raftGrid.innerHTML = `<div style="color:var(--muted);font-size:12.5px">Running without multi-node Raft peers. Launch with <code>--mode=core --peers=... --raft-groups=4</code> to inspect live Multi-Raft shards.</div>`;
   }
 
-  if (schema.status === 200) {
-    document.getElementById("stSec").textContent = schema.data.security_version ?? "-";
-    const bList = document.getElementById("boundariesList");
-    bList.innerHTML = (schema.data.boundaries || []).map(b =>
-      `<div class="list-item" onclick="selectBoundary('${b.pattern}')"><strong>${b.pattern}</strong><div style="color:var(--muted)">partition: ${b.partition_source}${b.bucket_count ? ` (${b.bucket_count} buckets)` : ""}</div></div>`
-    ).join("") || '<div style="color:var(--muted);font-size:12px">None</div>';
-
-    const iList = document.getElementById("indexesList");
-    iList.innerHTML = (schema.data.indexes || []).map(i =>
-      `<div class="list-item"><strong>#${i.id} ${i.name}</strong> <span class="pill">${i.state}</span><div style="color:var(--muted)">${i.collection_pattern} · ${(i.fields||[]).map(f=>f.name+":"+f.direction).join(", ")}</div></div>`
-    ).join("") || '<div style="color:var(--muted);font-size:12px">No secondary indexes yet</div>';
+  if (schema.ok) {
+    state.boundaries = schema.data.boundaries || [];
+    state.indexes = schema.data.indexes || [];
+    const sv = schema.data.security_version ?? 1;
+    document.getElementById("metaSec").textContent = `sec_ver ${sv}`;
+    document.getElementById("secVerBig").textContent = `security_version: ${sv}`;
+    document.getElementById("navIdxCount").textContent = state.indexes.length;
+    document.getElementById("bCountPill").textContent = state.boundaries.length;
+    document.getElementById("iCountPill").textContent = state.indexes.length;
+    renderSidebarCollections();
+    renderSchemaCards();
   }
+
+  if (alsoQuery) await runQuery();
 }
 
-function selectBoundary(pat) {
-  const segs = pat.split("/").filter(Boolean);
-  if (segs.length >= 2) {
-    const col = "/" + segs.slice(0, segs.length - 1).map(s => s.startsWith("$") ? "acme" : s).join("/");
-    document.getElementById("qCol").value = col;
-    document.getElementById("mPath").value = col + "/item-1";
-    document.getElementById("rlsPat").value = pat;
+function renderSidebarCollections() {
+  const cur = document.getElementById("qCol").value.trim();
+  const cols = [];
+  const seen = new Set();
+  for (const b of state.boundaries) {
+    const c = patternToDefaultCollection(b.pattern);
+    if (c !== "/" && !seen.has(c)) { seen.add(c); cols.push({ col: c, pat: b.pattern }); }
   }
+  document.getElementById("sidebarCollections").innerHTML = cols.map(({ col, pat }) => `
+    <div class="col-shortcut ${cur === col ? "active" : ""}" title="${escapeHtml(pat)}" onclick="pickCollection('${escapeHtml(col)}','${escapeHtml(pat)}')">
+      <span style="opacity:.6">▸</span> ${escapeHtml(col)}
+    </div>
+  `).join("");
 }
 
-function toggleForm(id) {
-  const el = document.getElementById(id);
-  el.style.display = el.style.display === "none" ? "block" : "none";
+function pickCollection(col, pat) {
+  document.getElementById("qCol").value = col;
+  document.getElementById("rlsPat").value = pat;
+  document.getElementById("idxPat").value = pat;
+  switchTab("explorer");
+  renderSidebarCollections();
+  runQuery();
 }
 
-async function addBoundary() {
-  const pattern = document.getElementById("bPat").value.trim();
-  const partition_source = document.getElementById("bPart").value.trim() || "default";
-  const r = await fetchJson("/admin/boundaries", {
-    method: "POST", headers: authHeaders(),
-    body: JSON.stringify({ pattern, partition_source, partition_is_literal: !pattern.includes("$" + partition_source) }),
-  });
-  if (r.status === 200) { toggleForm("bForm"); refreshAll(); }
-  else alert("Error: " + JSON.stringify(r.data));
+function renderSchemaCards() {
+  document.getElementById("boundariesCards").innerHTML = state.boundaries.map(b => `
+    <div class="item-card">
+      <div>
+        ${renderPatternTokens(b.pattern)}
+        <div style="font-size:11.5px;color:var(--muted);margin-top:4px;font-family:var(--mono)">
+          partition: <strong>${escapeHtml(b.partition_source)}</strong>${b.bucket_count ? ` · ${b.bucket_count} buckets` : ""}
+        </div>
+      </div>
+      <button class="btn btn-ghost btn-sm" onclick="pickCollection('${escapeHtml(patternToDefaultCollection(b.pattern))}','${escapeHtml(b.pattern)}')">Browse →</button>
+    </div>
+  `).join("") || '<div class="empty-state">No boundaries</div>';
+
+  document.getElementById("indexesCards").innerHTML = state.indexes.map(ix => `
+    <div class="item-card">
+      <div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <strong style="font-family:var(--mono)">#${ix.id} ${escapeHtml(ix.name)}</strong>
+          <span class="pill ${ix.state === "ready" ? "ok" : "warn"}">${ix.state}</span>
+          <span class="pill">${ix.kind}</span>
+        </div>
+        <div style="margin-top:5px">${renderPatternTokens(ix.collection_pattern)}</div>
+        <div style="margin-top:5px;display:flex;gap:5px;flex-wrap:wrap">
+          ${(ix.fields || []).map(f => `<span class="pill cyan">${escapeHtml(f.name)} ${f.direction.toUpperCase()}</span>`).join("")}
+        </div>
+      </div>
+    </div>
+  `).join("") || '<div style="color:var(--muted);padding:12px 0;font-size:12.5px">No secondary indexes registered yet.</div>';
 }
 
 async function runQuery() {
@@ -218,47 +659,284 @@ async function runQuery() {
   const orderField = document.getElementById("qOrderField").value.trim();
   const orderDir = document.getElementById("qOrderDir").value;
   const limit = parseInt(document.getElementById("qLimit").value, 10) || 50;
-  const body = { collection, limit, order_by: orderField ? [{ field: orderField, direction: orderDir }] : [] };
-  const r = await fetchJson("/admin/query", { method: "POST", headers: authHeaders(), body: JSON.stringify(body) });
-  if (r.status === 200 && r.data.explain) {
-    const ex = r.data.explain;
-    document.getElementById("explainBar").innerHTML =
-      `<span class="pill ok">plan: ${ex.plan_kind}</span><span class="pill">index: ${ex.index_name || "none"}</span><span class="pill">scanned: ${ex.records_scanned}</span><span class="pill">returned: ${ex.results_returned}</span><span class="pill">elapsed: ${ex.elapsed_us} µs</span>`;
-  } else {
-    document.getElementById("explainBar").innerHTML = `<span class="pill err">HTTP ${r.status}</span>`;
+
+  const r = await apiJson("/admin/query", {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify({ collection, limit, order_by: orderField ? [{ field: orderField, direction: orderDir }] : [] }),
+  });
+
+  const strip = document.getElementById("explainStrip");
+  if (!r.ok) {
+    strip.innerHTML = `<span class="pill err">${escapeHtml(r.data.error || ("HTTP " + r.status))}</span><span style="color:#fca5a5;font-size:12px">${escapeHtml(r.data.message || "")}</span>`;
+    state.items = [];
+    renderDocTable();
+    return;
   }
-  document.getElementById("queryOut").textContent = JSON.stringify(r.data, null, 2);
+
+  state.items = r.data.items || [];
+  document.getElementById("navDocCount").textContent = state.items.length;
+
+  const ex = r.data.explain || {};
+  const us = ex.elapsed_us ?? 0;
+  state.latHistory.push(us);
+  if (state.latHistory.length > 40) state.latHistory.shift();
+  renderSparkline();
+
+  const planCls = String(ex.plan_kind || "").includes("index") ? "ok" : "brand";
+  strip.innerHTML = `
+    <span class="pill ${planCls}">plan: ${escapeHtml(ex.plan_kind || "scan")}</span>
+    <span class="pill">index: ${escapeHtml(ex.index_name || "none")}</span>
+    <span class="pill">scanned: ${ex.records_scanned ?? 0} → returned: ${ex.results_returned ?? 0}</span>
+    ${ex.rls_filtered ? `<span class="pill warn">rls_filtered: ${ex.rls_filtered}</span>` : ""}
+    <span class="pill cyan" style="margin-left:auto">engine: ${us} µs · rtt: ${r.rttMs.toFixed(1)} ms</span>
+  `;
+
+  renderDocTable();
+  if (state.selectedPath) {
+    const found = state.items.find(it => it.path === state.selectedPath);
+    if (found) selectDoc(found, false);
+  } else if (state.items.length > 0) {
+    selectDoc(state.items[0], false);
+  }
 }
 
-async function runMutate() {
+function renderDocTable() {
+  const pane = document.getElementById("docListPane");
+  const filter = (document.getElementById("qSearch").value || "").trim().toLowerCase();
+  const rows = filter
+    ? state.items.filter(it => it.path.toLowerCase().includes(filter) || JSON.stringify(it.value).toLowerCase().includes(filter))
+    : state.items;
+
+  if (rows.length === 0) {
+    pane.innerHTML = `<div class="empty-state">
+      <div style="font-size:15px;color:var(--text);font-weight:600;margin-bottom:6px">No documents found</div>
+      <div>Click <strong>+ New Doc</strong> to insert a record into <code>${escapeHtml(document.getElementById("qCol").value)}</code>.</div>
+    </div>`;
+    return;
+  }
+
+  let html = `<table class="doc-table"><thead><tr><th>Document ID</th><th>Fields Preview</th><th style="width:86px;text-align:right">Rev</th></tr></thead><tbody>`;
+  for (const it of rows) {
+    const id = it.path.split("/").pop();
+    const sel = it.path === state.selectedPath ? "selected" : "";
+    html += `<tr class="doc-row ${sel}" onclick="selectDocByPath('${escapeHtml(it.path)}')">
+      <td><div class="doc-id">${escapeHtml(id)}</div></td>
+      <td><div class="doc-preview">${escapeHtml(JSON.stringify(it.value))}</div></td>
+      <td style="text-align:right;font-family:var(--mono);color:var(--dim)">#${it.revision}</td>
+    </tr>`;
+  }
+  html += `</tbody></table>`;
+  pane.innerHTML = html;
+}
+
+function selectDocByPath(p) {
+  const found = state.items.find(it => it.path === p);
+  if (found) selectDoc(found, true);
+}
+
+function selectDoc(it, rerender = true) {
+  state.selectedPath = it.path;
+  document.getElementById("mPath").value = it.path;
+  document.getElementById("mBody").value = JSON.stringify(it.value, null, 2);
+  document.getElementById("inspMeta").textContent = `rev #${it.revision} · gen ${it.generation}`;
+  if (rerender) renderDocTable();
+}
+
+function newDocument() {
+  const col = document.getElementById("qCol").value.trim().replace(/\/+$/, "");
+  const id = "doc-" + Math.random().toString(36).slice(2, 7);
+  state.selectedPath = null;
+  document.getElementById("mPath").value = `${col}/${id}`;
+  document.getElementById("mBody").value = JSON.stringify({ title: "New Record", status: "todo", priority: 1 }, null, 2);
+  document.getElementById("inspMeta").textContent = "Unsaved draft";
+  renderDocTable();
+  document.getElementById("mBody").focus();
+}
+
+function formatEditorJson() {
+  try {
+    const obj = JSON.parse(document.getElementById("mBody").value);
+    document.getElementById("mBody").value = JSON.stringify(obj, null, 2);
+  } catch (e) { toast("Invalid JSON: " + e.message, "err"); }
+}
+
+async function commitDoc(op) {
   const path = document.getElementById("mPath").value.trim();
-  const op = document.getElementById("mOp").value;
+  if (!path) return toast("Path is required", "err");
   let payload = null;
   if (op !== "delete") {
     try { payload = JSON.parse(document.getElementById("mBody").value); }
-    catch (e) { alert("Invalid JSON: " + e.message); return; }
+    catch (e) { return toast("Invalid JSON: " + e.message, "err"); }
   }
-  const r = await fetchJson("/admin/mutate", { method: "POST", headers: authHeaders(), body: JSON.stringify({ path, op, payload }) });
-  const out = document.getElementById("mutateOut");
-  out.style.display = "block";
-  out.textContent = JSON.stringify(r.data, null, 2);
-  if (r.status === 200) { refreshAll(); runQuery(); }
+  const r = await apiJson("/admin/mutate", {
+    method: "POST", headers: authHeaders(),
+    body: JSON.stringify({ path, op, payload }),
+  });
+  if (!r.ok) return toast(`Commit failed: ${r.data.error || r.status}`, "err");
+  state.selectedPath = op === "delete" ? null : path;
+  toast(`${op.toUpperCase()} committed (rev #${r.data.revision})`, "ok");
+  await refreshAll(true);
+}
+
+async function deleteActiveDoc() {
+  const path = document.getElementById("mPath").value.trim();
+  if (!path) return;
+  await commitDoc("delete");
+}
+
+async function addBoundary() {
+  const pattern = document.getElementById("bPat").value.trim();
+  const partition_source = document.getElementById("bPart").value.trim() || "default";
+  if (!pattern) return toast("Pattern is required", "err");
+  const r = await apiJson("/admin/boundaries", {
+    method: "POST", headers: authHeaders(),
+    body: JSON.stringify({ pattern, partition_source, partition_is_literal: !pattern.includes("$" + partition_source) }),
+  });
+  if (!r.ok) return toast("Failed: " + (r.data.message || r.data.error || r.status), "err");
+  document.getElementById("bPat").value = "";
+  toast(`Boundary ${pattern} saved`, "ok");
+  refreshAll(false);
+}
+
+async function createIndex() {
+  const id = parseInt(document.getElementById("idxId").value, 10);
+  const name = document.getElementById("idxName").value.trim();
+  const pat = document.getElementById("idxPat").value.trim();
+  const field = document.getElementById("idxField").value.trim();
+  const dir = document.getElementById("idxDir").value === "desc" ? 1 : 0;
+  if (!id || !name || !pat || !field) return toast("Fill ID, name, pattern and field", "err");
+
+  const enc = new TextEncoder();
+  const parts = [];
+  const pushU8 = (v) => parts.push(new Uint8Array([v]));
+  const pushU32 = (v) => { const b = new ArrayBuffer(4); new DataView(b).setUint32(0, v, true); parts.push(new Uint8Array(b)); };
+  const pushStr = (s) => { const b = enc.encode(s); pushU32(b.length); parts.push(b); };
+
+  pushU8(0); // add
+  pushU32(id);
+  pushStr(name);
+  pushStr(pat);
+  pushU8(0); // scalar
+  pushU8(1); // ready
+  pushU32(64);
+  pushU32(1);
+  pushStr(field);
+  pushU8(dir);
+
+  const plen = parts.reduce((a, b) => a + b.length, 0);
+  const frame = new Uint8Array(16 + plen);
+  const dv = new DataView(frame.buffer);
+  dv.setUint16(0, 0x5A44, true);
+  dv.setUint8(2, 1);
+  dv.setUint8(3, 18); // admin_index_req
+  dv.setUint32(8, 1, true);
+  dv.setUint32(12, plen, true);
+  let off = 16;
+  for (const p of parts) { frame.set(p, off); off += p.length; }
+
+  const r = await fetch("/v1/rpc", { method: "POST", headers: authHeaders("application/octet-stream"), body: frame });
+  const resp = new Uint8Array(await r.arrayBuffer());
+  if (!r.ok || resp.length < 16 || resp[3] !== 19) return toast("Index creation rejected (check ID/admin auth)", "err");
+  toast(`Index #${id} (${name}) created & persisted`, "ok");
+  refreshAll(false);
+}
+
+function applyRlsPreset(kind) {
+  if (kind === "org") {
+    for (const id of ["rlsGet","rlsList","rlsCreate","rlsUpdate","rlsDelete"]) document.getElementById(id).value = "isMember($orgId)";
+  } else if (kind === "public") {
+    document.getElementById("rlsGet").value = "true";
+    document.getElementById("rlsList").value = "true";
+    for (const id of ["rlsCreate","rlsUpdate","rlsDelete"]) document.getElementById(id).value = "auth.authenticated == true";
+  } else if (kind === "owner") {
+    for (const id of ["rlsGet","rlsList","rlsCreate","rlsUpdate","rlsDelete"]) document.getElementById(id).value = "auth.authenticated == true && record.ownerId == auth.uid";
+  }
 }
 
 async function saveRls() {
-  const pattern = document.getElementById("rlsPat").value.trim();
-  let rules;
-  try { rules = JSON.parse(document.getElementById("rlsBody").value); }
-  catch (e) { alert("Invalid JSON: " + e.message); return; }
-  const r = await fetchJson("/admin/rls", { method: "POST", headers: authHeaders(), body: JSON.stringify({ pattern, ...rules }) });
-  const out = document.getElementById("rlsOut");
-  out.style.display = "block";
-  out.textContent = JSON.stringify(r.data, null, 2);
-  if (r.status === 200) refreshAll();
+  const body = {
+    pattern: document.getElementById("rlsPat").value.trim(),
+    can_get: document.getElementById("rlsGet").value.trim() || undefined,
+    can_list: document.getElementById("rlsList").value.trim() || undefined,
+    can_create: document.getElementById("rlsCreate").value.trim() || undefined,
+    can_update: document.getElementById("rlsUpdate").value.trim() || undefined,
+    can_delete: document.getElementById("rlsDelete").value.trim() || undefined,
+  };
+  const r = await apiJson("/admin/rls", { method: "POST", headers: authHeaders(), body: JSON.stringify(body) });
+  if (!r.ok) return toast(`RLS error: ${r.data.message || r.data.error || r.status}`, "err");
+  toast(`RLS applied (security_version = ${r.data.security_version})`, "ok");
+  refreshAll(false);
 }
 
-refreshAll();
-setInterval(refreshAll, 3000);
+async function grantMembership() {
+  const r = await apiJson("/admin/memberships", {
+    method: "POST", headers: authHeaders(),
+    body: JSON.stringify({ org_id: document.getElementById("memOrg").value.trim(), uid: document.getElementById("memUid").value.trim(), role: document.getElementById("memRole").value.trim() }),
+  });
+  if (!r.ok) return toast(`Grant failed: ${r.data.error || r.status}`, "err");
+  toast(`Membership granted (sec_ver ${r.data.security_version})`, "ok");
+  refreshAll(false);
+}
+
+async function revokeMembership() {
+  const r = await apiJson("/admin/memberships", {
+    method: "DELETE", headers: authHeaders(),
+    body: JSON.stringify({ org_id: document.getElementById("memOrg").value.trim(), uid: document.getElementById("memUid").value.trim() }),
+  });
+  if (!r.ok) return toast(`Revoke failed: ${r.data.error || r.status}`, "err");
+  toast(`Membership revoked immediately (sec_ver ${r.data.security_version})`, "ok");
+  refreshAll(false);
+}
+
+async function compactRaft() {
+  const r = await apiJson("/admin/raft/compact", { method: "POST", headers: authHeaders() });
+  if (!r.ok) return toast(`Compact: ${r.data.error || r.status}`, "err");
+  toast(`Compacted ${r.data.compacted_groups} Raft group(s)`, "ok");
+  refreshAll(false);
+}
+
+function renderSparkline() {
+  const svg = document.getElementById("sparkSvg");
+  const pts = state.latHistory;
+  if (!pts.length) { svg.innerHTML = ""; return; }
+  document.getElementById("sparkLatest").textContent = `${pts[pts.length - 1]} µs`;
+  const max = Math.max(...pts, 10);
+  const w = 600, h = 90, pad = 10;
+  const coords = pts.map((v, i) => {
+    const x = pts.length === 1 ? w / 2 : pad + (i / (pts.length - 1)) * (w - pad * 2);
+    const y = h - pad - (v / max) * (h - pad * 2);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const area = `${pad},${h - pad} ${coords.join(" ")} ${w - pad},${h - pad}`;
+  svg.innerHTML = `
+    <defs><linearGradient id="sg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#22d3ee" stop-opacity="0.35"/><stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/></linearGradient></defs>
+    <polygon points="${area}" fill="url(#sg)" />
+    <polyline points="${coords.join(" ")}" fill="none" stroke="#22d3ee" stroke-width="2" stroke-linejoin="round" />
+  `;
+}
+
+document.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+    if (document.activeElement === document.getElementById("mBody") || document.activeElement === document.getElementById("mPath")) {
+      commitDoc("set");
+    } else if (state.tab === "explorer") {
+      runQuery();
+    }
+  }
+});
+
+// Auto-pick first non-default collection if demo tasks exist
+(async () => {
+  await refreshAll(false);
+  const hasTasks = state.boundaries.some(b => b.pattern.includes("/tasks/"));
+  if (hasTasks) {
+    document.getElementById("qCol").value = "/workspaces/demo/tasks";
+    renderSidebarCollections();
+  }
+  await runQuery();
+  setInterval(() => { if (state.live) refreshAll(false); }, 2000);
+})();
 </script>
 </body>
 </html>
