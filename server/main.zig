@@ -14,9 +14,42 @@ const HttpWsServer = http_ws.HttpWsServer;
 const CoreNode = core_rpc.CoreNode;
 const GatewayServer = gateway_main.GatewayServer;
 
+var g_signal_stop: std.atomic.Value(bool) = .init(false);
+
+fn handleShutdownSignal(_: std.posix.SIG) callconv(.c) void {
+    g_signal_stop.store(true, .release);
+}
+
+fn installShutdownSignalHandlers() void {
+    g_signal_stop.store(false, .release);
+    const sa = std.posix.Sigaction{
+        .handler = .{ .handler = handleShutdownSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.TERM, &sa, null);
+    std.posix.sigaction(std.posix.SIG.INT, &sa, null);
+}
+
+fn spawnSignalWatchdog(comptime T: type, target: *T, stop_watchdog: *std.atomic.Value(bool)) ?std.Thread {
+    return std.Thread.spawn(.{}, struct {
+        fn run(t: *T, done: *std.atomic.Value(bool)) void {
+            while (!done.load(.acquire)) {
+                if (g_signal_stop.load(.acquire)) {
+                    t.requestStop();
+                    return;
+                }
+                _ = std.posix.poll(&.{}, 50) catch {};
+            }
+        }
+    }.run, .{ target, stop_watchdog }) catch null;
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
+
+    installShutdownSignalHandlers();
 
     var cfg = ServerConfig.parseFromProcess(allocator, init.minimal.args, init.environ_map) catch |err| {
         std.debug.print("zdb-server argument/env error: {s}\n", .{@errorName(err)});
@@ -32,11 +65,20 @@ pub fn main(init: std.process.Init) !void {
             var srv = try HttpWsServer.bind(runtime);
             defer srv.deinit();
 
+            var wd_done = std.atomic.Value(bool).init(false);
+            const wd = spawnSignalWatchdog(HttpWsServer, &srv, &wd_done);
+            defer {
+                wd_done.store(true, .release);
+                if (wd) |t| t.join();
+            }
+
             std.debug.print(
                 "zdb-server listening on {s} (bound port {d}, mode={s}, data_dir={s})\n",
                 .{ cfg.listen, srv.bound_port, cfg.mode.toString(), cfg.data_dir },
             );
             srv.serve();
+            // Graceful WAL fsync before exit
+            runtime.lsm.wal.syncActive() catch {};
         },
         .core => {
             if (cfg.raft_listen.len > 0) {
@@ -57,11 +99,19 @@ pub fn main(init: std.process.Init) !void {
             const core_node = try CoreNode.start(runtime);
             defer core_node.deinit();
 
+            var wd_done = std.atomic.Value(bool).init(false);
+            const wd = spawnSignalWatchdog(CoreNode, core_node, &wd_done);
+            defer {
+                wd_done.store(true, .release);
+                if (wd) |t| t.join();
+            }
+
             std.debug.print(
                 "zdb-core listening http={s} (port {d}) rpc={s} (port {d}) raft={s} peers={d} data_dir={s}\n",
                 .{ cfg.listen, core_node.bound_http_port, cfg.core_rpc_listen, core_node.bound_rpc_port, cfg.raft_listen, cfg.peers.len, cfg.data_dir },
             );
             core_node.serve();
+            runtime.lsm.wal.syncActive() catch {};
         },
         .gateway => {
             std.debug.print(
@@ -73,6 +123,13 @@ pub fn main(init: std.process.Init) !void {
                 .max_pending_bytes_per_conn = cfg.ws_max_pending_bytes,
             });
             defer gw.destroy();
+
+            var wd_done = std.atomic.Value(bool).init(false);
+            const wd = spawnSignalWatchdog(GatewayServer, gw, &wd_done);
+            defer {
+                wd_done.store(true, .release);
+                if (wd) |t| t.join();
+            }
 
             std.debug.print(
                 "zdb-gateway listening on {s} (port {d}, core_endpoints={d})\n",
@@ -1226,5 +1283,196 @@ test "Wave 2: GatewayServer loads JWKS from file:// jwks_url and enforces backpr
             }
         }
         try testing.expect(got_resync);
+    }
+}
+
+test "Gateway auto-reconnects after Core restart, notifies WS resync, and Core reloads persisted index catalog" {
+    const testing = std.testing;
+    const model = zdb_core.model;
+    const wire = zdb_core.codec.wire_codec;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const data_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/core_restart_db", .{tmp.sub_path});
+    defer testing.allocator.free(data_dir);
+
+    // 1. Start Core #1 on an ephemeral RPC port, then remember that exact port for Core #2
+    var core_cfg1 = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=core",
+        "--listen=127.0.0.1:0",
+        "--core-rpc-listen=127.0.0.1:0",
+        "--data-dir",
+        data_dir,
+        "--allow-anonymous-dev",
+    }, null);
+    defer core_cfg1.deinit();
+
+    const rt1 = try ServerRuntime.create(testing.allocator, testing.io, core_cfg1);
+    const core1 = try CoreNode.start(rt1);
+    const fixed_rpc_port = core1.bound_rpc_port;
+    const core_rpc_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{fixed_rpc_port});
+    defer testing.allocator.free(core_rpc_ep);
+    const core1_thread = try std.Thread.spawn(.{}, CoreNode.serve, .{core1});
+
+    // 2. Start Gateway pointing at Core #1
+    var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=gateway",
+        "--listen=127.0.0.1:0",
+        "--core-endpoints",
+        core_rpc_ep,
+        "--allow-anonymous-dev",
+    }, null);
+    defer gw_cfg.deinit();
+
+    const gw = try GatewayServer.create(testing.allocator, testing.io, gw_cfg, .{});
+    const gw_thread = try std.Thread.spawn(.{}, GatewayServer.serve, .{gw});
+    defer {
+        gw.requestStop();
+        gw_thread.join();
+        gw.destroy();
+    }
+    const gw_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(gw.bound_port) };
+
+    // Connect a WS client to Gateway, register dynamic index #7, write a record, and subscribe
+    const ws = try gw_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+    defer ws.close(testing.io);
+    try sendAll(ws, testing.io,
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    var rx_buf: std.ArrayList(u8) = .empty;
+    defer rx_buf.deinit(testing.allocator);
+    const hdr_end = try readUntilHttpEnd(&rx_buf, testing.allocator, ws, testing.io);
+    consumeHead(&rx_buf, hdr_end);
+
+    // Register dynamic index #7 via AdminIndexReq (action=0)
+    {
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(testing.allocator);
+        try p.append(testing.allocator, 0); // add
+        try wire.writeU32Le(&p, testing.allocator, 7);
+        try wire.writeBytes(&p, testing.allocator, "posts_score_desc");
+        try wire.writeBytes(&p, testing.allocator, "/orgs/$orgId/posts/$postId");
+        try p.append(testing.allocator, @intFromEnum(model.IndexKind.scalar));
+        try p.append(testing.allocator, @intFromEnum(model.IndexState.ready));
+        try wire.writeU32Le(&p, testing.allocator, 64);
+        try wire.writeU32Le(&p, testing.allocator, 1);
+        try wire.writeBytes(&p, testing.allocator, "score");
+        try p.append(testing.allocator, @intFromEnum(model.SortDirection.desc));
+
+        const f = try wire.encodeFrame(testing.allocator, .admin_index_req, 0, 10, p.items);
+        defer testing.allocator.free(f);
+        try sendMaskedWsBinary(ws, testing.io, f);
+        const resp = try readNextWsPayload(&rx_buf, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(resp);
+        try testing.expectEqual(wire.MsgType.admin_index_resp, (try wire.FrameHeader.decode(resp)).msg_type);
+    }
+
+    // Write a post
+    {
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "score", .value = .{ .int64 = 42 } },
+        });
+        defer doc.deinit(testing.allocator);
+        var mp: std.ArrayList(u8) = .empty;
+        defer mp.deinit(testing.allocator);
+        try wire.encodeMutationEnvelope(&mp, testing.allocator, .{
+            .client_id = "cli-reconn",
+            .mutation_id = "mut-reconn-1",
+            .op = .set,
+            .path = try model.Path.parse("/orgs/acme/posts/p1"),
+            .payload = doc,
+        });
+        const mf = try wire.encodeFrame(testing.allocator, .mutate_req, 0, 11, mp.items);
+        defer testing.allocator.free(mf);
+        try sendMaskedWsBinary(ws, testing.io, mf);
+        const resp = try readNextWsPayload(&rx_buf, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(resp);
+        try testing.expectEqual(wire.MsgType.mutate_resp, (try wire.FrameHeader.decode(resp)).msg_type);
+    }
+
+    // Subscribe so we verify Gateway emits subscribe_resync when Core #1 shuts down
+    {
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(testing.allocator);
+        try wire.writeBytes(&p, testing.allocator, "/orgs/acme/posts");
+        try p.append(testing.allocator, 1);
+        try p.append(testing.allocator, 0);
+        const f = try wire.encodeFrame(testing.allocator, .subscribe_req, 0, 12, p.items);
+        defer testing.allocator.free(f);
+        try sendMaskedWsBinary(ws, testing.io, f);
+        const resp = try readNextWsPayload(&rx_buf, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(resp);
+        try testing.expectEqual(wire.MsgType.subscribe_ack, (try wire.FrameHeader.decode(resp)).msg_type);
+    }
+
+    // 3. Stop & destroy Core #1 (Gateway stays running!)
+    core1.requestStop();
+    core1_thread.join();
+    core1.deinit();
+    rt1.destroy();
+
+    // Live WS subscriber should receive subscribe_resync (partition_moved) automatically
+    {
+        const resync_msg = try readNextWsPayload(&rx_buf, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(resync_msg);
+        const hdr = try wire.FrameHeader.decode(resync_msg);
+        try testing.expectEqual(wire.MsgType.subscribe_resync, hdr.msg_type);
+    }
+
+    // 4. Restart Core #2 on the SAME data_dir and SAME RPC port
+    var core_cfg2 = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=core",
+        "--listen=127.0.0.1:0",
+        "--core-rpc-listen",
+        core_rpc_ep,
+        "--data-dir",
+        data_dir,
+        "--allow-anonymous-dev",
+    }, null);
+    defer core_cfg2.deinit();
+
+    const rt2 = try ServerRuntime.create(testing.allocator, testing.io, core_cfg2);
+    defer rt2.destroy();
+    const core2 = try CoreNode.start(rt2);
+    const core2_thread = try std.Thread.spawn(.{}, CoreNode.serve, .{core2});
+    defer {
+        core2.requestStop();
+        core2_thread.join();
+        core2.deinit();
+    }
+
+    // 5. Gateway /readyz auto-reconnects to Core #2 WITHOUT restarting Gateway!
+    {
+        const s = try gw_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+        defer s.close(testing.io);
+        try sendAll(s, testing.io, "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        const ready_resp = try readAllHttp(testing.allocator, s, testing.io);
+        defer testing.allocator.free(ready_resp);
+        try testing.expect(std.mem.find(u8, ready_resp, "\"ready\":true") != null);
+    }
+
+    // 6. Persisted dynamic index #7 was automatically reloaded by Core #2!
+    try testing.expect(rt2.partition_engine.index_mgr.getIndex(7) != null);
+    try testing.expectEqual(model.IndexState.ready, rt2.partition_engine.index_mgr.getIndex(7).?.state);
+
+    // List indexes via Gateway over the existing WS connection -> auto-reconnect works transparently!
+    {
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(testing.allocator);
+        try p.append(testing.allocator, 3); // list
+        try wire.writeU32Le(&p, testing.allocator, 0);
+        try wire.writeBytes(&p, testing.allocator, "");
+        try wire.writeBytes(&p, testing.allocator, "");
+        try p.append(testing.allocator, 0);
+        try p.append(testing.allocator, 1);
+        try wire.writeU32Le(&p, testing.allocator, 0);
+        try wire.writeU32Le(&p, testing.allocator, 0);
+        const f = try wire.encodeFrame(testing.allocator, .admin_index_req, 0, 13, p.items);
+        defer testing.allocator.free(f);
+        try sendMaskedWsBinary(ws, testing.io, f);
+        const resp = try readNextWsPayload(&rx_buf, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(resp);
+        try testing.expectEqual(wire.MsgType.admin_index_resp, (try wire.FrameHeader.decode(resp)).msg_type);
+        try testing.expect(std.mem.find(u8, resp, "posts_score_desc") != null);
     }
 }

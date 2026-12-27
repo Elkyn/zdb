@@ -190,6 +190,175 @@ pub const IndexManager = struct {
         return out;
     }
 
+    pub const catalog_partition_id = "__catalog__";
+    const index_def_meta_prefix = "index_def:";
+    const index_def_meta_end = "index_def;";
+    const index_def_codec_version: u8 = 1;
+
+    /// Serializes an `IndexDef` into a versioned binary catalog record.
+    pub fn encodeIndexDefAlloc(allocator: Allocator, def: IndexDef) Allocator.Error![]u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(allocator);
+
+        try buf.append(allocator, index_def_codec_version);
+        var hdr: [10]u8 = undefined;
+        std.mem.writeInt(u32, hdr[0..4], def.id, .little);
+        hdr[4] = @intFromEnum(def.kind);
+        hdr[5] = @intFromEnum(def.state);
+        std.mem.writeInt(u32, hdr[6..10], @intCast(def.max_array_index_elements), .little);
+        try buf.appendSlice(allocator, &hdr);
+
+        var len4: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len4, @intCast(def.name.len), .little);
+        try buf.appendSlice(allocator, &len4);
+        try buf.appendSlice(allocator, def.name);
+
+        std.mem.writeInt(u32, &len4, @intCast(def.collection_pattern.len), .little);
+        try buf.appendSlice(allocator, &len4);
+        try buf.appendSlice(allocator, def.collection_pattern);
+
+        std.mem.writeInt(u32, &len4, @intCast(def.fields.len), .little);
+        try buf.appendSlice(allocator, &len4);
+        for (def.fields) |f| {
+            std.mem.writeInt(u32, &len4, @intCast(f.name.len), .little);
+            try buf.appendSlice(allocator, &len4);
+            try buf.appendSlice(allocator, f.name);
+            try buf.append(allocator, @intFromEnum(f.direction));
+        }
+
+        return buf.toOwnedSlice(allocator);
+    }
+
+    fn decodeOwnedIndexDef(allocator: Allocator, raw: []const u8) error{ CorruptCatalog, OutOfMemory }!OwnedIndexDef {
+        if (raw.len < 1 + 10 + 12) return error.CorruptCatalog;
+        if (raw[0] != index_def_codec_version) return error.CorruptCatalog;
+        var pos: usize = 1;
+
+        const id = std.mem.readInt(u32, raw[pos..][0..4], .little);
+        const kind = std.enums.fromInt(IndexKind, raw[pos + 4]) orelse return error.CorruptCatalog;
+        const state = std.enums.fromInt(IndexState, raw[pos + 5]) orelse return error.CorruptCatalog;
+        const max_arr = std.mem.readInt(u32, raw[pos + 6 ..][0..4], .little);
+        pos += 10;
+
+        if (pos + 4 > raw.len) return error.CorruptCatalog;
+        const name_len = std.mem.readInt(u32, raw[pos..][0..4], .little);
+        pos += 4;
+        if (pos + name_len > raw.len) return error.CorruptCatalog;
+        const name = try allocator.dupe(u8, raw[pos .. pos + name_len]);
+        errdefer allocator.free(name);
+        pos += name_len;
+
+        if (pos + 4 > raw.len) return error.CorruptCatalog;
+        const pat_len = std.mem.readInt(u32, raw[pos..][0..4], .little);
+        pos += 4;
+        if (pos + pat_len > raw.len) return error.CorruptCatalog;
+        const pat = try allocator.dupe(u8, raw[pos .. pos + pat_len]);
+        errdefer allocator.free(pat);
+        pos += pat_len;
+
+        if (pos + 4 > raw.len) return error.CorruptCatalog;
+        const fcount = std.mem.readInt(u32, raw[pos..][0..4], .little);
+        pos += 4;
+        if (@as(u64, fcount) * 5 > raw.len - pos) return error.CorruptCatalog;
+
+        const fields = try allocator.alloc(IndexField, fcount);
+        var init_n: usize = 0;
+        errdefer {
+            for (fields[0..init_n]) |f| allocator.free(f.name);
+            allocator.free(fields);
+        }
+
+        for (0..fcount) |i| {
+            if (pos + 4 > raw.len) return error.CorruptCatalog;
+            const flen = std.mem.readInt(u32, raw[pos..][0..4], .little);
+            pos += 4;
+            if (pos + flen + 1 > raw.len) return error.CorruptCatalog;
+            const fname = try allocator.dupe(u8, raw[pos .. pos + flen]);
+            pos += flen;
+            const dir = std.enums.fromInt(SortDirection, raw[pos]) orelse {
+                allocator.free(fname);
+                return error.CorruptCatalog;
+            };
+            pos += 1;
+            fields[i] = .{ .name = fname, .direction = dir };
+            init_n += 1;
+        }
+
+        if (pos != raw.len) return error.CorruptCatalog;
+        return .{
+            .id = id,
+            .name = name,
+            .collection_pattern = pat,
+            .kind = kind,
+            .fields = fields,
+            .state = state,
+            .max_array_index_elements = if (max_arr > 0) max_arr else model.default_max_array_index_elements,
+        };
+    }
+
+    /// Durably persists a full `IndexDef` under `0x05 | "__catalog__" | "index_def:<id>"`
+    /// so dynamically registered indexes survive restarts, crashes, and GCS backup/restore.
+    pub fn persistIndexDef(
+        self: *const IndexManager,
+        lsm: *LsmEngine,
+        def: IndexDef,
+        sync: bool,
+    ) anyerror!u64 {
+        const meta_name = try std.fmt.allocPrint(self.allocator, "{s}{d:0>10}", .{ index_def_meta_prefix, def.id });
+        defer self.allocator.free(meta_name);
+        const key = try storage_codec.encodeMetaKey(self.allocator, catalog_partition_id, meta_name);
+        defer self.allocator.free(key);
+        const encoded = try encodeIndexDefAlloc(self.allocator, def);
+        defer self.allocator.free(encoded);
+        return lsm.applyBatch(&.{.{ .key = key, .value = encoded }}, &.{}, sync);
+    }
+
+    /// Durably removes a persisted `IndexDef` from the `0x05` catalog.
+    pub fn deletePersistedIndexDef(
+        self: *const IndexManager,
+        lsm: *LsmEngine,
+        index_id: u32,
+        sync: bool,
+    ) anyerror!u64 {
+        const meta_name = try std.fmt.allocPrint(self.allocator, "{s}{d:0>10}", .{ index_def_meta_prefix, index_id });
+        defer self.allocator.free(meta_name);
+        const key = try storage_codec.encodeMetaKey(self.allocator, catalog_partition_id, meta_name);
+        defer self.allocator.free(key);
+        return lsm.applyBatch(&.{.{ .key = key, .value = &.{}, .is_tombstone = true }}, &.{}, sync);
+    }
+
+    /// Loads all durably persisted `IndexDef` catalog entries from `0x05 | "__catalog__" | "index_def:*"`.
+    pub fn loadPersistedIndexes(
+        self: *IndexManager,
+        lsm: *const LsmEngine,
+        snapshot_seq: ?u64,
+    ) anyerror!void {
+        const start_key = try storage_codec.encodeMetaKey(self.allocator, catalog_partition_id, index_def_meta_prefix);
+        defer self.allocator.free(start_key);
+        const end_key = try storage_codec.encodeMetaKey(self.allocator, catalog_partition_id, index_def_meta_end);
+        defer self.allocator.free(end_key);
+
+        var it = try lsm.iterator(start_key, end_key, snapshot_seq);
+        defer it.deinit();
+
+        while (try it.next()) |kv| {
+            const owned = decodeOwnedIndexDef(self.allocator, kv.value) catch continue;
+            var replaced = false;
+            for (self.indexes.items) |*existing| {
+                if (existing.id == owned.id) {
+                    existing.deinit(self.allocator);
+                    existing.* = owned;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) {
+                errdefer owned.deinit(self.allocator);
+                try self.indexes.append(self.allocator, owned);
+            }
+        }
+    }
+
     /// Persists `index_state:<index_id>` under `0x05 | partition_id | meta_key`.
     pub fn persistIndexState(
         self: *IndexManager,
@@ -456,4 +625,74 @@ fn containsKey(haystack: []const []u8, needle: []const u8) bool {
 fn freeKeys(allocator: Allocator, keys: [][]u8) void {
     for (keys) |k| allocator.free(k);
     allocator.free(keys);
+}
+
+test "IndexManager persists, updates, deletes, and reloads dynamic index catalog across reopen" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+
+    var rng = io_mod.Rng.init(7771);
+    var clk = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    // 1. Open LSM, register two dynamic indexes, persist them, then update & remove one
+    {
+        var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clk.clock(), "idx_cat_db", .{});
+        defer lsm.close();
+
+        var mgr = IndexManager.init(testing.allocator);
+        defer mgr.deinit();
+
+        const idx1 = IndexDef{
+            .id = 1,
+            .name = "posts_status_score",
+            .collection_pattern = "/orgs/$orgId/posts/$postId",
+            .kind = .composite,
+            .fields = &.{
+                .{ .name = "status", .direction = .asc },
+                .{ .name = "score", .direction = .desc },
+            },
+            .state = .ready,
+        };
+        const idx2 = IndexDef{
+            .id = 2,
+            .name = "posts_tags",
+            .collection_pattern = "/orgs/$orgId/posts/$postId",
+            .kind = .array_contains,
+            .fields = &.{.{ .name = "tags", .direction = .asc }},
+            .state = .building,
+            .max_array_index_elements = 32,
+        };
+        try mgr.addIndex(idx1);
+        _ = try mgr.persistIndexDef(&lsm, idx1, true);
+        try mgr.addIndex(idx2);
+        _ = try mgr.persistIndexDef(&lsm, idx2, true);
+
+        // Transition idx2 to ready and delete idx1
+        try mgr.setIndexState(2, .ready);
+        _ = try mgr.persistIndexDef(&lsm, mgr.getIndex(2).?, true);
+        _ = try mgr.deletePersistedIndexDef(&lsm, 1, true);
+        _ = mgr.removeIndex(1);
+    }
+
+    // 2. Reopen LSM from WAL and verify catalog reloads idx2 (ready, max_arr=32) and NOT deleted idx1
+    {
+        var lsm2 = try LsmEngine.open(testing.allocator, sim.storageIO(), clk.clock(), "idx_cat_db", .{});
+        defer lsm2.close();
+
+        var mgr2 = IndexManager.init(testing.allocator);
+        defer mgr2.deinit();
+        try mgr2.loadPersistedIndexes(&lsm2, null);
+
+        try testing.expect(mgr2.getIndex(1) == null);
+        const loaded = mgr2.getIndex(2) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("posts_tags", loaded.name);
+        try testing.expectEqualStrings("/orgs/$orgId/posts/$postId", loaded.collection_pattern);
+        try testing.expectEqual(IndexKind.array_contains, loaded.kind);
+        try testing.expectEqual(IndexState.ready, loaded.state);
+        try testing.expectEqual(@as(usize, 32), loaded.max_array_index_elements);
+        try testing.expectEqual(@as(usize, 1), loaded.fields.len);
+        try testing.expectEqualStrings("tags", loaded.fields[0].name);
+    }
 }

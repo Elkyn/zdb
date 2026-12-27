@@ -782,6 +782,11 @@ pub const DeltaCallback = struct {
     onDelta: *const fn (ptr: *anyopaque, sub_id: u64, frame_bytes: []const u8) void,
 };
 
+pub const DisconnectCallback = struct {
+    ptr: *anyopaque,
+    onDisconnect: *const fn (ptr: *anyopaque, endpoint: []const u8) void,
+};
+
 const PendingCall = struct {
     done: std.Io.Event = .unset,
     resp_op: ?CoreRpcOp = null,
@@ -805,7 +810,10 @@ pub const CoreRpcClient = struct {
     pending: std.AutoHashMapUnmanaged(u64, *PendingCall) = .empty,
     next_rpc_id: std.atomic.Value(u64) = .init(1),
     stop_requested: std.atomic.Value(bool) = .init(false),
+    disconnected: std.atomic.Value(bool) = .init(false),
+    ref_count: std.atomic.Value(usize) = .init(1),
     delta_cb: ?DeltaCallback = null,
+    disconnect_cb: ?DisconnectCallback = null,
     reader_thread: ?std.Thread = null,
 
     pub fn connect(
@@ -813,6 +821,16 @@ pub const CoreRpcClient = struct {
         io: std.Io,
         endpoint: []const u8,
         delta_cb: ?DeltaCallback,
+    ) !*CoreRpcClient {
+        return connectWithCallbacks(allocator, io, endpoint, delta_cb, null);
+    }
+
+    pub fn connectWithCallbacks(
+        allocator: Allocator,
+        io: std.Io,
+        endpoint: []const u8,
+        delta_cb: ?DeltaCallback,
+        disconnect_cb: ?DisconnectCallback,
     ) !*CoreRpcClient {
         const addr = try archive.local_object_store.resolveConnectAddress(io, endpoint);
         const stream = try addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
@@ -829,16 +847,46 @@ pub const CoreRpcClient = struct {
             .endpoint = ep_dup,
             .stream = stream,
             .delta_cb = delta_cb,
+            .disconnect_cb = disconnect_cb,
         };
         client.reader_thread = try std.Thread.spawn(.{}, readerLoop, .{client});
         return client;
     }
 
+    pub fn retain(self: *CoreRpcClient) void {
+        _ = self.ref_count.fetchAdd(1, .acq_rel);
+    }
+
+    pub fn release(self: *CoreRpcClient) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            self.deinit();
+        }
+    }
+
+    pub fn isAlive(self: *const CoreRpcClient) bool {
+        return !self.disconnected.load(.acquire) and !self.stop_requested.load(.acquire);
+    }
+
+    pub fn markDisconnected(self: *CoreRpcClient) void {
+        self.pending_mutex.lockUncancelable(self.io);
+        self.disconnected.store(true, .release);
+        var pit = self.pending.valueIterator();
+        while (pit.next()) |cp| {
+            cp.*.failed = true;
+            cp.*.done.set(self.io);
+        }
+        self.pending.clearRetainingCapacity();
+        self.pending_mutex.unlock(self.io);
+        self.stream.shutdown(self.io, .both) catch {};
+    }
+
     pub fn deinit(self: *CoreRpcClient) void {
         self.stop_requested.store(true, .release);
+        self.stream.shutdown(self.io, .both) catch {};
         if (self.reader_thread) |t| t.join();
 
         self.pending_mutex.lockUncancelable(self.io);
+        self.disconnected.store(true, .release);
         var pit = self.pending.valueIterator();
         while (pit.next()) |cp| {
             cp.*.failed = true;
@@ -900,6 +948,10 @@ pub const CoreRpcClient = struct {
         var call = PendingCall{};
 
         self.pending_mutex.lockUncancelable(self.io);
+        if (self.disconnected.load(.acquire) or self.stop_requested.load(.acquire)) {
+            self.pending_mutex.unlock(self.io);
+            return error.CoreRpcFailed;
+        }
         try self.pending.put(self.allocator, rpc_id, &call);
         self.pending_mutex.unlock(self.io);
 
@@ -907,6 +959,7 @@ pub const CoreRpcClient = struct {
             self.pending_mutex.lockUncancelable(self.io);
             _ = self.pending.remove(rpc_id);
             self.pending_mutex.unlock(self.io);
+            self.markDisconnected();
             return err;
         };
 
@@ -941,8 +994,9 @@ pub const CoreRpcClient = struct {
             }
         }
 
-        // Fail any remaining waiters on disconnect
+        // Atomically mark disconnected and fail all remaining waiters so doRpc() can never hang
         self.pending_mutex.lockUncancelable(self.io);
+        self.disconnected.store(true, .release);
         var pit = self.pending.valueIterator();
         while (pit.next()) |cp| {
             cp.*.failed = true;
@@ -950,5 +1004,11 @@ pub const CoreRpcClient = struct {
         }
         self.pending.clearRetainingCapacity();
         self.pending_mutex.unlock(self.io);
+
+        if (!self.stop_requested.load(.acquire)) {
+            if (self.disconnect_cb) |cb| {
+                cb.onDisconnect(cb.ptr, self.endpoint);
+            }
+        }
     }
 };

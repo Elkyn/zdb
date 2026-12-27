@@ -267,11 +267,14 @@ pub const ServerRuntime = struct {
     }
 
     pub fn unregisterWsConn(self: *ServerRuntime, conn: *WsConnection) void {
-        // Unsubscribe all active subscriptions owned by this connection
+        // Unsubscribe all active subscriptions owned by this connection safely under sub_mutex
         self.engine_mutex.lockUncancelable(self.io);
+        conn.sub_mutex.lockUncancelable(self.io);
         for (conn.sub_ids.items) |sid| {
             _ = self.class_a.unsubscribe(sid);
         }
+        conn.sub_ids.clearRetainingCapacity();
+        conn.sub_mutex.unlock(self.io);
         self.engine_mutex.unlock(self.io);
 
         self.ws_mutex.lockUncancelable(self.io);
@@ -919,7 +922,7 @@ pub const ServerRuntime = struct {
 
         switch (action) {
             0 => {
-                self.partition_engine.index_mgr.addIndex(.{
+                const new_def = IndexDef{
                     .id = id,
                     .name = name,
                     .collection_pattern = pat,
@@ -927,16 +930,34 @@ pub const ServerRuntime = struct {
                     .fields = fields,
                     .state = state,
                     .max_array_index_elements = if (max_arr > 0) max_arr else model.default_max_array_index_elements,
-                }) catch |err| {
+                };
+                self.partition_engine.index_mgr.addIndex(new_def) catch |err| {
                     return encodeErrorFrame(allocator, request_id, .invalid_argument, @errorName(err), "");
+                };
+                _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, new_def, self.partition_engine.sync_wal) catch |err| {
+                    _ = self.partition_engine.index_mgr.removeIndex(id);
+                    return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
                 };
             },
             1 => {
+                const prev = self.partition_engine.index_mgr.getIndex(id) orelse {
+                    return encodeErrorFrame(allocator, request_id, .not_found, "IndexNotFound", "");
+                };
+                const prev_state = prev.state;
                 self.partition_engine.index_mgr.setIndexState(id, state) catch |err| {
                     return encodeErrorFrame(allocator, request_id, .not_found, @errorName(err), "");
                 };
+                if (self.partition_engine.index_mgr.getIndex(id)) |updated| {
+                    _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, updated, self.partition_engine.sync_wal) catch |err| {
+                        self.partition_engine.index_mgr.setIndexState(id, prev_state) catch {};
+                        return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+                    };
+                }
             },
             2 => {
+                _ = self.partition_engine.index_mgr.deletePersistedIndexDef(&self.lsm, id, self.partition_engine.sync_wal) catch |err| {
+                    return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+                };
                 _ = self.partition_engine.index_mgr.removeIndex(id);
             },
             3 => {}, // list only

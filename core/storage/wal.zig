@@ -577,6 +577,11 @@ pub const Wal = struct {
             }
 
             if (truncated) {
+                if (!is_active) {
+                    // A torn or corrupt frame in a historical rotated WAL segment indicates
+                    // committed data corruption — never silently truncate and skip past it.
+                    return error.CorruptWal;
+                }
                 try self.io.truncate(h, offset);
                 try self.io.fsync(h);
             }
@@ -674,4 +679,45 @@ test "Wal group commit, segment rotation, torn tail truncation, and ENOSPC rollb
     const off_before = wal2.active_offset;
     try testing.expectError(error.NoSpaceLeft, wal2.appendFrame(4, p4, true));
     try testing.expectEqual(off_before, wal2.active_offset);
+}
+
+test "Wal recoverAndReplay rejects corrupt frame in historical rotated segment with CorruptWal" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(102);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    {
+        var wal = try Wal.open(testing.allocator, sio, "db2/wal", .{ .max_segment_bytes = 64 });
+        defer wal.close();
+        const p1 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k1", .value = "value-segment-one-payload" }}, &.{});
+        defer testing.allocator.free(p1);
+        try wal.appendFrame(1, p1, true);
+
+        const p2 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k2", .value = "value-segment-two-payload" }}, &.{});
+        defer testing.allocator.free(p2);
+        try wal.appendFrame(2, p2, true);
+        try testing.expect(wal.active_segment_id >= 2);
+    }
+
+    // Corrupt a byte inside the historical segment 1 payload
+    {
+        const h = try sio.open("db2/wal/wal_00000001.log", .{ .read = true, .write = true });
+        defer sio.close(h);
+        var b: [1]u8 = undefined;
+        _ = try sio.preadAll(h, &b, wal_header_bytes + frame_header_bytes);
+        b[0] ^= 0xFF;
+        try sio.pwriteAll(h, &b, wal_header_bytes + frame_header_bytes);
+        try sio.fsync(h);
+    }
+
+    var wal2 = try Wal.open(testing.allocator, sio, "db2/wal", .{ .max_segment_bytes = 64 });
+    defer wal2.close();
+    var dummy: usize = 0;
+    try testing.expectError(error.CorruptWal, wal2.recoverAndReplay(1, &dummy, struct {
+        fn onFrame(c: *usize, _: u64, _: []const u8) !void {
+            c.* += 1;
+        }
+    }.onFrame));
 }

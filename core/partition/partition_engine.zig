@@ -107,6 +107,7 @@ pub const PartitionEngine = struct {
         var idx_mgr = IndexManager.init(allocator);
         errdefer idx_mgr.deinit();
         try idx_mgr.syncFromSchemaRegistry(schemas);
+        try idx_mgr.loadPersistedIndexes(lsm, null);
         return .{
             .allocator = allocator,
             .lsm = lsm,

@@ -614,7 +614,7 @@ pub const ZdbHandle = struct {
                 fields[i] = .{ .name = fn_v.string, .direction = dir };
             }
 
-            self.partition_engine.index_mgr.addIndex(.{
+            const new_def = IndexDef{
                 .id = @intCast(id_v.integer),
                 .name = name_v.string,
                 .collection_pattern = pat_v.string,
@@ -622,7 +622,12 @@ pub const ZdbHandle = struct {
                 .fields = fields,
                 .state = state,
                 .max_array_index_elements = max_arr,
-            }) catch return .invalid_argument;
+            };
+            self.partition_engine.index_mgr.addIndex(new_def) catch return .invalid_argument;
+            _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, new_def, self.partition_engine.sync_wal) catch {
+                _ = self.partition_engine.index_mgr.removeIndex(new_def.id);
+                return .internal_error;
+            };
             return .ok;
         }
 
@@ -655,7 +660,7 @@ pub const ZdbHandle = struct {
 
         switch (action) {
             0 => {
-                self.partition_engine.index_mgr.addIndex(.{
+                const new_def = IndexDef{
                     .id = id,
                     .name = name,
                     .collection_pattern = pat,
@@ -663,10 +668,28 @@ pub const ZdbHandle = struct {
                     .fields = fields,
                     .state = state,
                     .max_array_index_elements = if (max_arr > 0) max_arr else model.default_max_array_index_elements,
-                }) catch return .invalid_argument;
+                };
+                self.partition_engine.index_mgr.addIndex(new_def) catch return .invalid_argument;
+                _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, new_def, self.partition_engine.sync_wal) catch {
+                    _ = self.partition_engine.index_mgr.removeIndex(id);
+                    return .internal_error;
+                };
             },
-            1 => self.partition_engine.index_mgr.setIndexState(id, state) catch return .not_found,
-            2 => _ = self.partition_engine.index_mgr.removeIndex(id),
+            1 => {
+                const prev = self.partition_engine.index_mgr.getIndex(id) orelse return .not_found;
+                const prev_state = prev.state;
+                self.partition_engine.index_mgr.setIndexState(id, state) catch return .not_found;
+                if (self.partition_engine.index_mgr.getIndex(id)) |updated| {
+                    _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, updated, self.partition_engine.sync_wal) catch {
+                        self.partition_engine.index_mgr.setIndexState(id, prev_state) catch {};
+                        return .internal_error;
+                    };
+                }
+            },
+            2 => {
+                _ = self.partition_engine.index_mgr.deletePersistedIndexDef(&self.lsm, id, self.partition_engine.sync_wal) catch return .internal_error;
+                _ = self.partition_engine.index_mgr.removeIndex(id);
+            },
             else => return .invalid_argument,
         }
         return .ok;

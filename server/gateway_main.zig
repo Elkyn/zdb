@@ -196,37 +196,178 @@ pub const GatewayServer = struct {
             &.{cfg.core_rpc_listen};
 
         for (endpoints) |ep| {
-            const client = CoreRpcClient.connect(allocator, io, ep, .{
-                .ptr = self,
-                .onDelta = onCorePushDelta,
-            }) catch continue;
+            const client = CoreRpcClient.connectWithCallbacks(
+                allocator,
+                io,
+                ep,
+                .{ .ptr = self, .onDelta = onCorePushDelta },
+                .{ .ptr = self, .onDisconnect = onCoreDisconnect },
+            ) catch continue;
             try self.core_clients.append(allocator, client);
         }
 
         return self;
     }
 
-    pub fn ensureConnected(self: *GatewayServer) !*CoreRpcClient {
+    fn configuredEndpoints(self: *const GatewayServer) []const []const u8 {
+        return if (self.config.core_endpoints.len > 0)
+            self.config.core_endpoints
+        else
+            &.{self.config.core_rpc_listen};
+    }
+
+    /// Acquires a live, retained `*CoreRpcClient` (caller MUST call `client.release()`).
+    /// Automatically prunes dead sockets and reconnects to configured Core endpoints.
+    pub fn acquireClient(self: *GatewayServer) !*CoreRpcClient {
+        var dead_to_release: std.ArrayList(*CoreRpcClient) = .empty;
+        defer {
+            for (dead_to_release.items) |dc| dc.release();
+            dead_to_release.deinit(self.allocator);
+        }
+
         self.clients_mutex.lockUncancelable(self.io);
-        defer self.clients_mutex.unlock(self.io);
-
-        if (self.core_clients.items.len == 0) {
-            const endpoints: []const []const u8 = if (self.config.core_endpoints.len > 0)
-                self.config.core_endpoints
-            else
-                &.{self.config.core_rpc_listen};
-
-            for (endpoints) |ep| {
-                const client = CoreRpcClient.connect(self.allocator, self.io, ep, .{
-                    .ptr = self,
-                    .onDelta = onCorePushDelta,
-                }) catch continue;
-                try self.core_clients.append(self.allocator, client);
+        // 1. Prune disconnected clients
+        var i: usize = 0;
+        while (i < self.core_clients.items.len) {
+            const c = self.core_clients.items[i];
+            if (!c.isAlive()) {
+                _ = self.core_clients.swapRemove(i);
+                dead_to_release.append(self.allocator, c) catch c.release();
+            } else {
+                i += 1;
             }
         }
-        if (self.core_clients.items.len == 0) return error.NoCoreEndpointAvailable;
+
+        // 2. Reconnect any configured endpoint lacking a live client
+        const endpoints = self.configuredEndpoints();
+        if (self.core_clients.items.len < endpoints.len) {
+            for (endpoints) |ep| {
+                var already_live = false;
+                for (self.core_clients.items) |c| {
+                    if (std.mem.eql(u8, c.endpoint, ep) and c.isAlive()) {
+                        already_live = true;
+                        break;
+                    }
+                }
+                if (already_live) continue;
+                const client = CoreRpcClient.connectWithCallbacks(
+                    self.allocator,
+                    self.io,
+                    ep,
+                    .{ .ptr = self, .onDelta = onCorePushDelta },
+                    .{ .ptr = self, .onDisconnect = onCoreDisconnect },
+                ) catch continue;
+                self.core_clients.append(self.allocator, client) catch {
+                    client.release();
+                    continue;
+                };
+            }
+        }
+
+        if (self.core_clients.items.len == 0) {
+            self.clients_mutex.unlock(self.io);
+            return error.NoCoreEndpointAvailable;
+        }
         const idx = self.rr_counter.fetchAdd(1, .monotonic) % self.core_clients.items.len;
-        return self.core_clients.items[idx];
+        const chosen = self.core_clients.items[idx];
+        chosen.retain();
+        self.clients_mutex.unlock(self.io);
+        return chosen;
+    }
+
+    pub fn evictClient(self: *GatewayServer, dead: *CoreRpcClient) void {
+        dead.markDisconnected();
+        var removed: ?*CoreRpcClient = null;
+        self.clients_mutex.lockUncancelable(self.io);
+        for (self.core_clients.items, 0..) |c, i| {
+            if (c == dead) {
+                removed = self.core_clients.swapRemove(i);
+                break;
+            }
+        }
+        self.clients_mutex.unlock(self.io);
+        if (removed) |r| r.release();
+    }
+
+    pub fn ensureConnected(self: *GatewayServer) !*CoreRpcClient {
+        const c = try self.acquireClient();
+        // Legacy borrowed API: release the extra retain since caller doesn't release.
+        // Prefer `acquireClient()` + `defer client.release()` for concurrent reconnect safety.
+        c.release();
+        return c;
+    }
+
+    fn onCoreDisconnect(ptr: *anyopaque, _: []const u8) void {
+        const self: *GatewayServer = @ptrCast(@alignCast(ptr));
+        if (self.stop_requested.load(.acquire)) return;
+
+        // Collect all active subscriptions and notify affected WS clients to resync cleanly
+        const StaleSub = struct {
+            sub_id: u64,
+            conn: *GwWsConn,
+        };
+        var stale: std.ArrayList(StaleSub) = .empty;
+        defer {
+            for (stale.items) |s| s.conn.release(self.allocator);
+            stale.deinit(self.allocator);
+        }
+
+        self.conns_mutex.lockUncancelable(self.io);
+        var it = self.sub_to_conn.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.*.tryRetain()) {
+                stale.append(self.allocator, .{
+                    .sub_id = entry.key_ptr.*,
+                    .conn = entry.value_ptr.*,
+                }) catch {
+                    entry.value_ptr.*.release(self.allocator);
+                };
+            }
+        }
+        self.sub_to_conn.clearRetainingCapacity();
+        const ws_cnt = self.ws_conns.items.len;
+        self.conns_mutex.unlock(self.io);
+        self.metrics.setConnectionCounts(self.io, ws_cnt, 0);
+
+        for (stale.items) |s| {
+            s.conn.sub_mutex.lockUncancelable(self.io);
+            for (s.conn.sub_ids.items, 0..) |sid, idx| {
+                if (sid == s.sub_id) {
+                    _ = s.conn.sub_ids.swapRemove(idx);
+                    break;
+                }
+            }
+            s.conn.sub_mutex.unlock(self.io);
+
+            // Push SUBSCRIBE_RESYNC (partition_moved) so client re-subscribes seamlessly
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.allocator);
+            if (wire.writeU64Le(&out, self.allocator, s.sub_id)) |_| {
+                if (wire.writeU16Le(&out, self.allocator, @intFromEnum(model.ErrorCode.force_resync))) |_| {
+                    if (out.append(self.allocator, @intFromEnum(wire.SubscribeResyncReason.partition_moved))) |_| {
+                        if (wire.writeBytes(&out, self.allocator, "core connection reset; resync required")) |_| {
+                            if (wire.encodeFrame(self.allocator, .subscribe_resync, 0, 0, out.items)) |resync_frame| {
+                                s.conn.outbound_mutex.lockUncancelable(self.io);
+                                if (!s.conn.closed.load(.acquire)) {
+                                    s.conn.outbound_queue.append(self.allocator, resync_frame) catch {
+                                        self.allocator.free(resync_frame);
+                                        s.conn.outbound_mutex.unlock(self.io);
+                                        continue;
+                                    };
+                                    s.conn.queued_bytes += resync_frame.len;
+                                    s.conn.outbound_cond.signal(self.io);
+                                    s.conn.outbound_mutex.unlock(self.io);
+                                    self.metrics.addPendingSocketBytes(self.io, @intCast(resync_frame.len));
+                                } else {
+                                    self.allocator.free(resync_frame);
+                                    s.conn.outbound_mutex.unlock(self.io);
+                                }
+                            } else |_| {}
+                        } else |_| {}
+                    } else |_| {}
+                } else |_| {}
+            } else |_| {}
+        }
     }
 
     pub fn requestStop(self: *GatewayServer) void {
@@ -295,7 +436,7 @@ pub const GatewayServer = struct {
         if (slots.len > 0) self.allocator.free(slots);
 
         self.clients_mutex.lockUncancelable(self.io);
-        for (self.core_clients.items) |c| c.deinit();
+        for (self.core_clients.items) |c| c.release();
         self.core_clients.deinit(self.allocator);
         self.clients_mutex.unlock(self.io);
 
@@ -531,13 +672,29 @@ pub const GatewayServer = struct {
         }
 
         if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/readyz")) {
-            const client = self.ensureConnected() catch {
-                writeHttpResp(stream, self.io, 503, "application/json", "{\"ready\":false,\"error\":\"no core endpoint\"}") catch {};
-                return;
-            };
-            const pinfo = client.ping() catch {
-                writeHttpResp(stream, self.io, 503, "application/json", "{\"ready\":false,\"error\":\"core ping failed\"}") catch {};
-                return;
+            const pinfo = blk: {
+                const client = self.acquireClient() catch {
+                    writeHttpResp(stream, self.io, 503, "application/json", "{\"ready\":false,\"error\":\"no core endpoint\"}") catch {};
+                    return;
+                };
+                if (client.ping()) |info| {
+                    client.release();
+                    break :blk info;
+                } else |_| {
+                    self.evictClient(client);
+                    client.release();
+                    // One automatic reconnect + retry if Core restarted
+                    const retry_client = self.acquireClient() catch {
+                        writeHttpResp(stream, self.io, 503, "application/json", "{\"ready\":false,\"error\":\"core reconnect failed\"}") catch {};
+                        return;
+                    };
+                    defer retry_client.release();
+                    break :blk retry_client.ping() catch {
+                        self.evictClient(retry_client);
+                        writeHttpResp(stream, self.io, 503, "application/json", "{\"ready\":false,\"error\":\"core ping failed\"}") catch {};
+                        return;
+                    };
+                }
             };
             var buf: [256]u8 = undefined;
             const json = std.fmt.bufPrint(
@@ -626,25 +783,31 @@ pub const GatewayServer = struct {
 
             if (writer_thread) |wt| wt.join();
 
-            // Unsubscribe all subscriptions owned by this client from Core
+            // Copy subscription IDs out under conn.sub_mutex so we never hold a lock during Core RPCs
             conn.sub_mutex.lockUncancelable(self.io);
-            for (conn.sub_ids.items) |sid| {
+            const owned_sids = conn.sub_ids.toOwnedSlice(allocator) catch &.{};
+            conn.sub_mutex.unlock(self.io);
+            defer if (owned_sids.len > 0) allocator.free(owned_sids);
+
+            for (owned_sids) |sid| {
                 self.conns_mutex.lockUncancelable(self.io);
                 _ = self.sub_to_conn.remove(sid);
                 self.conns_mutex.unlock(self.io);
 
-                if (self.ensureConnected()) |client| {
+                if (self.acquireClient()) |client| {
+                    defer client.release();
                     var payload: [8]u8 = undefined;
                     std.mem.writeInt(u64, &payload, sid, .little);
                     if (wire.encodeFrame(allocator, .unsubscribe_req, 0, 0, &payload)) |f| {
                         defer allocator.free(f);
                         if (client.callWireFrame(allocator, conn.auth, f)) |r| {
                             allocator.free(r);
-                        } else |_| {}
+                        } else |_| {
+                            self.evictClient(client);
+                        }
                     } else |_| {}
                 } else |_| {}
             }
-            conn.sub_mutex.unlock(self.io);
 
             self.conns_mutex.lockUncancelable(self.io);
             for (self.ws_conns.items, 0..) |c, i| {
@@ -805,13 +968,27 @@ pub const GatewayServer = struct {
             }
         }
 
-        // 5. Forward over TCP to Core endpoint via CoreRpcClient
-        const client = self.ensureConnected() catch {
-            return http_ws.encodeErrorFrame(allocator, hdr.request_id, .internal_error, "no core endpoint available", "");
-        };
+        // 5. Forward over TCP to Core endpoint via CoreRpcClient (with automatic reconnect + single idempotent retry)
         const start_ns = self.clock.clock().nowNs();
-        const resp_frame = client.callWireFrame(allocator, auth, frame_bytes) catch {
-            return http_ws.encodeErrorFrame(allocator, hdr.request_id, .internal_error, "core rpc failed", "");
+        const resp_frame = blk: {
+            const client = self.acquireClient() catch {
+                return http_ws.encodeErrorFrame(allocator, hdr.request_id, .internal_error, "no core endpoint available", "");
+            };
+            if (client.callWireFrame(allocator, auth, frame_bytes)) |rf| {
+                client.release();
+                break :blk rf;
+            } else |_| {
+                self.evictClient(client);
+                client.release();
+                const retry_client = self.acquireClient() catch {
+                    return http_ws.encodeErrorFrame(allocator, hdr.request_id, .internal_error, "core reconnect failed", "");
+                };
+                defer retry_client.release();
+                break :blk retry_client.callWireFrame(allocator, auth, frame_bytes) catch {
+                    self.evictClient(retry_client);
+                    return http_ws.encodeErrorFrame(allocator, hdr.request_id, .internal_error, "core rpc failed", "");
+                };
+            }
         };
         errdefer allocator.free(resp_frame);
 

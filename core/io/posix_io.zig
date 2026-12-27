@@ -139,9 +139,24 @@ pub const PosixStorageIO = struct {
         return file.length(self.io) catch |err| return mapError(err);
     }
 
+    fn syncParentDir(self: *PosixStorageIO, rel_path: []const u8) void {
+        const parent_opt = std.fs.path.dirname(rel_path);
+        if (parent_opt) |parent| {
+            if (parent.len > 0 and !std.mem.eql(u8, parent, ".")) {
+                var dir = self.base_dir.openDir(self.io, parent, .{}) catch return;
+                defer dir.close(self.io);
+                _ = std.posix.system.fsync(dir.handle);
+                return;
+            }
+        }
+        _ = std.posix.system.fsync(self.base_dir.handle);
+    }
+
     fn renameImpl(ptr: *anyopaque, old_path: []const u8, new_path: []const u8) StorageError!void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
         self.base_dir.rename(old_path, self.base_dir, new_path, self.io) catch |err| return mapError(err);
+        // fsync parent directory so atomic renames (e.g. MANIFEST.tmp -> MANIFEST) survive power loss on ext4/XFS
+        self.syncParentDir(new_path);
     }
 
     fn removeImpl(ptr: *anyopaque, path: []const u8) StorageError!void {
