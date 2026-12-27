@@ -4,7 +4,10 @@ const zdb_core = @import("core");
 const zdb_server = @import("server");
 
 const model = zdb_core.model;
+const wire = zdb_core.codec.wire_codec;
 const http_ws = zdb_server.http_ws;
+const gateway_main = zdb_server.gateway_main;
+const core_rpc = zdb_server.core_rpc;
 const config_mod = zdb_server.config;
 const archive = zdb_server.archive;
 
@@ -196,9 +199,13 @@ test "Wave 5 F9: WebSocket cross-origin Origin & DNS-rebinding Host rejected (40
     try testing.expectEqual(@as(u16, 403), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", evil_host, null));
     try testing.expectEqual(@as(u16, 403), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", evil_host, evil_port_origin));
 
-    // 1b. WebSocket /ws succeeds with valid loopback Origin, matching localhost Origin, or omitted Origin (CLI/SDK)
+    // 1b. WebSocket /ws rejects cross-host loopback mismatch (127.0.0.1 vs localhost) and https:// scheme mismatch,
+    // while succeeding with exact matching loopback Origin or omitted Origin (CLI/SDK)
+    const https_origin = try std.fmt.allocPrint(testing.allocator, "https://127.0.0.1:{d}", .{port});
+    defer testing.allocator.free(https_origin);
+    try testing.expectEqual(@as(u16, 403), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", valid_host, localhost_origin));
+    try testing.expectEqual(@as(u16, 403), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", valid_host, https_origin));
     try testing.expectEqual(@as(u16, 101), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", valid_host, valid_origin));
-    try testing.expectEqual(@as(u16, 101), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", valid_host, localhost_origin));
     try testing.expectEqual(@as(u16, 101), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", localhost_host, localhost_origin));
     try testing.expectEqual(@as(u16, 101), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", ipv6_host, ipv6_origin));
     try testing.expectEqual(@as(u16, 101), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", valid_host, null));
@@ -811,4 +818,226 @@ test "Wave 5 F10: atomic lsm.isPoisoned() immediately flips /readyz to 503 ready
     try testing.expect(!rt.ready_atomic.load(.acquire));
 
     _ = archive;
+}
+
+// ============================================================================
+// 7. G6: Harden POST /v1/rpc in --dev + Exact Origin Binding + Gateway HTTP/1.1 Host
+// ============================================================================
+
+test "Wave 6 G6: POST /v1/rpc in --dev rejects cross-origin, DNS-rebinding Host, and non-binary Content-Type; Gateway HTTP/1.1 rejects missing Host" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/w6_g6_rpc", .{&tmp.sub_path});
+    defer testing.allocator.free(data_path);
+
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=single-node",
+        "--listen=127.0.0.1:0",
+        "--data-dir",
+        data_path,
+        "--dev",
+    }, null);
+    defer cfg.deinit();
+
+    const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+    defer rt.destroy();
+
+    var srv = try HttpWsServer.bind(rt);
+    const th = try std.Thread.spawn(.{}, HttpWsServer.serve, .{&srv});
+    defer {
+        srv.requestStop();
+        th.join();
+        srv.deinit();
+    }
+    const port = srv.bound_port;
+    const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
+
+    const valid_host = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{port});
+    defer testing.allocator.free(valid_host);
+    const evil_host = try std.fmt.allocPrint(testing.allocator, "evil.tld:{d}", .{port});
+    defer testing.allocator.free(evil_host);
+    const valid_origin = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}", .{port});
+    defer testing.allocator.free(valid_origin);
+    const localhost_origin = try std.fmt.allocPrint(testing.allocator, "http://localhost:{d}", .{port});
+    defer testing.allocator.free(localhost_origin);
+    const https_origin = try std.fmt.allocPrint(testing.allocator, "https://127.0.0.1:{d}", .{port});
+    defer testing.allocator.free(https_origin);
+
+    const ping_frame = try wire.encodeFrame(testing.allocator, .ping, 0, 42, "g6-ping");
+    defer testing.allocator.free(ping_frame);
+
+    // 1. DNS-rebinding Host header rejected with 403 Forbidden
+    {
+        const raw = try std.fmt.allocPrint(
+            testing.allocator,
+            "POST /v1/rpc HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/octet-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ evil_host, ping_frame.len, ping_frame },
+        );
+        defer testing.allocator.free(raw);
+        const r = try sendRawHttp(testing.allocator, testing.io, addr, raw);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 403), r.status);
+    }
+
+    // 2. Cross-origin Origin rejected with 403 Forbidden
+    {
+        const raw = try std.fmt.allocPrint(
+            testing.allocator,
+            "POST /v1/rpc HTTP/1.1\r\nHost: {s}\r\nOrigin: https://evil.tld\r\nContent-Type: application/octet-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ valid_host, ping_frame.len, ping_frame },
+        );
+        defer testing.allocator.free(raw);
+        const r = try sendRawHttp(testing.allocator, testing.io, addr, raw);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 403), r.status);
+    }
+
+    // 3. Mismatched loopback host Origin (localhost vs 127.0.0.1) & https:// scheme mismatch rejected with 403
+    {
+        const raw = try std.fmt.allocPrint(
+            testing.allocator,
+            "POST /v1/rpc HTTP/1.1\r\nHost: {s}\r\nOrigin: {s}\r\nContent-Type: application/octet-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ valid_host, localhost_origin, ping_frame.len, ping_frame },
+        );
+        defer testing.allocator.free(raw);
+        const r = try sendRawHttp(testing.allocator, testing.io, addr, raw);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 403), r.status);
+    }
+    {
+        const raw = try std.fmt.allocPrint(
+            testing.allocator,
+            "POST /v1/rpc HTTP/1.1\r\nHost: {s}\r\nOrigin: {s}\r\nContent-Type: application/octet-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ valid_host, https_origin, ping_frame.len, ping_frame },
+        );
+        defer testing.allocator.free(raw);
+        const r = try sendRawHttp(testing.allocator, testing.io, addr, raw);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 403), r.status);
+    }
+
+    // 4. Non-binary Content-Type (text/plain) and browser no-cors Blob (Origin present, Content-Type omitted) rejected with 403
+    {
+        const raw = try std.fmt.allocPrint(
+            testing.allocator,
+            "POST /v1/rpc HTTP/1.1\r\nHost: {s}\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ valid_host, ping_frame.len, ping_frame },
+        );
+        defer testing.allocator.free(raw);
+        const r = try sendRawHttp(testing.allocator, testing.io, addr, raw);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 403), r.status);
+    }
+    {
+        const raw = try std.fmt.allocPrint(
+            testing.allocator,
+            "POST /v1/rpc HTTP/1.1\r\nHost: {s}\r\nOrigin: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ valid_host, valid_origin, ping_frame.len, ping_frame },
+        );
+        defer testing.allocator.free(raw);
+        const r = try sendRawHttp(testing.allocator, testing.io, addr, raw);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 403), r.status);
+    }
+
+    // 5. Valid loopback POST /v1/rpc with application/octet-stream and application/x-zdb-frame succeeds (200 Pong)
+    for ([_][]const u8{ "application/octet-stream", "application/x-zdb-frame" }) |ct| {
+        const raw = try std.fmt.allocPrint(
+            testing.allocator,
+            "POST /v1/rpc HTTP/1.1\r\nHost: {s}\r\nOrigin: {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ valid_host, valid_origin, ct, ping_frame.len, ping_frame },
+        );
+        defer testing.allocator.free(raw);
+        const r = try sendRawHttp(testing.allocator, testing.io, addr, raw);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), r.status);
+        const hdr = try wire.FrameHeader.decode(r.body);
+        try testing.expectEqual(wire.MsgType.pong, hdr.msg_type);
+        try testing.expectEqual(@as(u32, 42), hdr.request_id);
+    }
+
+    // 6. Gateway HTTP/1.1 parser & live GatewayServer reject missing or empty Host header with 400 Bad Request + close
+    try testing.expectError(
+        error.InvalidHttp,
+        gateway_main.parseHttpHead("GET /healthz HTTP/1.1\r\n\r\n"),
+    );
+    try testing.expectError(
+        error.InvalidHttp,
+        gateway_main.parseHttpHead("GET /healthz HTTP/1.1\r\nHost:   \r\n\r\n"),
+    );
+    // HTTP/1.0 without Host remains accepted
+    const h10 = try gateway_main.parseHttpHead("GET /healthz HTTP/1.0\r\n\r\n");
+    try testing.expectEqualStrings("/healthz", h10.path_no_query);
+
+    // Live GatewayServer test: missing Host returns 400 Bad Request + Connection: close
+    {
+        const core_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/w6_g6_core", .{&tmp.sub_path});
+        defer testing.allocator.free(core_dir);
+        var core_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+            "--mode=core",
+            "--listen=127.0.0.1:0",
+            "--core-rpc-listen=127.0.0.1:0",
+            "--raft-listen=127.0.0.1:0",
+            "--peers=node1=127.0.0.1:9100",
+            "--data-dir",
+            core_dir,
+            "--node-id=w6-core-node",
+            "--allow-anonymous-dev",
+        }, null);
+        defer core_cfg.deinit();
+
+        const core_rt = try ServerRuntime.create(testing.allocator, testing.io, core_cfg);
+        defer core_rt.destroy();
+        const core_node = try core_rpc.CoreNode.start(core_rt);
+        const core_th = try std.Thread.spawn(.{}, core_rpc.CoreNode.serve, .{core_node});
+        defer {
+            core_node.requestStop();
+            core_th.join();
+            core_node.deinit();
+        }
+        const rpc_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{core_node.bound_rpc_port});
+        defer testing.allocator.free(rpc_ep);
+
+        var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+            "--mode=gateway",
+            "--listen=127.0.0.1:0",
+            "--core-endpoints",
+            rpc_ep,
+            "--allow-anonymous-dev",
+        }, null);
+        defer gw_cfg.deinit();
+
+        const gw = try gateway_main.GatewayServer.create(testing.allocator, testing.io, gw_cfg, .{});
+        const gw_th = try std.Thread.spawn(.{}, gateway_main.GatewayServer.serve, .{gw});
+        defer {
+            gw.requestStop();
+            gw_th.join();
+            gw.destroy();
+        }
+        const gw_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(gw.bound_port) };
+
+        const bad_resp = try sendRawHttp(testing.allocator, testing.io, gw_addr, "GET /healthz HTTP/1.1\r\n\r\n");
+        defer bad_resp.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 400), bad_resp.status);
+        try testing.expect(std.mem.find(u8, bad_resp.headers, "Connection: close") != null);
+
+        const empty_host_resp = try sendRawHttp(testing.allocator, testing.io, gw_addr, "GET /healthz HTTP/1.1\r\nHost:\r\n\r\n");
+        defer empty_host_resp.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 400), empty_host_resp.status);
+
+        // Also verify G4-corerpc streamed pinned-checkpoint backup works via CoreRpcClient
+        var rpc_cli = try core_rpc.CoreRpcClient.connect(testing.allocator, testing.io, rpc_ep, null);
+        defer rpc_cli.deinit();
+        var bp: std.ArrayList(u8) = .empty;
+        defer bp.deinit(testing.allocator);
+        try wire.writeBytes(&bp, testing.allocator, "w6-corerpc-snap");
+        const bframe = try wire.encodeFrame(testing.allocator, .admin_backup_req, 0, 108, bp.items);
+        defer testing.allocator.free(bframe);
+        const bresp = try rpc_cli.callWireFrame(testing.allocator, null, bframe);
+        defer testing.allocator.free(bresp);
+        const bhdr = try wire.FrameHeader.decode(bresp);
+        try testing.expectEqual(wire.MsgType.admin_backup_resp, bhdr.msg_type);
+        try testing.expectEqual(@as(u8, 1), bresp[wire.header_size]);
+    }
 }

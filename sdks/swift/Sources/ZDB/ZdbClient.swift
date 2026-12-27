@@ -108,6 +108,7 @@ public protocol ZdbTransport: AnyObject, Sendable {
     func executeTx(_ tx: TxRequest) async throws -> MutationReceipt
     func pullChanges(partitionId: String, afterRevision: UInt64) async throws -> SyncPullResp
     func pullChanges(partitionId: String, afterRevision: UInt64, afterOrdinal: UInt32?) async throws -> SyncPullResp
+    func pullChanges(partitionId: String, afterRevision: UInt64, expectedEpoch: UInt64?, afterOrdinal: UInt32?) async throws -> SyncPullResp
 }
 
 public extension ZdbTransport {
@@ -117,6 +118,31 @@ public extension ZdbTransport {
         afterOrdinal: UInt32?
     ) async throws -> SyncPullResp {
         try await pullChanges(partitionId: partitionId, afterRevision: afterRevision)
+    }
+
+    func pullChanges(
+        partitionId: String,
+        afterRevision: UInt64,
+        expectedEpoch: UInt64?,
+        afterOrdinal: UInt32?
+    ) async throws -> SyncPullResp {
+        try await pullChanges(partitionId: partitionId, afterRevision: afterRevision, afterOrdinal: afterOrdinal)
+    }
+}
+
+public extension ZdbRemoteClient {
+    func pullChanges(
+        partitionId: String,
+        afterRevision: UInt64,
+        expectedEpoch: UInt64?,
+        afterOrdinal: UInt32?
+    ) async throws -> SyncPullResp {
+        try await syncPull(
+            partitionId: partitionId,
+            afterRevision: afterRevision,
+            expectedEpoch: expectedEpoch,
+            afterOrdinal: afterOrdinal
+        )
     }
 }
 
@@ -513,6 +539,7 @@ public struct ReconnectReport: Sendable, Equatable {
     public let epochReset: Bool
     public let pulledEvents: Int
     public let identityReset: Bool
+    public let incomplete: Bool
 
     public init(
         flushedCount: Int,
@@ -520,7 +547,8 @@ public struct ReconnectReport: Sendable, Equatable {
         rejected: [RejectedMutation],
         epochReset: Bool,
         pulledEvents: Int,
-        identityReset: Bool = false
+        identityReset: Bool = false,
+        incomplete: Bool = false
     ) {
         self.flushedCount = flushedCount
         self.acknowledged = acknowledged
@@ -528,6 +556,7 @@ public struct ReconnectReport: Sendable, Equatable {
         self.epochReset = epochReset
         self.pulledEvents = pulledEvents
         self.identityReset = identityReset
+        self.incomplete = incomplete
     }
 }
 
@@ -1218,6 +1247,7 @@ public final class ZdbClient: @unchecked Sendable {
 
         // 4. Pull deltas from Cursor & detect databaseEpoch reset
         var epochReset = false
+        var incomplete = false
         var pulledEvents = 0
         let meta = store.metadata()
         var targetPartitions = Set(partitions)
@@ -1231,44 +1261,92 @@ public final class ZdbClient: @unchecked Sendable {
             targetPartitions.insert(p)
         }
 
-        for pid in targetPartitions.sorted() {
+        let sortedPartitions = targetPartitions.sorted()
+        var partitionIdx = 0
+        var epochRestartCount = 0
+        let maxEpochRestarts = 2
+
+        while partitionIdx < sortedPartitions.count {
+            let pid = sortedPartitions[partitionIdx]
             try store.assertSessionCurrent(session, operation: "reconnecting")
             var curCp = store.partitionCheckpoint(for: pid)
             var pages = 0
+            var restartAllForEpoch = false
             do {
                 while pages < maxSyncPullPages {
                     pages += 1
                     try store.assertSessionCurrent(session, operation: "reconnecting")
+                    let localEpoch = store.metadata().databaseEpoch
+                    let expectedEpoch: UInt64? = localEpoch > 0 ? localEpoch : nil
                     let pull = try await transport.pullChanges(
                         partitionId: pid,
                         afterRevision: curCp.revision,
+                        expectedEpoch: expectedEpoch,
                         afterOrdinal: curCp.ordinal
                     )
                     try store.assertSessionCurrent(session, operation: "reconnecting")
-                    let didEpochReset = try store.checkAndResetOnEpochChange(
-                        pull.databaseEpoch,
-                        expectedGeneration: session.authGeneration
-                    )
-                    if didEpochReset {
+                    // If server epoch differs from our known localEpoch (> 0), DISCARD this
+                    // obsolete-cursor response, clear local cache & checkpoints, update databaseEpoch,
+                    // and restart syncPull cleanly from (0, nil) under the new epoch.
+                    if localEpoch > 0 && pull.databaseEpoch != 0 && pull.databaseEpoch != localEpoch {
+                        try store.resetCache(
+                            newEpoch: pull.databaseEpoch,
+                            expectedGeneration: session.authGeneration
+                        )
                         epochReset = true
+                        pulledEvents = 0
+                        if epochRestartCount < maxEpochRestarts {
+                            epochRestartCount += 1
+                            restartAllForEpoch = true
+                        } else {
+                            incomplete = true
+                        }
+                        break
+                    }
+                    if localEpoch == 0 && pull.databaseEpoch != 0 {
+                        _ = try store.checkAndResetOnEpochChange(
+                            pull.databaseEpoch,
+                            expectedGeneration: session.authGeneration
+                        )
                     }
                     try store.applySyncPull(pull, partitionId: pid, expectedGeneration: session.authGeneration)
                     pulledEvents += pull.events.count
                     if !pull.hasMore {
                         break
                     }
+                    if pages >= maxSyncPullPages {
+                        incomplete = true
+                        break
+                    }
                     let nextCp = store.partitionCheckpoint(for: pid)
                     // No-progress guard against a misbehaving server returning hasMore=true without advancing
-                    if !didEpochReset && nextCp == curCp {
+                    if nextCp == curCp {
+                        incomplete = true
                         break
                     }
                     curCp = nextCp
                 }
-            } catch let err as ZdbError where err.code == .cursorExpired || err.code == .forceResync {
+            } catch let err as ZdbError where err.code == .forceResync {
+                try store.assertSessionCurrent(session, operation: "reconnecting")
+                try store.resetCache(newEpoch: 0, expectedGeneration: session.authGeneration)
+                epochReset = true
+                pulledEvents = 0
+                if epochRestartCount < maxEpochRestarts {
+                    epochRestartCount += 1
+                    restartAllForEpoch = true
+                } else {
+                    incomplete = true
+                }
+            } catch let err as ZdbError where err.code == .cursorExpired {
                 try store.assertSessionCurrent(session, operation: "reconnecting")
                 let clearedPaths = try store.resetPartitionCache(pid, expectedGeneration: session.authGeneration)
                 epochReset = true
                 try await resyncPartitionSnapshot(partitionId: pid, cachedPaths: clearedPaths, session: session)
+            }
+            if restartAllForEpoch {
+                partitionIdx = 0
+            } else {
+                partitionIdx += 1
             }
         }
 
@@ -1282,7 +1360,8 @@ public final class ZdbClient: @unchecked Sendable {
             rejected: flushRes.rejected,
             epochReset: epochReset,
             pulledEvents: pulledEvents,
-            identityReset: identityReset
+            identityReset: identityReset,
+            incomplete: incomplete
         )
     }
 

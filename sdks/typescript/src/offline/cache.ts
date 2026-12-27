@@ -469,6 +469,8 @@ function isPathCoveredByCollection(recordPath: string, collectionPath: string): 
 function isFullUnfilteredCollectionQuery(req: QueryRequest): boolean {
   if (req.exactGet) return false;
   if (req.countOnly) return false;
+  if (req.shallow) return false;
+  if (req.depth !== undefined) return false;
   if (req.pageCursor !== undefined) return false;
   if (req.filters && req.filters.length > 0) return false;
   if (req.orGroups && req.orGroups.length > 0) return false;
@@ -1278,6 +1280,37 @@ export class NormalizedRecordCache {
         this.partitionRevisions.set(pid, revision);
       }
       this.bootstrapPartitionCheckpointFromCollectionQuery(pid, req, revision);
+      // Paginated post-resync snapshot completion (sync.ts) may re-fetch previously covered
+      // collections with `shallow: true` onto a freshly reset cache. Only when no checkpoint
+      // exists yet and no cached record outside `recordPaths` exists in `pid`, allow the
+      // snapshot resync to establish the initial post-resync checkpoint without skipping
+      // any older cached descendants.
+      if (
+        !this.partitionCheckpoints.has(pid) &&
+        revision > 0n &&
+        req.shallow &&
+        !req.exactGet &&
+        !req.countOnly &&
+        req.depth === undefined &&
+        !(req.filters && req.filters.length > 0) &&
+        !(req.orGroups && req.orGroups.length > 0) &&
+        req.fulltext === undefined &&
+        req.limit === undefined &&
+        !(req.projection && req.projection.length > 0)
+      ) {
+        const fetchedSet = new Set(recordPaths);
+        let hasOtherCachedRecord = false;
+        for (const rec of this.records.values()) {
+          if (rec.partitionId === pid && !fetchedSet.has(rec.path)) {
+            hasOtherCachedRecord = true;
+            break;
+          }
+        }
+        if (!hasOtherCachedRecord) {
+          this.partitionCheckpoints.set(pid, { revision, ordinal: null });
+          this.partitionBootstrappedCollections.set(pid, new Set([req.path]));
+        }
+      }
     }
     const qKey = canonicalQueryKey({ ...req, pageCursor: undefined });
     const cov: QueryCoverageEntry = {

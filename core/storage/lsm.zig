@@ -121,6 +121,8 @@ pub const Checkpoint = struct {
     manifest_bytes: []u8,
     segment_paths: [][]u8,
     pinned_readers: []*SstableReader = &.{},
+    ts_ns: i64 = 0,
+    wal_min_segment: u64 = 1,
 
     pub fn deinit(self: Checkpoint, allocator: Allocator) void {
         allocator.free(self.manifest_bytes);
@@ -1765,12 +1767,18 @@ pub const LsmEngine = struct {
             }
         }
 
+        const checkpoint_seq: u64 = if (self.manifest.next_seq > 0) self.manifest.next_seq - 1 else 0;
+        const checkpoint_ts_ns: i64 = self.clock.nowNs();
+        const wal_min_seg: u64 = @max(@as(u64, 1), self.manifest.wal_min_segment);
+
         return .{
             .database_epoch = self.manifest.database_epoch,
-            .seq = snap.seq,
+            .seq = checkpoint_seq,
             .manifest_bytes = manifest_bytes,
             .segment_paths = try paths.toOwnedSlice(out_allocator),
             .pinned_readers = try pinned_readers.toOwnedSlice(out_allocator),
+            .ts_ns = checkpoint_ts_ns,
+            .wal_min_segment = wal_min_seg,
         };
     }
 
@@ -2780,4 +2788,78 @@ test "F2: LsmEngine deferred-sync unacknowledged reordered corruption boots clea
         error.CorruptWal,
         LsmEngine.open(testing.allocator, sio, clock.clock(), "f2_lsm_final", .{}),
     );
+}
+
+test "G3: LsmEngine.open rejects missing intermediate unflushed WAL segment and recovers from torn dual-slot wal_durable.meta" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(3010);
+    var clock = io_mod.SimClock.init(1_000_000_000);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    // Part 1: Missing intermediate unflushed WAL segment -> LsmEngine.open MUST fail closed with CorruptWal!
+    var middle_seg_id: u64 = 0;
+    {
+        var db = try LsmEngine.open(testing.allocator, sio, clock.clock(), "g3_lsm_gap", .{
+            .max_memtable_bytes = 64 * 1024,
+            .wal_segment_bytes = 256,
+            .auto_compact_on_flush = false,
+        });
+        defer db.close();
+
+        // Flush base seq 1..2 into SSTables (`flushed_seq = 2`)
+        _ = try db.applyBatch(&.{.{ .key = "base1", .value = "v1" }}, &.{}, true);
+        _ = try db.applyBatch(&.{.{ .key = "base2", .value = "v2" }}, &.{}, true);
+        try db.flush();
+
+        // Write unflushed frames spanning 3 distinct WAL segments
+        const pad = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        const seg_a = db.wal.activeSegmentId();
+        _ = try db.applyBatch(&.{.{ .key = "u1", .value = pad }}, &.{}, true);
+        try db.wal.rotateSegment();
+        middle_seg_id = db.wal.activeSegmentId();
+        try testing.expect(middle_seg_id > seg_a);
+        _ = try db.applyBatch(&.{.{ .key = "u2", .value = pad }}, &.{}, true);
+        try db.wal.rotateSegment();
+        _ = try db.applyBatch(&.{.{ .key = "u3", .value = pad }}, &.{}, true);
+        try testing.expect(db.wal.activeSegmentId() > middle_seg_id);
+    }
+
+    const mid_path = try std.fmt.allocPrint(testing.allocator, "g3_lsm_gap/wal/wal_{d:0>8}.log", .{middle_seg_id});
+    defer testing.allocator.free(mid_path);
+    try sio.remove(mid_path);
+
+    try testing.expectError(
+        error.CorruptWal,
+        LsmEngine.open(testing.allocator, sio, clock.clock(), "g3_lsm_gap", .{}),
+    );
+
+    // Part 2: Torn newer slot in dual-slot wal_durable.meta -> LsmEngine.open falls back to intact slot and boots!
+    var newer_slot: u1 = 0;
+    {
+        var db = try LsmEngine.open(testing.allocator, sio, clock.clock(), "g3_lsm_dual", .{});
+        defer db.close();
+        _ = try db.applyBatch(&.{.{ .key = "k1", .value = "v1" }}, &.{}, true);
+        _ = try db.applyBatch(&.{.{ .key = "k2", .value = "v2" }}, &.{}, true);
+        _ = try db.applyBatch(&.{.{ .key = "k3", .value = "v3" }}, &.{}, true);
+        newer_slot = db.wal.durable_meta_slot;
+    }
+    {
+        const mh = try sio.open("g3_lsm_dual/wal/wal_durable.meta", .{ .read = true, .write = true });
+        defer sio.close(mh);
+        const tear_off: u64 = @as(u64, newer_slot) * wal_mod.wal_durable_slot_bytes + 8;
+        const bad: [4]u8 = .{ 0xFF, 0x00, 0xFF, 0x00 };
+        try sio.pwriteAll(mh, &bad, tear_off);
+        try sio.fsync(mh);
+    }
+    {
+        var db2 = try LsmEngine.open(testing.allocator, sio, clock.clock(), "g3_lsm_dual", .{});
+        defer db2.close();
+        for ([_][2][]const u8{ .{ "k1", "v1" }, .{ "k2", "v2" }, .{ "k3", "v3" } }) |kv| {
+            const got = (try db2.get(kv[0], null)).?;
+            defer testing.allocator.free(got);
+            try testing.expectEqualStrings(kv[1], got);
+        }
+    }
 }

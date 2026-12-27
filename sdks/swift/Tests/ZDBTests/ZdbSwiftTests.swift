@@ -1408,4 +1408,175 @@ struct ZdbSwiftTests {
         #expect(reloadedStore.pendingConflicts().count == 1)
         #expect(reloadedStore.pendingConflicts()[0].mutation.mutationId == "m-no-resolver")
     }
+
+    private final class G6EpochMockTransport: ZdbTransport, @unchecked Sendable {
+        let defaultClientId = "g6-swift"
+        private let lock = NSLock()
+        struct PullCall: Equatable {
+            let partitionId: String
+            let afterRevision: UInt64
+            let expectedEpoch: UInt64?
+            let afterOrdinal: UInt32?
+        }
+        var pullCalls: [PullCall] = []
+        var handler: (@Sendable (String, UInt64, UInt64?, UInt32?) throws -> SyncPullResp)?
+
+        func nextMutationId() -> String { "g6-m" }
+        func authenticate(_ token: String) async throws -> AuthResp {
+            AuthResp(authenticated: true, subject: "g6", securityVersion: 1)
+        }
+        func executeQuery(_ req: QueryRequest) async throws -> QueryResponse {
+            QueryResponse(snapshotRevision: 1, databaseEpoch: 1, count: 0, items: [], nextPageCursor: nil, includedRefs: [])
+        }
+        func executeExplain(_ req: QueryRequest) async throws -> ExplainReport {
+            ExplainReport(planKind: 0, indexId: nil, indexName: "", recordsScanned: 0, resultsReturned: 0, rlsFiltered: 0, elapsedUs: 0, estimatedCost: 0)
+        }
+        func executeMutate(_ env: MutationEnvelope) async throws -> MutationReceipt {
+            MutationReceipt(revision: 1, generation: 1, status: .ok, result: env.payload)
+        }
+        func executeTx(_ tx: TxRequest) async throws -> MutationReceipt {
+            MutationReceipt(revision: 1, generation: 1, status: .ok, result: .absent)
+        }
+        func pullChanges(partitionId: String, afterRevision: UInt64) async throws -> SyncPullResp {
+            try await pullChanges(partitionId: partitionId, afterRevision: afterRevision, expectedEpoch: nil, afterOrdinal: nil)
+        }
+        func pullChanges(partitionId: String, afterRevision: UInt64, afterOrdinal: UInt32?) async throws -> SyncPullResp {
+            try await pullChanges(partitionId: partitionId, afterRevision: afterRevision, expectedEpoch: nil, afterOrdinal: afterOrdinal)
+        }
+        func pullChanges(partitionId: String, afterRevision: UInt64, expectedEpoch: UInt64?, afterOrdinal: UInt32?) async throws -> SyncPullResp {
+            let h: (@Sendable (String, UInt64, UInt64?, UInt32?) throws -> SyncPullResp)? = lock.withLock {
+                pullCalls.append(PullCall(partitionId: partitionId, afterRevision: afterRevision, expectedEpoch: expectedEpoch, afterOrdinal: afterOrdinal))
+                return handler
+            }
+            if let fn = h {
+                return try fn(partitionId, afterRevision, expectedEpoch, afterOrdinal)
+            }
+            return SyncPullResp(databaseEpoch: 1, currentRevision: afterRevision, gcFloorRevision: 0, securityVersion: 1, events: [], hasMore: false, lastOrdinal: nil)
+        }
+    }
+
+    @Test("G6-Swift: Epoch change mid-reconnect passes expectedEpoch, discards obsolete-cursor response, restarts from (0, nil), and reports incomplete when capped")
+    func testG6EpochChangeMidReconnectAndIncompleteFlag() async throws {
+        // 1. Server returns response with new databaseEpoch=2 for obsolete cursor (50, nil) -> MUST discard & restart from (0, nil)
+        do {
+            let store = try OfflineStore()
+            try store.putRecord(
+                RecordEnvelope(partitionId: "acme", path: "/orgs/acme/posts/stale", revision: 50, generation: 1, deleted: false, payload: .object(["title": .string("StaleEpoch1")])),
+                databaseEpoch: 1
+            )
+            try store.setPartitionRevision("acme", revision: 50, databaseEpoch: 1)
+
+            let transport = G6EpochMockTransport()
+            transport.handler = { pid, afterRev, expectedEpoch, _ in
+                if afterRev == 50 {
+                    // Obsolete-cursor response under new epoch 2 with poison event that MUST BE DISCARDED
+                    return SyncPullResp(
+                        databaseEpoch: 2,
+                        currentRevision: 51,
+                        gcFloorRevision: 0,
+                        securityVersion: 1,
+                        events: [
+                            ChangeEvent(partitionId: pid, revision: 51, ordinal: 0, txId: 51, mutationId: "m-obsolete", recordPath: "/orgs/acme/posts/obsolete", op: .insert, changedFields: [], beforeIndexedFields: .absent, afterOrDelta: .object(["title": .string("MustDiscard")]))
+                        ],
+                        hasMore: false,
+                        lastOrdinal: nil
+                    )
+                }
+                // Clean restart from (0, nil) under expectedEpoch == 2
+                return SyncPullResp(
+                    databaseEpoch: 2,
+                    currentRevision: 3,
+                    gcFloorRevision: 0,
+                    securityVersion: 1,
+                    events: [
+                        ChangeEvent(partitionId: pid, revision: 3, ordinal: 0, txId: 3, mutationId: "m-fresh", recordPath: "/orgs/acme/posts/fresh", op: .insert, changedFields: [], beforeIndexedFields: .absent, afterOrDelta: .object(["title": .string("FreshEpoch2")]))
+                    ],
+                    hasMore: false,
+                    lastOrdinal: nil
+                )
+            }
+
+            let client = try ZdbClient(transport: transport, store: store, isOnline: false)
+            let rep = try await client.reconnect(partitions: ["acme"])
+
+            #expect(rep.epochReset == true)
+            #expect(rep.incomplete == false)
+            #expect(rep.pulledEvents == 1)
+            #expect(store.metadata().databaseEpoch == 2)
+            #expect(store.cachedRecord(at: "/orgs/acme/posts/stale") == nil)
+            #expect(store.cachedRecord(at: "/orgs/acme/posts/obsolete") == nil)
+            #expect(store.cachedRecord(at: "/orgs/acme/posts/fresh")?.payload.objectValue?["title"] == .string("FreshEpoch2"))
+
+            #expect(transport.pullCalls.count == 2)
+            #expect(transport.pullCalls[0] == .init(partitionId: "acme", afterRevision: 50, expectedEpoch: 1, afterOrdinal: nil))
+            #expect(transport.pullCalls[1] == .init(partitionId: "acme", afterRevision: 0, expectedEpoch: 2, afterOrdinal: nil))
+        }
+
+        // 2. Server throws FORCE_RESYNC on expectedEpoch mismatch -> clears cache, updates epoch, restarts from (0, nil)
+        do {
+            let store = try OfflineStore()
+            try store.putRecord(
+                RecordEnvelope(partitionId: "acme", path: "/orgs/acme/posts/old", revision: 20, generation: 1, deleted: false, payload: .object(["title": .string("Old")])),
+                databaseEpoch: 1
+            )
+            try store.setPartitionRevision("acme", revision: 20, databaseEpoch: 1)
+
+            let transport = G6EpochMockTransport()
+            transport.handler = { pid, afterRev, expectedEpoch, _ in
+                if expectedEpoch == 1 {
+                    throw ZdbError(code: .forceResync, message: "database_epoch mismatch")
+                }
+                return SyncPullResp(
+                    databaseEpoch: 3,
+                    currentRevision: 4,
+                    gcFloorRevision: 0,
+                    securityVersion: 1,
+                    events: [
+                        ChangeEvent(partitionId: pid, revision: 4, ordinal: 0, txId: 4, mutationId: "m-ep3", recordPath: "/orgs/acme/posts/ep3", op: .insert, changedFields: [], beforeIndexedFields: .absent, afterOrDelta: .object(["title": .string("Epoch3")]))
+                    ],
+                    hasMore: false,
+                    lastOrdinal: nil
+                )
+            }
+
+            let client = try ZdbClient(transport: transport, store: store, isOnline: false)
+            let rep = try await client.reconnect(partitions: ["acme"])
+
+            #expect(rep.epochReset == true)
+            #expect(rep.incomplete == false)
+            #expect(rep.pulledEvents == 1)
+            #expect(store.metadata().databaseEpoch == 3)
+            #expect(store.cachedRecord(at: "/orgs/acme/posts/old") == nil)
+            #expect(store.cachedRecord(at: "/orgs/acme/posts/ep3") != nil)
+            #expect(transport.pullCalls.count == 2)
+            #expect(transport.pullCalls[0].expectedEpoch == 1 && transport.pullCalls[0].afterRevision == 20)
+            #expect(transport.pullCalls[1].expectedEpoch == nil && transport.pullCalls[1].afterRevision == 0)
+        }
+
+        // 3. maxSyncPullPages cap hit while hasMore == true -> report.incomplete == true
+        do {
+            let store = try OfflineStore()
+            let transport = G6EpochMockTransport()
+            transport.handler = { pid, afterRev, _, _ in
+                let nextRev = afterRev + 1
+                return SyncPullResp(
+                    databaseEpoch: 1,
+                    currentRevision: nextRev,
+                    gcFloorRevision: 0,
+                    securityVersion: 1,
+                    events: [
+                        ChangeEvent(partitionId: pid, revision: nextRev, ordinal: 0, txId: nextRev, mutationId: "m-\(nextRev)", recordPath: "/orgs/acme/posts/p\(nextRev)", op: .insert, changedFields: [], beforeIndexedFields: .absent, afterOrDelta: .object(["rev": .int64(Int64(nextRev))]))
+                    ],
+                    hasMore: true,
+                    lastOrdinal: nil
+                )
+            }
+
+            let client = try ZdbClient(transport: transport, store: store, isOnline: false, maxSyncPullPages: 2)
+            let rep = try await client.reconnect(partitions: ["acme"])
+            #expect(rep.incomplete == true)
+            #expect(rep.pulledEvents == 2)
+            #expect(transport.pullCalls.count == 2)
+        }
+    }
 }

@@ -1,5 +1,6 @@
 package dev.zdb
 
+import kotlinx.coroutines.runBlocking
 import java.io.Closeable
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -62,6 +63,12 @@ interface ZdbTransport : Closeable {
     fun pullChanges(partitionId: String, afterRevision: Long): SyncPullResp
     fun pullChanges(partitionId: String, afterRevision: Long, afterOrdinal: Long?): SyncPullResp =
         pullChanges(partitionId, afterRevision)
+    fun pullChanges(
+        partitionId: String,
+        afterRevision: Long,
+        expectedEpoch: Long?,
+        afterOrdinal: Long?
+    ): SyncPullResp = pullChanges(partitionId, afterRevision, afterOrdinal)
 }
 
 class ZdbEmbeddedEngine private constructor(
@@ -239,7 +246,8 @@ data class ReconnectReport(
     val rejected: List<RejectedMutation>,
     val epochReset: Boolean,
     val pulledEvents: Int,
-    val identityReset: Boolean = false
+    val identityReset: Boolean = false,
+    val incomplete: Boolean = false
 )
 
 private data class WatcherEntry(
@@ -862,6 +870,7 @@ class ZdbClient(
         store.assertSessionCurrent(session, "reconnecting")
 
         var epochReset = false
+        var incomplete = false
         var pulledEvents = 0
         val meta = store.metadata()
         val targetPartitions = LinkedHashSet<String>()
@@ -871,37 +880,90 @@ class ZdbClient(
         targetPartitions.addAll(flushRes.touchedPartitions)
 
         val pageCap = maxOf(1, maxSyncPullPages)
-        for (pid in targetPartitions.sorted()) {
+        val sortedPartitions = targetPartitions.sorted()
+        var partitionIdx = 0
+        var epochRestartCount = 0
+        val maxEpochRestarts = 2
+
+        while (partitionIdx < sortedPartitions.size) {
+            val pid = sortedPartitions[partitionIdx]
             store.assertSessionCurrent(session, "reconnecting")
             var curCp = store.partitionCheckpoint(pid)
             var pages = 0
+            var restartAllForEpoch = false
             try {
                 while (pages < pageCap) {
                     pages += 1
                     store.assertSessionCurrent(session, "reconnecting")
-                    val pull = transport.pullChanges(pid, curCp.revision, curCp.normalizedOrdinal)
+                    val localEpoch = store.metadata().databaseEpoch
+                    val expectedEpoch: Long? = if (localEpoch > 0L) localEpoch else null
+                    val pull = if (transport is ZdbRemoteClient) {
+                        runBlocking {
+                            transport.syncPull(
+                                partitionId = pid,
+                                afterRevision = curCp.revision,
+                                expectedEpoch = expectedEpoch,
+                                afterOrdinal = curCp.normalizedOrdinal
+                            )
+                        }
+                    } else {
+                        transport.pullChanges(pid, curCp.revision, expectedEpoch, curCp.normalizedOrdinal)
+                    }
                     store.assertSessionCurrent(session, "reconnecting")
-                    val didEpochReset = store.checkAndResetOnEpochChange(
-                        pull.databaseEpoch,
-                        expectedGeneration = session.authGeneration
-                    )
-                    if (didEpochReset) {
+                    // If server epoch differs from our known localEpoch (> 0), DISCARD this
+                    // obsolete-cursor response, clear local cache & checkpoints, update databaseEpoch,
+                    // and restart syncPull cleanly from (0L, null) under the new epoch.
+                    if (localEpoch > 0L && pull.databaseEpoch != 0L && pull.databaseEpoch != localEpoch) {
+                        store.resetCache(
+                            newEpoch = pull.databaseEpoch,
+                            expectedGeneration = session.authGeneration
+                        )
                         epochReset = true
+                        pulledEvents = 0
+                        if (epochRestartCount < maxEpochRestarts) {
+                            epochRestartCount += 1
+                            restartAllForEpoch = true
+                        } else {
+                            incomplete = true
+                        }
+                        break
+                    }
+                    if (localEpoch == 0L && pull.databaseEpoch != 0L) {
+                        store.checkAndResetOnEpochChange(
+                            pull.databaseEpoch,
+                            expectedGeneration = session.authGeneration
+                        )
                     }
                     store.applySyncPull(pull, pid, expectedGeneration = session.authGeneration)
                     pulledEvents += pull.events.size
                     if (!pull.hasMore) {
                         break
                     }
+                    if (pages >= pageCap) {
+                        incomplete = true
+                        break
+                    }
                     val nextCp = store.partitionCheckpoint(pid)
                     // No-progress guard against misbehaving server returning hasMore=true without advancing
-                    if (!didEpochReset && nextCp == curCp) {
+                    if (nextCp == curCp) {
+                        incomplete = true
                         break
                     }
                     curCp = nextCp
                 }
             } catch (ex: ZdbException) {
-                if (ex.status == ZdbStatus.CURSOR_EXPIRED || ex.status == ZdbStatus.FORCE_RESYNC) {
+                if (ex.status == ZdbStatus.FORCE_RESYNC) {
+                    store.assertSessionCurrent(session, "reconnecting")
+                    store.resetCache(newEpoch = 0L, expectedGeneration = session.authGeneration)
+                    epochReset = true
+                    pulledEvents = 0
+                    if (epochRestartCount < maxEpochRestarts) {
+                        epochRestartCount += 1
+                        restartAllForEpoch = true
+                    } else {
+                        incomplete = true
+                    }
+                } else if (ex.status == ZdbStatus.CURSOR_EXPIRED) {
                     store.assertSessionCurrent(session, "reconnecting")
                     val cleared = store.resetPartitionCache(pid, expectedGeneration = session.authGeneration)
                     epochReset = true
@@ -909,6 +971,11 @@ class ZdbClient(
                 } else {
                     throw ex
                 }
+            }
+            if (restartAllForEpoch) {
+                partitionIdx = 0
+            } else {
+                partitionIdx += 1
             }
         }
 
@@ -920,7 +987,8 @@ class ZdbClient(
             rejected = flushRes.rejected,
             epochReset = epochReset,
             pulledEvents = pulledEvents,
-            identityReset = identityReset
+            identityReset = identityReset,
+            incomplete = incomplete
         )
     }
 

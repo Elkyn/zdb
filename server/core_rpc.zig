@@ -590,7 +590,12 @@ pub const CoreRpcServer = struct {
     pub fn serve(self: *CoreRpcServer) void {
         self.flush_mutex.lockUncancelable(self.io);
         if (self.flush_thread == null and !self.stop_requested.load(.acquire)) {
-            self.flush_thread = std.Thread.spawn(.{}, flushLoop, .{self}) catch null;
+            self.flush_thread = std.Thread.spawn(.{}, flushLoop, .{self}) catch |err| blk: {
+                logger.warn(self.io, "core_rpc", "failed to spawn background delta flush thread", &.{
+                    logger.Field.str("error", @errorName(err)),
+                });
+                break :blk null;
+            };
         }
         self.flush_mutex.unlock(self.io);
         defer self.joinFlushThread();
@@ -1082,21 +1087,40 @@ pub const CoreRpcServer = struct {
         };
         defer client.deinit();
 
-        self.runtime.lockEngineExclusive();
-        const prep = archive.BackupManager.prepareBackupSnapshot(allocator, &self.runtime.lsm, eff_name) catch |err| {
-            self.runtime.unlockEngineExclusive();
-            logger.err(self.io, "backup", "rpc backup prepare snapshot failed", &.{
+        // Capture pinned MVCC checkpoint under a brief shared lock, then release immediately
+        // so streaming SSTable/WAL files never stalls concurrent reads & writes (G4).
+        self.runtime.lockEngineShared();
+        const cp = self.runtime.lsm.createCheckpoint(allocator) catch |err| {
+            self.runtime.unlockEngineShared();
+            logger.err(self.io, "backup", "rpc backup checkpoint failed", &.{
                 logger.Field.str("backup_id", eff_name),
                 logger.Field.str("error", @errorName(err)),
             });
             self.runtime.metrics.recordBackupFailure(self.io);
             return encodeBackupResp(allocator, false, 0, 0);
         };
-        self.runtime.unlockEngineExclusive();
-        defer prep.deinit(allocator);
+        self.runtime.unlockEngineShared();
+        defer cp.deinit(allocator);
 
-        const sum = archive.BackupManager.uploadBackupSnapshot(allocator, &prep, &client) catch |err| {
-            logger.err(self.io, "backup", "rpc backup upload failed", &.{
+        const lineage_id = archive.wal_archiver.loadOrCreateLineageId(allocator, self.io, cfg.data_dir) catch |err| {
+            logger.err(self.io, "backup", "rpc backup lineage id load failed", &.{
+                logger.Field.str("backup_id", eff_name),
+                logger.Field.str("error", @errorName(err)),
+            });
+            self.runtime.metrics.recordBackupFailure(self.io);
+            return encodeBackupResp(allocator, false, 0, 0);
+        };
+        defer allocator.free(lineage_id);
+
+        const sum = archive.BackupManager.streamBackupFromCheckpointWithOptions(
+            allocator,
+            &self.runtime.lsm,
+            &cp,
+            &client,
+            eff_name,
+            .{ .node_id = cfg.node_id, .lineage_id = lineage_id },
+        ) catch |err| {
+            logger.err(self.io, "backup", "rpc backup stream failed", &.{
                 logger.Field.str("backup_id", eff_name),
                 logger.Field.str("error", @errorName(err)),
             });

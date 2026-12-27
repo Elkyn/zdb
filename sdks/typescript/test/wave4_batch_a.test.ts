@@ -1316,3 +1316,121 @@ test("F8-TS: sibling collection cached at rev 5 + full query of /posts at rev 50
   assert.equal(onlineDef.id, 0);
   assert.equal(onlineDef.state, IndexState.BUILDING);
 });
+
+test("G6-TS: shallow and depth-limited queries MUST NOT bootstrap or advance partition checkpoints over older cached descendants", async () => {
+  const storage = new MemoryPersistenceAdapter();
+  const boundaries = BoundaryRegistryTs.createDefault();
+  boundaries.addRule({ pattern: "/orgs/$orgId/projects/$projId", partitionSource: "orgId" });
+  boundaries.addRule({ pattern: "/orgs/$orgId/projects/$projId/tasks/$taskId", partitionSource: "orgId" });
+
+  const cache = new NormalizedRecordCache(storage, boundaries);
+  await cache.load();
+
+  // 1. Seed an older descendant record at rev 5 (no partition checkpoint yet)
+  await cache.putRecord({
+    partitionId: "acme",
+    path: "/orgs/acme/projects/p1/tasks/t1",
+    revision: 5n,
+    generation: 1n,
+    deleted: false,
+    payload: { title: "OldTask-v1" },
+  });
+  assert.deepEqual(cache.getPartitionCheckpoint("acme"), { revision: 0n, ordinal: null });
+
+  // 2. A shallow: true query at rev 50 MUST NOT bootstrap the partition checkpoint to 50
+  await cache.applyQueryResponse(
+    { path: "/orgs/acme/projects", shallow: true },
+    {
+      snapshotRevision: 50n,
+      databaseEpoch: 1n,
+      count: 1n,
+      items: [
+        {
+          partitionId: "acme",
+          path: "/orgs/acme/projects/p1",
+          revision: 50n,
+          generation: 1n,
+          deleted: false,
+          payload: { name: "Proj1" },
+        },
+      ],
+      nextPageCursor: null,
+      includedRefs: [],
+    },
+  );
+  assert.deepEqual(
+    cache.getPartitionCheckpoint("acme"),
+    { revision: 0n, ordinal: null },
+    "shallow: true query must NOT bootstrap partition checkpoint",
+  );
+
+  // 3. A depth: 1 query at rev 60 MUST NOT bootstrap or advance the partition checkpoint to 60
+  await cache.applyQueryResponse(
+    { path: "/orgs/acme/projects", depth: 1 },
+    {
+      snapshotRevision: 60n,
+      databaseEpoch: 1n,
+      count: 1n,
+      items: [
+        {
+          partitionId: "acme",
+          path: "/orgs/acme/projects/p1",
+          revision: 60n,
+          generation: 1n,
+          deleted: false,
+          payload: { name: "Proj1-v2" },
+        },
+      ],
+      nextPageCursor: null,
+      includedRefs: [],
+    },
+  );
+  assert.deepEqual(
+    cache.getPartitionCheckpoint("acme"),
+    { revision: 0n, ordinal: null },
+    "depth-limited query must NOT bootstrap partition checkpoint",
+  );
+
+  // 4. Even after a full unfiltered query bootstraps a sibling collection, shallow/depth queries never advance past it
+  await cache.applyQueryResponse(
+    { path: "/orgs/acme/posts" },
+    {
+      snapshotRevision: 20n,
+      databaseEpoch: 1n,
+      count: 0n,
+      items: [],
+      nextPageCursor: null,
+      includedRefs: [],
+    },
+  );
+  // Clamped to 5n because /orgs/acme/projects/p1/tasks/t1 is outside /orgs/acme/posts
+  assert.equal(cache.getPartitionCheckpoint("acme").revision, 5n);
+
+  await cache.applyQueryResponse(
+    { path: "/orgs/acme/projects", shallow: true },
+    {
+      snapshotRevision: 99n,
+      databaseEpoch: 1n,
+      count: 0n,
+      items: [],
+      nextPageCursor: null,
+      includedRefs: [],
+    },
+  );
+  await cache.applyQueryResponse(
+    { path: "/orgs/acme/projects", depth: 1 },
+    {
+      snapshotRevision: 100n,
+      databaseEpoch: 1n,
+      count: 0n,
+      items: [],
+      nextPageCursor: null,
+      includedRefs: [],
+    },
+  );
+  assert.equal(
+    cache.getPartitionCheckpoint("acme").revision,
+    5n,
+    "shallow/depth queries must never advance existing checkpoint over older cached descendants",
+  );
+});

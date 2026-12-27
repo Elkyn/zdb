@@ -831,4 +831,189 @@ class ZdbClientTest {
             offlineDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun g6EpochChangeMidReconnectAndIncompleteFlagAndUnsignedOrdinal() {
+        data class PullCall(val pid: String, val afterRev: Long, val expectedEpoch: Long?, val afterOrd: Long?)
+
+        // 1. Epoch mismatch in SyncPullResp discards obsolete-cursor response and restarts cleanly from (0L, null)
+        run {
+            val store = OfflineStore()
+            store.putRecord(
+                RecordEnvelope("acme", "/orgs/acme/posts/stale", 50L, 1L, false, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("StaleEpoch1")))),
+                databaseEpoch = 1L
+            )
+            store.setPartitionRevision("acme", 50L, databaseEpoch = 1L)
+
+            val calls = ArrayList<PullCall>()
+            val transport = object : ZdbTransport {
+                override val defaultClientId = "g6-kt"
+                override fun nextMutationId() = "g6-m"
+                override fun authenticate(token: String) = AuthResp(true, "g6", 1L)
+                override fun executeQuery(req: QueryRequest) = QueryResponse(1L, 2L, 0L, emptyList(), null, emptyList())
+                override fun executeExplain(req: QueryRequest) = ExplainReport(0, null, "", 0L, 0L, 0L, 0L, 0L)
+                override fun executeMutate(env: MutationEnvelope) = MutationReceipt(1L, 1L, ZdbStatus.OK, env.payload)
+                override fun executeTx(tx: TxRequest) = MutationReceipt(1L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+                override fun pullChanges(partitionId: String, afterRevision: Long) =
+                    pullChanges(partitionId, afterRevision, null, null)
+                override fun pullChanges(partitionId: String, afterRevision: Long, expectedEpoch: Long?, afterOrdinal: Long?): SyncPullResp {
+                    calls.add(PullCall(partitionId, afterRevision, expectedEpoch, afterOrdinal))
+                    return if (afterRevision == 50L) {
+                        SyncPullResp(
+                            databaseEpoch = 2L,
+                            currentRevision = 51L,
+                            gcFloorRevision = 0L,
+                            securityVersion = 1L,
+                            events = listOf(
+                                ChangeEvent(partitionId, 51L, 0, 51L, "m-obs", "/orgs/acme/posts/obsolete", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("MustDiscard"))))
+                            ),
+                            hasMore = false,
+                            lastOrdinal = null
+                        )
+                    } else {
+                        SyncPullResp(
+                            databaseEpoch = 2L,
+                            currentRevision = 3L,
+                            gcFloorRevision = 0L,
+                            securityVersion = 1L,
+                            events = listOf(
+                                ChangeEvent(partitionId, 3L, 0, 3L, "m-fresh", "/orgs/acme/posts/fresh", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("FreshEpoch2"))))
+                            ),
+                            hasMore = false,
+                            lastOrdinal = null
+                        )
+                    }
+                }
+                override fun close() {}
+            }
+
+            val client = ZdbClient(transport, store, online = false)
+            val rep = client.reconnect(partitions = listOf("acme"))
+            assertTrue(rep.epochReset)
+            assertFalse(rep.incomplete)
+            assertEquals(1, rep.pulledEvents)
+            assertEquals(2L, store.metadata().databaseEpoch)
+            assertNull(store.cachedRecord("/orgs/acme/posts/stale"))
+            assertNull(store.cachedRecord("/orgs/acme/posts/obsolete"))
+            assertNotNull(store.cachedRecord("/orgs/acme/posts/fresh"))
+            assertEquals(
+                listOf(
+                    PullCall("acme", 50L, 1L, null),
+                    PullCall("acme", 0L, 2L, null)
+                ),
+                calls
+            )
+        }
+
+        // 2. FORCE_RESYNC from server clears cache & checkpoints and restarts cleanly from (0L, null)
+        run {
+            val store = OfflineStore()
+            store.putRecord(
+                RecordEnvelope("acme", "/orgs/acme/posts/old", 20L, 1L, false, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Old")))),
+                databaseEpoch = 1L
+            )
+            store.setPartitionRevision("acme", 20L, databaseEpoch = 1L)
+
+            val calls = ArrayList<PullCall>()
+            val transport = object : ZdbTransport {
+                override val defaultClientId = "g6-kt"
+                override fun nextMutationId() = "g6-m"
+                override fun authenticate(token: String) = AuthResp(true, "g6", 1L)
+                override fun executeQuery(req: QueryRequest) = QueryResponse(1L, 3L, 0L, emptyList(), null, emptyList())
+                override fun executeExplain(req: QueryRequest) = ExplainReport(0, null, "", 0L, 0L, 0L, 0L, 0L)
+                override fun executeMutate(env: MutationEnvelope) = MutationReceipt(1L, 1L, ZdbStatus.OK, env.payload)
+                override fun executeTx(tx: TxRequest) = MutationReceipt(1L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+                override fun pullChanges(partitionId: String, afterRevision: Long) =
+                    pullChanges(partitionId, afterRevision, null, null)
+                override fun pullChanges(partitionId: String, afterRevision: Long, expectedEpoch: Long?, afterOrdinal: Long?): SyncPullResp {
+                    calls.add(PullCall(partitionId, afterRevision, expectedEpoch, afterOrdinal))
+                    if (expectedEpoch == 1L) {
+                        throw ZdbException(ZdbStatus.FORCE_RESYNC, "database_epoch mismatch")
+                    }
+                    return SyncPullResp(
+                        databaseEpoch = 3L,
+                        currentRevision = 4L,
+                        gcFloorRevision = 0L,
+                        securityVersion = 1L,
+                        events = listOf(
+                            ChangeEvent(partitionId, 4L, 0, 4L, "m-ep3", "/orgs/acme/posts/ep3", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Epoch3"))))
+                        ),
+                        hasMore = false,
+                        lastOrdinal = null
+                    )
+                }
+                override fun close() {}
+            }
+
+            val client = ZdbClient(transport, store, online = false)
+            val rep = client.reconnect(partitions = listOf("acme"))
+            assertTrue(rep.epochReset)
+            assertFalse(rep.incomplete)
+            assertEquals(1, rep.pulledEvents)
+            assertEquals(3L, store.metadata().databaseEpoch)
+            assertNull(store.cachedRecord("/orgs/acme/posts/old"))
+            assertNotNull(store.cachedRecord("/orgs/acme/posts/ep3"))
+            assertEquals(
+                listOf(
+                    PullCall("acme", 20L, 1L, null),
+                    PullCall("acme", 0L, null, null)
+                ),
+                calls
+            )
+        }
+
+        // 3. maxSyncPullPages cap hit while hasMore == true sets incomplete == true
+        run {
+            val store = OfflineStore()
+            val calls = ArrayList<PullCall>()
+            val transport = object : ZdbTransport {
+                override val defaultClientId = "g6-kt"
+                override fun nextMutationId() = "g6-m"
+                override fun authenticate(token: String) = AuthResp(true, "g6", 1L)
+                override fun executeQuery(req: QueryRequest) = QueryResponse(1L, 1L, 0L, emptyList(), null, emptyList())
+                override fun executeExplain(req: QueryRequest) = ExplainReport(0, null, "", 0L, 0L, 0L, 0L, 0L)
+                override fun executeMutate(env: MutationEnvelope) = MutationReceipt(1L, 1L, ZdbStatus.OK, env.payload)
+                override fun executeTx(tx: TxRequest) = MutationReceipt(1L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+                override fun pullChanges(partitionId: String, afterRevision: Long) =
+                    pullChanges(partitionId, afterRevision, null, null)
+                override fun pullChanges(partitionId: String, afterRevision: Long, expectedEpoch: Long?, afterOrdinal: Long?): SyncPullResp {
+                    calls.add(PullCall(partitionId, afterRevision, expectedEpoch, afterOrdinal))
+                    val nextRev = afterRevision + 1L
+                    return SyncPullResp(
+                        databaseEpoch = 1L,
+                        currentRevision = nextRev,
+                        gcFloorRevision = 0L,
+                        securityVersion = 1L,
+                        events = listOf(
+                            ChangeEvent(partitionId, nextRev, 0, nextRev, "m-$nextRev", "/orgs/acme/posts/p$nextRev", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("rev" to ZdbValue.Int64(nextRev))))
+                        ),
+                        hasMore = true,
+                        lastOrdinal = null
+                    )
+                }
+                override fun close() {}
+            }
+
+            val client = ZdbClient(transport, store, online = false, maxSyncPullPages = 2)
+            val rep = client.reconnect(partitions = listOf("acme"))
+            assertTrue(rep.incomplete)
+            assertEquals(2, rep.pulledEvents)
+            assertEquals(2, calls.size)
+        }
+
+        // 4. ChangeEvent.ordinalUnsigned handles values > Int.MAX_VALUE without sign extension
+        val highOrdEv = ChangeEvent(
+            partitionId = "acme",
+            revision = 1L,
+            ordinal = 0x80000005L.toInt(),
+            txId = 1L,
+            mutationId = "m-hi",
+            recordPath = "/orgs/acme/posts/hi",
+            op = ChangeOp.INSERT,
+            changedFields = emptyList(),
+            beforeIndexedFields = ZdbValue.Absent,
+            afterOrDelta = ZdbValue.Null
+        )
+        assertEquals(0x80000005L, highOrdEv.ordinalUnsigned)
+    }
 }

@@ -131,7 +131,8 @@ pub fn generateImmutableBackupId(
 const meta_magic_v2: [8]u8 = "ZDBBAK02".*;
 const meta_flag_hmac_sha256: u32 = 1 << 0;
 const meta_flag_has_lineage: u32 = 1 << 1;
-const meta_known_flags: u32 = meta_flag_hmac_sha256 | meta_flag_has_lineage;
+const meta_flag_has_checkpoint_ts: u32 = 1 << 2;
+const meta_known_flags: u32 = meta_flag_hmac_sha256 | meta_flag_has_lineage | meta_flag_has_checkpoint_ts;
 const meta_min_header_bytes: usize = 8 + 4 + 8 + 8 + 8 + 32 + 4 + 4;
 const meta_min_entry_bytes: usize = 4 + 1 + 8 + 32;
 const hmac_tag_bytes: usize = 32;
@@ -155,14 +156,15 @@ pub const PreparedBackup = struct {
     wal_files: []PreparedFile,
     source_node_id: []u8 = &.{},
     lineage_id: []u8 = &.{},
+    checkpoint_ts_ns: i64 = 0,
 
     pub fn deinit(self: PreparedBackup, allocator: Allocator) void {
         allocator.free(self.backup_name);
         allocator.free(self.manifest_bytes);
         for (self.sst_files) |f| f.deinit(allocator);
-        allocator.free(self.sst_files);
+        if (self.sst_files.len > 0) allocator.free(self.sst_files);
         for (self.wal_files) |f| f.deinit(allocator);
-        allocator.free(self.wal_files);
+        if (self.wal_files.len > 0) allocator.free(self.wal_files);
         if (self.source_node_id.len > 0) allocator.free(self.source_node_id);
         if (self.lineage_id.len > 0) allocator.free(self.lineage_id);
     }
@@ -190,6 +192,7 @@ pub const BackupMetaDesc = struct {
     lineage_id: []const u8 = "",
     owned_source_node_id: ?[]u8 = null,
     owned_lineage_id: ?[]u8 = null,
+    checkpoint_ts_ns: i64 = 0,
 
     pub fn deinit(self: BackupMetaDesc, allocator: Allocator) void {
         for (self.sst_entries) |e| e.deinit(allocator);
@@ -257,25 +260,20 @@ pub const BackupManager = struct {
             try sst_files.append(allocator, .{ .rel_path = rel_dup, .bytes = read_res.bytes });
         }
 
-        const wal_names = try lsm.io.listDir(lsm.wal.dir, allocator);
-        defer io_mod.StorageIO.freeListDir(allocator, wal_names);
+        // Consistent cut: `LsmEngine.createCheckpoint` already flushed all data up to `cp.seq`
+        // into immutable SSTables + `cp.manifest_bytes`. Never copy live WAL segments containing
+        // post-`cp.seq` frames — emit a single empty 16-byte WAL header segment at `cp.wal_min_segment`.
+        const checkpoint_ts_ns: i64 = if (cp.ts_ns > 0) cp.ts_ns else lsm.clock.nowNs();
+        const empty_wal_seg_id: u64 = @max(@as(u64, 1), cp.wal_min_segment);
+        const empty_wal_rel = try std.fmt.allocPrint(allocator, "wal/wal_{d:0>8}.log", .{empty_wal_seg_id});
+        errdefer allocator.free(empty_wal_rel);
+        const empty_wal_bytes = try allocator.alloc(u8, @intCast(storage.wal.wal_header_bytes));
+        errdefer allocator.free(empty_wal_bytes);
+        @memcpy(empty_wal_bytes[0..8], &storage.wal.wal_magic);
+        std.mem.writeInt(u64, empty_wal_bytes[8..16], empty_wal_seg_id, .little);
 
-        var wal_files: std.ArrayList(PreparedFile) = .empty;
-        errdefer {
-            for (wal_files.items) |f| f.deinit(allocator);
-            wal_files.deinit(allocator);
-        }
-        for (wal_names) |wname| {
-            if (!std.mem.endsWith(u8, wname, ".log")) continue;
-            const rel = try std.fmt.allocPrint(allocator, "wal/{s}", .{wname});
-            errdefer allocator.free(rel);
-            if (!isSafeBackupEntryPath(rel, "wal/")) return error.InvalidBackupPath;
-            const disk_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ lsm.wal.dir, wname });
-            defer allocator.free(disk_rel);
-            const read_res = try readStorageFileChunked(allocator, lsm.io, disk_rel);
-            errdefer allocator.free(read_res.bytes);
-            try wal_files.append(allocator, .{ .rel_path = rel, .bytes = read_res.bytes });
-        }
+        const wal_files = try allocator.alloc(PreparedFile, 1);
+        wal_files[0] = .{ .rel_path = empty_wal_rel, .bytes = empty_wal_bytes };
 
         return .{
             .backup_name = name_dup,
@@ -283,9 +281,10 @@ pub const BackupManager = struct {
             .checkpoint_seq = cp.seq,
             .manifest_bytes = man_dup,
             .sst_files = try sst_files.toOwnedSlice(allocator),
-            .wal_files = try wal_files.toOwnedSlice(allocator),
+            .wal_files = wal_files,
             .source_node_id = node_dup,
             .lineage_id = lineage_dup,
+            .checkpoint_ts_ns = checkpoint_ts_ns,
         };
     }
 
@@ -347,10 +346,11 @@ pub const BackupManager = struct {
         }
 
         const effective_node = if (prep.source_node_id.len > 0) prep.source_node_id else wal_archiver_mod.default_node_id;
-        const desc_bytes = try encodeBackupMetaWithLineage(
+        const desc_bytes = try encodeBackupMetaFull(
             allocator,
             prep.database_epoch,
             prep.checkpoint_seq,
+            prep.checkpoint_ts_ns,
             prep.manifest_bytes.len,
             manifest_sha256,
             sst_entries,
@@ -372,6 +372,7 @@ pub const BackupManager = struct {
                 prep.backup_name,
                 prep.database_epoch,
                 prep.checkpoint_seq,
+                prep.checkpoint_ts_ns,
                 effective_node,
                 prep.lineage_id,
             );
@@ -425,23 +426,11 @@ pub const BackupManager = struct {
         defer if (lineage_owned) |s| allocator.free(s);
         const effective_lineage: []const u8 = lineage_owned orelse "";
 
-        const wal_names = try lsm.io.listDir(lsm.wal.dir, allocator);
-        defer io_mod.StorageIO.freeListDir(allocator, wal_names);
-
-        var wal_rel_paths: std.ArrayList([]u8) = .empty;
-        defer {
-            for (wal_rel_paths.items) |p| allocator.free(p);
-            wal_rel_paths.deinit(allocator);
-        }
-        for (wal_names) |wname| {
-            if (!std.mem.endsWith(u8, wname, ".log")) continue;
-            const rel = try std.fmt.allocPrint(allocator, "wal/{s}", .{wname});
-            errdefer allocator.free(rel);
-            if (!isSafeBackupEntryPath(rel, "wal/")) return error.InvalidBackupPath;
-            try wal_rel_paths.append(allocator, rel);
-        }
-
-        if (cp.segment_paths.len + wal_rel_paths.items.len > max_backup_files) return error.CorruptBackupMeta;
+        // Consistent-cut streamed backup: `LsmEngine.createCheckpoint` already flushed all data up
+        // to `cp.seq` into pinned immutable SSTables + `cp.manifest_bytes`. Never copy live growing
+        // WAL segments containing post-`cp.seq` frames — upload a single empty 16-byte WAL header
+        // segment at `cp.wal_min_segment` (0 frames, exact consistent cut at `cp.seq`).
+        if (cp.segment_paths.len + 1 > max_backup_files) return error.CorruptBackupMeta;
 
         try client.ensureBucket();
         var total_bytes: u64 = 0;
@@ -475,34 +464,36 @@ pub const BackupManager = struct {
             };
         }
 
-        const wal_entries = try allocator.alloc(BackupFileEntryRef, wal_rel_paths.items.len);
-        defer allocator.free(wal_entries);
-        for (wal_rel_paths.items, 0..) |rel, i| {
-            const wname = rel["wal/".len..];
-            const disk_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ lsm.wal.dir, wname });
-            defer allocator.free(disk_rel);
-            const read_res = try readStorageFileChunked(allocator, lsm.io, disk_rel);
-            defer allocator.free(read_res.bytes);
-
-            const obj_key = try std.fmt.allocPrint(allocator, "backups/{s}/{s}", .{ backup_name, rel });
-            defer allocator.free(obj_key);
-            try client.putObject(obj_key, read_res.bytes);
-            total_bytes += read_res.bytes.len;
-            wal_entries[i] = .{
-                .rel_path = rel,
-                .size = read_res.bytes.len,
-                .sha256 = read_res.sha256,
-            };
+        const empty_wal_seg_id: u64 = @max(@as(u64, 1), cp.wal_min_segment);
+        const empty_wal_rel = try std.fmt.allocPrint(allocator, "wal/wal_{d:0>8}.log", .{empty_wal_seg_id});
+        defer allocator.free(empty_wal_rel);
+        var empty_wal_hdr: [storage.wal.wal_header_bytes]u8 = undefined;
+        @memcpy(empty_wal_hdr[0..8], &storage.wal.wal_magic);
+        std.mem.writeInt(u64, empty_wal_hdr[8..16], empty_wal_seg_id, .little);
+        var empty_wal_sha256: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(&empty_wal_hdr, &empty_wal_sha256, .{});
+        {
+            const wal_key = try std.fmt.allocPrint(allocator, "backups/{s}/{s}", .{ backup_name, empty_wal_rel });
+            defer allocator.free(wal_key);
+            try client.putObject(wal_key, &empty_wal_hdr);
+            total_bytes += empty_wal_hdr.len;
         }
+        const wal_entries = [_]BackupFileEntryRef{.{
+            .rel_path = empty_wal_rel,
+            .size = empty_wal_hdr.len,
+            .sha256 = empty_wal_sha256,
+        }};
 
-        const desc_bytes = try encodeBackupMetaWithLineage(
+        const checkpoint_ts_ns: i64 = if (cp.ts_ns > 0) cp.ts_ns else lsm.clock.nowNs();
+        const desc_bytes = try encodeBackupMetaFull(
             allocator,
             cp.database_epoch,
             cp.seq,
+            checkpoint_ts_ns,
             cp.manifest_bytes.len,
             manifest_sha256,
             sst_entries,
-            wal_entries,
+            &wal_entries,
             effective_node,
             effective_lineage,
             client.signing_key,
@@ -520,6 +511,7 @@ pub const BackupManager = struct {
                 backup_name,
                 cp.database_epoch,
                 cp.seq,
+                checkpoint_ts_ns,
                 effective_node,
                 effective_lineage,
             );
@@ -535,7 +527,7 @@ pub const BackupManager = struct {
             .database_epoch = cp.database_epoch,
             .checkpoint_seq = cp.seq,
             .sst_count = cp.segment_paths.len,
-            .wal_count = wal_rel_paths.items.len,
+            .wal_count = wal_entries.len,
             .total_bytes_uploaded = total_bytes,
         };
     }
@@ -667,9 +659,14 @@ pub const BackupManager = struct {
         const desc = try decodeBackupMeta(allocator, meta_raw, client.signing_key, max_total_bytes);
         defer desc.deinit(allocator);
 
-        // Fail closed immediately if target_seq precedes the base backup checkpoint!
+        // Fail closed immediately if target_seq or target_time_ns precedes the base backup checkpoint!
         if (target_seq) |tseq| {
             if (tseq < desc.checkpoint_seq) {
+                return error.TargetBeforeCheckpoint;
+            }
+        }
+        if (target_time_ns) |tts| {
+            if (desc.checkpoint_ts_ns > 0 and tts < desc.checkpoint_ts_ns) {
                 return error.TargetBeforeCheckpoint;
             }
         }
@@ -972,9 +969,9 @@ fn replayArchivedWalForPitr(
         return error.BackupIntegrityMismatch;
     }
 
-    // Fail closed if both backup and WAL archive declare non-empty lineage IDs that differ.
-    if (expected_lineage_id.len > 0 and manifest.lineage_id.len > 0) {
-        if (!std.mem.eql(u8, expected_lineage_id, manifest.lineage_id)) {
+    // Fail closed if backup declares a lineage ID and the WAL archive manifest omits or mismatches it!
+    if (expected_lineage_id.len > 0) {
+        if (manifest.lineage_id.len == 0 or !std.mem.eql(u8, expected_lineage_id, manifest.lineage_id)) {
             return error.LineageMismatch;
         }
     }
@@ -1020,7 +1017,10 @@ fn replayArchivedWalForPitr(
         }
         if (seg.byte_len > remaining_budget.*) return error.BackupBudgetExceeded;
 
-        const seg_key = if (manifest.used_legacy_layout)
+        const seg_key = if (seg.object_key.len > 0) blk: {
+            if (!wal_archiver_mod.isSafeWalObjectKey(seg.object_key)) return error.BackupIntegrityMismatch;
+            break :blk try allocator.dupe(u8, seg.object_key);
+        } else if (manifest.used_legacy_layout)
             try wal_archiver_mod.segmentObjectKeyAlloc(allocator, base_epoch, seg.segment_id)
         else
             try wal_archiver_mod.segmentObjectKeyForNodeAlloc(allocator, base_epoch, node_id, seg.segment_id);
@@ -1564,14 +1564,44 @@ fn encodeBackupMetaWithLineage(
     lineage_id: []const u8,
     signing_key: ?[]const u8,
 ) Allocator.Error![]u8 {
+    return encodeBackupMetaFull(
+        allocator,
+        epoch,
+        seq,
+        0,
+        manifest_size,
+        manifest_sha256,
+        sst_entries,
+        wal_entries,
+        source_node_id,
+        lineage_id,
+        signing_key,
+    );
+}
+
+fn encodeBackupMetaFull(
+    allocator: Allocator,
+    epoch: u64,
+    seq: u64,
+    checkpoint_ts_ns: i64,
+    manifest_size: u64,
+    manifest_sha256: [32]u8,
+    sst_entries: []const BackupFileEntryRef,
+    wal_entries: []const BackupFileEntryRef,
+    source_node_id: []const u8,
+    lineage_id: []const u8,
+    signing_key: ?[]const u8,
+) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
 
     const has_key = if (signing_key) |k| k.len > 0 else false;
     const has_lineage = (source_node_id.len > 0 or lineage_id.len > 0);
+    const has_checkpoint_ts = checkpoint_ts_ns > 0;
     var flags: u32 = 0;
     if (has_key) flags |= meta_flag_hmac_sha256;
     if (has_lineage) flags |= meta_flag_has_lineage;
+    if (has_checkpoint_ts) flags |= meta_flag_has_checkpoint_ts;
 
     try buf.appendSlice(allocator, &meta_magic_v2);
     try codec.wire_codec.writeU32Le(&buf, allocator, flags);
@@ -1599,6 +1629,10 @@ fn encodeBackupMetaWithLineage(
         try codec.wire_codec.writeBytes(&buf, allocator, lineage_id);
     }
 
+    if (has_checkpoint_ts) {
+        try codec.wire_codec.writeU64Le(&buf, allocator, @bitCast(checkpoint_ts_ns));
+    }
+
     if (signing_key) |key| {
         if (key.len > 0) {
             var tag: [hmac_tag_bytes]u8 = undefined;
@@ -1615,6 +1649,7 @@ fn encodeBackupMetaJsonAlloc(
     backup_name: []const u8,
     epoch: u64,
     checkpoint_seq: u64,
+    checkpoint_ts_ns: i64,
     source_node_id: []const u8,
     lineage_id: []const u8,
 ) Allocator.Error![]u8 {
@@ -1622,9 +1657,10 @@ fn encodeBackupMetaJsonAlloc(
     errdefer buf.deinit(allocator);
     try buf.appendSlice(allocator, "{\"version\":1,\"backup_name\":");
     try appendBackupJsonQuoted(&buf, allocator, backup_name);
-    try buf.print(allocator, ",\"database_epoch\":{d},\"checkpoint_seq\":{d},\"source_node_id\":", .{
+    try buf.print(allocator, ",\"database_epoch\":{d},\"checkpoint_seq\":{d},\"checkpoint_ts_ns\":{d},\"source_node_id\":", .{
         epoch,
         checkpoint_seq,
+        checkpoint_ts_ns,
     });
     try appendBackupJsonQuoted(&buf, allocator, source_node_id);
     try buf.appendSlice(allocator, ",\"lineage_id\":");
@@ -1669,6 +1705,7 @@ pub fn decodeBackupMeta(
     if ((flags & ~meta_known_flags) != 0) return error.CorruptBackupMeta;
     const has_hmac = (flags & meta_flag_hmac_sha256) != 0;
     const has_lineage = (flags & meta_flag_has_lineage) != 0;
+    const has_checkpoint_ts = (flags & meta_flag_has_checkpoint_ts) != 0;
 
     const key_opt: ?[]const u8 = if (signing_key) |k| (if (k.len > 0) k else null) else null;
     if (key_opt) |key| {
@@ -1766,6 +1803,12 @@ pub fn decodeBackupMeta(
         }
     }
 
+    var checkpoint_ts_ns: i64 = 0;
+    if (has_checkpoint_ts) {
+        const raw_ts = codec.wire_codec.readU64Le(payload, &pos) catch return error.CorruptBackupMeta;
+        checkpoint_ts_ns = @bitCast(raw_ts);
+    }
+
     if (pos != payload.len) return error.CorruptBackupMeta;
 
     return .{
@@ -1780,6 +1823,7 @@ pub fn decodeBackupMeta(
         .lineage_id = owned_lineage_id orelse "",
         .owned_source_node_id = owned_node_id,
         .owned_lineage_id = owned_lineage_id,
+        .checkpoint_ts_ns = checkpoint_ts_ns,
     };
 }
 
@@ -2697,6 +2741,171 @@ test "F5: BackupDescriptor preserves source_node_id + lineage_id, auto-selects n
                 .target_data_dir = dst_err_dir,
                 .archive_endpoint = arch_dir,
                 .archive_bucket = "zdb-f5-pitr",
+                .replay_wal = true,
+            }),
+        );
+    }
+}
+
+test "G4: Consistent-cut streamed backup has zero post-checkpoint WAL overshoot, rejects target_time < checkpoint_ts_ns, and rejects lineage-less manifest" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const arch_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/g4_bak_arch", .{&tmp.sub_path});
+    defer testing.allocator.free(arch_dir);
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/g4_bak_src", .{&tmp.sub_path});
+    defer testing.allocator.free(src_dir);
+    const dst_cut_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/g4_bak_dst_cut", .{&tmp.sub_path});
+    defer testing.allocator.free(dst_cut_dir);
+    const dst_err_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/g4_bak_dst_err", .{&tmp.sub_path});
+    defer testing.allocator.free(dst_err_dir);
+
+    var client = try ObjectStoreClient.initLocalDir(testing.allocator, testing.io, arch_dir, "zdb-g4-bak");
+    defer client.deinit();
+
+    try std.Io.Dir.cwd().createDirPath(testing.io, src_dir);
+    var sim_clock = io_mod.SimClock.init(1_770_000_000_000_000_000);
+    const lsm_cfg = storage.LsmConfig{
+        .wal_segment_bytes = 256,
+        .max_memtable_bytes = 64 * 1024,
+        .auto_compact_on_flush = false,
+    };
+
+    var base_epoch: u64 = 0;
+    var cp_seq: u64 = 0;
+    var cp_ts_ns: i64 = 0;
+
+    {
+        var sh = try std.Io.Dir.cwd().openDir(testing.io, src_dir, .{ .iterate = true });
+        defer sh.close(testing.io);
+        var posix = io_mod.PosixStorageIO.init(testing.allocator, testing.io, sh);
+        defer posix.deinit();
+        var lsm = try LsmEngine.open(testing.allocator, posix.storageIO(), sim_clock.clock(), ".", lsm_cfg);
+        defer lsm.close();
+        base_epoch = lsm.manifest.database_epoch;
+
+        var arch = try wal_archiver_mod.WalArchiver.initWithOptions(testing.allocator, testing.io, src_dir, &client, base_epoch, .{
+            .node_id = "node-cut",
+            .clock_override = sim_clock.clock(),
+        });
+        defer arch.deinit();
+
+        // Pre-checkpoint writes (seqs 1..2)
+        _ = try lsm.applyBatch(&.{.{ .key = "pre-1", .value = "ok-1" }}, &.{}, true);
+        _ = try lsm.applyBatch(&.{.{ .key = "pre-2", .value = "ok-2" }}, &.{}, true);
+
+        // Capture pinned checkpoint at T0
+        const cp = try lsm.createCheckpoint(testing.allocator);
+        defer cp.deinit(testing.allocator);
+        cp_seq = cp.seq;
+        cp_ts_ns = cp.ts_ns;
+        try testing.expectEqual(@as(u64, 2), cp_seq);
+        try testing.expectEqual(@as(i64, 1_770_000_000_000_000_000), cp_ts_ns);
+
+        // Concurrent post-checkpoint writes arrive into the live LSM & WAL BEFORE streaming completes!
+        sim_clock.advanceNs(5 * std.time.ns_per_s);
+        const pad = "POST-CHECKPOINT-CONCURRENT-WRITE-PADDING-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        _ = try lsm.applyBatch(&.{.{ .key = "pre-1", .value = "OVERWRITTEN-POST-CP" }}, &.{}, true);
+        _ = try lsm.applyBatch(&.{.{ .key = "post-only-1", .value = pad }}, &.{}, true);
+        _ = try lsm.applyBatch(&.{.{ .key = "post-only-2", .value = pad }}, &.{}, true);
+        try testing.expect(lsm.next_seq - 1 > cp_seq);
+
+        // Stream backup from the pinned checkpoint while live WAL already contains post-checkpoint frames!
+        const bsum = try BackupManager.streamBackupFromCheckpointWithOptions(
+            testing.allocator,
+            &lsm,
+            &cp,
+            &client,
+            "cut-snap",
+            .{ .node_id = "node-cut" },
+        );
+        defer bsum.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), bsum.wal_count);
+        try testing.expectEqual(cp_seq, bsum.checkpoint_seq);
+
+        // Verify checkpoint_ts_ns persisted in BOTH backup_meta.bin and backup_meta.json,
+        // and the backup WAL entry is strictly a 16-byte empty header (zero post-checkpoint frames!).
+        const meta_raw = try client.getObject(testing.allocator, "backups/cut-snap/backup_meta.bin");
+        defer testing.allocator.free(meta_raw);
+        const desc = try decodeBackupMeta(testing.allocator, meta_raw, null, default_max_total_backup_bytes);
+        defer desc.deinit(testing.allocator);
+        try testing.expectEqual(cp_ts_ns, desc.checkpoint_ts_ns);
+        try testing.expectEqual(@as(usize, 1), desc.wal_entries.len);
+        try testing.expectEqual(storage.wal.wal_header_bytes, desc.wal_entries[0].size);
+
+        const json_raw = try client.getObject(testing.allocator, "backups/cut-snap/backup_meta.json");
+        defer testing.allocator.free(json_raw);
+        try testing.expect(std.mem.find(u8, json_raw, "\"checkpoint_ts_ns\":1770000000000000000") != null);
+
+        // Archive post-checkpoint WAL for PITR tests below
+        _ = try arch.archiveOnce();
+    }
+
+    // 1. Base restore of streamed backup MUST recover to EXACT `checkpoint_seq` with ZERO post-checkpoint overshoot!
+    {
+        const rsum = try BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+            .backup_id_or_path = "cut-snap",
+            .target_data_dir = dst_cut_dir,
+            .archive_endpoint = arch_dir,
+            .archive_bucket = "zdb-g4-bak",
+        });
+        defer rsum.deinit(testing.allocator);
+        try testing.expectEqual(cp_seq, rsum.recovered_max_seq);
+
+        var dh = try std.Io.Dir.cwd().openDir(testing.io, dst_cut_dir, .{ .iterate = true });
+        defer dh.close(testing.io);
+        var posix = io_mod.PosixStorageIO.init(testing.allocator, testing.io, dh);
+        defer posix.deinit();
+        var lsm = try LsmEngine.open(testing.allocator, posix.storageIO(), sim_clock.clock(), ".", lsm_cfg);
+        defer lsm.close();
+
+        const pre1 = (try lsm.get("pre-1", null)).?;
+        defer testing.allocator.free(pre1);
+        try testing.expectEqualStrings("ok-1", pre1);
+        const pre2 = (try lsm.get("pre-2", null)).?;
+        defer testing.allocator.free(pre2);
+        try testing.expectEqualStrings("ok-2", pre2);
+        try testing.expect((try lsm.get("post-only-1", null)) == null);
+        try testing.expect((try lsm.get("post-only-2", null)) == null);
+    }
+
+    // 2. PITR with `target_time_ns < desc.checkpoint_ts_ns` MUST fail closed with TargetBeforeCheckpoint!
+    try testing.expectError(
+        error.TargetBeforeCheckpoint,
+        BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+            .backup_id_or_path = "cut-snap",
+            .target_data_dir = dst_err_dir,
+            .archive_endpoint = arch_dir,
+            .archive_bucket = "zdb-g4-bak",
+            .target_time_ns = cp_ts_ns - 1,
+        }),
+    );
+
+    // 3. Lineage-less WAL manifest MUST be rejected with LineageMismatch when backup has a lineage_id!
+    {
+        const orig_man = try wal_archiver_mod.WalArchiver.loadManifestForNode(testing.allocator, &client, base_epoch, "node-cut");
+        defer orig_man.deinit(testing.allocator);
+        const stripped = wal_archiver_mod.WalArchiveManifest{
+            .database_epoch = orig_man.database_epoch,
+            .node_id = "node-cut",
+            .lineage_id = "",
+            .max_ts_ns = orig_man.max_ts_ns,
+            .segments = orig_man.segments,
+        };
+        const sjson = try stripped.encodeJsonAlloc(testing.allocator);
+        defer testing.allocator.free(sjson);
+        const man_key = try wal_archiver_mod.manifestObjectKeyForNodeAlloc(testing.allocator, base_epoch, "node-cut");
+        defer testing.allocator.free(man_key);
+        try client.putObject(man_key, sjson);
+
+        try testing.expectError(
+            error.LineageMismatch,
+            BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+                .backup_id_or_path = "cut-snap",
+                .target_data_dir = dst_err_dir,
+                .archive_endpoint = arch_dir,
+                .archive_bucket = "zdb-g4-bak",
                 .replay_wal = true,
             }),
         );

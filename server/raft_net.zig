@@ -827,6 +827,7 @@ const RaftGroupSlot = struct {
     last_applied: u64 = 0,
     consecutive_step_errors: u32 = 0,
     last_step_err: ?[]const u8 = null,
+    last_schema_lag_log_ns: i64 = 0,
 };
 
 /// Live Multi-Raft consensus runner attached to `ServerRuntime` in `--mode=core` when `--peers` is configured.
@@ -1092,10 +1093,7 @@ pub const CoreRaftEngine = struct {
                 return true;
             }
         }
-        if (r.config.auto_compact_threshold > 0 and
-            r.applied_index > r.log.snapshotIndex() + r.config.auto_compact_threshold and
-            r.applied_index > r.config.retain_log_entries)
-        {
+        if (r.autoCompactTargetIndex() != null) {
             return true;
         }
         return false;
@@ -1128,16 +1126,28 @@ pub const CoreRaftEngine = struct {
         if (step_res) |_| {
             gs.consecutive_step_errors = 0;
             gs.last_step_err = null;
+            gs.last_schema_lag_log_ns = 0;
         } else |err| {
             gs.consecutive_step_errors +|= 1;
             gs.last_step_err = @errorName(err);
-            logger.err(self.io, "raft", "raft group step failed", &.{
-                logger.Field.uint("group_id", gs.group_id),
-                logger.Field.uint("term", gs.raft.currentTerm()),
-                logger.Field.uint("applied_index", gs.raft.applied_index),
-                logger.Field.uint("consecutive_errors", gs.consecutive_step_errors),
-                logger.Field.str("error", @errorName(err)),
-            });
+            // G1: Throttle retryable `SchemaVersionLagging` logs to at most once per second per group.
+            const should_log = if (err == error.SchemaVersionLagging) blk: {
+                const now = self.net.clock.nowNs();
+                if (gs.last_schema_lag_log_ns == 0 or (now - gs.last_schema_lag_log_ns) >= std.time.ns_per_s) {
+                    gs.last_schema_lag_log_ns = now;
+                    break :blk true;
+                }
+                break :blk false;
+            } else true;
+            if (should_log) {
+                logger.err(self.io, "raft", "raft group step failed", &.{
+                    logger.Field.uint("group_id", gs.group_id),
+                    logger.Field.uint("term", gs.raft.currentTerm()),
+                    logger.Field.uint("applied_index", gs.raft.applied_index),
+                    logger.Field.uint("consecutive_errors", gs.consecutive_step_errors),
+                    logger.Field.str("error", @errorName(err)),
+                });
+            }
         }
 
         var applied_advanced = false;
@@ -1880,4 +1890,154 @@ test "Wave 4B D1: condition variable wakeup delivers fast commit and ReadIndex c
     try testing.expect(!engine.stepGroupLocked(g0));
     g0.mutex.unlock(io);
     engine_mutex.unlock(io);
+}
+
+test "Wave 6 G5 & G1: idle group with 15,000 applied entries returns hasPendingWorkLocked == false and throttles SchemaVersionLagging logs" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var real_clock = io_mod.RealClock.init(io);
+    const clk = real_clock.clock();
+
+    var rng = io_mod.Rng.init(6501);
+    var sim_io = io_mod.SimStorageIO.init(alloc, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try zdb_core.storage.LsmEngine.open(alloc, sim_io.storageIO(), clk, "raft_net_g5_idle", .{
+        .enable_group_commit = false,
+        .background_compaction = false,
+    });
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(alloc, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(alloc);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(alloc);
+    defer rls.deinit();
+    var tracker = security.SecurityVersionTracker.init(1);
+    var ms = security.MembershipStore.init(alloc, &tracker);
+    defer ms.deinit();
+
+    var pe = try partition.PartitionEngine.init(
+        alloc,
+        &lsm,
+        &boundaries,
+        &schemas,
+        &rls,
+        ms.lookup(),
+        &tracker,
+        .{},
+        clk,
+    );
+    defer pe.deinit();
+
+    var engine_mutex: std.Io.Mutex = .init;
+    const engine = try CoreRaftEngine.start(
+        alloc,
+        io,
+        &engine_mutex,
+        "1",
+        "127.0.0.1:0",
+        &.{},
+        "",
+        "",
+        1,
+        clk,
+        &pe,
+        &rls,
+        &ms,
+        &tracker,
+        &boundaries,
+    );
+    defer engine.destroy();
+
+    var elected = false;
+    for (0..80) |_| {
+        if (engine.status().role == .leader) {
+            elected = true;
+            break;
+        }
+        io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+    }
+    try testing.expect(elected);
+
+    const g0 = engine.getGroupSlot(0);
+    g0.mutex.lockUncancelable(io);
+    const orig_snap = g0.raft.log.hard_state.snapshot_index;
+    const orig_applied = g0.raft.applied_index;
+    const orig_commit = g0.raft.commit_index;
+
+    // G5: Simulate an idle group with 15,000 applied entries, snapshot_index=5,000,
+    // retain_log_entries=10,000, auto_compact_threshold=256.
+    // Profitable compaction requires applied_index > 5,000 + 10,000 + 256 = 15,256!
+    try testing.expectEqual(@as(u64, 10_000), g0.raft.config.retain_log_entries);
+    try testing.expectEqual(@as(u64, 256), g0.raft.config.auto_compact_threshold);
+
+    g0.raft.log.hard_state.snapshot_index = 5_000;
+    g0.raft.applied_index = 15_000;
+    g0.raft.commit_index = 15_000;
+    try testing.expect(!engine.hasPendingWorkLocked(g0));
+
+    // Exact boundary (15,256 == 5,000 + 10,000 + 256) is STILL idle
+    g0.raft.applied_index = 15_256;
+    g0.raft.commit_index = 15_256;
+    try testing.expect(!engine.hasPendingWorkLocked(g0));
+
+    // Crossing the threshold (15,257 > 15,256) triggers profitable compaction work
+    g0.raft.applied_index = 15_257;
+    g0.raft.commit_index = 15_257;
+    try testing.expect(engine.hasPendingWorkLocked(g0));
+
+    // Restore original indices before unlocking
+    g0.raft.log.hard_state.snapshot_index = orig_snap;
+    g0.raft.applied_index = orig_applied;
+    g0.raft.commit_index = orig_commit;
+    g0.mutex.unlock(io);
+
+    // G1: Verify retryable SchemaVersionLagging logging is throttled (at most once per second)
+    const doc = try model.buildCanonicalObject(alloc, &.{
+        .{ .key = "title", .value = .{ .string = "lagging" } },
+    });
+    defer doc.deinit(alloc);
+
+    g0.mutex.lockUncancelable(io);
+    engine_mutex.lockUncancelable(io);
+    const sub = try g0.raft.proposeCommand(.{ .mutate = .{
+        .env = .{
+            .client_id = "c1",
+            .mutation_id = "m-lag-throttle",
+            .op = .set,
+            .path = try model.Path.parse("/orgs/acme/posts/lag1"),
+            .payload = doc,
+        },
+        .min_schema_version = 1,
+    } });
+    engine_mutex.unlock(io);
+    try testing.expect(sub == .proposed);
+
+    _ = engine.stepGroupLocked(g0);
+    const first_log_ns = g0.last_schema_lag_log_ns;
+    try testing.expect(first_log_ns > 0);
+    try testing.expectEqual(@as(u32, 1), g0.consecutive_step_errors);
+
+    // Immediate second retry within <1s MUST keep first_log_ns unchanged (log suppressed!)
+    _ = engine.stepGroupLocked(g0);
+    try testing.expectEqual(first_log_ns, g0.last_schema_lag_log_ns);
+    try testing.expectEqual(@as(u32, 2), g0.consecutive_step_errors);
+
+    // Advance schema_version to 1 so the group cleanly applies and resets throttle state
+    engine_mutex.lockUncancelable(io);
+    try pe.putSchemaRule(.{
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .mode = .strict,
+        .fields = &.{.{ .name = "title", .field_type = .string, .required = true }},
+    });
+    engine_mutex.unlock(io);
+
+    _ = engine.stepGroupLocked(g0);
+    try testing.expectEqual(@as(u32, 0), g0.consecutive_step_errors);
+    try testing.expectEqual(@as(i64, 0), g0.last_schema_lag_log_ns);
+    g0.mutex.unlock(io);
 }

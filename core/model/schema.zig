@@ -388,6 +388,82 @@ pub fn decodeOwnedSchemaRule(allocator: Allocator, raw: []const u8) error{ Corru
     };
 }
 
+pub fn deinitOwnedSchemaRules(allocator: Allocator, rules: []OwnedSchemaRule) void {
+    for (rules) |r| r.deinit(allocator);
+    allocator.free(rules);
+}
+
+pub fn cloneOwnedSchemaRules(allocator: Allocator, rules: []const OwnedSchemaRule) Allocator.Error![]OwnedSchemaRule {
+    const out = try allocator.alloc(OwnedSchemaRule, rules.len);
+    var init_n: usize = 0;
+    errdefer {
+        for (out[0..init_n]) |r| r.deinit(allocator);
+        allocator.free(out);
+    }
+    for (rules, 0..) |*r, i| {
+        out[i] = try OwnedSchemaRule.fromRule(allocator, r.asRule());
+        init_n += 1;
+    }
+    return out;
+}
+
+pub fn encodeSchemaRuleSetAlloc(allocator: Allocator, rules: []const SchemaRule) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+
+    try buf.append(allocator, schema_rule_codec_version);
+    var len4: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len4, @intCast(rules.len), .little);
+    try buf.appendSlice(allocator, &len4);
+
+    for (rules) |rule| {
+        const enc = try encodeSchemaRuleAlloc(allocator, rule);
+        defer allocator.free(enc);
+        std.mem.writeInt(u32, &len4, @intCast(enc.len), .little);
+        try buf.appendSlice(allocator, &len4);
+        try buf.appendSlice(allocator, enc);
+    }
+
+    return buf.toOwnedSlice(allocator);
+}
+
+pub fn decodeOwnedSchemaRuleSet(allocator: Allocator, raw: []const u8) error{ CorruptCatalog, OutOfMemory }![]OwnedSchemaRule {
+    if (raw.len < 5) return error.CorruptCatalog;
+    if (raw[0] != schema_rule_codec_version) return error.CorruptCatalog;
+    const count = std.mem.readInt(u32, raw[1..5], .little);
+    var pos: usize = 5;
+    if (@as(u64, count) * 4 > raw.len - pos) return error.CorruptCatalog;
+
+    const out = try allocator.alloc(OwnedSchemaRule, count);
+    var init_n: usize = 0;
+    errdefer {
+        for (out[0..init_n]) |r| r.deinit(allocator);
+        allocator.free(out);
+    }
+
+    for (0..count) |i| {
+        if (pos + 4 > raw.len) return error.CorruptCatalog;
+        const rlen = std.mem.readInt(u32, raw[pos..][0..4], .little);
+        pos += 4;
+        if (pos + rlen > raw.len) return error.CorruptCatalog;
+        out[i] = try decodeOwnedSchemaRule(allocator, raw[pos .. pos + rlen]);
+        pos += rlen;
+        init_n += 1;
+    }
+
+    if (pos != raw.len) return error.CorruptCatalog;
+    return out;
+}
+
+pub fn validateSchemaRules(rules: []const OwnedSchemaRule, record_path: Path, payload: Value) SchemaValidationError!void {
+    for (rules) |*r| {
+        if (r.mode != .strict) continue;
+        if (BoundaryRegistry.matchPatternExact(r.match_pattern, record_path)) {
+            try r.asCollectionSchema().validateRecord(payload);
+        }
+    }
+}
+
 pub const SchemaRegistry = struct {
     allocator: Allocator,
     schemas: std.ArrayList(CollectionSchema),
@@ -474,15 +550,9 @@ pub const SchemaRegistry = struct {
         return null;
     }
 
-    pub fn validateWrite(self: *const SchemaRegistry, record_path: Path, payload: Value) SchemaValidationError!void {
+    pub fn validateStaticSchemasAndIndexes(self: *const SchemaRegistry, record_path: Path, payload: Value) SchemaValidationError!void {
         if (self.findSchema(record_path)) |schema| {
             try schema.validateRecord(payload);
-        }
-        for (self.rules.items) |*r| {
-            if (r.mode != .strict) continue;
-            if (BoundaryRegistry.matchPatternExact(r.match_pattern, record_path)) {
-                try r.asCollectionSchema().validateRecord(payload);
-            }
         }
 
         // Enforce bounded array indexing limits on matching array_contains indexes
@@ -495,6 +565,11 @@ pub const SchemaRegistry = struct {
             const elems = try extractBoundedArrayElements(self.allocator, field_val, idx.max_array_index_elements);
             self.allocator.free(elems);
         }
+    }
+
+    pub fn validateWrite(self: *const SchemaRegistry, record_path: Path, payload: Value) SchemaValidationError!void {
+        try validateSchemaRules(self.rules.items, record_path, payload);
+        try self.validateStaticSchemasAndIndexes(record_path, payload);
     }
 };
 

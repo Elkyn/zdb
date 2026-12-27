@@ -275,7 +275,10 @@ pub const GcManager = struct {
 
     /// Runs a single bounded physical reclamation sweep strictly bounded by the already-replicated
     /// `gc_floor_revision` in `0x05` (used by Raft replicas after `RaftCommand.advance_gc_floor`).
-    /// Never advances `gc_floor_revision` locally.
+    /// Never advances `gc_floor_revision` locally. Note: in Raft mode, `0x04` receipts with
+    /// `revision <= gc_floor` are already swept atomically inside `RaftNode.applyDecodedCommand(.advance_gc_floor)`
+    /// so all replicas have identical receipt state at the same log index; this sweep reclaims
+    /// journal entries, tombstones, dropped indexes, and any remaining standalone receipts.
     pub fn sweepUpToReplicatedFloor(
         self: *GcManager,
         partition_id: []const u8,
@@ -352,7 +355,7 @@ pub const GcManager = struct {
             }
         }
 
-        // 2. Sweep MutationReceipts (0x04) with receipt.revision < target_floor
+        // 2. Sweep MutationReceipts (0x04) with receipt.revision <= target_floor
         if (cursor.phase == .receipts) {
             if (remaining > 0) {
                 const r_res = try self.sweepReceipts(partition_id, target_floor, remaining, cursor, &wb);
@@ -664,7 +667,7 @@ pub const GcManager = struct {
             const rcpt = storage_codec.decodeReceiptValue(self.allocator, kv.value) catch continue;
             defer rcpt.deinit(self.allocator);
 
-            if (rcpt.revision < target_floor) {
+            if (rcpt.revision <= target_floor) {
                 try wb.delete(kv.key);
                 res.deleted += 1;
             }

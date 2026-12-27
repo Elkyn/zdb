@@ -70,6 +70,9 @@ pub const RaftConfig = struct {
     sync_writes: bool = true,
     auto_compact_threshold: u64 = 256,
     retain_log_entries: u64 = 10_000,
+    /// Safety ceiling on log entries retained after a pinned `cached_snapshot.index`
+    /// while a follower is actively downloading snapshot chunks (G5).
+    max_pinned_log_entries: u64 = 100_000,
     max_cached_results: usize = 1024,
     read_index_timeout_ns: i64 = 5 * std.time.ns_per_s,
 };
@@ -756,15 +759,7 @@ pub const RaftNode = struct {
         try self.applyCommitted();
 
         // 4. Optional automatic log compaction
-        if (self.config.auto_compact_threshold > 0 and
-            self.applied_index > self.log.snapshotIndex() + self.config.auto_compact_threshold and
-            self.applied_index > self.config.retain_log_entries)
-        {
-            const target = self.applied_index - self.config.retain_log_entries;
-            if (target > self.log.snapshotIndex()) {
-                try self.compactLog(target);
-            }
-        }
+        try self.maybeAutoCompactLog();
     }
 
     /// Forces graceful leader stepdown (for testing / maintenance).
@@ -845,15 +840,17 @@ pub const RaftNode = struct {
         }
         try self.validateCommand(cmd);
 
-        const eff_cmd = cmd;
-        // Multi-Raft leader fail-fast RLS precheck: reject unauthorized mutations/tx BEFORE
-        // appending to the Raft log using sequential staged evaluation. Never suppress RLS
-        // during apply — `applyDecodedCommand` always re-authorizes against the live committed
-        // state & current security_version so interacting tx ops and concurrent policy updates
-        // cannot bypass RLS.
+        var eff_cmd = cmd;
+        // Multi-Raft leader fail-fast RLS precheck & exact schema version stamping:
+        // reject unauthorized mutations/tx BEFORE appending to the Raft log using sequential
+        // staged evaluation, and stamp `min_schema_version` if unset so every replica validates
+        // against the exact same immutable schema snapshot. Never suppress RLS during apply.
         if (self.config.shard_group_count > 1) {
             switch (eff_cmd) {
-                .mutate => |m| {
+                .mutate => |*m| {
+                    if (m.min_schema_version == 0) {
+                        m.min_schema_version = self.pe.currentSchemaVersion();
+                    }
                     if (m.auth) |auth_ctx| {
                         const allowed = try self.pe.checkMutationRls(m.env, auth_ctx);
                         if (!allowed) return error.PermissionDenied;
@@ -1133,9 +1130,49 @@ pub const RaftNode = struct {
         } };
     }
 
-    /// Compacts the Raft log up to `target_index` (must be `<= applied_index`) and invalidates stale cached snapshot.
+    /// Returns the highest log index currently safe to compact up to (G5).
+    /// While any follower has active snapshot transfer progress (`peer_snap_progress.count() > 0`)
+    /// against `cached_snapshot`, compaction never advances past `cached_snapshot.?.index`
+    /// unless the uncompacted suffix exceeds `config.max_pinned_log_entries`.
+    pub fn maxCompactableIndex(self: *const RaftNode) u64 {
+        var cap = self.applied_index;
+        if (self.peer_snap_progress.count() > 0) {
+            if (self.cached_snapshot) |cs| {
+                const suffix = self.applied_index -| cs.index;
+                if (suffix <= self.config.max_pinned_log_entries) {
+                    cap = @min(cap, cs.index);
+                } else {
+                    cap = @min(cap, self.applied_index - self.config.max_pinned_log_entries);
+                }
+            }
+        }
+        return cap;
+    }
+
+    /// Returns the log index to auto-compact up to if profitable auto-compaction work is due,
+    /// or `null` if no compaction should run right now (respecting `retain_log_entries`,
+    /// `auto_compact_threshold`, and any active pinned snapshot transfer).
+    pub fn autoCompactTargetIndex(self: *const RaftNode) ?u64 {
+        if (self.config.auto_compact_threshold == 0) return null;
+        const snap_idx = self.log.snapshotIndex();
+        const threshold_idx = snap_idx +| self.config.retain_log_entries +| self.config.auto_compact_threshold;
+        if (self.applied_index <= threshold_idx) return null;
+        const raw_target = self.applied_index - self.config.retain_log_entries;
+        const capped_target = @min(raw_target, self.maxCompactableIndex());
+        if (capped_target <= snap_idx) return null;
+        return capped_target;
+    }
+
+    fn maybeAutoCompactLog(self: *RaftNode) anyerror!void {
+        if (self.autoCompactTargetIndex()) |target| {
+            try self.compactLog(target);
+        }
+    }
+
+    /// Compacts the Raft log up to `target_index` (clamped to `maxCompactableIndex()` so active
+    /// pinned snapshot transfers always retain their post-snapshot log suffix).
     pub fn compactLog(self: *RaftNode, target_index: u64) anyerror!void {
-        const idx = @min(target_index, self.applied_index);
+        const idx = @min(target_index, self.maxCompactableIndex());
         if (idx <= self.log.snapshotIndex()) return;
         const term = self.log.termAt(idx) orelse return;
         try self.log.compactUpTo(idx, term);
@@ -2224,12 +2261,16 @@ pub const RaftNode = struct {
     fn applyDecodedCommand(self: *RaftNode, cmd: RaftCommand, entry_idx: u64) anyerror!?MutateOutcome {
         switch (cmd) {
             .mutate => |m| {
-                // F6: Multi-Raft schema determinism guard — never apply against a lagging schema catalog.
-                if (m.min_schema_version > 0 and self.pe.currentSchemaVersion() < m.min_schema_version) {
-                    return error.SchemaVersionLagging;
+                // G1: Multi-Raft exact schema determinism — wait for Group 0 if lagging, and
+                // validate strictly against the immutable schema snapshot for exact `min_schema_version`.
+                const exact_ver: ?u64 = if (m.min_schema_version > 0) m.min_schema_version else null;
+                if (exact_ver) |v| {
+                    if (self.pe.currentSchemaVersion() < v) {
+                        return error.SchemaVersionLagging;
+                    }
                 }
                 // Always authorize against live sequential staged state & current security_version.
-                const outcome = try self.pe.mutate(m.env, m.auth);
+                const outcome = try self.pe.mutateWithSchemaVersion(m.env, m.auth, exact_ver);
                 self.applied_index = entry_idx;
                 try self.log.setAppliedIndex(entry_idx);
                 return outcome;
@@ -2538,6 +2579,7 @@ pub const RaftNode = struct {
                 defer wb.deinit();
                 try PartitionEngine.stageSchemaRule(self.allocator, &wb, rule);
                 try PartitionEngine.stageSchemaVersion(self.allocator, &wb, next_ver);
+                try self.pe.stageSchemaHistoryForPut(&wb, next_ver, rule);
                 const next_hs = try self.log.stageAppliedIndexUpdate(&wb, entry_idx);
                 _ = try self.pe.lsm.applyWriteBatch(&wb, self.config.sync_writes);
                 self.log.commitStagedHardState(next_hs);
@@ -2545,6 +2587,7 @@ pub const RaftNode = struct {
 
                 try self.pe.applySchemaRuleInMemory(rule);
                 self.pe.setSchemaVersionInMemory(next_ver);
+                try self.pe.recordSchemaSnapshotInMemory(next_ver);
                 return null;
             },
             .delete_schema => |ds| {
@@ -2554,13 +2597,15 @@ pub const RaftNode = struct {
                 defer wb.deinit();
                 try PartitionEngine.stageDeleteSchemaRule(self.allocator, &wb, ds.collection_pattern);
                 try PartitionEngine.stageSchemaVersion(self.allocator, &wb, next_ver);
+                try self.pe.stageSchemaHistoryForDelete(&wb, next_ver, ds.collection_pattern);
                 const next_hs = try self.log.stageAppliedIndexUpdate(&wb, entry_idx);
                 _ = try self.pe.lsm.applyWriteBatch(&wb, self.config.sync_writes);
                 self.log.commitStagedHardState(next_hs);
                 self.applied_index = entry_idx;
 
-                self.pe.setSchemaVersionInMemory(next_ver);
                 _ = self.pe.removeSchemaRuleInMemory(ds.collection_pattern);
+                self.pe.setSchemaVersionInMemory(next_ver);
+                try self.pe.recordSchemaSnapshotInMemory(next_ver);
                 return null;
             },
             .advance_gc_floor => |ag| {
@@ -2573,6 +2618,16 @@ pub const RaftNode = struct {
                 defer wb.deinit();
                 if (eff_floor > cur_floor) {
                     try partition.ChangeJournal.writeGcFloorToBatch(self.allocator, &wb, ag.partition_id, eff_floor);
+                    // G2: Deterministically sweep all expired 0x04 receipts (revision <= eff_floor)
+                    // in the SAME atomic WriteBatch as gc_floor + applied_index so every replica
+                    // has identical 0x04 state at the exact same Raft log index.
+                    _ = try partition.Receipts.stageSweepUpToFloor(
+                        self.allocator,
+                        self.pe.lsm,
+                        &wb,
+                        ag.partition_id,
+                        eff_floor,
+                    );
                 }
                 const next_hs = try self.log.stageAppliedIndexUpdate(&wb, entry_idx);
                 _ = try self.pe.lsm.applyWriteBatch(&wb, self.config.sync_writes);
@@ -4488,4 +4543,555 @@ test "Wave 5 F4/F6/F7-core: RaftNode pre-open recovery, min_schema_version guard
     try node.step();
     try testing.expectEqual(IndexState.ready, pe.index_mgr.getIndex(11).?.state);
     try testing.expectEqual(bf_before + 1, pe.backfill_index_calls);
+}
+
+test "Wave 6 G1: Multi-Raft exact schema versioning keeps Replica A (v5) and Replica B (v6) 100% identical" {
+    const testing = std.testing;
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var rng_a = io_mod.Rng.init(6101);
+    var rng_b = io_mod.Rng.init(6102);
+    var sim_net_a = io_mod.SimNetworkIO.init(testing.allocator, &clock, &rng_a, .{});
+    defer sim_net_a.deinit();
+    var sim_net_b = io_mod.SimNetworkIO.init(testing.allocator, &clock, &rng_b, .{});
+    defer sim_net_b.deinit();
+
+    const Replica = struct {
+        sim_io: io_mod.SimStorageIO,
+        lsm: storage.LsmEngine,
+        boundaries: model.BoundaryRegistry,
+        schemas: model.SchemaRegistry,
+        rls: RlsEngine,
+        pe: PartitionEngine,
+        raft: RaftNode,
+
+        fn initReplica(alloc: Allocator, rng: *io_mod.Rng, clk: Clock, net: io_mod.NetworkIO, dir: []const u8) !*@This() {
+            const self = try alloc.create(@This());
+            errdefer alloc.destroy(self);
+            self.sim_io = io_mod.SimStorageIO.init(alloc, rng, .{});
+            errdefer self.sim_io.deinit();
+            self.lsm = try storage.LsmEngine.open(alloc, self.sim_io.storageIO(), clk, dir, .{});
+            errdefer self.lsm.close();
+            self.boundaries = try model.BoundaryRegistry.initDefault(alloc, 8);
+            errdefer self.boundaries.deinit();
+            self.schemas = model.SchemaRegistry.init(alloc);
+            errdefer self.schemas.deinit();
+            self.rls = RlsEngine.init(alloc);
+            errdefer self.rls.deinit();
+            self.pe = try PartitionEngine.init(alloc, &self.lsm, &self.boundaries, &self.schemas, &self.rls, null, null, .{}, clk);
+            errdefer self.pe.deinit();
+            try self.pe.attachSchemaRegistry(&self.schemas);
+            const single = [_]NodeId{1};
+            self.raft = try RaftNode.init(
+                alloc,
+                1,
+                &single,
+                .{ .group_id = "__raft_g1__", .shard_group_index = 1, .shard_group_count = 2, .auto_compact_threshold = 0 },
+                clk,
+                rng,
+                net,
+                &self.pe,
+                &self.rls,
+                null,
+                null,
+                null,
+            );
+            return self;
+        }
+
+        fn deinitReplica(self: *@This(), alloc: Allocator) void {
+            self.raft.deinit();
+            self.pe.deinit();
+            self.rls.deinit();
+            self.schemas.deinit();
+            self.boundaries.deinit();
+            self.lsm.close();
+            self.sim_io.deinit();
+            alloc.destroy(self);
+        }
+    };
+
+    const rep_a = try Replica.initReplica(testing.allocator, &rng_a, clock.clock(), sim_net_a.networkIO(), "g1_rep_a");
+    defer rep_a.deinitReplica(testing.allocator);
+    const rep_b = try Replica.initReplica(testing.allocator, &rng_b, clock.clock(), sim_net_b.networkIO(), "g1_rep_b");
+    defer rep_b.deinitReplica(testing.allocator);
+
+    clock.advanceMs(500);
+    try rep_a.raft.step();
+    try rep_b.raft.step();
+    try testing.expect(rep_a.raft.isLeader() and rep_b.raft.isLeader());
+
+    // Advance BOTH Replica A and Replica B through schema versions v1..v5.
+    // At v5, `/orgs/$orgId/posts/$postId` requires only `title: string`.
+    const v5_rule = model.schema.SchemaRule{
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .mode = .strict,
+        .fields = &.{
+            .{ .name = "title", .field_type = .string, .required = true },
+        },
+    };
+    for (0..5) |_| {
+        try rep_a.pe.putSchemaRule(v5_rule);
+        try rep_b.pe.putSchemaRule(v5_rule);
+    }
+    try testing.expectEqual(@as(u64, 5), rep_a.pe.currentSchemaVersion());
+    try testing.expectEqual(@as(u64, 5), rep_b.pe.currentSchemaVersion());
+
+    // Advance ONLY Replica B to v6 (simulating Group 0 applying a stricter rule on Replica B
+    // while Replica A is still at v5). v6 adds required field `author: string`!
+    const v6_rule = model.schema.SchemaRule{
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .mode = .strict,
+        .fields = &.{
+            .{ .name = "title", .field_type = .string, .required = true },
+            .{ .name = "author", .field_type = .string, .required = true },
+        },
+    };
+    try rep_b.pe.putSchemaRule(v6_rule);
+    try testing.expectEqual(@as(u64, 6), rep_b.pe.currentSchemaVersion());
+
+    // Reload persisted schemas & history on Replica B to verify 0x05 `schema_hist:<ver>` persistence!
+    try rep_b.pe.loadPersistedSchemas();
+    try testing.expectEqual(@as(u64, 6), rep_b.pe.currentSchemaVersion());
+
+    // Build a mutation valid under v5 (`{"title": "hello"}`) but INVALID under v6 (missing `author`).
+    const doc_v5 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "title", .value = .{ .string = "hello" } },
+    });
+    defer doc_v5.deinit(testing.allocator);
+
+    const cmd_v5 = RaftCommand{ .mutate = .{
+        .env = .{
+            .client_id = "c1",
+            .mutation_id = "m-v5-exact",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p1"),
+            .payload = doc_v5,
+        },
+        .min_schema_version = 5,
+    } };
+
+    const prop_a = try rep_a.raft.proposeCommand(cmd_v5);
+    const prop_b = try rep_b.raft.proposeCommand(cmd_v5);
+    try testing.expect(prop_a == .proposed and prop_b == .proposed);
+
+    try rep_a.raft.step();
+    try rep_b.raft.step();
+
+    // BOTH Replica A (at v5) and Replica B (already at v6!) MUST accept the v5-stamped mutation identically!
+    const poll_a = rep_a.raft.pollProposal(prop_a.proposed.index, prop_a.proposed.term);
+    defer poll_a.deinit(testing.allocator);
+    const poll_b = rep_b.raft.pollProposal(prop_b.proposed.index, prop_b.proposed.term);
+    defer poll_b.deinit(testing.allocator);
+
+    try testing.expect(poll_a == .committed and poll_a.committed == .ok);
+    try testing.expect(poll_b == .committed and poll_b.committed == .ok);
+    try testing.expectEqual(poll_a.committed.ok.revision, poll_b.committed.ok.revision);
+    try testing.expectEqual(poll_a.committed.ok.generation, poll_b.committed.ok.generation);
+
+    const val_a = try rep_a.pe.get(try Path.parse("/orgs/acme/posts/p1/title"), null, null);
+    defer val_a.deinit(testing.allocator);
+    const val_b = try rep_b.pe.get(try Path.parse("/orgs/acme/posts/p1/title"), null, null);
+    defer val_b.deinit(testing.allocator);
+    try testing.expectEqualStrings("hello", val_a.string);
+    try testing.expectEqualStrings("hello", val_b.string);
+
+    // Now propose the same payload stamped with v6:
+    // - Replica B (at v6) immediately rejects with .schema_validation_failed
+    // - Replica A (at v5) returns SchemaVersionLagging until Group 0 catches up to v6, then rejects identically!
+    const cmd_v6 = RaftCommand{ .mutate = .{
+        .env = .{
+            .client_id = "c1",
+            .mutation_id = "m-v6-strict",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p2"),
+            .payload = doc_v5,
+        },
+        .min_schema_version = 6,
+    } };
+    const prop_a6 = try rep_a.raft.proposeCommand(cmd_v6);
+    const prop_b6 = try rep_b.raft.proposeCommand(cmd_v6);
+
+    try rep_b.raft.step();
+    try testing.expectError(error.SchemaVersionLagging, rep_a.raft.step());
+
+    // Group 0 catches up on Replica A to v6 -> now both replicas reject identically!
+    try rep_a.pe.putSchemaRule(v6_rule);
+    try rep_a.raft.step();
+
+    const poll_a6 = rep_a.raft.pollProposal(prop_a6.proposed.index, prop_a6.proposed.term);
+    defer poll_a6.deinit(testing.allocator);
+    const poll_b6 = rep_b.raft.pollProposal(prop_b6.proposed.index, prop_b6.proposed.term);
+    defer poll_b6.deinit(testing.allocator);
+    try testing.expect(poll_a6 == .committed and poll_a6.committed == .err and poll_a6.committed.err == .schema_validation_failed);
+    try testing.expect(poll_b6 == .committed and poll_b6.committed == .err and poll_b6.committed.err == .schema_validation_failed);
+}
+
+test "Wave 6 G2: Two-replica advance_gc_floor deterministically sweeps receipts and yields 100% identical base_revision==0 retry outcome" {
+    const testing = std.testing;
+
+    var rng = Rng.init(6202);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_net = io_mod.SimNetworkIO.init(testing.allocator, &clock, &rng, .{
+        .min_latency_ns = 1_000_000,
+        .max_latency_ns = 2_000_000,
+    });
+    defer sim_net.deinit();
+
+    const NodeIds = [_]NodeId{ 1, 2, 3 };
+    const NodeCtx = struct {
+        sim_io: io_mod.SimStorageIO,
+        lsm: storage.LsmEngine,
+        boundaries: model.BoundaryRegistry,
+        schemas: model.SchemaRegistry,
+        rls: RlsEngine,
+        pe: PartitionEngine,
+        raft: RaftNode,
+        node_rng: Rng,
+
+        fn initNode(alloc: Allocator, nid: NodeId, clk: Clock, net: io_mod.NetworkIO) !*@This() {
+            const self = try alloc.create(@This());
+            errdefer alloc.destroy(self);
+            self.node_rng = Rng.init(6200 + nid);
+            self.sim_io = io_mod.SimStorageIO.init(alloc, &self.node_rng, .{});
+            errdefer self.sim_io.deinit();
+            self.lsm = try storage.LsmEngine.open(alloc, self.sim_io.storageIO(), clk, "g2_node", .{});
+            errdefer self.lsm.close();
+            self.boundaries = try model.BoundaryRegistry.initDefault(alloc, 8);
+            errdefer self.boundaries.deinit();
+            self.schemas = model.SchemaRegistry.init(alloc);
+            errdefer self.schemas.deinit();
+            self.rls = RlsEngine.init(alloc);
+            errdefer self.rls.deinit();
+            self.pe = try PartitionEngine.init(alloc, &self.lsm, &self.boundaries, &self.schemas, &self.rls, null, null, .{}, clk);
+            errdefer self.pe.deinit();
+            self.raft = try RaftNode.init(
+                alloc,
+                nid,
+                &NodeIds,
+                .{ .auto_compact_threshold = 0 },
+                clk,
+                &self.node_rng,
+                net,
+                &self.pe,
+                &self.rls,
+                null,
+                null,
+                null,
+            );
+            return self;
+        }
+
+        fn deinitNode(self: *@This(), alloc: Allocator) void {
+            self.raft.deinit();
+            self.pe.deinit();
+            self.rls.deinit();
+            self.schemas.deinit();
+            self.boundaries.deinit();
+            self.lsm.close();
+            self.sim_io.deinit();
+            alloc.destroy(self);
+        }
+    };
+
+    var n1 = try NodeCtx.initNode(testing.allocator, 1, clock.clock(), sim_net.networkIO());
+    defer n1.deinitNode(testing.allocator);
+    var n2 = try NodeCtx.initNode(testing.allocator, 2, clock.clock(), sim_net.networkIO());
+    defer n2.deinitNode(testing.allocator);
+    var n3 = try NodeCtx.initNode(testing.allocator, 3, clock.clock(), sim_net.networkIO());
+    defer n3.deinitNode(testing.allocator);
+    const nodes = [_]*NodeCtx{ n1, n2, n3 };
+
+    // Elect leader
+    var leader_idx: ?usize = null;
+    for (0..150) |_| {
+        clock.advanceMs(5);
+        for (nodes, 0..) |n, idx| {
+            try n.raft.step();
+            if (n.raft.isLeader()) leader_idx = idx;
+        }
+        if (leader_idx != null) break;
+    }
+    const li = leader_idx.?;
+    const follower_idx: usize = (li + 1) % 3;
+    const rep_a = nodes[li];
+    const rep_b = nodes[follower_idx];
+
+    // 1. Commit m_exp (rev=1) and m_live (rev=2) on all replicas
+    const doc1 = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "v", .value = .{ .int64 = 1 } }});
+    defer doc1.deinit(testing.allocator);
+    const doc2 = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "v", .value = .{ .int64 = 2 } }});
+    defer doc2.deinit(testing.allocator);
+
+    _ = try rep_a.raft.proposeMutation(.{
+        .client_id = "c1",
+        .mutation_id = "m_exp",
+        .base_revision = 0,
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p1"),
+        .payload = doc1,
+    }, null);
+    _ = try rep_a.raft.proposeMutation(.{
+        .client_id = "c1",
+        .mutation_id = "m_live",
+        .base_revision = 0,
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p1"),
+        .payload = doc2,
+    }, null);
+    for (0..40) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+    }
+    for (nodes) |n| {
+        try testing.expectEqual(@as(u64, 2), try n.pe.currentRevision("acme", null));
+    }
+
+    // 2. Replicate advance_gc_floor("acme", 1) -> MUST atomically sweep m_exp receipt on ALL replicas!
+    _ = try rep_a.raft.proposeCommand(.{ .advance_gc_floor = .{
+        .partition_id = "acme",
+        .new_gc_floor = 1,
+    } });
+    for (0..40) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+    }
+
+    for (nodes) |n| {
+        try testing.expectEqual(@as(u64, 1), try n.pe.gcFloorRevision("acme", null));
+        // Expired receipt (rev=1 <= floor=1) MUST already be physically swept on EVERY replica!
+        try testing.expect((try partition.Receipts.lookup(testing.allocator, &n.lsm, "acme", "c1", "m_exp", null)) == null);
+        // Live receipt (rev=2 > floor=1) MUST still be present on EVERY replica!
+        const live_r = (try partition.Receipts.lookup(testing.allocator, &n.lsm, "acme", "c1", "m_live", null)).?;
+        defer live_r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u64, 2), live_r.revision);
+    }
+
+    // 3. Run local GcManager ONLY on Replica A (NOT on Replica B!) to simulate asymmetric physical GC timing.
+    var gc_a = partition.GcManager.init(testing.allocator, &rep_a.pe, .{ .retain_revisions = 1, .max_keys_per_sweep = 64 });
+    defer gc_a.deinit();
+    _ = try gc_a.sweepUpToReplicatedFloor("acme");
+
+    // 4. Re-propose expired mutation_id="m_exp" with base_revision == 0 -> BOTH Replica A and Replica B
+    // MUST apply identically with 100% identical receipt status, revision, generation, and final record state!
+    const doc_retry = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "v", .value = .{ .int64 = 99 } }});
+    defer doc_retry.deinit(testing.allocator);
+    const retry_prop = try rep_a.raft.proposeMutation(.{
+        .client_id = "c1",
+        .mutation_id = "m_exp",
+        .base_revision = 0,
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p1"),
+        .payload = doc_retry,
+    }, null);
+    try testing.expect(retry_prop == .proposed);
+    for (0..40) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+    }
+
+    const r_a = (try partition.Receipts.lookup(testing.allocator, &rep_a.lsm, "acme", "c1", "m_exp", null)).?;
+    defer r_a.deinit(testing.allocator);
+    const r_b = (try partition.Receipts.lookup(testing.allocator, &rep_b.lsm, "acme", "c1", "m_exp", null)).?;
+    defer r_b.deinit(testing.allocator);
+    try testing.expectEqual(r_a.status, r_b.status);
+    try testing.expectEqual(r_a.revision, r_b.revision);
+    try testing.expectEqual(@as(u64, 3), r_a.revision);
+    try testing.expectEqual(r_a.generation, r_b.generation);
+
+    const val_a = try rep_a.pe.get(try Path.parse("/orgs/acme/posts/p1/v"), null, null);
+    defer val_a.deinit(testing.allocator);
+    const val_b = try rep_b.pe.get(try Path.parse("/orgs/acme/posts/p1/v"), null, null);
+    defer val_b.deinit(testing.allocator);
+    try testing.expectEqual(@as(i64, 99), val_a.int64);
+    try testing.expectEqual(val_a.int64, val_b.int64);
+    try testing.expectEqual(try rep_a.pe.currentRevision("acme", null), try rep_b.pe.currentRevision("acme", null));
+}
+
+test "Wave 6 G5: compactLog protects pinned snapshot suffix during active transfer and avoids cycling into a second snapshot" {
+    const testing = std.testing;
+
+    var rng = Rng.init(6505);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_net = io_mod.SimNetworkIO.init(testing.allocator, &clock, &rng, .{
+        .min_latency_ns = 2_000_000,
+        .max_latency_ns = 3_000_000,
+    });
+    defer sim_net.deinit();
+
+    const NodeIds = [_]NodeId{ 1, 2, 3 };
+    const NodeCtx = struct {
+        sim_io: io_mod.SimStorageIO,
+        lsm: storage.LsmEngine,
+        boundaries: model.BoundaryRegistry,
+        schemas: model.SchemaRegistry,
+        rls: RlsEngine,
+        pe: PartitionEngine,
+        raft: RaftNode,
+        node_rng: Rng,
+
+        fn initNode(alloc: Allocator, nid: NodeId, clk: Clock, net: io_mod.NetworkIO) !*@This() {
+            const self = try alloc.create(@This());
+            errdefer alloc.destroy(self);
+            self.node_rng = Rng.init(6500 + nid);
+            self.sim_io = io_mod.SimStorageIO.init(alloc, &self.node_rng, .{});
+            errdefer self.sim_io.deinit();
+            self.lsm = try storage.LsmEngine.open(alloc, self.sim_io.storageIO(), clk, "g5_node", .{});
+            errdefer self.lsm.close();
+            self.boundaries = try model.BoundaryRegistry.initDefault(alloc, 8);
+            errdefer self.boundaries.deinit();
+            self.schemas = model.SchemaRegistry.init(alloc);
+            errdefer self.schemas.deinit();
+            self.rls = RlsEngine.init(alloc);
+            errdefer self.rls.deinit();
+            self.pe = try PartitionEngine.init(alloc, &self.lsm, &self.boundaries, &self.schemas, &self.rls, null, null, .{}, clk);
+            errdefer self.pe.deinit();
+            self.raft = try RaftNode.init(
+                alloc,
+                nid,
+                &NodeIds,
+                .{
+                    .auto_compact_threshold = 4,
+                    .retain_log_entries = 10,
+                    .snapshot_chunk_bytes = 1024,
+                },
+                clk,
+                &self.node_rng,
+                net,
+                &self.pe,
+                &self.rls,
+                null,
+                null,
+                null,
+            );
+            return self;
+        }
+
+        fn deinitNode(self: *@This(), alloc: Allocator) void {
+            self.raft.deinit();
+            self.pe.deinit();
+            self.rls.deinit();
+            self.schemas.deinit();
+            self.boundaries.deinit();
+            self.lsm.close();
+            self.sim_io.deinit();
+            alloc.destroy(self);
+        }
+    };
+
+    var n1 = try NodeCtx.initNode(testing.allocator, 1, clock.clock(), sim_net.networkIO());
+    defer n1.deinitNode(testing.allocator);
+    var n2 = try NodeCtx.initNode(testing.allocator, 2, clock.clock(), sim_net.networkIO());
+    defer n2.deinitNode(testing.allocator);
+    var n3 = try NodeCtx.initNode(testing.allocator, 3, clock.clock(), sim_net.networkIO());
+    defer n3.deinitNode(testing.allocator);
+    const nodes = [_]*NodeCtx{ n1, n2, n3 };
+
+    var leader_idx: ?usize = null;
+    for (0..150) |_| {
+        clock.advanceMs(5);
+        for (nodes, 0..) |n, idx| {
+            try n.raft.step();
+            if (n.raft.isLeader()) leader_idx = idx;
+        }
+        if (leader_idx != null) break;
+    }
+    const li = leader_idx.?;
+    const lag_idx: usize = (li + 1) % 3;
+    const lag_id = nodes[lag_idx].raft.node_id;
+
+    // Partition lagging follower, write 20 sizable records so snapshot spans multiple chunks, then compact!
+    try sim_net.isolateNode(lag_id, &NodeIds, true);
+    var big_text: [300]u8 = @splat('G');
+    for (0..20) |i| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/s{d:0>2}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "seed-{d}", .{i});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "body", .value = .{ .string = &big_text } },
+            .{ .key = "seq", .value = .{ .int64 = @intCast(i) } },
+        });
+        defer doc.deinit(testing.allocator);
+        _ = try nodes[li].raft.proposeMutation(.{
+            .client_id = "c1",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, null);
+        for (0..6) |_| {
+            clock.advanceMs(5);
+            for (nodes) |n| try n.raft.step();
+        }
+    }
+    try nodes[li].raft.compactLog(nodes[li].raft.applied_index);
+
+    // Heal lagging follower and step until leader has an active pinned snapshot transfer in flight
+    sim_net.healAll();
+    var transfer_started = false;
+    for (0..40) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+        if (nodes[li].raft.peer_snap_progress.count() > 0 and nodes[li].raft.cached_snapshot != null) {
+            transfer_started = true;
+            break;
+        }
+    }
+    try testing.expect(transfer_started);
+    const pinned_snap_idx = nodes[li].raft.cached_snapshot.?.index;
+
+    // Keep committing 20 more writes while snapshot transfer is paused (partition lag_id briefly?
+    // No, just propose 20 writes and step leader + healthy follower while lag_id receives chunks slowly)
+    for (0..20) |j| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d:0>2}", .{j});
+        const mstr = try std.fmt.bufPrint(&mbuf, "post-{d}", .{j});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "seq", .value = .{ .int64 = @intCast(100 + j) } },
+        });
+        defer doc.deinit(testing.allocator);
+        _ = try nodes[li].raft.proposeMutation(.{
+            .client_id = "c1",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, null);
+        // Step leader and the non-lagging follower only so snapshot transfer stays in-flight
+        for (0..4) |_| {
+            clock.advanceMs(3);
+            for (nodes, 0..) |n, idx| {
+                if (idx != lag_idx) try n.raft.step();
+            }
+        }
+    }
+
+    try testing.expect(nodes[li].raft.peer_snap_progress.count() > 0);
+    try testing.expect(nodes[li].raft.applied_index >= pinned_snap_idx + 20);
+
+    // Explicit compactLog AND autoCompactTargetIndex MUST refuse to compact past pinned_snap_idx!
+    try nodes[li].raft.compactLog(nodes[li].raft.applied_index);
+    try testing.expect(nodes[li].raft.log.snapshotIndex() <= pinned_snap_idx);
+    try testing.expect(nodes[li].raft.log.getEntry(pinned_snap_idx + 1) != null);
+    try testing.expect(nodes[li].raft.autoCompactTargetIndex() == null);
+
+    // Now let all nodes (including lagging follower) step to completion!
+    for (0..120) |_| {
+        clock.advanceMs(10);
+        for (nodes) |n| try n.raft.step();
+    }
+
+    // Follower MUST catch up completely in a SINGLE snapshot install (never cycling into a 2nd snapshot!)
+    try testing.expectEqual(@as(u64, 1), nodes[lag_idx].raft.snapshots_installed);
+    try testing.expectEqual(nodes[li].raft.applied_index, nodes[lag_idx].raft.applied_index);
+    try testing.expectEqual(@as(usize, 0), nodes[li].raft.peer_snap_progress.count());
+
+    const post_v = try nodes[lag_idx].pe.get(try Path.parse("/orgs/acme/posts/p19/seq"), null, null);
+    defer post_v.deinit(testing.allocator);
+    try testing.expectEqual(@as(i64, 119), post_v.int64);
+
+    // Once transfer is done, compactLog advances cleanly to applied_index!
+    try nodes[li].raft.compactLog(nodes[li].raft.applied_index);
+    try testing.expectEqual(nodes[li].raft.applied_index, nodes[li].raft.log.snapshotIndex());
 }

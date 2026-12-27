@@ -326,7 +326,10 @@ data class ChangeEvent(
     val changedFields: List<String>,
     val beforeIndexedFields: ZdbValue,
     val afterOrDelta: ZdbValue
-)
+) {
+    val ordinalUnsigned: Long
+        get() = ordinal.toLong() and 0xFFFFFFFFL
+}
 
 data class SyncPullResp(
     val databaseEpoch: Long,

@@ -87,6 +87,9 @@ pub const PartitionEngine = struct {
     pub const schema_catalog_partition_id = index_mod.IndexManager.catalog_partition_id;
     pub const schema_meta_prefix: []const u8 = "schema:";
     pub const schema_meta_end: []const u8 = "schema;";
+    pub const schema_hist_meta_prefix: []const u8 = "schema_hist:";
+    pub const schema_hist_meta_end: []const u8 = "schema_hist;";
+    pub const max_schema_history_versions: usize = 64;
     pub const schema_version_meta_key: []const u8 = "schema_version";
     pub const rev_ts_meta_prefix: []const u8 = "rev_ts:";
     pub const rev_ts_meta_end: []const u8 = "rev_ts;";
@@ -98,6 +101,7 @@ pub const PartitionEngine = struct {
     schemas_mut: ?*SchemaRegistry = null,
     owned_schemas: SchemaRegistry,
     schema_version: u64 = 0,
+    schema_history: std.AutoHashMapUnmanaged(u64, []model.schema.OwnedSchemaRule) = .empty,
     index_mgr: IndexManager,
     rls: *const RlsEngine,
     membership: ?MembershipLookup = null,
@@ -143,6 +147,15 @@ pub const PartitionEngine = struct {
         try loadPersistedSchemasFromLsm(allocator, lsm, &owned_schemas, null);
         const schema_ver = try readSchemaVersionFromLsm(allocator, lsm, null);
 
+        var schema_history: std.AutoHashMapUnmanaged(u64, []model.schema.OwnedSchemaRule) = .empty;
+        errdefer clearSchemaHistoryMap(allocator, &schema_history);
+        try loadPersistedSchemaHistoryFromLsm(allocator, lsm, &schema_history, null);
+        if (schema_ver > 0 and !schema_history.contains(schema_ver)) {
+            const seeded = try model.schema.cloneOwnedSchemaRules(allocator, owned_schemas.rules.items);
+            errdefer model.schema.deinitOwnedSchemaRules(allocator, seeded);
+            try schema_history.put(allocator, schema_ver, seeded);
+        }
+
         var pe = PartitionEngine{
             .allocator = allocator,
             .lsm = lsm,
@@ -150,6 +163,7 @@ pub const PartitionEngine = struct {
             .schemas = schemas,
             .owned_schemas = owned_schemas,
             .schema_version = schema_ver,
+            .schema_history = schema_history,
             .index_mgr = idx_mgr,
             .rls = rls,
             .membership = membership,
@@ -171,6 +185,7 @@ pub const PartitionEngine = struct {
             self.owned_fulltext = null;
         }
         self.listeners.deinit(self.allocator);
+        clearSchemaHistoryMap(self.allocator, &self.schema_history);
         self.owned_schemas.deinit();
         self.index_mgr.deinit();
     }
@@ -358,7 +373,8 @@ pub const PartitionEngine = struct {
     }
 
     /// Persists a schema rule to `0x05 | "__catalog__" | "schema:<collection_pattern>"`
-    /// and updates the live schema registry and monotonic `schema_version` atomically.
+    /// and updates the live schema registry, immutable versioned schema history, and
+    /// monotonic `schema_version` atomically.
     pub fn putSchemaRule(self: *PartitionEngine, rule: model.schema.SchemaRule) anyerror!void {
         if (rule.collection_pattern.len == 0) return error.InvalidPattern;
         const next_ver = self.schema_version + 1;
@@ -366,13 +382,16 @@ pub const PartitionEngine = struct {
         defer wb.deinit();
         try stageSchemaRule(self.allocator, &wb, rule);
         try stageSchemaVersion(self.allocator, &wb, next_ver);
+        try self.stageSchemaHistoryForPut(&wb, next_ver, rule);
         _ = try self.lsm.applyWriteBatch(&wb, self.sync_wal);
         try self.applySchemaRuleInMemory(rule);
         self.schema_version = next_ver;
+        try self.recordSchemaSnapshotInMemory(next_ver);
     }
 
     /// Deletes a schema rule from `0x05 | "__catalog__" | "schema:<collection_pattern>"`
-    /// and removes it from the live schema registry while advancing `schema_version`.
+    /// and removes it from the live schema registry while recording the new versioned
+    /// schema snapshot and advancing `schema_version`.
     pub fn deleteSchemaRule(self: *PartitionEngine, collection_pattern: []const u8) anyerror!bool {
         if (collection_pattern.len == 0) return false;
         const next_ver = self.schema_version + 1;
@@ -380,16 +399,166 @@ pub const PartitionEngine = struct {
         defer wb.deinit();
         try stageDeleteSchemaRule(self.allocator, &wb, collection_pattern);
         try stageSchemaVersion(self.allocator, &wb, next_ver);
+        try self.stageSchemaHistoryForDelete(&wb, next_ver, collection_pattern);
         _ = try self.lsm.applyWriteBatch(&wb, self.sync_wal);
+        const removed = self.removeSchemaRuleInMemory(collection_pattern);
         self.schema_version = next_ver;
-        return self.removeSchemaRuleInMemory(collection_pattern);
+        try self.recordSchemaSnapshotInMemory(next_ver);
+        return removed;
     }
 
-    /// Reloads all persisted schema rules and `schema_version` from `0x05 | "__catalog__"`.
+    pub fn encodeSchemaHistoryMetaKey(allocator: Allocator, ver: u64) Allocator.Error![]u8 {
+        var meta_name: [schema_hist_meta_prefix.len + 8]u8 = undefined;
+        @memcpy(meta_name[0..schema_hist_meta_prefix.len], schema_hist_meta_prefix);
+        std.mem.writeInt(u64, meta_name[schema_hist_meta_prefix.len..][0..8], ver, .big);
+        return storage_codec.encodeMetaKey(allocator, schema_catalog_partition_id, &meta_name);
+    }
+
+    pub fn stageSchemaHistoryForPut(
+        self: *const PartitionEngine,
+        wb: *WriteBatch,
+        new_ver: u64,
+        rule: model.schema.SchemaRule,
+    ) Allocator.Error!void {
+        var rules_list: std.ArrayList(model.schema.SchemaRule) = .empty;
+        defer rules_list.deinit(self.allocator);
+        var replaced = false;
+        for (self.owned_schemas.rules.items) |*existing| {
+            if (std.mem.eql(u8, existing.collection_pattern, rule.collection_pattern)) {
+                try rules_list.append(self.allocator, rule);
+                replaced = true;
+            } else {
+                try rules_list.append(self.allocator, existing.asRule());
+            }
+        }
+        if (!replaced) {
+            try rules_list.append(self.allocator, rule);
+        }
+        try self.stageSchemaHistorySnapshotAndPrune(wb, new_ver, rules_list.items);
+    }
+
+    pub fn stageSchemaHistoryForDelete(
+        self: *const PartitionEngine,
+        wb: *WriteBatch,
+        new_ver: u64,
+        collection_pattern: []const u8,
+    ) Allocator.Error!void {
+        var rules_list: std.ArrayList(model.schema.SchemaRule) = .empty;
+        defer rules_list.deinit(self.allocator);
+        for (self.owned_schemas.rules.items) |*existing| {
+            if (!std.mem.eql(u8, existing.collection_pattern, collection_pattern)) {
+                try rules_list.append(self.allocator, existing.asRule());
+            }
+        }
+        try self.stageSchemaHistorySnapshotAndPrune(wb, new_ver, rules_list.items);
+    }
+
+    fn stageSchemaHistorySnapshotAndPrune(
+        self: *const PartitionEngine,
+        wb: *WriteBatch,
+        new_ver: u64,
+        rules: []const model.schema.SchemaRule,
+    ) Allocator.Error!void {
+        const key = try encodeSchemaHistoryMetaKey(self.allocator, new_ver);
+        defer self.allocator.free(key);
+        const val = try model.schema.encodeSchemaRuleSetAlloc(self.allocator, rules);
+        defer self.allocator.free(val);
+        try wb.put(key, val);
+
+        if (new_ver > max_schema_history_versions) {
+            const cutoff = new_ver - max_schema_history_versions;
+            var hit = self.schema_history.keyIterator();
+            while (hit.next()) |ver_ptr| {
+                if (ver_ptr.* <= cutoff) {
+                    const old_key = try encodeSchemaHistoryMetaKey(self.allocator, ver_ptr.*);
+                    defer self.allocator.free(old_key);
+                    try wb.delete(old_key);
+                }
+            }
+            if (!self.schema_history.contains(cutoff)) {
+                const cut_key = try encodeSchemaHistoryMetaKey(self.allocator, cutoff);
+                defer self.allocator.free(cut_key);
+                try wb.delete(cut_key);
+            }
+        }
+    }
+
+    pub fn recordSchemaSnapshotInMemory(self: *PartitionEngine, ver: u64) Allocator.Error!void {
+        const cloned = try model.schema.cloneOwnedSchemaRules(self.allocator, self.owned_schemas.rules.items);
+        errdefer model.schema.deinitOwnedSchemaRules(self.allocator, cloned);
+
+        if (self.schema_history.fetchRemove(ver)) |old| {
+            model.schema.deinitOwnedSchemaRules(self.allocator, old.value);
+        }
+        try self.schema_history.put(self.allocator, ver, cloned);
+
+        if (ver > max_schema_history_versions) {
+            const cutoff = ver - max_schema_history_versions;
+            var to_remove: std.ArrayList(u64) = .empty;
+            defer to_remove.deinit(self.allocator);
+            var kit = self.schema_history.keyIterator();
+            while (kit.next()) |v| {
+                if (v.* <= cutoff) try to_remove.append(self.allocator, v.*);
+            }
+            for (to_remove.items) |old_v| {
+                if (self.schema_history.fetchRemove(old_v)) |rem| {
+                    model.schema.deinitOwnedSchemaRules(self.allocator, rem.value);
+                }
+            }
+        }
+    }
+
+    /// Validates `payload` at `record_path` against static schemas/indexes and dynamic schema rules.
+    /// - When `schema_version == 0`: validates against live `owned_schemas` (single-node / legacy behavior).
+    /// - When `schema_version == V > 0`:
+    ///   - Returns `error.SchemaVersionLagging` if `self.schema_version < V`.
+    ///   - Otherwise validates strictly against the immutable rule snapshot for EXACT version `V`
+    ///     (never validating against a newer `V + 1`).
+    pub fn validateMutationAtSchemaVersion(
+        self: *const PartitionEngine,
+        record_path: Path,
+        payload: Value,
+        schema_version: u64,
+    ) anyerror!void {
+        if (schema_version == 0) {
+            try self.schemas.validateWrite(record_path, payload);
+            try self.owned_schemas.validateWrite(record_path, payload);
+            return;
+        }
+        if (self.schema_version < schema_version) {
+            return error.SchemaVersionLagging;
+        }
+        try self.schemas.validateStaticSchemasAndIndexes(record_path, payload);
+        if (self.schemas_mut == null) {
+            try model.schema.validateSchemaRules(self.schemas.rules.items, record_path, payload);
+        }
+        if (schema_version == self.schema_version) {
+            try model.schema.validateSchemaRules(self.owned_schemas.rules.items, record_path, payload);
+        } else if (self.schema_history.get(schema_version)) |rules| {
+            try model.schema.validateSchemaRules(rules, record_path, payload);
+        } else {
+            return error.SchemaVersionEvicted;
+        }
+    }
+
+    /// Reloads all persisted schema rules, `schema_version`, and versioned schema history
+    /// snapshots from `0x05 | "__catalog__"`.
     pub fn loadPersistedSchemas(self: *PartitionEngine) anyerror!void {
         self.owned_schemas.clearRules();
         try loadPersistedSchemasFromLsm(self.allocator, self.lsm, &self.owned_schemas, null);
         self.schema_version = try readSchemaVersionFromLsm(self.allocator, self.lsm, null);
+
+        var next_hist: std.AutoHashMapUnmanaged(u64, []model.schema.OwnedSchemaRule) = .empty;
+        errdefer clearSchemaHistoryMap(self.allocator, &next_hist);
+        try loadPersistedSchemaHistoryFromLsm(self.allocator, self.lsm, &next_hist, null);
+        if (self.schema_version > 0 and !next_hist.contains(self.schema_version)) {
+            const seeded = try model.schema.cloneOwnedSchemaRules(self.allocator, self.owned_schemas.rules.items);
+            errdefer model.schema.deinitOwnedSchemaRules(self.allocator, seeded);
+            try next_hist.put(self.allocator, self.schema_version, seeded);
+        }
+        clearSchemaHistoryMap(self.allocator, &self.schema_history);
+        self.schema_history = next_hist;
+
         if (self.schemas_mut) |reg| {
             reg.clearRules();
             for (self.owned_schemas.rules.items) |*r| {
@@ -464,6 +633,73 @@ pub const PartitionEngine = struct {
             };
             defer owned.deinit(allocator);
             try target.putRule(owned.asRule());
+        }
+    }
+
+    fn clearSchemaHistoryMap(
+        allocator: Allocator,
+        map: *std.AutoHashMapUnmanaged(u64, []model.schema.OwnedSchemaRule),
+    ) void {
+        var vit = map.valueIterator();
+        while (vit.next()) |rules_ptr| {
+            model.schema.deinitOwnedSchemaRules(allocator, rules_ptr.*);
+        }
+        map.deinit(allocator);
+        map.* = .empty;
+    }
+
+    fn encodeCatalogMetaPrefixBound(allocator: Allocator, meta_prefix: []const u8) Allocator.Error![]u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(allocator);
+        try buf.append(allocator, @backingInt(storage_codec.KeyFamily.meta));
+        try storage_codec.encodeBytes(&buf, allocator, schema_catalog_partition_id);
+        try storage_codec.encodeBytesNoTerm(&buf, allocator, meta_prefix);
+        return buf.toOwnedSlice(allocator);
+    }
+
+    fn decodeSchemaHistoryKeyVersion(allocator: Allocator, key: []const u8) anyerror!u64 {
+        if (key.len == 0 or key[0] != @backingInt(storage_codec.KeyFamily.meta)) return error.CorruptSchemaCatalog;
+        var pos: usize = 1;
+        const pid = storage_codec.decodeBytes(key, &pos, allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.CorruptSchemaCatalog,
+        };
+        defer allocator.free(pid);
+        const meta = storage_codec.decodeBytes(key, &pos, allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.CorruptSchemaCatalog,
+        };
+        defer allocator.free(meta);
+        if (meta.len != schema_hist_meta_prefix.len + 8 or !std.mem.startsWith(u8, meta, schema_hist_meta_prefix)) {
+            return error.CorruptSchemaCatalog;
+        }
+        return std.mem.readInt(u64, meta[schema_hist_meta_prefix.len..][0..8], .big);
+    }
+
+    fn loadPersistedSchemaHistoryFromLsm(
+        allocator: Allocator,
+        lsm: *const LsmEngine,
+        target: *std.AutoHashMapUnmanaged(u64, []model.schema.OwnedSchemaRule),
+        snapshot_seq: ?u64,
+    ) anyerror!void {
+        const start_k = try encodeCatalogMetaPrefixBound(allocator, schema_hist_meta_prefix);
+        defer allocator.free(start_k);
+        const end_k = try encodeCatalogMetaPrefixBound(allocator, schema_hist_meta_end);
+        defer allocator.free(end_k);
+
+        var it = try lsm.iterator(start_k, end_k, snapshot_seq);
+        defer it.deinit();
+        while (try it.next()) |kv| {
+            const ver = try decodeSchemaHistoryKeyVersion(allocator, kv.key);
+            const rules = model.schema.decodeOwnedSchemaRuleSet(allocator, kv.value) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.CorruptSchemaCatalog,
+            };
+            errdefer model.schema.deinitOwnedSchemaRules(allocator, rules);
+            if (target.fetchRemove(ver)) |old| {
+                model.schema.deinitOwnedSchemaRules(allocator, old.value);
+            }
+            try target.put(allocator, ver, rules);
         }
     }
 
@@ -1220,6 +1456,7 @@ pub const PartitionEngine = struct {
                     env.mutation_id,
                     @intCast(idx),
                     auth,
+                    null,
                 );
                 switch (step) {
                     .err => |code| switch (code) {
@@ -1289,10 +1526,24 @@ pub const PartitionEngine = struct {
     }
 
     pub fn mutate(self: *PartitionEngine, env: MutationEnvelope, auth: ?AuthContext) anyerror!MutateOutcome {
+        return self.mutateWithSchemaVersion(env, auth, null);
+    }
+
+    pub fn mutateWithSchemaVersion(
+        self: *PartitionEngine,
+        env: MutationEnvelope,
+        auth: ?AuthContext,
+        exact_schema_version: ?u64,
+    ) anyerror!MutateOutcome {
+        if (exact_schema_version) |v| {
+            if (v > 0 and self.schema_version < v) {
+                return error.SchemaVersionLagging;
+            }
+        }
         env.validateEnvelope() catch return .{ .err = .invalid_argument };
 
         if (env.op == .tx) {
-            return self.executeTx(env, auth);
+            return self.executeTx(env, auth, exact_schema_version);
         }
 
         const resolved = self.boundaries.resolve(self.allocator, env.path) catch |err| switch (err) {
@@ -1355,6 +1606,7 @@ pub const PartitionEngine = struct {
             env.mutation_id,
             0,
             auth,
+            exact_schema_version,
         );
 
         switch (step) {
@@ -1390,7 +1642,12 @@ pub const PartitionEngine = struct {
         }
     }
 
-    fn executeTx(self: *PartitionEngine, env: MutationEnvelope, auth: ?AuthContext) anyerror!MutateOutcome {
+    fn executeTx(
+        self: *PartitionEngine,
+        env: MutationEnvelope,
+        auth: ?AuthContext,
+        exact_schema_version: ?u64,
+    ) anyerror!MutateOutcome {
         const tx = env.tx.?;
         if (tx.ops.len > max_tx_ops or tx.read_set.len > max_tx_read_set or tx.range_reads.len > max_tx_range_reads) {
             return .{ .err = .batch_limit_exceeded };
@@ -1465,6 +1722,7 @@ pub const PartitionEngine = struct {
                 env.mutation_id,
                 @intCast(idx),
                 auth,
+                exact_schema_version,
             );
             switch (step) {
                 .err => |code| return .{ .err = code },
@@ -1518,6 +1776,7 @@ pub const PartitionEngine = struct {
         mutation_id: []const u8,
         ordinal: u32,
         auth: ?AuthContext,
+        exact_schema_version: ?u64,
     ) anyerror!StepResult {
         const resolved = self.boundaries.resolve(self.allocator, sub.path) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1771,25 +2030,17 @@ pub const PartitionEngine = struct {
                 payload_owned = false;
                 return .{ .err = .record_too_large };
             };
-            self.schemas.validateWrite(resolved.boundary_path, new_payload) catch |err| {
+            self.validateMutationAtSchemaVersion(resolved.boundary_path, new_payload, exact_schema_version orelse 0) catch |err| {
                 new_payload.deinit(self.allocator);
                 payload_owned = false;
-                return .{ .err = switch (err) {
-                    error.SchemaValidationFailed => .schema_validation_failed,
-                    error.ArrayIndexLimitExceeded => .array_index_limit_exceeded,
-                    error.TypeMismatch => .type_mismatch,
+                return switch (err) {
+                    error.SchemaVersionLagging => return error.SchemaVersionLagging,
                     error.OutOfMemory => return error.OutOfMemory,
-                } };
-            };
-            self.owned_schemas.validateWrite(resolved.boundary_path, new_payload) catch |err| {
-                new_payload.deinit(self.allocator);
-                payload_owned = false;
-                return .{ .err = switch (err) {
-                    error.SchemaValidationFailed => .schema_validation_failed,
-                    error.ArrayIndexLimitExceeded => .array_index_limit_exceeded,
-                    error.TypeMismatch => .type_mismatch,
-                    error.OutOfMemory => return error.OutOfMemory,
-                } };
+                    error.SchemaValidationFailed, error.SchemaVersionEvicted => .{ .err = .schema_validation_failed },
+                    error.ArrayIndexLimitExceeded => .{ .err = .array_index_limit_exceeded },
+                    error.TypeMismatch => .{ .err = .type_mismatch },
+                    else => return err,
+                };
             };
             // Also validate bounded arrays on any dynamically registered array_contains indexes in IndexManager
             for (self.index_mgr.indexes.items) |*idx| {

@@ -2186,7 +2186,7 @@ pub fn parseHttpHead(head: []const u8) !ParsedHttpHead {
             }
             content_length = std.fmt.parseInt(usize, val, 10) catch return error.InvalidHttp;
         } else if (std.ascii.eqlIgnoreCase(name, "host")) {
-            if (seen_host) return error.InvalidHttp;
+            if (seen_host or val.len == 0) return error.InvalidHttp;
             seen_host = true;
         } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
             if (std.ascii.eqlIgnoreCase(val, "websocket")) has_upgrade_ws = true;
@@ -2200,6 +2200,9 @@ pub fn parseHttpHead(head: []const u8) !ParsedHttpHead {
             }
         }
     }
+
+    // RFC 9112 §3.2: HTTP/1.1 requests MUST include a non-empty Host header.
+    if (is_http11 and !seen_host) return error.InvalidHttp;
 
     return .{
         .method = method,

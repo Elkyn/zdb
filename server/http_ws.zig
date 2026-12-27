@@ -584,7 +584,12 @@ pub const ServerRuntime = struct {
         self.index_builder_thread = std.Thread.spawn(.{}, indexBuilderLoop, .{self}) catch null;
 
         // Launch lightweight idle-tick worker to flush throttled Class C invalidations during idle periods (F10)
-        self.realtime_tick_thread = std.Thread.spawn(.{}, realtimeTickLoop, .{self}) catch null;
+        self.realtime_tick_thread = std.Thread.spawn(.{}, realtimeTickLoop, .{self}) catch |err| blk: {
+            logger.warn(self.io, "realtime", "failed to spawn background realtime idle-tick thread", &.{
+                logger.Field.str("error", @errorName(err)),
+            });
+            break :blk null;
+        };
 
         if (cfg.gc_interval_sec > 0) {
             self.gc_thread = std.Thread.spawn(.{}, scheduledGcLoop, .{self}) catch null;
@@ -5788,6 +5793,33 @@ pub const HttpWsServer = struct {
         }
 
         if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/v1/rpc")) {
+            if (self.isLoopbackDevGuardActive()) {
+                if (!isAllowedLoopbackHost(req.host)) {
+                    writeHttpResponseWithKeepAlive(stream, self.io, 403, "application/json", "{\"error\":\"forbidden\",\"message\":\"non-loopback Host header rejected\"}", keep_alive) catch return false;
+                    return true;
+                }
+                if (req.origin) |origin| {
+                    if (!isAllowedAdminOrigin(origin, req.host, self.runtime.config.listen, self.bound_port)) {
+                        writeHttpResponseWithKeepAlive(stream, self.io, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin rpc request rejected\"}", keep_alive) catch return false;
+                        return true;
+                    }
+                }
+                const ct_ok = if (req.content_type) |ct|
+                    isAllowedRpcContentType(ct)
+                else blk_ct: {
+                    // Reject browser requests (Origin present) or any non-ping RPC missing an
+                    // explicit binary Content-Type so no-preflight `fetch(..., {mode:'no-cors', body: Blob})`
+                    // from arbitrary web pages is always blocked.
+                    if (req.origin != null) break :blk_ct false;
+                    const hdr = wire.FrameHeader.decode(body) catch break :blk_ct false;
+                    break :blk_ct hdr.msg_type == .ping;
+                };
+                if (!ct_ok) {
+                    writeHttpResponseWithKeepAlive(stream, self.io, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"POST /v1/rpc requires Content-Type: application/octet-stream or application/x-zdb-frame\"}", keep_alive) catch return false;
+                    return true;
+                }
+            }
+
             var http_auth: ?AuthContext = null;
             defer if (http_auth) |a| a.deinit(allocator);
             if (req.bearer_token) |tok| {
@@ -6379,15 +6411,19 @@ pub fn isAllowedLoopbackHost(host_hdr: ?[]const u8) bool {
     return isStrictLoopbackHostName(parsed.host);
 }
 
+fn isAllowedRpcContentType(ct: []const u8) bool {
+    const media = std.mem.trim(u8, if (std.mem.findScalar(u8, ct, ';')) |semi| ct[0..semi] else ct, " \t");
+    return std.ascii.eqlIgnoreCase(media, "application/octet-stream") or
+        std.ascii.eqlIgnoreCase(media, "application/x-zdb-frame");
+}
+
 pub fn isAllowedAdminOrigin(origin: []const u8, host_hdr: ?[]const u8, listen_addr: []const u8, bound_port: u16) bool {
     const trimmed = std.mem.trim(u8, origin, " \t");
     if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "null")) return false;
-    const default_port: u16, const rest: []const u8 = if (std.ascii.startsWithIgnoreCase(trimmed, "http://"))
-        .{ 80, trimmed["http://".len..] }
-    else if (std.ascii.startsWithIgnoreCase(trimmed, "https://"))
-        .{ 443, trimmed["https://".len..] }
-    else
-        return false;
+    // Plain HTTP server: enforce scheme == "http" (reject "https://" mismatch).
+    if (!std.ascii.startsWithIgnoreCase(trimmed, "http://")) return false;
+    const default_port: u16 = 80;
+    const rest: []const u8 = trimmed["http://".len..];
     // RFC 6454 Origin must contain only scheme://host[:port] — reject path/query/fragment/userinfo
     for (rest) |c| {
         if (c == '/' or c == '?' or c == '#' or c == '@') return false;
@@ -6400,9 +6436,8 @@ pub fn isAllowedAdminOrigin(origin: []const u8, host_hdr: ?[]const u8, listen_ad
 
     if (host_hdr) |h| {
         const host_auth = parseAuthority(h) orelse return false;
-        const host_matches = std.ascii.eqlIgnoreCase(origin_auth.host, host_auth.host) or
-            (is_loopback_listener and origin_is_loopback and isStrictLoopbackHostName(host_auth.host));
-        if (!host_matches) return false;
+        // Enforce exact host match against the Host header (do not conflate 127.0.0.1 vs localhost vs ::1).
+        if (!std.ascii.eqlIgnoreCase(origin_auth.host, host_auth.host)) return false;
 
         if (host_auth.port) |hp| {
             return origin_port == hp;

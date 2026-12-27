@@ -81,6 +81,46 @@ pub const Receipts = struct {
         defer allocator.free(val);
         try batch.put(key, val);
     }
+
+    /// Deterministically stages deletions for all `0x04` receipts of `partition_id`
+    /// with `receipt.revision <= max_revision` into `batch`.
+    /// Executed inside `RaftNode.applyDecodedCommand(.advance_gc_floor)` in the same
+    /// atomic `WriteBatch` as `gc_floor` and `applied_index` so every replica sweeps
+    /// the exact same expired receipts at the exact same Raft log index.
+    pub fn stageSweepUpToFloor(
+        allocator: Allocator,
+        lsm: *const LsmEngine,
+        batch: *WriteBatch,
+        partition_id: []const u8,
+        max_revision: u64,
+    ) anyerror!usize {
+        if (max_revision == 0) return 0;
+
+        var start_buf: std.ArrayList(u8) = .empty;
+        defer start_buf.deinit(allocator);
+        try start_buf.append(allocator, @backingInt(storage_codec.KeyFamily.receipt));
+        try storage_codec.encodeBytes(&start_buf, allocator, partition_id);
+
+        var end_buf: std.ArrayList(u8) = .empty;
+        defer end_buf.deinit(allocator);
+        try end_buf.append(allocator, @backingInt(storage_codec.KeyFamily.receipt));
+        try storage_codec.encodeBytesNoTerm(&end_buf, allocator, partition_id);
+        try end_buf.appendSlice(allocator, &.{ 0x00, 0x01 });
+
+        var it = try lsm.iterator(start_buf.items, end_buf.items, null);
+        defer it.deinit();
+
+        var swept: usize = 0;
+        while (try it.next()) |kv| {
+            const rcpt = storage_codec.decodeReceiptValue(allocator, kv.value) catch continue;
+            defer rcpt.deinit(allocator);
+            if (rcpt.revision <= max_revision) {
+                try batch.delete(kv.key);
+                swept += 1;
+            }
+        }
+        return swept;
+    }
 };
 
 test "Wave 5 F6: Receipts.checkIdempotencyOrExpired is 100% independent of physical GC timing" {
@@ -176,4 +216,60 @@ test "Wave 5 F6: Receipts.checkIdempotencyOrExpired is 100% independent of physi
     defer rb_live.deinit(testing.allocator);
     try testing.expect(ra_live == .hit and ra_live.hit.revision == 6);
     try testing.expect(rb_live == .hit and rb_live.hit.revision == 6);
+}
+
+test "Wave 6 G2: Receipts.stageSweepUpToFloor sweeps receipts <= floor atomically and preserves newer/other-partition receipts" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+
+    var rng = io_mod.Rng.init(607);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "rcpt_sweep_g2", .{});
+    defer lsm.close();
+
+    {
+        var wb = WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        try Receipts.putToBatch(testing.allocator, &wb, "acme", "c1", "m1", .{ .revision = 1, .generation = 1, .status = .ok, .result = .absent });
+        try Receipts.putToBatch(testing.allocator, &wb, "acme", "c1", "m3", .{ .revision = 3, .generation = 1, .status = .ok, .result = .absent });
+        try Receipts.putToBatch(testing.allocator, &wb, "acme", "c1", "m5", .{ .revision = 5, .generation = 1, .status = .ok, .result = .absent });
+        try Receipts.putToBatch(testing.allocator, &wb, "acme", "c1", "m6", .{ .revision = 6, .generation = 1, .status = .ok, .result = .absent });
+        try Receipts.putToBatch(testing.allocator, &wb, "beta", "c1", "b1", .{ .revision = 1, .generation = 1, .status = .ok, .result = .absent });
+        _ = try lsm.applyWriteBatch(&wb, true);
+    }
+
+    {
+        var wb = WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        try journal_mod.ChangeJournal.writeGcFloorToBatch(testing.allocator, &wb, "acme", 5);
+        const swept = try Receipts.stageSweepUpToFloor(testing.allocator, &lsm, &wb, "acme", 5);
+        try testing.expectEqual(@as(usize, 3), swept);
+        _ = try lsm.applyWriteBatch(&wb, true);
+    }
+
+    // Swept receipts (<= 5) are physically deleted on disk
+    try testing.expect((try Receipts.lookup(testing.allocator, &lsm, "acme", "c1", "m1", null)) == null);
+    try testing.expect((try Receipts.lookup(testing.allocator, &lsm, "acme", "c1", "m3", null)) == null);
+    try testing.expect((try Receipts.lookup(testing.allocator, &lsm, "acme", "c1", "m5", null)) == null);
+
+    // Newer receipt (> 5) and other partition's receipt are preserved intact
+    const live_acme = (try Receipts.lookup(testing.allocator, &lsm, "acme", "c1", "m6", null)).?;
+    defer live_acme.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 6), live_acme.revision);
+
+    const live_beta = (try Receipts.lookup(testing.allocator, &lsm, "beta", "c1", "b1", null)).?;
+    defer live_beta.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 1), live_beta.revision);
+
+    // checkIdempotencyOrExpired reflects deterministic post-sweep state
+    const c_zero = try Receipts.checkIdempotencyOrExpired(testing.allocator, &lsm, "acme", "c1", "m1", 0, null);
+    defer c_zero.deinit(testing.allocator);
+    try testing.expect(c_zero == .miss);
+
+    const c_base = try Receipts.checkIdempotencyOrExpired(testing.allocator, &lsm, "acme", "c1", "m5", 5, null);
+    defer c_base.deinit(testing.allocator);
+    try testing.expect(c_base == .expired);
 }
