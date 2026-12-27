@@ -98,6 +98,8 @@ pub const PartitionRevision = struct {
     revision: u64,
 };
 
+pub const no_ordinal: u32 = std.math.maxInt(u32);
+
 pub const Cursor = struct {
     database_epoch: u64,
     partition_id: []const u8,

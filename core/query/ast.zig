@@ -17,10 +17,28 @@ pub const FilterNode = union(enum) {
     or_nodes: []const FilterNode,
 };
 
+pub const FulltextMatchMode = enum(u8) {
+    all_terms = 0,
+    any_term = 1,
+};
+
+pub const FulltextQuery = struct {
+    /// Optional field name (or dot-path) to restrict token matching to;
+    /// when `null` or empty, matches across all string fields of the document.
+    field: ?[]const u8 = null,
+    text: []const u8,
+    match_mode: FulltextMatchMode = .all_terms,
+};
+
 pub const QueryAst = struct {
     collection_path: Path,
     filters: []const QueryFilter = &.{},
     filter_tree: ?FilterNode = null,
+    /// Optional disjunction of conjunctions: `(or_groups[0]) OR (or_groups[1]) OR ...`,
+    /// combined via AND with `filters` and `filter_tree`, capped at `max_or_branches`.
+    or_groups: []const []const QueryFilter = &.{},
+    /// Optional full-text search predicate evaluated via `FulltextIndex` (or bounded scan in dev mode).
+    fulltext: ?FulltextQuery = null,
     order_by: []const QueryOrderBy = &.{},
     limit: ?u32 = null,
     page_cursor: ?PageCursor = null,
@@ -42,9 +60,26 @@ pub fn queryHash(ast: QueryAst) u64 {
     }
     for (ast.filters) |f| hashFilter(&h, f);
     if (ast.filter_tree) |ft| hashFilterNode(&h, ft);
+    if (ast.or_groups.len > 0) {
+        h.update(&.{0x04});
+        for (ast.or_groups) |grp| {
+            h.update(&.{0x05});
+            for (grp) |f| hashFilter(&h, f);
+        }
+    }
+    if (ast.fulltext) |ftq| {
+        h.update(&.{ 0x06, @backingInt(ftq.match_mode) });
+        if (ftq.field) |fld| {
+            h.update(&.{0x01});
+            h.update(fld);
+        } else {
+            h.update(&.{0x00});
+        }
+        h.update(ftq.text);
+    }
     for (ast.order_by) |ob| {
         h.update(ob.field);
-        h.update(&.{@intFromEnum(ob.direction)});
+        h.update(&.{@backingInt(ob.direction)});
     }
     for (ast.projection) |p| h.update(p);
     for (ast.include_refs) |r| h.update(r);
@@ -70,12 +105,12 @@ fn hashFilterNode(h: *std.hash.Wyhash, node: FilterNode) void {
 
 fn hashFilter(h: *std.hash.Wyhash, f: QueryFilter) void {
     h.update(f.field);
-    h.update(&.{@intFromEnum(f.op)});
+    h.update(&.{@backingInt(f.op)});
     hashValue(h, f.value);
 }
 
 fn hashValue(h: *std.hash.Wyhash, val: Value) void {
-    h.update(&.{@intFromEnum(std.meta.activeTag(val))});
+    h.update(&.{@backingInt(std.meta.activeTag(val))});
     switch (val) {
         .absent, .null => {},
         .boolean => |b| h.update(&.{@intFromBool(b)}),

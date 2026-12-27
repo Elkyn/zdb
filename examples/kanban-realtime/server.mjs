@@ -1,122 +1,266 @@
 #!/usr/bin/env node
 /**
- * 1-command launcher for the ZDB Realtime Offline-First Kanban Demo.
- * Starts `zdb-server`, applies `zdb.json` via `cli/zdb.mjs`, seeds demo tasks, and serves the app on :3000.
+ * Zero-build launcher for the ZDB Realtime Offline-First Kanban Demo.
+ *
+ * - Spawns `zdb-server --dev` automatically (or attaches to an existing ZDB server via `ZDB_URL` / `--zdb-url`).
+ * - Provisions indexes & seeds starter cards using the real `@zdb/sdk` (`ZdbClient`) over native binary WebSocket.
+ * - Serves the SPA + on-the-fly type-stripped `@zdb/sdk` ES modules (`node:module` `stripTypeScriptTypes`).
+ * - Proxies `/ws` WebSocket upgrades and `/studio`, `/readyz`, `/metrics` directly to `zdb-server`.
  */
-import { spawn, execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import { stripTypeScriptTypes } from "node:module";
+import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { ZdbClient } from "../../sdks/typescript/src/client.ts";
+import { ensureKanbanIndexes, seedKanbanBoard } from "./kanban-db.ts";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../..");
-const serverBin = path.join(repoRoot, "zig-out/bin/zdb-server");
-const cliBin = path.join(repoRoot, "cli/zdb.mjs");
-const dataDir = path.join(__dirname, ".zdb_kanban_data");
-const zdbPort = Number(process.env.ZDB_PORT || 7654);
-const webPort = Number(process.env.WEB_PORT || 3000);
+const sdkSrcRoot = path.join(repoRoot, "sdks/typescript/src");
 
-if (!fs.existsSync(serverBin)) {
-  console.error(`Missing ${serverBin}. Build it first with: zig build server`);
-  process.exit(1);
+function parseArg(flag) {
+  const idx = process.argv.indexOf(flag);
+  if (idx !== -1 && idx + 1 < process.argv.length) return process.argv[idx + 1];
+  const prefix = `${flag}=`;
+  const hit = process.argv.find((a) => a.startsWith(prefix));
+  return hit ? hit.slice(prefix.length) : undefined;
 }
 
-const zdbProc = spawn(serverBin, [
-  "--mode=single-node",
-  `--listen=127.0.0.1:${zdbPort}`,
-  `--data-dir=${dataDir}`,
-  "--allow-anonymous-dev",
-], { stdio: "inherit" });
+const externalZdbUrl = parseArg("--zdb-url") || process.env.ZDB_URL || "";
+const zdbPort = Number(parseArg("--zdb-port") || process.env.ZDB_PORT || 7654);
+const webPort = Number(parseArg("--port") || process.env.WEB_PORT || 3000);
+const dataDir = path.resolve(parseArg("--data-dir") || process.env.ZDB_DATA_DIR || path.join(__dirname, ".zdb_kanban_data"));
+const serverBin = process.env.ZDB_BIN || path.join(repoRoot, "zig-out/bin/zdb-server");
 
-process.on("SIGINT", () => { zdbProc.kill("SIGTERM"); process.exit(0); });
-process.on("SIGTERM", () => { zdbProc.kill("SIGTERM"); process.exit(0); });
+let zdbOrigin;
+let zdbHost;
+let zdbTargetPort;
+let zdbProc = null;
+
+if (externalZdbUrl) {
+  const parsed = new URL(externalZdbUrl);
+  zdbOrigin = parsed.origin;
+  zdbHost = parsed.hostname;
+  zdbTargetPort = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+} else {
+  if (!fs.existsSync(serverBin)) {
+    console.error(`Missing ${serverBin}. Build it first with: zig build server`);
+    console.error(`Or connect to a running server with: ZDB_URL=http://127.0.0.1:7654 node examples/kanban-realtime/server.mjs`);
+    process.exit(1);
+  }
+  zdbHost = "127.0.0.1";
+  zdbTargetPort = zdbPort;
+  zdbOrigin = `http://${zdbHost}:${zdbTargetPort}`;
+  zdbProc = spawn(
+    serverBin,
+    [
+      "--dev",
+      `--listen=${zdbHost}:${zdbTargetPort}`,
+      `--data-dir=${dataDir}`,
+    ],
+    { stdio: "inherit" },
+  );
+  zdbProc.on("exit", (code, signal) => {
+    if (signal !== "SIGTERM" && signal !== "SIGINT" && code !== 0 && code !== null) {
+      console.error(`zdb-server exited unexpectedly (code=${code}, signal=${signal})`);
+    }
+  });
+}
+
+const zdbWsUrl = `${zdbOrigin.replace(/^http/, "ws")}/ws`;
 
 async function waitReady() {
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 80; i++) {
     try {
-      const r = await fetch(`http://127.0.0.1:${zdbPort}/readyz`);
+      const r = await fetch(`${zdbOrigin}/readyz`);
       if (r.ok) return;
-    } catch {}
+    } catch {
+      // retry until ready
+    }
     await new Promise((r) => setTimeout(r, 100));
   }
-  throw new Error("zdb-server did not start in time");
+  throw new Error(`zdb-server at ${zdbOrigin} did not become ready in time`);
 }
 
 await waitReady();
 
-// Apply declarative zdb.json (custom boundary + secondary index)
-execFileSync(process.execPath, [cliBin, "apply", "-f", path.join(__dirname, "zdb.json"), "--url", `http://127.0.0.1:${zdbPort}`], {
-  stdio: "inherit",
-});
-
-// Seed initial tasks if workspace is empty
-const q = await fetch(`http://127.0.0.1:${zdbPort}/admin/query`, {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ collection: "/workspaces/demo/tasks", limit: 5 }),
-}).then((r) => r.json());
-
-if (!q.items || q.items.length === 0) {
-  const seeds = [
-    { id: "task-1", title: "Bench Top-20 RLS in 212 µs", status: "done", priority: 1 },
-    { id: "task-2", title: "Test 3-VM Raft failover on GCP", status: "done", priority: 2 },
-    { id: "task-3", title: "Toggle Offline Mode & move cards!", status: "doing", priority: 3 },
-    { id: "task-4", title: "Open ZDB Studio at /studio", status: "todo", priority: 4 },
-  ];
-  for (const s of seeds) {
-    await fetch(`http://127.0.0.1:${zdbPort}/admin/mutate`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        path: `/workspaces/demo/tasks/${s.id}`,
-        op: "set",
-        payload: { title: s.title, status: s.status, priority: s.priority },
-      }),
-    });
-  }
+// Bootstrap indexes & initial demo cards using the real @zdb/sdk over native WebSocket
+const bootstrapClient = new ZdbClient({ url: zdbWsUrl, clientId: "kanban-bootstrap" });
+await bootstrapClient.connect();
+try {
+  const indexes = await ensureKanbanIndexes(bootstrapClient);
+  const seeded = await seedKanbanBoard(bootstrapClient);
+  console.log(
+    `⚡ @zdb/sdk connected (${zdbWsUrl}) · ${indexes.length} index(es) ready` +
+      (seeded > 0 ? ` · seeded ${seeded} starter cards` : ""),
+  );
+} finally {
+  await bootstrapClient.close();
 }
 
-const indexHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
-const appJs = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
-const CSP_HEADER =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+// Pre-strip TypeScript modules on the fly for zero-build browser ESM imports
+const strippedCache = new Map();
 
-// Serve SPA + reverse-proxy /admin/*, /readyz, /metrics, /studio directly to zdb-server
-const webSrv = http.createServer(async (req, res) => {
-  const url = req.url || "/";
-  if (url === "/" || url === "/index.html") {
-    res.writeHead(200, {
-      "Content-Type": "text/html; charset=utf-8",
-      "Content-Security-Policy": CSP_HEADER,
-      "X-Content-Type-Options": "nosniff",
-    });
-    res.end(indexHtml);
-    return;
+function loadStrippedTs(absPath, rewriteSdkImports = false) {
+  const stat = fs.statSync(absPath);
+  const cached = strippedCache.get(absPath);
+  if (cached && cached.mtimeMs === stat.mtimeMs) {
+    return cached.code;
   }
-  if (url === "/app.js") {
-    res.writeHead(200, {
-      "Content-Type": "application/javascript; charset=utf-8",
-      "Content-Security-Policy": CSP_HEADER,
-      "X-Content-Type-Options": "nosniff",
-    });
-    res.end(appJs);
-    return;
+  let source = fs.readFileSync(absPath, "utf8");
+  if (rewriteSdkImports) {
+    source = source.replaceAll("../../sdks/typescript/src/", "/sdk/");
   }
-  const chunks = [];
-  for await (const c of req) chunks.push(c);
-  const body = chunks.length ? Buffer.concat(chunks) : undefined;
-  const upstream = await fetch(`http://127.0.0.1:${zdbPort}${url}`, {
-    method: req.method,
-    headers: { "Content-Type": req.headers["content-type"] || "application/json" },
-    body: req.method === "GET" || req.method === "HEAD" ? undefined : body,
+  const stripped = stripTypeScriptTypes(source, { mode: "strip" });
+  strippedCache.set(absPath, { mtimeMs: stat.mtimeMs, code: stripped });
+  return stripped;
+}
+
+const CSP_HEADER =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
+function sendStatic(res, status, contentType, body) {
+  res.writeHead(status, {
+    "Content-Type": contentType,
+    "Content-Security-Policy": CSP_HEADER,
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
   });
-  const buf = Buffer.from(await upstream.arrayBuffer());
-  res.writeHead(upstream.status, { "Content-Type": upstream.headers.get("content-type") || "application/json" });
-  res.end(buf);
+  res.end(body);
+}
+
+const webSrv = http.createServer(async (req, res) => {
+  try {
+    const reqUrl = new URL(req.url || "/", `http://${req.headers.host || `127.0.0.1:${webPort}`}`);
+    const pathname = reqUrl.pathname;
+
+    if (pathname === "/" || pathname === "/index.html") {
+      sendStatic(res, 200, "text/html; charset=utf-8", fs.readFileSync(path.join(__dirname, "index.html"), "utf8"));
+      return;
+    }
+
+    if (pathname === "/app.js") {
+      sendStatic(res, 200, "application/javascript; charset=utf-8", fs.readFileSync(path.join(__dirname, "app.js"), "utf8"));
+      return;
+    }
+
+    if (pathname === "/kanban-db.ts") {
+      const js = loadStrippedTs(path.join(__dirname, "kanban-db.ts"), true);
+      sendStatic(res, 200, "application/javascript; charset=utf-8", js);
+      return;
+    }
+
+    if (pathname.startsWith("/sdk/")) {
+      const rel = pathname.slice("/sdk/".length);
+      const resolved = path.resolve(sdkSrcRoot, rel);
+      if (
+        !resolved.startsWith(sdkSrcRoot + path.sep) ||
+        !resolved.endsWith(".ts") ||
+        path.basename(resolved) === "node_napi.ts" ||
+        !fs.existsSync(resolved)
+      ) {
+        sendStatic(res, 404, "text/plain; charset=utf-8", "Not Found");
+        return;
+      }
+      const js = loadStrippedTs(resolved, false);
+      sendStatic(res, 200, "application/javascript; charset=utf-8", js);
+      return;
+    }
+
+    // Reverse-proxy ZDB Studio & health/metrics endpoints to zdb-server
+    if (
+      pathname === "/studio" ||
+      pathname.startsWith("/studio/") ||
+      pathname === "/readyz" ||
+      pathname === "/healthz" ||
+      pathname === "/metrics" ||
+      pathname.startsWith("/admin/")
+    ) {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = chunks.length ? Buffer.concat(chunks) : undefined;
+      const upstream = await fetch(`${zdbOrigin}${reqUrl.pathname}${reqUrl.search}`, {
+        method: req.method,
+        headers: req.headers["content-type"] ? { "Content-Type": String(req.headers["content-type"]) } : undefined,
+        body: req.method === "GET" || req.method === "HEAD" ? undefined : body,
+      });
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      res.writeHead(upstream.status, {
+        "Content-Type": upstream.headers.get("content-type") || "application/octet-stream",
+      });
+      res.end(buf);
+      return;
+    }
+
+    sendStatic(res, 404, "text/plain; charset=utf-8", "Not Found");
+  } catch (err) {
+    console.error("HTTP handler error:", err);
+    if (!res.headersSent) {
+      res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Bad Gateway");
+    }
+  }
 });
 
+// Native TCP WebSocket upgrade proxy for /ws -> zdb-server:/ws
+webSrv.on("upgrade", (req, clientSocket, head) => {
+  const reqUrl = new URL(req.url || "/", `http://${req.headers.host || `127.0.0.1:${webPort}`}`);
+  if (reqUrl.pathname !== "/ws") {
+    clientSocket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+    clientSocket.destroy();
+    return;
+  }
+
+  const upstreamSocket = net.connect(zdbTargetPort, zdbHost, () => {
+    const rawHeaders = [`GET ${reqUrl.pathname}${reqUrl.search} HTTP/1.1`];
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      const name = req.rawHeaders[i];
+      const value = req.rawHeaders[i + 1];
+      if (name.toLowerCase() === "host") {
+        rawHeaders.push(`Host: ${zdbHost}:${zdbTargetPort}`);
+      } else {
+        rawHeaders.push(`${name}: ${value}`);
+      }
+    }
+    upstreamSocket.write(`${rawHeaders.join("\r\n")}\r\n\r\n`);
+    if (head && head.length > 0) {
+      upstreamSocket.write(head);
+    }
+    upstreamSocket.pipe(clientSocket);
+    clientSocket.pipe(upstreamSocket);
+  });
+
+  const tearDown = () => {
+    if (!clientSocket.destroyed) clientSocket.destroy();
+    if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+  };
+  upstreamSocket.on("error", tearDown);
+  clientSocket.on("error", tearDown);
+  upstreamSocket.on("close", () => {
+    if (!clientSocket.destroyed) clientSocket.end();
+  });
+  clientSocket.on("close", () => {
+    if (!upstreamSocket.destroyed) upstreamSocket.end();
+  });
+});
+
+function shutdown() {
+  webSrv.close();
+  if (zdbProc && !zdbProc.killed) {
+    zdbProc.kill("SIGTERM");
+  }
+  process.exit(0);
+}
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
+
 webSrv.listen(webPort, "127.0.0.1", () => {
-  console.log(`\n⚡ ZDB Kanban Demo running at: http://127.0.0.1:${webPort}`);
-  console.log(`⚡ ZDB Studio embedded at:     http://127.0.0.1:${webPort}/studio\n`);
+  console.log(`\n⚡ ZDB Realtime Kanban running at: http://127.0.0.1:${webPort}`);
+  console.log(`⚡ Native WebSocket endpoint:      ws://127.0.0.1:${webPort}/ws  ->  ${zdbWsUrl}`);
+  console.log(`⚡ Embedded ZDB Studio:            http://127.0.0.1:${webPort}/studio\n`);
 });

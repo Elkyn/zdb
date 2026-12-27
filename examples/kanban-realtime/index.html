@@ -3,61 +3,507 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'" />
-<title>ZDB Kanban — Blazing-Fast Offline-First Realtime Board</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; form-action 'self'" />
+<title>ZDB Kanban — Real-Time Offline-First Board (@zdb/sdk)</title>
 <style>
-  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --danger:#f85149; }
+  :root {
+    --bg: #0b0f17;
+    --surface: #121826;
+    --surface-2: #182032;
+    --card: #0f1522;
+    --border: #263147;
+    --border-hover: #3b4c6e;
+    --text: #e7edf7;
+    --muted: #8b9bb4;
+    --accent: #58a6ff;
+    --accent-soft: rgba(88, 166, 255, 0.14);
+    --ok: #3fb950;
+    --ok-soft: rgba(63, 185, 80, 0.14);
+    --warn: #e3b341;
+    --warn-soft: rgba(227, 179, 65, 0.16);
+    --danger: #f85149;
+    --danger-soft: rgba(248, 81, 73, 0.14);
+    --purple: #a371f7;
+    --purple-soft: rgba(163, 113, 247, 0.16);
+  }
   * { box-sizing: border-box; }
-  body { margin:0; font-family: ui-sans-serif, system-ui, sans-serif; background:var(--bg); color:var(--text); }
-  header { display:flex; align-items:center; justify-content:space-between; padding:14px 22px; background:var(--card); border-bottom:1px solid var(--border); gap:12px; flex-wrap:wrap; }
-  .header-group { display:flex; align-items:center; gap:10px; }
-  .header-actions { display:flex; gap:8px; align-items:center; }
-  .studio-link { color:var(--accent); font-size:13px; text-decoration:none; }
-  .pill { font-size:12px; padding:4px 10px; border-radius:999px; border:1px solid var(--border); background:#0d1117; }
-  .pill.online { color:var(--ok); border-color:#264d32; }
-  .pill.offline { color:var(--warn); border-color:#6e4c14; }
-  button, input { background:#0d1117; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:7px 12px; font-size:13px; }
-  button { cursor:pointer; background:#238636; border-color:#2ea043; font-weight:600; }
-  button.sec { background:#21262d; border-color:var(--border); font-weight:500; }
-  button.sec.danger { color:var(--danger); }
-  .toolbar { max-width:1200px; margin:16px auto 0; padding:0 20px; display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
-  .toolbar input { flex:1; min-width:220px; }
-  .board { max-width:1200px; margin:16px auto; padding:0 20px; display:grid; grid-template-columns:repeat(3,1fr); gap:16px; }
-  @media (max-width:800px){ .board { grid-template-columns:1fr; } }
-  .col { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:12px; min-height:360px; }
-  .col h3 { margin:0 0 12px; font-size:13px; text-transform:uppercase; letter-spacing:0.8px; color:var(--muted); display:flex; justify-content:space-between; }
-  .task { background:#0d1117; border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-bottom:10px; }
-  .task.pending { border-style:dashed; border-color:var(--warn); }
-  .task-title { font-size:14px; font-weight:600; margin-bottom:8px; }
-  .offline-badge { color:var(--warn); font-size:11px; }
-  .task-actions { display:flex; gap:6px; flex-wrap:wrap; }
-  .task-actions button { padding:4px 8px; font-size:11px; }
+  body {
+    margin: 0;
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: radial-gradient(circle at top, #131b2e 0%, var(--bg) 48%);
+    color: var(--text);
+    min-height: 100vh;
+  }
+
+  /* Header */
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 24px;
+    background: rgba(18, 24, 38, 0.92);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    gap: 12px;
+    flex-wrap: wrap;
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .brand-title { font-size: 16px; font-weight: 700; letter-spacing: -0.2px; }
+  .brand-sub { font-size: 12px; color: var(--muted); }
+  .telemetry { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .header-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .pill .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .pill.connected { color: var(--ok); border-color: rgba(63, 185, 80, 0.35); background: var(--ok-soft); }
+  .pill.connected .dot { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .pill.reconnecting, .pill.connecting { color: var(--warn); border-color: rgba(227, 179, 65, 0.4); background: var(--warn-soft); }
+  .pill.reconnecting .dot, .pill.connecting .dot { background: var(--warn); animation: pulse 1.2s infinite; }
+  .pill.offline, .pill.disconnected { color: var(--danger); border-color: rgba(248, 81, 73, 0.38); background: var(--danger-soft); }
+  .pill.offline .dot, .pill.disconnected .dot { background: var(--danger); }
+  .pill.accent { color: var(--accent); border-color: rgba(88, 166, 255, 0.32); background: var(--accent-soft); }
+  .pill.outbox-active { color: var(--warn); border-color: rgba(227, 179, 65, 0.45); background: var(--warn-soft); }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.4; transform: scale(0.85); }
+  }
+
+  .studio-link {
+    color: var(--accent);
+    font-size: 13px;
+    font-weight: 500;
+    text-decoration: none;
+    padding: 6px 10px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+  }
+  .studio-link:hover { border-color: var(--border); background: var(--surface-2); }
+
+  /* Controls */
+  button, input, select, textarea {
+    font-family: inherit;
+    background: var(--card);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 13px;
+    transition: border-color 120ms ease, background 120ms ease;
+  }
+  input:focus, select:focus, textarea:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+  button {
+    cursor: pointer;
+    background: #238636;
+    border-color: #2ea043;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  button:hover { filter: brightness(1.08); }
+  button.sec {
+    background: var(--surface-2);
+    border-color: var(--border);
+    font-weight: 500;
+  }
+  button.sec:hover { border-color: var(--border-hover); }
+  button.sec.warn { color: var(--warn); border-color: rgba(227, 179, 65, 0.45); }
+  button.sec.danger { color: var(--danger); }
+  button.sec.danger:hover { border-color: rgba(248, 81, 73, 0.5); background: var(--danger-soft); }
+
+  /* Main Container */
+  main { max-width: 1320px; margin: 0 auto; padding: 18px 24px 36px; }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+    margin-bottom: 14px;
+  }
+
+  .composer {
+    display: grid;
+    grid-template-columns: 2fr 2fr auto auto auto auto;
+    gap: 10px;
+    align-items: center;
+  }
+  @media (max-width: 980px) {
+    .composer { grid-template-columns: 1fr 1fr; }
+  }
+  @media (max-width: 600px) {
+    .composer { grid-template-columns: 1fr; }
+  }
+
+  .filters {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .filter-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .filter-label {
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+  }
+  .search-input { min-width: 210px; }
+
+  /* Board */
+  .board {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 16px;
+    align-items: start;
+  }
+  @media (max-width: 900px) {
+    .board { grid-template-columns: 1fr; }
+  }
+
+  .col {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px;
+    min-height: 440px;
+    transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
+  }
+  .col.drag-over {
+    border-color: var(--accent);
+    background: rgba(88, 166, 255, 0.06);
+    box-shadow: inset 0 0 0 1px rgba(88, 166, 255, 0.35);
+  }
+  .col-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin: 0 0 12px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .col-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+    color: var(--muted);
+  }
+  .col-dot { width: 8px; height: 8px; border-radius: 50%; }
+  .col-dot.todo { background: var(--accent); }
+  .col-dot.doing { background: var(--warn); }
+  .col-dot.done { background: var(--ok); }
+  .col-count {
+    font-size: 12px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+  }
+  .col-list { display: flex; flex-direction: column; gap: 10px; min-height: 360px; }
+  .empty-state {
+    border: 1px dashed var(--border);
+    border-radius: 10px;
+    padding: 28px 14px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  /* Cards */
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    cursor: grab;
+    transition: transform 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+  }
+  .card:hover {
+    border-color: var(--border-hover);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+  }
+  .card.dragging { opacity: 0.45; cursor: grabbing; }
+  .card.pending {
+    border-style: dashed;
+    border-color: var(--warn);
+    background: linear-gradient(180deg, rgba(227, 179, 65, 0.06), var(--card));
+  }
+  .card-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .card-title { font-size: 14px; font-weight: 600; line-height: 1.35; }
+  .card-desc {
+    font-size: 12.5px;
+    color: var(--muted);
+    line-height: 1.45;
+    margin: 0 0 10px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .card-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    text-transform: capitalize;
+  }
+  .badge.prio-urgent { color: #ff7b72; background: var(--danger-soft); border-color: rgba(248, 81, 73, 0.35); }
+  .badge.prio-high { color: var(--warn); background: var(--warn-soft); border-color: rgba(227, 179, 65, 0.35); }
+  .badge.prio-medium { color: var(--accent); background: var(--accent-soft); border-color: rgba(88, 166, 255, 0.3); }
+  .badge.prio-low { color: var(--muted); background: var(--surface-2); border-color: var(--border); }
+  .badge.assignee { color: var(--purple); background: var(--purple-soft); border-color: rgba(163, 113, 247, 0.3); }
+  .badge.queued { color: var(--warn); background: var(--warn-soft); border-color: rgba(227, 179, 65, 0.45); }
+
+  .card-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding-top: 8px;
+    border-top: 1px solid rgba(38, 49, 71, 0.65);
+  }
+  .card-move-btns, .card-edit-btns { display: flex; gap: 5px; flex-wrap: wrap; }
+  .card-actions button { padding: 4px 8px; font-size: 11px; border-radius: 6px; }
+
+  /* Edit Modal */
+  dialog {
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 20px;
+    width: min(480px, 92vw);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+  }
+  dialog::backdrop { background: rgba(4, 7, 13, 0.72); backdrop-filter: blur(3px); }
+  .modal-title { margin: 0 0 14px; font-size: 16px; font-weight: 700; }
+  .modal-form { display: flex; flex-direction: column; gap: 12px; }
+  .modal-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+
+  /* Toast */
+  .toast-wrap {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 50;
+    pointer-events: none;
+  }
+  .toast {
+    background: var(--surface-2);
+    border: 1px solid var(--border-hover);
+    color: var(--text);
+    padding: 10px 14px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    max-width: 360px;
+  }
+  .toast.ok { border-color: rgba(63, 185, 80, 0.55); }
+  .toast.warn { border-color: rgba(227, 179, 65, 0.55); }
 </style>
 </head>
 <body>
 <header>
-  <div class="header-group">
-    <strong>⚡ ZDB Realtime Kanban</strong>
-    <span id="netPill" class="pill online">ONLINE · synced</span>
-    <span id="latPill" class="pill">query: - µs</span>
+  <div class="brand">
+    <span class="brand-title">⚡ ZDB Realtime Kanban</span>
+    <span class="brand-sub">@zdb/sdk · WebSocket .watch() · IndexedDB Outbox</span>
   </div>
+
+  <div class="telemetry">
+    <span id="connPill" class="pill connecting"><span class="dot"></span><span id="connText">CONNECTING…</span></span>
+    <span id="outboxPill" class="pill">outbox: 0</span>
+    <span id="explainPill" class="pill accent">explain: pending…</span>
+    <span id="revPill" class="pill">rev: 0</span>
+  </div>
+
   <div class="header-actions">
     <button class="sec" id="offlineBtn" type="button">✈ Go Offline</button>
-    <a href="/studio" target="_blank" rel="noopener noreferrer" class="studio-link">Open ZDB Studio ↗</a>
+    <a href="/studio" target="_blank" rel="noopener noreferrer" class="studio-link">ZDB Studio ↗</a>
   </div>
 </header>
 
-<div class="toolbar">
-  <input id="newTitle" placeholder="New task title…" />
-  <button id="addTaskBtn" type="button">+ Add Task</button>
-</div>
+<main>
+  <section class="panel">
+    <form class="composer" id="addCardForm">
+      <input id="newTitle" placeholder="Card title (e.g. Ship native WS watch)…" required autocomplete="off" />
+      <input id="newDesc" placeholder="Short description (optional)…" autocomplete="off" />
+      <select id="newPriority" aria-label="Priority">
+        <option value="urgent">Priority: Urgent</option>
+        <option value="high">Priority: High</option>
+        <option value="medium" selected>Priority: Medium</option>
+        <option value="low">Priority: Low</option>
+      </select>
+      <select id="newAssignee" aria-label="Assignee">
+        <option value="alice">@alice</option>
+        <option value="bob">@bob</option>
+        <option value="carol">@carol</option>
+        <option value="dave">@dave</option>
+      </select>
+      <select id="newStatus" aria-label="Column">
+        <option value="todo" selected>Todo</option>
+        <option value="doing">Doing</option>
+        <option value="done">Done</option>
+      </select>
+      <button id="addCardBtn" type="submit">+ Add Card</button>
+    </form>
+  </section>
 
-<div class="board" id="board">
-  <div class="col"><h3>Todo <span id="cnt-todo">0</span></h3><div id="col-todo"></div></div>
-  <div class="col"><h3>Doing <span id="cnt-doing">0</span></h3><div id="col-doing"></div></div>
-  <div class="col"><h3>Done <span id="cnt-done">0</span></h3><div id="col-done"></div></div>
-</div>
+  <section class="filters">
+    <div class="filter-group">
+      <span class="filter-label">Live Query Filter</span>
+      <select id="filterPriority" aria-label="Filter by priority">
+        <option value="all">All Priorities</option>
+        <option value="urgent">Urgent</option>
+        <option value="high">High</option>
+        <option value="medium">Medium</option>
+        <option value="low">Low</option>
+      </select>
+      <select id="filterAssignee" aria-label="Filter by assignee">
+        <option value="all">All Assignees</option>
+        <option value="alice">@alice</option>
+        <option value="bob">@bob</option>
+        <option value="carol">@carol</option>
+        <option value="dave">@dave</option>
+      </select>
+      <input id="searchInput" class="search-input" placeholder="Search visible cards…" autocomplete="off" />
+      <button id="clearFiltersBtn" class="sec" type="button">Reset</button>
+    </div>
+    <span id="querySummary" class="pill">watch: /boards/main/cards · orderBy(order asc)</span>
+  </section>
 
-<script src="/app.js" defer></script>
+  <section class="board" id="board">
+    <div class="col" data-col="todo">
+      <div class="col-header">
+        <span class="col-title"><span class="col-dot todo"></span>Todo</span>
+        <span class="col-count" id="cnt-todo">0</span>
+      </div>
+      <div class="col-list" id="col-todo"></div>
+    </div>
+
+    <div class="col" data-col="doing">
+      <div class="col-header">
+        <span class="col-title"><span class="col-dot doing"></span>Doing</span>
+        <span class="col-count" id="cnt-doing">0</span>
+      </div>
+      <div class="col-list" id="col-doing"></div>
+    </div>
+
+    <div class="col" data-col="done">
+      <div class="col-header">
+        <span class="col-title"><span class="col-dot done"></span>Done</span>
+        <span class="col-count" id="cnt-done">0</span>
+      </div>
+      <div class="col-list" id="col-done"></div>
+    </div>
+  </section>
+</main>
+
+<dialog id="editDialog">
+  <h3 class="modal-title">Edit Card</h3>
+  <form class="modal-form" id="editCardForm">
+    <input type="hidden" id="editCardId" />
+    <div class="field">
+      <label for="editTitle">Title</label>
+      <input id="editTitle" required />
+    </div>
+    <div class="field">
+      <label for="editDesc">Description</label>
+      <textarea id="editDesc" rows="3"></textarea>
+    </div>
+    <div class="modal-row">
+      <div class="field">
+        <label for="editStatus">Column</label>
+        <select id="editStatus">
+          <option value="todo">Todo</option>
+          <option value="doing">Doing</option>
+          <option value="done">Done</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="editPriority">Priority</label>
+        <select id="editPriority">
+          <option value="urgent">Urgent</option>
+          <option value="high">High</option>
+          <option value="medium">Medium</option>
+          <option value="low">Low</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="editAssignee">Assignee</label>
+        <select id="editAssignee">
+          <option value="alice">@alice</option>
+          <option value="bob">@bob</option>
+          <option value="carol">@carol</option>
+          <option value="dave">@dave</option>
+        </select>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="sec" id="cancelEditBtn">Cancel</button>
+      <button type="submit">Save Changes</button>
+    </div>
+  </form>
+</dialog>
+
+<div class="toast-wrap" id="toastWrap"></div>
+
+<script src="/app.js" type="module"></script>
 </body>
 </html>

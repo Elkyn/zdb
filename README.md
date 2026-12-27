@@ -1,0 +1,269 @@
+# ZDB
+
+**Local-first, real-time, single-binary database engine written in Zig 0.17.1** — with MVCC LSM storage, compiled Row-Level Security (RLS), reactive subscriptions, multi-node Raft/Multi-Raft replication, stateless edge Gateways, and native offline SDKs.
+
+---
+
+## Why ZDB?
+
+- **Single-Binary Core (Zero External Dependencies)**: Pure Zig storage engine (CRC32C WAL + MemTable + SSTables + Bloom filters + leveled compaction), query planner, RLS evaluator, real-time fan-out engine, HTTP/WebSocket server, and Raft consensus in one binary.
+- **Real-Time by Construction**: Binary WebSocket subscriptions (`exact_path`, `direct_collection`, `ORDER BY ... LIMIT K` live views) with cursor-based resume, automatic delta catch-up, and bounded backpressure (`FORCE_RESYNC` before OOM).
+- **Explicit, Predictable Performance**: Explicit secondary indexes (`scalar`, `composite`, `array_contains`, `fulltext`), compiled V1 RLS predicates injected **before `LIMIT`**, and deterministic simulation testing (DST) across storage, concurrency, and consensus.
+- **Local-First Offline SDKs**: Shared canonical engine compiled to WebAssembly (`wasm32-freestanding`), C-ABI (`libzdb`), and Node-API (`zdb_napi.node`) powering TypeScript, React, Swift, and Kotlin clients with optimistic mutations and idempotent outbox replay.
+- **Production Operations Built-In**: Split Core + stateless Cloud Run Gateway topology, role-separated X25519 + ChaCha20-Poly1305 AEAD inter-node transport, HTTPS OIDC JWKS with TTL caching, HMAC-authenticated SHA-256 verified backups with epoch bumping, structured JSON logs, and built-in Studio UI.
+
+---
+
+## 30-Second Quickstart
+
+### Prerequisites
+- [Zig 0.17.1](https://ziglang.org/)
+- Node.js 18+ (for `cli/zdb.mjs` and TypeScript/React SDKs)
+
+### Build & Start in `--dev` Mode
+
+```bash
+# Build the server binary
+zig build server
+
+# Start a local dev server (anonymous access, pretty logs, Studio UI, relaxed scan threshold)
+./zig-out/bin/zdb-server --dev
+# Or via the CLI:
+node cli/zdb.mjs dev
+```
+
+Open **ZDB Studio** in your browser at:
+
+```
+http://127.0.0.1:7654/studio
+```
+
+Verify health or apply a declarative config (`boundaries`, `indexes`, `rls`, `memberships`):
+
+```bash
+node cli/zdb.mjs health
+node cli/zdb.mjs apply -f examples/kanban-realtime/zdb.json
+node cli/zdb.mjs index list
+```
+
+---
+
+## SDK Examples
+
+### TypeScript (`sdks/typescript`)
+
+```ts
+import { ZdbClient } from "./sdks/typescript/src/client.ts";
+
+const client = new ZdbClient({
+  url: "ws://127.0.0.1:7654/ws",
+  token: process.env.ZDB_TOKEN,
+});
+await client.connect();
+
+// Write a document with idempotent mutation receipt
+await client.path("/orgs/acme/posts/p1").set({
+  title: "Hello ZDB",
+  status: "open",
+  score: 42,
+});
+
+// Indexed query with fluent builder
+const res = await client
+  .path("/orgs/acme/posts")
+  .where("status", "==", "open")
+  .orderBy("score", "desc")
+  .limit(20)
+  .get();
+
+// Live real-time subscription with cursor resume
+const sub = await client.path("/orgs/acme/posts").watch((event) => {
+  console.log(event.type, event.deltas ?? event.snapshot);
+});
+```
+
+### React (`sdks/react`)
+
+```tsx
+import { ZdbProvider, useZdbQuery, useZdbMutation } from "./sdks/react/src/index.ts";
+
+function PostBoard() {
+  const { items, loading } = useZdbQuery("/orgs/acme/posts", {
+    orderBy: [{ field: "score", direction: "desc" }],
+    limit: 20,
+    realtime: true,
+  });
+  const { set, patch, remove } = useZdbMutation();
+
+  if (loading) return <p>Loading…</p>;
+  return (
+    <button onClick={() => set("/orgs/acme/posts/p2", { title: "New", score: 100 })}>
+      Add Post ({items.length})
+    </button>
+  );
+}
+
+export function App({ client }) {
+  return (
+    <ZdbProvider client={client}>
+      <PostBoard />
+    </ZdbProvider>
+  );
+}
+```
+
+### Swift (`sdks/swift` via C-ABI `libzdb`)
+
+```swift
+import ZDB
+
+let db = try ZdbEmbeddedEngine.open(
+    dataDir: "/path/to/local_db",
+    options: EmbeddedOpenOptions(allowAnonymous: true, syncWal: true)
+)
+defer { db.close() }
+
+// Local embedded reads/writes & offline outbox sync share the exact same Zig core
+```
+
+### Kotlin (`sdks/kotlin` via JNI + `libzdb`)
+
+```kotlin
+import dev.zdb.ZdbEmbeddedEngine
+import dev.zdb.EmbeddedOpenOptions
+
+ZdbEmbeddedEngine.open(
+    dataDir = "/path/to/local_db",
+    options = EmbeddedOpenOptions(allowAnonymous = true, syncWal = true)
+).use { db ->
+    val abi = ZdbEmbeddedEngine.abiVersion()
+    println("ZDB embedded engine ABI v$abi ready")
+}
+```
+
+---
+
+## Architecture Overview
+
+```text
+                    ┌─────────────────────────────────────────┐
+                    │  SDKs (TS / React / Swift / Kotlin)     │
+                    │  RAM Mirror + Offline Outbox + BinaryWS │
+                    └────────────────────┬────────────────────┘
+                                         │ HTTP / Binary WebSocket (/ws, /v1/rpc)
+                                         ▼
+                    ┌─────────────────────────────────────────┐
+                    │  Stateless Edge Gateway (--mode=gateway)│
+                    │  HTTPS JWKS (TTL cache) · Quotas ·      │
+                    │  Leader Routing · Backpressure Queues   │
+                    └────────────────────┬────────────────────┘
+                                         │ ZDB-ENC2 AEAD (ZDB_GATEWAY_SECRET)
+                                         ▼
+        ┌────────────────────────────────────────────────────────────────┐
+        │  Stateful Core Cluster (--mode=core, 3–5 Nodes)                │
+        │  ┌──────────────────┐  ┌──────────────────┐  ┌──────────────┐  │
+        │  │ Raft / Multi-Raft│  │ Query Planner &  │  │ Realtime     │  │
+        │  │ (ZDB_RAFT_SECRET)│  │ Compiled V1 RLS  │  │ Class A / B  │  │
+        │  └────────┬─────────┘  └────────┬─────────┘  └──────┬───────┘  │
+        │           └─────────────────────┼───────────────────┘          │
+        │                                 ▼                              │
+        │        PartitionEngine (MVCC · OCC · Idempotency · GC)         │
+        │                                 │                              │
+        │        LsmEngine (CRC32C WAL · MemTable · SSTables · Bloom)    │
+        └─────────────────────────────────┬──────────────────────────────┘
+                                          │ Verified SHA-256 / HMAC Backups
+                                          ▼
+                            S3 / GCS / Local Archive Store
+```
+
+For full design specifications, see:
+- [`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md)
+- [`docs/SPEC_SEMANTIC_CONTRACT.md`](docs/SPEC_SEMANTIC_CONTRACT.md)
+- [`docs/SPEC_CODECS.md`](docs/SPEC_CODECS.md)
+- [`docs/DEPLOY_TOPOLOGIES.md`](docs/DEPLOY_TOPOLOGIES.md)
+
+---
+
+## CLI Reference
+
+### `cli/zdb.mjs`
+
+| Command | Description |
+| :--- | :--- |
+| `node cli/zdb.mjs dev [--listen 127.0.0.1:7654] [--data-dir ./zdb_data]` | Launch `zdb-server --dev` with Studio UI link |
+| `node cli/zdb.mjs apply -f zdb.json [--url ...]` | Apply declarative boundaries, indexes, RLS policies, and memberships |
+| `node cli/zdb.mjs index create <collection> <fields...> [--kind ...] [--name ...]` | Create a secondary index (`scalar`, `composite`, `array_contains`, `fulltext`) |
+| `node cli/zdb.mjs index list [--json]` | List all registered secondary indexes |
+| `node cli/zdb.mjs index drop <id>` | Drop a secondary index by ID |
+| `node cli/zdb.mjs query <collection> [--order field:desc] [--limit 50]` | Run an ad-hoc JSON query |
+| `node cli/zdb.mjs schema` | Inspect active boundaries, indexes, and RLS policies |
+| `node cli/zdb.mjs health` | Query `/healthz` and `/readyz` |
+| `node cli/zdb.mjs compact` | Trigger Raft log compaction |
+| `node cli/zdb.mjs restore <backup-id-or-path> --data-dir <dir>` | Restore a verified backup and atomically bump `database_epoch` |
+
+Authentication supports `ZDB_TOKEN=<jwt>`, `--token-file <path>`, or `--token-stdin`.
+
+### `zdb-server` CLI
+
+```bash
+zdb-server --help
+zdb-server --dev
+zdb-server restore auto-1-1735300000-1 --data-dir ./zdb_data --archive-endpoint http://127.0.0.1:9000
+```
+
+---
+
+## Deployment Modes
+
+1. **Single-Node** (`--mode=single-node`): Unified binary with local LSM storage, HTTP/WS API, and Studio UI.
+2. **Docker Compose** (`deploy/docker-compose.yml`):
+   ```bash
+   # Core + Stateless Gateway + MinIO archive emulator
+   MINIO_ROOT_USER=zdbadmin MINIO_ROOT_PASSWORD=zdbsecret \
+     docker compose -f deploy/docker-compose.yml up --build
+
+   # 3-Node Raft HA cluster + isolated Gateway
+   MINIO_ROOT_USER=zdbadmin MINIO_ROOT_PASSWORD=zdbsecret \
+     docker compose -f deploy/docker-compose.yml --profile raft up --build
+   ```
+3. **Kubernetes 3-Node Raft StatefulSet** (`deploy/k8s-core-statefulset.yaml`):
+   - Headless service (`zdb-core-headless`), Downward API per-pod identity (`ZDB_NODE_ID` / `POD_NAME`), 1-based `ZDB_RAFT_PEERS`, role-separated `ZDB_GATEWAY_SECRET` and `ZDB_RAFT_SECRET`, `/healthz` + `/readyz` probes, and `NetworkPolicy`.
+4. **Cloud Run Stateless Edge Gateway** (`deploy/cloudrun-gateway.yaml`):
+   - Scales 1–100 instances with 60-minute WebSocket duration, HTTPS OIDC JWKS (`ZDB_JWKS_URL`) with 5-minute TTL cache & rate-limited unknown-`kid` refresh, and structured JSON logging (`ZDB_LOG_FORMAT=json`).
+
+---
+
+## Benchmarks & Observability
+
+Run the 12-workload benchmark suite (details in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)):
+
+```bash
+# Fast CI smoke benchmark (~1–3s)
+zig build bench -- --smoke
+
+# ReleaseFast production-scale benchmark with JSON summary
+zig build bench -Doptimize=ReleaseFast -- --json
+```
+
+All 15 mandatory observability metrics (HDR commit & query latency percentiles, write amplification, index entries per write, records scanned per result, subscription fan-out, changefeed lag, pending socket bytes, backup success/failure counters) are exposed at `GET /metrics` (Prometheus) and `GET /metrics?format=json` (authenticated monitoring/admin JWT required outside `--dev`).
+
+---
+
+## Security Highlights
+
+- **Strict RFC 8725 JWT Verification**: `HS256`, `RS256`, `ES256`, `EdDSA` with `iss`/`aud`/`exp` checks, fractional `exp` enforcement, and `JwksFetcher` supporting `https://` OIDC endpoints with 256 KiB cap, timeouts, 5-min TTL caching, and 10s anti-DoS refresh cooldown on unknown `kid`.
+- **Compiled V1 Row-Level Security (RLS)**: Evaluated before `LIMIT` to prevent hidden-record count oracles; non-admin `/explain` diagnostics are redacted.
+- **Role-Separated AEAD Cluster Transport (`ZDB-ENC2`)**: X25519 ephemeral key exchange + HKDF-SHA256 + ChaCha20-Poly1305 with distinct `ZDB_GATEWAY_SECRET` and `ZDB_RAFT_SECRET` trust domains and zero-downtime key rotation (`*_PREV`).
+- **Cryptographically Verified Backups & Restores**: Immutable `auto-{epoch}-{timestamp}-{seq}` backup IDs, per-file SHA-256 verification, optional HMAC-SHA256 descriptor signing, isolated staging directory swap (zero post-backup WAL resurrection), and automatic `database_epoch` increment.
+
+---
+
+## Testing
+
+```bash
+# Run the full Zig test suite (core, storage, security, realtime, Raft, Multi-Raft, server, audit tests)
+zig build test
+
+# Build all targets
+zig build server c-abi napi wasm
+```

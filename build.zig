@@ -199,6 +199,31 @@ pub fn build(b: *std.Build) void {
     });
     const run_audit_remediation_tests = b.addRunArtifact(audit_remediation_tests);
 
+    const wave1_core_tests = b.addTest(.{
+        .name = "zdb-wave1-core-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/wave1_core_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "core", .module = core_mod }},
+        }),
+    });
+    const run_wave1_core_tests = b.addRunArtifact(wave1_core_tests);
+
+    const wave2_server_tests = b.addTest(.{
+        .name = "zdb-wave2-server-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/wave2_server_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core", .module = core_mod },
+                .{ .name = "server", .module = server_test_mod },
+            },
+        }),
+    });
+    const run_wave2_server_tests = b.addRunArtifact(wave2_server_tests);
+
     const c_abi_tests = b.addTest(.{
         .name = "zdb-c-abi-tests",
         .root_module = b.createModule(.{
@@ -227,6 +252,8 @@ pub fn build(b: *std.Build) void {
     test_all.dependOn(&run_challenger_core_tests.step);
     test_all.dependOn(&run_challenger_dist_tests.step);
     test_all.dependOn(&run_audit_remediation_tests.step);
+    test_all.dependOn(&run_wave1_core_tests.step);
+    test_all.dependOn(&run_wave2_server_tests.step);
 
     // --- Server Binary ---
     const server_exe = b.addExecutable(.{

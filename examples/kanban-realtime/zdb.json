@@ -1,20 +1,42 @@
 {
   "boundaries": [
     {
-      "pattern": "/workspaces/$wsId/tasks/$taskId",
-      "partition_source": "wsId",
-      "partition_is_literal": false
+      "pattern": "/boards/$boardId/cards/$cardId",
+      "partition_source": "boards",
+      "partition_is_literal": true
     }
   ],
   "indexes": [
     {
       "id": 101,
-      "name": "tasks_priority_asc",
-      "collection_pattern": "/workspaces/$wsId/tasks/$taskId",
+      "name": "cards_order_asc",
+      "collection_pattern": "/boards/$boardId/cards/$cardId",
       "kind": "scalar",
       "state": "ready",
       "fields": [
-        { "name": "priority", "direction": "asc" }
+        { "name": "order", "direction": "asc" }
+      ]
+    },
+    {
+      "id": 102,
+      "name": "cards_priority_order",
+      "collection_pattern": "/boards/$boardId/cards/$cardId",
+      "kind": "composite",
+      "state": "ready",
+      "fields": [
+        { "name": "priority", "direction": "asc" },
+        { "name": "order", "direction": "asc" }
+      ]
+    },
+    {
+      "id": 103,
+      "name": "cards_assignee_order",
+      "collection_pattern": "/boards/$boardId/cards/$cardId",
+      "kind": "composite",
+      "state": "ready",
+      "fields": [
+        { "name": "assignee", "direction": "asc" },
+        { "name": "order", "direction": "asc" }
       ]
     }
   ],

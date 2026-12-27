@@ -1,0 +1,402 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  ABSENT,
+  ChangeOp,
+  ErrorCode,
+  FilterOp,
+  SubscriptionKind,
+  ZdbError,
+  type ConnectionState,
+  type ConnectionStateListener,
+  type Cursor,
+  type MutationEnvelope,
+  type MutationReceipt,
+  type QueryRequest,
+  type QueryResponse,
+  type RecordEnvelope,
+  type SubscribeAck,
+  type ZdbValue,
+} from "../../typescript/src/types.ts";
+import type { WatchCallback, ZdbTransport } from "../../typescript/src/builder.ts";
+import { ZdbReactiveStore } from "../src/store.ts";
+
+function makeMockCursor(): Cursor {
+  return {
+    databaseEpoch: 1n,
+    partitionId: "acme",
+    revision: 1n,
+    queryHash: 0n,
+    securityVersion: 1n,
+    partitionCursors: [],
+  };
+}
+
+test("P1-9 React store: array_contains (underscore), array-contains (hyphen), and FilterOp.ARRAY_CONTAINS all filter properly", async () => {
+  const docs: RecordEnvelope[] = [
+    { partitionId: "acme", path: "/orgs/acme/posts/p1", revision: 1n, generation: 1n, deleted: false, payload: { title: "Has Zig", tags: ["zig", "db"] } },
+    { partitionId: "acme", path: "/orgs/acme/posts/p2", revision: 2n, generation: 1n, deleted: false, payload: { title: "No Zig", tags: ["rust"] } },
+    { partitionId: "acme", path: "/orgs/acme/posts/p3", revision: 3n, generation: 1n, deleted: false, payload: { title: "No Tags Field" } },
+  ];
+
+  const transport: ZdbTransport = {
+    defaultClientId: "react-arr",
+    nextMutationId: () => "m-arr",
+    async executeQuery(): Promise<QueryResponse> {
+      // Simulate server returning all docs so client-side filter MUST enforce predicate
+      return {
+        snapshotRevision: 3n,
+        databaseEpoch: 1n,
+        count: BigInt(docs.length),
+        items: docs,
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate(env: MutationEnvelope): Promise<MutationReceipt> {
+      return { revision: 4n, generation: 1n, status: ErrorCode.OK, result: ABSENT };
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+  };
+
+  const store = new ZdbReactiveStore(transport);
+
+  for (const op of ["array_contains", "array-contains", FilterOp.ARRAY_CONTAINS] as const) {
+    const opts = {
+      where: [{ field: "tags", op, value: "zig" }],
+      realtime: false,
+    };
+    const unsub = store.subscribeQuery("/orgs/acme/posts", opts, () => {});
+    for (let i = 0; i < 20; i++) {
+      if (!store.getQuerySnapshot("/orgs/acme/posts", opts).loading) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    const snap = store.getQuerySnapshot<{ title: string; tags: string[] }>("/orgs/acme/posts", opts);
+    assert.equal(snap.error, null);
+    assert.equal(snap.items.length, 1, `operator ${String(op)} must reject non-matching docs`);
+    assert.equal(snap.items[0].path, "/orgs/acme/posts/p1");
+
+    // Optimistic non-matching write must ALSO be rejected by array_contains!
+    const p = store.mutateOptimistic("set", "/orgs/acme/posts/p4", { title: "Non matching", tags: ["go"] });
+    assert.equal(
+      store.getQuerySnapshot("/orgs/acme/posts", opts).items.length,
+      1,
+      `optimistic non-matching doc must be rejected for ${String(op)}`,
+    );
+    await p;
+    unsub();
+  }
+
+  store.dispose();
+});
+
+test("P1-9 React store: ChangeEvent delta derives valid bigint generation instead of undefined d.generation", async () => {
+  let pushEvent: WatchCallback | null = null;
+  const transport: ZdbTransport = {
+    defaultClientId: "react-gen",
+    nextMutationId: () => "m-gen",
+    async executeQuery(): Promise<QueryResponse> {
+      return {
+        snapshotRevision: 1n,
+        databaseEpoch: 1n,
+        count: 0n,
+        items: [],
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate() {
+      throw new Error("unused");
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+    async subscribe(_path, _kind, cb) {
+      pushEvent = cb;
+      const ack: SubscribeAck = {
+        subscriptionId: 1n,
+        cursor: makeMockCursor(),
+        snapshot: [],
+        deltas: [],
+      };
+      return { ack, unsubscribe: async () => {} };
+    },
+  };
+
+  const store = new ZdbReactiveStore(transport);
+  const unsub = store.subscribeQuery("/orgs/acme/posts", { realtime: true }, () => {});
+  for (let i = 0; i < 20; i++) {
+    if (pushEvent) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.ok(pushEvent);
+
+  // INSERT -> generation = 1n
+  pushEvent({
+    type: "delta",
+    subscriptionId: 1n,
+    deltas: [
+      {
+        partitionId: "acme",
+        revision: 2n,
+        ordinal: 0,
+        txId: 2n,
+        mutationId: "m1",
+        recordPath: "/orgs/acme/posts/p1",
+        op: ChangeOp.INSERT,
+        changedFields: [],
+        beforeIndexedFields: ABSENT,
+        afterOrDelta: { title: "v1" },
+      },
+    ],
+  });
+  let snap = store.getQuerySnapshot<{ title: string }>("/orgs/acme/posts", { realtime: true });
+  assert.equal(snap.items.length, 1);
+  assert.equal(snap.items[0].generation, 1n);
+
+  // DELETE then re-INSERT -> generation increments to 2n
+  pushEvent({
+    type: "delta",
+    subscriptionId: 1n,
+    deltas: [
+      {
+        partitionId: "acme",
+        revision: 3n,
+        ordinal: 0,
+        txId: 3n,
+        mutationId: "m2",
+        recordPath: "/orgs/acme/posts/p1",
+        op: ChangeOp.DELETE,
+        changedFields: [],
+        beforeIndexedFields: ABSENT,
+        afterOrDelta: ABSENT,
+      },
+      {
+        partitionId: "acme",
+        revision: 4n,
+        ordinal: 0,
+        txId: 4n,
+        mutationId: "m3",
+        recordPath: "/orgs/acme/posts/p1",
+        op: ChangeOp.INSERT,
+        changedFields: [],
+        beforeIndexedFields: ABSENT,
+        afterOrDelta: { title: "v2" },
+      },
+    ],
+  });
+  snap = store.getQuerySnapshot<{ title: string }>("/orgs/acme/posts", { realtime: true });
+  assert.equal(snap.items.length, 1);
+  assert.equal(snap.items[0].generation, 2n);
+  assert.equal(snap.items[0].data.title, "v2");
+
+  unsub();
+  store.dispose();
+});
+
+test("P1-9 React store: subscribeDoc uses EXACT_PATH get + EXACT_PATH subscribe (never parent collection scan)", async () => {
+  const queryReqs: QueryRequest[] = [];
+  const subCalls: Array<{ path: string; kind: SubscriptionKind }> = [];
+  let docWatchCb: WatchCallback | null = null;
+
+  const transport: ZdbTransport = {
+    defaultClientId: "react-doc",
+    nextMutationId: () => "m-doc",
+    async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+      queryReqs.push(req);
+      return {
+        snapshotRevision: 5n,
+        databaseEpoch: 1n,
+        count: 1n,
+        items: [
+          {
+            partitionId: "acme",
+            path: req.path,
+            revision: 5n,
+            generation: 2n,
+            deleted: false,
+            payload: { title: "Exact Doc" },
+          },
+        ],
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate(env: MutationEnvelope): Promise<MutationReceipt> {
+      return { revision: 6n, generation: 2n, status: ErrorCode.OK, result: ABSENT };
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+    async subscribe(path, kind, cb) {
+      subCalls.push({ path, kind });
+      docWatchCb = cb;
+      return {
+        ack: { subscriptionId: 7n, cursor: makeMockCursor(), snapshot: [], deltas: [] },
+        unsubscribe: async () => {},
+      };
+    },
+  };
+
+  const store = new ZdbReactiveStore(transport);
+  const unsub = store.subscribeDoc("/orgs/acme/posts/p1", { realtime: true }, () => {});
+
+  for (let i = 0; i < 20; i++) {
+    if (!store.getDocSnapshot("/orgs/acme/posts/p1").loading && subCalls.length > 0) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+
+  // Must have called exactGet on the exact document path, NEVER listing "/orgs/acme/posts"!
+  assert.equal(queryReqs.length, 1);
+  assert.equal(queryReqs[0].path, "/orgs/acme/posts/p1");
+  assert.equal(queryReqs[0].exactGet, true);
+  assert.equal(subCalls.length, 1);
+  assert.equal(subCalls[0].path, "/orgs/acme/posts/p1");
+  assert.equal(subCalls[0].kind, SubscriptionKind.EXACT_PATH);
+
+  const loaded = store.getDocSnapshot<{ title: string }>("/orgs/acme/posts/p1");
+  assert.deepEqual(loaded.data, { title: "Exact Doc" });
+  assert.equal(loaded.revision, 5n);
+  assert.equal(loaded.generation, 2n);
+  assert.equal(loaded.subError, null);
+
+  // Optimistic patch on exact doc appears synchronously
+  const mutP = store.mutateOptimistic("patch", "/orgs/acme/posts/p1", { title: "Optimistic Edit" });
+  const opt = store.getDocSnapshot<{ title: string }>("/orgs/acme/posts/p1");
+  assert.equal(opt.pending, true);
+  assert.equal(opt.data?.title, "Optimistic Edit");
+  await mutP;
+
+  // Live delta updates doc directly
+  docWatchCb!({
+    type: "delta",
+    subscriptionId: 7n,
+    deltas: [
+      {
+        partitionId: "acme",
+        revision: 7n,
+        ordinal: 0,
+        txId: 7n,
+        mutationId: "remote-1",
+        recordPath: "/orgs/acme/posts/p1",
+        op: ChangeOp.UPDATE,
+        changedFields: ["title"],
+        beforeIndexedFields: ABSENT,
+        afterOrDelta: { title: "Remote Update" },
+      },
+    ],
+  });
+  const afterDelta = store.getDocSnapshot<{ title: string }>("/orgs/acme/posts/p1");
+  assert.equal(afterDelta.data?.title, "Remote Update");
+  assert.equal(afterDelta.revision, 7n);
+  assert.equal(afterDelta.generation, 2n);
+
+  unsub();
+  store.dispose();
+});
+
+test("P1-9 React store: exposes subError on subscription failure and reactive connectionState", async () => {
+  let connState: ConnectionState = "connected";
+  const connListeners = new Set<ConnectionStateListener>();
+  const setConnState = (next: ConnectionState) => {
+    connState = next;
+    for (const l of connListeners) l(next);
+  };
+
+  const transport: ZdbTransport = {
+    defaultClientId: "react-suberr",
+    nextMutationId: () => "m-se",
+    getConnectionState: () => connState,
+    onConnectionStateChange: (cb) => {
+      connListeners.add(cb);
+      return () => connListeners.delete(cb);
+    },
+    async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+      return {
+        snapshotRevision: 1n,
+        databaseEpoch: 1n,
+        count: 1n,
+        items: [
+          {
+            partitionId: "acme",
+            path: req.exactGet ? req.path : `${req.path}/p1`,
+            revision: 1n,
+            generation: 1n,
+            deleted: false,
+            payload: { title: "Initial Data" },
+          },
+        ],
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate() {
+      throw new Error("unused");
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+    async subscribe() {
+      throw new ZdbError(ErrorCode.BATCH_LIMIT_EXCEEDED, "max subscriptions exceeded");
+    },
+  };
+
+  const store = new ZdbReactiveStore(transport);
+  const seenConnStates: ConnectionState[] = [];
+  const unsubConn = store.subscribeConnectionState(() => {
+    seenConnStates.push(store.getConnectionState());
+  });
+
+  const unsubQ = store.subscribeQuery("/orgs/acme/posts", { realtime: true }, () => {});
+  const unsubD = store.subscribeDoc("/orgs/acme/posts/p1", { realtime: true }, () => {});
+
+  for (let i = 0; i < 20; i++) {
+    const q = store.getQuerySnapshot("/orgs/acme/posts", { realtime: true });
+    const d = store.getDocSnapshot("/orgs/acme/posts/p1", { realtime: true });
+    if (q.subError && d.subError) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+
+  const qSnap = store.getQuerySnapshot("/orgs/acme/posts", { realtime: true });
+  const dSnap = store.getDocSnapshot("/orgs/acme/posts/p1", { realtime: true });
+  assert.equal(qSnap.error, null);
+  assert.equal(qSnap.items.length, 1);
+  assert.ok(qSnap.subError instanceof ZdbError);
+  assert.equal((qSnap.subError as ZdbError).code, ErrorCode.BATCH_LIMIT_EXCEEDED);
+  assert.equal(qSnap.connectionState, "connected");
+
+  assert.equal(dSnap.error, null);
+  assert.ok(dSnap.data !== null);
+  assert.ok(dSnap.subError instanceof ZdbError);
+  assert.equal(dSnap.connectionState, "connected");
+
+  // Transition connectionState -> propagates to store, query snapshot, and doc snapshot
+  setConnState("reconnecting");
+  assert.equal(store.getConnectionState(), "reconnecting");
+  assert.equal(store.getQuerySnapshot("/orgs/acme/posts", { realtime: true }).connectionState, "reconnecting");
+  assert.equal(store.getDocSnapshot("/orgs/acme/posts/p1", { realtime: true }).connectionState, "reconnecting");
+
+  setConnState("disconnected");
+  setConnState("connected");
+  assert.deepEqual(seenConnStates, ["reconnecting", "disconnected", "connected"]);
+
+  unsubConn();
+  unsubQ();
+  unsubD();
+  store.dispose();
+});

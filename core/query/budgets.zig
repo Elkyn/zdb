@@ -21,11 +21,22 @@ pub const CostBudget = struct {
     unindexed_scan_threshold: usize = 0,
 };
 
+pub const QueryBudget = CostBudget;
+
 pub const SuggestedIndex = struct {
     name: []const u8,
     collection_pattern: []const u8,
     kind: IndexKind,
     fields: []const IndexField,
+
+    pub fn kindStr(self: SuggestedIndex) []const u8 {
+        return switch (self.kind) {
+            .scalar => "scalar",
+            .composite => "composite",
+            .array_contains => "array_contains",
+            .fulltext => "fulltext",
+        };
+    }
 
     pub fn deinit(self: SuggestedIndex, allocator: Allocator) void {
         allocator.free(self.name);

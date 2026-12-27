@@ -1,10 +1,19 @@
 import {
   ABSENT,
+  ChangeOp,
+  FilterOp,
   MutationOp,
+  SortDirection,
   SubscriptionKind,
+  hasOwn,
+  isZdbTaggedValue,
+  type ChangeEvent,
+  type ConnectionState,
+  type ConnectionStateListener,
   type Cursor,
   type ExplainReport,
   type FilterOpInput,
+  type FulltextQuery,
   type MutationEnvelope,
   type MutationReceipt,
   type PageCursor,
@@ -17,11 +26,17 @@ import {
   type SortDirectionInput,
   type SubscribeAck,
   type SubscribeDelta,
+  type SubscribeQuerySpec,
   type SubscribeResync,
   type TxRequest,
   type ZdbValue,
 } from "./types.ts";
-import { normalizeFilterOp, normalizeSortDirection } from "./wire.ts";
+import {
+  compareValues,
+  hasSubscribeQuerySpec,
+  normalizeFilterOp,
+  normalizeSortDirection,
+} from "./wire.ts";
 
 export interface MutationOptions {
   clientId?: string;
@@ -30,16 +45,16 @@ export interface MutationOptions {
   recordGeneration?: bigint | number | null;
 }
 
-export interface WatchEvent {
+export interface WatchEvent<T = ZdbValue> {
   type: "snapshot" | "delta" | "resync";
   subscriptionId: bigint;
   cursor?: Cursor;
-  snapshot?: RecordEnvelope[];
+  snapshot?: RecordEnvelope<T>[];
   deltas?: SubscribeDelta["deltas"];
   resync?: SubscribeResync;
 }
 
-export type WatchCallback = (event: WatchEvent) => void;
+export type WatchCallback<T = ZdbValue> = (event: WatchEvent<T>) => void;
 
 export interface WatchOptions {
   kind?: SubscriptionKind;
@@ -49,11 +64,80 @@ export interface WatchOptions {
 export type AuthChangePhase = "pending" | "ready";
 export type AuthChangeListener = (generation: number, phase: AuthChangePhase) => void;
 
+export interface FilterClauseInput {
+  field: string;
+  op: FilterOpInput;
+  value: ZdbValue;
+}
+
+export class ZdbFilterBuilder {
+  readonly filters: QueryFilter[] = [];
+
+  where(field: string, op: FilterOpInput, value: ZdbValue): this {
+    this.filters.push({
+      field,
+      op: normalizeFilterOp(op),
+      value,
+    });
+    return this;
+  }
+}
+
+export type OrBranchInput =
+  | FilterClauseInput
+  | readonly FilterClauseInput[]
+  | ((branch: ZdbFilterBuilder) => unknown);
+
+export function normalizeOrBranches(branches: readonly OrBranchInput[]): QueryFilter[][] {
+  const out: QueryFilter[][] = [];
+  if (branches.length === 1 && Array.isArray(branches[0])) {
+    const singleArr = branches[0] as readonly unknown[];
+    const allClauses = singleArr.every(
+      (item) =>
+        typeof item === "object" &&
+        item !== null &&
+        !Array.isArray(item) &&
+        "field" in item &&
+        "op" in item,
+    );
+    if (allClauses) {
+      for (const clause of singleArr as readonly FilterClauseInput[]) {
+        out.push([{ field: clause.field, op: normalizeFilterOp(clause.op), value: clause.value }]);
+      }
+      return out;
+    }
+  }
+  for (const branch of branches) {
+    if (typeof branch === "function") {
+      const fb = new ZdbFilterBuilder();
+      branch(fb);
+      if (fb.filters.length > 0) {
+        out.push(fb.filters);
+      }
+    } else if (Array.isArray(branch)) {
+      const normalized = (branch as readonly FilterClauseInput[]).map((c) => ({
+        field: c.field,
+        op: normalizeFilterOp(c.op),
+        value: c.value,
+      }));
+      if (normalized.length > 0) {
+        out.push(normalized);
+      }
+    } else {
+      const c = branch as FilterClauseInput;
+      out.push([{ field: c.field, op: normalizeFilterOp(c.op), value: c.value }]);
+    }
+  }
+  return out;
+}
+
 export interface ZdbTransport {
   readonly defaultClientId: string;
   nextMutationId(): string;
   getAuthGeneration?(): number;
   onAuthChange?(listener: AuthChangeListener): () => void;
+  getConnectionState?(): ConnectionState;
+  onConnectionStateChange?(listener: ConnectionStateListener): () => void;
   executeQuery(req: QueryRequest): Promise<QueryResponse>;
   executeExplain(req: QueryRequest): Promise<ExplainReport>;
   executeMutate(env: MutationEnvelope): Promise<MutationReceipt>;
@@ -61,15 +145,395 @@ export interface ZdbTransport {
   subscribe?(
     path: string,
     kind: SubscriptionKind,
-    cb: WatchCallback,
+    cb: WatchCallback<ZdbValue>,
     cursor?: Cursor,
+    querySpec?: SubscribeQuerySpec,
   ): Promise<{ ack: SubscribeAck; unsubscribe: () => Promise<void> }>;
 }
 
-export class ZdbBuilder {
+// --- Client-side query predicate, fulltext & sort evaluation (defense-in-depth for live views) ---
+
+const utf8Encoder = new TextEncoder();
+
+function compareUtf8Strings(a: string, b: string): number {
+  if (a === b) return 0;
+  const ba = utf8Encoder.encode(a);
+  const bb = utf8Encoder.encode(b);
+  const n = Math.min(ba.length, bb.length);
+  for (let i = 0; i < n; i++) {
+    if (ba[i] < bb[i]) return -1;
+    if (ba[i] > bb[i]) return 1;
+  }
+  return ba.length < bb.length ? -1 : 1;
+}
+
+export function getFieldValueByPath(payload: ZdbValue, fieldPath: string): ZdbValue {
+  if (
+    payload === ABSENT ||
+    payload === undefined ||
+    payload === null ||
+    typeof payload !== "object" ||
+    Array.isArray(payload) ||
+    payload instanceof Uint8Array ||
+    isZdbTaggedValue(payload)
+  ) {
+    return ABSENT;
+  }
+  if (fieldPath === "") return payload;
+  const rootObj = payload as Record<string, ZdbValue>;
+  if (hasOwn(rootObj, fieldPath)) {
+    const direct = rootObj[fieldPath];
+    return direct === undefined ? ABSENT : direct;
+  }
+  const sep = fieldPath.includes("/") ? "/" : ".";
+  const segs = fieldPath.split(sep);
+  let cur: ZdbValue = payload;
+  for (const seg of segs) {
+    if (
+      cur === ABSENT ||
+      cur === undefined ||
+      cur === null ||
+      typeof cur !== "object" ||
+      Array.isArray(cur) ||
+      cur instanceof Uint8Array ||
+      isZdbTaggedValue(cur)
+    ) {
+      return ABSENT;
+    }
+    const obj = cur as Record<string, ZdbValue>;
+    if (!hasOwn(obj, seg)) return ABSENT;
+    cur = obj[seg];
+    if (cur === ABSENT || cur === undefined) return ABSENT;
+  }
+  return cur;
+}
+
+export function matchesQueryFilter(payload: ZdbValue, recordPath: string, filter: QueryFilter): boolean {
+  const actual = filter.field === "__path__" ? recordPath : getFieldValueByPath(payload, filter.field);
+  if (actual === ABSENT || actual === undefined) {
+    return false;
+  }
+  switch (filter.op) {
+    case FilterOp.EQ:
+      return compareValues(actual, filter.value) === 0;
+    case FilterOp.NE:
+      return compareValues(actual, filter.value) !== 0;
+    case FilterOp.LT:
+      return compareValues(actual, filter.value) < 0;
+    case FilterOp.LE:
+      return compareValues(actual, filter.value) <= 0;
+    case FilterOp.GT:
+      return compareValues(actual, filter.value) > 0;
+    case FilterOp.GE:
+      return compareValues(actual, filter.value) >= 0;
+    case FilterOp.IN: {
+      if (!Array.isArray(filter.value)) return false;
+      for (const item of filter.value) {
+        if (compareValues(actual, item) === 0) return true;
+      }
+      return false;
+    }
+    case FilterOp.ARRAY_CONTAINS: {
+      if (!Array.isArray(actual)) return false;
+      for (const item of actual) {
+        if (compareValues(item, filter.value) === 0) return true;
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+export function matchesQueryFilters(
+  payload: ZdbValue,
+  recordPath: string,
+  filters: readonly QueryFilter[],
+): boolean {
+  for (const f of filters) {
+    if (!matchesQueryFilter(payload, recordPath, f)) return false;
+  }
+  return true;
+}
+
+export function matchesOrGroups(
+  payload: ZdbValue,
+  recordPath: string,
+  orGroups: readonly (readonly QueryFilter[])[],
+): boolean {
+  if (orGroups.length === 0) return true;
+  for (const branch of orGroups) {
+    if (matchesQueryFilters(payload, recordPath, branch)) return true;
+  }
+  return false;
+}
+
+function tokenizeFulltext(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[^a-z0-9_]+/i)
+    .filter((tok) => tok.length > 0);
+}
+
+export function matchesFulltextQuery(payload: ZdbValue, ft: FulltextQuery): boolean {
+  const actual = getFieldValueByPath(payload, ft.field);
+  if (typeof actual !== "string") return false;
+  const queryTokens = tokenizeFulltext(ft.query);
+  if (queryTokens.length === 0) return true;
+  const docTokens = new Set(tokenizeFulltext(actual));
+  const lowerActual = actual.toLowerCase();
+  for (const tok of queryTokens) {
+    if (!docTokens.has(tok) && !lowerActual.includes(tok)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function matchesSubscribeQuerySpec(
+  payload: ZdbValue,
+  recordPath: string,
+  spec: SubscribeQuerySpec,
+): boolean {
+  if (spec.filters && spec.filters.length > 0 && !matchesQueryFilters(payload, recordPath, spec.filters)) {
+    return false;
+  }
+  if (spec.orGroups && spec.orGroups.length > 0 && !matchesOrGroups(payload, recordPath, spec.orGroups)) {
+    return false;
+  }
+  if (spec.fulltext && !matchesFulltextQuery(payload, spec.fulltext)) {
+    return false;
+  }
+  return true;
+}
+
+export function compareRecordEnvelopes(
+  a: RecordEnvelope,
+  b: RecordEnvelope,
+  orderBy: readonly QueryOrderBy[],
+): number {
+  for (const item of orderBy) {
+    if (item.field === "__path__") {
+      const pOrd = compareUtf8Strings(a.path, b.path);
+      if (pOrd !== 0) {
+        return item.direction === SortDirection.ASC ? pOrd : -pOrd;
+      }
+      continue;
+    }
+    const va = getFieldValueByPath(a.payload, item.field);
+    const vb = getFieldValueByPath(b.payload, item.field);
+    const ord = compareValues(va, vb);
+    if (ord !== 0) {
+      return item.direction === SortDirection.ASC ? ord : -ord;
+    }
+  }
+  return compareUtf8Strings(a.path, b.path);
+}
+
+function createFilteredWatchHandler<T>(
+  spec: SubscribeQuerySpec,
+  cb: WatchCallback<T>,
+): {
+  onAck: (ack: SubscribeAck) => void;
+  onTransportEvent: WatchCallback<ZdbValue>;
+} {
+  const allRecords = new Map<string, RecordEnvelope>();
+  const lastKnownGeneration = new Map<string, bigint>();
+  let emittedMap = new Map<string, RecordEnvelope>();
+  let emittedPaths: string[] = [];
+
+  const applyDeltaToAll = (d: ChangeEvent): void => {
+    if (d.op === ChangeOp.DELETE) {
+      const prev = allRecords.get(d.recordPath);
+      if (prev) lastKnownGeneration.set(d.recordPath, prev.generation);
+      allRecords.delete(d.recordPath);
+      return;
+    }
+    const prev = allRecords.get(d.recordPath);
+    if (prev && d.revision < prev.revision) return;
+    const prevGen = prev?.generation ?? lastKnownGeneration.get(d.recordPath);
+    const nextGen =
+      d.op === ChangeOp.INSERT
+        ? prev
+          ? prev.deleted
+            ? prev.generation + 1n
+            : prev.generation
+          : prevGen !== undefined
+            ? prevGen + 1n
+            : 1n
+        : prevGen ?? 1n;
+    lastKnownGeneration.set(d.recordPath, nextGen);
+    allRecords.set(d.recordPath, {
+      partitionId: d.partitionId,
+      path: d.recordPath,
+      revision: d.revision,
+      generation: nextGen,
+      deleted: false,
+      payload: d.afterOrDelta,
+    });
+  };
+
+  const computeView = (): RecordEnvelope[] => {
+    const matched: RecordEnvelope[] = [];
+    for (const rec of allRecords.values()) {
+      if (rec.deleted) continue;
+      if (!matchesSubscribeQuerySpec(rec.payload, rec.path, spec)) continue;
+      matched.push(rec);
+    }
+    if (spec.orderBy && spec.orderBy.length > 0) {
+      matched.sort((a, b) => compareRecordEnvelopes(a, b, spec.orderBy!));
+    } else {
+      matched.sort((a, b) => compareUtf8Strings(a.path, b.path));
+    }
+    if (spec.limit !== undefined && matched.length > spec.limit) {
+      return matched.slice(0, spec.limit);
+    }
+    return matched;
+  };
+
+  const onAck = (ack: SubscribeAck): void => {
+    allRecords.clear();
+    for (const rec of ack.snapshot) {
+      if (!rec.deleted) {
+        allRecords.set(rec.path, rec);
+        lastKnownGeneration.set(rec.path, rec.generation);
+      }
+    }
+    for (const d of ack.deltas) {
+      applyDeltaToAll(d);
+    }
+    const view = computeView();
+    emittedMap = new Map(view.map((r) => [r.path, r]));
+    emittedPaths = view.map((r) => r.path);
+    const filteredAckDeltas = ack.deltas.filter((d) => emittedMap.has(d.recordPath));
+    cb({
+      type: "snapshot",
+      subscriptionId: ack.subscriptionId,
+      cursor: ack.cursor,
+      snapshot: view as RecordEnvelope<T>[],
+      deltas: filteredAckDeltas,
+    });
+  };
+
+  const onTransportEvent: WatchCallback<ZdbValue> = (ev) => {
+    if (ev.type === "resync") {
+      allRecords.clear();
+      emittedMap.clear();
+      emittedPaths = [];
+      cb(ev as WatchEvent<T>);
+      return;
+    }
+    if (ev.type === "snapshot") {
+      allRecords.clear();
+      for (const rec of ev.snapshot ?? []) {
+        if (!rec.deleted) {
+          allRecords.set(rec.path, rec);
+          lastKnownGeneration.set(rec.path, rec.generation);
+        }
+      }
+      for (const d of ev.deltas ?? []) {
+        applyDeltaToAll(d);
+      }
+      const view = computeView();
+      emittedMap = new Map(view.map((r) => [r.path, r]));
+      emittedPaths = view.map((r) => r.path);
+      cb({
+        type: "snapshot",
+        subscriptionId: ev.subscriptionId,
+        cursor: ev.cursor,
+        snapshot: view as RecordEnvelope<T>[],
+        deltas: (ev.deltas ?? []).filter((d) => emittedMap.has(d.recordPath)),
+      });
+      return;
+    }
+    if (ev.type === "delta" && ev.deltas) {
+      const incomingByPath = new Map<string, ChangeEvent>();
+      let maxRev = 0n;
+      let lastPid = "";
+      for (const d of ev.deltas) {
+        applyDeltaToAll(d);
+        incomingByPath.set(d.recordPath, d);
+        if (d.revision > maxRev) maxRev = d.revision;
+        if (d.partitionId) lastPid = d.partitionId;
+      }
+
+      const nextView = computeView();
+      const nextViewMap = new Map(nextView.map((r) => [r.path, r]));
+      const nextPaths = nextView.map((r) => r.path);
+
+      const effectiveDeltas: ChangeEvent[] = [];
+
+      // 1. Records that left the matching/top-K view -> DELETE
+      for (const [prevPath, prevRec] of emittedMap.entries()) {
+        if (!nextViewMap.has(prevPath)) {
+          const orig = incomingByPath.get(prevPath);
+          effectiveDeltas.push({
+            partitionId: orig?.partitionId ?? prevRec.partitionId ?? lastPid,
+            revision: orig?.revision ?? (maxRev > prevRec.revision ? maxRev : prevRec.revision),
+            ordinal: orig?.ordinal ?? 0,
+            txId: orig?.txId ?? 0n,
+            mutationId: orig?.mutationId ?? "",
+            recordPath: prevPath,
+            op: ChangeOp.DELETE,
+            changedFields: orig?.changedFields ?? [],
+            beforeIndexedFields: orig?.beforeIndexedFields ?? ABSENT,
+            afterOrDelta: ABSENT,
+          });
+        }
+      }
+
+      // 2. Records that entered or updated within the matching/top-K view
+      for (const rec of nextView) {
+        const wasPresent = emittedMap.has(rec.path);
+        const orig = incomingByPath.get(rec.path);
+        if (!wasPresent) {
+          effectiveDeltas.push({
+            partitionId: orig?.partitionId ?? rec.partitionId,
+            revision: orig?.revision ?? rec.revision,
+            ordinal: orig?.ordinal ?? 0,
+            txId: orig?.txId ?? 0n,
+            mutationId: orig?.mutationId ?? "",
+            recordPath: rec.path,
+            op: ChangeOp.INSERT,
+            changedFields: orig?.changedFields ?? [],
+            beforeIndexedFields: orig?.beforeIndexedFields ?? ABSENT,
+            afterOrDelta: rec.payload,
+          });
+        } else if (orig && orig.op !== ChangeOp.DELETE) {
+          effectiveDeltas.push({
+            ...orig,
+            op: ChangeOp.UPDATE,
+          });
+        }
+      }
+
+      const orderChanged =
+        emittedPaths.length !== nextPaths.length ||
+        emittedPaths.some((p, idx) => p !== nextPaths[idx]);
+
+      emittedMap = nextViewMap;
+      emittedPaths = nextPaths;
+
+      if (effectiveDeltas.length > 0 || orderChanged) {
+        cb({
+          type: "delta",
+          subscriptionId: ev.subscriptionId,
+          deltas: effectiveDeltas,
+          snapshot: nextView as RecordEnvelope<T>[],
+        });
+      }
+    }
+  };
+
+  return { onAck, onTransportEvent };
+}
+
+export class ZdbBuilder<T = ZdbValue> {
   private readonly transport: ZdbTransport;
   private readonly path: string;
   private readonly filters: QueryFilter[] = [];
+  private readonly orGroupsList: QueryFilter[][] = [];
+  private fulltextVal: FulltextQuery | undefined;
   private readonly orderByList: QueryOrderBy[] = [];
   private limitVal: number | undefined;
   private shallowVal = false;
@@ -92,6 +556,21 @@ export class ZdbBuilder {
       op: normalizeFilterOp(op),
       value,
     });
+    return this;
+  }
+
+  or(...branches: OrBranchInput[]): this {
+    const normalized = normalizeOrBranches(branches);
+    if (normalized.length > 0) {
+      this.hasQueryModifiers = true;
+      this.orGroupsList.push(...normalized);
+    }
+    return this;
+  }
+
+  fulltext(field: string, query: string): this {
+    this.hasQueryModifiers = true;
+    this.fulltextVal = { field, query };
     return this;
   }
 
@@ -151,6 +630,8 @@ export class ZdbBuilder {
       shallow: this.shallowVal,
       depth: this.depthVal,
       filters: this.filters,
+      orGroups: this.orGroupsList.length > 0 ? this.orGroupsList : undefined,
+      fulltext: this.fulltextVal,
       orderBy: this.orderByList,
       limit: this.limitVal,
       pageCursor: this.pageCursorVal,
@@ -161,10 +642,21 @@ export class ZdbBuilder {
     };
   }
 
-  async get(): Promise<ResultEnvelope<ZdbValue | RecordEnvelope[]>> {
+  private buildSubscribeQuerySpec(): SubscribeQuerySpec | undefined {
+    const spec: SubscribeQuerySpec = {
+      filters: this.filters.length > 0 ? [...this.filters] : undefined,
+      orGroups: this.orGroupsList.length > 0 ? this.orGroupsList.map((g) => [...g]) : undefined,
+      orderBy: this.orderByList.length > 0 ? [...this.orderByList] : undefined,
+      limit: this.limitVal,
+      fulltext: this.fulltextVal ? { ...this.fulltextVal } : undefined,
+    };
+    return hasSubscribeQuerySpec(spec) ? spec : undefined;
+  }
+
+  async get(): Promise<ResultEnvelope<T | typeof ABSENT | RecordEnvelope<T>[]>> {
     if (!this.hasQueryModifiers) {
       const resp = await this.transport.executeQuery(this.buildRequest(true));
-      const val: ZdbValue = resp.items.length > 0 ? resp.items[0].payload : ABSENT;
+      const val = (resp.items.length > 0 ? resp.items[0].payload : ABSENT) as T | typeof ABSENT;
       return {
         data: val,
         source: "server",
@@ -179,10 +671,10 @@ export class ZdbBuilder {
     return this.list();
   }
 
-  async list(): Promise<ResultEnvelope<RecordEnvelope[]>> {
+  async list(): Promise<ResultEnvelope<RecordEnvelope<T>[]>> {
     const resp = await this.transport.executeQuery(this.buildRequest(false));
     return {
-      data: resp.items,
+      data: resp.items as RecordEnvelope<T>[],
       source: "server",
       complete: true,
       pendingWrites: false,
@@ -211,28 +703,48 @@ export class ZdbBuilder {
     return this.transport.executeExplain(this.buildRequest(false));
   }
 
-  async watch(cb: WatchCallback, opts: WatchOptions = {}): Promise<() => Promise<void>> {
+  async watch(cb: WatchCallback<T>, opts: WatchOptions = {}): Promise<() => Promise<void>> {
     if (!this.transport.subscribe) {
       throw new Error("watch() is only supported on live WebSocket transports");
     }
+    const querySpec = this.buildSubscribeQuerySpec();
     const kind =
       opts.kind ?? (this.hasQueryModifiers ? SubscriptionKind.DIRECT_COLLECTION : SubscriptionKind.EXACT_PATH);
-    const { ack, unsubscribe } = await this.transport.subscribe(this.path, kind, cb, opts.cursor);
+
+    if (querySpec) {
+      const { onAck, onTransportEvent } = createFilteredWatchHandler<T>(querySpec, cb);
+      const { ack, unsubscribe } = await this.transport.subscribe(
+        this.path,
+        kind,
+        onTransportEvent,
+        opts.cursor,
+        querySpec,
+      );
+      onAck(ack);
+      return unsubscribe;
+    }
+
+    const { ack, unsubscribe } = await this.transport.subscribe(
+      this.path,
+      kind,
+      cb as WatchCallback<ZdbValue>,
+      opts.cursor,
+    );
     cb({
       type: "snapshot",
       subscriptionId: ack.subscriptionId,
       cursor: ack.cursor,
-      snapshot: ack.snapshot,
+      snapshot: ack.snapshot as RecordEnvelope<T>[],
       deltas: ack.deltas,
     });
     return unsubscribe;
   }
 
-  async watchCollection(cb: WatchCallback, opts: Omit<WatchOptions, "kind"> = {}): Promise<() => Promise<void>> {
+  async watchCollection(cb: WatchCallback<T>, opts: Omit<WatchOptions, "kind"> = {}): Promise<() => Promise<void>> {
     return this.watch(cb, { ...opts, kind: SubscriptionKind.DIRECT_COLLECTION });
   }
 
-  async set(value: ZdbValue, opts: MutationOptions = {}): Promise<MutationReceipt> {
+  async set(value: T, opts: MutationOptions = {}): Promise<MutationReceipt> {
     return this.transport.executeMutate({
       clientId: opts.clientId ?? this.transport.defaultClientId,
       mutationId: opts.mutationId ?? this.transport.nextMutationId(),
@@ -240,11 +752,11 @@ export class ZdbBuilder {
       recordGeneration: toNullableBigInt(opts.recordGeneration),
       op: MutationOp.SET,
       path: this.path,
-      payload: value,
+      payload: value as unknown as ZdbValue,
     });
   }
 
-  async patch(fields: Record<string, ZdbValue>, opts: MutationOptions = {}): Promise<MutationReceipt> {
+  async patch(fields: Partial<T> | Record<string, ZdbValue>, opts: MutationOptions = {}): Promise<MutationReceipt> {
     return this.transport.executeMutate({
       clientId: opts.clientId ?? this.transport.defaultClientId,
       mutationId: opts.mutationId ?? this.transport.nextMutationId(),
@@ -252,8 +764,12 @@ export class ZdbBuilder {
       recordGeneration: toNullableBigInt(opts.recordGeneration),
       op: MutationOp.PATCH,
       path: this.path,
-      payload: fields,
+      payload: fields as unknown as ZdbValue,
     });
+  }
+
+  async update(fields: Partial<T>, opts: MutationOptions = {}): Promise<MutationReceipt> {
+    return this.patch(fields, opts);
   }
 
   async increment(delta: bigint | number, opts: MutationOptions = {}): Promise<MutationReceipt> {
@@ -271,7 +787,7 @@ export class ZdbBuilder {
   async compareAndSet(
     expectedRevision: bigint | number,
     expectedGeneration: bigint | number,
-    value: ZdbValue,
+    value: T,
     opts: MutationOptions = {},
   ): Promise<MutationReceipt> {
     return this.transport.executeMutate({
@@ -280,7 +796,7 @@ export class ZdbBuilder {
       baseRevision: toBigIntOpt(opts.baseRevision),
       op: MutationOp.COMPARE_AND_SET,
       path: this.path,
-      payload: value,
+      payload: value as unknown as ZdbValue,
       casExpectedRevision: BigInt(expectedRevision),
       casExpectedGeneration: BigInt(expectedGeneration),
     });
@@ -314,6 +830,158 @@ export class ZdbBuilder {
       rangeReads: txDef.rangeReads,
       ops: txDef.ops,
     });
+  }
+}
+
+/**
+ * Strongly-typed document handle returned by `client.doc<T>(path)` or `collection.doc(id)`.
+ */
+export class ZdbDocRef<T = Record<string, ZdbValue>> {
+  readonly path: string;
+  private readonly builder: ZdbBuilder<T>;
+
+  constructor(transport: ZdbTransport, path: string) {
+    this.path = path;
+    this.builder = new ZdbBuilder<T>(transport, path);
+  }
+
+  include(...refFields: string[]): this {
+    this.builder.include(...refFields);
+    return this;
+  }
+
+  async get(): Promise<T | typeof ABSENT> {
+    const env = await this.builder.get();
+    return env.data as T | typeof ABSENT;
+  }
+
+  async getEnvelope(): Promise<ResultEnvelope<T | typeof ABSENT>> {
+    return (await this.builder.get()) as ResultEnvelope<T | typeof ABSENT>;
+  }
+
+  async set(value: T, opts: MutationOptions = {}): Promise<MutationReceipt> {
+    return this.builder.set(value, opts);
+  }
+
+  async update(patch: Partial<T>, opts: MutationOptions = {}): Promise<MutationReceipt> {
+    return this.builder.update(patch, opts);
+  }
+
+  async patch(fields: Partial<T> | Record<string, ZdbValue>, opts: MutationOptions = {}): Promise<MutationReceipt> {
+    return this.builder.patch(fields, opts);
+  }
+
+  async increment(delta: bigint | number, opts: MutationOptions = {}): Promise<MutationReceipt> {
+    return this.builder.increment(delta, opts);
+  }
+
+  async compareAndSet(
+    expectedRevision: bigint | number,
+    expectedGeneration: bigint | number,
+    value: T,
+    opts: MutationOptions = {},
+  ): Promise<MutationReceipt> {
+    return this.builder.compareAndSet(expectedRevision, expectedGeneration, value, opts);
+  }
+
+  async delete(opts: MutationOptions = {}): Promise<MutationReceipt> {
+    return this.builder.delete(opts);
+  }
+
+  async watch(cb: WatchCallback<T>, opts: WatchOptions = {}): Promise<() => Promise<void>> {
+    return this.builder.watch(cb, { ...opts, kind: opts.kind ?? SubscriptionKind.EXACT_PATH });
+  }
+}
+
+/**
+ * Strongly-typed collection query handle returned by `client.collection<T>(path)`.
+ */
+export class ZdbCollectionRef<T = Record<string, ZdbValue>> {
+  readonly path: string;
+  private readonly transport: ZdbTransport;
+  private readonly builder: ZdbBuilder<T>;
+
+  constructor(transport: ZdbTransport, path: string) {
+    this.transport = transport;
+    this.path = path;
+    this.builder = new ZdbBuilder<T>(transport, path);
+  }
+
+  doc(id: string): ZdbDocRef<T> {
+    const cleanId = id.startsWith("/") ? id.slice(1) : id;
+    const base = this.path.endsWith("/") ? this.path.slice(0, -1) : this.path;
+    return new ZdbDocRef<T>(this.transport, `${base}/${cleanId}`);
+  }
+
+  where(field: (keyof T & string) | (string & {}), op: FilterOpInput, value: ZdbValue): this {
+    this.builder.where(field, op, value);
+    return this;
+  }
+
+  or(...branches: OrBranchInput[]): this {
+    this.builder.or(...branches);
+    return this;
+  }
+
+  fulltext(field: (keyof T & string) | (string & {}), query: string): this {
+    this.builder.fulltext(field, query);
+    return this;
+  }
+
+  orderBy(field: (keyof T & string) | (string & {}), direction: SortDirectionInput = "asc"): this {
+    this.builder.orderBy(field, direction);
+    return this;
+  }
+
+  limit(n: number): this {
+    this.builder.limit(n);
+    return this;
+  }
+
+  shallow(enabled = true): this {
+    this.builder.shallow(enabled);
+    return this;
+  }
+
+  depth(n: number): this {
+    this.builder.depth(n);
+    return this;
+  }
+
+  select(...fields: Array<(keyof T & string) | (string & {})>): this {
+    this.builder.select(...fields);
+    return this;
+  }
+
+  include(...refFields: string[]): this {
+    this.builder.include(...refFields);
+    return this;
+  }
+
+  cursor(pc: PageCursor): this {
+    this.builder.cursor(pc);
+    return this;
+  }
+
+  async get(): Promise<RecordEnvelope<T>[]> {
+    const env = await this.builder.list();
+    return env.data;
+  }
+
+  async list(): Promise<ResultEnvelope<RecordEnvelope<T>[]>> {
+    return this.builder.list();
+  }
+
+  async count(): Promise<ResultEnvelope<bigint>> {
+    return this.builder.count();
+  }
+
+  async explain(): Promise<ExplainReport> {
+    return this.builder.explain();
+  }
+
+  async watch(cb: WatchCallback<T>, opts: Omit<WatchOptions, "kind"> = {}): Promise<() => Promise<void>> {
+    return this.builder.watch(cb, { ...opts, kind: SubscriptionKind.DIRECT_COLLECTION });
   }
 }
 

@@ -1,0 +1,609 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const zdb_core = @import("core");
+const security = zdb_core.security;
+const io_mod = zdb_core.io;
+
+const JwksCache = security.JwksCache;
+const JwtValidator = security.JwtValidator;
+const JwtValidationConfig = security.JwtValidationConfig;
+const JwtError = security.JwtError;
+const AuthContext = security.AuthContext;
+const KeyMaterial = security.KeyMaterial;
+const Clock = io_mod.Clock;
+
+pub const default_ttl_ns: i64 = 5 * 60 * std.time.ns_per_s; // 5 minutes
+pub const default_refresh_cooldown_ns: i64 = 10 * std.time.ns_per_s; // 10 seconds anti-DoS cooldown
+pub const default_max_jwks_bytes: usize = 256 * 1024; // 256 KiB hard response cap
+pub const default_max_header_bytes: usize = 16 * 1024; // 16 KiB HTTP header cap
+pub const default_timeout_ms: u32 = 10_000; // 10 seconds
+
+pub const FetchError = error{
+    InvalidUrl,
+    UnsupportedScheme,
+    HttpError,
+    TlsFailed,
+    ResponseTooLarge,
+    HeadersTooLarge,
+    RequestTimedOut,
+    UnexpectedEof,
+    FileReadFailed,
+    JwksParseFailed,
+    OutOfMemory,
+};
+
+pub const JwksFetcherConfig = struct {
+    url: []const u8 = "",
+    ttl_ns: i64 = default_ttl_ns,
+    refresh_cooldown_ns: i64 = default_refresh_cooldown_ns,
+    max_bytes: usize = default_max_jwks_bytes,
+    timeout_ms: u32 = default_timeout_ms,
+};
+
+/// Thread-safe JWKS loader & validator with TTL caching and rate-limited refresh on unknown `kid`.
+/// Supports local files (`file://...` or filesystem path), `http://`, and `https://` via Zig's `std.http.Client`.
+pub const JwksFetcher = struct {
+    allocator: Allocator,
+    io: std.Io,
+    url: []u8,
+    ttl_ns: i64,
+    refresh_cooldown_ns: i64,
+    max_bytes: usize,
+    timeout_ms: u32,
+
+    mutex: std.Io.Mutex = .init,
+    jwks: JwksCache,
+    last_fetch_ns: i64 = 0,
+    last_attempt_ns: i64 = 0,
+    fetch_count: u64 = 0,
+
+    pub fn init(allocator: Allocator, io: std.Io, cfg: JwksFetcherConfig) Allocator.Error!JwksFetcher {
+        const url_dup = try allocator.dupe(u8, cfg.url);
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .url = url_dup,
+            .ttl_ns = if (cfg.ttl_ns > 0) cfg.ttl_ns else default_ttl_ns,
+            .refresh_cooldown_ns = if (cfg.refresh_cooldown_ns > 0) cfg.refresh_cooldown_ns else default_refresh_cooldown_ns,
+            .max_bytes = if (cfg.max_bytes > 0) cfg.max_bytes else default_max_jwks_bytes,
+            .timeout_ms = if (cfg.timeout_ms > 0) cfg.timeout_ms else default_timeout_ms,
+            .jwks = JwksCache.init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *JwksFetcher) void {
+        self.jwks.deinit();
+        self.allocator.free(self.url);
+    }
+
+    /// Inserts a static key (e.g. configured HS256 secret) that does not expire with JWKS TTL.
+    pub fn putStaticKey(self: *JwksFetcher, kid: []const u8, material: KeyMaterial) Allocator.Error!void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.jwks.putKey(kid, material, null);
+    }
+
+    pub fn setDefaultKid(self: *JwksFetcher, kid: []const u8) Allocator.Error!void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.jwks.setDefaultKid(kid);
+    }
+
+    pub fn keyCount(self: *JwksFetcher) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.jwks.keys.count();
+    }
+
+    pub fn fetchCount(self: *JwksFetcher) u64 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.fetch_count;
+    }
+
+    /// Forces an immediate fetch from `self.url` and loads keys into the cache.
+    pub fn refreshNow(self: *JwksFetcher, now_ns: i64) FetchError!usize {
+        if (self.url.len == 0) return 0;
+
+        self.mutex.lockUncancelable(self.io);
+        self.last_attempt_ns = now_ns;
+        self.mutex.unlock(self.io);
+
+        const raw = try fetchJwksBytes(self.allocator, self.io, self.url, self.max_bytes, self.timeout_ms);
+        defer self.allocator.free(raw);
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const loaded = self.jwks.loadFromJwksJson(raw, now_ns, self.ttl_ns) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.JwksParseFailed,
+        };
+        self.last_fetch_ns = now_ns;
+        self.fetch_count += 1;
+        return loaded;
+    }
+
+    /// Refreshes if TTL has elapsed and the anti-DoS cooldown allows it.
+    fn maybeRefresh(self: *JwksFetcher, now_ns: i64, force_on_miss: bool) bool {
+        if (self.url.len == 0) return false;
+
+        self.mutex.lockUncancelable(self.io);
+        const ttl_expired = self.last_fetch_ns == 0 or (now_ns - self.last_fetch_ns) >= self.ttl_ns;
+        const should_try = force_on_miss or ttl_expired;
+        const cooldown_ok = self.last_attempt_ns == 0 or (now_ns - self.last_attempt_ns) >= self.refresh_cooldown_ns;
+        if (!should_try or !cooldown_ok) {
+            self.mutex.unlock(self.io);
+            return false;
+        }
+        // Reserve the cooldown window BEFORE releasing mutex so concurrent misses coalesce to 1 fetch.
+        self.last_attempt_ns = now_ns;
+        self.mutex.unlock(self.io);
+
+        const raw = fetchJwksBytes(self.allocator, self.io, self.url, self.max_bytes, self.timeout_ms) catch return false;
+        defer self.allocator.free(raw);
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        _ = self.jwks.loadFromJwksJson(raw, now_ns, self.ttl_ns) catch return false;
+        self.last_fetch_ns = now_ns;
+        self.fetch_count += 1;
+        return true;
+    }
+
+    /// Thread-safely validates a JWT against the cached JWKS, transparently refreshing when
+    /// TTL expires or an unknown/expired `kid` is encountered (bounded by `refresh_cooldown_ns`).
+    pub fn validateToken(
+        self: *JwksFetcher,
+        validator_cfg: JwtValidationConfig,
+        token: []const u8,
+        clock: Clock,
+        security_version: u64,
+    ) JwtError!AuthContext {
+        const now_ns = clock.nowNs();
+        _ = self.maybeRefresh(now_ns, false);
+
+        const first_res: JwtError!AuthContext = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            const validator = JwtValidator.init(self.allocator, &self.jwks, validator_cfg);
+            break :blk validator.validate(token, clock, security_version);
+        };
+
+        if (first_res) |auth| {
+            return auth;
+        } else |err| {
+            if ((err == error.UnknownKeyId or err == error.KeyExpired) and self.url.len > 0) {
+                if (self.maybeRefresh(clock.nowNs(), true)) {
+                    self.mutex.lockUncancelable(self.io);
+                    defer self.mutex.unlock(self.io);
+                    const validator = JwtValidator.init(self.allocator, &self.jwks, validator_cfg);
+                    return validator.validate(token, clock, security_version);
+                }
+            }
+            return err;
+        }
+    }
+};
+
+/// Fetches JWKS JSON bytes from `https://`, `http://`, `file://`, or a local file path and loads them into `jwks`.
+pub fn loadJwksIntoCache(
+    allocator: Allocator,
+    io: std.Io,
+    jwks: *JwksCache,
+    url: []const u8,
+    now_ns: i64,
+    ttl_ns: ?i64,
+) FetchError!usize {
+    const raw = try fetchJwksBytes(allocator, io, url, default_max_jwks_bytes, default_timeout_ms);
+    defer allocator.free(raw);
+    return jwks.loadFromJwksJson(raw, now_ns, ttl_ns) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.JwksParseFailed,
+    };
+}
+
+/// Fetches raw JWKS JSON bytes with strict size cap and timeout from:
+/// - `https://...` (TLS via `std.http.Client`)
+/// - `http://...` (via `std.http.Client`)
+/// - `file://...` or bare filesystem path
+pub fn fetchJwksBytes(
+    allocator: Allocator,
+    io: std.Io,
+    url: []const u8,
+    max_bytes: usize,
+    timeout_ms: u32,
+) FetchError![]u8 {
+    if (url.len == 0) return error.InvalidUrl;
+    for (url) |c| {
+        if (c == '\r' or c == '\n' or c == 0) return error.InvalidUrl;
+    }
+
+    if (std.mem.startsWith(u8, url, "https://") or std.mem.startsWith(u8, url, "http://")) {
+        return fetchHttpJwks(allocator, io, url, max_bytes, timeout_ms);
+    }
+
+    if (std.mem.startsWith(u8, url, "file://")) {
+        return fetchFileJwks(allocator, io, url["file://".len..], max_bytes);
+    }
+
+    if (std.mem.find(u8, url, "://") != null) {
+        return error.UnsupportedScheme;
+    }
+
+    return fetchFileJwks(allocator, io, url, max_bytes);
+}
+
+fn fetchFileJwks(
+    allocator: Allocator,
+    io: std.Io,
+    file_path: []const u8,
+    max_bytes: usize,
+) FetchError![]u8 {
+    if (file_path.len == 0) return error.InvalidUrl;
+    const f = std.Io.Dir.cwd().openFile(io, file_path, .{ .mode = .read_only }) catch return error.FileReadFailed;
+    defer f.close(io);
+
+    const sz = f.length(io) catch return error.FileReadFailed;
+    if (sz > max_bytes) return error.ResponseTooLarge;
+
+    const len: usize = @intCast(sz);
+    const out = try allocator.alloc(u8, len);
+    errdefer allocator.free(out);
+    if (len > 0) {
+        const n = f.readPositionalAll(io, out, 0) catch return error.FileReadFailed;
+        if (n != len) return error.UnexpectedEof;
+    }
+    return out;
+}
+
+fn fetchHttpJwks(
+    allocator: Allocator,
+    io: std.Io,
+    url: []const u8,
+    max_bytes: usize,
+    timeout_ms: u32,
+) FetchError![]u8 {
+    const uri = std.Uri.parse(url) catch return error.InvalidUrl;
+    const is_https = std.ascii.eqlIgnoreCase(uri.scheme, "https");
+    if (!is_https and !std.ascii.eqlIgnoreCase(uri.scheme, "http")) {
+        return error.UnsupportedScheme;
+    }
+    if (uri.host == null) return error.InvalidUrl;
+    if (is_https and std.http.Client.disable_tls) {
+        return error.TlsFailed;
+    }
+
+    var http_client: std.http.Client = .{
+        .allocator = allocator,
+        .io = io,
+        .read_buffer_size = default_max_header_bytes,
+    };
+    defer http_client.deinit();
+
+    const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    const deadline_ns = start_ns + @as(i96, timeout_ms) * std.time.ns_per_ms;
+
+    var req = http_client.request(.GET, uri, .{
+        .keep_alive = false,
+        .redirect_behavior = .not_allowed,
+        .headers = .{
+            .accept_encoding = .omit,
+        },
+    }) catch |err| {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TlsInitializationFailed,
+            error.CertificateBundleLoadFailure,
+            => error.TlsFailed,
+            else => error.HttpError,
+        };
+    };
+    defer {
+        if (req.connection) |conn| conn.closing = true;
+        req.deinit();
+    }
+
+    var watchdog: ?SocketDeadlineWatchdog = if (req.connection) |conn| .{
+        .io = io,
+        .stream = conn.stream_reader.stream,
+        .timeout_ms = timeout_ms,
+    } else null;
+    if (watchdog) |*wd| wd.start();
+    defer if (watchdog) |*wd| wd.stop();
+
+    req.sendBodiless() catch |err| {
+        if (isWatchdogTimedOut(&watchdog)) return error.RequestTimedOut;
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.HttpError;
+    };
+
+    if (req.connection) |conn| {
+        if (conn.stream_reader.interface.bufferedLen() == 0) {
+            try waitSocketReadable(conn.stream_reader.stream.socket.handle, deadline_ns, io);
+        }
+    }
+
+    var response = req.receiveHead(&.{}) catch |err| switch (err) {
+        error.HttpHeadersOversize => return error.HeadersTooLarge,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ReadFailed => return if (isWatchdogTimedOut(&watchdog) or std.Io.Clock.awake.now(io).nanoseconds >= deadline_ns)
+            error.RequestTimedOut
+        else
+            error.UnexpectedEof,
+        else => return if (isWatchdogTimedOut(&watchdog)) error.RequestTimedOut else error.HttpError,
+    };
+
+    const status: u16 = @backingInt(response.head.status);
+    if (status != 200) {
+        if (req.connection) |conn| conn.closing = true;
+        return error.HttpError;
+    }
+
+    const declared_len: ?u64 = response.head.content_length;
+    if (declared_len) |clen| {
+        if (clen > max_bytes) {
+            if (req.connection) |conn| conn.closing = true;
+            return error.ResponseTooLarge;
+        }
+    }
+
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(allocator);
+    if (declared_len) |clen| {
+        if (clen > 0) {
+            try list.ensureTotalCapacityPrecise(allocator, @intCast(clen));
+        }
+    }
+
+    var transfer_buf: [4096]u8 = undefined;
+    const body_reader = response.reader(&transfer_buf);
+    var chunk: [4096]u8 = undefined;
+    var total_read: usize = 0;
+
+    while (true) {
+        if (std.Io.Clock.awake.now(io).nanoseconds > deadline_ns) {
+            if (req.connection) |conn| conn.closing = true;
+            return error.RequestTimedOut;
+        }
+        const remaining_plus_one: usize = (max_bytes - total_read) +| 1;
+        const want: usize = @min(chunk.len, remaining_plus_one);
+        const n = body_reader.readSliceShort(chunk[0..want]) catch {
+            if (req.connection) |conn| conn.closing = true;
+            return if (isWatchdogTimedOut(&watchdog) or std.Io.Clock.awake.now(io).nanoseconds >= deadline_ns)
+                error.RequestTimedOut
+            else
+                error.UnexpectedEof;
+        };
+        if (n == 0) break;
+        if (total_read + n > max_bytes) {
+            if (req.connection) |conn| conn.closing = true;
+            return error.ResponseTooLarge;
+        }
+        try list.appendSlice(allocator, chunk[0..n]);
+        total_read += n;
+        if (n < want) break;
+    }
+
+    if (declared_len) |expected| {
+        if (total_read != expected) {
+            if (req.connection) |conn| conn.closing = true;
+            return if (isWatchdogTimedOut(&watchdog)) error.RequestTimedOut else error.UnexpectedEof;
+        }
+    }
+
+    return list.toOwnedSlice(allocator);
+}
+
+const SocketDeadlineWatchdog = struct {
+    io: std.Io,
+    stream: std.Io.net.Stream,
+    timeout_ms: u32,
+    timed_out: std.atomic.Value(bool) = .init(false),
+    future: ?std.Io.Future(void) = null,
+
+    fn start(self: *SocketDeadlineWatchdog) void {
+        self.future = self.io.concurrent(run, .{self}) catch null;
+    }
+
+    fn stop(self: *SocketDeadlineWatchdog) void {
+        if (self.future) |*f| {
+            f.cancel(self.io);
+            self.future = null;
+        }
+    }
+
+    fn run(self: *SocketDeadlineWatchdog) void {
+        self.io.sleep(.fromMilliseconds(self.timeout_ms), .awake) catch return;
+        self.timed_out.store(true, .release);
+        self.stream.shutdown(self.io, .both) catch {};
+    }
+};
+
+fn isWatchdogTimedOut(watchdog: *const ?SocketDeadlineWatchdog) bool {
+    if (watchdog.*) |*wd| return wd.timed_out.load(.acquire);
+    return false;
+}
+
+fn waitSocketReadable(fd: std.posix.socket_t, deadline_ns: i96, io: std.Io) FetchError!void {
+    const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    if (now_ns >= deadline_ns) return error.RequestTimedOut;
+    const rem_ms_i96 = @divTrunc(deadline_ns - now_ns + (std.time.ns_per_ms - 1), std.time.ns_per_ms);
+    const timeout_ms: i32 = @intCast(@min(rem_ms_i96, @as(i96, std.math.maxInt(i32))));
+    var fds = [_]std.posix.pollfd{.{
+        .fd = fd,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    const ready = std.posix.poll(&fds, timeout_ms) catch return error.HttpError;
+    if (ready == 0) return error.RequestTimedOut;
+}
+
+// --- Unit Tests ---
+
+test "JwksFetcher loads file:// JWKS, enforces size cap, and rate-limits unknown-kid refresh" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const jwks_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/jwks.json", .{&tmp.sub_path});
+    defer testing.allocator.free(jwks_path);
+    const file_url = try std.fmt.allocPrint(testing.allocator, "file://{s}", .{jwks_path});
+    defer testing.allocator.free(file_url);
+
+    // Key 1: Ed25519 keypair
+    const kp1 = std.crypto.sign.Ed25519.KeyPair.generate(testing.io);
+    const kp2 = std.crypto.sign.Ed25519.KeyPair.generate(testing.io);
+
+    var x1_b64: [64]u8 = undefined;
+    const x1_enc = std.base64.url_safe_no_pad.Encoder.encode(&x1_b64, &kp1.public_key.bytes);
+    var x2_b64: [64]u8 = undefined;
+    const x2_enc = std.base64.url_safe_no_pad.Encoder.encode(&x2_b64, &kp2.public_key.bytes);
+
+    const jwks_v1 = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"keys\":[{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"kid\":\"k1\",\"x\":\"{s}\"}}]}}",
+        .{x1_enc},
+    );
+    defer testing.allocator.free(jwks_v1);
+
+    {
+        const f = try std.Io.Dir.cwd().createFile(testing.io, jwks_path, .{ .truncate = true });
+        defer f.close(testing.io);
+        try f.writePositionalAll(testing.io, jwks_v1, 0);
+    }
+
+    var sim_clock = io_mod.SimClock.init(1_735_300_000 * std.time.ns_per_s);
+    var fetcher = try JwksFetcher.init(testing.allocator, testing.io, .{
+        .url = file_url,
+        .ttl_ns = 300 * std.time.ns_per_s,
+        .refresh_cooldown_ns = 10 * std.time.ns_per_s,
+        .max_bytes = 256 * 1024,
+    });
+    defer fetcher.deinit();
+
+    const loaded = try fetcher.refreshNow(sim_clock.clock().nowNs());
+    try testing.expectEqual(@as(usize, 1), loaded);
+    try testing.expectEqual(@as(u64, 1), fetcher.fetchCount());
+
+    const val_cfg = JwtValidationConfig{
+        .expected_issuer = "https://auth.local",
+        .expected_audience = "zdb-api",
+        .require_exp = true,
+        .require_kid = true,
+    };
+
+    // Valid token signed with k1
+    const claims = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"sub\":\"alice\",\"iss\":\"https://auth.local\",\"aud\":\"zdb-api\",\"exp\":{d}}}",
+        .{1_735_300_000 + 3600},
+    );
+    defer testing.allocator.free(claims);
+
+    const jwt1 = try security.signCompactJwt(
+        testing.allocator,
+        \\{"alg":"EdDSA","typ":"JWT","kid":"k1"}
+    ,
+        claims,
+        .{ .EdDSA = kp1 },
+    );
+    defer testing.allocator.free(jwt1);
+
+    const ctx1 = try fetcher.validateToken(val_cfg, jwt1, sim_clock.clock(), 1);
+    defer ctx1.deinit(testing.allocator);
+    try testing.expectEqualStrings("alice", ctx1.uid);
+    try testing.expectEqual(@as(u64, 1), fetcher.fetchCount());
+
+    // Rotate JWKS on disk to include k2
+    const jwks_v2 = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"keys\":[{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"kid\":\"k1\",\"x\":\"{s}\"}},{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"kid\":\"k2\",\"x\":\"{s}\"}}]}}",
+        .{ x1_enc, x2_enc },
+    );
+    defer testing.allocator.free(jwks_v2);
+    {
+        const f = try std.Io.Dir.cwd().createFile(testing.io, jwks_path, .{ .truncate = true });
+        defer f.close(testing.io);
+        try f.writePositionalAll(testing.io, jwks_v2, 0);
+    }
+
+    const jwt2 = try security.signCompactJwt(
+        testing.allocator,
+        \\{"alg":"EdDSA","typ":"JWT","kid":"k2"}
+    ,
+        claims,
+        .{ .EdDSA = kp2 },
+    );
+    defer testing.allocator.free(jwt2);
+
+    // Within 10s cooldown -> unknown kid must NOT trigger a fetch (anti-DoS rate limit!)
+    sim_clock.advanceNs(5 * std.time.ns_per_s);
+    try testing.expectError(error.UnknownKeyId, fetcher.validateToken(val_cfg, jwt2, sim_clock.clock(), 1));
+    try testing.expectEqual(@as(u64, 1), fetcher.fetchCount());
+
+    // Past 10s cooldown -> unknown kid triggers automatic refresh and succeeds!
+    sim_clock.advanceNs(6 * std.time.ns_per_s);
+    const ctx2 = try fetcher.validateToken(val_cfg, jwt2, sim_clock.clock(), 1);
+    defer ctx2.deinit(testing.allocator);
+    try testing.expectEqualStrings("alice", ctx2.uid);
+    try testing.expectEqual(@as(u64, 2), fetcher.fetchCount());
+
+    // Unsupported schemes and size cap rejections
+    try testing.expectError(error.UnsupportedScheme, fetchJwksBytes(testing.allocator, testing.io, "ftp://example.com/jwks.json", 4096, 1000));
+    try testing.expectError(error.ResponseTooLarge, fetchJwksBytes(testing.allocator, testing.io, file_url, 16, 1000));
+}
+
+test "JwksFetcher fetches JWKS over HTTP loopback with std.http.Client" {
+    const testing = std.testing;
+
+    const kp = std.crypto.sign.Ed25519.KeyPair.generate(testing.io);
+    var x_b64: [64]u8 = undefined;
+    const x_enc = std.base64.url_safe_no_pad.Encoder.encode(&x_b64, &kp.public_key.bytes);
+    const body = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"keys\":[{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"EdDSA\",\"kid\":\"http-k1\",\"x\":\"{s}\"}}]}}",
+        .{x_enc},
+    );
+    defer testing.allocator.free(body);
+
+    const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var srv = try addr.listen(testing.io, .{ .reuse_address = true });
+    defer srv.deinit(testing.io);
+    const port = srv.socket.address.getPort();
+
+    const ServerCtx = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        body: []const u8,
+        fn run(ctx: @This()) void {
+            var stream = ctx.srv.accept(ctx.io) catch return;
+            defer stream.close(ctx.io);
+            var rbuf: [1024]u8 = undefined;
+            var iov = [_][]u8{&rbuf};
+            _ = stream.read(ctx.io, &iov) catch return;
+            var hdr_buf: [256]u8 = undefined;
+            const hdr = std.fmt.bufPrint(
+                &hdr_buf,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                .{ctx.body.len},
+            ) catch return;
+            var wbuf: [1024]u8 = undefined;
+            var w = stream.writer(ctx.io, &wbuf);
+            w.interface.writeAll(hdr) catch return;
+            w.interface.writeAll(ctx.body) catch return;
+            w.interface.flush() catch {};
+        }
+    };
+
+    const t = try std.Thread.spawn(.{}, ServerCtx.run, .{ServerCtx{ .srv = &srv, .io = testing.io, .body = body }});
+    defer t.join();
+
+    const url = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}/.well-known/jwks.json", .{port});
+    defer testing.allocator.free(url);
+
+    var fetcher = try JwksFetcher.init(testing.allocator, testing.io, .{ .url = url });
+    defer fetcher.deinit();
+
+    const loaded = try fetcher.refreshNow(1_735_300_000 * std.time.ns_per_s);
+    try testing.expectEqual(@as(usize, 1), loaded);
+    try testing.expectEqual(@as(usize, 1), fetcher.keyCount());
+}

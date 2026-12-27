@@ -1,14 +1,23 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useSyncExternalStore } from "react";
 import type { ZdbTransport } from "../../typescript/src/builder.ts";
-import type { MutationReceipt } from "../../typescript/src/types.ts";
+import type { ConnectionState, MutationReceipt, ZdbValue } from "../../typescript/src/types.ts";
 import {
   ZdbReactiveStore,
+  type ReactiveDocOptions,
   type ReactiveDocState,
+  type ReactiveFilterOp,
   type ReactiveQueryOptions,
   type ReactiveQueryState,
 } from "./store.ts";
 
-export { ZdbReactiveStore, type ReactiveDocState, type ReactiveQueryOptions, type ReactiveQueryState };
+export {
+  ZdbReactiveStore,
+  type ReactiveDocOptions,
+  type ReactiveDocState,
+  type ReactiveFilterOp,
+  type ReactiveQueryOptions,
+  type ReactiveQueryState,
+};
 
 const ZdbStoreContext = createContext<ZdbReactiveStore | null>(null);
 
@@ -31,7 +40,17 @@ export function useZdbStore(): ZdbReactiveStore {
   return store;
 }
 
-export function useZdbQuery<T = Record<string, unknown>>(
+export function useZdbConnectionState(): ConnectionState {
+  const store = useZdbStore();
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => store.subscribeConnectionState(onStoreChange),
+    [store],
+  );
+  const getSnapshot = useCallback(() => store.getConnectionState(), [store]);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+export function useZdbQuery<T = ZdbValue>(
   collection: string,
   opts: ReactiveQueryOptions = {},
 ): ReactiveQueryState<T> {
@@ -51,18 +70,24 @@ export function useZdbQuery<T = Record<string, unknown>>(
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
-export function useZdbDoc<T = Record<string, unknown>>(path: string): ReactiveDocState<T> {
-  const lastSlash = path.lastIndexOf("/");
-  const collection = lastSlash > 0 ? path.slice(0, lastSlash) : "/";
-  const q = useZdbQuery<T>(collection, { realtime: true });
-  const match = q.items.find((it) => it.path === path);
-  return {
-    data: match ? match.data : null,
-    revision: match ? match.revision : 0n,
-    loading: q.loading,
-    error: q.error,
-    pending: Boolean(match?.pending),
-  };
+export function useZdbDoc<T = ZdbValue>(
+  path: string,
+  opts: ReactiveDocOptions = {},
+): ReactiveDocState<T> {
+  const store = useZdbStore();
+  const stableKey = store.docKey(path, opts);
+  const stableOpts = useMemo(() => opts, [stableKey]);
+
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => store.subscribeDoc(path, stableOpts, onStoreChange),
+    [store, path, stableOpts],
+  );
+  const getSnapshot = useCallback(
+    () => store.getDocSnapshot<T>(path, stableOpts),
+    [store, path, stableOpts],
+  );
+
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
 export function useZdbMutation() {

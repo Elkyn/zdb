@@ -5,6 +5,8 @@ import {
   RefStatus,
   defineOwnField,
   hasOwn,
+  isZdbFloat64,
+  isZdbInt64,
   isZdbRef,
   isZdbTaggedValue,
   type QueryRequest,
@@ -124,12 +126,20 @@ function patchSubpathValue(
   return { ok: true, value: setFieldInObject(root, head, childRes.value) };
 }
 
+function unwrapNumeric(v: ZdbValue): bigint | number | null {
+  if (typeof v === "bigint" || typeof v === "number") return v;
+  if (isZdbInt64(v)) return v.value;
+  if (isZdbFloat64(v)) return v.value;
+  return null;
+}
+
 function incrementSubpathValue(
   root: Record<string, ZdbValue>,
   subpath: string,
   delta: ZdbValue,
 ): { ok: true; value: Record<string, ZdbValue> } | { ok: false; code: ErrorCode } {
-  if (typeof delta !== "bigint" && typeof delta !== "number") {
+  const numDelta = unwrapNumeric(delta);
+  if (numDelta === null) {
     return { ok: false, code: ErrorCode.TYPE_MISMATCH };
   }
   const slash = subpath.indexOf("/");
@@ -140,21 +150,25 @@ function incrementSubpathValue(
     const cur = hasOwn(root, head) ? root[head] : ABSENT;
     let nextVal: ZdbValue;
     if (cur === ABSENT || cur === undefined) {
-      nextVal = delta;
-    } else if (typeof cur === "bigint") {
-      if (typeof delta === "bigint") {
-        const sum = cur + delta;
-        if (sum < I64_MIN || sum > I64_MAX) {
-          return { ok: false, code: ErrorCode.NUMERIC_OVERFLOW };
-        }
-        nextVal = sum;
-      } else {
-        nextVal = Number(cur) + delta;
-      }
-    } else if (typeof cur === "number") {
-      nextVal = typeof delta === "bigint" ? cur + Number(delta) : cur + delta;
+      nextVal = numDelta;
     } else {
-      return { ok: false, code: ErrorCode.TYPE_MISMATCH };
+      const numCur = unwrapNumeric(cur);
+      if (numCur === null) {
+        return { ok: false, code: ErrorCode.TYPE_MISMATCH };
+      }
+      if (typeof numCur === "bigint") {
+        if (typeof numDelta === "bigint") {
+          const sum = numCur + numDelta;
+          if (sum < I64_MIN || sum > I64_MAX) {
+            return { ok: false, code: ErrorCode.NUMERIC_OVERFLOW };
+          }
+          nextVal = sum;
+        } else {
+          nextVal = Number(numCur) + numDelta;
+        }
+      } else {
+        nextVal = typeof numDelta === "bigint" ? numCur + Number(numDelta) : numCur + numDelta;
+      }
     }
     return { ok: true, value: setFieldInObject(root, head, nextVal) };
   }

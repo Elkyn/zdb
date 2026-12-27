@@ -85,16 +85,24 @@ pub const MetricsSnapshot = struct {
     queries_total: u64,
     active_ws_connections: u64,
     active_subscriptions: u64,
+    query_latency_p50: u64 = 0,
+    query_latency_p95: u64 = 0,
+    query_latency_p99: u64 = 0,
+    backup_success_total: u64 = 0,
+    backup_failures_total: u64 = 0,
 };
 
 /// Thread-safe server & engine observability metrics registry (SPEC §4.2 / §10.2).
 pub const MetricsRegistry = struct {
     mutex: std.Io.Mutex = .init,
     commit_hist: HdrHistogram = .{},
+    query_hist: HdrHistogram = .{},
     offline_replay_hist: HdrHistogram = .{},
 
     commits_total: u64 = 0,
     queries_total: u64 = 0,
+    backup_success_total: u64 = 0,
+    backup_failures_total: u64 = 0,
     total_records_scanned: u64 = 0,
     total_query_results: u64 = 0,
     total_sub_candidates: u64 = 0,
@@ -126,6 +134,33 @@ pub const MetricsRegistry = struct {
         self.queries_total += 1;
         self.total_records_scanned +|= records_scanned;
         self.total_query_results +|= results_returned;
+    }
+
+    pub fn recordQueryWithLatency(
+        self: *MetricsRegistry,
+        io: std.Io,
+        latency_us: u64,
+        records_scanned: u64,
+        results_returned: u64,
+    ) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.query_hist.record(latency_us);
+        self.queries_total += 1;
+        self.total_records_scanned +|= records_scanned;
+        self.total_query_results +|= results_returned;
+    }
+
+    pub fn recordBackupSuccess(self: *MetricsRegistry, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.backup_success_total += 1;
+    }
+
+    pub fn recordBackupFailure(self: *MetricsRegistry, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.backup_failures_total += 1;
     }
 
     pub fn recordSubscriptionDispatch(self: *MetricsRegistry, io: std.Io, candidates: u64, fanout_delivered: u64) void {
@@ -240,6 +275,11 @@ pub const MetricsRegistry = struct {
             .queries_total = self.queries_total,
             .active_ws_connections = self.active_ws_connections,
             .active_subscriptions = self.active_subscriptions,
+            .query_latency_p50 = self.query_hist.percentile(500),
+            .query_latency_p95 = self.query_hist.percentile(950),
+            .query_latency_p99 = self.query_hist.percentile(990),
+            .backup_success_total = self.backup_success_total,
+            .backup_failures_total = self.backup_failures_total,
         };
     }
 
@@ -255,6 +295,12 @@ pub const MetricsRegistry = struct {
             \\commit_latency_p99 {d}
             \\# TYPE commit_latency_p999 gauge
             \\commit_latency_p999 {d}
+            \\# TYPE query_latency_p50 gauge
+            \\query_latency_p50 {d}
+            \\# TYPE query_latency_p95 gauge
+            \\query_latency_p95 {d}
+            \\# TYPE query_latency_p99 gauge
+            \\query_latency_p99 {d}
             \\# TYPE write_amplification gauge
             \\write_amplification {d:.4}
             \\# TYPE index_entries_per_write gauge
@@ -285,6 +331,10 @@ pub const MetricsRegistry = struct {
             \\zdb_active_ws_connections {d}
             \\# TYPE zdb_active_subscriptions gauge
             \\zdb_active_subscriptions {d}
+            \\# TYPE zdb_backup_success_total counter
+            \\zdb_backup_success_total {d}
+            \\# TYPE zdb_backup_failures_total counter
+            \\zdb_backup_failures_total {d}
             \\
         ,
             .{
@@ -292,6 +342,9 @@ pub const MetricsRegistry = struct {
                 s.commit_latency_p95,
                 s.commit_latency_p99,
                 s.commit_latency_p999,
+                s.query_latency_p50,
+                s.query_latency_p95,
+                s.query_latency_p99,
                 s.write_amplification,
                 s.index_entries_per_write,
                 s.records_scanned_per_result,
@@ -307,6 +360,8 @@ pub const MetricsRegistry = struct {
                 s.queries_total,
                 s.active_ws_connections,
                 s.active_subscriptions,
+                s.backup_success_total,
+                s.backup_failures_total,
             },
         );
     }
@@ -315,12 +370,15 @@ pub const MetricsRegistry = struct {
         const s = self.snapshot(io);
         return std.fmt.allocPrint(
             allocator,
-            "{{\"commit_latency_p50\":{d},\"commit_latency_p95\":{d},\"commit_latency_p99\":{d},\"commit_latency_p999\":{d},\"write_amplification\":{d:.4},\"index_entries_per_write\":{d:.4},\"records_scanned_per_result\":{d:.4},\"subscription_candidates_per_write\":{d:.4},\"subscription_fanout\":{d:.4},\"changefeed_lag\":{d},\"pending_socket_bytes\":{d},\"offline_replay_latency\":{d},\"transaction_conflict_rate\":{d:.6},\"cache_hit_ratio\":{d:.4},\"storage_bytes_per_record\":{d:.4},\"commits_total\":{d},\"queries_total\":{d},\"active_ws_connections\":{d},\"active_subscriptions\":{d}}}",
+            "{{\"commit_latency_p50\":{d},\"commit_latency_p95\":{d},\"commit_latency_p99\":{d},\"commit_latency_p999\":{d},\"query_latency_p50\":{d},\"query_latency_p95\":{d},\"query_latency_p99\":{d},\"write_amplification\":{d:.4},\"index_entries_per_write\":{d:.4},\"records_scanned_per_result\":{d:.4},\"subscription_candidates_per_write\":{d:.4},\"subscription_fanout\":{d:.4},\"changefeed_lag\":{d},\"pending_socket_bytes\":{d},\"offline_replay_latency\":{d},\"transaction_conflict_rate\":{d:.6},\"cache_hit_ratio\":{d:.4},\"storage_bytes_per_record\":{d:.4},\"commits_total\":{d},\"queries_total\":{d},\"active_ws_connections\":{d},\"active_subscriptions\":{d},\"backup_success_total\":{d},\"backup_failures_total\":{d}}}",
             .{
                 s.commit_latency_p50,
                 s.commit_latency_p95,
                 s.commit_latency_p99,
                 s.commit_latency_p999,
+                s.query_latency_p50,
+                s.query_latency_p95,
+                s.query_latency_p99,
                 s.write_amplification,
                 s.index_entries_per_write,
                 s.records_scanned_per_result,
@@ -336,7 +394,39 @@ pub const MetricsRegistry = struct {
                 s.queries_total,
                 s.active_ws_connections,
                 s.active_subscriptions,
+                s.backup_success_total,
+                s.backup_failures_total,
             },
         );
     }
 };
+
+test "MetricsRegistry records query latency and backup success/failure counters" {
+    const testing = std.testing;
+    var reg: MetricsRegistry = .{};
+
+    reg.recordQueryWithLatency(testing.io, 120, 15, 5);
+    reg.recordQueryWithLatency(testing.io, 450, 25, 10);
+    reg.recordBackupSuccess(testing.io);
+    reg.recordBackupSuccess(testing.io);
+    reg.recordBackupFailure(testing.io);
+
+    const snap = reg.snapshot(testing.io);
+    try testing.expectEqual(@as(u64, 2), snap.queries_total);
+    try testing.expect(snap.query_latency_p50 >= 110 and snap.query_latency_p50 <= 160);
+    try testing.expect(snap.query_latency_p99 >= 400 and snap.query_latency_p99 <= 520);
+    try testing.expectEqual(@as(u64, 2), snap.backup_success_total);
+    try testing.expectEqual(@as(u64, 1), snap.backup_failures_total);
+
+    const json = try reg.renderJsonAlloc(testing.io, testing.allocator);
+    defer testing.allocator.free(json);
+    try testing.expect(std.mem.find(u8, json, "\"backup_success_total\":2") != null);
+    try testing.expect(std.mem.find(u8, json, "\"backup_failures_total\":1") != null);
+    try testing.expect(std.mem.find(u8, json, "\"query_latency_p99\":") != null);
+
+    const prom = try reg.renderPrometheusAlloc(testing.io, testing.allocator);
+    defer testing.allocator.free(prom);
+    try testing.expect(std.mem.find(u8, prom, "zdb_backup_success_total 2") != null);
+    try testing.expect(std.mem.find(u8, prom, "zdb_backup_failures_total 1") != null);
+    try testing.expect(std.mem.find(u8, prom, "query_latency_p99") != null);
+}

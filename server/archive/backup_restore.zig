@@ -57,6 +57,27 @@ pub const RestoreSummary = struct {
     }
 };
 
+pub const RestoreFromArchiveOptions = struct {
+    backup_id_or_path: []const u8,
+    target_data_dir: []const u8,
+    archive_endpoint: []const u8 = "",
+    archive_bucket: []const u8 = "zdb-backups",
+    signing_key: ?[]const u8 = null,
+    max_total_bytes: u64 = default_max_total_backup_bytes,
+};
+
+/// Generates a globally unique, immutable backup identifier `auto-{epoch}-{timestamp}-{seq}`
+/// that never collides across process restarts or Raft leader failovers.
+pub fn generateImmutableBackupId(
+    allocator: Allocator,
+    epoch: u64,
+    now_sec: i64,
+    seq: u64,
+) Allocator.Error![]u8 {
+    const ts: u64 = if (now_sec > 0) @intCast(now_sec) else 0;
+    return std.fmt.allocPrint(allocator, "auto-{d}-{d}-{d}", .{ epoch, ts, seq });
+}
+
 const meta_magic_v2: [8]u8 = "ZDBBAK02".*;
 const meta_flag_hmac_sha256: u32 = 1 << 0;
 const meta_min_header_bytes: usize = 8 + 4 + 8 + 8 + 8 + 32 + 4 + 4;
@@ -474,6 +495,71 @@ pub const BackupManager = struct {
             .wal_count = desc.wal_entries.len,
             .partitions_updated = updated_count,
         };
+    }
+
+    /// High-level CLI/API restore entry point supporting:
+    /// - Remote HTTP/HTTPS object store (`archive_endpoint = "http://..."` or `"https://..."`) + `backup_id`
+    /// - Local archive root directory (`archive_endpoint = "/path/to/archive"`) + `backup_id`
+    /// - Direct path to a local backup directory (`".../<bucket>/backups/<backup_id>"`) when `archive_endpoint` is empty
+    /// - Default local archive directory (`"{target_data_dir}/archive"`) + `backup_id` when `archive_endpoint` is empty
+    pub fn restoreFromArchive(
+        allocator: Allocator,
+        io: std.Io,
+        opts: RestoreFromArchiveOptions,
+    ) !RestoreSummary {
+        const bucket_default = if (opts.archive_bucket.len > 0) opts.archive_bucket else "zdb-backups";
+
+        var client: ObjectStoreClient = undefined;
+        var backup_name: []const u8 = opts.backup_id_or_path;
+
+        if (opts.archive_endpoint.len > 0) {
+            if (std.mem.startsWith(u8, opts.archive_endpoint, "http://") or
+                std.mem.startsWith(u8, opts.archive_endpoint, "https://"))
+            {
+                client = try ObjectStoreClient.initHttp(allocator, io, opts.archive_endpoint, bucket_default);
+            } else {
+                const local_root = if (std.mem.startsWith(u8, opts.archive_endpoint, "file://"))
+                    opts.archive_endpoint["file://".len..]
+                else
+                    opts.archive_endpoint;
+                client = try ObjectStoreClient.initLocalDir(allocator, io, local_root, bucket_default);
+            }
+        } else if (std.mem.findScalar(u8, opts.backup_id_or_path, '/') != null) {
+            // Interpret direct path `.../<archive_root>/<bucket>/backups/<backup_name>`
+            const trimmed = std.mem.trimEnd(u8, opts.backup_id_or_path, "/");
+            const name_part = std.fs.path.basename(trimmed);
+            const backups_dir = std.fs.path.dirname(trimmed) orelse return error.InvalidBackupPath;
+            if (!std.mem.eql(u8, std.fs.path.basename(backups_dir), "backups")) {
+                return error.InvalidBackupPath;
+            }
+            const bucket_dir = std.fs.path.dirname(backups_dir) orelse return error.InvalidBackupPath;
+            const parsed_bucket = std.fs.path.basename(bucket_dir);
+            const root_dir = std.fs.path.dirname(bucket_dir) orelse ".";
+            const effective_root = if (root_dir.len == 0) "." else root_dir;
+            backup_name = name_part;
+            client = try ObjectStoreClient.initLocalDir(allocator, io, effective_root, parsed_bucket);
+        } else {
+            const clean_target = std.mem.trimEnd(u8, opts.target_data_dir, "/");
+            const default_arch = try std.fmt.allocPrint(allocator, "{s}/archive", .{clean_target});
+            defer allocator.free(default_arch);
+            client = try ObjectStoreClient.initLocalDir(allocator, io, default_arch, bucket_default);
+        }
+        defer client.deinit();
+
+        if (opts.signing_key) |sk| {
+            if (sk.len > 0) {
+                try client.setSigningKey(sk);
+            }
+        }
+
+        return restoreFromStoreWithBudget(
+            allocator,
+            io,
+            &client,
+            backup_name,
+            opts.target_data_dir,
+            opts.max_total_bytes,
+        );
     }
 };
 
@@ -1488,4 +1574,87 @@ test "Finding #9: tampered backup objects and invalid HMAC signatures fail resto
         defer dh.close(testing.io);
         try testing.expectError(error.FileNotFound, dh.openFile(testing.io, "sentinel.txt", .{}));
     }
+}
+
+test "P0-5: generateImmutableBackupId produces unique safe IDs and restoreFromArchive restores by ID or path" {
+    const testing = std.testing;
+    const partition = zdb_core.partition;
+    const security = zdb_core.security;
+
+    const id1 = try generateImmutableBackupId(testing.allocator, 1, 1_735_300_000, 1);
+    defer testing.allocator.free(id1);
+    try testing.expectEqualStrings("auto-1-1735300000-1", id1);
+    try testing.expect(isSafeBackupName(id1));
+
+    const id2 = try generateImmutableBackupId(testing.allocator, 2, 1_735_300_005, 1);
+    defer testing.allocator.free(id2);
+    try testing.expectEqualStrings("auto-2-1735300005-1", id2);
+    try testing.expect(!std.mem.eql(u8, id1, id2));
+
+    // Negative timestamp clamps to 0 and remains valid
+    const id_neg = try generateImmutableBackupId(testing.allocator, 1, -10, 7);
+    defer testing.allocator.free(id_neg);
+    try testing.expectEqualStrings("auto-1-0-7", id_neg);
+    try testing.expect(isSafeBackupName(id_neg));
+
+    // End-to-end restoreFromArchive via direct local backup path
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const arch_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/arch_p05", .{&tmp.sub_path});
+    defer testing.allocator.free(arch_dir);
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/src_p05", .{&tmp.sub_path});
+    defer testing.allocator.free(src_dir);
+    const dst_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/dst_p05", .{&tmp.sub_path});
+    defer testing.allocator.free(dst_dir);
+
+    var client = try ObjectStoreClient.initLocalDir(testing.allocator, testing.io, arch_dir, "zdb-backups");
+    defer client.deinit();
+
+    try std.Io.Dir.cwd().createDirPath(testing.io, src_dir);
+    var clock = io_mod.RealClock.init(testing.io);
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    {
+        var sh = try std.Io.Dir.cwd().openDir(testing.io, src_dir, .{ .iterate = true });
+        defer sh.close(testing.io);
+        var posix = io_mod.PosixStorageIO.init(testing.allocator, testing.io, sh);
+        defer posix.deinit();
+        var lsm = try LsmEngine.open(testing.allocator, posix.storageIO(), clock.clock(), ".", .{});
+        defer lsm.close();
+        var pe = try partition.PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+        defer pe.deinit();
+
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "status", .value = .{ .string = "restored-ok" } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "c1",
+            .mutation_id = "m1",
+            .op = .set,
+            .path = try model.Path.parse("/orgs/acme/posts/p1"),
+            .payload = doc,
+        }, null)).deinit(testing.allocator);
+
+        const bsum = try BackupManager.backupToStore(testing.allocator, &lsm, &client, id1);
+        defer bsum.deinit(testing.allocator);
+    }
+
+    // Restore by direct path `<arch_dir>/zdb-backups/backups/<id1>`
+    const direct_path = try std.fmt.allocPrint(testing.allocator, "{s}/zdb-backups/backups/{s}", .{ arch_dir, id1 });
+    defer testing.allocator.free(direct_path);
+
+    const rsum = try BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+        .backup_id_or_path = direct_path,
+        .target_data_dir = dst_dir,
+    });
+    defer rsum.deinit(testing.allocator);
+    try testing.expectEqualStrings(id1, rsum.backup_name);
+    try testing.expectEqual(@as(u64, 2), rsum.new_epoch);
 }

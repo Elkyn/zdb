@@ -44,16 +44,19 @@ services:
     environment:
       PORT: "8080"
       ZDB_MODE: core
+      ZDB_NODE_ID: "core-1"
       ZDB_DATA_DIR: /var/lib/zdb
       ZDB_CORE_RPC_ADDR: 0.0.0.0:9090
       ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
       ZDB_ARCHIVE_BUCKET: zdb-backups
-      ZDB_ARCHIVE_PATH_STYLE: "true"
+      ZDB_GC_INTERVAL_SEC: "60"
+      ZDB_GC_RETENTION_SEC: "86400"
+      ZDB_LOG_FORMAT: json
       ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
       ZDB_JWT_ISSUER: https://auth.zdb.local/
       ZDB_JWT_AUDIENCE: zdb-api
-      ZDB_JWKS_URL: http://zdb-gateway:8080/.well-known/jwks.json
-      ZDB_METRICS_PATH: /metrics
+      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:-zdb-local-dev-jwt-secret-change-in-prod-32b}
+      ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "8081:8080"
     volumes:
@@ -78,16 +81,17 @@ services:
     environment:
       PORT: "8080"
       ZDB_MODE: gateway
+      ZDB_NODE_ID: "gw-1"
       ZDB_CORE_ENDPOINTS: zdb-core:9090
       ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
-      ZDB_HEALTH_PATH: /healthz
-      ZDB_METRICS_PATH: /metrics
+      ZDB_LOG_FORMAT: json
       ZDB_WS_IDLE_TIMEOUT_SEC: "3600"
       ZDB_WS_MAX_PENDING_BYTES: "1048576"
       ZDB_WS_MAX_SUBS_PER_CONN: "256"
       ZDB_JWT_ISSUER: https://auth.zdb.local/
       ZDB_JWT_AUDIENCE: zdb-api
-      ZDB_JWKS_URL: http://zdb-gateway:8080/.well-known/jwks.json
+      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:-zdb-local-dev-jwt-secret-change-in-prod-32b}
+      ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "8080:8080"
     depends_on:
@@ -117,9 +121,13 @@ services:
       ZDB_DATA_DIR: /var/lib/zdb
       ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
       ZDB_ARCHIVE_BUCKET: zdb-backups
-      ZDB_ARCHIVE_PATH_STYLE: "true"
+      ZDB_GC_INTERVAL_SEC: "60"
+      ZDB_GC_RETENTION_SEC: "86400"
+      ZDB_LOG_FORMAT: json
       ZDB_JWT_ISSUER: https://auth.zdb.local/
       ZDB_JWT_AUDIENCE: zdb-api
+      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:-zdb-local-dev-jwt-secret-change-in-prod-32b}
+      ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "8082:8080"
     volumes:
@@ -127,6 +135,11 @@ services:
     depends_on:
       archive-emulator:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     networks:
       - zdb-net
 
@@ -147,16 +160,19 @@ services:
       ZDB_MODE: core
       ZDB_DATA_DIR: /var/lib/zdb
       ZDB_RAFT_ENABLED: "true"
-      ZDB_RAFT_NODE_ID: "1"
+      ZDB_NODE_ID: "1"
       ZDB_RAFT_PEERS: "1=zdb-core-1:9100,2=zdb-core-2:9100,3=zdb-core-3:9100"
       ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
       ZDB_ARCHIVE_BUCKET: zdb-backups
-      ZDB_ARCHIVE_PATH_STYLE: "true"
+      ZDB_GC_INTERVAL_SEC: "60"
+      ZDB_GC_RETENTION_SEC: "86400"
+      ZDB_LOG_FORMAT: json
       ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
       ZDB_RAFT_SECRET: ${ZDB_RAFT_SECRET:-zdb-local-dev-raft-only-secret-change-in-prod-32b}
       ZDB_JWT_ISSUER: https://auth.zdb.local/
       ZDB_JWT_AUDIENCE: zdb-api
-      ZDB_JWKS_URL: http://zdb-gateway-raft:8080/.well-known/jwks.json
+      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:-zdb-local-dev-jwt-secret-change-in-prod-32b}
+      ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "18081:8080"
     volumes:
@@ -189,16 +205,19 @@ services:
       ZDB_MODE: core
       ZDB_DATA_DIR: /var/lib/zdb
       ZDB_RAFT_ENABLED: "true"
-      ZDB_RAFT_NODE_ID: "2"
+      ZDB_NODE_ID: "2"
       ZDB_RAFT_PEERS: "1=zdb-core-1:9100,2=zdb-core-2:9100,3=zdb-core-3:9100"
       ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
       ZDB_ARCHIVE_BUCKET: zdb-backups
-      ZDB_ARCHIVE_PATH_STYLE: "true"
+      ZDB_GC_INTERVAL_SEC: "60"
+      ZDB_GC_RETENTION_SEC: "86400"
+      ZDB_LOG_FORMAT: json
       ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
       ZDB_RAFT_SECRET: ${ZDB_RAFT_SECRET:-zdb-local-dev-raft-only-secret-change-in-prod-32b}
       ZDB_JWT_ISSUER: https://auth.zdb.local/
       ZDB_JWT_AUDIENCE: zdb-api
-      ZDB_JWKS_URL: http://zdb-gateway-raft:8080/.well-known/jwks.json
+      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:-zdb-local-dev-jwt-secret-change-in-prod-32b}
+      ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "18082:8080"
     volumes:
@@ -231,16 +250,19 @@ services:
       ZDB_MODE: core
       ZDB_DATA_DIR: /var/lib/zdb
       ZDB_RAFT_ENABLED: "true"
-      ZDB_RAFT_NODE_ID: "3"
+      ZDB_NODE_ID: "3"
       ZDB_RAFT_PEERS: "1=zdb-core-1:9100,2=zdb-core-2:9100,3=zdb-core-3:9100"
       ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
       ZDB_ARCHIVE_BUCKET: zdb-backups
-      ZDB_ARCHIVE_PATH_STYLE: "true"
+      ZDB_GC_INTERVAL_SEC: "60"
+      ZDB_GC_RETENTION_SEC: "86400"
+      ZDB_LOG_FORMAT: json
       ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
       ZDB_RAFT_SECRET: ${ZDB_RAFT_SECRET:-zdb-local-dev-raft-only-secret-change-in-prod-32b}
       ZDB_JWT_ISSUER: https://auth.zdb.local/
       ZDB_JWT_AUDIENCE: zdb-api
-      ZDB_JWKS_URL: http://zdb-gateway-raft:8080/.well-known/jwks.json
+      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:-zdb-local-dev-jwt-secret-change-in-prod-32b}
+      ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "18083:8080"
     volumes:
@@ -266,15 +288,16 @@ services:
     environment:
       PORT: "8080"
       ZDB_MODE: gateway
+      ZDB_NODE_ID: "gw-raft-1"
       ZDB_CORE_ENDPOINTS: zdb-core-1:9090,zdb-core-2:9090,zdb-core-3:9090
       # Gateway ONLY receives ZDB_GATEWAY_SECRET (never ZDB_RAFT_SECRET) and is isolated from zdb-raft-net
       ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
-      ZDB_HEALTH_PATH: /healthz
-      ZDB_METRICS_PATH: /metrics
+      ZDB_LOG_FORMAT: json
       ZDB_WS_IDLE_TIMEOUT_SEC: "3600"
       ZDB_JWT_ISSUER: https://auth.zdb.local/
       ZDB_JWT_AUDIENCE: zdb-api
-      ZDB_JWKS_URL: http://zdb-gateway-raft:8080/.well-known/jwks.json
+      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:-zdb-local-dev-jwt-secret-change-in-prod-32b}
+      ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "8088:8080"
     depends_on:
@@ -284,6 +307,11 @@ services:
         condition: service_healthy
       zdb-core-3:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     networks:
       - zdb-net
 

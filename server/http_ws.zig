@@ -5,6 +5,8 @@ const config_mod = @import("config.zig");
 const metrics_mod = @import("metrics.zig");
 const raft_net = @import("raft_net.zig");
 const archive = @import("archive/mod.zig");
+const jwks_fetcher_mod = @import("jwks_fetcher.zig");
+const logger = @import("logger.zig");
 
 const model = zdb_core.model;
 const codec = zdb_core.codec;
@@ -46,6 +48,8 @@ const CostBudget = query.CostBudget;
 const AuthContext = security.AuthContext;
 const JwksCache = security.JwksCache;
 const JwtValidator = security.JwtValidator;
+const JwtValidationConfig = security.JwtValidationConfig;
+const JwksFetcher = jwks_fetcher_mod.JwksFetcher;
 const RlsEngine = security.RlsEngine;
 const MembershipStore = security.MembershipStore;
 const SecurityVersionTracker = security.SecurityVersionTracker;
@@ -213,6 +217,69 @@ pub const AdminSecurityAction = enum(u8) {
     json_mutate = 7,
 };
 
+pub const SchemaValidationMode = enum(u8) {
+    off = 0,
+    warn = 1,
+    strict = 2,
+
+    pub fn fromString(s: []const u8) error{InvalidArgument}!SchemaValidationMode {
+        if (std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "disabled")) return .off;
+        if (std.ascii.eqlIgnoreCase(s, "warn") or std.ascii.eqlIgnoreCase(s, "warning")) return .warn;
+        if (std.ascii.eqlIgnoreCase(s, "strict") or std.ascii.eqlIgnoreCase(s, "enforce")) return .strict;
+        return error.InvalidArgument;
+    }
+
+    pub fn toString(self: SchemaValidationMode) []const u8 {
+        return switch (self) {
+            .off => "off",
+            .warn => "warn",
+            .strict => "strict",
+        };
+    }
+};
+
+pub const OwnedSchemaRule = struct {
+    collection_pattern: []u8,
+    match_pattern: []u8,
+    mode: SchemaValidationMode,
+    strict_fields: bool,
+    fields: []model.FieldRule,
+
+    pub fn deinit(self: OwnedSchemaRule, allocator: Allocator) void {
+        allocator.free(self.collection_pattern);
+        allocator.free(self.match_pattern);
+        for (self.fields) |f| allocator.free(f.name);
+        allocator.free(self.fields);
+    }
+
+    pub fn asCollectionSchema(self: *const OwnedSchemaRule) model.CollectionSchema {
+        return .{
+            .pattern = self.match_pattern,
+            .fields = self.fields,
+            .strict_fields = self.strict_fields,
+        };
+    }
+};
+
+fn buildSchemaMatchPatternAlloc(allocator: Allocator, collection_pattern: []const u8) Allocator.Error![]u8 {
+    // Collection paths in ZDB have odd segment counts (e.g. "/notes" or "/orgs/$orgId/posts");
+    // boundary record patterns have even segment counts (e.g. "/notes/$id" or "/orgs/$orgId/posts/$postId").
+    // Support registering either form by appending "/$id" when an odd-segment collection path is given.
+    var seg_count: usize = 0;
+    var it = std.mem.splitScalar(u8, collection_pattern[1..], '/');
+    var last_seg: []const u8 = "";
+    while (it.next()) |seg| {
+        if (seg.len > 0) {
+            seg_count += 1;
+            last_seg = seg;
+        }
+    }
+    if (seg_count > 0 and (seg_count % 2 == 1) and !std.mem.startsWith(u8, last_seg, "$")) {
+        return std.fmt.allocPrint(allocator, "{s}/$id", .{collection_pattern});
+    }
+    return allocator.dupe(u8, collection_pattern);
+}
+
 pub const ServerRuntime = struct {
     allocator: Allocator,
     io: std.Io,
@@ -225,17 +292,32 @@ pub const ServerRuntime = struct {
     lsm: LsmEngine,
 
     boundaries: BoundaryRegistry,
-    schemas: SchemaRegistry,
+    schema_registry: SchemaRegistry,
+    schema_rules: std.ArrayList(OwnedSchemaRule) = .empty,
     rls: RlsEngine,
     security_tracker: SecurityVersionTracker,
     membership_store: MembershipStore,
-    jwks: JwksCache,
-    jwt_validator: JwtValidator,
+    jwks_fetcher: JwksFetcher,
+    jwt_validation_cfg: JwtValidationConfig,
     partition_engine: PartitionEngine,
     class_a: ClassAEngine,
     raft_engine: ?*raft_net.CoreRaftEngine = null,
     backup_stop: std.atomic.Value(bool) = .init(false),
     backup_thread: ?std.Thread = null,
+    raft_status_thread: ?std.Thread = null,
+    manual_backup_seq: std.atomic.Value(u64) = .init(1),
+
+    // Lock-free /readyz atomic snapshot fields (never acquire engine_mutex on /readyz)
+    ready_atomic: std.atomic.Value(bool) = .init(true),
+    cached_epoch_atomic: std.atomic.Value(u64) = .init(0),
+    cached_seq_atomic: std.atomic.Value(u64) = .init(0),
+    cached_raft_role_atomic: std.atomic.Value(u8) = .init(0),
+    cached_raft_term_atomic: std.atomic.Value(u64) = .init(0),
+    cached_raft_leader_atomic: std.atomic.Value(u32) = .init(0),
+    cached_raft_applied_atomic: std.atomic.Value(u64) = .init(0),
+    cached_raft_snapshot_atomic: std.atomic.Value(u64) = .init(0),
+    raft_snap_mutex: std.Io.Mutex = .init,
+    cached_raft_groups: std.ArrayList(raft_net.RaftStatus) = .empty,
 
     metrics: MetricsRegistry = .{},
     engine_mutex: std.Io.Mutex = .init,
@@ -265,8 +347,9 @@ pub const ServerRuntime = struct {
         self.boundaries = try BoundaryRegistry.initDefault(allocator, cfg.message_buckets);
         errdefer self.boundaries.deinit();
         try partition.SecurityCatalog.loadBoundaries(allocator, &self.lsm, &self.boundaries, null);
-        self.schemas = SchemaRegistry.init(allocator);
-        errdefer self.schemas.deinit();
+        self.schema_registry = SchemaRegistry.init(allocator);
+        errdefer self.schema_registry.deinit();
+        self.schema_rules = .empty;
         self.rls = RlsEngine.init(allocator);
         errdefer self.rls.deinit();
         self.security_tracker = SecurityVersionTracker.init(1);
@@ -280,30 +363,37 @@ pub const ServerRuntime = struct {
             &self.security_tracker,
             null,
         );
-        self.jwks = JwksCache.init(allocator);
-        errdefer self.jwks.deinit();
+        self.jwks_fetcher = try JwksFetcher.init(allocator, io, .{
+            .url = cfg.jwks_url,
+        });
+        errdefer self.jwks_fetcher.deinit();
 
         if (cfg.jwt_hs256_secret.len > 0) {
-            try self.jwks.putKey("default", .{ .HS256 = cfg.jwt_hs256_secret }, null);
-            try self.jwks.setDefaultKid("default");
+            try self.jwks_fetcher.putStaticKey("default", .{ .HS256 = cfg.jwt_hs256_secret });
+            try self.jwks_fetcher.setDefaultKid("default");
         }
         if (cfg.jwks_url.len > 0) {
-            self.loadJwksFromUrl(cfg.jwks_url);
+            _ = self.jwks_fetcher.refreshNow(self.clock.clock().nowNs()) catch |err| {
+                logger.warn(io, "auth", "initial JWKS fetch failed; will retry on token validation", &.{
+                    logger.Field.str("url", cfg.jwks_url),
+                    logger.Field.str("error", @errorName(err)),
+                });
+            };
         }
 
-        self.jwt_validator = JwtValidator.init(allocator, &self.jwks, .{
+        self.jwt_validation_cfg = .{
             .expected_issuer = if (cfg.jwt_issuer.len > 0) cfg.jwt_issuer else null,
             .expected_audience = if (cfg.jwt_audience.len > 0) cfg.jwt_audience else null,
             .clock_skew_seconds = 30,
             .require_exp = true,
             .require_kid = false,
-        });
+        };
 
         self.partition_engine = try PartitionEngine.init(
             allocator,
             &self.lsm,
             &self.boundaries,
-            &self.schemas,
+            &self.schema_registry,
             &self.rls,
             self.membership_store.lookup(),
             &self.security_tracker,
@@ -325,6 +415,19 @@ pub const ServerRuntime = struct {
         self.raft_engine = null;
         self.backup_stop = .init(false);
         self.backup_thread = null;
+        self.raft_status_thread = null;
+        self.manual_backup_seq = .init(1);
+        self.raft_snap_mutex = .init;
+        self.cached_raft_groups = .empty;
+        self.ready_atomic = .init(true);
+        self.cached_epoch_atomic = .init(0);
+        self.cached_seq_atomic = .init(0);
+        self.cached_raft_role_atomic = .init(0);
+        self.cached_raft_term_atomic = .init(0);
+        self.cached_raft_leader_atomic = .init(0);
+        self.cached_raft_applied_atomic = .init(0);
+        self.cached_raft_snapshot_atomic = .init(0);
+        self.refreshAtomicHealthSnapshotLocked();
 
         // Enable real multi-node TCP Raft / Multi-Raft consensus when running `--mode=core` with `--peers`
         if (cfg.mode == .core and cfg.peers.len > 0) {
@@ -356,6 +459,8 @@ pub const ServerRuntime = struct {
                 .onApply = onRaftApplyBroadcast,
             });
             self.raft_engine = re;
+            self.refreshRaftStatusSnapshot();
+            self.raft_status_thread = std.Thread.spawn(.{}, raftStatusRefreshLoop, .{self}) catch null;
         }
 
         if (cfg.backup_interval_sec > 0) {
@@ -363,6 +468,57 @@ pub const ServerRuntime = struct {
         }
 
         return self;
+    }
+
+    pub fn refreshAtomicHealthSnapshotLocked(self: *ServerRuntime) void {
+        const lstats = self.lsm.stats();
+        const lsm_healthy = !self.lsm.poisoned;
+        self.cached_epoch_atomic.store(lstats.database_epoch, .release);
+        self.cached_seq_atomic.store(lstats.current_seq, .release);
+        if (self.raft_engine == null) {
+            self.ready_atomic.store(lsm_healthy, .release);
+        }
+    }
+
+    pub fn refreshRaftStatusSnapshot(self: *ServerRuntime) void {
+        const re = self.raft_engine orelse return;
+        const groups = re.allGroupStatusesAlloc(self.allocator) catch return;
+        defer self.allocator.free(groups);
+
+        self.engine_mutex.lockUncancelable(self.io);
+        const lstats = self.lsm.stats();
+        const lsm_healthy = !self.lsm.poisoned;
+        self.engine_mutex.unlock(self.io);
+
+        var all_healthy = lsm_healthy;
+        for (groups) |g| {
+            if (!g.healthy) all_healthy = false;
+        }
+
+        if (groups.len > 0) {
+            const g0 = groups[0];
+            self.cached_raft_role_atomic.store(@backingInt(g0.role), .release);
+            self.cached_raft_term_atomic.store(g0.term, .release);
+            self.cached_raft_leader_atomic.store(g0.leader_id orelse 0, .release);
+            self.cached_raft_applied_atomic.store(g0.applied_index, .release);
+            self.cached_raft_snapshot_atomic.store(g0.snapshot_index, .release);
+        }
+        self.cached_epoch_atomic.store(lstats.database_epoch, .release);
+        self.cached_seq_atomic.store(lstats.current_seq, .release);
+        self.ready_atomic.store(all_healthy, .release);
+
+        self.raft_snap_mutex.lockUncancelable(self.io);
+        defer self.raft_snap_mutex.unlock(self.io);
+        self.cached_raft_groups.clearRetainingCapacity();
+        self.cached_raft_groups.appendSlice(self.allocator, groups) catch {};
+    }
+
+    fn raftStatusRefreshLoop(self: *ServerRuntime) void {
+        while (!self.backup_stop.load(.acquire)) {
+            _ = std.posix.poll(&.{}, 50) catch {};
+            if (self.backup_stop.load(.acquire)) break;
+            self.refreshRaftStatusSnapshot();
+        }
     }
 
     fn scheduledBackupLoop(self: *ServerRuntime) void {
@@ -382,36 +538,87 @@ pub const ServerRuntime = struct {
             }
 
             const bucket = if (self.config.archive_bucket.len > 0) self.config.archive_bucket else "zdb-backups";
-            const name = std.fmt.allocPrint(self.allocator, "auto-{d}", .{backup_seq}) catch continue;
-            defer self.allocator.free(name);
+            const epoch = self.cached_epoch_atomic.load(.acquire);
+            const now_sec: i64 = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
+            const seq = backup_seq;
             backup_seq += 1;
 
+            const name = archive.backup_restore.generateImmutableBackupId(self.allocator, epoch, now_sec, seq) catch |err| {
+                logger.err(self.io, "backup", "failed to generate immutable backup id", &.{
+                    logger.Field.str("error", @errorName(err)),
+                });
+                self.metrics.recordBackupFailure(self.io);
+                continue;
+            };
+            defer self.allocator.free(name);
+
             var client = if (self.config.archive_endpoint.len > 0)
-                archive.ObjectStoreClient.initHttp(self.allocator, self.io, self.config.archive_endpoint, bucket) catch continue
+                archive.ObjectStoreClient.initHttp(self.allocator, self.io, self.config.archive_endpoint, bucket) catch |err| {
+                    logger.err(self.io, "backup", "failed to initialize HTTP object store client", &.{
+                        logger.Field.str("backup_id", name),
+                        logger.Field.str("endpoint", self.config.archive_endpoint),
+                        logger.Field.str("error", @errorName(err)),
+                    });
+                    self.metrics.recordBackupFailure(self.io);
+                    continue;
+                }
             else blk: {
-                const local_arch = std.fmt.allocPrint(self.allocator, "{s}/archive", .{self.config.data_dir}) catch continue;
+                const local_arch = std.fmt.allocPrint(self.allocator, "{s}/archive", .{self.config.data_dir}) catch |err| {
+                    logger.err(self.io, "backup", "failed to format local archive path", &.{
+                        logger.Field.str("backup_id", name),
+                        logger.Field.str("error", @errorName(err)),
+                    });
+                    self.metrics.recordBackupFailure(self.io);
+                    continue;
+                };
                 defer self.allocator.free(local_arch);
-                break :blk archive.ObjectStoreClient.initLocalDir(self.allocator, self.io, local_arch, bucket) catch continue;
+                break :blk archive.ObjectStoreClient.initLocalDir(self.allocator, self.io, local_arch, bucket) catch |err| {
+                    logger.err(self.io, "backup", "failed to initialize local archive client", &.{
+                        logger.Field.str("backup_id", name),
+                        logger.Field.str("error", @errorName(err)),
+                    });
+                    self.metrics.recordBackupFailure(self.io);
+                    continue;
+                };
             };
             defer client.deinit();
 
             self.engine_mutex.lockUncancelable(self.io);
-            const prep = archive.BackupManager.prepareBackupSnapshot(self.allocator, &self.lsm, name) catch {
+            const prep = archive.BackupManager.prepareBackupSnapshot(self.allocator, &self.lsm, name) catch |err| {
                 self.engine_mutex.unlock(self.io);
+                logger.err(self.io, "backup", "failed to prepare backup snapshot", &.{
+                    logger.Field.str("backup_id", name),
+                    logger.Field.str("error", @errorName(err)),
+                });
+                self.metrics.recordBackupFailure(self.io);
                 continue;
             };
             self.engine_mutex.unlock(self.io);
             defer prep.deinit(self.allocator);
 
-            const sum = archive.BackupManager.uploadBackupSnapshot(self.allocator, &prep, &client) catch {
+            const sum = archive.BackupManager.uploadBackupSnapshot(self.allocator, &prep, &client) catch |err| {
+                logger.err(self.io, "backup", "failed to upload backup snapshot", &.{
+                    logger.Field.str("backup_id", name),
+                    logger.Field.str("error", @errorName(err)),
+                });
+                self.metrics.recordBackupFailure(self.io);
                 continue;
             };
-            sum.deinit(self.allocator);
+            defer sum.deinit(self.allocator);
+
+            self.metrics.recordBackupSuccess(self.io);
+            logger.info(self.io, "backup", "scheduled backup completed", &.{
+                logger.Field.str("backup_id", sum.backup_name),
+                logger.Field.uint("database_epoch", sum.database_epoch),
+                logger.Field.uint("sst_count", sum.sst_count),
+                logger.Field.uint("bytes", sum.total_bytes_uploaded),
+            });
         }
     }
 
     fn onRaftApplyBroadcast(ptr: *anyopaque) void {
         const self: *ServerRuntime = @ptrCast(@alignCast(ptr));
+        self.refreshRaftStatusSnapshot();
         self.broadcastPendingDeltas();
     }
 
@@ -421,18 +628,25 @@ pub const ServerRuntime = struct {
             bt.join();
             self.backup_thread = null;
         }
+        if (self.raft_status_thread) |rt| {
+            rt.join();
+            self.raft_status_thread = null;
+        }
         if (self.raft_engine) |re| {
             re.setOnApplyCallback(null);
             re.setOnCoreDeltasCallback(null);
             re.destroy();
             self.raft_engine = null;
         }
+        self.cached_raft_groups.deinit(self.allocator);
         self.class_a.deinit();
         self.partition_engine.deinit();
-        self.jwks.deinit();
+        self.jwks_fetcher.deinit();
         self.membership_store.deinit();
         self.rls.deinit();
-        self.schemas.deinit();
+        self.schema_registry.deinit();
+        for (self.schema_rules.items) |rule| rule.deinit(self.allocator);
+        self.schema_rules.deinit(self.allocator);
         self.boundaries.deinit();
         self.lsm.close();
         self.storage_io.deinit();
@@ -476,6 +690,7 @@ pub const ServerRuntime = struct {
         self.engine_mutex.lockUncancelable(self.io);
         const pstats = self.partition_engine.stats();
         const sub_cnt = self.class_a.activeCount();
+        self.refreshAtomicHealthSnapshotLocked();
         self.engine_mutex.unlock(self.io);
 
         self.ws_mutex.lockUncancelable(self.io);
@@ -602,15 +817,40 @@ pub const ServerRuntime = struct {
     }
 
     fn writeModelValueJson(out: *std.ArrayList(u8), allocator: Allocator, val: Value) Allocator.Error!void {
+        const js_max_safe_int: i64 = 9007199254740991;
         switch (val) {
             .absent, .null => try out.appendSlice(allocator, "null"),
             .boolean => |b| try out.appendSlice(allocator, if (b) "true" else "false"),
-            .int64 => |i| try out.print(allocator, "{d}", .{i}),
-            .float64 => |f| try out.print(allocator, "{d}", .{f}),
-            .timestamp => |ts| try out.print(allocator, "{d}", .{ts}),
+            .int64 => |i| {
+                if (i > js_max_safe_int or i < -js_max_safe_int) {
+                    try out.print(allocator, "{{\"$i64\":\"{d}\"}}", .{i});
+                } else {
+                    try out.print(allocator, "{d}", .{i});
+                }
+            },
+            .float64 => |f| {
+                if (std.math.isNan(f) or std.math.isInf(f)) {
+                    try out.appendSlice(allocator, "null");
+                } else {
+                    try out.print(allocator, "{d}", .{f});
+                }
+            },
+            .timestamp => |ts| try out.print(allocator, "{{\"$ts\":{d}}}", .{ts}),
             .string => |s| try writeJsonString(out, allocator, s),
-            .bytes => |b| try writeJsonString(out, allocator, b),
-            .reference => |p| try writeJsonString(out, allocator, p.bytes),
+            .bytes => |b| {
+                const enc_len = std.base64.standard.Encoder.calcSize(b.len);
+                const b64_buf = try allocator.alloc(u8, enc_len);
+                defer allocator.free(b64_buf);
+                const encoded = std.base64.standard.Encoder.encode(b64_buf, b);
+                try out.appendSlice(allocator, "{\"$bytes\":");
+                try writeJsonString(out, allocator, encoded);
+                try out.append(allocator, '}');
+            },
+            .reference => |p| {
+                try out.appendSlice(allocator, "{\"$ref\":");
+                try writeJsonString(out, allocator, p.bytes);
+                try out.append(allocator, '}');
+            },
             .array => |arr| {
                 try out.append(allocator, '[');
                 for (arr, 0..) |item, i| {
@@ -663,6 +903,52 @@ pub const ServerRuntime = struct {
                 break :blk .{ .array = elems };
             },
             .object => |obj| blk: {
+                // Decode lossless typed JSON wrappers when a single reserved `$` key is present.
+                if (obj.count() == 1) {
+                    if (obj.get("$ts")) |tv| {
+                        const ts: i64 = switch (tv) {
+                            .integer => |i| i,
+                            .string => |s| std.fmt.parseInt(i64, s, 10) catch return error.InvalidArgument,
+                            .number_string => |s| std.fmt.parseInt(i64, s, 10) catch return error.InvalidArgument,
+                            else => return error.InvalidArgument,
+                        };
+                        break :blk .{ .timestamp = ts };
+                    }
+                    if (obj.get("$ref")) |rv| {
+                        if (rv != .string) return error.InvalidArgument;
+                        _ = Path.parse(rv.string) catch return error.InvalidArgument;
+                        const dup = try allocator.dupe(u8, rv.string);
+                        break :blk .{ .reference = .{ .bytes = dup } };
+                    }
+                    if (obj.get("$bytes")) |bv| {
+                        if (bv != .string) return error.InvalidArgument;
+                        const dec_len = std.base64.standard.Decoder.calcSizeForSlice(bv.string) catch return error.InvalidArgument;
+                        const out_bytes = try allocator.alloc(u8, dec_len);
+                        errdefer allocator.free(out_bytes);
+                        std.base64.standard.Decoder.decode(out_bytes, bv.string) catch return error.InvalidArgument;
+                        break :blk .{ .bytes = out_bytes };
+                    }
+                    if (obj.get("$i64")) |iv| {
+                        const i64_val: i64 = switch (iv) {
+                            .integer => |i| i,
+                            .string => |s| std.fmt.parseInt(i64, s, 10) catch return error.InvalidArgument,
+                            .number_string => |s| std.fmt.parseInt(i64, s, 10) catch return error.InvalidArgument,
+                            else => return error.InvalidArgument,
+                        };
+                        break :blk .{ .int64 = i64_val };
+                    }
+                    if (obj.get("$f64")) |fv| {
+                        const f64_val: f64 = switch (fv) {
+                            .float => |f| f,
+                            .integer => |i| @floatFromInt(i),
+                            .string => |s| std.fmt.parseFloat(f64, s) catch return error.InvalidArgument,
+                            .number_string => |s| std.fmt.parseFloat(f64, s) catch return error.InvalidArgument,
+                            else => return error.InvalidArgument,
+                        };
+                        break :blk .{ .float64 = f64_val };
+                    }
+                }
+
                 const kvs = try allocator.alloc(Field, obj.count());
                 var init_len: usize = 0;
                 errdefer {
@@ -710,9 +996,53 @@ pub const ServerRuntime = struct {
     }
 
     pub fn loadJwksFromUrl(self: *ServerRuntime, url: []const u8) void {
-        const jwks_bytes = fetchLocalJwksBytes(self.allocator, self.io, url) catch return orelse return;
-        defer self.allocator.free(jwks_bytes);
-        _ = self.jwks.loadFromJwksJson(jwks_bytes, self.clock.clock().nowNs(), 3600 * std.time.ns_per_s) catch {};
+        self.jwks_fetcher.mutex.lockUncancelable(self.io);
+        defer self.jwks_fetcher.mutex.unlock(self.io);
+        _ = jwks_fetcher_mod.loadJwksIntoCache(
+            self.allocator,
+            self.io,
+            &self.jwks_fetcher.jwks,
+            url,
+            self.clock.clock().nowNs(),
+            jwks_fetcher_mod.default_ttl_ns,
+        ) catch |err| {
+            logger.warn(self.io, "auth", "failed to load JWKS from url", &.{
+                logger.Field.str("url", url),
+                logger.Field.str("error", @errorName(err)),
+            });
+        };
+    }
+
+    pub fn validateJwt(self: *ServerRuntime, token: []const u8, security_version: u64) security.JwtError!AuthContext {
+        return self.jwks_fetcher.validateToken(
+            self.jwt_validation_cfg,
+            token,
+            self.clock.clock(),
+            security_version,
+        );
+    }
+
+    fn rebuildStrictSchemasLocked(self: *ServerRuntime) Allocator.Error!void {
+        self.schema_registry.schemas.clearRetainingCapacity();
+        for (self.schema_rules.items) |*rule| {
+            if (rule.mode == .strict) {
+                try self.schema_registry.addSchema(rule.asCollectionSchema());
+            }
+        }
+    }
+
+    fn checkWarnSchemasLocked(self: *ServerRuntime, path: Path, payload: Value) void {
+        if (payload != .object) return;
+        for (self.schema_rules.items) |*rule| {
+            if (rule.mode != .warn) continue;
+            if (!BoundaryRegistry.matchPatternExact(rule.match_pattern, path)) continue;
+            rule.asCollectionSchema().validateRecord(payload) catch {
+                logger.warn(self.io, "schema", "mutation payload failed schema validation in warn mode", &.{
+                    logger.Field.str("path", path.bytes),
+                    logger.Field.str("collection_pattern", rule.collection_pattern),
+                });
+            };
+        }
     }
 
     fn handleAuthReq(
@@ -745,7 +1075,7 @@ pub const ServerRuntime = struct {
         }
 
         const sec_ver = self.security_tracker.currentVersion();
-        const auth_ctx = self.jwt_validator.validate(token, self.clock.clock(), sec_ver) catch |err| {
+        const auth_ctx = self.validateJwt(token, sec_ver) catch |err| {
             const msg = @errorName(err);
             return encodeErrorFrame(allocator, request_id, .permission_denied, "JWT validation failed", msg);
         };
@@ -837,45 +1167,44 @@ pub const ServerRuntime = struct {
         defer self.engine_mutex.unlock(self.io);
 
         const epoch = self.partition_engine.databaseEpoch();
+        const query_budget = CostBudget{
+            .unindexed_scan_threshold = self.config.unindexed_scan_threshold,
+        };
 
         if (dec.exact_get) {
-            const val = self.partition_engine.get(dec.ast.collection_path, auth, null) catch |err| switch (err) {
+            const start_ns = self.clock.clock().nowNs();
+            const got = self.partition_engine.getWithMetadata(allocator, dec.ast.collection_path, auth, null) catch |err| switch (err) {
                 error.PermissionDenied => return encodeErrorFrame(allocator, request_id, .permission_denied, "permission denied", ""),
                 error.NoMatchingBoundary => return encodeErrorFrame(allocator, request_id, .invalid_path, "no matching boundary", ""),
                 else => return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), ""),
             };
-            defer val.deinit(self.allocator);
+            defer got.deinit(allocator);
 
-            const env_opt = self.partition_engine.getEnvelope(dec.ast.collection_path, null) catch null;
-            defer if (env_opt) |e| e.deinit(self.allocator);
-
-            const resolved = self.boundaries.resolve(allocator, dec.ast.collection_path) catch null;
-            defer if (resolved) |r| r.deinit(allocator);
-
-            const pid: []const u8 = if (resolved) |r| r.partition_id else "";
-            const snap_rev = if (pid.len > 0) (self.partition_engine.currentRevision(pid, null) catch 0) else 0;
+            const snap_rev = if (got.partition_id.len > 0) (self.partition_engine.currentRevision(got.partition_id, null) catch 0) else 0;
 
             var items_buf: [1]RecordEnvelope = undefined;
             var items_len: usize = 0;
-            if (val != .absent) {
+            if (got.found) {
                 items_buf[0] = .{
-                    .partition_id = pid,
+                    .partition_id = got.partition_id,
                     .path = dec.ast.collection_path,
-                    .revision = if (env_opt) |e| e.revision else snap_rev,
-                    .generation = if (env_opt) |e| e.generation else 1,
+                    .revision = got.revision,
+                    .generation = got.generation,
                     .deleted = false,
-                    .payload = val,
+                    .payload = got.value,
                 };
                 items_len = 1;
             }
 
-            const refs = if (items_len == 1 and dec.ast.include_refs.len > 0 and val == .object)
+            const refs = if (items_len == 1 and dec.ast.include_refs.len > 0 and got.value == .object)
                 try query.RefResolver.resolveIncludedRefs(allocator, &self.partition_engine, items_buf[0..1], dec.ast.include_refs, auth, null)
             else
                 try allocator.alloc(query.RefResult, 0);
             defer query.RefResolver.freeResults(allocator, refs);
 
-            self.metrics.recordQuery(self.io, 1, items_len);
+            const end_ns = self.clock.clock().nowNs();
+            const lat_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
+            self.metrics.recordQueryWithLatency(self.io, lat_us, 1, items_len);
 
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(allocator);
@@ -883,7 +1212,7 @@ pub const ServerRuntime = struct {
             return wire.encodeFrame(allocator, .query_resp, 0, request_id, out.items);
         }
 
-        const outcome = try Executor.execute(allocator, &self.partition_engine, dec.ast, auth, .{});
+        const outcome = try Executor.execute(allocator, &self.partition_engine, dec.ast, auth, query_budget);
         defer outcome.deinit(allocator);
 
         switch (outcome) {
@@ -893,7 +1222,7 @@ pub const ServerRuntime = struct {
                 return encodeErrorFrame(allocator, request_id, fail.code, fail.message, detail);
             },
             .ok => |res| {
-                self.metrics.recordQuery(self.io, res.explain.records_scanned, res.explain.results_returned);
+                self.metrics.recordQueryWithLatency(self.io, res.explain.elapsed_us, res.explain.records_scanned, res.explain.results_returned);
                 var out: std.ArrayList(u8) = .empty;
                 defer out.deinit(allocator);
                 try encodeQueryRespPayload(
@@ -939,7 +1268,10 @@ pub const ServerRuntime = struct {
         self.engine_mutex.lockUncancelable(self.io);
         defer self.engine_mutex.unlock(self.io);
 
-        const outcome = try Executor.execute(allocator, &self.partition_engine, dec.ast, auth, .{});
+        const query_budget = CostBudget{
+            .unindexed_scan_threshold = self.config.unindexed_scan_threshold,
+        };
+        const outcome = try Executor.execute(allocator, &self.partition_engine, dec.ast, auth, query_budget);
         defer outcome.deinit(allocator);
 
         switch (outcome) {
@@ -1025,10 +1357,14 @@ pub const ServerRuntime = struct {
             }
         } else blk: {
             self.engine_mutex.lockUncancelable(self.io);
+            if (env.op != .delete) {
+                self.checkWarnSchemasLocked(env.path, env.payload);
+            }
             const o = self.partition_engine.mutate(env, auth) catch |err| {
                 self.engine_mutex.unlock(self.io);
                 return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
             };
+            self.refreshAtomicHealthSnapshotLocked();
             self.engine_mutex.unlock(self.io);
             break :blk o;
         };
@@ -1096,6 +1432,7 @@ pub const ServerRuntime = struct {
                 self.engine_mutex.unlock(self.io);
                 return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
             };
+            self.refreshAtomicHealthSnapshotLocked();
             self.engine_mutex.unlock(self.io);
             break :blk o;
         };
@@ -1164,6 +1501,11 @@ pub const ServerRuntime = struct {
                 return encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed Cursor", "");
             };
         }
+        // Tolerate and validate optional trailing Class B/C query spec (`u8(1)` + filters/orderBy/limit/orGroups/fulltext)
+        var sub_query_spec = decodeOptionalSubscribeQuerySpec(allocator, payload, &pos) catch {
+            return encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed SubscribeReq query spec", "");
+        };
+        defer if (sub_query_spec) |*s| s.deinit(allocator);
 
         if (self.raft_engine != null) {
             const part_opt = self.resolvePartitionForPathAlloc(allocator, path, kind == .exact_path);
@@ -1271,6 +1613,16 @@ pub const ServerRuntime = struct {
                 };
             }
         }
+        var after_ordinal: ?u32 = null;
+        if (pos < payload.len) {
+            const has_ord = payload[pos] != 0;
+            pos += 1;
+            if (has_ord) {
+                after_ordinal = wire.readU32Le(payload, &pos) catch {
+                    return encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed SyncPullReq ordinal", "");
+                };
+            }
+        }
 
         if (self.raft_engine != null) {
             if (try self.ensureLinearizableReadForPartition(allocator, request_id, part_id)) |err_frame| {
@@ -1288,6 +1640,8 @@ pub const ServerRuntime = struct {
         var resp_rev: u64 = 0;
         var gc_floor: u64 = 0;
         var cur_sec_ver: u64 = 0;
+        var has_more: bool = false;
+        var last_ordinal: u32 = std.math.maxInt(u32);
 
         {
             self.engine_mutex.lockUncancelable(self.io);
@@ -1304,15 +1658,25 @@ pub const ServerRuntime = struct {
             gc_floor = try self.partition_engine.gcFloorRevision(part_id, null);
             cur_sec_ver = self.partition_engine.currentSecurityVersion();
 
-            const scan_res = ChangeJournal.scanFromBounded(allocator, &self.lsm, part_id, after_rev, null, .{}) catch |err| switch (err) {
+            const scan_res = ChangeJournal.scanFromBoundedCursor(
+                allocator,
+                &self.lsm,
+                part_id,
+                after_rev,
+                after_ordinal,
+                null,
+                .{},
+            ) catch |err| switch (err) {
                 error.CursorExpired => return encodeErrorFrame(allocator, request_id, .cursor_expired, "change journal retention expired", ""),
                 else => return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), ""),
             };
             defer scan_res.deinit(allocator);
 
-            // When truncated by scan budget, return the highest scanned revision so the caller can
+            // When truncated by scan budget, return the highest scanned (revision, ordinal) so the caller can
             // paginate forward without skipping events or holding `engine_mutex` across unbounded history.
+            has_more = scan_res.truncated;
             resp_rev = if (scan_res.truncated) scan_res.last_revision else cur_rev;
+            last_ordinal = if (scan_res.truncated) scan_res.last_ordinal else std.math.maxInt(u32);
 
             const now_sec: i64 = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
             for (scan_res.events) |ev| {
@@ -1350,6 +1714,8 @@ pub const ServerRuntime = struct {
         for (filtered.items) |ev| {
             try encodeWireChangeEvent(&out, allocator, ev);
         }
+        try out.append(allocator, if (has_more) 1 else 0);
+        try wire.writeU32Le(&out, allocator, last_ordinal);
         return wire.encodeFrame(allocator, .sync_pull_resp, 0, request_id, out.items);
     }
 
@@ -1426,7 +1792,7 @@ pub const ServerRuntime = struct {
 
         // Pre-validate AdminIndexReq BEFORE proposing to Raft (P0-5)
         if (action == 0) {
-            if (id == 0 or name.len == 0 or pat.len == 0) {
+            if (pat.len == 0 or (id != 0 and name.len == 0)) {
                 return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
             }
             if (kind != .fulltext and fields.len == 0) {
@@ -1443,25 +1809,55 @@ pub const ServerRuntime = struct {
             return encodeErrorFrame(allocator, request_id, .invalid_argument, "unknown AdminIndex action", "");
         }
 
+        const eff_max_arr: usize = if (max_arr > 0) max_arr else model.default_max_array_index_elements;
+        var resolved_id: u32 = id;
+        var auto_name_owned: ?[]u8 = null;
+        defer if (auto_name_owned) |an| allocator.free(an);
+        var already_exists_idempotent = false;
+
+        if (action == 0 and id == 0) {
+            self.engine_mutex.lockUncancelable(self.io);
+            const probe_def = IndexDef{
+                .id = 0,
+                .name = name,
+                .collection_pattern = pat,
+                .kind = kind,
+                .fields = fields,
+                .state = state,
+                .max_array_index_elements = eff_max_arr,
+            };
+            if (self.partition_engine.index_mgr.findMatchingIndex(probe_def) != null) {
+                already_exists_idempotent = true;
+            } else {
+                resolved_id = self.partition_engine.index_mgr.nextAutoIndexId();
+            }
+            self.engine_mutex.unlock(self.io);
+
+            if (!already_exists_idempotent and name.len == 0) {
+                auto_name_owned = try std.fmt.allocPrint(allocator, "idx_{d}", .{resolved_id});
+            }
+        }
+        const effective_name: []const u8 = auto_name_owned orelse name;
+
         // Replicate ALL index admin mutations (add, set_state, drop) via Raft Group 0 (P1-05)
         if (self.raft_engine) |re| {
-            if (action == 0 or action == 1 or action == 2) {
+            if ((action == 0 and !already_exists_idempotent) or action == 1 or action == 2) {
                 const cmd: zdb_core.consensus.RaftCommand = switch (action) {
                     0 => .{ .add_index = .{
-                        .id = id,
-                        .name = name,
+                        .id = resolved_id,
+                        .name = effective_name,
                         .collection_pattern = pat,
                         .kind = kind,
                         .fields = fields,
                         .state = state,
-                        .max_array_index_elements = if (max_arr > 0) max_arr else model.default_max_array_index_elements,
+                        .max_array_index_elements = eff_max_arr,
                     } },
                     1 => .{ .set_index_state = .{
                         .partition_id = partition.IndexManager.catalog_partition_id,
-                        .index_id = id,
+                        .index_id = resolved_id,
                         .state = state,
                     } },
-                    2 => .{ .drop_index = .{ .index_id = id } },
+                    2 => .{ .drop_index = .{ .index_id = resolved_id } },
                     else => unreachable,
                 };
                 const res = re.proposeAndAwaitAdminCommand(cmd, 5000) catch |err| switch (err) {
@@ -1484,33 +1880,59 @@ pub const ServerRuntime = struct {
         self.engine_mutex.lockUncancelable(self.io);
         defer self.engine_mutex.unlock(self.io);
 
-        if (self.raft_engine == null) {
+        if (self.raft_engine == null and !already_exists_idempotent) {
             switch (action) {
                 0 => {
-                    const new_def = IndexDef{
-                        .id = id,
-                        .name = name,
-                        .collection_pattern = pat,
-                        .kind = kind,
-                        .fields = fields,
-                        .state = state,
-                        .max_array_index_elements = if (max_arr > 0) max_arr else model.default_max_array_index_elements,
-                    };
-                    if (state == .ready) {
-                        _ = self.partition_engine.backfillIndex(new_def) catch |err| {
+                    var final_id = resolved_id;
+                    var local_auto_name: ?[]u8 = null;
+                    defer if (local_auto_name) |lan| allocator.free(lan);
+                    if (id == 0) {
+                        const probe_def = IndexDef{
+                            .id = 0,
+                            .name = effective_name,
+                            .collection_pattern = pat,
+                            .kind = kind,
+                            .fields = fields,
+                            .state = state,
+                            .max_array_index_elements = eff_max_arr,
+                        };
+                        if (self.partition_engine.index_mgr.findMatchingIndex(probe_def) != null) {
+                            already_exists_idempotent = true;
+                        } else if (self.partition_engine.index_mgr.getIndex(final_id) != null) {
+                            final_id = self.partition_engine.index_mgr.nextAutoIndexId();
+                            if (name.len == 0) {
+                                local_auto_name = try std.fmt.allocPrint(allocator, "idx_{d}", .{final_id});
+                            }
+                        }
+                    }
+                    if (!already_exists_idempotent) {
+                        const final_name = local_auto_name orelse effective_name;
+                        const new_def = IndexDef{
+                            .id = final_id,
+                            .name = final_name,
+                            .collection_pattern = pat,
+                            .kind = kind,
+                            .fields = fields,
+                            .state = state,
+                            .max_array_index_elements = eff_max_arr,
+                        };
+                        if (state == .ready) {
+                            _ = self.partition_engine.backfillIndex(new_def) catch |err| {
+                                return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+                            };
+                        }
+                        self.partition_engine.index_mgr.addIndex(new_def) catch |err| {
+                            return encodeErrorFrame(allocator, request_id, .invalid_argument, @errorName(err), "");
+                        };
+                        _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, new_def, self.partition_engine.sync_wal) catch |err| {
+                            _ = self.partition_engine.index_mgr.removeIndex(final_id);
                             return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
                         };
+                        self.refreshAtomicHealthSnapshotLocked();
                     }
-                    self.partition_engine.index_mgr.addIndex(new_def) catch |err| {
-                        return encodeErrorFrame(allocator, request_id, .invalid_argument, @errorName(err), "");
-                    };
-                    _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, new_def, self.partition_engine.sync_wal) catch |err| {
-                        _ = self.partition_engine.index_mgr.removeIndex(id);
-                        return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
-                    };
                 },
                 1 => {
-                    const prev = self.partition_engine.index_mgr.getIndex(id) orelse {
+                    const prev = self.partition_engine.index_mgr.getIndex(resolved_id) orelse {
                         return encodeErrorFrame(allocator, request_id, .not_found, "IndexNotFound", "");
                     };
                     const prev_state = prev.state;
@@ -1521,21 +1943,23 @@ pub const ServerRuntime = struct {
                             return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
                         };
                     }
-                    self.partition_engine.index_mgr.setIndexState(id, state) catch |err| {
+                    self.partition_engine.index_mgr.setIndexState(resolved_id, state) catch |err| {
                         return encodeErrorFrame(allocator, request_id, .not_found, @errorName(err), "");
                     };
-                    if (self.partition_engine.index_mgr.getIndex(id)) |updated| {
+                    if (self.partition_engine.index_mgr.getIndex(resolved_id)) |updated| {
                         _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, updated, self.partition_engine.sync_wal) catch |err| {
-                            self.partition_engine.index_mgr.setIndexState(id, prev_state) catch {};
+                            self.partition_engine.index_mgr.setIndexState(resolved_id, prev_state) catch {};
                             return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
                         };
                     }
+                    self.refreshAtomicHealthSnapshotLocked();
                 },
                 2 => {
-                    _ = self.partition_engine.index_mgr.deletePersistedIndexDef(&self.lsm, id, self.partition_engine.sync_wal) catch |err| {
+                    _ = self.partition_engine.index_mgr.deletePersistedIndexDef(&self.lsm, resolved_id, self.partition_engine.sync_wal) catch |err| {
                         return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
                     };
-                    _ = self.partition_engine.index_mgr.removeIndex(id);
+                    _ = self.partition_engine.index_mgr.removeIndex(resolved_id);
+                    self.refreshAtomicHealthSnapshotLocked();
                 },
                 3 => {}, // list only
                 else => return encodeErrorFrame(allocator, request_id, .invalid_argument, "unknown AdminIndex action", ""),
@@ -1922,13 +2346,64 @@ pub const ServerRuntime = struct {
         }
     }
 
+    fn appendIndexesJsonLocked(self: *ServerRuntime, out: *std.ArrayList(u8), allocator: Allocator) Allocator.Error!void {
+        try out.append(allocator, '[');
+        const defs = try self.partition_engine.index_mgr.listIndexesAlloc(allocator);
+        defer allocator.free(defs);
+        for (defs, 0..) |d, i| {
+            if (i > 0) try out.append(allocator, ',');
+            try out.print(allocator, "{{\"id\":{d},\"name\":", .{d.id});
+            try writeJsonString(out, allocator, d.name);
+            try out.appendSlice(allocator, ",\"collection_pattern\":");
+            try writeJsonString(out, allocator, d.collection_pattern);
+            try out.print(allocator, ",\"kind\":\"{s}\",\"state\":\"{s}\",\"fields\":[", .{ @tagName(d.kind), @tagName(d.state) });
+            for (d.fields, 0..) |f, fi| {
+                if (fi > 0) try out.append(allocator, ',');
+                try out.appendSlice(allocator, "{\"name\":");
+                try writeJsonString(out, allocator, f.name);
+                try out.print(allocator, ",\"direction\":\"{s}\"}}", .{@tagName(f.direction)});
+            }
+            try out.appendSlice(allocator, "]}");
+        }
+        try out.append(allocator, ']');
+    }
+
+    fn appendSchemasJsonLocked(self: *ServerRuntime, out: *std.ArrayList(u8), allocator: Allocator) Allocator.Error!void {
+        try out.append(allocator, '[');
+        for (self.schema_rules.items, 0..) |rule, i| {
+            if (i > 0) try out.append(allocator, ',');
+            try out.appendSlice(allocator, "{\"collection_pattern\":");
+            try writeJsonString(out, allocator, rule.collection_pattern);
+            try out.print(allocator, ",\"mode\":\"{s}\",\"strict_fields\":{s},\"fields\":[", .{
+                rule.mode.toString(),
+                if (rule.strict_fields) "true" else "false",
+            });
+            for (rule.fields, 0..) |f, fi| {
+                if (fi > 0) try out.append(allocator, ',');
+                try out.appendSlice(allocator, "{\"name\":");
+                try writeJsonString(out, allocator, f.name);
+                try out.print(allocator, ",\"type\":\"{s}\",\"required\":{s},\"nullable\":{s}}}", .{
+                    @tagName(f.field_type),
+                    if (f.required) "true" else "false",
+                    if (f.nullable) "true" else "false",
+                });
+            }
+            try out.appendSlice(allocator, "]}");
+        }
+        try out.append(allocator, ']');
+    }
+
     fn handleGetSchemaJson(self: *ServerRuntime, allocator: Allocator) !AdminHttpResult {
         self.engine_mutex.lockUncancelable(self.io);
         defer self.engine_mutex.unlock(self.io);
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
-        try out.print(allocator, "{{\"security_version\":{d},\"boundaries\":[", .{self.security_tracker.currentVersion()});
+        try out.print(allocator, "{{\"security_version\":{d},\"dev_mode\":{s},\"unindexed_scan_threshold\":{d},\"boundaries\":[", .{
+            self.security_tracker.currentVersion(),
+            if (self.config.dev_mode) "true" else "false",
+            self.config.unindexed_scan_threshold,
+        });
         for (self.boundaries.rules.items, 0..) |r, i| {
             if (i > 0) try out.append(allocator, ',');
             try out.appendSlice(allocator, "{\"pattern\":");
@@ -1940,26 +2415,107 @@ pub const ServerRuntime = struct {
                 r.bucket_count,
             });
         }
-        try out.appendSlice(allocator, "],\"indexes\":[");
-        const defs = try self.partition_engine.index_mgr.listIndexesAlloc(allocator);
-        defer allocator.free(defs);
-        for (defs, 0..) |d, i| {
-            if (i > 0) try out.append(allocator, ',');
-            try out.print(allocator, "{{\"id\":{d},\"name\":", .{d.id});
-            try writeJsonString(&out, allocator, d.name);
-            try out.appendSlice(allocator, ",\"collection_pattern\":");
-            try writeJsonString(&out, allocator, d.collection_pattern);
-            try out.print(allocator, ",\"kind\":\"{s}\",\"state\":\"{s}\",\"fields\":[", .{ @tagName(d.kind), @tagName(d.state) });
-            for (d.fields, 0..) |f, fi| {
-                if (fi > 0) try out.append(allocator, ',');
-                try out.appendSlice(allocator, "{\"name\":");
-                try writeJsonString(&out, allocator, f.name);
-                try out.print(allocator, ",\"direction\":\"{s}\"}}", .{@tagName(f.direction)});
-            }
-            try out.appendSlice(allocator, "]}");
+        try out.appendSlice(allocator, "],\"indexes\":");
+        try self.appendIndexesJsonLocked(&out, allocator);
+
+        // Bounded live record scan for auto-boundary collection discovery (max 5000 records, 200 distinct collections)
+        const max_discover_records: usize = 5000;
+        const max_discover_collections: usize = 200;
+        var col_counts: std.StringHashMapUnmanaged(usize) = .empty;
+        defer {
+            var kit = col_counts.keyIterator();
+            while (kit.next()) |k| allocator.free(k.*);
+            col_counts.deinit(allocator);
         }
-        try out.appendSlice(allocator, "]}");
+
+        const rec_start = [_]u8{@backingInt(codec.storage_codec.KeyFamily.record)};
+        const rec_end = [_]u8{@backingInt(codec.storage_codec.KeyFamily.record) + 1};
+        if (self.lsm.iterator(&rec_start, &rec_end, null)) |it_val| {
+            var it = it_val;
+            defer it.deinit();
+            var scratch_arena = std.heap.ArenaAllocator.init(allocator);
+            defer scratch_arena.deinit();
+            var scanned: usize = 0;
+            while (scanned < max_discover_records) {
+                const kv = (it.next() catch break) orelse break;
+                scanned += 1;
+                _ = scratch_arena.reset(.retain_capacity);
+                const scratch = scratch_arena.allocator();
+                var kpos: usize = 1;
+                const pid = codec.storage_codec.decodeBytes(kv.key, &kpos, scratch) catch continue;
+                const raw_path = codec.storage_codec.decodeBytes(kv.key, &kpos, scratch) catch continue;
+                const p = Path.parse(raw_path) catch continue;
+                const rec = codec.storage_codec.decodeRecordValue(scratch, pid, p, kv.value) catch continue;
+                if (rec.deleted) continue;
+                const parent = p.parent() orelse continue;
+                if (parent.isRoot()) continue;
+                if (col_counts.getPtr(parent.bytes)) |cnt| {
+                    cnt.* += 1;
+                } else if (col_counts.count() < max_discover_collections) {
+                    const dup_col = try allocator.dupe(u8, parent.bytes);
+                    errdefer allocator.free(dup_col);
+                    try col_counts.put(allocator, dup_col, 1);
+                }
+            }
+        } else |_| {}
+
+        const ColEntry = struct { path: []const u8, count: usize };
+        var sorted_cols: std.ArrayList(ColEntry) = .empty;
+        defer sorted_cols.deinit(allocator);
+        {
+            var cit = col_counts.iterator();
+            while (cit.next()) |entry| {
+                try sorted_cols.append(allocator, .{ .path = entry.key_ptr.*, .count = entry.value_ptr.* });
+            }
+            std.mem.sort(ColEntry, sorted_cols.items, {}, struct {
+                fn lessThan(_: void, a: ColEntry, b: ColEntry) bool {
+                    return std.mem.order(u8, a.path, b.path) == .lt;
+                }
+            }.lessThan);
+        }
+
+        try out.appendSlice(allocator, ",\"collections\":[");
+        for (sorted_cols.items, 0..) |ce, ci| {
+            if (ci > 0) try out.append(allocator, ',');
+            try out.appendSlice(allocator, "{\"path\":");
+            try writeJsonString(&out, allocator, ce.path);
+            try out.print(allocator, ",\"count\":{d}}}", .{ce.count});
+        }
+        try out.appendSlice(allocator, "],\"schemas\":");
+        try self.appendSchemasJsonLocked(&out, allocator);
+        try out.append(allocator, '}');
         return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
+    }
+
+    fn parseJsonFilterOp(s: []const u8) error{InvalidArgument}!wire.FilterOp {
+        if (std.mem.eql(u8, s, "==") or std.ascii.eqlIgnoreCase(s, "eq")) return .eq;
+        if (std.mem.eql(u8, s, "!=") or std.ascii.eqlIgnoreCase(s, "ne")) return .ne;
+        if (std.mem.eql(u8, s, "<") or std.ascii.eqlIgnoreCase(s, "lt")) return .lt;
+        if (std.mem.eql(u8, s, "<=") or std.ascii.eqlIgnoreCase(s, "le")) return .le;
+        if (std.mem.eql(u8, s, ">") or std.ascii.eqlIgnoreCase(s, "gt")) return .gt;
+        if (std.mem.eql(u8, s, ">=") or std.ascii.eqlIgnoreCase(s, "ge")) return .ge;
+        if (std.ascii.eqlIgnoreCase(s, "in")) return .in;
+        if (std.ascii.eqlIgnoreCase(s, "array_contains") or std.ascii.eqlIgnoreCase(s, "array-contains")) return .array_contains;
+        return error.InvalidArgument;
+    }
+
+    fn parseJsonFilterList(
+        allocator: Allocator,
+        arr: std.json.Array,
+        out: *std.ArrayList(wire.QueryFilter),
+    ) !void {
+        for (arr.items) |item| {
+            if (item != .object) return error.InvalidArgument;
+            const field_str = getJsonOptStr(item.object, "field") orelse return error.InvalidArgument;
+            const op_str = getJsonOptStr(item.object, "op") orelse return error.InvalidArgument;
+            const val_jv = item.object.get("value") orelse return error.InvalidArgument;
+            const op = try parseJsonFilterOp(op_str);
+            const val = try jsonValueToModelValue(allocator, val_jv);
+            errdefer val.deinit(allocator);
+            const fname = try allocator.dupe(u8, field_str);
+            errdefer allocator.free(fname);
+            try out.append(allocator, .{ .field = fname, .op = op, .value = val });
+        }
     }
 
     fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContext, obj: std.json.ObjectMap) !AdminHttpResult {
@@ -1970,6 +2526,94 @@ pub const ServerRuntime = struct {
             return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_path\",\"message\":\"invalid collection path\"}") };
         };
 
+        const caller_is_admin = if (auth) |a| isAdminAuth(a) else self.config.allow_anonymous_dev;
+
+        // Parse filters
+        var filter_list: std.ArrayList(wire.QueryFilter) = .empty;
+        defer {
+            for (filter_list.items) |f| {
+                allocator.free(f.field);
+                f.value.deinit(allocator);
+            }
+            filter_list.deinit(allocator);
+        }
+        if (obj.get("filters")) |fv| {
+            if (fv != .null) {
+                if (fv != .array) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"filters must be an array\"}") };
+                }
+                parseJsonFilterList(allocator, fv.array, &filter_list) catch {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"malformed filter entry\"}") };
+                };
+            }
+        }
+
+        // Parse or_groups
+        var or_groups_storage: std.ArrayList([]wire.QueryFilter) = .empty;
+        defer {
+            for (or_groups_storage.items) |grp| {
+                for (grp) |f| {
+                    allocator.free(f.field);
+                    f.value.deinit(allocator);
+                }
+                allocator.free(grp);
+            }
+            or_groups_storage.deinit(allocator);
+        }
+        var or_groups_slices: std.ArrayList([]const wire.QueryFilter) = .empty;
+        defer or_groups_slices.deinit(allocator);
+        if (obj.get("or_groups")) |ogv| {
+            if (ogv != .null) {
+                if (ogv != .array) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"or_groups must be an array\"}") };
+                }
+                for (ogv.array.items) |grp_jv| {
+                    if (grp_jv != .array) {
+                        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"or_groups entries must be filter arrays\"}") };
+                    }
+                    var g_list: std.ArrayList(wire.QueryFilter) = .empty;
+                    errdefer {
+                        for (g_list.items) |f| {
+                            allocator.free(f.field);
+                            f.value.deinit(allocator);
+                        }
+                        g_list.deinit(allocator);
+                    }
+                    parseJsonFilterList(allocator, grp_jv.array, &g_list) catch {
+                        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"malformed or_groups filter\"}") };
+                    };
+                    const owned = try g_list.toOwnedSlice(allocator);
+                    try or_groups_storage.append(allocator, owned);
+                    try or_groups_slices.append(allocator, owned);
+                }
+            }
+        }
+
+        // Parse fulltext
+        var fulltext_opt: ?query.ast.FulltextQuery = null;
+        if (obj.get("fulltext")) |ftv| {
+            if (ftv != .null) {
+                if (ftv != .object) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"fulltext must be an object\"}") };
+                }
+                const text_str = getJsonOptStr(ftv.object, "text") orelse getJsonOptStr(ftv.object, "query") orelse {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"fulltext requires text\"}") };
+                };
+                const field_str = getJsonOptStr(ftv.object, "field");
+                const mode_str = getJsonOptStr(ftv.object, "match_mode") orelse "all";
+                const match_mode: query.ast.FulltextMatchMode = if (std.ascii.eqlIgnoreCase(mode_str, "any") or std.ascii.eqlIgnoreCase(mode_str, "any_term"))
+                    .any_term
+                else
+                    .all_terms;
+                fulltext_opt = .{
+                    .field = if (field_str) |fs| (if (fs.len > 0) fs else null) else null,
+                    .text = text_str,
+                    .match_mode = match_mode,
+                };
+            }
+        }
+
+        // Parse order_by
         var order_list: std.ArrayList(wire.QueryOrderBy) = .empty;
         defer order_list.deinit(allocator);
         if (obj.get("order_by")) |obv| {
@@ -2000,6 +2644,103 @@ pub const ServerRuntime = struct {
             };
         } else null;
 
+        // Parse optional base64 page_cursor
+        var page_cursor_opt: ?wire.PageCursor = null;
+        defer if (page_cursor_opt) |pc| pc.deinit(allocator);
+        if (obj.get("page_cursor")) |pcv| {
+            if (pcv != .null) {
+                if (pcv != .string) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"page_cursor must be a base64 string\"}") };
+                }
+                if (pcv.string.len > 0) {
+                    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(pcv.string) catch {
+                        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid page_cursor base64\"}") };
+                    };
+                    const raw_pc = try allocator.alloc(u8, dec_len);
+                    defer allocator.free(raw_pc);
+                    std.base64.standard.Decoder.decode(raw_pc, pcv.string) catch {
+                        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid page_cursor base64\"}") };
+                    };
+                    var pc_pos: usize = 0;
+                    page_cursor_opt = wire.decodePageCursor(raw_pc, &pc_pos, allocator) catch {
+                        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"malformed page_cursor\"}") };
+                    };
+                }
+            }
+        }
+
+        // Parse optional RLS Simulator `impersonate` (STRICTLY admin or allow_anonymous_dev only!)
+        var impersonated_auth: ?AuthContext = null;
+        defer if (impersonated_auth) |ia| ia.deinit(allocator);
+        var impersonated_uid: ?[]const u8 = null;
+        if (obj.get("impersonate")) |impv| {
+            if (impv != .null) {
+                if (!caller_is_admin) {
+                    return .{
+                        .status_code = 403,
+                        .body = try allocator.dupe(u8, "{\"error\":\"permission_denied\",\"message\":\"impersonate requires admin privileges\"}"),
+                    };
+                }
+                if (impv != .object) {
+                    return .{
+                        .status_code = 400,
+                        .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"impersonate must be an object\"}"),
+                    };
+                }
+                const imp_uid_str = getJsonOptStr(impv.object, "uid") orelse "";
+                const imp_uid_dup = try allocator.dupe(u8, imp_uid_str);
+                errdefer allocator.free(imp_uid_dup);
+
+                var claim_fields: std.ArrayList(Field) = .empty;
+                defer {
+                    for (claim_fields.items) |cf| {
+                        allocator.free(cf.key);
+                        cf.value.deinit(allocator);
+                    }
+                    claim_fields.deinit(allocator);
+                }
+
+                var has_roles_claim = false;
+                if (impv.object.get("claims")) |cv| {
+                    if (cv == .object) {
+                        var cit = cv.object.iterator();
+                        while (cit.next()) |ce| {
+                            if (std.mem.eql(u8, ce.key_ptr.*, "roles")) has_roles_claim = true;
+                            const k = try allocator.dupe(u8, ce.key_ptr.*);
+                            errdefer allocator.free(k);
+                            const v = jsonValueToModelValue(allocator, ce.value_ptr.*) catch {
+                                allocator.free(k);
+                                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid impersonate claims\"}") };
+                            };
+                            try claim_fields.append(allocator, .{ .key = k, .value = v });
+                        }
+                    }
+                }
+                if (!has_roles_claim) {
+                    if (impv.object.get("roles")) |rv| {
+                        if (rv == .array) {
+                            const k = try allocator.dupe(u8, "roles");
+                            errdefer allocator.free(k);
+                            const v = jsonValueToModelValue(allocator, rv) catch {
+                                allocator.free(k);
+                                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid impersonate roles\"}") };
+                            };
+                            try claim_fields.append(allocator, .{ .key = k, .value = v });
+                        }
+                    }
+                }
+                const claims_obj = try model.buildCanonicalObject(allocator, claim_fields.items);
+                impersonated_auth = .{
+                    .uid = imp_uid_dup,
+                    .claims = claims_obj,
+                    .security_version = self.security_tracker.currentVersion(),
+                    .authenticated = imp_uid_dup.len > 0,
+                };
+                impersonated_uid = imp_uid_dup;
+            }
+        }
+        const effective_auth: ?AuthContext = impersonated_auth orelse auth;
+
         if (self.raft_engine) |re| {
             const gid: u32 = if (re.groupCount() > 1) blk_g: {
                 self.engine_mutex.lockUncancelable(self.io);
@@ -2027,12 +2768,18 @@ pub const ServerRuntime = struct {
         self.engine_mutex.lockUncancelable(self.io);
         defer self.engine_mutex.unlock(self.io);
 
+        const query_budget = CostBudget{
+            .unindexed_scan_threshold = self.config.unindexed_scan_threshold,
+        };
         const outcome = try Executor.execute(allocator, &self.partition_engine, .{
             .collection_path = col_path,
-            .filters = &.{},
+            .filters = filter_list.items,
+            .or_groups = or_groups_slices.items,
+            .fulltext = fulltext_opt,
             .order_by = order_list.items,
             .limit = limit,
-        }, auth, .{});
+            .page_cursor = page_cursor_opt,
+        }, effective_auth, query_budget);
         defer outcome.deinit(allocator);
 
         var out: std.ArrayList(u8) = .empty;
@@ -2040,17 +2787,45 @@ pub const ServerRuntime = struct {
 
         switch (outcome) {
             .err => |fail| {
+                const status_code: u16 = if (fail.code == .permission_denied) 403 else 400;
                 try out.print(allocator, "{{\"error\":\"{s}\",\"message\":", .{fail.code.name()});
                 try writeJsonString(&out, allocator, fail.message);
+                if (fail.suggested_index) |si| {
+                    const si_json = try formatSuggestedIndexJson(allocator, si);
+                    defer allocator.free(si_json);
+                    try out.appendSlice(allocator, ",\"suggested_index\":");
+                    try out.appendSlice(allocator, si_json);
+                }
                 try out.append(allocator, '}');
-                return .{ .status_code = 400, .body = try out.toOwnedSlice(allocator) };
+                return .{ .status_code = status_code, .body = try out.toOwnedSlice(allocator) };
             },
             .ok => |res| {
-                const caller_is_admin = if (auth) |a| isAdminAuth(a) else self.config.allow_anonymous_dev;
+                self.metrics.recordQueryWithLatency(self.io, res.explain.elapsed_us, res.explain.records_scanned, res.explain.results_returned);
                 if (caller_is_admin) {
-                    try out.print(allocator, "{{\"count\":{d},\"snapshot_revision\":{d},\"explain\":{{\"plan_kind\":\"{s}\",\"index_name\":", .{
+                    try out.print(allocator, "{{\"count\":{d},\"snapshot_revision\":{d},\"unindexed_scan_warning\":{s},\"impersonated_uid\":", .{
                         res.count,
                         res.snapshot_revision,
+                        if (res.unindexed_scan_warning) "true" else "false",
+                    });
+                    if (impersonated_uid) |iuid| {
+                        try writeJsonString(&out, allocator, iuid);
+                    } else {
+                        try out.appendSlice(allocator, "null");
+                    }
+                    try out.appendSlice(allocator, ",\"next_cursor\":");
+                    if (res.next_page_cursor) |npc| {
+                        var pc_wire: std.ArrayList(u8) = .empty;
+                        defer pc_wire.deinit(allocator);
+                        try wire.encodePageCursor(&pc_wire, allocator, npc);
+                        const b64_len = std.base64.standard.Encoder.calcSize(pc_wire.items.len);
+                        const b64_buf = try allocator.alloc(u8, b64_len);
+                        defer allocator.free(b64_buf);
+                        const b64_str = std.base64.standard.Encoder.encode(b64_buf, pc_wire.items);
+                        try writeJsonString(&out, allocator, b64_str);
+                    } else {
+                        try out.appendSlice(allocator, "null");
+                    }
+                    try out.print(allocator, ",\"explain\":{{\"plan_kind\":\"{s}\",\"index_name\":", .{
                         @tagName(res.explain.plan_kind),
                     });
                     if (res.explain.index_name) |iname| {
@@ -2066,9 +2841,23 @@ pub const ServerRuntime = struct {
                     });
                 } else {
                     // Omit/coarsen forbidden-row-influenced explain fields for ordinary users
-                    try out.print(allocator, "{{\"count\":{d},\"snapshot_revision\":{d},\"explain\":{{\"plan_kind\":\"primary_scan\",\"index_name\":null,\"records_scanned\":{d},\"results_returned\":{d},\"rls_filtered\":0,\"elapsed_us\":0}},\"items\":[", .{
+                    try out.print(allocator, "{{\"count\":{d},\"snapshot_revision\":{d},\"unindexed_scan_warning\":false,\"impersonated_uid\":null,\"next_cursor\":", .{
                         res.count,
                         res.snapshot_revision,
+                    });
+                    if (res.next_page_cursor) |npc| {
+                        var pc_wire: std.ArrayList(u8) = .empty;
+                        defer pc_wire.deinit(allocator);
+                        try wire.encodePageCursor(&pc_wire, allocator, npc);
+                        const b64_len = std.base64.standard.Encoder.calcSize(pc_wire.items.len);
+                        const b64_buf = try allocator.alloc(u8, b64_len);
+                        defer allocator.free(b64_buf);
+                        const b64_str = std.base64.standard.Encoder.encode(b64_buf, pc_wire.items);
+                        try writeJsonString(&out, allocator, b64_str);
+                    } else {
+                        try out.appendSlice(allocator, "null");
+                    }
+                    try out.print(allocator, ",\"explain\":{{\"plan_kind\":\"primary_scan\",\"index_name\":null,\"records_scanned\":{d},\"results_returned\":{d},\"rls_filtered\":0,\"elapsed_us\":0}},\"items\":[", .{
                         res.explain.results_returned,
                         res.explain.results_returned,
                     });
@@ -2087,6 +2876,17 @@ pub const ServerRuntime = struct {
         }
     }
 
+    fn parseJsonOptU64(obj: std.json.ObjectMap, key: []const u8) error{InvalidArgument}!?u64 {
+        const v = obj.get(key) orelse return null;
+        return switch (v) {
+            .null => null,
+            .integer => |i| if (i >= 0) @as(u64, @intCast(i)) else error.InvalidArgument,
+            .string => |s| if (s.len == 0) null else (std.fmt.parseInt(u64, s, 10) catch error.InvalidArgument),
+            .number_string => |s| std.fmt.parseInt(u64, s, 10) catch error.InvalidArgument,
+            else => error.InvalidArgument,
+        };
+    }
+
     fn handleJsonMutate(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContext, obj: std.json.ObjectMap) !AdminHttpResult {
         const path_str = getJsonOptStr(obj, "path") orelse {
             return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing path\"}") };
@@ -2095,12 +2895,24 @@ pub const ServerRuntime = struct {
             return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_path\",\"message\":\"invalid path\"}") };
         };
         const op_str = getJsonOptStr(obj, "op") orelse "set";
-        const op: MutationOp = if (std.ascii.eqlIgnoreCase(op_str, "patch"))
+        var op: MutationOp = if (std.ascii.eqlIgnoreCase(op_str, "patch"))
             .patch
         else if (std.ascii.eqlIgnoreCase(op_str, "delete"))
             .delete
+        else if (std.ascii.eqlIgnoreCase(op_str, "compare_and_set") or std.ascii.eqlIgnoreCase(op_str, "cas"))
+            .compare_and_set
         else
             .set;
+
+        const expected_gen = parseJsonOptU64(obj, "expected_generation") catch {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid expected_generation\"}") };
+        };
+        const expected_rev = parseJsonOptU64(obj, "expected_revision") catch {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid expected_revision\"}") };
+        };
+        if (expected_rev != null and op == .set) {
+            op = .compare_and_set;
+        }
 
         const payload_val: Value = if (op == .delete)
             .null
@@ -2129,9 +2941,13 @@ pub const ServerRuntime = struct {
             .mutation_id = mut_id,
             .op = op,
             .path = path,
+            .record_generation = if (op != .compare_and_set) expected_gen else null,
             .payload = payload_val,
+            .cas_expected_revision = expected_rev orelse 0,
+            .cas_expected_generation = expected_gen orelse 0,
         };
 
+        const start_ns = self.clock.clock().nowNs();
         const outcome: partition.MutateOutcome = if (self.raft_engine) |re| blk: {
             const gid: u32 = if (re.groupCount() > 1) blk_g: {
                 self.engine_mutex.lockUncancelable(self.io);
@@ -2152,24 +2968,44 @@ pub const ServerRuntime = struct {
             }
         } else blk: {
             self.engine_mutex.lockUncancelable(self.io);
+            if (env.op != .delete) {
+                self.checkWarnSchemasLocked(env.path, env.payload);
+            }
             const o = self.partition_engine.mutate(env, auth) catch {
                 self.engine_mutex.unlock(self.io);
                 return .{ .status_code = 500, .body = try allocator.dupe(u8, "{\"error\":\"internal_error\"}") };
             };
+            self.refreshAtomicHealthSnapshotLocked();
             self.engine_mutex.unlock(self.io);
             break :blk o;
         };
         defer outcome.deinit(self.allocator);
 
+        const end_ns = self.clock.clock().nowNs();
+        const lat_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
+
         switch (outcome) {
             .err => |code| {
+                const is_cas_err = code == .cas_conflict or
+                    (expected_gen != null and (code == .generation_mismatch or code == .record_deleted));
+                if (is_cas_err) {
+                    return .{
+                        .status_code = 409,
+                        .body = try std.fmt.allocPrint(
+                            allocator,
+                            "{{\"error\":\"cas_conflict\",\"code\":\"{s}\",\"message\":\"precondition failed: expected_generation or expected_revision did not match current record\"}}",
+                            .{code.name()},
+                        ),
+                    };
+                }
                 const status_code: u16 = if (code == .permission_denied) 403 else 400;
                 return .{
                     .status_code = status_code,
-                    .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"{s}\"}}", .{code.name()}),
+                    .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"{s}\",\"message\":\"{s}\"}}", .{ code.name(), code.name() }),
                 };
             },
             .ok => |receipt| {
+                self.metrics.recordCommit(self.io, lat_us);
                 self.broadcastPendingDeltas();
                 return .{
                     .status_code = 200,
@@ -2177,6 +3013,621 @@ pub const ServerRuntime = struct {
                 };
             },
         }
+    }
+
+    fn requireAdminHttp(self: *const ServerRuntime, allocator: Allocator, auth_opt: ?AuthContext) !?AdminHttpResult {
+        if (auth_opt) |a| {
+            if (!isAdminAuth(a)) {
+                return .{
+                    .status_code = 403,
+                    .body = try allocator.dupe(u8, "{\"error\":\"permission_denied\",\"message\":\"admin privileges required\"}"),
+                };
+            }
+            return null;
+        }
+        if (self.config.allow_anonymous_dev) return null;
+        return .{
+            .status_code = 403,
+            .body = try allocator.dupe(u8, "{\"error\":\"permission_denied\",\"message\":\"authentication required\"}"),
+        };
+    }
+
+    pub fn handleAdminIndexHttp(
+        self: *ServerRuntime,
+        allocator: Allocator,
+        auth_opt: ?AuthContext,
+        method: []const u8,
+        query_str: []const u8,
+        json_body: []const u8,
+    ) !AdminHttpResult {
+        if (try self.requireAdminHttp(allocator, auth_opt)) |denied| return denied;
+
+        const is_delete_method = std.mem.eql(u8, method, "DELETE");
+        if (is_delete_method) {
+            var drop_id: u32 = 0;
+            if (try extractQueryParamAlloc(allocator, query_str, "id")) |id_str| {
+                defer allocator.free(id_str);
+                drop_id = std.fmt.parseInt(u32, id_str, 10) catch 0;
+            }
+            if (drop_id == 0 and json_body.len > 0) {
+                if (std.json.parseFromSlice(std.json.Value, allocator, json_body, .{})) |parsed| {
+                    defer parsed.deinit();
+                    if (parsed.value == .object) {
+                        if (parsed.value.object.get("id")) |iv| {
+                            if (iv == .integer and iv.integer > 0) {
+                                drop_id = std.math.cast(u32, iv.integer) orelse 0;
+                            }
+                        }
+                    }
+                } else |_| {}
+            }
+            if (drop_id == 0) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing or invalid index id\"}") };
+            }
+            return self.dropIndexHttp(allocator, drop_id);
+        }
+
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_body, .{}) catch {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid JSON body\"}") };
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"JSON body must be an object\"}") };
+        }
+        const obj = parsed.value.object;
+        const action_str = getJsonOptStr(obj, "action") orelse "create";
+
+        if (std.ascii.eqlIgnoreCase(action_str, "drop")) {
+            const drop_id: u32 = if (obj.get("id")) |iv| blk_d: {
+                if (iv != .integer or iv.integer <= 0) break :blk_d 0;
+                break :blk_d std.math.cast(u32, iv.integer) orelse 0;
+            } else 0;
+            if (drop_id == 0) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"drop requires positive id\"}") };
+            }
+            return self.dropIndexHttp(allocator, drop_id);
+        }
+        if (!std.ascii.eqlIgnoreCase(action_str, "create")) {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"action must be create or drop\"}") };
+        }
+
+        const pat = getJsonOptStr(obj, "collection_pattern") orelse getJsonOptStr(obj, "pattern") orelse {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing collection_pattern\"}") };
+        };
+        if (pat.len == 0) {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"empty collection_pattern\"}") };
+        }
+
+        var fields_list: std.ArrayList(IndexField) = .empty;
+        defer fields_list.deinit(allocator);
+        if (obj.get("fields")) |fv| {
+            if (fv != .null) {
+                if (fv != .array) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"fields must be an array\"}") };
+                }
+                for (fv.array.items) |item| {
+                    if (item != .object) {
+                        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"field entries must be objects\"}") };
+                    }
+                    const fname = getJsonOptStr(item.object, "name") orelse getJsonOptStr(item.object, "field") orelse {
+                        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"field missing name\"}") };
+                    };
+                    const dir_str = getJsonOptStr(item.object, "direction") orelse "asc";
+                    const dir: SortDirection = if (std.ascii.eqlIgnoreCase(dir_str, "desc")) .desc else .asc;
+                    try fields_list.append(allocator, .{ .name = fname, .direction = dir });
+                }
+            }
+        }
+
+        const kind: IndexKind = if (getJsonOptStr(obj, "kind")) |ks| blk_k: {
+            if (std.ascii.eqlIgnoreCase(ks, "scalar")) break :blk_k .scalar;
+            if (std.ascii.eqlIgnoreCase(ks, "composite")) break :blk_k .composite;
+            if (std.ascii.eqlIgnoreCase(ks, "array_contains") or std.ascii.eqlIgnoreCase(ks, "array-contains")) break :blk_k .array_contains;
+            if (std.ascii.eqlIgnoreCase(ks, "fulltext")) break :blk_k .fulltext;
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"unknown index kind\"}") };
+        } else if (fields_list.items.len > 1) .composite else .scalar;
+
+        if (kind != .fulltext and fields_list.items.len == 0) {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"index requires at least one field\"}") };
+        }
+        if (kind == .array_contains and fields_list.items.len != 1) {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"array_contains index requires exactly 1 field\"}") };
+        }
+
+        const req_id: u32 = if (obj.get("id")) |iv| blk_id: {
+            if (iv == .null) break :blk_id 0;
+            if (iv != .integer or iv.integer < 0) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid id\"}") };
+            }
+            break :blk_id std.math.cast(u32, iv.integer) orelse {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"id out of range\"}") };
+            };
+        } else 0;
+
+        const state: IndexState = if (getJsonOptStr(obj, "state")) |ss|
+            (if (std.ascii.eqlIgnoreCase(ss, "building")) .building else .ready)
+        else
+            .ready;
+        const max_arr: usize = if (obj.get("max_array_index_elements")) |mv|
+            (if (mv == .integer and mv.integer > 0) @as(usize, @intCast(mv.integer)) else model.default_max_array_index_elements)
+        else
+            model.default_max_array_index_elements;
+        const req_name = getJsonOptStr(obj, "name") orelse "";
+
+        var resolved_id: u32 = req_id;
+        var created = false;
+        var auto_name: ?[]u8 = null;
+        defer if (auto_name) |an| allocator.free(an);
+
+        if (self.raft_engine) |re| {
+            var already_exists = false;
+            if (req_id == 0) {
+                self.engine_mutex.lockUncancelable(self.io);
+                const probe = IndexDef{
+                    .id = 0,
+                    .name = req_name,
+                    .collection_pattern = pat,
+                    .kind = kind,
+                    .fields = fields_list.items,
+                    .state = state,
+                    .max_array_index_elements = max_arr,
+                };
+                if (self.partition_engine.index_mgr.findMatchingIndex(probe)) |existing| {
+                    resolved_id = existing.id;
+                    already_exists = true;
+                } else {
+                    resolved_id = self.partition_engine.index_mgr.nextAutoIndexId();
+                }
+                self.engine_mutex.unlock(self.io);
+            }
+            if (!already_exists) {
+                if (req_name.len == 0) {
+                    auto_name = try std.fmt.allocPrint(allocator, "idx_{d}", .{resolved_id});
+                }
+                const eff_name = auto_name orelse req_name;
+                const res = re.proposeAndAwaitAdminCommand(.{ .add_index = .{
+                    .id = resolved_id,
+                    .name = eff_name,
+                    .collection_pattern = pat,
+                    .kind = kind,
+                    .fields = fields_list.items,
+                    .state = state,
+                    .max_array_index_elements = max_arr,
+                } }, 5000) catch {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"failed to add index\"}") };
+                };
+                switch (res) {
+                    .applied => created = true,
+                    .not_leader => return .{ .status_code = 503, .body = try allocator.dupe(u8, "{\"error\":\"not_leader\"}") },
+                    .timeout => return .{ .status_code = 504, .body = try allocator.dupe(u8, "{\"error\":\"raft_timeout\"}") },
+                }
+            }
+
+            self.engine_mutex.lockUncancelable(self.io);
+            defer self.engine_mutex.unlock(self.io);
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(allocator);
+            try out.print(allocator, "{{\"ok\":true,\"id\":{d},\"created\":{s},\"indexes\":", .{
+                resolved_id,
+                if (created) "true" else "false",
+            });
+            try self.appendIndexesJsonLocked(&out, allocator);
+            try out.append(allocator, '}');
+            return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
+        }
+
+        self.engine_mutex.lockUncancelable(self.io);
+        defer self.engine_mutex.unlock(self.io);
+
+        if (req_id == 0) {
+            const probe = IndexDef{
+                .id = 0,
+                .name = req_name,
+                .collection_pattern = pat,
+                .kind = kind,
+                .fields = fields_list.items,
+                .state = state,
+                .max_array_index_elements = max_arr,
+            };
+            if (self.partition_engine.index_mgr.findMatchingIndex(probe)) |existing| {
+                var out: std.ArrayList(u8) = .empty;
+                errdefer out.deinit(allocator);
+                try out.print(allocator, "{{\"ok\":true,\"id\":{d},\"created\":false,\"indexes\":", .{existing.id});
+                try self.appendIndexesJsonLocked(&out, allocator);
+                try out.append(allocator, '}');
+                return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
+            }
+            resolved_id = self.partition_engine.index_mgr.nextAutoIndexId();
+        }
+        if (req_name.len == 0) {
+            auto_name = try std.fmt.allocPrint(allocator, "idx_{d}", .{resolved_id});
+        }
+        const eff_name = auto_name orelse req_name;
+        const new_def = IndexDef{
+            .id = resolved_id,
+            .name = eff_name,
+            .collection_pattern = pat,
+            .kind = kind,
+            .fields = fields_list.items,
+            .state = state,
+            .max_array_index_elements = max_arr,
+        };
+        if (state == .ready) {
+            _ = self.partition_engine.backfillIndex(new_def) catch |err| {
+                return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"internal_error\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+            };
+        }
+        self.partition_engine.index_mgr.addIndex(new_def) catch |err| {
+            return .{ .status_code = 400, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"invalid_argument\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+        };
+        _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, new_def, self.partition_engine.sync_wal) catch |err| {
+            _ = self.partition_engine.index_mgr.removeIndex(resolved_id);
+            return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"internal_error\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+        };
+        self.refreshAtomicHealthSnapshotLocked();
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.print(allocator, "{{\"ok\":true,\"id\":{d},\"created\":true,\"indexes\":", .{resolved_id});
+        try self.appendIndexesJsonLocked(&out, allocator);
+        try out.append(allocator, '}');
+        return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
+    }
+
+    fn dropIndexHttp(self: *ServerRuntime, allocator: Allocator, index_id: u32) !AdminHttpResult {
+        if (self.raft_engine) |re| {
+            const res = re.proposeAndAwaitAdminCommand(.{ .drop_index = .{ .index_id = index_id } }, 5000) catch {
+                return .{ .status_code = 500, .body = try allocator.dupe(u8, "{\"error\":\"internal_error\"}") };
+            };
+            switch (res) {
+                .applied => {},
+                .not_leader => return .{ .status_code = 503, .body = try allocator.dupe(u8, "{\"error\":\"not_leader\"}") },
+                .timeout => return .{ .status_code = 504, .body = try allocator.dupe(u8, "{\"error\":\"raft_timeout\"}") },
+            }
+        } else {
+            self.engine_mutex.lockUncancelable(self.io);
+            defer self.engine_mutex.unlock(self.io);
+            _ = self.partition_engine.index_mgr.deletePersistedIndexDef(&self.lsm, index_id, self.partition_engine.sync_wal) catch |err| {
+                return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"internal_error\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+            };
+            _ = self.partition_engine.index_mgr.removeIndex(index_id);
+            self.refreshAtomicHealthSnapshotLocked();
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(allocator);
+            try out.print(allocator, "{{\"ok\":true,\"id\":{d},\"indexes\":", .{index_id});
+            try self.appendIndexesJsonLocked(&out, allocator);
+            try out.append(allocator, '}');
+            return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
+        }
+
+        self.engine_mutex.lockUncancelable(self.io);
+        defer self.engine_mutex.unlock(self.io);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.print(allocator, "{{\"ok\":true,\"id\":{d},\"indexes\":", .{index_id});
+        try self.appendIndexesJsonLocked(&out, allocator);
+        try out.append(allocator, '}');
+        return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
+    }
+
+    fn parseFieldTypeStr(s: []const u8) error{InvalidArgument}!model.FieldType {
+        if (std.ascii.eqlIgnoreCase(s, "any")) return .any;
+        if (std.ascii.eqlIgnoreCase(s, "null")) return .null;
+        if (std.ascii.eqlIgnoreCase(s, "boolean") or std.ascii.eqlIgnoreCase(s, "bool")) return .boolean;
+        if (std.ascii.eqlIgnoreCase(s, "int64") or std.ascii.eqlIgnoreCase(s, "int") or std.ascii.eqlIgnoreCase(s, "integer")) return .int64;
+        if (std.ascii.eqlIgnoreCase(s, "float64") or std.ascii.eqlIgnoreCase(s, "float")) return .float64;
+        if (std.ascii.eqlIgnoreCase(s, "number")) return .number;
+        if (std.ascii.eqlIgnoreCase(s, "timestamp")) return .timestamp;
+        if (std.ascii.eqlIgnoreCase(s, "string")) return .string;
+        if (std.ascii.eqlIgnoreCase(s, "bytes")) return .bytes;
+        if (std.ascii.eqlIgnoreCase(s, "reference") or std.ascii.eqlIgnoreCase(s, "ref")) return .reference;
+        if (std.ascii.eqlIgnoreCase(s, "array")) return .array;
+        if (std.ascii.eqlIgnoreCase(s, "object")) return .object;
+        return error.InvalidArgument;
+    }
+
+    pub fn handleAdminSchemaRulesHttp(
+        self: *ServerRuntime,
+        allocator: Allocator,
+        auth_opt: ?AuthContext,
+        method: []const u8,
+        query_str: []const u8,
+        json_body: []const u8,
+    ) !AdminHttpResult {
+        if (try self.requireAdminHttp(allocator, auth_opt)) |denied| return denied;
+
+        if (std.mem.eql(u8, method, "DELETE")) {
+            var target_col_owned: ?[]u8 = try extractQueryParamAlloc(allocator, query_str, "collection");
+            defer if (target_col_owned) |tc| allocator.free(tc);
+            if (target_col_owned == null and json_body.len > 0) {
+                if (std.json.parseFromSlice(std.json.Value, allocator, json_body, .{})) |parsed| {
+                    defer parsed.deinit();
+                    if (parsed.value == .object) {
+                        if (getJsonOptStr(parsed.value.object, "collection_pattern") orelse getJsonOptStr(parsed.value.object, "collection")) |s| {
+                            target_col_owned = try allocator.dupe(u8, s);
+                        }
+                    }
+                } else |_| {}
+            }
+            const target_col = target_col_owned orelse {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing collection query parameter\"}") };
+            };
+
+            self.engine_mutex.lockUncancelable(self.io);
+            defer self.engine_mutex.unlock(self.io);
+            var removed = false;
+            var i: usize = 0;
+            while (i < self.schema_rules.items.len) {
+                if (std.mem.eql(u8, self.schema_rules.items[i].collection_pattern, target_col)) {
+                    const old = self.schema_rules.orderedRemove(i);
+                    old.deinit(self.allocator);
+                    removed = true;
+                } else {
+                    i += 1;
+                }
+            }
+            try self.rebuildStrictSchemasLocked();
+
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(allocator);
+            try out.print(allocator, "{{\"ok\":true,\"removed\":{s},\"schemas\":", .{if (removed) "true" else "false"});
+            try self.appendSchemasJsonLocked(&out, allocator);
+            try out.append(allocator, '}');
+            return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
+        }
+
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_body, .{}) catch {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid JSON body\"}") };
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"JSON body must be an object\"}") };
+        }
+        const obj = parsed.value.object;
+
+        const pat = getJsonOptStr(obj, "collection_pattern") orelse getJsonOptStr(obj, "pattern") orelse {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing collection_pattern\"}") };
+        };
+        if (pat.len < 2 or pat[0] != '/' or pat[pat.len - 1] == '/') {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid collection_pattern\"}") };
+        }
+
+        const mode_str = getJsonOptStr(obj, "mode") orelse "strict";
+        const mode = SchemaValidationMode.fromString(mode_str) catch {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"mode must be strict, warn, or off\"}") };
+        };
+        const strict_fields = if (obj.get("strict_fields")) |sf| (sf == .bool and sf.bool) else false;
+
+        var rules_list: std.ArrayList(model.FieldRule) = .empty;
+        errdefer {
+            for (rules_list.items) |fr| self.allocator.free(fr.name);
+            rules_list.deinit(self.allocator);
+        }
+
+        if (obj.get("fields")) |fv| {
+            if (fv != .null) {
+                if (fv != .array) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"fields must be an array\"}") };
+                }
+                for (fv.array.items) |item| {
+                    if (item != .object) {
+                        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"field entries must be objects\"}") };
+                    }
+                    const fname = getJsonOptStr(item.object, "name") orelse {
+                        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"field missing name\"}") };
+                    };
+                    const type_str = getJsonOptStr(item.object, "type") orelse getJsonOptStr(item.object, "field_type") orelse "any";
+                    const ftype = parseFieldTypeStr(type_str) catch {
+                        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid field type\"}") };
+                    };
+                    const req = if (item.object.get("required")) |rv| (rv == .bool and rv.bool) else false;
+                    const nullable = if (item.object.get("nullable")) |nv| (nv == .bool and nv.bool) else false;
+                    try rules_list.append(self.allocator, .{
+                        .name = try self.allocator.dupe(u8, fname),
+                        .field_type = ftype,
+                        .required = req,
+                        .nullable = nullable,
+                    });
+                }
+            }
+        }
+
+        const pat_dup = try self.allocator.dupe(u8, pat);
+        errdefer self.allocator.free(pat_dup);
+        const match_dup = try buildSchemaMatchPatternAlloc(self.allocator, pat);
+        errdefer self.allocator.free(match_dup);
+        const owned_fields = try rules_list.toOwnedSlice(self.allocator);
+        const new_rule = OwnedSchemaRule{
+            .collection_pattern = pat_dup,
+            .match_pattern = match_dup,
+            .mode = mode,
+            .strict_fields = strict_fields,
+            .fields = owned_fields,
+        };
+
+        self.engine_mutex.lockUncancelable(self.io);
+        defer self.engine_mutex.unlock(self.io);
+
+        var replaced = false;
+        for (self.schema_rules.items) |*existing| {
+            if (std.mem.eql(u8, existing.collection_pattern, pat)) {
+                existing.deinit(self.allocator);
+                existing.* = new_rule;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) {
+            self.schema_rules.append(self.allocator, new_rule) catch |err| {
+                new_rule.deinit(self.allocator);
+                return err;
+            };
+        }
+        try self.rebuildStrictSchemasLocked();
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.appendSlice(allocator, "{\"ok\":true,\"collection_pattern\":");
+        try writeJsonString(&out, allocator, pat);
+        try out.print(allocator, ",\"mode\":\"{s}\",\"schemas\":", .{mode.toString()});
+        try self.appendSchemasJsonLocked(&out, allocator);
+        try out.append(allocator, '}');
+        return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
+    }
+
+    pub fn handleAdminBackupHttp(
+        self: *ServerRuntime,
+        allocator: Allocator,
+        auth_opt: ?AuthContext,
+        json_body: []const u8,
+    ) !AdminHttpResult {
+        if (try self.requireAdminHttp(allocator, auth_opt)) |denied| return denied;
+
+        var custom_name: ?[]u8 = null;
+        defer if (custom_name) |cn| allocator.free(cn);
+        if (json_body.len > 0) {
+            if (std.json.parseFromSlice(std.json.Value, allocator, json_body, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    if (getJsonOptStr(parsed.value.object, "name")) |n| {
+                        if (n.len > 0) custom_name = try allocator.dupe(u8, n);
+                    }
+                }
+            } else |_| {}
+        }
+
+        const epoch = self.cached_epoch_atomic.load(.acquire);
+        const now_sec: i64 = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
+        const seq = self.manual_backup_seq.fetchAdd(1, .monotonic);
+        const backup_id = if (custom_name) |cn|
+            try allocator.dupe(u8, cn)
+        else
+            try archive.backup_restore.generateImmutableBackupId(allocator, epoch, now_sec, seq);
+        defer allocator.free(backup_id);
+
+        const bucket = if (self.config.archive_bucket.len > 0) self.config.archive_bucket else "zdb-backups";
+        var client = if (self.config.archive_endpoint.len > 0)
+            archive.ObjectStoreClient.initHttp(allocator, self.io, self.config.archive_endpoint, bucket) catch |err| {
+                logger.err(self.io, "backup", "manual backup client init failed", &.{
+                    logger.Field.str("backup_id", backup_id),
+                    logger.Field.str("error", @errorName(err)),
+                });
+                self.metrics.recordBackupFailure(self.io);
+                return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"backup_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+            }
+        else blk: {
+            const local_arch = try std.fmt.allocPrint(allocator, "{s}/archive", .{self.config.data_dir});
+            defer allocator.free(local_arch);
+            break :blk archive.ObjectStoreClient.initLocalDir(allocator, self.io, local_arch, bucket) catch |err| {
+                logger.err(self.io, "backup", "manual backup local archive init failed", &.{
+                    logger.Field.str("backup_id", backup_id),
+                    logger.Field.str("error", @errorName(err)),
+                });
+                self.metrics.recordBackupFailure(self.io);
+                return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"backup_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+            };
+        };
+        defer client.deinit();
+
+        self.engine_mutex.lockUncancelable(self.io);
+        const prep = archive.BackupManager.prepareBackupSnapshot(allocator, &self.lsm, backup_id) catch |err| {
+            self.engine_mutex.unlock(self.io);
+            logger.err(self.io, "backup", "manual backup prepare failed", &.{
+                logger.Field.str("backup_id", backup_id),
+                logger.Field.str("error", @errorName(err)),
+            });
+            self.metrics.recordBackupFailure(self.io);
+            return .{ .status_code = 400, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"backup_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+        };
+        self.engine_mutex.unlock(self.io);
+        defer prep.deinit(allocator);
+
+        const sum = archive.BackupManager.uploadBackupSnapshot(allocator, &prep, &client) catch |err| {
+            logger.err(self.io, "backup", "manual backup upload failed", &.{
+                logger.Field.str("backup_id", backup_id),
+                logger.Field.str("error", @errorName(err)),
+            });
+            self.metrics.recordBackupFailure(self.io);
+            return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"backup_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+        };
+        defer sum.deinit(allocator);
+
+        self.metrics.recordBackupSuccess(self.io);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.appendSlice(allocator, "{\"ok\":true,\"backup_id\":");
+        try writeJsonString(&out, allocator, sum.backup_name);
+        try out.print(allocator, ",\"database_epoch\":{d},\"checkpoint_seq\":{d},\"sst_count\":{d},\"wal_count\":{d},\"total_bytes_uploaded\":{d}}}", .{
+            sum.database_epoch,
+            sum.checkpoint_seq,
+            sum.sst_count,
+            sum.wal_count,
+            sum.total_bytes_uploaded,
+        });
+        return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
+    }
+
+    pub fn handleAdminRestoreHttp(
+        self: *ServerRuntime,
+        allocator: Allocator,
+        auth_opt: ?AuthContext,
+        json_body: []const u8,
+    ) !AdminHttpResult {
+        if (try self.requireAdminHttp(allocator, auth_opt)) |denied| return denied;
+
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_body, .{}) catch {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid JSON body\"}") };
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"JSON body must be an object\"}") };
+        }
+        const obj = parsed.value.object;
+        const backup_id = getJsonOptStr(obj, "backup_id") orelse getJsonOptStr(obj, "backup") orelse {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing backup_id\"}") };
+        };
+        const target_dir = getJsonOptStr(obj, "target_data_dir") orelse getJsonOptStr(obj, "data_dir") orelse {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing target_data_dir\"}") };
+        };
+        if (std.mem.eql(u8, std.mem.trimEnd(u8, target_dir, "/"), std.mem.trimEnd(u8, self.config.data_dir, "/"))) {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"cannot restore directly over live running data_dir\"}") };
+        }
+
+        const archive_ep = getJsonOptStr(obj, "archive_endpoint") orelse self.config.archive_endpoint;
+        const archive_bucket = getJsonOptStr(obj, "archive_bucket") orelse (if (self.config.archive_bucket.len > 0) self.config.archive_bucket else "zdb-backups");
+        const effective_ep = if (archive_ep.len > 0)
+            try allocator.dupe(u8, archive_ep)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/archive", .{self.config.data_dir});
+        defer allocator.free(effective_ep);
+
+        const rsum = archive.BackupManager.restoreFromArchive(allocator, self.io, .{
+            .backup_id_or_path = backup_id,
+            .target_data_dir = target_dir,
+            .archive_endpoint = effective_ep,
+            .archive_bucket = archive_bucket,
+        }) catch |err| {
+            logger.err(self.io, "backup", "admin restore failed", &.{
+                logger.Field.str("backup_id", backup_id),
+                logger.Field.str("target_data_dir", target_dir),
+                logger.Field.str("error", @errorName(err)),
+            });
+            return .{ .status_code = 400, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"restore_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+        };
+        defer rsum.deinit(allocator);
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.appendSlice(allocator, "{\"ok\":true,\"backup_name\":");
+        try writeJsonString(&out, allocator, rsum.backup_name);
+        try out.print(allocator, ",\"previous_epoch\":{d},\"new_epoch\":{d},\"sst_count\":{d},\"wal_count\":{d},\"partitions_updated\":{d}}}", .{
+            rsum.previous_epoch,
+            rsum.new_epoch,
+            rsum.sst_count,
+            rsum.wal_count,
+            rsum.partitions_updated,
+        });
+        return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
     }
 
     fn revokeWsConnSubscriptions(self: *ServerRuntime, conn: *WsConnection) void {
@@ -2658,27 +4109,33 @@ pub const HttpWsServer = struct {
         }
 
         if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/readyz")) {
-            self.runtime.engine_mutex.lockUncancelable(self.io);
-            const lstats = self.runtime.lsm.stats();
-            const lsm_healthy = !self.runtime.lsm.poisoned;
-            self.runtime.engine_mutex.unlock(self.io);
+            // Lock-free /readyz: NEVER acquires `engine_mutex` so readiness probes respond
+            // instantaneously even under heavy write or index backfill load.
+            const ready = self.runtime.ready_atomic.load(.acquire);
+            const epoch = self.runtime.cached_epoch_atomic.load(.acquire);
+            const cur_seq = self.runtime.cached_seq_atomic.load(.acquire);
 
-            if (self.runtime.raft_engine) |re| {
-                const groups = re.allGroupStatusesAlloc(allocator) catch return;
+            if (self.runtime.raft_engine != null) {
+                const role = std.enums.fromInt(zdb_core.consensus.Role, self.runtime.cached_raft_role_atomic.load(.acquire)) orelse .follower;
+                const term = self.runtime.cached_raft_term_atomic.load(.acquire);
+                const lid = self.runtime.cached_raft_leader_atomic.load(.acquire);
+                const applied = self.runtime.cached_raft_applied_atomic.load(.acquire);
+                const snap_idx = self.runtime.cached_raft_snapshot_atomic.load(.acquire);
+
+                self.runtime.raft_snap_mutex.lockUncancelable(self.io);
+                const groups = allocator.dupe(raft_net.RaftStatus, self.runtime.cached_raft_groups.items) catch {
+                    self.runtime.raft_snap_mutex.unlock(self.io);
+                    return;
+                };
+                self.runtime.raft_snap_mutex.unlock(self.io);
                 defer allocator.free(groups);
-                const rs = groups[0];
-                const lid = rs.leader_id orelse 0;
-                var all_healthy = lsm_healthy;
-                for (groups) |g| {
-                    if (!g.healthy) all_healthy = false;
-                }
 
                 var jbuf: std.ArrayList(u8) = .empty;
                 defer jbuf.deinit(allocator);
                 jbuf.print(
                     allocator,
                     "{{\"ready\":{s},\"database_epoch\":{d},\"current_seq\":{d},\"raft_role\":\"{s}\",\"raft_term\":{d},\"leader_id\":{d},\"applied_index\":{d},\"snapshot_index\":{d},\"raft_groups\":[",
-                    .{ if (all_healthy) "true" else "false", lstats.database_epoch, lstats.current_seq, @tagName(rs.role), rs.term, lid, rs.applied_index, rs.snapshot_index },
+                    .{ if (ready) "true" else "false", epoch, cur_seq, @tagName(role), term, lid, applied, snap_idx },
                 ) catch return;
                 for (groups, 0..) |g, gi| {
                     if (gi > 0) jbuf.append(allocator, ',') catch return;
@@ -2689,15 +4146,15 @@ pub const HttpWsServer = struct {
                     ) catch return;
                 }
                 jbuf.appendSlice(allocator, "]}") catch return;
-                writeHttpResponse(stream, self.io, if (all_healthy) 200 else 503, "application/json", jbuf.items) catch {};
+                writeHttpResponse(stream, self.io, if (ready) 200 else 503, "application/json", jbuf.items) catch {};
             } else {
                 var buf: [256]u8 = undefined;
                 const json = std.fmt.bufPrint(
                     &buf,
                     "{{\"ready\":{s},\"database_epoch\":{d},\"current_seq\":{d}}}",
-                    .{ if (lsm_healthy) "true" else "false", lstats.database_epoch, lstats.current_seq },
+                    .{ if (ready) "true" else "false", epoch, cur_seq },
                 ) catch return;
-                writeHttpResponse(stream, self.io, if (lsm_healthy) 200 else 503, "application/json", json) catch {};
+                writeHttpResponse(stream, self.io, if (ready) 200 else 503, "application/json", json) catch {};
             }
             return;
         }
@@ -2707,7 +4164,7 @@ pub const HttpWsServer = struct {
             defer if (http_auth) |a| a.deinit(allocator);
             if (req.bearer_token) |tok| {
                 const sec_ver = self.runtime.security_tracker.currentVersion();
-                http_auth = self.runtime.jwt_validator.validate(tok, self.runtime.clock.clock(), sec_ver) catch {
+                http_auth = self.runtime.validateJwt(tok, sec_ver) catch {
                     writeHttpResponse(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\"}") catch {};
                     return;
                 };
@@ -2759,7 +4216,7 @@ pub const HttpWsServer = struct {
             defer if (http_auth) |a| a.deinit(allocator);
             if (req.bearer_token) |tok| {
                 const sec_ver = self.runtime.security_tracker.currentVersion();
-                http_auth = self.runtime.jwt_validator.validate(tok, self.runtime.clock.clock(), sec_ver) catch {
+                http_auth = self.runtime.validateJwt(tok, sec_ver) catch {
                     const err_frame = encodeErrorFrame(allocator, 0, .permission_denied, "invalid bearer token", "") catch return;
                     defer allocator.free(err_frame);
                     writeHttpResponse(stream, self.io, 401, "application/octet-stream", err_frame) catch {};
@@ -2800,13 +4257,93 @@ pub const HttpWsServer = struct {
             defer if (http_auth) |a| a.deinit(allocator);
             if (req.bearer_token) |tok| {
                 const sec_ver = self.runtime.security_tracker.currentVersion();
-                http_auth = self.runtime.jwt_validator.validate(tok, self.runtime.clock.clock(), sec_ver) catch {
+                http_auth = self.runtime.validateJwt(tok, sec_ver) catch {
                     writeHttpResponse(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}") catch {};
                     return;
                 };
             }
 
             const res = self.runtime.handleAdminSecurity(allocator, http_auth, @backingInt(act), body) catch {
+                writeHttpResponse(stream, self.io, 500, "application/json", "{\"error\":\"internal_error\"}") catch {};
+                return;
+            };
+            defer allocator.free(res.body);
+            writeHttpResponse(stream, self.io, res.status_code, "application/json", res.body) catch {};
+            return;
+        }
+
+        if ((std.mem.eql(u8, req.method, "POST") or std.mem.eql(u8, req.method, "DELETE")) and
+            std.mem.eql(u8, req.path_no_query, "/admin/index"))
+        {
+            var http_auth: ?AuthContext = null;
+            defer if (http_auth) |a| a.deinit(allocator);
+            if (req.bearer_token) |tok| {
+                const sec_ver = self.runtime.security_tracker.currentVersion();
+                http_auth = self.runtime.validateJwt(tok, sec_ver) catch {
+                    writeHttpResponse(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}") catch {};
+                    return;
+                };
+            }
+            const res = self.runtime.handleAdminIndexHttp(allocator, http_auth, req.method, req.query, body) catch {
+                writeHttpResponse(stream, self.io, 500, "application/json", "{\"error\":\"internal_error\"}") catch {};
+                return;
+            };
+            defer allocator.free(res.body);
+            writeHttpResponse(stream, self.io, res.status_code, "application/json", res.body) catch {};
+            return;
+        }
+
+        if ((std.mem.eql(u8, req.method, "POST") or std.mem.eql(u8, req.method, "DELETE")) and
+            std.mem.eql(u8, req.path_no_query, "/admin/schema/rules"))
+        {
+            var http_auth: ?AuthContext = null;
+            defer if (http_auth) |a| a.deinit(allocator);
+            if (req.bearer_token) |tok| {
+                const sec_ver = self.runtime.security_tracker.currentVersion();
+                http_auth = self.runtime.validateJwt(tok, sec_ver) catch {
+                    writeHttpResponse(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}") catch {};
+                    return;
+                };
+            }
+            const res = self.runtime.handleAdminSchemaRulesHttp(allocator, http_auth, req.method, req.query, body) catch {
+                writeHttpResponse(stream, self.io, 500, "application/json", "{\"error\":\"internal_error\"}") catch {};
+                return;
+            };
+            defer allocator.free(res.body);
+            writeHttpResponse(stream, self.io, res.status_code, "application/json", res.body) catch {};
+            return;
+        }
+
+        if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/backup")) {
+            var http_auth: ?AuthContext = null;
+            defer if (http_auth) |a| a.deinit(allocator);
+            if (req.bearer_token) |tok| {
+                const sec_ver = self.runtime.security_tracker.currentVersion();
+                http_auth = self.runtime.validateJwt(tok, sec_ver) catch {
+                    writeHttpResponse(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}") catch {};
+                    return;
+                };
+            }
+            const res = self.runtime.handleAdminBackupHttp(allocator, http_auth, body) catch {
+                writeHttpResponse(stream, self.io, 500, "application/json", "{\"error\":\"internal_error\"}") catch {};
+                return;
+            };
+            defer allocator.free(res.body);
+            writeHttpResponse(stream, self.io, res.status_code, "application/json", res.body) catch {};
+            return;
+        }
+
+        if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/restore")) {
+            var http_auth: ?AuthContext = null;
+            defer if (http_auth) |a| a.deinit(allocator);
+            if (req.bearer_token) |tok| {
+                const sec_ver = self.runtime.security_tracker.currentVersion();
+                http_auth = self.runtime.validateJwt(tok, sec_ver) catch {
+                    writeHttpResponse(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}") catch {};
+                    return;
+                };
+            }
+            const res = self.runtime.handleAdminRestoreHttp(allocator, http_auth, body) catch {
                 writeHttpResponse(stream, self.io, 500, "application/json", "{\"error\":\"internal_error\"}") catch {};
                 return;
             };
@@ -3086,6 +4623,7 @@ fn writeHttpResponse(
         403 => "Forbidden",
         404 => "Not Found",
         408 => "Request Timeout",
+        409 => "Conflict",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
@@ -3372,9 +4910,36 @@ pub fn encodeErrorFrame(
     return wire.encodeFrame(allocator, .error_resp, 0, request_id, buf.items);
 }
 
+fn extractQueryParamAlloc(allocator: Allocator, query_str: []const u8, key: []const u8) Allocator.Error!?[]u8 {
+    if (query_str.len == 0) return null;
+    var it = std.mem.splitScalar(u8, query_str, '&');
+    while (it.next()) |pair| {
+        const eq = std.mem.findScalar(u8, pair, '=') orelse continue;
+        if (!std.mem.eql(u8, pair[0..eq], key)) continue;
+        const raw_val = pair[eq + 1 ..];
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var i: usize = 0;
+        while (i < raw_val.len) {
+            if (raw_val[i] == '%' and i + 2 < raw_val.len) {
+                if (std.fmt.parseInt(u8, raw_val[i + 1 .. i + 3], 16)) |byte| {
+                    try out.append(allocator, byte);
+                    i += 3;
+                    continue;
+                } else |_| {}
+            }
+            try out.append(allocator, raw_val[i]);
+            i += 1;
+        }
+        return try out.toOwnedSlice(allocator);
+    }
+    return null;
+}
+
 const DecodedQueryPayload = struct {
     ast: QueryAst,
     exact_get: bool,
+    or_groups_owned: [][]wire.QueryFilter = &.{},
 
     fn deinit(self: *DecodedQueryPayload, allocator: Allocator) void {
         allocator.free(self.ast.collection_path.bytes);
@@ -3383,6 +4948,19 @@ const DecodedQueryPayload = struct {
             f.value.deinit(allocator);
         }
         allocator.free(self.ast.filters);
+        for (self.or_groups_owned) |grp| {
+            for (grp) |f| {
+                allocator.free(f.field);
+                f.value.deinit(allocator);
+            }
+            allocator.free(grp);
+        }
+        if (self.or_groups_owned.len > 0) allocator.free(self.or_groups_owned);
+        if (self.ast.or_groups.len > 0) allocator.free(self.ast.or_groups);
+        if (self.ast.fulltext) |ft| {
+            if (ft.field) |fld| allocator.free(fld);
+            allocator.free(ft.text);
+        }
         for (self.ast.order_by) |ob| allocator.free(ob.field);
         allocator.free(self.ast.order_by);
         if (self.ast.page_cursor) |pc| pc.deinit(allocator);
@@ -3393,67 +4971,165 @@ const DecodedQueryPayload = struct {
     }
 };
 
+pub const DecodedSubscribeQuerySpec = struct {
+    filters: []wire.QueryFilter = &.{},
+    order_by: []wire.QueryOrderBy = &.{},
+    limit: ?u32 = null,
+    or_groups: [][]wire.QueryFilter = &.{},
+    fulltext: ?query.ast.FulltextQuery = null,
+
+    pub fn deinit(self: *DecodedSubscribeQuerySpec, allocator: Allocator) void {
+        for (self.filters) |f| {
+            allocator.free(f.field);
+            f.value.deinit(allocator);
+        }
+        if (self.filters.len > 0) allocator.free(self.filters);
+        for (self.order_by) |ob| allocator.free(ob.field);
+        if (self.order_by.len > 0) allocator.free(self.order_by);
+        for (self.or_groups) |grp| {
+            for (grp) |f| {
+                allocator.free(f.field);
+                f.value.deinit(allocator);
+            }
+            allocator.free(grp);
+        }
+        if (self.or_groups.len > 0) allocator.free(self.or_groups);
+        if (self.fulltext) |ft| {
+            if (ft.field) |fld| allocator.free(fld);
+            allocator.free(ft.text);
+        }
+    }
+};
+
+/// Decodes the backwards-compatible trailing Class B/C query spec on `SUBSCRIBE_REQ` frames
+/// (`u8(1)` + filters + order_by + has_limit/limit + or_groups + has_fulltext/field/query).
+pub fn decodeOptionalSubscribeQuerySpec(
+    allocator: Allocator,
+    input: []const u8,
+    pos: *usize,
+) !?DecodedSubscribeQuerySpec {
+    if (pos.* >= input.len) return null;
+    const has_spec = input[pos.*] != 0;
+    pos.* += 1;
+    if (!has_spec) return null;
+
+    var budget = wire.DecodeBudget{};
+
+    const fcount = try wire.readU32Le(input, pos);
+    try checkDecodeCount(input, pos.*, fcount, 6);
+    const filters = try allocator.alloc(wire.QueryFilter, fcount);
+    var f_init: usize = 0;
+    errdefer {
+        for (filters[0..f_init]) |f| {
+            allocator.free(f.field);
+            f.value.deinit(allocator);
+        }
+        allocator.free(filters);
+    }
+    for (0..fcount) |i| {
+        const fname = try wire.readBytesDup(input, pos, allocator);
+        errdefer allocator.free(fname);
+        if (pos.* >= input.len) return error.UnexpectedEof;
+        const op = std.enums.fromInt(wire.FilterOp, input[pos.*]) orelse return error.InvalidEncoding;
+        pos.* += 1;
+        const val = try wire.decodeValueWithBudget(input, pos, allocator, &budget);
+        filters[i] = .{ .field = fname, .op = op, .value = val };
+        f_init += 1;
+    }
+
+    const ob_count = try wire.readU32Le(input, pos);
+    try checkDecodeCount(input, pos.*, ob_count, 5);
+    const order_by = try allocator.alloc(wire.QueryOrderBy, ob_count);
+    var ob_init: usize = 0;
+    errdefer {
+        for (order_by[0..ob_init]) |ob| allocator.free(ob.field);
+        allocator.free(order_by);
+    }
+    for (0..ob_count) |i| {
+        const fname = try wire.readBytesDup(input, pos, allocator);
+        errdefer allocator.free(fname);
+        if (pos.* >= input.len) return error.UnexpectedEof;
+        const dir = std.enums.fromInt(SortDirection, input[pos.*]) orelse return error.InvalidEncoding;
+        pos.* += 1;
+        order_by[i] = .{ .field = fname, .direction = dir };
+        ob_init += 1;
+    }
+
+    if (pos.* >= input.len) return error.UnexpectedEof;
+    const has_limit = input[pos.*] != 0;
+    pos.* += 1;
+    const limit: ?u32 = if (has_limit) try wire.readU32Le(input, pos) else null;
+
+    const og_count = try wire.readU32Le(input, pos);
+    try checkDecodeCount(input, pos.*, og_count, 4);
+    const or_groups = try allocator.alloc([]wire.QueryFilter, og_count);
+    var og_init: usize = 0;
+    errdefer {
+        for (or_groups[0..og_init]) |grp| {
+            for (grp) |f| {
+                allocator.free(f.field);
+                f.value.deinit(allocator);
+            }
+            allocator.free(grp);
+        }
+        allocator.free(or_groups);
+    }
+    for (0..og_count) |gi| {
+        const g_len = try wire.readU32Le(input, pos);
+        try checkDecodeCount(input, pos.*, g_len, 6);
+        const grp = try allocator.alloc(wire.QueryFilter, g_len);
+        var g_init: usize = 0;
+        errdefer {
+            for (grp[0..g_init]) |f| {
+                allocator.free(f.field);
+                f.value.deinit(allocator);
+            }
+            allocator.free(grp);
+        }
+        for (0..g_len) |fi| {
+            const fname = try wire.readBytesDup(input, pos, allocator);
+            errdefer allocator.free(fname);
+            if (pos.* >= input.len) return error.UnexpectedEof;
+            const op = std.enums.fromInt(wire.FilterOp, input[pos.*]) orelse return error.InvalidEncoding;
+            pos.* += 1;
+            const val = try wire.decodeValueWithBudget(input, pos, allocator, &budget);
+            grp[fi] = .{ .field = fname, .op = op, .value = val };
+            g_init += 1;
+        }
+        or_groups[gi] = grp;
+        og_init += 1;
+    }
+
+    if (pos.* >= input.len) return error.UnexpectedEof;
+    const has_ft = input[pos.*] != 0;
+    pos.* += 1;
+    var fulltext: ?query.ast.FulltextQuery = null;
+    if (has_ft) {
+        const ft_field_raw = try wire.readBytesDup(input, pos, allocator);
+        errdefer allocator.free(ft_field_raw);
+        const ft_text = try wire.readBytesDup(input, pos, allocator);
+        if (ft_field_raw.len == 0) {
+            allocator.free(ft_field_raw);
+            fulltext = .{ .field = null, .text = ft_text, .match_mode = .all_terms };
+        } else {
+            fulltext = .{ .field = ft_field_raw, .text = ft_text, .match_mode = .all_terms };
+        }
+    }
+
+    return .{
+        .filters = filters,
+        .order_by = order_by,
+        .limit = limit,
+        .or_groups = or_groups,
+        .fulltext = fulltext,
+    };
+}
+
 fn checkDecodeCount(input: []const u8, pos: usize, count: u32, min_bytes_per_elem: usize) !void {
     if (count > wire.max_decode_elements) return error.InvalidEncoding;
     const remaining = input.len - pos;
     const needed = @as(u64, count) * @as(u64, min_bytes_per_elem);
     if (needed > remaining) return error.UnexpectedEof;
-}
-
-fn fetchLocalJwksBytes(allocator: Allocator, io: std.Io, url: []const u8) !?[]u8 {
-    if (std.mem.startsWith(u8, url, "file://")) {
-        const path = url["file://".len..];
-        const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
-        defer file.close(io);
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
-        var buf: [4096]u8 = undefined;
-        while (true) {
-            const n = file.readStreaming(io, &.{&buf}) catch |err| switch (err) {
-                error.EndOfStream => break,
-                else => return err,
-            };
-            if (n == 0) break;
-            try out.appendSlice(allocator, buf[0..n]);
-            if (out.items.len > 1024 * 1024) return error.FileTooBig;
-        }
-        return try out.toOwnedSlice(allocator);
-    }
-
-    if (std.mem.startsWith(u8, url, "http://")) {
-        const rest = url["http://".len..];
-        const slash = std.mem.findScalar(u8, rest, '/');
-        const host_port = if (slash) |s| rest[0..s] else rest;
-        const req_path = if (slash) |s| rest[s..] else "/";
-
-        const parsed_addr = resolveJwksConnectAddress(io, host_port) catch return null;
-
-        const stream = parsed_addr.connect(io, .{ .mode = .stream, .protocol = .tcp }) catch return null;
-        defer stream.close(io);
-
-        const req = try std.fmt.allocPrint(
-            allocator,
-            "GET {s} HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n",
-            .{ req_path, host_port },
-        );
-        defer allocator.free(req);
-        try writeStreamAll(stream, io, req);
-
-        var raw: std.ArrayList(u8) = .empty;
-        defer raw.deinit(allocator);
-        var buf: [4096]u8 = undefined;
-        while (true) {
-            var iov = [_][]u8{&buf};
-            const n = try stream.read(io, &iov);
-            if (n == 0) break;
-            try raw.appendSlice(allocator, buf[0..n]);
-            if (raw.items.len > 1024 * 1024) break;
-        }
-        const hdr_end = std.mem.find(u8, raw.items, "\r\n\r\n") orelse return null;
-        return try allocator.dupe(u8, raw.items[hdr_end + 4 ..]);
-    }
-
-    return null;
 }
 
 fn splitHttpHostPort(host_port: []const u8) !struct { host: []const u8, port: u16 } {
@@ -3532,6 +5208,8 @@ fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQueryPayl
     const has_limit = (flags & 0x08) != 0;
     const has_pc = (flags & 0x10) != 0;
     const exact_get = (flags & 0x20) != 0;
+    const has_or_groups = (flags & 0x40) != 0;
+    const has_fulltext = (flags & 0x80) != 0;
 
     const depth: ?u16 = if (has_depth) try wire.readU16Le(input, &pos) else null;
 
@@ -3605,10 +5283,80 @@ fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQueryPayl
         r_init += 1;
     }
 
+    // Backwards-compatible trailing extensions for OR groups (0x40) & fulltext search (0x80)
+    var or_groups_owned: [][]wire.QueryFilter = &.{};
+    var or_groups_const: []const []const wire.QueryFilter = &.{};
+    var og_init: usize = 0;
+    errdefer {
+        for (or_groups_owned[0..og_init]) |grp| {
+            for (grp) |f| {
+                allocator.free(f.field);
+                f.value.deinit(allocator);
+            }
+            allocator.free(grp);
+        }
+        if (or_groups_owned.len > 0) allocator.free(or_groups_owned);
+        if (or_groups_const.len > 0) allocator.free(or_groups_const);
+    }
+    if (has_or_groups) {
+        const og_count = try wire.readU32Le(input, &pos);
+        try checkDecodeCount(input, pos, og_count, 4);
+        if (og_count > 0) {
+            or_groups_owned = try allocator.alloc([]wire.QueryFilter, og_count);
+            const const_slices = try allocator.alloc([]const wire.QueryFilter, og_count);
+            or_groups_const = const_slices;
+            for (0..og_count) |gi| {
+                const g_len = try wire.readU32Le(input, &pos);
+                try checkDecodeCount(input, pos, g_len, 6);
+                const grp = try allocator.alloc(wire.QueryFilter, g_len);
+                var g_init: usize = 0;
+                errdefer {
+                    for (grp[0..g_init]) |f| {
+                        allocator.free(f.field);
+                        f.value.deinit(allocator);
+                    }
+                    allocator.free(grp);
+                }
+                for (0..g_len) |fi| {
+                    const fname = try wire.readBytesDup(input, &pos, allocator);
+                    errdefer allocator.free(fname);
+                    if (pos >= input.len) return error.UnexpectedEof;
+                    const op = std.enums.fromInt(wire.FilterOp, input[pos]) orelse return error.InvalidEncoding;
+                    pos += 1;
+                    const val = try wire.decodeValueWithBudget(input, &pos, allocator, &budget);
+                    grp[fi] = .{ .field = fname, .op = op, .value = val };
+                    g_init += 1;
+                }
+                or_groups_owned[gi] = grp;
+                const_slices[gi] = grp;
+                og_init += 1;
+            }
+        }
+    }
+
+    var fulltext: ?query.ast.FulltextQuery = null;
+    errdefer if (fulltext) |ft| {
+        if (ft.field) |fld| allocator.free(fld);
+        allocator.free(ft.text);
+    };
+    if (has_fulltext) {
+        const ft_field_raw = try wire.readBytesDup(input, &pos, allocator);
+        errdefer allocator.free(ft_field_raw);
+        const ft_text = try wire.readBytesDup(input, &pos, allocator);
+        if (ft_field_raw.len == 0) {
+            allocator.free(ft_field_raw);
+            fulltext = .{ .field = null, .text = ft_text, .match_mode = .all_terms };
+        } else {
+            fulltext = .{ .field = ft_field_raw, .text = ft_text, .match_mode = .all_terms };
+        }
+    }
+
     return .{
         .ast = .{
             .collection_path = path,
             .filters = filters,
+            .or_groups = or_groups_const,
+            .fulltext = fulltext,
             .order_by = order_by,
             .limit = limit,
             .page_cursor = page_cursor,
@@ -3619,6 +5367,7 @@ fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQueryPayl
             .include_refs = refs,
         },
         .exact_get = exact_get,
+        .or_groups_owned = or_groups_owned,
     };
 }
 
@@ -3863,11 +5612,17 @@ fn decodeTxReq(allocator: Allocator, input: []const u8) !DecodedTxReq {
 fn formatSuggestedIndexJson(allocator: Allocator, si: query.budgets.SuggestedIndex) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.print(allocator, "{{\"name\":\"{s}\",\"collection_pattern\":\"{s}\",\"fields\":[", .{ si.name, si.collection_pattern });
+    try buf.appendSlice(allocator, "{\"name\":");
+    try ServerRuntime.writeJsonString(&buf, allocator, si.name);
+    try buf.appendSlice(allocator, ",\"collection_pattern\":");
+    try ServerRuntime.writeJsonString(&buf, allocator, si.collection_pattern);
+    try buf.print(allocator, ",\"kind\":\"{s}\",\"fields\":[", .{si.kindStr()});
     for (si.fields, 0..) |f, i| {
         if (i > 0) try buf.append(allocator, ',');
         const dir_str: []const u8 = if (f.direction == .asc) "asc" else "desc";
-        try buf.print(allocator, "{{\"name\":\"{s}\",\"direction\":\"{s}\"}}", .{ f.name, dir_str });
+        try buf.appendSlice(allocator, "{\"name\":");
+        try ServerRuntime.writeJsonString(&buf, allocator, f.name);
+        try buf.print(allocator, ",\"direction\":\"{s}\"}}", .{dir_str});
     }
     try buf.appendSlice(allocator, "]}");
     return buf.toOwnedSlice(allocator);
@@ -3916,7 +5671,7 @@ test "http_ws admin_index_req auth/admin check, fcount=0xFFFFFFFF DoS protection
 
     const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
     defer rt.destroy();
-    try testing.expectEqual(@as(usize, 1), rt.jwks.keys.count());
+    try testing.expectEqual(@as(usize, 1), rt.jwks_fetcher.keyCount());
 
     // Craft a 40-byte admin_index_req payload with fcount = 0xFFFFFFFF
     var bad_payload: [24]u8 = @splat(0);
@@ -3971,7 +5726,7 @@ test "http_ws admin_index_req auth/admin check, fcount=0xFFFFFFFF DoS protection
         .{ .HS256 = hmac_secret },
     );
     defer testing.allocator.free(admin_jwt);
-    const admin_auth = try rt.jwt_validator.validate(admin_jwt, rt.clock.clock(), 1);
+    const admin_auth = try rt.validateJwt(admin_jwt, 1);
     defer admin_auth.deinit(testing.allocator);
 
     {

@@ -1,19 +1,36 @@
-import { ZdbBuilder, type AuthChangeListener, type AuthChangePhase, type WatchCallback, type ZdbTransport } from "./builder.ts";
+import {
+  ZdbBuilder,
+  ZdbCollectionRef,
+  ZdbDocRef,
+  type AuthChangeListener,
+  type AuthChangePhase,
+  type WatchCallback,
+  type ZdbTransport,
+} from "./builder.ts";
 import {
   ErrorCode,
+  IndexKind,
+  IndexState,
+  SortDirection,
   ZdbError,
   type AuthResp,
+  type ConnectionState,
+  type ConnectionStateListener,
   type Cursor,
+  type EnsureIndexInput,
   type ExplainReport,
   type IndexDef,
   type MutationEnvelope,
   type MutationReceipt,
   type QueryRequest,
   type QueryResponse,
+  type ReconnectOptions,
   type SubscribeAck,
+  type SubscribeQuerySpec,
   type SubscriptionKind,
   type SyncPullResp,
   type TxRequest,
+  type ZdbValue,
 } from "./types.ts";
 import {
   MsgType,
@@ -46,6 +63,70 @@ export interface ZdbClientOptions {
   token?: string;
   requestTimeoutMs?: number;
   onError?: (err: Error) => void;
+  autoReconnect?: boolean | ReconnectOptions;
+}
+
+export function computeReconnectDelayMs(
+  attempt: number,
+  opts?: ReconnectOptions,
+  rng: () => number = Math.random,
+): number {
+  const initial = opts?.initialDelayMs ?? 250;
+  const maxDelay = opts?.maxDelayMs ?? 30_000;
+  const mult = opts?.multiplier ?? 2;
+  const jitter = Math.max(0, Math.min(1, opts?.jitterFactor ?? 0.25));
+  const base = Math.min(maxDelay, initial * Math.pow(mult, Math.max(0, attempt)));
+  const spread = base * jitter;
+  const delta = (rng() * 2 - 1) * spread;
+  return Math.max(0, Math.round(base + delta));
+}
+
+export function normalizeEnsureIndexInput(def: EnsureIndexInput): IndexDef {
+  const collectionPattern = "collectionPattern" in def ? def.collectionPattern : def.collection_pattern;
+  const kind =
+    def.kind !== undefined
+      ? def.kind
+      : def.fields.length > 1
+        ? IndexKind.COMPOSITE
+        : IndexKind.SCALAR;
+  return {
+    id: def.id ?? 0,
+    name: def.name,
+    collectionPattern,
+    kind,
+    state: def.state ?? IndexState.READY,
+    maxArrayIndexElements: def.maxArrayIndexElements,
+    fields: def.fields.map((f) => ({
+      name: f.name,
+      direction: f.direction ?? "asc",
+    })),
+  };
+}
+
+function normalizeKindNum(kind: IndexDef["kind"]): IndexKind {
+  if (kind === undefined || kind === "scalar") return IndexKind.SCALAR;
+  if (kind === "composite") return IndexKind.COMPOSITE;
+  if (kind === "array_contains") return IndexKind.ARRAY_CONTAINS;
+  if (kind === "fulltext") return IndexKind.FULLTEXT;
+  return kind;
+}
+
+function normalizeDirNum(dir: "asc" | "desc" | SortDirection | undefined): SortDirection {
+  return dir === "desc" || dir === SortDirection.DESC ? SortDirection.DESC : SortDirection.ASC;
+}
+
+function indexMatchesDef(existing: IndexDef, target: IndexDef): boolean {
+  if (target.name && existing.name === target.name) return true;
+  if (existing.collectionPattern !== target.collectionPattern) return false;
+  if (normalizeKindNum(existing.kind) !== normalizeKindNum(target.kind)) return false;
+  if (existing.fields.length !== target.fields.length) return false;
+  for (let i = 0; i < existing.fields.length; i++) {
+    if (existing.fields[i].name !== target.fields[i].name) return false;
+    if (normalizeDirNum(existing.fields[i].direction) !== normalizeDirNum(target.fields[i].direction)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 interface PendingRpc {
@@ -68,15 +149,21 @@ export class ZdbClient implements ZdbTransport {
   private readonly requestTimeoutMs: number;
   private initialToken?: string;
   private readonly onError?: (err: Error) => void;
+  private readonly reconnectOpts: ReconnectOptions;
   private lastAuthResp: AuthResp | null = null;
 
   private ws: WebSocket | null = null;
   private nextReqId = 1;
   private nextMutSeq = 1;
   private readonly pending = new Map<number, PendingRpc>();
-  private readonly watchers = new Map<bigint, WatchCallback>();
+  private readonly watchers = new Map<bigint, WatchCallback<ZdbValue>>();
   private authGeneration = 0;
   private readonly authListeners = new Set<AuthChangeListener>();
+  private _connectionState: ConnectionState = "disconnected";
+  private readonly connectionListeners = new Set<ConnectionStateListener>();
+  private intentionallyClosed = false;
+  private reconnectAttempt = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(opts: ZdbClientOptions) {
     this.url = opts.url;
@@ -84,6 +171,74 @@ export class ZdbClient implements ZdbTransport {
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 15_000;
     this.initialToken = opts.token;
     this.onError = opts.onError;
+    if (typeof opts.autoReconnect === "boolean") {
+      this.reconnectOpts = { enabled: opts.autoReconnect };
+    } else if (opts.autoReconnect) {
+      this.reconnectOpts = { enabled: opts.autoReconnect.enabled ?? true, ...opts.autoReconnect };
+    } else {
+      this.reconnectOpts = { enabled: false };
+    }
+  }
+
+  get connectionState(): ConnectionState {
+    return this._connectionState;
+  }
+
+  getConnectionState(): ConnectionState {
+    return this._connectionState;
+  }
+
+  onConnectionStateChange(listener: ConnectionStateListener): () => void {
+    this.connectionListeners.add(listener);
+    return () => {
+      this.connectionListeners.delete(listener);
+    };
+  }
+
+  private setConnectionState(next: ConnectionState): void {
+    if (this._connectionState === next) return;
+    this._connectionState = next;
+    for (const listener of [...this.connectionListeners]) {
+      try {
+        listener(next);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleAutoReconnect(): void {
+    if (!this.reconnectOpts.enabled || this.intentionallyClosed) {
+      this.setConnectionState("disconnected");
+      return;
+    }
+    const maxAttempts = this.reconnectOpts.maxAttempts ?? Infinity;
+    if (this.reconnectAttempt >= maxAttempts) {
+      this.setConnectionState("disconnected");
+      return;
+    }
+    this.clearReconnectTimer();
+    this.setConnectionState("reconnecting");
+    const delayMs = computeReconnectDelayMs(this.reconnectAttempt, this.reconnectOpts);
+    this.reconnectAttempt += 1;
+    const timer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.intentionallyClosed) return;
+      void this.connectInternal(true).catch(() => {
+        if (!this.intentionallyClosed) {
+          this.scheduleAutoReconnect();
+        }
+      });
+    }, delayMs);
+    (timer as { unref?: () => void }).unref?.();
+    this.reconnectTimer = timer;
   }
 
   getLastAuthResp(): AuthResp | null {
@@ -119,33 +274,53 @@ export class ZdbClient implements ZdbTransport {
   }
 
   async connect(): Promise<void> {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
+    this.intentionallyClosed = false;
+    this.clearReconnectTimer();
+    return this.connectInternal(false);
+  }
 
-    await new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(this.url);
-      ws.binaryType = "arraybuffer";
+  private async connectInternal(isReconnect: boolean): Promise<void> {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.setConnectionState("connected");
+      return;
+    }
 
-      const onOpen = () => {
-        cleanup();
-        this.ws = ws;
-        this.attachHandlers(ws);
-        resolve();
-      };
-      const onError = () => {
-        cleanup();
-        reject(new Error(`Failed to connect WebSocket to ${this.url}`));
-      };
-      const cleanup = () => {
-        ws.removeEventListener("open", onOpen);
-        ws.removeEventListener("error", onError);
-      };
+    this.setConnectionState(isReconnect ? "reconnecting" : "connecting");
 
-      ws.addEventListener("open", onOpen);
-      ws.addEventListener("error", onError);
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(this.url);
+        ws.binaryType = "arraybuffer";
 
-    if (this.initialToken) {
-      await this.authenticate(this.initialToken);
+        const onOpen = () => {
+          cleanup();
+          this.ws = ws;
+          this.attachHandlers(ws);
+          resolve();
+        };
+        const onError = () => {
+          cleanup();
+          reject(new Error(`Failed to connect WebSocket to ${this.url}`));
+        };
+        const cleanup = () => {
+          ws.removeEventListener("open", onOpen);
+          ws.removeEventListener("error", onError);
+        };
+
+        ws.addEventListener("open", onOpen);
+        ws.addEventListener("error", onError);
+      });
+
+      if (this.initialToken) {
+        await this.authenticate(this.initialToken);
+      }
+      this.reconnectAttempt = 0;
+      this.setConnectionState("connected");
+    } catch (err) {
+      if (!isReconnect) {
+        this.setConnectionState("disconnected");
+      }
+      throw err;
     }
   }
 
@@ -166,8 +341,14 @@ export class ZdbClient implements ZdbTransport {
         p.reject(new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket connection closed"));
       }
       this.pending.clear();
-      if (this.ws === ws) {
+      const wasCurrent = this.ws === ws;
+      if (wasCurrent) {
         this.ws = null;
+      }
+      if (this.intentionallyClosed) {
+        this.setConnectionState("disconnected");
+      } else if (wasCurrent) {
+        this.scheduleAutoReconnect();
       }
     });
   }
@@ -190,6 +371,7 @@ export class ZdbClient implements ZdbTransport {
     if (this.ws === ws) {
       this.ws = null;
     }
+    this.setConnectionState("disconnected");
 
     try {
       this.onError?.(zdbErr);
@@ -248,8 +430,13 @@ export class ZdbClient implements ZdbTransport {
   }
 
   async close(): Promise<void> {
+    this.intentionallyClosed = true;
+    this.clearReconnectTimer();
     const ws = this.ws;
-    if (!ws) return;
+    if (!ws) {
+      this.setConnectionState("disconnected");
+      return;
+    }
     this.ws = null;
     await new Promise<void>((resolve) => {
       if (ws.readyState === WebSocket.CLOSED) {
@@ -259,6 +446,7 @@ export class ZdbClient implements ZdbTransport {
       ws.addEventListener("close", () => resolve(), { once: true });
       ws.close();
     });
+    this.setConnectionState("disconnected");
   }
 
   private sendRpc(requestId: number, frame: Uint8Array): Promise<{ msgType: MsgType; payload: Uint8Array }> {
@@ -308,8 +496,16 @@ export class ZdbClient implements ZdbTransport {
     return resp.payload;
   }
 
-  at(path: string): ZdbBuilder {
-    return new ZdbBuilder(this, path);
+  at<T = ZdbValue>(path: string): ZdbBuilder<T> {
+    return new ZdbBuilder<T>(this, path);
+  }
+
+  collection<T = Record<string, ZdbValue>>(path: string): ZdbCollectionRef<T> {
+    return new ZdbCollectionRef<T>(this, path);
+  }
+
+  doc<T = Record<string, ZdbValue>>(path: string): ZdbDocRef<T> {
+    return new ZdbDocRef<T>(this, path);
   }
 
   async executeQuery(req: QueryRequest): Promise<QueryResponse> {
@@ -351,11 +547,12 @@ export class ZdbClient implements ZdbTransport {
   async subscribe(
     path: string,
     kind: SubscriptionKind,
-    cb: WatchCallback,
+    cb: WatchCallback<ZdbValue>,
     cursor?: Cursor,
+    querySpec?: SubscribeQuerySpec,
   ): Promise<{ ack: SubscribeAck; unsubscribe: () => Promise<void> }> {
     const reqId = this.nextReqId++;
-    const resp = await this.sendRpc(reqId, encodeSubscribeReq(reqId, path, kind, cursor));
+    const resp = await this.sendRpc(reqId, encodeSubscribeReq(reqId, path, kind, cursor, querySpec));
     if (resp.msgType === MsgType.SUBSCRIBE_RESYNC) {
       const resync = decodeSubscribeResync(resp.payload);
       throw new ZdbError(resync.code, resync.message);
@@ -380,6 +577,7 @@ export class ZdbClient implements ZdbTransport {
     partitionId: string,
     afterRevision: bigint | number,
     expectedEpoch?: bigint | number,
+    afterOrdinal?: number,
   ): Promise<SyncPullResp> {
     const reqId = this.nextReqId++;
     const after = typeof afterRevision === "bigint" ? afterRevision : BigInt(afterRevision);
@@ -389,7 +587,7 @@ export class ZdbClient implements ZdbTransport {
         : typeof expectedEpoch === "bigint"
           ? expectedEpoch
           : BigInt(expectedEpoch);
-    const resp = await this.sendRpc(reqId, encodeSyncPullReq(reqId, partitionId, after, epoch));
+    const resp = await this.sendRpc(reqId, encodeSyncPullReq(reqId, partitionId, after, epoch, afterOrdinal));
     if (resp.msgType !== MsgType.SYNC_PULL_RESP) {
       throw new ZdbError(ErrorCode.INTERNAL_ERROR, `Unexpected msgType ${resp.msgType} for SyncPullReq`);
     }
@@ -403,6 +601,37 @@ export class ZdbClient implements ZdbTransport {
       throw new ZdbError(ErrorCode.INTERNAL_ERROR, `Unexpected msgType ${resp.msgType} for AdminIndexReq`);
     }
     return decodeAdminIndexResp(resp.payload);
+  }
+
+  /**
+   * Idempotently creates an index (accepting either an `IndexDef` or an `err.suggestedIndex`
+   * directly). Sends `id = def.id ?? 0` for server-side auto-ID assignment; transparently
+   * handles already-existing indexes and legacy servers that require explicit non-zero IDs.
+   */
+  async ensureIndex(def: EnsureIndexInput): Promise<IndexDef[]> {
+    const normalized = normalizeEnsureIndexInput(def);
+    try {
+      return await this.registerIndex(normalized);
+    } catch (err) {
+      if (!(err instanceof ZdbError)) throw err;
+      const msgLower = err.message.toLowerCase();
+      const maybeExistsOrLegacyId =
+        err.code === ErrorCode.INVALID_ARGUMENT ||
+        err.code === ErrorCode.CAS_CONFLICT ||
+        msgLower.includes("exist") ||
+        msgLower.includes("duplicate");
+      if (!maybeExistsOrLegacyId) throw err;
+
+      const existing = await this.listIndexes();
+      if (existing.some((idx) => indexMatchesDef(idx, normalized))) {
+        return existing;
+      }
+      if (normalized.id === 0 && err.code === ErrorCode.INVALID_ARGUMENT) {
+        const nextId = existing.reduce((max, idx) => (idx.id > max ? idx.id : max), 0) + 1;
+        return await this.registerIndex({ ...normalized, id: nextId });
+      }
+      throw err;
+    }
   }
 
   async listIndexes(): Promise<IndexDef[]> {

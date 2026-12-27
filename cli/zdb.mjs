@@ -1,33 +1,62 @@
 #!/usr/bin/env node
 /**
- * ZDB Declarative CLI (`zdb apply`, `zdb schema`, `zdb query`, `zdb health`, `zdb compact`).
- * Zero external dependencies — Node 18+ built-in `fetch` + binary wire encoder for AdminIndexReq.
+ * ZDB Declarative CLI (`zdb dev`, `zdb apply`, `zdb index`, `zdb schema`, `zdb query`, `zdb health`, `zdb compact`, `zdb restore`).
+ * Zero external dependencies — Node 18+ built-in `fetch`, `child_process`, and binary wire codec for AdminIndexReq.
  */
 import fs from "node:fs";
 import path from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const args = process.argv.slice(2);
 const cmd = args[0] || "help";
 
-function hasFlag(name) {
+const INDEX_KIND_TO_CODE = { scalar: 0, composite: 1, array_contains: 2, fulltext: 3 };
+const CODE_TO_INDEX_KIND = ["scalar", "composite", "array_contains", "fulltext"];
+const INDEX_STATE_TO_CODE = { building: 0, ready: 1, dropping: 2 };
+const CODE_TO_INDEX_STATE = ["building", "ready", "dropping"];
+const DIR_TO_CODE = { asc: 0, desc: 1 };
+const CODE_TO_DIR = ["asc", "desc"];
+
+function hasFlag(name, argv = args) {
   const prefixes = name.length === 1 ? [`-${name}`, `--${name}`] : [`--${name}`];
-  for (let i = 1; i < args.length; i++) {
+  for (let i = 1; i < argv.length; i++) {
     for (const p of prefixes) {
-      if (args[i] === p || args[i].startsWith(`${p}=`)) return true;
+      if (argv[i] === p || argv[i].startsWith(`${p}=`)) return true;
     }
   }
   return false;
 }
 
-function getFlag(name, fallback = "") {
+function getFlag(name, fallback = "", argv = args) {
   const prefixes = name.length === 1 ? [`-${name}`, `--${name}`] : [`--${name}`];
-  for (let i = 1; i < args.length; i++) {
+  for (let i = 1; i < argv.length; i++) {
     for (const p of prefixes) {
-      if (args[i] === p && i + 1 < args.length) return args[i + 1];
-      if (args[i].startsWith(`${p}=`)) return args[i].slice(p.length + 1);
+      if (argv[i] === p && i + 1 < argv.length) return argv[i + 1];
+      if (argv[i].startsWith(`${p}=`)) return argv[i].slice(p.length + 1);
     }
   }
   return fallback;
+}
+
+function collectPositionals(argv, startIndex, valueFlags) {
+  const pos = [];
+  for (let i = startIndex; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith("-")) {
+      if (a.includes("=")) continue;
+      const key = a.replace(/^-+/, "");
+      if (valueFlags.has(key) && i + 1 < argv.length) {
+        i++;
+      }
+      continue;
+    }
+    pos.push(a);
+  }
+  return pos;
 }
 
 const baseUrl = (getFlag("url", process.env.ZDB_URL || "http://127.0.0.1:7654")).replace(/\/+$/, "");
@@ -107,22 +136,23 @@ function writeBytes(chunks, str) {
   chunks.push(len, b);
 }
 
-function encodeAdminAddIndexFrame(idx, reqId = 1) {
+function encodeAdminIndexFrame(action, idx, reqId = 1) {
   const chunks = [];
-  chunks.push(Buffer.from([0])); // action = add
+  chunks.push(Buffer.from([action]));
   const idBuf = Buffer.alloc(4);
-  idBuf.writeUInt32LE(idx.id, 0);
+  idBuf.writeUInt32LE(idx.id || 0, 0);
   chunks.push(idBuf);
-  writeBytes(chunks, idx.name);
-  writeBytes(chunks, idx.collection_pattern);
-  const kindMap = { scalar: 0, composite: 1, array_contains: 2, fulltext: 3 };
-  const stateMap = { building: 0, ready: 1, dropping: 2 };
-  const dirMap = { asc: 0, desc: 1 };
-  const rawState = idx.state || "ready";
-  if (!(rawState in stateMap)) {
-    throw new Error(`Invalid index state "${rawState}" for index ${idx.name}; expected building|ready|dropping`);
+  writeBytes(chunks, idx.name || "");
+  writeBytes(chunks, idx.collection_pattern || "");
+  const rawKind = idx.kind || "scalar";
+  if (!(rawKind in INDEX_KIND_TO_CODE)) {
+    throw new Error(`Invalid index kind "${rawKind}"; expected scalar|composite|array_contains|fulltext`);
   }
-  chunks.push(Buffer.from([kindMap[idx.kind || "scalar"] ?? 0, stateMap[rawState]]));
+  const rawState = idx.state || "ready";
+  if (!(rawState in INDEX_STATE_TO_CODE)) {
+    throw new Error(`Invalid index state "${rawState}"; expected building|ready|dropping`);
+  }
+  chunks.push(Buffer.from([INDEX_KIND_TO_CODE[rawKind], INDEX_STATE_TO_CODE[rawState]]));
   const maxArr = Buffer.alloc(4);
   maxArr.writeUInt32LE(idx.max_array_index_elements || 64, 0);
   chunks.push(maxArr);
@@ -132,11 +162,11 @@ function encodeAdminAddIndexFrame(idx, reqId = 1) {
   chunks.push(fcount);
   for (const f of fields) {
     writeBytes(chunks, f.name);
-    chunks.push(Buffer.from([dirMap[f.direction || "asc"] ?? 0]));
+    chunks.push(Buffer.from([DIR_TO_CODE[f.direction || "asc"] ?? 0]));
   }
   const payload = Buffer.concat(chunks);
   const hdr = Buffer.alloc(16);
-  hdr.writeUInt16LE(0x5A44, 0); // magic
+  hdr.writeUInt16LE(0x5a44, 0); // magic
   hdr.writeUInt8(1, 2); // version
   hdr.writeUInt8(18, 3); // MsgType.admin_index_req
   hdr.writeUInt16LE(0, 4); // flags
@@ -144,6 +174,104 @@ function encodeAdminAddIndexFrame(idx, reqId = 1) {
   hdr.writeUInt32LE(reqId, 8);
   hdr.writeUInt32LE(payload.length, 12);
   return Buffer.concat([hdr, payload]);
+}
+
+function encodeAdminAddIndexFrame(idx, reqId = 1) {
+  return encodeAdminIndexFrame(0, idx, reqId);
+}
+
+function decodeAdminIndexResp(buf, expectedReqId) {
+  if (buf.length < 16) throw new Error("Truncated wire frame response");
+  const magic = buf.readUInt16LE(0);
+  if (magic !== 0x5a44) throw new Error(`Invalid wire magic 0x${magic.toString(16)}`);
+  const msgType = buf.readUInt8(3);
+  const respReqId = buf.readUInt32LE(8);
+  if (respReqId !== expectedReqId) {
+    throw new Error(`Mismatched request_id ${respReqId} (expected ${expectedReqId})`);
+  }
+  if (msgType === 255) {
+    const code = buf.length >= 18 ? buf.readUInt16LE(16) : -1;
+    let errMsg = "";
+    if (buf.length >= 22) {
+      const mlen = buf.readUInt32LE(18);
+      if (buf.length >= 22 + mlen) {
+        errMsg = buf.subarray(22, 22 + mlen).toString("utf8");
+      }
+    }
+    throw new Error(`Server rejected request (code=${code}): ${errMsg || "unknown error"}`);
+  }
+  if (msgType !== 19) {
+    throw new Error(`Unexpected response msgType=${msgType}`);
+  }
+  let pos = 16;
+  if (pos + 5 > buf.length) throw new Error("Malformed AdminIndexResp payload");
+  const ok = buf.readUInt8(pos) !== 0;
+  pos += 1;
+  const count = buf.readUInt32LE(pos);
+  pos += 4;
+  const indexes = [];
+  for (let i = 0; i < count; i++) {
+    const id = buf.readUInt32LE(pos);
+    pos += 4;
+    const nameLen = buf.readUInt32LE(pos);
+    pos += 4;
+    const name = buf.subarray(pos, pos + nameLen).toString("utf8");
+    pos += nameLen;
+    const patLen = buf.readUInt32LE(pos);
+    pos += 4;
+    const collection_pattern = buf.subarray(pos, pos + patLen).toString("utf8");
+    pos += patLen;
+    const kind = CODE_TO_INDEX_KIND[buf.readUInt8(pos++)] || "unknown";
+    const state = CODE_TO_INDEX_STATE[buf.readUInt8(pos++)] || "unknown";
+    const fcount = buf.readUInt32LE(pos);
+    pos += 4;
+    const fields = [];
+    for (let j = 0; j < fcount; j++) {
+      const flen = buf.readUInt32LE(pos);
+      pos += 4;
+      const fname = buf.subarray(pos, pos + flen).toString("utf8");
+      pos += flen;
+      const direction = CODE_TO_DIR[buf.readUInt8(pos++)] || "asc";
+      fields.push({ name: fname, direction });
+    }
+    indexes.push({ id, name, collection_pattern, kind, state, fields });
+  }
+  return { ok, indexes };
+}
+
+async function sendAdminIndexReq(action, idx, reqId = 1) {
+  const frame = encodeAdminIndexFrame(action, idx, reqId);
+  const r = await fetch(`${baseUrl}/v1/rpc`, {
+    method: "POST",
+    headers: authHeaders("application/octet-stream"),
+    body: frame,
+  });
+  const buf = Buffer.from(await r.arrayBuffer());
+  if (!r.ok && buf.length < 16) {
+    throw new Error(`POST /v1/rpc failed (${r.status})`);
+  }
+  return decodeAdminIndexResp(buf, reqId);
+}
+
+function resolveServerBinary() {
+  const explicit = getFlag("server-bin", process.env.ZDB_SERVER_BIN || "");
+  if (explicit) return path.resolve(explicit);
+
+  const candidates = [
+    path.resolve(__dirname, "..", "zig-out", "bin", "zdb-server"),
+    path.resolve(process.cwd(), "zig-out", "bin", "zdb-server"),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return "zdb-server";
+}
+
+function sanitizeIdentifier(str) {
+  return str
+    .replace(/[^a-zA-Z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .toLowerCase();
 }
 
 async function cmdApply() {
@@ -175,26 +303,8 @@ async function cmdApply() {
     });
     const buf = Buffer.from(await r.arrayBuffer());
     if (!r.ok || buf.length < 16) throw new Error(`Index ${idx.name} failed (${r.status})`);
-    const magic = buf.readUInt16LE(0);
-    if (magic !== 0x5A44) throw new Error(`Index ${idx.name}: invalid wire magic 0x${magic.toString(16)}`);
-    const msgType = buf.readUInt8(3);
-    const respReqId = buf.readUInt32LE(8);
-    if (respReqId !== reqId - 1) throw new Error(`Index ${idx.name}: mismatched request_id ${respReqId}`);
-    if (msgType === 19) {
-      console.log(`  [index]      #${idx.id} ${idx.name} (${idx.collection_pattern}) -> OK`);
-    } else if (msgType === 255) {
-      const code = buf.length >= 18 ? buf.readUInt16LE(16) : -1;
-      let errMsg = "";
-      if (buf.length >= 22) {
-        const mlen = buf.readUInt32LE(18);
-        if (buf.length >= 22 + mlen) {
-          errMsg = buf.subarray(22, 22 + mlen).toString("utf8");
-        }
-      }
-      throw new Error(`Index #${idx.id} ${idx.name} rejected by server (code=${code}): ${errMsg || "unknown error"}`);
-    } else {
-      throw new Error(`Index #${idx.id} ${idx.name}: unexpected response msgType=${msgType}`);
-    }
+    decodeAdminIndexResp(buf, reqId - 1);
+    console.log(`  [index]      #${idx.id} ${idx.name} (${idx.collection_pattern}) -> OK`);
   }
 
   // 3. RLS Policies
@@ -224,6 +334,112 @@ async function cmdApply() {
   console.log("Done.");
 }
 
+async function cmdIndex() {
+  const sub = args[1] || "";
+  if (sub === "list" || sub === "ls") {
+    const res = await sendAdminIndexReq(3, {}, 201);
+    if (hasFlag("json")) {
+      console.log(JSON.stringify(res.indexes, null, 2));
+      return;
+    }
+    if (res.indexes.length === 0) {
+      console.log("No secondary indexes registered.");
+      return;
+    }
+    console.log("ID\tSTATE\t\tKIND\t\tNAME\t\tCOLLECTION\t\tFIELDS");
+    for (const idx of res.indexes) {
+      const fstr = idx.fields.map((f) => `${f.name}:${f.direction}`).join(", ") || "(fulltext)";
+      console.log(`${idx.id}\t${idx.state}\t\t${idx.kind}\t\t${idx.name}\t\t${idx.collection_pattern}\t\t${fstr}`);
+    }
+    return;
+  }
+
+  if (sub === "create" || sub === "add") {
+    const valueFlags = new Set([
+      "kind",
+      "name",
+      "id",
+      "state",
+      "url",
+      "token",
+      "token-file",
+      "max-array-elements",
+    ]);
+    const positionals = collectPositionals(args, 2, valueFlags);
+    const collection = positionals[0];
+    const fieldSpecs = positionals.slice(1);
+    const explicitKind = getFlag("kind", "");
+
+    if (!collection || (fieldSpecs.length === 0 && explicitKind !== "fulltext")) {
+      throw new Error(
+        "Usage: zdb index create <collection> <field[:asc|desc]...> [--kind scalar|composite|array_contains|fulltext] [--name <name>] [--id <num>]",
+      );
+    }
+
+    const fields = fieldSpecs.map((spec) => {
+      const [fname, dir] = spec.split(":");
+      return { name: fname, direction: dir === "desc" ? "desc" : "asc" };
+    });
+
+    const kind = explicitKind || (fields.length > 1 ? "composite" : "scalar");
+    const state = getFlag("state", "ready");
+    const maxArr = parseInt(getFlag("max-array-elements", "64"), 10);
+
+    let id = parseInt(getFlag("id", "0"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      const existing = await sendAdminIndexReq(3, {}, 202);
+      const maxId = existing.indexes.reduce((m, x) => Math.max(m, x.id), 0);
+      id = maxId + 1;
+    }
+
+    const defaultName = `idx_${sanitizeIdentifier(collection)}_${fields.map((f) => sanitizeIdentifier(f.name)).join("_") || kind}`;
+    const name = getFlag("name", defaultName);
+
+    const res = await sendAdminIndexReq(
+      0,
+      {
+        id,
+        name,
+        collection_pattern: collection,
+        kind,
+        state,
+        max_array_index_elements: maxArr,
+        fields,
+      },
+      203,
+    );
+    if (hasFlag("json")) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(`Created index #${id} "${name}" (${kind}, ${state}) on ${collection}`);
+    }
+    return;
+  }
+
+  if (sub === "drop" || sub === "delete" || sub === "rm") {
+    const valueFlags = new Set(["url", "token", "token-file"]);
+    const positionals = collectPositionals(args, 2, valueFlags);
+    const id = parseInt(positionals[0] || "", 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      throw new Error("Usage: zdb index drop <id>");
+    }
+    const res = await sendAdminIndexReq(2, { id }, 204);
+    if (hasFlag("json")) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(`Dropped index #${id}. Remaining indexes: ${res.indexes.length}`);
+    }
+    return;
+  }
+
+  throw new Error(
+    `Unknown index subcommand "${sub}". Usage:\n` +
+      `  zdb index create <collection> <fields...> [--kind scalar|composite|array_contains|fulltext] [--name ...]\n` +
+      `  zdb index list [--json]\n` +
+      `  zdb index drop <id>`,
+  );
+}
+
 async function cmdSchema() {
   const r = await fetch(`${baseUrl}/admin/schema`, { headers: authHeaders(null) });
   if (!r.ok) throw new Error(`GET /admin/schema failed (${r.status}): ${await r.text()}`);
@@ -231,10 +447,7 @@ async function cmdSchema() {
 }
 
 async function cmdHealth() {
-  const [hr, rdr] = await Promise.all([
-    fetch(`${baseUrl}/healthz`),
-    fetch(`${baseUrl}/readyz`),
-  ]);
+  const [hr, rdr] = await Promise.all([fetch(`${baseUrl}/healthz`), fetch(`${baseUrl}/readyz`)]);
   if (!hr.ok || !rdr.ok) throw new Error(`Health check failed (healthz=${hr.status}, readyz=${rdr.status})`);
   const [h, rd] = await Promise.all([hr.json(), rdr.json()]);
   console.log(JSON.stringify({ healthz: h, readyz: rd }, null, 2));
@@ -269,43 +482,119 @@ async function cmdCompact() {
   console.log(JSON.stringify(await r.json(), null, 2));
 }
 
-async function main() {
-  if (cmd === "help" || cmd === "--help" || cmd === "-h") {
-    console.log(`ZDB CLI
+function cmdRestore() {
+  const valueFlags = new Set(["data-dir", "archive-endpoint", "archive-bucket", "signing-key", "server-bin"]);
+  const positionals = collectPositionals(args, 1, valueFlags);
+  const backupTarget = positionals[0];
+  if (!backupTarget || hasFlag("help") || hasFlag("h")) {
+    console.log(
+      "Usage: zdb restore <backup-id-or-path> [--data-dir ./zdb_data] [--archive-endpoint <url|dir>] [--archive-bucket zdb-backups] [--signing-key <key>] [--server-bin <path>]",
+    );
+    if (!backupTarget) process.exit(1);
+    return;
+  }
+
+  const bin = resolveServerBinary();
+  const childArgs = ["restore", backupTarget];
+  const dataDir = getFlag("data-dir", "");
+  if (dataDir) childArgs.push("--data-dir", dataDir);
+  const archiveEndpoint = getFlag("archive-endpoint", "");
+  if (archiveEndpoint) childArgs.push("--archive-endpoint", archiveEndpoint);
+  const archiveBucket = getFlag("archive-bucket", "");
+  if (archiveBucket) childArgs.push("--archive-bucket", archiveBucket);
+  const signingKey = getFlag("signing-key", "");
+  if (signingKey) childArgs.push("--signing-key", signingKey);
+
+  const res = spawnSync(bin, childArgs, { stdio: "inherit" });
+  if (res.error) {
+    throw new Error(
+      `Failed to invoke "${bin}": ${res.error.message}. Build the server first with \`zig build server\` or pass --server-bin.`,
+    );
+  }
+  process.exit(res.status ?? 1);
+}
+
+function cmdDev() {
+  const bin = resolveServerBinary();
+  const listen = getFlag("listen", "127.0.0.1:7654");
+  const dataDir = getFlag("data-dir", "./zdb_data");
+  const extraScan = getFlag("unindexed-scan-threshold", "");
+
+  const childArgs = ["--dev", `--listen=${listen}`, `--data-dir=${dataDir}`];
+  if (extraScan) childArgs.push(`--unindexed-scan-threshold=${extraScan}`);
+
+  const displayHost = listen.startsWith("0.0.0.0:") ? `127.0.0.1:${listen.slice(8)}` : listen;
+  console.log(`Starting ZDB dev server (${bin})...`);
+  console.log(`Studio UI: http://${displayHost}/studio`);
+
+  const child = spawn(bin, childArgs, { stdio: "inherit" });
+  child.on("error", (err) => {
+    console.error(
+      `Failed to start "${bin}": ${err.message}. Build the server first with \`zig build server\` or pass --server-bin.`,
+    );
+    process.exit(1);
+  });
+  const forward = (sig) => {
+    if (!child.killed) child.kill(sig);
+  };
+  process.on("SIGINT", () => forward("SIGINT"));
+  process.on("SIGTERM", () => forward("SIGTERM"));
+  child.on("exit", (code) => process.exit(code ?? 0));
+}
+
+function printHelp() {
+  console.log(`ZDB CLI — Manage ZDB clusters, indexes, schemas, backups, and local dev
+
 Usage:
+  zdb dev               [--listen 127.0.0.1:7654] [--data-dir ./zdb_data] [--server-bin <path>]
   zdb apply -f zdb.json [--url http://127.0.0.1:7654] [--token-file <path> | --token-stdin]
+  zdb index create <collection> <fields...> [--kind scalar|composite|array_contains|fulltext] [--name <name>] [--id <num>]
+  zdb index list        [--json] [--url ...]
+  zdb index drop <id>   [--url ...]
   zdb schema            [--url ...] [--token-file <path> | --token-stdin]
   zdb health            [--url ...]
   zdb query <col>       [--order field:desc] [--limit 50] [--token-file <path> | --token-stdin]
   zdb compact           [--url ...] [--token-file <path> | --token-stdin]
+  zdb restore <backup>  [--data-dir ./zdb_data] [--archive-endpoint <url|dir>] [--archive-bucket <name>]
 
 Authentication:
   ZDB_TOKEN=<jwt>       Bearer token via environment variable (recommended)
   --token-file <path>   Read bearer token from a protected file
-  --token-stdin         Read bearer token from standard input`);
+  --token-stdin         Read bearer token from standard input
+
+Examples:
+  zdb dev
+  zdb index create /orgs/\$orgId/posts/\$postId status score:desc --kind composite --name posts_status_score
+  zdb index list
+  zdb restore auto-1-1735300000-1 --data-dir ./zdb_data --archive-endpoint http://127.0.0.1:9000`);
+}
+
+async function main() {
+  if (cmd === "help" || cmd === "--help" || cmd === "-h") {
+    printHelp();
+    return;
+  }
+
+  if (cmd === "dev") {
+    cmdDev();
+    return;
+  }
+
+  if (cmd === "restore") {
+    cmdRestore();
     return;
   }
 
   resolveToken();
 
   if (cmd === "apply") await cmdApply();
+  else if (cmd === "index") await cmdIndex();
   else if (cmd === "schema") await cmdSchema();
   else if (cmd === "health") await cmdHealth();
   else if (cmd === "query") await cmdQuery();
   else if (cmd === "compact") await cmdCompact();
   else {
-    console.log(`ZDB CLI
-Usage:
-  zdb apply -f zdb.json [--url http://127.0.0.1:7654] [--token-file <path> | --token-stdin]
-  zdb schema            [--url ...] [--token-file <path> | --token-stdin]
-  zdb health            [--url ...]
-  zdb query <col>       [--order field:desc] [--limit 50] [--token-file <path> | --token-stdin]
-  zdb compact           [--url ...] [--token-file <path> | --token-stdin]
-
-Authentication:
-  ZDB_TOKEN=<jwt>       Bearer token via environment variable (recommended)
-  --token-file <path>   Read bearer token from a protected file
-  --token-stdin         Read bearer token from standard input`);
+    printHelp();
   }
 }
 

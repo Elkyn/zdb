@@ -1,8 +1,10 @@
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { ZdbBuilder, type ZdbTransport } from "./builder.ts";
+import { ZdbBuilder, ZdbCollectionRef, ZdbDocRef, type ZdbTransport } from "./builder.ts";
+import { normalizeEnsureIndexInput } from "./client.ts";
 import type {
+  EnsureIndexInput,
   ExplainReport,
   IndexDef,
   MutationEnvelope,
@@ -133,8 +135,21 @@ export class ZdbEmbeddedClient implements ZdbTransport {
     return `${this.defaultClientId}-m${this.nextMutSeq++}-${uid}`;
   }
 
-  at(docPath: string): ZdbBuilder {
-    return new ZdbBuilder(this, docPath);
+  at<T = ZdbValue>(docPath: string): ZdbBuilder<T> {
+    return new ZdbBuilder<T>(this, docPath);
+  }
+
+  collection<T = Record<string, ZdbValue>>(collectionPath: string): ZdbCollectionRef<T> {
+    return new ZdbCollectionRef<T>(this, collectionPath);
+  }
+
+  doc<T = Record<string, ZdbValue>>(docPath: string): ZdbDocRef<T> {
+    return new ZdbDocRef<T>(this, docPath);
+  }
+
+  ensureIndex(def: EnsureIndexInput): void {
+    const normalized = normalizeEnsureIndexInput(def);
+    this.registerIndex({ ...normalized, id: normalized.id || 1 });
   }
 
   getDirect(docPath: string, authCtx?: string | Uint8Array): ZdbValue {

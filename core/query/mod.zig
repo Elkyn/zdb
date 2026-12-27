@@ -12,9 +12,12 @@ pub const FilterOp = ast.FilterOp;
 pub const QueryFilter = ast.QueryFilter;
 pub const QueryOrderBy = ast.QueryOrderBy;
 pub const PageCursor = ast.PageCursor;
+pub const FulltextQuery = ast.FulltextQuery;
+pub const FulltextMatchMode = ast.FulltextMatchMode;
 pub const queryHash = ast.queryHash;
 
 pub const CostBudget = budgets.CostBudget;
+pub const QueryBudget = budgets.QueryBudget;
 pub const SuggestedIndex = budgets.SuggestedIndex;
 
 pub const PlanKind = explain.PlanKind;

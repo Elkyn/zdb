@@ -387,16 +387,12 @@ struct ZdbSwiftTests {
         )
         #expect(aliceVal.objectValue?["authorId"] == .string("alice"))
 
-        var denied = false
-        do {
-            _ = try engine.getDirect(
-                "/orgs/acme/posts/p2",
-                authContext: #"{"uid":"alice","authenticated":true}"#
-            )
-        } catch let err as ZdbError {
-            denied = (err.code == .permissionDenied)
-        }
-        #expect(denied)
+        // RLS-denied direct read returns .absent identically to missing record (zero existence oracle)
+        let hidden = try engine.getDirect(
+            "/orgs/acme/posts/p2",
+            authContext: #"{"uid":"alice","authenticated":true}"#
+        )
+        #expect(hidden == .absent)
     }
 
     @Test("Offline outbox persistence, optimistic overlay, generation conflict rejection, and database_epoch resync")

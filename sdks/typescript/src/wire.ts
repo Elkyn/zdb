@@ -9,6 +9,8 @@ import {
   ValueTag,
   ZdbError,
   defineOwnField,
+  isZdbFloat64,
+  isZdbInt64,
   isZdbRef,
   isZdbTimestamp,
   zdbRef,
@@ -30,6 +32,7 @@ import {
   type RefStatus,
   type SubscribeAck,
   type SubscribeDelta,
+  type SubscribeQuerySpec,
   type SubscribeResync,
   type SubscribeResyncReason,
   type SubscriptionKind,
@@ -396,12 +399,27 @@ function writeValue(w: ByteWriter, val: ZdbValue, preserveTopLevelAbsent = false
     w.writeU8(val ? 1 : 0);
     return;
   }
+  if (isZdbInt64(val)) {
+    w.writeU8(ValueTag.INT64);
+    w.writeI64Le(val.value);
+    return;
+  }
+  if (isZdbFloat64(val)) {
+    w.writeU8(ValueTag.FLOAT64);
+    w.writeF64Le(val.value);
+    return;
+  }
   if (typeof val === "bigint") {
     w.writeU8(ValueTag.INT64);
     w.writeI64Le(val);
     return;
   }
   if (typeof val === "number") {
+    if (Number.isInteger(val) && Number.isSafeInteger(val) && !Object.is(val, -0)) {
+      w.writeU8(ValueTag.INT64);
+      w.writeI64Le(BigInt(val));
+      return;
+    }
     w.writeU8(ValueTag.FLOAT64);
     w.writeF64Le(val);
     return;
@@ -541,7 +559,7 @@ function valueTypeRank(v: ZdbValue): number {
   if (v === ABSENT || v === undefined) return 0;
   if (v === null) return 1;
   if (typeof v === "boolean") return 2;
-  if (typeof v === "bigint" || typeof v === "number") return 3;
+  if (typeof v === "bigint" || typeof v === "number" || isZdbInt64(v) || isZdbFloat64(v)) return 3;
   if (isZdbTimestamp(v)) return 4;
   if (typeof v === "string") return 5;
   if (v instanceof Uint8Array) return 6;
@@ -596,17 +614,19 @@ export function compareValues(a: ZdbValue, b: ZdbValue): -1 | 0 | 1 {
       return ba < bb ? -1 : ba > bb ? 1 : 0;
     }
     case 3: {
-      if (typeof a === "bigint" && typeof b === "bigint") {
-        return a < b ? -1 : a > b ? 1 : 0;
+      const na: bigint | number = isZdbInt64(a) ? a.value : isZdbFloat64(a) ? a.value : (a as bigint | number);
+      const nb: bigint | number = isZdbInt64(b) ? b.value : isZdbFloat64(b) ? b.value : (b as bigint | number);
+      if (typeof na === "bigint" && typeof nb === "bigint") {
+        return na < nb ? -1 : na > nb ? 1 : 0;
       }
-      if (typeof a === "bigint" && typeof b === "number") {
-        return compareIntFloat(a, b);
+      if (typeof na === "bigint" && typeof nb === "number") {
+        return compareIntFloat(na, nb);
       }
-      if (typeof a === "number" && typeof b === "bigint") {
-        const inv = compareIntFloat(b, a);
+      if (typeof na === "number" && typeof nb === "bigint") {
+        const inv = compareIntFloat(nb, na);
         return inv === 0 ? 0 : inv === -1 ? 1 : -1;
       }
-      return compareFloatFloat(a as number, b as number);
+      return compareFloatFloat(na as number, nb as number);
     }
     case 4: {
       const ta = (a as { micros: bigint }).micros;
@@ -801,6 +821,9 @@ export function decodeAuthResp(payload: Uint8Array): AuthResp {
 function encodeQueryPayload(req: QueryRequest): Uint8Array {
   const w = new ByteWriter(256);
   w.writeString(req.path);
+  const orGroups = req.orGroups ?? [];
+  const hasOrGroups = orGroups.length > 0;
+  const hasFulltext = req.fulltext !== undefined;
   let flags = 0;
   if (req.shallow) flags |= 0x01;
   if (req.countOnly) flags |= 0x02;
@@ -808,6 +831,8 @@ function encodeQueryPayload(req: QueryRequest): Uint8Array {
   if (req.limit !== undefined) flags |= 0x08;
   if (req.pageCursor !== undefined) flags |= 0x10;
   if (req.exactGet) flags |= 0x20;
+  if (hasOrGroups) flags |= 0x40;
+  if (hasFulltext) flags |= 0x80;
   w.writeU8(flags);
   if (req.depth !== undefined) w.writeU16Le(req.depth);
 
@@ -836,6 +861,23 @@ function encodeQueryPayload(req: QueryRequest): Uint8Array {
   const refs = req.includeRefs ?? [];
   w.writeU32Le(refs.length);
   for (const rf of refs) w.writeString(rf);
+
+  // Backwards-compatible trailing extensions for OR groups & fulltext search
+  if (hasOrGroups) {
+    w.writeU32Le(orGroups.length);
+    for (const group of orGroups) {
+      w.writeU32Le(group.length);
+      for (const f of group) {
+        w.writeString(f.field);
+        w.writeU8(f.op);
+        writeValue(w, f.value);
+      }
+    }
+  }
+  if (hasFulltext && req.fulltext) {
+    w.writeString(req.fulltext.field);
+    w.writeString(req.fulltext.query);
+  }
 
   return w.finish();
 }
@@ -960,11 +1002,23 @@ export function encodeTxReq(requestId: number, tx: TxRequest): Uint8Array {
   return encodeFrame(MsgType.TX_REQ, requestId, w.finish());
 }
 
+export function hasSubscribeQuerySpec(spec?: SubscribeQuerySpec): boolean {
+  if (!spec) return false;
+  return (
+    (spec.filters !== undefined && spec.filters.length > 0) ||
+    (spec.orGroups !== undefined && spec.orGroups.length > 0) ||
+    (spec.orderBy !== undefined && spec.orderBy.length > 0) ||
+    spec.limit !== undefined ||
+    spec.fulltext !== undefined
+  );
+}
+
 export function encodeSubscribeReq(
   requestId: number,
   path: string,
   kind: SubscriptionKind,
   cursor?: Cursor,
+  querySpec?: SubscribeQuerySpec,
 ): Uint8Array {
   const w = new ByteWriter(128);
   w.writeString(path);
@@ -974,6 +1028,46 @@ export function encodeSubscribeReq(
     writeCursor(w, cursor);
   } else {
     w.writeU8(0);
+  }
+  // Backwards-compatible trailing extension for Class B/C live query predicates
+  if (hasSubscribeQuerySpec(querySpec) && querySpec) {
+    w.writeU8(1);
+    const filters = querySpec.filters ?? [];
+    w.writeU32Le(filters.length);
+    for (const f of filters) {
+      w.writeString(f.field);
+      w.writeU8(f.op);
+      writeValue(w, f.value);
+    }
+    const orderBy = querySpec.orderBy ?? [];
+    w.writeU32Le(orderBy.length);
+    for (const ob of orderBy) {
+      w.writeString(ob.field);
+      w.writeU8(ob.direction);
+    }
+    if (querySpec.limit !== undefined) {
+      w.writeU8(1);
+      w.writeU32Le(querySpec.limit);
+    } else {
+      w.writeU8(0);
+    }
+    const orGroups = querySpec.orGroups ?? [];
+    w.writeU32Le(orGroups.length);
+    for (const group of orGroups) {
+      w.writeU32Le(group.length);
+      for (const f of group) {
+        w.writeString(f.field);
+        w.writeU8(f.op);
+        writeValue(w, f.value);
+      }
+    }
+    if (querySpec.fulltext) {
+      w.writeU8(1);
+      w.writeString(querySpec.fulltext.field);
+      w.writeString(querySpec.fulltext.query);
+    } else {
+      w.writeU8(0);
+    }
   }
   return encodeFrame(MsgType.SUBSCRIBE_REQ, requestId, w.finish());
 }
@@ -1032,6 +1126,7 @@ export function encodeSyncPullReq(
   partitionId: string,
   afterRevision: bigint,
   expectedEpoch?: bigint,
+  afterOrdinal?: number,
 ): Uint8Array {
   const w = new ByteWriter(64);
   w.writeString(partitionId);
@@ -1041,6 +1136,11 @@ export function encodeSyncPullReq(
     w.writeU64Le(expectedEpoch);
   } else {
     w.writeU8(0);
+  }
+  // Backwards-compatible trailing (revision, ordinal) cursor extension: omitted when undefined
+  if (afterOrdinal !== undefined) {
+    w.writeU8(1);
+    w.writeU32Le(afterOrdinal);
   }
   return encodeFrame(MsgType.SYNC_PULL_REQ, requestId, w.finish());
 }
@@ -1057,7 +1157,13 @@ export function decodeSyncPullResp(payload: Uint8Array): SyncPullResp {
   for (let i = 0; i < count; i++) {
     events.push(readChangeEvent(r));
   }
-  return { databaseEpoch, currentRevision, gcFloorRevision, securityVersion, events };
+  let hasMore = false;
+  let lastOrdinal = 0xffffffff;
+  if (r.remaining >= 5) {
+    hasMore = r.readU8() !== 0;
+    lastOrdinal = r.readU32Le();
+  }
+  return { databaseEpoch, currentRevision, gcFloorRevision, securityVersion, events, hasMore, lastOrdinal };
 }
 
 function resolveIndexKind(kind: IndexDef["kind"]): IndexKind {

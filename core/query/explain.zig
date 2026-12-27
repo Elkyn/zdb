@@ -7,6 +7,7 @@ pub const PlanKind = enum(u8) {
     multi_range_index_scan = 2,
     array_index_scan = 3,
     short_circuit_denied = 4,
+    fulltext_index_scan = 5,
 };
 
 pub const ExplainReport = struct {
@@ -18,6 +19,7 @@ pub const ExplainReport = struct {
     rls_filtered: usize = 0,
     elapsed_us: u64 = 0,
     estimated_cost: usize = 0,
+    unindexed_scan_warning: bool = false,
 
     pub fn deinit(self: ExplainReport, allocator: Allocator) void {
         if (self.index_name) |n| allocator.free(n);
@@ -34,6 +36,7 @@ pub const ExplainReport = struct {
             .rls_filtered = self.rls_filtered,
             .elapsed_us = self.elapsed_us,
             .estimated_cost = self.estimated_cost,
+            .unindexed_scan_warning = self.unindexed_scan_warning,
         };
     }
 };

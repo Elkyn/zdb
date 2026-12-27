@@ -1,6 +1,8 @@
 const std = @import("std");
 const zdb_core = @import("core");
 pub const config = @import("config.zig");
+pub const logger = @import("logger.zig");
+pub const jwks_fetcher = @import("jwks_fetcher.zig");
 pub const metrics = @import("metrics.zig");
 pub const http_ws = @import("http_ws.zig");
 pub const archive = @import("archive/mod.zig");
@@ -11,6 +13,7 @@ pub const cluster_crypto = @import("cluster_crypto.zig");
 
 const ServerConfig = config.ServerConfig;
 const ServerMode = config.ServerMode;
+const ParseDiagnostic = config.ParseDiagnostic;
 const ServerRuntime = http_ws.ServerRuntime;
 const HttpWsServer = http_ws.HttpWsServer;
 const CoreNode = core_rpc.CoreNode;
@@ -47,17 +50,299 @@ fn spawnSignalWatchdog(comptime T: type, target: *T, stop_watchdog: *std.atomic.
     }.run, .{ target, stop_watchdog }) catch null;
 }
 
+fn writeStdout(io: std.Io, text: []const u8) void {
+    var wbuf: [4096]u8 = undefined;
+    var w = std.Io.File.stdout().writer(io, &wbuf);
+    w.interface.writeAll(text) catch return;
+    w.interface.flush() catch {};
+}
+
+fn printUsage(io: std.Io) void {
+    writeStdout(io,
+        \\ZDB Server — Local-First, Real-Time, Raft-Replicated Database
+        \\
+        \\USAGE:
+        \\  zdb-server [OPTIONS]
+        \\  zdb-server restore <backup_id_or_path> --data-dir <dir> [RESTORE OPTIONS]
+        \\  zdb-server --help | -h
+        \\
+        \\MODES & QUICKSTART:
+        \\  zdb-server --dev                              Start single-node dev server + Studio UI
+        \\  zdb-server --mode=core --peers=...            Start Raft Core node
+        \\  zdb-server --mode=gateway --core-endpoints=.. Start stateless HTTP/WS edge Gateway
+        \\  zdb-server restore auto-1-... --data-dir ./db Restore verified backup & bump epoch
+        \\
+        \\OPTIONS (CLI flag / Environment variable):
+        \\  --mode <single-node|core|gateway>   ZDB_MODE                     Server role (default: single-node)
+        \\  --dev                               ZDB_DEV                      Dev mode (anon access, pretty logs, scan threshold=1000)
+        \\  --data-dir <path>                   ZDB_DATA_DIR                 Data directory (default: ./zdb_data)
+        \\  --listen <host:port>                ZDB_HTTP_ADDR / PORT         HTTP/WS listen addr (default: 127.0.0.1:7654)
+        \\  --core-rpc-listen <host:port>       ZDB_CORE_RPC_ADDR            Internal Core RPC addr (default: 127.0.0.1:7655)
+        \\  --raft-listen <host:port>           ZDB_RAFT_ADDR                Raft peer transport addr (default: 127.0.0.1:7656)
+        \\  --raft-enabled                      ZDB_RAFT_ENABLED             Enable Raft consensus mode
+        \\  --node-id <id>                      ZDB_NODE_ID / POD_NAME       Cluster node ID (default: node-1)
+        \\  --peers <csv> / --raft-peers <csv>  ZDB_PEERS / ZDB_RAFT_PEERS   Comma-separated Raft peers (id=host:port,...)
+        \\  --raft-groups <N>                   ZDB_RAFT_GROUPS              Number of Multi-Raft groups (default: 1)
+        \\  --core-endpoints <csv>              ZDB_CORE_ENDPOINTS           Gateway upstream Core RPC endpoints
+        \\  --jwks-url <url|path>               ZDB_JWKS_URL                 OIDC JWKS URL (https://, http://, file://, or path)
+        \\  --jwt-issuer <iss>                  ZDB_JWT_ISSUER               Expected JWT issuer claim
+        \\  --jwt-audience <aud>                ZDB_JWT_AUDIENCE             Expected JWT audience claim
+        \\  --jwt-hs256-secret <secret>         ZDB_JWT_HS256_SECRET         Static HS256 JWT secret
+        \\  --gateway-secret <secret>           ZDB_GATEWAY_SECRET           Role-separated Gateway<->Core AEAD PSK (>=32B)
+        \\  --raft-secret <secret>              ZDB_RAFT_SECRET              Role-separated Core<->Core Raft AEAD PSK (>=32B)
+        \\  --cluster-secret <secret>           ZDB_CLUSTER_SECRET           Fallback shared cluster PSK (>=32B)
+        \\  --archive-endpoint <url|dir>        ZDB_ARCHIVE_ENDPOINT         S3/GCS/local backup archive endpoint
+        \\  --archive-bucket <name>             ZDB_ARCHIVE_BUCKET           Backup bucket name (default: zdb-backups)
+        \\  --backup-interval-sec <sec>         ZDB_BACKUP_INTERVAL_SEC      Automated periodic backup interval (0=disabled)
+        \\  --gc-interval-sec <sec>             ZDB_GC_INTERVAL_SEC          Automated GC sweep interval (0=disabled)
+        \\  --gc-retention-sec <sec>            ZDB_GC_RETENTION_SEC         MVCC/journal retention window (default: 86400)
+        \\  --unindexed-scan-threshold <N>      ZDB_UNINDEXED_SCAN_THRESHOLD Max rows for unindexed fallback (0=strict, 1000 in --dev)
+        \\  --allow-anonymous-dev               ZDB_ALLOW_ANONYMOUS_DEV      Allow unauthenticated access (dev only)
+        \\  --log-format <json|pretty>          ZDB_LOG_FORMAT               Log output format (default: json; pretty in --dev)
+        \\  --ws-max-pending-bytes <bytes>      ZDB_WS_MAX_PENDING_BYTES     Per-WS outbound backpressure cap (default: 1048576)
+        \\  --ws-max-subs-per-conn <N>          ZDB_WS_MAX_SUBS_PER_CONN     Max subscriptions per WS (default: 256)
+        \\  --ws-idle-timeout-sec <sec>         ZDB_WS_IDLE_TIMEOUT_SEC      Idle WebSocket timeout (default: 3600)
+        \\  --ws-auth-deadline-ms <ms>          ZDB_WS_AUTH_DEADLINE_MS      Pre-auth WebSocket deadline (default: 5000)
+        \\  -h, --help                                                       Show this help message and exit
+        \\
+    );
+}
+
+fn printRestoreUsage(io: std.Io) void {
+    writeStdout(io,
+        \\USAGE:
+        \\  zdb-server restore <backup_id_or_path> --data-dir <dir> [OPTIONS]
+        \\
+        \\OPTIONS:
+        \\  --data-dir <dir>              Target database data directory (env: ZDB_DATA_DIR)
+        \\  --archive-endpoint <url|dir>  HTTP/HTTPS S3 endpoint or local archive dir (env: ZDB_ARCHIVE_ENDPOINT)
+        \\  --archive-bucket <name>       Archive bucket name (default: zdb-backups, env: ZDB_ARCHIVE_BUCKET)
+        \\  --signing-key <key>           Optional HMAC-SHA256 verification key (env: ZDB_ARCHIVE_SIGNING_KEY)
+        \\  -h, --help                    Show this help message
+        \\
+        \\EXAMPLES:
+        \\  zdb-server restore auto-1-1735300000-1 --data-dir ./zdb_data --archive-endpoint http://127.0.0.1:9000
+        \\  zdb-server restore ./archive/zdb-backups/backups/auto-1-1735300000-1 --data-dir ./zdb_data
+        \\
+    );
+}
+
+fn runRestoreSubcommand(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    argv: []const []const u8,
+    env_map: *const std.process.Environ.Map,
+) !void {
+    var backup_id_or_path: ?[]const u8 = null;
+    var data_dir: []const u8 = env_map.get("ZDB_DATA_DIR") orelse "./zdb_data";
+    var archive_endpoint: []const u8 = env_map.get("ZDB_ARCHIVE_ENDPOINT") orelse "";
+    var archive_bucket: []const u8 = env_map.get("ZDB_ARCHIVE_BUCKET") orelse "zdb-backups";
+    var signing_key: ?[]const u8 = env_map.get("ZDB_ARCHIVE_SIGNING_KEY");
+
+    var i: usize = 0;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            printRestoreUsage(io);
+            return;
+        }
+        if (std.mem.startsWith(u8, arg, "--")) {
+            const body = arg[2..];
+            var key = body;
+            var val_opt: ?[]const u8 = null;
+            if (std.mem.findScalar(u8, body, '=')) |eq| {
+                key = body[0..eq];
+                val_opt = body[eq + 1 ..];
+            }
+            const val = val_opt orelse blk: {
+                if (i + 1 >= argv.len) {
+                    logger.err(io, "restore", "missing value for flag", &.{logger.Field.str("flag", arg)});
+                    return error.MissingFlagValue;
+                }
+                i += 1;
+                break :blk argv[i];
+            };
+            if (std.mem.eql(u8, key, "data-dir")) {
+                data_dir = val;
+            } else if (std.mem.eql(u8, key, "archive-endpoint")) {
+                archive_endpoint = val;
+            } else if (std.mem.eql(u8, key, "archive-bucket")) {
+                archive_bucket = val;
+            } else if (std.mem.eql(u8, key, "signing-key")) {
+                signing_key = val;
+            } else {
+                logger.err(io, "restore", "unknown restore flag", &.{logger.Field.str("flag", arg)});
+                return error.InvalidFlag;
+            }
+        } else if (backup_id_or_path == null) {
+            backup_id_or_path = arg;
+        } else {
+            logger.err(io, "restore", "unexpected positional argument", &.{logger.Field.str("arg", arg)});
+            return error.InvalidFlag;
+        }
+    }
+
+    const target_backup = backup_id_or_path orelse {
+        printRestoreUsage(io);
+        return error.MissingBackupId;
+    };
+
+    const summary = archive.BackupManager.restoreFromArchive(allocator, io, .{
+        .backup_id_or_path = target_backup,
+        .target_data_dir = data_dir,
+        .archive_endpoint = archive_endpoint,
+        .archive_bucket = archive_bucket,
+        .signing_key = signing_key,
+    }) catch |err| {
+        logger.err(io, "restore", "backup restore failed", &.{
+            logger.Field.str("backup", target_backup),
+            logger.Field.str("data_dir", data_dir),
+            logger.Field.str("error", @errorName(err)),
+        });
+        return err;
+    };
+    defer summary.deinit(allocator);
+
+    var out_buf: [512]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &out_buf,
+        "Restore complete: backup={s} data_dir={s} epoch={d}->{d} ssts={d} wals={d} partitions_updated={d}\n",
+        .{
+            summary.backup_name,
+            data_dir,
+            summary.previous_epoch,
+            summary.new_epoch,
+            summary.sst_count,
+            summary.wal_count,
+            summary.partitions_updated,
+        },
+    ) catch "Restore complete.\n";
+    writeStdout(io, msg);
+}
+
+fn formatDisplayHost(listen: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, listen, "0.0.0.0:") or std.mem.startsWith(u8, listen, ":")) {
+        return "127.0.0.1";
+    }
+    if (std.mem.startsWith(u8, listen, "[")) {
+        if (std.mem.findScalar(u8, listen, ']')) |end| return listen[0 .. end + 1];
+    }
+    if (std.mem.findScalarLast(u8, listen, ':')) |c| {
+        const host = listen[0..c];
+        return if (host.len > 0) host else "127.0.0.1";
+    }
+    return "127.0.0.1";
+}
+
+fn printStartupBanner(
+    io: std.Io,
+    cfg: *const ServerConfig,
+    bound_http_port: u16,
+    bound_rpc_port: ?u16,
+) void {
+    const host = formatDisplayHost(cfg.listen);
+    var stack_buf: [2048]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    const alloc = fba.allocator();
+    var out: std.ArrayList(u8) = .empty;
+
+    out.print(alloc,
+        \\
+        \\  ███████╗██████╗ ██████╗ 
+        \\  ╚══███╔╝██╔══██╗██╔══██╗   mode     : {s}
+        \\    ███╔╝ ██║  ██║██████╔╝   listen   : http://{s}:{d}
+        \\   ███╔╝  ██║  ██║██╔══██╗   studio   : http://{s}:{d}/studio
+        \\  ███████╗██████╔╝██████╔╝   health   : http://{s}:{d}/healthz
+        \\  ╚══════╝╚═════╝ ╚═════╝
+        \\
+    , .{
+        cfg.mode.toString(),
+        host,
+        bound_http_port,
+        host,
+        bound_http_port,
+        host,
+        bound_http_port,
+    }) catch {};
+
+    if (cfg.mode == .core) {
+        out.print(alloc, "  node_id : {s}  rpc_port : {d}  raft : {s} (peers={d}, groups={d})\n", .{
+            cfg.node_id,
+            bound_rpc_port orelse 0,
+            cfg.raft_listen,
+            cfg.peers.len,
+            cfg.raft_groups,
+        }) catch {};
+    } else if (cfg.mode == .gateway) {
+        out.print(alloc, "  node_id : {s}  core_endpoints : {d}  jwks : {s}\n", .{
+            cfg.node_id,
+            cfg.core_endpoints.len,
+            if (cfg.jwks_url.len > 0) cfg.jwks_url else "(static HS256 / none)",
+        }) catch {};
+    } else {
+        out.print(alloc, "  data_dir: {s}\n", .{cfg.data_dir}) catch {};
+    }
+
+    if (cfg.dev_mode or cfg.allow_anonymous_dev) {
+        out.print(
+            alloc,
+            "  WARNING : --dev / anonymous access active (unindexed_scan_threshold={d}); DO NOT use in production!\n",
+            .{cfg.unindexed_scan_threshold},
+        ) catch {};
+    }
+    out.append(alloc, '\n') catch {};
+
+    logger.writeBannerStderr(io, out.items);
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
 
+    // Collect CLI arguments once to inspect subcommands (`restore`, `help`) cleanly.
+    var argv_list: std.ArrayList([]const u8) = .empty;
+    defer argv_list.deinit(allocator);
+    {
+        var it = init.minimal.args.iterate();
+        _ = it.next(); // argv[0]
+        while (it.next()) |arg| {
+            try argv_list.append(allocator, arg);
+        }
+    }
+
+    if (argv_list.items.len > 0) {
+        const first = argv_list.items[0];
+        if (std.mem.eql(u8, first, "help") or std.mem.eql(u8, first, "--help") or std.mem.eql(u8, first, "-h")) {
+            printUsage(io);
+            return;
+        }
+        if (std.mem.eql(u8, first, "restore")) {
+            try runRestoreSubcommand(allocator, io, argv_list.items[1..], init.environ_map);
+            return;
+        }
+    }
+
     installShutdownSignalHandlers();
 
-    var cfg = ServerConfig.parseFromProcess(allocator, init.minimal.args, init.environ_map) catch |err| {
-        std.debug.print("zdb-server argument/env error: {s}\n", .{@errorName(err)});
+    var diag = ParseDiagnostic{};
+    var cfg = ServerConfig.parseSliceWithDiagnostics(allocator, argv_list.items, init.environ_map, &diag) catch |err| {
+        var msg_buf: [512]u8 = undefined;
+        const detail = diag.formatMessage(&msg_buf);
+        logger.err(io, "config", "failed to parse server configuration", &.{
+            logger.Field.str("error", @errorName(err)),
+            logger.Field.str("detail", detail),
+        });
+        logger.writeBannerStderr(io, "Hint: run `zdb-server --help` to see all supported flags and environment variables.\n");
         return err;
     };
     defer cfg.deinit();
+
+    if (cfg.show_help) {
+        printUsage(io);
+        return;
+    }
+
+    logger.configureGlobal(cfg.log_format, if (cfg.dev_mode) .debug else .info);
 
     switch (cfg.mode) {
         .single_node => {
@@ -74,26 +359,43 @@ pub fn main(init: std.process.Init) !void {
                 if (wd) |t| t.join();
             }
 
-            std.debug.print(
-                "zdb-server listening on {s} (bound port {d}, mode={s}, data_dir={s})\n",
-                .{ cfg.listen, srv.bound_port, cfg.mode.toString(), cfg.data_dir },
-            );
+            if (cfg.log_format == .pretty) {
+                printStartupBanner(io, &cfg, srv.bound_port, null);
+            }
+            logger.info(io, "server", "listening", &.{
+                logger.Field.str("mode", cfg.mode.toString()),
+                logger.Field.str("listen", cfg.listen),
+                logger.Field.uint("port", srv.bound_port),
+                logger.Field.str("data_dir", cfg.data_dir),
+                logger.Field.boolean("dev", cfg.dev_mode),
+            });
             srv.serve();
             // Graceful WAL fsync before exit
             runtime.lsm.wal.syncActive() catch {};
+            logger.info(io, "server", "shutdown complete", &.{
+                logger.Field.str("mode", cfg.mode.toString()),
+            });
         },
         .core => {
             if (cfg.raft_listen.len > 0) {
                 const raft_addr = try archive.local_object_store.parseListenAddress(cfg.raft_listen);
-                std.debug.print(
-                    "ZDB Core mode banner: node_id={s} listen={s} core_rpc_listen={s} raft_listen={s} (port {d}) peers={d} data_dir={s}\n",
-                    .{ cfg.node_id, cfg.listen, cfg.core_rpc_listen, cfg.raft_listen, raft_addr.getPort(), cfg.peers.len, cfg.data_dir },
-                );
+                logger.info(io, "core", "starting core node", &.{
+                    logger.Field.str("node_id", cfg.node_id),
+                    logger.Field.str("listen", cfg.listen),
+                    logger.Field.str("core_rpc_listen", cfg.core_rpc_listen),
+                    logger.Field.str("raft_listen", cfg.raft_listen),
+                    logger.Field.uint("raft_port", raft_addr.getPort()),
+                    logger.Field.uint("peers", cfg.peers.len),
+                    logger.Field.str("data_dir", cfg.data_dir),
+                });
             } else {
-                std.debug.print(
-                    "ZDB Core mode banner: node_id={s} listen={s} core_rpc_listen={s} raft_listen={s} peers={d} data_dir={s}\n",
-                    .{ cfg.node_id, cfg.listen, cfg.core_rpc_listen, cfg.raft_listen, cfg.peers.len, cfg.data_dir },
-                );
+                logger.info(io, "core", "starting core node", &.{
+                    logger.Field.str("node_id", cfg.node_id),
+                    logger.Field.str("listen", cfg.listen),
+                    logger.Field.str("core_rpc_listen", cfg.core_rpc_listen),
+                    logger.Field.uint("peers", cfg.peers.len),
+                    logger.Field.str("data_dir", cfg.data_dir),
+                });
             }
             const runtime = try ServerRuntime.create(allocator, io, cfg);
             defer runtime.destroy();
@@ -108,18 +410,32 @@ pub fn main(init: std.process.Init) !void {
                 if (wd) |t| t.join();
             }
 
-            std.debug.print(
-                "zdb-core listening http={s} (port {d}) rpc={s} (port {d}) raft={s} peers={d} data_dir={s}\n",
-                .{ cfg.listen, core_node.bound_http_port, cfg.core_rpc_listen, core_node.bound_rpc_port, cfg.raft_listen, cfg.peers.len, cfg.data_dir },
-            );
+            if (cfg.log_format == .pretty) {
+                printStartupBanner(io, &cfg, core_node.bound_http_port, core_node.bound_rpc_port);
+            }
+            logger.info(io, "core", "listening", &.{
+                logger.Field.str("node_id", cfg.node_id),
+                logger.Field.str("http", cfg.listen),
+                logger.Field.uint("http_port", core_node.bound_http_port),
+                logger.Field.str("rpc", cfg.core_rpc_listen),
+                logger.Field.uint("rpc_port", core_node.bound_rpc_port),
+                logger.Field.str("raft", cfg.raft_listen),
+                logger.Field.uint("peers", cfg.peers.len),
+                logger.Field.str("data_dir", cfg.data_dir),
+            });
             core_node.serve();
             runtime.lsm.wal.syncActive() catch {};
+            logger.info(io, "core", "shutdown complete", &.{
+                logger.Field.str("node_id", cfg.node_id),
+            });
         },
         .gateway => {
-            std.debug.print(
-                "ZDB Gateway mode banner: node_id={s} listen={s} core_endpoints={d} jwks_url={s}\n",
-                .{ cfg.node_id, cfg.listen, cfg.core_endpoints.len, cfg.jwks_url },
-            );
+            logger.info(io, "gateway", "starting gateway", &.{
+                logger.Field.str("node_id", cfg.node_id),
+                logger.Field.str("listen", cfg.listen),
+                logger.Field.uint("core_endpoints", cfg.core_endpoints.len),
+                logger.Field.str("jwks_url", cfg.jwks_url),
+            });
             const gw = try GatewayServer.create(allocator, io, cfg, .{
                 .max_subs_per_conn = cfg.ws_max_subs_per_conn,
                 .max_pending_bytes_per_conn = cfg.ws_max_pending_bytes,
@@ -133,11 +449,19 @@ pub fn main(init: std.process.Init) !void {
                 if (wd) |t| t.join();
             }
 
-            std.debug.print(
-                "zdb-gateway listening on {s} (port {d}, core_endpoints={d})\n",
-                .{ cfg.listen, gw.bound_port, gw.core_clients.items.len },
-            );
+            if (cfg.log_format == .pretty) {
+                printStartupBanner(io, &cfg, gw.bound_port, null);
+            }
+            logger.info(io, "gateway", "listening", &.{
+                logger.Field.str("node_id", cfg.node_id),
+                logger.Field.str("listen", cfg.listen),
+                logger.Field.uint("port", gw.bound_port),
+                logger.Field.uint("connected_cores", gw.core_clients.items.len),
+            });
             gw.serve();
+            logger.info(io, "gateway", "shutdown complete", &.{
+                logger.Field.str("node_id", cfg.node_id),
+            });
         },
     }
 }
@@ -146,6 +470,8 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = config;
+    _ = logger;
+    _ = jwks_fetcher;
     _ = metrics;
     _ = http_ws;
     _ = archive;

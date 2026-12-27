@@ -2,6 +2,10 @@ import {
   ABSENT,
   defineOwnField,
   hasOwn,
+  isZdbFloat64,
+  isZdbInt64,
+  zdbFloat64,
+  zdbInt64,
   zdbRef,
   zdbTimestamp,
   isZdbRef,
@@ -77,6 +81,12 @@ function serializeForJson(val: unknown): unknown {
   if (val instanceof Uint8Array) {
     return { __zdbJson: "bytes", v: Array.from(val) };
   }
+  if (isZdbInt64(val)) {
+    return { __zdbJson: "int64", v: val.value.toString() };
+  }
+  if (isZdbFloat64(val)) {
+    return { __zdbJson: "float64", v: Number.isNaN(val.value) ? "NaN" : val.value === Infinity ? "Inf" : val.value === -Infinity ? "-Inf" : Object.is(val.value, -0) ? "-0" : val.value };
+  }
   if (isZdbRef(val)) {
     return { __zdbJson: "ref", path: val.path };
   }
@@ -123,6 +133,14 @@ function deserializeFromJson(raw: unknown): unknown {
         return Number(rec.v);
       case "bytes":
         return new Uint8Array(rec.v as number[]);
+      case "int64":
+        return zdbInt64(BigInt(rec.v as string));
+      case "float64":
+        if (rec.v === "NaN") return zdbFloat64(Number.NaN);
+        if (rec.v === "Inf") return zdbFloat64(Infinity);
+        if (rec.v === "-Inf") return zdbFloat64(-Infinity);
+        if (rec.v === "-0") return zdbFloat64(-0);
+        return zdbFloat64(Number(rec.v));
       case "ref":
         return zdbRef(rec.path as string);
       case "ts":
@@ -887,3 +905,5 @@ export function createDefaultWebStorageAdapter(dbName = "zdb_offline_v1"): Stora
   }
   return new MemoryPersistenceAdapter();
 }
+
+export { IndexedDbStorageAdapter as IndexedDbStorage, MemoryPersistenceAdapter as MemoryStorage };

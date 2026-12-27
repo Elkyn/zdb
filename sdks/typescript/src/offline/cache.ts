@@ -17,6 +17,7 @@ import {
   type ZdbValue,
 } from "../types.ts";
 import { bucketFnv1a, compareValues } from "../wire.ts";
+import { matchesFulltextQuery, matchesOrGroups } from "../builder.ts";
 import {
   decodeJsonBytes,
   encodeJsonBytes,
@@ -347,6 +348,8 @@ export function evalQueryRecords(
 ): { count: number; items: RecordEnvelope[] } {
   const baseDepth = pathDepth(req.path);
   const filters = req.filters ?? [];
+  const orGroups = req.orGroups ?? [];
+  const fulltext = req.fulltext;
   const orderBy = req.orderBy ?? [];
   const projection = req.projection ?? [];
   const matched: RecordEnvelope[] = [];
@@ -361,6 +364,8 @@ export function evalQueryRecords(
       if (d < baseDepth || d - baseDepth > req.depth) continue;
     }
     if (!matchesAllFilters(rec.payload, rec.path, filters)) continue;
+    if (orGroups.length > 0 && !matchesOrGroups(rec.payload, rec.path, orGroups)) continue;
+    if (fulltext && !matchesFulltextQuery(rec.payload, fulltext)) continue;
     matched.push(rec);
   }
 
@@ -458,6 +463,14 @@ export function canonicalQueryKey(req: QueryRequest): string {
       op: f.op,
       value: new TextDecoder().decode(encodeJsonBytes(f.value)),
     })),
+    orGroups: (req.orGroups ?? []).map((g) =>
+      g.map((f) => ({
+        field: f.field,
+        op: f.op,
+        value: new TextDecoder().decode(encodeJsonBytes(f.value)),
+      })),
+    ),
+    fulltext: req.fulltext ?? null,
     orderBy: req.orderBy ?? [],
     limit: req.limit ?? null,
     countOnly: Boolean(req.countOnly),
@@ -928,6 +941,46 @@ export class NormalizedRecordCache {
       complete: false,
       revision: partRev,
     };
+  }
+
+  async markQueryCoverageComplete(
+    req: QueryRequest,
+    revision: bigint,
+    databaseEpoch: bigint,
+    recordPaths: string[],
+    partitionIdHint?: string,
+    expectedGeneration?: number,
+  ): Promise<void> {
+    const gen = expectedGeneration ?? this.authGeneration;
+    this.assertGeneration(gen);
+    if (this.databaseEpoch === 0n && databaseEpoch !== 0n) {
+      this.databaseEpoch = databaseEpoch;
+    }
+    const resolved = this.boundaries.resolve(req.path);
+    const pid = resolved?.partitionId ?? partitionIdHint ?? "";
+    if (pid) {
+      const prevRev = this.partitionRevisions.get(pid) ?? 0n;
+      if (revision > prevRev) {
+        this.partitionRevisions.set(pid, revision);
+      }
+    }
+    const qKey = canonicalQueryKey({ ...req, pageCursor: undefined });
+    const cov: QueryCoverageEntry = {
+      queryKey: qKey,
+      path: req.path,
+      partitionId: pid,
+      revision,
+      databaseEpoch: databaseEpoch || this.databaseEpoch,
+      securityVersion: this.securityVersion,
+      complete: true,
+      exactGet: Boolean(req.exactGet),
+      recordPaths,
+      updatedAtMs: Date.now(),
+    };
+    this.coverage.set(qKey, cov);
+    await this.storage.set("queryCoverage", qKey, encodeJsonBytes(cov));
+    this.assertGeneration(gen);
+    await this.persistMeta(gen);
   }
 
   listCoveredQueries(): QueryCoverageEntry[] {

@@ -779,6 +779,14 @@ pub const RaftNode = struct {
         const encoded = try encodeCommand(self.allocator, eff_cmd);
         defer self.allocator.free(encoded);
 
+        // Enforce WAL frame limit deterministically BEFORE appending to the Raft log
+        // so oversized commands never wedge `applyCommitted`.
+        const max_wal_frame: usize = @intCast(self.pe.lsm.wal.config.max_frame_bytes);
+        const safe_command_limit: usize = if (max_wal_frame > 4096) max_wal_frame - 4096 else max_wal_frame / 2;
+        if (encoded.len > safe_command_limit) {
+            return error.FrameTooLarge;
+        }
+
         const kind: EntryKind = switch (eff_cmd) {
             .grant_membership, .revoke_membership, .register_policy => .security_mutation,
             .add_index, .set_index_state, .register_boundary, .drop_index => .index_admin,
@@ -1949,6 +1957,25 @@ pub const RaftNode = struct {
                             try self.recordAppliedResult(next_idx, entry.term, .{ .err = .not_found });
                             continue;
                         },
+                        error.ArrayIndexLimitExceeded => {
+                            self.applied_index = next_idx;
+                            try self.log.setAppliedIndex(next_idx);
+                            try self.recordAppliedResult(next_idx, entry.term, .{ .err = .array_index_limit_exceeded });
+                            continue;
+                        },
+                        error.TypeMismatch => {
+                            self.applied_index = next_idx;
+                            try self.log.setAppliedIndex(next_idx);
+                            try self.recordAppliedResult(next_idx, entry.term, .{ .err = .type_mismatch });
+                            continue;
+                        },
+                        error.FrameTooLarge, error.RecordTooLarge => {
+                            // Deterministic frame/record size rejection: advance applied_index cleanly instead of wedging Raft
+                            self.applied_index = next_idx;
+                            try self.log.setAppliedIndex(next_idx);
+                            try self.recordAppliedResult(next_idx, entry.term, .{ .err = .record_too_large });
+                            continue;
+                        },
                         error.InvalidIndexDef, error.InvalidPattern, error.DuplicateIndexId, error.InvalidPath, error.InvalidUtf8 => {
                             // Deterministic semantic rejection: advance applied_index cleanly instead of wedging Raft
                             self.applied_index = next_idx;
@@ -2122,6 +2149,11 @@ pub const RaftNode = struct {
                 }
 
                 const already_exists = (self.pe.index_mgr.getIndex(def.id) != null);
+                if (!already_exists and def.state == .ready) {
+                    // Chunked WAL-safe backfill BEFORE committing catalog metadata & applied_index.
+                    _ = try self.pe.backfillIndex(def);
+                }
+
                 var wb = storage.WriteBatch.init(self.allocator);
                 defer wb.deinit();
 
@@ -2132,9 +2164,6 @@ pub const RaftNode = struct {
                     defer self.allocator.free(idx_val);
                     try wb.put(idx_key, idx_val);
                     try self.pe.index_mgr.stageIndexDef(&wb, def);
-                    if (def.state == .ready) {
-                        _ = try self.pe.stageBackfillIndex(&wb, def);
-                    }
                 }
                 const next_hs = try self.log.stageAppliedIndexUpdate(&wb, entry_idx);
                 _ = try self.pe.lsm.applyWriteBatch(&wb, self.config.sync_writes);
@@ -2154,6 +2183,13 @@ pub const RaftNode = struct {
                     return error.IndexNotFound;
                 };
 
+                var updated_def = existing_def;
+                updated_def.state = s.state;
+                if (s.state == .ready and existing_def.state != .ready) {
+                    // Chunked WAL-safe backfill BEFORE promoting index state to `.ready`.
+                    _ = try self.pe.backfillIndex(updated_def);
+                }
+
                 var wb = storage.WriteBatch.init(self.allocator);
                 defer wb.deinit();
 
@@ -2168,12 +2204,7 @@ pub const RaftNode = struct {
                 try wb.put(part_state_key, &state_val);
                 try wb.put(raft_state_key, &state_val);
 
-                var updated_def = existing_def;
-                updated_def.state = s.state;
                 try self.pe.index_mgr.stageIndexDef(&wb, updated_def);
-                if (s.state == .ready and existing_def.state != .ready) {
-                    _ = try self.pe.stageBackfillIndex(&wb, updated_def);
-                }
 
                 const next_hs = try self.log.stageAppliedIndexUpdate(&wb, entry_idx);
                 _ = try self.pe.lsm.applyWriteBatch(&wb, self.config.sync_writes);

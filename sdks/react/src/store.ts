@@ -1,33 +1,55 @@
 import { ZdbBuilder, type AuthChangePhase, type WatchEvent, type ZdbTransport } from "../../typescript/src/builder.ts";
 import {
+  ABSENT,
+  ChangeOp,
+  FilterOp,
   MutationOp,
+  SortDirection,
   SubscriptionKind,
+  type ConnectionState,
   type FilterOpInput,
   type MutationReceipt,
   type RecordEnvelope,
   type SortDirectionInput,
+  type SubscribeQuerySpec,
   type ZdbValue,
 } from "../../typescript/src/types.ts";
+import { hasSubscribeQuerySpec, normalizeFilterOp, normalizeSortDirection } from "../../typescript/src/wire.ts";
+
+export type ReactiveFilterOp =
+  | FilterOpInput
+  | "array-contains-any"
+  | "array_contains_any"
+  | "prefix";
 
 export interface ReactiveQueryOptions {
-  where?: Array<{ field: string; op: FilterOpInput; value: ZdbValue }>;
+  where?: Array<{ field: string; op: ReactiveFilterOp; value: ZdbValue }>;
   orderBy?: Array<{ field: string; direction?: SortDirectionInput }>;
   limit?: number;
   realtime?: boolean;
 }
 
-export interface ReactiveQueryState<T = Record<string, unknown>> {
+export interface ReactiveDocOptions {
+  realtime?: boolean;
+}
+
+export interface ReactiveQueryState<T = ZdbValue> {
   items: Array<{ path: string; revision: bigint; generation: bigint; data: T; pending?: boolean }>;
   loading: boolean;
   error: Error | null;
+  subError: Error | null;
+  connectionState: ConnectionState;
   pendingCount: number;
 }
 
-export interface ReactiveDocState<T = Record<string, unknown>> {
+export interface ReactiveDocState<T = ZdbValue> {
   data: T | null;
   revision: bigint;
+  generation: bigint;
   loading: boolean;
   error: Error | null;
+  subError: Error | null;
+  connectionState: ConnectionState;
   pending: boolean;
 }
 
@@ -42,10 +64,27 @@ interface QuerySubEntry {
   collection: string;
   opts: ReactiveQueryOptions;
   serverRecords: Map<string, RecordEnvelope>;
+  lastKnownGeneration: Map<string, bigint>;
   loading: boolean;
   error: Error | null;
+  subError: Error | null;
   listeners: Set<() => void>;
   cachedSnapshot: ReactiveQueryState<any>;
+  unsubscribeWs?: () => Promise<void>;
+  active: boolean;
+}
+
+interface DocSubEntry {
+  key: string;
+  path: string;
+  opts: ReactiveDocOptions;
+  serverRecord: RecordEnvelope | null;
+  lastKnownGeneration: bigint;
+  loading: boolean;
+  error: Error | null;
+  subError: Error | null;
+  listeners: Set<() => void>;
+  cachedSnapshot: ReactiveDocState<any>;
   unsubscribeWs?: () => Promise<void>;
   active: boolean;
 }
@@ -57,24 +96,68 @@ interface QuerySubEntry {
 export class ZdbReactiveStore {
   readonly transport: ZdbTransport;
   private readonly queries = new Map<string, QuerySubEntry>();
+  private readonly docs = new Map<string, DocSubEntry>();
   private readonly pendingMutations = new Map<string, PendingOptimistic>();
+  private readonly connectionListeners = new Set<() => void>();
   private authGeneration: number;
+  private connectionState: ConnectionState;
   private unsubscribeAuthChange?: () => void;
+  private unsubscribeConnState?: () => void;
 
   constructor(transport: ZdbTransport) {
     this.transport = transport;
     this.authGeneration = typeof transport.getAuthGeneration === "function" ? transport.getAuthGeneration() : 0;
+    this.connectionState =
+      typeof transport.getConnectionState === "function" ? transport.getConnectionState() : "connected";
     if (typeof transport.onAuthChange === "function") {
       this.unsubscribeAuthChange = transport.onAuthChange((generation, phase) => {
         this.handleAuthChange(generation, phase);
       });
     }
+    if (typeof transport.onConnectionStateChange === "function") {
+      this.unsubscribeConnState = transport.onConnectionStateChange((nextState) => {
+        this.handleConnectionStateChange(nextState);
+      });
+    }
+  }
+
+  getConnectionState(): ConnectionState {
+    if (typeof this.transport.getConnectionState === "function") {
+      const live = this.transport.getConnectionState();
+      if (live !== this.connectionState) {
+        this.connectionState = live;
+      }
+    }
+    return this.connectionState;
+  }
+
+  subscribeConnectionState(listener: () => void): () => void {
+    this.connectionListeners.add(listener);
+    return () => {
+      this.connectionListeners.delete(listener);
+    };
+  }
+
+  private handleConnectionStateChange(nextState: ConnectionState): void {
+    if (this.connectionState === nextState) return;
+    this.connectionState = nextState;
+    for (const fn of [...this.connectionListeners]) {
+      try {
+        fn();
+      } catch {
+        // ignore listener error
+      }
+    }
+    this.recomputeAllSnapshots();
   }
 
   dispose(): void {
     const unsubAuth = this.unsubscribeAuthChange;
     this.unsubscribeAuthChange = undefined;
     if (unsubAuth) unsubAuth();
+    const unsubConn = this.unsubscribeConnState;
+    this.unsubscribeConnState = undefined;
+    if (unsubConn) unsubConn();
     this.authGeneration += 1;
     this.pendingMutations.clear();
     for (const entry of this.queries.values()) {
@@ -83,8 +166,18 @@ export class ZdbReactiveStore {
       entry.unsubscribeWs = undefined;
       if (unsub) void unsub().catch(() => {});
       entry.serverRecords.clear();
+      entry.lastKnownGeneration.clear();
     }
     this.queries.clear();
+    for (const entry of this.docs.values()) {
+      entry.active = false;
+      const unsub = entry.unsubscribeWs;
+      entry.unsubscribeWs = undefined;
+      if (unsub) void unsub().catch(() => {});
+      entry.serverRecord = null;
+    }
+    this.docs.clear();
+    this.connectionListeners.clear();
   }
 
   /**
@@ -100,11 +193,27 @@ export class ZdbReactiveStore {
       entry.unsubscribeWs = undefined;
       if (unsub) void unsub().catch(() => {});
       entry.serverRecords.clear();
+      entry.lastKnownGeneration.clear();
       entry.loading = true;
       entry.error = null;
-      this.recomputeSnapshot(entry);
+      entry.subError = null;
+      this.recomputeQuerySnapshot(entry);
       if (restartActive && entry.active && entry.listeners.size > 0) {
         void this.startQuery(entry, this.authGeneration);
+      }
+    }
+    for (const entry of this.docs.values()) {
+      const unsub = entry.unsubscribeWs;
+      entry.unsubscribeWs = undefined;
+      if (unsub) void unsub().catch(() => {});
+      entry.serverRecord = null;
+      entry.lastKnownGeneration = 0n;
+      entry.loading = true;
+      entry.error = null;
+      entry.subError = null;
+      this.recomputeDocSnapshot(entry);
+      if (restartActive && entry.active && entry.listeners.size > 0) {
+        void this.startDoc(entry, this.authGeneration);
       }
     }
   }
@@ -117,11 +226,27 @@ export class ZdbReactiveStore {
       entry.unsubscribeWs = undefined;
       if (unsub) void unsub().catch(() => {});
       entry.serverRecords.clear();
+      entry.lastKnownGeneration.clear();
       entry.loading = true;
       entry.error = null;
-      this.recomputeSnapshot(entry);
+      entry.subError = null;
+      this.recomputeQuerySnapshot(entry);
       if (phase === "ready" && entry.active && entry.listeners.size > 0) {
         void this.startQuery(entry, this.authGeneration);
+      }
+    }
+    for (const entry of this.docs.values()) {
+      const unsub = entry.unsubscribeWs;
+      entry.unsubscribeWs = undefined;
+      if (unsub) void unsub().catch(() => {});
+      entry.serverRecord = null;
+      entry.lastKnownGeneration = 0n;
+      entry.loading = true;
+      entry.error = null;
+      entry.subError = null;
+      this.recomputeDocSnapshot(entry);
+      if (phase === "ready" && entry.active && entry.listeners.size > 0) {
+        void this.startDoc(entry, this.authGeneration);
       }
     }
   }
@@ -141,12 +266,20 @@ export class ZdbReactiveStore {
         where: opts.where ?? [],
         orderBy: opts.orderBy ?? [],
         limit: opts.limit ?? null,
+        realtime: opts.realtime ?? true,
       },
       (_k, v) => (typeof v === "bigint" ? `${v.toString()}n` : v),
     );
   }
 
-  getQuerySnapshot<T = Record<string, unknown>>(collection: string, opts: ReactiveQueryOptions = {}): ReactiveQueryState<T> {
+  docKey(path: string, opts: ReactiveDocOptions = {}): string {
+    return JSON.stringify({
+      path,
+      realtime: opts.realtime ?? true,
+    });
+  }
+
+  getQuerySnapshot<T = ZdbValue>(collection: string, opts: ReactiveQueryOptions = {}): ReactiveQueryState<T> {
     this.syncTransportGeneration();
     const entry = this.getOrCreateQuery(collection, opts);
     return entry.cachedSnapshot as ReactiveQueryState<T>;
@@ -172,6 +305,32 @@ export class ZdbReactiveStore {
     };
   }
 
+  getDocSnapshot<T = ZdbValue>(path: string, opts: ReactiveDocOptions = {}): ReactiveDocState<T> {
+    this.syncTransportGeneration();
+    const entry = this.getOrCreateDoc(path, opts);
+    return entry.cachedSnapshot as ReactiveDocState<T>;
+  }
+
+  subscribeDoc(path: string, opts: ReactiveDocOptions, listener: () => void): () => void {
+    this.syncTransportGeneration();
+    const entry = this.getOrCreateDoc(path, opts);
+    entry.listeners.add(listener);
+    if (!entry.active) {
+      entry.active = true;
+      void this.startDoc(entry, this.authGeneration);
+    }
+    return () => {
+      entry.listeners.delete(listener);
+      if (entry.listeners.size === 0) {
+        entry.active = false;
+        const unsub = entry.unsubscribeWs;
+        entry.unsubscribeWs = undefined;
+        if (unsub) void unsub().catch(() => {});
+        this.docs.delete(entry.key);
+      }
+    };
+  }
+
   async mutateOptimistic(
     op: "set" | "patch" | "delete",
     path: string,
@@ -192,7 +351,7 @@ export class ZdbReactiveStore {
         recordGeneration: null,
         op: mutOp,
         path,
-        payload: (op === "delete" ? null : payload ?? {}) as ZdbValue,
+        payload: (op === "delete" ? ABSENT : payload ?? {}) as ZdbValue,
         casExpectedRevision: 0n,
         casExpectedGeneration: 0n,
       });
@@ -201,10 +360,13 @@ export class ZdbReactiveStore {
       if (gen !== this.authGeneration) {
         return receipt;
       }
+
       // Merge confirmed state immediately into matching cached collections
       for (const entry of this.queries.values()) {
         if (!path.startsWith(entry.collection + "/")) continue;
         if (op === "delete") {
+          const prev = entry.serverRecords.get(path);
+          if (prev) entry.lastKnownGeneration.set(path, prev.generation);
           entry.serverRecords.delete(path);
         } else {
           const prev = entry.serverRecords.get(path);
@@ -212,7 +374,9 @@ export class ZdbReactiveStore {
             op === "patch" && prev && typeof prev.payload === "object" && prev.payload !== null
               ? { ...(prev.payload as Record<string, unknown>), ...(payload ?? {}) }
               : { ...(payload ?? {}) };
+          entry.lastKnownGeneration.set(path, receipt.generation);
           entry.serverRecords.set(path, {
+            partitionId: prev?.partitionId ?? "",
             path,
             revision: receipt.revision,
             generation: receipt.generation,
@@ -221,6 +385,33 @@ export class ZdbReactiveStore {
           });
         }
       }
+
+      // Merge confirmed state immediately into matching cached single-doc subscriptions
+      for (const docEntry of this.docs.values()) {
+        if (docEntry.path !== path) continue;
+        if (op === "delete") {
+          if (docEntry.serverRecord) {
+            docEntry.lastKnownGeneration = docEntry.serverRecord.generation;
+          }
+          docEntry.serverRecord = null;
+        } else {
+          const prev = docEntry.serverRecord;
+          const merged =
+            op === "patch" && prev && typeof prev.payload === "object" && prev.payload !== null
+              ? { ...(prev.payload as Record<string, unknown>), ...(payload ?? {}) }
+              : { ...(payload ?? {}) };
+          docEntry.lastKnownGeneration = receipt.generation;
+          docEntry.serverRecord = {
+            partitionId: prev?.partitionId ?? "",
+            path,
+            revision: receipt.revision,
+            generation: receipt.generation,
+            deleted: false,
+            payload: merged as ZdbValue,
+          };
+        }
+      }
+
       this.recomputeAllSnapshots();
       return receipt;
     } catch (err) {
@@ -242,15 +433,75 @@ export class ZdbReactiveStore {
         collection,
         opts,
         serverRecords: new Map(),
+        lastKnownGeneration: new Map(),
         loading: true,
         error: null,
+        subError: null,
         listeners: new Set(),
-        cachedSnapshot: { items: [], loading: true, error: null, pendingCount: 0 },
+        cachedSnapshot: {
+          items: [],
+          loading: true,
+          error: null,
+          subError: null,
+          connectionState: this.getConnectionState(),
+          pendingCount: 0,
+        },
         active: false,
       };
       this.queries.set(key, entry);
     }
     return entry;
+  }
+
+  private getOrCreateDoc(path: string, opts: ReactiveDocOptions): DocSubEntry {
+    const key = this.docKey(path, opts);
+    let entry = this.docs.get(key);
+    if (!entry) {
+      entry = {
+        key,
+        path,
+        opts,
+        serverRecord: null,
+        lastKnownGeneration: 0n,
+        loading: true,
+        error: null,
+        subError: null,
+        listeners: new Set(),
+        cachedSnapshot: {
+          data: null,
+          revision: 0n,
+          generation: 0n,
+          loading: true,
+          error: null,
+          subError: null,
+          connectionState: this.getConnectionState(),
+          pending: false,
+        },
+        active: false,
+      };
+      this.docs.set(key, entry);
+    }
+    return entry;
+  }
+
+  private buildSubscribeQuerySpec(opts: ReactiveQueryOptions): SubscribeQuerySpec | undefined {
+    const filters = (opts.where ?? [])
+      .filter((w) => canEncodeWireFilterOp(w.op))
+      .map((w) => ({
+        field: w.field,
+        op: normalizeFilterOp(w.op as FilterOpInput),
+        value: w.value,
+      }));
+    const orderBy = (opts.orderBy ?? []).map((ob) => ({
+      field: ob.field,
+      direction: normalizeSortDirection(ob.direction ?? "asc"),
+    }));
+    const spec: SubscribeQuerySpec = {
+      filters: filters.length > 0 ? filters : undefined,
+      orderBy: orderBy.length > 0 ? orderBy : undefined,
+      limit: opts.limit,
+    };
+    return hasSubscribeQuerySpec(spec) ? spec : undefined;
   }
 
   private async startQuery(entry: QuerySubEntry, expectedGen: number): Promise<void> {
@@ -259,18 +510,28 @@ export class ZdbReactiveStore {
 
     if (entry.opts.realtime !== false && typeof this.transport.subscribe === "function") {
       try {
+        const querySpec = this.buildSubscribeQuerySpec(entry.opts);
         const sub = await this.transport.subscribe(
           entry.collection,
           SubscriptionKind.DIRECT_COLLECTION,
-          (ev: WatchEvent) => this.onWatchEvent(entry, ev, expectedGen),
+          (ev: WatchEvent) => this.onQueryWatchEvent(entry, ev, expectedGen),
+          undefined,
+          querySpec,
         );
         if (!entry.active || expectedGen !== this.authGeneration) {
           void sub.unsubscribe().catch(() => {});
           return;
         }
         entry.unsubscribeWs = sub.unsubscribe;
-      } catch {
-        // Fallback: initial query result already rendered
+        if (entry.subError !== null) {
+          entry.subError = null;
+          this.recomputeQuerySnapshot(entry);
+        }
+      } catch (err) {
+        if (!entry.active || expectedGen !== this.authGeneration) return;
+        // Surface subscription error honestly while preserving the initial query snapshot
+        entry.subError = err instanceof Error ? err : new Error(String(err));
+        this.recomputeQuerySnapshot(entry);
       }
     }
   }
@@ -278,7 +539,11 @@ export class ZdbReactiveStore {
   private async refreshQuery(entry: QuerySubEntry, expectedGen: number): Promise<void> {
     try {
       const b = new ZdbBuilder(this.transport, entry.collection);
-      for (const w of entry.opts.where ?? []) b.where(w.field, w.op, w.value);
+      for (const w of entry.opts.where ?? []) {
+        if (canEncodeWireFilterOp(w.op)) {
+          b.where(w.field, w.op as FilterOpInput, w.value);
+        }
+      }
       for (const ob of entry.opts.orderBy ?? []) b.orderBy(ob.field, ob.direction ?? "asc");
       if (entry.opts.limit != null) b.limit(entry.opts.limit);
 
@@ -286,22 +551,25 @@ export class ZdbReactiveStore {
       if (!entry.active || expectedGen !== this.authGeneration) return;
       entry.serverRecords.clear();
       for (const item of res.data) {
-        if (!item.deleted) entry.serverRecords.set(item.path, item);
+        if (!item.deleted) {
+          entry.serverRecords.set(item.path, item);
+          entry.lastKnownGeneration.set(item.path, item.generation);
+        }
       }
       entry.loading = false;
       entry.error = null;
-      this.recomputeSnapshot(entry);
+      this.recomputeQuerySnapshot(entry);
     } catch (err) {
       if (!entry.active || expectedGen !== this.authGeneration) return;
       // Never retain prior records when a refresh fails (e.g., PERMISSION_DENIED after auth change)
       entry.serverRecords.clear();
       entry.loading = false;
       entry.error = err instanceof Error ? err : new Error(String(err));
-      this.recomputeSnapshot(entry);
+      this.recomputeQuerySnapshot(entry);
     }
   }
 
-  private onWatchEvent(entry: QuerySubEntry, ev: WatchEvent, expectedGen: number): void {
+  private onQueryWatchEvent(entry: QuerySubEntry, ev: WatchEvent, expectedGen: number): void {
     if (!entry.active || expectedGen !== this.authGeneration) return;
     if (ev.type === "resync") {
       void this.refreshQuery(entry, expectedGen);
@@ -310,38 +578,167 @@ export class ZdbReactiveStore {
     if (ev.type === "snapshot" && ev.snapshot) {
       entry.serverRecords.clear();
       for (const rec of ev.snapshot) {
-        if (!rec.deleted) entry.serverRecords.set(rec.path, rec);
+        if (!rec.deleted) {
+          entry.serverRecords.set(rec.path, rec);
+          entry.lastKnownGeneration.set(rec.path, rec.generation);
+        }
       }
-      this.recomputeSnapshot(entry);
+      this.recomputeQuerySnapshot(entry);
       return;
     }
     if (ev.type === "delta" && ev.deltas) {
       for (const d of ev.deltas) {
-        if (d.op === 2) {
+        if (d.op === ChangeOp.DELETE) {
+          const prev = entry.serverRecords.get(d.recordPath);
+          if (prev) entry.lastKnownGeneration.set(d.recordPath, prev.generation);
           entry.serverRecords.delete(d.recordPath);
         } else {
           const prev = entry.serverRecords.get(d.recordPath);
           if (prev && d.revision < prev.revision) continue;
+          const prevKnownGen = prev?.generation ?? entry.lastKnownGeneration.get(d.recordPath);
+          const nextGen =
+            d.op === ChangeOp.INSERT
+              ? prev
+                ? prev.deleted
+                  ? prev.generation + 1n
+                  : prev.generation
+                : prevKnownGen !== undefined
+                  ? prevKnownGen + 1n
+                  : 1n
+              : prevKnownGen ?? 1n;
+          entry.lastKnownGeneration.set(d.recordPath, nextGen);
           entry.serverRecords.set(d.recordPath, {
+            partitionId: d.partitionId,
             path: d.recordPath,
             revision: d.revision,
-            generation: d.generation,
+            generation: nextGen,
             deleted: false,
             payload: d.afterOrDelta,
           });
         }
       }
-      this.recomputeSnapshot(entry);
+      this.recomputeQuerySnapshot(entry);
+    }
+  }
+
+  private async startDoc(entry: DocSubEntry, expectedGen: number): Promise<void> {
+    await this.refreshDoc(entry, expectedGen);
+    if (!entry.active || expectedGen !== this.authGeneration) return;
+
+    if (entry.opts.realtime !== false && typeof this.transport.subscribe === "function") {
+      try {
+        const sub = await this.transport.subscribe(
+          entry.path,
+          SubscriptionKind.EXACT_PATH,
+          (ev: WatchEvent) => this.onDocWatchEvent(entry, ev, expectedGen),
+        );
+        if (!entry.active || expectedGen !== this.authGeneration) {
+          void sub.unsubscribe().catch(() => {});
+          return;
+        }
+        entry.unsubscribeWs = sub.unsubscribe;
+        if (entry.subError !== null) {
+          entry.subError = null;
+          this.recomputeDocSnapshot(entry);
+        }
+      } catch (err) {
+        if (!entry.active || expectedGen !== this.authGeneration) return;
+        entry.subError = err instanceof Error ? err : new Error(String(err));
+        this.recomputeDocSnapshot(entry);
+      }
+    }
+  }
+
+  private async refreshDoc(entry: DocSubEntry, expectedGen: number): Promise<void> {
+    try {
+      const resp = await this.transport.executeQuery({
+        path: entry.path,
+        exactGet: true,
+      });
+      if (!entry.active || expectedGen !== this.authGeneration) return;
+      const rec = resp.items.length > 0 && !resp.items[0].deleted ? resp.items[0] : null;
+      entry.serverRecord = rec;
+      if (rec) {
+        entry.lastKnownGeneration = rec.generation;
+      }
+      entry.loading = false;
+      entry.error = null;
+      this.recomputeDocSnapshot(entry);
+    } catch (err) {
+      if (!entry.active || expectedGen !== this.authGeneration) return;
+      entry.serverRecord = null;
+      entry.loading = false;
+      entry.error = err instanceof Error ? err : new Error(String(err));
+      this.recomputeDocSnapshot(entry);
+    }
+  }
+
+  private onDocWatchEvent(entry: DocSubEntry, ev: WatchEvent, expectedGen: number): void {
+    if (!entry.active || expectedGen !== this.authGeneration) return;
+    if (ev.type === "resync") {
+      void this.refreshDoc(entry, expectedGen);
+      return;
+    }
+    if (ev.type === "snapshot" && ev.snapshot) {
+      const match = ev.snapshot.find((rec) => rec.path === entry.path && !rec.deleted) ?? null;
+      entry.serverRecord = match;
+      if (match) entry.lastKnownGeneration = match.generation;
+      this.recomputeDocSnapshot(entry);
+      return;
+    }
+    if (ev.type === "delta" && ev.deltas) {
+      let changed = false;
+      for (const d of ev.deltas) {
+        if (d.recordPath !== entry.path) continue;
+        changed = true;
+        if (d.op === ChangeOp.DELETE) {
+          if (entry.serverRecord) {
+            entry.lastKnownGeneration = entry.serverRecord.generation;
+          }
+          entry.serverRecord = null;
+        } else {
+          const prev = entry.serverRecord;
+          if (prev && d.revision < prev.revision) continue;
+          const prevKnownGen = prev?.generation ?? entry.lastKnownGeneration;
+          const nextGen =
+            d.op === ChangeOp.INSERT
+              ? prev
+                ? prev.deleted
+                  ? prev.generation + 1n
+                  : prev.generation
+                : prevKnownGen > 0n
+                  ? prevKnownGen + 1n
+                  : 1n
+              : prevKnownGen > 0n
+                ? prevKnownGen
+                : 1n;
+          entry.lastKnownGeneration = nextGen;
+          entry.serverRecord = {
+            partitionId: d.partitionId,
+            path: d.recordPath,
+            revision: d.revision,
+            generation: nextGen,
+            deleted: false,
+            payload: d.afterOrDelta,
+          };
+        }
+      }
+      if (changed) {
+        this.recomputeDocSnapshot(entry);
+      }
     }
   }
 
   private recomputeAllSnapshots(): void {
     for (const entry of this.queries.values()) {
-      this.recomputeSnapshot(entry);
+      this.recomputeQuerySnapshot(entry);
+    }
+    for (const entry of this.docs.values()) {
+      this.recomputeDocSnapshot(entry);
     }
   }
 
-  private recomputeSnapshot(entry: QuerySubEntry): void {
+  private recomputeQuerySnapshot(entry: QuerySubEntry): void {
     const merged = new Map<string, { path: string; revision: bigint; generation: bigint; data: any; pending?: boolean }>();
     for (const [p, rec] of entry.serverRecords) {
       merged.set(p, { path: p, revision: rec.revision, generation: rec.generation, data: rec.payload });
@@ -377,7 +774,8 @@ export class ZdbReactiveStore {
       const orderBys = entry.opts.orderBy;
       items.sort((a, b) => {
         for (const ob of orderBys) {
-          const mult = ob.direction === "desc" ? -1 : 1;
+          const isDesc = ob.direction === "desc" || ob.direction === SortDirection.DESC;
+          const mult = isDesc ? -1 : 1;
           const av = getNestedField(a.data, ob.field);
           const bv = getNestedField(b.data, ob.field);
           if (av === bv) continue;
@@ -394,16 +792,93 @@ export class ZdbReactiveStore {
       items: entry.opts.limit != null ? items.slice(0, entry.opts.limit) : items,
       loading: entry.loading,
       error: entry.error,
+      subError: entry.subError,
+      connectionState: this.getConnectionState(),
       pendingCount,
+    };
+
+    for (const fn of entry.listeners) fn();
+  }
+
+  private recomputeDocSnapshot(entry: DocSubEntry): void {
+    let data: any = entry.serverRecord ? entry.serverRecord.payload : null;
+    let revision = entry.serverRecord ? entry.serverRecord.revision : 0n;
+    let generation = entry.serverRecord ? entry.serverRecord.generation : 0n;
+    let pending = false;
+
+    for (const pm of this.pendingMutations.values()) {
+      if (pm.path !== entry.path) continue;
+      pending = true;
+      if (pm.op === "delete") {
+        data = null;
+      } else if (pm.op === "patch" && data !== null && typeof data === "object") {
+        data = { ...(data as Record<string, unknown>), ...(pm.payload ?? {}) };
+      } else {
+        data = { ...(pm.payload ?? {}) };
+      }
+    }
+
+    entry.cachedSnapshot = {
+      data,
+      revision,
+      generation,
+      loading: entry.loading,
+      error: entry.error,
+      subError: entry.subError,
+      connectionState: this.getConnectionState(),
+      pending,
     };
 
     for (const fn of entry.listeners) fn();
   }
 }
 
+function canEncodeWireFilterOp(op: ReactiveFilterOp): boolean {
+  if (typeof op === "number") return true;
+  return (
+    op === "==" ||
+    op === "!=" ||
+    op === "<" ||
+    op === "<=" ||
+    op === ">" ||
+    op === ">=" ||
+    op === "in" ||
+    op === "array-contains" ||
+    op === "array_contains"
+  );
+}
+
+function normalizeReactiveOp(op: ReactiveFilterOp): string {
+  if (typeof op === "number") {
+    switch (op) {
+      case FilterOp.EQ:
+        return "==";
+      case FilterOp.NE:
+        return "!=";
+      case FilterOp.LT:
+        return "<";
+      case FilterOp.LE:
+        return "<=";
+      case FilterOp.GT:
+        return ">";
+      case FilterOp.GE:
+        return ">=";
+      case FilterOp.IN:
+        return "in";
+      case FilterOp.ARRAY_CONTAINS:
+        return "array-contains";
+      default:
+        return "__unknown__";
+    }
+  }
+  if (op === "array_contains") return "array-contains";
+  if (op === "array_contains_any") return "array-contains-any";
+  return op;
+}
+
 function getNestedField(obj: unknown, fieldPath: string): unknown {
   if (obj == null || typeof obj !== "object") return undefined;
-  const parts = fieldPath.split(".");
+  const parts = fieldPath.includes("/") ? fieldPath.split("/") : fieldPath.split(".");
   let cur: unknown = obj;
   for (const part of parts) {
     if (cur == null || typeof cur !== "object") return undefined;
@@ -446,7 +921,8 @@ function matchesWhereClauses(
     const v = getNestedField(data, c.field);
     // ZDB SPEC §3.1: any comparison involving an absent (undefined) field evaluates to false.
     if (v === undefined) return false;
-    switch (c.op) {
+    const op = normalizeReactiveOp(c.op);
+    switch (op) {
       case "==":
         if (!valuesEqual(v, c.value)) return false;
         break;
@@ -486,7 +962,8 @@ function matchesWhereClauses(
         if (typeof v !== "string" || typeof c.value !== "string" || !v.startsWith(c.value)) return false;
         break;
       default:
-        break;
+        // Fail closed on unrecognized operators instead of silently accepting all docs
+        return false;
     }
   }
   return true;

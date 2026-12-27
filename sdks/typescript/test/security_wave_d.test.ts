@@ -146,6 +146,8 @@ class AuthAwareMockTransport implements OfflineTransport {
       gcFloorRevision: 0n,
       securityVersion: 1n,
       events: [],
+      hasMore: false,
+      lastOrdinal: 0xffffffff,
     };
   }
 }

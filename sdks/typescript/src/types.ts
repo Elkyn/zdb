@@ -59,8 +59,54 @@ export function isZdbTimestamp(v: unknown): v is ZdbTimestamp {
   );
 }
 
-export function isZdbTaggedValue(v: unknown): v is ZdbRef | ZdbTimestamp {
-  return isZdbRef(v) || isZdbTimestamp(v);
+export interface ZdbInt64 {
+  readonly __zdbType: "int64";
+  readonly value: bigint;
+}
+
+export function zdbInt64(v: number | bigint): ZdbInt64 {
+  if (typeof v === "bigint") {
+    return { __zdbType: "int64", value: v };
+  }
+  if (!Number.isInteger(v) || !Number.isSafeInteger(v)) {
+    throw new RangeError(`zdbInt64 requires a safe integer or bigint, got: ${v}`);
+  }
+  return { __zdbType: "int64", value: BigInt(v) };
+}
+
+export function isZdbInt64(v: unknown): v is ZdbInt64 {
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    hasOwn(v, "__zdbType") &&
+    hasOwn(v, "value") &&
+    (v as ZdbInt64).__zdbType === "int64" &&
+    typeof (v as ZdbInt64).value === "bigint"
+  );
+}
+
+export interface ZdbFloat64 {
+  readonly __zdbType: "float64";
+  readonly value: number;
+}
+
+export function zdbFloat64(v: number): ZdbFloat64 {
+  return { __zdbType: "float64", value: v };
+}
+
+export function isZdbFloat64(v: unknown): v is ZdbFloat64 {
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    hasOwn(v, "__zdbType") &&
+    hasOwn(v, "value") &&
+    (v as ZdbFloat64).__zdbType === "float64" &&
+    typeof (v as ZdbFloat64).value === "number"
+  );
+}
+
+export function isZdbTaggedValue(v: unknown): v is ZdbRef | ZdbTimestamp | ZdbInt64 | ZdbFloat64 {
+  return isZdbRef(v) || isZdbTimestamp(v) || isZdbInt64(v) || isZdbFloat64(v);
 }
 
 export type ZdbValue =
@@ -69,6 +115,8 @@ export type ZdbValue =
   | boolean
   | bigint
   | number
+  | ZdbInt64
+  | ZdbFloat64
   | ZdbTimestamp
   | string
   | Uint8Array
@@ -129,7 +177,24 @@ export interface SuggestedIndexField {
 export interface SuggestedIndex {
   name: string;
   collection_pattern: string;
+  kind?: IndexKind | "scalar" | "composite" | "array_contains" | "fulltext";
   fields: SuggestedIndexField[];
+}
+
+export type EnsureIndexInput =
+  | (Omit<IndexDef, "id"> & { id?: number })
+  | (SuggestedIndex & { id?: number; state?: IndexDef["state"]; maxArrayIndexElements?: number });
+
+export type ConnectionState = "disconnected" | "connecting" | "connected" | "reconnecting";
+export type ConnectionStateListener = (state: ConnectionState) => void;
+
+export interface ReconnectOptions {
+  enabled?: boolean;
+  initialDelayMs?: number;
+  maxDelayMs?: number;
+  multiplier?: number;
+  jitterFactor?: number;
+  maxAttempts?: number;
 }
 
 export class ZdbError extends Error {
@@ -142,11 +207,30 @@ export class ZdbError extends Error {
     this.name = "ZdbError";
     this.code = code;
     this.detail = detail;
-    if (code === ErrorCode.INDEX_REQUIRED && detail.startsWith("{")) {
-      try {
-        this.suggestedIndex = JSON.parse(detail) as SuggestedIndex;
-      } catch {
-        // ignore invalid detail JSON
+    if (code === ErrorCode.INDEX_REQUIRED) {
+      const trimmed = detail.trim();
+      if (trimmed.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+          const candidate =
+            parsed.suggested_index && typeof parsed.suggested_index === "object"
+              ? (parsed.suggested_index as Record<string, unknown>)
+              : parsed;
+          if (
+            typeof candidate.name === "string" &&
+            typeof candidate.collection_pattern === "string" &&
+            Array.isArray(candidate.fields)
+          ) {
+            this.suggestedIndex = {
+              name: candidate.name,
+              collection_pattern: candidate.collection_pattern,
+              ...(candidate.kind !== undefined ? { kind: candidate.kind as SuggestedIndex["kind"] } : {}),
+              fields: candidate.fields as SuggestedIndexField[],
+            };
+          }
+        } catch {
+          // ignore invalid detail JSON
+        }
       }
     }
   }
@@ -219,11 +303,26 @@ export interface QueryOrderBy {
   direction: SortDirection;
 }
 
+export interface FulltextQuery {
+  field: string;
+  query: string;
+}
+
+export interface SubscribeQuerySpec {
+  filters?: QueryFilter[];
+  orGroups?: QueryFilter[][];
+  orderBy?: QueryOrderBy[];
+  limit?: number;
+  fulltext?: FulltextQuery;
+}
+
 export interface QueryRequest {
   path: string;
   shallow?: boolean;
   depth?: number;
   filters?: QueryFilter[];
+  orGroups?: QueryFilter[][];
+  fulltext?: FulltextQuery;
   orderBy?: QueryOrderBy[];
   limit?: number;
   pageCursor?: PageCursor;
@@ -394,6 +493,8 @@ export interface SyncPullResp {
   gcFloorRevision: bigint;
   securityVersion: bigint;
   events: ChangeEvent[];
+  hasMore: boolean;
+  lastOrdinal: number;
 }
 
 export interface ExplainReport {

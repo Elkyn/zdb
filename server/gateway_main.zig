@@ -6,6 +6,7 @@ const metrics_mod = @import("metrics.zig");
 const http_ws = @import("http_ws.zig");
 const core_rpc = @import("core_rpc.zig");
 const archive = @import("archive/mod.zig");
+const jwks_fetcher_mod = @import("jwks_fetcher.zig");
 
 const model = zdb_core.model;
 const codec = zdb_core.codec;
@@ -15,7 +16,8 @@ const security = zdb_core.security;
 const wire = codec.wire_codec;
 const AuthContext = security.AuthContext;
 const JwksCache = security.JwksCache;
-const JwtValidator = security.JwtValidator;
+const JwtValidationConfig = security.JwtValidationConfig;
+const JwksFetcher = jwks_fetcher_mod.JwksFetcher;
 const ServerConfig = config_mod.ServerConfig;
 const MetricsRegistry = metrics_mod.MetricsRegistry;
 const CoreRpcClient = core_rpc.CoreRpcClient;
@@ -206,8 +208,8 @@ pub const GatewayServer = struct {
     quotas: GatewayQuotaConfig,
     clock: io_mod.RealClock,
 
-    jwks: JwksCache,
-    jwt_validator: JwtValidator,
+    jwks_fetcher: JwksFetcher,
+    jwt_validation_cfg: JwtValidationConfig,
     metrics: MetricsRegistry = .{},
 
     clients_mutex: std.Io.Mutex = .init,
@@ -248,15 +250,17 @@ pub const GatewayServer = struct {
         });
         errdefer net_server.deinit(io);
 
-        var jwks = JwksCache.init(allocator);
-        errdefer jwks.deinit();
         var clock = io_mod.RealClock.init(io);
+        var jwks_fetcher = try JwksFetcher.init(allocator, io, .{
+            .url = cfg.jwks_url,
+        });
+        errdefer jwks_fetcher.deinit();
         if (cfg.jwt_hs256_secret.len > 0) {
-            try jwks.putKey("default", .{ .HS256 = cfg.jwt_hs256_secret }, null);
-            try jwks.setDefaultKid("default");
+            try jwks_fetcher.putStaticKey("default", .{ .HS256 = cfg.jwt_hs256_secret });
+            try jwks_fetcher.setDefaultKid("default");
         }
         if (cfg.jwks_url.len > 0) {
-            try loadJwksFromUrl(allocator, io, &jwks, cfg.jwks_url, clock.clock().nowNs());
+            _ = try jwks_fetcher.refreshNow(clock.clock().nowNs());
         }
 
         self.* = .{
@@ -265,18 +269,17 @@ pub const GatewayServer = struct {
             .config = cfg,
             .quotas = quotas,
             .clock = clock,
-            .jwks = jwks,
-            .jwt_validator = undefined,
+            .jwks_fetcher = jwks_fetcher,
+            .jwt_validation_cfg = .{
+                .expected_issuer = if (cfg.jwt_issuer.len > 0) cfg.jwt_issuer else null,
+                .expected_audience = if (cfg.jwt_audience.len > 0) cfg.jwt_audience else null,
+                .clock_skew_seconds = 30,
+                .require_exp = true,
+                .require_kid = false,
+            },
             .net_server = net_server,
             .bound_port = net_server.socket.address.getPort(),
         };
-        self.jwt_validator = JwtValidator.init(allocator, &self.jwks, .{
-            .expected_issuer = if (cfg.jwt_issuer.len > 0) cfg.jwt_issuer else null,
-            .expected_audience = if (cfg.jwt_audience.len > 0) cfg.jwt_audience else null,
-            .clock_skew_seconds = 30,
-            .require_exp = true,
-            .require_kid = false,
-        });
 
         // Connect to configured Core endpoints
         const endpoints: []const []const u8 = if (cfg.core_endpoints.len > 0)
@@ -703,7 +706,7 @@ pub const GatewayServer = struct {
         self.sub_to_conn.deinit(self.allocator);
         self.ws_per_source.deinit(self.allocator);
         self.ws_conns.deinit(self.allocator);
-        self.jwks.deinit();
+        self.jwks_fetcher.deinit();
         self.net_server.deinit(self.io);
         self.allocator.destroy(self);
     }
@@ -919,7 +922,7 @@ pub const GatewayServer = struct {
             errdefer if (pre_auth) |a| a.deinit(allocator);
             errdefer if (pre_raw_jwt) |j| allocator.free(j);
             if (req.bearer_token) |tok| {
-                pre_auth = self.jwt_validator.validate(tok, self.clock.clock(), 1) catch {
+                pre_auth = self.jwks_fetcher.validateToken(self.jwt_validation_cfg, tok, self.clock.clock(), 1) catch {
                     writeHttpResp(stream, self.io, 401, "text/plain", "Unauthorized") catch {};
                     return;
                 };
@@ -1083,7 +1086,7 @@ pub const GatewayServer = struct {
             var http_auth: ?AuthContext = null;
             defer if (http_auth) |a| a.deinit(allocator);
             if (req.bearer_token) |tok| {
-                http_auth = self.jwt_validator.validate(tok, self.clock.clock(), 1) catch {
+                http_auth = self.jwks_fetcher.validateToken(self.jwt_validation_cfg, tok, self.clock.clock(), 1) catch {
                     const err_frame = http_ws.encodeErrorFrame(allocator, 0, .permission_denied, "invalid bearer token", "") catch return;
                     defer allocator.free(err_frame);
                     writeHttpResp(stream, self.io, 401, "application/octet-stream", err_frame) catch {};
@@ -1123,7 +1126,7 @@ pub const GatewayServer = struct {
             var http_auth: ?AuthContext = null;
             defer if (http_auth) |a| a.deinit(allocator);
             if (req.bearer_token) |tok| {
-                http_auth = self.jwt_validator.validate(tok, self.clock.clock(), 1) catch {
+                http_auth = self.jwks_fetcher.validateToken(self.jwt_validation_cfg, tok, self.clock.clock(), 1) catch {
                     writeHttpResp(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}") catch {};
                     return;
                 };
@@ -1157,7 +1160,7 @@ pub const GatewayServer = struct {
         const has_jwt_verifier = self.config.jwt_hs256_secret.len > 0 or self.config.jwks_url.len > 0;
         if (!has_jwt_verifier) return true;
         const tok = bearer_token orelse return false;
-        const auth = self.jwt_validator.validate(tok, self.clock.clock(), 1) catch return false;
+        const auth = self.jwks_fetcher.validateToken(self.jwt_validation_cfg, tok, self.clock.clock(), 1) catch return false;
         defer auth.deinit(self.allocator);
         if (core_rpc.isAdminAuth(auth, false)) return true;
         if (auth.claims == .object) {
@@ -1747,7 +1750,8 @@ pub const GatewayServer = struct {
             if (rhdr.msg_type == .mutate_resp or rhdr.msg_type == .tx_resp) {
                 self.metrics.recordCommit(self.io, lat_us);
             } else if (rhdr.msg_type == .query_resp) {
-                self.metrics.recordQuery(self.io, 1, 1);
+                const qcounts = extractQueryRespCounts(resp_frame);
+                self.metrics.recordQueryWithLatency(self.io, lat_us, qcounts.scanned, qcounts.returned);
             } else if (rhdr.msg_type == .subscribe_ack and ws_conn != null) {
                 if (resp_frame.len >= wire.header_size + 8) {
                     const core_sub_id = std.mem.readInt(u64, resp_frame[wire.header_size..][0..8], .little);
@@ -1872,7 +1876,7 @@ pub const GatewayServer = struct {
             return wire.encodeFrame(allocator, .auth_resp, 0, request_id, out.items);
         }
 
-        const auth_ctx = self.jwt_validator.validate(token, self.clock.clock(), 1) catch |err| {
+        const auth_ctx = self.jwks_fetcher.validateToken(self.jwt_validation_cfg, token, self.clock.clock(), 1) catch |err| {
             return http_ws.encodeErrorFrame(allocator, request_id, .permission_denied, "JWT validation failed", @errorName(err));
         };
         errdefer auth_ctx.deinit(allocator);
@@ -2150,6 +2154,18 @@ fn consumePrefix(list: *std.ArrayList(u8), n: usize) void {
     list.items.len = rem;
 }
 
+fn extractQueryRespCounts(frame_bytes: []const u8) struct { scanned: u64, returned: u64 } {
+    // QueryResp layout: [snapshot_rev: u64][database_epoch: u64][count: u64][items_len: u32]...
+    if (frame_bytes.len < wire.header_size + 28) {
+        return .{ .scanned = 0, .returned = 0 };
+    }
+    const base = wire.header_size;
+    const count = std.mem.readInt(u64, frame_bytes[base + 16 ..][0..8], .little);
+    const items_len = std.mem.readInt(u32, frame_bytes[base + 24 ..][0..4], .little);
+    const returned = @max(count, @as(u64, items_len));
+    return .{ .scanned = returned, .returned = returned };
+}
+
 pub fn loadJwksFromUrl(
     allocator: Allocator,
     io: std.Io,
@@ -2157,60 +2173,5 @@ pub fn loadJwksFromUrl(
     url: []const u8,
     now_ns: i64,
 ) !void {
-    const json_bytes: []u8 = if (std.mem.startsWith(u8, url, "http://")) blk: {
-        const rest = url["http://".len..];
-        const slash_idx = std.mem.findScalar(u8, rest, '/');
-        const host_port = if (slash_idx) |idx| rest[0..idx] else rest;
-        const path = if (slash_idx) |idx| rest[idx..] else "/";
-
-        const addr = try archive.local_object_store.resolveConnectAddress(io, host_port);
-        var stream = try addr.connect(io, .{ .mode = .stream });
-        defer stream.close(io);
-
-        const req = try std.fmt.allocPrint(
-            allocator,
-            "GET {s} HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n",
-            .{ path, host_port },
-        );
-        defer allocator.free(req);
-        try writeAll(stream, io, req);
-
-        var raw: std.ArrayList(u8) = .empty;
-        defer raw.deinit(allocator);
-        var tmp: [4096]u8 = undefined;
-        while (raw.items.len < max_http_body_bytes) {
-            var iov = [_][]u8{&tmp};
-            const n = stream.read(io, &iov) catch break;
-            if (n == 0) break;
-            try raw.appendSlice(allocator, tmp[0..n]);
-        }
-        const hdr_end = std.mem.find(u8, raw.items, "\r\n\r\n") orelse return error.InvalidHttpResponse;
-        const head = raw.items[0..hdr_end];
-        const first_line_end = std.mem.find(u8, head, "\r\n") orelse head.len;
-        const status_line = head[0..first_line_end];
-        var sp = std.mem.splitScalar(u8, status_line, ' ');
-        _ = sp.next();
-        const code_str = sp.next() orelse return error.InvalidHttpResponse;
-        const status = std.fmt.parseInt(u16, code_str, 10) catch return error.InvalidHttpResponse;
-        if (status != 200) return error.JwksFetchFailed;
-        break :blk try allocator.dupe(u8, raw.items[hdr_end + 4 ..]);
-    } else blk: {
-        const file_path = if (std.mem.startsWith(u8, url, "file://")) url["file://".len..] else url;
-        const f = try std.Io.Dir.cwd().openFile(io, file_path, .{ .mode = .read_only });
-        defer f.close(io);
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
-        var buf: [4096]u8 = undefined;
-        var r = f.reader(io, &buf);
-        var tmp: [4096]u8 = undefined;
-        while (out.items.len < max_http_body_bytes) {
-            const n = try r.interface.readSliceShort(&tmp);
-            if (n == 0) break;
-            try out.appendSlice(allocator, tmp[0..n]);
-        }
-        break :blk try out.toOwnedSlice(allocator);
-    };
-    defer allocator.free(json_bytes);
-
-    _ = try jwks.loadFromJwksJson(json_bytes, now_ns, null);
+    _ = try jwks_fetcher_mod.loadJwksIntoCache(allocator, io, jwks, url, now_ns, jwks_fetcher_mod.default_ttl_ns);
 }

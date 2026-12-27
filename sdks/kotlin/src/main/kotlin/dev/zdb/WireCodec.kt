@@ -138,6 +138,10 @@ enum class FilterOp(val code: Int) {
     ARRAY_CONTAINS(7);
 
     companion object {
+        fun fromCode(code: Int): FilterOp =
+            entries.find { it.code == code }
+                ?: throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid FilterOp: $code")
+
         fun parse(s: String): FilterOp = when (s) {
             "==", "=" -> EQ
             "!=" -> NE
@@ -157,6 +161,10 @@ enum class SortDirection(val code: Int) {
     DESC(1);
 
     companion object {
+        fun fromCode(code: Int): SortDirection =
+            entries.find { it.code == code }
+                ?: throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid SortDirection: $code")
+
         fun parse(s: String): SortDirection = when (s.lowercase()) {
             "asc" -> ASC
             "desc" -> DESC
@@ -302,7 +310,9 @@ data class SyncPullResp(
     val currentRevision: Long,
     val gcFloorRevision: Long,
     val securityVersion: Long,
-    val events: List<ChangeEvent>
+    val events: List<ChangeEvent>,
+    val hasMore: Boolean = false,
+    val lastOrdinal: Int? = null
 )
 
 data class ExplainReport(
@@ -320,13 +330,25 @@ enum class IndexKind(val code: Int, val jsonName: String) {
     SCALAR(0, "scalar"),
     COMPOSITE(1, "composite"),
     ARRAY_CONTAINS(2, "array_contains"),
-    FULLTEXT(3, "fulltext")
+    FULLTEXT(3, "fulltext");
+
+    companion object {
+        fun fromCode(code: Int): IndexKind =
+            entries.find { it.code == code }
+                ?: throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid IndexKind: $code")
+    }
 }
 
 enum class IndexState(val code: Int, val jsonName: String) {
     BUILDING(0, "building"),
     READY(1, "ready"),
-    DROPPING(2, "dropping")
+    DROPPING(2, "dropping");
+
+    companion object {
+        fun fromCode(code: Int): IndexState =
+            entries.find { it.code == code }
+                ?: throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid IndexState: $code")
+    }
 }
 
 data class IndexFieldDef(val name: String, val direction: SortDirection = SortDirection.ASC)
@@ -354,7 +376,7 @@ data class PolicyDef(
 
 data class AuthResp(val authenticated: Boolean, val subject: String, val securityVersion: Long)
 
-private class ByteWriter(initialCap: Int = 256) {
+internal class ByteWriter(initialCap: Int = 256) {
     private val out = ByteArrayOutputStream(initialCap)
     private val tmp = ByteArray(8)
     private val buf = ByteBuffer.wrap(tmp).order(ByteOrder.LITTLE_ENDIAN)
@@ -397,7 +419,7 @@ private class ByteWriter(initialCap: Int = 256) {
     fun toByteArray(): ByteArray = out.toByteArray()
 }
 
-private class ByteReader(private val data: ByteArray, enforceFrameLimit: Boolean = true) {
+internal class ByteReader(private val data: ByteArray, enforceFrameLimit: Boolean = true) {
     var pos: Int = 0
         private set
     private var nodes: Int = 0
@@ -561,7 +583,7 @@ object WireCodec {
         return v
     }
 
-    private fun writeValue(w: ByteWriter, v: ZdbValue, preserveObjectAbsent: Boolean) {
+    internal fun writeValue(w: ByteWriter, v: ZdbValue, preserveObjectAbsent: Boolean) {
         w.writeU8(v.tag.code)
         when (v) {
             is ZdbValue.Absent, is ZdbValue.Null -> {}
@@ -609,7 +631,7 @@ object WireCodec {
         return ab.size.compareTo(bb.size)
     }
 
-    private fun readValue(r: ByteReader, depth: Int = 0): ZdbValue {
+    internal fun readValue(r: ByteReader, depth: Int = 0): ZdbValue {
         if (depth > WireConstants.MAX_DEPTH) {
             throw ZdbException(
                 ZdbStatus.INVALID_ARGUMENT,
@@ -651,7 +673,7 @@ object WireCodec {
         }
     }
 
-    private fun writeCursor(w: ByteWriter, c: Cursor) {
+    internal fun writeCursor(w: ByteWriter, c: Cursor) {
         w.writeU64(c.databaseEpoch)
         w.writeString(c.partitionId)
         w.writeU64(c.revision)
@@ -677,7 +699,7 @@ object WireCodec {
         return c
     }
 
-    private fun readCursor(r: ByteReader): Cursor {
+    internal fun readCursor(r: ByteReader): Cursor {
         val epoch = r.readU64()
         val pid = r.readString()
         val rev = r.readU64()
@@ -692,7 +714,7 @@ object WireCodec {
         return Cursor(epoch, pid, rev, qhash, secVer, pcs)
     }
 
-    private fun writePageCursor(w: ByteWriter, pc: PageCursor) {
+    internal fun writePageCursor(w: ByteWriter, pc: PageCursor) {
         w.writeU64(pc.databaseEpoch)
         w.writeU64(pc.queryHash)
         w.writeU64(pc.securityVersion)
@@ -715,7 +737,7 @@ object WireCodec {
         return pc
     }
 
-    private fun readPageCursor(r: ByteReader): PageCursor {
+    internal fun readPageCursor(r: ByteReader): PageCursor {
         val epoch = r.readU64()
         val qhash = r.readU64()
         val secVer = r.readU64()
@@ -728,7 +750,7 @@ object WireCodec {
         return PageCursor(epoch, qhash, secVer, snapRev, tuple, lastPath)
     }
 
-    private fun readRecordEnvelope(r: ByteReader): RecordEnvelope {
+    internal fun readRecordEnvelope(r: ByteReader): RecordEnvelope {
         r.chargeNodes(1)
         r.chargeBytes(48L)
         val pid = r.readString()
@@ -740,7 +762,7 @@ object WireCodec {
         return RecordEnvelope(pid, path, rev, gen, deleted, payload)
     }
 
-    private fun readChangeEvent(r: ByteReader): ChangeEvent {
+    internal fun readChangeEvent(r: ByteReader): ChangeEvent {
         r.chargeNodes(1)
         r.chargeBytes(64L)
         val pid = r.readString()
@@ -924,7 +946,15 @@ object WireCodec {
         val count = r.validateCount(r.readU32Unsigned(), 39, 64)
         val events = ArrayList<ChangeEvent>(count)
         for (i in 0 until count) events.add(readChangeEvent(r))
-        return SyncPullResp(epoch, curRev, gcFloor, secVer, events)
+        var hasMore = false
+        var lastOrdinal: Int? = null
+        if (r.remaining >= 1) {
+            hasMore = r.readU8() != 0
+        }
+        if (r.remaining >= 4) {
+            lastOrdinal = r.readU32()
+        }
+        return SyncPullResp(epoch, curRev, gcFloor, secVer, events, hasMore, lastOrdinal)
     }
 
     fun <T> parseResponseFrame(frameBytes: ByteArray, expectedType: MsgType, decode: (ByteArray) -> T): T {

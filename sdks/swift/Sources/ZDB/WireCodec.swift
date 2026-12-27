@@ -333,6 +333,22 @@ public struct QueryResponse: Sendable, Equatable {
     public let items: [RecordEnvelope]
     public let nextPageCursor: PageCursor?
     public let includedRefs: [RefResult]
+
+    public init(
+        snapshotRevision: UInt64,
+        databaseEpoch: UInt64,
+        count: UInt64,
+        items: [RecordEnvelope],
+        nextPageCursor: PageCursor? = nil,
+        includedRefs: [RefResult] = []
+    ) {
+        self.snapshotRevision = snapshotRevision
+        self.databaseEpoch = databaseEpoch
+        self.count = count
+        self.items = items
+        self.nextPageCursor = nextPageCursor
+        self.includedRefs = includedRefs
+    }
 }
 
 public enum MutationOp: UInt8, Sendable, Equatable, Codable {
@@ -488,6 +504,30 @@ public struct ChangeEvent: Sendable, Equatable, Codable {
     public let changedFields: [String]
     public let beforeIndexedFields: ZdbValue
     public let afterOrDelta: ZdbValue
+
+    public init(
+        partitionId: String,
+        revision: UInt64,
+        ordinal: UInt32,
+        txId: UInt64,
+        mutationId: String,
+        recordPath: String,
+        op: ChangeOp,
+        changedFields: [String],
+        beforeIndexedFields: ZdbValue,
+        afterOrDelta: ZdbValue
+    ) {
+        self.partitionId = partitionId
+        self.revision = revision
+        self.ordinal = ordinal
+        self.txId = txId
+        self.mutationId = mutationId
+        self.recordPath = recordPath
+        self.op = op
+        self.changedFields = changedFields
+        self.beforeIndexedFields = beforeIndexedFields
+        self.afterOrDelta = afterOrDelta
+    }
 }
 
 public enum SubscriptionKind: UInt8, Sendable, Equatable {
@@ -509,6 +549,18 @@ public struct SubscribeAck: Sendable, Equatable {
     public let cursor: Cursor
     public let snapshot: [RecordEnvelope]
     public let deltas: [ChangeEvent]
+
+    public init(
+        subscriptionId: UInt64,
+        cursor: Cursor,
+        snapshot: [RecordEnvelope],
+        deltas: [ChangeEvent]
+    ) {
+        self.subscriptionId = subscriptionId
+        self.cursor = cursor
+        self.snapshot = snapshot
+        self.deltas = deltas
+    }
 }
 
 public struct SubscribeDelta: Sendable, Equatable {
@@ -516,6 +568,18 @@ public struct SubscribeDelta: Sendable, Equatable {
     public let databaseEpoch: UInt64
     public let securityVersion: UInt64
     public let deltas: [ChangeEvent]
+
+    public init(
+        subscriptionId: UInt64,
+        databaseEpoch: UInt64,
+        securityVersion: UInt64,
+        deltas: [ChangeEvent]
+    ) {
+        self.subscriptionId = subscriptionId
+        self.databaseEpoch = databaseEpoch
+        self.securityVersion = securityVersion
+        self.deltas = deltas
+    }
 }
 
 public struct SubscribeResync: Sendable, Equatable {
@@ -523,12 +587,30 @@ public struct SubscribeResync: Sendable, Equatable {
     public let code: ZdbStatusCode
     public let reason: SubscribeResyncReason
     public let message: String
+
+    public init(
+        subscriptionId: UInt64,
+        code: ZdbStatusCode,
+        reason: SubscribeResyncReason,
+        message: String
+    ) {
+        self.subscriptionId = subscriptionId
+        self.code = code
+        self.reason = reason
+        self.message = message
+    }
 }
 
 public struct AuthResp: Sendable, Equatable {
     public let authenticated: Bool
     public let subject: String
     public let securityVersion: UInt64
+
+    public init(authenticated: Bool, subject: String, securityVersion: UInt64) {
+        self.authenticated = authenticated
+        self.subject = subject
+        self.securityVersion = securityVersion
+    }
 }
 
 public struct SyncPullResp: Sendable, Equatable {
@@ -537,6 +619,26 @@ public struct SyncPullResp: Sendable, Equatable {
     public let gcFloorRevision: UInt64
     public let securityVersion: UInt64
     public let events: [ChangeEvent]
+    public let hasMore: Bool
+    public let lastOrdinal: UInt32?
+
+    public init(
+        databaseEpoch: UInt64,
+        currentRevision: UInt64,
+        gcFloorRevision: UInt64,
+        securityVersion: UInt64,
+        events: [ChangeEvent],
+        hasMore: Bool = false,
+        lastOrdinal: UInt32? = nil
+    ) {
+        self.databaseEpoch = databaseEpoch
+        self.currentRevision = currentRevision
+        self.gcFloorRevision = gcFloorRevision
+        self.securityVersion = securityVersion
+        self.events = events
+        self.hasMore = hasMore
+        self.lastOrdinal = lastOrdinal
+    }
 }
 
 public struct ExplainReport: Sendable, Equatable {
@@ -548,6 +650,26 @@ public struct ExplainReport: Sendable, Equatable {
     public let rlsFiltered: UInt64
     public let elapsedUs: UInt64
     public let estimatedCost: UInt64
+
+    public init(
+        planKind: UInt8,
+        indexId: UInt32?,
+        indexName: String,
+        recordsScanned: UInt64,
+        resultsReturned: UInt64,
+        rlsFiltered: UInt64,
+        elapsedUs: UInt64,
+        estimatedCost: UInt64
+    ) {
+        self.planKind = planKind
+        self.indexId = indexId
+        self.indexName = indexName
+        self.recordsScanned = recordsScanned
+        self.resultsReturned = resultsReturned
+        self.rlsFiltered = rlsFiltered
+        self.elapsedUs = elapsedUs
+        self.estimatedCost = estimatedCost
+    }
 }
 
 public enum IndexKind: UInt8, Sendable, Equatable {
@@ -1122,7 +1244,7 @@ public enum WireCodec {
         )
     }
 
-    private static func readRecordEnvelope(from r: inout ByteReader) throws -> RecordEnvelope {
+    internal static func readRecordEnvelope(from r: inout ByteReader) throws -> RecordEnvelope {
         try r.chargeNodes(1)
         try r.chargeBytes(48)
         let partitionId = try r.readString()
@@ -1141,7 +1263,7 @@ public enum WireCodec {
         )
     }
 
-    private static func readChangeEvent(from r: inout ByteReader) throws -> ChangeEvent {
+    internal static func readChangeEvent(from r: inout ByteReader) throws -> ChangeEvent {
         try r.chargeNodes(1)
         try r.chargeBytes(64)
         let partitionId = try r.readString()
@@ -1455,9 +1577,10 @@ public enum WireCodec {
         requestId: UInt32,
         partitionId: String,
         afterRevision: UInt64,
-        expectedEpoch: UInt64? = nil
+        expectedEpoch: UInt64? = nil,
+        afterOrdinal: UInt32? = nil
     ) -> Data {
-        var w = ByteWriter(capacity: 64)
+        var w = ByteWriter(capacity: 72)
         w.writeString(partitionId)
         w.writeU64(afterRevision)
         if let epoch = expectedEpoch {
@@ -1465,6 +1588,10 @@ public enum WireCodec {
             w.writeU64(epoch)
         } else {
             w.writeU8(0)
+        }
+        if let ordinal = afterOrdinal {
+            w.writeU8(1)
+            w.writeU32(ordinal)
         }
         return encodeFrame(msgType: .syncPullReq, requestId: requestId, payload: w.data)
     }
@@ -1481,12 +1608,22 @@ public enum WireCodec {
         for _ in 0..<count {
             events.append(try readChangeEvent(from: &r))
         }
+        var hasMore = false
+        var lastOrdinal: UInt32? = nil
+        if r.remaining >= 1 {
+            hasMore = (try r.readU8()) != 0
+        }
+        if r.remaining >= 4 {
+            lastOrdinal = try r.readU32()
+        }
         return SyncPullResp(
             databaseEpoch: databaseEpoch,
             currentRevision: currentRevision,
             gcFloorRevision: gcFloorRevision,
             securityVersion: securityVersion,
-            events: events
+            events: events,
+            hasMore: hasMore,
+            lastOrdinal: lastOrdinal
         )
     }
 

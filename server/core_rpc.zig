@@ -4,6 +4,7 @@ const zdb_core = @import("core");
 const http_ws = @import("http_ws.zig");
 const archive = @import("archive/mod.zig");
 const cluster_crypto = @import("cluster_crypto.zig");
+const logger = @import("logger.zig");
 
 const SecureChannel = cluster_crypto.SecureChannel;
 
@@ -163,7 +164,7 @@ fn resolveCoreRpcAuth(runtime: *ServerRuntime, allocator: Allocator, bytes: []co
         const jwt_tok = try wire.readBytesSlice(bytes, &pos);
         if (core_verifies_jwt) {
             const sec_ver = runtime.security_tracker.currentVersion();
-            const ctx = try runtime.jwt_validator.validate(jwt_tok, runtime.clock.clock(), sec_ver);
+            const ctx = try runtime.validateJwt(jwt_tok, sec_ver);
             defer ctx.deinit(runtime.allocator);
             return try ctx.clone(allocator);
         }
@@ -592,13 +593,12 @@ pub const CoreRpcServer = struct {
 
             switch (pkt.hdr.op) {
                 .ping_req => {
-                    self.runtime.engine_mutex.lockUncancelable(self.io);
-                    const lstats = self.runtime.lsm.stats();
-                    self.runtime.engine_mutex.unlock(self.io);
+                    const epoch = self.runtime.cached_epoch_atomic.load(.acquire);
+                    const cur_seq = self.runtime.cached_seq_atomic.load(.acquire);
 
                     var resp_buf: [16]u8 = undefined;
-                    std.mem.writeInt(u64, resp_buf[0..8], lstats.database_epoch, .little);
-                    std.mem.writeInt(u64, resp_buf[8..16], lstats.current_seq, .little);
+                    std.mem.writeInt(u64, resp_buf[0..8], epoch, .little);
+                    std.mem.writeInt(u64, resp_buf[8..16], cur_seq, .little);
                     sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .ping_resp, pkt.hdr.rpc_id, &.{}, &resp_buf) catch break;
                 },
                 .admin_backup_req => {
@@ -775,6 +775,10 @@ pub const CoreRpcServer = struct {
                 return http_ws.encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed Cursor", "");
             };
         }
+        var sub_query_spec = http_ws.decodeOptionalSubscribeQuerySpec(allocator, payload, &pos) catch {
+            return http_ws.encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed SubscribeReq query spec", "");
+        };
+        defer if (sub_query_spec) |*s| s.deinit(allocator);
 
         // Fail closed on Raft followers / partitioned nodes so stale ACL/membership state
         // cannot serve protected snapshots or journal deltas after revocation.
@@ -864,34 +868,76 @@ pub const CoreRpcServer = struct {
         const cfg = self.runtime.config;
         const bucket = if (cfg.archive_bucket.len > 0) cfg.archive_bucket else "zdb-backups";
 
+        var generated_name: ?[]u8 = null;
+        defer if (generated_name) |gn| allocator.free(gn);
+        const eff_name: []const u8 = if (backup_name.len > 0) backup_name else blk_id: {
+            const epoch = self.runtime.cached_epoch_atomic.load(.acquire);
+            const now_sec: i64 = @divFloor(self.runtime.clock.clock().nowNs(), std.time.ns_per_s);
+            const seq = self.runtime.manual_backup_seq.fetchAdd(1, .monotonic);
+            generated_name = archive.backup_restore.generateImmutableBackupId(allocator, epoch, now_sec, seq) catch |err| {
+                logger.err(self.io, "backup", "rpc backup id generation failed", &.{
+                    logger.Field.str("error", @errorName(err)),
+                });
+                self.runtime.metrics.recordBackupFailure(self.io);
+                return encodeBackupResp(allocator, false, 0, 0);
+            };
+            break :blk_id generated_name.?;
+        };
+
         var client = if (cfg.archive_endpoint.len > 0)
-            archive.ObjectStoreClient.initHttp(allocator, self.io, cfg.archive_endpoint, bucket) catch {
+            archive.ObjectStoreClient.initHttp(allocator, self.io, cfg.archive_endpoint, bucket) catch |err| {
+                logger.err(self.io, "backup", "rpc backup HTTP client init failed", &.{
+                    logger.Field.str("backup_id", eff_name),
+                    logger.Field.str("error", @errorName(err)),
+                });
+                self.runtime.metrics.recordBackupFailure(self.io);
                 return encodeBackupResp(allocator, false, 0, 0);
             }
         else blk: {
-            const local_arch = std.fmt.allocPrint(allocator, "{s}/archive", .{cfg.data_dir}) catch {
+            const local_arch = std.fmt.allocPrint(allocator, "{s}/archive", .{cfg.data_dir}) catch |err| {
+                logger.err(self.io, "backup", "rpc backup local archive path failed", &.{
+                    logger.Field.str("backup_id", eff_name),
+                    logger.Field.str("error", @errorName(err)),
+                });
+                self.runtime.metrics.recordBackupFailure(self.io);
                 return encodeBackupResp(allocator, false, 0, 0);
             };
             defer allocator.free(local_arch);
-            break :blk archive.ObjectStoreClient.initLocalDir(allocator, self.io, local_arch, bucket) catch {
+            break :blk archive.ObjectStoreClient.initLocalDir(allocator, self.io, local_arch, bucket) catch |err| {
+                logger.err(self.io, "backup", "rpc backup local archive client init failed", &.{
+                    logger.Field.str("backup_id", eff_name),
+                    logger.Field.str("error", @errorName(err)),
+                });
+                self.runtime.metrics.recordBackupFailure(self.io);
                 return encodeBackupResp(allocator, false, 0, 0);
             };
         };
         defer client.deinit();
 
         self.runtime.engine_mutex.lockUncancelable(self.io);
-        const prep = archive.BackupManager.prepareBackupSnapshot(allocator, &self.runtime.lsm, backup_name) catch {
+        const prep = archive.BackupManager.prepareBackupSnapshot(allocator, &self.runtime.lsm, eff_name) catch |err| {
             self.runtime.engine_mutex.unlock(self.io);
+            logger.err(self.io, "backup", "rpc backup prepare snapshot failed", &.{
+                logger.Field.str("backup_id", eff_name),
+                logger.Field.str("error", @errorName(err)),
+            });
+            self.runtime.metrics.recordBackupFailure(self.io);
             return encodeBackupResp(allocator, false, 0, 0);
         };
         self.runtime.engine_mutex.unlock(self.io);
         defer prep.deinit(allocator);
 
-        const sum = archive.BackupManager.uploadBackupSnapshot(allocator, &prep, &client) catch {
+        const sum = archive.BackupManager.uploadBackupSnapshot(allocator, &prep, &client) catch |err| {
+            logger.err(self.io, "backup", "rpc backup upload failed", &.{
+                logger.Field.str("backup_id", eff_name),
+                logger.Field.str("error", @errorName(err)),
+            });
+            self.runtime.metrics.recordBackupFailure(self.io);
             return encodeBackupResp(allocator, false, 0, 0);
         };
         defer sum.deinit(allocator);
 
+        self.runtime.metrics.recordBackupSuccess(self.io);
         return encodeBackupResp(allocator, true, sum.database_epoch, @intCast(sum.sst_count));
     }
 

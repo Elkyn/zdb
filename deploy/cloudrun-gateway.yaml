@@ -40,22 +40,27 @@ spec:
               value: gateway
             - name: ZDB_CORE_ENDPOINTS
               value: "zdb-core-0.zdb-core-headless.zdb.svc.cluster.local:9090,zdb-core-1.zdb-core-headless.zdb.svc.cluster.local:9090,zdb-core-2.zdb-core-headless.zdb.svc.cluster.local:9090"
+            # Role-separated >=32-byte Gateway<->Core AEAD secret (never ZDB_RAFT_SECRET)
+            - name: ZDB_GATEWAY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: zdb-gateway-secret
+                  key: gateway-secret
             - name: ZDB_JWT_ISSUER
               value: "https://auth.example.com/"
             - name: ZDB_JWT_AUDIENCE
               value: "zdb-api"
+            # HTTPS OIDC JWKS with 5-min TTL cache & rate-limited unknown-kid refresh (server/jwks_fetcher.zig)
             - name: ZDB_JWKS_URL
               value: "https://auth.example.com/.well-known/jwks.json"
+            - name: ZDB_LOG_FORMAT
+              value: "json"
             - name: ZDB_WS_IDLE_TIMEOUT_SEC
               value: "3600"
             - name: ZDB_WS_MAX_PENDING_BYTES
               value: "1048576"
             - name: ZDB_WS_MAX_SUBS_PER_CONN
               value: "256"
-            - name: ZDB_HEALTH_PATH
-              value: "/healthz"
-            - name: ZDB_METRICS_PATH
-              value: "/metrics"
           startupProbe:
             httpGet:
               path: /healthz

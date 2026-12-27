@@ -217,6 +217,8 @@ class MockOfflineServerTransport implements OfflineTransport {
       gcFloorRevision: 0n,
       securityVersion: this.securityVersion,
       events,
+      hasMore: false,
+      lastOrdinal: 0xffffffff,
     };
   }
 
@@ -808,7 +810,7 @@ test("E2E live zdb-server WebSocket + batch include ref resolution + offline rec
       const timer = setTimeout(() => reject(new Error(`Server startup timeout: ${stderrText}`)), 10_000);
       child.stderr.on("data", (chunk: Buffer) => {
         stderrText += chunk.toString("utf8");
-        const m = stderrText.match(/bound port (\d+)/);
+        const m = stderrText.match(/(?:bound port |"port":)(\d+)/);
         if (m) {
           clearTimeout(timer);
           resolve(Number(m[1]));

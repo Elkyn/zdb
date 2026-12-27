@@ -24,6 +24,7 @@ pub const BoundedScanResult = struct {
     events: []ChangeEvent,
     truncated: bool,
     last_revision: u64,
+    last_ordinal: u32 = std.math.maxInt(u32),
 
     pub fn deinit(self: BoundedScanResult, allocator: Allocator) void {
         ChangeJournal.freeEvents(allocator, self.events);
@@ -94,6 +95,8 @@ pub const ChangeJournal = struct {
 
     /// Scans `ChangeEvent`s for `partition_id` with `revision > after_revision` at `snapshot_seq`
     /// subject to strict event, decoded-byte, and scanned-key budgets to prevent resource exhaustion.
+    /// Guarantees atomic revision boundaries whenever earlier complete revisions exist in the page,
+    /// and exposes `last_ordinal` so single transactions exceeding budget can be paginated losslessly.
     pub fn scanFromBounded(
         allocator: Allocator,
         lsm: *const LsmEngine,
@@ -102,18 +105,50 @@ pub const ChangeJournal = struct {
         snapshot_seq: ?u64,
         budget: ScanBudget,
     ) anyerror!BoundedScanResult {
-        try checkRetention(allocator, lsm, partition_id, after_revision, snapshot_seq);
+        return scanFromBoundedCursor(allocator, lsm, partition_id, after_revision, null, snapshot_seq, budget);
+    }
 
-        if (after_revision == std.math.maxInt(u64)) {
-            return .{
-                .events = try allocator.alloc(ChangeEvent, 0),
-                .truncated = false,
-                .last_revision = after_revision,
-            };
+    /// Cursor-resumable bounded scan starting strictly after `(after_revision, after_ordinal)`.
+    /// - When `after_ordinal == null` (or `maxInt(u32)`): starts at `(after_revision + 1, 0)`.
+    /// - When `after_ordinal == ord < maxInt(u32)`: starts at `(after_revision, ord + 1)`.
+    /// Never silently drops remaining ordinals of a revision:
+    /// - If budget is hit mid-revision and complete earlier revisions were already collected,
+    ///   trims back to the last complete revision (`last_ordinal = maxInt(u32)`, `truncated = true`).
+    /// - If the very first revision in this page alone exceeds budget, returns its partial prefix
+    ///   with `last_revision = rev`, `last_ordinal = last_emitted_ordinal`, `truncated = true`.
+    pub fn scanFromBoundedCursor(
+        allocator: Allocator,
+        lsm: *const LsmEngine,
+        partition_id: []const u8,
+        after_revision: u64,
+        after_ordinal: ?u32,
+        snapshot_seq: ?u64,
+        budget: ScanBudget,
+    ) anyerror!BoundedScanResult {
+        const gc_floor = try readGcFloor(allocator, lsm, partition_id, snapshot_seq);
+        const resume_in_revision = if (after_ordinal) |ord| ord < std.math.maxInt(u32) else false;
+        if (resume_in_revision) {
+            if (gc_floor > 0 and after_revision <= gc_floor) return error.CursorExpired;
+        } else {
+            if (after_revision < gc_floor) return error.CursorExpired;
         }
 
-        const start_rev = after_revision + 1;
-        const start_key = try storage_codec.encodeChangeJournalKey(allocator, partition_id, start_rev, 0);
+        const start_rev: u64 = if (resume_in_revision)
+            after_revision
+        else blk: {
+            if (after_revision == std.math.maxInt(u64)) {
+                return .{
+                    .events = try allocator.alloc(ChangeEvent, 0),
+                    .truncated = false,
+                    .last_revision = after_revision,
+                    .last_ordinal = std.math.maxInt(u32),
+                };
+            }
+            break :blk after_revision + 1;
+        };
+        const start_ord: u32 = if (resume_in_revision) after_ordinal.? + 1 else 0;
+
+        const start_key = try storage_codec.encodeChangeJournalKey(allocator, partition_id, start_rev, start_ord);
         defer allocator.free(start_key);
 
         const end_key = try encodeJournalPartitionEndKey(allocator, partition_id);
@@ -131,22 +166,48 @@ pub const ChangeJournal = struct {
         var scanned_keys: usize = 0;
         var used_bytes: usize = 0;
         var last_rev: u64 = after_revision;
+        var last_ord: u32 = after_ordinal orelse std.math.maxInt(u32);
         var truncated = false;
 
         while (try it.next()) |kv| {
-            if (scanned_keys >= budget.max_scanned_keys or events.items.len >= budget.max_events) {
-                truncated = true;
-                break;
-            }
             const entry_bytes = kv.key.len + kv.value.len;
-            if (events.items.len > 0 and (entry_bytes > budget.max_bytes or used_bytes > budget.max_bytes - entry_bytes)) {
+            const hit_budget = scanned_keys >= budget.max_scanned_keys or
+                events.items.len >= budget.max_events or
+                (events.items.len > 0 and (entry_bytes > budget.max_bytes or used_bytes > budget.max_bytes - entry_bytes));
+
+            const parsed = try decodeJournalKeySuffix(allocator, kv.key, partition_id);
+
+            if (hit_budget) {
                 truncated = true;
+                if (events.items.len > 0) {
+                    const tail_rev = events.items[events.items.len - 1].revision;
+                    if (parsed.revision != tail_rev) {
+                        // Clean revision boundary: all events of `tail_rev` were already collected.
+                        last_rev = tail_rev;
+                        last_ord = std.math.maxInt(u32);
+                    } else if (events.items[0].revision < tail_rev) {
+                        // Hit budget mid-revision, and we have complete earlier revisions:
+                        // trim back to the last complete revision so revision boundaries stay atomic.
+                        var keep_len = events.items.len;
+                        while (keep_len > 0 and events.items[keep_len - 1].revision == tail_rev) {
+                            keep_len -= 1;
+                            events.items[keep_len].deinit(allocator);
+                        }
+                        events.items.len = keep_len;
+                        last_rev = events.items[keep_len - 1].revision;
+                        last_ord = std.math.maxInt(u32);
+                    } else {
+                        // Single revision alone exceeds budget: return partial slice with exact ordinal cursor.
+                        last_rev = tail_rev;
+                        last_ord = events.items[events.items.len - 1].ordinal;
+                    }
+                }
                 break;
             }
+
             scanned_keys += 1;
             used_bytes +|= entry_bytes;
 
-            const parsed = try decodeJournalKeySuffix(allocator, kv.key, partition_id);
             const ev = try storage_codec.decodeChangeEventValue(
                 allocator,
                 partition_id,
@@ -155,6 +216,7 @@ pub const ChangeJournal = struct {
                 kv.value,
             );
             last_rev = parsed.revision;
+            last_ord = std.math.maxInt(u32);
             try events.append(allocator, ev);
         }
 
@@ -162,6 +224,7 @@ pub const ChangeJournal = struct {
             .events = try events.toOwnedSlice(allocator),
             .truncated = truncated,
             .last_revision = last_rev,
+            .last_ordinal = last_ord,
         };
     }
 

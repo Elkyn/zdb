@@ -182,6 +182,52 @@ pub const IndexManager = struct {
         return null;
     }
 
+    /// Returns a deterministic, monotonic, unused non-zero `u32` index ID.
+    pub fn nextAutoIndexId(self: *const IndexManager) u32 {
+        var max_id: u32 = 0;
+        for (self.indexes.items) |idx| {
+            if (idx.id > max_id) max_id = idx.id;
+        }
+        if (max_id < std.math.maxInt(u32)) {
+            return max_id + 1;
+        }
+        var candidate: u32 = 1;
+        while (candidate < std.math.maxInt(u32)) : (candidate += 1) {
+            if (self.getIndex(candidate) == null) return candidate;
+        }
+        return std.math.maxInt(u32);
+    }
+
+    /// Finds an active (non-`.dropping`) index structurally matching `def`
+    /// (`collection_pattern`, `kind`, and ordered `fields` with directions) so
+    /// `ensureIndex` operations can be idempotent regardless of `id` or `name`.
+    pub fn findMatchingIndex(self: *const IndexManager, def: IndexDef) ?IndexDef {
+        for (self.indexes.items) |*idx| {
+            if (idx.state == .dropping) continue;
+            if (idx.kind != def.kind) continue;
+            if (!std.mem.eql(u8, idx.collection_pattern, def.collection_pattern)) continue;
+            if (idx.fields.len != def.fields.len) continue;
+            var all_match = true;
+            for (idx.fields, def.fields) |ef, df| {
+                if (!std.mem.eql(u8, ef.name, df.name) or ef.direction != df.direction) {
+                    all_match = false;
+                    break;
+                }
+            }
+            if (all_match) return idx.asView();
+        }
+        return null;
+    }
+
+    /// Finds an active (non-`.dropping`) index by exact name.
+    pub fn findIndexByName(self: *const IndexManager, name: []const u8) ?IndexDef {
+        for (self.indexes.items) |*idx| {
+            if (idx.state == .dropping) continue;
+            if (std.mem.eql(u8, idx.name, name)) return idx.asView();
+        }
+        return null;
+    }
+
     pub fn listIndexesAlloc(self: *const IndexManager, allocator: Allocator) Allocator.Error![]IndexDef {
         const out = try allocator.alloc(IndexDef, self.indexes.items.len);
         for (self.indexes.items, 0..) |*idx, i| {

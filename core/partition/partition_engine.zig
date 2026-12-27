@@ -9,6 +9,7 @@ const index_mod = @import("index_manager.zig");
 const journal_mod = @import("change_journal.zig");
 const receipts_mod = @import("receipts.zig");
 const tx_mod = @import("tx_executor.zig");
+const fulltext_mod = @import("fulltext.zig");
 
 const Path = model.Path;
 const Value = model.Value;
@@ -50,6 +51,19 @@ pub const MutateOutcome = union(enum) {
     }
 };
 
+pub const GetWithMetadataResult = struct {
+    value: Value = .absent,
+    partition_id: []const u8 = "",
+    revision: u64 = 0,
+    generation: u64 = 0,
+    found: bool = false,
+
+    pub fn deinit(self: GetWithMetadataResult, allocator: Allocator) void {
+        self.value.deinit(allocator);
+        if (self.partition_id.len > 0) allocator.free(self.partition_id);
+    }
+};
+
 pub const EventListener = struct {
     ptr: *anyopaque,
     onEvents: *const fn (ptr: *anyopaque, events: []const ChangeEvent) void,
@@ -81,6 +95,7 @@ pub const PartitionEngine = struct {
     record_config: RecordConfig,
     clock: Clock,
     sync_wal: bool = true,
+    fulltext_index: ?*const fulltext_mod.FulltextIndex = null,
 
     listeners: std.ArrayList(EventListener) = .empty,
 
@@ -125,6 +140,12 @@ pub const PartitionEngine = struct {
     pub fn deinit(self: *PartitionEngine) void {
         self.listeners.deinit(self.allocator);
         self.index_mgr.deinit();
+    }
+
+    pub const GetResult = GetWithMetadataResult;
+
+    pub fn attachFulltextIndex(self: *PartitionEngine, ft: ?*const fulltext_mod.FulltextIndex) void {
+        self.fulltext_index = ft;
     }
 
     pub fn addListener(self: *PartitionEngine, listener: EventListener) Allocator.Error!void {
@@ -238,6 +259,81 @@ pub const PartitionEngine = struct {
 
         const projected = rec.projectSubpath(resolved.subpath);
         return try projected.clone(self.allocator);
+    }
+
+    /// Reads a path (boundary record or subpath projection) along with its envelope metadata
+    /// (`partition_id`, `revision`, `generation`) in a single LSM lookup.
+    /// Enforces `RlsEngine.canGet` when `auth != null`.
+    /// Security invariant (CWE-203): unauthorized reads return identical `.absent` / `found = false`
+    /// with zeroed `revision`/`generation` so point-gets never leak record existence.
+    pub fn getWithMetadata(
+        self: *const PartitionEngine,
+        allocator: Allocator,
+        path: Path,
+        auth: ?AuthContext,
+        snapshot_seq: ?u64,
+    ) anyerror!GetWithMetadataResult {
+        const resolved = self.boundaries.resolve(allocator, path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.NoMatchingBoundary,
+        };
+        defer resolved.deinit(allocator);
+
+        const rec_opt = try self.getEnvelopeDirectWithAllocator(allocator, resolved.partition_id, resolved.boundary_path, snapshot_seq);
+        const rec = rec_opt orelse return .{
+            .value = .absent,
+            .partition_id = try allocator.dupe(u8, resolved.partition_id),
+            .revision = 0,
+            .generation = 0,
+            .found = false,
+        };
+        defer rec.deinit(allocator);
+
+        if (rec.deleted) {
+            return .{
+                .value = .absent,
+                .partition_id = try allocator.dupe(u8, resolved.partition_id),
+                .revision = 0,
+                .generation = 0,
+                .found = false,
+            };
+        }
+
+        if (auth) |ctx| {
+            if (!self.rls.canGet(resolved.boundary_path, ctx, rec.payload, self.membership)) {
+                // Return `.absent` identically to missing/deleted records so unauthorized
+                // point-gets cannot act as a 1-bit record-existence oracle (CWE-203).
+                return .{
+                    .value = .absent,
+                    .partition_id = try allocator.dupe(u8, resolved.partition_id),
+                    .revision = 0,
+                    .generation = 0,
+                    .found = false,
+                };
+            }
+        }
+
+        const projected = rec.projectSubpath(resolved.subpath);
+        if (projected == .absent) {
+            return .{
+                .value = .absent,
+                .partition_id = try allocator.dupe(u8, resolved.partition_id),
+                .revision = 0,
+                .generation = 0,
+                .found = false,
+            };
+        }
+
+        const val = try projected.clone(allocator);
+        errdefer val.deinit(allocator);
+        const pid = try allocator.dupe(u8, resolved.partition_id);
+        return .{
+            .value = val,
+            .partition_id = pid,
+            .revision = rec.revision,
+            .generation = rec.generation,
+            .found = true,
+        };
     }
 
     pub fn getEnvelope(
@@ -516,8 +612,12 @@ pub const PartitionEngine = struct {
         return .{ .ok = try receipt.clone(self.allocator) };
     }
 
+    pub const backfill_chunk_max_entries: usize = 2048;
+    pub const backfill_chunk_max_bytes: usize = 8 * 1024 * 1024;
+
     /// Stages secondary index entries (`0x02`) for all existing live records in family `0x01`
     /// matching `def.collection_pattern` so newly activated indexes never omit historical data.
+    /// Propagates all decoding/indexing errors rather than silently dropping entries.
     pub fn stageBackfillIndex(self: *PartitionEngine, wb: *WriteBatch, def: model.IndexDef) anyerror!usize {
         if (def.kind == .fulltext or def.state == .dropping) return 0;
         const start_key = [_]u8{@backingInt(storage_codec.KeyFamily.record)};
@@ -533,18 +633,18 @@ pub const PartitionEngine = struct {
         while (try it.next()) |kv| {
             _ = scratch_arena.reset(.retain_capacity);
             const scratch = scratch_arena.allocator();
-            const parsed = decodeRecordKey(scratch, kv.key) catch continue;
+            const parsed = try decodeRecordKey(scratch, kv.key);
             if (!BoundaryRegistry.matchPatternExact(def.collection_pattern, parsed.path)) continue;
-            const rec = storage_codec.decodeRecordValue(scratch, parsed.partition_id, parsed.path, kv.value) catch continue;
+            const rec = try storage_codec.decodeRecordValue(scratch, parsed.partition_id, parsed.path, kv.value);
             if (rec.deleted) continue;
 
-            const keys = index_mod.IndexManager.buildRecordIndexKeys(
+            const keys = try index_mod.IndexManager.buildRecordIndexKeys(
                 scratch,
                 parsed.partition_id,
                 parsed.path,
                 rec.payload,
                 def,
-            ) catch continue;
+            );
             for (keys) |ik| {
                 try wb.put(ik, &.{});
                 indexed_count += 1;
@@ -553,14 +653,79 @@ pub const PartitionEngine = struct {
         return indexed_count;
     }
 
+    /// Backfills secondary index entries (`0x02`) in bounded WAL-safe chunks (max 2048 entries
+    /// or 8 MiB per `applyWriteBatch`) over a consistent MVCC snapshot.
+    /// Propagates all errors (`ArrayIndexLimitExceeded`, `TypeMismatch`, `OutOfMemory`, storage
+    /// errors) so callers never promote an incomplete index to `.ready`.
     pub fn backfillIndex(self: *PartitionEngine, def: model.IndexDef) anyerror!usize {
-        var wb = WriteBatch.init(self.allocator);
-        defer wb.deinit();
-        const count = try self.stageBackfillIndex(&wb, def);
-        if (count > 0) {
-            _ = try self.lsm.applyWriteBatch(&wb, self.sync_wal);
+        if (def.kind == .fulltext or def.state == .dropping) return 0;
+
+        const snap = try self.openSnapshot();
+        defer self.releaseSnapshot(snap);
+
+        const end_key = [_]u8{@backingInt(storage_codec.KeyFamily.record) + 1};
+        var cursor_key = try self.allocator.dupe(u8, &.{@backingInt(storage_codec.KeyFamily.record)});
+        defer self.allocator.free(cursor_key);
+
+        var total_indexed: usize = 0;
+        var scratch_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch_arena.deinit();
+
+        while (true) {
+            var wb = WriteBatch.init(self.allocator);
+            defer wb.deinit();
+
+            var chunk_entries: usize = 0;
+            var chunk_bytes: usize = 0;
+            var next_cursor: ?[]u8 = null;
+            errdefer if (next_cursor) |nc| self.allocator.free(nc);
+
+            {
+                var it = try self.lsm.iterator(cursor_key, &end_key, snap.seq);
+                defer it.deinit();
+
+                while (try it.next()) |kv| {
+                    if (chunk_entries >= backfill_chunk_max_entries or chunk_bytes >= backfill_chunk_max_bytes) {
+                        next_cursor = try self.allocator.dupe(u8, kv.key);
+                        break;
+                    }
+
+                    _ = scratch_arena.reset(.retain_capacity);
+                    const scratch = scratch_arena.allocator();
+                    const parsed = try decodeRecordKey(scratch, kv.key);
+                    if (!BoundaryRegistry.matchPatternExact(def.collection_pattern, parsed.path)) continue;
+                    const rec = try storage_codec.decodeRecordValue(scratch, parsed.partition_id, parsed.path, kv.value);
+                    if (rec.deleted) continue;
+
+                    const keys = try index_mod.IndexManager.buildRecordIndexKeys(
+                        scratch,
+                        parsed.partition_id,
+                        parsed.path,
+                        rec.payload,
+                        def,
+                    );
+                    for (keys) |ik| {
+                        try wb.put(ik, &.{});
+                        chunk_entries += 1;
+                        chunk_bytes +|= ik.len + 16;
+                        total_indexed += 1;
+                    }
+                }
+            }
+
+            if (wb.entries.items.len > 0) {
+                _ = try self.lsm.applyWriteBatch(&wb, self.sync_wal);
+            }
+
+            if (next_cursor) |nc| {
+                self.allocator.free(cursor_key);
+                cursor_key = nc;
+            } else {
+                break;
+            }
         }
-        return count;
+
+        return total_indexed;
     }
 
     pub const max_tx_ops: usize = 512;

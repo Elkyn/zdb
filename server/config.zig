@@ -1,5 +1,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const logger = @import("logger.zig");
+
+pub const LogFormat = logger.Format;
 
 pub const ServerMode = enum {
     single_node,
@@ -19,6 +22,54 @@ pub const ServerMode = enum {
             .core => "core",
             .gateway => "gateway",
         };
+    }
+};
+
+pub const ParseDiagnostic = struct {
+    source: enum { flag, env } = .flag,
+    name_buf: [128]u8 = @splat(0),
+    name_len: usize = 0,
+    val_buf: [256]u8 = @splat(0),
+    val_len: usize = 0,
+    detail_buf: [256]u8 = @splat(0),
+    detail_len: usize = 0,
+
+    pub fn set(self: *ParseDiagnostic, source: @TypeOf(self.source), name: []const u8, val: []const u8, detail: []const u8) void {
+        self.source = source;
+        self.name_len = @min(name.len, self.name_buf.len);
+        @memcpy(self.name_buf[0..self.name_len], name[0..self.name_len]);
+        self.val_len = @min(val.len, self.val_buf.len);
+        @memcpy(self.val_buf[0..self.val_len], val[0..self.val_len]);
+        self.detail_len = @min(detail.len, self.detail_buf.len);
+        @memcpy(self.detail_buf[0..self.detail_len], detail[0..self.detail_len]);
+    }
+
+    pub fn nameSlice(self: *const ParseDiagnostic) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+
+    pub fn valueSlice(self: *const ParseDiagnostic) []const u8 {
+        return self.val_buf[0..self.val_len];
+    }
+
+    pub fn detailSlice(self: *const ParseDiagnostic) []const u8 {
+        return self.detail_buf[0..self.detail_len];
+    }
+
+    pub fn formatMessage(self: *const ParseDiagnostic, buf: []u8) []const u8 {
+        const src_label: []const u8 = if (self.source == .env) "env var" else "flag";
+        if (self.val_len > 0) {
+            return std.fmt.bufPrint(
+                buf,
+                "invalid {s} '{s}' (value='{s}'): {s}",
+                .{ src_label, self.nameSlice(), self.valueSlice(), self.detailSlice() },
+            ) catch self.detailSlice();
+        }
+        return std.fmt.bufPrint(
+            buf,
+            "invalid {s} '{s}': {s}",
+            .{ src_label, self.nameSlice(), self.detailSlice() },
+        ) catch self.detailSlice();
     }
 };
 
@@ -46,8 +97,15 @@ pub const ServerConfig = struct {
     core_endpoints: [][]u8,
     message_buckets: u32 = 8,
     raft_groups: u32 = 1,
+    raft_enabled: bool = false,
     backup_interval_sec: u64 = 0,
+    gc_interval_sec: u64 = 0,
+    gc_retention_sec: u64 = 86400,
     allow_anonymous_dev: bool = false,
+    dev_mode: bool = false,
+    unindexed_scan_threshold: u32 = 0,
+    log_format: LogFormat = .json,
+    show_help: bool = false,
     ws_max_pending_bytes: usize = 1048576,
     ws_max_subs_per_conn: usize = 256,
     ws_idle_timeout_sec: u64 = 3600,
@@ -157,12 +215,30 @@ pub const ServerConfig = struct {
         MissingFlagValue,
         InvalidPort,
         InvalidNumber,
+        InvalidLogFormat,
+    };
+
+    const ParseState = struct {
+        explicit_allow_anon: bool = false,
+        explicit_unindexed_threshold: bool = false,
+        explicit_log_format: bool = false,
+        node_id_explicit: bool = false,
+        node_id_from_pod_name: bool = false,
     };
 
     pub fn parseFromProcess(
         allocator: Allocator,
         args: std.process.Args,
         env_map: *const std.process.Environ.Map,
+    ) ParseError!ServerConfig {
+        return parseFromProcessWithDiagnostics(allocator, args, env_map, null);
+    }
+
+    pub fn parseFromProcessWithDiagnostics(
+        allocator: Allocator,
+        args: std.process.Args,
+        env_map: *const std.process.Environ.Map,
+        diag: ?*ParseDiagnostic,
     ) ParseError!ServerConfig {
         var argv_list: std.ArrayList([]const u8) = .empty;
         defer argv_list.deinit(allocator);
@@ -174,7 +250,7 @@ pub const ServerConfig = struct {
             try argv_list.append(allocator, arg);
         }
 
-        return parseSlice(allocator, argv_list.items, env_map);
+        return parseSliceWithDiagnostics(allocator, argv_list.items, env_map, diag);
     }
 
     pub fn parseSlice(
@@ -182,19 +258,75 @@ pub const ServerConfig = struct {
         argv: []const []const u8,
         env_map: ?*const std.process.Environ.Map,
     ) ParseError!ServerConfig {
+        return parseSliceWithDiagnostics(allocator, argv, env_map, null);
+    }
+
+    pub fn parseSliceWithDiagnostics(
+        allocator: Allocator,
+        argv: []const []const u8,
+        env_map: ?*const std.process.Environ.Map,
+        diag: ?*ParseDiagnostic,
+    ) ParseError!ServerConfig {
         var cfg = try initDefault(allocator);
         errdefer cfg.deinit();
 
-        if (env_map) |env| {
-            try applyEnv(&cfg, env);
+        var state = ParseState{};
+
+        // Quick scan for --help / -h before validating env vars so `--help` always works
+        for (argv) |arg| {
+            if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+                cfg.show_help = true;
+                return cfg;
+            }
         }
-        try applyArgs(&cfg, argv);
+
+        if (env_map) |env| {
+            try applyEnv(&cfg, env, &state, diag);
+        }
+        try applyArgs(&cfg, argv, &state, diag);
+
+        // Apply --dev defaults unless explicitly overridden by env or CLI flags
+        if (cfg.dev_mode) {
+            if (!state.explicit_allow_anon) {
+                cfg.allow_anonymous_dev = true;
+            }
+            if (!state.explicit_unindexed_threshold) {
+                cfg.unindexed_scan_threshold = 1000;
+            }
+            if (!state.explicit_log_format) {
+                cfg.log_format = .pretty;
+            }
+        }
+
+        // Normalize K8s StatefulSet pod names (e.g., `zdb-core-0` -> peer ID `"1"` or 1-based ordinal)
+        try resolveStatefulSetNodeId(&cfg, state);
+
         return cfg;
     }
 
-    fn applyEnv(cfg: *ServerConfig, env: *const std.process.Environ.Map) ParseError!void {
+    fn recordDiag(
+        diag: ?*ParseDiagnostic,
+        source: enum { flag, env },
+        name: []const u8,
+        val: []const u8,
+        detail: []const u8,
+    ) void {
+        if (diag) |d| {
+            d.set(if (source == .env) .env else .flag, name, val, detail);
+        }
+    }
+
+    fn applyEnv(
+        cfg: *ServerConfig,
+        env: *const std.process.Environ.Map,
+        state: *ParseState,
+        diag: ?*ParseDiagnostic,
+    ) ParseError!void {
         if (env.get("ZDB_MODE")) |v| {
-            cfg.mode = try ServerMode.fromString(v);
+            cfg.mode = ServerMode.fromString(v) catch {
+                recordDiag(diag, .env, "ZDB_MODE", v, "expected single-node, core, or gateway");
+                return error.InvalidMode;
+            };
         }
         if (env.get("ZDB_DATA_DIR")) |v| {
             try replaceString(cfg.allocator, &cfg.data_dir, v);
@@ -203,7 +335,10 @@ pub const ServerConfig = struct {
             try replaceString(cfg.allocator, &cfg.listen, v);
         }
         if (env.get("PORT")) |port_str| {
-            const port = std.fmt.parseInt(u16, port_str, 10) catch return error.InvalidPort;
+            const port = std.fmt.parseInt(u16, port_str, 10) catch {
+                recordDiag(diag, .env, "PORT", port_str, "expected TCP port integer 0..65535");
+                return error.InvalidPort;
+            };
             const new_listen = try std.fmt.allocPrint(cfg.allocator, "0.0.0.0:{d}", .{port});
             cfg.allocator.free(cfg.listen);
             cfg.listen = new_listen;
@@ -213,6 +348,31 @@ pub const ServerConfig = struct {
         }
         if (env.get("ZDB_RAFT_ADDR")) |v| {
             try replaceString(cfg.allocator, &cfg.raft_listen, v);
+        }
+        if (env.get("ZDB_NODE_ID")) |v| {
+            if (v.len > 0) {
+                try replaceString(cfg.allocator, &cfg.node_id, v);
+                state.node_id_explicit = true;
+            }
+        } else if (env.get("ZDB_RAFT_NODE_ID")) |v| {
+            if (v.len > 0) {
+                try replaceString(cfg.allocator, &cfg.node_id, v);
+                state.node_id_explicit = true;
+            }
+        } else if (env.get("POD_NAME")) |v| {
+            if (v.len > 0) {
+                try replaceString(cfg.allocator, &cfg.node_id, v);
+                state.node_id_from_pod_name = true;
+            }
+        }
+        if (env.get("ZDB_PEERS")) |v| {
+            try replaceList(cfg.allocator, &cfg.peers, v);
+        }
+        if (env.get("ZDB_RAFT_PEERS")) |v| {
+            try replaceList(cfg.allocator, &cfg.peers, v);
+        }
+        if (env.get("ZDB_RAFT_ENABLED")) |v| {
+            cfg.raft_enabled = parseBoolLoose(v);
         }
         if (env.get("ZDB_CORE_ENDPOINTS")) |v| {
             try replaceList(cfg.allocator, &cfg.core_endpoints, v);
@@ -254,34 +414,92 @@ pub const ServerConfig = struct {
             try replaceString(cfg.allocator, &cfg.raft_secret_prev, v);
         }
         if (env.get("ZDB_WS_AUTH_DEADLINE_MS")) |v| {
-            cfg.ws_auth_deadline_ms = std.fmt.parseInt(u32, v, 10) catch return error.InvalidNumber;
+            cfg.ws_auth_deadline_ms = std.fmt.parseInt(u32, v, 10) catch {
+                recordDiag(diag, .env, "ZDB_WS_AUTH_DEADLINE_MS", v, "expected unsigned 32-bit integer");
+                return error.InvalidNumber;
+            };
         }
         if (env.get("ZDB_RAFT_GROUPS")) |v| {
-            const g = std.fmt.parseInt(u32, v, 10) catch return error.InvalidNumber;
+            const g = std.fmt.parseInt(u32, v, 10) catch {
+                recordDiag(diag, .env, "ZDB_RAFT_GROUPS", v, "expected unsigned 32-bit integer");
+                return error.InvalidNumber;
+            };
             cfg.raft_groups = if (g == 0) 1 else g;
         }
         if (env.get("ZDB_BACKUP_INTERVAL_SEC")) |v| {
-            cfg.backup_interval_sec = std.fmt.parseInt(u64, v, 10) catch return error.InvalidNumber;
+            cfg.backup_interval_sec = std.fmt.parseInt(u64, v, 10) catch {
+                recordDiag(diag, .env, "ZDB_BACKUP_INTERVAL_SEC", v, "expected unsigned 64-bit integer");
+                return error.InvalidNumber;
+            };
+        }
+        if (env.get("ZDB_GC_INTERVAL_SEC")) |v| {
+            cfg.gc_interval_sec = std.fmt.parseInt(u64, v, 10) catch {
+                recordDiag(diag, .env, "ZDB_GC_INTERVAL_SEC", v, "expected unsigned 64-bit integer");
+                return error.InvalidNumber;
+            };
+        }
+        if (env.get("ZDB_GC_RETENTION_SEC")) |v| {
+            cfg.gc_retention_sec = std.fmt.parseInt(u64, v, 10) catch {
+                recordDiag(diag, .env, "ZDB_GC_RETENTION_SEC", v, "expected unsigned 64-bit integer");
+                return error.InvalidNumber;
+            };
+        }
+        if (env.get("ZDB_DEV")) |v| {
+            cfg.dev_mode = parseBoolLoose(v);
         }
         if (env.get("ZDB_ALLOW_ANONYMOUS_DEV")) |v| {
-            cfg.allow_anonymous_dev = std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true");
+            cfg.allow_anonymous_dev = parseBoolLoose(v);
+            state.explicit_allow_anon = true;
+        }
+        if (env.get("ZDB_UNINDEXED_SCAN_THRESHOLD")) |v| {
+            cfg.unindexed_scan_threshold = std.fmt.parseInt(u32, v, 10) catch {
+                recordDiag(diag, .env, "ZDB_UNINDEXED_SCAN_THRESHOLD", v, "expected unsigned 32-bit integer");
+                return error.InvalidNumber;
+            };
+            state.explicit_unindexed_threshold = true;
+        }
+        if (env.get("ZDB_LOG_FORMAT")) |v| {
+            cfg.log_format = LogFormat.fromString(v) catch {
+                recordDiag(diag, .env, "ZDB_LOG_FORMAT", v, "expected json or pretty");
+                return error.InvalidLogFormat;
+            };
+            state.explicit_log_format = true;
         }
         if (env.get("ZDB_WS_MAX_PENDING_BYTES")) |v| {
-            cfg.ws_max_pending_bytes = std.fmt.parseInt(usize, v, 10) catch return error.InvalidNumber;
+            cfg.ws_max_pending_bytes = std.fmt.parseInt(usize, v, 10) catch {
+                recordDiag(diag, .env, "ZDB_WS_MAX_PENDING_BYTES", v, "expected unsigned integer");
+                return error.InvalidNumber;
+            };
         }
         if (env.get("ZDB_WS_MAX_SUBS_PER_CONN")) |v| {
-            cfg.ws_max_subs_per_conn = std.fmt.parseInt(usize, v, 10) catch return error.InvalidNumber;
+            cfg.ws_max_subs_per_conn = std.fmt.parseInt(usize, v, 10) catch {
+                recordDiag(diag, .env, "ZDB_WS_MAX_SUBS_PER_CONN", v, "expected unsigned integer");
+                return error.InvalidNumber;
+            };
         }
         if (env.get("ZDB_WS_IDLE_TIMEOUT_SEC")) |v| {
-            cfg.ws_idle_timeout_sec = std.fmt.parseInt(u64, v, 10) catch return error.InvalidNumber;
+            cfg.ws_idle_timeout_sec = std.fmt.parseInt(u64, v, 10) catch {
+                recordDiag(diag, .env, "ZDB_WS_IDLE_TIMEOUT_SEC", v, "expected unsigned 64-bit integer");
+                return error.InvalidNumber;
+            };
         }
     }
 
-    fn applyArgs(cfg: *ServerConfig, argv: []const []const u8) ParseError!void {
+    fn applyArgs(
+        cfg: *ServerConfig,
+        argv: []const []const u8,
+        state: *ParseState,
+        diag: ?*ParseDiagnostic,
+    ) ParseError!void {
         var i: usize = 0;
         while (i < argv.len) : (i += 1) {
             const arg = argv[i];
+            if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+                cfg.show_help = true;
+                return;
+            }
             if (!std.mem.startsWith(u8, arg, "--")) {
+                recordDiag(diag, .flag, arg, "", "unexpected positional argument or malformed flag (expected --flag)");
                 return error.InvalidFlag;
             }
             const body = arg[2..];
@@ -293,22 +511,38 @@ pub const ServerConfig = struct {
             }
 
             if (std.mem.eql(u8, key, "allow-anonymous-dev")) {
-                if (val_opt) |v| {
-                    cfg.allow_anonymous_dev = std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true");
-                } else {
-                    cfg.allow_anonymous_dev = true;
-                }
+                cfg.allow_anonymous_dev = if (val_opt) |v| parseBoolLoose(v) else true;
+                state.explicit_allow_anon = true;
+                continue;
+            }
+            if (std.mem.eql(u8, key, "dev")) {
+                cfg.dev_mode = if (val_opt) |v| parseBoolLoose(v) else true;
+                continue;
+            }
+            if (std.mem.eql(u8, key, "raft-enabled")) {
+                cfg.raft_enabled = if (val_opt) |v| parseBoolLoose(v) else true;
                 continue;
             }
 
+            if (!isKnownValueFlag(key)) {
+                recordDiag(diag, .flag, arg, "", "unknown CLI flag (run --help for supported flags)");
+                return error.InvalidFlag;
+            }
+
             const val = val_opt orelse blk: {
-                if (i + 1 >= argv.len) return error.MissingFlagValue;
+                if (i + 1 >= argv.len) {
+                    recordDiag(diag, .flag, arg, "", "flag requires a value");
+                    return error.MissingFlagValue;
+                }
                 i += 1;
                 break :blk argv[i];
             };
 
             if (std.mem.eql(u8, key, "mode")) {
-                cfg.mode = try ServerMode.fromString(val);
+                cfg.mode = ServerMode.fromString(val) catch {
+                    recordDiag(diag, .flag, "--mode", val, "expected single-node, core, or gateway");
+                    return error.InvalidMode;
+                };
             } else if (std.mem.eql(u8, key, "data-dir")) {
                 try replaceString(cfg.allocator, &cfg.data_dir, val);
             } else if (std.mem.eql(u8, key, "listen")) {
@@ -342,32 +576,159 @@ pub const ServerConfig = struct {
             } else if (std.mem.eql(u8, key, "raft-secret-prev")) {
                 try replaceString(cfg.allocator, &cfg.raft_secret_prev, val);
             } else if (std.mem.eql(u8, key, "ws-auth-deadline-ms")) {
-                cfg.ws_auth_deadline_ms = std.fmt.parseInt(u32, val, 10) catch return error.InvalidNumber;
+                cfg.ws_auth_deadline_ms = std.fmt.parseInt(u32, val, 10) catch {
+                    recordDiag(diag, .flag, "--ws-auth-deadline-ms", val, "expected unsigned 32-bit integer");
+                    return error.InvalidNumber;
+                };
             } else if (std.mem.eql(u8, key, "raft-groups")) {
-                const g = std.fmt.parseInt(u32, val, 10) catch return error.InvalidNumber;
+                const g = std.fmt.parseInt(u32, val, 10) catch {
+                    recordDiag(diag, .flag, "--raft-groups", val, "expected unsigned 32-bit integer");
+                    return error.InvalidNumber;
+                };
                 cfg.raft_groups = if (g == 0) 1 else g;
             } else if (std.mem.eql(u8, key, "backup-interval-sec")) {
-                cfg.backup_interval_sec = std.fmt.parseInt(u64, val, 10) catch return error.InvalidNumber;
+                cfg.backup_interval_sec = std.fmt.parseInt(u64, val, 10) catch {
+                    recordDiag(diag, .flag, "--backup-interval-sec", val, "expected unsigned 64-bit integer");
+                    return error.InvalidNumber;
+                };
+            } else if (std.mem.eql(u8, key, "gc-interval-sec")) {
+                cfg.gc_interval_sec = std.fmt.parseInt(u64, val, 10) catch {
+                    recordDiag(diag, .flag, "--gc-interval-sec", val, "expected unsigned 64-bit integer");
+                    return error.InvalidNumber;
+                };
+            } else if (std.mem.eql(u8, key, "gc-retention-sec")) {
+                cfg.gc_retention_sec = std.fmt.parseInt(u64, val, 10) catch {
+                    recordDiag(diag, .flag, "--gc-retention-sec", val, "expected unsigned 64-bit integer");
+                    return error.InvalidNumber;
+                };
+            } else if (std.mem.eql(u8, key, "unindexed-scan-threshold")) {
+                cfg.unindexed_scan_threshold = std.fmt.parseInt(u32, val, 10) catch {
+                    recordDiag(diag, .flag, "--unindexed-scan-threshold", val, "expected unsigned 32-bit integer");
+                    return error.InvalidNumber;
+                };
+                state.explicit_unindexed_threshold = true;
+            } else if (std.mem.eql(u8, key, "log-format")) {
+                cfg.log_format = LogFormat.fromString(val) catch {
+                    recordDiag(diag, .flag, "--log-format", val, "expected json or pretty");
+                    return error.InvalidLogFormat;
+                };
+                state.explicit_log_format = true;
             } else if (std.mem.eql(u8, key, "node-id")) {
                 try replaceString(cfg.allocator, &cfg.node_id, val);
-            } else if (std.mem.eql(u8, key, "peers")) {
+                state.node_id_explicit = true;
+            } else if (std.mem.eql(u8, key, "peers") or std.mem.eql(u8, key, "raft-peers")) {
                 try replaceList(cfg.allocator, &cfg.peers, val);
             } else if (std.mem.eql(u8, key, "core-endpoints")) {
                 try replaceList(cfg.allocator, &cfg.core_endpoints, val);
             } else if (std.mem.eql(u8, key, "message-buckets")) {
-                cfg.message_buckets = std.fmt.parseInt(u32, val, 10) catch return error.InvalidNumber;
+                cfg.message_buckets = std.fmt.parseInt(u32, val, 10) catch {
+                    recordDiag(diag, .flag, "--message-buckets", val, "expected unsigned 32-bit integer");
+                    return error.InvalidNumber;
+                };
             } else if (std.mem.eql(u8, key, "ws-max-pending-bytes")) {
-                cfg.ws_max_pending_bytes = std.fmt.parseInt(usize, val, 10) catch return error.InvalidNumber;
+                cfg.ws_max_pending_bytes = std.fmt.parseInt(usize, val, 10) catch {
+                    recordDiag(diag, .flag, "--ws-max-pending-bytes", val, "expected unsigned integer");
+                    return error.InvalidNumber;
+                };
             } else if (std.mem.eql(u8, key, "ws-max-subs-per-conn")) {
-                cfg.ws_max_subs_per_conn = std.fmt.parseInt(usize, val, 10) catch return error.InvalidNumber;
+                cfg.ws_max_subs_per_conn = std.fmt.parseInt(usize, val, 10) catch {
+                    recordDiag(diag, .flag, "--ws-max-subs-per-conn", val, "expected unsigned integer");
+                    return error.InvalidNumber;
+                };
             } else if (std.mem.eql(u8, key, "ws-idle-timeout-sec")) {
-                cfg.ws_idle_timeout_sec = std.fmt.parseInt(u64, val, 10) catch return error.InvalidNumber;
+                cfg.ws_idle_timeout_sec = std.fmt.parseInt(u64, val, 10) catch {
+                    recordDiag(diag, .flag, "--ws-idle-timeout-sec", val, "expected unsigned 64-bit integer");
+                    return error.InvalidNumber;
+                };
             } else {
+                recordDiag(diag, .flag, arg, "", "unknown CLI flag (run --help for supported flags)");
                 return error.InvalidFlag;
             }
         }
     }
 };
+
+/// Resolves Kubernetes StatefulSet pod names (e.g., `zdb-core-0`, `zdb-core-1`, `zdb-core-2`)
+/// into collision-free 1-based Raft node IDs matching `ZDB_RAFT_PEERS` (e.g., `1=zdb-core-0....`).
+fn resolveStatefulSetNodeId(cfg: *ServerConfig, state: ServerConfig.ParseState) Allocator.Error!void {
+    if (cfg.peers.len > 0) {
+        for (cfg.peers) |peer| {
+            const sep = std.mem.findScalar(u8, peer, '=') orelse std.mem.findScalar(u8, peer, '@') orelse continue;
+            const peer_id = peer[0..sep];
+            const ep = peer[sep + 1 ..];
+            if (peer_id.len == 0 or ep.len == 0) continue;
+            // Extract hostname portion (before :port)
+            const host = if (std.mem.findScalarLast(u8, ep, ':')) |c| ep[0..c] else ep;
+            const exact_host = std.mem.eql(u8, host, cfg.node_id);
+            const fqdn_prefix = host.len > cfg.node_id.len and
+                std.mem.startsWith(u8, host, cfg.node_id) and
+                host[cfg.node_id.len] == '.';
+            if ((exact_host or fqdn_prefix) and !std.mem.eql(u8, peer_id, cfg.node_id)) {
+                try replaceString(cfg.allocator, &cfg.node_id, peer_id);
+                return;
+            }
+        }
+    }
+
+    // Fallback when POD_NAME was used without peers list: convert 0-based StatefulSet ordinal `-k` -> `k+1`
+    if (state.node_id_from_pod_name and !state.node_id_explicit) {
+        if (std.mem.findScalarLast(u8, cfg.node_id, '-')) |dash| {
+            const suffix = cfg.node_id[dash + 1 ..];
+            if (suffix.len > 0) {
+                if (std.fmt.parseInt(u32, suffix, 10)) |ordinal| {
+                    const one_based = try std.fmt.allocPrint(cfg.allocator, "{d}", .{ordinal + 1});
+                    cfg.allocator.free(cfg.node_id);
+                    cfg.node_id = one_based;
+                } else |_| {}
+            }
+        }
+    }
+}
+
+fn isKnownValueFlag(key: []const u8) bool {
+    const known = [_][]const u8{
+        "mode",
+        "data-dir",
+        "listen",
+        "core-rpc-listen",
+        "raft-listen",
+        "archive-endpoint",
+        "archive-bucket",
+        "jwks-url",
+        "jwt-issuer",
+        "jwt-audience",
+        "jwt-hs256-secret",
+        "cluster-secret",
+        "cluster-secret-prev",
+        "gateway-secret",
+        "gateway-secret-prev",
+        "raft-secret",
+        "raft-secret-prev",
+        "ws-auth-deadline-ms",
+        "raft-groups",
+        "backup-interval-sec",
+        "gc-interval-sec",
+        "gc-retention-sec",
+        "unindexed-scan-threshold",
+        "log-format",
+        "node-id",
+        "peers",
+        "raft-peers",
+        "core-endpoints",
+        "message-buckets",
+        "ws-max-pending-bytes",
+        "ws-max-subs-per-conn",
+        "ws-idle-timeout-sec",
+    };
+    for (known) |k| {
+        if (std.mem.eql(u8, key, k)) return true;
+    }
+    return false;
+}
+
+fn parseBoolLoose(v: []const u8) bool {
+    return std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "yes");
+}
 
 fn extractHost(listen: []const u8) []const u8 {
     if (std.mem.startsWith(u8, listen, "[")) {
@@ -409,4 +770,88 @@ fn replaceList(allocator: Allocator, slot: *[][]u8, csv: []const u8) Allocator.E
 fn freeStringList(allocator: Allocator, items: [][]u8) void {
     for (items) |s| allocator.free(s);
     allocator.free(items);
+}
+
+// --- Unit Tests ---
+
+test "ServerConfig parses cluster/Raft env vars, K8s StatefulSet node IDs, GC, and --dev defaults" {
+    const testing = std.testing;
+
+    // 1. K8s StatefulSet pod name resolution against ZDB_RAFT_PEERS
+    {
+        var env = std.process.Environ.Map.init(testing.allocator);
+        defer env.deinit();
+        try env.put("ZDB_MODE", "core");
+        try env.put("POD_NAME", "zdb-core-0");
+        try env.put("ZDB_NODE_ID", "zdb-core-0");
+        try env.put("ZDB_RAFT_ENABLED", "true");
+        try env.put(
+            "ZDB_RAFT_PEERS",
+            "1=zdb-core-0.zdb-core-headless.zdb.svc.cluster.local:9100,2=zdb-core-1.zdb-core-headless.zdb.svc.cluster.local:9100,3=zdb-core-2.zdb-core-headless.zdb.svc.cluster.local:9100",
+        );
+        try env.put("ZDB_GC_INTERVAL_SEC", "60");
+        try env.put("ZDB_GC_RETENTION_SEC", "43200");
+
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{}, &env);
+        defer cfg.deinit();
+
+        try testing.expectEqual(ServerMode.core, cfg.mode);
+        try testing.expect(cfg.raft_enabled);
+        try testing.expectEqualStrings("1", cfg.node_id);
+        try testing.expectEqual(@as(usize, 3), cfg.peers.len);
+        try testing.expectEqual(@as(u64, 60), cfg.gc_interval_sec);
+        try testing.expectEqual(@as(u64, 43200), cfg.gc_retention_sec);
+        try testing.expectEqual(LogFormat.json, cfg.log_format);
+    }
+
+    // 2. --dev defaults and explicit override precedence
+    {
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{"--dev"}, null);
+        defer cfg.deinit();
+        try testing.expect(cfg.dev_mode);
+        try testing.expect(cfg.allow_anonymous_dev);
+        try testing.expectEqual(@as(u32, 1000), cfg.unindexed_scan_threshold);
+        try testing.expectEqual(LogFormat.pretty, cfg.log_format);
+    }
+    {
+        var cfg = try ServerConfig.parseSlice(
+            testing.allocator,
+            &.{ "--dev", "--unindexed-scan-threshold=250", "--log-format=json", "--allow-anonymous-dev=false" },
+            null,
+        );
+        defer cfg.deinit();
+        try testing.expect(cfg.dev_mode);
+        try testing.expect(!cfg.allow_anonymous_dev);
+        try testing.expectEqual(@as(u32, 250), cfg.unindexed_scan_threshold);
+        try testing.expectEqual(LogFormat.json, cfg.log_format);
+    }
+
+    // 3. --help / -h sets show_help without error
+    {
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{"--help"}, null);
+        defer cfg.deinit();
+        try testing.expect(cfg.show_help);
+    }
+
+    // 4. Diagnostics name exact offending flag/env var
+    {
+        var diag = ParseDiagnostic{};
+        try testing.expectError(
+            error.InvalidFlag,
+            ServerConfig.parseSliceWithDiagnostics(testing.allocator, &.{"--bogus-option"}, null, &diag),
+        );
+        try testing.expectEqualStrings("--bogus-option", diag.nameSlice());
+    }
+    {
+        var env = std.process.Environ.Map.init(testing.allocator);
+        defer env.deinit();
+        try env.put("ZDB_GC_INTERVAL_SEC", "not-a-number");
+        var diag = ParseDiagnostic{};
+        try testing.expectError(
+            error.InvalidNumber,
+            ServerConfig.parseSliceWithDiagnostics(testing.allocator, &.{}, &env, &diag),
+        );
+        try testing.expectEqualStrings("ZDB_GC_INTERVAL_SEC", diag.nameSlice());
+        try testing.expectEqualStrings("not-a-number", diag.valueSlice());
+    }
 }

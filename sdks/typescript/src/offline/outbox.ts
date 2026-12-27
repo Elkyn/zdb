@@ -51,10 +51,16 @@ export interface OutboxEnqueueInput {
   createdAtMs?: number;
 }
 
+export type OutboxConflictOutcome =
+  | { action: "resolved"; receipt: MutationReceipt; resolvedEntry?: OutboxEntry }
+  | { action: "discarded" }
+  | { action: "reject" };
+
 export interface OutboxDrainCallbacks {
   sendMutation(env: MutationEnvelope): Promise<MutationReceipt>;
   onAck?(entry: OutboxEntry, receipt: MutationReceipt): Promise<void> | void;
   onReject?(entry: OutboxEntry, code: ErrorCode, message: string): Promise<void> | void;
+  onConflict?(entry: OutboxEntry, code: ErrorCode, message: string): Promise<OutboxConflictOutcome>;
   expectedGeneration?: number;
   isStale?: () => boolean;
 }
@@ -62,6 +68,7 @@ export interface OutboxDrainCallbacks {
 export interface OutboxDrainReport {
   acked: Array<{ entry: OutboxEntry; receipt: MutationReceipt }>;
   rejected: Array<{ entry: OutboxEntry; code: ErrorCode; message: string }>;
+  discarded?: OutboxEntry[];
   remainingCount: number;
   haltedOnTransientError: boolean;
   abortedOnIdentityChange?: boolean;
@@ -91,6 +98,15 @@ const PERMANENT_ERROR_CODES = new Set<ErrorCode>([
 
 export function isPermanentRejectionCode(code: ErrorCode): boolean {
   return PERMANENT_ERROR_CODES.has(code);
+}
+
+export function isConflictErrorCode(code: ErrorCode): boolean {
+  return (
+    code === ErrorCode.CAS_CONFLICT ||
+    code === ErrorCode.GENERATION_MISMATCH ||
+    code === ErrorCode.TX_CONFLICT ||
+    code === ErrorCode.RECORD_DELETED
+  );
 }
 
 export function toMutationEnvelope(entry: OutboxEntry): MutationEnvelope {
@@ -271,6 +287,18 @@ export class PersistentOutbox {
     return this.cloneEntry(entry);
   }
 
+  async discardPending(mutationId: string, expectedGeneration?: number): Promise<OutboxEntry | undefined> {
+    const gen = expectedGeneration ?? this.generation;
+    this.assertGeneration(gen);
+    const entry = this.entriesMap.get(mutationId);
+    if (!entry) return undefined;
+    const cloned = this.cloneEntry(entry);
+    this.entriesMap.delete(mutationId);
+    await this.storage.delete("outbox", mutationId);
+    this.assertGeneration(gen);
+    return cloned;
+  }
+
   async discardRejected(mutationId: string, expectedGeneration?: number): Promise<void> {
     const gen = expectedGeneration ?? this.generation;
     this.assertGeneration(gen);
@@ -339,8 +367,58 @@ export class PersistentOutbox {
     const queue = this.getPending();
     const acked: OutboxDrainReport["acked"] = [];
     const rejected: OutboxDrainReport["rejected"] = [];
+    const discarded: OutboxEntry[] = [];
     let haltedOnTransientError = false;
     let abortedOnIdentityChange = false;
+
+    const handlePermanentError = async (
+      live: OutboxEntry,
+      code: ErrorCode,
+      message: string,
+    ): Promise<boolean> => {
+      if (isConflictErrorCode(code) && callbacks.onConflict) {
+        const outcome = await callbacks.onConflict(this.cloneEntry(live), code, message);
+        if (isStale()) {
+          abortedOnIdentityChange = true;
+          return true;
+        }
+        if (outcome.action === "resolved") {
+          const ackedEntry =
+            outcome.resolvedEntry ??
+            (await this.acknowledge(live.mutationId, drainGen)) ??
+            this.cloneEntry(live);
+          if (outcome.resolvedEntry) {
+            await this.acknowledge(live.mutationId, drainGen);
+          }
+          if (isStale()) {
+            abortedOnIdentityChange = true;
+            return true;
+          }
+          acked.push({ entry: ackedEntry, receipt: outcome.receipt });
+          await callbacks.onAck?.(ackedEntry, outcome.receipt);
+          return false;
+        }
+        if (outcome.action === "discarded") {
+          const disc = (await this.discardPending(live.mutationId, drainGen)) ?? this.cloneEntry(live);
+          if (isStale()) {
+            abortedOnIdentityChange = true;
+            return true;
+          }
+          discarded.push(disc);
+          return false;
+        }
+      }
+
+      const rejEntry =
+        (await this.reject(live.mutationId, code, message, drainGen)) ?? this.cloneEntry(live);
+      if (isStale()) {
+        abortedOnIdentityChange = true;
+        return true;
+      }
+      rejected.push({ entry: rejEntry, code, message });
+      await callbacks.onReject?.(rejEntry, code, message);
+      return false;
+    };
 
     for (const item of queue) {
       if (isStale()) {
@@ -370,14 +448,8 @@ export class PersistentOutbox {
         }
         if (receipt.status !== ErrorCode.OK && isPermanentRejectionCode(receipt.status)) {
           const msg = `Server rejected mutation ${live.mutationId} with code ${receipt.status}`;
-          const rejEntry =
-            (await this.reject(live.mutationId, receipt.status, msg, drainGen)) ?? this.cloneEntry(live);
-          if (isStale()) {
-            abortedOnIdentityChange = true;
-            break;
-          }
-          rejected.push({ entry: rejEntry, code: receipt.status, message: msg });
-          await callbacks.onReject?.(rejEntry, receipt.status, msg);
+          const stop = await handlePermanentError(live, receipt.status, msg);
+          if (stop) break;
           continue;
         }
 
@@ -395,15 +467,8 @@ export class PersistentOutbox {
           break;
         }
         if (err instanceof ZdbError && isPermanentRejectionCode(err.code)) {
-          const rejEntry =
-            (await this.reject(live.mutationId, err.code, err.message, drainGen)) ??
-            this.cloneEntry(live);
-          if (isStale()) {
-            abortedOnIdentityChange = true;
-            break;
-          }
-          rejected.push({ entry: rejEntry, code: err.code, message: err.message });
-          await callbacks.onReject?.(rejEntry, err.code, err.message);
+          const stop = await handlePermanentError(live, err.code, err.message);
+          if (stop) break;
           continue;
         }
 
@@ -421,6 +486,7 @@ export class PersistentOutbox {
     return {
       acked,
       rejected,
+      discarded,
       remainingCount: this.pendingCount(),
       haltedOnTransientError,
       abortedOnIdentityChange,

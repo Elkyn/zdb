@@ -1,0 +1,807 @@
+package dev.zdb
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.serializer
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.WebSocket
+import java.nio.ByteBuffer
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionStage
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.math.min
+import kotlin.math.pow
+
+enum class ConnectionState {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    RECONNECTING,
+    CLOSED
+}
+
+data class ReconnectPolicy(
+    val enabled: Boolean = true,
+    val initialDelayMs: Long = 100L,
+    val maxDelayMs: Long = 30_000L,
+    val backoffMultiplier: Double = 2.0,
+    val maxAttempts: Int? = null
+) {
+    fun delayMsForAttempt(attempt: Int): Long {
+        val exp = (attempt - 1).coerceAtLeast(0)
+        val scaled = initialDelayMs.toDouble() * backoffMultiplier.pow(exp.toDouble())
+        return min(maxDelayMs.toDouble(), scaled.coerceAtLeast(0.0)).toLong()
+    }
+}
+
+interface ZdbWebSocketListener {
+    fun onBinaryMessage(data: ByteArray)
+    fun onClosed(statusCode: Int, reason: String)
+    fun onError(error: Throwable)
+}
+
+interface ZdbWebSocketConnection {
+    fun sendBinary(data: ByteArray): CompletableFuture<Void>
+    fun close(statusCode: Int = 1000, reason: String = ""): CompletableFuture<Void>
+}
+
+interface ZdbWebSocketTransport {
+    fun connect(url: URI, listener: ZdbWebSocketListener): CompletableFuture<ZdbWebSocketConnection>
+}
+
+/**
+ * Zero-dependency JDK 11+ WebSocket transport backed by `java.net.http.HttpClient`.
+ */
+class JdkWebSocketTransport(
+    private val httpClient: HttpClient = HttpClient.newHttpClient()
+) : ZdbWebSocketTransport {
+    override fun connect(url: URI, listener: ZdbWebSocketListener): CompletableFuture<ZdbWebSocketConnection> {
+        val wsListener = object : WebSocket.Listener {
+            private val frameBuffer = ByteArrayOutputStream()
+
+            override fun onOpen(webSocket: WebSocket) {
+                webSocket.request(1)
+            }
+
+            override fun onBinary(webSocket: WebSocket, data: ByteBuffer, last: Boolean): CompletionStage<*>? {
+                val bytes = ByteArray(data.remaining())
+                data.get(bytes)
+                synchronized(frameBuffer) {
+                    frameBuffer.write(bytes)
+                    if (last) {
+                        val complete = frameBuffer.toByteArray()
+                        frameBuffer.reset()
+                        listener.onBinaryMessage(complete)
+                    }
+                }
+                webSocket.request(1)
+                return null
+            }
+
+            override fun onClose(webSocket: WebSocket, statusCode: Int, reason: String?): CompletionStage<*>? {
+                listener.onClosed(statusCode, reason ?: "")
+                return null
+            }
+
+            override fun onError(webSocket: WebSocket, error: Throwable) {
+                listener.onError(error)
+            }
+        }
+
+        return httpClient.newWebSocketBuilder()
+            .buildAsync(url, wsListener)
+            .thenApply { ws ->
+                object : ZdbWebSocketConnection {
+                    override fun sendBinary(data: ByteArray): CompletableFuture<Void> =
+                        ws.sendBinary(ByteBuffer.wrap(data), true).thenAccept { }
+
+                    override fun close(statusCode: Int, reason: String): CompletableFuture<Void> =
+                        ws.sendClose(statusCode, reason).thenAccept { }
+                }
+            }
+    }
+}
+
+private data class WireResponse(val msgType: MsgType, val payload: ByteArray)
+
+private class ActiveFlowSubscription(
+    val localId: String,
+    val path: String,
+    val kind: SubscriptionKind,
+    val filters: List<QueryFilter>,
+    @Volatile var serverSubscriptionId: Long? = null,
+    @Volatile var cursor: Cursor? = null,
+    val emitEvent: (ChangeEvent) -> Unit,
+    val failStream: (Throwable) -> Unit
+)
+
+/**
+ * Remote WebSocket ZDB client using ZDB v1 binary framing with auto-reconnect,
+ * `StateFlow<ConnectionState>`, `Flow<ChangeEvent>` real-time subscriptions,
+ * and `ZdbTransport` / `ZdbDocumentOperations` conformance.
+ */
+class ZdbRemoteClient(
+    private val wsTransport: ZdbWebSocketTransport = JdkWebSocketTransport(),
+    override val defaultClientId: String = "kotlin-remote-${UUID.randomUUID().toString().take(8)}",
+    val reconnectPolicy: ReconnectPolicy = ReconnectPolicy(),
+    val requestTimeoutMs: Long = 15_000L
+) : ZdbTransport, ZdbDocumentOperations, Closeable {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val closed = AtomicBoolean(false)
+    private val reqSeq = AtomicLong(1L)
+    private val mutSeq = AtomicLong(1L)
+
+    private val currentUrl = AtomicReference<URI?>(null)
+    private val currentToken = AtomicReference<String?>(null)
+    private val activeConn = AtomicReference<ZdbWebSocketConnection?>(null)
+    private val reconnectJob = AtomicReference<Job?>(null)
+
+    private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
+    val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
+
+    private val pending = ConcurrentHashMap<Long, CompletableFuture<WireResponse>>()
+    private val subsByLocalId = ConcurrentHashMap<String, ActiveFlowSubscription>()
+    private val subsByServerId = ConcurrentHashMap<Long, ActiveFlowSubscription>()
+
+    override fun nextMutationId(): String = "$defaultClientId-${mutSeq.getAndIncrement()}"
+
+    private fun nextRequestId(): Long {
+        while (true) {
+            val cur = reqSeq.get()
+            val next = if (cur >= 0xFFFFFFFFL) 1L else cur + 1L
+            if (reqSeq.compareAndSet(cur, next)) return cur
+        }
+    }
+
+    // --- Lifecycle: Connect / Close / Auto-Reconnect ---
+
+    suspend fun connect(url: String, token: String? = null) {
+        connect(URI.create(url), token)
+    }
+
+    suspend fun connect(url: URI, token: String? = null) {
+        closed.set(false)
+        currentUrl.set(url)
+        if (token != null) {
+            currentToken.set(token)
+        }
+        reconnectJob.getAndSet(null)?.cancel()
+
+        _connectionState.value = ConnectionState.CONNECTING
+        try {
+            openSocket(url)
+            val tok = currentToken.get()
+            if (tok != null) {
+                authenticateAsync(tok)
+            }
+            _connectionState.value = ConnectionState.CONNECTED
+        } catch (t: Throwable) {
+            tearDownConnection(t)
+            if (!closed.get()) {
+                _connectionState.value = ConnectionState.DISCONNECTED
+            }
+            throw t
+        }
+    }
+
+    private suspend fun openSocket(url: URI) {
+        val connHolder = AtomicReference<ZdbWebSocketConnection?>(null)
+        val listener = object : ZdbWebSocketListener {
+            override fun onBinaryMessage(data: ByteArray) {
+                handleIncomingFrame(data)
+            }
+
+            override fun onClosed(statusCode: Int, reason: String) {
+                handleDisconnect(connHolder.get(), ZdbException(ZdbStatus.INTERNAL_ERROR, "WebSocket closed ($statusCode): $reason"))
+            }
+
+            override fun onError(error: Throwable) {
+                handleDisconnect(connHolder.get(), error)
+            }
+        }
+        val conn = wsTransport.connect(url, listener).awaitFuture()
+        connHolder.set(conn)
+        val prev = activeConn.getAndSet(conn)
+        prev?.close(1000, "replaced")
+    }
+
+    private fun tearDownConnection(error: Throwable) {
+        val conn = activeConn.getAndSet(null)
+        conn?.close(1001, "teardown")
+        failAllPending(error)
+    }
+
+    private fun failAllPending(error: Throwable) {
+        val keys = pending.keys.toList()
+        for (k in keys) {
+            pending.remove(k)?.completeExceptionally(error)
+        }
+    }
+
+    private fun handleDisconnect(conn: ZdbWebSocketConnection?, error: Throwable) {
+        if (closed.get()) return
+        if (conn != null && !activeConn.compareAndSet(conn, null)) {
+            return
+        }
+        failAllPending(error)
+        scheduleReconnectIfEnabled()
+    }
+
+    private fun scheduleReconnectIfEnabled() {
+        val url = currentUrl.get()
+        if (closed.get() || !reconnectPolicy.enabled || url == null) {
+            if (!closed.get()) {
+                _connectionState.value = ConnectionState.DISCONNECTED
+            }
+            return
+        }
+
+        val existing = reconnectJob.get()
+        if (existing != null && existing.isActive) return
+
+        val job = scope.launch {
+            var attempt = 0
+            while (!closed.get()) {
+                attempt += 1
+                val maxAttempts = reconnectPolicy.maxAttempts
+                if (maxAttempts != null && attempt > maxAttempts) {
+                    reconnectJob.set(null)
+                    if (!closed.get()) {
+                        _connectionState.value = ConnectionState.DISCONNECTED
+                    }
+                    return@launch
+                }
+
+                _connectionState.value = ConnectionState.RECONNECTING
+                val delayMs = reconnectPolicy.delayMsForAttempt(attempt)
+                if (delayMs > 0L) {
+                    delay(delayMs)
+                }
+                if (closed.get()) return@launch
+
+                try {
+                    openSocket(url)
+                    val tok = currentToken.get()
+                    if (tok != null) {
+                        authenticateAsync(tok)
+                    }
+                    reconnectJob.set(null)
+                    _connectionState.value = ConnectionState.CONNECTED
+                    resubscribeActiveFlows()
+                    return@launch
+                } catch (t: Throwable) {
+                    tearDownConnection(t)
+                }
+            }
+        }
+        if (!reconnectJob.compareAndSet(existing, job)) {
+            job.cancel()
+        }
+    }
+
+    private suspend fun resubscribeActiveFlows() {
+        subsByServerId.clear()
+        for (sub in subsByLocalId.values.toList()) {
+            try {
+                val ack = subscribe(sub.path, sub.kind, sub.cursor)
+                if (subsByLocalId.containsKey(sub.localId)) {
+                    sub.serverSubscriptionId = ack.subscriptionId
+                    sub.cursor = ack.cursor
+                    subsByServerId[ack.subscriptionId] = sub
+                    emitMatchingEvents(ack.deltas, sub)
+                }
+            } catch (ex: ZdbException) {
+                if (ex.status == ZdbStatus.CURSOR_EXPIRED || ex.status == ZdbStatus.FORCE_RESYNC) {
+                    runCatching {
+                        val ack = subscribe(sub.path, sub.kind, null)
+                        if (subsByLocalId.containsKey(sub.localId)) {
+                            sub.serverSubscriptionId = ack.subscriptionId
+                            sub.cursor = ack.cursor
+                            subsByServerId[ack.subscriptionId] = sub
+                            emitMatchingEvents(ack.deltas, sub)
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                // Will be retried on next reconnect if socket dropped again
+            }
+        }
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        reconnectJob.getAndSet(null)?.cancel()
+        val conn = activeConn.getAndSet(null)
+        conn?.close(1000, "client closed")
+        val err = ZdbException(ZdbStatus.INTERNAL_ERROR, "ZdbRemoteClient closed")
+        failAllPending(err)
+        val activeSubs = subsByLocalId.values.toList()
+        subsByServerId.clear()
+        subsByLocalId.clear()
+        for (sub in activeSubs) {
+            sub.failStream(err)
+        }
+        _connectionState.value = ConnectionState.CLOSED
+        scope.cancel()
+    }
+
+    // --- Frame Multiplexing ---
+
+    private fun handleIncomingFrame(bytes: ByteArray) {
+        val decoded = try {
+            ZdbWireCodec.decodeFrame(bytes)
+        } catch (t: Throwable) {
+            failAllPending(t)
+            return
+        }
+        val hdr = decoded.header
+        val payload = decoded.payload
+
+        if (hdr.msgType == MsgType.SUBSCRIBE_DELTA) {
+            val delta = runCatching { ZdbWireCodec.decodeSubscribeDelta(payload) }.getOrNull() ?: return
+            val sub = subsByServerId[delta.subscriptionId] ?: return
+            val last = delta.deltas.lastOrNull()
+            if (last != null) {
+                val cur = sub.cursor
+                if (cur != null) {
+                    sub.cursor = cur.copy(
+                        databaseEpoch = delta.databaseEpoch,
+                        revision = maxOf(cur.revision, last.revision),
+                        securityVersion = delta.securityVersion
+                    )
+                }
+            }
+            emitMatchingEvents(delta.deltas, sub)
+            return
+        }
+
+        if (hdr.msgType == MsgType.SUBSCRIBE_RESYNC) {
+            val pendingFuture = pending.remove(hdr.requestId)
+            val resync = runCatching { ZdbWireCodec.decodeSubscribeResync(payload) }.getOrNull()
+            if (pendingFuture != null) {
+                val ex = if (resync != null) {
+                    ZdbException(resync.code, resync.message)
+                } else {
+                    ZdbException(ZdbStatus.FORCE_RESYNC, "Subscription resync required")
+                }
+                pendingFuture.completeExceptionally(ex)
+                return
+            }
+            if (resync != null) {
+                val sub = subsByServerId.remove(resync.subscriptionId)
+                if (sub != null) {
+                    sub.serverSubscriptionId = null
+                    sub.cursor = null
+                    scope.launch {
+                        try {
+                            val ack = subscribe(sub.path, sub.kind, null)
+                            if (subsByLocalId.containsKey(sub.localId)) {
+                                sub.serverSubscriptionId = ack.subscriptionId
+                                sub.cursor = ack.cursor
+                                subsByServerId[ack.subscriptionId] = sub
+                                emitMatchingEvents(ack.deltas, sub)
+                            }
+                        } catch (_: Throwable) {
+                            subsByLocalId.remove(sub.localId)
+                            sub.failStream(ZdbException(resync.code, resync.message))
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        val fut = pending.remove(hdr.requestId) ?: return
+        if (hdr.msgType == MsgType.ERROR_RESP) {
+            val ex = runCatching { ZdbWireCodec.decodeErrorResp(payload) }
+                .getOrElse { ZdbException(ZdbStatus.INTERNAL_ERROR, "Malformed ERROR_RESP frame") }
+            fut.completeExceptionally(ex)
+        } else {
+            fut.complete(WireResponse(hdr.msgType, payload))
+        }
+    }
+
+    private suspend fun sendRequest(requestId: Long, frame: ByteArray, expectedType: MsgType): ByteArray {
+        val conn = activeConn.get()
+            ?: throw ZdbException(ZdbStatus.INTERNAL_ERROR, "ZdbRemoteClient is not connected")
+
+        val fut = CompletableFuture<WireResponse>()
+        if (requestTimeoutMs > 0L) {
+            fut.orTimeout(requestTimeoutMs, TimeUnit.MILLISECONDS)
+        }
+        pending[requestId] = fut
+        try {
+            conn.sendBinary(frame).awaitFuture()
+            val resp = fut.awaitFuture()
+            if (resp.msgType != expectedType) {
+                throw ZdbException(
+                    ZdbStatus.INTERNAL_ERROR,
+                    "Unexpected response msgType ${resp.msgType}, expected $expectedType"
+                )
+            }
+            return resp.payload
+        } catch (t: Throwable) {
+            pending.remove(requestId)
+            throw t
+        }
+    }
+
+    // --- High-Level Suspend APIs ---
+
+    suspend fun authenticateAsync(token: String): AuthResp {
+        currentToken.set(token)
+        val reqId = nextRequestId()
+        val frame = ZdbWireCodec.encodeAuthReq(reqId, token)
+        val payload = sendRequest(reqId, frame, MsgType.AUTH_RESP)
+        return ZdbWireCodec.decodeAuthResp(payload)
+    }
+
+    suspend fun get(path: String, includeRefs: List<String> = emptyList()): ZdbValue {
+        val resp = query(QueryRequest(path = path, includeRefs = includeRefs, exactGet = true))
+        return resp.items.firstOrNull()?.payload ?: ZdbValue.Absent
+    }
+
+    suspend fun <T> get(
+        path: String,
+        serializer: KSerializer<T>,
+        json: Json = ZdbValueConverter.defaultJson
+    ): T? {
+        val raw = get(path)
+        if (raw is ZdbValue.Absent || raw is ZdbValue.Null) return null
+        return ZdbValueConverter.decodeFromZdbValue(raw, serializer, json)
+    }
+
+    suspend fun set(
+        path: String,
+        value: ZdbValue,
+        options: MutationOptions = MutationOptions()
+    ): MutationReceipt = mutateAsync(
+        MutationEnvelope(
+            clientId = options.clientId ?: defaultClientId,
+            mutationId = options.mutationId ?: nextMutationId(),
+            baseRevision = options.baseRevision ?: 0L,
+            recordGeneration = options.recordGeneration,
+            op = MutationOp.SET,
+            path = path,
+            payload = value
+        )
+    )
+
+    suspend fun <T> set(
+        path: String,
+        value: T,
+        serializer: KSerializer<T>,
+        options: MutationOptions = MutationOptions(),
+        json: Json = ZdbValueConverter.defaultJson
+    ): MutationReceipt = set(path, ZdbValueConverter.encodeToZdbValue(value, serializer, json), options)
+
+    suspend fun update(
+        path: String,
+        patch: Map<String, ZdbValue>,
+        options: MutationOptions = MutationOptions()
+    ): MutationReceipt = mutateAsync(
+        MutationEnvelope(
+            clientId = options.clientId ?: defaultClientId,
+            mutationId = options.mutationId ?: nextMutationId(),
+            baseRevision = options.baseRevision ?: 0L,
+            recordGeneration = options.recordGeneration,
+            op = MutationOp.PATCH,
+            path = path,
+            payload = ZdbValue.ObjectVal(patch)
+        )
+    )
+
+    suspend fun delete(
+        path: String,
+        options: MutationOptions = MutationOptions()
+    ): MutationReceipt = mutateAsync(
+        MutationEnvelope(
+            clientId = options.clientId ?: defaultClientId,
+            mutationId = options.mutationId ?: nextMutationId(),
+            baseRevision = options.baseRevision ?: 0L,
+            recordGeneration = options.recordGeneration,
+            op = MutationOp.DELETE,
+            path = path,
+            payload = ZdbValue.Absent
+        )
+    )
+
+    suspend fun query(req: QueryRequest): QueryResponse {
+        val reqId = nextRequestId()
+        val frame = ZdbWireCodec.encodeQueryReq(reqId, req)
+        val payload = sendRequest(reqId, frame, MsgType.QUERY_RESP)
+        return ZdbWireCodec.decodeQueryResp(payload)
+    }
+
+    suspend fun query(
+        path: String,
+        filters: List<QueryFilter> = emptyList(),
+        orderBy: List<QueryOrderBy> = emptyList(),
+        limit: Int? = null,
+        pageCursor: PageCursor? = null,
+        projection: List<String> = emptyList(),
+        includeRefs: List<String> = emptyList()
+    ): QueryResponse = query(
+        QueryRequest(
+            path = path,
+            filters = filters,
+            orderBy = orderBy,
+            limit = limit,
+            pageCursor = pageCursor,
+            projection = projection,
+            includeRefs = includeRefs,
+            exactGet = false
+        )
+    )
+
+    suspend fun explain(req: QueryRequest): ExplainReport {
+        val reqId = nextRequestId()
+        val frame = ZdbWireCodec.encodeExplainReq(reqId, req)
+        val payload = sendRequest(reqId, frame, MsgType.EXPLAIN_RESP)
+        return ZdbWireCodec.decodeExplainResp(payload)
+    }
+
+    suspend fun mutateAsync(env: MutationEnvelope): MutationReceipt {
+        val reqId = nextRequestId()
+        val frame = ZdbWireCodec.encodeMutateReq(reqId, env)
+        val payload = sendRequest(reqId, frame, MsgType.MUTATE_RESP)
+        return ZdbWireCodec.decodeMutationReceipt(payload)
+    }
+
+    suspend fun transaction(tx: TxRequest): MutationReceipt {
+        val reqId = nextRequestId()
+        val frame = ZdbWireCodec.encodeTxReq(reqId, tx)
+        val payload = sendRequest(reqId, frame, MsgType.TX_RESP)
+        return ZdbWireCodec.decodeMutationReceipt(payload)
+    }
+
+    suspend fun ensureIndex(def: IndexDef): List<IndexDef> {
+        val reqId = nextRequestId()
+        val frame = ZdbWireCodec.encodeAdminIndexReq(reqId, AdminIndexAction.ADD, def)
+        val payload = sendRequest(reqId, frame, MsgType.ADMIN_INDEX_RESP)
+        return ZdbWireCodec.decodeAdminIndexResp(payload)
+    }
+
+    suspend fun listIndexes(): List<IndexDef> {
+        val reqId = nextRequestId()
+        val dummy = IndexDef(id = 0, name = "", collectionPattern = "", fields = emptyList())
+        val frame = ZdbWireCodec.encodeAdminIndexReq(reqId, AdminIndexAction.LIST, dummy)
+        val payload = sendRequest(reqId, frame, MsgType.ADMIN_INDEX_RESP)
+        return ZdbWireCodec.decodeAdminIndexResp(payload)
+    }
+
+    suspend fun dropIndex(id: Int): List<IndexDef> {
+        val reqId = nextRequestId()
+        val dummy = IndexDef(id = id, name = "", collectionPattern = "", fields = emptyList())
+        val frame = ZdbWireCodec.encodeAdminIndexReq(reqId, AdminIndexAction.DROP, dummy)
+        val payload = sendRequest(reqId, frame, MsgType.ADMIN_INDEX_RESP)
+        return ZdbWireCodec.decodeAdminIndexResp(payload)
+    }
+
+    suspend fun syncPull(
+        partitionId: String,
+        afterRevision: Long,
+        expectedEpoch: Long? = null,
+        afterOrdinal: Int? = null
+    ): SyncPullResp {
+        val reqId = nextRequestId()
+        val frame = ZdbWireCodec.encodeSyncPullReq(reqId, partitionId, afterRevision, expectedEpoch, afterOrdinal)
+        val payload = sendRequest(reqId, frame, MsgType.SYNC_PULL_RESP)
+        return ZdbWireCodec.decodeSyncPullResp(payload)
+    }
+
+    suspend fun ping(payload: ByteArray = ByteArray(0)): ByteArray {
+        val reqId = nextRequestId()
+        val frame = ZdbWireCodec.encodePing(reqId, payload)
+        val resp = sendRequest(reqId, frame, MsgType.PONG)
+        return ZdbWireCodec.decodePong(resp)
+    }
+
+    suspend fun subscribe(
+        path: String,
+        kind: SubscriptionKind = SubscriptionKind.DIRECT_COLLECTION,
+        cursor: Cursor? = null
+    ): SubscribeAck {
+        val reqId = nextRequestId()
+        val frame = ZdbWireCodec.encodeSubscribeReq(reqId, path, kind, cursor)
+        val payload = sendRequest(reqId, frame, MsgType.SUBSCRIBE_ACK)
+        return ZdbWireCodec.decodeSubscribeAck(payload)
+    }
+
+    suspend fun unsubscribe(subscriptionId: Long) {
+        val reqId = nextRequestId()
+        val frame = ZdbWireCodec.encodeUnsubscribeReq(reqId, subscriptionId)
+        sendRequest(reqId, frame, MsgType.PONG)
+    }
+
+    // --- Real-Time Kotlin Flow Subscriptions ---
+
+    fun watchFlow(
+        path: String,
+        kind: SubscriptionKind = SubscriptionKind.EXACT_PATH,
+        cursor: Cursor? = null
+    ): Flow<ChangeEvent> = makeWatchFlow(path, kind, emptyList(), cursor)
+
+    fun watchQueryFlow(
+        path: String,
+        filters: List<QueryFilter> = emptyList(),
+        orderBy: List<QueryOrderBy> = emptyList(),
+        limit: Int? = null,
+        cursor: Cursor? = null
+    ): Flow<ChangeEvent> {
+        @Suppress("UNUSED_VARIABLE")
+        val unusedOrder = orderBy
+        @Suppress("UNUSED_VARIABLE")
+        val unusedLimit = limit
+        return makeWatchFlow(path, SubscriptionKind.DIRECT_COLLECTION, filters, cursor)
+    }
+
+    private fun makeWatchFlow(
+        path: String,
+        kind: SubscriptionKind,
+        filters: List<QueryFilter>,
+        cursor: Cursor?
+    ): Flow<ChangeEvent> = callbackFlow {
+        val localId = UUID.randomUUID().toString()
+        val sub = ActiveFlowSubscription(
+            localId = localId,
+            path = path,
+            kind = kind,
+            filters = filters,
+            cursor = cursor,
+            emitEvent = { ev -> trySend(ev) },
+            failStream = { err -> close(err) }
+        )
+        subsByLocalId[localId] = sub
+
+        val subscribeJob = launch {
+            try {
+                val ack = subscribe(path, kind, cursor)
+                if (subsByLocalId.containsKey(localId)) {
+                    sub.serverSubscriptionId = ack.subscriptionId
+                    sub.cursor = ack.cursor
+                    subsByServerId[ack.subscriptionId] = sub
+                    emitMatchingEvents(ack.deltas, sub)
+                } else {
+                    runCatching { unsubscribe(ack.subscriptionId) }
+                }
+            } catch (t: Throwable) {
+                subsByLocalId.remove(localId)
+                close(t)
+            }
+        }
+
+        awaitClose {
+            subscribeJob.cancel()
+            val removed = subsByLocalId.remove(localId)
+            val sid = removed?.serverSubscriptionId
+            if (sid != null) {
+                subsByServerId.remove(sid)
+                if (!closed.get()) {
+                    scope.launch {
+                        runCatching { unsubscribe(sid) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun emitMatchingEvents(events: List<ChangeEvent>, sub: ActiveFlowSubscription) {
+        for (ev in events) {
+            if (sub.filters.isEmpty() || matchesFilters(ev, sub.filters)) {
+                sub.emitEvent(ev)
+            }
+        }
+    }
+
+    private fun matchesFilters(event: ChangeEvent, filters: List<QueryFilter>): Boolean {
+        if (event.op == ChangeOp.DELETE) return true
+        val fields = (event.afterOrDelta as? ZdbValue.ObjectVal)?.fields ?: return false
+        for (f in filters) {
+            val fieldVal = fields[f.field] ?: ZdbValue.Absent
+            when (f.op) {
+                FilterOp.EQ -> if (ZdbValue.compare(fieldVal, f.value) != 0) return false
+                FilterOp.NE -> if (ZdbValue.compare(fieldVal, f.value) == 0) return false
+                FilterOp.LT -> if (ZdbValue.compare(fieldVal, f.value) >= 0) return false
+                FilterOp.LE -> if (ZdbValue.compare(fieldVal, f.value) > 0) return false
+                FilterOp.GT -> if (ZdbValue.compare(fieldVal, f.value) <= 0) return false
+                FilterOp.GE -> if (ZdbValue.compare(fieldVal, f.value) < 0) return false
+                FilterOp.IN -> {
+                    val candidates = (f.value as? ZdbValue.ArrayVal)?.items ?: return false
+                    if (candidates.none { ZdbValue.compare(fieldVal, it) == 0 }) return false
+                }
+                FilterOp.ARRAY_CONTAINS -> {
+                    val items = (fieldVal as? ZdbValue.ArrayVal)?.items ?: return false
+                    if (items.none { ZdbValue.compare(it, f.value) == 0 }) return false
+                }
+            }
+        }
+        return true
+    }
+
+    // --- Typed Collection ---
+
+    fun <T> collection(
+        path: String,
+        serializer: KSerializer<T>,
+        json: Json = ZdbValueConverter.defaultJson
+    ): ZdbTypedCollection<T> = ZdbTypedCollection(path, serializer, this, json)
+
+    inline fun <reified T> collection(
+        path: String,
+        json: Json = ZdbValueConverter.defaultJson
+    ): ZdbTypedCollection<T> = collection(path, json.serializersModule.serializer<T>(), json)
+
+    // --- ZdbDocumentOperations Conformance ---
+
+    override suspend fun getRawValue(path: String): ZdbValue = get(path)
+
+    override suspend fun setRawValue(path: String, value: ZdbValue, options: MutationOptions): MutationReceipt =
+        set(path, value, options)
+
+    override suspend fun updateRawFields(
+        path: String,
+        patch: Map<String, ZdbValue>,
+        options: MutationOptions
+    ): MutationReceipt = update(path, patch, options)
+
+    override suspend fun deleteRawValue(path: String, options: MutationOptions): MutationReceipt =
+        delete(path, options)
+
+    override suspend fun listRawRecords(request: QueryRequest): List<RecordEnvelope> =
+        query(request).items
+
+    // --- ZdbTransport Blocking Conformance (for ZdbClient offline-first wrapper) ---
+
+    override fun authenticate(token: String): AuthResp = runBlocking { authenticateAsync(token) }
+    override fun executeQuery(req: QueryRequest): QueryResponse = runBlocking { query(req) }
+    override fun executeExplain(req: QueryRequest): ExplainReport = runBlocking { explain(req) }
+    override fun executeMutate(env: MutationEnvelope): MutationReceipt = runBlocking { mutateAsync(env) }
+    override fun executeTx(tx: TxRequest): MutationReceipt = runBlocking { transaction(tx) }
+    override fun pullChanges(partitionId: String, afterRevision: Long): SyncPullResp =
+        runBlocking { syncPull(partitionId, afterRevision) }
+}
+
+private suspend fun <T> CompletableFuture<T>.awaitFuture(): T = suspendCancellableCoroutine { cont ->
+    whenComplete { result, error ->
+        if (error != null) {
+            val cause = if (error is java.util.concurrent.CompletionException && error.cause != null) {
+                error.cause!!
+            } else {
+                error
+            }
+            cont.resumeWithException(cause)
+        } else {
+            cont.resume(result)
+        }
+    }
+    cont.invokeOnCancellation {
+        cancel(false)
+    }
+}

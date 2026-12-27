@@ -1,0 +1,482 @@
+import Foundation
+
+/// Public aliases so callers can reference `ZdbWireCodec`, `ZdbMsgType`, `ZdbFrameHeader`,
+/// and `ZdbChangeEvent` interchangeably with `WireCodec`, `MsgType`, `FrameHeader`, and `ChangeEvent`.
+public typealias ZdbWireCodec = WireCodec
+public typealias ZdbMsgType = MsgType
+public typealias ZdbFrameHeader = FrameHeader
+public typealias ZdbChangeEvent = ChangeEvent
+
+public enum AdminIndexAction: UInt8, Sendable, Equatable {
+    case add = 0
+    case setState = 1
+    case drop = 2
+    case list = 3
+}
+
+public struct SyncPullRequest: Sendable, Equatable {
+    public let partitionId: String
+    public let afterRevision: UInt64
+    public let expectedEpoch: UInt64?
+    public let afterOrdinal: UInt32?
+
+    public init(
+        partitionId: String,
+        afterRevision: UInt64,
+        expectedEpoch: UInt64? = nil,
+        afterOrdinal: UInt32? = nil
+    ) {
+        self.partitionId = partitionId
+        self.afterRevision = afterRevision
+        self.expectedEpoch = expectedEpoch
+        self.afterOrdinal = afterOrdinal
+    }
+}
+
+public struct SubscribeRequest: Sendable, Equatable {
+    public let path: String
+    public let kind: SubscriptionKind
+    public let cursor: Cursor?
+
+    public init(path: String, kind: SubscriptionKind, cursor: Cursor? = nil) {
+        self.path = path
+        self.kind = kind
+        self.cursor = cursor
+    }
+}
+
+extension WireCodec {
+    // MARK: - Internal Envelope Writers (matching server/http_ws.zig byte-for-byte)
+
+    internal static func writeRecordEnvelope(_ rec: RecordEnvelope, to w: inout ByteWriter) {
+        w.writeString(rec.partitionId)
+        w.writeString(rec.path)
+        w.writeU64(rec.revision)
+        w.writeU64(rec.generation)
+        w.writeU8(rec.deleted ? 1 : 0)
+        writeValue(rec.payload, to: &w)
+    }
+
+    internal static func writeChangeEvent(_ ev: ChangeEvent, to w: inout ByteWriter) {
+        w.writeString(ev.partitionId)
+        w.writeU64(ev.revision)
+        w.writeU32(ev.ordinal)
+        w.writeU64(ev.txId)
+        w.writeString(ev.mutationId)
+        w.writeString(ev.recordPath)
+        w.writeU8(ev.op.rawValue)
+        w.writeU32(UInt32(ev.changedFields.count))
+        for cf in ev.changedFields {
+            w.writeString(cf)
+        }
+        writeValue(ev.beforeIndexedFields, to: &w)
+        writeValue(ev.afterOrDelta, to: &w)
+    }
+
+    // MARK: - Ping / Pong
+
+    public static func encodePing(requestId: UInt32, payload: Data = Data()) -> Data {
+        encodeFrame(msgType: .ping, requestId: requestId, payload: payload)
+    }
+
+    public static func encodePong(requestId: UInt32, payload: Data = Data()) -> Data {
+        encodeFrame(msgType: .pong, requestId: requestId, payload: payload)
+    }
+
+    public static func decodePong(_ payload: Data) -> Data {
+        payload
+    }
+
+    // MARK: - Error Response
+
+    public static func encodeErrorRespPayload(
+        code: ZdbStatusCode,
+        message: String,
+        detail: String = ""
+    ) -> Data {
+        var w = ByteWriter(capacity: 64)
+        w.writeU16(code.rawValue)
+        w.writeString(message)
+        w.writeString(detail)
+        return w.data
+    }
+
+    public static func encodeErrorResp(
+        requestId: UInt32,
+        code: ZdbStatusCode,
+        message: String,
+        detail: String = ""
+    ) -> Data {
+        encodeFrame(
+            msgType: .errorResp,
+            requestId: requestId,
+            payload: encodeErrorRespPayload(code: code, message: message, detail: detail)
+        )
+    }
+
+    // MARK: - Admin Index Response & Request Decode
+
+    public static func encodeAdminIndexReq(
+        requestId: UInt32,
+        action: AdminIndexAction,
+        def: IndexDef
+    ) -> Data {
+        encodeAdminIndexReq(requestId: requestId, action: action.rawValue, def: def)
+    }
+
+    public static func decodeAdminIndexResp(_ payload: Data) throws -> [IndexDef] {
+        var r = try ByteReader(payload)
+        _ = try r.readU8() // ok byte
+        let count = try r.validateCount(try r.readU32(), minElemBytes: 18, estDecodedElemBytes: 48)
+        var out: [IndexDef] = []
+        out.reserveCapacity(count)
+        for _ in 0..<count {
+            try r.chargeNodes(1)
+            let id = try r.readU32()
+            let name = try r.readString()
+            let collectionPattern = try r.readString()
+            let rawKind = try r.readU8()
+            guard let kind = IndexKind(rawValue: rawKind) else {
+                throw ZdbError(code: .invalidArgument, message: "Invalid IndexKind: \(rawKind)")
+            }
+            let rawState = try r.readU8()
+            guard let state = IndexState(rawValue: rawState) else {
+                throw ZdbError(code: .invalidArgument, message: "Invalid IndexState: \(rawState)")
+            }
+            let fcount = try r.validateCount(try r.readU32(), minElemBytes: 5, estDecodedElemBytes: 24)
+            var fields: [IndexFieldDef] = []
+            fields.reserveCapacity(fcount)
+            for _ in 0..<fcount {
+                try r.chargeNodes(1)
+                let fname = try r.readString()
+                let rawDir = try r.readU8()
+                guard let dir = SortDirection(rawValue: rawDir) else {
+                    throw ZdbError(code: .invalidArgument, message: "Invalid SortDirection: \(rawDir)")
+                }
+                fields.append(IndexFieldDef(name: fname, direction: dir))
+            }
+            out.append(IndexDef(
+                id: id,
+                name: name,
+                collectionPattern: collectionPattern,
+                kind: kind,
+                state: state,
+                fields: fields
+            ))
+        }
+        return out
+    }
+
+    public static func encodeAdminIndexResp(
+        requestId: UInt32,
+        defs: [IndexDef],
+        ok: Bool = true
+    ) -> Data {
+        var w = ByteWriter(capacity: 128)
+        w.writeU8(ok ? 1 : 0)
+        w.writeU32(UInt32(defs.count))
+        for d in defs {
+            w.writeU32(d.id)
+            w.writeString(d.name)
+            w.writeString(d.collectionPattern)
+            w.writeU8(d.kind.rawValue)
+            w.writeU8(d.state.rawValue)
+            w.writeU32(UInt32(d.fields.count))
+            for f in d.fields {
+                w.writeString(f.name)
+                w.writeU8(f.direction.rawValue)
+            }
+        }
+        return encodeFrame(msgType: .adminIndexResp, requestId: requestId, payload: w.data)
+    }
+
+    // MARK: - Symmetric Response Encoders (for server interop & offline unit tests)
+
+    public static func encodeAuthResp(requestId: UInt32, resp: AuthResp) -> Data {
+        var w = ByteWriter(capacity: 64)
+        w.writeU8(resp.authenticated ? 1 : 0)
+        w.writeString(resp.subject)
+        w.writeU64(resp.securityVersion)
+        return encodeFrame(msgType: .authResp, requestId: requestId, payload: w.data)
+    }
+
+    public static func encodeQueryResp(requestId: UInt32, resp: QueryResponse) -> Data {
+        var w = ByteWriter(capacity: 256)
+        w.writeU64(resp.snapshotRevision)
+        w.writeU64(resp.databaseEpoch)
+        w.writeU64(resp.count)
+        w.writeU32(UInt32(resp.items.count))
+        for rec in resp.items {
+            writeRecordEnvelope(rec, to: &w)
+        }
+        if let pc = resp.nextPageCursor {
+            w.writeU8(1)
+            writePageCursor(pc, to: &w)
+        } else {
+            w.writeU8(0)
+        }
+        w.writeU32(UInt32(resp.includedRefs.count))
+        for ref in resp.includedRefs {
+            w.writeString(ref.path)
+            w.writeU8(ref.status.rawValue)
+            if let rec = ref.record {
+                w.writeU8(1)
+                writeRecordEnvelope(rec, to: &w)
+            } else {
+                w.writeU8(0)
+            }
+        }
+        return encodeFrame(msgType: .queryResp, requestId: requestId, payload: w.data)
+    }
+
+    public static func encodeMutationReceipt(
+        requestId: UInt32,
+        msgType: MsgType = .mutateResp,
+        receipt: MutationReceipt
+    ) -> Data {
+        var w = ByteWriter(capacity: 64)
+        w.writeU64(receipt.revision)
+        w.writeU64(receipt.generation)
+        w.writeU16(receipt.status.rawValue)
+        writeValue(receipt.result, to: &w)
+        return encodeFrame(msgType: msgType, requestId: requestId, payload: w.data)
+    }
+
+    public static func encodeSubscribeAck(requestId: UInt32, ack: SubscribeAck) -> Data {
+        var w = ByteWriter(capacity: 256)
+        w.writeU64(ack.subscriptionId)
+        writeCursor(ack.cursor, to: &w)
+        w.writeU32(UInt32(ack.snapshot.count))
+        for rec in ack.snapshot {
+            writeRecordEnvelope(rec, to: &w)
+        }
+        w.writeU32(UInt32(ack.deltas.count))
+        for ev in ack.deltas {
+            writeChangeEvent(ev, to: &w)
+        }
+        return encodeFrame(msgType: .subscribeAck, requestId: requestId, payload: w.data)
+    }
+
+    public static func encodeSubscribeDelta(requestId: UInt32 = 0, delta: SubscribeDelta) -> Data {
+        var w = ByteWriter(capacity: 256)
+        w.writeU64(delta.subscriptionId)
+        w.writeU64(delta.databaseEpoch)
+        w.writeU64(delta.securityVersion)
+        w.writeU32(UInt32(delta.deltas.count))
+        for ev in delta.deltas {
+            writeChangeEvent(ev, to: &w)
+        }
+        return encodeFrame(msgType: .subscribeDelta, requestId: requestId, payload: w.data)
+    }
+
+    public static func encodeSubscribeResync(requestId: UInt32 = 0, resync: SubscribeResync) -> Data {
+        var w = ByteWriter(capacity: 64)
+        w.writeU64(resync.subscriptionId)
+        w.writeU16(resync.code.rawValue)
+        w.writeU8(resync.reason.rawValue)
+        w.writeString(resync.message)
+        return encodeFrame(msgType: .subscribeResync, requestId: requestId, payload: w.data)
+    }
+
+    public static func encodeSyncPullResp(requestId: UInt32, resp: SyncPullResp) -> Data {
+        var w = ByteWriter(capacity: 256)
+        w.writeU64(resp.databaseEpoch)
+        w.writeU64(resp.currentRevision)
+        w.writeU64(resp.gcFloorRevision)
+        w.writeU64(resp.securityVersion)
+        w.writeU32(UInt32(resp.events.count))
+        for ev in resp.events {
+            writeChangeEvent(ev, to: &w)
+        }
+        if resp.hasMore || resp.lastOrdinal != nil {
+            w.writeU8(resp.hasMore ? 1 : 0)
+            if let ord = resp.lastOrdinal {
+                w.writeU32(ord)
+            }
+        }
+        return encodeFrame(msgType: .syncPullResp, requestId: requestId, payload: w.data)
+    }
+
+    // MARK: - Request Decoders (useful for test harnesses & protocol inspection)
+
+    public static func decodeAuthReq(_ payload: Data) throws -> String {
+        var r = try ByteReader(payload)
+        return try r.readString()
+    }
+
+    public static func decodeSubscribeReq(_ payload: Data) throws -> SubscribeRequest {
+        var r = try ByteReader(payload)
+        let path = try r.readString()
+        let rawKind = try r.readU8()
+        guard let kind = SubscriptionKind(rawValue: rawKind) else {
+            throw ZdbError(code: .invalidArgument, message: "Invalid SubscriptionKind: \(rawKind)")
+        }
+        let hasCursor = (try r.readU8()) != 0
+        let cursor = hasCursor ? try readCursor(from: &r) : nil
+        return SubscribeRequest(path: path, kind: kind, cursor: cursor)
+    }
+
+    public static func decodeUnsubscribeReq(_ payload: Data) throws -> UInt64 {
+        var r = try ByteReader(payload)
+        return try r.readU64()
+    }
+
+    public static func decodeSyncPullReq(_ payload: Data) throws -> SyncPullRequest {
+        var r = try ByteReader(payload)
+        let partitionId = try r.readString()
+        let afterRevision = try r.readU64()
+        var expectedEpoch: UInt64? = nil
+        if r.remaining >= 1 {
+            let hasEpoch = (try r.readU8()) != 0
+            if hasEpoch {
+                expectedEpoch = try r.readU64()
+            }
+        }
+        var afterOrdinal: UInt32? = nil
+        if r.remaining >= 1 {
+            let hasOrdinal = (try r.readU8()) != 0
+            if hasOrdinal {
+                afterOrdinal = try r.readU32()
+            }
+        }
+        return SyncPullRequest(
+            partitionId: partitionId,
+            afterRevision: afterRevision,
+            expectedEpoch: expectedEpoch,
+            afterOrdinal: afterOrdinal
+        )
+    }
+
+    public static func decodeMutateReq(_ payload: Data) throws -> MutationEnvelope {
+        var r = try ByteReader(payload)
+        let clientId = try r.readString()
+        let mutationId = try r.readString()
+        let baseRevision = try r.readU64()
+        let hasGen = (try r.readU8()) != 0
+        let recordGeneration = hasGen ? try r.readU64() : nil
+        let rawOp = try r.readU8()
+        guard let op = MutationOp(rawValue: rawOp) else {
+            throw ZdbError(code: .invalidArgument, message: "Invalid MutationOp: \(rawOp)")
+        }
+        let path = try r.readString()
+        let val = try readValue(from: &r, depth: 0)
+        let casRev = try r.readU64()
+        let casGen = try r.readU64()
+        return MutationEnvelope(
+            clientId: clientId,
+            mutationId: mutationId,
+            baseRevision: baseRevision,
+            recordGeneration: recordGeneration,
+            op: op,
+            path: path,
+            payload: val,
+            casExpectedRevision: casRev,
+            casExpectedGeneration: casGen
+        )
+    }
+
+    public static func decodeQueryReq(_ payload: Data) throws -> QueryRequest {
+        var r = try ByteReader(payload)
+        let path = try r.readString()
+        let flags = try r.readU8()
+        let shallow = (flags & 0x01) != 0
+        let countOnly = (flags & 0x02) != 0
+        let hasDepth = (flags & 0x04) != 0
+        let hasLimit = (flags & 0x08) != 0
+        let hasPageCursor = (flags & 0x10) != 0
+        let exactGet = (flags & 0x20) != 0
+
+        let depth = hasDepth ? try r.readU16() : nil
+        let fcount = try r.validateCount(try r.readU32(), minElemBytes: 6, estDecodedElemBytes: 32)
+        var filters: [QueryFilter] = []
+        filters.reserveCapacity(fcount)
+        for _ in 0..<fcount {
+            let field = try r.readString()
+            let rawOp = try r.readU8()
+            guard let op = FilterOp(rawValue: rawOp) else {
+                throw ZdbError(code: .invalidArgument, message: "Invalid FilterOp: \(rawOp)")
+            }
+            let val = try readValue(from: &r, depth: 0)
+            filters.append(QueryFilter(field: field, op: op, value: val))
+        }
+        let ocount = try r.validateCount(try r.readU32(), minElemBytes: 5, estDecodedElemBytes: 24)
+        var orderBy: [QueryOrderBy] = []
+        orderBy.reserveCapacity(ocount)
+        for _ in 0..<ocount {
+            let field = try r.readString()
+            let rawDir = try r.readU8()
+            guard let dir = SortDirection(rawValue: rawDir) else {
+                throw ZdbError(code: .invalidArgument, message: "Invalid SortDirection: \(rawDir)")
+            }
+            orderBy.append(QueryOrderBy(field: field, direction: dir))
+        }
+        let limit = hasLimit ? try r.readU32() : nil
+        let pageCursor = hasPageCursor ? try readPageCursor(from: &r) : nil
+
+        let pcount = try r.validateCount(try r.readU32(), minElemBytes: 4, estDecodedElemBytes: 16)
+        var projection: [String] = []
+        projection.reserveCapacity(pcount)
+        for _ in 0..<pcount {
+            projection.append(try r.readString())
+        }
+        let rcount = try r.validateCount(try r.readU32(), minElemBytes: 4, estDecodedElemBytes: 16)
+        var includeRefs: [String] = []
+        includeRefs.reserveCapacity(rcount)
+        for _ in 0..<rcount {
+            includeRefs.append(try r.readString())
+        }
+        return QueryRequest(
+            path: path,
+            shallow: shallow,
+            depth: depth,
+            filters: filters,
+            orderBy: orderBy,
+            limit: limit,
+            pageCursor: pageCursor,
+            projection: projection,
+            countOnly: countOnly,
+            includeRefs: includeRefs,
+            exactGet: exactGet
+        )
+    }
+
+    public static func decodeAdminIndexReq(_ payload: Data) throws -> (action: UInt8, def: IndexDef) {
+        var r = try ByteReader(payload)
+        let action = try r.readU8()
+        let id = try r.readU32()
+        let name = try r.readString()
+        let collectionPattern = try r.readString()
+        let rawKind = try r.readU8()
+        guard let kind = IndexKind(rawValue: rawKind) else {
+            throw ZdbError(code: .invalidArgument, message: "Invalid IndexKind: \(rawKind)")
+        }
+        let rawState = try r.readU8()
+        guard let state = IndexState(rawValue: rawState) else {
+            throw ZdbError(code: .invalidArgument, message: "Invalid IndexState: \(rawState)")
+        }
+        let maxArr = try r.readU32()
+        let fcount = try r.validateCount(try r.readU32(), minElemBytes: 5, estDecodedElemBytes: 24)
+        var fields: [IndexFieldDef] = []
+        fields.reserveCapacity(fcount)
+        for _ in 0..<fcount {
+            let fname = try r.readString()
+            let rawDir = try r.readU8()
+            guard let dir = SortDirection(rawValue: rawDir) else {
+                throw ZdbError(code: .invalidArgument, message: "Invalid SortDirection: \(rawDir)")
+            }
+            fields.append(IndexFieldDef(name: fname, direction: dir))
+        }
+        return (
+            action,
+            IndexDef(
+                id: id,
+                name: name,
+                collectionPattern: collectionPattern,
+                kind: kind,
+                state: state,
+                maxArrayIndexElements: maxArr,
+                fields: fields
+            )
+        )
+    }
+}

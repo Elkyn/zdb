@@ -3,71 +3,95 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ZDB Studio</title>
+<title>ZDB Studio v2</title>
 <style>
   :root {
-    --bg: #07090e;
-    --bg-elev: #0d1119;
-    --panel: #111622;
-    --panel-2: #161d2c;
-    --hover: #1c2436;
+    --bg: #06080e;
+    --bg-elev: #0c1019;
+    --panel: #111623;
+    --panel-2: #161d2e;
+    --hover: #1c2538;
     --border: rgba(255,255,255,0.08);
-    --border-strong: rgba(255,255,255,0.15);
+    --border-strong: rgba(255,255,255,0.16);
     --text: #eef2f8;
-    --muted: #8a95a8;
-    --dim: #5c667a;
+    --muted: #8b97ad;
+    --dim: #5d687d;
     --brand: #6366f1;
     --brand-2: #818cf8;
+    --purple: #a855f7;
     --cyan: #22d3ee;
     --ok: #10b981;
     --warn: #f59e0b;
     --err: #ef4444;
     --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
-    --sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    --sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   }
   * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px; -webkit-font-smoothing: antialiased; }
+  html, body {
+    height: 100%; margin: 0; background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13px; -webkit-font-smoothing: antialiased;
+  }
 
   /* Shell Layout */
-  .app { display: grid; grid-template-columns: 232px 1fr; grid-template-rows: 52px 1fr; height: 100vh; overflow: hidden; }
+  .app { display: grid; grid-template-columns: 244px 1fr; grid-template-rows: 52px 1fr; height: 100vh; overflow: hidden; }
+  @media (max-width: 820px) {
+    .app { grid-template-columns: 1fr; grid-template-rows: 52px auto 1fr; }
+    .sidebar { max-height: 180px; border-right: none !important; border-bottom: 1px solid var(--border); }
+  }
   .topbar {
     grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between;
-    padding: 0 16px; background: rgba(13,17,25,0.92); backdrop-filter: blur(12px);
+    padding: 0 16px; background: rgba(12,16,25,0.92); backdrop-filter: blur(12px);
     border-bottom: 1px solid var(--border); gap: 12px; z-index: 20;
   }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 14px; letter-spacing: -0.01em; }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 14px; letter-spacing: -0.015em; white-space: nowrap; }
   .logo {
     width: 26px; height: 26px; border-radius: 7px; display: grid; place-items: center;
     background: linear-gradient(135deg, #6366f1 0%, #22d3ee 100%); color: #fff; font-weight: 800; font-size: 13px;
-    box-shadow: 0 0 20px rgba(99,102,241,0.35);
+    box-shadow: 0 0 18px rgba(99,102,241,0.38);
   }
-  .top-center { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .v-tag {
+    font-size: 10px; font-weight: 700; font-family: var(--mono); padding: 1px 5px; border-radius: 4px;
+    background: rgba(99,102,241,0.18); color: var(--brand-2); border: 1px solid rgba(99,102,241,0.32);
+  }
+  .top-center { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
   .top-right { display: flex; align-items: center; gap: 8px; }
 
   .sidebar {
     background: var(--bg-elev); border-right: 1px solid var(--border);
-    display: flex; flex-direction: column; padding: 12px 10px; gap: 4px; overflow-y: auto;
+    display: flex; flex-direction: column; padding: 12px 10px; gap: 3px; overflow-y: auto;
   }
-  .nav-section { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--dim); padding: 12px 10px 4px; }
+  .nav-section {
+    font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--dim); padding: 12px 10px 4px; display: flex; align-items: center; justify-content: space-between;
+  }
   .nav-btn {
     display: flex; align-items: center; gap: 9px; width: 100%; padding: 8px 10px;
     border-radius: 7px; border: 1px solid transparent; background: transparent; color: var(--muted);
     font-size: 13px; font-weight: 500; cursor: pointer; text-align: left; transition: all .12s ease;
   }
   .nav-btn:hover { background: var(--panel); color: var(--text); }
-  .nav-btn.active { background: rgba(99,102,241,0.14); color: #fff; border-color: rgba(99,102,241,0.35); }
-  .nav-btn .ico { width: 16px; text-align: center; opacity: 0.85; }
+  .nav-btn.active { background: rgba(99,102,241,0.15); color: #fff; border-color: rgba(99,102,241,0.38); }
+  .nav-btn .ico { width: 16px; text-align: center; opacity: 0.88; }
   .nav-btn .badge { margin-left: auto; font-size: 11px; padding: 1px 6px; border-radius: 99px; background: var(--panel-2); color: var(--muted); font-family: var(--mono); }
 
   .col-shortcut {
     display: flex; align-items: center; gap: 7px; padding: 6px 10px; border-radius: 6px;
     color: var(--muted); cursor: pointer; font-size: 12px; font-family: var(--mono);
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: all .1s;
+    transition: all .1s; min-width: 0;
   }
   .col-shortcut:hover { background: var(--panel); color: var(--text); }
   .col-shortcut.active { background: var(--panel-2); color: var(--cyan); }
+  .col-shortcut .col-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .col-shortcut .col-cnt {
+    font-size: 10.5px; padding: 0 5px; border-radius: 99px;
+    background: rgba(255,255,255,0.06); color: var(--dim); flex-shrink: 0;
+  }
+  .col-shortcut.active .col-cnt { background: rgba(34,211,238,0.15); color: var(--cyan); }
 
-  .content { overflow: hidden; display: flex; flex-direction: column; background: radial-gradient(ellipse at top right, rgba(99,102,241,0.06), transparent 55%), var(--bg); }
+  .content {
+    overflow: hidden; display: flex; flex-direction: column;
+    background: radial-gradient(ellipse at top right, rgba(99,102,241,0.07), transparent 55%), var(--bg);
+  }
   .view { display: none; height: 100%; overflow: auto; }
   .view.active { display: flex; flex-direction: column; }
 
@@ -75,98 +99,212 @@
   .pill {
     display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 500;
     padding: 3px 9px; border-radius: 999px; background: var(--panel); border: 1px solid var(--border); color: var(--muted);
-    font-family: var(--mono);
+    font-family: var(--mono); white-space: nowrap;
   }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); }
-  .pill.ok { color: #6ee7b7; border-color: rgba(16,185,129,0.3); background: rgba(16,185,129,0.09); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--dim); flex-shrink: 0; }
+  .dot.pulse { animation: pulseGlow 1.6s ease-in-out infinite; }
+  @keyframes pulseGlow {
+    0%, 100% { opacity: 1; transform: scale(1); box-shadow: 0 0 8px var(--ok); }
+    50% { opacity: 0.55; transform: scale(0.88); box-shadow: 0 0 2px var(--ok); }
+  }
+  .pill.ok { color: #6ee7b7; border-color: rgba(16,185,129,0.35); background: rgba(16,185,129,0.1); }
   .pill.ok .dot { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
-  .pill.err { color: #fca5a5; border-color: rgba(239,68,68,0.35); background: rgba(239,68,68,0.1); }
+  .pill.err { color: #fca5a5; border-color: rgba(239,68,68,0.38); background: rgba(239,68,68,0.11); }
   .pill.err .dot { background: var(--err); }
-  .pill.brand { color: #c7d2fe; border-color: rgba(99,102,241,0.35); background: rgba(99,102,241,0.12); }
-  .pill.cyan { color: #67e8f9; border-color: rgba(34,211,238,0.3); background: rgba(34,211,238,0.08); }
-  .pill.warn { color: #fcd34d; border-color: rgba(245,158,11,0.35); background: rgba(245,158,11,0.1); }
+  .pill.brand { color: #c7d2fe; border-color: rgba(99,102,241,0.38); background: rgba(99,102,241,0.13); }
+  .pill.purple { color: #e9d5ff; border-color: rgba(168,85,247,0.45); background: rgba(168,85,247,0.15); }
+  .pill.cyan { color: #67e8f9; border-color: rgba(34,211,238,0.32); background: rgba(34,211,238,0.09); }
+  .pill.warn { color: #fcd34d; border-color: rgba(245,158,11,0.4); background: rgba(245,158,11,0.12); }
 
   input, select, textarea {
     background: var(--bg-elev); color: var(--text); border: 1px solid var(--border);
-    border-radius: 7px; padding: 7px 10px; font-size: 12.5px; font-family: inherit; outline: none;
+    border-radius: 7px; padding: 6px 10px; font-size: 12.5px; font-family: inherit; outline: none;
     transition: border-color .12s, box-shadow .12s;
   }
   input:focus, select:focus, textarea:focus { border-color: var(--brand); box-shadow: 0 0 0 3px rgba(99,102,241,0.16); }
   textarea, code, pre { font-family: var(--mono); }
+  code { font-size: 11.5px; background: rgba(255,255,255,0.06); padding: 1px 5px; border-radius: 4px; color: #dbeafe; }
 
   .btn {
     display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-    padding: 7px 12px; border-radius: 7px; font-size: 12.5px; font-weight: 600;
+    padding: 6px 12px; border-radius: 7px; font-size: 12.5px; font-weight: 600;
     cursor: pointer; border: 1px solid transparent; transition: all .12s ease; white-space: nowrap;
   }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
   .btn-primary { background: linear-gradient(180deg, #6366f1, #4f46e5); color: #fff; border-color: rgba(255,255,255,0.12); box-shadow: 0 1px 2px rgba(0,0,0,0.4); }
-  .btn-primary:hover { filter: brightness(1.1); }
+  .btn-primary:hover:not(:disabled) { filter: brightness(1.1); }
   .btn-ghost { background: var(--panel); color: var(--text); border-color: var(--border); font-weight: 500; }
-  .btn-ghost:hover { background: var(--hover); border-color: var(--border-strong); }
-  .btn-danger { background: rgba(239,68,68,0.12); color: #fca5a5; border-color: rgba(239,68,68,0.3); }
-  .btn-danger:hover { background: rgba(239,68,68,0.22); }
+  .btn-ghost:hover:not(:disabled) { background: var(--hover); border-color: var(--border-strong); }
+  .btn-ghost.active-toggle { background: rgba(99,102,241,0.18); border-color: rgba(99,102,241,0.45); color: #e0e7ff; }
+  .btn-purple { background: rgba(168,85,247,0.16); color: #e9d5ff; border-color: rgba(168,85,247,0.42); }
+  .btn-purple:hover:not(:disabled) { background: rgba(168,85,247,0.26); }
+  .btn-warn { background: linear-gradient(180deg, #f59e0b, #d97706); color: #090b10; font-weight: 700; }
+  .btn-warn:hover:not(:disabled) { filter: brightness(1.08); }
+  .btn-ok { background: rgba(16,185,129,0.14); color: #6ee7b7; border-color: rgba(16,185,129,0.4); }
+  .btn-ok:hover:not(:disabled) { background: rgba(16,185,129,0.22); }
+  .btn-danger { background: rgba(239,68,68,0.12); color: #fca5a5; border-color: rgba(239,68,68,0.32); }
+  .btn-danger:hover:not(:disabled) { background: rgba(239,68,68,0.22); }
   .btn-sm { padding: 4px 9px; font-size: 11.5px; }
+  .btn-xs { padding: 2px 7px; font-size: 11px; border-radius: 5px; }
 
-  /* Explorer Split Pane */
+  /* Explorer Layout */
   .explorer-bar {
-    display: flex; align-items: center; gap: 8px; padding: 12px 16px;
-    border-bottom: 1px solid var(--border); background: rgba(13,17,25,0.65); flex-wrap: wrap;
+    display: flex; flex-direction: column; gap: 8px; padding: 10px 16px;
+    border-bottom: 1px solid var(--border); background: rgba(12,16,25,0.72);
   }
-  .explain-strip {
-    display: flex; align-items: center; gap: 8px; padding: 7px 16px;
-    border-bottom: 1px solid var(--border); background: rgba(17,22,34,0.55); flex-wrap: wrap; min-height: 36px;
-  }
-  .explorer-split { display: grid; grid-template-columns: 1fr 440px; flex: 1; min-height: 0; }
-  @media (max-width: 1100px) { .explorer-split { grid-template-columns: 1fr; } .inspector { border-left: none !important; border-top: 1px solid var(--border); } }
+  .explorer-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 
-  .doc-list-pane { overflow-y: auto; padding: 12px 16px; }
+  .filters-wrap {
+    display: none; flex-direction: column; gap: 6px; padding: 8px 10px;
+    background: rgba(6,8,14,0.65); border: 1px solid var(--border); border-radius: 8px;
+  }
+  .filters-wrap.open { display: flex; }
+  .filter-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+  .drawer {
+    display: none; padding: 10px 16px; border-bottom: 1px solid var(--border);
+    background: rgba(17,22,35,0.88);
+  }
+  .drawer.open { display: block; }
+
+  .rls-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 16px; background: linear-gradient(90deg, rgba(168,85,247,0.22), rgba(99,102,241,0.14));
+    border-bottom: 1px solid rgba(168,85,247,0.45); color: #f3e8ff; font-size: 12.5px;
+  }
+  .rls-banner.open { display: flex; }
+
+  .explain-strip {
+    display: flex; align-items: center; gap: 7px; padding: 7px 16px;
+    border-bottom: 1px solid var(--border); background: rgba(17,22,35,0.55); flex-wrap: wrap; min-height: 36px;
+  }
+
+  .callout-amber {
+    display: none; margin: 12px 16px 0; padding: 12px 14px; border-radius: 10px;
+    background: linear-gradient(180deg, rgba(245,158,11,0.14), rgba(245,158,11,0.06));
+    border: 1px solid rgba(245,158,11,0.45); color: #fef3c7;
+  }
+  .callout-amber.open { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+
+  .conflict-banner {
+    display: none; padding: 10px 12px; border-radius: 8px;
+    background: rgba(239,68,68,0.14); border: 1px solid rgba(239,68,68,0.45);
+    color: #fecaca; font-size: 12px; gap: 8px; flex-direction: column;
+  }
+  .conflict-banner.open { display: flex; }
+
+  .explorer-split { display: grid; grid-template-columns: 1fr 455px; flex: 1; min-height: 0; }
+  @media (max-width: 1120px) { .explorer-split { grid-template-columns: 1fr; } .inspector { border-left: none !important; border-top: 1px solid var(--border); } }
+
+  .doc-col-left { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .doc-list-pane { flex: 1; overflow-y: auto; padding: 10px 16px; }
+  .pagination-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 16px; border-top: 1px solid var(--border); background: rgba(12,16,25,0.75);
+    font-size: 12px; color: var(--muted);
+  }
+
   .doc-table { width: 100%; border-collapse: separate; border-spacing: 0; }
   .doc-table th {
-    position: sticky; top: 0; background: var(--bg); text-align: left; font-size: 11px; font-weight: 600;
+    position: sticky; top: 0; background: var(--bg); text-align: left; font-size: 10.5px; font-weight: 700;
     text-transform: uppercase; letter-spacing: 0.06em; color: var(--dim); padding: 8px 10px;
     border-bottom: 1px solid var(--border); z-index: 2;
   }
-  .doc-table td { padding: 9px 10px; border-bottom: 1px solid rgba(255,255,255,0.045); vertical-align: middle; }
+  .doc-table td { padding: 8px 10px; border-bottom: 1px solid rgba(255,255,255,0.045); vertical-align: middle; }
   .doc-row { cursor: pointer; transition: background .08s; }
-  .doc-row:hover td { background: rgba(255,255,255,0.025); }
-  .doc-row.selected td { background: rgba(99,102,241,0.12); }
+  .doc-row:hover td { background: rgba(255,255,255,0.028); }
+  .doc-row.selected td { background: rgba(99,102,241,0.13); }
   .doc-id { font-family: var(--mono); color: var(--cyan); font-weight: 600; font-size: 12px; }
-  .doc-preview { font-family: var(--mono); font-size: 11.5px; color: var(--muted); max-width: 440px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .doc-preview {
+    font-family: var(--mono); font-size: 11.5px; color: var(--muted);
+    display: flex; flex-wrap: wrap; align-items: center; gap: 5px; max-width: 560px;
+  }
+  .kv-pair { display: inline-flex; align-items: center; gap: 3px; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .kv-k { color: var(--dim); }
+  .kv-v { color: #cbd5e1; overflow: hidden; text-overflow: ellipsis; }
 
+  /* Lossless Typed JSON Chips */
+  .typed-chip {
+    display: inline-flex; align-items: center; gap: 4px; font-family: var(--mono); font-size: 11px;
+    padding: 1px 6px; border-radius: 5px; line-height: 1.4; vertical-align: middle;
+  }
+  .typed-ts { background: rgba(34,211,238,0.12); color: #67e8f9; border: 1px solid rgba(34,211,238,0.3); }
+  .typed-ref {
+    background: rgba(99,102,241,0.16); color: #c7d2fe; border: 1px solid rgba(99,102,241,0.42);
+    cursor: pointer; transition: all .1s;
+  }
+  .typed-ref:hover { background: rgba(99,102,241,0.3); color: #fff; }
+  .typed-bytes { background: rgba(148,163,184,0.12); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.28); }
+  .typed-i64 { background: rgba(168,85,247,0.15); color: #e9d5ff; border: 1px solid rgba(168,85,247,0.35); }
+
+  /* Inspector */
   .inspector {
     border-left: 1px solid var(--border); background: var(--bg-elev);
     display: flex; flex-direction: column; min-height: 0; overflow: hidden;
   }
   .inspector-head {
-    padding: 12px 14px; border-bottom: 1px solid var(--border);
+    padding: 11px 14px; border-bottom: 1px solid var(--border);
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
-  .inspector-body { padding: 14px; display: flex; flex-direction: column; gap: 10px; flex: 1; min-height: 0; overflow-y: auto; }
+  .inspector-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; flex: 1; min-height: 0; overflow-y: auto; }
+  .typed-toolbar { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
   .json-editor {
-    flex: 1; min-height: 240px; width: 100%; resize: none; line-height: 1.55; font-size: 12.5px;
-    background: #080b12; border: 1px solid var(--border); border-radius: 8px; padding: 12px; color: #dbeafe; tab-size: 2;
+    flex: 1; min-height: 220px; width: 100%; resize: none; line-height: 1.55; font-size: 12.5px;
+    background: #070a11; border: 1px solid var(--border); border-radius: 8px; padding: 11px; color: #dbeafe; tab-size: 2;
+  }
+  .cas-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 7px 10px; border-radius: 7px; background: var(--panel); border: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .cas-row label { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; color: var(--text); }
+
+  /* Live Activity Feed */
+  .live-feed-list { max-height: 148px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+  .live-ev {
+    display: flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 11.5px;
+    padding: 4px 8px; border-radius: 6px; background: rgba(6,8,14,0.65); border: 1px solid rgba(255,255,255,0.05);
+  }
+  .ev-op { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px; }
+  .ev-op.INSERT { background: rgba(16,185,129,0.18); color: #6ee7b7; }
+  .ev-op.UPDATE { background: rgba(34,211,238,0.16); color: #67e8f9; }
+  .ev-op.DELETE { background: rgba(239,68,68,0.18); color: #fca5a5; }
+  .ev-op.RESYNC { background: rgba(245,158,11,0.2); color: #fcd34d; }
+  .ev-op.SYSTEM { background: rgba(99,102,241,0.2); color: #c7d2fe; }
+
+  /* SDK Snippet Drawer */
+  .snippet-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 960px) { .snippet-grid { grid-template-columns: 1fr; } }
+  .snippet-box {
+    background: #070a11; border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .snippet-pre {
+    margin: 0; font-size: 11.5px; color: #dbeafe; overflow-x: auto; max-height: 170px;
+    white-space: pre; line-height: 1.5;
   }
 
-  /* Page Padding for Schema / Security / Cluster */
+  /* Pages (Schema / Security / Cluster) */
   .page { padding: 20px 24px; max-width: 1280px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
   .page-header { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
   .page-title { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; margin: 0; }
   .page-sub { font-size: 12.5px; color: var(--muted); margin: 3px 0 0; }
 
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: 11px; padding: 16px; }
-  .card-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 12px; display: flex; justify-content: space-between; align-items: center; }
+  .card-title { font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 12px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
 
   .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
   .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
-  @media (max-width: 980px) { .grid-4 { grid-template-columns: repeat(2, 1fr); } .grid-2 { grid-template-columns: 1fr; } }
+  @media (max-width: 980px) { .grid-4, .grid-3 { grid-template-columns: repeat(2, 1fr); } .grid-2 { grid-template-columns: 1fr; } }
 
   .kpi {
     background: var(--panel); border: 1px solid var(--border); border-radius: 11px; padding: 14px 16px;
-    display: flex; flex-direction: column; gap: 6px;
+    display: flex; flex-direction: column; gap: 5px;
   }
   .kpi-label { font-size: 11.5px; color: var(--muted); font-weight: 500; }
-  .kpi-val { font-size: 24px; font-weight: 700; letter-spacing: -0.02em; font-family: var(--mono); }
-  .kpi-sub { font-size: 11px; color: var(--dim); font-family: var(--mono); }
+  .kpi-val { font-size: 22px; font-weight: 700; letter-spacing: -0.02em; font-family: var(--mono); }
+  .kpi-sub { font-size: 11px; color: var(--dim); font-family: var(--mono); line-height: 1.45; }
 
   .pat-tokens { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; font-family: var(--mono); font-size: 12px; }
   .tok-lit { color: var(--text); }
@@ -185,16 +323,17 @@
 
   .form-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
   .field-label { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
-  .empty-state { text-align: center; padding: 48px 20px; color: var(--muted); }
+  .empty-state { text-align: center; padding: 44px 20px; color: var(--muted); }
 
   /* Toast */
   .toasts { position: fixed; bottom: 18px; right: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 100; }
   .toast {
     padding: 10px 14px; border-radius: 8px; font-size: 12.5px; font-weight: 500;
     background: var(--panel-2); border: 1px solid var(--border-strong); color: var(--text);
-    box-shadow: 0 10px 30px rgba(0,0,0,0.45); animation: fadeUp .16s ease;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.48); animation: fadeUp .16s ease;
   }
   .toast.ok { border-color: rgba(16,185,129,0.5); color: #a7f3d0; }
+  .toast.warn { border-color: rgba(245,158,11,0.55); color: #fde68a; }
   .toast.err { border-color: rgba(239,68,68,0.55); color: #fecaca; }
   @keyframes fadeUp { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
 </style>
@@ -206,6 +345,7 @@
     <div class="brand">
       <div class="logo">Z</div>
       <span>ZDB Studio</span>
+      <span class="v-tag">v2</span>
       <span id="statusPill" class="pill"><span class="dot"></span>connecting…</span>
     </div>
 
@@ -217,8 +357,8 @@
     </div>
 
     <div class="top-right">
-      <input id="tokenInput" type="password" placeholder="Bearer JWT (optional in dev)" style="width:210px;padding:5px 9px;font-size:12px" onchange="saveToken()" />
-      <button id="liveBtn" class="btn btn-ghost btn-sm" onclick="toggleLive()">● Live 2s</button>
+      <input id="tokenInput" type="password" placeholder="Bearer JWT (optional in dev)" style="width:205px;padding:5px 9px;font-size:12px" onchange="saveToken()" />
+      <button id="liveBtn" class="btn btn-ghost btn-sm" onclick="toggleLiveWs()" title="Toggle real-time binary WebSocket subscription (/ws)">○ Live WS</button>
       <button class="btn btn-ghost btn-sm" onclick="refreshAll(true)">↻ Refresh</button>
     </div>
   </header>
@@ -239,12 +379,16 @@
       <span class="ico">◉</span> Cluster &amp; Metrics
     </button>
 
-    <div class="nav-section">Collections</div>
+    <div class="nav-section">
+      <span>Collections</span>
+      <span id="colCountMeta" style="font-family:var(--mono);font-size:10px;color:var(--dim)">0</span>
+    </div>
     <div id="sidebarCollections"></div>
 
     <div style="margin-top:auto;padding:10px;border-top:1px solid var(--border);font-size:11px;color:var(--dim)">
       <div>Shortcuts</div>
       <div style="margin-top:4px"><code style="color:var(--muted)">⌘/Ctrl+Enter</code> Run / Save</div>
+      <div style="margin-top:3px"><code style="color:var(--muted)">Esc</code> Close drawers</div>
     </div>
   </aside>
 
@@ -252,33 +396,140 @@
   <main class="content">
     <!-- TAB 1: DATA EXPLORER -->
     <section id="view-explorer" class="view active">
+      <!-- Query Builder Toolbar -->
       <div class="explorer-bar">
-        <input id="qCol" value="/orgs/acme/posts" style="flex:2;min-width:220px;font-family:var(--mono)" placeholder="Any collection path, e.g. /notes or /projects/p1/tasks (0-config)" />
-        <input id="qOrderField" placeholder="order_by field" style="width:150px;font-family:var(--mono)" />
-        <select id="qOrderDir" style="width:86px">
-          <option value="desc">DESC</option>
-          <option value="asc">ASC</option>
-        </select>
-        <input id="qLimit" type="number" value="50" min="1" max="500" style="width:74px;font-family:var(--mono)" title="Limit" />
-        <input id="qSearch" placeholder="Filter visible…" style="width:150px" oninput="renderDocTable()" />
-        <button class="btn btn-primary" onclick="runQuery()">▶ Run Query</button>
-        <button class="btn btn-ghost" onclick="newDocument()">+ New Doc</button>
+        <div class="explorer-row">
+          <input id="qCol" value="/orgs/acme/posts" style="flex:2;min-width:210px;font-family:var(--mono)" placeholder="Collection path, e.g. /notes or /orgs/acme/posts" onchange="onCollectionInputChange()" />
+          <input id="qOrderField" placeholder="order_by field" style="width:140px;font-family:var(--mono)" />
+          <select id="qOrderDir" style="width:82px">
+            <option value="desc">DESC</option>
+            <option value="asc">ASC</option>
+          </select>
+          <input id="qLimit" type="number" value="50" min="1" max="500" style="width:70px;font-family:var(--mono)" title="Limit" />
+          <input id="qSearch" placeholder="Filter visible…" style="width:130px" oninput="renderDocTable()" />
+          <button class="btn btn-primary" onclick="runQuery(true)">▶ Run Query</button>
+          <button class="btn btn-ghost" onclick="newDocument()">+ New Doc</button>
+        </div>
+
+        <div class="explorer-row">
+          <button class="btn btn-ghost btn-sm" onclick="addFilterRow()">+ Add Filter</button>
+          <span style="color:var(--dim);font-size:11px;margin-left:2px">Full-text:</span>
+          <input id="qFtField" placeholder="field (optional)" style="width:118px;font-family:var(--mono);padding:4px 8px;font-size:12px" />
+          <input id="qFtText" placeholder="full-text search query…" style="width:170px;padding:4px 8px;font-size:12px" />
+          <button id="rlsSimToggleBtn" class="btn btn-ghost btn-sm" onclick="toggleDrawer('rlsSimDrawer', 'rlsSimToggleBtn')">⛨ Test As (RLS)</button>
+          <button id="sdkDrawerBtn" class="btn btn-ghost btn-sm" onclick="toggleDrawer('sdkDrawer', 'sdkDrawerBtn')">&lt;/&gt; SDK Snippet</button>
+          <button id="liveFeedBtn" class="btn btn-ghost btn-sm" onclick="toggleDrawer('liveFeedDrawer', 'liveFeedBtn')">⚡ Live Feed <span id="liveFeedBadge" style="font-family:var(--mono);opacity:.8">0</span></button>
+        </div>
+
+        <div id="filtersWrap" class="filters-wrap"></div>
       </div>
 
+      <!-- RLS Impersonation Active Banner -->
+      <div id="rlsSimBanner" class="rls-banner">
+        <div id="rlsSimBannerText" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"></div>
+        <button class="btn btn-purple btn-xs" onclick="disableRlsSimulation()">Exit Simulation</button>
+      </div>
+
+      <!-- RLS Simulator Drawer -->
+      <div id="rlsSimDrawer" class="drawer">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;gap:8px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:10px">
+            <strong style="font-size:12px;color:#e9d5ff">⛨ RLS Simulator ("Test As User")</strong>
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--text)">
+              <input id="rlsSimEnabled" type="checkbox" onchange="onRlsSimChange()" />
+              <span>Simulate user</span>
+            </label>
+          </div>
+          <div style="display:flex;gap:6px">
+            <button class="btn btn-purple btn-sm" onclick="applyRlsSimAndRun()">▶ Run Query As User</button>
+            <button class="btn btn-ghost btn-sm" onclick="toggleDrawer('rlsSimDrawer', 'rlsSimToggleBtn')">Close</button>
+          </div>
+        </div>
+        <div class="explorer-row">
+          <div style="min-width:150px;flex:1">
+            <label class="field-label">User ID (uid)</label>
+            <input id="rlsSimUid" value="alice" placeholder="alice" style="width:100%;font-family:var(--mono)" oninput="updateRlsBanner()" />
+          </div>
+          <div style="min-width:180px;flex:1">
+            <label class="field-label">Roles (comma-separated)</label>
+            <input id="rlsSimRoles" value="member,editor" placeholder="member,editor" style="width:100%;font-family:var(--mono)" oninput="updateRlsBanner()" />
+          </div>
+          <div style="min-width:240px;flex:2">
+            <label class="field-label">Claims JSON (optional)</label>
+            <input id="rlsSimClaims" value='{"org_id":"acme"}' placeholder='{"org_id":"acme"}' style="width:100%;font-family:var(--mono)" oninput="updateRlsBanner()" />
+          </div>
+        </div>
+      </div>
+
+      <!-- SDK & curl Snippet Export Drawer -->
+      <div id="sdkDrawer" class="drawer">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+          <strong style="font-size:12px;color:var(--cyan)">&lt;/&gt; Export Query Snippet (Live)</strong>
+          <button class="btn btn-ghost btn-sm" onclick="toggleDrawer('sdkDrawer', 'sdkDrawerBtn')">Close</button>
+        </div>
+        <div class="snippet-grid">
+          <div class="snippet-box">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em">TypeScript SDK</span>
+              <button class="btn btn-ghost btn-xs" onclick="copySnippet('ts')">Copy TS</button>
+            </div>
+            <pre id="snippetTs" class="snippet-pre"></pre>
+          </div>
+          <div class="snippet-box">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <span style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em">cURL (/admin/query)</span>
+              <button class="btn btn-ghost btn-xs" onclick="copySnippet('curl')">Copy curl</button>
+            </div>
+            <pre id="snippetCurl" class="snippet-pre"></pre>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live WebSocket Activity Feed Drawer -->
+      <div id="liveFeedDrawer" class="drawer">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:8px">
+            <strong style="font-size:12px;color:#6ee7b7">⚡ Live WebSocket Activity Feed</strong>
+            <span id="liveFeedStatus" class="pill">Disconnected</span>
+          </div>
+          <div style="display:flex;gap:6px">
+            <button class="btn btn-ghost btn-xs" onclick="clearLiveFeed()">Clear</button>
+            <button class="btn btn-ghost btn-xs" onclick="toggleDrawer('liveFeedDrawer', 'liveFeedBtn')">Close</button>
+          </div>
+        </div>
+        <div id="liveFeedList" class="live-feed-list">
+          <div style="font-size:12px;color:var(--dim);padding:6px 2px">Enable <strong>Live WS</strong> in the top bar to stream real-time binary protocol deltas from <code>/ws</code>.</div>
+        </div>
+      </div>
+
+      <!-- EXPLAIN Strip -->
       <div id="explainStrip" class="explain-strip">
         <span class="pill">Ready — click Run Query or pick a collection on the left</span>
       </div>
 
+      <!-- Actionable INDEX_REQUIRED Banner -->
+      <div id="indexReqBanner" class="callout-amber"></div>
+
+      <!-- Split Pane: Table + Inspector -->
       <div class="explorer-split">
-        <div class="doc-list-pane" id="docListPane">
-          <div class="empty-state">Loading collection…</div>
+        <div class="doc-col-left">
+          <div class="doc-list-pane" id="docListPane">
+            <div class="empty-state">Loading collection…</div>
+          </div>
+          <div class="pagination-bar" id="paginationBar">
+            <span id="pageMeta">Page 1 · 0 items</span>
+            <div style="display:flex;gap:6px">
+              <button id="btnResetPage" class="btn btn-ghost btn-sm" onclick="resetToPage1()" disabled>← Reset to Page 1</button>
+              <button id="btnNextPage" class="btn btn-ghost btn-sm" onclick="goNextPage()" disabled>Next Page →</button>
+            </div>
+          </div>
         </div>
 
         <div class="inspector">
           <div class="inspector-head">
             <div style="min-width:0">
-              <div style="font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:0.06em;font-weight:700">Document Inspector</div>
-              <div id="inspMeta" style="font-size:11.5px;color:var(--muted);font-family:var(--mono);margin-top:2px">Select or create a document</div>
+              <div style="font-size:10.5px;color:var(--dim);text-transform:uppercase;letter-spacing:0.06em;font-weight:700">Document Inspector</div>
+              <div id="inspMeta" style="font-size:11.5px;color:var(--muted);font-family:var(--mono);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Select or create a document</div>
             </div>
             <div style="display:flex;gap:6px">
               <button class="btn btn-ghost btn-sm" onclick="formatEditorJson()">Format</button>
@@ -286,18 +537,45 @@
             </div>
           </div>
           <div class="inspector-body">
+            <!-- CAS 409 Conflict Banner -->
+            <div id="casConflictBanner" class="conflict-banner">
+              <div id="casConflictMsg" style="font-weight:600">409 Conflict — Document was modified concurrently.</div>
+              <div style="display:flex;gap:6px">
+                <button class="btn btn-warn btn-xs" onclick="reloadLatestDoc()">↻ Reload Latest</button>
+                <button class="btn btn-ghost btn-xs" onclick="hideCasConflict()">Dismiss</button>
+              </div>
+            </div>
+
             <div>
               <label class="field-label">Document Path</label>
-              <input id="mPath" style="width:100%;font-family:var(--mono)" placeholder="/orgs/acme/posts/doc-1" />
+              <input id="mPath" style="width:100%;font-family:var(--mono)" placeholder="/orgs/acme/posts/doc-1" oninput="updateCasBadge()" />
             </div>
-            <div style="display:flex;flex-direction:column;flex:1;min-height:0">
-              <label class="field-label">JSON Payload</label>
+
+            <div style="display:flex;flex-direction:column;flex:1;min-height:0;gap:6px">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
+                <label class="field-label" style="margin:0">Lossless Typed JSON Payload</label>
+                <div class="typed-toolbar">
+                  <button class="btn btn-ghost btn-xs" onclick="insertTypedValue('ts')" title='Insert {"$ts": Date.now()}'>+ $ts (now)</button>
+                  <button class="btn btn-ghost btn-xs" onclick="insertTypedValue('ref')" title='Insert {"$ref": "/path"}'>+ $ref</button>
+                  <button class="btn btn-ghost btn-xs" onclick="insertTypedValue('bytes')" title='Insert {"$bytes": "base64"}'>+ $bytes</button>
+                  <button class="btn btn-ghost btn-xs" onclick="insertTypedValue('i64')" title='Insert {"$i64": "9007199254740993"}'>+ $i64</button>
+                </div>
+              </div>
               <textarea id="mBody" class="json-editor" spellcheck="false">{
   "title": "Hello ZDB",
   "status": "active",
   "priority": 1
 }</textarea>
             </div>
+
+            <div class="cas-row">
+              <label>
+                <input id="mCasEnforce" type="checkbox" checked onchange="updateCasBadge()" />
+                <span>Enforce CAS (optimistic concurrency)</span>
+              </label>
+              <span id="casGenPill" class="pill">new doc</span>
+            </div>
+
             <div style="display:flex;gap:8px;justify-content:flex-end">
               <button class="btn btn-ghost" onclick="commitDoc('patch')">Patch Fields</button>
               <button class="btn btn-primary" onclick="commitDoc('set')">Save Document (SET)</button>
@@ -312,12 +590,13 @@
       <div class="page">
         <div class="page-header">
           <div>
-            <h1 class="page-title">Schema, Boundaries &amp; Secondary Indexes</h1>
-            <p class="page-sub"><strong>Zero-config schemaless mode is active:</strong> any path like <code>/notes/n1</code> or <code>/projects/p1/cards/c1</code> works automatically. Add explicit boundaries only for custom Multi-Raft sharding or bucketing.</p>
+            <h1 class="page-title">Schema Registry, Boundaries &amp; Secondary Indexes</h1>
+            <p class="page-sub"><strong>Zero-config schemaless mode is active by default:</strong> any path like <code>/notes/n1</code> works automatically. Add validation schemas, boundaries, or secondary indexes live without restarts.</p>
           </div>
         </div>
 
         <div class="grid-2">
+          <!-- Boundaries Card -->
           <div class="card">
             <div class="card-title">Record Boundaries <span class="pill" id="bCountPill">0</span></div>
             <div id="boundariesCards"></div>
@@ -331,21 +610,61 @@
             </div>
           </div>
 
+          <!-- Secondary Indexes Card -->
           <div class="card">
             <div class="card-title">Secondary Indexes <span class="pill" id="iCountPill">0</span></div>
             <div id="indexesCards"></div>
             <div style="border-top:1px solid var(--border);margin-top:14px;padding-top:14px">
-              <div class="field-label">Create Secondary Index (via Binary RPC / Raft)</div>
+              <div class="field-label">Create Secondary Index (via <code>POST /admin/index</code>)</div>
               <div class="form-row">
-                <input id="idxId" type="number" placeholder="ID (e.g. 201)" style="width:110px;font-family:var(--mono)" />
-                <input id="idxName" placeholder="name (e.g. tasks_prio_asc)" style="flex:1;font-family:var(--mono)" />
+                <input id="idxPat" placeholder="/orgs/$orgId/posts/$postId" style="flex:2;font-family:var(--mono)" />
+                <select id="idxKind" style="width:136px">
+                  <option value="scalar">scalar</option>
+                  <option value="composite">composite</option>
+                  <option value="array_contains">array_contains</option>
+                  <option value="fulltext">fulltext</option>
+                </select>
               </div>
               <div class="form-row">
-                <input id="idxPat" placeholder="/workspaces/$wsId/tasks/$taskId" style="flex:2;font-family:var(--mono)" />
-                <input id="idxField" placeholder="field (e.g. priority)" style="flex:1;font-family:var(--mono)" />
-                <select id="idxDir" style="width:82px"><option value="asc">ASC</option><option value="desc">DESC</option></select>
-                <button class="btn btn-primary" onclick="createIndex()">+ Create</button>
+                <input id="idxName" placeholder="name (optional)" style="flex:1;font-family:var(--mono)" />
+                <input id="idxId" type="number" value="0" min="0" placeholder="ID (0=auto)" style="width:105px;font-family:var(--mono)" title="0 for auto-assigned ID" />
               </div>
+              <div id="idxFieldsList" style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px"></div>
+              <div style="display:flex;gap:8px;justify-content:space-between">
+                <button class="btn btn-ghost btn-sm" onclick="addIdxFieldRow()">+ Add Field</button>
+                <button class="btn btn-primary" onclick="createIndex()">+ Create Index</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Schema Validation Rules (Schema Registry) Card -->
+        <div class="card">
+          <div class="card-title">
+            <span>Schema Validation Rules (Schema Registry)</span>
+            <span class="pill brand" id="sCountPill">0 rules</span>
+          </div>
+          <div id="schemaRulesCards"></div>
+          <div style="border-top:1px solid var(--border);margin-top:14px;padding-top:14px">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;flex-wrap:wrap;gap:8px">
+              <div class="field-label" style="margin:0">Add / Update Schema Validation Rule (<code>POST /admin/schema/rules</code>)</div>
+              <button class="btn btn-ghost btn-xs" onclick="fillSchemaRuleExample()">Insert Example Fields</button>
+            </div>
+            <div class="form-row">
+              <input id="srPattern" placeholder="collection_pattern (e.g. /orgs/$orgId/posts)" style="flex:2;min-width:220px;font-family:var(--mono)" />
+              <select id="srMode" style="width:120px">
+                <option value="strict">strict</option>
+                <option value="warn">warn</option>
+                <option value="off">off</option>
+              </select>
+              <button class="btn btn-primary" onclick="saveSchemaRule()">Save Schema Rule</button>
+            </div>
+            <div>
+              <label class="field-label">Fields JSON</label>
+              <textarea id="srFields" rows="5" style="width:100%;font-size:12px;line-height:1.5;background:#070a11" spellcheck="false">[
+  { "name": "title", "type": "string", "required": true },
+  { "name": "priority", "type": "int64", "required": false }
+]</textarea>
             </div>
           </div>
         </div>
@@ -360,7 +679,10 @@
             <h1 class="page-title">Row-Level Security &amp; Org Memberships</h1>
             <p class="page-sub">Live policy updates &amp; instant revocations replicated across Raft with monotonic <code>security_version</code>.</p>
           </div>
-          <span class="pill brand" id="secVerBig">security_version: -</span>
+          <div style="display:flex;align-items:center;gap:8px">
+            <button class="btn btn-purple btn-sm" onclick="openRlsSimulatorInExplorer()">⛨ Test Policy in Explorer →</button>
+            <span class="pill brand" id="secVerBig">security_version: -</span>
+          </div>
         </div>
 
         <div class="grid-2">
@@ -418,10 +740,44 @@
         </div>
 
         <div class="grid-4">
-          <div class="kpi"><div class="kpi-label">Database Epoch</div><div class="kpi-val" id="kEpoch">-</div><div class="kpi-sub">PITR / restore guard</div></div>
-          <div class="kpi"><div class="kpi-label">LSM Sequence</div><div class="kpi-val" id="kSeq">-</div><div class="kpi-sub">durable WAL seq</div></div>
-          <div class="kpi"><div class="kpi-label">Commits / Queries</div><div class="kpi-val" id="kOps">-</div><div class="kpi-sub" id="kLat">p50 - µs · p99 - µs</div></div>
-          <div class="kpi"><div class="kpi-label">WebSockets / Subs</div><div class="kpi-val" id="kWs">-</div><div class="kpi-sub" id="kPending">pending 0 B</div></div>
+          <div class="kpi">
+            <div class="kpi-label">Database Epoch</div>
+            <div class="kpi-val" id="kEpoch">-</div>
+            <div class="kpi-sub">PITR / restore guard</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">LSM Sequence</div>
+            <div class="kpi-val" id="kSeq">-</div>
+            <div class="kpi-sub">durable WAL seq</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Commits / Queries</div>
+            <div class="kpi-val" id="kOps">-</div>
+            <div class="kpi-sub" id="kLat">commit p50 - µs · p99 - µs</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">WebSockets / Subs</div>
+            <div class="kpi-val" id="kWs">-</div>
+            <div class="kpi-sub" id="kPending">pending 0 B</div>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <div class="kpi">
+            <div class="kpi-label">Commit Latency (p50 / p99)</div>
+            <div class="kpi-val" id="kCommitLat" style="font-size:18px">- µs / - µs</div>
+            <div class="kpi-sub" id="kCommitSub">p95 - µs · conflict rate 0%</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Query Latency (p50 / p99)</div>
+            <div class="kpi-val" id="kQueryLat" style="font-size:18px">- µs / - µs</div>
+            <div class="kpi-sub" id="kQuerySub">cache hit - · scanned/res -</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Backup Health (ok / fail)</div>
+            <div class="kpi-val" id="kBackups" style="font-size:18px">0 / 0</div>
+            <div class="kpi-sub" id="kBackupsSub">backup_success_total / failures</div>
+          </div>
         </div>
 
         <div class="card">
@@ -431,7 +787,7 @@
 
         <div class="card">
           <div class="card-title"><span>Live Latency Sparkline (Studio Query µs)</span><span class="pill cyan" id="sparkLatest">- µs</span></div>
-          <svg id="sparkSvg" width="100%" height="90" viewBox="0 0 600 90" preserveAspectRatio="none" style="background:#080b12;border:1px solid var(--border);border-radius:8px"></svg>
+          <svg id="sparkSvg" width="100%" height="90" viewBox="0 0 600 90" preserveAspectRatio="none" style="background:#070a11;border:1px solid var(--border);border-radius:8px"></svg>
         </div>
 
         <div class="card">
@@ -446,15 +802,61 @@
 <div class="toasts" id="toasts"></div>
 
 <script>
+"use strict";
+
 const state = {
   tab: "explorer",
-  live: true,
   items: [],
   selectedPath: null,
+  selectedGeneration: null,
+  selectedRevision: null,
   boundaries: [],
+  collections: [],
   indexes: [],
+  schemas: [],
+  filters: [],
+  pageCursor: null,
+  nextCursor: null,
+  pageNum: 1,
+  suggestedIndex: null,
   latHistory: [],
+  liveEvents: [],
 };
+
+// WebSocket v1 Binary Wire Protocol State
+const WS_MAGIC = 0x5A44;
+const WS_VERSION = 1;
+const WS_HEADER_SIZE = 16;
+const MSG = {
+  AUTH_REQ: 1,
+  AUTH_RESP: 2,
+  SUBSCRIBE_REQ: 9,
+  SUBSCRIBE_ACK: 10,
+  SUBSCRIBE_DELTA: 11,
+  SUBSCRIBE_RESYNC: 12,
+  UNSUBSCRIBE_REQ: 13,
+  PING: 22,
+  PONG: 23,
+  ERROR_RESP: 255,
+};
+const CHANGE_OP_NAMES = ["INSERT", "UPDATE", "DELETE"];
+
+const wsState = {
+  enabled: false,
+  socket: null,
+  connected: false,
+  subscribedPath: null,
+  subscriptionId: null,
+  reqId: 1,
+  eventCount: 0,
+  reconnectAttempt: 0,
+  reconnectTimer: null,
+  pingTimer: null,
+  refreshDebounce: null,
+};
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder("utf-8");
 
 // Restore token from sessionStorage
 const savedTok = sessionStorage.getItem("zdb_studio_jwt");
@@ -463,6 +865,9 @@ if (savedTok) document.getElementById("tokenInput").value = savedTok;
 function saveToken() {
   sessionStorage.setItem("zdb_studio_jwt", document.getElementById("tokenInput").value.trim());
   toast("Bearer token updated", "ok");
+  if (wsState.enabled) {
+    reconnectLiveWs();
+  }
   refreshAll(true);
 }
 
@@ -472,7 +877,17 @@ function toast(msg, kind = "ok") {
   el.className = "toast " + kind;
   el.textContent = msg;
   wrap.appendChild(el);
-  setTimeout(() => el.remove(), 3200);
+  setTimeout(() => el.remove(), 3400);
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  }[c]));
 }
 
 function authHeaders(contentType = "application/json") {
@@ -485,46 +900,465 @@ function authHeaders(contentType = "application/json") {
 
 async function apiJson(url, opts = {}) {
   const t0 = performance.now();
-  const r = await fetch(url, opts);
-  const rttMs = performance.now() - t0;
-  const txt = await r.text();
-  let data;
-  try { data = JSON.parse(txt); } catch { data = { raw: txt }; }
-  return { ok: r.ok, status: r.status, data, rttMs };
+  try {
+    const r = await fetch(url, opts);
+    const rttMs = performance.now() - t0;
+    const txt = await r.text();
+    let data;
+    try { data = JSON.parse(txt); } catch { data = { raw: txt }; }
+    return { ok: r.ok, status: r.status, data, rttMs };
+  } catch (err) {
+    return { ok: false, status: 0, data: { error: "network_error", message: String(err && err.message ? err.message : err) }, rttMs: performance.now() - t0 };
+  }
 }
 
 function switchTab(tab) {
   state.tab = tab;
-  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
-  document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + tab));
-  if (tab === "cluster") renderSparkline();
+  document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + tab));
+  if (tab === "cluster") {
+    renderSparkline();
+    refreshAll(false);
+  }
 }
 
-function toggleLive() {
-  state.live = !state.live;
-  document.getElementById("liveBtn").textContent = state.live ? "● Live 2s" : "○ Paused";
-}
-
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+function toggleDrawer(drawerId, btnId) {
+  const d = document.getElementById(drawerId);
+  const open = !d.classList.contains("open");
+  d.classList.toggle("open", open);
+  if (btnId) {
+    const b = document.getElementById(btnId);
+    if (b) b.classList.toggle("active-toggle", open);
+  }
+  if (drawerId === "sdkDrawer" && open) updateSdkSnippets();
 }
 
 function renderPatternTokens(pat) {
-  return '<div class="pat-tokens">' + pat.split("/").filter(Boolean).map(seg =>
+  const s = String(pat || "");
+  return '<div class="pat-tokens">' + s.split("/").filter(Boolean).map((seg) =>
     `<span class="tok-sep">/</span><span class="${seg.startsWith("$") ? "tok-param" : "tok-lit"}">${escapeHtml(seg)}</span>`
-  ).join("") + '</div>';
+  ).join("") + "</div>";
 }
 
 function patternToDefaultCollection(pat) {
-  const segs = pat.split("/").filter(Boolean);
+  const segs = String(pat || "").split("/").filter(Boolean);
   if (segs.length < 2) return "/";
   const parent = segs.slice(0, segs.length - 1);
-  return "/" + parent.map(s => {
+  return "/" + parent.map((s) => {
     if (!s.startsWith("$")) return s;
     if (s.toLowerCase().includes("ws")) return "demo";
     return "acme";
   }).join("/");
 }
+
+function parentCollectionOf(docPath) {
+  const segs = String(docPath || "").split("/").filter(Boolean);
+  if (segs.length <= 1) return "/";
+  return "/" + segs.slice(0, segs.length - 1).join("/");
+}
+
+/* ===========================
+   Lossless Typed JSON Helpers
+   =========================== */
+
+function detectTypedEnvelope(v) {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const keys = Object.keys(v);
+  if (keys.length !== 1) return null;
+  const k = keys[0];
+  if (k === "$ts" && (typeof v.$ts === "number" || typeof v.$ts === "string")) {
+    return { kind: "ts", raw: v.$ts };
+  }
+  if (k === "$ref" && typeof v.$ref === "string") {
+    return { kind: "ref", path: v.$ref };
+  }
+  if (k === "$bytes" && typeof v.$bytes === "string") {
+    return { kind: "bytes", b64: v.$bytes };
+  }
+  if (k === "$i64" && (typeof v.$i64 === "string" || typeof v.$i64 === "number")) {
+    return { kind: "i64", val: String(v.$i64) };
+  }
+  return null;
+}
+
+function formatTsInfo(raw) {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return { short: String(raw), iso: String(raw) };
+  // Handle both ms (standard JSON envelope) and µs (if > 1e14)
+  const ms = Math.abs(num) > 1e14 ? Math.trunc(num / 1000) : num;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return { short: String(raw), iso: String(raw) };
+  const iso = d.toISOString();
+  return { short: iso.slice(0, 16).replace("T", " "), iso };
+}
+
+function base64DecodedLen(b64) {
+  const clean = String(b64).replace(/\s+/g, "");
+  if (!clean.length) return 0;
+  let pad = 0;
+  if (clean.endsWith("==")) pad = 2;
+  else if (clean.endsWith("=")) pad = 1;
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - pad);
+}
+
+function renderValueInlineHtml(v) {
+  const env = detectTypedEnvelope(v);
+  if (env) {
+    if (env.kind === "ts") {
+      const info = formatTsInfo(env.raw);
+      return `<span class="typed-chip typed-ts" title="Timestamp (${escapeHtml(String(env.raw))}) · ${escapeHtml(info.iso)}">$ts ${escapeHtml(info.short)}</span>`;
+    }
+    if (env.kind === "ref") {
+      return `<button type="button" class="typed-chip typed-ref" data-ref-path="${escapeHtml(env.path)}" title="Jump to referenced document ${escapeHtml(env.path)}">↗ ${escapeHtml(env.path)}</button>`;
+    }
+    if (env.kind === "bytes") {
+      const blen = base64DecodedLen(env.b64);
+      const preview = env.b64.length > 24 ? env.b64.slice(0, 24) + "…" : env.b64;
+      return `<span class="typed-chip typed-bytes" title="Bytes base64: ${escapeHtml(preview)}">$bytes · ${blen} B</span>`;
+    }
+    if (env.kind === "i64") {
+      return `<span class="typed-chip typed-i64" title="Exact 64-bit integer: ${escapeHtml(env.val)}">$i64 ${escapeHtml(env.val)}</span>`;
+    }
+  }
+  if (v === null) return `<span class="kv-v" style="color:var(--dim)">null</span>`;
+  if (typeof v === "boolean") return `<span class="kv-v" style="color:#fbbf24">${v ? "true" : "false"}</span>`;
+  if (typeof v === "number") return `<span class="kv-v" style="color:#a5b4fc">${escapeHtml(String(v))}</span>`;
+  if (typeof v === "string") {
+    const s = v.length > 44 ? v.slice(0, 44) + "…" : v;
+    return `<span class="kv-v">"${escapeHtml(s)}"</span>`;
+  }
+  if (Array.isArray(v)) {
+    const s = JSON.stringify(v);
+    const short = s.length > 42 ? s.slice(0, 42) + "…" : s;
+    return `<span class="kv-v" style="color:var(--muted)">${escapeHtml(short)}</span>`;
+  }
+  const s = JSON.stringify(v);
+  const short = s.length > 42 ? s.slice(0, 42) + "…" : s;
+  return `<span class="kv-v" style="color:var(--muted)">${escapeHtml(short)}</span>`;
+}
+
+function renderDocPreviewHtml(val) {
+  if (!val || typeof val !== "object" || Array.isArray(val) || detectTypedEnvelope(val)) {
+    return `<div class="doc-preview">${renderValueInlineHtml(val)}</div>`;
+  }
+  const entries = Object.entries(val);
+  if (entries.length === 0) return `<div class="doc-preview"><span style="color:var(--dim)">{}</span></div>`;
+  const maxShow = 6;
+  let html = '<div class="doc-preview">';
+  for (let i = 0; i < Math.min(entries.length, maxShow); i++) {
+    const [k, v] = entries[i];
+    html += `<span class="kv-pair"><span class="kv-k">${escapeHtml(k)}:</span>${renderValueInlineHtml(v)}</span>`;
+  }
+  if (entries.length > maxShow) {
+    html += `<span style="color:var(--dim);font-size:11px">+${entries.length - maxShow} more</span>`;
+  }
+  html += "</div>";
+  return html;
+}
+
+function insertTypedValue(kind) {
+  const ta = document.getElementById("mBody");
+  const curCol = (document.getElementById("qCol").value.trim() || "/orgs/acme/posts").replace(/\/+$/, "");
+  let snippet = "";
+  if (kind === "ts") snippet = `{"$ts": ${Date.now()}}`;
+  else if (kind === "ref") snippet = `{"$ref": "${curCol}/doc-1"}`;
+  else if (kind === "bytes") snippet = `{"$bytes": "aGVsbG8="}`;
+  else if (kind === "i64") snippet = `{"$i64": "9007199254740993"}`;
+  if (!snippet) return;
+
+  const start = ta.selectionStart ?? ta.value.length;
+  const end = ta.selectionEnd ?? ta.value.length;
+  const before = ta.value.slice(0, start);
+  const after = ta.value.slice(end);
+  ta.value = before + snippet + after;
+  ta.focus();
+  ta.selectionStart = start;
+  ta.selectionEnd = start + snippet.length;
+}
+
+async function navigateToRef(refPath) {
+  if (!refPath || !refPath.startsWith("/")) return;
+  const col = parentCollectionOf(refPath);
+  document.getElementById("qCol").value = col;
+  state.filters = [];
+  renderFilters();
+  document.getElementById("qFtField").value = "";
+  document.getElementById("qFtText").value = "";
+  state.selectedPath = refPath;
+  renderSidebarCollections();
+  if (wsState.enabled && wsState.connected) {
+    subscribeActiveCollection();
+  }
+  await runQuery(true);
+  const found = state.items.find((it) => it.path === refPath);
+  if (found) {
+    selectDoc(found, true);
+    toast(`Opened ref ${refPath}`, "ok");
+  } else {
+    document.getElementById("mPath").value = refPath;
+    state.selectedGeneration = null;
+    state.selectedRevision = null;
+    document.getElementById("inspMeta").textContent = `Ref target ${refPath} (not in current page)`;
+    updateCasBadge();
+    toast(`Navigated to ${col} (ref target not on page 1)`, "warn");
+  }
+}
+
+/* ===========================
+   Query Builder & Filters
+   =========================== */
+
+function addFilterRow(field = "", op = "==", rawVal = "") {
+  state.filters.push({ field, op, rawVal });
+  renderFilters();
+  updateSdkSnippets();
+}
+
+function removeFilterRow(idx) {
+  state.filters.splice(idx, 1);
+  renderFilters();
+  updateSdkSnippets();
+}
+
+function clearAllFilters() {
+  state.filters = [];
+  renderFilters();
+  updateSdkSnippets();
+}
+
+function parseFilterValue(raw, op) {
+  const s = String(raw ?? "").trim();
+  if (op === "in") {
+    if (s.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(s);
+        if (Array.isArray(parsed)) return parsed;
+      } catch { /* fall through */ }
+    }
+    if (!s) return [];
+    return s.split(",").map((part) => parseScalarValue(part.trim()));
+  }
+  return parseScalarValue(s);
+}
+
+function parseScalarValue(s) {
+  if (s === "") return "";
+  if (s === "true") return true;
+  if (s === "false") return false;
+  if (s === "null") return null;
+  if (/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(s)) {
+    const n = Number(s);
+    if (Number.isFinite(n)) return n;
+  }
+  if ((s.startsWith("{") && s.endsWith("}")) || (s.startsWith("[") && s.endsWith("]")) || (s.startsWith('"') && s.endsWith('"'))) {
+    try { return JSON.parse(s); } catch { /* treat as plain string */ }
+  }
+  return s;
+}
+
+function renderFilters() {
+  const wrap = document.getElementById("filtersWrap");
+  if (state.filters.length === 0) {
+    wrap.classList.remove("open");
+    wrap.innerHTML = "";
+    return;
+  }
+  wrap.classList.add("open");
+  const ops = ["==", "!=", "<", "<=", ">", ">=", "in", "array_contains"];
+  wrap.innerHTML = state.filters.map((f, idx) => `
+    <div class="filter-row" data-filter-idx="${idx}">
+      <span style="font-size:11px;font-family:var(--mono);color:var(--brand-2);width:42px">${idx === 0 ? "WHERE" : "AND"}</span>
+      <input type="text" data-f-part="field" value="${escapeHtml(f.field)}" placeholder="field (e.g. status)" style="width:165px;font-family:var(--mono)" />
+      <select data-f-part="op" style="width:132px;font-family:var(--mono)">
+        ${ops.map((o) => `<option value="${escapeHtml(o)}" ${f.op === o ? "selected" : ""}>${escapeHtml(o)}</option>`).join("")}
+      </select>
+      <input type="text" data-f-part="rawVal" value="${escapeHtml(f.rawVal)}" placeholder='value (e.g. active, 42, ["a","b"], {"$ts":...})' style="flex:1;min-width:190px;font-family:var(--mono)" />
+      <button type="button" class="btn btn-ghost btn-xs" data-remove-filter="${idx}" title="Remove filter">×</button>
+    </div>
+  `).join("") + `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:2px">
+      <span style="font-size:11px;color:var(--dim)">Numbers, booleans, JSON arrays &amp; typed envelopes (<code>{"$ts":...}</code>, <code>{"$ref":...}</code>) are auto-parsed.</span>
+      <button type="button" class="btn btn-ghost btn-xs" onclick="clearAllFilters()">Clear all</button>
+    </div>
+  `;
+}
+
+/* ===========================
+   RLS Simulator ("Test As")
+   =========================== */
+
+function getImpersonateSpec(strictValidate = false) {
+  const enabled = document.getElementById("rlsSimEnabled").checked;
+  if (!enabled) return null;
+  const uid = document.getElementById("rlsSimUid").value.trim();
+  const rolesRaw = document.getElementById("rlsSimRoles").value.trim();
+  const roles = rolesRaw ? rolesRaw.split(",").map((r) => r.trim()).filter(Boolean) : [];
+  const claimsRaw = document.getElementById("rlsSimClaims").value.trim();
+  let claims = {};
+  if (claimsRaw) {
+    try {
+      const parsed = JSON.parse(claimsRaw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        if (strictValidate) throw new Error("Claims must be a JSON object");
+      } else {
+        claims = parsed;
+      }
+    } catch (e) {
+      if (strictValidate) throw new Error("Invalid claims JSON: " + e.message);
+    }
+  }
+  return { uid, roles, claims };
+}
+
+function updateRlsBanner() {
+  const enabled = document.getElementById("rlsSimEnabled").checked;
+  const banner = document.getElementById("rlsSimBanner");
+  const btn = document.getElementById("rlsSimToggleBtn");
+  if (!enabled) {
+    banner.classList.remove("open");
+    btn.classList.remove("btn-purple");
+    btn.classList.add("btn-ghost");
+    btn.textContent = "⛨ Test As (RLS)";
+    return;
+  }
+  const uid = document.getElementById("rlsSimUid").value.trim() || "(anonymous)";
+  const roles = document.getElementById("rlsSimRoles").value.trim() || "none";
+  const claims = document.getElementById("rlsSimClaims").value.trim();
+  banner.classList.add("open");
+  btn.classList.remove("btn-ghost");
+  btn.classList.add("btn-purple");
+  btn.textContent = `⛨ As: ${uid}`;
+  document.getElementById("rlsSimBannerText").innerHTML = `
+    <strong>⛨ Simulating RLS as</strong>
+    <code>uid=${escapeHtml(uid)}</code>
+    <span>(roles: <code>${escapeHtml(roles)}</code>)</span>
+    ${claims ? `<span style="opacity:.85">claims: <code>${escapeHtml(claims)}</code></span>` : ""}
+  `;
+  updateSdkSnippets();
+}
+
+function onRlsSimChange() {
+  updateRlsBanner();
+  runQuery(true);
+}
+
+function applyRlsSimAndRun() {
+  document.getElementById("rlsSimEnabled").checked = true;
+  updateRlsBanner();
+  runQuery(true);
+}
+
+function disableRlsSimulation() {
+  document.getElementById("rlsSimEnabled").checked = false;
+  updateRlsBanner();
+  runQuery(true);
+}
+
+function openRlsSimulatorInExplorer() {
+  switchTab("explorer");
+  const drawer = document.getElementById("rlsSimDrawer");
+  if (!drawer.classList.contains("open")) {
+    toggleDrawer("rlsSimDrawer", "rlsSimToggleBtn");
+  }
+  document.getElementById("rlsSimEnabled").checked = true;
+  updateRlsBanner();
+}
+
+/* ===========================
+   Build Query Body & Snippets
+   =========================== */
+
+function buildQueryRequestBody(includeCursor = true, strictValidate = false) {
+  const collection = document.getElementById("qCol").value.trim();
+  const orderField = document.getElementById("qOrderField").value.trim();
+  const orderDir = document.getElementById("qOrderDir").value;
+  const limit = parseInt(document.getElementById("qLimit").value, 10) || 50;
+  const ftField = document.getElementById("qFtField").value.trim();
+  const ftText = document.getElementById("qFtText").value.trim();
+
+  const filters = [];
+  for (const f of state.filters) {
+    const fname = (f.field || "").trim();
+    if (!fname) continue;
+    filters.push({
+      field: fname,
+      op: f.op || "==",
+      value: parseFilterValue(f.rawVal, f.op || "=="),
+    });
+  }
+
+  const body = {
+    collection,
+    filters,
+    order_by: orderField ? [{ field: orderField, direction: orderDir }] : [],
+    limit,
+  };
+
+  if (ftText) {
+    body.fulltext = ftField ? { field: ftField, text: ftText } : { text: ftText };
+  }
+
+  if (includeCursor && state.pageCursor) {
+    body.page_cursor = state.pageCursor;
+  }
+
+  const imp = getImpersonateSpec(strictValidate);
+  if (imp) {
+    body.impersonate = imp;
+  }
+
+  return body;
+}
+
+function updateSdkSnippets() {
+  const body = buildQueryRequestBody(true, false);
+  const lines = [`const res = await db`, `  .collection(${JSON.stringify(body.collection)})`];
+  for (const f of body.filters) {
+    lines.push(`  .where(${JSON.stringify(f.field)}, ${JSON.stringify(f.op)}, ${JSON.stringify(f.value)})`);
+  }
+  if (body.fulltext) {
+    lines.push(`  .fulltext(${JSON.stringify(body.fulltext.field || "")}, ${JSON.stringify(body.fulltext.text)})`);
+  }
+  for (const ob of body.order_by) {
+    lines.push(`  .orderBy(${JSON.stringify(ob.field)}, ${JSON.stringify(ob.direction)})`);
+  }
+  if (body.limit) {
+    lines.push(`  .limit(${body.limit})`);
+  }
+  if (body.page_cursor) {
+    lines.push(`  .cursor(prevPage.nextCursor)`);
+  }
+  lines.push(`  .get();`);
+  document.getElementById("snippetTs").textContent = lines.join("\n");
+
+  const origin = location.origin && location.origin !== "null" ? location.origin : "http://127.0.0.1:7654";
+  const hasTok = Boolean(document.getElementById("tokenInput").value.trim());
+  const curlLines = [
+    `curl -sS -X POST "${origin}/admin/query" \\`,
+    `  -H "Content-Type: application/json" \\`,
+  ];
+  if (hasTok) {
+    curlLines.push(`  -H "Authorization: Bearer $ZDB_JWT" \\`);
+  }
+  const jsonPayload = JSON.stringify(body, null, 2).replace(/'/g, "'\\''");
+  curlLines.push(`  -d '${jsonPayload}'`);
+  document.getElementById("snippetCurl").textContent = curlLines.join("\n");
+}
+
+async function copySnippet(kind) {
+  const el = document.getElementById(kind === "ts" ? "snippetTs" : "snippetCurl");
+  const text = el.textContent || "";
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(`Copied ${kind === "ts" ? "TypeScript SDK" : "curl"} snippet`, "ok");
+  } catch {
+    toast("Clipboard copy unavailable in this context", "warn");
+  }
+}
+
+/* ===========================
+   Telemetry, Schema & Sidebar
+   =========================== */
 
 async function refreshAll(alsoQuery = false) {
   const [ready, metrics, schema] = await Promise.all([
@@ -534,147 +1368,283 @@ async function refreshAll(alsoQuery = false) {
   ]);
 
   const pill = document.getElementById("statusPill");
-  if (ready.ok && ready.data.ready) {
-    const label = ready.data.raft_role ? `RAFT ${ready.data.raft_role.toUpperCase()}` : (ready.data.mode ? ready.data.mode.toUpperCase() : "READY");
-    pill.innerHTML = `<span class="dot"></span>${label}`;
+  if (ready.ok && ready.data && ready.data.ready) {
+    const label = ready.data.raft_role
+      ? `RAFT ${String(ready.data.raft_role).toUpperCase()}`
+      : (ready.data.mode ? String(ready.data.mode).toUpperCase() : "READY");
+    pill.innerHTML = `<span class="dot"></span>${escapeHtml(label)}`;
     pill.className = "pill ok";
   } else {
     pill.innerHTML = `<span class="dot"></span>OFFLINE`;
     pill.className = "pill err";
   }
 
-  document.getElementById("metaEpoch").textContent = `epoch ${ready.data.database_epoch ?? "-"}`;
-  document.getElementById("metaSeq").textContent = `seq ${ready.data.current_seq ?? "-"}`;
-  document.getElementById("kEpoch").textContent = ready.data.database_epoch ?? "-";
-  document.getElementById("kSeq").textContent = ready.data.current_seq ?? "-";
+  const epochVal = ready.data && ready.data.database_epoch !== undefined ? ready.data.database_epoch : "-";
+  const seqVal = ready.data && ready.data.current_seq !== undefined ? ready.data.current_seq : "-";
+  document.getElementById("metaEpoch").textContent = `epoch ${epochVal}`;
+  document.getElementById("metaSeq").textContent = `seq ${seqVal}`;
+  document.getElementById("kEpoch").textContent = epochVal;
+  document.getElementById("kSeq").textContent = seqVal;
 
-  if (metrics.ok) {
+  if (metrics.ok && metrics.data) {
     const m = metrics.data;
     const ws = m.active_ws_connections ?? 0;
     const subs = m.active_subscriptions ?? 0;
+    const commitP50 = m.commit_latency_p50 ?? m.commit_latency_p50_us ?? 0;
+    const commitP95 = m.commit_latency_p95 ?? m.commit_latency_p95_us ?? 0;
+    const commitP99 = m.commit_latency_p99 ?? m.commit_latency_p99_us ?? 0;
+    const queryP50 = m.query_latency_p50 ?? m.query_latency_p50_us ?? 0;
+    const queryP99 = m.query_latency_p99 ?? m.query_latency_p99_us ?? 0;
+    const backupOk = m.backup_success_total ?? 0;
+    const backupFail = m.backup_failures_total ?? 0;
+    const conflictPct = typeof m.transaction_conflict_rate === "number"
+      ? (m.transaction_conflict_rate * 100).toFixed(2) + "%"
+      : "0%";
+    const cacheHit = typeof m.cache_hit_ratio === "number"
+      ? (m.cache_hit_ratio * 100).toFixed(1) + "%"
+      : "-";
+    const scannedPerRes = typeof m.records_scanned_per_result === "number"
+      ? m.records_scanned_per_result.toFixed(2)
+      : "-";
+
     document.getElementById("metaWs").textContent = `ws ${ws} · subs ${subs}`;
     document.getElementById("kWs").textContent = `${ws} / ${subs}`;
     document.getElementById("kOps").textContent = `${m.commits_total ?? 0} / ${m.queries_total ?? 0}`;
-    document.getElementById("kLat").textContent = `commit p50 ${m.commit_latency_p50_us ?? 0} µs · p99 ${m.commit_latency_p99_us ?? 0} µs`;
+    document.getElementById("kLat").textContent = `commit p50 ${commitP50} µs · p99 ${commitP99} µs`;
     document.getElementById("kPending").textContent = `pending ${m.pending_socket_bytes ?? 0} B`;
+
+    document.getElementById("kCommitLat").textContent = `${commitP50} µs / ${commitP99} µs`;
+    document.getElementById("kCommitSub").textContent = `p95 ${commitP95} µs · conflict ${conflictPct}`;
+    document.getElementById("kQueryLat").textContent = `${queryP50} µs / ${queryP99} µs`;
+    document.getElementById("kQuerySub").textContent = `cache hit ${cacheHit} · scanned/res ${scannedPerRes}`;
+    document.getElementById("kBackups").textContent = `${backupOk} / ${backupFail}`;
+    document.getElementById("kBackupsSub").textContent = backupFail > 0
+      ? `⚠ ${backupFail} backup failure(s) recorded`
+      : `backup_success_total: ${backupOk}`;
+    document.getElementById("kBackups").style.color = backupFail > 0 ? "var(--err)" : "var(--ok)";
+
     document.getElementById("rawMetrics").textContent = JSON.stringify(m, null, 2);
   }
 
   // Raft Topology
   const raftGrid = document.getElementById("raftGrid");
   const raftPill = document.getElementById("raftSummaryPill");
-  if (Array.isArray(ready.data.raft_groups) && ready.data.raft_groups.length > 0) {
+  if (ready.data && Array.isArray(ready.data.raft_groups) && ready.data.raft_groups.length > 0) {
     raftPill.textContent = `${ready.data.raft_groups.length} Raft Group(s)`;
     raftPill.className = "pill ok";
-    raftGrid.innerHTML = ready.data.raft_groups.map(g => `
+    raftGrid.innerHTML = ready.data.raft_groups.map((g) => `
       <div class="raft-card ${g.role === "leader" ? "leader" : ""}">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-          <strong style="font-family:var(--mono)">Group #${g.group_id}</strong>
-          <span class="pill ${g.role === "leader" ? "ok" : ""}">${g.role.toUpperCase()}</span>
+          <strong style="font-family:var(--mono)">Group #${escapeHtml(g.group_id)}</strong>
+          <span class="pill ${g.role === "leader" ? "ok" : ""}">${escapeHtml(String(g.role || "").toUpperCase())}</span>
         </div>
         <div style="font-family:var(--mono);font-size:11.5px;color:var(--muted);line-height:1.7">
-          term: <strong style="color:var(--text)">${g.term}</strong> · leader: <strong style="color:var(--text)">#${g.leader_id}</strong><br/>
-          applied: <strong style="color:var(--cyan)">${g.applied_index}</strong> · snap: ${g.snapshot_index ?? 0}
+          term: <strong style="color:var(--text)">${escapeHtml(g.term)}</strong> · leader: <strong style="color:var(--text)">#${escapeHtml(g.leader_id)}</strong><br/>
+          applied: <strong style="color:var(--cyan)">${escapeHtml(g.applied_index)}</strong> · snap: ${escapeHtml(g.snapshot_index ?? 0)}
         </div>
       </div>
     `).join("");
   } else {
-    raftPill.textContent = ready.data.mode === "gateway" ? "Stateless Gateway" : "Single-Node Mode";
+    raftPill.textContent = ready.data && ready.data.mode === "gateway" ? "Stateless Gateway" : "Single-Node Mode";
     raftPill.className = "pill";
     raftGrid.innerHTML = `<div style="color:var(--muted);font-size:12.5px">Running without multi-node Raft peers. Launch with <code>--mode=core --peers=... --raft-groups=4</code> to inspect live Multi-Raft shards.</div>`;
   }
 
-  if (schema.ok) {
-    state.boundaries = schema.data.boundaries || [];
-    state.indexes = schema.data.indexes || [];
+  if (schema.ok && schema.data) {
+    state.boundaries = Array.isArray(schema.data.boundaries) ? schema.data.boundaries : [];
+    state.collections = Array.isArray(schema.data.collections) ? schema.data.collections : [];
+    state.indexes = Array.isArray(schema.data.indexes) ? schema.data.indexes : [];
+    state.schemas = Array.isArray(schema.data.schemas) ? schema.data.schemas : [];
+
     const sv = schema.data.security_version ?? 1;
     document.getElementById("metaSec").textContent = `sec_ver ${sv}`;
     document.getElementById("secVerBig").textContent = `security_version: ${sv}`;
     document.getElementById("navIdxCount").textContent = state.indexes.length;
     document.getElementById("bCountPill").textContent = state.boundaries.length;
     document.getElementById("iCountPill").textContent = state.indexes.length;
+    document.getElementById("sCountPill").textContent = `${state.schemas.length} rule${state.schemas.length === 1 ? "" : "s"}`;
     renderSidebarCollections();
     renderSchemaCards();
   }
 
-  if (alsoQuery) await runQuery();
+  if (alsoQuery) await runQuery(false);
 }
 
 function renderSidebarCollections() {
   const cur = document.getElementById("qCol").value.trim();
-  const cols = [];
-  const seen = new Set();
-  for (const b of state.boundaries) {
-    const c = patternToDefaultCollection(b.pattern);
-    if (c !== "/" && !seen.has(c)) { seen.add(c); cols.push({ col: c, pat: b.pattern }); }
+  const merged = new Map();
+
+  // First add auto-discovered collections with live doc counts
+  for (const c of state.collections) {
+    if (!c || !c.path) continue;
+    merged.set(c.path, { col: c.path, count: c.count, pat: c.path + "/$id", discovered: true });
   }
-  document.getElementById("sidebarCollections").innerHTML = cols.map(({ col, pat }) => `
+  // Merge explicit boundaries cleanly (preserve live count if already discovered)
+  for (const b of state.boundaries) {
+    const col = patternToDefaultCollection(b.pattern);
+    if (col === "/") continue;
+    const existing = merged.get(col);
+    if (existing) {
+      existing.pat = b.pattern;
+    } else {
+      merged.set(col, { col, count: null, pat: b.pattern, discovered: false });
+    }
+  }
+
+  const list = Array.from(merged.values()).sort((a, b) => {
+    if (a.discovered !== b.discovered) return a.discovered ? -1 : 1;
+    return a.col.localeCompare(b.col);
+  });
+
+  document.getElementById("colCountMeta").textContent = String(list.length);
+  document.getElementById("sidebarCollections").innerHTML = list.map(({ col, count, pat }) => `
     <div class="col-shortcut ${cur === col ? "active" : ""}" title="${escapeHtml(pat)}" data-pick-col="${escapeHtml(col)}" data-pick-pat="${escapeHtml(pat)}">
-      <span style="opacity:.6">▸</span> ${escapeHtml(col)}
+      <span style="opacity:.6">▸</span>
+      <span class="col-name">${escapeHtml(col)}</span>
+      ${count !== null && count !== undefined ? `<span class="col-cnt">${escapeHtml(count)}</span>` : ""}
     </div>
-  `).join("");
+  `).join("") || `<div style="padding:6px 10px;font-size:11.5px;color:var(--dim)">No collections yet</div>`;
 }
 
 function pickCollection(col, pat) {
   document.getElementById("qCol").value = col;
-  document.getElementById("rlsPat").value = pat;
-  document.getElementById("idxPat").value = pat;
+  if (pat) {
+    document.getElementById("rlsPat").value = pat;
+    document.getElementById("idxPat").value = pat;
+    document.getElementById("srPattern").value = pat;
+  }
   switchTab("explorer");
   renderSidebarCollections();
-  runQuery();
+  if (wsState.enabled && wsState.connected) {
+    subscribeActiveCollection();
+  }
+  runQuery(true);
 }
 
-function renderSchemaCards() {
-  document.getElementById("boundariesCards").innerHTML = state.boundaries.map(b => `
-    <div class="item-card">
-      <div>
-        ${renderPatternTokens(b.pattern)}
-        <div style="font-size:11.5px;color:var(--muted);margin-top:4px;font-family:var(--mono)">
-          partition: <strong>${escapeHtml(b.partition_source)}</strong>${b.bucket_count ? ` · ${b.bucket_count} buckets` : ""}
-        </div>
-      </div>
-      <button class="btn btn-ghost btn-sm" data-pick-col="${escapeHtml(patternToDefaultCollection(b.pattern))}" data-pick-pat="${escapeHtml(b.pattern)}">Browse →</button>
-    </div>
-  `).join("") || '<div class="empty-state">No boundaries</div>';
-
-  document.getElementById("indexesCards").innerHTML = state.indexes.map(ix => `
-    <div class="item-card">
-      <div>
-        <div style="display:flex;align-items:center;gap:8px">
-          <strong style="font-family:var(--mono)">#${ix.id} ${escapeHtml(ix.name)}</strong>
-          <span class="pill ${ix.state === "ready" ? "ok" : "warn"}">${ix.state}</span>
-          <span class="pill">${ix.kind}</span>
-        </div>
-        <div style="margin-top:5px">${renderPatternTokens(ix.collection_pattern)}</div>
-        <div style="margin-top:5px;display:flex;gap:5px;flex-wrap:wrap">
-          ${(ix.fields || []).map(f => `<span class="pill cyan">${escapeHtml(f.name)} ${f.direction.toUpperCase()}</span>`).join("")}
-        </div>
-      </div>
-    </div>
-  `).join("") || '<div style="color:var(--muted);padding:12px 0;font-size:12.5px">No secondary indexes registered yet.</div>';
+function onCollectionInputChange() {
+  renderSidebarCollections();
+  updateSdkSnippets();
+  if (wsState.enabled && wsState.connected) {
+    subscribeActiveCollection();
+  }
 }
 
-async function runQuery() {
-  const collection = document.getElementById("qCol").value.trim();
-  const orderField = document.getElementById("qOrderField").value.trim();
-  const orderDir = document.getElementById("qOrderDir").value;
-  const limit = parseInt(document.getElementById("qLimit").value, 10) || 50;
+/* ===========================
+   Query Execution + Pagination + INDEX_REQUIRED
+   =========================== */
+
+function hideIndexRequiredBanner() {
+  state.suggestedIndex = null;
+  const el = document.getElementById("indexReqBanner");
+  el.classList.remove("open");
+  el.innerHTML = "";
+}
+
+function showIndexRequiredBanner(message, si) {
+  state.suggestedIndex = si;
+  const el = document.getElementById("indexReqBanner");
+  const fields = Array.isArray(si.fields) ? si.fields : [];
+  const kind = si.kind || (fields.length > 1 ? "composite" : "scalar");
+  el.innerHTML = `
+    <div style="display:flex;flex-direction:column;gap:6px;flex:1;min-width:260px">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span class="pill warn">INDEX_REQUIRED</span>
+        <strong style="font-size:13px">${escapeHtml(message || "This query requires a secondary index.")}</strong>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px">
+        <span style="color:#fde68a">Suggested index:</span>
+        ${renderPatternTokens(si.collection_pattern || document.getElementById("qCol").value.trim())}
+        <span class="pill">${escapeHtml(kind)}</span>
+        ${fields.map((f) => `<span class="pill cyan">${escapeHtml(f.name)} ${escapeHtml(String(f.direction || "asc").toUpperCase())}</span>`).join("")}
+      </div>
+    </div>
+    <button id="createSuggestedIdxBtn" class="btn btn-warn" onclick="createSuggestedIndexAndRerun()">⚡ Create Index &amp; Re-run Query</button>
+  `;
+  el.classList.add("open");
+}
+
+async function createSuggestedIndexAndRerun() {
+  const si = state.suggestedIndex;
+  if (!si) return;
+  const btn = document.getElementById("createSuggestedIdxBtn");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Creating index…";
+  }
+  const fields = Array.isArray(si.fields) ? si.fields : [];
+  const kind = si.kind || (fields.length > 1 ? "composite" : "scalar");
+  const body = {
+    action: "create",
+    id: 0,
+    name: si.name || "",
+    collection_pattern: si.collection_pattern,
+    kind,
+    fields: fields.map((f) => ({ name: f.name, direction: (f.direction || "asc").toLowerCase() })),
+  };
+  const r = await apiJson("/admin/index", {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "⚡ Create Index & Re-run Query";
+    }
+    toast(`Index creation failed: ${r.data.message || r.data.error || r.status}`, "err");
+    return;
+  }
+  toast("Suggested index created! Re-running query…", "ok");
+  hideIndexRequiredBanner();
+  await refreshAll(false);
+  await runQuery(true);
+}
+
+async function runQuery(resetPage = true) {
+  if (resetPage) {
+    state.pageCursor = null;
+    state.nextCursor = null;
+    state.pageNum = 1;
+  }
+
+  let body;
+  try {
+    body = buildQueryRequestBody(true, true);
+  } catch (e) {
+    toast(e.message, "err");
+    return;
+  }
+
+  if (document.getElementById("sdkDrawer").classList.contains("open")) {
+    updateSdkSnippets();
+  }
 
   const r = await apiJson("/admin/query", {
     method: "POST",
     headers: authHeaders(),
-    body: JSON.stringify({ collection, limit, order_by: orderField ? [{ field: orderField, direction: orderDir }] : [] }),
+    body: JSON.stringify(body),
   });
 
   const strip = document.getElementById("explainStrip");
   if (!r.ok) {
-    strip.innerHTML = `<span class="pill err">${escapeHtml(r.data.error || ("HTTP " + r.status))}</span><span style="color:#fca5a5;font-size:12px">${escapeHtml(r.data.message || "")}</span>`;
+    const errCode = String((r.data && r.data.error) || ("HTTP " + r.status));
+    const errMsg = (r.data && r.data.message) || "";
+    strip.innerHTML = `<span class="pill err">${escapeHtml(errCode)}</span><span style="color:#fca5a5;font-size:12px">${escapeHtml(errMsg)}</span>`;
+    if (errCode.toUpperCase() === "INDEX_REQUIRED" && r.data && r.data.suggested_index) {
+      showIndexRequiredBanner(errMsg, r.data.suggested_index);
+    } else {
+      hideIndexRequiredBanner();
+    }
     state.items = [];
+    state.nextCursor = null;
     renderDocTable();
+    renderPagination();
     return;
   }
 
-  state.items = r.data.items || [];
+  hideIndexRequiredBanner();
+  state.items = Array.isArray(r.data.items) ? r.data.items : [];
+  state.nextCursor = r.data.next_cursor || null;
   document.getElementById("navDocCount").textContent = state.items.length;
 
   const ex = r.data.explain || {};
@@ -684,28 +1654,62 @@ async function runQuery() {
   renderSparkline();
 
   const planCls = String(ex.plan_kind || "").includes("index") ? "ok" : "brand";
+  const rlsSimActive = document.getElementById("rlsSimEnabled").checked;
+  const rlsFiltered = ex.rls_filtered ?? 0;
+  const rlsPillHtml = (rlsFiltered > 0 || rlsSimActive)
+    ? `<span class="pill ${rlsFiltered > 0 ? "warn" : "purple"}">rls_filtered: ${escapeHtml(rlsFiltered)}</span>`
+    : "";
+  const unindexedWarnHtml = r.data.unindexed_scan_warning
+    ? `<span class="pill warn" title="This query performed an unindexed collection scan allowed only in --dev mode. Create an index before production.">⚠ Unindexed scan (--dev)</span>`
+    : "";
+
   strip.innerHTML = `
     <span class="pill ${planCls}">plan: ${escapeHtml(ex.plan_kind || "scan")}</span>
     <span class="pill">index: ${escapeHtml(ex.index_name || "none")}</span>
-    <span class="pill">scanned: ${ex.records_scanned ?? 0} → returned: ${ex.results_returned ?? 0}</span>
-    ${ex.rls_filtered ? `<span class="pill warn">rls_filtered: ${ex.rls_filtered}</span>` : ""}
-    <span class="pill cyan" style="margin-left:auto">engine: ${us} µs · rtt: ${r.rttMs.toFixed(1)} ms</span>
+    <span class="pill">scanned: ${escapeHtml(ex.records_scanned ?? 0)} → returned: ${escapeHtml(ex.results_returned ?? state.items.length)}</span>
+    ${rlsPillHtml}
+    ${unindexedWarnHtml}
+    <span class="pill cyan" style="margin-left:auto">engine: ${escapeHtml(us)} µs · rtt: ${r.rttMs.toFixed(1)} ms</span>
   `;
 
   renderDocTable();
+  renderPagination();
+
   if (state.selectedPath) {
-    const found = state.items.find(it => it.path === state.selectedPath);
+    const found = state.items.find((it) => it.path === state.selectedPath);
     if (found) selectDoc(found, false);
   } else if (state.items.length > 0) {
     selectDoc(state.items[0], false);
   }
 }
 
+function renderPagination() {
+  const count = state.items.length;
+  document.getElementById("pageMeta").textContent = `Page ${state.pageNum} · ${count} document${count === 1 ? "" : "s"}${state.nextCursor ? " (more available)" : ""}`;
+  document.getElementById("btnResetPage").disabled = state.pageNum <= 1 && !state.pageCursor;
+  document.getElementById("btnNextPage").disabled = !state.nextCursor;
+}
+
+function goNextPage() {
+  if (!state.nextCursor) return;
+  state.pageCursor = state.nextCursor;
+  state.pageNum += 1;
+  runQuery(false);
+}
+
+function resetToPage1() {
+  runQuery(true);
+}
+
+/* ===========================
+   Document Table & Inspector + CAS
+   =========================== */
+
 function renderDocTable() {
   const pane = document.getElementById("docListPane");
   const filter = (document.getElementById("qSearch").value || "").trim().toLowerCase();
   const rows = filter
-    ? state.items.filter(it => it.path.toLowerCase().includes(filter) || JSON.stringify(it.value).toLowerCase().includes(filter))
+    ? state.items.filter((it) => it.path.toLowerCase().includes(filter) || JSON.stringify(it.value).toLowerCase().includes(filter))
     : state.items;
 
   if (rows.length === 0) {
@@ -716,14 +1720,14 @@ function renderDocTable() {
     return;
   }
 
-  let html = `<table class="doc-table"><thead><tr><th>Document ID</th><th>Fields Preview</th><th style="width:86px;text-align:right">Rev</th></tr></thead><tbody>`;
+  let html = `<table class="doc-table"><thead><tr><th>Document ID</th><th>Fields &amp; Typed Values</th><th style="width:105px;text-align:right">Rev / Gen</th></tr></thead><tbody>`;
   for (const it of rows) {
     const id = it.path.split("/").pop();
     const sel = it.path === state.selectedPath ? "selected" : "";
     html += `<tr class="doc-row ${sel}" data-doc-path="${escapeHtml(it.path)}">
       <td><div class="doc-id">${escapeHtml(id)}</div></td>
-      <td><div class="doc-preview">${escapeHtml(JSON.stringify(it.value))}</div></td>
-      <td style="text-align:right;font-family:var(--mono);color:var(--dim)">#${it.revision}</td>
+      <td>${renderDocPreviewHtml(it.value)}</td>
+      <td style="text-align:right;font-family:var(--mono);color:var(--dim);font-size:11.5px">#${escapeHtml(it.revision)} · g${escapeHtml(it.generation)}</td>
     </tr>`;
   }
   html += `</tbody></table>`;
@@ -731,15 +1735,19 @@ function renderDocTable() {
 }
 
 function selectDocByPath(p) {
-  const found = state.items.find(it => it.path === p);
+  const found = state.items.find((it) => it.path === p);
   if (found) selectDoc(found, true);
 }
 
 function selectDoc(it, rerender = true) {
   state.selectedPath = it.path;
+  state.selectedRevision = it.revision;
+  state.selectedGeneration = it.generation;
+  hideCasConflict();
   document.getElementById("mPath").value = it.path;
   document.getElementById("mBody").value = JSON.stringify(it.value, null, 2);
-  document.getElementById("inspMeta").textContent = `rev #${it.revision} · gen ${it.generation}`;
+  document.getElementById("inspMeta").textContent = `rev #${it.revision} · gen #${it.generation}`;
+  updateCasBadge();
   if (rerender) renderDocTable();
 }
 
@@ -747,18 +1755,68 @@ function newDocument() {
   const col = document.getElementById("qCol").value.trim().replace(/\/+$/, "");
   const id = "doc-" + Math.random().toString(36).slice(2, 7);
   state.selectedPath = null;
+  state.selectedRevision = null;
+  state.selectedGeneration = null;
+  hideCasConflict();
   document.getElementById("mPath").value = `${col}/${id}`;
-  document.getElementById("mBody").value = JSON.stringify({ title: "New Record", status: "todo", priority: 1 }, null, 2);
+  document.getElementById("mBody").value = JSON.stringify({
+    title: "New Record",
+    status: "todo",
+    priority: 1,
+    created_at: { "$ts": Date.now() },
+  }, null, 2);
   document.getElementById("inspMeta").textContent = "Unsaved draft";
+  updateCasBadge();
   renderDocTable();
   document.getElementById("mBody").focus();
+}
+
+function updateCasBadge() {
+  const pill = document.getElementById("casGenPill");
+  const enforced = document.getElementById("mCasEnforce").checked;
+  const path = document.getElementById("mPath").value.trim();
+  const hasGen = state.selectedGeneration !== null && state.selectedPath === path;
+  if (!hasGen) {
+    pill.textContent = "new doc";
+    pill.className = "pill";
+  } else if (enforced) {
+    pill.textContent = `CAS gen #${state.selectedGeneration}`;
+    pill.className = "pill ok";
+  } else {
+    pill.textContent = "CAS off (force)";
+    pill.className = "pill warn";
+  }
+}
+
+function showCasConflict(msg) {
+  document.getElementById("casConflictMsg").textContent = msg || "409 Conflict — Document was modified concurrently.";
+  document.getElementById("casConflictBanner").classList.add("open");
+}
+
+function hideCasConflict() {
+  document.getElementById("casConflictBanner").classList.remove("open");
+}
+
+async function reloadLatestDoc() {
+  const targetPath = document.getElementById("mPath").value.trim();
+  hideCasConflict();
+  await runQuery(false);
+  const found = state.items.find((it) => it.path === targetPath);
+  if (found) {
+    selectDoc(found, true);
+    toast(`Reloaded latest (${found.path} @ gen #${found.generation})`, "ok");
+  } else {
+    toast("Document not found in current page (may have been deleted)", "warn");
+  }
 }
 
 function formatEditorJson() {
   try {
     const obj = JSON.parse(document.getElementById("mBody").value);
     document.getElementById("mBody").value = JSON.stringify(obj, null, 2);
-  } catch (e) { toast("Invalid JSON: " + e.message, "err"); }
+  } catch (e) {
+    toast("Invalid JSON: " + e.message, "err");
+  }
 }
 
 async function commitDoc(op) {
@@ -769,13 +1827,41 @@ async function commitDoc(op) {
     try { payload = JSON.parse(document.getElementById("mBody").value); }
     catch (e) { return toast("Invalid JSON: " + e.message, "err"); }
   }
+
+  const reqBody = { path, op, payload };
+  const enforceCas = document.getElementById("mCasEnforce").checked;
+  if (enforceCas && state.selectedPath === path && state.selectedGeneration !== null) {
+    reqBody.expected_generation = state.selectedGeneration;
+  }
+
   const r = await apiJson("/admin/mutate", {
-    method: "POST", headers: authHeaders(),
-    body: JSON.stringify({ path, op, payload }),
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify(reqBody),
   });
-  if (!r.ok) return toast(`Commit failed: ${r.data.error || r.status}`, "err");
-  state.selectedPath = op === "delete" ? null : path;
-  toast(`${op.toUpperCase()} committed (rev #${r.data.revision})`, "ok");
+
+  if (r.status === 409 || (r.data && (String(r.data.error || "").toUpperCase() === "CAS_CONFLICT" || String(r.data.error || "").toUpperCase() === "GENERATION_MISMATCH"))) {
+    const detail = (r.data && r.data.message) ? r.data.message : `Expected gen #${reqBody.expected_generation}, but document changed on server.`;
+    showCasConflict(`409 Conflict — ${detail}`);
+    toast("CAS Conflict (409) — click Reload Latest to refresh", "warn");
+    return;
+  }
+
+  if (!r.ok) {
+    return toast(`Commit failed: ${(r.data && (r.data.message || r.data.error)) || r.status}`, "err");
+  }
+
+  hideCasConflict();
+  if (op === "delete") {
+    state.selectedPath = null;
+    state.selectedGeneration = null;
+    state.selectedRevision = null;
+  } else {
+    state.selectedPath = path;
+    if (r.data && r.data.generation !== undefined) state.selectedGeneration = r.data.generation;
+    if (r.data && r.data.revision !== undefined) state.selectedRevision = r.data.revision;
+  }
+  toast(`${op.toUpperCase()} committed (rev #${r.data && r.data.revision !== undefined ? r.data.revision : "?"})`, "ok");
   await refreshAll(true);
 }
 
@@ -785,72 +1871,224 @@ async function deleteActiveDoc() {
   await commitDoc("delete");
 }
 
+/* ===========================
+   Schema, Boundaries, Indexes & Schema Registry
+   =========================== */
+
+const idxFormFields = [{ name: "priority", direction: "asc" }];
+
+function renderIdxFormFields() {
+  const wrap = document.getElementById("idxFieldsList");
+  wrap.innerHTML = idxFormFields.map((f, i) => `
+    <div style="display:flex;gap:6px;align-items:center" data-idx-f="${i}">
+      <input data-idx-part="name" value="${escapeHtml(f.name)}" placeholder="field (e.g. status)" style="flex:1;font-family:var(--mono)" />
+      <select data-idx-part="direction" style="width:86px">
+        <option value="asc" ${f.direction === "asc" ? "selected" : ""}>ASC</option>
+        <option value="desc" ${f.direction === "desc" ? "selected" : ""}>DESC</option>
+      </select>
+      ${idxFormFields.length > 1 ? `<button type="button" class="btn btn-ghost btn-xs" data-remove-idx-f="${i}">×</button>` : ""}
+    </div>
+  `).join("");
+}
+
+function addIdxFieldRow() {
+  idxFormFields.push({ name: "", direction: "asc" });
+  if (idxFormFields.length > 1 && document.getElementById("idxKind").value === "scalar") {
+    document.getElementById("idxKind").value = "composite";
+  }
+  renderIdxFormFields();
+}
+
+function renderSchemaCards() {
+  // Boundaries
+  document.getElementById("boundariesCards").innerHTML = state.boundaries.map((b) => `
+    <div class="item-card">
+      <div>
+        ${renderPatternTokens(b.pattern)}
+        <div style="font-size:11.5px;color:var(--muted);margin-top:4px;font-family:var(--mono)">
+          partition: <strong>${escapeHtml(b.partition_source)}</strong>${b.bucket_count ? ` · ${escapeHtml(b.bucket_count)} buckets` : ""}
+        </div>
+      </div>
+      <button class="btn btn-ghost btn-sm" data-pick-col="${escapeHtml(patternToDefaultCollection(b.pattern))}" data-pick-pat="${escapeHtml(b.pattern)}">Browse →</button>
+    </div>
+  `).join("") || '<div class="empty-state" style="padding:18px">No explicit boundaries (zero-config mode active)</div>';
+
+  // Indexes
+  document.getElementById("indexesCards").innerHTML = state.indexes.map((ix) => `
+    <div class="item-card">
+      <div style="min-width:0">
+        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+          <strong style="font-family:var(--mono)">#${escapeHtml(ix.id)} ${escapeHtml(ix.name || "unnamed")}</strong>
+          <span class="pill ${ix.state === "ready" ? "ok" : "warn"}">${escapeHtml(ix.state || "ready")}</span>
+          <span class="pill">${escapeHtml(ix.kind || "scalar")}</span>
+        </div>
+        <div style="margin-top:5px">${renderPatternTokens(ix.collection_pattern)}</div>
+        <div style="margin-top:5px;display:flex;gap:5px;flex-wrap:wrap">
+          ${(ix.fields || []).map((f) => `<span class="pill cyan">${escapeHtml(f.name)} ${escapeHtml(String(f.direction || "asc").toUpperCase())}</span>`).join("")}
+        </div>
+      </div>
+      <button class="btn btn-danger btn-xs" data-drop-idx="${escapeHtml(ix.id)}" data-drop-idx-name="${escapeHtml(ix.name || ("#" + ix.id))}">Drop</button>
+    </div>
+  `).join("") || '<div style="color:var(--muted);padding:12px 0;font-size:12.5px">No secondary indexes registered yet.</div>';
+
+  // Schema Validation Rules
+  document.getElementById("schemaRulesCards").innerHTML = state.schemas.map((sr, i) => {
+    const pat = sr.collection_pattern || sr.pattern || "";
+    const mode = sr.mode || (sr.strict_fields ? "strict" : "warn");
+    const modeCls = mode === "strict" ? "err" : (mode === "warn" ? "warn" : "");
+    let fieldsHtml = "";
+    if (Array.isArray(sr.fields)) {
+      fieldsHtml = sr.fields.map((f) => {
+        const fname = f.name || "";
+        const ftype = f.type || f.field_type || "any";
+        const req = f.required ? "*" : "";
+        return `<span class="pill cyan">${escapeHtml(fname)}${req}: ${escapeHtml(ftype)}</span>`;
+      }).join("");
+    } else if (sr.fields && typeof sr.fields === "object") {
+      fieldsHtml = Object.entries(sr.fields).map(([k, v]) => {
+        const desc = typeof v === "string" ? v : (v && (v.type || v.field_type) ? `${v.type || v.field_type}${v.required ? "*" : ""}` : JSON.stringify(v));
+        return `<span class="pill cyan">${escapeHtml(k)}: ${escapeHtml(desc)}</span>`;
+      }).join("");
+    }
+    return `
+      <div class="item-card">
+        <div style="min-width:0;flex:1">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            ${renderPatternTokens(pat)}
+            <span class="pill ${modeCls}">mode: ${escapeHtml(mode)}</span>
+          </div>
+          <div style="margin-top:6px;display:flex;gap:5px;flex-wrap:wrap">${fieldsHtml || '<span style="color:var(--dim);font-size:11.5px">No field rules</span>'}</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-shrink:0">
+          <button class="btn btn-ghost btn-xs" data-edit-schema="${i}">Edit</button>
+          <button class="btn btn-danger btn-xs" data-del-schema="${escapeHtml(pat)}">Delete</button>
+        </div>
+      </div>
+    `;
+  }).join("") || '<div style="color:var(--muted);padding:10px 0;font-size:12.5px">No schema validation rules configured yet.</div>';
+}
+
 async function addBoundary() {
   const pattern = document.getElementById("bPat").value.trim();
   const partition_source = document.getElementById("bPart").value.trim() || "default";
   if (!pattern) return toast("Pattern is required", "err");
   const r = await apiJson("/admin/boundaries", {
-    method: "POST", headers: authHeaders(),
+    method: "POST",
+    headers: authHeaders(),
     body: JSON.stringify({ pattern, partition_source, partition_is_literal: !pattern.includes("$" + partition_source) }),
   });
-  if (!r.ok) return toast("Failed: " + (r.data.message || r.data.error || r.status), "err");
+  if (!r.ok) return toast("Failed: " + ((r.data && (r.data.message || r.data.error)) || r.status), "err");
   document.getElementById("bPat").value = "";
   toast(`Boundary ${pattern} saved`, "ok");
   refreshAll(false);
 }
 
 async function createIndex() {
-  const id = parseInt(document.getElementById("idxId").value, 10);
+  const id = parseInt(document.getElementById("idxId").value, 10) || 0;
   const name = document.getElementById("idxName").value.trim();
-  const pat = document.getElementById("idxPat").value.trim();
-  const field = document.getElementById("idxField").value.trim();
-  const dir = document.getElementById("idxDir").value === "desc" ? 1 : 0;
-  if (!id || !name || !pat || !field) return toast("Fill ID, name, pattern and field", "err");
+  const collection_pattern = document.getElementById("idxPat").value.trim();
+  const kind = document.getElementById("idxKind").value;
+  const fields = idxFormFields
+    .map((f) => ({ name: (f.name || "").trim(), direction: f.direction || "asc" }))
+    .filter((f) => f.name.length > 0);
 
-  const enc = new TextEncoder();
-  const parts = [];
-  const pushU8 = (v) => parts.push(new Uint8Array([v]));
-  const pushU32 = (v) => { const b = new ArrayBuffer(4); new DataView(b).setUint32(0, v, true); parts.push(new Uint8Array(b)); };
-  const pushStr = (s) => { const b = enc.encode(s); pushU32(b.length); parts.push(b); };
+  if (!collection_pattern || fields.length === 0) {
+    return toast("Collection pattern and at least one field are required", "err");
+  }
 
-  pushU8(0); // add
-  pushU32(id);
-  pushStr(name);
-  pushStr(pat);
-  pushU8(0); // scalar
-  pushU8(1); // ready
-  pushU32(64);
-  pushU32(1);
-  pushStr(field);
-  pushU8(dir);
-
-  const plen = parts.reduce((a, b) => a + b.length, 0);
-  const frame = new Uint8Array(16 + plen);
-  const dv = new DataView(frame.buffer);
-  dv.setUint16(0, 0x5A44, true);
-  dv.setUint8(2, 1);
-  dv.setUint8(3, 18); // admin_index_req
-  dv.setUint32(8, 1, true);
-  dv.setUint32(12, plen, true);
-  let off = 16;
-  for (const p of parts) { frame.set(p, off); off += p.length; }
-
-  const r = await fetch("/v1/rpc", { method: "POST", headers: authHeaders("application/octet-stream"), body: frame });
-  const resp = new Uint8Array(await r.arrayBuffer());
-  if (!r.ok || resp.length < 16 || resp[3] !== 19) return toast("Index creation rejected (check ID/admin auth)", "err");
-  toast(`Index #${id} (${name}) created & persisted`, "ok");
+  const r = await apiJson("/admin/index", {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify({ action: "create", id, name, collection_pattern, kind, fields }),
+  });
+  if (!r.ok) {
+    return toast(`Create index failed: ${(r.data && (r.data.message || r.data.error)) || r.status}`, "err");
+  }
+  toast(`Index ${name || collection_pattern} created`, "ok");
   refreshAll(false);
 }
 
+async function dropIndex(id, label) {
+  const r = await apiJson("/admin/index", {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify({ action: "drop", id: Number(id) }),
+  });
+  if (!r.ok) {
+    return toast(`Drop index failed: ${(r.data && (r.data.message || r.data.error)) || r.status}`, "err");
+  }
+  toast(`Dropped index ${label}`, "ok");
+  refreshAll(false);
+}
+
+function fillSchemaRuleExample() {
+  if (!document.getElementById("srPattern").value.trim()) {
+    document.getElementById("srPattern").value = document.getElementById("qCol").value.trim() || "/orgs/$orgId/posts";
+  }
+  document.getElementById("srFields").value = JSON.stringify([
+    { name: "title", type: "string", required: true },
+    { name: "status", type: "string", required: true },
+    { name: "priority", type: "int64", required: false },
+    { name: "created_at", type: "timestamp", required: false },
+  ], null, 2);
+}
+
+function editSchemaRule(idx) {
+  const sr = state.schemas[idx];
+  if (!sr) return;
+  document.getElementById("srPattern").value = sr.collection_pattern || sr.pattern || "";
+  document.getElementById("srMode").value = sr.mode || "strict";
+  document.getElementById("srFields").value = JSON.stringify(sr.fields || [], null, 2);
+  document.getElementById("srPattern").focus();
+}
+
+async function saveSchemaRule() {
+  const collection_pattern = document.getElementById("srPattern").value.trim();
+  const mode = document.getElementById("srMode").value;
+  if (!collection_pattern) return toast("collection_pattern is required", "err");
+  let fields;
+  try {
+    fields = JSON.parse(document.getElementById("srFields").value);
+  } catch (e) {
+    return toast("Invalid fields JSON: " + e.message, "err");
+  }
+  const r = await apiJson("/admin/schema/rules", {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify({ collection_pattern, mode, fields }),
+  });
+  if (!r.ok) {
+    return toast(`Save schema rule failed: ${(r.data && (r.data.message || r.data.error)) || r.status}`, "err");
+  }
+  toast(`Schema rule saved (${collection_pattern} · ${mode})`, "ok");
+  refreshAll(false);
+}
+
+async function deleteSchemaRule(pattern) {
+  const r = await apiJson("/admin/schema/rules?collection=" + encodeURIComponent(pattern), {
+    method: "DELETE",
+    headers: authHeaders(null),
+  });
+  if (!r.ok) {
+    return toast(`Delete schema rule failed: ${(r.data && (r.data.message || r.data.error)) || r.status}`, "err");
+  }
+  toast(`Deleted schema rule for ${pattern}`, "ok");
+  refreshAll(false);
+}
+
+/* ===========================
+   Security & RLS Management
+   =========================== */
+
 function applyRlsPreset(kind) {
   if (kind === "org") {
-    for (const id of ["rlsGet","rlsList","rlsCreate","rlsUpdate","rlsDelete"]) document.getElementById(id).value = "isMember($orgId)";
+    for (const id of ["rlsGet", "rlsList", "rlsCreate", "rlsUpdate", "rlsDelete"]) document.getElementById(id).value = "isMember($orgId)";
   } else if (kind === "public") {
     document.getElementById("rlsGet").value = "true";
     document.getElementById("rlsList").value = "true";
-    for (const id of ["rlsCreate","rlsUpdate","rlsDelete"]) document.getElementById(id).value = "auth.authenticated == true";
+    for (const id of ["rlsCreate", "rlsUpdate", "rlsDelete"]) document.getElementById(id).value = "auth.authenticated == true";
   } else if (kind === "owner") {
-    for (const id of ["rlsGet","rlsList","rlsCreate","rlsUpdate","rlsDelete"]) document.getElementById(id).value = "auth.authenticated == true && record.ownerId == auth.uid";
+    for (const id of ["rlsGet", "rlsList", "rlsCreate", "rlsUpdate", "rlsDelete"]) document.getElementById(id).value = "auth.authenticated == true && record.ownerId == auth.uid";
   }
 }
 
@@ -864,37 +2102,506 @@ async function saveRls() {
     can_delete: document.getElementById("rlsDelete").value.trim() || undefined,
   };
   const r = await apiJson("/admin/rls", { method: "POST", headers: authHeaders(), body: JSON.stringify(body) });
-  if (!r.ok) return toast(`RLS error: ${r.data.message || r.data.error || r.status}`, "err");
+  if (!r.ok) return toast(`RLS error: ${(r.data && (r.data.message || r.data.error)) || r.status}`, "err");
   toast(`RLS applied (security_version = ${r.data.security_version})`, "ok");
   refreshAll(false);
 }
 
 async function grantMembership() {
   const r = await apiJson("/admin/memberships", {
-    method: "POST", headers: authHeaders(),
-    body: JSON.stringify({ org_id: document.getElementById("memOrg").value.trim(), uid: document.getElementById("memUid").value.trim(), role: document.getElementById("memRole").value.trim() }),
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify({
+      org_id: document.getElementById("memOrg").value.trim(),
+      uid: document.getElementById("memUid").value.trim(),
+      role: document.getElementById("memRole").value.trim(),
+    }),
   });
-  if (!r.ok) return toast(`Grant failed: ${r.data.error || r.status}`, "err");
+  if (!r.ok) return toast(`Grant failed: ${(r.data && r.data.error) || r.status}`, "err");
   toast(`Membership granted (sec_ver ${r.data.security_version})`, "ok");
   refreshAll(false);
 }
 
 async function revokeMembership() {
   const r = await apiJson("/admin/memberships", {
-    method: "DELETE", headers: authHeaders(),
-    body: JSON.stringify({ org_id: document.getElementById("memOrg").value.trim(), uid: document.getElementById("memUid").value.trim() }),
+    method: "DELETE",
+    headers: authHeaders(),
+    body: JSON.stringify({
+      org_id: document.getElementById("memOrg").value.trim(),
+      uid: document.getElementById("memUid").value.trim(),
+    }),
   });
-  if (!r.ok) return toast(`Revoke failed: ${r.data.error || r.status}`, "err");
+  if (!r.ok) return toast(`Revoke failed: ${(r.data && r.data.error) || r.status}`, "err");
   toast(`Membership revoked immediately (sec_ver ${r.data.security_version})`, "ok");
   refreshAll(false);
 }
 
 async function compactRaft() {
   const r = await apiJson("/admin/raft/compact", { method: "POST", headers: authHeaders() });
-  if (!r.ok) return toast(`Compact: ${r.data.error || r.status}`, "err");
+  if (!r.ok) return toast(`Compact: ${(r.data && r.data.error) || r.status}`, "err");
   toast(`Compacted ${r.data.compacted_groups} Raft group(s)`, "ok");
   refreshAll(false);
 }
+
+/* ===========================
+   ZDB v1 Binary Wire Protocol (Real Live WebSocket)
+   =========================== */
+
+class WireWriter {
+  constructor(cap = 128) {
+    this.buf = new Uint8Array(cap);
+    this.dv = new DataView(this.buf.buffer);
+    this.pos = 0;
+  }
+  ensure(n) {
+    if (this.pos + n <= this.buf.length) return;
+    let nextCap = this.buf.length * 2;
+    while (nextCap < this.pos + n) nextCap *= 2;
+    const next = new Uint8Array(nextCap);
+    next.set(this.buf.subarray(0, this.pos));
+    this.buf = next;
+    this.dv = new DataView(this.buf.buffer);
+  }
+  u8(v) { this.ensure(1); this.buf[this.pos++] = v & 0xff; }
+  u32(v) { this.ensure(4); this.dv.setUint32(this.pos, v >>> 0, true); this.pos += 4; }
+  u64(v) { this.ensure(8); this.dv.setBigUint64(this.pos, BigInt.asUintN(64, BigInt(v)), true); this.pos += 8; }
+  str(s) {
+    const b = textEncoder.encode(s);
+    this.u32(b.length);
+    this.ensure(b.length);
+    this.buf.set(b, this.pos);
+    this.pos += b.length;
+  }
+  finish() { return this.buf.slice(0, this.pos); }
+}
+
+class WireReader {
+  constructor(u8) {
+    this.buf = u8;
+    this.dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    this.pos = 0;
+  }
+  get remaining() { return this.buf.length - this.pos; }
+  need(n) {
+    if (n < 0 || this.pos + n > this.buf.length) throw new Error("Wire EOF");
+  }
+  u8() { this.need(1); return this.buf[this.pos++]; }
+  u16() { this.need(2); const v = this.dv.getUint16(this.pos, true); this.pos += 2; return v; }
+  u32() { this.need(4); const v = this.dv.getUint32(this.pos, true); this.pos += 4; return v; }
+  u64() { this.need(8); const v = this.dv.getBigUint64(this.pos, true); this.pos += 8; return v; }
+  i64() { this.need(8); const v = this.dv.getBigInt64(this.pos, true); this.pos += 8; return v; }
+  f64() { this.need(8); const v = this.dv.getFloat64(this.pos, true); this.pos += 8; return v; }
+  bytes() {
+    const len = this.u32();
+    this.need(len);
+    const out = this.buf.slice(this.pos, this.pos + len);
+    this.pos += len;
+    return out;
+  }
+  str() {
+    const len = this.u32();
+    this.need(len);
+    const s = textDecoder.decode(this.buf.subarray(this.pos, this.pos + len));
+    this.pos += len;
+    return s;
+  }
+  skipValue(depth = 0) {
+    if (depth > 64) throw new Error("Wire depth");
+    const tag = this.u8();
+    switch (tag) {
+      case 0: case 1: return null;
+      case 2: return this.u8() !== 0;
+      case 3: return this.i64();
+      case 4: return this.f64();
+      case 5: return this.i64();
+      case 6: return this.str();
+      case 7: return this.bytes();
+      case 8: return this.str();
+      case 9: {
+        const len = this.u32();
+        for (let i = 0; i < len; i++) this.skipValue(depth + 1);
+        return null;
+      }
+      case 10: {
+        const cnt = this.u32();
+        for (let i = 0; i < cnt; i++) {
+          this.str();
+          this.skipValue(depth + 1);
+        }
+        return null;
+      }
+      default:
+        throw new Error("Unknown wire tag: " + tag);
+    }
+  }
+}
+
+function encodeWireFrame(msgType, reqId, payload = new Uint8Array(0)) {
+  const out = new Uint8Array(WS_HEADER_SIZE + payload.length);
+  const dv = new DataView(out.buffer);
+  dv.setUint16(0, WS_MAGIC, true);
+  out[2] = WS_VERSION;
+  out[3] = msgType;
+  dv.setUint16(4, 0, true);
+  dv.setUint16(6, 0, true);
+  dv.setUint32(8, reqId >>> 0, true);
+  dv.setUint32(12, payload.length >>> 0, true);
+  if (payload.length > 0) out.set(payload, WS_HEADER_SIZE);
+  return out;
+}
+
+function nextWsReqId() {
+  wsState.reqId = (wsState.reqId + 1) >>> 0;
+  if (wsState.reqId === 0) wsState.reqId = 1;
+  return wsState.reqId;
+}
+
+function updateLiveWsUi(mode) {
+  const btn = document.getElementById("liveBtn");
+  const statusPill = document.getElementById("liveFeedStatus");
+  document.getElementById("liveFeedBadge").textContent = String(wsState.eventCount);
+
+  if (!wsState.enabled) {
+    btn.className = "btn btn-ghost btn-sm";
+    btn.innerHTML = "○ Live WS";
+    statusPill.className = "pill";
+    statusPill.textContent = "Disconnected";
+    return;
+  }
+  if (mode === "live") {
+    btn.className = "btn btn-ok btn-sm";
+    btn.innerHTML = `<span class="dot pulse" style="background:var(--ok)"></span>LIVE WS · ${wsState.eventCount}`;
+    statusPill.className = "pill ok";
+    statusPill.textContent = wsState.subscribedPath
+      ? `Subscribed #${wsState.subscriptionId ?? "?"} → ${wsState.subscribedPath}`
+      : "Connected (/ws)";
+  } else if (mode === "reconnecting") {
+    btn.className = "btn btn-ghost btn-sm";
+    btn.innerHTML = `<span class="dot" style="background:var(--warn)"></span>WS Reconnecting…`;
+    statusPill.className = "pill warn";
+    statusPill.textContent = `Reconnecting (attempt ${wsState.reconnectAttempt})…`;
+  } else {
+    btn.className = "btn btn-ghost btn-sm";
+    btn.innerHTML = `<span class="dot" style="background:var(--cyan)"></span>WS Connecting…`;
+    statusPill.className = "pill cyan";
+    statusPill.textContent = "Connecting to /ws…";
+  }
+}
+
+function pushLiveEvent(ev) {
+  state.liveEvents.unshift(ev);
+  if (state.liveEvents.length > 100) state.liveEvents.length = 100;
+  renderLiveFeed();
+}
+
+function renderLiveFeed() {
+  const list = document.getElementById("liveFeedList");
+  if (state.liveEvents.length === 0) {
+    list.innerHTML = `<div style="font-size:12px;color:var(--dim);padding:6px 2px">${wsState.enabled ? "Listening for live deltas on <code>/ws</code>…" : "Enable <strong>Live WS</strong> in the top bar to stream real-time binary protocol deltas from <code>/ws</code>."}</div>`;
+    return;
+  }
+  list.innerHTML = state.liveEvents.map((ev) => `
+    <div class="live-ev">
+      <span class="ev-op ${escapeHtml(ev.op)}">${escapeHtml(ev.op)}</span>
+      <span style="color:var(--cyan);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1" title="${escapeHtml(ev.path)}">${escapeHtml(ev.path)}</span>
+      ${ev.fields && ev.fields.length ? `<span style="color:var(--muted)">[${escapeHtml(ev.fields.join(", "))}]</span>` : ""}
+      ${ev.rev !== undefined && ev.rev !== null ? `<span style="color:var(--dim)">rev #${escapeHtml(String(ev.rev))}</span>` : ""}
+      <span style="color:var(--dim);flex-shrink:0">${escapeHtml(ev.time)}</span>
+    </div>
+  `).join("");
+}
+
+function clearLiveFeed() {
+  state.liveEvents = [];
+  wsState.eventCount = 0;
+  renderLiveFeed();
+  updateLiveWsUi(wsState.connected ? "live" : (wsState.enabled ? "reconnecting" : "off"));
+}
+
+function sendUnsubscribeIfActive() {
+  if (wsState.socket && wsState.socket.readyState === WebSocket.OPEN && wsState.subscriptionId !== null) {
+    try {
+      const w = new WireWriter(8);
+      w.u64(wsState.subscriptionId);
+      wsState.socket.send(encodeWireFrame(MSG.UNSUBSCRIBE_REQ, nextWsReqId(), w.finish()));
+    } catch { /* ignore */ }
+  }
+  wsState.subscriptionId = null;
+  wsState.subscribedPath = null;
+}
+
+function subscribeActiveCollection() {
+  if (!wsState.socket || wsState.socket.readyState !== WebSocket.OPEN) return;
+  const col = document.getElementById("qCol").value.trim();
+  if (!col || !col.startsWith("/")) return;
+
+  if (wsState.subscriptionId !== null) {
+    sendUnsubscribeIfActive();
+  }
+  wsState.subscribedPath = col;
+  const w = new WireWriter(64);
+  w.str(col);
+  w.u8(1); // SUBTREE / DIRECT_COLLECTION = 1
+  w.u8(0); // no cursor
+  wsState.socket.send(encodeWireFrame(MSG.SUBSCRIBE_REQ, nextWsReqId(), w.finish()));
+}
+
+function scheduleLiveRefresh() {
+  if (wsState.refreshDebounce) clearTimeout(wsState.refreshDebounce);
+  wsState.refreshDebounce = setTimeout(() => {
+    wsState.refreshDebounce = null;
+    if (state.tab === "explorer") {
+      runQuery(false);
+    }
+    refreshAll(false);
+  }, 180);
+}
+
+function handleWsBinaryFrame(ab) {
+  const bytes = new Uint8Array(ab);
+  if (bytes.length < WS_HEADER_SIZE) return;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const magic = dv.getUint16(0, true);
+  const version = bytes[2];
+  if (magic !== WS_MAGIC || version !== WS_VERSION) return;
+  const msgType = bytes[3];
+  const reqId = dv.getUint32(8, true);
+  const payloadLen = dv.getUint32(12, true);
+  if (WS_HEADER_SIZE + payloadLen > bytes.length) return;
+  const payload = bytes.subarray(WS_HEADER_SIZE, WS_HEADER_SIZE + payloadLen);
+
+  const nowStr = new Date().toTimeString().slice(0, 8);
+
+  if (msgType === MSG.PING) {
+    if (wsState.socket && wsState.socket.readyState === WebSocket.OPEN) {
+      wsState.socket.send(encodeWireFrame(MSG.PONG, reqId, payload));
+    }
+    return;
+  }
+  if (msgType === MSG.PONG) {
+    return;
+  }
+
+  try {
+    const r = new WireReader(payload);
+    if (msgType === MSG.AUTH_RESP) {
+      const ok = r.u8() !== 0;
+      const subject = r.str();
+      const secVer = r.u64();
+      if (ok) {
+        pushLiveEvent({ op: "SYSTEM", path: `Authenticated as ${subject || "admin"} (sec_ver ${secVer})`, fields: [], rev: null, time: nowStr });
+        subscribeActiveCollection();
+      } else {
+        pushLiveEvent({ op: "RESYNC", path: "WS Auth rejected — check Bearer JWT", fields: [], rev: null, time: nowStr });
+        toast("Live WS authentication rejected", "err");
+      }
+      return;
+    }
+
+    if (msgType === MSG.SUBSCRIBE_ACK) {
+      const subId = r.u64();
+      wsState.subscriptionId = subId;
+      const dbEpoch = r.u64();
+      const partId = r.str();
+      const rev = r.u64();
+      r.u64(); // queryHash
+      const secVer = r.u64();
+      document.getElementById("metaEpoch").textContent = `epoch ${dbEpoch}`;
+      document.getElementById("metaSec").textContent = `sec_ver ${secVer}`;
+      updateLiveWsUi("live");
+      pushLiveEvent({
+        op: "SYSTEM",
+        path: `Subscribed #${subId} → ${wsState.subscribedPath} (${partId || "default"})`,
+        fields: [],
+        rev: rev.toString(),
+        time: nowStr,
+      });
+      return;
+    }
+
+    if (msgType === MSG.SUBSCRIBE_DELTA) {
+      r.u64(); // subId
+      const dbEpoch = r.u64();
+      const secVer = r.u64();
+      const count = r.u32();
+      document.getElementById("metaEpoch").textContent = `epoch ${dbEpoch}`;
+      document.getElementById("metaSec").textContent = `sec_ver ${secVer}`;
+      for (let i = 0; i < count; i++) {
+        r.str(); // partitionId
+        const rev = r.u64();
+        r.u32(); // ordinal
+        r.u64(); // txId
+        r.str(); // mutationId
+        const recordPath = r.str();
+        const opCode = r.u8();
+        const cfCount = r.u32();
+        const changedFields = [];
+        for (let j = 0; j < cfCount; j++) changedFields.push(r.str());
+        r.skipValue(0); // beforeIndexedFields
+        r.skipValue(0); // afterOrDelta
+        wsState.eventCount += 1;
+        pushLiveEvent({
+          op: CHANGE_OP_NAMES[opCode] || ("OP_" + opCode),
+          path: recordPath,
+          fields: changedFields,
+          rev: rev.toString(),
+          time: nowStr,
+        });
+      }
+      updateLiveWsUi("live");
+      if (count > 0) scheduleLiveRefresh();
+      return;
+    }
+
+    if (msgType === MSG.SUBSCRIBE_RESYNC) {
+      r.u64(); // subId
+      const code = r.u16();
+      const reason = r.u8();
+      const message = r.str();
+      wsState.subscriptionId = null;
+      pushLiveEvent({ op: "RESYNC", path: `Resync requested (code ${code}, reason ${reason}): ${message}`, fields: [], rev: null, time: nowStr });
+      subscribeActiveCollection();
+      scheduleLiveRefresh();
+      return;
+    }
+
+    if (msgType === MSG.ERROR_RESP) {
+      const code = r.u16();
+      const message = r.str();
+      pushLiveEvent({ op: "RESYNC", path: `WS Error #${code}: ${message}`, fields: [], rev: null, time: nowStr });
+    }
+  } catch (err) {
+    pushLiveEvent({ op: "RESYNC", path: `Frame decode error: ${err.message}`, fields: [], rev: null, time: nowStr });
+  }
+}
+
+function clearWsTimers() {
+  if (wsState.reconnectTimer) { clearTimeout(wsState.reconnectTimer); wsState.reconnectTimer = null; }
+  if (wsState.pingTimer) { clearInterval(wsState.pingTimer); wsState.pingTimer = null; }
+  if (wsState.refreshDebounce) { clearTimeout(wsState.refreshDebounce); wsState.refreshDebounce = null; }
+}
+
+function connectLiveWs() {
+  if (!wsState.enabled) return;
+  if (location.protocol !== "http:" && location.protocol !== "https:") {
+    updateLiveWsUi("off");
+    return;
+  }
+  clearWsTimers();
+  updateLiveWsUi("connecting");
+
+  const wsUrl = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws";
+  let sock;
+  try {
+    sock = new WebSocket(wsUrl);
+  } catch {
+    scheduleWsReconnect();
+    return;
+  }
+  sock.binaryType = "arraybuffer";
+  wsState.socket = sock;
+
+  sock.onopen = () => {
+    if (wsState.socket !== sock) return;
+    wsState.connected = true;
+    wsState.reconnectAttempt = 0;
+    updateLiveWsUi("live");
+
+    const tok = document.getElementById("tokenInput").value.trim();
+    if (tok) {
+      const w = new WireWriter(128);
+      w.str(tok);
+      sock.send(encodeWireFrame(MSG.AUTH_REQ, nextWsReqId(), w.finish()));
+    } else {
+      subscribeActiveCollection();
+    }
+
+    wsState.pingTimer = setInterval(() => {
+      if (wsState.socket && wsState.socket.readyState === WebSocket.OPEN) {
+        wsState.socket.send(encodeWireFrame(MSG.PING, nextWsReqId()));
+      }
+    }, 20000);
+  };
+
+  sock.onmessage = (e) => {
+    if (wsState.socket !== sock) return;
+    if (e.data instanceof ArrayBuffer) {
+      handleWsBinaryFrame(e.data);
+    } else if (e.data instanceof Blob) {
+      e.data.arrayBuffer().then(handleWsBinaryFrame).catch(() => {});
+    }
+  };
+
+  sock.onerror = () => {
+    // onclose handles backoff reconnect
+  };
+
+  sock.onclose = () => {
+    if (wsState.socket !== sock) return;
+    wsState.socket = null;
+    wsState.connected = false;
+    wsState.subscriptionId = null;
+    clearWsTimers();
+    if (wsState.enabled) {
+      scheduleWsReconnect();
+    } else {
+      updateLiveWsUi("off");
+    }
+  };
+}
+
+function scheduleWsReconnect() {
+  if (!wsState.enabled) return;
+  wsState.reconnectAttempt += 1;
+  const base = Math.min(15000, 500 * Math.pow(2, Math.min(wsState.reconnectAttempt - 1, 5)));
+  const jitter = Math.round(base * (0.8 + Math.random() * 0.4));
+  updateLiveWsUi("reconnecting");
+  wsState.reconnectTimer = setTimeout(() => {
+    wsState.reconnectTimer = null;
+    if (wsState.enabled) connectLiveWs();
+  }, jitter);
+}
+
+function disconnectLiveWs() {
+  wsState.enabled = false;
+  clearWsTimers();
+  sendUnsubscribeIfActive();
+  if (wsState.socket) {
+    const s = wsState.socket;
+    wsState.socket = null;
+    try { s.close(1000, "studio toggled off"); } catch { /* ignore */ }
+  }
+  wsState.connected = false;
+  wsState.reconnectAttempt = 0;
+  updateLiveWsUi("off");
+}
+
+function reconnectLiveWs() {
+  sendUnsubscribeIfActive();
+  if (wsState.socket) {
+    const s = wsState.socket;
+    wsState.socket = null;
+    try { s.close(1000, "reconnecting"); } catch { /* ignore */ }
+  }
+  wsState.connected = false;
+  wsState.reconnectAttempt = 0;
+  if (wsState.enabled) connectLiveWs();
+}
+
+function toggleLiveWs() {
+  if (wsState.enabled) {
+    disconnectLiveWs();
+    toast("Live WebSocket disconnected", "ok");
+  } else {
+    wsState.enabled = true;
+    connectLiveWs();
+    toast("Connecting Live WebSocket (/ws)…", "ok");
+  }
+}
+
+/* ===========================
+   Sparkline
+   =========================== */
 
 function renderSparkline() {
   const svg = document.getElementById("sparkSvg");
@@ -916,7 +2623,17 @@ function renderSparkline() {
   `;
 }
 
+/* ===========================
+   Delegated Events & Keyboard Shortcuts
+   =========================== */
+
 document.addEventListener("click", (e) => {
+  const refBtn = e.target.closest("[data-ref-path]");
+  if (refBtn) {
+    e.stopPropagation();
+    navigateToRef(refBtn.getAttribute("data-ref-path"));
+    return;
+  }
   const docRow = e.target.closest("[data-doc-path]");
   if (docRow) {
     selectDocByPath(docRow.getAttribute("data-doc-path"));
@@ -925,6 +2642,75 @@ document.addEventListener("click", (e) => {
   const pickEl = e.target.closest("[data-pick-col]");
   if (pickEl) {
     pickCollection(pickEl.getAttribute("data-pick-col"), pickEl.getAttribute("data-pick-pat") || "");
+    return;
+  }
+  const rmFilter = e.target.closest("[data-remove-filter]");
+  if (rmFilter) {
+    removeFilterRow(parseInt(rmFilter.getAttribute("data-remove-filter"), 10));
+    return;
+  }
+  const rmIdxF = e.target.closest("[data-remove-idx-f]");
+  if (rmIdxF) {
+    idxFormFields.splice(parseInt(rmIdxF.getAttribute("data-remove-idx-f"), 10), 1);
+    renderIdxFormFields();
+    return;
+  }
+  const dropBtn = e.target.closest("[data-drop-idx]");
+  if (dropBtn) {
+    dropIndex(dropBtn.getAttribute("data-drop-idx"), dropBtn.getAttribute("data-drop-idx-name") || "");
+    return;
+  }
+  const editSr = e.target.closest("[data-edit-schema]");
+  if (editSr) {
+    editSchemaRule(parseInt(editSr.getAttribute("data-edit-schema"), 10));
+    return;
+  }
+  const delSr = e.target.closest("[data-del-schema]");
+  if (delSr) {
+    deleteSchemaRule(delSr.getAttribute("data-del-schema"));
+    return;
+  }
+});
+
+document.addEventListener("input", (e) => {
+  const fRow = e.target.closest("[data-filter-idx]");
+  if (fRow) {
+    const idx = parseInt(fRow.getAttribute("data-filter-idx"), 10);
+    const part = e.target.getAttribute("data-f-part");
+    if (state.filters[idx] && part) {
+      state.filters[idx][part] = e.target.value;
+      if (document.getElementById("sdkDrawer").classList.contains("open")) updateSdkSnippets();
+    }
+    return;
+  }
+  const idxRow = e.target.closest("[data-idx-f]");
+  if (idxRow) {
+    const idx = parseInt(idxRow.getAttribute("data-idx-f"), 10);
+    const part = e.target.getAttribute("data-idx-part");
+    if (idxFormFields[idx] && part) idxFormFields[idx][part] = e.target.value;
+    return;
+  }
+  if (["qCol", "qOrderField", "qOrderDir", "qLimit", "qFtField", "qFtText"].includes(e.target.id)) {
+    if (document.getElementById("sdkDrawer").classList.contains("open")) updateSdkSnippets();
+  }
+});
+
+document.addEventListener("change", (e) => {
+  const fRow = e.target.closest("[data-filter-idx]");
+  if (fRow) {
+    const idx = parseInt(fRow.getAttribute("data-filter-idx"), 10);
+    const part = e.target.getAttribute("data-f-part");
+    if (state.filters[idx] && part) {
+      state.filters[idx][part] = e.target.value;
+      if (document.getElementById("sdkDrawer").classList.contains("open")) updateSdkSnippets();
+    }
+    return;
+  }
+  const idxRow = e.target.closest("[data-idx-f]");
+  if (idxRow) {
+    const idx = parseInt(idxRow.getAttribute("data-idx-f"), 10);
+    const part = e.target.getAttribute("data-idx-part");
+    if (idxFormFields[idx] && part) idxFormFields[idx][part] = e.target.value;
   }
 });
 
@@ -933,21 +2719,46 @@ document.addEventListener("keydown", (e) => {
     if (document.activeElement === document.getElementById("mBody") || document.activeElement === document.getElementById("mPath")) {
       commitDoc("set");
     } else if (state.tab === "explorer") {
-      runQuery();
+      runQuery(true);
+    }
+  } else if (e.key === "Escape") {
+    for (const [d, b] of [["rlsSimDrawer", "rlsSimToggleBtn"], ["sdkDrawer", "sdkDrawerBtn"], ["liveFeedDrawer", "liveFeedBtn"]]) {
+      document.getElementById(d).classList.remove("open");
+      const btn = document.getElementById(b);
+      if (btn) btn.classList.remove("active-toggle");
     }
   }
 });
 
-// Auto-pick first non-default collection if demo tasks exist
+window.addEventListener("beforeunload", () => {
+  if (wsState.enabled) disconnectLiveWs();
+});
+
+/* ===========================
+   Bootstrap
+   =========================== */
+
 (async () => {
+  renderIdxFormFields();
   await refreshAll(false);
-  const hasTasks = state.boundaries.some(b => b.pattern.includes("/tasks/"));
-  if (hasTasks) {
+
+  // Auto-pick first discovered collection or demo tasks boundary if present
+  if (state.collections.length > 0 && state.collections[0].path) {
+    document.getElementById("qCol").value = state.collections[0].path;
+    renderSidebarCollections();
+  } else if (state.boundaries.some((b) => b.pattern.includes("/tasks/"))) {
     document.getElementById("qCol").value = "/workspaces/demo/tasks";
     renderSidebarCollections();
   }
-  await runQuery();
-  setInterval(() => { if (state.live) refreshAll(false); }, 2000);
+
+  await runQuery(true);
+  updateSdkSnippets();
+
+  // Enable real-time WebSocket mode automatically when served over HTTP(S)
+  if (location.protocol === "http:" || location.protocol === "https:") {
+    wsState.enabled = true;
+    connectLiveWs();
+  }
 })();
 </script>
 </body>

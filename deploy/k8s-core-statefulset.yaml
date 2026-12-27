@@ -119,6 +119,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            # Distinct per-pod identity via Downward API (`zdb-core-0` -> peer 1, `zdb-core-1` -> peer 2, `zdb-core-2` -> peer 3)
+            - name: ZDB_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: PORT
               value: "8080"
             - name: ZDB_MODE
@@ -127,23 +132,31 @@ spec:
               value: /var/lib/zdb
             - name: ZDB_RAFT_ENABLED
               value: "true"
-            - name: ZDB_RAFT_CLUSTER_SIZE
-              value: "3"
-            - name: ZDB_RAFT_HEADLESS_SERVICE
-              value: zdb-core-headless.zdb.svc.cluster.local
             - name: ZDB_RAFT_PEERS
-              value: "0=zdb-core-0.zdb-core-headless.zdb.svc.cluster.local:9100,1=zdb-core-1.zdb-core-headless.zdb.svc.cluster.local:9100,2=zdb-core-2.zdb-core-headless.zdb.svc.cluster.local:9100"
+              value: "1=zdb-core-0.zdb-core-headless.zdb.svc.cluster.local:9100,2=zdb-core-1.zdb-core-headless.zdb.svc.cluster.local:9100,3=zdb-core-2.zdb-core-headless.zdb.svc.cluster.local:9100"
             - name: ZDB_ARCHIVE_ENDPOINT
               value: http://archive-emulator.zdb.svc.cluster.local:9000
             - name: ZDB_ARCHIVE_BUCKET
               value: zdb-backups
-            - name: ZDB_CLUSTER_SECRET
+            - name: ZDB_BACKUP_INTERVAL_SEC
+              value: "3600"
+            - name: ZDB_GC_INTERVAL_SEC
+              value: "60"
+            - name: ZDB_GC_RETENTION_SEC
+              value: "86400"
+            - name: ZDB_LOG_FORMAT
+              value: "json"
+            # Role-separated >=32-byte AEAD secrets (Gateway<->Core vs Core<->Core Raft)
+            - name: ZDB_GATEWAY_SECRET
               valueFrom:
                 secretKeyRef:
                   name: zdb-cluster-secret
-                  key: cluster-secret
-            - name: ZDB_METRICS_PATH
-              value: /metrics
+                  key: gateway-secret
+            - name: ZDB_RAFT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: zdb-cluster-secret
+                  key: raft-secret
           livenessProbe:
             httpGet:
               path: /healthz
