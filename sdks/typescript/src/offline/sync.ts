@@ -38,6 +38,16 @@ import {
   type StorageBackend,
 } from "./idb_opfs_adapter.ts";
 import {
+  deriveIdentityFromAuth,
+  identitiesConflict,
+  identitiesEqual,
+  isIdentityBound,
+  normalizeIdentity,
+  type IdentityMismatchEvent,
+  type OfflineIdentityBinding,
+  type PartialOfflineIdentity,
+} from "./identity.ts";
+import {
   PersistentOutbox,
   isPermanentRejectionCode,
   type OutboxDrainReport,
@@ -47,9 +57,11 @@ import { ReactiveMirror, applyMutationToRecordMap } from "./overlay.ts";
 import { WasmWorkerClient } from "./wasm_bridge.ts";
 
 export interface OfflineTransport extends ZdbTransport {
+  readonly url?: string;
   connect?(): Promise<void>;
   close?(): Promise<void>;
   authenticate?(token: string): Promise<AuthResp>;
+  getLastAuthResp?(): AuthResp | null;
   pullChanges?(
     partitionId: string,
     afterRevision: bigint | number,
@@ -70,6 +82,7 @@ export interface OfflineSyncReport {
   pulledEventsCount: number;
   epochReset: boolean;
   newDatabaseEpoch: bigint;
+  identityReset?: boolean;
 }
 
 export type OfflineWatchCallback<T = ZdbValue | RecordEnvelope[]> = (env: ResultEnvelope<T>) => void;
@@ -81,6 +94,8 @@ export interface OfflineWatchOptions {
 
 export interface OfflineZdbClientOptions {
   url?: string;
+  database?: string;
+  identity?: PartialOfflineIdentity;
   clientId?: string;
   token?: string;
   refreshToken?: () => Promise<string> | string;
@@ -94,6 +109,7 @@ export interface OfflineZdbClientOptions {
   onOutboxReject?: (event: OfflineRejectionEvent) => void;
   onEpochReset?: (newEpoch: bigint) => void;
   onStorageEviction?: (report: IntegrityReport) => void;
+  onIdentityMismatch?: (event: IdentityMismatchEvent) => void;
 }
 
 interface ActiveWatchHandle {
@@ -128,6 +144,11 @@ export class OfflineZdbClient implements ZdbTransport {
   private readonly onOutboxReject?: (event: OfflineRejectionEvent) => void;
   private readonly onEpochReset?: (newEpoch: bigint) => void;
   private readonly onStorageEviction?: (report: IntegrityReport) => void;
+  private readonly onIdentityMismatch?: (event: IdentityMismatchEvent) => void;
+  private readonly baseIdentity: PartialOfflineIdentity;
+  private identityLocked = false;
+  private hadPersistedDataOnInit = false;
+  private lastAuthenticatedIdentity: OfflineIdentityBinding | null = null;
 
   constructor(opts: OfflineZdbClientOptions = {}) {
     this.defaultClientId = opts.clientId ?? `ts-off-${Math.random().toString(36).slice(2, 10)}`;
@@ -147,6 +168,15 @@ export class OfflineZdbClient implements ZdbTransport {
     this.onOutboxReject = opts.onOutboxReject;
     this.onEpochReset = opts.onEpochReset;
     this.onStorageEviction = opts.onStorageEviction;
+    this.onIdentityMismatch = opts.onIdentityMismatch;
+    this.baseIdentity = {
+      endpoint: opts.identity?.endpoint ?? opts.url ?? opts.transport?.url ?? "",
+      database: opts.identity?.database ?? opts.database ?? "",
+      issuer: opts.identity?.issuer ?? "",
+      audience: opts.identity?.audience ?? "",
+      tenantId: opts.identity?.tenantId ?? "",
+      subject: opts.identity?.subject ?? "",
+    };
 
     if (opts.transport) {
       this.transport = opts.transport;
@@ -168,13 +198,134 @@ export class OfflineZdbClient implements ZdbTransport {
     }
   }
 
+  isIdentityLocked(): boolean {
+    return this.identityLocked;
+  }
+
+  getBoundIdentity(): OfflineIdentityBinding | null {
+    return this.cache.getIdentityBinding();
+  }
+
+  private assertIdentityUnlocked(operation: string): void {
+    if (this.identityLocked) {
+      throw new ZdbError(
+        ErrorCode.PERMISSION_DENIED,
+        `Offline store identity is locked (persisted identity does not match or has not been authenticated); refusing ${operation}`,
+      );
+    }
+  }
+
+  private async isolateForIdentityMismatch(
+    previousIdentity: OfflineIdentityBinding | null,
+    newIdentity: OfflineIdentityBinding | null,
+  ): Promise<void> {
+    const quarantined = await this.outbox.quarantineAll(previousIdentity, newIdentity);
+    await this.cache.resetForIdentityChange(newIdentity);
+    this.mirror.clear();
+    this.identityLocked = false;
+    this.hadPersistedDataOnInit = false;
+    this.onIdentityMismatch?.({
+      previousIdentity,
+      newIdentity,
+      quarantinedEntriesCount: quarantined.length,
+    });
+  }
+
+  async reconcileAuthenticatedIdentity(
+    authResp: AuthResp,
+    tokenUsed?: string,
+  ): Promise<{ identityReset: boolean; identity: OfflineIdentityBinding }> {
+    await this.ensureInit();
+    const persisted = this.cache.getIdentityBinding();
+    if (!authResp.authenticated) {
+      if (isIdentityBound(persisted)) {
+        this.identityLocked = true;
+        this.mirror.clear();
+      }
+      throw new ZdbError(ErrorCode.PERMISSION_DENIED, "Authentication failed; refusing access to offline store");
+    }
+
+    const derived = deriveIdentityFromAuth(this.baseIdentity, tokenUsed ?? this.currentToken, authResp);
+    this.lastAuthenticatedIdentity = derived;
+
+    if (!isIdentityBound(persisted)) {
+      if (this.hadPersistedDataOnInit) {
+        // Prior persisted data/outbox came from an unauthenticated session -> isolate before binding!
+        await this.isolateForIdentityMismatch(null, isIdentityBound(derived) ? derived : null);
+        return { identityReset: true, identity: derived };
+      }
+      if (isIdentityBound(derived)) {
+        await this.cache.setIdentityBinding(derived);
+      }
+      this.identityLocked = false;
+      this.mirror.reconcile(this.outbox.getPending());
+      return { identityReset: false, identity: derived };
+    }
+
+    if (identitiesEqual(persisted, derived)) {
+      this.identityLocked = false;
+      this.mirror.reconcile(this.outbox.getPending());
+      return { identityReset: false, identity: derived };
+    }
+
+    if (!this.hadPersistedDataOnInit && !identitiesConflict(persisted!, derived)) {
+      // Fresh session initialized with endpoint/database only before first AuthResp -> bind full identity
+      await this.cache.setIdentityBinding(derived);
+      this.identityLocked = false;
+      this.mirror.reconcile(this.outbox.getPending());
+      return { identityReset: false, identity: derived };
+    }
+
+    await this.isolateForIdentityMismatch(persisted, isIdentityBound(derived) ? derived : null);
+    return { identityReset: true, identity: derived };
+  }
+
+  async authenticate(token: string): Promise<AuthResp> {
+    await this.ensureInit();
+    this.currentToken = token;
+    if (!this.transport?.authenticate) {
+      throw new ZdbError(ErrorCode.INTERNAL_ERROR, "Transport does not support authenticate()");
+    }
+    const resp = await this.transport.authenticate(token);
+    await this.reconcileAuthenticatedIdentity(resp, token);
+    return resp;
+  }
+
   async init(): Promise<IntegrityReport> {
     if (this.initialized) {
       return { intact: true, resetPerformed: false };
     }
     const { evicted, report } = await this.cache.load();
     await this.outbox.load();
-    this.mirror.reconcile(this.outbox.getPending());
+    this.hadPersistedDataOnInit =
+      this.cache.getAllRecords().length > 0 ||
+      this.cache.listCoveredQueries().length > 0 ||
+      this.outbox.hasPending();
+
+    const persisted = this.cache.getIdentityBinding();
+    const configured = deriveIdentityFromAuth(this.baseIdentity, this.currentToken, null);
+    const hasConfigured = isIdentityBound(configured);
+    const hasPersisted = isIdentityBound(persisted);
+
+    if (!hasPersisted) {
+      if (hasConfigured) {
+        await this.cache.setIdentityBinding(configured);
+      }
+      this.identityLocked = false;
+      this.mirror.reconcile(this.outbox.getPending());
+    } else if (hasConfigured && identitiesEqual(persisted, configured)) {
+      this.identityLocked = false;
+      this.mirror.reconcile(this.outbox.getPending());
+    } else if (hasConfigured && identitiesConflict(persisted!, configured)) {
+      await this.isolateForIdentityMismatch(persisted, configured);
+    } else {
+      // Persisted store is identity-bound, but caller is unauthenticated or has not yet
+      // verified matching claims/AuthResp. Refuse cached reads, watch initial emissions,
+      // and outbox replay until authenticated identity matches (or mismatches & isolates).
+      this.identityLocked = true;
+      this.mirror.clear();
+    }
+
     this.initialized = true;
     if (evicted) {
       this.onStorageEviction?.(report);
@@ -193,6 +344,13 @@ export class OfflineZdbClient implements ZdbTransport {
     this.online = true;
     if (this.transport?.connect) {
       await this.transport.connect();
+    }
+    const lastAuth = this.transport?.getLastAuthResp?.();
+    if (lastAuth) {
+      await this.reconcileAuthenticatedIdentity(lastAuth, this.currentToken);
+    } else if (this.currentToken && this.transport?.authenticate) {
+      const resp = await this.transport.authenticate(this.currentToken);
+      await this.reconcileAuthenticatedIdentity(resp, this.currentToken);
     }
   }
 
@@ -265,6 +423,7 @@ export class OfflineZdbClient implements ZdbTransport {
    * 0ms synchronous RAM read from reactive mirror (0 FFI/WASM calls).
    */
   readSync(req: QueryRequest): ResultEnvelope<ZdbValue | RecordEnvelope[]> {
+    this.assertIdentityUnlocked("cached read");
     if (req.exactGet) {
       return this.mirror.getSync(req);
     }
@@ -273,6 +432,7 @@ export class OfflineZdbClient implements ZdbTransport {
 
   async executeQuery(req: QueryRequest): Promise<QueryResponse> {
     await this.ensureInit();
+    this.assertIdentityUnlocked("query");
     if (this.isOnline() && this.transport) {
       const resp = await this.transport.executeQuery(req);
       const epochReset = await this.cache.applyQueryResponse(req, resp);
@@ -320,6 +480,7 @@ export class OfflineZdbClient implements ZdbTransport {
 
   async executeQueryEnvelope(req: QueryRequest): Promise<ResultEnvelope<ZdbValue | RecordEnvelope[]>> {
     await this.ensureInit();
+    this.assertIdentityUnlocked("query");
     if (this.isOnline() && this.transport) {
       try {
         const resp = await this.transport.executeQuery(req);
@@ -369,6 +530,7 @@ export class OfflineZdbClient implements ZdbTransport {
 
   async executeCountEnvelope(req: QueryRequest): Promise<ResultEnvelope<bigint>> {
     await this.ensureInit();
+    this.assertIdentityUnlocked("count");
     if (this.isOnline() && this.transport) {
       const resp = await this.transport.executeQuery({ ...req, countOnly: true });
       await this.cache.applyQueryResponse({ ...req, countOnly: true }, resp);
@@ -396,6 +558,7 @@ export class OfflineZdbClient implements ZdbTransport {
 
   async executeMutate(env: MutationEnvelope): Promise<MutationReceipt> {
     await this.ensureInit();
+    this.assertIdentityUnlocked("mutation");
     const resolved = this.boundaries.resolve(env.path);
     const baseRev =
       env.baseRevision ?? (resolved ? this.cache.getPartitionRevision(resolved.partitionId) : 0n);
@@ -510,18 +673,32 @@ export class OfflineZdbClient implements ZdbTransport {
       await this.transport.connect();
     }
 
-    // Step 1: Refresh JWT
+    // Step 1: Refresh JWT & verify / reconcile store identity BEFORE any outbox replay!
     let refreshedJwt = false;
+    let identityReset = false;
     if (this.refreshTokenFn) {
       const nextToken = await this.refreshTokenFn();
       this.currentToken = nextToken;
       if (this.transport.authenticate) {
-        await this.transport.authenticate(nextToken);
+        const authResp = await this.transport.authenticate(nextToken);
         refreshedJwt = true;
+        const rec = await this.reconcileAuthenticatedIdentity(authResp, nextToken);
+        identityReset = rec.identityReset;
       }
     } else if (this.currentToken && this.transport.authenticate) {
-      await this.transport.authenticate(this.currentToken);
+      const authResp = await this.transport.authenticate(this.currentToken);
+      const rec = await this.reconcileAuthenticatedIdentity(authResp, this.currentToken);
+      identityReset = rec.identityReset;
+    } else if (this.transport.getLastAuthResp?.()) {
+      const rec = await this.reconcileAuthenticatedIdentity(
+        this.transport.getLastAuthResp()!,
+        this.currentToken,
+      );
+      identityReset = rec.identityReset;
     }
+
+    // Refuse outbox replay / sync if persisted store is still identity-locked!
+    this.assertIdentityUnlocked("reconnect/outbox replay");
 
     // Capture pre-flush partition cursors and covered queries before Step 2/4
     const previouslyCoveredQueries = this.cache.listCoveredQueries();
@@ -720,6 +897,7 @@ export class OfflineZdbClient implements ZdbTransport {
       pulledEventsCount,
       epochReset,
       newDatabaseEpoch: this.cache.getDatabaseEpoch(),
+      identityReset,
     };
   }
 
@@ -857,11 +1035,12 @@ export class OfflineZdbClient implements ZdbTransport {
     const kind =
       opts.kind ?? (exactGet ? SubscriptionKind.EXACT_PATH : SubscriptionKind.DIRECT_COLLECTION);
 
+    const emitInitial = !this.identityLocked && (opts.emitInitialCache ?? true);
     const unsubscribeLocal = this.mirror.subscribe(
       request,
       exactGet,
       callback,
-      opts.emitInitialCache ?? true,
+      emitInitial,
     );
 
     const handle: ActiveWatchHandle = {
@@ -874,7 +1053,7 @@ export class OfflineZdbClient implements ZdbTransport {
     };
     this.activeWatches.set(watchId, handle);
 
-    if (this.isOnline() && this.transport) {
+    if (!this.identityLocked && this.isOnline() && this.transport) {
       // Fetch initial server snapshot so cache and subscriber converge immediately
       try {
         const resp = await this.transport.executeQuery(request);

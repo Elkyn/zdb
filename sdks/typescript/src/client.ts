@@ -45,6 +45,7 @@ export interface ZdbClientOptions {
   clientId?: string;
   token?: string;
   requestTimeoutMs?: number;
+  onError?: (err: Error) => void;
 }
 
 interface PendingRpc {
@@ -66,6 +67,8 @@ export class ZdbClient implements ZdbTransport {
   readonly defaultClientId: string;
   private readonly requestTimeoutMs: number;
   private initialToken?: string;
+  private readonly onError?: (err: Error) => void;
+  private lastAuthResp: AuthResp | null = null;
 
   private ws: WebSocket | null = null;
   private nextReqId = 1;
@@ -78,6 +81,11 @@ export class ZdbClient implements ZdbTransport {
     this.defaultClientId = opts.clientId ?? `ts-${generateUniqueToken().slice(0, 12)}`;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 15_000;
     this.initialToken = opts.token;
+    this.onError = opts.onError;
+  }
+
+  getLastAuthResp(): AuthResp | null {
+    return this.lastAuthResp;
   }
 
   nextMutationId(): string {
@@ -117,9 +125,13 @@ export class ZdbClient implements ZdbTransport {
 
   private attachHandlers(ws: WebSocket): void {
     ws.addEventListener("message", (event) => {
-      const bytes = toUint8Array(event.data);
-      if (!bytes) return;
-      this.handleIncomingFrame(bytes);
+      try {
+        const bytes = toUint8Array(event.data);
+        if (!bytes) return;
+        this.handleIncomingFrame(bytes);
+      } catch (err) {
+        this.handleProtocolError(ws, err);
+      }
     });
 
     ws.addEventListener("close", () => {
@@ -128,8 +140,44 @@ export class ZdbClient implements ZdbTransport {
         p.reject(new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket connection closed"));
       }
       this.pending.clear();
-      this.ws = null;
+      if (this.ws === ws) {
+        this.ws = null;
+      }
     });
+  }
+
+  private handleProtocolError(ws: WebSocket, err: unknown): void {
+    const zdbErr =
+      err instanceof ZdbError
+        ? err
+        : new ZdbError(
+            ErrorCode.INVALID_ARGUMENT,
+            err instanceof Error ? `Malformed wire frame: ${err.message}` : `Malformed wire frame: ${String(err)}`,
+          );
+
+    for (const [, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(zdbErr);
+    }
+    this.pending.clear();
+
+    if (this.ws === ws) {
+      this.ws = null;
+    }
+
+    try {
+      this.onError?.(zdbErr);
+    } catch {
+      // ignore user error callback failures
+    }
+
+    try {
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close(1002, "Protocol error");
+      }
+    } catch {
+      // ignore close failures
+    }
   }
 
   private handleIncomingFrame(bytes: Uint8Array): void {
@@ -211,7 +259,9 @@ export class ZdbClient implements ZdbTransport {
     if (resp.msgType !== MsgType.AUTH_RESP) {
       throw new ZdbError(ErrorCode.INTERNAL_ERROR, `Unexpected msgType ${resp.msgType} for AuthReq`);
     }
-    return decodeAuthResp(resp.payload);
+    const auth = decodeAuthResp(resp.payload);
+    this.lastAuthResp = auth;
+    return auth;
   }
 
   async ping(payload = new Uint8Array(0)): Promise<Uint8Array> {

@@ -78,13 +78,29 @@ if (!q.items || q.items.length === 0) {
 }
 
 const indexHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+const appJs = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+const CSP_HEADER =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 // Serve SPA + reverse-proxy /admin/*, /readyz, /metrics, /studio directly to zdb-server
 const webSrv = http.createServer(async (req, res) => {
   const url = req.url || "/";
   if (url === "/" || url === "/index.html") {
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy": CSP_HEADER,
+      "X-Content-Type-Options": "nosniff",
+    });
     res.end(indexHtml);
+    return;
+  }
+  if (url === "/app.js") {
+    res.writeHead(200, {
+      "Content-Type": "application/javascript; charset=utf-8",
+      "Content-Security-Policy": CSP_HEADER,
+      "X-Content-Type-Options": "nosniff",
+    });
+    res.end(appJs);
     return;
   }
   const chunks = [];

@@ -461,19 +461,22 @@ public struct ReconnectReport: Sendable, Equatable {
     public let rejected: [RejectedMutation]
     public let epochReset: Bool
     public let pulledEvents: Int
+    public let identityReset: Bool
 
     public init(
         flushedCount: Int,
         acknowledged: [MutationReceipt],
         rejected: [RejectedMutation],
         epochReset: Bool,
-        pulledEvents: Int
+        pulledEvents: Int,
+        identityReset: Bool = false
     ) {
         self.flushedCount = flushedCount
         self.acknowledged = acknowledged
         self.rejected = rejected
         self.epochReset = epochReset
         self.pulledEvents = pulledEvents
+        self.identityReset = identityReset
     }
 }
 
@@ -488,15 +491,28 @@ private struct WatcherEntry {
 public final class ZdbClient: @unchecked Sendable {
     public let transport: ZdbTransport
     public let store: OfflineStore
+    public let endpoint: String
+    public let database: String
+    private let baseIdentity: OfflineIdentityBinding?
     private let lock = NSLock()
 
     private var _isOnline: Bool = true
     private var watchers: [UUID: WatcherEntry] = [:]
     private var tokenRefresher: (@Sendable () async throws -> String?)?
 
-    public init(transport: ZdbTransport, store: OfflineStore? = nil, isOnline: Bool = true) throws {
+    public init(
+        transport: ZdbTransport,
+        store: OfflineStore? = nil,
+        isOnline: Bool = true,
+        endpoint: String = "",
+        database: String = "",
+        expectedIdentity: OfflineIdentityBinding? = nil
+    ) throws {
         self.transport = transport
-        self.store = try store ?? OfflineStore()
+        self.endpoint = OfflineIdentityBinding.normalizeEndpoint(endpoint)
+        self.database = database.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.baseIdentity = expectedIdentity
+        self.store = try store ?? OfflineStore(expectedIdentity: expectedIdentity)
         self._isOnline = isOnline
     }
 
@@ -504,11 +520,42 @@ public final class ZdbClient: @unchecked Sendable {
         dataDir: String,
         offlineDir: URL? = nil,
         options: EmbeddedOpenOptions = EmbeddedOpenOptions(),
-        clientId: String = "swift-local"
+        clientId: String = "swift-local",
+        expectedIdentity: OfflineIdentityBinding? = nil
     ) throws -> ZdbClient {
         let engine = try ZdbEmbeddedEngine.open(dataDir: dataDir, options: options, clientId: clientId)
-        let store = try OfflineStore(storageDir: offlineDir)
-        return try ZdbClient(transport: engine, store: store, isOnline: true)
+        let store = try OfflineStore(storageDir: offlineDir, expectedIdentity: expectedIdentity)
+        return try ZdbClient(
+            transport: engine,
+            store: store,
+            isOnline: true,
+            expectedIdentity: expectedIdentity
+        )
+    }
+
+    @discardableResult
+    public func authenticate(_ token: String) async throws -> AuthResp {
+        let resp = try await transport.authenticate(token)
+        let didReset = try store.reconcileAuthenticatedIdentity(
+            resp,
+            endpoint: endpoint,
+            database: database,
+            baseIdentity: baseIdentity,
+            token: token
+        )
+        if didReset {
+            notifyWatchers(affectedPath: nil)
+        }
+        return resp
+    }
+
+    private func requireIdentityUnlocked(_ operation: String) throws {
+        if store.isIdentityLocked {
+            throw ZdbError(
+                code: .permissionDenied,
+                message: "Offline store identity is locked; authenticate before \(operation)"
+            )
+        }
     }
 
     public var isOnline: Bool {
@@ -534,6 +581,7 @@ public final class ZdbClient: @unchecked Sendable {
     }
 
     internal func executeExactGet(_ req: QueryRequest) async throws -> ResultEnvelope<ZdbValue> {
+        try requireIdentityUnlocked("reading cached records")
         if !isOnline {
             return store.readWithOverlay(at: req.path, includeRefs: req.includeRefs)
         }
@@ -573,6 +621,7 @@ public final class ZdbClient: @unchecked Sendable {
     }
 
     internal func executeList(_ req: QueryRequest) async throws -> ResultEnvelope<[RecordEnvelope]> {
+        try requireIdentityUnlocked("listing cached records")
         if !isOnline {
             return store.queryWithOverlay(req)
         }
@@ -596,6 +645,7 @@ public final class ZdbClient: @unchecked Sendable {
     }
 
     internal func executeCount(_ req: QueryRequest) async throws -> ResultEnvelope<UInt64> {
+        try requireIdentityUnlocked("counting cached records")
         if !isOnline {
             let local = store.queryWithOverlay(req)
             return ResultEnvelope(
@@ -622,6 +672,7 @@ public final class ZdbClient: @unchecked Sendable {
     }
 
     internal func executeMutate(_ env: MutationEnvelope) async throws -> MutationReceipt {
+        try requireIdentityUnlocked("mutating records")
         let meta = store.metadata()
         let enriched = MutationEnvelope(
             clientId: env.clientId,
@@ -769,27 +820,29 @@ public final class ZdbClient: @unchecked Sendable {
         let entry = WatcherEntry(id: id, path: path, isCollection: isCollection, query: query, callback: callback)
         registerWatcher(entry)
 
-        if isCollection, let q = query {
-            let env = try await executeList(q)
-            callback(env)
-        } else {
-            let env = try await executeExactGet(QueryRequest(path: path, exactGet: true))
-            let rec = RecordEnvelope(
-                partitionId: "",
-                path: path,
-                revision: env.revision,
-                generation: 1,
-                deleted: env.data.isAbsent,
-                payload: env.data
-            )
-            callback(ResultEnvelope(
-                data: env.data.isAbsent ? [] : [rec],
-                source: env.source,
-                complete: env.complete,
-                pendingWrites: env.pendingWrites,
-                revision: env.revision,
-                databaseEpoch: env.databaseEpoch
-            ))
+        if !store.isIdentityLocked {
+            if isCollection, let q = query {
+                let env = try await executeList(q)
+                callback(env)
+            } else {
+                let env = try await executeExactGet(QueryRequest(path: path, exactGet: true))
+                let rec = RecordEnvelope(
+                    partitionId: "",
+                    path: path,
+                    revision: env.revision,
+                    generation: 1,
+                    deleted: env.data.isAbsent,
+                    payload: env.data
+                )
+                callback(ResultEnvelope(
+                    data: env.data.isAbsent ? [] : [rec],
+                    source: env.source,
+                    complete: env.complete,
+                    pendingWrites: env.pendingWrites,
+                    revision: env.revision,
+                    databaseEpoch: env.databaseEpoch
+                ))
+            }
         }
 
         return { [weak self] in
@@ -848,11 +901,22 @@ public final class ZdbClient: @unchecked Sendable {
         partitions: [String] = [],
         onTokenRefresh: (@Sendable () async throws -> String?)? = nil
     ) async throws -> ReconnectReport {
-        // 1. Refresh JWT
+        // 1. Refresh JWT & reconcile identity BEFORE flushing outbox
+        var identityReset = false
         let refresher = onTokenRefresh ?? getTokenRefresher()
         if let token = try await refresher?() {
-            _ = try await transport.authenticate(token)
+            let authResp = try await transport.authenticate(token)
+            identityReset = try store.reconcileAuthenticatedIdentity(
+                authResp,
+                endpoint: endpoint,
+                database: database,
+                baseIdentity: baseIdentity,
+                token: token
+            )
         }
+
+        // Never replay outbox if identity is still locked!
+        try requireIdentityUnlocked("reconnecting and replaying outbox")
 
         setOnline(true)
 
@@ -895,7 +959,8 @@ public final class ZdbClient: @unchecked Sendable {
             acknowledged: flushRes.acknowledged,
             rejected: flushRes.rejected,
             epochReset: epochReset,
-            pulledEvents: pulledEvents
+            pulledEvents: pulledEvents,
+            identityReset: identityReset
         )
     }
 

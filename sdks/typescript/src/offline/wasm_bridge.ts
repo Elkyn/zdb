@@ -5,6 +5,7 @@ import {
   SortDirection,
   ValueTag,
   ZdbError,
+  defineOwnField,
   isZdbRef,
   isZdbTimestamp,
   zdbRef,
@@ -14,6 +15,12 @@ import {
   type RecordEnvelope,
   type ZdbValue,
 } from "../types.ts";
+import {
+  MAX_DECODED_BYTES,
+  MAX_DECODE_NODES,
+  MAX_DEPTH,
+  MAX_FRAME_BYTES,
+} from "../wire.ts";
 import type { BoundaryRuleDef } from "./cache.ts";
 
 const textEncoder = new TextEncoder();
@@ -111,8 +118,16 @@ class BinaryReader {
   private readonly buf: Uint8Array;
   private readonly view: DataView;
   pos = 0;
+  private nodes = 0;
+  private decodedBytes = 0;
 
   constructor(buf: Uint8Array) {
+    if (buf.length > MAX_FRAME_BYTES) {
+      throw new ZdbError(
+        ErrorCode.INVALID_ARGUMENT,
+        `WASM payload exceeds MAX_FRAME_BYTES (${buf.length} > ${MAX_FRAME_BYTES})`,
+      );
+    }
     this.buf = buf;
     this.view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   }
@@ -121,9 +136,41 @@ class BinaryReader {
     return this.buf.length - this.pos;
   }
 
+  chargeNodes(n: number): void {
+    if (n < 0 || n > MAX_DECODE_NODES - this.nodes) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `WASM decode node budget exceeded (${MAX_DECODE_NODES})`);
+    }
+    this.nodes += n;
+  }
+
+  chargeBytes(n: number): void {
+    if (n < 0 || n > MAX_DECODED_BYTES - this.decodedBytes) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `WASM decode byte budget exceeded (${MAX_DECODED_BYTES})`);
+    }
+    this.decodedBytes += n;
+  }
+
+  validateCount(count: number, minElemBytes: number, estDecodedElemBytes = 16): void {
+    if (!Number.isSafeInteger(count) || count < 0) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Invalid collection count: ${count}`);
+    }
+    if (count > Math.floor(this.remaining / minElemBytes)) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Collection count ${count} exceeds remaining bytes`);
+    }
+    if (count > MAX_DECODE_NODES - this.nodes) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Collection count ${count} exceeds MAX_DECODE_NODES`);
+    }
+    if (count * estDecodedElemBytes > MAX_DECODED_BYTES - this.decodedBytes) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Collection count ${count} exceeds MAX_DECODED_BYTES`);
+    }
+  }
+
   private need(n: number): void {
-    if (this.pos + n > this.buf.length) {
-      throw new Error(`Unexpected EOF at ${this.pos} (need ${n}, remaining ${this.remaining})`);
+    if (n < 0 || n > this.buf.length - this.pos) {
+      throw new ZdbError(
+        ErrorCode.INVALID_ARGUMENT,
+        `Unexpected EOF at ${this.pos} (need ${n}, remaining ${this.remaining})`,
+      );
     }
   }
 
@@ -177,13 +224,19 @@ class BinaryReader {
   readBytes(): Uint8Array {
     const len = this.readU32Le();
     this.need(len);
+    this.chargeBytes(len + 16);
     const out = this.buf.slice(this.pos, this.pos + len);
     this.pos += len;
     return out;
   }
 
   readString(): string {
-    return textDecoder.decode(this.readBytes());
+    const len = this.readU32Le();
+    this.need(len);
+    this.chargeBytes(len * 2 + 16);
+    const slice = this.buf.subarray(this.pos, this.pos + len);
+    this.pos += len;
+    return textDecoder.decode(slice);
   }
 
   readRest(): Uint8Array {
@@ -271,7 +324,12 @@ function writeWireValue(w: BinaryWriter, val: ZdbValue, allowTopLevelAbsent = fa
   throw new Error(`Unsupported ZdbValue: ${String(val)}`);
 }
 
-function readWireValue(r: BinaryReader): ZdbValue {
+function readWireValue(r: BinaryReader, depth = 0): ZdbValue {
+  if (depth > MAX_DEPTH) {
+    throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Wire value nesting depth exceeded (max ${MAX_DEPTH})`);
+  }
+  r.chargeNodes(1);
+  r.chargeBytes(16);
   const tag = r.readU8();
   switch (tag) {
     case ValueTag.ABSENT:
@@ -294,21 +352,23 @@ function readWireValue(r: BinaryReader): ZdbValue {
       return zdbRef(r.readString());
     case ValueTag.ARRAY: {
       const len = r.readU32Le();
+      r.validateCount(len, 1, 16);
       const arr: ZdbValue[] = new Array(len);
-      for (let i = 0; i < len; i++) arr[i] = readWireValue(r);
+      for (let i = 0; i < len; i++) arr[i] = readWireValue(r, depth + 1);
       return arr;
     }
     case ValueTag.OBJECT: {
       const len = r.readU32Le();
+      r.validateCount(len, 5, 32);
       const obj: Record<string, ZdbValue> = {};
       for (let i = 0; i < len; i++) {
         const k = r.readString();
-        obj[k] = readWireValue(r);
+        defineOwnField(obj, k, readWireValue(r, depth + 1));
       }
       return obj;
     }
     default:
-      throw new Error(`Invalid ZdbValue tag: ${tag}`);
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Invalid ZdbValue tag: ${tag}`);
   }
 }
 
@@ -332,14 +392,16 @@ function writeRecordBatch(w: BinaryWriter, records: readonly RecordEnvelope[]): 
 
 function readRecordBatch(r: BinaryReader): RecordEnvelope[] {
   const count = r.readU32Le();
+  r.validateCount(count, 26, 64);
   const out: RecordEnvelope[] = [];
   for (let i = 0; i < count; i++) {
+    r.chargeNodes(1);
     const partitionId = r.readString();
     const path = r.readString();
     const revision = r.readU64Le();
     const generation = r.readU64Le();
     const deleted = r.readU8() !== 0;
-    const payload = readWireValue(r);
+    const payload = readWireValue(r, 0);
     out.push({ partitionId, path, revision, generation, deleted, payload });
   }
   return out;

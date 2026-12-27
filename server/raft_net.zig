@@ -26,6 +26,9 @@ const Role = consensus.Role;
 
 const max_tcp_raft_frame: usize = 32 * 1024 * 1024;
 const tcp_raft_hdr_len: usize = 12; // [group_id: u32 LE][from_node: u32 LE][payload_len: u32 LE]
+const max_inbound_frames_per_group: usize = 512;
+const max_inbound_bytes_per_group: usize = 16 * 1024 * 1024;
+const max_inbound_total_bytes: usize = 64 * 1024 * 1024;
 
 pub const PeerSpec = struct {
     id: NodeId,
@@ -120,6 +123,7 @@ pub const PeerTcpRaftNetwork = struct {
     io: std.Io,
     clock: io_mod.Clock,
     self_id: NodeId,
+    num_groups: u32 = 1,
     cluster_secret: []u8,
     cluster_secret_prev: []u8,
     server: std.Io.net.Server,
@@ -127,9 +131,12 @@ pub const PeerTcpRaftNetwork = struct {
     stop_requested: std.atomic.Value(bool) = .init(false),
 
     peer_endpoints: std.AutoHashMapUnmanaged(NodeId, []u8) = .empty,
+    allowed_peer_ids: []NodeId = &.{},
 
     queue_mutex: std.Io.Mutex = .init,
     inbound_by_group: std.AutoHashMapUnmanaged(u32, std.ArrayList(NetMessage)) = .empty,
+    inbound_bytes_by_group: std.AutoHashMapUnmanaged(u32, usize) = .empty,
+    inbound_total_bytes: usize = 0,
 
     out_queue_mutex: std.Io.Mutex = .init,
     out_queue_cond: std.Io.Condition = .init,
@@ -153,6 +160,7 @@ pub const PeerTcpRaftNetwork = struct {
         peers: []const PeerSpec,
         cluster_secret: []const u8,
         cluster_secret_prev: []const u8,
+        num_groups: u32,
     ) !*PeerTcpRaftNetwork {
         try cluster_crypto.validateClusterSecretForAddress(raft_listen, cluster_secret);
         const addr = try archive.local_object_store.parseListenAddress(raft_listen);
@@ -172,6 +180,7 @@ pub const PeerTcpRaftNetwork = struct {
             .io = io,
             .clock = clock,
             .self_id = self_id,
+            .num_groups = if (num_groups == 0) 1 else num_groups,
             .cluster_secret = secret_dup,
             .cluster_secret_prev = prev_dup,
             .server = srv,
@@ -179,15 +188,20 @@ pub const PeerTcpRaftNetwork = struct {
         };
         errdefer self.destroy();
 
+        var allow_list: std.ArrayList(NodeId) = .empty;
+        errdefer allow_list.deinit(allocator);
         for (peers) |p| {
             if (p.id == self_id) continue;
             const ep_dup = try allocator.dupe(u8, p.endpoint);
             errdefer allocator.free(ep_dup);
             if (self.peer_endpoints.fetchRemove(p.id)) |old| {
                 allocator.free(old.value);
+            } else {
+                try allow_list.append(allocator, p.id);
             }
             try self.peer_endpoints.put(allocator, p.id, ep_dup);
         }
+        self.allowed_peer_ids = try allow_list.toOwnedSlice(allocator);
 
         self.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
         self.sender_thread = try std.Thread.spawn(.{}, senderLoop, .{self});
@@ -242,11 +256,14 @@ pub const PeerTcpRaftNetwork = struct {
             list.deinit(self.allocator);
         }
         self.inbound_by_group.deinit(self.allocator);
+        self.inbound_bytes_by_group.deinit(self.allocator);
+        self.inbound_total_bytes = 0;
         self.queue_mutex.unlock(self.io);
 
         var pit = self.peer_endpoints.valueIterator();
         while (pit.next()) |ep| self.allocator.free(ep.*);
         self.peer_endpoints.deinit(self.allocator);
+        if (self.allowed_peer_ids.len > 0) self.allocator.free(self.allowed_peer_ids);
 
         self.allocator.free(self.cluster_secret);
         self.allocator.free(self.cluster_secret_prev);
@@ -255,14 +272,38 @@ pub const PeerTcpRaftNetwork = struct {
     }
 
     fn enqueueInbound(self: *PeerTcpRaftNetwork, group_id: u32, from_id: NodeId, payload: []u8) bool {
+        if (group_id >= self.num_groups) {
+            self.allocator.free(payload);
+            return false;
+        }
+        if (!self.peer_endpoints.contains(from_id)) {
+            self.allocator.free(payload);
+            return false;
+        }
+
         self.queue_mutex.lockUncancelable(self.io);
         defer self.queue_mutex.unlock(self.io);
+
+        const gbytes = self.inbound_bytes_by_group.get(group_id) orelse 0;
+        if (payload.len > max_inbound_bytes_per_group or
+            gbytes > max_inbound_bytes_per_group - payload.len or
+            payload.len > max_inbound_total_bytes or
+            self.inbound_total_bytes > max_inbound_total_bytes - payload.len)
+        {
+            self.allocator.free(payload);
+            return false;
+        }
+
         const gop = self.inbound_by_group.getOrPut(self.allocator, group_id) catch {
             self.allocator.free(payload);
             return false;
         };
         if (!gop.found_existing) {
             gop.value_ptr.* = .empty;
+        }
+        if (gop.value_ptr.items.len >= max_inbound_frames_per_group) {
+            self.allocator.free(payload);
+            return false;
         }
         gop.value_ptr.append(self.allocator, .{
             .from = from_id,
@@ -272,6 +313,8 @@ pub const PeerTcpRaftNetwork = struct {
             self.allocator.free(payload);
             return false;
         };
+        self.inbound_bytes_by_group.put(self.allocator, group_id, gbytes + payload.len) catch {};
+        self.inbound_total_bytes += payload.len;
         return true;
     }
 
@@ -333,12 +376,15 @@ pub const PeerTcpRaftNetwork = struct {
         defer slot.done.store(true, .release);
         defer stream.close(self.io);
 
-        var ch = SecureChannel.handshakeResponderWithRotation(
+        var ch = SecureChannel.handshakeResponderForRole(
             stream,
             self.io,
             &self.stop_requested,
             self.cluster_secret,
             self.cluster_secret_prev,
+            .raft_peer,
+            self.self_id,
+            self.allowed_peer_ids,
         ) catch return;
         defer ch.deinit();
 
@@ -350,6 +396,8 @@ pub const PeerTcpRaftNetwork = struct {
                 const group_id = std.mem.readInt(u32, plain[0..4], .little);
                 const from_id = std.mem.readInt(u32, plain[4..8], .little);
                 const len = std.mem.readInt(u32, plain[8..12], .little);
+                if (group_id >= self.num_groups) break;
+                if (from_id != ch.peer_node_id or !self.peer_endpoints.contains(from_id)) break;
                 if (len > max_tcp_raft_frame or tcp_raft_hdr_len + len != plain.len) break;
                 const payload = self.allocator.dupe(u8, plain[tcp_raft_hdr_len .. tcp_raft_hdr_len + len]) catch break;
                 if (!self.enqueueInbound(group_id, from_id, payload)) break;
@@ -359,6 +407,8 @@ pub const PeerTcpRaftNetwork = struct {
                 const group_id = std.mem.readInt(u32, hdr[0..4], .little);
                 const from_id = std.mem.readInt(u32, hdr[4..8], .little);
                 const len = std.mem.readInt(u32, hdr[8..12], .little);
+                if (group_id >= self.num_groups) break;
+                if (!self.peer_endpoints.contains(from_id)) break;
                 if (len > max_tcp_raft_frame) break;
                 const payload = self.allocator.alloc(u8, len) catch break;
                 readExactPoll(stream, self.io, &self.stop_requested, payload) catch {
@@ -458,7 +508,7 @@ pub const PeerTcpRaftNetwork = struct {
                 const tv = std.posix.timeval{ .sec = 2, .usec = 0 };
                 std.posix.setsockopt(s.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
                 std.posix.setsockopt(s.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
-                const ch = SecureChannel.handshakeInitiator(s, self.io, self.cluster_secret) catch {
+                const ch = SecureChannel.handshakeInitiatorForRole(s, self.io, self.cluster_secret, .raft_peer, self.self_id) catch {
                     s.close(self.io);
                     self.peer_retry_after_ns.put(self.allocator, to, now_ns + backoff_ns) catch {};
                     return;
@@ -511,6 +561,10 @@ pub const PeerTcpRaftNetwork = struct {
         const list = self.inbound_by_group.getPtr(group_id) orelse return null;
         if (list.items.len == 0) return null;
         const msg = list.orderedRemove(0);
+        if (self.inbound_bytes_by_group.getPtr(group_id)) |gb| {
+            gb.* -|= msg.payload.len;
+        }
+        self.inbound_total_bytes -|= msg.payload.len;
         const dup = allocator.dupe(u8, msg.payload) catch {
             self.allocator.free(msg.payload);
             return error.OutOfMemory;
@@ -709,6 +763,7 @@ pub const CoreRaftEngine = struct {
             peer_specs,
             cluster_secret,
             cluster_secret_prev,
+            num_groups,
         );
         errdefer net.destroy();
 

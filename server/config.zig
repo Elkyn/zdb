@@ -37,6 +37,10 @@ pub const ServerConfig = struct {
     jwt_hs256_secret: []u8,
     cluster_secret: []u8,
     cluster_secret_prev: []u8,
+    gateway_secret: []u8,
+    gateway_secret_prev: []u8,
+    raft_secret: []u8,
+    raft_secret_prev: []u8,
     node_id: []u8,
     peers: [][]u8,
     core_endpoints: [][]u8,
@@ -47,6 +51,23 @@ pub const ServerConfig = struct {
     ws_max_pending_bytes: usize = 1048576,
     ws_max_subs_per_conn: usize = 256,
     ws_idle_timeout_sec: u64 = 3600,
+    ws_auth_deadline_ms: u32 = 5_000,
+
+    pub fn effectiveGatewaySecret(self: *const ServerConfig) []const u8 {
+        return if (self.gateway_secret.len > 0) self.gateway_secret else self.cluster_secret;
+    }
+
+    pub fn effectiveGatewaySecretPrev(self: *const ServerConfig) []const u8 {
+        return if (self.gateway_secret_prev.len > 0) self.gateway_secret_prev else self.cluster_secret_prev;
+    }
+
+    pub fn effectiveRaftSecret(self: *const ServerConfig) []const u8 {
+        return if (self.raft_secret.len > 0) self.raft_secret else self.cluster_secret;
+    }
+
+    pub fn effectiveRaftSecretPrev(self: *const ServerConfig) []const u8 {
+        return if (self.raft_secret_prev.len > 0) self.raft_secret_prev else self.cluster_secret_prev;
+    }
 
     pub fn initDefault(allocator: Allocator) Allocator.Error!ServerConfig {
         const data_dir = try allocator.dupe(u8, "./zdb_data");
@@ -73,6 +94,14 @@ pub const ServerConfig = struct {
         errdefer allocator.free(cluster_secret);
         const cluster_secret_prev = try allocator.dupe(u8, "");
         errdefer allocator.free(cluster_secret_prev);
+        const gateway_secret = try allocator.dupe(u8, "");
+        errdefer allocator.free(gateway_secret);
+        const gateway_secret_prev = try allocator.dupe(u8, "");
+        errdefer allocator.free(gateway_secret_prev);
+        const raft_secret = try allocator.dupe(u8, "");
+        errdefer allocator.free(raft_secret);
+        const raft_secret_prev = try allocator.dupe(u8, "");
+        errdefer allocator.free(raft_secret_prev);
         const node_id = try allocator.dupe(u8, "node-1");
         errdefer allocator.free(node_id);
 
@@ -90,6 +119,10 @@ pub const ServerConfig = struct {
             .jwt_hs256_secret = jwt_hs256_secret,
             .cluster_secret = cluster_secret,
             .cluster_secret_prev = cluster_secret_prev,
+            .gateway_secret = gateway_secret,
+            .gateway_secret_prev = gateway_secret_prev,
+            .raft_secret = raft_secret,
+            .raft_secret_prev = raft_secret_prev,
             .node_id = node_id,
             .peers = try allocator.alloc([]u8, 0),
             .core_endpoints = try allocator.alloc([]u8, 0),
@@ -109,6 +142,10 @@ pub const ServerConfig = struct {
         self.allocator.free(self.jwt_hs256_secret);
         self.allocator.free(self.cluster_secret);
         self.allocator.free(self.cluster_secret_prev);
+        self.allocator.free(self.gateway_secret);
+        self.allocator.free(self.gateway_secret_prev);
+        self.allocator.free(self.raft_secret);
+        self.allocator.free(self.raft_secret_prev);
         self.allocator.free(self.node_id);
         freeStringList(self.allocator, self.peers);
         freeStringList(self.allocator, self.core_endpoints);
@@ -204,6 +241,21 @@ pub const ServerConfig = struct {
         if (env.get("ZDB_CLUSTER_SECRET_PREV")) |v| {
             try replaceString(cfg.allocator, &cfg.cluster_secret_prev, v);
         }
+        if (env.get("ZDB_GATEWAY_SECRET")) |v| {
+            try replaceString(cfg.allocator, &cfg.gateway_secret, v);
+        }
+        if (env.get("ZDB_GATEWAY_SECRET_PREV")) |v| {
+            try replaceString(cfg.allocator, &cfg.gateway_secret_prev, v);
+        }
+        if (env.get("ZDB_RAFT_SECRET")) |v| {
+            try replaceString(cfg.allocator, &cfg.raft_secret, v);
+        }
+        if (env.get("ZDB_RAFT_SECRET_PREV")) |v| {
+            try replaceString(cfg.allocator, &cfg.raft_secret_prev, v);
+        }
+        if (env.get("ZDB_WS_AUTH_DEADLINE_MS")) |v| {
+            cfg.ws_auth_deadline_ms = std.fmt.parseInt(u32, v, 10) catch return error.InvalidNumber;
+        }
         if (env.get("ZDB_RAFT_GROUPS")) |v| {
             const g = std.fmt.parseInt(u32, v, 10) catch return error.InvalidNumber;
             cfg.raft_groups = if (g == 0) 1 else g;
@@ -281,6 +333,16 @@ pub const ServerConfig = struct {
                 try replaceString(cfg.allocator, &cfg.cluster_secret, val);
             } else if (std.mem.eql(u8, key, "cluster-secret-prev")) {
                 try replaceString(cfg.allocator, &cfg.cluster_secret_prev, val);
+            } else if (std.mem.eql(u8, key, "gateway-secret")) {
+                try replaceString(cfg.allocator, &cfg.gateway_secret, val);
+            } else if (std.mem.eql(u8, key, "gateway-secret-prev")) {
+                try replaceString(cfg.allocator, &cfg.gateway_secret_prev, val);
+            } else if (std.mem.eql(u8, key, "raft-secret")) {
+                try replaceString(cfg.allocator, &cfg.raft_secret, val);
+            } else if (std.mem.eql(u8, key, "raft-secret-prev")) {
+                try replaceString(cfg.allocator, &cfg.raft_secret_prev, val);
+            } else if (std.mem.eql(u8, key, "ws-auth-deadline-ms")) {
+                cfg.ws_auth_deadline_ms = std.fmt.parseInt(u32, val, 10) catch return error.InvalidNumber;
             } else if (std.mem.eql(u8, key, "raft-groups")) {
                 const g = std.fmt.parseInt(u32, val, 10) catch return error.InvalidNumber;
                 cfg.raft_groups = if (g == 0) 1 else g;

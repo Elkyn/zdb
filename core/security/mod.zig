@@ -45,6 +45,7 @@ pub const OutboundFilterResult = revocation.OutboundFilterResult;
 pub const shouldInvalidate = revocation.shouldInvalidate;
 pub const filterOutboundEvent = revocation.filterOutboundEvent;
 pub const filterOutboundEventForOp = revocation.filterOutboundEventForOp;
+pub const sanitizeOutboundChangeEvent = revocation.sanitizeOutboundChangeEvent;
 
 test {
     _ = jwt;
@@ -91,9 +92,9 @@ test "JWT HS256, EdDSA, ES256 validation and RFC 8725 rejections" {
         const tok = try signCompactJwt(
             testing.allocator,
             \\{"alg":"HS256","typ":"JWT","kid":"hs-k1"}
-            ,
+        ,
             \\{"sub":"user-1","iss":"https://auth.zdb.local","aud":"zdb-api","exp":1700000600,"nbf":1700000000,"role":"admin"}
-            ,
+        ,
             .{ .HS256 = hmac_secret },
         );
         defer testing.allocator.free(tok);
@@ -111,9 +112,9 @@ test "JWT HS256, EdDSA, ES256 validation and RFC 8725 rejections" {
         const tok = try signCompactJwt(
             testing.allocator,
             \\{"alg":"EdDSA","typ":"JWT","kid":"ed-k1"}
-            ,
+        ,
             \\{"sub":"user-ed","iss":"https://auth.zdb.local","aud":["other","zdb-api"],"exp":1700000600}
-            ,
+        ,
             .{ .EdDSA = ed_kp },
         );
         defer testing.allocator.free(tok);
@@ -128,9 +129,9 @@ test "JWT HS256, EdDSA, ES256 validation and RFC 8725 rejections" {
         const tok = try signCompactJwt(
             testing.allocator,
             \\{"alg":"ES256","typ":"JWT","kid":"ec-k1"}
-            ,
+        ,
             \\{"sub":"user-ec","iss":"https://auth.zdb.local","aud":"zdb-api","exp":1700000600}
-            ,
+        ,
             .{ .ES256 = ec_kp },
         );
         defer testing.allocator.free(tok);
@@ -145,9 +146,9 @@ test "JWT HS256, EdDSA, ES256 validation and RFC 8725 rejections" {
         const tok = try signCompactJwt(
             testing.allocator,
             \\{"alg":"HS256","kid":"hs-k1"}
-            ,
+        ,
             \\{"sub":"user-1","iss":"https://auth.zdb.local","aud":"zdb-api","exp":1699999999}
-            ,
+        ,
             .{ .HS256 = hmac_secret },
         );
         defer testing.allocator.free(tok);
@@ -159,9 +160,9 @@ test "JWT HS256, EdDSA, ES256 validation and RFC 8725 rejections" {
         const tok = try signCompactJwt(
             testing.allocator,
             \\{"alg":"HS256","kid":"hs-k1"}
-            ,
+        ,
             \\{"sub":"user-1","iss":"https://auth.zdb.local","aud":"zdb-api","exp":1700000600,"nbf":1700000100}
-            ,
+        ,
             .{ .HS256 = hmac_secret },
         );
         defer testing.allocator.free(tok);
@@ -170,10 +171,12 @@ test "JWT HS256, EdDSA, ES256 validation and RFC 8725 rejections" {
 
     // Reject alg=none
     {
-        const h_b64 = try encodeBase64UrlAlloc(testing.allocator, \\{"alg":"none","typ":"JWT","kid":"hs-k1"}
+        const h_b64 = try encodeBase64UrlAlloc(testing.allocator,
+            \\{"alg":"none","typ":"JWT","kid":"hs-k1"}
         );
         defer testing.allocator.free(h_b64);
-        const p_b64 = try encodeBase64UrlAlloc(testing.allocator, \\{"sub":"attacker","iss":"https://auth.zdb.local","aud":"zdb-api","exp":1700000600}
+        const p_b64 = try encodeBase64UrlAlloc(testing.allocator,
+            \\{"sub":"attacker","iss":"https://auth.zdb.local","aud":"zdb-api","exp":1700000600}
         );
         defer testing.allocator.free(p_b64);
         const tok = try std.fmt.allocPrint(testing.allocator, "{s}.{s}.", .{ h_b64, p_b64 });
@@ -186,9 +189,9 @@ test "JWT HS256, EdDSA, ES256 validation and RFC 8725 rejections" {
         const tok = try signCompactJwt(
             testing.allocator,
             \\{"alg":"HS256","kid":"ed-k1"}
-            ,
+        ,
             \\{"sub":"attacker","iss":"https://auth.zdb.local","aud":"zdb-api","exp":1700000600}
-            ,
+        ,
             .{ .HS256 = &ed_kp.public_key.toBytes() },
         );
         defer testing.allocator.free(tok);
@@ -200,9 +203,9 @@ test "JWT HS256, EdDSA, ES256 validation and RFC 8725 rejections" {
         const tok = try signCompactJwt(
             testing.allocator,
             \\{"alg":"HS256","kid":"hs-k1"}
-            ,
+        ,
             \\{"sub":"user-1","iss":"https://auth.zdb.local","aud":"wrong-aud","exp":1700000600}
-            ,
+        ,
             .{ .HS256 = hmac_secret },
         );
         defer testing.allocator.free(tok);
@@ -214,9 +217,9 @@ test "JWT HS256, EdDSA, ES256 validation and RFC 8725 rejections" {
         const tok = try signCompactJwt(
             testing.allocator,
             \\{"alg":"HS256","kid":"hs-k1"}
-            ,
+        ,
             \\{"sub":"user-1","iss":"https://evil.example","aud":"zdb-api","exp":1700000600}
-            ,
+        ,
             .{ .HS256 = hmac_secret },
         );
         defer testing.allocator.free(tok);
@@ -228,9 +231,9 @@ test "JWT HS256, EdDSA, ES256 validation and RFC 8725 rejections" {
         const tok = try signCompactJwt(
             testing.allocator,
             \\{"alg":"EdDSA","kid":"ed-k1"}
-            ,
+        ,
             \\{"sub":"user-ed","iss":"https://auth.zdb.local","aud":"zdb-api","exp":1700000600}
-            ,
+        ,
             .{ .EdDSA = ed_kp },
         );
         defer testing.allocator.free(tok);

@@ -1,11 +1,17 @@
 import {
   ABSENT,
+  defineOwnField,
+  hasOwn,
   zdbRef,
   zdbTimestamp,
   isZdbRef,
   isZdbTimestamp,
   type ZdbValue,
 } from "../types.ts";
+import {
+  identityNamespaceSuffix,
+  type PartialOfflineIdentity,
+} from "./identity.ts";
 
 export type StorageNamespace = "meta" | "records" | "queryCoverage" | "outbox";
 
@@ -85,9 +91,9 @@ function serializeForJson(val: unknown): unknown {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(rec)) {
       if (v === undefined) continue;
-      out[k] = serializeForJson(v);
+      defineOwnField(out, k, serializeForJson(v));
     }
-    if (Object.prototype.hasOwnProperty.call(rec, "__zdbJson")) {
+    if (hasOwn(rec, "__zdbJson")) {
       return { __zdbJson: "escapedObj", v: out };
     }
     return out;
@@ -101,7 +107,7 @@ function deserializeFromJson(raw: unknown): unknown {
     return raw.map((item) => deserializeFromJson(item));
   }
   const rec = raw as Record<string, unknown>;
-  if (typeof rec.__zdbJson === "string") {
+  if (hasOwn(rec, "__zdbJson") && typeof rec.__zdbJson === "string") {
     switch (rec.__zdbJson) {
       case "absent":
         return ABSENT;
@@ -111,9 +117,9 @@ function deserializeFromJson(raw: unknown): unknown {
         return BigInt(rec.v as string);
       case "number":
         if (rec.v === "NaN") return Number.NaN;
-      if (rec.v === "Inf") return Infinity;
-      if (rec.v === "-Inf") return -Infinity;
-      if (rec.v === "-0") return -0;
+        if (rec.v === "Inf") return Infinity;
+        if (rec.v === "-Inf") return -Infinity;
+        if (rec.v === "-0") return -0;
         return Number(rec.v);
       case "bytes":
         return new Uint8Array(rec.v as number[]);
@@ -125,7 +131,7 @@ function deserializeFromJson(raw: unknown): unknown {
         const inner = (rec.v ?? {}) as Record<string, unknown>;
         const restored: Record<string, ZdbValue> = {};
         for (const [k, v] of Object.entries(inner)) {
-          restored[k] = deserializeFromJson(v) as ZdbValue;
+          defineOwnField(restored, k, deserializeFromJson(v) as ZdbValue);
         }
         return restored;
       }
@@ -135,7 +141,7 @@ function deserializeFromJson(raw: unknown): unknown {
   }
   const out: Record<string, ZdbValue> = {};
   for (const [k, v] of Object.entries(rec)) {
-    out[k] = deserializeFromJson(v) as ZdbValue;
+    defineOwnField(out, k, deserializeFromJson(v) as ZdbValue);
   }
   return out;
 }
@@ -468,6 +474,14 @@ export class IndexedDbStorageAdapter implements StorageBackend {
     return new IndexedDbStorageAdapter(`${baseName}__${safeUser}`, idbFactory);
   }
 
+  static forIdentity(
+    identity: PartialOfflineIdentity,
+    baseName = "zdb_offline_v1",
+    idbFactory?: IdbFactoryLike,
+  ): IndexedDbStorageAdapter {
+    return new IndexedDbStorageAdapter(`${baseName}__id_${identityNamespaceSuffix(identity)}`, idbFactory);
+  }
+
   constructor(dbName = "zdb_offline_v1", idbFactory?: IdbFactoryLike) {
     this.dbName = dbName;
     const factory = idbFactory ?? (globalThis as { indexedDB?: IdbFactoryLike }).indexedDB;
@@ -666,6 +680,14 @@ export class OpfsStorageAdapter implements StorageBackend {
   private readonly rootDirName: string;
   private readonly getRootFn: () => Promise<OpfsDirectoryHandleLike>;
   private rootPromise: Promise<OpfsDirectoryHandleLike> | null = null;
+
+  static forIdentity(
+    identity: PartialOfflineIdentity,
+    baseName = "zdb_offline_v1",
+    getRootFn?: () => Promise<OpfsDirectoryHandleLike>,
+  ): OpfsStorageAdapter {
+    return new OpfsStorageAdapter(`${baseName}__id_${identityNamespaceSuffix(identity)}`, getRootFn);
+  }
 
   constructor(rootDirName = "zdb_offline_v1", getRootFn?: () => Promise<OpfsDirectoryHandleLike>) {
     this.rootDirName = rootDirName;

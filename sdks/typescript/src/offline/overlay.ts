@@ -3,13 +3,16 @@ import {
   ErrorCode,
   MutationOp,
   RefStatus,
+  defineOwnField,
+  hasOwn,
+  isZdbRef,
+  isZdbTaggedValue,
   type QueryRequest,
   type RecordEnvelope,
   type RefResult,
   type ResultEnvelope,
   type ZdbValue,
 } from "../types.ts";
-import { isZdbRef } from "../types.ts";
 import {
   BoundaryRegistryTs,
   NormalizedRecordCache,
@@ -44,7 +47,7 @@ function isPlainObject(v: ZdbValue): v is Record<string, ZdbValue> {
     typeof v === "object" &&
     !Array.isArray(v) &&
     !(v instanceof Uint8Array) &&
-    !("__zdbType" in v)
+    !isZdbTaggedValue(v)
   );
 }
 
@@ -57,7 +60,7 @@ function setFieldInObject(
   if (val === ABSENT || val === undefined) {
     delete out[key];
   } else {
-    out[key] = cloneValue(val);
+    defineOwnField(out, key, cloneValue(val));
   }
   return out;
 }
@@ -75,7 +78,7 @@ function setSubpathValue(
     return { ok: true, value: setFieldInObject(root, head, newVal) };
   }
 
-  const existing = head in root ? root[head] : ABSENT;
+  const existing = hasOwn(root, head) ? root[head] : ABSENT;
   let childBase: Record<string, ZdbValue>;
   if (existing === ABSENT || existing === undefined) {
     childBase = {};
@@ -108,7 +111,7 @@ function patchSubpathValue(
   const head = slash === -1 ? subpath : subpath.slice(0, slash);
   const tail = slash === -1 ? "" : subpath.slice(slash + 1);
 
-  const existing = head in root ? root[head] : ABSENT;
+  const existing = hasOwn(root, head) ? root[head] : ABSENT;
   if (existing === ABSENT || existing === undefined) {
     return { ok: false, code: ErrorCode.NOT_FOUND };
   }
@@ -134,7 +137,7 @@ function incrementSubpathValue(
   const tail = slash === -1 ? "" : subpath.slice(slash + 1);
 
   if (tail === "") {
-    const cur = head in root ? root[head] : ABSENT;
+    const cur = hasOwn(root, head) ? root[head] : ABSENT;
     let nextVal: ZdbValue;
     if (cur === ABSENT || cur === undefined) {
       nextVal = delta;
@@ -156,7 +159,7 @@ function incrementSubpathValue(
     return { ok: true, value: setFieldInObject(root, head, nextVal) };
   }
 
-  const existing = head in root ? root[head] : ABSENT;
+  const existing = hasOwn(root, head) ? root[head] : ABSENT;
   let childBase: Record<string, ZdbValue>;
   if (existing === ABSENT || existing === undefined) {
     childBase = {};
@@ -301,6 +304,11 @@ export class ReactiveMirror {
   constructor(cache: NormalizedRecordCache, boundaries = BoundaryRegistryTs.createDefault()) {
     this.cache = cache;
     this.boundaries = boundaries;
+  }
+
+  clear(): void {
+    this.overlayMap.clear();
+    this.dirtyPaths.clear();
   }
 
   /**

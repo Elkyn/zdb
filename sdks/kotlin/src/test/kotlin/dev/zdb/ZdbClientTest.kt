@@ -9,7 +9,11 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.util.Base64
 
 class ZdbClientTest {
     private fun tempDir(prefix: String): File =
@@ -296,5 +300,201 @@ class ZdbClientTest {
             dbDir.deleteRecursively()
             offlineDir.deleteRecursively()
         }
+    }
+
+    private fun makeFakeJwt(claimsJson: String): String {
+        val enc = Base64.getUrlEncoder().withoutPadding()
+        val hdr = enc.encodeToString("""{"alg":"HS256","typ":"JWT"}""".toByteArray(StandardCharsets.UTF_8))
+        val pay = enc.encodeToString(claimsJson.toByteArray(StandardCharsets.UTF_8))
+        return "$hdr.$pay.sig"
+    }
+
+    private class MockIdentityTransport(initialRecords: List<RecordEnvelope> = emptyList()) : ZdbTransport {
+        override val defaultClientId: String = "kt-mock"
+        private var seq = 1L
+        private var currentSubject: String = ""
+        private val records = LinkedHashMap<String, RecordEnvelope>().apply {
+            for (r in initialRecords) put(r.path, r)
+        }
+        val sentMutations = ArrayList<Pair<String, MutationEnvelope>>()
+
+        override fun close() {}
+        override fun nextMutationId(): String = "mock-${seq++}"
+
+        override fun authenticate(token: String): AuthResp {
+            val claims = OfflineIdentityBinding.decodeJwtClaims(token)
+            val sub = claims.subject.ifEmpty { token }
+            currentSubject = sub
+            return AuthResp(authenticated = true, subject = sub, securityVersion = 1L)
+        }
+
+        override fun executeQuery(req: QueryRequest): QueryResponse {
+            if (req.exactGet) {
+                val items = records[req.path]?.let { listOf(it) } ?: emptyList()
+                return QueryResponse(1L, 1L, items.size.toLong(), items, null, emptyList())
+            }
+            val items = records.values.filter { !it.deleted && it.path.startsWith("${req.path}/") }.sortedBy { it.path }
+            return QueryResponse(1L, 1L, items.size.toLong(), items, null, emptyList())
+        }
+
+        override fun executeExplain(req: QueryRequest): ExplainReport =
+            ExplainReport(0, null, "", 0L, 0L, 0L, 0L, 0L)
+
+        override fun executeMutate(env: MutationEnvelope): MutationReceipt {
+            sentMutations.add(currentSubject to env)
+            return MutationReceipt(2L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+        }
+
+        override fun executeTx(tx: TxRequest): MutationReceipt =
+            MutationReceipt(2L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+
+        override fun pullChanges(partitionId: String, afterRevision: Long): SyncPullResp =
+            SyncPullResp(1L, 1L, 0L, 1L, emptyList())
+    }
+
+    @Test
+    fun offlineIdentityIsolationAcrossAccountsAndTenants() {
+        val offlineDir = tempDir("sec_f11")
+        try {
+            val secretRec = RecordEnvelope(
+                partitionId = "acme",
+                path = "/orgs/acme/posts/secret-a",
+                revision = 1L,
+                generation = 1L,
+                deleted = false,
+                payload = ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Alice Top Secret")))
+            )
+            val transport = MockIdentityTransport(listOf(secretRec))
+            val tokenA = makeFakeJwt("""{"iss":"https://auth.example.com","aud":"zdb-api","tenant_id":"tenant-1","sub":"alice"}""")
+            val tokenB = makeFakeJwt("""{"iss":"https://auth.example.com","aud":"zdb-api","tenant_id":"tenant-1","sub":"bob"}""")
+
+            // 1. Account A authenticates, caches record, queues offline mutation
+            val storeA = OfflineStore(offlineDir)
+            val clientA = ZdbClient(
+                transport = transport,
+                store = storeA,
+                online = true,
+                endpoint = "ws://127.0.0.1:7654/v1/ws",
+                database = "prod"
+            )
+            clientA.authenticate(tokenA)
+            val readA = clientA.at("/orgs/acme/posts/secret-a").get()
+            assertEquals(ZdbValue.Str("Alice Top Secret"), (readA.data as ZdbValue.ObjectVal).fields["title"])
+
+            clientA.isOnline = false
+            clientA.at("/orgs/acme/posts/alice-draft").set(ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Alice Draft"))))
+            assertEquals(1, storeA.pendingCount())
+
+            // 2. Unauthenticated reopen MUST be locked
+            val storeAnon = OfflineStore(offlineDir)
+            assertTrue(storeAnon.isIdentityLocked)
+            assertNull(storeAnon.cachedRecord("/orgs/acme/posts/secret-a"))
+            assertTrue(storeAnon.readWithOverlay("/orgs/acme/posts/secret-a").data is ZdbValue.Absent)
+            assertTrue(storeAnon.pendingOutbox().isEmpty())
+
+            val clientAnon = ZdbClient(
+                transport = transport,
+                store = storeAnon,
+                online = false,
+                endpoint = "ws://127.0.0.1:7654/v1/ws",
+                database = "prod"
+            )
+            val deniedRead = assertThrows(ZdbException::class.java) {
+                clientAnon.at("/orgs/acme/posts/secret-a").get()
+            }
+            assertEquals(ZdbStatus.PERMISSION_DENIED, deniedRead.status)
+
+            var leakedEvents = 0
+            val unwatch = clientAnon.at("/orgs/acme/posts/secret-a").watch { leakedEvents++ }
+            assertEquals(0, leakedEvents)
+            unwatch()
+
+            val deniedReconnect = assertThrows(ZdbException::class.java) {
+                clientAnon.reconnect()
+            }
+            assertEquals(ZdbStatus.PERMISSION_DENIED, deniedReconnect.status)
+            assertTrue(transport.sentMutations.isEmpty())
+
+            // 3. Account B reconnects -> quarantines A's outbox & clears A's cache
+            val storeB = OfflineStore(offlineDir)
+            val clientB = ZdbClient(
+                transport = transport,
+                store = storeB,
+                online = false,
+                endpoint = "ws://127.0.0.1:7654/v1/ws",
+                database = "prod"
+            )
+            val reportB = clientB.reconnect(onTokenRefresh = { tokenB })
+            assertTrue(reportB.identityReset)
+            assertEquals(0, reportB.flushedCount)
+            assertTrue(transport.sentMutations.isEmpty())
+            assertNull(storeB.cachedRecord("/orgs/acme/posts/secret-a"))
+            assertEquals("bob", storeB.boundIdentity()?.subject)
+            assertEquals(1, storeB.quarantinedOutbox().size)
+            assertEquals(1, storeB.quarantinedOutbox()[0].entries.size)
+
+            // 4. Tenant change with same subject isolates storage immediately
+            clientB.isOnline = false
+            clientB.at("/orgs/acme/posts/bob-draft").set(ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Bob Draft"))))
+            assertEquals(1, storeB.pendingCount())
+
+            val otherTenantId = OfflineIdentityBinding(
+                endpoint = "ws://127.0.0.1:7654/v1/ws",
+                database = "prod",
+                issuer = "https://auth.example.com",
+                audience = "zdb-api",
+                tenantId = "tenant-2",
+                subject = "bob"
+            )
+            val storeOtherTenant = OfflineStore(offlineDir, expectedIdentity = otherTenantId)
+            assertFalse(storeOtherTenant.isIdentityLocked)
+            assertEquals(0, storeOtherTenant.pendingCount())
+            assertTrue(storeOtherTenant.readWithOverlay("/orgs/acme/posts/bob-draft").data is ZdbValue.Absent)
+        } finally {
+            offlineDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun wireCodecRejectsHostileCountsTruncationDepthAndNodeBombs() {
+        // 1. Array count = 0xffffffff
+        val hugeArr = byteArrayOf(ZdbValueTag.ARRAY.code.toByte(), -1, -1, -1, -1)
+        assertThrows(ZdbException::class.java) { WireCodec.decodeValue(hugeArr) }
+
+        // 2. Object count = 0xffffffff
+        val hugeObj = byteArrayOf(ZdbValueTag.OBJECT.code.toByte(), -1, -1, -1, -1)
+        assertThrows(ZdbException::class.java) { WireCodec.decodeValue(hugeObj) }
+
+        // 3. QueryResp itemCount = 0xffffffff
+        val hugeQueryResp = ByteArray(28)
+        hugeQueryResp[24] = -1; hugeQueryResp[25] = -1; hugeQueryResp[26] = -1; hugeQueryResp[27] = -1
+        assertThrows(ZdbException::class.java) { WireCodec.decodeQueryResp(hugeQueryResp) }
+
+        // 4. Truncated frame
+        val validFrame = WireCodec.encodeFrame(MsgType.QUERY_RESP, 1L, ByteArray(10))
+        assertThrows(ZdbException::class.java) { WireCodec.decodeFrame(validFrame.copyOfRange(0, 20)) }
+
+        // 5. Depth 64 allowed, depth 65 rejected
+        var okNested: ZdbValue = ZdbValue.Null
+        for (i in 0 until WireConstants.MAX_DEPTH) {
+            okNested = ZdbValue.ArrayVal(listOf(okNested))
+        }
+        assertEquals(okNested, WireCodec.decodeValue(WireCodec.encodeValue(okNested)))
+
+        val depth65 = ByteArray((WireConstants.MAX_DEPTH + 1) * 5 + 1)
+        for (i in 0 until WireConstants.MAX_DEPTH + 1) {
+            depth65[i * 5] = ZdbValueTag.ARRAY.code.toByte()
+            depth65[i * 5 + 1] = 1
+        }
+        depth65[(WireConstants.MAX_DEPTH + 1) * 5] = ZdbValueTag.NULL.code.toByte()
+        assertThrows(ZdbException::class.java) { WireCodec.decodeValue(depth65) }
+
+        // 6. Dense null array exceeding MAX_DECODE_NODES
+        val overNodes = WireConstants.MAX_DECODE_NODES + 1
+        val dense = ByteArray(5 + overNodes)
+        dense[0] = ZdbValueTag.ARRAY.code.toByte()
+        ByteBuffer.wrap(dense, 1, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(overNodes)
+        for (i in 5 until dense.size) dense[i] = ZdbValueTag.NULL.code.toByte()
+        assertThrows(ZdbException::class.java) { WireCodec.decodeValue(dense) }
     }
 }

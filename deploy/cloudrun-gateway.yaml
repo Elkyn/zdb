@@ -22,9 +22,7 @@ spec:
         run.googleapis.com/vpc-access-egress: private-ranges-only
         autoscaling.knative.dev/minScale: "1"
         autoscaling.knative.dev/maxScale: "100"
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "8080"
-        prometheus.io/path: "/metrics"
+        # Detailed /metrics require an authenticated monitoring/admin bearer JWT; do not scrape unauthenticated.
     spec:
       # Cloud Run max request/WebSocket duration (60 min); clients transparently resume via Cursor
       timeoutSeconds: 3600

@@ -8,6 +8,7 @@ import {
   SortDirection,
   ValueTag,
   ZdbError,
+  defineOwnField,
   isZdbRef,
   isZdbTimestamp,
   zdbRef,
@@ -40,6 +41,11 @@ import {
 export const MAGIC_BYTES = 0x5a44;
 export const PROTOCOL_VERSION = 1;
 export const HEADER_SIZE = 16;
+
+export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
+export const MAX_DEPTH = 64;
+export const MAX_DECODE_NODES = 100_000;
+export const MAX_DECODED_BYTES = 32 * 1024 * 1024;
 
 export const MsgType = {
   AUTH_REQ: 1,
@@ -168,8 +174,16 @@ class ByteReader {
   private buf: Uint8Array;
   private view: DataView;
   pos = 0;
+  private nodes = 0;
+  private decodedBytes = 0;
 
   constructor(buf: Uint8Array) {
+    if (buf.length > MAX_FRAME_BYTES) {
+      throw new ZdbError(
+        ErrorCode.INVALID_ARGUMENT,
+        `Wire payload exceeds MAX_FRAME_BYTES (${buf.length} > ${MAX_FRAME_BYTES})`,
+      );
+    }
     this.buf = buf;
     this.view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   }
@@ -178,9 +192,57 @@ class ByteReader {
     return this.buf.length - this.pos;
   }
 
+  chargeNodes(n: number): void {
+    if (n < 0 || n > MAX_DECODE_NODES - this.nodes) {
+      throw new ZdbError(
+        ErrorCode.INVALID_ARGUMENT,
+        `Wire decode node budget exceeded (limit ${MAX_DECODE_NODES})`,
+      );
+    }
+    this.nodes += n;
+  }
+
+  chargeBytes(n: number): void {
+    if (n < 0 || n > MAX_DECODED_BYTES - this.decodedBytes) {
+      throw new ZdbError(
+        ErrorCode.INVALID_ARGUMENT,
+        `Wire decode byte budget exceeded (limit ${MAX_DECODED_BYTES})`,
+      );
+    }
+    this.decodedBytes += n;
+  }
+
+  validateCount(count: number, minElemBytes: number, estDecodedElemBytes = 16): void {
+    if (!Number.isSafeInteger(count) || count < 0) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Invalid wire collection count: ${count}`);
+    }
+    const maxByBytes = Math.floor(this.remaining / minElemBytes);
+    if (count > maxByBytes) {
+      throw new ZdbError(
+        ErrorCode.INVALID_ARGUMENT,
+        `Wire collection count ${count} exceeds remaining payload capacity (${this.remaining} bytes, min ${minElemBytes}/elem)`,
+      );
+    }
+    if (count > MAX_DECODE_NODES - this.nodes) {
+      throw new ZdbError(
+        ErrorCode.INVALID_ARGUMENT,
+        `Wire collection count ${count} exceeds MAX_DECODE_NODES (${MAX_DECODE_NODES})`,
+      );
+    }
+    if (count * estDecodedElemBytes > MAX_DECODED_BYTES - this.decodedBytes) {
+      throw new ZdbError(
+        ErrorCode.INVALID_ARGUMENT,
+        `Wire collection count ${count} exceeds MAX_DECODED_BYTES (${MAX_DECODED_BYTES})`,
+      );
+    }
+  }
+
   private need(n: number): void {
-    if (this.pos + n > this.buf.length) {
-      throw new Error(`Unexpected EOF at offset ${this.pos} (need ${n}, have ${this.remaining})`);
+    if (n < 0 || n > this.buf.length - this.pos) {
+      throw new ZdbError(
+        ErrorCode.INVALID_ARGUMENT,
+        `Unexpected EOF at offset ${this.pos} (need ${n}, have ${this.remaining})`,
+      );
     }
   }
 
@@ -227,14 +289,19 @@ class ByteReader {
   readBytes(): Uint8Array {
     const len = this.readU32Le();
     this.need(len);
+    this.chargeBytes(len + 16);
     const out = this.buf.slice(this.pos, this.pos + len);
     this.pos += len;
     return out;
   }
 
   readString(): string {
-    const bytes = this.readBytes();
-    return textDecoder.decode(bytes);
+    const len = this.readU32Le();
+    this.need(len);
+    this.chargeBytes(len * 2 + 16);
+    const slice = this.buf.subarray(this.pos, this.pos + len);
+    this.pos += len;
+    return textDecoder.decode(slice);
   }
 }
 
@@ -263,16 +330,29 @@ export function encodeFrame(
 
 export function decodeFrameHeader(buf: Uint8Array): FrameHeader {
   if (buf.length < HEADER_SIZE) {
-    throw new Error("Frame too short for 16-byte header");
+    throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "Frame too short for 16-byte header");
+  }
+  if (buf.length > HEADER_SIZE + MAX_FRAME_BYTES) {
+    throw new ZdbError(
+      ErrorCode.INVALID_ARGUMENT,
+      `Frame exceeds MAX_FRAME_BYTES (${buf.length - HEADER_SIZE} > ${MAX_FRAME_BYTES})`,
+    );
   }
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const magic = view.getUint16(0, true);
   if (magic !== MAGIC_BYTES) {
-    throw new Error(`Invalid ZDB frame magic: 0x${magic.toString(16)}`);
+    throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Invalid ZDB frame magic: 0x${magic.toString(16)}`);
   }
   const version = buf[2];
   if (version !== PROTOCOL_VERSION) {
-    throw new Error(`Unsupported ZDB protocol version: ${version}`);
+    throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Unsupported ZDB protocol version: ${version}`);
+  }
+  const payloadLen = view.getUint32(12, true);
+  if (payloadLen > MAX_FRAME_BYTES) {
+    throw new ZdbError(
+      ErrorCode.INVALID_ARGUMENT,
+      `Frame payloadLen exceeds MAX_FRAME_BYTES (${payloadLen} > ${MAX_FRAME_BYTES})`,
+    );
   }
   return {
     magic,
@@ -281,16 +361,19 @@ export function decodeFrameHeader(buf: Uint8Array): FrameHeader {
     flags: view.getUint16(4, true),
     reserved: view.getUint16(6, true),
     requestId: view.getUint32(8, true),
-    payloadLen: view.getUint32(12, true),
+    payloadLen,
   };
 }
 
 export function decodeFrame(buf: Uint8Array): DecodedFrame {
   const header = decodeFrameHeader(buf);
-  const end = HEADER_SIZE + header.payloadLen;
-  if (buf.length < end) {
-    throw new Error(`Truncated frame payload: expected ${header.payloadLen}, got ${buf.length - HEADER_SIZE}`);
+  if (header.payloadLen > buf.length - HEADER_SIZE) {
+    throw new ZdbError(
+      ErrorCode.INVALID_ARGUMENT,
+      `Truncated frame payload: expected ${header.payloadLen}, got ${buf.length - HEADER_SIZE}`,
+    );
   }
+  const end = HEADER_SIZE + header.payloadLen;
   return {
     header,
     payload: buf.subarray(HEADER_SIZE, end),
@@ -370,7 +453,15 @@ function writeValue(w: ByteWriter, val: ZdbValue, preserveTopLevelAbsent = false
   throw new Error(`Unsupported ZdbValue: ${String(val)}`);
 }
 
-function readValue(r: ByteReader): ZdbValue {
+function readValue(r: ByteReader, depth = 0): ZdbValue {
+  if (depth > MAX_DEPTH) {
+    throw new ZdbError(
+      ErrorCode.INVALID_ARGUMENT,
+      `Wire value nesting depth exceeded (max ${MAX_DEPTH})`,
+    );
+  }
+  r.chargeNodes(1);
+  r.chargeBytes(16);
   const tag = r.readU8();
   switch (tag) {
     case ValueTag.ABSENT:
@@ -379,7 +470,7 @@ function readValue(r: ByteReader): ZdbValue {
       return null;
     case ValueTag.BOOLEAN: {
       const b = r.readU8();
-      if (b !== 0 && b !== 1) throw new Error(`Invalid boolean byte: ${b}`);
+      if (b !== 0 && b !== 1) throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Invalid boolean byte: ${b}`);
       return b === 1;
     }
     case ValueTag.INT64:
@@ -396,23 +487,25 @@ function readValue(r: ByteReader): ZdbValue {
       return zdbRef(r.readString());
     case ValueTag.ARRAY: {
       const len = r.readU32Le();
+      r.validateCount(len, 1, 16);
       const arr: ZdbValue[] = new Array(len);
       for (let i = 0; i < len; i++) {
-        arr[i] = readValue(r);
+        arr[i] = readValue(r, depth + 1);
       }
       return arr;
     }
     case ValueTag.OBJECT: {
       const count = r.readU32Le();
+      r.validateCount(count, 5, 32);
       const obj: Record<string, ZdbValue> = {};
       for (let i = 0; i < count; i++) {
         const k = r.readString();
-        obj[k] = readValue(r);
+        defineOwnField(obj, k, readValue(r, depth + 1));
       }
       return obj;
     }
     default:
-      throw new Error(`Invalid ZdbValue tag: ${tag}`);
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Invalid ZdbValue tag: ${tag}`);
   }
 }
 
@@ -598,8 +691,10 @@ function readCursor(r: ByteReader): Cursor {
   const queryHash = r.readU64Le();
   const securityVersion = r.readU64Le();
   const len = r.readU32Le();
+  r.validateCount(len, 12, 32);
   const partitionCursors: PartitionRevision[] = [];
   for (let i = 0; i < len; i++) {
+    r.chargeNodes(1);
     partitionCursors.push({
       partitionId: r.readString(),
       revision: r.readU64Le(),
@@ -626,25 +721,30 @@ function readPageCursor(r: ByteReader): PageCursor {
   const securityVersion = r.readU64Le();
   const snapshotRevision = r.readU64Le();
   const len = r.readU32Le();
+  r.validateCount(len, 1, 16);
   const lastSortTuple: ZdbValue[] = [];
   for (let i = 0; i < len; i++) {
-    lastSortTuple.push(readValue(r));
+    lastSortTuple.push(readValue(r, 0));
   }
   const lastPath = r.readString();
   return { databaseEpoch, queryHash, securityVersion, snapshotRevision, lastSortTuple, lastPath };
 }
 
 function readRecordEnvelope(r: ByteReader): RecordEnvelope {
+  r.chargeNodes(1);
+  r.chargeBytes(48);
   const partitionId = r.readString();
   const path = r.readString();
   const revision = r.readU64Le();
   const generation = r.readU64Le();
   const deleted = r.readU8() !== 0;
-  const payload = readValue(r);
+  const payload = readValue(r, 0);
   return { partitionId, path, revision, generation, deleted, payload };
 }
 
 function readChangeEvent(r: ByteReader): ChangeEvent {
+  r.chargeNodes(1);
+  r.chargeBytes(64);
   const partitionId = r.readString();
   const revision = r.readU64Le();
   const ordinal = r.readU32Le();
@@ -653,12 +753,14 @@ function readChangeEvent(r: ByteReader): ChangeEvent {
   const recordPath = r.readString();
   const op = r.readU8() as ChangeOp;
   const cfCount = r.readU32Le();
+  r.validateCount(cfCount, 4, 24);
   const changedFields: string[] = [];
   for (let i = 0; i < cfCount; i++) {
+    r.chargeNodes(1);
     changedFields.push(r.readString());
   }
-  const beforeIndexedFields = readValue(r);
-  const afterOrDelta = readValue(r);
+  const beforeIndexedFields = readValue(r, 0);
+  const afterOrDelta = readValue(r, 0);
   return {
     partitionId,
     revision,
@@ -752,6 +854,7 @@ export function decodeQueryResp(payload: Uint8Array): QueryResponse {
   const databaseEpoch = r.readU64Le();
   const count = r.readU64Le();
   const itemCount = r.readU32Le();
+  r.validateCount(itemCount, 26, 64);
   const items: RecordEnvelope[] = [];
   for (let i = 0; i < itemCount; i++) {
     items.push(readRecordEnvelope(r));
@@ -759,8 +862,10 @@ export function decodeQueryResp(payload: Uint8Array): QueryResponse {
   const hasPc = r.readU8() !== 0;
   const nextPageCursor = hasPc ? readPageCursor(r) : null;
   const refCount = r.readU32Le();
+  r.validateCount(refCount, 6, 32);
   const includedRefs: RefResult[] = [];
   for (let i = 0; i < refCount; i++) {
+    r.chargeNodes(1);
     const path = r.readString();
     const status = r.readU8() as RefStatus;
     const hasRec = r.readU8() !== 0;
@@ -878,11 +983,13 @@ export function decodeSubscribeAck(payload: Uint8Array): SubscribeAck {
   const subscriptionId = r.readU64Le();
   const cursor = readCursor(r);
   const snapCount = r.readU32Le();
+  r.validateCount(snapCount, 26, 64);
   const snapshot: RecordEnvelope[] = [];
   for (let i = 0; i < snapCount; i++) {
     snapshot.push(readRecordEnvelope(r));
   }
   const deltaCount = r.readU32Le();
+  r.validateCount(deltaCount, 39, 64);
   const deltas: ChangeEvent[] = [];
   for (let i = 0; i < deltaCount; i++) {
     deltas.push(readChangeEvent(r));
@@ -896,6 +1003,7 @@ export function decodeSubscribeDelta(payload: Uint8Array): SubscribeDelta {
   const databaseEpoch = r.readU64Le();
   const securityVersion = r.readU64Le();
   const count = r.readU32Le();
+  r.validateCount(count, 39, 64);
   const deltas: ChangeEvent[] = [];
   for (let i = 0; i < count; i++) {
     deltas.push(readChangeEvent(r));
@@ -944,6 +1052,7 @@ export function decodeSyncPullResp(payload: Uint8Array): SyncPullResp {
   const gcFloorRevision = r.readU64Le();
   const securityVersion = r.readU64Le();
   const count = r.readU32Le();
+  r.validateCount(count, 39, 64);
   const events: ChangeEvent[] = [];
   for (let i = 0; i < count; i++) {
     events.push(readChangeEvent(r));
@@ -993,16 +1102,20 @@ export function decodeAdminIndexResp(payload: Uint8Array): IndexDef[] {
   const r = new ByteReader(payload);
   r.readU8(); // ok byte
   const count = r.readU32Le();
+  r.validateCount(count, 18, 48);
   const out: IndexDef[] = [];
   for (let i = 0; i < count; i++) {
+    r.chargeNodes(1);
     const id = r.readU32Le();
     const name = r.readString();
     const collectionPattern = r.readString();
     const kind = r.readU8() as IndexKind;
     const state = r.readU8() as IndexState;
     const fcount = r.readU32Le();
+    r.validateCount(fcount, 5, 24);
     const fields: Array<{ name: string; direction: SortDirection }> = [];
     for (let j = 0; j < fcount; j++) {
+      r.chargeNodes(1);
       fields.push({ name: r.readString(), direction: r.readU8() as SortDirection });
     }
     out.push({ id, name, collectionPattern, kind, state, fields });

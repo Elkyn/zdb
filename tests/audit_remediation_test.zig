@@ -1496,3 +1496,660 @@ test "Review Fix (P0-J & Gateway WS Auth): Live 2-Core + 1-Gateway isolates over
         try testing.expectEqual(gw_sub_2, std.mem.readInt(u64, uresp[wire.header_size..][0..8], .little));
     }
 }
+
+// =============================================================================
+// Codex Security Daybreak Blue (Pass 1) Remediation Tests (#1-#8, #12-#14, #19)
+// =============================================================================
+
+test "Security #3: Multi-Raft transaction preauthorization enforces sequential staged state (no stale-state bypass)" {
+    var rng = io_mod.Rng.init(303);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    var net = io_mod.SimNetworkIO.init(testing.allocator, &clock, &rng, .{});
+    defer net.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "mr_tx_rls", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/wallets/$id", "orgId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/wallets/$id",
+        .can_get = "auth.authenticated",
+        .can_list = "auth.authenticated",
+        .can_create = "newRecord.amount <= 100",
+        .can_update = "newRecord.amount <= 100",
+    });
+    var tr = SecurityVersionTracker.init(1);
+    var ms = MembershipStore.init(testing.allocator, &tr);
+    defer ms.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tr, .{}, clock.clock());
+    defer pe.deinit();
+
+    const ids = [_]u32{1};
+    var raft = try RaftNode.init(
+        testing.allocator,
+        1,
+        &ids,
+        .{
+            .group_id = "__raft_g1__",
+            .shard_group_index = 1,
+            .shard_group_count = 2, // Multi-Raft mode!
+            .election_timeout_min_ns = 50 * std.time.ns_per_ms,
+            .election_timeout_max_ns = 80 * std.time.ns_per_ms,
+        },
+        clock.clock(),
+        &rng,
+        net.networkIO(),
+        &pe,
+        &rls,
+        &ms,
+        &tr,
+        null,
+    );
+    defer raft.deinit();
+
+    // Elect single-node leader
+    for (0..20) |_| {
+        clock.advanceMs(20);
+        try raft.step();
+        if (raft.isLeader()) break;
+    }
+    try testing.expect(raft.isLeader());
+
+    const claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer claims.deinit(testing.allocator);
+    const alice = AuthContext{ .uid = "alice", .claims = claims, .security_version = 1, .authenticated = true };
+
+    // Seed wallet with amount = 90 (allowed <= 100)
+    const init_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "amount", .value = .{ .int64 = 90 } },
+    });
+    defer init_doc.deinit(testing.allocator);
+    _ = try raft.proposeMutation(.{
+        .client_id = "c",
+        .mutation_id = "m-seed",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/wallets/w1"),
+        .payload = init_doc,
+    }, alice);
+    try raft.step();
+
+    // Submit a transaction with TWO +10 increments: each alone yields 100 (allowed),
+    // but sequentially staged yields 110 (FORBIDDEN by newRecord.amount <= 100)!
+    const ops = [_]model.TxSubOp{
+        .{ .op = .increment, .path = try Path.parse("/orgs/acme/wallets/w1/amount"), .payload = .{ .int64 = 10 } },
+        .{ .op = .increment, .path = try Path.parse("/orgs/acme/wallets/w1/amount"), .payload = .{ .int64 = 10 } },
+    };
+    const tx_env = model.MutationEnvelope{
+        .client_id = "c",
+        .mutation_id = "m-double-inc",
+        .op = .tx,
+        .path = Path.root,
+        .tx = .{
+            .partition_id = "acme",
+            .read_set = &.{},
+            .range_reads = &.{},
+            .ops = &ops,
+        },
+    };
+    try testing.expectError(error.PermissionDenied, raft.proposeMutation(tx_env, alice));
+
+    // Verify wallet remains untouched at 90
+    const got = try pe.get(try Path.parse("/orgs/acme/wallets/w1"), alice, null);
+    defer got.deinit(testing.allocator);
+    try testing.expectEqual(@as(i64, 90), got.getField("amount").int64);
+}
+
+test "Security #4: Dense wire arrays hit DecodeBudget before large heap allocations" {
+    // 100,000 1-byte null tags is only ~100 KiB on wire, but would expand to multi-MiB Value array.
+    const count: u32 = 100_000;
+    const raw = try testing.allocator.alloc(u8, 1 + 4 + count);
+    defer testing.allocator.free(raw);
+    raw[0] = @backingInt(model.ValueTag.array);
+    std.mem.writeInt(u32, raw[1..5], count, .little);
+    @memset(raw[5..], @backingInt(model.ValueTag.null));
+
+    var pos: usize = 0;
+    try testing.expectError(error.InvalidEncoding, wire.decodeValue(raw, &pos, testing.allocator));
+}
+
+test "Security #6 & #7: Realtime redacts unauthorized before_indexed_fields and stops delivery after JWT exp" {
+    var rng = io_mod.Rng.init(404);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "rt_sec_db", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/docs/$docId", "orgId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/docs/$docId",
+        .can_get = "record.public == true || record.owner == auth.uid",
+        .can_list = "record.public == true || record.owner == auth.uid",
+        .can_create = "auth.authenticated",
+        .can_update = "auth.authenticated",
+    });
+    var tr = SecurityVersionTracker.init(1);
+    var ms = MembershipStore.init(testing.allocator, &tr);
+    defer ms.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tr, .{}, clock.clock());
+    defer pe.deinit();
+
+    var class_a = zdb_core.realtime.ClassAEngine.init(testing.allocator, &pe);
+    defer class_a.deinit();
+    try class_a.attachListener();
+
+    const alice_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer alice_claims.deinit(testing.allocator);
+    const alice = AuthContext{ .uid = "alice", .claims = alice_claims, .security_version = 1, .authenticated = true };
+
+    const bob_claims = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "exp", .value = .{ .int64 = 1_700_000_010 } },
+    });
+    defer bob_claims.deinit(testing.allocator);
+    const bob = AuthContext{ .uid = "bob", .claims = bob_claims, .security_version = 1, .authenticated = true };
+
+    // 1. Alice writes private doc
+    const priv_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "owner", .value = .{ .string = "alice" } },
+        .{ .key = "public", .value = .{ .boolean = false } },
+        .{ .key = "secret", .value = .{ .string = "PRIVATE_DO_NOT_LEAK" } },
+    });
+    defer priv_doc.deinit(testing.allocator);
+    const m1 = try pe.mutate(.{
+        .client_id = "alice",
+        .mutation_id = "m1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/docs/d1"),
+        .payload = priv_doc,
+    }, alice);
+    defer m1.deinit(testing.allocator);
+
+    // 2. Bob subscribes to exact path before it becomes public
+    const sub_res = try class_a.subscribe(try Path.parse("/orgs/acme/docs/d1"), .exact_path, bob, null);
+    defer sub_res.deinit(testing.allocator);
+    try testing.expect(sub_res == .ok);
+    const sub_id = sub_res.ok.subscription_id;
+    const saved_cursor = sub_res.ok.cursor;
+
+    // 3. Alice transitions doc private -> public
+    const pub_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "owner", .value = .{ .string = "alice" } },
+        .{ .key = "public", .value = .{ .boolean = true } },
+        .{ .key = "secret", .value = .{ .string = "SAFE_PUBLIC" } },
+    });
+    defer pub_doc.deinit(testing.allocator);
+    const m2 = try pe.mutate(.{
+        .client_id = "alice",
+        .mutation_id = "m2",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/docs/d1"),
+        .payload = pub_doc,
+    }, alice);
+    defer m2.deinit(testing.allocator);
+
+    // 4. Live delta MUST deliver SAFE_PUBLIC and MUST scrub before_indexed_fields to .absent!
+    const live_deltas = try class_a.drainPendingDeltas(testing.allocator, sub_id);
+    defer {
+        for (live_deltas) |ev| ev.deinit(testing.allocator);
+        testing.allocator.free(live_deltas);
+    }
+    try testing.expectEqual(@as(usize, 1), live_deltas.len);
+    try testing.expectEqualStrings("SAFE_PUBLIC", live_deltas[0].after_or_delta.getField("secret").string);
+    try testing.expect(live_deltas[0].before_indexed_fields == .absent);
+
+    // 5. Replay via resume_cursor MUST also scrub before_indexed_fields to .absent!
+    const rep_res = try class_a.subscribe(try Path.parse("/orgs/acme/docs/d1"), .exact_path, bob, saved_cursor);
+    defer rep_res.deinit(testing.allocator);
+    try testing.expect(rep_res == .ok);
+    try testing.expectEqual(@as(usize, 1), rep_res.ok.deltas.len);
+    try testing.expect(rep_res.ok.deltas[0].before_indexed_fields == .absent);
+
+    // 6. Advance clock past Bob's JWT exp (1_700_000_010) -> ZERO deltas delivered!
+    clock.advanceNs(15 * std.time.ns_per_s);
+    const pub_doc2 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "owner", .value = .{ .string = "alice" } },
+        .{ .key = "public", .value = .{ .boolean = true } },
+        .{ .key = "secret", .value = .{ .string = "POST_EXPIRY_UPDATE" } },
+    });
+    defer pub_doc2.deinit(testing.allocator);
+    const m3 = try pe.mutate(.{
+        .client_id = "alice",
+        .mutation_id = "m3",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/docs/d1"),
+        .payload = pub_doc2,
+    }, alice);
+    defer m3.deinit(testing.allocator);
+
+    const post_exp_deltas = try class_a.drainPendingDeltas(testing.allocator, sub_id);
+    defer {
+        for (post_exp_deltas) |ev| ev.deinit(testing.allocator);
+        testing.allocator.free(post_exp_deltas);
+    }
+    try testing.expectEqual(@as(usize, 0), post_exp_deltas.len);
+}
+
+test "Security #8, #12, #13, #14: sync_pull requires canList, unsubscribe enforces auth/ownership, explain redacts non-admin, OCC authorizes read_set before conflict" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/sec_wave_a", .{&tmp.sub_path});
+    defer testing.allocator.free(data_path);
+
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=single-node",
+        "--listen=127.0.0.1:0",
+        "--data-dir",
+        data_path,
+    }, null);
+    defer cfg.deinit();
+
+    const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+    defer rt.destroy();
+
+    try rt.boundaries.addRule("/orgs/$orgId/items/$id", "orgId", false, null, 0);
+    try rt.boundaries.addRule("/orgs/$orgId/secrets/$id", "orgId", false, null, 0);
+    try rt.boundaries.addRule("/orgs/$orgId/public/$id", "orgId", false, null, 0);
+
+    // #8 policy: canGet allowed, canList DENIED!
+    try rt.rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/items/$id",
+        .can_get = "auth.authenticated",
+        .can_list = "false",
+        .can_create = "auth.authenticated",
+        .can_update = "auth.authenticated",
+    });
+    // #13 & #14 policy: residual RLS rule (owner OR public) so scan visits hidden rows and applies residual canList
+    try rt.rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/secrets/$id",
+        .can_get = "record.owner == auth.uid || record.public == true",
+        .can_list = "record.owner == auth.uid || record.public == true",
+        .can_create = "auth.authenticated",
+        .can_update = "auth.authenticated",
+    });
+    try rt.rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/public/$id",
+        .can_get = "auth.authenticated",
+        .can_list = "auth.authenticated",
+        .can_create = "auth.authenticated",
+        .can_update = "auth.authenticated",
+    });
+
+    const user_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer user_claims.deinit(testing.allocator);
+    const admin_claims = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "role", .value = .{ .string = "admin" } },
+    });
+    defer admin_claims.deinit(testing.allocator);
+
+    const alice = AuthContext{ .uid = "alice", .claims = user_claims, .security_version = 1, .authenticated = true };
+    const bob = AuthContext{ .uid = "bob", .claims = user_claims, .security_version = 1, .authenticated = true };
+    const admin = AuthContext{ .uid = "ops", .claims = admin_claims, .security_version = 1, .authenticated = true };
+
+    // Seed an item under /orgs/acme/items/i1 (canGet=true, canList=false)
+    const item_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "note", .value = .{ .string = "NO_ENUM_SECRET" } },
+    });
+    defer item_doc.deinit(testing.allocator);
+    const r_item = try rt.partition_engine.mutate(.{
+        .client_id = "alice",
+        .mutation_id = "m-item",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/items/i1"),
+        .payload = item_doc,
+    }, alice);
+    defer r_item.deinit(testing.allocator);
+
+    // #8: Bob calls sync_pull_req -> MUST NOT enumerate /orgs/acme/items/i1 because canList is false!
+    {
+        var sp: std.ArrayList(u8) = .empty;
+        defer sp.deinit(testing.allocator);
+        try wire.writeBytes(&sp, testing.allocator, "acme");
+        try wire.writeU64Le(&sp, testing.allocator, 0);
+        const sf = try wire.encodeFrame(testing.allocator, .sync_pull_req, 0, 1, sp.items);
+        defer testing.allocator.free(sf);
+        const resp = try rt.handleWireFrame(testing.allocator, sf, null, bob);
+        defer testing.allocator.free(resp);
+        try testing.expect(std.mem.find(u8, resp, "NO_ENUM_SECRET") == null);
+    }
+
+    // #12: Unauthenticated HTTP unsubscribe MUST be rejected and NOT cancel an active ClassA subscription!
+    {
+        const sub = try rt.class_a.subscribe(try Path.parse("/orgs/acme/public/p1"), .exact_path, alice, null);
+        defer sub.deinit(testing.allocator);
+        try testing.expect(sub == .ok);
+        const target_sid = sub.ok.subscription_id;
+        try testing.expectEqual(@as(usize, 1), rt.class_a.activeCount());
+
+        var up: [8]u8 = undefined;
+        std.mem.writeInt(u64, &up, target_sid, .little);
+        const uf = try wire.encodeFrame(testing.allocator, .unsubscribe_req, 0, 2, &up);
+        defer testing.allocator.free(uf);
+
+        // Unauthenticated HTTP unsubscribe -> rejected, sub still active!
+        const r_unauth = try rt.handleWireFrame(testing.allocator, uf, null, null);
+        defer testing.allocator.free(r_unauth);
+        const uh1 = try wire.FrameHeader.decode(r_unauth);
+        try testing.expectEqual(wire.MsgType.error_resp, uh1.msg_type);
+        try testing.expectEqual(@as(usize, 1), rt.class_a.activeCount());
+
+        // Authenticated HTTP unsubscribe (non-owning) -> rejected, sub still active!
+        const r_bob = try rt.handleWireFrame(testing.allocator, uf, null, bob);
+        defer testing.allocator.free(r_bob);
+        const uh2 = try wire.FrameHeader.decode(r_bob);
+        try testing.expectEqual(wire.MsgType.error_resp, uh2.msg_type);
+        try testing.expectEqual(@as(usize, 1), rt.class_a.activeCount());
+
+        _ = rt.class_a.unsubscribe(target_sid);
+    }
+
+    // #13: Seed 2 Alice secrets + 1 Bob secret; Bob's explain_req MUST redact rls_filtered & records_scanned!
+    {
+        const a_sec = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "owner", .value = .{ .string = "alice" } },
+            .{ .key = "tag", .value = .{ .string = "vip" } },
+        });
+        defer a_sec.deinit(testing.allocator);
+        const b_sec = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "owner", .value = .{ .string = "bob" } },
+            .{ .key = "tag", .value = .{ .string = "std" } },
+        });
+        defer b_sec.deinit(testing.allocator);
+        const m_a1 = try rt.partition_engine.mutate(.{ .client_id = "a", .mutation_id = "sa1", .op = .set, .path = try Path.parse("/orgs/acme/secrets/s1"), .payload = a_sec }, alice);
+        defer m_a1.deinit(testing.allocator);
+        const m_a2 = try rt.partition_engine.mutate(.{ .client_id = "a", .mutation_id = "sa2", .op = .set, .path = try Path.parse("/orgs/acme/secrets/s2"), .payload = a_sec }, alice);
+        defer m_a2.deinit(testing.allocator);
+        const m_b1 = try rt.partition_engine.mutate(.{ .client_id = "b", .mutation_id = "sb1", .op = .set, .path = try Path.parse("/orgs/acme/secrets/s3"), .payload = b_sec }, bob);
+        defer m_b1.deinit(testing.allocator);
+
+        var qp: std.ArrayList(u8) = .empty;
+        defer qp.deinit(testing.allocator);
+        try wire.writeBytes(&qp, testing.allocator, "/orgs/acme/secrets");
+        try qp.append(testing.allocator, 0); // flags
+        try wire.writeU32Le(&qp, testing.allocator, 0); // filters
+        try wire.writeU32Le(&qp, testing.allocator, 0); // order_by
+        try wire.writeU32Le(&qp, testing.allocator, 0); // proj
+        try wire.writeU32Le(&qp, testing.allocator, 0); // refs
+        const ef = try wire.encodeFrame(testing.allocator, .explain_req, 0, 3, qp.items);
+        defer testing.allocator.free(ef);
+
+        const bob_exp = try rt.handleWireFrame(testing.allocator, ef, null, bob);
+        defer testing.allocator.free(bob_exp);
+        const bob_hdr = try wire.FrameHeader.decode(bob_exp);
+        try testing.expectEqual(wire.MsgType.explain_resp, bob_hdr.msg_type);
+        var bpos: usize = wire.header_size;
+        _ = bob_exp[bpos];
+        bpos += 1; // plan_kind
+        const has_iid = bob_exp[bpos];
+        bpos += 1;
+        if (has_iid != 0) bpos += 4;
+        _ = try wire.readBytesSlice(bob_exp, &bpos); // index_name
+        const b_scanned = try wire.readU64Le(bob_exp, &bpos);
+        const b_returned = try wire.readU64Le(bob_exp, &bpos);
+        const b_rls_filt = try wire.readU64Le(bob_exp, &bpos);
+        const b_elapsed = try wire.readU64Le(bob_exp, &bpos);
+        try testing.expectEqual(@as(u64, 1), b_returned);
+        try testing.expectEqual(@as(u64, 1), b_scanned); // Must NOT reveal 3 scanned!
+        try testing.expectEqual(@as(u64, 0), b_rls_filt); // Must NOT reveal 2 filtered!
+        try testing.expectEqual(@as(u64, 0), b_elapsed);
+
+        // Admin retains full diagnostics
+        const adm_exp = try rt.handleWireFrame(testing.allocator, ef, null, admin);
+        defer testing.allocator.free(adm_exp);
+        const adm_hdr = try wire.FrameHeader.decode(adm_exp);
+        try testing.expectEqual(wire.MsgType.explain_resp, adm_hdr.msg_type);
+        var apos: usize = wire.header_size;
+        _ = adm_exp[apos];
+        apos += 1;
+        if (adm_exp[apos] != 0) apos += 5 else apos += 1;
+        _ = try wire.readBytesSlice(adm_exp, &apos);
+        const a_scanned = try wire.readU64Le(adm_exp, &apos);
+        _ = try wire.readU64Le(adm_exp, &apos);
+        const a_rls_filt = try wire.readU64Le(adm_exp, &apos);
+        try testing.expect(a_scanned >= 3);
+        try testing.expectEqual(@as(u64, 3), a_rls_filt); // admin uid != alice/bob so 3 filtered
+    }
+
+    // #14: Transaction OCC read_set probe on existing vs absent protected paths MUST be indistinguishable (.permission_denied)!
+    {
+        const pub_val = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "v", .value = .{ .int64 = 1 } }});
+        defer pub_val.deinit(testing.allocator);
+        const allowed_op = [_]model.TxSubOp{
+            .{ .op = .set, .path = try Path.parse("/orgs/acme/public/p_probe"), .payload = pub_val },
+        };
+
+        // Probe existing protected record /orgs/acme/secrets/s1 with (0, 0)
+        const rs_exists = [_]model.ReadSetEntry{
+            .{ .path = try Path.parse("/orgs/acme/secrets/s1"), .expected_revision = 0, .expected_generation = 0 },
+        };
+        const tx_exists = try rt.partition_engine.mutate(.{
+            .client_id = "bob",
+            .mutation_id = "probe-exists",
+            .op = .tx,
+            .path = Path.root,
+            .tx = .{ .partition_id = "acme", .read_set = &rs_exists, .range_reads = &.{}, .ops = &allowed_op },
+        }, bob);
+        defer tx_exists.deinit(testing.allocator);
+        try testing.expect(tx_exists == .err and tx_exists.err == .permission_denied);
+
+        // Probe absent protected record /orgs/acme/secrets/does_not_exist with (0, 0)
+        const rs_absent = [_]model.ReadSetEntry{
+            .{ .path = try Path.parse("/orgs/acme/secrets/does_not_exist"), .expected_revision = 0, .expected_generation = 0 },
+        };
+        const tx_absent = try rt.partition_engine.mutate(.{
+            .client_id = "bob",
+            .mutation_id = "probe-absent",
+            .op = .tx,
+            .path = Path.root,
+            .tx = .{ .partition_id = "acme", .read_set = &rs_absent, .range_reads = &.{}, .ops = &allowed_op },
+        }, bob);
+        defer tx_absent.deinit(testing.allocator);
+        try testing.expect(tx_absent == .err and tx_absent.err == .permission_denied);
+    }
+}
+
+test "Security #1, #2, #5, #19: Role-bound SecureChannel, Core JWT verification, Raft snapshot cap, Gateway WS deadline & metrics auth" {
+    // 1. validateRoleSeparatedSecrets rejects identical gateway/raft secrets on non-loopback
+    const shared_32b = "0123456789abcdef0123456789abcdef";
+    const distinct_32b = "fedcba9876543210fedcba9876543210";
+    try testing.expectError(error.InsecureClusterSecret, cluster_crypto.validateRoleSeparatedSecrets("0.0.0.0:9100", shared_32b, shared_32b));
+    try cluster_crypto.validateRoleSeparatedSecrets("0.0.0.0:9100", distinct_32b, shared_32b);
+
+    // 2. Role-bound SecureChannel: gateway_rpc initiator CANNOT authenticate to raft_peer responder even with same secret!
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+        var srv = try addr.listen(testing.io, .{ .reuse_address = true });
+        defer srv.deinit(testing.io);
+        const port = srv.socket.address.getPort();
+        const connect_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
+
+        const Ctx = struct {
+            srv: *std.Io.net.Server,
+            io: std.Io,
+            sec: []const u8,
+            rejected: bool = false,
+            fn run(c: *@This()) void {
+                const s = c.srv.accept(c.io) catch return;
+                defer s.close(c.io);
+                var stop = std.atomic.Value(bool).init(false);
+                const allowed = [_]u32{ 1, 2 };
+                _ = cluster_crypto.SecureChannel.handshakeResponderForRole(s, c.io, &stop, c.sec, "", .raft_peer, 3, &allowed) catch |err| {
+                    if (err == error.ClusterAuthFailed) c.rejected = true;
+                    return;
+                };
+            }
+        };
+
+        var ctx = Ctx{ .srv = &srv, .io = testing.io, .sec = shared_32b };
+        const th = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
+        const cli = try connect_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+        defer cli.close(testing.io);
+        const res = cluster_crypto.SecureChannel.handshakeInitiatorForRole(cli, testing.io, shared_32b, .gateway_rpc, 1);
+        try testing.expect(std.meta.isError(res));
+        th.join();
+        try testing.expect(ctx.rejected);
+    }
+
+    // 3. Core with JWT secret configured REJECTS forged bare AuthContext (no JWT) over CoreRpc,
+    //    and Gateway protects /metrics + /healthz + enforces short WS pre-auth deadline!
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const core_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/sec_core", .{&tmp.sub_path});
+        defer testing.allocator.free(core_dir);
+        const jwt_sec = "super-secret-jwt-key-for-security-test";
+
+        var core_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+            "--mode=core",
+            "--listen=127.0.0.1:0",
+            "--core-rpc-listen=127.0.0.1:0",
+            "--data-dir",
+            core_dir,
+            "--jwt-hs256-secret",
+            jwt_sec,
+        }, null);
+        defer core_cfg.deinit();
+
+        const core_rt = try ServerRuntime.create(testing.allocator, testing.io, core_cfg);
+        defer core_rt.destroy();
+        const core_node = try core_rpc.CoreNode.start(core_rt);
+        const core_th = try std.Thread.spawn(.{}, core_rpc.CoreNode.serve, .{core_node});
+        defer {
+            core_node.requestStop();
+            core_th.join();
+            core_node.deinit();
+        }
+        const rpc_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{core_node.bound_rpc_port});
+        defer testing.allocator.free(rpc_ep);
+
+        // Forged bare admin AuthContext without signed JWT MUST be rejected by Core!
+        {
+            const rpc_cli = try core_rpc.CoreRpcClient.connect(testing.allocator, testing.io, rpc_ep, null);
+            defer rpc_cli.release();
+            const forged_claims = try model.buildCanonicalObject(testing.allocator, &.{
+                .{ .key = "role", .value = .{ .string = "admin" } },
+            });
+            defer forged_claims.deinit(testing.allocator);
+            const forged_admin = AuthContext{
+                .uid = "evil-gateway",
+                .claims = forged_claims,
+                .security_version = 1,
+                .authenticated = true,
+            };
+            const res = try rpc_cli.callAdminSecurity(testing.allocator, forged_admin, @backingInt(http_ws.AdminSecurityAction.register_policy), "{\"pattern\":\"/p/$id\",\"can_get\":\"true\"}");
+            defer testing.allocator.free(res.body);
+            try testing.expectEqual(@as(u16, 403), res.status_code);
+        }
+
+        // Start Gateway with JWT verifier & 150ms WS pre-auth deadline
+        var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+            "--mode=gateway",
+            "--listen=127.0.0.1:0",
+            "--core-endpoints",
+            rpc_ep,
+            "--jwt-hs256-secret",
+            jwt_sec,
+        }, null);
+        defer gw_cfg.deinit();
+        const gw = try gateway_main.GatewayServer.create(testing.allocator, testing.io, gw_cfg, .{
+            .ws_auth_deadline_ms = 150,
+            .max_unauth_ws_connections = 4,
+        });
+        const gw_th = try std.Thread.spawn(.{}, gateway_main.GatewayServer.serve, .{gw});
+        defer {
+            gw.requestStop();
+            gw_th.join();
+            gw.destroy();
+        }
+        const gw_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(gw.bound_port) };
+
+        // #19: Unauthenticated /healthz has NO node_id, /readyz has NO database_epoch, /metrics returns 401
+        {
+            const s = try gw_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+            defer s.close(testing.io);
+            var wbuf: [256]u8 = undefined;
+            var w = s.writer(testing.io, &wbuf);
+            try w.interface.writeAll("GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            try w.interface.flush();
+            var rbuf: [1024]u8 = undefined;
+            var iov = [_][]u8{&rbuf};
+            const n = try s.read(testing.io, &iov);
+            try testing.expect(std.mem.find(u8, rbuf[0..n], "\"status\":\"ok\"") != null);
+            try testing.expect(std.mem.find(u8, rbuf[0..n], "node_id") == null);
+        }
+        {
+            const s = try gw_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+            defer s.close(testing.io);
+            var wbuf: [256]u8 = undefined;
+            var w = s.writer(testing.io, &wbuf);
+            try w.interface.writeAll("GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            try w.interface.flush();
+            var rbuf: [1024]u8 = undefined;
+            var iov = [_][]u8{&rbuf};
+            const n = try s.read(testing.io, &iov);
+            try testing.expect(std.mem.find(u8, rbuf[0..n], "401") != null);
+        }
+
+        // #5: Unauthenticated WS upgrade with Ping frames closes after 150ms deadline without entering ws_conns
+        {
+            const ws = try gw_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+            defer ws.close(testing.io);
+            var wbuf: [512]u8 = undefined;
+            var w = ws.writer(testing.io, &wbuf);
+            try w.interface.writeAll("GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+            try w.interface.flush();
+            var hbuf: [512]u8 = undefined;
+            var iov = [_][]u8{&hbuf};
+            const hn = try ws.read(testing.io, &iov);
+            try testing.expect(std.mem.find(u8, hbuf[0..hn], "101 Switching Protocols") != null);
+
+            // Unauthenticated socket MUST NOT be registered in ws_conns!
+            gw.conns_mutex.lockUncancelable(testing.io);
+            const active_ws_now = gw.ws_conns.items.len;
+            gw.conns_mutex.unlock(testing.io);
+            try testing.expectEqual(@as(usize, 0), active_ws_now);
+
+            // Send Ping frames across 250ms -> server MUST close the socket at deadline
+            var closed_by_server = false;
+            var pbuf: [64]u8 = undefined;
+            for (0..10) |_| {
+                _ = std.posix.poll(&.{}, 40) catch {};
+                const ping_frame = [_]u8{ 0x89, 0x80, 0, 0, 0, 0 }; // masked empty Ping
+                w.interface.writeAll(&ping_frame) catch {
+                    closed_by_server = true;
+                    break;
+                };
+                w.interface.flush() catch {
+                    closed_by_server = true;
+                    break;
+                };
+                var pfds = [_]std.posix.pollfd{.{ .fd = ws.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+                const rdy = std.posix.poll(&pfds, 20) catch break;
+                if (rdy > 0) {
+                    var piov = [_][]u8{&pbuf};
+                    const rn = ws.read(testing.io, &piov) catch {
+                        closed_by_server = true;
+                        break;
+                    };
+                    if (rn == 0 or (rn >= 2 and (pbuf[0] & 0x0F) == 0x8)) {
+                        closed_by_server = true;
+                        break;
+                    }
+                }
+            }
+            try testing.expect(closed_by_server);
+        }
+    }
+}

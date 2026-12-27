@@ -641,4 +641,268 @@ struct ZdbSwiftTests {
         #expect(absentFromServer.data.isAbsent)
         #expect(store.cachedRecord(at: "/orgs/acme/posts/p_ref") == nil)
     }
+
+    // MARK: - Security Wave D Tests (Findings #11 & #16)
+
+    private static func makeFakeJwt(_ claims: [String: Any]) throws -> String {
+        func b64url(_ data: Data) -> String {
+            data.base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+        }
+        let header = try JSONSerialization.data(withJSONObject: ["alg": "HS256", "typ": "JWT"])
+        let payload = try JSONSerialization.data(withJSONObject: claims)
+        return "\(b64url(header)).\(b64url(payload)).sig"
+    }
+
+    private final class MockIdentityTransport: ZdbTransport, @unchecked Sendable {
+        let defaultClientId = "swift-mock"
+        private let lock = NSLock()
+        private var seq: UInt64 = 1
+        private var currentSubject: String = ""
+        private var records: [String: RecordEnvelope] = [:]
+        var sentMutations: [(subject: String, env: MutationEnvelope)] = []
+
+        init(initialRecords: [RecordEnvelope] = []) {
+            for r in initialRecords {
+                self.records[r.path] = r
+            }
+        }
+
+        func nextMutationId() -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            let id = "mock-\(seq)"
+            seq += 1
+            return id
+        }
+
+        func authenticate(_ token: String) async throws -> AuthResp {
+            let claims = OfflineIdentityBinding.decodeJwtClaims(token)
+            let sub = claims.subject.isEmpty ? token : claims.subject
+            lock.withLock {
+                currentSubject = sub
+            }
+            return AuthResp(authenticated: true, subject: sub, securityVersion: 1)
+        }
+
+        func executeQuery(_ req: QueryRequest) async throws -> QueryResponse {
+            lock.withLock {
+                if req.exactGet {
+                    let items = records[req.path].map { [$0] } ?? []
+                    return QueryResponse(snapshotRevision: 1, databaseEpoch: 1, count: UInt64(items.count), items: items, nextPageCursor: nil, includedRefs: [])
+                }
+                let items = records.values.filter { !$0.deleted && $0.path.hasPrefix(req.path + "/") }.sorted { $0.path < $1.path }
+                return QueryResponse(snapshotRevision: 1, databaseEpoch: 1, count: UInt64(items.count), items: items, nextPageCursor: nil, includedRefs: [])
+            }
+        }
+
+        func executeExplain(_ req: QueryRequest) async throws -> ExplainReport {
+            ExplainReport(planKind: 0, indexId: nil, indexName: "", recordsScanned: 0, resultsReturned: 0, rlsFiltered: 0, elapsedUs: 0, estimatedCost: 0)
+        }
+
+        func executeMutate(_ env: MutationEnvelope) async throws -> MutationReceipt {
+            lock.withLock {
+                sentMutations.append((currentSubject, env))
+                return MutationReceipt(revision: 2, generation: 1, status: .ok, result: .absent)
+            }
+        }
+
+        func executeTx(_ tx: TxRequest) async throws -> MutationReceipt {
+            MutationReceipt(revision: 2, generation: 1, status: .ok, result: .absent)
+        }
+
+        func pullChanges(partitionId: String, afterRevision: UInt64) async throws -> SyncPullResp {
+            SyncPullResp(databaseEpoch: 1, currentRevision: 1, gcFloorRevision: 0, securityVersion: 1, events: [])
+        }
+    }
+
+    @Test("Finding #11: Swift OfflineStore isolates cached reads and outbox across authenticated identities")
+    func testOfflineIdentityIsolation() async throws {
+        let offlineDir = try makeTempDir("sec_f11_identity")
+        defer { try? FileManager.default.removeItem(at: offlineDir) }
+
+        let secretRec = RecordEnvelope(
+            partitionId: "acme",
+            path: "/orgs/acme/posts/secret-a",
+            revision: 1,
+            generation: 1,
+            deleted: false,
+            payload: .object(["title": .string("Alice Top Secret")])
+        )
+        let transport = MockIdentityTransport(initialRecords: [secretRec])
+
+        let tokenA = try Self.makeFakeJwt([
+            "iss": "https://auth.example.com",
+            "aud": "zdb-api",
+            "tenant_id": "tenant-1",
+            "sub": "alice",
+        ])
+        let tokenB = try Self.makeFakeJwt([
+            "iss": "https://auth.example.com",
+            "aud": "zdb-api",
+            "tenant_id": "tenant-1",
+            "sub": "bob",
+        ])
+
+        // 1. Account A authenticates, caches record, goes offline, queues mutation
+        let storeA = try OfflineStore(storageDir: offlineDir)
+        let clientA = try ZdbClient(
+            transport: transport,
+            store: storeA,
+            isOnline: true,
+            endpoint: "ws://127.0.0.1:7654/v1/ws",
+            database: "prod"
+        )
+        _ = try await clientA.authenticate(tokenA)
+        let readA = try await clientA.at("/orgs/acme/posts/secret-a").get()
+        #expect(readA.data.objectValue?["title"] == .string("Alice Top Secret"))
+
+        clientA.setOnline(false)
+        _ = try await clientA.at("/orgs/acme/posts/alice-draft").set(.object(["title": .string("Alice Offline")]))
+        #expect(storeA.pendingCount() == 1)
+
+        // 2. Unauthenticated reopen of the same directory MUST be locked
+        let storeAnon = try OfflineStore(storageDir: offlineDir)
+        #expect(storeAnon.isIdentityLocked)
+        #expect(storeAnon.cachedRecord(at: "/orgs/acme/posts/secret-a") == nil)
+        #expect(storeAnon.readWithOverlay(at: "/orgs/acme/posts/secret-a").data.isAbsent)
+        #expect(storeAnon.pendingOutbox().isEmpty)
+
+        let clientAnon = try ZdbClient(
+            transport: transport,
+            store: storeAnon,
+            isOnline: false,
+            endpoint: "ws://127.0.0.1:7654/v1/ws",
+            database: "prod"
+        )
+        var deniedRead = false
+        do {
+            _ = try await clientAnon.at("/orgs/acme/posts/secret-a").get()
+        } catch let err as ZdbError {
+            deniedRead = (err.code == .permissionDenied)
+        }
+        #expect(deniedRead)
+
+        // Watch must NOT emit Account A's cached data while locked
+        final class AtomicCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _value = 0
+            var value: Int { lock.withLock { _value } }
+            func increment() { lock.withLock { _value += 1 } }
+        }
+        let leakedCounter = AtomicCounter()
+        let unwatch = try await clientAnon.at("/orgs/acme/posts/secret-a").watch { _ in
+            leakedCounter.increment()
+        }
+        #expect(leakedCounter.value == 0)
+
+        // Reconnect without authenticating must refuse outbox replay
+        var deniedReconnect = false
+        do {
+            _ = try await clientAnon.reconnect()
+        } catch let err as ZdbError {
+            deniedReconnect = (err.code == .permissionDenied)
+        }
+        #expect(deniedReconnect)
+        #expect(transport.sentMutations.isEmpty)
+        unwatch()
+
+        // 3. Account B opens same directory and reconnects -> quarantines A's outbox & wipes cache
+        let storeB = try OfflineStore(storageDir: offlineDir)
+        let clientB = try ZdbClient(
+            transport: transport,
+            store: storeB,
+            isOnline: false,
+            endpoint: "ws://127.0.0.1:7654/v1/ws",
+            database: "prod"
+        )
+        let reportB = try await clientB.reconnect(onTokenRefresh: { tokenB })
+        #expect(reportB.identityReset)
+        #expect(reportB.flushedCount == 0)
+        #expect(transport.sentMutations.isEmpty, "Account A's outbox must never replay under Account B")
+        #expect(storeB.cachedRecord(at: "/orgs/acme/posts/secret-a") == nil)
+        #expect(storeB.boundIdentity()?.subject == "bob")
+        #expect(storeB.quarantinedOutbox().count == 1)
+        #expect(storeB.quarantinedOutbox().first?.entries.count == 1)
+
+        // 4. Tenant change with same subject isolates storage
+        clientB.setOnline(false)
+        _ = try await clientB.at("/orgs/acme/posts/bob-draft").set(.object(["title": .string("Bob Draft")]))
+        #expect(storeB.pendingCount() == 1)
+
+        let idOtherTenant = OfflineIdentityBinding(
+            endpoint: "ws://127.0.0.1:7654/v1/ws",
+            database: "prod",
+            issuer: "https://auth.example.com",
+            audience: "zdb-api",
+            tenantId: "tenant-2",
+            subject: "bob"
+        )
+        let storeOtherTenant = try OfflineStore(storageDir: offlineDir, expectedIdentity: idOtherTenant)
+        #expect(!storeOtherTenant.isIdentityLocked)
+        #expect(storeOtherTenant.pendingCount() == 0)
+        #expect(storeOtherTenant.readWithOverlay(at: "/orgs/acme/posts/bob-draft").data.isAbsent)
+    }
+
+    @Test("Finding #16: Swift WireCodec rejects count=0xffffffff, truncation, depth 65, and dense node bombs")
+    func testWireCodecHostileVectors() throws {
+        // 1. Array count = 0xffffffff
+        let hugeArr = Data([ZdbValueTag.array.rawValue, 0xff, 0xff, 0xff, 0xff])
+        #expect(throws: ZdbError.self) {
+            _ = try WireCodec.decodeValue(hugeArr)
+        }
+
+        // 2. Object count = 0xffffffff
+        let hugeObj = Data([ZdbValueTag.object.rawValue, 0xff, 0xff, 0xff, 0xff])
+        #expect(throws: ZdbError.self) {
+            _ = try WireCodec.decodeValue(hugeObj)
+        }
+
+        // 3. QueryResp itemCount = 0xffffffff
+        var hugeQueryResp = Data(repeating: 0, count: 28)
+        hugeQueryResp[24] = 0xff
+        hugeQueryResp[25] = 0xff
+        hugeQueryResp[26] = 0xff
+        hugeQueryResp[27] = 0xff
+        #expect(throws: ZdbError.self) {
+            _ = try WireCodec.decodeQueryResp(hugeQueryResp)
+        }
+
+        // 4. Truncated frame
+        let validFrame = WireCodec.encodeFrame(msgType: .queryResp, requestId: 1, payload: Data(repeating: 0, count: 10))
+        #expect(throws: ZdbError.self) {
+            _ = try WireCodec.decodeFrame(validFrame.prefix(20))
+        }
+
+        // 5. Depth 64 allowed, depth 65 rejected
+        var okNested: ZdbValue = .null
+        for _ in 0..<WireConstants.maxDepth {
+            okNested = .array([okNested])
+        }
+        let decodedOk = try WireCodec.decodeValue(WireCodec.encodeValue(okNested))
+        #expect(decodedOk == okNested)
+
+        var depth65 = Data()
+        for _ in 0..<(WireConstants.maxDepth + 1) {
+            depth65.append(ZdbValueTag.array.rawValue)
+            depth65.append(contentsOf: [1, 0, 0, 0])
+        }
+        depth65.append(ZdbValueTag.null.rawValue)
+        #expect(throws: ZdbError.self) {
+            _ = try WireCodec.decodeValue(depth65)
+        }
+
+        // 6. Dense null array exceeding maxDecodeNodes
+        let overNodes = UInt32(WireConstants.maxDecodeNodes + 1)
+        var dense = Data(capacity: 5 + Int(overNodes))
+        dense.append(ZdbValueTag.array.rawValue)
+        var le = overNodes.littleEndian
+        withUnsafeBytes(of: &le) { dense.append(contentsOf: $0) }
+        dense.append(Data(repeating: ZdbValueTag.null.rawValue, count: Int(overNodes)))
+        #expect(throws: ZdbError.self) {
+            _ = try WireCodec.decodeValue(dense)
+        }
+    }
 }

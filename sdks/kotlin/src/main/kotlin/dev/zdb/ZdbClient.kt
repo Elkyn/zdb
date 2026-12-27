@@ -194,7 +194,8 @@ data class ReconnectReport(
     val acknowledged: List<MutationReceipt>,
     val rejected: List<RejectedMutation>,
     val epochReset: Boolean,
-    val pulledEvents: Int
+    val pulledEvents: Int,
+    val identityReset: Boolean = false
 )
 
 private data class WatcherEntry(
@@ -208,7 +209,10 @@ private data class WatcherEntry(
 class ZdbClient(
     val transport: ZdbTransport,
     val store: OfflineStore = OfflineStore(),
-    online: Boolean = true
+    online: Boolean = true,
+    val endpoint: String = "",
+    val database: String = "",
+    private val baseIdentity: OfflineIdentityBinding? = null
 ) : Closeable {
     private val lock = Any()
     @Volatile
@@ -221,11 +225,36 @@ class ZdbClient(
             dataDir: String,
             offlineDir: File? = null,
             options: EmbeddedOpenOptions = EmbeddedOpenOptions(),
-            clientId: String = "kotlin-local"
+            clientId: String = "kotlin-local",
+            expectedIdentity: OfflineIdentityBinding? = null
         ): ZdbClient {
             val engine = ZdbEmbeddedEngine.open(dataDir, options, clientId)
-            val store = OfflineStore(offlineDir)
-            return ZdbClient(engine, store, online = true)
+            val store = OfflineStore(offlineDir, expectedIdentity = expectedIdentity)
+            return ZdbClient(engine, store, online = true, baseIdentity = expectedIdentity)
+        }
+    }
+
+    fun authenticate(token: String): AuthResp {
+        val resp = transport.authenticate(token)
+        val didReset = store.reconcileAuthenticatedIdentity(
+            authResp = resp,
+            endpoint = endpoint,
+            database = database,
+            baseIdentity = baseIdentity,
+            token = token
+        )
+        if (didReset) {
+            notifyWatchers(null)
+        }
+        return resp
+    }
+
+    private fun requireIdentityUnlocked(operation: String) {
+        if (store.isIdentityLocked) {
+            throw ZdbException(
+                ZdbStatus.PERMISSION_DENIED,
+                "Offline store identity is locked; authenticate before $operation"
+            )
         }
     }
 
@@ -246,6 +275,7 @@ class ZdbClient(
     }
 
     internal fun executeExactGet(req: QueryRequest): ResultEnvelope<ZdbValue> {
+        requireIdentityUnlocked("reading cached records")
         if (!_isOnline) {
             return store.readWithOverlay(req.path, req.includeRefs)
         }
@@ -281,6 +311,7 @@ class ZdbClient(
     }
 
     internal fun executeList(req: QueryRequest): ResultEnvelope<List<RecordEnvelope>> {
+        requireIdentityUnlocked("listing cached records")
         if (!_isOnline) {
             return store.queryWithOverlay(req)
         }
@@ -304,6 +335,7 @@ class ZdbClient(
     }
 
     internal fun executeCount(req: QueryRequest): ResultEnvelope<Long> {
+        requireIdentityUnlocked("counting cached records")
         if (!_isOnline) {
             val local = store.queryWithOverlay(req)
             return ResultEnvelope(
@@ -330,6 +362,7 @@ class ZdbClient(
     }
 
     internal fun executeMutate(env: MutationEnvelope): MutationReceipt {
+        requireIdentityUnlocked("mutating records")
         val meta = store.metadata()
         val maxRev = meta.partitionRevisions.values.maxOrNull() ?: 0L
         val enriched = env.copy(baseRevision = if (env.baseRevision != 0L) env.baseRevision else maxRev)
@@ -448,25 +481,27 @@ class ZdbClient(
         val entry = WatcherEntry(id, path, isCollection, query, callback)
         synchronized(lock) { watchers[id] = entry }
 
-        if (isCollection && query != null) {
-            callback(executeList(query))
-        } else {
-            val env = executeExactGet(QueryRequest(path = path, exactGet = true))
-            val items = if (env.data is ZdbValue.Absent) {
-                emptyList()
+        if (!store.isIdentityLocked) {
+            if (isCollection && query != null) {
+                callback(executeList(query))
             } else {
-                listOf(RecordEnvelope("", path, env.revision, 1L, false, env.data))
-            }
-            callback(
-                ResultEnvelope(
-                    data = items,
-                    source = env.source,
-                    complete = env.complete,
-                    pendingWrites = env.pendingWrites,
-                    revision = env.revision,
-                    databaseEpoch = env.databaseEpoch
+                val env = executeExactGet(QueryRequest(path = path, exactGet = true))
+                val items = if (env.data is ZdbValue.Absent) {
+                    emptyList()
+                } else {
+                    listOf(RecordEnvelope("", path, env.revision, 1L, false, env.data))
+                }
+                callback(
+                    ResultEnvelope(
+                        data = items,
+                        source = env.source,
+                        complete = env.complete,
+                        pendingWrites = env.pendingWrites,
+                        revision = env.revision,
+                        databaseEpoch = env.databaseEpoch
+                    )
                 )
-            )
+            }
         }
 
         return {
@@ -511,11 +546,22 @@ class ZdbClient(
         partitions: List<String> = emptyList(),
         onTokenRefresh: (() -> String?)? = null
     ): ReconnectReport {
+        var identityReset = false
         val refresher = onTokenRefresh ?: synchronized(lock) { tokenRefresher }
         val token = refresher?.invoke()
         if (token != null) {
-            transport.authenticate(token)
+            val authResp = transport.authenticate(token)
+            identityReset = store.reconcileAuthenticatedIdentity(
+                authResp = authResp,
+                endpoint = endpoint,
+                database = database,
+                baseIdentity = baseIdentity,
+                token = token
+            )
         }
+
+        // Never replay outbox if identity is still locked!
+        requireIdentityUnlocked("reconnecting and replaying outbox")
 
         _isOnline = true
 
@@ -550,7 +596,14 @@ class ZdbClient(
         }
 
         notifyWatchers(null)
-        return ReconnectReport(flushRes.flushedCount, flushRes.acknowledged, flushRes.rejected, epochReset, pulledEvents)
+        return ReconnectReport(
+            flushedCount = flushRes.flushedCount,
+            acknowledged = flushRes.acknowledged,
+            rejected = flushRes.rejected,
+            epochReset = epochReset,
+            pulledEvents = pulledEvents,
+            identityReset = identityReset
+        )
     }
 
     private fun resyncPartitionSnapshot(partitionId: String, cachedPaths: List<String>) {

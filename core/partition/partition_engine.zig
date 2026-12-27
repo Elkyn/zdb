@@ -561,23 +561,63 @@ pub const PartitionEngine = struct {
         return count;
     }
 
-    /// Evaluates RLS write authorization for a non-tx mutation without mutating storage.
-    /// Used in Multi-Raft mode so leaders can freeze RLS decisions deterministically before proposing.
+    /// Evaluates RLS write authorization for a mutation or transaction without mutating storage.
+    /// For `.tx`, sequentially stages every sub-operation in memory and authorizes each transition
+    /// against the live staged state (matching `executeTx`), plus authorizes `read_set`/`range_reads`.
     pub fn checkMutationRls(self: *PartitionEngine, env: MutationEnvelope, auth: AuthContext) anyerror!bool {
         if (env.op == .tx) {
-            // Check every sub-op in tx
-            const txp = env.tx orelse return false;
-            for (txp.ops) |sub| {
-                const sub_env = MutationEnvelope{
-                    .client_id = env.client_id,
-                    .mutation_id = env.mutation_id,
-                    .op = sub.op,
-                    .path = sub.path,
-                    .payload = sub.payload,
-                    .cas_expected_revision = sub.cas_expected_revision,
-                    .cas_expected_generation = sub.cas_expected_generation,
-                };
-                if (!try self.checkMutationRls(sub_env, auth)) return false;
+            const tx = env.tx orelse return false;
+            const part_id = tx.partition_id;
+            const new_rev = try self.nextRevision(part_id, null);
+            const cur_rev = if (new_rev > 0) new_rev - 1 else 0;
+            const gc_floor = try self.gcFloorRevision(part_id, null);
+
+            const occ_status = try TxExecutor.validateOccAuthorized(
+                self.allocator,
+                self.lsm,
+                self.boundaries,
+                &self.index_mgr,
+                tx,
+                cur_rev,
+                gc_floor,
+                null,
+                self.rls,
+                self.membership,
+                auth,
+            );
+            if (occ_status == .permission_denied) return false;
+
+            var pre_records: std.StringHashMapUnmanaged(?RecordEnvelope) = .empty;
+            defer deinitOptionalRecordMap(self.allocator, &pre_records);
+            var staged_records: std.StringHashMapUnmanaged(RecordEnvelope) = .empty;
+            defer deinitRecordMap(self.allocator, &staged_records);
+            var staged_events: std.ArrayList(ChangeEvent) = .empty;
+            defer {
+                for (staged_events.items) |ev| ev.deinit(self.allocator);
+                staged_events.deinit(self.allocator);
+            }
+
+            for (tx.ops, 0..) |sub, idx| {
+                const step = try self.applySingleOp(
+                    part_id,
+                    &pre_records,
+                    &staged_records,
+                    &staged_events,
+                    sub,
+                    new_rev,
+                    0,
+                    env.mutation_id,
+                    @intCast(idx),
+                    auth,
+                );
+                switch (step) {
+                    .err => |code| switch (code) {
+                        .permission_denied => return false,
+                        .record_too_large => return error.RecordTooLarge,
+                        else => return true, // Let apply return exact semantic status (e.g. not_found/cas_mismatch)
+                    },
+                    .ok => {},
+                }
             }
             return true;
         }
@@ -751,8 +791,8 @@ pub const PartitionEngine = struct {
         const cur_rev = if (new_rev > 0) new_rev - 1 else 0;
         const gc_floor = try self.gcFloorRevision(part_id, null);
 
-        // 2. OCC validation (single-partition, read_set, range_reads via ChangeJournal)
-        const occ_status = try TxExecutor.validateOcc(
+        // 2. Authorized OCC validation (single-partition, read_set RLS before OCC, range_reads via ChangeJournal)
+        const occ_status = try TxExecutor.validateOccAuthorized(
             self.allocator,
             self.lsm,
             self.boundaries,
@@ -761,6 +801,9 @@ pub const PartitionEngine = struct {
             cur_rev,
             gc_floor,
             null,
+            self.rls,
+            self.membership,
+            auth,
         );
         if (occ_status != .ok) {
             if (occ_status == .tx_conflict) self.tx_conflicts += 1;

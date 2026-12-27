@@ -63,6 +63,8 @@ pub const RaftConfig = struct {
     heartbeat_interval_ns: i64 = 40 * std.time.ns_per_ms,
     max_entries_per_append: usize = 64,
     snapshot_chunk_bytes: usize = 4 * 1024 * 1024,
+    max_inbound_snapshot_bytes: usize = 64 * 1024 * 1024,
+    inbound_snapshot_timeout_ns: i64 = 30 * std.time.ns_per_s,
     enable_pre_vote: bool = true,
     sync_writes: bool = true,
     auto_compact_threshold: u64 = 256,
@@ -531,6 +533,7 @@ pub const RaftNode = struct {
     inbound_snap: ?struct {
         index: u64,
         term: u64,
+        last_chunk_ns: i64,
         buf: std.ArrayList(u8) = .empty,
     } = null,
 
@@ -645,6 +648,16 @@ pub const RaftNode = struct {
             try self.handleRpc(env.from, env.msg);
         }
 
+        // 1b. Expire incomplete inbound snapshot assembly if stalled
+        if (self.inbound_snap) |*isnap| {
+            if (self.config.inbound_snapshot_timeout_ns > 0 and
+                now - isnap.last_chunk_ns > self.config.inbound_snapshot_timeout_ns)
+            {
+                isnap.buf.deinit(self.allocator);
+                self.inbound_snap = null;
+            }
+        }
+
         // 2. Drive election / heartbeat timers
         switch (self.role) {
             .leader => {
@@ -745,19 +758,18 @@ pub const RaftNode = struct {
         }
         try self.validateCommand(cmd);
 
-        var eff_cmd = cmd;
-        // Multi-Raft RLS determinism (P0-3): when multiple independent Raft groups run concurrently,
-        // evaluate RLS deterministically on the leader BEFORE proposing so replicas cannot diverge
-        // based on relative ordering between g0 security updates and g1 data mutations.
+        const eff_cmd = cmd;
+        // Multi-Raft leader fail-fast RLS precheck: reject unauthorized mutations/tx BEFORE
+        // appending to the Raft log using sequential staged evaluation. Never suppress RLS
+        // during apply — `applyDecodedCommand` always re-authorizes against the live committed
+        // state & current security_version so interacting tx ops and concurrent policy updates
+        // cannot bypass RLS.
         if (self.config.shard_group_count > 1) {
             switch (eff_cmd) {
-                .mutate => |*m| {
+                .mutate => |m| {
                     if (m.auth) |auth_ctx| {
-                        if (!m.pre_authorized) {
-                            const allowed = try self.pe.checkMutationRls(m.env, auth_ctx);
-                            if (!allowed) return error.PermissionDenied;
-                            m.pre_authorized = true;
-                        }
+                        const allowed = try self.pe.checkMutationRls(m.env, auth_ctx);
+                        if (!allowed) return error.PermissionDenied;
                     }
                 },
                 else => {},
@@ -1148,13 +1160,31 @@ pub const RaftNode = struct {
         self.advanceLeaderCommitIndex();
     }
 
+    fn isKnownPeer(self: *const RaftNode, id: NodeId) bool {
+        if (id == self.node_id) return false;
+        for (self.peers) |p| {
+            if (p == id) return true;
+        }
+        return false;
+    }
+
     fn handleRpc(self: *RaftNode, from: NodeId, msg: RaftRpcMessage) anyerror!void {
+        if (!self.isKnownPeer(from)) return;
         switch (msg) {
-            .request_vote_req => |req| try self.onRequestVoteReq(from, req),
+            .request_vote_req => |req| {
+                if (req.candidate_id != from) return;
+                try self.onRequestVoteReq(from, req);
+            },
             .request_vote_resp => |resp| try self.onRequestVoteResp(from, resp),
-            .append_entries_req => |req| try self.onAppendEntriesReq(from, req),
+            .append_entries_req => |req| {
+                if (req.leader_id != from) return;
+                try self.onAppendEntriesReq(from, req);
+            },
             .append_entries_resp => |resp| try self.onAppendEntriesResp(from, resp),
-            .install_snapshot_req => |req| try self.onInstallSnapshotReq(from, req),
+            .install_snapshot_req => |req| {
+                if (req.leader_id != from) return;
+                try self.onInstallSnapshotReq(from, req);
+            },
             .install_snapshot_resp => |resp| try self.onInstallSnapshotResp(from, resp),
             .read_index_req => |req| try self.onReadIndexReq(from, req),
             .read_index_resp => |resp| try self.recordRemoteReadResponse(resp),
@@ -1413,12 +1443,25 @@ pub const RaftNode = struct {
             var full_bytes: []const u8 = req.data;
             var assembled_now = false;
             if (req.offset == 0 and req.done) {
+                if (req.data.len > self.config.max_inbound_snapshot_bytes) {
+                    try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                        .install_snapshot_resp = .{
+                            .term = self.log.currentTerm(),
+                            .last_included_index = req.last_included_index,
+                            .success = false,
+                            .next_offset = 0,
+                            .done = false,
+                        },
+                    });
+                    return;
+                }
                 if (self.inbound_snap) |*old| {
                     old.buf.deinit(self.allocator);
                     self.inbound_snap = null;
                 }
                 full_bytes = req.data;
             } else {
+                const now_ns = self.clock.nowNs();
                 if (req.offset == 0) {
                     // Only reset buffer if this is a new snapshot or we haven't buffered chunk 0 yet
                     if (self.inbound_snap == null or
@@ -1429,6 +1472,7 @@ pub const RaftNode = struct {
                         self.inbound_snap = .{
                             .index = req.last_included_index,
                             .term = req.last_included_term,
+                            .last_chunk_ns = now_ns,
                             .buf = .empty,
                         };
                     }
@@ -1455,6 +1499,7 @@ pub const RaftNode = struct {
                 const cur_len = self.inbound_snap.?.buf.items.len;
                 // Idempotent handling of duplicate/retransmitted chunks already buffered
                 if (req.offset < cur_len and req.offset + req.data.len <= cur_len and !req.done) {
+                    self.inbound_snap.?.last_chunk_ns = now_ns;
                     try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
                         .install_snapshot_resp = .{
                             .term = self.log.currentTerm(),
@@ -1466,7 +1511,10 @@ pub const RaftNode = struct {
                     });
                     return;
                 }
-                if (cur_len != req.offset) {
+                if (cur_len != req.offset or
+                    req.data.len > self.config.max_inbound_snapshot_bytes or
+                    cur_len > self.config.max_inbound_snapshot_bytes - req.data.len)
+                {
                     if (self.inbound_snap) |*old| {
                         old.buf.deinit(self.allocator);
                         self.inbound_snap = null;
@@ -1482,6 +1530,7 @@ pub const RaftNode = struct {
                     });
                     return;
                 }
+                self.inbound_snap.?.last_chunk_ns = now_ns;
                 try self.inbound_snap.?.buf.appendSlice(self.allocator, req.data);
                 if (!req.done) {
                     try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
@@ -1924,8 +1973,8 @@ pub const RaftNode = struct {
     fn applyDecodedCommand(self: *RaftNode, cmd: RaftCommand, entry_idx: u64) anyerror!?MutateOutcome {
         switch (cmd) {
             .mutate => |m| {
-                const eff_auth: ?AuthContext = if (m.pre_authorized) null else m.auth;
-                const outcome = try self.pe.mutate(m.env, eff_auth);
+                // Always authorize against live sequential staged state & current security_version.
+                const outcome = try self.pe.mutate(m.env, m.auth);
                 self.applied_index = entry_idx;
                 try self.log.setAppliedIndex(entry_idx);
                 return outcome;

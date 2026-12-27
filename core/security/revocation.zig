@@ -345,3 +345,68 @@ pub fn filterOutboundEventForOp(
     );
     return if (permitted) .allow else .drop_revoked;
 }
+
+/// Centralized outbound ChangeEvent authorization and redaction sanitizer.
+/// - Checks optional JWT expiry (`exp_sec` vs `now_sec`) before authorizing.
+/// - Evaluates `op` (`.get` for exact-path subscriptions, `.list` for collection subscriptions and `sync_pull`)
+///   against the primary event document (`before_indexed_fields` for `.delete`, `after_or_delta` for `.insert`/`.update`).
+/// - For `.update` events, independently authorizes `before_indexed_fields` under the same `op` and replaces
+///   any unauthorized pre-update record version with `.absent` so private history is never disclosed.
+pub fn sanitizeOutboundChangeEvent(
+    allocator: Allocator,
+    rls_engine: *const RlsEngine,
+    op: Operation,
+    ev: model.ChangeEvent,
+    auth: AuthContext,
+    sub_security_version: u64,
+    current_security_version: u64,
+    membership: ?MembershipLookup,
+    auth_exp_sec: ?i64,
+    now_sec: ?i64,
+) Allocator.Error!?model.ChangeEvent {
+    if (auth_exp_sec) |exp| {
+        if (now_sec) |now| {
+            if (now >= exp) return null;
+        }
+    }
+
+    const doc_opt: ?Value = switch (ev.op) {
+        .delete => if (ev.before_indexed_fields == .object) ev.before_indexed_fields else null,
+        .insert, .update => if (ev.after_or_delta == .object) ev.after_or_delta else null,
+    };
+    const primary = filterOutboundEventForOp(
+        rls_engine,
+        op,
+        ev.record_path,
+        doc_opt,
+        auth,
+        sub_security_version,
+        current_security_version,
+        membership,
+    );
+    if (primary != .allow) return null;
+
+    var scrub_before = false;
+    if (ev.op == .update and ev.before_indexed_fields == .object) {
+        const before_res = filterOutboundEventForOp(
+            rls_engine,
+            op,
+            ev.record_path,
+            ev.before_indexed_fields,
+            auth,
+            sub_security_version,
+            current_security_version,
+            membership,
+        );
+        if (before_res != .allow) {
+            scrub_before = true;
+        }
+    }
+
+    var cloned = try ev.clone(allocator);
+    if (scrub_before) {
+        cloned.before_indexed_fields.deinit(allocator);
+        cloned.before_indexed_fields = .absent;
+    }
+    return cloned;
+}

@@ -6,11 +6,17 @@ const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
 
-const handshake_magic = "ZENC".*;
-const handshake_msg_len: usize = 4 + 32 + 16 + 32; // magic + X25519 pub + nonce + HMAC-SHA256
+const handshake_magic = "ZEC2".*;
+const handshake_msg_len: usize = 4 + 1 + 4 + 32 + 16 + 32; // magic + role + node_id + X25519 pub + nonce + HMAC-SHA256
 const tag_len: usize = ChaCha20Poly1305.tag_length; // 16
 
 pub const min_cluster_secret_len: usize = 32;
+
+pub const ClusterRole = enum(u8) {
+    any = 0,
+    gateway_rpc = 1,
+    raft_peer = 2,
+};
 
 pub const ClusterCryptoError = error{
     InvalidMagic,
@@ -44,17 +50,28 @@ pub fn validateClusterSecretForAddress(listen: []const u8, secret: []const u8) e
     }
 }
 
-/// Forward-secret, mutually-authenticated AEAD channel (`ZDB-ENC1`) for inter-node
-/// Raft (Core↔Core) and internal RPC (Gateway↔Core) traffic when `--cluster-secret` is set.
+/// Validates that a non-loopback listener has its own >=32B secret AND does not reuse
+/// another trust domain's secret (e.g. Gateway PSK must differ from Raft PSK).
+pub fn validateRoleSeparatedSecrets(listen: []const u8, secret: []const u8, other_domain_secret: []const u8) error{InsecureClusterSecret}!void {
+    try validateClusterSecretForAddress(listen, secret);
+    if (!isLoopbackListen(listen) and other_domain_secret.len > 0 and std.mem.eql(u8, secret, other_domain_secret)) {
+        return error.InsecureClusterSecret;
+    }
+}
+
+/// Forward-secret, mutually-authenticated, role-and-node-bound AEAD channel (`ZDB-ENC2`) for inter-node
+/// Raft (Core↔Core) and internal RPC (Gateway↔Core) traffic.
 ///
 /// Handshake (1 RTT):
-///   1. Initiator -> Responder: `"ZENC" || E_i(32) || N_i(16) || HMAC(psk, "ZDB-ENC1-INIT" || E_i || N_i)`
-///   2. Responder verifies HMAC (constant-time), replies:
-///      `"ZENC" || E_r(32) || N_r(16) || HMAC(psk, "ZDB-ENC1-RESP" || E_i || N_i || E_r || N_r)`
-///   3. Both derive `shared = X25519(e_local, E_remote)` and directional ChaCha20-Poly1305 keys via HKDF-SHA256.
+///   1. Initiator -> Responder: `"ZEC2" || role(1) || node_id(4) || E_i(32) || N_i(16) || HMAC(psk, "ZDB-ENC2-INIT" || role || node_id || E_i || N_i)`
+///   2. Responder verifies expected role, optional allowed node_id allowlist, and HMAC (constant-time), replies:
+///      `"ZEC2" || role(1) || node_id(4) || E_r(32) || N_r(16) || HMAC(psk, "ZDB-ENC2-RESP" || role || node_id_i || node_id_r || E_i || N_i || E_r || N_r)`
+///   3. Both derive `shared = X25519(e_local, E_remote)` and directional role-bound ChaCha20-Poly1305 keys via HKDF-SHA256.
 ///   4. Every frame is encrypted with a strictly monotonic 64-bit nonce counter and length AAD.
 pub const SecureChannel = struct {
     enabled: bool = false,
+    peer_role: ClusterRole = .any,
+    peer_node_id: u32 = 0,
     tx_key: [32]u8 = @splat(0),
     rx_key: [32]u8 = @splat(0),
     tx_nonce: u64 = 0,
@@ -68,6 +85,8 @@ pub const SecureChannel = struct {
         std.crypto.secureZero(u8, &self.tx_key);
         std.crypto.secureZero(u8, &self.rx_key);
         self.enabled = false;
+        self.peer_role = .any;
+        self.peer_node_id = 0;
         self.tx_nonce = 0;
         self.rx_nonce = 0;
     }
@@ -77,6 +96,16 @@ pub const SecureChannel = struct {
         io: std.Io,
         secret: []const u8,
     ) anyerror!SecureChannel {
+        return handshakeInitiatorForRole(stream, io, secret, .any, 0);
+    }
+
+    pub fn handshakeInitiatorForRole(
+        stream: std.Io.net.Stream,
+        io: std.Io,
+        secret: []const u8,
+        role: ClusterRole,
+        self_node_id: u32,
+    ) anyerror!SecureChannel {
         if (secret.len == 0) return plaintext();
 
         var kp = X25519.KeyPair.generate(io);
@@ -84,10 +113,16 @@ pub const SecureChannel = struct {
         var nonce_i: [16]u8 = undefined;
         io.random(&nonce_i);
 
+        var nid_i_le: [4]u8 = undefined;
+        std.mem.writeInt(u32, &nid_i_le, self_node_id, .little);
+        const role_b: [1]u8 = .{@backingInt(role)};
+
         var mac_i: [32]u8 = undefined;
         {
             var h = HmacSha256.init(secret);
-            h.update("ZDB-ENC1-INIT");
+            h.update("ZDB-ENC2-INIT");
+            h.update(&role_b);
+            h.update(&nid_i_le);
             h.update(&kp.public_key);
             h.update(&nonce_i);
             h.final(&mac_i);
@@ -95,9 +130,11 @@ pub const SecureChannel = struct {
 
         var hello_i: [handshake_msg_len]u8 = undefined;
         @memcpy(hello_i[0..4], &handshake_magic);
-        @memcpy(hello_i[4..36], &kp.public_key);
-        @memcpy(hello_i[36..52], &nonce_i);
-        @memcpy(hello_i[52..84], &mac_i);
+        hello_i[4] = role_b[0];
+        @memcpy(hello_i[5..9], &nid_i_le);
+        @memcpy(hello_i[9..41], &kp.public_key);
+        @memcpy(hello_i[41..57], &nonce_i);
+        @memcpy(hello_i[57..89], &mac_i);
 
         try writeAllStream(stream, io, &hello_i);
 
@@ -106,14 +143,21 @@ pub const SecureChannel = struct {
         try readExactPollTimeout(stream, io, &never_stop, &hello_r, 5000);
 
         if (!std.mem.eql(u8, hello_r[0..4], &handshake_magic)) return error.InvalidMagic;
-        const pub_r = hello_r[4..36].*;
-        const nonce_r = hello_r[36..52].*;
-        const got_mac_r = hello_r[52..84].*;
+        const resp_role = std.enums.fromInt(ClusterRole, hello_r[4]) orelse return error.ClusterAuthFailed;
+        if (resp_role != role) return error.ClusterAuthFailed;
+        const nid_r_le = hello_r[5..9].*;
+        const peer_node_id = std.mem.readInt(u32, &nid_r_le, .little);
+        const pub_r = hello_r[9..41].*;
+        const nonce_r = hello_r[41..57].*;
+        const got_mac_r = hello_r[57..89].*;
 
         var expected_mac_r: [32]u8 = undefined;
         {
             var h = HmacSha256.init(secret);
-            h.update("ZDB-ENC1-RESP");
+            h.update("ZDB-ENC2-RESP");
+            h.update(&role_b);
+            h.update(&nid_i_le);
+            h.update(&nid_r_le);
             h.update(&kp.public_key);
             h.update(&nonce_i);
             h.update(&pub_r);
@@ -126,10 +170,12 @@ pub const SecureChannel = struct {
 
         var shared = X25519.scalarmult(kp.secret_key, pub_r) catch return error.KeyExchangeFailed;
         defer std.crypto.secureZero(u8, &shared);
-        const keys = deriveDirectionalKeys(secret, &nonce_i, &nonce_r, &shared);
+        const keys = deriveDirectionalKeys(secret, role, &nonce_i, &nonce_r, &shared);
 
         return .{
             .enabled = true,
+            .peer_role = resp_role,
+            .peer_node_id = peer_node_id,
             .tx_key = keys.i2r,
             .rx_key = keys.r2i,
             .tx_nonce = 0,
@@ -143,11 +189,10 @@ pub const SecureChannel = struct {
         stop: *const std.atomic.Value(bool),
         secret: []const u8,
     ) anyerror!SecureChannel {
-        return handshakeResponderWithRotation(stream, io, stop, secret, "");
+        return handshakeResponderForRole(stream, io, stop, secret, "", .any, 0, null);
     }
 
     /// Responder handshake supporting zero-downtime key rotation (`--cluster-secret` + `--cluster-secret-prev`).
-    /// Verifies initiator HMAC against `secret` and, if configured, `prev_secret` in constant time.
     pub fn handshakeResponderWithRotation(
         stream: std.Io.net.Stream,
         io: std.Io,
@@ -155,21 +200,53 @@ pub const SecureChannel = struct {
         secret: []const u8,
         prev_secret: []const u8,
     ) anyerror!SecureChannel {
+        return handshakeResponderForRole(stream, io, stop, secret, prev_secret, .any, 0, null);
+    }
+
+    /// Role-and-node-bound responder handshake with key rotation.
+    /// Rejects initiators whose role != `expected_role` or whose `node_id` is not in `allowed_node_ids`.
+    pub fn handshakeResponderForRole(
+        stream: std.Io.net.Stream,
+        io: std.Io,
+        stop: *const std.atomic.Value(bool),
+        secret: []const u8,
+        prev_secret: []const u8,
+        expected_role: ClusterRole,
+        self_node_id: u32,
+        allowed_node_ids: ?[]const u32,
+    ) anyerror!SecureChannel {
         if (secret.len == 0 and prev_secret.len == 0) return plaintext();
 
         var hello_i: [handshake_msg_len]u8 = undefined;
         try readExactPollTimeout(stream, io, stop, &hello_i, 5000);
 
         if (!std.mem.eql(u8, hello_i[0..4], &handshake_magic)) return error.InvalidMagic;
-        const pub_i = hello_i[4..36].*;
-        const nonce_i = hello_i[36..52].*;
-        const got_mac_i = hello_i[52..84].*;
+        const init_role = std.enums.fromInt(ClusterRole, hello_i[4]) orelse return error.ClusterAuthFailed;
+        if (init_role != expected_role) return error.ClusterAuthFailed;
+        const nid_i_le = hello_i[5..9].*;
+        const peer_node_id = std.mem.readInt(u32, &nid_i_le, .little);
+        if (allowed_node_ids) |allow| {
+            var found = false;
+            for (allow) |id| {
+                if (id == peer_node_id) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return error.ClusterAuthFailed;
+        }
+        const pub_i = hello_i[9..41].*;
+        const nonce_i = hello_i[41..57].*;
+        const got_mac_i = hello_i[57..89].*;
+        const role_b: [1]u8 = .{@backingInt(init_role)};
 
         var matched_secret: ?[]const u8 = null;
         if (secret.len > 0) {
             var expected_primary: [32]u8 = undefined;
             var h = HmacSha256.init(secret);
-            h.update("ZDB-ENC1-INIT");
+            h.update("ZDB-ENC2-INIT");
+            h.update(&role_b);
+            h.update(&nid_i_le);
             h.update(&pub_i);
             h.update(&nonce_i);
             h.final(&expected_primary);
@@ -180,7 +257,9 @@ pub const SecureChannel = struct {
         if (matched_secret == null and prev_secret.len > 0) {
             var expected_prev: [32]u8 = undefined;
             var h = HmacSha256.init(prev_secret);
-            h.update("ZDB-ENC1-INIT");
+            h.update("ZDB-ENC2-INIT");
+            h.update(&role_b);
+            h.update(&nid_i_le);
             h.update(&pub_i);
             h.update(&nonce_i);
             h.final(&expected_prev);
@@ -194,11 +273,16 @@ pub const SecureChannel = struct {
         defer std.crypto.secureZero(u8, &kp.secret_key);
         var nonce_r: [16]u8 = undefined;
         io.random(&nonce_r);
+        var nid_r_le: [4]u8 = undefined;
+        std.mem.writeInt(u32, &nid_r_le, self_node_id, .little);
 
         var mac_r: [32]u8 = undefined;
         {
             var h = HmacSha256.init(active_secret);
-            h.update("ZDB-ENC1-RESP");
+            h.update("ZDB-ENC2-RESP");
+            h.update(&role_b);
+            h.update(&nid_i_le);
+            h.update(&nid_r_le);
             h.update(&pub_i);
             h.update(&nonce_i);
             h.update(&kp.public_key);
@@ -208,18 +292,22 @@ pub const SecureChannel = struct {
 
         var hello_r: [handshake_msg_len]u8 = undefined;
         @memcpy(hello_r[0..4], &handshake_magic);
-        @memcpy(hello_r[4..36], &kp.public_key);
-        @memcpy(hello_r[36..52], &nonce_r);
-        @memcpy(hello_r[52..84], &mac_r);
+        hello_r[4] = role_b[0];
+        @memcpy(hello_r[5..9], &nid_r_le);
+        @memcpy(hello_r[9..41], &kp.public_key);
+        @memcpy(hello_r[41..57], &nonce_r);
+        @memcpy(hello_r[57..89], &mac_r);
 
         try writeAllStream(stream, io, &hello_r);
 
         var shared = X25519.scalarmult(kp.secret_key, pub_i) catch return error.KeyExchangeFailed;
         defer std.crypto.secureZero(u8, &shared);
-        const keys = deriveDirectionalKeys(active_secret, &nonce_i, &nonce_r, &shared);
+        const keys = deriveDirectionalKeys(active_secret, init_role, &nonce_i, &nonce_r, &shared);
 
         return .{
             .enabled = true,
+            .peer_role = init_role,
+            .peer_node_id = peer_node_id,
             .tx_key = keys.r2i,
             .rx_key = keys.i2r,
             .tx_nonce = 0,
@@ -298,11 +386,14 @@ pub const SecureChannel = struct {
 
 fn deriveDirectionalKeys(
     secret: []const u8,
+    role: ClusterRole,
     nonce_i: *const [16]u8,
     nonce_r: *const [16]u8,
     shared: *const [32]u8,
 ) struct { i2r: [32]u8, r2i: [32]u8 } {
+    const role_b: [1]u8 = .{@backingInt(role)};
     var salt_hash = HmacSha256.init(secret);
+    salt_hash.update(&role_b);
     salt_hash.update(nonce_i);
     salt_hash.update(nonce_r);
     var salt: [32]u8 = undefined;
@@ -313,8 +404,12 @@ fn deriveDirectionalKeys(
     defer std.crypto.secureZero(u8, &prk);
     var i2r: [32]u8 = undefined;
     var r2i: [32]u8 = undefined;
-    HkdfSha256.expand(&i2r, "zdb-enc1-i2r", prk);
-    HkdfSha256.expand(&r2i, "zdb-enc1-r2i", prk);
+    var info_i2r: [13]u8 = "zdb-enc2-i2r0".*;
+    var info_r2i: [13]u8 = "zdb-enc2-r2i0".*;
+    info_i2r[12] = role_b[0];
+    info_r2i[12] = role_b[0];
+    HkdfSha256.expand(&i2r, &info_i2r, prk);
+    HkdfSha256.expand(&r2i, &info_r2i, prk);
     return .{ .i2r = i2r, .r2i = r2i };
 }
 

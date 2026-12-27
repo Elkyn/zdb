@@ -226,19 +226,163 @@ public struct RejectedMutation: Sendable, Equatable {
     }
 }
 
+public struct OfflineIdentityBinding: Sendable, Equatable, Codable {
+    public let endpoint: String
+    public let database: String
+    public let issuer: String
+    public let audience: String
+    public let tenantId: String
+    public let subject: String
+
+    public init(
+        endpoint: String = "",
+        database: String = "",
+        issuer: String = "",
+        audience: String = "",
+        tenantId: String = "",
+        subject: String = ""
+    ) {
+        self.endpoint = Self.normalizeEndpoint(endpoint)
+        self.database = database.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.issuer = issuer.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.audience = audience.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.tenantId = tenantId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.subject = subject.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public var isBound: Bool {
+        !endpoint.isEmpty || !database.isEmpty || !issuer.isEmpty || !audience.isEmpty || !tenantId.isEmpty || !subject.isEmpty
+    }
+
+    public func conflicts(with candidate: OfflineIdentityBinding) -> Bool {
+        if !candidate.endpoint.isEmpty && candidate.endpoint != endpoint { return true }
+        if !candidate.database.isEmpty && candidate.database != database { return true }
+        if !candidate.issuer.isEmpty && candidate.issuer != issuer { return true }
+        if !candidate.audience.isEmpty && candidate.audience != audience { return true }
+        if !candidate.tenantId.isEmpty && candidate.tenantId != tenantId { return true }
+        if !candidate.subject.isEmpty && candidate.subject != subject { return true }
+        return false
+    }
+
+    public static func normalizeEndpoint(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if var comps = URLComponents(string: trimmed), let scheme = comps.scheme, let host = comps.host {
+            comps.scheme = scheme.lowercased()
+            comps.host = host.lowercased()
+            let cleanPath = comps.path.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+            comps.path = cleanPath
+            if let s = comps.string {
+                return s
+            }
+        }
+        return trimmed.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+    }
+
+    public static func decodeJwtClaims(_ token: String?) -> (issuer: String, audience: String, tenantId: String, subject: String) {
+        guard let token = token?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty else {
+            return ("", "", "", "")
+        }
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return ("", "", "", "") }
+        var b64 = String(parts[1])
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = b64.count % 4
+        if rem == 2 { b64 += "==" }
+        else if rem == 3 { b64 += "=" }
+        else if rem != 0 { return ("", "", "", "") }
+
+        guard let payloadData = Data(base64Encoded: b64),
+              let jsonObj = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any] else {
+            return ("", "", "", "")
+        }
+
+        let iss = (jsonObj["iss"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let aud: String
+        if let audStr = jsonObj["aud"] as? String {
+            aud = audStr.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let audArr = jsonObj["aud"] as? [Any] {
+            aud = audArr.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .sorted()
+                .joined(separator: ",")
+        } else {
+            aud = ""
+        }
+
+        var tenant = ""
+        for key in ["tenant_id", "tenant", "org_id", "tid"] {
+            if let t = (jsonObj[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+                tenant = t
+                break
+            }
+        }
+        let sub = (jsonObj["sub"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (iss, aud, tenant, sub)
+    }
+
+    public static func derive(
+        endpoint: String = "",
+        database: String = "",
+        base: OfflineIdentityBinding? = nil,
+        token: String? = nil,
+        authResp: AuthResp? = nil
+    ) -> OfflineIdentityBinding {
+        let claims = decodeJwtClaims(token)
+        let ep = !endpoint.isEmpty ? endpoint : (base?.endpoint ?? "")
+        let db = !database.isEmpty ? database : (base?.database ?? "")
+        let iss = (base?.issuer.isEmpty == false) ? base!.issuer : claims.issuer
+        let aud = (base?.audience.isEmpty == false) ? base!.audience : claims.audience
+        let tid = (base?.tenantId.isEmpty == false) ? base!.tenantId : claims.tenantId
+        let authSub = (authResp?.authenticated == true) ? authResp!.subject.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let sub = !authSub.isEmpty ? authSub : ((base?.subject.isEmpty == false) ? base!.subject : claims.subject)
+        return OfflineIdentityBinding(
+            endpoint: ep,
+            database: db,
+            issuer: iss,
+            audience: aud,
+            tenantId: tid,
+            subject: sub
+        )
+    }
+}
+
+public struct QuarantinedOutboxBatch: Sendable, Equatable, Codable {
+    public let previousIdentity: OfflineIdentityBinding?
+    public let newIdentity: OfflineIdentityBinding?
+    public let quarantinedAtMs: Int64
+    public let entries: [PendingMutation]
+
+    public init(
+        previousIdentity: OfflineIdentityBinding?,
+        newIdentity: OfflineIdentityBinding?,
+        quarantinedAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        entries: [PendingMutation]
+    ) {
+        self.previousIdentity = previousIdentity
+        self.newIdentity = newIdentity
+        self.quarantinedAtMs = quarantinedAtMs
+        self.entries = entries
+    }
+}
+
 public struct OfflineSyncMetadata: Sendable, Equatable, Codable {
     public var databaseEpoch: UInt64
     public var securityVersion: UInt64
     public var partitionRevisions: [String: UInt64]
+    public var identity: OfflineIdentityBinding?
 
     public init(
         databaseEpoch: UInt64 = 0,
         securityVersion: UInt64 = 0,
-        partitionRevisions: [String: UInt64] = [:]
+        partitionRevisions: [String: UInt64] = [:],
+        identity: OfflineIdentityBinding? = nil
     ) {
         self.databaseEpoch = databaseEpoch
         self.securityVersion = securityVersion
         self.partitionRevisions = partitionRevisions
+        self.identity = identity
     }
 }
 
@@ -246,6 +390,31 @@ private struct PersistedSnapshot: Codable {
     var records: [String: RecordEnvelope]
     var outbox: [PendingMutation]
     var meta: OfflineSyncMetadata
+    var quarantinedOutbox: [QuarantinedOutboxBatch]
+
+    enum CodingKeys: String, CodingKey {
+        case records, outbox, meta, quarantinedOutbox
+    }
+
+    init(
+        records: [String: RecordEnvelope],
+        outbox: [PendingMutation],
+        meta: OfflineSyncMetadata,
+        quarantinedOutbox: [QuarantinedOutboxBatch] = []
+    ) {
+        self.records = records
+        self.outbox = outbox
+        self.meta = meta
+        self.quarantinedOutbox = quarantinedOutbox
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.records = try c.decode([String: RecordEnvelope].self, forKey: .records)
+        self.outbox = try c.decode([PendingMutation].self, forKey: .outbox)
+        self.meta = try c.decode(OfflineSyncMetadata.self, forKey: .meta)
+        self.quarantinedOutbox = try c.decodeIfPresent([QuarantinedOutboxBatch].self, forKey: .quarantinedOutbox) ?? []
+    }
 }
 
 public final class OfflineStore: @unchecked Sendable {
@@ -256,9 +425,16 @@ public final class OfflineStore: @unchecked Sendable {
 
     private var records: [String: RecordEnvelope] = [:]
     private var outbox: [PendingMutation] = []
+    private var quarantinedBatches: [QuarantinedOutboxBatch] = []
     private var meta = OfflineSyncMetadata()
+    private var identityLocked: Bool = false
+    private var hadPersistedDataOnInit: Bool = false
 
-    public init(storageDir: URL? = nil, boundaries: BoundaryRegistry = .defaultRegistry()) throws {
+    public init(
+        storageDir: URL? = nil,
+        boundaries: BoundaryRegistry = .defaultRegistry(),
+        expectedIdentity: OfflineIdentityBinding? = nil
+    ) throws {
         self.storageDir = storageDir
         self.boundaries = boundaries
         if let dir = storageDir {
@@ -271,19 +447,148 @@ public final class OfflineStore: @unchecked Sendable {
                 self.records = decoded.records
                 self.outbox = decoded.outbox
                 self.meta = decoded.meta
+                self.quarantinedBatches = decoded.quarantinedOutbox
+                self.hadPersistedDataOnInit = !decoded.records.isEmpty || !decoded.outbox.isEmpty
             }
         } else {
             self.stateFileURL = nil
+        }
+
+        let persisted = self.meta.identity?.isBound == true ? self.meta.identity : nil
+        let expected = expectedIdentity?.isBound == true ? expectedIdentity : nil
+
+        if let p = persisted {
+            if let e = expected {
+                if p == e {
+                    self.identityLocked = false
+                } else if p.conflicts(with: e) {
+                    try isolateForIdentityMismatchLocked(previous: p, next: e)
+                } else {
+                    self.identityLocked = true
+                }
+            } else {
+                // Persisted store is bound to an identity, but caller did not supply matching identity yet
+                self.identityLocked = true
+            }
+        } else if let e = expected {
+            if self.hadPersistedDataOnInit {
+                try isolateForIdentityMismatchLocked(previous: nil, next: e)
+            } else {
+                self.meta.identity = e
+                self.identityLocked = false
+                try persistLocked()
+            }
         }
     }
 
     private func persistLocked() throws {
         guard let file = stateFileURL else { return }
-        let snap = PersistedSnapshot(records: records, outbox: outbox, meta: meta)
+        let snap = PersistedSnapshot(
+            records: records,
+            outbox: outbox,
+            meta: meta,
+            quarantinedOutbox: quarantinedBatches
+        )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(snap)
         try data.write(to: file, options: [.atomic])
+    }
+
+    private func isolateForIdentityMismatchLocked(
+        previous: OfflineIdentityBinding?,
+        next: OfflineIdentityBinding?
+    ) throws {
+        if !outbox.isEmpty {
+            quarantinedBatches.append(QuarantinedOutboxBatch(
+                previousIdentity: previous,
+                newIdentity: next,
+                entries: outbox
+            ))
+            outbox.removeAll()
+        }
+        records.removeAll()
+        meta.partitionRevisions.removeAll()
+        meta.databaseEpoch = 0
+        meta.securityVersion = 0
+        meta.identity = next?.isBound == true ? next : nil
+        identityLocked = false
+        hadPersistedDataOnInit = false
+        try persistLocked()
+    }
+
+    public var isIdentityLocked: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return identityLocked
+    }
+
+    public func boundIdentity() -> OfflineIdentityBinding? {
+        lock.lock()
+        defer { lock.unlock() }
+        return meta.identity
+    }
+
+    public func quarantinedOutbox() -> [QuarantinedOutboxBatch] {
+        lock.lock()
+        defer { lock.unlock() }
+        return quarantinedBatches
+    }
+
+    /// Verifies or binds the store against an authenticated identity.
+    /// Returns `true` if a mismatch was detected and prior cache/outbox were isolated.
+    @discardableResult
+    public func reconcileAuthenticatedIdentity(
+        _ authResp: AuthResp,
+        endpoint: String = "",
+        database: String = "",
+        baseIdentity: OfflineIdentityBinding? = nil,
+        token: String? = nil
+    ) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let persisted = meta.identity?.isBound == true ? meta.identity : nil
+        guard authResp.authenticated else {
+            if persisted != nil {
+                identityLocked = true
+            }
+            throw ZdbError(code: .permissionDenied, message: "Authentication failed; refusing access to offline store")
+        }
+
+        let derived = OfflineIdentityBinding.derive(
+            endpoint: endpoint,
+            database: database,
+            base: baseIdentity,
+            token: token,
+            authResp: authResp
+        )
+
+        if persisted == nil {
+            if hadPersistedDataOnInit {
+                try isolateForIdentityMismatchLocked(previous: nil, next: derived.isBound ? derived : nil)
+                return true
+            }
+            meta.identity = derived.isBound ? derived : nil
+            identityLocked = false
+            try persistLocked()
+            return false
+        }
+
+        if persisted == derived {
+            identityLocked = false
+            return false
+        }
+
+        if !hadPersistedDataOnInit && !persisted!.conflicts(with: derived) {
+            meta.identity = derived.isBound ? derived : nil
+            identityLocked = false
+            try persistLocked()
+            return false
+        }
+
+        try isolateForIdentityMismatchLocked(previous: persisted, next: derived.isBound ? derived : nil)
+        return true
     }
 
     // MARK: - Metadata & Epoch Reset
@@ -372,6 +677,9 @@ public final class OfflineStore: @unchecked Sendable {
     public func enqueueMutation(_ mutation: PendingMutation) throws {
         lock.lock()
         defer { lock.unlock() }
+        if identityLocked {
+            throw ZdbError(code: .permissionDenied, message: "Offline store identity is locked; authenticate before mutating")
+        }
         if !outbox.contains(where: { $0.clientId == mutation.clientId && $0.mutationId == mutation.mutationId }) {
             outbox.append(mutation)
             try persistLocked()
@@ -381,18 +689,23 @@ public final class OfflineStore: @unchecked Sendable {
     public func pendingOutbox() -> [PendingMutation] {
         lock.lock()
         defer { lock.unlock() }
+        if identityLocked { return [] }
         return outbox
     }
 
     public func pendingCount() -> Int {
         lock.lock()
         defer { lock.unlock() }
+        if identityLocked { return 0 }
         return outbox.count
     }
 
     public func removeOutboxMutation(clientId: String, mutationId: String) throws {
         lock.lock()
         defer { lock.unlock() }
+        if identityLocked {
+            throw ZdbError(code: .permissionDenied, message: "Offline store identity is locked")
+        }
         let before = outbox.count
         outbox.removeAll { $0.clientId == clientId && $0.mutationId == mutationId }
         if outbox.count != before {
@@ -403,6 +716,7 @@ public final class OfflineStore: @unchecked Sendable {
     public func hasPendingWrites(at path: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        if identityLocked { return false }
         let targetBoundary = boundaries.resolve(path)?.boundaryPath ?? path
         return outbox.contains { mut in
             let mutBoundary = boundaries.resolve(mut.path)?.boundaryPath ?? mut.path
@@ -599,6 +913,7 @@ public final class OfflineStore: @unchecked Sendable {
     public func cachedRecord(at path: String) -> RecordEnvelope? {
         lock.lock()
         defer { lock.unlock() }
+        if identityLocked { return nil }
         guard let rec = records[path], !rec.deleted else { return nil }
         return rec
     }
@@ -606,6 +921,7 @@ public final class OfflineStore: @unchecked Sendable {
     public func cachedEnvelopeIncludingTombstone(at path: String) -> RecordEnvelope? {
         lock.lock()
         defer { lock.unlock() }
+        if identityLocked { return nil }
         return records[path]
     }
 
@@ -614,6 +930,17 @@ public final class OfflineStore: @unchecked Sendable {
     public func readWithOverlay(at path: String, includeRefs: [String] = []) -> ResultEnvelope<ZdbValue> {
         lock.lock()
         defer { lock.unlock() }
+        if identityLocked {
+            return ResultEnvelope(
+                data: .absent,
+                source: .cache,
+                complete: false,
+                pendingWrites: false,
+                revision: 0,
+                databaseEpoch: 0,
+                includedRefs: []
+            )
+        }
 
         let overlaidRecords = buildOverlaidRecordsLocked(startingFrom: records)
         let resolvedEnv = resolveBoundaryEnvelopeLocked(path: path, records: overlaidRecords)
@@ -645,6 +972,17 @@ public final class OfflineStore: @unchecked Sendable {
     public func queryWithOverlay(_ req: QueryRequest) -> ResultEnvelope<[RecordEnvelope]> {
         lock.lock()
         defer { lock.unlock() }
+        if identityLocked {
+            return ResultEnvelope(
+                data: [],
+                source: .cache,
+                complete: false,
+                pendingWrites: false,
+                revision: 0,
+                databaseEpoch: 0,
+                includedRefs: []
+            )
+        }
 
         let overlaidRecords = buildOverlaidRecordsLocked(startingFrom: records)
         let matches = filterSortLimitRecords(overlaidRecords.values, req: req)

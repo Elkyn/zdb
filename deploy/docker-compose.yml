@@ -51,7 +51,10 @@ services:
       ZDB_ARCHIVE_ACCESS_KEY: zdbadmin
       ZDB_ARCHIVE_SECRET_KEY: zdbadminsecret
       ZDB_ARCHIVE_PATH_STYLE: "true"
-      ZDB_CLUSTER_SECRET: ${ZDB_CLUSTER_SECRET:-zdb-local-dev-cluster-secret-change-in-prod-32b}
+      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
+      ZDB_JWT_ISSUER: https://auth.zdb.local/
+      ZDB_JWT_AUDIENCE: zdb-api
+      ZDB_JWKS_URL: http://zdb-gateway:8080/.well-known/jwks.json
       ZDB_METRICS_PATH: /metrics
     ports:
       - "8081:8080"
@@ -78,7 +81,7 @@ services:
       PORT: "8080"
       ZDB_MODE: gateway
       ZDB_CORE_ENDPOINTS: zdb-core:9090
-      ZDB_CLUSTER_SECRET: ${ZDB_CLUSTER_SECRET:-zdb-local-dev-cluster-secret-change-in-prod-32b}
+      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
       ZDB_HEALTH_PATH: /healthz
       ZDB_METRICS_PATH: /metrics
       ZDB_WS_IDLE_TIMEOUT_SEC: "3600"
@@ -155,7 +158,11 @@ services:
       ZDB_ARCHIVE_ACCESS_KEY: zdbadmin
       ZDB_ARCHIVE_SECRET_KEY: zdbadminsecret
       ZDB_ARCHIVE_PATH_STYLE: "true"
-      ZDB_CLUSTER_SECRET: ${ZDB_CLUSTER_SECRET:-zdb-local-dev-cluster-secret-change-in-prod-32b}
+      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
+      ZDB_RAFT_SECRET: ${ZDB_RAFT_SECRET:-zdb-local-dev-raft-only-secret-change-in-prod-32b}
+      ZDB_JWT_ISSUER: https://auth.zdb.local/
+      ZDB_JWT_AUDIENCE: zdb-api
+      ZDB_JWKS_URL: http://zdb-gateway-raft:8080/.well-known/jwks.json
     ports:
       - "18081:8080"
     volumes:
@@ -170,6 +177,7 @@ services:
       retries: 5
     networks:
       - zdb-net
+      - zdb-raft-net
 
   zdb-core-2:
     profiles: ["raft"]
@@ -194,7 +202,11 @@ services:
       ZDB_ARCHIVE_ACCESS_KEY: zdbadmin
       ZDB_ARCHIVE_SECRET_KEY: zdbadminsecret
       ZDB_ARCHIVE_PATH_STYLE: "true"
-      ZDB_CLUSTER_SECRET: ${ZDB_CLUSTER_SECRET:-zdb-local-dev-cluster-secret-change-in-prod-32b}
+      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
+      ZDB_RAFT_SECRET: ${ZDB_RAFT_SECRET:-zdb-local-dev-raft-only-secret-change-in-prod-32b}
+      ZDB_JWT_ISSUER: https://auth.zdb.local/
+      ZDB_JWT_AUDIENCE: zdb-api
+      ZDB_JWKS_URL: http://zdb-gateway-raft:8080/.well-known/jwks.json
     ports:
       - "18082:8080"
     volumes:
@@ -209,6 +221,7 @@ services:
       retries: 5
     networks:
       - zdb-net
+      - zdb-raft-net
 
   zdb-core-3:
     profiles: ["raft"]
@@ -233,7 +246,11 @@ services:
       ZDB_ARCHIVE_ACCESS_KEY: zdbadmin
       ZDB_ARCHIVE_SECRET_KEY: zdbadminsecret
       ZDB_ARCHIVE_PATH_STYLE: "true"
-      ZDB_CLUSTER_SECRET: ${ZDB_CLUSTER_SECRET:-zdb-local-dev-cluster-secret-change-in-prod-32b}
+      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
+      ZDB_RAFT_SECRET: ${ZDB_RAFT_SECRET:-zdb-local-dev-raft-only-secret-change-in-prod-32b}
+      ZDB_JWT_ISSUER: https://auth.zdb.local/
+      ZDB_JWT_AUDIENCE: zdb-api
+      ZDB_JWKS_URL: http://zdb-gateway-raft:8080/.well-known/jwks.json
     ports:
       - "18083:8080"
     volumes:
@@ -248,6 +265,7 @@ services:
       retries: 5
     networks:
       - zdb-net
+      - zdb-raft-net
 
   zdb-gateway-raft:
     profiles: ["raft"]
@@ -259,7 +277,8 @@ services:
       PORT: "8080"
       ZDB_MODE: gateway
       ZDB_CORE_ENDPOINTS: zdb-core-1:9090,zdb-core-2:9090,zdb-core-3:9090
-      ZDB_CLUSTER_SECRET: ${ZDB_CLUSTER_SECRET:-zdb-local-dev-cluster-secret-change-in-prod-32b}
+      # Gateway ONLY receives ZDB_GATEWAY_SECRET (never ZDB_RAFT_SECRET) and is isolated from zdb-raft-net
+      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
       ZDB_HEALTH_PATH: /healthz
       ZDB_METRICS_PATH: /metrics
       ZDB_WS_IDLE_TIMEOUT_SEC: "3600"
@@ -289,3 +308,6 @@ volumes:
 networks:
   zdb-net:
     driver: bridge
+  zdb-raft-net:
+    driver: bridge
+    internal: true

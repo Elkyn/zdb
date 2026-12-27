@@ -760,21 +760,44 @@ pub const RealtimeEngine = struct {
                             continue;
                         }
 
+                        const need_before_scrub = ev.op == .update and
+                            ev.before_indexed_fields == .object and
+                            sub.auth != null and
+                            !self.passesOutboundRlsDoc(sub, ev.record_path, ev.before_indexed_fields, cur_sec_ver);
+
                         if (self.coalescer.window_ns == 0 and self.coalescer.bufferedCount(sid) == 0) {
                             if (try self.coalescer.markSeenDirect(sid, ev.revision, ev.ordinal)) {
-                                if (shared_ev == null) {
-                                    shared_ev_bytes = bp_mod.estimateEventBytes(ev);
-                                    const cloned = try ev.clone(self.backpressure.allocator);
-                                    errdefer cloned.deinit(self.backpressure.allocator);
-                                    shared_ev = try SharedPayload.create(self.backpressure.allocator, .{ .change_event = cloned });
-                                }
-                                const status = try self.backpressure.enqueueSharedPayload(sid, shared_ev_bytes, shared_ev.?);
-                                if (status == .enqueued) {
-                                    self.sub_index.recordFanout(1);
+                                if (need_before_scrub) {
+                                    var scrubbed = try ev.clone(self.backpressure.allocator);
+                                    scrubbed.before_indexed_fields.deinit(self.backpressure.allocator);
+                                    scrubbed.before_indexed_fields = .absent;
+                                    errdefer scrubbed.deinit(self.backpressure.allocator);
+                                    const sbytes = bp_mod.estimateEventBytes(scrubbed);
+                                    const sp = try SharedPayload.create(self.backpressure.allocator, .{ .change_event = scrubbed });
+                                    defer sp.release();
+                                    const status = try self.backpressure.enqueueSharedPayload(sid, sbytes, sp);
+                                    if (status == .enqueued) self.sub_index.recordFanout(1);
+                                } else {
+                                    if (shared_ev == null) {
+                                        shared_ev_bytes = bp_mod.estimateEventBytes(ev);
+                                        const cloned = try ev.clone(self.backpressure.allocator);
+                                        errdefer cloned.deinit(self.backpressure.allocator);
+                                        shared_ev = try SharedPayload.create(self.backpressure.allocator, .{ .change_event = cloned });
+                                    }
+                                    const status = try self.backpressure.enqueueSharedPayload(sid, shared_ev_bytes, shared_ev.?);
+                                    if (status == .enqueued) {
+                                        self.sub_index.recordFanout(1);
+                                    }
                                 }
                             }
                         } else {
-                            _ = try self.coalescer.pushEvent(sid, ev);
+                            if (need_before_scrub) {
+                                var scrubbed_ev = ev;
+                                scrubbed_ev.before_indexed_fields = .absent;
+                                _ = try self.coalescer.pushEvent(sid, scrubbed_ev);
+                            } else {
+                                _ = try self.coalescer.pushEvent(sid, ev);
+                            }
                             try self.flushSubCoalescerToBackpressure(sid);
                         }
                     },
@@ -1125,6 +1148,13 @@ pub const RealtimeEngine = struct {
         cur_sec_ver: u64,
     ) bool {
         const auth = sub.auth orelse return true;
+        if (auth.claims == .object) {
+            const exp_val = auth.claims.getField("exp");
+            if (exp_val == .int64) {
+                const now_sec = @divFloor(self.partition_engine.clock.nowNs(), std.time.ns_per_s);
+                if (now_sec >= exp_val.int64) return false;
+            }
+        }
         const res = switch (sub.class_a_kind) {
             .exact_path => security.filterOutboundEvent(
                 self.partition_engine.rls,
@@ -1358,7 +1388,7 @@ fn matchesClassCTarget(sub: *const ActiveSub, record_path: Path) bool {
 
 fn computeClassAHash(target_path: Path, kind: SubscriptionKind) u64 {
     var h = std.hash.Wyhash.init(0x5A44425F434C41);
-    h.update(&.{@intFromEnum(kind)});
+    h.update(&.{@backingInt(kind)});
     h.update(target_path.bytes);
     return h.final();
 }

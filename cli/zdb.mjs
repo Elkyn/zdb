@@ -9,6 +9,16 @@ import path from "node:path";
 const args = process.argv.slice(2);
 const cmd = args[0] || "help";
 
+function hasFlag(name) {
+  const prefixes = name.length === 1 ? [`-${name}`, `--${name}`] : [`--${name}`];
+  for (let i = 1; i < args.length; i++) {
+    for (const p of prefixes) {
+      if (args[i] === p || args[i].startsWith(`${p}=`)) return true;
+    }
+  }
+  return false;
+}
+
 function getFlag(name, fallback = "") {
   const prefixes = name.length === 1 ? [`-${name}`, `--${name}`] : [`--${name}`];
   for (let i = 1; i < args.length; i++) {
@@ -21,7 +31,67 @@ function getFlag(name, fallback = "") {
 }
 
 const baseUrl = (getFlag("url", process.env.ZDB_URL || "http://127.0.0.1:7654")).replace(/\/+$/, "");
-const token = getFlag("token", process.env.ZDB_TOKEN || "");
+let token = "";
+
+function redactSecrets(text) {
+  let out = String(text ?? "");
+  if (token) {
+    out = out.split(token).join("[REDACTED_TOKEN]");
+  }
+  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED_TOKEN]");
+  out = out.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_JWT]");
+  return out;
+}
+
+function resolveToken() {
+  const hasLegacyTokenFlag = hasFlag("token");
+  if (hasLegacyTokenFlag) {
+    process.stderr.write(
+      "Warning: --token exposes bearer credentials in process arguments and shell history and is deprecated. " +
+        "Use ZDB_TOKEN, --token-file <path>, or --token-stdin instead.\n",
+    );
+  }
+
+  const tokenFile = getFlag("token-file", "");
+  if (tokenFile) {
+    const resolvedFile = path.resolve(tokenFile);
+    let raw;
+    try {
+      raw = fs.readFileSync(resolvedFile, "utf8");
+    } catch (err) {
+      throw new Error(`Failed to read token file "${resolvedFile}": ${err.code || err.message}`);
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      throw new Error(`Token file "${resolvedFile}" is empty`);
+    }
+    token = trimmed;
+    return token;
+  }
+
+  if (hasFlag("token-stdin")) {
+    const raw = fs.readFileSync(0, "utf8");
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      throw new Error("No token provided on stdin (--token-stdin)");
+    }
+    token = trimmed;
+    return token;
+  }
+
+  if (process.env.ZDB_TOKEN) {
+    token = process.env.ZDB_TOKEN.trim();
+    return token;
+  }
+
+  if (hasLegacyTokenFlag) {
+    token = getFlag("token", "").trim();
+    return token;
+  }
+
+  token = "";
+  return token;
+}
 
 function authHeaders(contentType = "application/json") {
   const h = {};
@@ -200,6 +270,24 @@ async function cmdCompact() {
 }
 
 async function main() {
+  if (cmd === "help" || cmd === "--help" || cmd === "-h") {
+    console.log(`ZDB CLI
+Usage:
+  zdb apply -f zdb.json [--url http://127.0.0.1:7654] [--token-file <path> | --token-stdin]
+  zdb schema            [--url ...] [--token-file <path> | --token-stdin]
+  zdb health            [--url ...]
+  zdb query <col>       [--order field:desc] [--limit 50] [--token-file <path> | --token-stdin]
+  zdb compact           [--url ...] [--token-file <path> | --token-stdin]
+
+Authentication:
+  ZDB_TOKEN=<jwt>       Bearer token via environment variable (recommended)
+  --token-file <path>   Read bearer token from a protected file
+  --token-stdin         Read bearer token from standard input`);
+    return;
+  }
+
+  resolveToken();
+
   if (cmd === "apply") await cmdApply();
   else if (cmd === "schema") await cmdSchema();
   else if (cmd === "health") await cmdHealth();
@@ -208,15 +296,20 @@ async function main() {
   else {
     console.log(`ZDB CLI
 Usage:
-  zdb apply -f zdb.json [--url http://127.0.0.1:7654] [--token <jwt>]
-  zdb schema            [--url ...] [--token ...]
+  zdb apply -f zdb.json [--url http://127.0.0.1:7654] [--token-file <path> | --token-stdin]
+  zdb schema            [--url ...] [--token-file <path> | --token-stdin]
   zdb health            [--url ...]
-  zdb query <col>       [--order field:desc] [--limit 50]
-  zdb compact           [--url ...] [--token ...]`);
+  zdb query <col>       [--order field:desc] [--limit 50] [--token-file <path> | --token-stdin]
+  zdb compact           [--url ...] [--token-file <path> | --token-stdin]
+
+Authentication:
+  ZDB_TOKEN=<jwt>       Bearer token via environment variable (recommended)
+  --token-file <path>   Read bearer token from a protected file
+  --token-stdin         Read bearer token from standard input`);
   }
 }
 
 main().catch((err) => {
-  console.error(err.message || err);
+  console.error(redactSecrets(err?.message || err));
   process.exit(1);
 });

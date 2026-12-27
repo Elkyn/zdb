@@ -6,12 +6,51 @@ pub const ObjectStoreError = error{
     InvalidPath,
     InvalidEndpoint,
     HttpError,
+    TlsFailed,
+    ResponseTooLarge,
+    HeadersTooLarge,
+    RequestTimedOut,
     UnexpectedEof,
     OutOfMemory,
 };
 
+pub const EndpointScheme = enum {
+    http,
+    https,
+
+    pub fn defaultPort(self: EndpointScheme) u16 {
+        return switch (self) {
+            .http => 80,
+            .https => 443,
+        };
+    }
+
+    pub fn name(self: EndpointScheme) []const u8 {
+        return switch (self) {
+            .http => "http",
+            .https => "https",
+        };
+    }
+};
+
+pub const ParsedEndpoint = struct {
+    scheme: EndpointScheme,
+    host: []const u8,
+    port: u16,
+};
+
+pub const StreamDownloadResult = struct {
+    bytes_written: u64,
+    sha256: [32]u8,
+};
+
+pub const default_io_timeout_ms: u32 = 30_000;
+pub const default_max_response_header_bytes: usize = 64 * 1024;
+pub const default_max_response_body_bytes: usize = 64 * 1024 * 1024;
+
 const max_http_header_bytes: usize = 32 * 1024;
 const max_http_body_bytes: usize = 64 * 1024 * 1024;
+const stream_chunk_bytes: usize = 16 * 1024;
 
 const WorkerSlot = struct {
     thread: std.Thread,
@@ -177,7 +216,9 @@ pub const LocalObjectStoreServer = struct {
             return;
         }
         while (raw_buf.items.len < hend + req.content_length) {
-            var iov = [_][]u8{&tmp};
+            const remaining = (hend + req.content_length) - raw_buf.items.len;
+            const to_read = @min(tmp.len, remaining);
+            var iov = [_][]u8{tmp[0..to_read]};
             const n = stream.read(self.io, &iov) catch return;
             if (n == 0) break;
             raw_buf.appendSlice(allocator, tmp[0..n]) catch return;
@@ -305,10 +346,12 @@ pub const LocalObjectStoreServer = struct {
     }
 };
 
-/// ObjectStoreClient supporting both real localhost HTTP S3/GCS calls and direct local-dir fallback.
+/// ObjectStoreClient supporting HTTP/HTTPS S3/GCS calls (via `std.http.Client` with real TLS
+/// certificate-chain + SNI hostname verification for `https://`) and direct local-dir fallback.
 pub const ObjectStoreClient = struct {
     pub const Mode = union(enum) {
         http: struct {
+            scheme: EndpointScheme,
             host: []u8,
             port: u16,
             bucket: []u8,
@@ -319,9 +362,29 @@ pub const ObjectStoreClient = struct {
         },
     };
 
+    pub const HttpConfig = struct {
+        /// Optional raw `Authorization` header value (e.g. `"Bearer <token>"`).
+        authorization: ?[]const u8 = null,
+        /// Optional bearer token formatted as `"Bearer <token>"` when `authorization` is null.
+        bearer_token: ?[]const u8 = null,
+        /// Optional HMAC-SHA256 signing key for authenticating backup descriptors.
+        signing_key: ?[]const u8 = null,
+        /// Socket read/write timeout and overall request deadline in milliseconds (default 30s).
+        io_timeout_ms: u32 = default_io_timeout_ms,
+        /// Strict maximum HTTP response header size in bytes (default 64 KiB).
+        max_header_bytes: usize = default_max_response_header_bytes,
+        /// Strict maximum HTTP response body size in bytes (default 64 MiB).
+        max_body_bytes: usize = default_max_response_body_bytes,
+    };
+
     allocator: Allocator,
     io: std.Io,
     mode: Mode,
+    authorization: ?[]u8 = null,
+    signing_key: ?[]u8 = null,
+    io_timeout_ms: u32 = default_io_timeout_ms,
+    max_header_bytes: usize = default_max_response_header_bytes,
+    max_body_bytes: usize = default_max_response_body_bytes,
 
     pub fn initHttp(
         allocator: Allocator,
@@ -329,18 +392,61 @@ pub const ObjectStoreClient = struct {
         endpoint_url: []const u8,
         bucket: []const u8,
     ) !ObjectStoreClient {
+        return initHttpWithConfig(allocator, io, endpoint_url, bucket, .{});
+    }
+
+    pub fn initHttpWithConfig(
+        allocator: Allocator,
+        io: std.Io,
+        endpoint_url: []const u8,
+        bucket: []const u8,
+        cfg: HttpConfig,
+    ) !ObjectStoreClient {
+        if (!isSafePathSegment(bucket)) return error.InvalidPath;
         const parsed = try parseEndpointUrl(endpoint_url);
         const host_dup = try allocator.dupe(u8, parsed.host);
         errdefer allocator.free(host_dup);
         const bucket_dup = try allocator.dupe(u8, bucket);
+        errdefer allocator.free(bucket_dup);
+
+        var auth_dup: ?[]u8 = null;
+        errdefer if (auth_dup) |a| {
+            std.crypto.secureZero(u8, a);
+            allocator.free(a);
+        };
+        if (cfg.authorization) |raw_auth| {
+            if (!isSafeHeaderValue(raw_auth)) return error.InvalidEndpoint;
+            auth_dup = try allocator.dupe(u8, raw_auth);
+        } else if (cfg.bearer_token) |tok| {
+            if (tok.len == 0 or !isSafeHeaderValue(tok)) return error.InvalidEndpoint;
+            auth_dup = try std.fmt.allocPrint(allocator, "Bearer {s}", .{tok});
+        }
+
+        var key_dup: ?[]u8 = null;
+        errdefer if (key_dup) |k| {
+            std.crypto.secureZero(u8, k);
+            allocator.free(k);
+        };
+        if (cfg.signing_key) |k| {
+            if (k.len > 0) {
+                key_dup = try allocator.dupe(u8, k);
+            }
+        }
+
         return .{
             .allocator = allocator,
             .io = io,
             .mode = .{ .http = .{
+                .scheme = parsed.scheme,
                 .host = host_dup,
                 .port = parsed.port,
                 .bucket = bucket_dup,
             } },
+            .authorization = auth_dup,
+            .signing_key = key_dup,
+            .io_timeout_ms = if (cfg.io_timeout_ms == 0) default_io_timeout_ms else cfg.io_timeout_ms,
+            .max_header_bytes = @max(@as(usize, 512), cfg.max_header_bytes),
+            .max_body_bytes = cfg.max_body_bytes,
         };
     }
 
@@ -363,7 +469,46 @@ pub const ObjectStoreClient = struct {
         };
     }
 
+    pub fn setBearerToken(self: *ObjectStoreClient, token: []const u8) !void {
+        if (token.len == 0 or !isSafeHeaderValue(token)) return error.InvalidEndpoint;
+        const next = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{token});
+        if (self.authorization) |old| {
+            std.crypto.secureZero(u8, old);
+            self.allocator.free(old);
+        }
+        self.authorization = next;
+    }
+
+    pub fn setAuthorizationHeader(self: *ObjectStoreClient, value: []const u8) !void {
+        if (value.len == 0 or !isSafeHeaderValue(value)) return error.InvalidEndpoint;
+        const next = try self.allocator.dupe(u8, value);
+        if (self.authorization) |old| {
+            std.crypto.secureZero(u8, old);
+            self.allocator.free(old);
+        }
+        self.authorization = next;
+    }
+
+    pub fn setSigningKey(self: *ObjectStoreClient, key: []const u8) Allocator.Error!void {
+        const next: ?[]u8 = if (key.len > 0) try self.allocator.dupe(u8, key) else null;
+        if (self.signing_key) |old| {
+            std.crypto.secureZero(u8, old);
+            self.allocator.free(old);
+        }
+        self.signing_key = next;
+    }
+
     pub fn deinit(self: *ObjectStoreClient) void {
+        if (self.authorization) |a| {
+            std.crypto.secureZero(u8, a);
+            self.allocator.free(a);
+            self.authorization = null;
+        }
+        if (self.signing_key) |k| {
+            std.crypto.secureZero(u8, k);
+            self.allocator.free(k);
+            self.signing_key = null;
+        }
         switch (self.mode) {
             .http => |h| {
                 self.allocator.free(h.host);
@@ -381,9 +526,8 @@ pub const ObjectStoreClient = struct {
             .http => |h| {
                 const path = try std.fmt.allocPrint(self.allocator, "/{s}", .{h.bucket});
                 defer self.allocator.free(path);
-                const resp = try self.httpRequest("PUT", path, &.{});
-                defer resp.deinit(self.allocator);
-                if (resp.status >= 400) return error.HttpError;
+                const meta = try self.executeHttp(.PUT, path, null, &.{}, .discard, null);
+                if (meta.status >= 400) return error.HttpError;
             },
             .local_dir => |ld| {
                 const full = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ ld.root_path, ld.bucket });
@@ -399,9 +543,8 @@ pub const ObjectStoreClient = struct {
             .http => |h| {
                 const path = try std.fmt.allocPrint(self.allocator, "/{s}/{s}", .{ h.bucket, key });
                 defer self.allocator.free(path);
-                const resp = try self.httpRequest("PUT", path, data);
-                defer resp.deinit(self.allocator);
-                if (resp.status >= 400) return error.HttpError;
+                const meta = try self.executeHttp(.PUT, path, null, data, .discard, null);
+                if (meta.status >= 400) return error.HttpError;
             },
             .local_dir => |ld| {
                 const bpath = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ ld.root_path, ld.bucket });
@@ -415,23 +558,40 @@ pub const ObjectStoreClient = struct {
     }
 
     pub fn getObject(self: *const ObjectStoreClient, allocator: Allocator, key: []const u8) ![]u8 {
+        return self.getObjectWithLimit(allocator, key, self.max_body_bytes);
+    }
+
+    pub fn getObjectWithLimit(
+        self: *const ObjectStoreClient,
+        allocator: Allocator,
+        key: []const u8,
+        max_bytes: usize,
+    ) ![]u8 {
         if (!isSafeRelativePath(key)) return error.InvalidPath;
+        const effective_limit = @min(max_bytes, self.max_body_bytes);
         switch (self.mode) {
             .http => |h| {
                 const path = try std.fmt.allocPrint(self.allocator, "/{s}/{s}", .{ h.bucket, key });
                 defer self.allocator.free(path);
-                const resp = try self.httpRequest("GET", path, &.{});
-                errdefer resp.deinit(self.allocator);
-                if (resp.status == 404) {
-                    resp.deinit(self.allocator);
+                var out: []u8 = &.{};
+                var has_out = false;
+                errdefer if (has_out) allocator.free(out);
+                const meta = try self.executeHttp(
+                    .GET,
+                    path,
+                    null,
+                    &.{},
+                    .{ .memory = .{ .allocator = allocator, .out = &out, .allocated = &has_out } },
+                    effective_limit,
+                );
+                if (meta.status == 404) {
+                    if (has_out) allocator.free(out);
                     return error.NotFound;
                 }
-                if (resp.status >= 400) {
-                    resp.deinit(self.allocator);
+                if (meta.status >= 400) {
+                    if (has_out) allocator.free(out);
                     return error.HttpError;
                 }
-                const out = try allocator.dupe(u8, resp.body);
-                resp.deinit(self.allocator);
                 return out;
             },
             .local_dir => |ld| {
@@ -442,9 +602,84 @@ pub const ObjectStoreClient = struct {
                     else => return err,
                 };
                 defer bdir.close(self.io);
-                return readFileAll(allocator, self.io, bdir, key) catch |err| switch (err) {
+                return readFileAllBounded(allocator, self.io, bdir, key, effective_limit) catch |err| switch (err) {
                     error.FileNotFound => error.NotFound,
                     else => err,
+                };
+            },
+        }
+    }
+
+    /// Streams an object directly into `dest_file` using a constant-size stack buffer while computing
+    /// SHA-256 on the fly and strictly enforcing `max_bytes`.
+    pub fn getObjectToFile(
+        self: *const ObjectStoreClient,
+        key: []const u8,
+        dest_file: std.Io.File,
+        max_bytes: u64,
+    ) !StreamDownloadResult {
+        if (!isSafeRelativePath(key)) return error.InvalidPath;
+        const effective_limit: u64 = @min(max_bytes, @as(u64, self.max_body_bytes));
+        switch (self.mode) {
+            .http => |h| {
+                const path = try std.fmt.allocPrint(self.allocator, "/{s}/{s}", .{ h.bucket, key });
+                defer self.allocator.free(path);
+                var digest: [32]u8 = undefined;
+                var written: u64 = 0;
+                const meta = try self.executeHttp(
+                    .GET,
+                    path,
+                    null,
+                    &.{},
+                    .{ .file = .{
+                        .file = dest_file,
+                        .sha256 = &digest,
+                        .bytes_written = &written,
+                    } },
+                    effective_limit,
+                );
+                if (meta.status == 404) return error.NotFound;
+                if (meta.status >= 400) return error.HttpError;
+                return .{
+                    .bytes_written = written,
+                    .sha256 = digest,
+                };
+            },
+            .local_dir => |ld| {
+                const bpath = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ ld.root_path, ld.bucket });
+                defer self.allocator.free(bpath);
+                var bdir = std.Io.Dir.cwd().openDir(self.io, bpath, .{ .iterate = true }) catch |err| switch (err) {
+                    error.FileNotFound => return error.NotFound,
+                    else => return err,
+                };
+                defer bdir.close(self.io);
+                const src = bdir.openFile(self.io, key, .{ .mode = .read_only }) catch |err| switch (err) {
+                    error.FileNotFound => return error.NotFound,
+                    else => return err,
+                };
+                defer src.close(self.io);
+
+                const sz = try src.length(self.io);
+                if (sz > effective_limit) return error.ResponseTooLarge;
+
+                var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+                var buf: [stream_chunk_bytes]u8 = undefined;
+                var offset: u64 = 0;
+                while (offset < sz) {
+                    const remaining = sz - offset;
+                    const want: usize = @intCast(@min(@as(u64, buf.len), remaining));
+                    const n = try src.readPositionalAll(self.io, buf[0..want], offset);
+                    if (n == 0) return error.UnexpectedEof;
+                    if (offset + n > effective_limit) return error.ResponseTooLarge;
+                    hasher.update(buf[0..n]);
+                    try dest_file.writePositionalAll(self.io, buf[0..n], offset);
+                    offset += n;
+                }
+                var digest: [32]u8 = undefined;
+                hasher.final(&digest);
+                return .{
+                    .bytes_written = offset,
+                    .sha256 = digest,
                 };
             },
         }
@@ -456,11 +691,10 @@ pub const ObjectStoreClient = struct {
             .http => |h| {
                 const path = try std.fmt.allocPrint(self.allocator, "/{s}/{s}", .{ h.bucket, key });
                 defer self.allocator.free(path);
-                const resp = try self.httpRequest("HEAD", path, &.{});
-                defer resp.deinit(self.allocator);
-                if (resp.status == 404) return null;
-                if (resp.status >= 400) return error.HttpError;
-                return resp.content_length;
+                const meta = try self.executeHttp(.HEAD, path, null, &.{}, .discard, null);
+                if (meta.status == 404) return null;
+                if (meta.status >= 400) return error.HttpError;
+                return meta.content_length;
             },
             .local_dir => |ld| {
                 const full = try std.fmt.allocPrint(self.allocator, "{s}/{s}/{s}", .{ ld.root_path, ld.bucket, key });
@@ -481,10 +715,9 @@ pub const ObjectStoreClient = struct {
             .http => |h| {
                 const path = try std.fmt.allocPrint(self.allocator, "/{s}/{s}", .{ h.bucket, key });
                 defer self.allocator.free(path);
-                const resp = try self.httpRequest("DELETE", path, &.{});
-                defer resp.deinit(self.allocator);
-                if (resp.status == 404) return error.NotFound;
-                if (resp.status >= 400) return error.HttpError;
+                const meta = try self.executeHttp(.DELETE, path, null, &.{}, .discard, null);
+                if (meta.status == 404) return error.NotFound;
+                if (meta.status >= 400) return error.HttpError;
             },
             .local_dir => |ld| {
                 const full = try std.fmt.allocPrint(self.allocator, "{s}/{s}/{s}", .{ ld.root_path, ld.bucket, key });
@@ -498,15 +731,27 @@ pub const ObjectStoreClient = struct {
     }
 
     pub fn listObjects(self: *const ObjectStoreClient, allocator: Allocator, prefix: []const u8) ![][]u8 {
+        if (!isSafeHeaderValue(prefix)) return error.InvalidPath;
         switch (self.mode) {
             .http => |h| {
-                const path = try std.fmt.allocPrint(self.allocator, "/{s}?list-type=2&prefix={s}", .{ h.bucket, prefix });
+                const path = try std.fmt.allocPrint(self.allocator, "/{s}", .{h.bucket});
                 defer self.allocator.free(path);
-                const resp = try self.httpRequest("GET", path, &.{});
-                defer resp.deinit(self.allocator);
-                if (resp.status == 404) return try allocator.alloc([]u8, 0);
-                if (resp.status >= 400) return error.HttpError;
-                return parseListXmlKeys(allocator, resp.body);
+                const query = try std.fmt.allocPrint(self.allocator, "list-type=2&prefix={s}", .{prefix});
+                defer self.allocator.free(query);
+                var body: []u8 = &.{};
+                var allocated = false;
+                defer if (allocated) self.allocator.free(body);
+                const meta = try self.executeHttp(
+                    .GET,
+                    path,
+                    query,
+                    &.{},
+                    .{ .memory = .{ .allocator = self.allocator, .out = &body, .allocated = &allocated } },
+                    self.max_body_bytes,
+                );
+                if (meta.status == 404) return try allocator.alloc([]u8, 0);
+                if (meta.status >= 400) return error.HttpError;
+                return parseListXmlKeys(allocator, body);
             },
             .local_dir => |ld| {
                 var dir = std.Io.Dir.cwd().openDir(self.io, ld.root_path, .{ .iterate = true }) catch |err| switch (err) {
@@ -522,111 +767,394 @@ pub const ObjectStoreClient = struct {
         }
     }
 
-    const HttpResponse = struct {
+    const HttpMeta = struct {
         status: u16,
         content_length: u64,
-        body: []u8,
-
-        fn deinit(self: HttpResponse, allocator: Allocator) void {
-            allocator.free(self.body);
-        }
     };
 
-    fn httpRequest(
+    const StreamSink = union(enum) {
+        discard,
+        memory: struct {
+            allocator: Allocator,
+            out: *[]u8,
+            allocated: *bool,
+        },
+        file: struct {
+            file: std.Io.File,
+            sha256: *[32]u8,
+            bytes_written: *u64,
+        },
+    };
+
+    fn executeHttp(
         self: *const ObjectStoreClient,
-        method: []const u8,
+        method: std.http.Method,
         path: []const u8,
-        body: []const u8,
-    ) !HttpResponse {
+        query: ?[]const u8,
+        req_body: []const u8,
+        sink: StreamSink,
+        max_body_override: ?u64,
+    ) !HttpMeta {
         const h = self.mode.http;
-        const addr_str = try std.fmt.allocPrint(self.allocator, "{s}:{d}", .{ h.host, h.port });
-        defer self.allocator.free(addr_str);
-        const addr = try resolveConnectAddress(self.io, addr_str);
+        if (h.scheme == .https and std.http.Client.disable_tls) {
+            return error.TlsFailed;
+        }
 
-        const stream = try addr.connect(self.io, .{ .mode = .stream, .protocol = .tcp });
-        defer stream.close(self.io);
-
-        const req_hdr = try std.fmt.allocPrint(
-            self.allocator,
-            "{s} {s} HTTP/1.1\r\nHost: {s}:{d}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-            .{ method, path, h.host, h.port, body.len },
+        const effective_max_body: u64 = @min(
+            @as(u64, self.max_body_bytes),
+            max_body_override orelse @as(u64, self.max_body_bytes),
         );
-        defer self.allocator.free(req_hdr);
 
-        var wbuf: [4096]u8 = undefined;
-        var w = stream.writer(self.io, &wbuf);
-        try w.interface.writeAll(req_hdr);
-        if (body.len > 0) {
-            try w.interface.writeAll(body);
+        const uri = std.Uri{
+            .scheme = h.scheme.name(),
+            .host = .{ .raw = h.host },
+            .port = h.port,
+            .path = .{ .raw = path },
+            .query = if (query) |q| .{ .raw = q } else null,
+        };
+
+        var http_client: std.http.Client = .{
+            .allocator = self.allocator,
+            .io = self.io,
+            .read_buffer_size = self.max_header_bytes,
+        };
+        defer http_client.deinit();
+
+        var headers: std.http.Client.Request.Headers = .{
+            .accept_encoding = .omit,
+        };
+        if (self.authorization) |auth| {
+            headers.authorization = .{ .override = auth };
         }
-        try w.interface.flush();
 
-        var rx: std.ArrayList(u8) = .empty;
-        defer rx.deinit(self.allocator);
-        var tmp: [4096]u8 = undefined;
-        while (true) {
-            var iov = [_][]u8{&tmp};
-            const n = try stream.read(self.io, &iov);
-            if (n == 0) break;
-            try rx.appendSlice(self.allocator, tmp[0..n]);
+        const start_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+        const deadline_ns = start_ns + @as(i96, self.io_timeout_ms) * std.time.ns_per_ms;
+
+        var req = http_client.request(method, uri, .{
+            .keep_alive = false,
+            .redirect_behavior = .not_allowed,
+            .headers = headers,
+        }) catch |err| {
+            if (h.scheme == .https) {
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.TlsInitializationFailed,
+                    error.CertificateBundleLoadFailure,
+                    => error.TlsFailed,
+                    else => err,
+                };
+            }
+            return err;
+        };
+        defer {
+            if (req.connection) |conn| conn.closing = true;
+            req.deinit();
         }
 
-        const hdr_end_idx = std.mem.find(u8, rx.items, "\r\n\r\n") orelse return error.UnexpectedEof;
-        const hdr_bytes = rx.items[0..hdr_end_idx];
-        const resp_body = rx.items[hdr_end_idx + 4 ..];
+        var watchdog: ?SocketDeadlineWatchdog = if (req.connection) |conn| .{
+            .io = self.io,
+            .stream = conn.stream_reader.stream,
+            .timeout_ms = self.io_timeout_ms,
+        } else null;
+        if (watchdog) |*wd| wd.start();
+        defer if (watchdog) |*wd| wd.stop();
 
-        var lines = std.mem.splitSequence(u8, hdr_bytes, "\r\n");
-        const status_line = lines.next() orelse return error.HttpError;
-        var sp = std.mem.splitScalar(u8, status_line, ' ');
-        _ = sp.next();
-        const code_str = sp.next() orelse return error.HttpError;
-        const status = std.fmt.parseInt(u16, code_str, 10) catch return error.HttpError;
+        if (req_body.len > 0 or method == .PUT) {
+            req.transfer_encoding = .{ .content_length = req_body.len };
+            var bw = req.sendBodyUnflushed(&.{}) catch |err| return mapWriteErr(&req, &watchdog, err);
+            if (req_body.len > 0) {
+                bw.writer.writeAll(req_body) catch |err| return mapWriteErr(&req, &watchdog, err);
+            }
+            bw.end() catch |err| return mapWriteErr(&req, &watchdog, err);
+            req.connection.?.flush() catch |err| return mapWriteErr(&req, &watchdog, err);
+        } else {
+            req.sendBodiless() catch |err| return mapWriteErr(&req, &watchdog, err);
+        }
 
-        var content_length: u64 = resp_body.len;
-        while (lines.next()) |line| {
-            const colon = std.mem.findScalar(u8, line, ':') orelse continue;
-            const k = std.mem.trim(u8, line[0..colon], " \t");
-            const v = std.mem.trim(u8, line[colon + 1 ..], " \t");
-            if (std.ascii.eqlIgnoreCase(k, "content-length")) {
-                content_length = std.fmt.parseInt(u64, v, 10) catch content_length;
+        if (req.connection) |conn| {
+            if (conn.stream_reader.interface.bufferedLen() == 0) {
+                try waitSocketReadable(conn.stream_reader.stream.socket.handle, deadline_ns, self.io);
             }
         }
 
-        const owned_body = if (std.mem.eql(u8, method, "HEAD"))
-            try self.allocator.alloc(u8, 0)
-        else
-            try self.allocator.dupe(u8, resp_body);
-
-        return .{
-            .status = status,
-            .content_length = content_length,
-            .body = owned_body,
+        var response = req.receiveHead(&.{}) catch |err| switch (err) {
+            error.HttpHeadersOversize => return error.HeadersTooLarge,
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ReadFailed => return mapReadErr(&req, &watchdog, deadline_ns, self.io),
+            error.WriteFailed => return mapWriteErr(&req, &watchdog, err),
+            else => return error.HttpError,
         };
+
+        const status: u16 = @backingInt(response.head.status);
+        const declared_len: ?u64 = response.head.content_length;
+
+        if (method == .HEAD or status == 204 or status == 304 or status >= 400 or sink == .discard) {
+            if (req.connection) |conn| conn.closing = true;
+            return .{
+                .status = status,
+                .content_length = declared_len orelse 0,
+            };
+        }
+
+        // Enforce strict pre-allocation cap before allocating any buffer.
+        if (declared_len) |clen| {
+            if (clen > effective_max_body) {
+                if (req.connection) |conn| conn.closing = true;
+                return error.ResponseTooLarge;
+            }
+        }
+
+        var transfer_buf: [8192]u8 = undefined;
+        const body_reader = response.reader(&transfer_buf);
+
+        switch (sink) {
+            .discard => unreachable,
+            .memory => |mem_sink| {
+                var list: std.ArrayList(u8) = .empty;
+                errdefer list.deinit(mem_sink.allocator);
+                if (declared_len) |clen| {
+                    if (clen > 0) {
+                        const cap: usize = @intCast(clen);
+                        try list.ensureTotalCapacityPrecise(mem_sink.allocator, cap);
+                    }
+                }
+
+                var chunk: [stream_chunk_bytes]u8 = undefined;
+                var total_read: u64 = 0;
+                while (true) {
+                    if (std.Io.Clock.awake.now(self.io).nanoseconds > deadline_ns) {
+                        if (req.connection) |conn| conn.closing = true;
+                        return error.RequestTimedOut;
+                    }
+                    const remaining_plus_one: u64 = (effective_max_body - total_read) +| 1;
+                    const want: usize = @intCast(@min(@as(u64, chunk.len), remaining_plus_one));
+                    const n = body_reader.readSliceShort(chunk[0..want]) catch {
+                        if (req.connection) |conn| conn.closing = true;
+                        return mapBodyErr(&response, &req, &watchdog, deadline_ns, self.io);
+                    };
+                    if (n == 0) break;
+                    if (total_read + n > effective_max_body) {
+                        if (req.connection) |conn| conn.closing = true;
+                        return error.ResponseTooLarge;
+                    }
+                    try list.appendSlice(mem_sink.allocator, chunk[0..n]);
+                    total_read += n;
+                    if (n < want) break;
+                }
+
+                if (declared_len) |expected| {
+                    if (total_read != expected) {
+                        if (req.connection) |conn| conn.closing = true;
+                        return if (isWatchdogTimedOut(&watchdog)) error.RequestTimedOut else error.UnexpectedEof;
+                    }
+                }
+
+                mem_sink.out.* = try list.toOwnedSlice(mem_sink.allocator);
+                mem_sink.allocated.* = true;
+                return .{
+                    .status = status,
+                    .content_length = declared_len orelse total_read,
+                };
+            },
+            .file => |file_sink| {
+                var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+                var chunk: [stream_chunk_bytes]u8 = undefined;
+                var total_read: u64 = 0;
+                while (true) {
+                    if (std.Io.Clock.awake.now(self.io).nanoseconds > deadline_ns) {
+                        if (req.connection) |conn| conn.closing = true;
+                        return error.RequestTimedOut;
+                    }
+                    const remaining_plus_one: u64 = (effective_max_body - total_read) +| 1;
+                    const want: usize = @intCast(@min(@as(u64, chunk.len), remaining_plus_one));
+                    const n = body_reader.readSliceShort(chunk[0..want]) catch {
+                        if (req.connection) |conn| conn.closing = true;
+                        return mapBodyErr(&response, &req, &watchdog, deadline_ns, self.io);
+                    };
+                    if (n == 0) break;
+                    if (total_read + n > effective_max_body) {
+                        if (req.connection) |conn| conn.closing = true;
+                        return error.ResponseTooLarge;
+                    }
+                    hasher.update(chunk[0..n]);
+                    try file_sink.file.writePositionalAll(self.io, chunk[0..n], total_read);
+                    total_read += n;
+                    if (n < want) break;
+                }
+
+                if (declared_len) |expected| {
+                    if (total_read != expected) {
+                        if (req.connection) |conn| conn.closing = true;
+                        return if (isWatchdogTimedOut(&watchdog)) error.RequestTimedOut else error.UnexpectedEof;
+                    }
+                }
+
+                hasher.final(file_sink.sha256);
+                file_sink.bytes_written.* = total_read;
+                return .{
+                    .status = status,
+                    .content_length = declared_len orelse total_read,
+                };
+            },
+        }
     }
 };
 
+const SocketDeadlineWatchdog = struct {
+    io: std.Io,
+    stream: std.Io.net.Stream,
+    timeout_ms: u32,
+    timed_out: std.atomic.Value(bool) = .init(false),
+    future: ?std.Io.Future(void) = null,
+
+    fn start(self: *SocketDeadlineWatchdog) void {
+        self.future = self.io.concurrent(run, .{self}) catch null;
+    }
+
+    fn stop(self: *SocketDeadlineWatchdog) void {
+        if (self.future) |*f| {
+            f.cancel(self.io);
+            self.future = null;
+        }
+    }
+
+    fn run(self: *SocketDeadlineWatchdog) void {
+        self.io.sleep(.fromMilliseconds(self.timeout_ms), .awake) catch return;
+        self.timed_out.store(true, .release);
+        self.stream.shutdown(self.io, .both) catch {};
+    }
+};
+
+fn isWatchdogTimedOut(watchdog: *const ?SocketDeadlineWatchdog) bool {
+    if (watchdog.*) |*wd| return wd.timed_out.load(.acquire);
+    return false;
+}
+
+fn waitSocketReadable(fd: std.posix.socket_t, deadline_ns: i96, io: std.Io) ObjectStoreError!void {
+    const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    if (now_ns >= deadline_ns) return error.RequestTimedOut;
+    const rem_ms_i96 = @divTrunc(deadline_ns - now_ns + (std.time.ns_per_ms - 1), std.time.ns_per_ms);
+    const timeout_ms: i32 = @intCast(@min(rem_ms_i96, @as(i96, std.math.maxInt(i32))));
+    var fds = [_]std.posix.pollfd{.{
+        .fd = fd,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    const ready = std.posix.poll(&fds, timeout_ms) catch return error.HttpError;
+    if (ready == 0) return error.RequestTimedOut;
+}
+
+fn mapWriteErr(
+    req: *const std.http.Client.Request,
+    watchdog: *const ?SocketDeadlineWatchdog,
+    err: anyerror,
+) ObjectStoreError {
+    if (isWatchdogTimedOut(watchdog)) return error.RequestTimedOut;
+    if (req.connection) |conn| {
+        if (conn.stream_writer.err) |werr| {
+            if (werr == error.Timeout or werr == error.WouldBlock) return error.RequestTimedOut;
+        }
+    }
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.HttpError,
+    };
+}
+
+fn mapReadErr(
+    req: *const std.http.Client.Request,
+    watchdog: *const ?SocketDeadlineWatchdog,
+    deadline_ns: i96,
+    io: std.Io,
+) ObjectStoreError {
+    if (isWatchdogTimedOut(watchdog)) return error.RequestTimedOut;
+    if (req.connection) |conn| {
+        if (conn.getReadError()) |rerr| {
+            if (rerr == error.Timeout or rerr == error.WouldBlock) return error.RequestTimedOut;
+        }
+    }
+    if (std.Io.Clock.awake.now(io).nanoseconds >= deadline_ns) return error.RequestTimedOut;
+    return error.UnexpectedEof;
+}
+
+fn mapBodyErr(
+    response: *const std.http.Client.Response,
+    req: *const std.http.Client.Request,
+    watchdog: *const ?SocketDeadlineWatchdog,
+    deadline_ns: i96,
+    io: std.Io,
+) ObjectStoreError {
+    if (isWatchdogTimedOut(watchdog)) return error.RequestTimedOut;
+    if (response.bodyErr()) |berr| {
+        if (berr == error.HttpChunkInvalid) return error.HttpError;
+        if (berr == error.HttpChunkTruncated) return error.UnexpectedEof;
+    }
+    return mapReadErr(req, watchdog, deadline_ns, io);
+}
+
+fn isSafeHeaderValue(val: []const u8) bool {
+    for (val) |c| {
+        if (c == '\r' or c == '\n' or c == 0) return false;
+    }
+    return true;
+}
+
 // --- Helpers ---
 
-pub fn parseEndpointUrl(url: []const u8) error{InvalidEndpoint}!struct { host: []const u8, port: u16 } {
-    var rest = url;
-    if (std.mem.startsWith(u8, rest, "http://")) {
-        rest = rest["http://".len..];
-    } else if (std.mem.startsWith(u8, rest, "https://")) {
-        rest = rest["https://".len..];
+pub fn parseEndpointUrl(url: []const u8) error{InvalidEndpoint}!ParsedEndpoint {
+    if (url.len == 0) return error.InvalidEndpoint;
+    for (url) |c| {
+        if (c == '\r' or c == '\n' or c == 0 or c == ' ' or c == '\t') return error.InvalidEndpoint;
     }
+
+    var scheme: EndpointScheme = .http;
+    var rest = url;
+    if (std.mem.startsWith(u8, rest, "https://")) {
+        scheme = .https;
+        rest = rest["https://".len..];
+    } else if (std.mem.startsWith(u8, rest, "http://")) {
+        scheme = .http;
+        rest = rest["http://".len..];
+    } else if (std.mem.find(u8, rest, "://") != null) {
+        // Explicitly reject unknown/unsupported schemes (e.g. ftp://, file://, gopher://).
+        return error.InvalidEndpoint;
+    }
+
     if (std.mem.findScalar(u8, rest, '/')) |slash| {
         rest = rest[0..slash];
     }
+    if (std.mem.findScalar(u8, rest, '?')) |q| {
+        rest = rest[0..q];
+    }
+    if (std.mem.findScalar(u8, rest, '#')) |hash| {
+        rest = rest[0..hash];
+    }
     if (rest.len == 0) return error.InvalidEndpoint;
+    if (std.mem.findScalar(u8, rest, '@') != null) return error.InvalidEndpoint;
+
+    if (rest[0] == '[') {
+        const close = std.mem.findScalar(u8, rest, ']') orelse return error.InvalidEndpoint;
+        const host = rest[1..close];
+        if (host.len == 0) return error.InvalidEndpoint;
+        const after = rest[close + 1 ..];
+        if (after.len == 0) {
+            return .{ .scheme = scheme, .host = host, .port = scheme.defaultPort() };
+        }
+        if (after[0] != ':') return error.InvalidEndpoint;
+        const port = std.fmt.parseInt(u16, after[1..], 10) catch return error.InvalidEndpoint;
+        if (port == 0) return error.InvalidEndpoint;
+        return .{ .scheme = scheme, .host = host, .port = port };
+    }
 
     const colon = std.mem.findScalarLast(u8, rest, ':') orelse {
-        return .{ .host = rest, .port = 80 };
+        return .{ .scheme = scheme, .host = rest, .port = scheme.defaultPort() };
     };
     const host = rest[0..colon];
     const port_str = rest[colon + 1 ..];
     const port = std.fmt.parseInt(u16, port_str, 10) catch return error.InvalidEndpoint;
-    if (host.len == 0) return error.InvalidEndpoint;
-    return .{ .host = host, .port = port };
+    if (host.len == 0 or port == 0) return error.InvalidEndpoint;
+    if (std.mem.findScalar(u8, host, ':') != null) return error.InvalidEndpoint;
+    return .{ .scheme = scheme, .host = host, .port = port };
 }
 
 pub fn parseListenAddress(listen: []const u8) !std.Io.net.IpAddress {
@@ -837,9 +1365,20 @@ fn readFileAll(
     base_dir: std.Io.Dir,
     rel_path: []const u8,
 ) ![]u8 {
+    return readFileAllBounded(allocator, io, base_dir, rel_path, max_http_body_bytes);
+}
+
+fn readFileAllBounded(
+    allocator: Allocator,
+    io: std.Io,
+    base_dir: std.Io.Dir,
+    rel_path: []const u8,
+    max_bytes: usize,
+) ![]u8 {
     const f = try base_dir.openFile(io, rel_path, .{ .mode = .read_only });
     defer f.close(io);
     const sz = try f.length(io);
+    if (sz > max_bytes) return error.ResponseTooLarge;
     const buf = try allocator.alloc(u8, @intCast(sz));
     errdefer allocator.free(buf);
     if (buf.len > 0) {
@@ -983,4 +1522,296 @@ test "resolveConnectAddress and local_dir listObjects FD cleanup" {
     }
     try testing.expectEqual(@as(usize, 1), items.len);
     try testing.expectEqualStrings("a/b.txt", items[0]);
+}
+
+test "parseEndpointUrl preserves scheme, default ports (443/80), and rejects unknown schemes" {
+    const testing = std.testing;
+
+    const https_default = try parseEndpointUrl("https://archive.example.com");
+    try testing.expectEqual(EndpointScheme.https, https_default.scheme);
+    try testing.expectEqualStrings("archive.example.com", https_default.host);
+    try testing.expectEqual(@as(u16, 443), https_default.port);
+
+    const https_custom = try parseEndpointUrl("https://archive.example.com:8443/v1/prefix");
+    try testing.expectEqual(EndpointScheme.https, https_custom.scheme);
+    try testing.expectEqualStrings("archive.example.com", https_custom.host);
+    try testing.expectEqual(@as(u16, 8443), https_custom.port);
+
+    const http_default = try parseEndpointUrl("http://archive.local");
+    try testing.expectEqual(EndpointScheme.http, http_default.scheme);
+    try testing.expectEqualStrings("archive.local", http_default.host);
+    try testing.expectEqual(@as(u16, 80), http_default.port);
+
+    const ipv6_https = try parseEndpointUrl("https://[::1]/bucket");
+    try testing.expectEqual(EndpointScheme.https, ipv6_https.scheme);
+    try testing.expectEqualStrings("::1", ipv6_https.host);
+    try testing.expectEqual(@as(u16, 443), ipv6_https.port);
+
+    try testing.expectError(error.InvalidEndpoint, parseEndpointUrl("ftp://archive.example.com"));
+    try testing.expectError(error.InvalidEndpoint, parseEndpointUrl("file:///etc/passwd"));
+    try testing.expectError(error.InvalidEndpoint, parseEndpointUrl("https://"));
+    try testing.expectError(error.InvalidEndpoint, parseEndpointUrl("https://archive.example.com:0"));
+    try testing.expectError(error.InvalidEndpoint, parseEndpointUrl("http://bad\r\nhost:80"));
+    try testing.expectError(error.InvalidEndpoint, parseEndpointUrl("https://user:pass@archive.example.com"));
+}
+
+test "Finding #9: https:// endpoint fails TLS against plaintext TCP peer and never transmits plaintext HTTP" {
+    const testing = std.testing;
+    const addr = try parseListenAddress("127.0.0.1:0");
+    var listener = try addr.listen(testing.io, .{ .reuse_address = true, .kernel_backlog = 8 });
+    defer listener.deinit(testing.io);
+    const port = listener.socket.address.getPort();
+
+    const PeerResult = struct {
+        saw_connection: bool = false,
+        first_byte: u8 = 0,
+        saw_plaintext_http_or_secret: bool = false,
+    };
+    var result = PeerResult{};
+
+    const server_thread = try std.Thread.spawn(.{}, struct {
+        fn run(io: std.Io, srv: *std.Io.net.Server, res: *PeerResult) void {
+            const stream = srv.accept(io) catch return;
+            defer stream.close(io);
+            res.saw_connection = true;
+
+            var buf: [512]u8 = undefined;
+            var iov = [_][]u8{&buf};
+            const n = stream.read(io, &iov) catch return;
+            if (n > 0) {
+                res.first_byte = buf[0];
+                const wire = buf[0..n];
+                if (std.mem.find(u8, wire, "PUT ") != null or
+                    std.mem.find(u8, wire, "GET ") != null or
+                    std.mem.find(u8, wire, "HTTP/1.1") != null or
+                    std.mem.find(u8, wire, "TOP-SECRET-DB-BYTES") != null)
+                {
+                    res.saw_plaintext_http_or_secret = true;
+                }
+            }
+            // Reply with plaintext HTTP instead of TLS ServerHello.
+            var wbuf: [256]u8 = undefined;
+            var w = stream.writer(io, &wbuf);
+            w.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npwn!") catch {};
+            w.interface.flush() catch {};
+        }
+    }.run, .{ testing.io, &listener, &result });
+
+    const endpoint = try std.fmt.allocPrint(testing.allocator, "https://127.0.0.1:{d}", .{port});
+    defer testing.allocator.free(endpoint);
+
+    var client = try ObjectStoreClient.initHttp(testing.allocator, testing.io, endpoint, "zdb-backups");
+    defer client.deinit();
+
+    const put_res = client.putObject("secret/sst_00000001.sst", "TOP-SECRET-DB-BYTES");
+    server_thread.join();
+
+    try testing.expectError(error.TlsFailed, put_res);
+    try testing.expect(result.saw_connection);
+    // Byte 0x16 is a TLS Handshake record (ClientHello), never plaintext HTTP ASCII.
+    try testing.expectEqual(@as(u8, 0x16), result.first_byte);
+    try testing.expect(!result.saw_plaintext_http_or_secret);
+}
+
+test "Finding #9: ObjectStoreClient sends configured Authorization bearer header" {
+    const testing = std.testing;
+    const addr = try parseListenAddress("127.0.0.1:0");
+    var listener = try addr.listen(testing.io, .{ .reuse_address = true, .kernel_backlog = 8 });
+    defer listener.deinit(testing.io);
+    const port = listener.socket.address.getPort();
+
+    var saw_expected_auth = false;
+    const server_thread = try std.Thread.spawn(.{}, struct {
+        fn run(io: std.Io, srv: *std.Io.net.Server, ok: *bool) void {
+            const stream = srv.accept(io) catch return;
+            defer stream.close(io);
+            var buf: [2048]u8 = undefined;
+            var total: usize = 0;
+            while (total < buf.len) {
+                var iov = [_][]u8{buf[total..]};
+                const n = stream.read(io, &iov) catch break;
+                if (n == 0) break;
+                total += n;
+                if (std.mem.find(u8, buf[0..total], "\r\n\r\n") != null) break;
+            }
+            const req_bytes = buf[0..total];
+            if (std.mem.find(u8, req_bytes, "authorization: Bearer archive-tok-123\r\n") != null or
+                std.mem.find(u8, req_bytes, "Authorization: Bearer archive-tok-123\r\n") != null)
+            {
+                ok.* = true;
+            }
+            writeHttpResp(stream, io, 200, "application/octet-stream", "ok", null, false) catch {};
+        }
+    }.run, .{ testing.io, &listener, &saw_expected_auth });
+
+    const endpoint = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}", .{port});
+    defer testing.allocator.free(endpoint);
+
+    var client = try ObjectStoreClient.initHttpWithConfig(testing.allocator, testing.io, endpoint, "bkt", .{
+        .bearer_token = "archive-tok-123",
+    });
+    defer client.deinit();
+
+    const body = try client.getObject(testing.allocator, "k.bin");
+    defer testing.allocator.free(body);
+    server_thread.join();
+
+    try testing.expect(saw_expected_auth);
+    try testing.expectEqualStrings("ok", body);
+    try testing.expectError(error.InvalidEndpoint, client.setBearerToken("bad\r\ninjected"));
+}
+
+test "Finding #15: oversized Content-Length, endless chunked response, oversized headers, and stalled peer are rejected" {
+    const testing = std.testing;
+
+    // 1. Declared Content-Length exceeding cap is rejected BEFORE allocation.
+    {
+        const addr = try parseListenAddress("127.0.0.1:0");
+        var listener = try addr.listen(testing.io, .{ .reuse_address = true, .kernel_backlog = 8 });
+        defer listener.deinit(testing.io);
+        const port = listener.socket.address.getPort();
+
+        const t = try std.Thread.spawn(.{}, struct {
+            fn run(io: std.Io, srv: *std.Io.net.Server) void {
+                const stream = srv.accept(io) catch return;
+                defer stream.close(io);
+                var req_buf: [1024]u8 = undefined;
+                var iov = [_][]u8{&req_buf};
+                _ = stream.read(io, &iov) catch {};
+                var wbuf: [256]u8 = undefined;
+                var w = stream.writer(io, &wbuf);
+                w.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 1073741824\r\nConnection: close\r\n\r\n") catch {};
+                w.interface.flush() catch {};
+            }
+        }.run, .{ testing.io, &listener });
+
+        const endpoint = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}", .{port});
+        defer testing.allocator.free(endpoint);
+        var client = try ObjectStoreClient.initHttpWithConfig(testing.allocator, testing.io, endpoint, "bkt", .{
+            .max_body_bytes = 1024,
+            .io_timeout_ms = 2000,
+        });
+        defer client.deinit();
+
+        const res = client.getObject(testing.allocator, "huge.bin");
+        t.join();
+        try testing.expectError(error.ResponseTooLarge, res);
+    }
+
+    // 2. Endless chunked response is terminated at cap without OOM.
+    {
+        const addr = try parseListenAddress("127.0.0.1:0");
+        var listener = try addr.listen(testing.io, .{ .reuse_address = true, .kernel_backlog = 8 });
+        defer listener.deinit(testing.io);
+        const port = listener.socket.address.getPort();
+
+        const t = try std.Thread.spawn(.{}, struct {
+            fn run(io: std.Io, srv: *std.Io.net.Server) void {
+                const stream = srv.accept(io) catch return;
+                defer stream.close(io);
+                var req_buf: [1024]u8 = undefined;
+                var iov = [_][]u8{&req_buf};
+                _ = stream.read(io, &iov) catch {};
+                var wbuf: [1024]u8 = undefined;
+                var w = stream.writer(io, &wbuf);
+                w.interface.writeAll("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n") catch return;
+                const payload: [512]u8 = @splat('A');
+                for (0..100) |_| {
+                    w.interface.writeAll("200\r\n") catch break;
+                    w.interface.writeAll(&payload) catch break;
+                    w.interface.writeAll("\r\n") catch break;
+                    w.interface.flush() catch break;
+                }
+            }
+        }.run, .{ testing.io, &listener });
+
+        const endpoint = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}", .{port});
+        defer testing.allocator.free(endpoint);
+        var client = try ObjectStoreClient.initHttpWithConfig(testing.allocator, testing.io, endpoint, "bkt", .{
+            .max_body_bytes = 2048,
+            .io_timeout_ms = 2000,
+        });
+        defer client.deinit();
+
+        const res = client.getObject(testing.allocator, "endless.bin");
+        t.join();
+        try testing.expectError(error.ResponseTooLarge, res);
+    }
+
+    // 3. Oversized HTTP response headers rejected at max_header_bytes.
+    {
+        const addr = try parseListenAddress("127.0.0.1:0");
+        var listener = try addr.listen(testing.io, .{ .reuse_address = true, .kernel_backlog = 8 });
+        defer listener.deinit(testing.io);
+        const port = listener.socket.address.getPort();
+
+        const t = try std.Thread.spawn(.{}, struct {
+            fn run(io: std.Io, srv: *std.Io.net.Server) void {
+                const stream = srv.accept(io) catch return;
+                defer stream.close(io);
+                var req_buf: [1024]u8 = undefined;
+                var iov = [_][]u8{&req_buf};
+                _ = stream.read(io, &iov) catch {};
+                var wbuf: [1024]u8 = undefined;
+                var w = stream.writer(io, &wbuf);
+                w.interface.writeAll("HTTP/1.1 200 OK\r\n") catch return;
+                const pad: [128]u8 = @splat('X');
+                for (0..16) |_| {
+                    w.interface.writeAll("X-Pad: ") catch break;
+                    w.interface.writeAll(&pad) catch break;
+                    w.interface.writeAll("\r\n") catch break;
+                }
+                w.interface.writeAll("\r\n") catch {};
+                w.interface.flush() catch {};
+            }
+        }.run, .{ testing.io, &listener });
+
+        const endpoint = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}", .{port});
+        defer testing.allocator.free(endpoint);
+        var client = try ObjectStoreClient.initHttpWithConfig(testing.allocator, testing.io, endpoint, "bkt", .{
+            .max_header_bytes = 1024,
+            .io_timeout_ms = 2000,
+        });
+        defer client.deinit();
+
+        const res = client.getObject(testing.allocator, "big_hdr.bin");
+        t.join();
+        try testing.expectError(error.HeadersTooLarge, res);
+    }
+
+    // 4. Stalled peer hits socket read deadline cleanly without hanging.
+    {
+        const addr = try parseListenAddress("127.0.0.1:0");
+        var listener = try addr.listen(testing.io, .{ .reuse_address = true, .kernel_backlog = 8 });
+        defer listener.deinit(testing.io);
+        const port = listener.socket.address.getPort();
+
+        var release_server = std.atomic.Value(bool).init(false);
+        const t = try std.Thread.spawn(.{}, struct {
+            fn run(io: std.Io, srv: *std.Io.net.Server, done: *std.atomic.Value(bool)) void {
+                const stream = srv.accept(io) catch return;
+                defer stream.close(io);
+                while (!done.load(.acquire)) {
+                    var fds = [_]std.posix.pollfd{.{
+                        .fd = stream.socket.handle,
+                        .events = std.posix.POLL.IN,
+                        .revents = 0,
+                    }};
+                    _ = std.posix.poll(&fds, 20) catch break;
+                }
+            }
+        }.run, .{ testing.io, &listener, &release_server });
+
+        const endpoint = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}", .{port});
+        defer testing.allocator.free(endpoint);
+        var client = try ObjectStoreClient.initHttpWithConfig(testing.allocator, testing.io, endpoint, "bkt", .{
+            .io_timeout_ms = 200,
+        });
+        defer client.deinit();
+
+        const res = client.getObject(testing.allocator, "stalled.bin");
+        release_server.store(true, .release);
+        t.join();
+        try testing.expect(std.meta.isError(res));
+    }
 }

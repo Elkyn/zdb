@@ -3,6 +3,9 @@ import {
   ChangeOp,
   FilterOp,
   SortDirection,
+  defineOwnField,
+  hasOwn,
+  isZdbTaggedValue,
   type ChangeEvent,
   type QueryFilter,
   type QueryOrderBy,
@@ -18,6 +21,11 @@ import {
   type IntegrityReport,
   type StorageBackend,
 } from "./idb_opfs_adapter.ts";
+import {
+  isIdentityBound,
+  normalizeIdentity,
+  type OfflineIdentityBinding,
+} from "./identity.ts";
 
 export interface BoundaryRuleDef {
   pattern: string;
@@ -201,7 +209,14 @@ export function pathHasPrefix(path: string, prefix: string): boolean {
 }
 
 export function getFieldByPath(payload: ZdbValue, fieldPath: string): ZdbValue {
-  if (payload === ABSENT || payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+  if (
+    payload === ABSENT ||
+    payload === null ||
+    typeof payload !== "object" ||
+    Array.isArray(payload) ||
+    payload instanceof Uint8Array ||
+    isZdbTaggedValue(payload)
+  ) {
     return ABSENT;
   }
   if (fieldPath === "") return payload;
@@ -214,12 +229,12 @@ export function getFieldByPath(payload: ZdbValue, fieldPath: string): ZdbValue {
       typeof cur !== "object" ||
       Array.isArray(cur) ||
       cur instanceof Uint8Array ||
-      "__zdbType" in cur
+      isZdbTaggedValue(cur)
     ) {
       return ABSENT;
     }
     const obj = cur as Record<string, ZdbValue>;
-    if (!(seg in obj)) return ABSENT;
+    if (!hasOwn(obj, seg)) return ABSENT;
     cur = obj[seg];
     if (cur === ABSENT || cur === undefined) return ABSENT;
   }
@@ -310,15 +325,15 @@ export function projectPayload(payload: ZdbValue, fields: string[]): ZdbValue {
     typeof payload !== "object" ||
     Array.isArray(payload) ||
     payload instanceof Uint8Array ||
-    "__zdbType" in payload
+    isZdbTaggedValue(payload)
   ) {
     return payload;
   }
   const obj = payload as Record<string, ZdbValue>;
   const out: Record<string, ZdbValue> = {};
   for (const f of fields) {
-    if (f in obj && obj[f] !== ABSENT && obj[f] !== undefined) {
-      out[f] = obj[f];
+    if (hasOwn(obj, f) && obj[f] !== ABSENT && obj[f] !== undefined) {
+      defineOwnField(out, f, obj[f]);
     }
   }
   return out;
@@ -382,7 +397,7 @@ export function cloneValue(val: ZdbValue): ZdbValue {
   if (val instanceof Uint8Array) {
     return val.slice();
   }
-  if ("__zdbType" in val) {
+  if (isZdbTaggedValue(val)) {
     return { ...val };
   }
   if (Array.isArray(val)) {
@@ -391,7 +406,7 @@ export function cloneValue(val: ZdbValue): ZdbValue {
   const out: Record<string, ZdbValue> = {};
   for (const [k, v] of Object.entries(val)) {
     if (v === ABSENT || v === undefined) continue;
-    out[k] = cloneValue(v);
+    defineOwnField(out, k, cloneValue(v));
   }
   return out;
 }
@@ -424,9 +439,11 @@ export interface CacheMetaState {
   databaseEpoch: bigint;
   securityVersion: bigint;
   partitionRevisions: Record<string, bigint>;
+  identity?: OfflineIdentityBinding | null;
 }
 
 const META_STATE_KEY = "cache_meta_v1";
+const IDENTITY_META_KEY = "identity_binding_v1";
 
 export function canonicalQueryKey(req: QueryRequest): string {
   const keyObj = {
@@ -454,10 +471,26 @@ export class NormalizedRecordCache {
   private readonly partitionRevisions = new Map<string, bigint>();
   private databaseEpoch = 0n;
   private securityVersion = 0n;
+  private persistedIdentity: OfflineIdentityBinding | null = null;
 
   constructor(storage: StorageBackend, boundaries = BoundaryRegistryTs.createDefault()) {
     this.storage = storage;
     this.boundaries = boundaries;
+  }
+
+  getIdentityBinding(): OfflineIdentityBinding | null {
+    return this.persistedIdentity ? { ...this.persistedIdentity } : null;
+  }
+
+  async setIdentityBinding(identity: OfflineIdentityBinding | null): Promise<void> {
+    const normalized = identity && isIdentityBound(identity) ? normalizeIdentity(identity) : null;
+    this.persistedIdentity = normalized;
+    if (normalized) {
+      await this.storage.set("meta", IDENTITY_META_KEY, encodeJsonBytes(normalized));
+    } else {
+      await this.storage.delete("meta", IDENTITY_META_KEY);
+    }
+    await this.persistMeta();
   }
 
   getDatabaseEpoch(): bigint {
@@ -487,6 +520,21 @@ export class NormalizedRecordCache {
     this.partitionRevisions.clear();
     this.databaseEpoch = 0n;
     this.securityVersion = 0n;
+    this.persistedIdentity = null;
+
+    // Load dedicated identity binding key even if cache was evicted/reset
+    try {
+      const idRaw = await this.storage.get("meta", IDENTITY_META_KEY);
+      if (idRaw) {
+        const parsedId = decodeJsonBytes<OfflineIdentityBinding>(idRaw);
+        if (parsedId && typeof parsedId === "object") {
+          const norm = normalizeIdentity(parsedId);
+          this.persistedIdentity = isIdentityBound(norm) ? norm : null;
+        }
+      }
+    } catch {
+      // Ignore corrupt dedicated identity record; fallback to cache_meta_v1 below
+    }
 
     if (!report.intact) {
       await this.persistMeta();
@@ -509,6 +557,10 @@ export class NormalizedRecordCache {
         }
         this.databaseEpoch = meta.databaseEpoch;
         this.securityVersion = meta.securityVersion;
+        if (!this.persistedIdentity && meta.identity && typeof meta.identity === "object") {
+          const norm = normalizeIdentity(meta.identity);
+          this.persistedIdentity = isIdentityBound(norm) ? norm : null;
+        }
         for (const [pid, rev] of Object.entries(meta.partitionRevisions)) {
           this.partitionRevisions.set(pid, typeof rev === "bigint" ? rev : BigInt(rev));
         }
@@ -558,12 +610,13 @@ export class NormalizedRecordCache {
   private async persistMeta(): Promise<void> {
     const partObj: Record<string, bigint> = {};
     for (const [pid, rev] of this.partitionRevisions.entries()) {
-      partObj[pid] = rev;
+      defineOwnField(partObj, pid, rev);
     }
     const state: CacheMetaState = {
       databaseEpoch: this.databaseEpoch,
       securityVersion: this.securityVersion,
       partitionRevisions: partObj,
+      identity: this.persistedIdentity,
     };
     await this.storage.set("meta", META_STATE_KEY, encodeJsonBytes(state));
   }
@@ -823,6 +876,17 @@ export class NormalizedRecordCache {
     await this.storage.clearNamespace("records");
     await this.storage.clearNamespace("queryCoverage");
     await this.persistMeta();
+  }
+
+  async resetForIdentityChange(newIdentity: OfflineIdentityBinding | null): Promise<void> {
+    this.records.clear();
+    this.coverage.clear();
+    this.partitionRevisions.clear();
+    this.databaseEpoch = 0n;
+    this.securityVersion = 0n;
+    await this.storage.clearNamespace("records");
+    await this.storage.clearNamespace("queryCoverage");
+    await this.setIdentityBinding(newIdentity);
   }
 
   async evictAndReset(): Promise<void> {

@@ -13,6 +13,9 @@ import {
   encodeJsonBytes,
   type StorageBackend,
 } from "./idb_opfs_adapter.ts";
+import type { OfflineIdentityBinding, QuarantinedOutboxBatch } from "./identity.ts";
+
+const QUARANTINE_META_KEY = "quarantined_outbox_v1";
 
 export type OutboxStatus = "pending" | "inflight" | "acked" | "rejected";
 
@@ -243,6 +246,47 @@ export class PersistentOutbox {
   async clearAll(): Promise<void> {
     this.entriesMap.clear();
     await this.storage.clearNamespace("outbox");
+  }
+
+  /**
+   * Moves all pending/rejected outbox entries out of the active outbox into
+   * quarantined metadata and clears the active outbox so prior-user mutations
+   * can never be replayed under a different identity.
+   */
+  async quarantineAll(
+    previousIdentity: OfflineIdentityBinding | null,
+    newIdentity: OfflineIdentityBinding | null,
+  ): Promise<OutboxEntry[]> {
+    const existingEntries = Array.from(this.entriesMap.values())
+      .map((e) => this.cloneEntry(e))
+      .sort((a, b) => a.seq - b.seq);
+
+    if (existingEntries.length > 0) {
+      const priorBatches = await this.getQuarantinedBatches();
+      priorBatches.push({
+        previousIdentity: previousIdentity ? { ...previousIdentity } : null,
+        newIdentity: newIdentity ? { ...newIdentity } : null,
+        quarantinedAtMs: Date.now(),
+        entries: existingEntries,
+      });
+      await this.storage.set("meta", QUARANTINE_META_KEY, encodeJsonBytes(priorBatches));
+    }
+
+    this.entriesMap.clear();
+    this.nextSeq = 1;
+    await this.storage.clearNamespace("outbox");
+    return existingEntries;
+  }
+
+  async getQuarantinedBatches(): Promise<QuarantinedOutboxBatch[]> {
+    const raw = await this.storage.get("meta", QUARANTINE_META_KEY);
+    if (!raw) return [];
+    try {
+      const parsed = decodeJsonBytes<QuarantinedOutboxBatch[]>(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
   }
 
   async drain(callbacks: OutboxDrainCallbacks): Promise<OutboxDrainReport> {

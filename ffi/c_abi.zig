@@ -815,32 +815,39 @@ pub const ZdbHandle = struct {
         defer ChangeJournal.freeEvents(abi_alloc, events);
 
         var filtered: std.ArrayList(ChangeEvent) = .empty;
-        defer filtered.deinit(abi_alloc);
+        defer {
+            for (filtered.items) |fev| fev.deinit(abi_alloc);
+            filtered.deinit(abi_alloc);
+        }
 
+        const now_sec: i64 = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
         for (events) |ev| {
-            var out_ev = ev;
             if (auth_opt) |ctx| {
-                const doc_opt: ?Value = switch (ev.op) {
-                    .delete => if (ev.before_indexed_fields == .object) ev.before_indexed_fields else null,
-                    .insert, .update => if (ev.after_or_delta == .object) ev.after_or_delta else null,
-                };
-                const res = security.filterOutboundEvent(
+                const exp_val = if (ctx.claims == .object) ctx.claims.getField("exp") else Value.absent;
+                const exp_opt: ?i64 = if (exp_val == .int64) exp_val.int64 else null;
+                const sanitized = (security.sanitizeOutboundChangeEvent(
+                    abi_alloc,
                     &self.rls,
-                    ev.record_path,
-                    doc_opt,
+                    .list,
+                    ev,
                     ctx,
                     ctx.security_version,
                     cur_sec_ver,
                     self.membership_store.lookup(),
-                );
-                if (res != .allow) continue;
-                if (ev.op == .update and ev.before_indexed_fields == .object) {
-                    if (!self.rls.canGet(ev.record_path, ctx, ev.before_indexed_fields, self.membership_store.lookup())) {
-                        out_ev.before_indexed_fields = .absent;
-                    }
-                }
+                    exp_opt,
+                    now_sec,
+                ) catch return .{ .status = .internal_error, .frame = null }) orelse continue;
+                filtered.append(abi_alloc, sanitized) catch {
+                    sanitized.deinit(abi_alloc);
+                    return .{ .status = .internal_error, .frame = null };
+                };
+            } else {
+                const cloned = ev.clone(abi_alloc) catch return .{ .status = .internal_error, .frame = null };
+                filtered.append(abi_alloc, cloned) catch {
+                    cloned.deinit(abi_alloc);
+                    return .{ .status = .internal_error, .frame = null };
+                };
             }
-            filtered.append(abi_alloc, out_ev) catch return .{ .status = .internal_error, .frame = null };
         }
 
         var out: std.ArrayList(u8) = .empty;

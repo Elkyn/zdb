@@ -3,9 +3,11 @@ package dev.zdb
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.Base64
 
 sealed class BoundarySegment {
     data class Literal(val value: String) : BoundarySegment()
@@ -174,21 +176,197 @@ data class PendingMutation(
 
 data class RejectedMutation(val mutation: PendingMutation, val error: ZdbException)
 
+data class OfflineIdentityBinding(
+    val endpoint: String = "",
+    val database: String = "",
+    val issuer: String = "",
+    val audience: String = "",
+    val tenantId: String = "",
+    val subject: String = ""
+) {
+    fun normalized(): OfflineIdentityBinding = OfflineIdentityBinding(
+        endpoint = normalizeEndpoint(endpoint),
+        database = database.trim(),
+        issuer = issuer.trim(),
+        audience = audience.trim(),
+        tenantId = tenantId.trim(),
+        subject = subject.trim()
+    )
+
+    val isBound: Boolean
+        get() = endpoint.isNotEmpty() ||
+            database.isNotEmpty() ||
+            issuer.isNotEmpty() ||
+            audience.isNotEmpty() ||
+            tenantId.isNotEmpty() ||
+            subject.isNotEmpty()
+
+    fun conflictsWith(candidate: OfflineIdentityBinding): Boolean {
+        val p = normalized()
+        val c = candidate.normalized()
+        if (c.endpoint.isNotEmpty() && c.endpoint != p.endpoint) return true
+        if (c.database.isNotEmpty() && c.database != p.database) return true
+        if (c.issuer.isNotEmpty() && c.issuer != p.issuer) return true
+        if (c.audience.isNotEmpty() && c.audience != p.audience) return true
+        if (c.tenantId.isNotEmpty() && c.tenantId != p.tenantId) return true
+        if (c.subject.isNotEmpty() && c.subject != p.subject) return true
+        return false
+    }
+
+    companion object {
+        fun normalizeEndpoint(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return ""
+            return try {
+                val uri = URI(trimmed)
+                val scheme = uri.scheme?.lowercase()
+                val host = uri.host?.lowercase()
+                if (scheme != null && host != null) {
+                    val portPart = if (uri.port != -1) ":${uri.port}" else ""
+                    val pathPart = (uri.rawPath ?: "").trimEnd('/')
+                    "$scheme://$host$portPart$pathPart"
+                } else {
+                    trimmed.trimEnd('/')
+                }
+            } catch (_: Throwable) {
+                trimmed.trimEnd('/')
+            }
+        }
+
+        private fun extractJsonStringClaim(json: String, key: String): String {
+            val regex = Regex(""""${Regex.escape(key)}"\s*:\s*"((?:[^"\\]|\\.)*)"""")
+            val match = regex.find(json) ?: return ""
+            return unescapeJsonString(match.groupValues[1]).trim()
+        }
+
+        private fun extractJsonAudienceClaim(json: String): String {
+            val single = extractJsonStringClaim(json, "aud")
+            if (single.isNotEmpty()) return single
+            val arrRegex = Regex(""""aud"\s*:\s*\[([^\]]*)\]""")
+            val match = arrRegex.find(json) ?: return ""
+            val itemRegex = Regex(""""((?:[^"\\]|\\.)*)"""")
+            return itemRegex.findAll(match.groupValues[1])
+                .map { unescapeJsonString(it.groupValues[1]).trim() }
+                .filter { it.isNotEmpty() }
+                .sorted()
+                .joinToString(",")
+        }
+
+        private fun unescapeJsonString(raw: String): String {
+            if (!raw.contains('\\')) return raw
+            val sb = StringBuilder(raw.length)
+            var i = 0
+            while (i < raw.length) {
+                val c = raw[i]
+                if (c == '\\' && i + 1 < raw.length) {
+                    when (val n = raw[i + 1]) {
+                        '"', '\\', '/' -> { sb.append(n); i += 2 }
+                        'b' -> { sb.append('\b'); i += 2 }
+                        'f' -> { sb.append('\u000C'); i += 2 }
+                        'n' -> { sb.append('\n'); i += 2 }
+                        'r' -> { sb.append('\r'); i += 2 }
+                        't' -> { sb.append('\t'); i += 2 }
+                        'u' -> {
+                            if (i + 5 < raw.length) {
+                                val code = raw.substring(i + 2, i + 6).toIntOrNull(16)
+                                if (code != null) {
+                                    sb.append(code.toChar())
+                                    i += 6
+                                } else {
+                                    sb.append(c); i++
+                                }
+                            } else {
+                                sb.append(c); i++
+                            }
+                        }
+                        else -> { sb.append(n); i += 2 }
+                    }
+                } else {
+                    sb.append(c)
+                    i++
+                }
+            }
+            return sb.toString()
+        }
+
+        fun decodeJwtClaims(token: String?): OfflineIdentityBinding {
+            val trimmed = token?.trim() ?: return OfflineIdentityBinding()
+            val parts = trimmed.split('.')
+            if (parts.size != 3) return OfflineIdentityBinding()
+            val json = try {
+                val bytes = Base64.getUrlDecoder().decode(parts[1])
+                String(bytes, StandardCharsets.UTF_8)
+            } catch (_: Throwable) {
+                return OfflineIdentityBinding()
+            }
+            val iss = extractJsonStringClaim(json, "iss")
+            val aud = extractJsonAudienceClaim(json)
+            val tenant = listOf("tenant_id", "tenant", "org_id", "tid")
+                .firstNotNullOfOrNull { k -> extractJsonStringClaim(json, k).takeIf { it.isNotEmpty() } }
+                ?: ""
+            val sub = extractJsonStringClaim(json, "sub")
+            return OfflineIdentityBinding(
+                issuer = iss,
+                audience = aud,
+                tenantId = tenant,
+                subject = sub
+            )
+        }
+
+        fun derive(
+            endpoint: String = "",
+            database: String = "",
+            base: OfflineIdentityBinding? = null,
+            token: String? = null,
+            authResp: AuthResp? = null
+        ): OfflineIdentityBinding {
+            val claims = decodeJwtClaims(token)
+            val ep = endpoint.ifEmpty { base?.endpoint ?: "" }
+            val db = database.ifEmpty { base?.database ?: "" }
+            val iss = base?.issuer?.takeIf { it.isNotEmpty() } ?: claims.issuer
+            val aud = base?.audience?.takeIf { it.isNotEmpty() } ?: claims.audience
+            val tid = base?.tenantId?.takeIf { it.isNotEmpty() } ?: claims.tenantId
+            val authSub = if (authResp != null && authResp.authenticated) authResp.subject.trim() else ""
+            val sub = authSub.ifEmpty { base?.subject?.takeIf { it.isNotEmpty() } ?: claims.subject }
+            return OfflineIdentityBinding(
+                endpoint = ep,
+                database = db,
+                issuer = iss,
+                audience = aud,
+                tenantId = tid,
+                subject = sub
+            ).normalized()
+        }
+    }
+}
+
+data class QuarantinedOutboxBatch(
+    val previousIdentity: OfflineIdentityBinding?,
+    val newIdentity: OfflineIdentityBinding?,
+    val quarantinedAtMs: Long = System.currentTimeMillis(),
+    val entries: List<PendingMutation>
+)
+
 data class OfflineSyncMetadata(
     var databaseEpoch: Long = 0L,
     var securityVersion: Long = 0L,
-    val partitionRevisions: MutableMap<String, Long> = LinkedHashMap()
+    val partitionRevisions: MutableMap<String, Long> = LinkedHashMap(),
+    var identity: OfflineIdentityBinding? = null
 )
 
 class OfflineStore(
     private val storageDir: File? = null,
-    val boundaries: BoundaryRegistry = BoundaryRegistry.defaultRegistry()
+    val boundaries: BoundaryRegistry = BoundaryRegistry.defaultRegistry(),
+    expectedIdentity: OfflineIdentityBinding? = null
 ) {
     private val lock = Any()
     private val stateFile: File?
     private val records = LinkedHashMap<String, RecordEnvelope>()
     private val outbox = ArrayList<PendingMutation>()
+    private val quarantinedBatches = ArrayList<QuarantinedOutboxBatch>()
     private val meta = OfflineSyncMetadata()
+    private var identityLocked: Boolean = false
+    private var hadPersistedDataOnInit: Boolean = false
 
     init {
         if (storageDir != null) {
@@ -197,10 +375,179 @@ class OfflineStore(
             stateFile = f
             if (f.exists() && f.length() > 0) {
                 loadLocked(f)
+                hadPersistedDataOnInit = records.isNotEmpty() || outbox.isNotEmpty()
             }
         } else {
             stateFile = null
         }
+
+        val persisted = meta.identity?.normalized()?.takeIf { it.isBound }
+        val expected = expectedIdentity?.normalized()?.takeIf { it.isBound }
+        if (persisted != null) {
+            if (expected != null) {
+                if (persisted == expected) {
+                    identityLocked = false
+                } else if (persisted.conflictsWith(expected)) {
+                    isolateForIdentityMismatchLocked(persisted, expected)
+                } else {
+                    identityLocked = true
+                }
+            } else {
+                identityLocked = true
+            }
+        } else if (expected != null) {
+            if (hadPersistedDataOnInit) {
+                isolateForIdentityMismatchLocked(null, expected)
+            } else {
+                meta.identity = expected
+                identityLocked = false
+                saveLocked()
+            }
+        }
+    }
+
+    val isIdentityLocked: Boolean
+        get() = synchronized(lock) { identityLocked }
+
+    fun boundIdentity(): OfflineIdentityBinding? = synchronized(lock) { meta.identity }
+
+    fun quarantinedOutbox(): List<QuarantinedOutboxBatch> = synchronized(lock) { quarantinedBatches.toList() }
+
+    private fun isolateForIdentityMismatchLocked(
+        previous: OfflineIdentityBinding?,
+        next: OfflineIdentityBinding?
+    ) {
+        if (outbox.isNotEmpty()) {
+            quarantinedBatches.add(
+                QuarantinedOutboxBatch(
+                    previousIdentity = previous,
+                    newIdentity = next,
+                    entries = outbox.toList()
+                )
+            )
+            outbox.clear()
+        }
+        records.clear()
+        meta.partitionRevisions.clear()
+        meta.databaseEpoch = 0L
+        meta.securityVersion = 0L
+        meta.identity = next?.normalized()?.takeIf { it.isBound }
+        identityLocked = false
+        hadPersistedDataOnInit = false
+        saveLocked()
+    }
+
+    fun reconcileAuthenticatedIdentity(
+        authResp: AuthResp,
+        endpoint: String = "",
+        database: String = "",
+        baseIdentity: OfflineIdentityBinding? = null,
+        token: String? = null
+    ): Boolean = synchronized(lock) {
+        val persisted = meta.identity?.normalized()?.takeIf { it.isBound }
+        if (!authResp.authenticated) {
+            if (persisted != null) {
+                identityLocked = true
+            }
+            throw ZdbException(ZdbStatus.PERMISSION_DENIED, "Authentication failed; refusing access to offline store")
+        }
+
+        val derived = OfflineIdentityBinding.derive(
+            endpoint = endpoint,
+            database = database,
+            base = baseIdentity,
+            token = token,
+            authResp = authResp
+        )
+
+        if (persisted == null) {
+            if (hadPersistedDataOnInit) {
+                isolateForIdentityMismatchLocked(null, derived.takeIf { it.isBound })
+                return@synchronized true
+            }
+            meta.identity = derived.takeIf { it.isBound }
+            identityLocked = false
+            saveLocked()
+            return@synchronized false
+        }
+
+        if (persisted == derived) {
+            identityLocked = false
+            return@synchronized false
+        }
+
+        if (!hadPersistedDataOnInit && !persisted.conflictsWith(derived)) {
+            meta.identity = derived.takeIf { it.isBound }
+            identityLocked = false
+            saveLocked()
+            return@synchronized false
+        }
+
+        isolateForIdentityMismatchLocked(persisted, derived.takeIf { it.isBound })
+        true
+    }
+
+    private fun writeIdentity(dos: DataOutputStream, id: OfflineIdentityBinding?) {
+        if (id != null && id.isBound) {
+            val n = id.normalized()
+            dos.writeBoolean(true)
+            writeUtf8(dos, n.endpoint)
+            writeUtf8(dos, n.database)
+            writeUtf8(dos, n.issuer)
+            writeUtf8(dos, n.audience)
+            writeUtf8(dos, n.tenantId)
+            writeUtf8(dos, n.subject)
+        } else {
+            dos.writeBoolean(false)
+        }
+    }
+
+    private fun readIdentity(dis: DataInputStream): OfflineIdentityBinding? {
+        if (!dis.readBoolean()) return null
+        val ep = readUtf8(dis)
+        val db = readUtf8(dis)
+        val iss = readUtf8(dis)
+        val aud = readUtf8(dis)
+        val tid = readUtf8(dis)
+        val sub = readUtf8(dis)
+        return OfflineIdentityBinding(ep, db, iss, aud, tid, sub).normalized().takeIf { it.isBound }
+    }
+
+    private fun writePendingMutation(dos: DataOutputStream, m: PendingMutation) {
+        writeUtf8(dos, m.clientId)
+        writeUtf8(dos, m.mutationId)
+        dos.writeLong(m.baseRevision)
+        dos.writeBoolean(m.recordGeneration != null)
+        if (m.recordGeneration != null) dos.writeLong(m.recordGeneration)
+        dos.writeByte(m.op.code)
+        writeUtf8(dos, m.path)
+        val enc = WireCodec.encodeValue(m.payload, preserveObjectAbsent = m.op == MutationOp.PATCH)
+        dos.writeInt(enc.size)
+        dos.write(enc)
+        dos.writeLong(m.casExpectedRevision)
+        dos.writeLong(m.casExpectedGeneration)
+        dos.writeLong(m.createdAtMs)
+    }
+
+    private fun readPendingMutation(dis: DataInputStream): PendingMutation {
+        val cid = readUtf8(dis)
+        val mid = readUtf8(dis)
+        val baseRev = dis.readLong()
+        val hasGen = dis.readBoolean()
+        val recGen = if (hasGen) dis.readLong() else null
+        val op = MutationOp.fromCode(dis.readUnsignedByte())
+        val path = readUtf8(dis)
+        val len = dis.readInt()
+        if (len < 0 || len > WireConstants.MAX_FRAME_BYTES) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid persisted mutation payload size: $len")
+        }
+        val enc = ByteArray(len)
+        dis.readFully(enc)
+        val payload = WireCodec.decodeValue(enc)
+        val casRev = dis.readLong()
+        val casGen = dis.readLong()
+        val created = dis.readLong()
+        return PendingMutation(cid, mid, baseRev, recGen, op, path, payload, casRev, casGen, created)
     }
 
     private fun saveLocked() {
@@ -208,7 +555,7 @@ class OfflineStore(
         val tmp = File(f.parentFile, f.name + ".tmp")
         DataOutputStream(tmp.outputStream().buffered()).use { dos ->
             dos.writeInt(0x5A444F46) // "ZDOF"
-            dos.writeInt(1) // version
+            dos.writeInt(2) // version 2 (adds identity binding + quarantined outbox)
             dos.writeLong(meta.databaseEpoch)
             dos.writeLong(meta.securityVersion)
             dos.writeInt(meta.partitionRevisions.size)
@@ -229,19 +576,18 @@ class OfflineStore(
             }
             dos.writeInt(outbox.size)
             for (m in outbox) {
-                writeUtf8(dos, m.clientId)
-                writeUtf8(dos, m.mutationId)
-                dos.writeLong(m.baseRevision)
-                dos.writeBoolean(m.recordGeneration != null)
-                if (m.recordGeneration != null) dos.writeLong(m.recordGeneration)
-                dos.writeByte(m.op.code)
-                writeUtf8(dos, m.path)
-                val enc = WireCodec.encodeValue(m.payload, preserveObjectAbsent = m.op == MutationOp.PATCH)
-                dos.writeInt(enc.size)
-                dos.write(enc)
-                dos.writeLong(m.casExpectedRevision)
-                dos.writeLong(m.casExpectedGeneration)
-                dos.writeLong(m.createdAtMs)
+                writePendingMutation(dos, m)
+            }
+            writeIdentity(dos, meta.identity)
+            dos.writeInt(quarantinedBatches.size)
+            for (batch in quarantinedBatches) {
+                writeIdentity(dos, batch.previousIdentity)
+                writeIdentity(dos, batch.newIdentity)
+                dos.writeLong(batch.quarantinedAtMs)
+                dos.writeInt(batch.entries.size)
+                for (m in batch.entries) {
+                    writePendingMutation(dos, m)
+                }
             }
         }
         Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
@@ -252,17 +598,23 @@ class OfflineStore(
             val magic = dis.readInt()
             if (magic != 0x5A444F46) throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid OfflineStore magic")
             val ver = dis.readInt()
-            if (ver != 1) throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Unsupported OfflineStore version $ver")
+            if (ver != 1 && ver != 2) throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Unsupported OfflineStore version $ver")
             meta.databaseEpoch = dis.readLong()
             meta.securityVersion = dis.readLong()
             meta.partitionRevisions.clear()
             val prCount = dis.readInt()
+            if (prCount < 0 || prCount > WireConstants.MAX_DECODE_NODES) {
+                throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid partitionRevisions count: $prCount")
+            }
             for (i in 0 until prCount) {
                 val k = readUtf8(dis)
                 meta.partitionRevisions[k] = dis.readLong()
             }
             records.clear()
             val recCount = dis.readInt()
+            if (recCount < 0 || recCount > WireConstants.MAX_DECODE_NODES) {
+                throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid records count: $recCount")
+            }
             for (i in 0 until recCount) {
                 val pid = readUtf8(dis)
                 val path = readUtf8(dis)
@@ -270,28 +622,43 @@ class OfflineStore(
                 val gen = dis.readLong()
                 val deleted = dis.readBoolean()
                 val len = dis.readInt()
+                if (len < 0 || len > WireConstants.MAX_FRAME_BYTES) {
+                    throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid persisted record size: $len")
+                }
                 val enc = ByteArray(len)
                 dis.readFully(enc)
                 records[path] = RecordEnvelope(pid, path, rev, gen, deleted, WireCodec.decodeValue(enc))
             }
             outbox.clear()
             val obCount = dis.readInt()
+            if (obCount < 0 || obCount > WireConstants.MAX_DECODE_NODES) {
+                throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid outbox count: $obCount")
+            }
             for (i in 0 until obCount) {
-                val cid = readUtf8(dis)
-                val mid = readUtf8(dis)
-                val baseRev = dis.readLong()
-                val hasGen = dis.readBoolean()
-                val recGen = if (hasGen) dis.readLong() else null
-                val op = MutationOp.fromCode(dis.readUnsignedByte())
-                val path = readUtf8(dis)
-                val len = dis.readInt()
-                val enc = ByteArray(len)
-                dis.readFully(enc)
-                val payload = WireCodec.decodeValue(enc)
-                val casRev = dis.readLong()
-                val casGen = dis.readLong()
-                val created = dis.readLong()
-                outbox.add(PendingMutation(cid, mid, baseRev, recGen, op, path, payload, casRev, casGen, created))
+                outbox.add(readPendingMutation(dis))
+            }
+            meta.identity = null
+            quarantinedBatches.clear()
+            if (ver >= 2) {
+                meta.identity = readIdentity(dis)
+                val qCount = dis.readInt()
+                if (qCount < 0 || qCount > WireConstants.MAX_DECODE_NODES) {
+                    throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid quarantine count: $qCount")
+                }
+                for (i in 0 until qCount) {
+                    val prevId = readIdentity(dis)
+                    val nextId = readIdentity(dis)
+                    val ts = dis.readLong()
+                    val entryCount = dis.readInt()
+                    if (entryCount < 0 || entryCount > WireConstants.MAX_DECODE_NODES) {
+                        throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid quarantined batch size: $entryCount")
+                    }
+                    val entries = ArrayList<PendingMutation>(entryCount)
+                    for (j in 0 until entryCount) {
+                        entries.add(readPendingMutation(dis))
+                    }
+                    quarantinedBatches.add(QuarantinedOutboxBatch(prevId, nextId, ts, entries))
+                }
             }
         }
     }
@@ -300,7 +667,8 @@ class OfflineStore(
         OfflineSyncMetadata(
             databaseEpoch = meta.databaseEpoch,
             securityVersion = meta.securityVersion,
-            partitionRevisions = LinkedHashMap(meta.partitionRevisions)
+            partitionRevisions = LinkedHashMap(meta.partitionRevisions),
+            identity = meta.identity
         )
     }
 
@@ -350,22 +718,34 @@ class OfflineStore(
     }
 
     fun enqueueMutation(mutation: PendingMutation) = synchronized(lock) {
+        if (identityLocked) {
+            throw ZdbException(ZdbStatus.PERMISSION_DENIED, "Offline store identity is locked; authenticate before mutating")
+        }
         if (outbox.none { it.clientId == mutation.clientId && it.mutationId == mutation.mutationId }) {
             outbox.add(mutation)
             saveLocked()
         }
     }
 
-    fun pendingOutbox(): List<PendingMutation> = synchronized(lock) { outbox.toList() }
+    fun pendingOutbox(): List<PendingMutation> = synchronized(lock) {
+        if (identityLocked) emptyList() else outbox.toList()
+    }
 
-    fun pendingCount(): Int = synchronized(lock) { outbox.size }
+    fun pendingCount(): Int = synchronized(lock) {
+        if (identityLocked) 0 else outbox.size
+    }
 
     fun removeOutboxMutation(clientId: String, mutationId: String) = synchronized(lock) {
+        if (identityLocked) {
+            throw ZdbException(ZdbStatus.PERMISSION_DENIED, "Offline store identity is locked")
+        }
         val removed = outbox.removeAll { it.clientId == clientId && it.mutationId == mutationId }
         if (removed) saveLocked()
     }
 
-    fun hasPendingWrites(path: String): Boolean = synchronized(lock) { hasPendingWritesLocked(path) }
+    fun hasPendingWrites(path: String): Boolean = synchronized(lock) {
+        if (identityLocked) false else hasPendingWritesLocked(path)
+    }
 
     private fun hasPendingWritesLocked(path: String): Boolean {
         val targetBoundary = boundaries.resolve(path)?.boundaryPath ?: path
@@ -487,13 +867,26 @@ class OfflineStore(
         }
 
     fun cachedRecord(path: String): RecordEnvelope? = synchronized(lock) {
-        records[path]?.takeIf { !it.deleted }
+        if (identityLocked) null else records[path]?.takeIf { !it.deleted }
     }
 
-    fun cachedEnvelopeIncludingTombstone(path: String): RecordEnvelope? = synchronized(lock) { records[path] }
+    fun cachedEnvelopeIncludingTombstone(path: String): RecordEnvelope? = synchronized(lock) {
+        if (identityLocked) null else records[path]
+    }
 
     fun readWithOverlay(path: String, includeRefs: List<String> = emptyList()): ResultEnvelope<ZdbValue> =
         synchronized(lock) {
+            if (identityLocked) {
+                return@synchronized ResultEnvelope(
+                    data = ZdbValue.Absent,
+                    source = ResultSource.CACHE,
+                    complete = false,
+                    pendingWrites = false,
+                    revision = 0L,
+                    databaseEpoch = 0L,
+                    includedRefs = emptyList()
+                )
+            }
             val overlaid = buildOverlaidRecordsLocked(records)
             val resolvedEnv = resolveBoundaryEnvelopeLocked(path, overlaid)
             val valAt = resolvePathValueLocked(path, overlaid)
@@ -529,6 +922,17 @@ class OfflineStore(
         }
 
     fun queryWithOverlay(req: QueryRequest): ResultEnvelope<List<RecordEnvelope>> = synchronized(lock) {
+        if (identityLocked) {
+            return@synchronized ResultEnvelope(
+                data = emptyList(),
+                source = ResultSource.CACHE,
+                complete = false,
+                pendingWrites = false,
+                revision = 0L,
+                databaseEpoch = 0L,
+                includedRefs = emptyList()
+            )
+        }
         val overlaid = buildOverlaidRecordsLocked(records)
         val matches = filterSortLimitRecords(overlaid.values, req)
         val pending = hasPendingWritesLocked(req.path)
@@ -798,6 +1202,9 @@ class OfflineStore(
 
         private fun readUtf8(dis: DataInputStream): String {
             val len = dis.readInt()
+            if (len < 0 || len > WireConstants.MAX_FRAME_BYTES) {
+                throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid persisted UTF-8 string size: $len")
+            }
             val b = ByteArray(len)
             dis.readFully(b)
             return String(b, StandardCharsets.UTF_8)

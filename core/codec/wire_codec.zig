@@ -297,12 +297,64 @@ pub fn encodeValue(buf: *std.ArrayList(u8), allocator: Allocator, val: Value) Al
     }
 }
 
+pub const max_decode_nodes: usize = 65_536;
+pub const max_decoded_bytes: usize = 16 * 1024 * 1024;
+
+/// Shared per-frame / per-value decode resource budget preventing heap-amplification DoS
+/// (e.g., dense 1-byte null arrays expanding into massive `Value` union allocations).
+pub const DecodeBudget = struct {
+    nodes_used: usize = 0,
+    bytes_used: usize = 0,
+    max_nodes: usize = max_decode_nodes,
+    max_bytes: usize = max_decoded_bytes,
+
+    pub fn reserve(self: *DecodeBudget, add_nodes: usize, add_bytes: usize) WireError!void {
+        if (add_nodes > self.max_nodes or self.nodes_used > self.max_nodes - add_nodes) {
+            return error.InvalidEncoding;
+        }
+        if (add_bytes > self.max_bytes or self.bytes_used > self.max_bytes - add_bytes) {
+            return error.InvalidEncoding;
+        }
+        self.nodes_used += add_nodes;
+        self.bytes_used += add_bytes;
+    }
+
+    pub fn checkContainerAlloc(self: *DecodeBudget, count: u32, elem_mem_size: usize) WireError!void {
+        const c: usize = @intCast(count);
+        if (c > self.max_nodes or self.nodes_used > self.max_nodes - c) {
+            return error.InvalidEncoding;
+        }
+        const alloc_bytes = std.math.mul(usize, c, elem_mem_size) catch return error.InvalidEncoding;
+        if (alloc_bytes > self.max_bytes or self.bytes_used > self.max_bytes - alloc_bytes) {
+            return error.InvalidEncoding;
+        }
+        self.bytes_used += alloc_bytes;
+    }
+};
+
 pub fn decodeValue(input: []const u8, pos: *usize, allocator: Allocator) WireError!Value {
-    return decodeValueDepth(input, pos, allocator, 0);
+    var budget = DecodeBudget{};
+    return decodeValueWithBudget(input, pos, allocator, &budget);
 }
 
-fn decodeValueDepth(input: []const u8, pos: *usize, allocator: Allocator, depth: usize) WireError!Value {
+pub fn decodeValueWithBudget(
+    input: []const u8,
+    pos: *usize,
+    allocator: Allocator,
+    budget: *DecodeBudget,
+) WireError!Value {
+    return decodeValueDepth(input, pos, allocator, 0, budget);
+}
+
+fn decodeValueDepth(
+    input: []const u8,
+    pos: *usize,
+    allocator: Allocator,
+    depth: usize,
+    budget: *DecodeBudget,
+) WireError!Value {
     if (depth > max_value_depth) return error.InvalidEncoding;
+    try budget.reserve(1, 0);
     if (pos.* >= input.len) return error.UnexpectedEof;
     const raw_tag = input[pos.*];
     pos.* += 1;
@@ -326,14 +378,19 @@ fn decodeValueDepth(input: []const u8, pos: *usize, allocator: Allocator, depth:
         .timestamp => return .{ .timestamp = @bitCast(try readU64Le(input, pos)) },
         .string => {
             const slice = try readBytesSlice(input, pos);
+            try budget.reserve(0, slice.len);
             if (!std.unicode.utf8ValidateSlice(slice)) return error.InvalidUtf8;
             return .{ .string = try allocator.dupe(u8, slice) };
         },
         .bytes => {
-            return .{ .bytes = try readBytesDup(input, pos, allocator) };
+            const slice = try readBytesSlice(input, pos);
+            try budget.reserve(0, slice.len);
+            return .{ .bytes = try allocator.dupe(u8, slice) };
         },
         .reference => {
-            const dup = try readBytesDup(input, pos, allocator);
+            const slice = try readBytesSlice(input, pos);
+            try budget.reserve(0, slice.len);
+            const dup = try allocator.dupe(u8, slice);
             errdefer allocator.free(dup);
             const p = Path.parse(dup) catch return error.InvalidPath;
             return .{ .reference = p };
@@ -341,6 +398,7 @@ fn decodeValueDepth(input: []const u8, pos: *usize, allocator: Allocator, depth:
         .array => {
             const count = try readU32Le(input, pos);
             try checkDecodeCount(input, pos.*, count, 1);
+            try budget.checkContainerAlloc(count, @sizeOf(Value));
             const out = try allocator.alloc(Value, count);
             var init_count: usize = 0;
             errdefer {
@@ -348,7 +406,7 @@ fn decodeValueDepth(input: []const u8, pos: *usize, allocator: Allocator, depth:
                 allocator.free(out);
             }
             for (0..count) |i| {
-                out[i] = try decodeValueDepth(input, pos, allocator, depth + 1);
+                out[i] = try decodeValueDepth(input, pos, allocator, depth + 1, budget);
                 init_count += 1;
             }
             return .{ .array = out };
@@ -356,6 +414,7 @@ fn decodeValueDepth(input: []const u8, pos: *usize, allocator: Allocator, depth:
         .object => {
             const count = try readU32Le(input, pos);
             try checkDecodeCount(input, pos.*, count, 5);
+            try budget.checkContainerAlloc(count, @sizeOf(Field));
             const out = try allocator.alloc(Field, count);
             var init_count: usize = 0;
             errdefer {
@@ -367,10 +426,11 @@ fn decodeValueDepth(input: []const u8, pos: *usize, allocator: Allocator, depth:
             }
             for (0..count) |i| {
                 const kslice = try readBytesSlice(input, pos);
+                try budget.reserve(0, kslice.len);
                 if (!std.unicode.utf8ValidateSlice(kslice)) return error.InvalidUtf8;
                 const kdup = try allocator.dupe(u8, kslice);
                 errdefer allocator.free(kdup);
-                const val = try decodeValueDepth(input, pos, allocator, depth + 1);
+                const val = try decodeValueDepth(input, pos, allocator, depth + 1, budget);
                 out[i] = .{ .key = kdup, .value = val };
                 init_count += 1;
             }

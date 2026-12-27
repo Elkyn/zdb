@@ -1,3 +1,4 @@
+export * from "./identity.ts";
 export * from "./idb_opfs_adapter.ts";
 export * from "./cache.ts";
 export * from "./outbox.ts";

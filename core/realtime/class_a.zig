@@ -64,6 +64,7 @@ const Subscription = struct {
     target_path: Path,
     partition_id: []const u8,
     auth: ?AuthContext,
+    auth_exp_sec: ?i64 = null,
     sub_security_version: u64,
     query_hash: u64,
     last_revision: u64,
@@ -256,13 +257,10 @@ pub const ClassAEngine = struct {
             for (raw_events) |ev| {
                 if (!matchesTarget(target_path, kind, ev.record_path)) continue;
                 if (!sub.shouldAcceptEvent(ev.revision, ev.ordinal)) continue;
-                if (!self.passesOutboundRls(sub, ev)) {
-                    sub.markEventSeen(ev.revision, ev.ordinal);
-                    continue;
-                }
                 sub.markEventSeen(ev.revision, ev.ordinal);
+                const sanitized = try self.sanitizeEventForSub(self.allocator, sub, ev, cur_sec_ver) orelse continue;
                 if (ev.revision > latest_rev) latest_rev = ev.revision;
-                try deltas.append(self.allocator, try ev.clone(self.allocator));
+                try deltas.append(self.allocator, sanitized);
             }
             if (cur_rev > latest_rev) latest_rev = cur_rev;
 
@@ -393,13 +391,10 @@ pub const ClassAEngine = struct {
         for (replay_raw) |ev| {
             if (!matchesTarget(target_path, kind, ev.record_path)) continue;
             if (!sub.shouldAcceptEvent(ev.revision, ev.ordinal)) continue;
-            if (!self.passesOutboundRls(sub, ev)) {
-                sub.markEventSeen(ev.revision, ev.ordinal);
-                continue;
-            }
             sub.markEventSeen(ev.revision, ev.ordinal);
+            const sanitized = try self.sanitizeEventForSub(self.allocator, sub, ev, cur_sec_ver) orelse continue;
             if (ev.revision > cursor_rev) cursor_rev = ev.revision;
-            try deltas.append(self.allocator, try ev.clone(self.allocator));
+            try deltas.append(self.allocator, sanitized);
         }
 
         const snap_slice = try snapshot_items.toOwnedSlice(self.allocator);
@@ -499,8 +494,33 @@ pub const ClassAEngine = struct {
         }
     }
 
-    /// Drains pending deltas for `sub_id`, re-running `filterOutboundEvent` at the latest
-    /// `security_version` right before delivery so live ACL revocations block buffered events.
+    /// Updates an existing subscription's `AuthContext` & absolute JWT expiry on explicit
+    /// same-subject token refresh. Returns false if `sub_id` does not exist or subject differs.
+    pub fn rebindSubscriptionAuth(self: *ClassAEngine, sub_id: u64, new_auth: AuthContext) Allocator.Error!bool {
+        const sub = self.subscriptions.get(sub_id) orelse return false;
+        if (sub.auth) |old| {
+            if (!std.mem.eql(u8, old.uid, new_auth.uid)) return false;
+        }
+        const cloned = try new_auth.clone(self.allocator);
+        if (sub.auth) |old| old.deinit(self.allocator);
+        sub.auth = cloned;
+        sub.auth_exp_sec = extractAuthExpSec(cloned);
+        sub.sub_security_version = self.partition_engine.currentSecurityVersion();
+        return true;
+    }
+
+    pub fn isSubscriptionExpired(self: *const ClassAEngine, sub_id: u64) bool {
+        const sub = self.subscriptions.get(sub_id) orelse return true;
+        if (sub.auth_exp_sec) |exp| {
+            const now_sec = @divFloor(self.partition_engine.clock.nowNs(), std.time.ns_per_s);
+            return now_sec >= exp;
+        }
+        return false;
+    }
+
+    /// Drains pending deltas for `sub_id`, re-running centralized RLS sanitization & JWT expiry checks
+    /// at the latest `security_version` right before delivery so live ACL revocations, token expiry,
+    /// and pre-update redactions block unauthorized payloads.
     pub fn drainPendingDeltas(self: *ClassAEngine, allocator: Allocator, sub_id: u64) Allocator.Error![]ChangeEvent {
         const sub = self.subscriptions.get(sub_id) orelse return try allocator.alloc(ChangeEvent, 0);
         const cur_sec_ver = self.partition_engine.currentSecurityVersion();
@@ -512,8 +532,8 @@ pub const ClassAEngine = struct {
         }
 
         for (sub.pending_deltas.items) |ev| {
-            if (self.passesOutboundRlsWithVersion(sub, ev, cur_sec_ver)) {
-                try out.append(allocator, try ev.clone(allocator));
+            if (try self.sanitizeEventForSub(allocator, sub, ev, cur_sec_ver)) |sanitized| {
+                try out.append(allocator, sanitized);
             }
             ev.deinit(self.allocator);
         }
@@ -525,48 +545,43 @@ pub const ClassAEngine = struct {
     fn deliverToSub(self: *ClassAEngine, sub: *Subscription, ev: ChangeEvent) Allocator.Error!void {
         if (!sub.shouldAcceptEvent(ev.revision, ev.ordinal)) return;
         sub.markEventSeen(ev.revision, ev.ordinal);
-        if (!self.passesOutboundRls(sub, ev)) return;
-        try sub.pending_deltas.append(self.allocator, try ev.clone(self.allocator));
-    }
-
-    fn passesOutboundRls(self: *const ClassAEngine, sub: *const Subscription, ev: ChangeEvent) bool {
         const cur_sec_ver = self.partition_engine.currentSecurityVersion();
-        return self.passesOutboundRlsWithVersion(sub, ev, cur_sec_ver);
+        const sanitized = try self.sanitizeEventForSub(self.allocator, sub, ev, cur_sec_ver) orelse return;
+        errdefer sanitized.deinit(self.allocator);
+        try sub.pending_deltas.append(self.allocator, sanitized);
     }
 
-    fn passesOutboundRlsWithVersion(
+    fn sanitizeEventForSub(
         self: *const ClassAEngine,
+        allocator: Allocator,
         sub: *const Subscription,
         ev: ChangeEvent,
         current_sec_ver: u64,
-    ) bool {
-        const auth = sub.auth orelse return true;
-        const doc_opt: ?Value = switch (ev.op) {
-            .delete => if (ev.before_indexed_fields == .object) ev.before_indexed_fields else null,
-            .insert, .update => if (ev.after_or_delta == .object) ev.after_or_delta else null,
+    ) Allocator.Error!?ChangeEvent {
+        const auth = sub.auth orelse return try ev.clone(allocator);
+        const op: security.Operation = switch (sub.kind) {
+            .exact_path => .get,
+            .direct_collection => .list,
         };
-        const res = switch (sub.kind) {
-            .exact_path => security.filterOutboundEvent(
-                self.partition_engine.rls,
-                ev.record_path,
-                doc_opt,
-                auth,
-                sub.sub_security_version,
-                current_sec_ver,
-                self.partition_engine.membership,
-            ),
-            .direct_collection => security.filterOutboundEventForOp(
-                self.partition_engine.rls,
-                .list,
-                ev.record_path,
-                doc_opt,
-                auth,
-                sub.sub_security_version,
-                current_sec_ver,
-                self.partition_engine.membership,
-            ),
-        };
-        return res == .allow;
+        const now_sec = @divFloor(self.partition_engine.clock.nowNs(), std.time.ns_per_s);
+        return security.sanitizeOutboundChangeEvent(
+            allocator,
+            self.partition_engine.rls,
+            op,
+            ev,
+            auth,
+            sub.sub_security_version,
+            current_sec_ver,
+            self.partition_engine.membership,
+            sub.auth_exp_sec,
+            now_sec,
+        );
+    }
+
+    fn extractAuthExpSec(auth: AuthContext) ?i64 {
+        if (auth.claims != .object) return null;
+        const exp_val = auth.claims.getField("exp");
+        return if (exp_val == .int64) exp_val.int64 else null;
     }
 
     fn registerSubscription(
@@ -591,6 +606,7 @@ pub const ClassAEngine = struct {
         errdefer self.allocator.free(pid_dup);
         const auth_dup = if (auth) |a| try a.clone(self.allocator) else null;
         errdefer if (auth_dup) |a| a.deinit(self.allocator);
+        const exp_sec: ?i64 = if (auth_dup) |a| extractAuthExpSec(a) else null;
 
         sub.* = .{
             .id = sub_id,
@@ -598,6 +614,7 @@ pub const ClassAEngine = struct {
             .target_path = path_dup,
             .partition_id = pid_dup,
             .auth = auth_dup,
+            .auth_exp_sec = exp_sec,
             .sub_security_version = sec_ver,
             .query_hash = qhash,
             .last_revision = start_rev,
@@ -645,7 +662,7 @@ fn matchesTarget(target_path: Path, kind: SubscriptionKind, record_path: Path) b
 
 fn computeSubHash(target_path: Path, kind: SubscriptionKind) u64 {
     var h = std.hash.Wyhash.init(0x5A44425F434C41);
-    h.update(&.{@intFromEnum(kind)});
+    h.update(&.{@backingInt(kind)});
     h.update(target_path.bytes);
     return h.final();
 }

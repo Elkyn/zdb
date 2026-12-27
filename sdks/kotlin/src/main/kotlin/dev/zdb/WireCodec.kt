@@ -9,6 +9,10 @@ object WireConstants {
     const val MAGIC_BYTES: Int = 0x5A44
     const val PROTOCOL_VERSION: Int = 1
     const val HEADER_SIZE: Int = 16
+    const val MAX_FRAME_BYTES: Int = 8 * 1024 * 1024
+    const val MAX_DEPTH: Int = 64
+    const val MAX_DECODE_NODES: Int = 100_000
+    const val MAX_DECODED_BYTES: Int = 32 * 1024 * 1024
 }
 
 enum class MsgType(val code: Int) {
@@ -70,6 +74,12 @@ data class FrameHeader(
             if (bytes.size < WireConstants.HEADER_SIZE) {
                 throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Frame too short for 16-byte header")
             }
+            if (bytes.size > WireConstants.HEADER_SIZE + WireConstants.MAX_FRAME_BYTES) {
+                throw ZdbException(
+                    ZdbStatus.INVALID_ARGUMENT,
+                    "Frame exceeds MAX_FRAME_BYTES (${bytes.size - WireConstants.HEADER_SIZE} > ${WireConstants.MAX_FRAME_BYTES})"
+                )
+            }
             val buf = ByteBuffer.wrap(bytes, 0, WireConstants.HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN)
             val magic = buf.short.toInt() and 0xffff
             if (magic != WireConstants.MAGIC_BYTES) {
@@ -84,6 +94,12 @@ data class FrameHeader(
             val reserved = buf.short.toInt() and 0xffff
             val requestId = buf.int.toLong() and 0xffffffffL
             val payloadLen = buf.int.toLong() and 0xffffffffL
+            if (payloadLen > WireConstants.MAX_FRAME_BYTES.toLong()) {
+                throw ZdbException(
+                    ZdbStatus.INVALID_ARGUMENT,
+                    "Frame payloadLen exceeds MAX_FRAME_BYTES ($payloadLen > ${WireConstants.MAX_FRAME_BYTES})"
+                )
+            }
             return FrameHeader(magic, version, msgType, flags, reserved, requestId, payloadLen)
         }
     }
@@ -381,15 +397,74 @@ private class ByteWriter(initialCap: Int = 256) {
     fun toByteArray(): ByteArray = out.toByteArray()
 }
 
-private class ByteReader(private val data: ByteArray) {
+private class ByteReader(private val data: ByteArray, enforceFrameLimit: Boolean = true) {
     var pos: Int = 0
         private set
+    private var nodes: Int = 0
+    private var decodedBytes: Long = 0L
     private val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+
+    init {
+        if (enforceFrameLimit && data.size > WireConstants.MAX_FRAME_BYTES) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "Wire payload exceeds MAX_FRAME_BYTES (${data.size} > ${WireConstants.MAX_FRAME_BYTES})"
+            )
+        }
+    }
 
     val remaining: Int get() = data.size - pos
 
+    fun chargeNodes(n: Int) {
+        if (n < 0 || n > WireConstants.MAX_DECODE_NODES - nodes) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "Wire decode node budget exceeded (limit ${WireConstants.MAX_DECODE_NODES})"
+            )
+        }
+        nodes += n
+    }
+
+    fun chargeBytes(n: Long) {
+        if (n < 0L || n > WireConstants.MAX_DECODED_BYTES.toLong() - decodedBytes) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "Wire decode byte budget exceeded (limit ${WireConstants.MAX_DECODED_BYTES})"
+            )
+        }
+        decodedBytes += n
+    }
+
+    fun validateCount(rawCount: Long, minElemBytes: Int, estDecodedElemBytes: Int = 16): Int {
+        if (rawCount < 0L || minElemBytes <= 0 || estDecodedElemBytes <= 0) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid wire collection count: $rawCount")
+        }
+        val maxByBytes = (remaining / minElemBytes).toLong()
+        if (rawCount > maxByBytes) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "Wire collection count $rawCount exceeds remaining payload capacity ($remaining bytes)"
+            )
+        }
+        val count = rawCount.toInt()
+        if (count > WireConstants.MAX_DECODE_NODES - nodes) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "Wire collection count $rawCount exceeds MAX_DECODE_NODES (${WireConstants.MAX_DECODE_NODES})"
+            )
+        }
+        val estTotal = rawCount * estDecodedElemBytes.toLong()
+        if (estTotal > WireConstants.MAX_DECODED_BYTES.toLong() - decodedBytes) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "Wire collection count $rawCount exceeds MAX_DECODED_BYTES (${WireConstants.MAX_DECODED_BYTES})"
+            )
+        }
+        return count
+    }
+
     private fun need(n: Int) {
-        if (pos + n > data.size) {
+        if (n < 0 || n > remaining) {
             throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Unexpected EOF at offset $pos (need $n, have $remaining)")
         }
     }
@@ -413,6 +488,8 @@ private class ByteReader(private val data: ByteArray) {
         return v
     }
 
+    fun readU32Unsigned(): Long = readU32().toLong() and 0xffffffffL
+
     fun readU64(): Long {
         need(8)
         val v = buf.getLong(pos)
@@ -423,9 +500,15 @@ private class ByteReader(private val data: ByteArray) {
     fun readF64(): Double = java.lang.Double.longBitsToDouble(readU64())
 
     fun readBytes(): ByteArray {
-        val len = readU32()
-        if (len < 0) throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Negative length in wire payload")
-        need(len)
+        val rawLen = readU32Unsigned()
+        if (rawLen > remaining.toLong()) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "Unexpected EOF at offset $pos (need $rawLen, have $remaining)"
+            )
+        }
+        val len = rawLen.toInt()
+        chargeBytes(rawLen + 16L)
         val slice = data.copyOfRange(pos, pos + len)
         pos += len
         return slice
@@ -452,13 +535,14 @@ object WireCodec {
 
     fun decodeFrame(bytes: ByteArray): DecodedFrame {
         val header = FrameHeader.decode(bytes)
-        val end = WireConstants.HEADER_SIZE + header.payloadLen.toInt()
-        if (bytes.size < end) {
+        val avail = (bytes.size - WireConstants.HEADER_SIZE).toLong()
+        if (header.payloadLen > avail) {
             throw ZdbException(
                 ZdbStatus.INVALID_ARGUMENT,
-                "Truncated frame payload: expected ${header.payloadLen}, got ${bytes.size - WireConstants.HEADER_SIZE}"
+                "Truncated frame payload: expected ${header.payloadLen}, got $avail"
             )
         }
+        val end = WireConstants.HEADER_SIZE + header.payloadLen.toInt()
         return DecodedFrame(header, bytes.copyOfRange(WireConstants.HEADER_SIZE, end))
     }
 
@@ -470,7 +554,7 @@ object WireCodec {
 
     fun decodeValue(bytes: ByteArray): ZdbValue {
         val r = ByteReader(bytes)
-        val v = readValue(r)
+        val v = readValue(r, 0)
         if (r.remaining != 0) {
             throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Trailing bytes after Value decode: ${r.remaining}")
         }
@@ -525,7 +609,15 @@ object WireCodec {
         return ab.size.compareTo(bb.size)
     }
 
-    private fun readValue(r: ByteReader): ZdbValue {
+    private fun readValue(r: ByteReader, depth: Int = 0): ZdbValue {
+        if (depth > WireConstants.MAX_DEPTH) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "Wire value nesting depth exceeded (max ${WireConstants.MAX_DEPTH})"
+            )
+        }
+        r.chargeNodes(1)
+        r.chargeBytes(16L)
         val tag = ZdbValueTag.fromCode(r.readU8())
         return when (tag) {
             ZdbValueTag.ABSENT -> ZdbValue.Absent
@@ -542,17 +634,17 @@ object WireCodec {
             ZdbValueTag.BYTES -> ZdbValue.Bytes(r.readBytes())
             ZdbValueTag.REFERENCE -> ZdbValue.Reference(r.readString())
             ZdbValueTag.ARRAY -> {
-                val count = r.readU32()
+                val count = r.validateCount(r.readU32Unsigned(), 1, 16)
                 val items = ArrayList<ZdbValue>(count)
-                for (i in 0 until count) items.add(readValue(r))
+                for (i in 0 until count) items.add(readValue(r, depth + 1))
                 ZdbValue.ArrayVal(items)
             }
             ZdbValueTag.OBJECT -> {
-                val count = r.readU32()
+                val count = r.validateCount(r.readU32Unsigned(), 5, 32)
                 val map = LinkedHashMap<String, ZdbValue>(count)
                 for (i in 0 until count) {
                     val k = r.readString()
-                    map[k] = readValue(r)
+                    map[k] = readValue(r, depth + 1)
                 }
                 ZdbValue.ObjectVal(map)
             }
@@ -591,9 +683,10 @@ object WireCodec {
         val rev = r.readU64()
         val qhash = r.readU64()
         val secVer = r.readU64()
-        val count = r.readU32()
+        val count = r.validateCount(r.readU32Unsigned(), 12, 32)
         val pcs = ArrayList<PartitionRevision>(count)
         for (i in 0 until count) {
+            r.chargeNodes(1)
             pcs.add(PartitionRevision(r.readString(), r.readU64()))
         }
         return Cursor(epoch, pid, rev, qhash, secVer, pcs)
@@ -627,25 +720,29 @@ object WireCodec {
         val qhash = r.readU64()
         val secVer = r.readU64()
         val snapRev = r.readU64()
-        val count = r.readU32()
+        val count = r.validateCount(r.readU32Unsigned(), 1, 16)
         val tuple = ArrayList<ZdbValue>(count)
-        for (i in 0 until count) tuple.add(readValue(r))
+        for (i in 0 until count) tuple.add(readValue(r, 0))
         val lastPath = r.readString()
         ZdbPath.validate(lastPath)
         return PageCursor(epoch, qhash, secVer, snapRev, tuple, lastPath)
     }
 
     private fun readRecordEnvelope(r: ByteReader): RecordEnvelope {
+        r.chargeNodes(1)
+        r.chargeBytes(48L)
         val pid = r.readString()
         val path = r.readString()
         val rev = r.readU64()
         val gen = r.readU64()
         val deleted = r.readU8() != 0
-        val payload = readValue(r)
+        val payload = readValue(r, 0)
         return RecordEnvelope(pid, path, rev, gen, deleted, payload)
     }
 
     private fun readChangeEvent(r: ByteReader): ChangeEvent {
+        r.chargeNodes(1)
+        r.chargeBytes(64L)
         val pid = r.readString()
         val rev = r.readU64()
         val ordinal = r.readU32()
@@ -653,11 +750,14 @@ object WireCodec {
         val mutId = r.readString()
         val recPath = r.readString()
         val op = ChangeOp.fromCode(r.readU8())
-        val cfCount = r.readU32()
+        val cfCount = r.validateCount(r.readU32Unsigned(), 4, 24)
         val cf = ArrayList<String>(cfCount)
-        for (i in 0 until cfCount) cf.add(r.readString())
-        val before = readValue(r)
-        val after = readValue(r)
+        for (i in 0 until cfCount) {
+            r.chargeNodes(1)
+            cf.add(r.readString())
+        }
+        val before = readValue(r, 0)
+        val after = readValue(r, 0)
         return ChangeEvent(pid, rev, ordinal, txId, mutId, recPath, op, cf, before, after)
     }
 
@@ -716,14 +816,15 @@ object WireCodec {
         val snapRev = r.readU64()
         val epoch = r.readU64()
         val count = r.readU64()
-        val itemCount = r.readU32()
+        val itemCount = r.validateCount(r.readU32Unsigned(), 26, 64)
         val items = ArrayList<RecordEnvelope>(itemCount)
         for (i in 0 until itemCount) items.add(readRecordEnvelope(r))
         val hasPc = r.readU8() != 0
         val nextPc = if (hasPc) readPageCursor(r) else null
-        val refCount = r.readU32()
+        val refCount = r.validateCount(r.readU32Unsigned(), 6, 32)
         val refs = ArrayList<RefResult>(refCount)
         for (i in 0 until refCount) {
+            r.chargeNodes(1)
             val path = r.readString()
             val status = RefStatus.fromCode(r.readU8())
             val hasRec = r.readU8() != 0
@@ -820,7 +921,7 @@ object WireCodec {
         val curRev = r.readU64()
         val gcFloor = r.readU64()
         val secVer = r.readU64()
-        val count = r.readU32()
+        val count = r.validateCount(r.readU32Unsigned(), 39, 64)
         val events = ArrayList<ChangeEvent>(count)
         for (i in 0 until count) events.add(readChangeEvent(r))
         return SyncPullResp(epoch, curRev, gcFloor, secVer, events)

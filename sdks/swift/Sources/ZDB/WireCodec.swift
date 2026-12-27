@@ -4,6 +4,10 @@ public enum WireConstants {
     public static let magicBytes: UInt16 = 0x5A44
     public static let protocolVersion: UInt8 = 1
     public static let headerSize: Int = 16
+    public static let maxFrameBytes: Int = 8 * 1024 * 1024
+    public static let maxDepth: Int = 64
+    public static let maxDecodeNodes: Int = 100_000
+    public static let maxDecodedBytes: Int = 32 * 1024 * 1024
 }
 
 public enum MsgType: UInt8, Sendable, Equatable {
@@ -76,7 +80,13 @@ public struct FrameHeader: Sendable, Equatable {
         guard data.count >= WireConstants.headerSize else {
             throw ZdbError(code: .invalidArgument, message: "Frame too short for 16-byte header")
         }
-        var r = ByteReader(data)
+        guard data.count <= WireConstants.headerSize + WireConstants.maxFrameBytes else {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "Frame exceeds maxFrameBytes (\(data.count - WireConstants.headerSize) > \(WireConstants.maxFrameBytes))"
+            )
+        }
+        var r = try ByteReader(data, enforceFrameLimit: false)
         let magic = try r.readU16()
         guard magic == WireConstants.magicBytes else {
             throw ZdbError(code: .invalidArgument, message: String(format: "Invalid ZDB frame magic: 0x%04x", magic))
@@ -93,6 +103,12 @@ public struct FrameHeader: Sendable, Equatable {
         let reserved = try r.readU16()
         let requestId = try r.readU32()
         let payloadLen = try r.readU32()
+        guard UInt64(payloadLen) <= UInt64(WireConstants.maxFrameBytes) else {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "Frame payloadLen exceeds maxFrameBytes (\(payloadLen) > \(WireConstants.maxFrameBytes))"
+            )
+        }
         return FrameHeader(
             magic: magic,
             version: version,
@@ -690,8 +706,16 @@ internal struct ByteWriter {
 internal struct ByteReader {
     let data: Data
     var pos: Int = 0
+    var nodes: Int = 0
+    var decodedBytes: Int = 0
 
-    init(_ data: Data) {
+    init(_ data: Data, enforceFrameLimit: Bool = true) throws {
+        if enforceFrameLimit && data.count > WireConstants.maxFrameBytes {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "Wire payload exceeds maxFrameBytes (\(data.count) > \(WireConstants.maxFrameBytes))"
+            )
+        }
         self.data = data
     }
 
@@ -699,8 +723,57 @@ internal struct ByteReader {
         data.count - pos
     }
 
+    mutating func chargeNodes(_ n: Int) throws {
+        guard n >= 0, n <= WireConstants.maxDecodeNodes - nodes else {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "Wire decode node budget exceeded (limit \(WireConstants.maxDecodeNodes))"
+            )
+        }
+        nodes += n
+    }
+
+    mutating func chargeBytes(_ n: Int) throws {
+        guard n >= 0, n <= WireConstants.maxDecodedBytes - decodedBytes else {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "Wire decode byte budget exceeded (limit \(WireConstants.maxDecodedBytes))"
+            )
+        }
+        decodedBytes += n
+    }
+
+    func validateCount(_ rawCount: UInt32, minElemBytes: Int, estDecodedElemBytes: Int = 16) throws -> Int {
+        guard minElemBytes > 0, estDecodedElemBytes > 0 else {
+            throw ZdbError(code: .invalidArgument, message: "Invalid wire decode element size")
+        }
+        let maxByBytes = UInt64(remaining / minElemBytes)
+        let count64 = UInt64(rawCount)
+        guard count64 <= maxByBytes else {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "Wire collection count \(rawCount) exceeds remaining payload capacity (\(remaining) bytes)"
+            )
+        }
+        let count = Int(rawCount)
+        guard count <= WireConstants.maxDecodeNodes - nodes else {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "Wire collection count \(rawCount) exceeds maxDecodeNodes (\(WireConstants.maxDecodeNodes))"
+            )
+        }
+        let (estTotal, overflow) = count.multipliedReportingOverflow(by: estDecodedElemBytes)
+        guard !overflow, estTotal <= WireConstants.maxDecodedBytes - decodedBytes else {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "Wire collection count \(rawCount) exceeds maxDecodedBytes (\(WireConstants.maxDecodedBytes))"
+            )
+        }
+        return count
+    }
+
     private func need(_ n: Int) throws {
-        if pos + n > data.count {
+        if n < 0 || n > remaining {
             throw ZdbError(
                 code: .invalidArgument,
                 message: "Unexpected EOF at offset \(pos) (need \(n), have \(remaining))"
@@ -754,8 +827,15 @@ internal struct ByteReader {
     }
 
     mutating func readBytes() throws -> Data {
-        let len = Int(try readU32())
-        try need(len)
+        let rawLen = try readU32()
+        guard UInt64(rawLen) <= UInt64(remaining) else {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "Unexpected EOF at offset \(pos) (need \(rawLen), have \(remaining))"
+            )
+        }
+        let len = Int(rawLen)
+        try chargeBytes(len + 16)
         let start = data.startIndex + pos
         let out = data.subdata(in: start..<(start + len))
         pos += len
@@ -763,7 +843,18 @@ internal struct ByteReader {
     }
 
     mutating func readString() throws -> String {
-        let bytes = try readBytes()
+        let rawLen = try readU32()
+        guard UInt64(rawLen) <= UInt64(remaining) else {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "Unexpected EOF at offset \(pos) (need \(rawLen), have \(remaining))"
+            )
+        }
+        let len = Int(rawLen)
+        try chargeBytes(len + 16)
+        let start = data.startIndex + pos
+        let bytes = data.subdata(in: start..<(start + len))
+        pos += len
         guard let s = String(data: bytes, encoding: .utf8) else {
             throw ZdbError(code: .invalidArgument, message: "Invalid UTF-8 string in wire payload")
         }
@@ -795,13 +886,14 @@ public enum WireCodec {
 
     public static func decodeFrame(_ data: Data) throws -> (header: FrameHeader, payload: Data) {
         let hdr = try FrameHeader.decode(data)
-        let end = WireConstants.headerSize + Int(hdr.payloadLen)
-        guard data.count >= end else {
+        let avail = data.count - WireConstants.headerSize
+        guard UInt64(hdr.payloadLen) <= UInt64(avail) else {
             throw ZdbError(
                 code: .invalidArgument,
-                message: "Truncated frame payload: expected \(hdr.payloadLen), got \(data.count - WireConstants.headerSize)"
+                message: "Truncated frame payload: expected \(hdr.payloadLen), got \(avail)"
             )
         }
+        let end = WireConstants.headerSize + Int(hdr.payloadLen)
         let start = data.startIndex + WireConstants.headerSize
         let payload = data.subdata(in: start..<(data.startIndex + end))
         return (hdr, payload)
@@ -814,8 +906,8 @@ public enum WireCodec {
     }
 
     public static func decodeValue(_ data: Data) throws -> ZdbValue {
-        var r = ByteReader(data)
-        let val = try readValue(from: &r)
+        var r = try ByteReader(data)
+        let val = try readValue(from: &r, depth: 0)
         guard r.remaining == 0 else {
             throw ZdbError(code: .invalidArgument, message: "Trailing bytes after Value decode: \(r.remaining)")
         }
@@ -869,7 +961,15 @@ public enum WireCodec {
         }
     }
 
-    internal static func readValue(from r: inout ByteReader) throws -> ZdbValue {
+    internal static func readValue(from r: inout ByteReader, depth: Int = 0) throws -> ZdbValue {
+        guard depth <= WireConstants.maxDepth else {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "Wire value nesting depth exceeded (max \(WireConstants.maxDepth))"
+            )
+        }
+        try r.chargeNodes(1)
+        try r.chargeBytes(16)
         let rawTag = try r.readU8()
         guard let tag = ZdbValueTag(rawValue: rawTag) else {
             throw ZdbError(code: .invalidArgument, message: "Invalid ZdbValue tag: \(rawTag)")
@@ -899,20 +999,22 @@ public enum WireCodec {
             try ZdbPath.validate(path)
             return .reference(path)
         case .array:
-            let count = Int(try r.readU32())
+            let rawCount = try r.readU32()
+            let count = try r.validateCount(rawCount, minElemBytes: 1, estDecodedElemBytes: 16)
             var items: [ZdbValue] = []
             items.reserveCapacity(count)
             for _ in 0..<count {
-                items.append(try readValue(from: &r))
+                items.append(try readValue(from: &r, depth: depth + 1))
             }
             return .array(items)
         case .object:
-            let count = Int(try r.readU32())
+            let rawCount = try r.readU32()
+            let count = try r.validateCount(rawCount, minElemBytes: 5, estDecodedElemBytes: 32)
             var map: [String: ZdbValue] = [:]
             map.reserveCapacity(count)
             for _ in 0..<count {
                 let k = try r.readString()
-                let v = try readValue(from: &r)
+                let v = try readValue(from: &r, depth: depth + 1)
                 map[k] = v
             }
             return .object(map)
@@ -926,7 +1028,7 @@ public enum WireCodec {
     }
 
     public static func decodeCursor(_ data: Data) throws -> Cursor {
-        var r = ByteReader(data)
+        var r = try ByteReader(data)
         let c = try readCursor(from: &r)
         guard r.remaining == 0 else {
             throw ZdbError(code: .invalidArgument, message: "Trailing bytes after Cursor decode")
@@ -953,10 +1055,11 @@ public enum WireCodec {
         let rev = try r.readU64()
         let qhash = try r.readU64()
         let secVer = try r.readU64()
-        let count = Int(try r.readU32())
+        let count = try r.validateCount(try r.readU32(), minElemBytes: 12, estDecodedElemBytes: 32)
         var pcs: [PartitionRevision] = []
         pcs.reserveCapacity(count)
         for _ in 0..<count {
+            try r.chargeNodes(1)
             pcs.append(PartitionRevision(partitionId: try r.readString(), revision: try r.readU64()))
         }
         return Cursor(
@@ -976,7 +1079,7 @@ public enum WireCodec {
     }
 
     public static func decodePageCursor(_ data: Data) throws -> PageCursor {
-        var r = ByteReader(data)
+        var r = try ByteReader(data)
         let pc = try readPageCursor(from: &r)
         guard r.remaining == 0 else {
             throw ZdbError(code: .invalidArgument, message: "Trailing bytes after PageCursor decode")
@@ -1001,11 +1104,11 @@ public enum WireCodec {
         let qhash = try r.readU64()
         let secVer = try r.readU64()
         let snapRev = try r.readU64()
-        let count = Int(try r.readU32())
+        let count = try r.validateCount(try r.readU32(), minElemBytes: 1, estDecodedElemBytes: 16)
         var tuple: [ZdbValue] = []
         tuple.reserveCapacity(count)
         for _ in 0..<count {
-            tuple.append(try readValue(from: &r))
+            tuple.append(try readValue(from: &r, depth: 0))
         }
         let lastPath = try r.readString()
         try ZdbPath.validate(lastPath)
@@ -1020,12 +1123,14 @@ public enum WireCodec {
     }
 
     private static func readRecordEnvelope(from r: inout ByteReader) throws -> RecordEnvelope {
+        try r.chargeNodes(1)
+        try r.chargeBytes(48)
         let partitionId = try r.readString()
         let path = try r.readString()
         let revision = try r.readU64()
         let generation = try r.readU64()
         let deleted = (try r.readU8()) != 0
-        let payload = try readValue(from: &r)
+        let payload = try readValue(from: &r, depth: 0)
         return RecordEnvelope(
             partitionId: partitionId,
             path: path,
@@ -1037,6 +1142,8 @@ public enum WireCodec {
     }
 
     private static func readChangeEvent(from r: inout ByteReader) throws -> ChangeEvent {
+        try r.chargeNodes(1)
+        try r.chargeBytes(64)
         let partitionId = try r.readString()
         let revision = try r.readU64()
         let ordinal = try r.readU32()
@@ -1047,14 +1154,15 @@ public enum WireCodec {
         guard let op = ChangeOp(rawValue: rawOp) else {
             throw ZdbError(code: .invalidArgument, message: "Invalid ChangeOp: \(rawOp)")
         }
-        let cfCount = Int(try r.readU32())
+        let cfCount = try r.validateCount(try r.readU32(), minElemBytes: 4, estDecodedElemBytes: 24)
         var changedFields: [String] = []
         changedFields.reserveCapacity(cfCount)
         for _ in 0..<cfCount {
+            try r.chargeNodes(1)
             changedFields.append(try r.readString())
         }
-        let beforeIndexedFields = try readValue(from: &r)
-        let afterOrDelta = try readValue(from: &r)
+        let beforeIndexedFields = try readValue(from: &r, depth: 0)
+        let afterOrDelta = try readValue(from: &r, depth: 0)
         return ChangeEvent(
             partitionId: partitionId,
             revision: revision,
@@ -1070,7 +1178,7 @@ public enum WireCodec {
     }
 
     public static func decodeErrorResp(_ payload: Data) throws -> ZdbError {
-        var r = ByteReader(payload)
+        var r = try ByteReader(payload)
         let rawCode = try r.readU16()
         let code = ZdbStatusCode(rawStatus: rawCode)
         let message = try r.readString()
@@ -1085,7 +1193,7 @@ public enum WireCodec {
     }
 
     public static func decodeAuthResp(_ payload: Data) throws -> AuthResp {
-        var r = ByteReader(payload)
+        var r = try ByteReader(payload)
         return AuthResp(
             authenticated: (try r.readU8()) != 0,
             subject: try r.readString(),
@@ -1144,11 +1252,11 @@ public enum WireCodec {
     }
 
     public static func decodeQueryResp(_ payload: Data) throws -> QueryResponse {
-        var r = ByteReader(payload)
+        var r = try ByteReader(payload)
         let snapshotRevision = try r.readU64()
         let databaseEpoch = try r.readU64()
         let count = try r.readU64()
-        let itemCount = Int(try r.readU32())
+        let itemCount = try r.validateCount(try r.readU32(), minElemBytes: 26, estDecodedElemBytes: 64)
         var items: [RecordEnvelope] = []
         items.reserveCapacity(itemCount)
         for _ in 0..<itemCount {
@@ -1156,10 +1264,11 @@ public enum WireCodec {
         }
         let hasPc = (try r.readU8()) != 0
         let nextPageCursor = hasPc ? try readPageCursor(from: &r) : nil
-        let refCount = Int(try r.readU32())
+        let refCount = try r.validateCount(try r.readU32(), minElemBytes: 6, estDecodedElemBytes: 32)
         var includedRefs: [RefResult] = []
         includedRefs.reserveCapacity(refCount)
         for _ in 0..<refCount {
+            try r.chargeNodes(1)
             let path = try r.readString()
             let rawStatus = try r.readU8()
             guard let status = RefStatus(rawValue: rawStatus) else {
@@ -1180,7 +1289,7 @@ public enum WireCodec {
     }
 
     public static func decodeExplainResp(_ payload: Data) throws -> ExplainReport {
-        var r = ByteReader(payload)
+        var r = try ByteReader(payload)
         let planKind = try r.readU8()
         let hasIdx = (try r.readU8()) != 0
         let indexId = hasIdx ? try r.readU32() : nil
@@ -1222,11 +1331,11 @@ public enum WireCodec {
     }
 
     public static func decodeMutationReceipt(_ payload: Data) throws -> MutationReceipt {
-        var r = ByteReader(payload)
+        var r = try ByteReader(payload)
         let rev = try r.readU64()
         let gen = try r.readU64()
         let status = ZdbStatusCode(rawStatus: try r.readU16())
-        let result = try readValue(from: &r)
+        let result = try readValue(from: &r, depth: 0)
         return MutationReceipt(revision: rev, generation: gen, status: status, result: result)
     }
 
@@ -1289,16 +1398,16 @@ public enum WireCodec {
     }
 
     public static func decodeSubscribeAck(_ payload: Data) throws -> SubscribeAck {
-        var r = ByteReader(payload)
+        var r = try ByteReader(payload)
         let subscriptionId = try r.readU64()
         let cursor = try readCursor(from: &r)
-        let snapCount = Int(try r.readU32())
+        let snapCount = try r.validateCount(try r.readU32(), minElemBytes: 26, estDecodedElemBytes: 64)
         var snapshot: [RecordEnvelope] = []
         snapshot.reserveCapacity(snapCount)
         for _ in 0..<snapCount {
             snapshot.append(try readRecordEnvelope(from: &r))
         }
-        let deltaCount = Int(try r.readU32())
+        let deltaCount = try r.validateCount(try r.readU32(), minElemBytes: 39, estDecodedElemBytes: 64)
         var deltas: [ChangeEvent] = []
         deltas.reserveCapacity(deltaCount)
         for _ in 0..<deltaCount {
@@ -1308,11 +1417,11 @@ public enum WireCodec {
     }
 
     public static func decodeSubscribeDelta(_ payload: Data) throws -> SubscribeDelta {
-        var r = ByteReader(payload)
+        var r = try ByteReader(payload)
         let subscriptionId = try r.readU64()
         let databaseEpoch = try r.readU64()
         let securityVersion = try r.readU64()
-        let count = Int(try r.readU32())
+        let count = try r.validateCount(try r.readU32(), minElemBytes: 39, estDecodedElemBytes: 64)
         var deltas: [ChangeEvent] = []
         deltas.reserveCapacity(count)
         for _ in 0..<count {
@@ -1327,7 +1436,7 @@ public enum WireCodec {
     }
 
     public static func decodeSubscribeResync(_ payload: Data) throws -> SubscribeResync {
-        var r = ByteReader(payload)
+        var r = try ByteReader(payload)
         let subscriptionId = try r.readU64()
         let code = ZdbStatusCode(rawStatus: try r.readU16())
         let rawReason = try r.readU8()
@@ -1361,12 +1470,12 @@ public enum WireCodec {
     }
 
     public static func decodeSyncPullResp(_ payload: Data) throws -> SyncPullResp {
-        var r = ByteReader(payload)
+        var r = try ByteReader(payload)
         let databaseEpoch = try r.readU64()
         let currentRevision = try r.readU64()
         let gcFloorRevision = try r.readU64()
         let securityVersion = try r.readU64()
-        let count = Int(try r.readU32())
+        let count = try r.validateCount(try r.readU32(), minElemBytes: 39, estDecodedElemBytes: 64)
         var events: [ChangeEvent] = []
         events.reserveCapacity(count)
         for _ in 0..<count {

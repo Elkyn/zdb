@@ -71,8 +71,27 @@ pub const WsConnection = struct {
     sub_ids: std.ArrayList(u64) = .empty,
     auth: ?AuthContext = null,
     auth_exp_sec: ?i64 = null,
+    has_auth_exp: std.atomic.Value(bool) = .init(false),
+    auth_exp_sec_atomic: std.atomic.Value(i64) = .init(0),
+    auth_generation: std.atomic.Value(u64) = .init(0),
     closed: std.atomic.Value(bool) = .init(false),
     ref_count: std.atomic.Value(usize) = .init(1),
+
+    pub fn isAuthExpired(self: *const WsConnection, now_sec: i64) bool {
+        if (!self.has_auth_exp.load(.acquire)) return false;
+        return now_sec >= self.auth_exp_sec_atomic.load(.acquire);
+    }
+
+    pub fn setAuthExp(self: *WsConnection, exp_opt: ?i64) void {
+        self.auth_exp_sec = exp_opt;
+        if (exp_opt) |exp| {
+            self.auth_exp_sec_atomic.store(exp, .release);
+            self.has_auth_exp.store(true, .release);
+        } else {
+            self.has_auth_exp.store(false, .release);
+            self.auth_exp_sec_atomic.store(0, .release);
+        }
+    }
 
     pub fn retain(self: *WsConnection) bool {
         var cur = self.ref_count.load(.monotonic);
@@ -112,15 +131,22 @@ pub const WsConnection = struct {
         try self.sub_ids.append(allocator, sub_id);
     }
 
-    pub fn removeSubId(self: *WsConnection, sub_id: u64) void {
+    pub fn removeSubId(self: *WsConnection, sub_id: u64) bool {
         self.sub_mutex.lockUncancelable(self.io);
         defer self.sub_mutex.unlock(self.io);
         for (self.sub_ids.items, 0..) |id, i| {
             if (id == sub_id) {
                 _ = self.sub_ids.swapRemove(i);
-                return;
+                return true;
             }
         }
+        return false;
+    }
+
+    pub fn popAllSubIds(self: *WsConnection, allocator: Allocator) Allocator.Error![]u64 {
+        self.sub_mutex.lockUncancelable(self.io);
+        defer self.sub_mutex.unlock(self.io);
+        return self.sub_ids.toOwnedSlice(allocator);
     }
 
     pub fn sendWsBinaryFrame(self: *WsConnection, payload: []const u8) !void {
@@ -279,6 +305,11 @@ pub const ServerRuntime = struct {
         // Enable real multi-node TCP Raft / Multi-Raft consensus when running `--mode=core` with `--peers`
         if (cfg.mode == .core and cfg.peers.len > 0) {
             const raft_listen = if (cfg.raft_listen.len > 0) cfg.raft_listen else "127.0.0.1:0";
+            try @import("cluster_crypto.zig").validateRoleSeparatedSecrets(
+                raft_listen,
+                cfg.effectiveRaftSecret(),
+                cfg.gateway_secret,
+            );
             const re = try raft_net.CoreRaftEngine.start(
                 allocator,
                 io,
@@ -286,8 +317,8 @@ pub const ServerRuntime = struct {
                 cfg.node_id,
                 raft_listen,
                 cfg.peers,
-                cfg.cluster_secret,
-                cfg.cluster_secret_prev,
+                cfg.effectiveRaftSecret(),
+                cfg.effectiveRaftSecretPrev(),
                 cfg.raft_groups,
                 self.clock.clock(),
                 &self.partition_engine,
@@ -464,7 +495,7 @@ pub const ServerRuntime = struct {
             .mutate_req => self.handleMutateReq(allocator, hdr.request_id, payload, ws_conn, http_auth),
             .tx_req => self.handleTxReq(allocator, hdr.request_id, payload, ws_conn, http_auth),
             .subscribe_req => self.handleSubscribeReq(allocator, hdr.request_id, payload, ws_conn, http_auth),
-            .unsubscribe_req => self.handleUnsubscribeReq(allocator, hdr.request_id, payload, ws_conn),
+            .unsubscribe_req => self.handleUnsubscribeReq(allocator, hdr.request_id, payload, ws_conn, http_auth),
             .sync_pull_req => self.handleSyncPullReq(allocator, hdr.request_id, payload, ws_conn, http_auth),
             .admin_index_req => self.handleAdminIndexReq(allocator, hdr.request_id, payload, ws_conn, http_auth),
             else => encodeErrorFrame(allocator, hdr.request_id, .invalid_argument, "unsupported message type", ""),
@@ -626,6 +657,13 @@ pub const ServerRuntime = struct {
         };
 
         if (token.len == 0 and self.config.allow_anonymous_dev) {
+            if (ws_conn) |conn| {
+                self.revokeWsConnSubscriptions(conn);
+                if (conn.auth) |old| old.deinit(self.allocator);
+                conn.auth = null;
+                conn.setAuthExp(null);
+                _ = conn.auth_generation.fetchAdd(1, .acq_rel);
+            }
             const sec_ver = self.security_tracker.currentVersion();
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(allocator);
@@ -650,9 +688,20 @@ pub const ServerRuntime = struct {
             const exp_sec: ?i64 = if (exp_val == .int64) exp_val.int64 else null;
             const cloned = try auth_ctx.clone(self.allocator);
             auth_ctx.deinit(self.allocator);
+
+            const same_identity = if (conn.auth) |old| sameAuthIdentity(old, cloned) else false;
             if (conn.auth) |old| old.deinit(self.allocator);
             conn.auth = cloned;
-            conn.auth_exp_sec = exp_sec;
+            conn.setAuthExp(exp_sec);
+
+            if (!same_identity) {
+                // Cross-subject or tenant change: terminate all prior-identity subscriptions.
+                _ = conn.auth_generation.fetchAdd(1, .acq_rel);
+                self.revokeWsConnSubscriptions(conn);
+            } else {
+                // Explicit same-subject refresh: rebind active subscriptions with refreshed claims & exp.
+                self.rebindWsConnSubscriptions(conn, cloned);
+            }
         } else {
             auth_ctx.deinit(self.allocator);
         }
@@ -822,21 +871,35 @@ pub const ServerRuntime = struct {
                 return encodeErrorFrame(allocator, request_id, fail.code, fail.message, detail);
             },
             .ok => |res| {
+                const caller_is_admin = if (auth) |a| isAdminAuth(a) else self.config.allow_anonymous_dev;
                 var out: std.ArrayList(u8) = .empty;
                 defer out.deinit(allocator);
-                try out.append(allocator, @backingInt(res.explain.plan_kind));
-                if (res.explain.index_id) |iid| {
-                    try out.append(allocator, 1);
-                    try wire.writeU32Le(&out, allocator, iid);
+                if (caller_is_admin) {
+                    try out.append(allocator, @backingInt(res.explain.plan_kind));
+                    if (res.explain.index_id) |iid| {
+                        try out.append(allocator, 1);
+                        try wire.writeU32Le(&out, allocator, iid);
+                    } else {
+                        try out.append(allocator, 0);
+                    }
+                    try wire.writeBytes(&out, allocator, res.explain.index_name orelse "");
+                    try wire.writeU64Le(&out, allocator, res.explain.records_scanned);
+                    try wire.writeU64Le(&out, allocator, res.explain.results_returned);
+                    try wire.writeU64Le(&out, allocator, res.explain.rls_filtered);
+                    try wire.writeU64Le(&out, allocator, res.explain.elapsed_us);
+                    try wire.writeU64Le(&out, allocator, res.explain.estimated_cost);
                 } else {
+                    // Redact forbidden-row-influenced diagnostics for non-admin callers
+                    // so hidden records cannot act as an existence/count oracle.
+                    try out.append(allocator, @backingInt(query.PlanKind.primary_scan));
                     try out.append(allocator, 0);
+                    try wire.writeBytes(&out, allocator, "");
+                    try wire.writeU64Le(&out, allocator, res.explain.results_returned);
+                    try wire.writeU64Le(&out, allocator, res.explain.results_returned);
+                    try wire.writeU64Le(&out, allocator, 0);
+                    try wire.writeU64Le(&out, allocator, 0);
+                    try wire.writeU64Le(&out, allocator, 0);
                 }
-                try wire.writeBytes(&out, allocator, res.explain.index_name orelse "");
-                try wire.writeU64Le(&out, allocator, res.explain.records_scanned);
-                try wire.writeU64Le(&out, allocator, res.explain.results_returned);
-                try wire.writeU64Le(&out, allocator, res.explain.rls_filtered);
-                try wire.writeU64Le(&out, allocator, res.explain.elapsed_us);
-                try wire.writeU64Le(&out, allocator, res.explain.estimated_cost);
                 return wire.encodeFrame(allocator, .explain_resp, 0, request_id, out.items);
             },
         }
@@ -1068,18 +1131,24 @@ pub const ServerRuntime = struct {
         request_id: u32,
         payload: []const u8,
         ws_conn: ?*WsConnection,
+        http_auth: ?AuthContext,
     ) ![]u8 {
+        _ = self.effectiveAuth(ws_conn, http_auth) catch {
+            return encodeErrorFrame(allocator, request_id, .permission_denied, "authentication required", "");
+        };
+        const conn = ws_conn orelse {
+            return encodeErrorFrame(allocator, request_id, .permission_denied, "unsubscribe requires owning WebSocket connection", "");
+        };
         var pos: usize = 0;
         const sub_id = wire.readU64Le(payload, &pos) catch {
             return encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed UnsubscribeReq", "");
         };
-        if (ws_conn) |conn| {
-            conn.removeSubId(sub_id);
+        if (conn.removeSubId(sub_id)) {
+            self.engine_mutex.lockUncancelable(self.io);
+            _ = self.class_a.unsubscribe(sub_id);
+            self.engine_mutex.unlock(self.io);
+            self.refreshEngineMetrics();
         }
-        self.engine_mutex.lockUncancelable(self.io);
-        _ = self.class_a.unsubscribe(sub_id);
-        self.engine_mutex.unlock(self.io);
-        self.refreshEngineMetrics();
 
         var out: [8]u8 = undefined;
         std.mem.writeInt(u64, &out, sub_id, .little);
@@ -1137,34 +1206,34 @@ pub const ServerRuntime = struct {
         defer ChangeJournal.freeEvents(allocator, raw_events);
 
         var filtered: std.ArrayList(ChangeEvent) = .empty;
-        defer filtered.deinit(allocator);
+        defer {
+            for (filtered.items) |fev| fev.deinit(allocator);
+            filtered.deinit(allocator);
+        }
 
+        const now_sec: i64 = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
         for (raw_events) |ev| {
-            var out_ev = ev;
             if (auth) |ctx| {
-                const doc_opt: ?Value = switch (ev.op) {
-                    .delete => if (ev.before_indexed_fields == .object) ev.before_indexed_fields else null,
-                    .insert, .update => if (ev.after_or_delta == .object) ev.after_or_delta else null,
-                };
-                const res = security.filterOutboundEvent(
+                const exp_val = if (ctx.claims == .object) ctx.claims.getField("exp") else Value.absent;
+                const exp_opt: ?i64 = if (exp_val == .int64) exp_val.int64 else null;
+                // sync_pull enumerates partition-wide change history, so it MUST require `.list`
+                // authorization (never `.get`) and independently redact unauthorized `before_indexed_fields`.
+                const sanitized = try security.sanitizeOutboundChangeEvent(
+                    allocator,
                     &self.rls,
-                    ev.record_path,
-                    doc_opt,
+                    .list,
+                    ev,
                     ctx,
                     ctx.security_version,
                     cur_sec_ver,
                     self.membership_store.lookup(),
-                );
-                if (res != .allow) continue;
-                // Do not leak previous private document version in `before_indexed_fields`
-                // if caller was not authorized to read the pre-update document.
-                if (ev.op == .update and ev.before_indexed_fields == .object) {
-                    if (!self.rls.canGet(ev.record_path, ctx, ev.before_indexed_fields, self.membership_store.lookup())) {
-                        out_ev.before_indexed_fields = .absent;
-                    }
-                }
+                    exp_opt,
+                    now_sec,
+                ) orelse continue;
+                try filtered.append(allocator, sanitized);
+            } else {
+                try filtered.append(allocator, try ev.clone(allocator));
             }
-            try filtered.append(allocator, out_ev);
         }
 
         var out: std.ArrayList(u8) = .empty;
@@ -1873,22 +1942,33 @@ pub const ServerRuntime = struct {
                 return .{ .status_code = 400, .body = try out.toOwnedSlice(allocator) };
             },
             .ok => |res| {
-                try out.print(allocator, "{{\"count\":{d},\"snapshot_revision\":{d},\"explain\":{{\"plan_kind\":\"{s}\",\"index_name\":", .{
-                    res.count,
-                    res.snapshot_revision,
-                    @tagName(res.explain.plan_kind),
-                });
-                if (res.explain.index_name) |iname| {
-                    try writeJsonString(&out, allocator, iname);
+                const caller_is_admin = if (auth) |a| isAdminAuth(a) else self.config.allow_anonymous_dev;
+                if (caller_is_admin) {
+                    try out.print(allocator, "{{\"count\":{d},\"snapshot_revision\":{d},\"explain\":{{\"plan_kind\":\"{s}\",\"index_name\":", .{
+                        res.count,
+                        res.snapshot_revision,
+                        @tagName(res.explain.plan_kind),
+                    });
+                    if (res.explain.index_name) |iname| {
+                        try writeJsonString(&out, allocator, iname);
+                    } else {
+                        try out.appendSlice(allocator, "null");
+                    }
+                    try out.print(allocator, ",\"records_scanned\":{d},\"results_returned\":{d},\"rls_filtered\":{d},\"elapsed_us\":{d}}},\"items\":[", .{
+                        res.explain.records_scanned,
+                        res.explain.results_returned,
+                        res.explain.rls_filtered,
+                        res.explain.elapsed_us,
+                    });
                 } else {
-                    try out.appendSlice(allocator, "null");
+                    // Omit/coarsen forbidden-row-influenced explain fields for ordinary users
+                    try out.print(allocator, "{{\"count\":{d},\"snapshot_revision\":{d},\"explain\":{{\"plan_kind\":\"primary_scan\",\"index_name\":null,\"records_scanned\":{d},\"results_returned\":{d},\"rls_filtered\":0,\"elapsed_us\":0}},\"items\":[", .{
+                        res.count,
+                        res.snapshot_revision,
+                        res.explain.results_returned,
+                        res.explain.results_returned,
+                    });
                 }
-                try out.print(allocator, ",\"records_scanned\":{d},\"results_returned\":{d},\"rls_filtered\":{d},\"elapsed_us\":{d}}},\"items\":[", .{
-                    res.explain.records_scanned,
-                    res.explain.results_returned,
-                    res.explain.rls_filtered,
-                    res.explain.elapsed_us,
-                });
                 for (res.items, 0..) |it, i| {
                     if (i > 0) try out.append(allocator, ',');
                     try out.appendSlice(allocator, "{\"path\":");
@@ -1995,6 +2075,40 @@ pub const ServerRuntime = struct {
         }
     }
 
+    fn revokeWsConnSubscriptions(self: *ServerRuntime, conn: *WsConnection) void {
+        const sids = conn.popAllSubIds(self.allocator) catch return;
+        defer self.allocator.free(sids);
+        if (sids.len == 0) return;
+        self.engine_mutex.lockUncancelable(self.io);
+        for (sids) |sid| {
+            _ = self.class_a.unsubscribe(sid);
+        }
+        self.engine_mutex.unlock(self.io);
+        self.refreshEngineMetrics();
+    }
+
+    fn rebindWsConnSubscriptions(self: *ServerRuntime, conn: *WsConnection, new_auth: AuthContext) void {
+        conn.sub_mutex.lockUncancelable(self.io);
+        const sids = self.allocator.dupe(u64, conn.sub_ids.items) catch {
+            conn.sub_mutex.unlock(self.io);
+            return;
+        };
+        conn.sub_mutex.unlock(self.io);
+        defer self.allocator.free(sids);
+        if (sids.len == 0) return;
+
+        self.engine_mutex.lockUncancelable(self.io);
+        for (sids) |sid| {
+            const ok = self.class_a.rebindSubscriptionAuth(sid, new_auth) catch false;
+            if (!ok) {
+                _ = self.class_a.unsubscribe(sid);
+                _ = conn.removeSubId(sid);
+            }
+        }
+        self.engine_mutex.unlock(self.io);
+        self.refreshEngineMetrics();
+    }
+
     pub fn broadcastPendingDeltas(self: *ServerRuntime) void {
         const PendingMsg = struct {
             conn: *WsConnection,
@@ -2011,6 +2125,7 @@ pub const ServerRuntime = struct {
 
         var total_candidates: u64 = 0;
         var total_fanout: u64 = 0;
+        const now_sec: i64 = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
 
         self.ws_mutex.lockUncancelable(self.io);
         self.engine_mutex.lockUncancelable(self.io);
@@ -2020,6 +2135,15 @@ pub const ServerRuntime = struct {
 
         for (self.ws_conns.items) |conn| {
             if (conn.closed.load(.acquire)) continue;
+            if (conn.isAuthExpired(now_sec)) {
+                conn.sub_mutex.lockUncancelable(self.io);
+                for (conn.sub_ids.items) |sid| {
+                    _ = self.class_a.unsubscribe(sid);
+                }
+                conn.sub_ids.clearRetainingCapacity();
+                conn.sub_mutex.unlock(self.io);
+                continue;
+            }
             conn.sub_mutex.lockUncancelable(self.io);
             for (conn.sub_ids.items) |sid| {
                 total_candidates += 1;
@@ -2490,11 +2614,28 @@ pub const HttpWsServer = struct {
         var frag_buf: std.ArrayList(u8) = .empty;
         defer frag_buf.deinit(allocator);
 
-        var last_activity_ns = self.runtime.clock.clock().nowNs();
+        const connect_ns = self.runtime.clock.clock().nowNs();
+        var last_activity_ns = connect_ns;
         const idle_timeout_ns: i64 = @as(i64, @intCast(self.runtime.config.ws_idle_timeout_sec)) *| std.time.ns_per_s;
+        const auth_deadline_ns: i64 = connect_ns + @as(i64, self.runtime.config.ws_auth_deadline_ms) * std.time.ns_per_ms;
 
         var tmp: [4096]u8 = undefined;
         while (!self.stop_requested.load(.acquire)) {
+            const loop_now_ns = self.runtime.clock.clock().nowNs();
+            const loop_now_sec = @divFloor(loop_now_ns, std.time.ns_per_s);
+            if (!self.runtime.config.allow_anonymous_dev and conn.auth == null and loop_now_ns >= auth_deadline_ns) {
+                conn.sendWsClose();
+                return;
+            }
+            if (conn.auth != null and conn.isAuthExpired(loop_now_sec)) {
+                self.runtime.revokeWsConnSubscriptions(conn);
+                if (conn.auth) |old| old.deinit(self.runtime.allocator);
+                conn.auth = null;
+                conn.setAuthExp(null);
+                conn.sendWsClose();
+                return;
+            }
+
             // Try parsing complete WS frames already in rx_buf
             while (true) {
                 const parsed = parseWsFrame(rx_buf.items) catch |err| switch (err) {
@@ -2524,7 +2665,21 @@ pub const HttpWsServer = struct {
                         consumePrefix(&rx_buf, parsed.total_len);
                         return;
                     },
-                    0x9 => { // Ping
+                    0x9 => { // Ping — never extends pre-auth deadline or expired JWT
+                        const p_now_ns = self.runtime.clock.clock().nowNs();
+                        const p_now_sec = @divFloor(p_now_ns, std.time.ns_per_s);
+                        if (!self.runtime.config.allow_anonymous_dev and conn.auth == null and p_now_ns >= auth_deadline_ns) {
+                            conn.sendWsClose();
+                            return;
+                        }
+                        if (conn.auth != null and conn.isAuthExpired(p_now_sec)) {
+                            self.runtime.revokeWsConnSubscriptions(conn);
+                            if (conn.auth) |old| old.deinit(self.runtime.allocator);
+                            conn.auth = null;
+                            conn.setAuthExp(null);
+                            conn.sendWsClose();
+                            return;
+                        }
                         conn.sendWsPong(msg_payload) catch return;
                     },
                     0xA => {}, // Pong
@@ -2532,13 +2687,12 @@ pub const HttpWsServer = struct {
                         if (parsed.fin and frag_buf.items.len == 0) {
                             // Re-verify JWT expiration on long-lived WebSocket sessions before non-auth frames
                             if (conn.auth != null) {
-                                if (conn.auth_exp_sec) |exp_sec| {
-                                    const now_sec = @divFloor(self.runtime.clock.clock().nowNs(), std.time.ns_per_s);
-                                    if (now_sec > exp_sec + 30) {
-                                        if (conn.auth) |old| old.deinit(self.runtime.allocator);
-                                        conn.auth = null;
-                                        conn.auth_exp_sec = null;
-                                    }
+                                const now_sec = @divFloor(self.runtime.clock.clock().nowNs(), std.time.ns_per_s);
+                                if (conn.isAuthExpired(now_sec)) {
+                                    self.runtime.revokeWsConnSubscriptions(conn);
+                                    if (conn.auth) |old| old.deinit(self.runtime.allocator);
+                                    conn.auth = null;
+                                    conn.setAuthExp(null);
                                 }
                             }
                             const resp = self.runtime.handleWireFrame(allocator, msg_payload, conn, null) catch return;
@@ -2552,13 +2706,12 @@ pub const HttpWsServer = struct {
                             }
                             if (parsed.fin) {
                                 if (conn.auth != null) {
-                                    if (conn.auth_exp_sec) |exp_sec| {
-                                        const now_sec = @divFloor(self.runtime.clock.clock().nowNs(), std.time.ns_per_s);
-                                        if (now_sec > exp_sec + 30) {
-                                            if (conn.auth) |old| old.deinit(self.runtime.allocator);
-                                            conn.auth = null;
-                                            conn.auth_exp_sec = null;
-                                        }
+                                    const now_sec = @divFloor(self.runtime.clock.clock().nowNs(), std.time.ns_per_s);
+                                    if (conn.isAuthExpired(now_sec)) {
+                                        self.runtime.revokeWsConnSubscriptions(conn);
+                                        if (conn.auth) |old| old.deinit(self.runtime.allocator);
+                                        conn.auth = null;
+                                        conn.setAuthExp(null);
                                     }
                                 }
                                 const resp = self.runtime.handleWireFrame(allocator, frag_buf.items, conn, null) catch return;
@@ -2584,7 +2737,21 @@ pub const HttpWsServer = struct {
             }};
             const ready = std.posix.poll(&fds, 50) catch return;
             if (ready == 0) {
-                if (idle_timeout_ns > 0 and (self.runtime.clock.clock().nowNs() - last_activity_ns) >= idle_timeout_ns) {
+                const idle_now_ns = self.runtime.clock.clock().nowNs();
+                const idle_now_sec = @divFloor(idle_now_ns, std.time.ns_per_s);
+                if (!self.runtime.config.allow_anonymous_dev and conn.auth == null and idle_now_ns >= auth_deadline_ns) {
+                    conn.sendWsClose();
+                    return;
+                }
+                if (conn.auth != null and conn.isAuthExpired(idle_now_sec)) {
+                    self.runtime.revokeWsConnSubscriptions(conn);
+                    if (conn.auth) |old| old.deinit(self.runtime.allocator);
+                    conn.auth = null;
+                    conn.setAuthExp(null);
+                    conn.sendWsClose();
+                    return;
+                }
+                if (idle_timeout_ns > 0 and (idle_now_ns - last_activity_ns) >= idle_timeout_ns) {
                     conn.sendWsClose();
                     return;
                 }
@@ -2601,6 +2768,20 @@ pub const HttpWsServer = struct {
 };
 
 // --- Helpers: Socket / HTTP / WebSocket Framing ---
+
+pub fn sameAuthIdentity(a: AuthContext, b: AuthContext) bool {
+    if (a.authenticated != b.authenticated) return false;
+    if (!std.mem.eql(u8, a.uid, b.uid)) return false;
+    if (a.claims == .object and b.claims == .object) {
+        const keys = [_][]const u8{ "iss", "tenant_id", "tenant", "org_id" };
+        for (keys) |k| {
+            const va = a.claims.getField(k);
+            const vb = b.claims.getField(k);
+            if (!va.eql(vb)) return false;
+        }
+    }
+    return true;
+}
 
 pub fn parseListenAddress(listen: []const u8) !std.Io.net.IpAddress {
     if (std.mem.startsWith(u8, listen, ":")) {
@@ -2980,6 +3161,7 @@ fn resolveJwksConnectAddress(io: std.Io, host_port: []const u8) !std.Io.net.IpAd
 }
 
 fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQueryPayload {
+    var budget = wire.DecodeBudget{};
     var pos: usize = 0;
     const raw_path = try wire.readBytesDup(input, &pos, allocator);
     errdefer allocator.free(raw_path);
@@ -3015,7 +3197,7 @@ fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQueryPayl
         if (pos >= input.len) return error.UnexpectedEof;
         const op = std.enums.fromInt(wire.FilterOp, input[pos]) orelse return error.InvalidEncoding;
         pos += 1;
-        const val = try wire.decodeValue(input, &pos, allocator);
+        const val = try wire.decodeValueWithBudget(input, &pos, allocator, &budget);
         filters[i] = .{ .field = fname, .op = op, .value = val };
         f_init += 1;
     }
@@ -3213,6 +3395,7 @@ const DecodedTxReq = struct {
 };
 
 fn decodeTxReq(allocator: Allocator, input: []const u8) !DecodedTxReq {
+    var budget = wire.DecodeBudget{};
     var pos: usize = 0;
     const cid = try wire.readBytesDup(input, &pos, allocator);
     errdefer allocator.free(cid);
@@ -3284,7 +3467,7 @@ fn decodeTxReq(allocator: Allocator, input: []const u8) !DecodedTxReq {
         const has_gen = input[pos] != 0;
         pos += 1;
         const rgen: ?u64 = if (has_gen) try wire.readU64Le(input, &pos) else null;
-        const payload = try wire.decodeValue(input, &pos, allocator);
+        const payload = try wire.decodeValueWithBudget(input, &pos, allocator, &budget);
         errdefer payload.deinit(allocator);
         const cas_rev = try wire.readU64Le(input, &pos);
         const cas_gen = try wire.readU64Le(input, &pos);

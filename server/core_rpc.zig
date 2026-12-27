@@ -35,6 +35,8 @@ pub const CoreRpcOp = enum(u8) {
     admin_backup_resp = 7,
     admin_security_req = 8,
     admin_security_resp = 9,
+    refresh_sub_auth_req = 10,
+    refresh_sub_auth_resp = 11,
 };
 
 pub const RpcHeader = struct {
@@ -76,8 +78,37 @@ pub const RpcHeader = struct {
 };
 
 pub fn encodeAuthContextAlloc(allocator: Allocator, auth_opt: ?AuthContext) Allocator.Error![]u8 {
+    return encodeAuthWithJwtAlloc(allocator, auth_opt, null);
+}
+
+/// Encodes authentication credentials for Gateway→Core RPC.
+/// Tag 0: anonymous (no auth)
+/// Tag 1: bare AuthContext (only accepted by Core in loopback dev when Core has no JWT verifier)
+/// Tag 2: original raw bearer JWT + optional fallback AuthContext (Core independently verifies JWT
+///        whenever Core has JWT verification configured or listens on a non-loopback address).
+pub fn encodeAuthWithJwtAlloc(
+    allocator: Allocator,
+    auth_opt: ?AuthContext,
+    raw_jwt_opt: ?[]const u8,
+) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
+    if (raw_jwt_opt) |jwt_tok| {
+        if (jwt_tok.len > 0) {
+            try buf.append(allocator, 2);
+            try wire.writeBytes(&buf, allocator, jwt_tok);
+            if (auth_opt) |auth| {
+                try buf.append(allocator, 1);
+                try buf.append(allocator, @intFromBool(auth.authenticated));
+                try wire.writeBytes(&buf, allocator, auth.uid);
+                try wire.writeU64Le(&buf, allocator, auth.security_version);
+                try wire.encodeValue(&buf, allocator, auth.claims);
+            } else {
+                try buf.append(allocator, 0);
+            }
+            return buf.toOwnedSlice(allocator);
+        }
+    }
     if (auth_opt) |auth| {
         try buf.append(allocator, 1);
         try buf.append(allocator, @intFromBool(auth.authenticated));
@@ -94,6 +125,14 @@ pub fn decodeAuthContext(allocator: Allocator, bytes: []const u8) !?AuthContext 
     if (bytes.len == 0) return null;
     if (bytes[0] == 0) return null;
     var pos: usize = 1;
+    if (bytes[0] == 2) {
+        // Skip raw JWT prefix and decode trailing fallback AuthContext if present
+        _ = try wire.readBytesSlice(bytes, &pos);
+        if (pos >= bytes.len or bytes[pos] == 0) return null;
+        pos += 1;
+    } else if (bytes[0] != 1) {
+        return error.InvalidEncoding;
+    }
     if (pos >= bytes.len) return error.UnexpectedEof;
     const authenticated = bytes[pos] != 0;
     pos += 1;
@@ -107,6 +146,38 @@ pub fn decodeAuthContext(allocator: Allocator, bytes: []const u8) !?AuthContext 
         .security_version = sec_ver,
         .authenticated = authenticated,
     };
+}
+
+/// Core-side authentication resolver: when Core has JWT verification configured
+/// (`jwt_hs256_secret` or `jwks_url`) or binds non-loopback, Core INDEPENDENTLY verifies
+/// the original bearer JWT and refuses bare gateway-authored AuthContexts so a compromised
+/// gateway cannot self-assert admin or cross-tenant claims.
+fn resolveCoreRpcAuth(runtime: *ServerRuntime, allocator: Allocator, bytes: []const u8) !?AuthContext {
+    const core_verifies_jwt = runtime.config.jwt_hs256_secret.len > 0 or
+        runtime.config.jwks_url.len > 0 or
+        !cluster_crypto.isLoopbackListen(runtime.config.core_rpc_listen);
+
+    if (bytes.len == 0 or bytes[0] == 0) return null;
+    if (bytes[0] == 2) {
+        var pos: usize = 1;
+        const jwt_tok = try wire.readBytesSlice(bytes, &pos);
+        if (core_verifies_jwt) {
+            const sec_ver = runtime.security_tracker.currentVersion();
+            const ctx = try runtime.jwt_validator.validate(jwt_tok, runtime.clock.clock(), sec_ver);
+            defer ctx.deinit(runtime.allocator);
+            return try ctx.clone(allocator);
+        }
+        return try decodeAuthContext(allocator, bytes);
+    }
+    if (bytes[0] == 1) {
+        // Bare AuthContext without JWT: reject whenever Core has JWT verification configured
+        // (prevents a compromised gateway from forging admin claims).
+        if (core_verifies_jwt) {
+            return error.PermissionDenied;
+        }
+        return try decodeAuthContext(allocator, bytes);
+    }
+    return error.InvalidEncoding;
 }
 
 fn sendRpcPacket(
@@ -302,15 +373,25 @@ const CorePeerConn = struct {
         try self.sub_ids.append(allocator, sub_id);
     }
 
-    fn removeSubId(self: *CorePeerConn, sub_id: u64) void {
+    fn removeSubId(self: *CorePeerConn, sub_id: u64) bool {
         self.sub_mutex.lockUncancelable(self.io);
         defer self.sub_mutex.unlock(self.io);
         for (self.sub_ids.items, 0..) |sid, i| {
             if (sid == sub_id) {
                 _ = self.sub_ids.swapRemove(i);
-                return;
+                return true;
             }
         }
+        return false;
+    }
+
+    fn ownsSubId(self: *CorePeerConn, sub_id: u64) bool {
+        self.sub_mutex.lockUncancelable(self.io);
+        defer self.sub_mutex.unlock(self.io);
+        for (self.sub_ids.items) |sid| {
+            if (sid == sub_id) return true;
+        }
+        return false;
     }
 
     fn deinit(self: *CorePeerConn, allocator: Allocator) void {
@@ -334,9 +415,11 @@ pub const CoreRpcServer = struct {
     next_delta_req_id: std.atomic.Value(u32) = .init(2_000_000),
 
     pub fn bind(runtime: *ServerRuntime) !CoreRpcServer {
-        try cluster_crypto.validateClusterSecretForAddress(
+        const gw_sec = runtime.config.effectiveGatewaySecret();
+        try cluster_crypto.validateRoleSeparatedSecrets(
             runtime.config.core_rpc_listen,
-            runtime.config.cluster_secret,
+            gw_sec,
+            runtime.config.raft_secret,
         );
         const addr = try archive.local_object_store.parseListenAddress(runtime.config.core_rpc_listen);
         const net_server = try addr.listen(runtime.io, .{
@@ -431,12 +514,15 @@ pub const CoreRpcServer = struct {
         defer slot.done.store(true, .release);
         const allocator = self.runtime.allocator;
 
-        const channel = SecureChannel.handshakeResponderWithRotation(
+        const channel = SecureChannel.handshakeResponderForRole(
             stream,
             self.io,
             &self.stop_requested,
-            self.runtime.config.cluster_secret,
-            self.runtime.config.cluster_secret_prev,
+            self.runtime.config.effectiveGatewaySecret(),
+            self.runtime.config.effectiveGatewaySecretPrev(),
+            .gateway_rpc,
+            0,
+            null,
         ) catch {
             stream.close(self.io);
             return;
@@ -497,7 +583,12 @@ pub const CoreRpcServer = struct {
                     sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .ping_resp, pkt.hdr.rpc_id, &.{}, &resp_buf) catch break;
                 },
                 .admin_backup_req => {
-                    const auth = decodeAuthContext(allocator, pkt.auth_bytes) catch null;
+                    const auth = resolveCoreRpcAuth(self.runtime, allocator, pkt.auth_bytes) catch {
+                        const denied = encodeBackupResp(allocator, false, 0, 0);
+                        defer allocator.free(denied);
+                        sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .admin_backup_resp, pkt.hdr.rpc_id, &.{}, denied) catch break;
+                        continue;
+                    };
                     defer if (auth) |a| a.deinit(allocator);
                     if (!isAdminAuth(auth, self.runtime.config.allow_anonymous_dev)) {
                         const denied = encodeBackupResp(allocator, false, 0, 0);
@@ -512,7 +603,14 @@ pub const CoreRpcServer = struct {
                     sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .admin_backup_resp, pkt.hdr.rpc_id, &.{}, resp) catch break;
                 },
                 .admin_security_req => {
-                    const auth = decodeAuthContext(allocator, pkt.auth_bytes) catch null;
+                    const auth = resolveCoreRpcAuth(self.runtime, allocator, pkt.auth_bytes) catch {
+                        var resp_buf: std.ArrayList(u8) = .empty;
+                        defer resp_buf.deinit(allocator);
+                        wire.writeU16Le(&resp_buf, allocator, 403) catch break;
+                        resp_buf.appendSlice(allocator, "{\"error\":\"permission_denied\",\"message\":\"unverified rpc credentials\"}") catch break;
+                        sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .admin_security_resp, pkt.hdr.rpc_id, &.{}, resp_buf.items) catch break;
+                        continue;
+                    };
                     defer if (auth) |a| a.deinit(allocator);
 
                     if (pkt.payload.len < 1) break;
@@ -527,8 +625,39 @@ pub const CoreRpcServer = struct {
                     resp_buf.appendSlice(allocator, res.body) catch break;
                     sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .admin_security_resp, pkt.hdr.rpc_id, &.{}, resp_buf.items) catch break;
                 },
+                .refresh_sub_auth_req => {
+                    const auth = resolveCoreRpcAuth(self.runtime, allocator, pkt.auth_bytes) catch {
+                        const out = [_]u8{0};
+                        sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .refresh_sub_auth_resp, pkt.hdr.rpc_id, &.{}, &out) catch break;
+                        continue;
+                    };
+                    defer if (auth) |a| a.deinit(allocator);
+                    var ok_byte: u8 = 0;
+                    if (auth) |a| {
+                        var pos: usize = 0;
+                        if (wire.readU64Le(pkt.payload, &pos)) |sub_id| {
+                            if (peer.ownsSubId(sub_id)) {
+                                self.runtime.engine_mutex.lockUncancelable(self.io);
+                                const rebound = self.runtime.class_a.rebindSubscriptionAuth(sub_id, a) catch false;
+                                self.runtime.engine_mutex.unlock(self.io);
+                                if (rebound) ok_byte = 1;
+                            }
+                        } else |_| {}
+                    }
+                    const out = [_]u8{ok_byte};
+                    sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .refresh_sub_auth_resp, pkt.hdr.rpc_id, &.{}, &out) catch break;
+                },
                 .wire_req => {
-                    const auth = decodeAuthContext(allocator, pkt.auth_bytes) catch null;
+                    const auth = resolveCoreRpcAuth(self.runtime, allocator, pkt.auth_bytes) catch {
+                        const req_id: u32 = if (pkt.payload.len >= wire.header_size)
+                            (if (wire.FrameHeader.decode(pkt.payload)) |wh| wh.request_id else |_| 0)
+                        else
+                            0;
+                        const err_frame = http_ws.encodeErrorFrame(allocator, req_id, .permission_denied, "invalid or unverified credentials", "") catch break;
+                        defer allocator.free(err_frame);
+                        sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .wire_resp, pkt.hdr.rpc_id, &.{}, err_frame) catch break;
+                        continue;
+                    };
                     defer if (auth) |a| a.deinit(allocator);
 
                     const resp_frame = self.dispatchCoreWireFrame(allocator, peer, pkt.payload, auth) catch break;
@@ -678,11 +807,12 @@ pub const CoreRpcServer = struct {
         const sub_id = wire.readU64Le(payload, &pos) catch {
             return http_ws.encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed UnsubscribeReq", "");
         };
-        peer.removeSubId(sub_id);
-        self.runtime.engine_mutex.lockUncancelable(self.io);
-        _ = self.runtime.class_a.unsubscribe(sub_id);
-        self.runtime.engine_mutex.unlock(self.io);
-        self.runtime.refreshEngineMetrics();
+        if (peer.removeSubId(sub_id)) {
+            self.runtime.engine_mutex.lockUncancelable(self.io);
+            _ = self.runtime.class_a.unsubscribe(sub_id);
+            self.runtime.engine_mutex.unlock(self.io);
+            self.runtime.refreshEngineMetrics();
+        }
 
         var out: [8]u8 = undefined;
         std.mem.writeInt(u64, &out, sub_id, .little);
@@ -955,7 +1085,7 @@ pub const CoreRpcClient = struct {
         const stream = try addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
         errdefer stream.close(io);
 
-        const channel = try SecureChannel.handshakeInitiator(stream, io, cluster_secret);
+        const channel = try SecureChannel.handshakeInitiatorForRole(stream, io, cluster_secret, .gateway_rpc, 0);
 
         const ep_dup = try allocator.dupe(u8, endpoint);
         errdefer allocator.free(ep_dup);
@@ -1029,12 +1159,38 @@ pub const CoreRpcClient = struct {
         auth: ?AuthContext,
         frame_bytes: []const u8,
     ) ![]u8 {
-        const auth_bytes = try encodeAuthContextAlloc(self.allocator, auth);
+        return self.callWireFrameWithJwt(allocator, auth, null, frame_bytes);
+    }
+
+    pub fn callWireFrameWithJwt(
+        self: *CoreRpcClient,
+        allocator: Allocator,
+        auth: ?AuthContext,
+        raw_jwt: ?[]const u8,
+        frame_bytes: []const u8,
+    ) ![]u8 {
+        const auth_bytes = try encodeAuthWithJwtAlloc(self.allocator, auth, raw_jwt);
         defer self.allocator.free(auth_bytes);
 
         const raw = try self.doRpc(.wire_req, auth_bytes, frame_bytes);
         defer self.allocator.free(raw);
         return allocator.dupe(u8, raw);
+    }
+
+    pub fn refreshSubAuth(
+        self: *CoreRpcClient,
+        auth: ?AuthContext,
+        raw_jwt: ?[]const u8,
+        core_sub_id: u64,
+    ) !bool {
+        const auth_bytes = try encodeAuthWithJwtAlloc(self.allocator, auth, raw_jwt);
+        defer self.allocator.free(auth_bytes);
+
+        var payload: [8]u8 = undefined;
+        std.mem.writeInt(u64, &payload, core_sub_id, .little);
+        const raw = try self.doRpc(.refresh_sub_auth_req, auth_bytes, &payload);
+        defer self.allocator.free(raw);
+        return raw.len > 0 and raw[0] != 0;
     }
 
     pub fn ping(self: *CoreRpcClient) !PingInfo {
@@ -1054,7 +1210,18 @@ pub const CoreRpcClient = struct {
         action: u8,
         json_body: []const u8,
     ) !http_ws.AdminHttpResult {
-        const auth_bytes = try encodeAuthContextAlloc(self.allocator, auth);
+        return self.callAdminSecurityWithJwt(allocator, auth, null, action, json_body);
+    }
+
+    pub fn callAdminSecurityWithJwt(
+        self: *CoreRpcClient,
+        allocator: Allocator,
+        auth: ?AuthContext,
+        raw_jwt: ?[]const u8,
+        action: u8,
+        json_body: []const u8,
+    ) !http_ws.AdminHttpResult {
+        const auth_bytes = try encodeAuthWithJwtAlloc(self.allocator, auth, raw_jwt);
         defer self.allocator.free(auth_bytes);
 
         const req_buf = try self.allocator.alloc(u8, 1 + json_body.len);

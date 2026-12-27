@@ -325,6 +325,7 @@ function getNestedField(obj: unknown, fieldPath: string): unknown {
   let cur: unknown = obj;
   for (const part of parts) {
     if (cur == null || typeof cur !== "object") return undefined;
+    if (!Object.prototype.hasOwnProperty.call(cur, part)) return undefined;
     cur = (cur as Record<string, unknown>)[part];
   }
   return cur;

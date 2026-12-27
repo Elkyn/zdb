@@ -1,5 +1,18 @@
 export const ABSENT: unique symbol = Symbol.for("zdb.absent");
 
+export function hasOwn(obj: object, key: PropertyKey): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+export function defineOwnField<T extends Record<string, unknown>>(obj: T, key: string, value: unknown): void {
+  Object.defineProperty(obj, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 export interface ZdbRef {
   readonly __zdbType: "ref";
   readonly path: string;
@@ -13,7 +26,14 @@ export function zdbRef(path: string): ZdbRef {
 }
 
 export function isZdbRef(v: unknown): v is ZdbRef {
-  return typeof v === "object" && v !== null && (v as ZdbRef).__zdbType === "ref" && typeof (v as ZdbRef).path === "string";
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    hasOwn(v, "__zdbType") &&
+    hasOwn(v, "path") &&
+    (v as ZdbRef).__zdbType === "ref" &&
+    typeof (v as ZdbRef).path === "string"
+  );
 }
 
 export interface ZdbTimestamp {
@@ -29,7 +49,18 @@ export function zdbTimestamp(micros: bigint | number): ZdbTimestamp {
 }
 
 export function isZdbTimestamp(v: unknown): v is ZdbTimestamp {
-  return typeof v === "object" && v !== null && (v as ZdbTimestamp).__zdbType === "timestamp" && typeof (v as ZdbTimestamp).micros === "bigint";
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    hasOwn(v, "__zdbType") &&
+    hasOwn(v, "micros") &&
+    (v as ZdbTimestamp).__zdbType === "timestamp" &&
+    typeof (v as ZdbTimestamp).micros === "bigint"
+  );
+}
+
+export function isZdbTaggedValue(v: unknown): v is ZdbRef | ZdbTimestamp {
+  return isZdbRef(v) || isZdbTimestamp(v);
 }
 
 export type ZdbValue =

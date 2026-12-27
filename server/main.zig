@@ -728,7 +728,7 @@ test "Jalon 3 end-to-end localhost Core <-> Gateway split + LocalObjectStore HTT
         const resp = try readAllHttp(testing.allocator, s, testing.io);
         defer testing.allocator.free(resp);
         try testing.expect(std.mem.find(u8, resp, "200 OK") != null);
-        try testing.expect(std.mem.find(u8, resp, "\"mode\":\"gateway\"") != null);
+        try testing.expect(std.mem.find(u8, resp, "\"ready\":true") != null);
     }
 
     // Build valid JWT for Alice
