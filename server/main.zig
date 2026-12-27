@@ -111,6 +111,7 @@ fn printUsage(io: std.Io) void {
         \\  --target-time <ts>                  PITR UTC cutoff (ISO-8601 YYYY-MM-DDTHH:MM:SS[.fff]Z, Unix sec, or Unix ns >1e15)
         \\  --target-seq <u64>                  PITR target WAL sequence number (implies --replay-wal)
         \\  --replay-wal                        Replay archived WAL segments after restoring the base backup
+        \\  --node-id <id>                      Override WAL archive source node ID (default: auto-derived from backup)
         \\
     );
 }
@@ -125,6 +126,7 @@ fn printRestoreUsage(io: std.Io) void {
         \\  --archive-endpoint <url|dir>  HTTP/HTTPS S3 endpoint or local archive dir (env: ZDB_ARCHIVE_ENDPOINT)
         \\  --archive-bucket <name>       Archive bucket name (default: zdb-backups, env: ZDB_ARCHIVE_BUCKET)
         \\  --signing-key <key>           Optional HMAC-SHA256 verification key (env: ZDB_ARCHIVE_SIGNING_KEY)
+        \\  --node-id <id>                Override WAL archive node ID (default: auto-derived from backup descriptor)
         \\  --target-time <ts>            PITR target UTC time: ISO-8601 (YYYY-MM-DDTHH:MM:SS[.fff]Z),
         \\                                Unix seconds, or Unix nanoseconds (>1e15); implies --replay-wal
         \\  --target-seq <u64>            PITR target WAL sequence number; implies --replay-wal
@@ -136,7 +138,7 @@ fn printRestoreUsage(io: std.Io) void {
         \\  zdb-server restore ./archive/zdb-backups/backups/auto-1-1735300000-1 --data-dir ./zdb_data
         \\  zdb-server restore auto-1-1735300000-1 --data-dir ./zdb_data --target-time 2026-12-27T18:00:00Z
         \\  zdb-server restore auto-1-1735300000-1 --data-dir ./zdb_data --target-seq 4200
-        \\  zdb-server restore auto-1-1735300000-1 --data-dir ./zdb_data --replay-wal
+        \\  zdb-server restore auto-1-1735300000-1 --data-dir ./zdb_data --replay-wal --node-id zdb-core-2
         \\
     );
 }
@@ -244,6 +246,7 @@ const RestoreCliArgs = struct {
     archive_endpoint: []const u8 = "",
     archive_bucket: []const u8 = "zdb-backups",
     signing_key: ?[]const u8 = null,
+    node_id: []const u8 = "",
     target_time_ns: ?i64 = null,
     target_seq: ?u64 = null,
     replay_wal: bool = false,
@@ -314,6 +317,8 @@ fn parseRestoreCliArgs(
                 parsed.archive_bucket = val;
             } else if (std.mem.eql(u8, key, "signing-key")) {
                 parsed.signing_key = val;
+            } else if (std.mem.eql(u8, key, "node-id")) {
+                parsed.node_id = val;
             } else if (std.mem.eql(u8, key, "target-time")) {
                 parsed.target_time_ns = parseTargetTimeNs(val) catch |err| {
                     if (io) |live_io| {
@@ -382,6 +387,7 @@ fn runRestoreSubcommand(
         .archive_endpoint = parsed.archive_endpoint,
         .archive_bucket = parsed.archive_bucket,
         .signing_key = parsed.signing_key,
+        .node_id = parsed.node_id,
         .target_time_ns = parsed.target_time_ns,
         .target_seq = parsed.target_seq,
         .replay_wal = parsed.replay_wal,
@@ -818,9 +824,21 @@ test "parseRestoreCliArgs parses PITR flags (--target-time, --target-seq, --repl
         const p = try parseRestoreCliArgs(null, &.{
             "--replay-wal",
             "auto-1-1735300000-1",
+            "--node-id",
+            "zdb-core-2",
         }, null);
         try testing.expect(p.replay_wal);
         try testing.expectEqualStrings("auto-1-1735300000-1", p.backup_id_or_path.?);
+        try testing.expectEqualStrings("zdb-core-2", p.node_id);
+    }
+
+    // --node-id=VALUE form
+    {
+        const p = try parseRestoreCliArgs(null, &.{
+            "auto-1-1735300000-1",
+            "--node-id=zdb-core-3",
+        }, null);
+        try testing.expectEqualStrings("zdb-core-3", p.node_id);
     }
 
     // Invalid --target-seq rejected

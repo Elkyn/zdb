@@ -13,6 +13,8 @@ const ObjectStoreClient = obj_mod.ObjectStoreClient;
 pub const max_wal_manifest_bytes: usize = 8 * 1024 * 1024;
 pub const max_wal_archive_segment_bytes: usize = 64 * 1024 * 1024;
 pub const default_node_id: []const u8 = "node-1";
+pub const wal_lineage_filename: []const u8 = "wal_lineage.id";
+pub const wal_lineage_hex_len: usize = 32;
 
 pub const WalArchiveError = error{
     CorruptWalArchive,
@@ -77,21 +79,41 @@ pub const WalArchiveManifest = struct {
     manifest_crc32c: u32 = 0,
     segments: []WalSegmentMeta,
     used_legacy_layout: bool = false,
+    node_id: []const u8 = "",
+    lineage_id: []const u8 = "",
+    max_ts_ns: i64 = 0,
+    owned_node_id: ?[]u8 = null,
+    owned_lineage_id: ?[]u8 = null,
 
     pub fn deinit(self: WalArchiveManifest, allocator: Allocator) void {
         for (self.segments) |seg| seg.deinit(allocator);
         allocator.free(self.segments);
+        if (self.owned_node_id) |s| allocator.free(s);
+        if (self.owned_lineage_id) |s| allocator.free(s);
     }
 
     pub fn encodeJsonAlloc(self: *const WalArchiveManifest, allocator: Allocator) Allocator.Error![]u8 {
         const segments_json = try encodeSegmentsArrayJson(allocator, self.segments);
         defer allocator.free(segments_json);
         const crc = Crc32c.hash(segments_json);
-        return std.fmt.allocPrint(
+
+        var eff_max_ts: i64 = self.max_ts_ns;
+        for (self.segments) |seg| {
+            if (seg.max_ts_ns > eff_max_ts) eff_max_ts = seg.max_ts_ns;
+        }
+
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(allocator);
+        try buf.print(allocator, "{{\"version\":1,\"database_epoch\":{d},\"node_id\":", .{self.database_epoch});
+        try appendJsonQuoted(&buf, allocator, self.node_id);
+        try buf.appendSlice(allocator, ",\"lineage_id\":");
+        try appendJsonQuoted(&buf, allocator, self.lineage_id);
+        try buf.print(
             allocator,
-            "{{\"version\":1,\"database_epoch\":{d},\"manifest_crc32c\":{d},\"segments\":{s}}}",
-            .{ self.database_epoch, crc, segments_json },
+            ",\"max_ts_ns\":{d},\"manifest_crc32c\":{d},\"segments\":{s}}}",
+            .{ eff_max_ts, crc, segments_json },
         );
+        return buf.toOwnedSlice(allocator);
     }
 
     pub fn decodeJson(allocator: Allocator, raw: []const u8) !WalArchiveManifest {
@@ -117,6 +139,9 @@ pub const WalArchiveManifest = struct {
             version: u32,
             database_epoch: u64,
             manifest_crc32c: u32,
+            node_id: ?[]const u8 = null,
+            lineage_id: ?[]const u8 = null,
+            max_ts_ns: ?i64 = null,
             segments: []const JsonSegment,
         };
 
@@ -135,6 +160,7 @@ pub const WalArchiveManifest = struct {
             allocator.free(segs);
         }
 
+        var eff_max_ts: i64 = doc.max_ts_ns orelse 0;
         for (doc.segments, 0..) |js, i| {
             const spans: []SeqTimestampSpan = if (js.spans) |jspans| blk: {
                 if (jspans.len == 0) break :blk &.{};
@@ -161,6 +187,7 @@ pub const WalArchiveManifest = struct {
                 .spans = spans,
             };
             init_count += 1;
+            if (js.max_ts_ns > eff_max_ts) eff_max_ts = js.max_ts_ns;
         }
 
         // Verify manifest CRC32C over canonical segments encoding
@@ -170,13 +197,51 @@ pub const WalArchiveManifest = struct {
             return error.CorruptWalArchive;
         }
 
+        const owned_node: ?[]u8 = if (doc.node_id) |nid|
+            (if (nid.len > 0) try allocator.dupe(u8, nid) else null)
+        else
+            null;
+        errdefer if (owned_node) |s| allocator.free(s);
+
+        const owned_lineage: ?[]u8 = if (doc.lineage_id) |lid|
+            (if (lid.len > 0) try allocator.dupe(u8, lid) else null)
+        else
+            null;
+        errdefer if (owned_lineage) |s| allocator.free(s);
+
         return .{
             .database_epoch = doc.database_epoch,
             .manifest_crc32c = doc.manifest_crc32c,
             .segments = segs,
+            .node_id = owned_node orelse "",
+            .lineage_id = owned_lineage orelse "",
+            .max_ts_ns = eff_max_ts,
+            .owned_node_id = owned_node,
+            .owned_lineage_id = owned_lineage,
         };
     }
 };
+
+fn appendJsonQuoted(buf: *std.ArrayList(u8), allocator: Allocator, s: []const u8) Allocator.Error!void {
+    try buf.append(allocator, '"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try buf.appendSlice(allocator, "\\\""),
+            '\\' => try buf.appendSlice(allocator, "\\\\"),
+            '\n' => try buf.appendSlice(allocator, "\\n"),
+            '\r' => try buf.appendSlice(allocator, "\\r"),
+            '\t' => try buf.appendSlice(allocator, "\\t"),
+            else => {
+                if (c < 0x20) {
+                    try buf.print(allocator, "\\u{x:0>4}", .{c});
+                } else {
+                    try buf.append(allocator, c);
+                }
+            },
+        }
+    }
+    try buf.append(allocator, '"');
+}
 
 fn encodeSegmentsArrayJson(allocator: Allocator, segments: []const WalSegmentMeta) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
@@ -223,6 +288,80 @@ pub fn isSafeNodeId(node_id: []const u8) bool {
         if (c == '/' or c == '\\' or c == 0 or c < 0x20 or c == 0x7f) return false;
     }
     return true;
+}
+
+pub fn isSafeLineageId(lineage_id: []const u8) bool {
+    if (lineage_id.len == 0 or lineage_id.len > 128) return false;
+    for (lineage_id) |c| {
+        if (c == '/' or c == '\\' or c == '"' or c == 0 or c <= 0x20 or c >= 0x7f) return false;
+    }
+    return true;
+}
+
+/// Reads `{data_dir}/wal_lineage.id` if present, returning `null` if missing.
+pub fn readLineageIdOptional(allocator: Allocator, io: std.Io, data_dir: []const u8) !?[]u8 {
+    const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ data_dir, wal_lineage_filename });
+    defer allocator.free(path);
+    const f = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer f.close(io);
+    var buf: [256]u8 = undefined;
+    const n = try f.readPositionalAll(io, &buf, 0);
+    const trimmed = std.mem.trim(u8, buf[0..n], " \t\r\n");
+    if (!isSafeLineageId(trimmed)) return null;
+    return try allocator.dupe(u8, trimmed);
+}
+
+/// Loads the persistent 16-byte random hex archive lineage ID from `{data_dir}/wal_lineage.id`,
+/// atomically creating and fsyncing it on first initialization if missing.
+pub fn loadOrCreateLineageId(allocator: Allocator, io: std.Io, data_dir: []const u8) ![]u8 {
+    if (try readLineageIdOptional(allocator, io, data_dir)) |existing| {
+        return existing;
+    }
+    try std.Io.Dir.cwd().createDirPath(io, data_dir);
+    var dir = try std.Io.Dir.cwd().openDir(io, data_dir, .{ .iterate = true });
+    defer dir.close(io);
+
+    var rand_bytes: [16]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+
+    const tmp_name = wal_lineage_filename ++ ".tmp";
+    {
+        const f = try dir.createFile(io, tmp_name, .{ .read = true, .truncate = true });
+        errdefer {
+            f.close(io);
+            dir.deleteFile(io, tmp_name) catch {};
+        }
+        try f.writePositionalAll(io, &hex, 0);
+        try f.sync(io);
+        f.close(io);
+    }
+    try dir.rename(tmp_name, dir, wal_lineage_filename, io);
+    return try allocator.dupe(u8, &hex);
+}
+
+/// Reads `{data_dir}/wal_lineage.id` through a `StorageIO` interface, returning `null` if missing.
+pub fn readLineageIdFromStorageIO(allocator: Allocator, sio: io_mod.StorageIO, data_dir: []const u8) !?[]u8 {
+    const path = if (data_dir.len == 0 or std.mem.eql(u8, data_dir, "."))
+        try allocator.dupe(u8, wal_lineage_filename)
+    else
+        try std.fmt.allocPrint(allocator, "{s}/{s}", .{ data_dir, wal_lineage_filename });
+    defer allocator.free(path);
+
+    const h = sio.open(path, .{ .read = true }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer sio.close(h);
+
+    var buf: [256]u8 = undefined;
+    const n = try sio.preadAll(h, &buf, 0);
+    const trimmed = std.mem.trim(u8, buf[0..n], " \t\r\n");
+    if (!isSafeLineageId(trimmed)) return null;
+    return try allocator.dupe(u8, trimmed);
 }
 
 /// Legacy epoch-only WAL segment object key (`wal/<epoch>/<segment_id>.wal`).
@@ -359,6 +498,25 @@ const ArchivedSegmentState = struct {
         self.spans.deinit(allocator);
     }
 
+    fn clone(self: *const ArchivedSegmentState, allocator: Allocator) Allocator.Error!ArchivedSegmentState {
+        var spans_copy: std.ArrayList(SeqTimestampSpan) = .empty;
+        errdefer spans_copy.deinit(allocator);
+        if (self.spans.items.len > 0) {
+            try spans_copy.appendSlice(allocator, self.spans.items);
+        }
+        return .{
+            .segment_id = self.segment_id,
+            .min_seq = self.min_seq,
+            .max_seq = self.max_seq,
+            .min_ts_ns = self.min_ts_ns,
+            .max_ts_ns = self.max_ts_ns,
+            .crc32c = self.crc32c,
+            .byte_len = self.byte_len,
+            .sealed = self.sealed,
+            .spans = spans_copy,
+        };
+    }
+
     fn toMeta(self: *const ArchivedSegmentState) WalSegmentMeta {
         return .{
             .segment_id = self.segment_id,
@@ -395,6 +553,7 @@ pub const WalArchiver = struct {
     io: std.Io,
     data_dir: []u8,
     node_id: []u8,
+    lineage_id: []u8 = &.{},
     client: *const ObjectStoreClient,
     database_epoch: u64,
     real_clock: io_mod.RealClock,
@@ -405,8 +564,10 @@ pub const WalArchiver = struct {
     on_sealed_archived_ctx: ?*anyopaque = null,
 
     mutex: std.Io.Mutex = .init,
+    /// Strictly PUBLISHED archived segments (updated ONLY after `wal_manifest.json` PUT succeeds!).
     archived: std.AutoHashMapUnmanaged(u64, ArchivedSegmentState) = .empty,
     manifest_loaded: bool = false,
+    manifest_dirty: bool = false,
     archive_errors_total: std.atomic.Value(u64) = .init(0),
     stop_requested: std.atomic.Value(bool) = .init(false),
     bg_thread: ?std.Thread = null,
@@ -439,6 +600,10 @@ pub const WalArchiver = struct {
         const node_dup = try allocator.dupe(u8, effective_node);
         errdefer allocator.free(node_dup);
 
+        // Best-effort load/create persistent `{data_dir}/wal_lineage.id` on init (ensured again in `archiveOnce`).
+        const lineage_dup: []u8 = loadOrCreateLineageId(allocator, io, data_dir) catch &.{};
+        errdefer if (lineage_dup.len > 0) allocator.free(lineage_dup);
+
         if (opts.lsm) |lsm_ptr| {
             lsm_ptr.enableWalArchivalPin(true);
         }
@@ -448,6 +613,7 @@ pub const WalArchiver = struct {
             .io = io,
             .data_dir = dir_dup,
             .node_id = node_dup,
+            .lineage_id = lineage_dup,
             .client = client,
             .database_epoch = database_epoch,
             .real_clock = io_mod.RealClock.init(io),
@@ -463,8 +629,17 @@ pub const WalArchiver = struct {
         var it = self.archived.valueIterator();
         while (it.next()) |st| st.deinit(self.allocator);
         self.archived.deinit(self.allocator);
+        if (self.lineage_id.len > 0) self.allocator.free(self.lineage_id);
         self.allocator.free(self.node_id);
         self.allocator.free(self.data_dir);
+    }
+
+    pub fn lineageId(self: *const WalArchiver) []const u8 {
+        return self.lineage_id;
+    }
+
+    pub fn isManifestDirty(self: *const WalArchiver) bool {
+        return self.manifest_dirty;
     }
 
     pub fn setNodeId(self: *WalArchiver, node_id: []const u8) !void {
@@ -479,6 +654,7 @@ pub const WalArchiver = struct {
         while (it.next()) |st| st.deinit(self.allocator);
         self.archived.clearRetainingCapacity();
         self.manifest_loaded = false;
+        self.manifest_dirty = false;
     }
 
     pub fn attachLsm(self: *WalArchiver, lsm: *storage.LsmEngine) void {
@@ -527,6 +703,7 @@ pub const WalArchiver = struct {
         self.archived.clearRetainingCapacity();
         self.database_epoch = new_epoch;
         self.manifest_loaded = false;
+        self.manifest_dirty = false;
     }
 
     fn nowNs(self: *WalArchiver) i64 {
@@ -544,6 +721,11 @@ pub const WalArchiver = struct {
                 remaining -= step;
             }
         }
+    }
+
+    fn ensureLineageIdLocked(self: *WalArchiver) !void {
+        if (self.lineage_id.len > 0) return;
+        self.lineage_id = try loadOrCreateLineageId(self.allocator, self.io, self.data_dir);
     }
 
     fn ensureRemoteManifestLoadedLocked(self: *WalArchiver) !void {
@@ -566,6 +748,9 @@ pub const WalArchiver = struct {
 
         if (existing.database_epoch != self.database_epoch) {
             return error.CorruptWalArchive;
+        }
+        if (self.lineage_id.len == 0 and existing.lineage_id.len > 0) {
+            self.lineage_id = try self.allocator.dupe(u8, existing.lineage_id);
         }
 
         for (existing.segments) |seg| {
@@ -595,7 +780,8 @@ pub const WalArchiver = struct {
     /// Scans `{data_dir}/wal/` read-only, reloads any existing remote manifest on first run,
     /// archives any new or grown sealed/active WAL segments (complete CRC32C-verified frames only)
     /// to `wal/<epoch>/<node_id>/<segment_id>.wal`, atomically updates
-    /// `wal/<epoch>/<node_id>/wal_manifest.json`, and advances the WAL archival pin watermark.
+    /// `wal/<epoch>/<node_id>/wal_manifest.json`, and ONLY advances the WAL archival pin watermark
+    /// and published state AFTER manifest publication succeeds.
     pub fn archiveOnce(self: *WalArchiver) !WalArchiveStats {
         return self.archiveOnceInner() catch |err| {
             _ = self.archive_errors_total.fetchAdd(1, .monotonic);
@@ -619,7 +805,8 @@ pub const WalArchiver = struct {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
 
-            // 1. Seed `archived` from any existing remote manifest so restarts never drop prior history.
+            // 1. Ensure persistent archive lineage ID and seed published state from remote manifest.
+            try self.ensureLineageIdLocked();
             try self.ensureRemoteManifestLoadedLocked();
 
             const wal_dir_path = try std.fmt.allocPrint(self.allocator, "{s}/wal", .{self.data_dir});
@@ -651,112 +838,152 @@ pub const WalArchiver = struct {
                     });
                 }
             }
-            if (local_segs.items.len == 0) return stats;
 
-            std.mem.sort(LocalSeg, local_segs.items, {}, struct {
-                fn lessThan(_: void, a: LocalSeg, b: LocalSeg) bool {
-                    return a.id < b.id;
-                }
-            }.lessThan);
+            // Stage ALL segment mutations in `pending_updates` and NEVER mutate `self.archived`
+            // (published state) until `putObject(manifest_key, ...)` succeeds!
+            var pending_updates: std.AutoHashMapUnmanaged(u64, ArchivedSegmentState) = .empty;
+            defer {
+                var pit = pending_updates.valueIterator();
+                while (pit.next()) |pst| pst.deinit(self.allocator);
+                pending_updates.deinit(self.allocator);
+            }
 
-            const highest_seg_id = local_segs.items[local_segs.items.len - 1].id;
-            const now_ns = self.nowNs();
-            var manifest_dirty = false;
             var bucket_ensured = false;
 
-            for (local_segs.items) |seg| {
-                stats.segments_scanned += 1;
-                const is_active = (seg.id == highest_seg_id);
-                const is_sealed = !is_active;
+            if (local_segs.items.len > 0) {
+                std.mem.sort(LocalSeg, local_segs.items, {}, struct {
+                    fn lessThan(_: void, a: LocalSeg, b: LocalSeg) bool {
+                        return a.id < b.id;
+                    }
+                }.lessThan);
 
-                const raw = readWalFileReadOnly(self.allocator, self.io, wal_dir, seg.name) catch |err| switch (err) {
-                    error.FileNotFound => continue, // Deleted by compaction concurrently
-                    else => return err,
-                };
-                defer self.allocator.free(raw);
+                const highest_seg_id = local_segs.items[local_segs.items.len - 1].id;
+                const now_ns = self.nowNs();
 
-                const scan = try scanValidWalPrefix(raw, seg.id, is_active);
-                if (scan.frame_count == 0 or scan.valid_end_offset <= wal_mod.wal_header_bytes) {
-                    continue;
-                }
+                for (local_segs.items) |seg| {
+                    stats.segments_scanned += 1;
+                    const is_active = (seg.id == highest_seg_id);
+                    const is_sealed = !is_active;
 
-                const valid_slice = raw[0..scan.valid_end_offset];
-                const seg_crc = Crc32c.hash(valid_slice);
+                    const raw = readWalFileReadOnly(self.allocator, self.io, wal_dir, seg.name) catch |err| switch (err) {
+                        error.FileNotFound => continue, // Deleted by compaction concurrently
+                        else => return err,
+                    };
+                    defer self.allocator.free(raw);
 
-                // Skip re-uploading unchanged active or sealed segments based on (byte_len, max_seq, crc32c).
-                if (self.archived.getPtr(seg.id)) |prev| {
-                    const content_unchanged = (prev.byte_len == valid_slice.len and
-                        prev.max_seq == scan.max_seq and
-                        prev.crc32c == seg_crc);
-                    if (content_unchanged) {
-                        if (prev.max_seq > stats.max_archived_seq) stats.max_archived_seq = prev.max_seq;
-                        if (prev.sealed == is_sealed) {
-                            continue;
-                        }
-                        // Segment transitioned from active -> sealed with identical content; update manifest only.
-                        if (!prev.sealed and is_sealed) {
-                            prev.sealed = true;
-                            manifest_dirty = true;
-                            continue;
+                    const scan = try scanValidWalPrefix(raw, seg.id, is_active);
+                    if (scan.frame_count == 0 or scan.valid_end_offset <= wal_mod.wal_header_bytes) {
+                        continue;
+                    }
+
+                    const valid_slice = raw[0..scan.valid_end_offset];
+                    const seg_crc = Crc32c.hash(valid_slice);
+
+                    // Check against strictly PUBLISHED state (`self.archived`).
+                    if (self.archived.getPtr(seg.id)) |prev| {
+                        const content_unchanged = (prev.byte_len == valid_slice.len and
+                            prev.max_seq == scan.max_seq and
+                            prev.crc32c == seg_crc);
+                        if (content_unchanged) {
+                            if (prev.max_seq > stats.max_archived_seq) stats.max_archived_seq = prev.max_seq;
+                            if (prev.sealed == is_sealed) {
+                                continue;
+                            }
+                            // Segment transitioned active -> sealed with identical bytes: stage in `pending_updates` only!
+                            if (!prev.sealed and is_sealed) {
+                                var staged = try prev.clone(self.allocator);
+                                errdefer staged.deinit(self.allocator);
+                                staged.sealed = true;
+                                try pending_updates.put(self.allocator, seg.id, staged);
+                                self.manifest_dirty = true;
+                                continue;
+                            }
                         }
                     }
-                }
 
-                if (!bucket_ensured) {
-                    try self.client.ensureBucket();
-                    bucket_ensured = true;
-                }
+                    if (!bucket_ensured) {
+                        try self.client.ensureBucket();
+                        bucket_ensured = true;
+                    }
 
-                const obj_key = try segmentObjectKeyForNodeAlloc(self.allocator, self.database_epoch, self.node_id, seg.id);
-                defer self.allocator.free(obj_key);
-                try self.client.putObject(obj_key, valid_slice);
+                    const obj_key = try segmentObjectKeyForNodeAlloc(self.allocator, self.database_epoch, self.node_id, seg.id);
+                    defer self.allocator.free(obj_key);
+                    try self.client.putObject(obj_key, valid_slice);
 
-                const gop = try self.archived.getOrPut(self.allocator, seg.id);
-                if (!gop.found_existing) {
-                    gop.value_ptr.* = .{
-                        .segment_id = seg.id,
-                        .min_seq = scan.min_seq,
-                        .max_seq = scan.max_seq,
-                        .min_ts_ns = now_ns,
-                        .max_ts_ns = now_ns,
-                        .crc32c = seg_crc,
-                        .byte_len = valid_slice.len,
-                        .sealed = is_sealed,
-                    };
-                    try gop.value_ptr.spans.append(self.allocator, .{
-                        .min_seq = scan.min_seq,
-                        .max_seq = scan.max_seq,
-                        .ts_ns = now_ns,
-                    });
-                } else {
-                    const st = gop.value_ptr;
-                    if (scan.max_seq > st.max_seq) {
-                        const span_min = @max(scan.min_seq, st.max_seq + 1);
-                        try st.spans.append(self.allocator, .{
-                            .min_seq = span_min,
+                    var staged: ArchivedSegmentState = if (self.archived.getPtr(seg.id)) |prev| blk: {
+                        var copy = try prev.clone(self.allocator);
+                        errdefer copy.deinit(self.allocator);
+                        if (scan.max_seq > copy.max_seq) {
+                            const span_min = @max(scan.min_seq, copy.max_seq + 1);
+                            try copy.spans.append(self.allocator, .{
+                                .min_seq = span_min,
+                                .max_seq = scan.max_seq,
+                                .ts_ns = now_ns,
+                            });
+                            copy.max_seq = scan.max_seq;
+                            if (now_ns > copy.max_ts_ns) copy.max_ts_ns = now_ns;
+                        }
+                        if (scan.min_seq < copy.min_seq) copy.min_seq = scan.min_seq;
+                        copy.crc32c = seg_crc;
+                        copy.byte_len = valid_slice.len;
+                        copy.sealed = is_sealed;
+                        break :blk copy;
+                    } else blk: {
+                        var fresh = ArchivedSegmentState{
+                            .segment_id = seg.id,
+                            .min_seq = scan.min_seq,
+                            .max_seq = scan.max_seq,
+                            .min_ts_ns = now_ns,
+                            .max_ts_ns = now_ns,
+                            .crc32c = seg_crc,
+                            .byte_len = valid_slice.len,
+                            .sealed = is_sealed,
+                        };
+                        errdefer fresh.deinit(self.allocator);
+                        try fresh.spans.append(self.allocator, .{
+                            .min_seq = scan.min_seq,
                             .max_seq = scan.max_seq,
                             .ts_ns = now_ns,
                         });
-                        st.max_seq = scan.max_seq;
-                        if (now_ns > st.max_ts_ns) st.max_ts_ns = now_ns;
-                    }
-                    if (scan.min_seq < st.min_seq) st.min_seq = scan.min_seq;
-                    st.crc32c = seg_crc;
-                    st.byte_len = valid_slice.len;
-                    st.sealed = is_sealed;
-                }
+                        break :blk fresh;
+                    };
+                    errdefer staged.deinit(self.allocator);
 
-                stats.segments_uploaded += 1;
-                stats.bytes_uploaded += valid_slice.len;
-                if (scan.max_seq > stats.max_archived_seq) stats.max_archived_seq = scan.max_seq;
-                manifest_dirty = true;
+                    try pending_updates.put(self.allocator, seg.id, staged);
+
+                    stats.segments_uploaded += 1;
+                    stats.bytes_uploaded += valid_slice.len;
+                    if (scan.max_seq > stats.max_archived_seq) stats.max_archived_seq = scan.max_seq;
+                    self.manifest_dirty = true;
+                }
             }
 
-            if (manifest_dirty) {
+            if (self.manifest_dirty or pending_updates.count() > 0) {
+                self.manifest_dirty = true;
                 if (!bucket_ensured) {
                     try self.client.ensureBucket();
                 }
-                try self.uploadManifestLocked();
+                // Upload manifest from merged view (`self.archived` + `pending_updates`).
+                // If this fails, `self.archived` is untouched, `self.manifest_dirty` stays `true`,
+                // and `lsm.setArchivedWalSegment(...)` is NEVER advanced!
+                try self.uploadManifestWithPendingLocked(&pending_updates);
+
+                // Manifest PUT succeeded! Commit `pending_updates` into `self.archived` infallibly.
+                try self.archived.ensureUnusedCapacity(self.allocator, pending_updates.count());
+                var pit = pending_updates.iterator();
+                while (pit.next()) |entry| {
+                    const seg_id = entry.key_ptr.*;
+                    const new_st = entry.value_ptr.*;
+                    if (self.archived.getPtr(seg_id)) |old_st| {
+                        old_st.deinit(self.allocator);
+                        old_st.* = new_st;
+                    } else {
+                        self.archived.putAssumeCapacity(seg_id, new_st);
+                    }
+                }
+                // Ownership of every `ArchivedSegmentState` transferred to `self.archived`; clear map without freeing spans.
+                pending_updates.clearRetainingCapacity();
+                self.manifest_dirty = false;
             }
 
             var vit = self.archived.valueIterator();
@@ -783,14 +1010,29 @@ pub const WalArchiver = struct {
         return stats;
     }
 
-    fn uploadManifestLocked(self: *WalArchiver) !void {
+    fn uploadManifestWithPendingLocked(
+        self: *WalArchiver,
+        pending_updates: *const std.AutoHashMapUnmanaged(u64, ArchivedSegmentState),
+    ) !void {
         var metas: std.ArrayList(WalSegmentMeta) = .empty;
         defer metas.deinit(self.allocator);
 
-        var vit = self.archived.valueIterator();
-        while (vit.next()) |st| {
-            try metas.append(self.allocator, st.toMeta());
+        var max_ts_ns: i64 = 0;
+
+        var vit = self.archived.iterator();
+        while (vit.next()) |entry| {
+            if (pending_updates.contains(entry.key_ptr.*)) continue;
+            const meta = entry.value_ptr.toMeta();
+            if (meta.max_ts_ns > max_ts_ns) max_ts_ns = meta.max_ts_ns;
+            try metas.append(self.allocator, meta);
         }
+        var pit = pending_updates.valueIterator();
+        while (pit.next()) |st| {
+            const meta = st.toMeta();
+            if (meta.max_ts_ns > max_ts_ns) max_ts_ns = meta.max_ts_ns;
+            try metas.append(self.allocator, meta);
+        }
+
         std.mem.sort(WalSegmentMeta, metas.items, {}, struct {
             fn lessThan(_: void, a: WalSegmentMeta, b: WalSegmentMeta) bool {
                 return a.segment_id < b.segment_id;
@@ -799,6 +1041,9 @@ pub const WalArchiver = struct {
 
         const manifest = WalArchiveManifest{
             .database_epoch = self.database_epoch,
+            .node_id = self.node_id,
+            .lineage_id = self.lineage_id,
+            .max_ts_ns = max_ts_ns,
             .segments = metas.items,
         };
         const json_bytes = try manifest.encodeJsonAlloc(self.allocator);
@@ -1292,4 +1537,97 @@ test "C3: WalArchiver reloads manifest on restart, namespaces by node_id, skips 
         try testing.expectError(error.InvalidWalManifest, arch_bad.archiveOnce());
         try testing.expectEqual(@as(u64, 1), arch_bad.archiveErrorsTotal());
     }
+}
+
+test "F5: WalArchiver manifest upload failure keeps WAL archival pin unchanged and retries cleanly on next cycle" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const arch_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/f5_arch", .{&tmp.sub_path});
+    defer testing.allocator.free(arch_dir);
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/f5_src", .{&tmp.sub_path});
+    defer testing.allocator.free(src_dir);
+
+    var client = try ObjectStoreClient.initLocalDir(testing.allocator, testing.io, arch_dir, "zdb-f5");
+    defer client.deinit();
+
+    try std.Io.Dir.cwd().createDirPath(testing.io, src_dir);
+    var sh = try std.Io.Dir.cwd().openDir(testing.io, src_dir, .{ .iterate = true });
+    defer sh.close(testing.io);
+    var posix = io_mod.PosixStorageIO.init(testing.allocator, testing.io, sh);
+    defer posix.deinit();
+    var sim_clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, posix.storageIO(), sim_clock.clock(), ".", .{
+        .wal_segment_bytes = 128,
+        .max_memtable_bytes = 64 * 1024,
+        .auto_compact_on_flush = false,
+    });
+    defer lsm.close();
+
+    const epoch = lsm.manifest.database_epoch;
+    const node_id = "zdb-core-2";
+    const pad = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+    var arch = try WalArchiver.initWithOptions(testing.allocator, testing.io, src_dir, &client, epoch, .{
+        .node_id = node_id,
+        .clock_override = sim_clock.clock(),
+        .lsm = &lsm,
+    });
+    defer arch.deinit();
+
+    try testing.expectEqual(@as(usize, wal_lineage_hex_len), arch.lineageId().len);
+
+    // Write across multiple WAL segments and flush so segment 1 is sealed & pinned
+    _ = try lsm.applyBatch(&.{.{ .key = "k1", .value = pad }}, &.{}, true);
+    _ = try lsm.applyBatch(&.{.{ .key = "k2", .value = pad }}, &.{}, true);
+    _ = try lsm.applyBatch(&.{.{ .key = "k3", .value = pad }}, &.{}, true);
+    try lsm.flush();
+    try testing.expect(lsm.wal.activeSegmentId() >= 2);
+
+    // Inject manifest upload failure by placing a directory at the atomic manifest temp path
+    // (`wal/<epoch>/<node_id>/wal_manifest.json.tmp`) so segment PUTs succeed while manifest PUT fails!
+    const blocker_dir = try std.fmt.allocPrint(
+        testing.allocator,
+        "{s}/zdb-f5/wal/{d}/{s}/wal_manifest.json.tmp",
+        .{ arch_dir, epoch, node_id },
+    );
+    defer testing.allocator.free(blocker_dir);
+    try std.Io.Dir.cwd().createDirPath(testing.io, blocker_dir);
+
+    // Cycle 1: manifest PUT MUST fail; published state & LSM WAL archival pin MUST NOT advance!
+    try testing.expectError(error.IsDir, arch.archiveOnce());
+    try testing.expectEqual(@as(u64, 1), arch.archiveErrorsTotal());
+    try testing.expect(arch.isManifestDirty());
+    try testing.expectEqual(@as(u64, 0), lsm.archivedWalSegmentId());
+    {
+        const segs = try lsm.wal.listSegments(testing.allocator);
+        defer wal_mod.Wal.freeSegments(testing.allocator, segs);
+        try testing.expectEqual(@as(u64, 1), segs[0].id);
+    }
+    try testing.expectError(
+        error.NotFound,
+        WalArchiver.loadManifestForNode(testing.allocator, &client, epoch, node_id),
+    );
+
+    // Remove manifest failure blocker -> Cycle 2 MUST retry manifest publication cleanly and advance pin!
+    try std.Io.Dir.cwd().deleteTree(testing.io, blocker_dir);
+
+    const st2 = try arch.archiveOnce();
+    try testing.expect(st2.segments_uploaded >= 2);
+    try testing.expect(!arch.isManifestDirty());
+    try testing.expect(lsm.archivedWalSegmentId() >= 1);
+    {
+        const segs = try lsm.wal.listSegments(testing.allocator);
+        defer wal_mod.Wal.freeSegments(testing.allocator, segs);
+        try testing.expect(segs[0].id > 1);
+    }
+
+    const man = try WalArchiver.loadManifestForNode(testing.allocator, &client, epoch, node_id);
+    defer man.deinit(testing.allocator);
+    try testing.expectEqualStrings(node_id, man.node_id);
+    try testing.expectEqualStrings(arch.lineageId(), man.lineage_id);
+    try testing.expect(man.max_ts_ns > 0);
+    try testing.expectEqual(@as(u64, 1), man.segments[0].segment_id);
 }

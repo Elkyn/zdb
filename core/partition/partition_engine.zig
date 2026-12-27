@@ -87,6 +87,7 @@ pub const PartitionEngine = struct {
     pub const schema_catalog_partition_id = index_mod.IndexManager.catalog_partition_id;
     pub const schema_meta_prefix: []const u8 = "schema:";
     pub const schema_meta_end: []const u8 = "schema;";
+    pub const schema_version_meta_key: []const u8 = "schema_version";
     pub const rev_ts_meta_prefix: []const u8 = "rev_ts:";
     pub const rev_ts_meta_end: []const u8 = "rev_ts;";
 
@@ -96,6 +97,7 @@ pub const PartitionEngine = struct {
     schemas: *const SchemaRegistry,
     schemas_mut: ?*SchemaRegistry = null,
     owned_schemas: SchemaRegistry,
+    schema_version: u64 = 0,
     index_mgr: IndexManager,
     rls: *const RlsEngine,
     membership: ?MembershipLookup = null,
@@ -107,6 +109,7 @@ pub const PartitionEngine = struct {
     fulltext_index: ?*const fulltext_mod.FulltextIndex = null,
     owned_fulltext: ?*fulltext_mod.FulltextIndex = null,
     auto_fulltext_enabled: bool = true,
+    backfill_index_calls: u64 = 0,
 
     listeners: std.ArrayList(EventListener) = .empty,
 
@@ -138,13 +141,15 @@ pub const PartitionEngine = struct {
         var owned_schemas = SchemaRegistry.init(allocator);
         errdefer owned_schemas.deinit();
         try loadPersistedSchemasFromLsm(allocator, lsm, &owned_schemas, null);
+        const schema_ver = try readSchemaVersionFromLsm(allocator, lsm, null);
 
-        return .{
+        var pe = PartitionEngine{
             .allocator = allocator,
             .lsm = lsm,
             .boundaries = boundaries,
             .schemas = schemas,
             .owned_schemas = owned_schemas,
+            .schema_version = schema_ver,
             .index_mgr = idx_mgr,
             .rls = rls,
             .membership = membership,
@@ -152,6 +157,11 @@ pub const PartitionEngine = struct {
             .record_config = record_config,
             .clock = clock,
         };
+        errdefer pe.deinit();
+        if (pe.auto_fulltext_enabled and pe.fulltext_index == null and pe.hasActiveFulltextDef()) {
+            _ = try pe.backfillBuiltInFulltextAllPartitions();
+        }
+        return pe;
     }
 
     pub fn deinit(self: *PartitionEngine) void {
@@ -222,24 +232,7 @@ pub const PartitionEngine = struct {
         }
 
         if (self.owned_fulltext) |ft| {
-            var defs_match = (ft.defs.items.len == active_count);
-            if (defs_match) {
-                for (self.index_mgr.indexes.items) |*idx| {
-                    if (idx.kind != .fulltext or idx.state == .dropping) continue;
-                    var found = false;
-                    for (ft.defs.items) |d| {
-                        if (d.id == idx.id) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        defs_match = false;
-                        break;
-                    }
-                }
-            }
-            if (!defs_match) {
+            if (ft.hasRemovedDef(&self.index_mgr)) {
                 self.resetBuiltInFulltext();
             }
         }
@@ -253,6 +246,7 @@ pub const PartitionEngine = struct {
             self.owned_fulltext = ft;
         } else {
             self.owned_fulltext.?.pe = self;
+            try self.owned_fulltext.?.syncFromIndexManager();
         }
         return self.owned_fulltext.?;
     }
@@ -306,6 +300,22 @@ pub const PartitionEngine = struct {
         }
     }
 
+    pub fn currentSchemaVersion(self: *const PartitionEngine) u64 {
+        return self.schema_version;
+    }
+
+    pub fn setSchemaVersionInMemory(self: *PartitionEngine, ver: u64) void {
+        self.schema_version = ver;
+    }
+
+    pub fn stageSchemaVersion(
+        allocator: Allocator,
+        wb: *WriteBatch,
+        ver: u64,
+    ) Allocator.Error!void {
+        return writeMetaU64ToBatch(allocator, wb, schema_catalog_partition_id, schema_version_meta_key, ver);
+    }
+
     pub fn stageSchemaRule(
         allocator: Allocator,
         wb: *WriteBatch,
@@ -348,31 +358,38 @@ pub const PartitionEngine = struct {
     }
 
     /// Persists a schema rule to `0x05 | "__catalog__" | "schema:<collection_pattern>"`
-    /// and updates the live schema registry atomically.
+    /// and updates the live schema registry and monotonic `schema_version` atomically.
     pub fn putSchemaRule(self: *PartitionEngine, rule: model.schema.SchemaRule) anyerror!void {
         if (rule.collection_pattern.len == 0) return error.InvalidPattern;
+        const next_ver = self.schema_version + 1;
         var wb = WriteBatch.init(self.allocator);
         defer wb.deinit();
         try stageSchemaRule(self.allocator, &wb, rule);
+        try stageSchemaVersion(self.allocator, &wb, next_ver);
         _ = try self.lsm.applyWriteBatch(&wb, self.sync_wal);
         try self.applySchemaRuleInMemory(rule);
+        self.schema_version = next_ver;
     }
 
     /// Deletes a schema rule from `0x05 | "__catalog__" | "schema:<collection_pattern>"`
-    /// and removes it from the live schema registry.
+    /// and removes it from the live schema registry while advancing `schema_version`.
     pub fn deleteSchemaRule(self: *PartitionEngine, collection_pattern: []const u8) anyerror!bool {
         if (collection_pattern.len == 0) return false;
+        const next_ver = self.schema_version + 1;
         var wb = WriteBatch.init(self.allocator);
         defer wb.deinit();
         try stageDeleteSchemaRule(self.allocator, &wb, collection_pattern);
+        try stageSchemaVersion(self.allocator, &wb, next_ver);
         _ = try self.lsm.applyWriteBatch(&wb, self.sync_wal);
+        self.schema_version = next_ver;
         return self.removeSchemaRuleInMemory(collection_pattern);
     }
 
-    /// Reloads all persisted schema rules from `0x05 | "__catalog__" | "schema:*"`.
+    /// Reloads all persisted schema rules and `schema_version` from `0x05 | "__catalog__"`.
     pub fn loadPersistedSchemas(self: *PartitionEngine) anyerror!void {
         self.owned_schemas.clearRules();
         try loadPersistedSchemasFromLsm(self.allocator, self.lsm, &self.owned_schemas, null);
+        self.schema_version = try readSchemaVersionFromLsm(self.allocator, self.lsm, null);
         if (self.schemas_mut) |reg| {
             reg.clearRules();
             for (self.owned_schemas.rules.items) |*r| {
@@ -414,6 +431,19 @@ pub const PartitionEngine = struct {
         try batch.put(key, &buf);
     }
 
+    fn readSchemaVersionFromLsm(
+        allocator: Allocator,
+        lsm: *const LsmEngine,
+        snapshot_seq: ?u64,
+    ) anyerror!u64 {
+        const key = try storage_codec.encodeMetaKey(allocator, schema_catalog_partition_id, schema_version_meta_key);
+        defer allocator.free(key);
+        const raw = (try lsm.getWithAllocator(allocator, key, snapshot_seq)) orelse return 0;
+        defer allocator.free(raw);
+        if (raw.len != 8) return error.CorruptSchemaCatalog;
+        return std.mem.readInt(u64, raw[0..8], .big);
+    }
+
     fn loadPersistedSchemasFromLsm(
         allocator: Allocator,
         lsm: *const LsmEngine,
@@ -428,7 +458,10 @@ pub const PartitionEngine = struct {
         var it = try lsm.iterator(start_k, end_k, snapshot_seq);
         defer it.deinit();
         while (try it.next()) |kv| {
-            const owned = model.schema.decodeOwnedSchemaRule(allocator, kv.value) catch continue;
+            const owned = model.schema.decodeOwnedSchemaRule(allocator, kv.value) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.CorruptSchemaCatalog,
+            };
             defer owned.deinit(allocator);
             try target.putRule(owned.asRule());
         }
@@ -946,12 +979,95 @@ pub const PartitionEngine = struct {
         return indexed_count;
     }
 
+    /// Returns true iff `OnlineIndexBuilder` has already completed building `def.id` locally
+    /// across all active partitions (O(P) metadata scan over `0x05`, zero `0x01` record scan),
+    /// with no in-progress or failed `index_build_ckpt:<id>` remaining.
+    pub fn isIndexOnlineBuildComplete(
+        self: *const PartitionEngine,
+        def: model.IndexDef,
+        target_partition_id: []const u8,
+    ) anyerror!bool {
+        if (def.state == .dropping) return false;
+        if (def.kind == .fulltext) {
+            const ft_ready = if (self.fulltext_index != null)
+                true
+            else if (self.owned_fulltext) |ft|
+                ft.hasDefId(def.id)
+            else
+                false;
+            if (!ft_ready) return false;
+        }
+
+        const state_meta_name = try std.fmt.allocPrint(self.allocator, "index_state:{d}", .{def.id});
+        defer self.allocator.free(state_meta_name);
+        const ckpt_meta_name = try std.fmt.allocPrint(self.allocator, "index_build_ckpt:{d}", .{def.id});
+        defer self.allocator.free(ckpt_meta_name);
+
+        var data_partitions: std.StringHashMapUnmanaged(void) = .empty;
+        defer {
+            var kit = data_partitions.keyIterator();
+            while (kit.next()) |k| self.allocator.free(k.*);
+            data_partitions.deinit(self.allocator);
+        }
+        var ready_partitions: std.StringHashMapUnmanaged(void) = .empty;
+        defer {
+            var kit = ready_partitions.keyIterator();
+            while (kit.next()) |k| self.allocator.free(k.*);
+            ready_partitions.deinit(self.allocator);
+        }
+
+        const meta_start = [_]u8{@backingInt(storage_codec.KeyFamily.meta)};
+        const meta_end = [_]u8{@backingInt(storage_codec.KeyFamily.meta) + 1};
+        var it = try self.lsm.iterator(&meta_start, &meta_end, null);
+        defer it.deinit();
+
+        while (try it.next()) |kv| {
+            if (kv.key.len < 2) continue;
+            var pos: usize = 1;
+            const pid = storage_codec.decodeBytes(kv.key, &pos, self.allocator) catch continue;
+            defer self.allocator.free(pid);
+            if (std.mem.startsWith(u8, pid, "__")) continue;
+            const mname = storage_codec.decodeBytes(kv.key, &pos, self.allocator) catch continue;
+            defer self.allocator.free(mname);
+
+            if (std.mem.eql(u8, mname, ckpt_meta_name)) {
+                // Any active or failed checkpoint means online build is NOT complete
+                return false;
+            }
+            if (std.mem.eql(u8, mname, journal_mod.next_revision_meta_key)) {
+                if (kv.value.len >= 8 and std.mem.readInt(u64, kv.value[0..8], .big) > 1) {
+                    if (!data_partitions.contains(pid)) {
+                        try data_partitions.put(self.allocator, try self.allocator.dupe(u8, pid), {});
+                    }
+                }
+            } else if (std.mem.eql(u8, mname, state_meta_name)) {
+                if (kv.value.len >= 1 and kv.value[0] == @backingInt(model.IndexState.ready)) {
+                    if (!ready_partitions.contains(pid)) {
+                        try ready_partitions.put(self.allocator, try self.allocator.dupe(u8, pid), {});
+                    }
+                }
+            }
+        }
+
+        if (ready_partitions.count() == 0) return false;
+        if (target_partition_id.len > 0 and !std.mem.startsWith(u8, target_partition_id, "__")) {
+            if (!ready_partitions.contains(target_partition_id)) return false;
+        }
+
+        var dit = data_partitions.keyIterator();
+        while (dit.next()) |dp| {
+            if (!ready_partitions.contains(dp.*)) return false;
+        }
+        return true;
+    }
+
     /// Backfills secondary index entries (`0x02`) in bounded WAL-safe chunks (max 2048 entries
     /// or 8 MiB per `applyWriteBatch`) over a consistent MVCC snapshot.
     /// Propagates all errors (`ArrayIndexLimitExceeded`, `TypeMismatch`, `OutOfMemory`, storage
     /// errors) so callers never promote an incomplete index to `.ready`.
     pub fn backfillIndex(self: *PartitionEngine, def: model.IndexDef) anyerror!usize {
         if (def.state == .dropping) return 0;
+        self.backfill_index_calls += 1;
         if (def.kind == .fulltext) {
             if (self.auto_fulltext_enabled and self.fulltext_index == null) {
                 self.resetBuiltInFulltext();
@@ -2363,4 +2479,185 @@ test "PartitionEngine multi-op same-record TX combinations without UAF or leaks"
     const events = try ChangeJournal.scanFrom(testing.allocator, &lsm, "acme", 0, null);
     defer ChangeJournal.freeEvents(testing.allocator, events);
     try testing.expectEqual(@as(usize, 10), events.len);
+}
+
+test "Wave 5 F6: corrupt persisted schema rule fails startup closed and schema_version advances monotonically" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(9601);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    // 1. Verify monotonic schema_version persistence across putSchemaRule, deleteSchemaRule, and reopen
+    {
+        var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "schema_ver_db", .{});
+        defer lsm.close();
+        var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+        defer pe.deinit();
+
+        try testing.expectEqual(@as(u64, 0), pe.currentSchemaVersion());
+        try pe.putSchemaRule(.{
+            .collection_pattern = "/orgs/$orgId/posts/$postId",
+            .mode = .strict,
+            .fields = &.{.{ .name = "title", .field_type = .string, .required = true }},
+        });
+        try testing.expectEqual(@as(u64, 1), pe.currentSchemaVersion());
+        try testing.expect(try pe.deleteSchemaRule("/orgs/$orgId/posts/$postId"));
+        try testing.expectEqual(@as(u64, 2), pe.currentSchemaVersion());
+    }
+    {
+        var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "schema_ver_db", .{});
+        defer lsm.close();
+        var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+        defer pe.deinit();
+        try testing.expectEqual(@as(u64, 2), pe.currentSchemaVersion());
+
+        // Inject a corrupt persisted schema entry directly into 0x05 | "__catalog__" | "schema:/orgs/$orgId/corrupt/$id"
+        var wb = WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        const bad_key = try storage_codec.encodeMetaKey(
+            testing.allocator,
+            PartitionEngine.schema_catalog_partition_id,
+            "schema:/orgs/$orgId/corrupt/$id",
+        );
+        defer testing.allocator.free(bad_key);
+        try wb.put(bad_key, "CORRUPT_SCHEMA_BYTES");
+        _ = try lsm.applyWriteBatch(&wb, true);
+    }
+
+    // 2. Startup MUST fail closed with error.CorruptSchemaCatalog instead of silently skipping!
+    {
+        var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "schema_ver_db", .{});
+        defer lsm.close();
+        try testing.expectError(
+            error.CorruptSchemaCatalog,
+            PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock()),
+        );
+    }
+}
+
+test "Wave 5 F3: concurrent multi-threaded FulltextIndex search and writes have zero races" {
+    const testing = std.testing;
+    const builtin = @import("builtin");
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return;
+
+    var rng = io_mod.Rng.init(9303);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "ft_mt_race", .{});
+    defer lsm.close();
+
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    try schemas.addIndex(.{
+        .id = 1,
+        .name = "posts_ft",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .fulltext,
+        .fields = &.{.{ .name = "title" }},
+        .state = .ready,
+    });
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    // Built-in fulltext index is eagerly initialized on PartitionEngine.init (no lazy mutation on read path!)
+    try testing.expect(pe.activeFulltextIndex() != null);
+
+    // Seed initial matching document
+    const init_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "title", .value = .{ .string = "Zig RaceFree Fulltext Engine" } },
+    });
+    defer init_doc.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "c0",
+        .mutation_id = "seed-0",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p0"),
+        .payload = init_doc,
+    }, null)).deinit(testing.allocator);
+
+    const ft = pe.activeFulltextIndex().?;
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var search_ok_count = std.atomic.Value(usize).init(0);
+    var reader_err = std.atomic.Value(bool).init(false);
+
+    const ReaderCtx = struct {
+        ft: *const fulltext_mod.FulltextIndex,
+        stop: *std.atomic.Value(bool),
+        ok_count: *std.atomic.Value(usize),
+        had_err: *std.atomic.Value(bool),
+
+        fn run(ctx: *@This()) void {
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            var iters: usize = 0;
+            while (!ctx.stop.load(.acquire) or iters < 32) : (iters += 1) {
+                _ = arena.reset(.retain_capacity);
+                const hits = ctx.ft.searchWithMode("acme", "zig racefree", .all_terms, arena.allocator()) catch {
+                    ctx.had_err.store(true, .release);
+                    return;
+                };
+                if (hits.len == 0) {
+                    ctx.had_err.store(true, .release);
+                    return;
+                }
+                _ = ctx.ok_count.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+
+    var ctx = ReaderCtx{
+        .ft = ft,
+        .stop = &stop_flag,
+        .ok_count = &search_ok_count,
+        .had_err = &reader_err,
+    };
+
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| {
+        t.* = try std.Thread.spawn(.{}, ReaderCtx.run, .{&ctx});
+    }
+
+    // Writer thread continuously mutates documents & updates built-in fulltext concurrently with 4 reader threads
+    for (1..60) |i| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "w-{d}", .{i});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "title", .value = .{ .string = "Zig RaceFree Concurrent Write" } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "writer",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, null)).deinit(testing.allocator);
+    }
+
+    stop_flag.store(true, .release);
+    for (threads) |t| t.join();
+
+    try testing.expect(!reader_err.load(.acquire));
+    try testing.expect(search_ok_count.load(.monotonic) >= 128);
+
+    const final_hits = try ft.search("acme", "zig racefree", testing.allocator);
+    defer fulltext_mod.FulltextIndex.freeSearchResults(testing.allocator, final_hits);
+    try testing.expectEqual(@as(usize, 60), final_hits.len);
 }

@@ -226,6 +226,35 @@ public struct RejectedMutation: Sendable, Equatable {
     }
 }
 
+public struct PendingConflict: Sendable, Equatable, Codable {
+    public let mutation: PendingMutation
+    public let statusCode: ZdbStatusCode
+    public let message: String
+    public let failedAtMs: Int64
+
+    public init(
+        mutation: PendingMutation,
+        statusCode: ZdbStatusCode,
+        message: String,
+        failedAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        self.mutation = mutation
+        self.statusCode = statusCode
+        self.message = message
+        self.failedAtMs = failedAtMs
+    }
+}
+
+public struct PartitionJournalCheckpoint: Sendable, Equatable, Codable {
+    public let revision: UInt64
+    public let ordinal: UInt32?
+
+    public init(revision: UInt64, ordinal: UInt32? = nil) {
+        self.revision = revision
+        self.ordinal = (ordinal == UInt32.max) ? nil : ordinal
+    }
+}
+
 public struct OfflineIdentityBinding: Sendable, Equatable, Codable {
     public let endpoint: String
     public let database: String
@@ -371,18 +400,34 @@ public struct OfflineSyncMetadata: Sendable, Equatable, Codable {
     public var databaseEpoch: UInt64
     public var securityVersion: UInt64
     public var partitionRevisions: [String: UInt64]
+    public var partitionCheckpoints: [String: PartitionJournalCheckpoint]
     public var identity: OfflineIdentityBinding?
+
+    enum CodingKeys: String, CodingKey {
+        case databaseEpoch, securityVersion, partitionRevisions, partitionCheckpoints, identity
+    }
 
     public init(
         databaseEpoch: UInt64 = 0,
         securityVersion: UInt64 = 0,
         partitionRevisions: [String: UInt64] = [:],
+        partitionCheckpoints: [String: PartitionJournalCheckpoint] = [:],
         identity: OfflineIdentityBinding? = nil
     ) {
         self.databaseEpoch = databaseEpoch
         self.securityVersion = securityVersion
         self.partitionRevisions = partitionRevisions
+        self.partitionCheckpoints = partitionCheckpoints
         self.identity = identity
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.databaseEpoch = try c.decodeIfPresent(UInt64.self, forKey: .databaseEpoch) ?? 0
+        self.securityVersion = try c.decodeIfPresent(UInt64.self, forKey: .securityVersion) ?? 0
+        self.partitionRevisions = try c.decodeIfPresent([String: UInt64].self, forKey: .partitionRevisions) ?? [:]
+        self.partitionCheckpoints = try c.decodeIfPresent([String: PartitionJournalCheckpoint].self, forKey: .partitionCheckpoints) ?? [:]
+        self.identity = try c.decodeIfPresent(OfflineIdentityBinding.self, forKey: .identity)
     }
 }
 
@@ -391,21 +436,24 @@ private struct PersistedSnapshot: Codable {
     var outbox: [PendingMutation]
     var meta: OfflineSyncMetadata
     var quarantinedOutbox: [QuarantinedOutboxBatch]
+    var pendingConflicts: [PendingConflict]
 
     enum CodingKeys: String, CodingKey {
-        case records, outbox, meta, quarantinedOutbox
+        case records, outbox, meta, quarantinedOutbox, pendingConflicts
     }
 
     init(
         records: [String: RecordEnvelope],
         outbox: [PendingMutation],
         meta: OfflineSyncMetadata,
-        quarantinedOutbox: [QuarantinedOutboxBatch] = []
+        quarantinedOutbox: [QuarantinedOutboxBatch] = [],
+        pendingConflicts: [PendingConflict] = []
     ) {
         self.records = records
         self.outbox = outbox
         self.meta = meta
         self.quarantinedOutbox = quarantinedOutbox
+        self.pendingConflicts = pendingConflicts
     }
 
     init(from decoder: Decoder) throws {
@@ -414,6 +462,7 @@ private struct PersistedSnapshot: Codable {
         self.outbox = try c.decode([PendingMutation].self, forKey: .outbox)
         self.meta = try c.decode(OfflineSyncMetadata.self, forKey: .meta)
         self.quarantinedOutbox = try c.decodeIfPresent([QuarantinedOutboxBatch].self, forKey: .quarantinedOutbox) ?? []
+        self.pendingConflicts = try c.decodeIfPresent([PendingConflict].self, forKey: .pendingConflicts) ?? []
     }
 }
 
@@ -436,6 +485,7 @@ public final class OfflineStore: @unchecked Sendable {
     private var records: [String: RecordEnvelope] = [:]
     private var outbox: [PendingMutation] = []
     private var quarantinedBatches: [QuarantinedOutboxBatch] = []
+    private var conflicts: [PendingConflict] = []
     private var meta = OfflineSyncMetadata()
     private var identityLocked: Bool = false
     private var hadPersistedDataOnInit: Bool = false
@@ -459,7 +509,8 @@ public final class OfflineStore: @unchecked Sendable {
                 self.outbox = decoded.outbox
                 self.meta = decoded.meta
                 self.quarantinedBatches = decoded.quarantinedOutbox
-                self.hadPersistedDataOnInit = !decoded.records.isEmpty || !decoded.outbox.isEmpty
+                self.conflicts = decoded.pendingConflicts
+                self.hadPersistedDataOnInit = !decoded.records.isEmpty || !decoded.outbox.isEmpty || !decoded.pendingConflicts.isEmpty
             }
         } else {
             self.stateFileURL = nil
@@ -498,7 +549,8 @@ public final class OfflineStore: @unchecked Sendable {
             records: records,
             outbox: outbox,
             meta: meta,
-            quarantinedOutbox: quarantinedBatches
+            quarantinedOutbox: quarantinedBatches,
+            pendingConflicts: conflicts
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -599,7 +651,9 @@ public final class OfflineStore: @unchecked Sendable {
             outbox.removeAll()
         }
         records.removeAll()
+        conflicts.removeAll()
         meta.partitionRevisions.removeAll()
+        meta.partitionCheckpoints.removeAll()
         meta.databaseEpoch = 0
         meta.securityVersion = 0
         meta.identity = next?.isBound == true ? next : nil
@@ -708,6 +762,7 @@ public final class OfflineStore: @unchecked Sendable {
         if meta.databaseEpoch != 0 && serverEpoch != 0 && meta.databaseEpoch != serverEpoch {
             records.removeAll()
             meta.partitionRevisions.removeAll()
+            meta.partitionCheckpoints.removeAll()
             meta.databaseEpoch = serverEpoch
             try persistLocked()
             return true
@@ -725,6 +780,7 @@ public final class OfflineStore: @unchecked Sendable {
         try assertGenerationLocked(expectedGeneration)
         records.removeAll()
         meta.partitionRevisions.removeAll()
+        meta.partitionCheckpoints.removeAll()
         if let e = newEpoch {
             meta.databaseEpoch = e
         }
@@ -745,6 +801,7 @@ public final class OfflineStore: @unchecked Sendable {
             records.removeValue(forKey: path)
         }
         meta.partitionRevisions.removeValue(forKey: partitionId)
+        meta.partitionCheckpoints.removeValue(forKey: partitionId)
         try persistLocked()
         return clearedPaths.sorted()
     }
@@ -765,7 +822,32 @@ public final class OfflineStore: @unchecked Sendable {
         if revision > prev {
             meta.partitionRevisions[partitionId] = revision
         }
+        let candidate = PartitionJournalCheckpoint(revision: revision, ordinal: nil)
+        if Self.isCheckpointAhead(candidate, of: meta.partitionCheckpoints[partitionId]) {
+            meta.partitionCheckpoints[partitionId] = candidate
+        }
         try persistLocked()
+    }
+
+    public func partitionCheckpoint(for partitionId: String) -> PartitionJournalCheckpoint {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cp = meta.partitionCheckpoints[partitionId] {
+            return cp
+        }
+        return PartitionJournalCheckpoint(revision: meta.partitionRevisions[partitionId] ?? 0, ordinal: nil)
+    }
+
+    internal static func isCheckpointAhead(
+        _ candidate: PartitionJournalCheckpoint,
+        of prev: PartitionJournalCheckpoint?
+    ) -> Bool {
+        guard let prev = prev else { return true }
+        if candidate.revision > prev.revision { return true }
+        if candidate.revision < prev.revision { return false }
+        if prev.ordinal == nil { return false }
+        if candidate.ordinal == nil { return true }
+        return candidate.ordinal! > prev.ordinal!
     }
 
     public func resolvePartitionId(for path: String) -> String? {
@@ -824,6 +906,65 @@ public final class OfflineStore: @unchecked Sendable {
         let before = outbox.count
         outbox.removeAll { $0.clientId == clientId && $0.mutationId == mutationId }
         if outbox.count != before {
+            try persistLocked()
+        }
+    }
+
+    /// Moves an unresolved conflicted/rejected mutation out of the active FIFO outbox into a
+    /// durable conflict list accessible via `pendingConflicts()`, instead of silently discarding it.
+    public func recordConflict(_ conflict: PendingConflict, expectedGeneration: UInt64? = nil) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if identityLocked {
+            throw ZdbError(code: .permissionDenied, message: "Offline store identity is locked")
+        }
+        try assertGenerationLocked(expectedGeneration)
+        outbox.removeAll {
+            $0.clientId == conflict.mutation.clientId && $0.mutationId == conflict.mutation.mutationId
+        }
+        if !conflicts.contains(where: {
+            $0.mutation.clientId == conflict.mutation.clientId &&
+            $0.mutation.mutationId == conflict.mutation.mutationId
+        }) {
+            conflicts.append(conflict)
+        }
+        try persistLocked()
+    }
+
+    public func pendingConflicts() -> [PendingConflict] {
+        lock.lock()
+        defer { lock.unlock() }
+        if identityLocked { return [] }
+        return conflicts
+    }
+
+    public func removePendingConflict(
+        clientId: String,
+        mutationId: String,
+        expectedGeneration: UInt64? = nil
+    ) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if identityLocked {
+            throw ZdbError(code: .permissionDenied, message: "Offline store identity is locked")
+        }
+        try assertGenerationLocked(expectedGeneration)
+        let before = conflicts.count
+        conflicts.removeAll { $0.mutation.clientId == clientId && $0.mutation.mutationId == mutationId }
+        if conflicts.count != before {
+            try persistLocked()
+        }
+    }
+
+    public func clearPendingConflicts(expectedGeneration: UInt64? = nil) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if identityLocked {
+            throw ZdbError(code: .permissionDenied, message: "Offline store identity is locked")
+        }
+        try assertGenerationLocked(expectedGeneration)
+        if !conflicts.isEmpty {
+            conflicts.removeAll()
             try persistLocked()
         }
     }
@@ -928,6 +1069,7 @@ public final class OfflineStore: @unchecked Sendable {
         if let e = databaseEpoch, meta.databaseEpoch != 0 && e != 0 && e != meta.databaseEpoch {
             records.removeAll()
             meta.partitionRevisions.removeAll()
+            meta.partitionCheckpoints.removeAll()
             meta.databaseEpoch = e
         } else if let e = databaseEpoch, e != 0 {
             meta.databaseEpoch = e
@@ -968,6 +1110,7 @@ public final class OfflineStore: @unchecked Sendable {
         if meta.databaseEpoch != 0 && resp.databaseEpoch != 0 && meta.databaseEpoch != resp.databaseEpoch {
             records.removeAll()
             meta.partitionRevisions.removeAll()
+            meta.partitionCheckpoints.removeAll()
         }
         if resp.databaseEpoch != 0 {
             meta.databaseEpoch = resp.databaseEpoch
@@ -977,6 +1120,11 @@ public final class OfflineStore: @unchecked Sendable {
         }
         for ev in resp.events {
             applyChangeEventLocked(ev)
+        }
+        // Only clear ordinal to nil when resp.lastOrdinal == nil (0xFFFFFFFF complete revision).
+        let candidate = PartitionJournalCheckpoint(revision: resp.currentRevision, ordinal: resp.lastOrdinal)
+        if Self.isCheckpointAhead(candidate, of: meta.partitionCheckpoints[partitionId]) {
+            meta.partitionCheckpoints[partitionId] = candidate
         }
         let prev = meta.partitionRevisions[partitionId] ?? 0
         if resp.currentRevision > prev {
@@ -997,6 +1145,7 @@ public final class OfflineStore: @unchecked Sendable {
         if let e = databaseEpoch, meta.databaseEpoch != 0 && e != 0 && e != meta.databaseEpoch {
             records.removeAll()
             meta.partitionRevisions.removeAll()
+            meta.partitionCheckpoints.removeAll()
         }
         if let e = databaseEpoch, e != 0 {
             meta.databaseEpoch = e

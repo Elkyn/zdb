@@ -33,6 +33,14 @@ pub const BackupError = error{
     MissingWalArchive,
     WalArchiveGap,
     TargetSeqNotReached,
+    TargetTimeNotReached,
+    TargetBeforeCheckpoint,
+    LineageMismatch,
+};
+
+pub const BackupOptions = struct {
+    node_id: []const u8 = wal_archiver_mod.default_node_id,
+    lineage_id: ?[]const u8 = null,
 };
 
 pub const BackupSummary = struct {
@@ -74,7 +82,9 @@ pub const RestoreFromArchiveOptions = struct {
     target_time_ns: ?i64 = null,
     target_seq: ?u64 = null,
     replay_wal: bool = false,
-    node_id: []const u8 = wal_archiver_mod.default_node_id,
+    /// Optional explicit WAL archive node_id override. When empty (default), restore auto-derives
+    /// `source_node_id` from the backup descriptor (falling back to `"node-1"` for legacy backups).
+    node_id: []const u8 = "",
 };
 
 var g_backup_id_seq: std.atomic.Value(u64) = .init(1);
@@ -120,6 +130,8 @@ pub fn generateImmutableBackupId(
 
 const meta_magic_v2: [8]u8 = "ZDBBAK02".*;
 const meta_flag_hmac_sha256: u32 = 1 << 0;
+const meta_flag_has_lineage: u32 = 1 << 1;
+const meta_known_flags: u32 = meta_flag_hmac_sha256 | meta_flag_has_lineage;
 const meta_min_header_bytes: usize = 8 + 4 + 8 + 8 + 8 + 32 + 4 + 4;
 const meta_min_entry_bytes: usize = 4 + 1 + 8 + 32;
 const hmac_tag_bytes: usize = 32;
@@ -141,6 +153,8 @@ pub const PreparedBackup = struct {
     manifest_bytes: []u8,
     sst_files: []PreparedFile,
     wal_files: []PreparedFile,
+    source_node_id: []u8 = &.{},
+    lineage_id: []u8 = &.{},
 
     pub fn deinit(self: PreparedBackup, allocator: Allocator) void {
         allocator.free(self.backup_name);
@@ -149,6 +163,8 @@ pub const PreparedBackup = struct {
         allocator.free(self.sst_files);
         for (self.wal_files) |f| f.deinit(allocator);
         allocator.free(self.wal_files);
+        if (self.source_node_id.len > 0) allocator.free(self.source_node_id);
+        if (self.lineage_id.len > 0) allocator.free(self.lineage_id);
     }
 };
 
@@ -170,14 +186,22 @@ pub const BackupMetaDesc = struct {
     authenticated: bool,
     sst_entries: []BackupFileEntry,
     wal_entries: []BackupFileEntry,
+    source_node_id: []const u8 = "",
+    lineage_id: []const u8 = "",
+    owned_source_node_id: ?[]u8 = null,
+    owned_lineage_id: ?[]u8 = null,
 
     pub fn deinit(self: BackupMetaDesc, allocator: Allocator) void {
         for (self.sst_entries) |e| e.deinit(allocator);
         allocator.free(self.sst_entries);
         for (self.wal_entries) |e| e.deinit(allocator);
         allocator.free(self.wal_entries);
+        if (self.owned_source_node_id) |s| allocator.free(s);
+        if (self.owned_lineage_id) |s| allocator.free(s);
     }
 };
+
+pub const BackupDescriptor = BackupMetaDesc;
 
 pub const BackupManager = struct {
     /// Captures a consistent MVCC checkpoint and copies local MANIFEST/SST/WAL bytes into memory.
@@ -187,7 +211,19 @@ pub const BackupManager = struct {
         lsm: *LsmEngine,
         backup_name: []const u8,
     ) !PreparedBackup {
+        return prepareBackupSnapshotWithOptions(allocator, lsm, backup_name, .{});
+    }
+
+    pub fn prepareBackupSnapshotWithOptions(
+        allocator: Allocator,
+        lsm: *LsmEngine,
+        backup_name: []const u8,
+        opts: BackupOptions,
+    ) !PreparedBackup {
         if (!isSafeBackupName(backup_name)) return error.InvalidBackupName;
+
+        const effective_node = if (opts.node_id.len > 0) opts.node_id else wal_archiver_mod.default_node_id;
+        if (!wal_archiver_mod.isSafeNodeId(effective_node)) return error.InvalidNodeId;
 
         const cp = try lsm.createCheckpoint(allocator);
         defer cp.deinit(allocator);
@@ -196,6 +232,14 @@ pub const BackupManager = struct {
         errdefer allocator.free(name_dup);
         const man_dup = try allocator.dupe(u8, cp.manifest_bytes);
         errdefer allocator.free(man_dup);
+        const node_dup = try allocator.dupe(u8, effective_node);
+        errdefer allocator.free(node_dup);
+
+        const lineage_dup: []u8 = if (opts.lineage_id) |lid|
+            (if (lid.len > 0) try allocator.dupe(u8, lid) else &.{})
+        else
+            (try wal_archiver_mod.readLineageIdFromStorageIO(allocator, lsm.io, lsm.dir)) orelse &.{};
+        errdefer if (lineage_dup.len > 0) allocator.free(lineage_dup);
 
         var sst_files: std.ArrayList(PreparedFile) = .empty;
         errdefer {
@@ -240,6 +284,8 @@ pub const BackupManager = struct {
             .manifest_bytes = man_dup,
             .sst_files = try sst_files.toOwnedSlice(allocator),
             .wal_files = try wal_files.toOwnedSlice(allocator),
+            .source_node_id = node_dup,
+            .lineage_id = lineage_dup,
         };
     }
 
@@ -300,7 +346,8 @@ pub const BackupManager = struct {
             };
         }
 
-        const desc_bytes = try encodeBackupMeta(
+        const effective_node = if (prep.source_node_id.len > 0) prep.source_node_id else wal_archiver_mod.default_node_id;
+        const desc_bytes = try encodeBackupMetaWithLineage(
             allocator,
             prep.database_epoch,
             prep.checkpoint_seq,
@@ -308,6 +355,8 @@ pub const BackupManager = struct {
             manifest_sha256,
             sst_entries,
             wal_entries,
+            effective_node,
+            prep.lineage_id,
             client.signing_key,
         );
         defer allocator.free(desc_bytes);
@@ -316,6 +365,21 @@ pub const BackupManager = struct {
             defer allocator.free(meta_key);
             try client.putObject(meta_key, desc_bytes);
             total_bytes += desc_bytes.len;
+        }
+        {
+            const json_meta = try encodeBackupMetaJsonAlloc(
+                allocator,
+                prep.backup_name,
+                prep.database_epoch,
+                prep.checkpoint_seq,
+                effective_node,
+                prep.lineage_id,
+            );
+            defer allocator.free(json_meta);
+            const json_key = try std.fmt.allocPrint(allocator, "backups/{s}/backup_meta.json", .{prep.backup_name});
+            defer allocator.free(json_key);
+            try client.putObject(json_key, json_meta);
+            total_bytes += json_meta.len;
         }
 
         return .{
@@ -338,7 +402,28 @@ pub const BackupManager = struct {
         client: *const ObjectStoreClient,
         backup_name: []const u8,
     ) !BackupSummary {
+        return streamBackupFromCheckpointWithOptions(allocator, lsm, cp, client, backup_name, .{});
+    }
+
+    pub fn streamBackupFromCheckpointWithOptions(
+        allocator: Allocator,
+        lsm: *LsmEngine,
+        cp: *const storage.lsm.Checkpoint,
+        client: *const ObjectStoreClient,
+        backup_name: []const u8,
+        opts: BackupOptions,
+    ) !BackupSummary {
         if (!isSafeBackupName(backup_name)) return error.InvalidBackupName;
+
+        const effective_node = if (opts.node_id.len > 0) opts.node_id else wal_archiver_mod.default_node_id;
+        if (!wal_archiver_mod.isSafeNodeId(effective_node)) return error.InvalidNodeId;
+
+        const lineage_owned: ?[]u8 = if (opts.lineage_id) |lid|
+            (if (lid.len > 0) try allocator.dupe(u8, lid) else null)
+        else
+            try wal_archiver_mod.readLineageIdFromStorageIO(allocator, lsm.io, lsm.dir);
+        defer if (lineage_owned) |s| allocator.free(s);
+        const effective_lineage: []const u8 = lineage_owned orelse "";
 
         const wal_names = try lsm.io.listDir(lsm.wal.dir, allocator);
         defer io_mod.StorageIO.freeListDir(allocator, wal_names);
@@ -410,7 +495,7 @@ pub const BackupManager = struct {
             };
         }
 
-        const desc_bytes = try encodeBackupMeta(
+        const desc_bytes = try encodeBackupMetaWithLineage(
             allocator,
             cp.database_epoch,
             cp.seq,
@@ -418,6 +503,8 @@ pub const BackupManager = struct {
             manifest_sha256,
             sst_entries,
             wal_entries,
+            effective_node,
+            effective_lineage,
             client.signing_key,
         );
         defer allocator.free(desc_bytes);
@@ -426,6 +513,21 @@ pub const BackupManager = struct {
             defer allocator.free(meta_key);
             try client.putObject(meta_key, desc_bytes);
             total_bytes += desc_bytes.len;
+        }
+        {
+            const json_meta = try encodeBackupMetaJsonAlloc(
+                allocator,
+                backup_name,
+                cp.database_epoch,
+                cp.seq,
+                effective_node,
+                effective_lineage,
+            );
+            defer allocator.free(json_meta);
+            const json_key = try std.fmt.allocPrint(allocator, "backups/{s}/backup_meta.json", .{backup_name});
+            defer allocator.free(json_key);
+            try client.putObject(json_key, json_meta);
+            total_bytes += json_meta.len;
         }
 
         return .{
@@ -448,10 +550,20 @@ pub const BackupManager = struct {
         client: *const ObjectStoreClient,
         backup_name: []const u8,
     ) !BackupSummary {
+        return backupToStoreWithOptions(allocator, lsm, client, backup_name, .{});
+    }
+
+    pub fn backupToStoreWithOptions(
+        allocator: Allocator,
+        lsm: *LsmEngine,
+        client: *const ObjectStoreClient,
+        backup_name: []const u8,
+        opts: BackupOptions,
+    ) !BackupSummary {
         if (!isSafeBackupName(backup_name)) return error.InvalidBackupName;
         const cp = try lsm.createCheckpoint(allocator);
         defer cp.deinit(allocator);
-        return streamBackupFromCheckpoint(allocator, lsm, &cp, client, backup_name);
+        return streamBackupFromCheckpointWithOptions(allocator, lsm, &cp, client, backup_name, opts);
     }
 
     /// Downloads and cryptographically verifies a backup into a private staging directory,
@@ -520,11 +632,12 @@ pub const BackupManager = struct {
             target_time_ns,
             target_seq,
             replay_wal,
-            wal_archiver_mod.default_node_id,
+            "",
         );
     }
 
-    /// Node-scoped PITR restore failing closed on missing WAL archives, sequence gaps, or unreachable `target_seq`.
+    /// Node-scoped PITR restore failing closed on missing WAL archives, sequence gaps, lineage
+    /// mismatch, targets before the base checkpoint, or unreachable `target_seq`/`target_time_ns`.
     pub fn restoreFromStorePitrForNode(
         allocator: Allocator,
         io: std.Io,
@@ -545,7 +658,7 @@ pub const BackupManager = struct {
         }
 
         // 1. Download and strictly validate backup_meta.bin (bounded size, pre-alloc count checks,
-        //    safe filename checks, and optional HMAC-SHA256 verification).
+        //    safe filename checks, lineage metadata, and optional HMAC-SHA256 verification).
         const meta_key = try std.fmt.allocPrint(allocator, "backups/{s}/backup_meta.bin", .{backup_name});
         defer allocator.free(meta_key);
         const meta_raw = try client.getObjectWithLimit(allocator, meta_key, max_backup_meta_bytes);
@@ -553,6 +666,23 @@ pub const BackupManager = struct {
 
         const desc = try decodeBackupMeta(allocator, meta_raw, client.signing_key, max_total_bytes);
         defer desc.deinit(allocator);
+
+        // Fail closed immediately if target_seq precedes the base backup checkpoint!
+        if (target_seq) |tseq| {
+            if (tseq < desc.checkpoint_seq) {
+                return error.TargetBeforeCheckpoint;
+            }
+        }
+
+        // Auto-derive WAL archive node_id from backup descriptor when caller did not specify one,
+        // falling back to `"node-1"` only for legacy backups that omit `source_node_id`.
+        const effective_node_id: []const u8 = if (node_id.len > 0)
+            node_id
+        else if (desc.source_node_id.len > 0)
+            desc.source_node_id
+        else
+            wal_archiver_mod.default_node_id;
+        if (!wal_archiver_mod.isSafeNodeId(effective_node_id)) return error.InvalidNodeId;
 
         // 2. Create a newly created private staging directory next to `clean_target`.
         const cwd = std.Io.Dir.cwd();
@@ -667,7 +797,8 @@ pub const BackupManager = struct {
                     client,
                     &lsm,
                     prev_epoch,
-                    node_id,
+                    effective_node_id,
+                    desc.lineage_id,
                     recovered_max_seq,
                     target_time_ns,
                     target_seq,
@@ -815,11 +946,18 @@ fn replayArchivedWalForPitr(
     lsm: *LsmEngine,
     base_epoch: u64,
     node_id: []const u8,
+    expected_lineage_id: []const u8,
     base_seq: u64,
     target_time_ns: ?i64,
     target_seq: ?u64,
     remaining_budget: *u64,
 ) !PitrReplayResult {
+    if (target_seq) |tseq| {
+        if (tseq < base_seq) {
+            return error.TargetBeforeCheckpoint;
+        }
+    }
+
     var result = PitrReplayResult{ .max_replayed_seq = base_seq };
 
     // Fail closed if PITR / WAL replay was requested but the WAL archive manifest is missing.
@@ -834,6 +972,13 @@ fn replayArchivedWalForPitr(
         return error.BackupIntegrityMismatch;
     }
 
+    // Fail closed if both backup and WAL archive declare non-empty lineage IDs that differ.
+    if (expected_lineage_id.len > 0 and manifest.lineage_id.len > 0) {
+        if (!std.mem.eql(u8, expected_lineage_id, manifest.lineage_id)) {
+            return error.LineageMismatch;
+        }
+    }
+
     const sorted_segs = try allocator.alloc(wal_archiver_mod.WalSegmentMeta, manifest.segments.len);
     defer allocator.free(sorted_segs);
     @memcpy(sorted_segs, manifest.segments);
@@ -842,6 +987,17 @@ fn replayArchivedWalForPitr(
             return a.segment_id < b.segment_id;
         }
     }.lessThan);
+
+    // Fail closed if `target_time_ns` exceeds the WAL archive's observed time horizon!
+    if (target_time_ns) |tts| {
+        var archive_max_ts_ns: i64 = manifest.max_ts_ns;
+        for (sorted_segs) |seg| {
+            if (seg.max_ts_ns > archive_max_ts_ns) archive_max_ts_ns = seg.max_ts_ns;
+        }
+        if (sorted_segs.len == 0 or archive_max_ts_ns < tts) {
+            return error.TargetTimeNotReached;
+        }
+    }
 
     var stop_replay = false;
     for (sorted_segs) |seg| {
@@ -1382,11 +1538,40 @@ fn encodeBackupMeta(
     wal_entries: []const BackupFileEntryRef,
     signing_key: ?[]const u8,
 ) Allocator.Error![]u8 {
+    return encodeBackupMetaWithLineage(
+        allocator,
+        epoch,
+        seq,
+        manifest_size,
+        manifest_sha256,
+        sst_entries,
+        wal_entries,
+        "",
+        "",
+        signing_key,
+    );
+}
+
+fn encodeBackupMetaWithLineage(
+    allocator: Allocator,
+    epoch: u64,
+    seq: u64,
+    manifest_size: u64,
+    manifest_sha256: [32]u8,
+    sst_entries: []const BackupFileEntryRef,
+    wal_entries: []const BackupFileEntryRef,
+    source_node_id: []const u8,
+    lineage_id: []const u8,
+    signing_key: ?[]const u8,
+) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
 
     const has_key = if (signing_key) |k| k.len > 0 else false;
-    const flags: u32 = if (has_key) meta_flag_hmac_sha256 else 0;
+    const has_lineage = (source_node_id.len > 0 or lineage_id.len > 0);
+    var flags: u32 = 0;
+    if (has_key) flags |= meta_flag_hmac_sha256;
+    if (has_lineage) flags |= meta_flag_has_lineage;
 
     try buf.appendSlice(allocator, &meta_magic_v2);
     try codec.wire_codec.writeU32Le(&buf, allocator, flags);
@@ -1409,6 +1594,11 @@ fn encodeBackupMeta(
         try buf.appendSlice(allocator, &e.sha256);
     }
 
+    if (has_lineage) {
+        try codec.wire_codec.writeBytes(&buf, allocator, source_node_id);
+        try codec.wire_codec.writeBytes(&buf, allocator, lineage_id);
+    }
+
     if (signing_key) |key| {
         if (key.len > 0) {
             var tag: [hmac_tag_bytes]u8 = undefined;
@@ -1418,6 +1608,50 @@ fn encodeBackupMeta(
     }
 
     return buf.toOwnedSlice(allocator);
+}
+
+fn encodeBackupMetaJsonAlloc(
+    allocator: Allocator,
+    backup_name: []const u8,
+    epoch: u64,
+    checkpoint_seq: u64,
+    source_node_id: []const u8,
+    lineage_id: []const u8,
+) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.appendSlice(allocator, "{\"version\":1,\"backup_name\":");
+    try appendBackupJsonQuoted(&buf, allocator, backup_name);
+    try buf.print(allocator, ",\"database_epoch\":{d},\"checkpoint_seq\":{d},\"source_node_id\":", .{
+        epoch,
+        checkpoint_seq,
+    });
+    try appendBackupJsonQuoted(&buf, allocator, source_node_id);
+    try buf.appendSlice(allocator, ",\"lineage_id\":");
+    try appendBackupJsonQuoted(&buf, allocator, lineage_id);
+    try buf.append(allocator, '}');
+    return buf.toOwnedSlice(allocator);
+}
+
+fn appendBackupJsonQuoted(buf: *std.ArrayList(u8), allocator: Allocator, s: []const u8) Allocator.Error!void {
+    try buf.append(allocator, '"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try buf.appendSlice(allocator, "\\\""),
+            '\\' => try buf.appendSlice(allocator, "\\\\"),
+            '\n' => try buf.appendSlice(allocator, "\\n"),
+            '\r' => try buf.appendSlice(allocator, "\\r"),
+            '\t' => try buf.appendSlice(allocator, "\\t"),
+            else => {
+                if (c < 0x20) {
+                    try buf.print(allocator, "\\u{x:0>4}", .{c});
+                } else {
+                    try buf.append(allocator, c);
+                }
+            },
+        }
+    }
+    try buf.append(allocator, '"');
 }
 
 pub fn decodeBackupMeta(
@@ -1432,8 +1666,9 @@ pub fn decodeBackupMeta(
 
     var pos: usize = 8;
     const flags = codec.wire_codec.readU32Le(raw, &pos) catch return error.CorruptBackupMeta;
-    if ((flags & ~meta_flag_hmac_sha256) != 0) return error.CorruptBackupMeta;
+    if ((flags & ~meta_known_flags) != 0) return error.CorruptBackupMeta;
     const has_hmac = (flags & meta_flag_hmac_sha256) != 0;
+    const has_lineage = (flags & meta_flag_has_lineage) != 0;
 
     const key_opt: ?[]const u8 = if (signing_key) |k| (if (k.len > 0) k else null) else null;
     if (key_opt) |key| {
@@ -1506,6 +1741,31 @@ pub fn decodeBackupMeta(
         w_init += 1;
     }
 
+    var owned_node_id: ?[]u8 = null;
+    errdefer if (owned_node_id) |s| allocator.free(s);
+    var owned_lineage_id: ?[]u8 = null;
+    errdefer if (owned_lineage_id) |s| allocator.free(s);
+
+    if (has_lineage) {
+        const node_len = codec.wire_codec.readU32Le(payload, &pos) catch return error.CorruptBackupMeta;
+        if (node_len > 128 or node_len > payload.len - pos) return error.CorruptBackupMeta;
+        const node_slice = payload[pos .. pos + node_len];
+        pos += node_len;
+        if (node_len > 0) {
+            if (!wal_archiver_mod.isSafeNodeId(node_slice)) return error.CorruptBackupMeta;
+            owned_node_id = try allocator.dupe(u8, node_slice);
+        }
+
+        const lin_len = codec.wire_codec.readU32Le(payload, &pos) catch return error.CorruptBackupMeta;
+        if (lin_len > 128 or lin_len > payload.len - pos) return error.CorruptBackupMeta;
+        const lin_slice = payload[pos .. pos + lin_len];
+        pos += lin_len;
+        if (lin_len > 0) {
+            if (!wal_archiver_mod.isSafeLineageId(lin_slice)) return error.CorruptBackupMeta;
+            owned_lineage_id = try allocator.dupe(u8, lin_slice);
+        }
+    }
+
     if (pos != payload.len) return error.CorruptBackupMeta;
 
     return .{
@@ -1516,6 +1776,10 @@ pub fn decodeBackupMeta(
         .authenticated = has_hmac,
         .sst_entries = sst_entries,
         .wal_entries = wal_entries,
+        .source_node_id = owned_node_id orelse "",
+        .lineage_id = owned_lineage_id orelse "",
+        .owned_source_node_id = owned_node_id,
+        .owned_lineage_id = owned_lineage_id,
     };
 }
 
@@ -2276,6 +2540,164 @@ test "C3: Fail-closed PITR rejects MissingWalArchive, WalArchiveGap, and TargetS
                 .archive_bucket = "zdb-fc",
                 .replay_wal = true,
                 .node_id = "node-fc",
+            }),
+        );
+    }
+}
+
+test "F5: BackupDescriptor preserves source_node_id + lineage_id, auto-selects non-default node archive, and enforces LineageMismatch, TargetBeforeCheckpoint, TargetTimeNotReached" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const arch_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/f5_bak_arch", .{&tmp.sub_path});
+    defer testing.allocator.free(arch_dir);
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/f5_bak_src", .{&tmp.sub_path});
+    defer testing.allocator.free(src_dir);
+    const dst_ok_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/f5_bak_dst_ok", .{&tmp.sub_path});
+    defer testing.allocator.free(dst_ok_dir);
+    const dst_err_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/f5_bak_dst_err", .{&tmp.sub_path});
+    defer testing.allocator.free(dst_err_dir);
+
+    var client = try ObjectStoreClient.initLocalDir(testing.allocator, testing.io, arch_dir, "zdb-f5-pitr");
+    defer client.deinit();
+
+    try std.Io.Dir.cwd().createDirPath(testing.io, src_dir);
+    var sim_clock = io_mod.SimClock.init(1_750_000_000_000_000_000);
+    const lsm_cfg = storage.LsmConfig{
+        .wal_segment_bytes = 256,
+        .max_memtable_bytes = 64 * 1024,
+        .auto_compact_on_flush = false,
+    };
+
+    var base_epoch: u64 = 0;
+    var checkpoint_seq: u64 = 0;
+    var ts_after_write: i64 = 0;
+    var expected_lineage: []u8 = &.{};
+    defer if (expected_lineage.len > 0) testing.allocator.free(expected_lineage);
+
+    {
+        var sh = try std.Io.Dir.cwd().openDir(testing.io, src_dir, .{ .iterate = true });
+        defer sh.close(testing.io);
+        var posix = io_mod.PosixStorageIO.init(testing.allocator, testing.io, sh);
+        defer posix.deinit();
+        var lsm = try LsmEngine.open(testing.allocator, posix.storageIO(), sim_clock.clock(), ".", lsm_cfg);
+        defer lsm.close();
+        base_epoch = lsm.manifest.database_epoch;
+
+        // Initialize WalArchiver on non-default node `zdb-core-2` -> creates `{src_dir}/wal_lineage.id`
+        var arch = try wal_archiver_mod.WalArchiver.initWithOptions(testing.allocator, testing.io, src_dir, &client, base_epoch, .{
+            .node_id = "zdb-core-2",
+            .clock_override = sim_clock.clock(),
+        });
+        defer arch.deinit();
+        expected_lineage = try testing.allocator.dupe(u8, arch.lineageId());
+        try testing.expectEqual(@as(usize, wal_archiver_mod.wal_lineage_hex_len), expected_lineage.len);
+
+        // Seed 3 base writes so checkpoint_seq >= 3
+        _ = try lsm.applyBatch(&.{.{ .key = "base-1", .value = "v1" }}, &.{}, true);
+        _ = try lsm.applyBatch(&.{.{ .key = "base-2", .value = "v2" }}, &.{}, true);
+        _ = try lsm.applyBatch(&.{.{ .key = "base-3", .value = "v3" }}, &.{}, true);
+
+        const bsum = try BackupManager.backupToStoreWithOptions(testing.allocator, &lsm, &client, "core2-snap", .{
+            .node_id = "zdb-core-2",
+        });
+        defer bsum.deinit(testing.allocator);
+        checkpoint_seq = bsum.checkpoint_seq;
+        try testing.expectEqual(@as(u64, 3), checkpoint_seq);
+
+        // Verify BackupDescriptor (`backup_meta.bin` and `backup_meta.json`) persisted source_node_id + lineage_id
+        const meta_raw = try client.getObject(testing.allocator, "backups/core2-snap/backup_meta.bin");
+        defer testing.allocator.free(meta_raw);
+        const desc = try decodeBackupMeta(testing.allocator, meta_raw, null, default_max_total_backup_bytes);
+        defer desc.deinit(testing.allocator);
+        try testing.expectEqualStrings("zdb-core-2", desc.source_node_id);
+        try testing.expectEqualStrings(expected_lineage, desc.lineage_id);
+
+        const json_raw = try client.getObject(testing.allocator, "backups/core2-snap/backup_meta.json");
+        defer testing.allocator.free(json_raw);
+        try testing.expect(std.mem.find(u8, json_raw, "\"source_node_id\":\"zdb-core-2\"") != null);
+        try testing.expect(std.mem.find(u8, json_raw, expected_lineage) != null);
+
+        // Post-backup write archived under `zdb-core-2`
+        sim_clock.advanceNs(5 * std.time.ns_per_s);
+        ts_after_write = sim_clock.clock().nowNs();
+        _ = try lsm.applyBatch(&.{.{ .key = "post-pitr", .value = "from-core-2" }}, &.{}, true);
+        _ = try arch.archiveOnce();
+    }
+
+    // 1. Restore WITHOUT specifying `node_id` -> auto-derives `zdb-core-2` and replays WAL cleanly!
+    {
+        const rsum = try BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+            .backup_id_or_path = "core2-snap",
+            .target_data_dir = dst_ok_dir,
+            .archive_endpoint = arch_dir,
+            .archive_bucket = "zdb-f5-pitr",
+            .target_time_ns = ts_after_write,
+        });
+        defer rsum.deinit(testing.allocator);
+        try testing.expectEqual(@as(u64, 4), rsum.recovered_max_seq);
+
+        var dh = try std.Io.Dir.cwd().openDir(testing.io, dst_ok_dir, .{ .iterate = true });
+        defer dh.close(testing.io);
+        var posix = io_mod.PosixStorageIO.init(testing.allocator, testing.io, dh);
+        defer posix.deinit();
+        var lsm = try LsmEngine.open(testing.allocator, posix.storageIO(), sim_clock.clock(), ".", lsm_cfg);
+        defer lsm.close();
+        const got = (try lsm.get("post-pitr", null)).?;
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings("from-core-2", got);
+    }
+
+    // 2. Reject TargetBeforeCheckpoint when target_seq < checkpoint_seq!
+    try testing.expectError(
+        error.TargetBeforeCheckpoint,
+        BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+            .backup_id_or_path = "core2-snap",
+            .target_data_dir = dst_err_dir,
+            .archive_endpoint = arch_dir,
+            .archive_bucket = "zdb-f5-pitr",
+            .target_seq = checkpoint_seq - 1,
+        }),
+    );
+
+    // 3. Reject TargetTimeNotReached when target_time_ns > archive_max_ts_ns!
+    try testing.expectError(
+        error.TargetTimeNotReached,
+        BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+            .backup_id_or_path = "core2-snap",
+            .target_data_dir = dst_err_dir,
+            .archive_endpoint = arch_dir,
+            .archive_bucket = "zdb-f5-pitr",
+            .target_time_ns = ts_after_write + 60 * std.time.ns_per_s,
+        }),
+    );
+
+    // 4. Reject LineageMismatch when WAL archive manifest belongs to a different lineage!
+    {
+        const orig_man = try wal_archiver_mod.WalArchiver.loadManifestForNode(testing.allocator, &client, base_epoch, "zdb-core-2");
+        defer orig_man.deinit(testing.allocator);
+        const mismatched = wal_archiver_mod.WalArchiveManifest{
+            .database_epoch = orig_man.database_epoch,
+            .node_id = "zdb-core-2",
+            .lineage_id = "deadbeefdeadbeefdeadbeefdeadbeef",
+            .max_ts_ns = orig_man.max_ts_ns,
+            .segments = orig_man.segments,
+        };
+        const mjson = try mismatched.encodeJsonAlloc(testing.allocator);
+        defer testing.allocator.free(mjson);
+        const man_key = try wal_archiver_mod.manifestObjectKeyForNodeAlloc(testing.allocator, base_epoch, "zdb-core-2");
+        defer testing.allocator.free(man_key);
+        try client.putObject(man_key, mjson);
+
+        try testing.expectError(
+            error.LineageMismatch,
+            BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+                .backup_id_or_path = "core2-snap",
+                .target_data_dir = dst_err_dir,
+                .archive_endpoint = arch_dir,
+                .archive_bucket = "zdb-f5-pitr",
+                .replay_wal = true,
             }),
         );
     }

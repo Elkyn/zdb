@@ -613,7 +613,7 @@ class ZdbRemoteClient(
         partitionId: String,
         afterRevision: Long,
         expectedEpoch: Long? = null,
-        afterOrdinal: Int? = null
+        afterOrdinal: Long? = null
     ): SyncPullResp {
         val reqId = nextRequestId()
         val frame = ZdbWireCodec.encodeSyncPullReq(reqId, partitionId, afterRevision, expectedEpoch, afterOrdinal)
@@ -807,6 +807,8 @@ class ZdbRemoteClient(
     override fun executeTx(tx: TxRequest): MutationReceipt = runBlocking { transaction(tx) }
     override fun pullChanges(partitionId: String, afterRevision: Long): SyncPullResp =
         runBlocking { syncPull(partitionId, afterRevision) }
+    override fun pullChanges(partitionId: String, afterRevision: Long, afterOrdinal: Long?): SyncPullResp =
+        runBlocking { syncPull(partitionId, afterRevision, afterOrdinal = afterOrdinal) }
 }
 
 private suspend fun <T> CompletableFuture<T>.awaitFuture(): T = suspendCancellableCoroutine { cont ->

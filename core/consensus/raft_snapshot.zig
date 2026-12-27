@@ -1711,20 +1711,24 @@ pub fn hasIncompleteSnapshotInstall(
     return true;
 }
 
-/// Startup recovery check: if `__raft_snap_installing__` is present in `0x05`, the node crashed
-/// mid-snapshot-install. Wipes all partially installed scoped keys for `(group_index, group_count)`
-/// (preserving other Multi-Raft groups and Raft `current_term`/`voted_for`), resets `applied_index`
-/// and `snapshot_index`/`snapshot_term` to 0 so the leader re-sends a clean snapshot, and atomically
-/// removes the marker. Returns `true` if recovery ran.
-pub fn recoverIncompleteSnapshotInstall(
+/// Pre-open startup recovery check (F4): runs BEFORE `RaftLog.open(...)` so even a 2nd or 3rd
+/// crash mid-cleanup can NEVER trigger `CorruptRaftState` on reboot!
+/// If `__raft_snap_installing__` is present in `0x05`:
+///   1. Reads persisted `HardState` directly from LSM to preserve `current_term` & `voted_for`.
+///   2. Wipes all partially installed scoped keys for `(group_index, group_count)` in WAL-safe batches.
+///   3. Scans raw Raft log keys for `group_id` and deletes them in **reverse order** (highest index down)
+///      so any mid-cleanup crash always leaves a contiguous prefix (and pre-open recovery tolerates gaps too).
+///   4. Persists the clean reset `HardState` (`applied=0`, `snap=0`) BEFORE clearing the marker.
+///   5. Clears the `__raft_snap_installing__` marker atomically.
+/// Returns `true` if recovery ran.
+pub fn recoverIncompleteSnapshotInstallPreOpen(
     allocator: Allocator,
     pe: *PartitionEngine,
-    raft_log_ptr: *raft_log.RaftLog,
+    group_id: []const u8,
     group_index: u32,
     group_count: u32,
     sync_wal: bool,
 ) anyerror!bool {
-    const group_id = raft_log_ptr.group_id;
     if (!try hasIncompleteSnapshotInstall(allocator, pe.lsm, group_id)) {
         return false;
     }
@@ -1732,6 +1736,18 @@ pub fn recoverIncompleteSnapshotInstall(
     const eff_count: u32 = if (group_count == 0) 1 else group_count;
     const max_wal_frame: usize = @intCast(pe.lsm.wal.config.max_frame_bytes);
     const max_batch_bytes: usize = @max(@as(usize, 64 * 1024), max_wal_frame / 4);
+
+    // Preserve current_term & voted_for directly from persisted HardState before wiping log entries.
+    var preserved_term: u64 = 0;
+    var preserved_voted_for: ?u32 = null;
+    const hs_key = try storage_codec.encodeMetaKey(allocator, group_id, raft_log.hard_state_meta_key);
+    defer allocator.free(hs_key);
+    if (try pe.lsm.getWithAllocator(allocator, hs_key, null)) |raw_hs| {
+        defer allocator.free(raw_hs);
+        const hs = try raft_log.HardState.decode(raw_hs);
+        preserved_term = hs.current_term;
+        preserved_voted_for = hs.voted_for;
+    }
 
     var wb = WriteBatch.init(allocator);
     defer wb.deinit();
@@ -1755,14 +1771,35 @@ pub fn recoverIncompleteSnapshotInstall(
             }
         }
     }
+    if (wb.entries.items.len > 0) {
+        _ = try pe.lsm.applyWriteBatch(&wb, sync_wal);
+        wb.clear();
+        batch_bytes = 0;
+    }
 
-    // 2. Delete all Raft log entries for this group so leader installs a fresh complete snapshot
-    for (raft_log_ptr.entries.items) |e| {
-        var meta_buf: [raft_log.log_key_prefix.len + 8]u8 = undefined;
-        @memcpy(meta_buf[0..raft_log.log_key_prefix.len], raft_log.log_key_prefix);
-        std.mem.writeInt(u64, meta_buf[raft_log.log_key_prefix.len..][0..8], e.index, .big);
-        const lk = try storage_codec.encodeMetaKey(allocator, group_id, &meta_buf);
-        defer allocator.free(lk);
+    // 2. Collect all raw Raft log keys for this group and delete them in REVERSE order
+    //    (highest index down) so even a crash mid-log-cleanup never introduces a prefix gap.
+    var log_keys: std.ArrayList([]u8) = .empty;
+    defer {
+        for (log_keys.items) |k| allocator.free(k);
+        log_keys.deinit(allocator);
+    }
+    {
+        const log_start = try raft_log.encodeLogRangeStart(allocator, group_id);
+        defer allocator.free(log_start);
+        const log_end = try raft_log.encodeLogRangeEnd(allocator, group_id);
+        defer allocator.free(log_end);
+        var lit = try pe.lsm.iterator(log_start, log_end, null);
+        defer lit.deinit();
+        while (try lit.next()) |kv| {
+            try log_keys.append(allocator, try allocator.dupe(u8, kv.key));
+        }
+    }
+
+    var rev_i: usize = log_keys.items.len;
+    while (rev_i > 0) {
+        rev_i -= 1;
+        const lk = log_keys.items[rev_i];
         try wb.delete(lk);
         batch_bytes += 9 + lk.len;
         if (batch_bytes >= max_batch_bytes) {
@@ -1771,18 +1808,21 @@ pub fn recoverIncompleteSnapshotInstall(
             batch_bytes = 0;
         }
     }
+    if (wb.entries.items.len > 0) {
+        _ = try pe.lsm.applyWriteBatch(&wb, sync_wal);
+        wb.clear();
+        batch_bytes = 0;
+    }
 
-    // 3. Final atomic commit: reset snapshot/applied watermarks (preserving current_term & voted_for!)
-    //    and remove `__raft_snap_installing__` marker.
+    // 3. Persist the clean reset HardState (preserving current_term & voted_for) BEFORE clearing
+    //    the `__raft_snap_installing__` marker so a crash between step 3 and step 4 still boots cleanly.
     const next_hs = raft_log.HardState{
-        .current_term = raft_log_ptr.currentTerm(),
-        .voted_for = raft_log_ptr.votedFor(),
+        .current_term = preserved_term,
+        .voted_for = preserved_voted_for,
         .raft_applied_index = 0,
         .snapshot_index = 0,
         .snapshot_term = 0,
     };
-    const hs_key = try storage_codec.encodeMetaKey(allocator, group_id, raft_log.hard_state_meta_key);
-    defer allocator.free(hs_key);
     const hs_enc = next_hs.encode();
     try wb.put(hs_key, &hs_enc);
 
@@ -1790,15 +1830,40 @@ pub fn recoverIncompleteSnapshotInstall(
     defer allocator.free(app_key);
     var zero_buf: [8]u8 = @splat(0);
     try wb.put(app_key, &zero_buf);
+    _ = try pe.lsm.applyWriteBatch(&wb, sync_wal);
+    wb.clear();
 
+    // 4. Finally remove `__raft_snap_installing__` marker once clean HardState is durable.
     const marker_key = try encodeSnapInstallingMarkerKey(allocator, group_id);
     defer allocator.free(marker_key);
     try wb.delete(marker_key);
-
     _ = try pe.lsm.applyWriteBatch(&wb, sync_wal);
-    try raft_log_ptr.reload();
+
     pe.resetBuiltInFulltext();
     try pe.loadPersistedSchemas();
+    return true;
+}
+
+/// Startup recovery check: if `__raft_snap_installing__` is present in `0x05`, runs
+/// multi-crash-idempotent recovery and reloads `raft_log_ptr`. Returns `true` if recovery ran.
+pub fn recoverIncompleteSnapshotInstall(
+    allocator: Allocator,
+    pe: *PartitionEngine,
+    raft_log_ptr: *raft_log.RaftLog,
+    group_index: u32,
+    group_count: u32,
+    sync_wal: bool,
+) anyerror!bool {
+    const recovered = try recoverIncompleteSnapshotInstallPreOpen(
+        allocator,
+        pe,
+        raft_log_ptr.group_id,
+        group_index,
+        group_count,
+        sync_wal,
+    );
+    if (!recovered) return false;
+    try raft_log_ptr.reload();
     return true;
 }
 
@@ -2342,18 +2407,22 @@ fn applyCatalogMetadataFromParts(
     }
 
     if (boundaries_mut) |breg| {
+        // Clear stale in-memory boundary rules before restoring snapshot boundaries
+        // so boundaries deleted before the snapshot do not linger until restart (F4).
+        for (breg.rules.items) |r| r.deinit(breg.allocator);
+        breg.rules.clearRetainingCapacity();
         for (boundaries) |sb| {
-            breg.addOrReplaceRule(
+            try breg.addOrReplaceRule(
                 sb.pattern,
                 sb.partition_source,
                 sb.partition_is_literal,
                 sb.bucket_var,
                 sb.bucket_count,
-            ) catch {};
+            );
         }
     }
 
-    // Reload all persisted SchemaRegistry rules from 0x05 catalog
+    // Reload all persisted SchemaRegistry rules and schema_version from 0x05 catalog
     try pe.loadPersistedSchemas();
 
     // Reload per-partition index states from 0x05 meta keys
@@ -2377,6 +2446,10 @@ fn applyCatalogMetadataFromParts(
         } else {
             allocator.free(pid);
         }
+    }
+
+    if (pe.auto_fulltext_enabled and pe.fulltext_index == null and pe.hasActiveFulltextDef()) {
+        _ = try pe.backfillBuiltInFulltextAllPartitions();
     }
 }
 
@@ -2429,6 +2502,13 @@ test "RaftSnapshot captures and installs 0x01..0x05 preserving ChangeJournal, Re
         .mutation_id = "m1",
         .op = .set,
         .path = try model.Path.parse("/orgs/acme/posts/p1"),
+        .payload = doc,
+    }, null)).deinit(testing.allocator);
+    (try pe1.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "m2",
+        .op = .set,
+        .path = try model.Path.parse("/orgs/acme/posts/p2"),
         .payload = doc,
     }, null)).deinit(testing.allocator);
     try pe1.advanceGcFloor("acme", 1);
@@ -2486,17 +2566,29 @@ test "RaftSnapshot captures and installs 0x01..0x05 preserving ChangeJournal, Re
     try testing.expect(pe2.index_mgr.getIndex(1) != null);
     try testing.expectEqualStrings("posts_likes", pe2.index_mgr.getIndex(1).?.name);
 
-    // Idempotency receipt m1 still hits without re-executing
+    // Idempotency receipt m2 (rev=2 > gc_floor=1) still hits without re-executing,
+    // while m1 (rev=1 <= gc_floor=1) is logically expired (F6).
     const dup = try pe2.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "m2",
+        .op = .set,
+        .path = try model.Path.parse("/orgs/acme/posts/p2"),
+        .payload = doc,
+    }, null);
+    defer dup.deinit(testing.allocator);
+    try testing.expect(dup == .ok);
+    try testing.expectEqual(@as(u64, 2), dup.ok.revision);
+
+    const exp_m1 = try pe2.mutate(.{
         .client_id = "c1",
         .mutation_id = "m1",
         .op = .set,
         .path = try model.Path.parse("/orgs/acme/posts/p1"),
         .payload = doc,
     }, null);
-    defer dup.deinit(testing.allocator);
-    try testing.expect(dup == .ok);
-    try testing.expectEqual(@as(u64, 1), dup.ok.revision);
+    defer exp_m1.deinit(testing.allocator);
+    try testing.expect(exp_m1 == .err);
+    try testing.expectEqual(model.ErrorCode.receipt_expired, exp_m1.err);
 
     // Node 2's Raft HardState was NOT clobbered
     try log2.reload();
@@ -2800,4 +2892,121 @@ test "Wave 4A C7: crash-atomic __raft_snap_installing__ recovery and bounded-RAM
     const s19 = try pe.get(try model.Path.parse("/orgs/acme/posts/s19/k"), null, null);
     defer s19.deinit(testing.allocator);
     try testing.expectEqualStrings("half-installed", s19.string);
+}
+
+test "Wave 5 F4: multi-crash mid-cleanup boots without CorruptRaftState and snapshot install clears deleted boundaries" {
+    const testing = std.testing;
+
+    var rng = io_mod.Rng.init(4044);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+
+    // Part 1: Simulate a 2nd crash mid-cleanup where prefix log entries 1..3 were already deleted,
+    // entries 4..6 remain on disk, and `__raft_snap_installing__` marker is still present!
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    {
+        var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "f4_double_crash", .{});
+        defer lsm.close();
+        var rlog = try raft_log.RaftLog.open(testing.allocator, &lsm, "__raft__", true);
+        defer rlog.deinit();
+        try rlog.setHardState(9, 3);
+        for (0..6) |_| {
+            _ = try rlog.appendEntry(9, .noop, &.{});
+        }
+        try rlog.setAppliedIndex(6);
+
+        // Simulate crash 1 during snapshot install, followed by crash 2 that left a prefix gap (1..3 deleted, 4..6 present)
+        try writeSnapInstallingMarker(testing.allocator, &lsm, "__raft__", 0, 1, 99, 9, true);
+        var wb = WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        for (1..4) |idx| {
+            const lk = try raft_log.encodeLogKey(testing.allocator, "__raft__", @intCast(idx));
+            defer testing.allocator.free(lk);
+            try wb.delete(lk);
+        }
+        _ = try lsm.applyWriteBatch(&wb, true);
+    }
+
+    // Reboot after 2nd crash: pre-open recovery MUST succeed cleanly AND RaftLog.open MUST NOT return CorruptRaftState!
+    try sim.crash();
+    {
+        var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "f4_double_crash", .{});
+        defer lsm.close();
+        var b = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+        defer b.deinit();
+        var s = model.SchemaRegistry.init(testing.allocator);
+        defer s.deinit();
+        var rls = security.RlsEngine.init(testing.allocator);
+        defer rls.deinit();
+        var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, null, null, .{}, clock.clock());
+        defer pe.deinit();
+
+        // Even a direct RaftLog.open while marker is present tolerates gaps; pre-open recovery cleans everything!
+        const recovered = try recoverIncompleteSnapshotInstallPreOpen(testing.allocator, &pe, "__raft__", 0, 1, true);
+        try testing.expect(recovered);
+        try testing.expect(!try hasIncompleteSnapshotInstall(testing.allocator, &lsm, "__raft__"));
+
+        var rlog = try raft_log.RaftLog.open(testing.allocator, &lsm, "__raft__", true);
+        defer rlog.deinit();
+        try testing.expectEqual(@as(u64, 9), rlog.currentTerm());
+        try testing.expectEqual(@as(?u32, 3), rlog.votedFor());
+        try testing.expectEqual(@as(u64, 0), rlog.appliedIndex());
+        try testing.expectEqual(@as(u64, 0), rlog.snapshotIndex());
+        try testing.expectEqual(@as(u64, 0), rlog.lastIndex());
+    }
+
+    // Part 2: Snapshot install MUST remove stale boundaries that were deleted on the leader before snapshot!
+    var sim_src = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_src.deinit();
+    var lsm_src = try LsmEngine.open(testing.allocator, sim_src.storageIO(), clock.clock(), "f4_b_src", .{});
+    defer lsm_src.close();
+    var b_src = model.BoundaryRegistry.init(testing.allocator);
+    defer b_src.deinit();
+    try b_src.addRule("/orgs/$orgId/kept/$id", "orgId", false, null, 0);
+    var s_src = model.SchemaRegistry.init(testing.allocator);
+    defer s_src.deinit();
+    var rls_src = security.RlsEngine.init(testing.allocator);
+    defer rls_src.deinit();
+    var pe_src = try PartitionEngine.init(testing.allocator, &lsm_src, &b_src, &s_src, &rls_src, null, null, .{}, clock.clock());
+    defer pe_src.deinit();
+
+    const snap = try captureSnapshot(testing.allocator, &pe_src, null, 10, 2);
+    defer snap.deinit(testing.allocator);
+
+    var sim_dst = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_dst.deinit();
+    var lsm_dst = try LsmEngine.open(testing.allocator, sim_dst.storageIO(), clock.clock(), "f4_b_dst", .{});
+    defer lsm_dst.close();
+    var b_dst = model.BoundaryRegistry.init(testing.allocator);
+    defer b_dst.deinit();
+    try b_dst.addRule("/orgs/$orgId/kept/$id", "orgId", false, null, 0);
+    try b_dst.addRule("/orgs/$orgId/stale_deleted/$id", "orgId", false, null, 0);
+    var s_dst = model.SchemaRegistry.init(testing.allocator);
+    defer s_dst.deinit();
+    var rls_dst = security.RlsEngine.init(testing.allocator);
+    defer rls_dst.deinit();
+    var pe_dst = try PartitionEngine.init(testing.allocator, &lsm_dst, &b_dst, &s_dst, &rls_dst, null, null, .{}, clock.clock());
+    defer pe_dst.deinit();
+
+    try installSnapshotScopedAtomic(
+        testing.allocator,
+        &pe_dst,
+        &rls_dst,
+        null,
+        null,
+        &b_dst,
+        null,
+        &snap,
+        true,
+        0,
+        1,
+    );
+
+    // Only `/orgs/$orgId/kept/$id` remains; `/orgs/$orgId/stale_deleted/$id` is gone!
+    try testing.expectEqual(@as(usize, 1), b_dst.rules.items.len);
+    try testing.expectEqualStrings("/orgs/$orgId/kept/$id", b_dst.rules.items[0].pattern);
+    try testing.expectError(
+        error.NoMatchingBoundary,
+        b_dst.resolve(testing.allocator, try model.Path.parse("/orgs/acme/stale_deleted/x1")),
+    );
 }

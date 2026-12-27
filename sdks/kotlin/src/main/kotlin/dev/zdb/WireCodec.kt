@@ -335,8 +335,16 @@ data class SyncPullResp(
     val securityVersion: Long,
     val events: List<ChangeEvent>,
     val hasMore: Boolean = false,
-    val lastOrdinal: Int? = null
+    val lastOrdinal: Long? = null
 )
+
+internal fun normalizeUnsignedOrdinal(ordinal: Long?): Long? {
+    if (ordinal == null) return null
+    if (ordinal < 0L || ordinal > 0xFFFFFFFFL) {
+        throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Ordinal out of unsigned u32 range: $ordinal")
+    }
+    return if (ordinal == 0xFFFFFFFFL) null else ordinal
+}
 
 data class ExplainReport(
     val planKind: Int,
@@ -991,13 +999,13 @@ object WireCodec {
         val events = ArrayList<ChangeEvent>(count)
         for (i in 0 until count) events.add(readChangeEvent(r))
         var hasMore = false
-        var lastOrdinal: Int? = null
+        var lastOrdinal: Long? = null
         if (r.remaining >= 1) {
             hasMore = r.readU8() != 0
         }
         if (r.remaining >= 4) {
-            val rawOrdinal = r.readU32()
-            lastOrdinal = if ((rawOrdinal.toLong() and 0xFFFFFFFFL) == 0xFFFFFFFFL) null else rawOrdinal
+            val rawOrdinal = r.readU32Unsigned()
+            lastOrdinal = if (rawOrdinal == 0xFFFFFFFFL) null else rawOrdinal
         }
         return SyncPullResp(epoch, curRev, gcFloor, secVer, events, hasMore, lastOrdinal)
     }

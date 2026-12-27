@@ -81,6 +81,19 @@ export function computeReconnectDelayMs(
   return Math.max(0, Math.round(base + delta));
 }
 
+function normalizeStateNum(state: IndexDef["state"]): IndexState {
+  if (state === undefined || state === "ready") return IndexState.READY;
+  if (state === "building") return IndexState.BUILDING;
+  if (state === "dropping") return IndexState.DROPPING;
+  return state;
+}
+
+/**
+ * Normalizes an `EnsureIndexInput` (either an `IndexDef` without `id` or an `err.suggestedIndex`)
+ * into a canonical `IndexDef`. Defaults `id` to `0` for atomic server-side ID allocation and
+ * defaults `state` to `IndexState.READY` unless callers explicitly pass `{ state: "building" }`
+ * (or `IndexState.BUILDING`) for non-blocking online index backfill.
+ */
 export function normalizeEnsureIndexInput(def: EnsureIndexInput): IndexDef {
   const collectionPattern = "collectionPattern" in def ? def.collectionPattern : def.collection_pattern;
   const kind =
@@ -94,7 +107,7 @@ export function normalizeEnsureIndexInput(def: EnsureIndexInput): IndexDef {
     name: def.name,
     collectionPattern,
     kind,
-    state: def.state ?? IndexState.READY,
+    state: normalizeStateNum(def.state),
     maxArrayIndexElements: def.maxArrayIndexElements,
     fields: def.fields.map((f) => ({
       name: f.name,
@@ -607,6 +620,11 @@ export class ZdbClient implements ZdbTransport {
    * Idempotently creates an index (accepting either an `IndexDef` or an `err.suggestedIndex`
    * directly). Always sends `id = def.id ?? 0` so the server allocates IDs atomically without
    * client-side ID races, and transparently handles already-existing indexes.
+   *
+   * **Online creation**: pass `{ state: "building" }` (or `{ state: IndexState.BUILDING }`)
+   * to create the index asynchronously via background backfill without blocking concurrent
+   * writers, then poll `listIndexes()` until `state === IndexState.READY`. Omitting `state`
+   * defaults to `IndexState.READY` for synchronous creation.
    */
   async ensureIndex(def: EnsureIndexInput): Promise<IndexDef[]> {
     const normalized = normalizeEnsureIndexInput(def);

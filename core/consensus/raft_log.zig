@@ -12,6 +12,7 @@ const Crc32c = storage.wal.Crc32c;
 pub const hard_state_meta_key: []const u8 = "raft_hard_state";
 pub const applied_index_meta_key: []const u8 = "raft_applied_index";
 pub const log_key_prefix: []const u8 = "raft_log:";
+pub const snap_installing_meta_key: []const u8 = "__raft_snap_installing__";
 
 pub const RaftLogError = error{
     CorruptRaftState,
@@ -153,6 +154,13 @@ pub const RaftLog = struct {
             self.hard_state = try HardState.decode(raw);
         }
 
+        const marker_key = try storage_codec.encodeMetaKey(self.allocator, self.group_id, snap_installing_meta_key);
+        defer self.allocator.free(marker_key);
+        const snap_install_in_progress = if (try self.lsm.getWithAllocator(self.allocator, marker_key, null)) |raw| blk: {
+            self.allocator.free(raw);
+            break :blk true;
+        } else false;
+
         const start_key = try encodeLogRangeStart(self.allocator, self.group_id);
         defer self.allocator.free(start_key);
         const end_key = try encodeLogRangeEnd(self.allocator, self.group_id);
@@ -166,9 +174,14 @@ pub const RaftLog = struct {
             if (idx <= self.hard_state.snapshot_index) continue;
             const entry = try decodeLogEntryValue(self.allocator, idx, kv.value);
             errdefer entry.deinit(self.allocator);
-            // Enforce contiguous index invariant on recovery
+            // Enforce contiguous index invariant on normal recovery; tolerate partial log gaps
+            // while `__raft_snap_installing__` is present so interrupted cleanup can finish.
             const expected_idx = self.hard_state.snapshot_index + self.entries.items.len + 1;
             if (entry.index != expected_idx) {
+                if (snap_install_in_progress) {
+                    entry.deinit(self.allocator);
+                    break;
+                }
                 return error.CorruptRaftState;
             }
             try self.entries.append(self.allocator, entry);
@@ -515,14 +528,14 @@ pub const RaftLog = struct {
     }
 };
 
-fn encodeLogKey(allocator: Allocator, group_id: []const u8, index: u64) Allocator.Error![]u8 {
+pub fn encodeLogKey(allocator: Allocator, group_id: []const u8, index: u64) Allocator.Error![]u8 {
     var meta_buf: [log_key_prefix.len + 8]u8 = undefined;
     @memcpy(meta_buf[0..log_key_prefix.len], log_key_prefix);
     std.mem.writeInt(u64, meta_buf[log_key_prefix.len..][0..8], index, .big);
     return storage_codec.encodeMetaKey(allocator, group_id, &meta_buf);
 }
 
-fn encodeLogRangeStart(allocator: Allocator, group_id: []const u8) Allocator.Error![]u8 {
+pub fn encodeLogRangeStart(allocator: Allocator, group_id: []const u8) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
     try buf.append(allocator, @backingInt(storage_codec.KeyFamily.meta));
@@ -531,7 +544,7 @@ fn encodeLogRangeStart(allocator: Allocator, group_id: []const u8) Allocator.Err
     return buf.toOwnedSlice(allocator);
 }
 
-fn encodeLogRangeEnd(allocator: Allocator, group_id: []const u8) Allocator.Error![]u8 {
+pub fn encodeLogRangeEnd(allocator: Allocator, group_id: []const u8) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
     try buf.append(allocator, @backingInt(storage_codec.KeyFamily.meta));

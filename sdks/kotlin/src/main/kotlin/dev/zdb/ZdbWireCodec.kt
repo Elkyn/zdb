@@ -61,7 +61,7 @@ data class SyncPullRequest(
     val partitionId: String,
     val afterRevision: Long,
     val expectedEpoch: Long? = null,
-    val afterOrdinal: Int? = null
+    val afterOrdinal: Long? = null
 )
 
 data class SubscribeRequest(
@@ -381,8 +381,9 @@ object ZdbWireCodec {
         partitionId: String,
         afterRevision: Long,
         expectedEpoch: Long? = null,
-        afterOrdinal: Int? = null
+        afterOrdinal: Long? = null
     ): ByteArray {
+        val normalizedOrdinal = normalizeUnsignedOrdinal(afterOrdinal)
         val w = ByteWriter(72)
         w.writeString(partitionId)
         w.writeU64(afterRevision)
@@ -392,9 +393,9 @@ object ZdbWireCodec {
         } else {
             w.writeU8(0)
         }
-        if (afterOrdinal != null) {
+        if (normalizedOrdinal != null) {
             w.writeU8(1)
-            w.writeU32(afterOrdinal)
+            w.writeU32(normalizedOrdinal.toInt())
         }
         return encodeFrame(MsgType.SYNC_PULL_REQ, requestId, w.toByteArray())
     }
@@ -410,11 +411,12 @@ object ZdbWireCodec {
                 expectedEpoch = r.readU64()
             }
         }
-        var afterOrdinal: Int? = null
+        var afterOrdinal: Long? = null
         if (r.remaining >= 1) {
             val hasOrdinal = r.readU8() != 0
             if (hasOrdinal) {
-                afterOrdinal = r.readU32()
+                val rawOrdinal = r.readU32Unsigned()
+                afterOrdinal = if (rawOrdinal == 0xFFFFFFFFL) null else rawOrdinal
             }
         }
         return SyncPullRequest(partitionId, afterRevision, expectedEpoch, afterOrdinal)
@@ -430,9 +432,10 @@ object ZdbWireCodec {
         for (ev in resp.events) {
             writeChangeEvent(w, ev)
         }
-        if (resp.hasMore || resp.lastOrdinal != null) {
+        val normalizedLastOrdinal = normalizeUnsignedOrdinal(resp.lastOrdinal)
+        if (resp.hasMore || normalizedLastOrdinal != null) {
             w.writeU8(if (resp.hasMore) 1 else 0)
-            w.writeU32(resp.lastOrdinal ?: -1)
+            w.writeU32(normalizedLastOrdinal?.toInt() ?: -1)
         }
         return encodeFrame(MsgType.SYNC_PULL_RESP, requestId, w.toByteArray())
     }

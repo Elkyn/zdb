@@ -20,6 +20,11 @@ pub const frame_flag_synced: u32 = 0x8000_0000;
 pub const default_max_segment_bytes: u64 = 16 * 1024 * 1024;
 pub const default_max_frame_bytes: u32 = 32 * 1024 * 1024;
 
+pub const wal_durable_magic: [4]u8 = "ZDBW".*;
+pub const wal_durable_version: u32 = 1;
+pub const wal_durable_meta_bytes: usize = 24; // magic: [4]u8 | version: u32 | durable_seq: u64 | crc32c: u32 | reserved: u32
+pub const wal_durable_meta_filename: []const u8 = "wal_durable.meta";
+
 pub const WalConfig = struct {
     max_segment_bytes: u64 = default_max_segment_bytes,
     max_frame_bytes: u32 = default_max_frame_bytes,
@@ -323,8 +328,12 @@ pub const Wal = struct {
     config: WalConfig,
     active_segment_id: u64 = 1,
     active_handle: ?FileHandle = null,
+    durable_meta_handle: ?FileHandle = null,
     active_offset: u64 = 0,
     bytes_written: u64 = 0,
+    highest_written_seq: u64 = 0,
+    persisted_durable_seq: u64 = 0,
+    has_durable_meta: bool = false,
 
     pub fn open(allocator: Allocator, io: StorageIO, dir: []const u8, config: WalConfig) WalError!Wal {
         try io.mkdirAll(dir);
@@ -336,12 +345,17 @@ pub const Wal = struct {
         };
         errdefer self.close();
 
+        try self.loadDurableMeta();
+
         const segs = try self.listSegments(allocator);
         defer freeSegments(allocator, segs);
 
         const floor_seg = @max(@as(u64, 1), config.min_segment_id);
         if (segs.len == 0) {
             try self.createSegment(floor_seg);
+            if (!self.has_durable_meta) {
+                try self.persistDurableSeq(0);
+            }
         } else {
             const last = segs[segs.len - 1];
             if (last.id < floor_seg) {
@@ -368,10 +382,112 @@ pub const Wal = struct {
         return @atomicLoad(u64, &self.bytes_written, .monotonic);
     }
 
+    pub fn persistedDurableSeq(self: *const Wal) u64 {
+        return @atomicLoad(u64, &self.persisted_durable_seq, .acquire);
+    }
+
+    pub fn durableMetaPath(self: *const Wal, allocator: Allocator) Allocator.Error![]u8 {
+        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.dir, wal_durable_meta_filename });
+    }
+
+    fn durableMetaTempPath(self: *const Wal, allocator: Allocator) Allocator.Error![]u8 {
+        return std.fmt.allocPrint(allocator, "{s}/{s}.tmp", .{ self.dir, wal_durable_meta_filename });
+    }
+
+    fn loadDurableMeta(self: *Wal) WalError!void {
+        const path = try self.durableMetaPath(self.allocator);
+        defer self.allocator.free(path);
+
+        const h = self.io.open(path, .{ .read = true, .write = true }) catch |err| switch (err) {
+            error.FileNotFound => {
+                @atomicStore(u64, &self.persisted_durable_seq, 0, .release);
+                self.has_durable_meta = false;
+                return;
+            },
+            else => return err,
+        };
+        errdefer self.io.close(h);
+
+        const sz = try self.io.fileSize(h);
+        if (sz != wal_durable_meta_bytes) return error.CorruptWal;
+
+        var buf: [wal_durable_meta_bytes]u8 = undefined;
+        const nr = try self.io.preadAll(h, &buf, 0);
+        if (nr != wal_durable_meta_bytes) return error.CorruptWal;
+
+        if (!std.mem.eql(u8, buf[0..4], &wal_durable_magic)) return error.CorruptWal;
+        const version = std.mem.readInt(u32, buf[4..8], .little);
+        if (version != wal_durable_version) return error.CorruptWal;
+        const seq = std.mem.readInt(u64, buf[8..16], .little);
+        const expected_crc = std.mem.readInt(u32, buf[16..20], .little);
+
+        var hasher = Crc32c.init();
+        hasher.update(buf[0..16]);
+        hasher.update(buf[20..24]);
+        if (hasher.final() != expected_crc) return error.CorruptWal;
+
+        self.durable_meta_handle = h;
+        @atomicStore(u64, &self.persisted_durable_seq, seq, .release);
+        if (seq > self.highest_written_seq) self.highest_written_seq = seq;
+        self.has_durable_meta = true;
+    }
+
+    fn persistDurableSeq(self: *Wal, seq: u64) WalError!void {
+        const cur = @atomicLoad(u64, &self.persisted_durable_seq, .acquire);
+        if (self.has_durable_meta and seq <= cur) return;
+
+        var buf: [wal_durable_meta_bytes]u8 = undefined;
+        @memcpy(buf[0..4], &wal_durable_magic);
+        std.mem.writeInt(u32, buf[4..8], wal_durable_version, .little);
+        std.mem.writeInt(u64, buf[8..16], seq, .little);
+        std.mem.writeInt(u32, buf[20..24], 0, .little);
+        var hasher = Crc32c.init();
+        hasher.update(buf[0..16]);
+        hasher.update(buf[20..24]);
+        std.mem.writeInt(u32, buf[16..20], hasher.final(), .little);
+
+        if (self.durable_meta_handle) |mh| {
+            // Fast path: single 24-byte sector-aligned overwrite + fsync on pre-opened handle!
+            try self.io.pwriteAll(mh, &buf, 0);
+            try self.io.fsync(mh);
+            @atomicStore(u64, &self.persisted_durable_seq, seq, .release);
+            self.has_durable_meta = true;
+            return;
+        }
+
+        // Initial atomic creation via temp file + fsync + rename + syncDir, then keep open for fast updates.
+        const tmp_path = try self.durableMetaTempPath(self.allocator);
+        defer self.allocator.free(tmp_path);
+        const final_path = try self.durableMetaPath(self.allocator);
+        defer self.allocator.free(final_path);
+
+        const h = try self.io.open(tmp_path, .{ .read = true, .write = true, .create = true, .truncate = true });
+        var handle_open = true;
+        errdefer {
+            if (handle_open) self.io.close(h);
+            self.io.remove(tmp_path) catch {};
+        }
+        try self.io.pwriteAll(h, &buf, 0);
+        try self.io.fsync(h);
+        self.io.close(h);
+        handle_open = false;
+
+        try self.io.rename(tmp_path, final_path);
+        try self.io.syncDir(self.dir);
+
+        self.durable_meta_handle = self.io.open(final_path, .{ .read = true, .write = true }) catch null;
+        @atomicStore(u64, &self.persisted_durable_seq, seq, .release);
+        self.has_durable_meta = true;
+    }
+
     pub fn close(self: *Wal) void {
         if (self.active_handle) |h| {
             self.io.close(h);
             self.active_handle = null;
+        }
+        if (self.durable_meta_handle) |mh| {
+            self.io.close(mh);
+            self.durable_meta_handle = null;
         }
         self.allocator.free(self.dir);
     }
@@ -488,9 +604,11 @@ pub const Wal = struct {
         if (frames.len == 0) return;
 
         var total_bytes: usize = 0;
+        var batch_max_seq: u64 = 0;
         for (frames) |f| {
             if (f.payload.len > self.config.max_frame_bytes) return error.FrameTooLarge;
             total_bytes += frame_header_bytes + f.payload.len;
+            if (f.seq > batch_max_seq) batch_max_seq = f.seq;
         }
 
         if (self.active_offset > wal_header_bytes and self.active_offset + total_bytes > self.config.max_segment_bytes) {
@@ -528,21 +646,49 @@ pub const Wal = struct {
                 self.io.truncate(h, prev_offset) catch {};
                 return err;
             };
+            const new_durable = @max(self.highest_written_seq, batch_max_seq);
+            if (new_durable > @atomicLoad(u64, &self.persisted_durable_seq, .acquire)) {
+                self.persistDurableSeq(new_durable) catch |err| {
+                    self.io.truncate(h, prev_offset) catch {};
+                    self.io.fsync(h) catch {};
+                    return err;
+                };
+            }
         }
         self.active_offset = prev_offset + buf.len;
+        if (batch_max_seq > self.highest_written_seq) self.highest_written_seq = batch_max_seq;
         _ = @atomicRmw(u64, &self.bytes_written, .Add, buf.len, .monotonic);
     }
 
     pub fn syncActive(self: *Wal) WalError!void {
         const h = self.active_handle orelse return;
         try self.io.fsync(h);
+        const cur_durable = @atomicLoad(u64, &self.persisted_durable_seq, .acquire);
+        if (self.highest_written_seq > cur_durable) {
+            try self.persistDurableSeq(self.highest_written_seq);
+        }
     }
 
     /// Recovers and replays WAL frames from segments `>= min_segment_id`.
-    /// Torn or corrupt tail frames are cleanly truncated via `truncate` + `fsync`.
+    /// Torn or corrupt unacknowledged tail frames are cleanly truncated via `truncate` + `fsync`.
+    /// Any corruption affecting frames `<= persisted_durable_seq` (including final frame or length
+    /// field corruption) ALWAYS fails closed with `error.CorruptWal`.
     pub fn recoverAndReplay(
         self: *Wal,
         min_segment_id: u64,
+        ctx: anytype,
+        comptime onFrame: fn (ctx: @TypeOf(ctx), seq: u64, payload: []const u8) anyerror!void,
+    ) anyerror!u64 {
+        return self.recoverAndReplayWithFlushedSeq(min_segment_id, 0, ctx, onFrame);
+    }
+
+    /// Recovers and replays WAL frames from segments `>= min_segment_id`, seeded with `flushed_seq`
+    /// (highest sequence already durable in Manifest/SSTables so pruned pre-flush WAL segments
+    /// never trigger false positives against `persisted_durable_seq`).
+    pub fn recoverAndReplayWithFlushedSeq(
+        self: *Wal,
+        min_segment_id: u64,
+        flushed_seq: u64,
         ctx: anytype,
         comptime onFrame: fn (ctx: @TypeOf(ctx), seq: u64, payload: []const u8) anyerror!void,
     ) anyerror!u64 {
@@ -552,7 +698,9 @@ pub const Wal = struct {
         const segs = try self.listSegments(self.allocator);
         defer freeSegments(self.allocator, segs);
 
+        const durable_watermark = @atomicLoad(u64, &self.persisted_durable_seq, .acquire);
         var max_seq: u64 = 0;
+        var last_valid_seq: u64 = flushed_seq;
 
         for (segs) |seg| {
             if (seg.id < min_segment_id) continue;
@@ -568,7 +716,7 @@ pub const Wal = struct {
 
             const file_size = try self.io.fileSize(h);
             if (file_size < wal_header_bytes) {
-                if (!is_active) {
+                if (!is_active or last_valid_seq < durable_watermark) {
                     return error.CorruptWal;
                 }
                 // Incomplete header on crash before first fsync
@@ -593,12 +741,18 @@ pub const Wal = struct {
 
             while (offset < file_size) {
                 if (file_size - offset < frame_header_bytes) {
+                    if (!is_active or last_valid_seq < durable_watermark) {
+                        return error.CorruptWal;
+                    }
                     truncated = true;
                     break;
                 }
                 var fhdr: [frame_header_bytes]u8 = undefined;
                 const nr = try self.io.preadAll(h, &fhdr, offset);
                 if (nr != frame_header_bytes) {
+                    if (!is_active or last_valid_seq < durable_watermark) {
+                        return error.CorruptWal;
+                    }
                     truncated = true;
                     break;
                 }
@@ -610,6 +764,16 @@ pub const Wal = struct {
                 const seq = std.mem.readInt(u64, fhdr[8..16], .little);
 
                 if (payload_len > self.config.max_frame_bytes or offset + frame_header_bytes + payload_len > file_size) {
+                    // Corrupted `len` field or truncated frame:
+                    // NEVER silently truncate acknowledged frames behind a corrupted `len`!
+                    // When `wal_durable.meta` is present, `durable_watermark` is authoritative;
+                    // for legacy WALs without `wal_durable.meta`, scan forward for synced frames.
+                    if (!is_active or
+                        last_valid_seq < durable_watermark or
+                        (!self.has_durable_meta and self.hasValidFollowingSyncedFrameScanning(h, offset + 1, file_size, last_valid_seq)))
+                    {
+                        return error.CorruptWal;
+                    }
                     truncated = true;
                     break;
                 }
@@ -618,6 +782,9 @@ pub const Wal = struct {
                 defer self.allocator.free(payload);
                 const pr = try self.io.preadAll(h, payload, offset + frame_header_bytes);
                 if (pr != payload_len) {
+                    if (!is_active or last_valid_seq < durable_watermark) {
+                        return error.CorruptWal;
+                    }
                     truncated = true;
                     break;
                 }
@@ -627,18 +794,24 @@ pub const Wal = struct {
                 hasher.update(fhdr[8..16]);
                 hasher.update(payload);
                 if (hasher.final() != expected_crc) {
-                    // Distinguish mid-segment corruption of durable commits from un-fsynced
-                    // power-loss torn/reordered writes at the active tail:
-                    // - Historical rotated segments: any CRC error is fatal CorruptWal.
-                    // - Active segment with bytes following this frame (`frame_end < file_size`):
-                    //   * If this frame OR the immediately following frame was written with `sync=true`,
-                    //     fsync completed for this offset — CRC mismatch is guaranteed mid-file
-                    //     disk corruption and must return CorruptWal rather than truncating commits.
-                    //   * If neither frame was synced, power-loss block reordering may leave torn
-                    //     un-fsynced bytes before another un-fsynced write; truncate cleanly to offset.
+                    // Fail-closed corruption vs clean unacknowledged power-loss tail truncation:
+                    // - Historical rotated segments (`!is_active`): any CRC error is fatal CorruptWal.
+                    // - When `wal_durable.meta` is present (`has_durable_meta == true`):
+                    //   * `durable_watermark` is the exact, authoritative durability boundary persisted
+                    //     AFTER `fsync` completes and BEFORE any ACK is returned.
+                    //   * Any CRC failure while `last_valid_seq < durable_watermark` (including final
+                    //     frame `frame_end == file_size`!) is guaranteed acknowledged corruption -> CorruptWal!
+                    //   * Any CRC failure once `last_valid_seq >= durable_watermark` is strictly an
+                    //     unacknowledged tail (e.g. deferred-sync frames written before `syncWal()` hit
+                    //     power-loss writeback reordering): cleanly truncate and boot!
+                    // - Legacy WALs without `wal_durable.meta` (`has_durable_meta == false`):
+                    //   * Fail closed on any synced frame (`is_synced_frame`, including `frame_end == file_size`)
+                    //     or mid-file corruption preceding a valid synced frame.
                     const frame_end = offset + frame_header_bytes + payload_len;
-                    const has_following_synced_frame = self.hasValidFollowingSyncedFrame(h, frame_end, file_size);
-                    if (!is_active or (frame_end < file_size and (is_synced_frame or has_following_synced_frame))) {
+                    const within_durable_watermark = last_valid_seq < durable_watermark;
+                    const legacy_corruption = !self.has_durable_meta and (is_synced_frame or
+                        (frame_end < file_size and self.hasValidFollowingSyncedFrame(h, frame_end, file_size)));
+                    if (!is_active or within_durable_watermark or legacy_corruption) {
                         return error.CorruptWal;
                     }
                     truncated = true;
@@ -647,6 +820,7 @@ pub const Wal = struct {
 
                 try onFrame(ctx, seq, payload);
                 if (seq > max_seq) max_seq = seq;
+                if (seq > last_valid_seq) last_valid_seq = seq;
                 offset += frame_header_bytes + payload_len;
             }
 
@@ -664,7 +838,63 @@ pub const Wal = struct {
             }
         }
 
+        if (last_valid_seq < durable_watermark) {
+            return error.CorruptWal;
+        }
+        if (last_valid_seq > self.highest_written_seq) {
+            self.highest_written_seq = last_valid_seq;
+        }
+
         return max_seq;
+    }
+
+    /// Scans forward from `start_offset` (up to 256 KiB) when a frame's `len` field is corrupted
+    /// to detect any valid CRC32C-verified `frame_flag_synced` commit hidden behind the bad length.
+    fn hasValidFollowingSyncedFrameScanning(
+        self: *Wal,
+        h: FileHandle,
+        start_offset: u64,
+        file_size: u64,
+        last_valid_seq: u64,
+    ) bool {
+        if (start_offset + frame_header_bytes > file_size) return false;
+        const max_scan_bytes: usize = 256 * 1024;
+        const avail: usize = @intCast(@min(file_size - start_offset, @as(u64, max_scan_bytes)));
+        if (avail < frame_header_bytes) return false;
+
+        const scan_buf = self.allocator.alloc(u8, avail) catch return false;
+        defer self.allocator.free(scan_buf);
+        const nr = self.io.preadAll(h, scan_buf, start_offset) catch return false;
+        if (nr < frame_header_bytes) return false;
+
+        var pos: usize = 0;
+        while (pos + frame_header_bytes <= nr) : (pos += 1) {
+            const nraw = std.mem.readInt(u32, scan_buf[pos..][0..4], .little);
+            if ((nraw & frame_flag_synced) == 0) continue;
+            const n_len: u64 = nraw & ~frame_flag_synced;
+            if (n_len == 0 or n_len > self.config.max_frame_bytes) continue;
+            const abs_off = start_offset + pos;
+            if (abs_off + frame_header_bytes + n_len > file_size) continue;
+            const n_crc = std.mem.readInt(u32, scan_buf[pos + 4 ..][0..4], .little);
+            const n_seq = std.mem.readInt(u64, scan_buf[pos + 8 ..][0..8], .little);
+            if (n_seq <= last_valid_seq) continue;
+
+            var nhasher = Crc32c.init();
+            nhasher.update(scan_buf[pos..][0..4]);
+            nhasher.update(scan_buf[pos + 8 ..][0..8]);
+
+            if (pos + frame_header_bytes + n_len <= nr) {
+                nhasher.update(scan_buf[pos + frame_header_bytes .. pos + frame_header_bytes + @as(usize, @intCast(n_len))]);
+            } else {
+                const npayload = self.allocator.alloc(u8, @intCast(n_len)) catch continue;
+                defer self.allocator.free(npayload);
+                const npr = self.io.preadAll(h, npayload, abs_off + frame_header_bytes) catch continue;
+                if (npr != n_len) continue;
+                nhasher.update(npayload);
+            }
+            if (nhasher.final() == n_crc) return true;
+        }
+        return false;
     }
 
     /// Walks forward from `start_offset` to detect whether any subsequent frame in the segment
@@ -874,4 +1104,183 @@ test "C6: Wal appendFrameWithDurability(durable=true, fsync=false) + syncActive 
             c.* += 1;
         }
     }.onFrame));
+}
+
+test "F2: Final acknowledged WAL frame corruption (frame_end == file_size) fails closed with CorruptWal" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(2021);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    var last_frame_offset: u64 = 0;
+    {
+        var wal = try Wal.open(testing.allocator, sio, "f2_final/wal", .{});
+        defer wal.close();
+
+        const p1 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k1", .value = "v1" }}, &.{});
+        defer testing.allocator.free(p1);
+        const p2 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k2", .value = "v2-final" }}, &.{});
+        defer testing.allocator.free(p2);
+
+        try wal.appendFrame(1, p1, true);
+        last_frame_offset = wal.active_offset;
+        try wal.appendFrame(2, p2, true);
+        try testing.expectEqual(@as(u64, 2), wal.persistedDurableSeq());
+    }
+
+    // Flip 1 byte in the payload of the FINAL acknowledged frame (`frame_end == file_size`)
+    {
+        const h = try sio.open("f2_final/wal/wal_00000001.log", .{ .read = true, .write = true });
+        defer sio.close(h);
+        var b: [1]u8 = undefined;
+        _ = try sio.preadAll(h, &b, last_frame_offset + frame_header_bytes);
+        b[0] ^= 0x01;
+        try sio.pwriteAll(h, &b, last_frame_offset + frame_header_bytes);
+        try sio.fsync(h);
+    }
+
+    // 1. With wal_durable.meta present -> MUST fail closed with CorruptWal!
+    {
+        var wal2 = try Wal.open(testing.allocator, sio, "f2_final/wal", .{});
+        defer wal2.close();
+        try testing.expectEqual(@as(u64, 2), wal2.persistedDurableSeq());
+        var count: usize = 0;
+        try testing.expectError(error.CorruptWal, wal2.recoverAndReplay(1, &count, struct {
+            fn onFrame(c: *usize, _: u64, _: []const u8) !void {
+                c.* += 1;
+            }
+        }.onFrame));
+    }
+
+    // 2. Legacy WAL (without wal_durable.meta) with synced final frame -> STILL fails closed with CorruptWal!
+    try sio.remove("f2_final/wal/wal_durable.meta");
+    {
+        var wal3 = try Wal.open(testing.allocator, sio, "f2_final/wal", .{});
+        defer wal3.close();
+        try testing.expectEqual(@as(u64, 0), wal3.persistedDurableSeq());
+        var count: usize = 0;
+        try testing.expectError(error.CorruptWal, wal3.recoverAndReplay(1, &count, struct {
+            fn onFrame(c: *usize, _: u64, _: []const u8) !void {
+                c.* += 1;
+            }
+        }.onFrame));
+    }
+}
+
+test "F2: Bit-flipped len field in acknowledged WAL frame fails closed with CorruptWal" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(2022);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    var frame2_offset: u64 = 0;
+    {
+        var wal = try Wal.open(testing.allocator, sio, "f2_len/wal", .{});
+        defer wal.close();
+
+        const p1 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k1", .value = "v1" }}, &.{});
+        defer testing.allocator.free(p1);
+        const p2 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k2", .value = "v2" }}, &.{});
+        defer testing.allocator.free(p2);
+        const p3 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k3", .value = "v3" }}, &.{});
+        defer testing.allocator.free(p3);
+
+        try wal.appendFrame(1, p1, true);
+        frame2_offset = wal.active_offset;
+        try wal.appendFrame(2, p2, true);
+        try wal.appendFrame(3, p3, true);
+    }
+
+    // Corrupt frame 2's length field so `offset + frame_header_bytes + payload_len > file_size`
+    {
+        const h = try sio.open("f2_len/wal/wal_00000001.log", .{ .read = true, .write = true });
+        defer sio.close(h);
+        var len_bytes: [4]u8 = undefined;
+        _ = try sio.preadAll(h, &len_bytes, frame2_offset);
+        len_bytes[2] ^= 0x40; // Inflate payload_len past EOF
+        try sio.pwriteAll(h, &len_bytes, frame2_offset);
+        try sio.fsync(h);
+    }
+
+    // 1. With wal_durable.meta present -> MUST return CorruptWal!
+    {
+        var wal2 = try Wal.open(testing.allocator, sio, "f2_len/wal", .{});
+        defer wal2.close();
+        var count: usize = 0;
+        try testing.expectError(error.CorruptWal, wal2.recoverAndReplay(1, &count, struct {
+            fn onFrame(c: *usize, _: u64, _: []const u8) !void {
+                c.* += 1;
+            }
+        }.onFrame));
+    }
+
+    // 2. Legacy WAL (without wal_durable.meta) hiding frame 3 (`sync=true`) -> STILL returns CorruptWal!
+    try sio.remove("f2_len/wal/wal_durable.meta");
+    {
+        var wal3 = try Wal.open(testing.allocator, sio, "f2_len/wal", .{});
+        defer wal3.close();
+        var count: usize = 0;
+        try testing.expectError(error.CorruptWal, wal3.recoverAndReplay(1, &count, struct {
+            fn onFrame(c: *usize, _: u64, _: []const u8) !void {
+                c.* += 1;
+            }
+        }.onFrame));
+    }
+}
+
+test "F2: Unacknowledged deferred-sync frames before syncActive with reordered corruption truncate cleanly" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(2023);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    var frame2_offset: u64 = 0;
+    {
+        var wal = try Wal.open(testing.allocator, sio, "f2_reorder/wal", .{});
+        defer wal.close();
+
+        const p1 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k1", .value = "acked" }}, &.{});
+        defer testing.allocator.free(p1);
+        const p2 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k2", .value = "unacked-2" }}, &.{});
+        defer testing.allocator.free(p2);
+        const p3 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k3", .value = "unacked-3" }}, &.{});
+        defer testing.allocator.free(p3);
+
+        // Seq 1 acknowledged & synced
+        try wal.appendFrame(1, p1, true);
+        try testing.expectEqual(@as(u64, 1), wal.persistedDurableSeq());
+
+        // Seq 2 & 3 written deferred-sync (`durable_flag = false, fsync_now = false`), power lost before syncActive()!
+        frame2_offset = wal.active_offset;
+        try wal.appendFrameWithDurability(2, p2, false, false);
+        try wal.appendFrameWithDurability(3, p3, false, false);
+        try testing.expectEqual(@as(u64, 1), wal.persistedDurableSeq());
+    }
+
+    // Simulate power-loss writeback reordering: frame 3 landed intact while frame 2 is torn/corrupted!
+    {
+        const h = try sio.open("f2_reorder/wal/wal_00000001.log", .{ .read = true, .write = true });
+        defer sio.close(h);
+        var b: [1]u8 = undefined;
+        _ = try sio.preadAll(h, &b, frame2_offset + frame_header_bytes);
+        b[0] ^= 0xFF;
+        try sio.pwriteAll(h, &b, frame2_offset + frame_header_bytes);
+        try sio.fsync(h);
+    }
+
+    // Recovery MUST cleanly truncate unacknowledged frames 2..3 and boot with seq 1 intact!
+    var wal2 = try Wal.open(testing.allocator, sio, "f2_reorder/wal", .{});
+    defer wal2.close();
+    var replayed: std.ArrayList(u64) = .empty;
+    defer replayed.deinit(testing.allocator);
+    const max_seq = try wal2.recoverAndReplay(1, &replayed, struct {
+        fn onFrame(list: *std.ArrayList(u64), seq: u64, _: []const u8) !void {
+            try list.append(std.testing.allocator, seq);
+        }
+    }.onFrame);
+    try testing.expectEqual(@as(u64, 1), max_seq);
+    try testing.expectEqualSlices(u64, &.{1}, replayed.items);
 }

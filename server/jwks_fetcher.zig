@@ -27,6 +27,7 @@ pub const FetchError = error{
     ResponseTooLarge,
     HeadersTooLarge,
     RequestTimedOut,
+    DeadlineUnavailable,
     UnexpectedEof,
     FileReadFailed,
     JwksParseFailed,
@@ -339,55 +340,29 @@ fn fetchHttpJwks(
             }
         }
 
-        const spawned_conn = if (sel.concurrent(.conn, ConnectTask.run, .{ &http_client, uri })) true else |_| false;
-        const spawned_timer = if (spawned_conn)
-            (if (sel.concurrent(.timeout, ConnectTask.sleepTimeout, .{ io, timeout_ms })) true else |_| false)
-        else
-            false;
+        // Fail closed if the deadline timer or timed connect task cannot be scheduled:
+        // NEVER fall back to an untimed synchronous connect/TLS handshake.
+        sel.concurrent(.timeout, ConnectTask.sleepTimeout, .{ io, timeout_ms }) catch {
+            return error.DeadlineUnavailable;
+        };
+        sel.concurrent(.conn, ConnectTask.run, .{ &http_client, uri }) catch {
+            return error.DeadlineUnavailable;
+        };
 
-        if (spawned_conn and spawned_timer) {
-            const first = sel.await() catch return error.RequestTimedOut;
-            switch (first) {
-                .conn => |res| {
-                    break :blk_req res catch |err| {
-                        return switch (err) {
-                            error.OutOfMemory => error.OutOfMemory,
-                            error.TlsInitializationFailed,
-                            error.CertificateBundleLoadFailure,
-                            => error.TlsFailed,
-                            else => error.HttpError,
-                        };
+        const first = sel.await() catch return error.RequestTimedOut;
+        switch (first) {
+            .conn => |res| {
+                break :blk_req res catch |err| {
+                    return switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        error.TlsInitializationFailed,
+                        error.CertificateBundleLoadFailure,
+                        => error.TlsFailed,
+                        else => error.HttpError,
                     };
-                },
-                .timeout => return error.RequestTimedOut,
-            }
-        } else if (spawned_conn) {
-            const first = sel.await() catch return error.RequestTimedOut;
-            break :blk_req first.conn catch |err| {
-                return switch (err) {
-                    error.OutOfMemory => error.OutOfMemory,
-                    error.TlsInitializationFailed,
-                    error.CertificateBundleLoadFailure,
-                    => error.TlsFailed,
-                    else => error.HttpError,
                 };
-            };
-        } else {
-            break :blk_req http_client.request(.GET, uri, .{
-                .keep_alive = false,
-                .redirect_behavior = .not_allowed,
-                .headers = .{
-                    .accept_encoding = .omit,
-                },
-            }) catch |err| {
-                return switch (err) {
-                    error.OutOfMemory => error.OutOfMemory,
-                    error.TlsInitializationFailed,
-                    error.CertificateBundleLoadFailure,
-                    => error.TlsFailed,
-                    else => error.HttpError,
-                };
-            };
+            },
+            .timeout => return error.RequestTimedOut,
         }
     };
     defer {
@@ -405,7 +380,7 @@ fn fetchHttpJwks(
         .stream = conn.stream_reader.stream,
         .timeout_ms = rem_timeout_ms,
     } else null;
-    if (watchdog) |*wd| wd.start();
+    if (watchdog) |*wd| try wd.start();
     defer if (watchdog) |*wd| wd.stop();
 
     req.sendBodiless() catch |err| {
@@ -497,8 +472,8 @@ const SocketDeadlineWatchdog = struct {
     timed_out: std.atomic.Value(bool) = .init(false),
     future: ?std.Io.Future(void) = null,
 
-    fn start(self: *SocketDeadlineWatchdog) void {
-        self.future = self.io.concurrent(run, .{self}) catch null;
+    fn start(self: *SocketDeadlineWatchdog) FetchError!void {
+        self.future = self.io.concurrent(run, .{self}) catch return error.DeadlineUnavailable;
     }
 
     fn stop(self: *SocketDeadlineWatchdog) void {
@@ -703,4 +678,58 @@ test "JwksFetcher fetches JWKS over HTTP loopback with std.http.Client" {
     const loaded = try fetcher.refreshNow(1_735_300_000 * std.time.ns_per_s);
     try testing.expectEqual(@as(usize, 1), loaded);
     try testing.expectEqual(@as(usize, 1), fetcher.keyCount());
+}
+
+test "Wave 5A F9: JwksFetcher enforces HTTPS for non-loopback, times out stalled HTTP, and fails closed when deadline timer is unavailable" {
+    const testing = std.testing;
+
+    // 1. Plaintext http:// to non-loopback hosts must be rejected
+    try testing.expectError(
+        error.InsecureJwksScheme,
+        fetchJwksBytes(testing.allocator, testing.io, "http://auth.example.com/.well-known/jwks.json", 4096, 500),
+    );
+
+    // 2. Stalled loopback server must time out within timeout_ms
+    const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var srv = try addr.listen(testing.io, .{ .reuse_address = true });
+    defer srv.deinit(testing.io);
+    const port = srv.socket.address.getPort();
+
+    var stop_srv = std.atomic.Value(bool).init(false);
+    const StallServer = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        stop: *std.atomic.Value(bool),
+        fn run(ctx: @This()) void {
+            var stream = ctx.srv.accept(ctx.io) catch return;
+            defer stream.close(ctx.io);
+            while (!ctx.stop.load(.acquire)) {
+                ctx.io.sleep(.fromMilliseconds(10), .awake) catch break;
+            }
+        }
+    };
+    const t = try std.Thread.spawn(.{}, StallServer.run, .{StallServer{
+        .srv = &srv,
+        .io = testing.io,
+        .stop = &stop_srv,
+    }});
+    defer {
+        stop_srv.store(true, .release);
+        t.join();
+    }
+
+    const url = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}/jwks.json", .{port});
+    defer testing.allocator.free(url);
+
+    try testing.expectError(
+        error.RequestTimedOut,
+        fetchJwksBytes(testing.allocator, testing.io, url, 4096, 80),
+    );
+
+    // 3. When concurrent timer cannot be scheduled (single-threaded Io), fail closed with DeadlineUnavailable
+    var st_io = std.Io.Threaded.init_single_threaded;
+    try testing.expectError(
+        error.DeadlineUnavailable,
+        fetchJwksBytes(testing.allocator, st_io.io(), url, 4096, 80),
+    );
 }

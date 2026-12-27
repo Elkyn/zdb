@@ -107,6 +107,17 @@ public protocol ZdbTransport: AnyObject, Sendable {
     func executeMutate(_ env: MutationEnvelope) async throws -> MutationReceipt
     func executeTx(_ tx: TxRequest) async throws -> MutationReceipt
     func pullChanges(partitionId: String, afterRevision: UInt64) async throws -> SyncPullResp
+    func pullChanges(partitionId: String, afterRevision: UInt64, afterOrdinal: UInt32?) async throws -> SyncPullResp
+}
+
+public extension ZdbTransport {
+    func pullChanges(
+        partitionId: String,
+        afterRevision: UInt64,
+        afterOrdinal: UInt32?
+    ) async throws -> SyncPullResp {
+        try await pullChanges(partitionId: partitionId, afterRevision: afterRevision)
+    }
 }
 
 /// Direct C-ABI wrapper around `libzdb` (`ffi/include/zdb.h`).
@@ -453,6 +464,46 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
     }
 }
 
+// MARK: - Conflict Resolution Hook
+
+public enum ZdbConflictResolution: Sendable, Equatable {
+    case retryWith(
+        ZdbValue,
+        op: MutationOp? = nil,
+        recordGeneration: UInt64?? = nil,
+        casExpectedRevision: UInt64? = nil,
+        casExpectedGeneration: UInt64? = nil
+    )
+    case discard
+}
+
+public struct ZdbConflictContext: Sendable {
+    public let mutation: PendingMutation
+    public let code: ZdbStatusCode
+    public let message: String
+    public let localValue: ZdbValue
+    public let serverValue: ZdbValue
+    public let serverRecord: RecordEnvelope?
+
+    public init(
+        mutation: PendingMutation,
+        code: ZdbStatusCode,
+        message: String,
+        localValue: ZdbValue,
+        serverValue: ZdbValue,
+        serverRecord: RecordEnvelope? = nil
+    ) {
+        self.mutation = mutation
+        self.code = code
+        self.message = message
+        self.localValue = localValue
+        self.serverValue = serverValue
+        self.serverRecord = serverRecord
+    }
+}
+
+public typealias ZdbConflictResolver = @Sendable (ZdbConflictContext) async throws -> ZdbConflictResolution?
+
 // MARK: - Watchers, Reconnection & Offline-First ZdbClient
 
 public struct ReconnectReport: Sendable, Equatable {
@@ -499,6 +550,8 @@ public final class ZdbClient: @unchecked Sendable {
     private var _isOnline: Bool = true
     private var watchers: [UUID: WatcherEntry] = [:]
     private var tokenRefresher: (@Sendable () async throws -> String?)?
+    private var conflictResolver: ZdbConflictResolver?
+    public let maxSyncPullPages: Int
 
     public init(
         transport: ZdbTransport,
@@ -506,7 +559,9 @@ public final class ZdbClient: @unchecked Sendable {
         isOnline: Bool = true,
         endpoint: String = "",
         database: String = "",
-        expectedIdentity: OfflineIdentityBinding? = nil
+        expectedIdentity: OfflineIdentityBinding? = nil,
+        onConflict: ZdbConflictResolver? = nil,
+        maxSyncPullPages: Int = 1000
     ) throws {
         self.transport = transport
         self.endpoint = OfflineIdentityBinding.normalizeEndpoint(endpoint)
@@ -514,6 +569,8 @@ public final class ZdbClient: @unchecked Sendable {
         self.baseIdentity = expectedIdentity
         self.store = try store ?? OfflineStore(expectedIdentity: expectedIdentity)
         self._isOnline = isOnline
+        self.conflictResolver = onConflict
+        self.maxSyncPullPages = max(1, maxSyncPullPages)
     }
 
     public static func openEmbedded(
@@ -569,6 +626,16 @@ public final class ZdbClient: @unchecked Sendable {
         lock.lock()
         tokenRefresher = refresher
         lock.unlock()
+    }
+
+    public func setConflictResolver(_ resolver: ZdbConflictResolver?) {
+        lock.lock()
+        conflictResolver = resolver
+        lock.unlock()
+    }
+
+    public func pendingConflicts() -> [PendingConflict] {
+        store.pendingConflicts()
     }
 
     public func at(_ path: String) -> ZdbBuilder {
@@ -789,6 +856,9 @@ public final class ZdbClient: @unchecked Sendable {
             do {
                 let receipt = try await transport.executeMutate(mut.toEnvelope())
                 try store.assertSessionCurrent(session, operation: "flushing outbox")
+                if receipt.status != .ok {
+                    throw ZdbError(code: receipt.status, message: "Mutation rejected with status \(receipt.status)")
+                }
                 try store.removeOutboxMutation(
                     clientId: mut.clientId,
                     mutationId: mut.mutationId,
@@ -796,27 +866,44 @@ public final class ZdbClient: @unchecked Sendable {
                 )
                 flushedCount += 1
                 acknowledged.append(receipt)
-                if let resp = try? await transport.executeQuery(QueryRequest(path: mut.path, exactGet: true)) {
-                    if store.isSessionCurrent(session) {
-                        _ = try? store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration: session.authGeneration)
-                        if !resp.items.isEmpty {
-                            try? store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
-                        } else {
-                            try? store.markAbsentFromServer(
-                                path: mut.path,
-                                revision: max(receipt.revision, resp.snapshotRevision),
-                                databaseEpoch: resp.databaseEpoch,
-                                expectedGeneration: session.authGeneration
-                            )
-                        }
-                    }
-                }
+                await refreshLocalCacheAfterAck(path: mut.path, receipt: receipt, session: session)
             } catch let err as ZdbError {
                 try store.assertSessionCurrent(session, operation: "flushing outbox")
-                if Self.isPermanentRejection(err.code) {
-                    try store.removeOutboxMutation(
-                        clientId: mut.clientId,
-                        mutationId: mut.mutationId,
+                if Self.isConflictError(err.code), let resolver = getConflictResolver() {
+                    let resolvedOutcome = try await resolveOutboxConflict(
+                        originalMutation: mut,
+                        initialError: err,
+                        resolver: resolver,
+                        session: session
+                    )
+                    switch resolvedOutcome {
+                    case .resolved(let receipt):
+                        try store.removeOutboxMutation(
+                            clientId: mut.clientId,
+                            mutationId: mut.mutationId,
+                            expectedGeneration: session.authGeneration
+                        )
+                        flushedCount += 1
+                        acknowledged.append(receipt)
+                        await refreshLocalCacheAfterAck(path: mut.path, receipt: receipt, session: session)
+                    case .discarded(let finalErr):
+                        try store.removeOutboxMutation(
+                            clientId: mut.clientId,
+                            mutationId: mut.mutationId,
+                            expectedGeneration: session.authGeneration
+                        )
+                        rejected.append(RejectedMutation(mutation: mut, error: finalErr))
+                    case .unresolved(let finalErr):
+                        try store.recordConflict(
+                            PendingConflict(mutation: mut, statusCode: finalErr.code, message: finalErr.message),
+                            expectedGeneration: session.authGeneration
+                        )
+                        rejected.append(RejectedMutation(mutation: mut, error: finalErr))
+                    }
+                } else if Self.isPermanentRejection(err.code) {
+                    // Durably retain rejected/conflicted entry in pendingConflicts() instead of silently deleting it
+                    try store.recordConflict(
+                        PendingConflict(mutation: mut, statusCode: err.code, message: err.message),
                         expectedGeneration: session.authGeneration
                     )
                     rejected.append(RejectedMutation(mutation: mut, error: err))
@@ -826,6 +913,174 @@ public final class ZdbClient: @unchecked Sendable {
             }
         }
         return (flushedCount, acknowledged, rejected, touchedPartitions)
+    }
+
+    private enum OutboxConflictOutcome {
+        case resolved(MutationReceipt)
+        case discarded(ZdbError)
+        case unresolved(ZdbError)
+    }
+
+    private func refreshLocalCacheAfterAck(
+        path: String,
+        receipt: MutationReceipt,
+        session: OfflineSessionToken
+    ) async {
+        if let resp = try? await transport.executeQuery(QueryRequest(path: path, exactGet: true)) {
+            if store.isSessionCurrent(session) {
+                _ = try? store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration: session.authGeneration)
+                if !resp.items.isEmpty {
+                    try? store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
+                } else {
+                    try? store.markAbsentFromServer(
+                        path: path,
+                        revision: max(receipt.revision, resp.snapshotRevision),
+                        databaseEpoch: resp.databaseEpoch,
+                        expectedGeneration: session.authGeneration
+                    )
+                }
+            }
+        }
+    }
+
+    private func resolveOutboxConflict(
+        originalMutation: PendingMutation,
+        initialError: ZdbError,
+        resolver: ZdbConflictResolver,
+        session: OfflineSessionToken
+    ) async throws -> OutboxConflictOutcome {
+        let boundaryPath = store.boundaries.resolve(originalMutation.path)?.boundaryPath ?? originalMutation.path
+        let maxConflictRetries = 3
+        var curMut = originalMutation
+        var curErr = initialError
+
+        for _ in 0..<maxConflictRetries {
+            try store.assertSessionCurrent(session, operation: "resolving conflict")
+
+            var serverRecord: RecordEnvelope? = nil
+            var serverValue: ZdbValue = .absent
+            if let resp = try? await transport.executeQuery(QueryRequest(path: boundaryPath, exactGet: true)) {
+                try store.assertSessionCurrent(session, operation: "resolving conflict")
+                _ = try? store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration: session.authGeneration)
+                if !resp.items.isEmpty {
+                    try? store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
+                    if let first = resp.items.first, !first.deleted {
+                        serverRecord = first
+                        serverValue = first.payload
+                    }
+                } else {
+                    try? store.markAbsentFromServer(
+                        path: boundaryPath,
+                        revision: resp.snapshotRevision,
+                        databaseEpoch: resp.databaseEpoch,
+                        expectedGeneration: session.authGeneration
+                    )
+                }
+            } else if let cached = store.cachedRecord(at: boundaryPath) {
+                serverRecord = cached
+                serverValue = cached.payload
+            }
+
+            let localOverlay = store.readWithOverlay(at: boundaryPath)
+            let localValue = localOverlay.data.isAbsent ? curMut.payload : localOverlay.data
+
+            let ctx = ZdbConflictContext(
+                mutation: curMut,
+                code: curErr.code,
+                message: curErr.message,
+                localValue: localValue,
+                serverValue: serverValue,
+                serverRecord: serverRecord
+            )
+            let decision = try await resolver(ctx)
+            try store.assertSessionCurrent(session, operation: "resolving conflict")
+
+            guard let resolution = decision else {
+                return .unresolved(curErr)
+            }
+            switch resolution {
+            case .discard:
+                return .discarded(curErr)
+            case .retryWith(let newValue, let opOpt, let genOpt, let casRevOpt, let casGenOpt):
+                let nextOp = opOpt ?? curMut.op
+                let nextMutationId = transport.nextMutationId()
+                let nextGen: UInt64?
+                if let explicitGen = genOpt {
+                    nextGen = explicitGen
+                } else if curMut.recordGeneration != nil {
+                    nextGen = serverRecord?.generation
+                } else {
+                    nextGen = nil
+                }
+                let nextCasRev = casRevOpt ?? (nextOp == .compareAndSet ? (serverRecord?.revision ?? curMut.casExpectedRevision) : curMut.casExpectedRevision)
+                let nextCasGen = casGenOpt ?? (nextOp == .compareAndSet ? (serverRecord?.generation ?? curMut.casExpectedGeneration) : curMut.casExpectedGeneration)
+
+                let retryEnv = MutationEnvelope(
+                    clientId: curMut.clientId,
+                    mutationId: nextMutationId,
+                    baseRevision: serverRecord?.revision ?? curMut.baseRevision,
+                    recordGeneration: nextGen,
+                    op: nextOp,
+                    path: curMut.path,
+                    payload: newValue,
+                    casExpectedRevision: nextCasRev,
+                    casExpectedGeneration: nextCasGen
+                )
+
+                do {
+                    let receipt = try await transport.executeMutate(retryEnv)
+                    try store.assertSessionCurrent(session, operation: "resolving conflict")
+                    if receipt.status == .ok {
+                        return .resolved(receipt)
+                    }
+                    let nextErr = ZdbError(code: receipt.status, message: "Conflict retry rejected with status \(receipt.status)")
+                    if Self.isConflictError(receipt.status) {
+                        curMut = PendingMutation(
+                            clientId: curMut.clientId,
+                            mutationId: nextMutationId,
+                            baseRevision: retryEnv.baseRevision,
+                            recordGeneration: nextGen,
+                            op: nextOp,
+                            path: curMut.path,
+                            payload: newValue,
+                            casExpectedRevision: nextCasRev,
+                            casExpectedGeneration: nextCasGen
+                        )
+                        curErr = nextErr
+                        continue
+                    }
+                    return .unresolved(nextErr)
+                } catch let retryErr as ZdbError {
+                    try store.assertSessionCurrent(session, operation: "resolving conflict")
+                    if Self.isConflictError(retryErr.code) {
+                        curMut = PendingMutation(
+                            clientId: curMut.clientId,
+                            mutationId: nextMutationId,
+                            baseRevision: retryEnv.baseRevision,
+                            recordGeneration: nextGen,
+                            op: nextOp,
+                            path: curMut.path,
+                            payload: newValue,
+                            casExpectedRevision: nextCasRev,
+                            casExpectedGeneration: nextCasGen
+                        )
+                        curErr = retryErr
+                        continue
+                    }
+                    if Self.isPermanentRejection(retryErr.code) {
+                        return .unresolved(retryErr)
+                    }
+                    throw retryErr
+                }
+            }
+        }
+        return .unresolved(curErr)
+    }
+
+    private func getConflictResolver() -> ZdbConflictResolver? {
+        lock.lock()
+        defer { lock.unlock() }
+        return conflictResolver
     }
 
     private func registerWatcher(_ entry: WatcherEntry) {
@@ -969,21 +1224,46 @@ public final class ZdbClient: @unchecked Sendable {
         for p in meta.partitionRevisions.keys {
             targetPartitions.insert(p)
         }
+        for p in meta.partitionCheckpoints.keys {
+            targetPartitions.insert(p)
+        }
         for p in flushRes.touchedPartitions {
             targetPartitions.insert(p)
         }
 
         for pid in targetPartitions.sorted() {
             try store.assertSessionCurrent(session, operation: "reconnecting")
-            let afterRev = meta.partitionRevisions[pid] ?? 0
+            var curCp = store.partitionCheckpoint(for: pid)
+            var pages = 0
             do {
-                let pull = try await transport.pullChanges(partitionId: pid, afterRevision: afterRev)
-                try store.assertSessionCurrent(session, operation: "reconnecting")
-                if try store.checkAndResetOnEpochChange(pull.databaseEpoch, expectedGeneration: session.authGeneration) {
-                    epochReset = true
+                while pages < maxSyncPullPages {
+                    pages += 1
+                    try store.assertSessionCurrent(session, operation: "reconnecting")
+                    let pull = try await transport.pullChanges(
+                        partitionId: pid,
+                        afterRevision: curCp.revision,
+                        afterOrdinal: curCp.ordinal
+                    )
+                    try store.assertSessionCurrent(session, operation: "reconnecting")
+                    let didEpochReset = try store.checkAndResetOnEpochChange(
+                        pull.databaseEpoch,
+                        expectedGeneration: session.authGeneration
+                    )
+                    if didEpochReset {
+                        epochReset = true
+                    }
+                    try store.applySyncPull(pull, partitionId: pid, expectedGeneration: session.authGeneration)
+                    pulledEvents += pull.events.count
+                    if !pull.hasMore {
+                        break
+                    }
+                    let nextCp = store.partitionCheckpoint(for: pid)
+                    // No-progress guard against a misbehaving server returning hasMore=true without advancing
+                    if !didEpochReset && nextCp == curCp {
+                        break
+                    }
+                    curCp = nextCp
                 }
-                try store.applySyncPull(pull, partitionId: pid, expectedGeneration: session.authGeneration)
-                pulledEvents += pull.events.count
             } catch let err as ZdbError where err.code == .cursorExpired || err.code == .forceResync {
                 try store.assertSessionCurrent(session, operation: "reconnecting")
                 let clearedPaths = try store.resetPartitionCache(pid, expectedGeneration: session.authGeneration)
@@ -1073,6 +1353,15 @@ public final class ZdbClient: @unchecked Sendable {
                 databaseEpoch: latestEpoch,
                 expectedGeneration: session.authGeneration
             )
+        }
+    }
+
+    private static func isConflictError(_ code: ZdbStatusCode) -> Bool {
+        switch code {
+        case .receiptExpired, .casConflict, .generationMismatch, .txConflict:
+            return true
+        default:
+            return false
         }
     }
 

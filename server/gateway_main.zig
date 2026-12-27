@@ -901,6 +901,9 @@ pub const GatewayServer = struct {
             }
             if (std.mem.find(u8, raw_buf.items, "\r\n\r\n")) |idx| {
                 header_end = idx + 4;
+            } else if (hasInvalidLineEndingInHeader(raw_buf.items)) {
+                writeHttpResp(stream, self.io, 400, "text/plain", "Bad Request") catch {};
+                return;
             }
         }
 
@@ -2091,12 +2094,58 @@ const ParsedHttpHead = struct {
     bearer_token: ?[]const u8,
 };
 
-fn parseHttpHead(head: []const u8) !ParsedHttpHead {
-    var lines = std.mem.splitSequence(u8, head, "\r\n");
+fn isValidHttpHeaderName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| {
+        const ok = (c >= 'a' and c <= 'z') or
+            (c >= 'A' and c <= 'Z') or
+            (c >= '0' and c <= '9') or
+            c == '!' or c == '#' or c == '$' or c == '%' or c == '&' or
+            c == '\'' or c == '*' or c == '+' or c == '-' or c == '.' or
+            c == '^' or c == '_' or c == '`' or c == '|' or c == '~';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn isValidHttpHeaderValue(val: []const u8) bool {
+    for (val) |c| {
+        if (c == 0 or c == '\r' or c == '\n' or c == 0x7f) return false;
+        if (c < 0x20 and c != '\t') return false;
+    }
+    return true;
+}
+
+fn hasInvalidLineEndingInHeader(buf: []const u8) bool {
+    for (buf, 0..) |c, i| {
+        if (c == '\n') {
+            if (i == 0 or buf[i - 1] != '\r') return true;
+        } else if (c == '\r') {
+            if (i + 1 < buf.len and buf[i + 1] != '\n') return true;
+        }
+    }
+    return false;
+}
+
+pub fn parseHttpHead(head: []const u8) !ParsedHttpHead {
+    if (head.len < 4 or !std.mem.endsWith(u8, head, "\r\n\r\n")) return error.InvalidHttp;
+    if (hasInvalidLineEndingInHeader(head)) return error.InvalidHttp;
+
+    var lines = std.mem.splitSequence(u8, head[0 .. head.len - 4], "\r\n");
     const req_line = lines.next() orelse return error.InvalidHttp;
+    if (req_line.len == 0) return error.InvalidHttp;
     var parts = std.mem.splitScalar(u8, req_line, ' ');
     const method = parts.next() orelse return error.InvalidHttp;
     const target = parts.next() orelse return error.InvalidHttp;
+    const version = parts.next() orelse return error.InvalidHttp;
+    if (parts.next() != null) return error.InvalidHttp;
+    if (!isValidHttpHeaderName(method) or target.len == 0) return error.InvalidHttp;
+    for (target) |c| {
+        if (c <= 0x20 or c >= 0x7f) return error.InvalidHttp;
+    }
+    const is_http11 = std.mem.eql(u8, version, "HTTP/1.1");
+    const is_http10 = std.mem.eql(u8, version, "HTTP/1.0");
+    if (!is_http11 and !is_http10) return error.InvalidHttp;
 
     var path_no_query = target;
     var query_str: []const u8 = "";
@@ -2106,18 +2155,39 @@ fn parseHttpHead(head: []const u8) !ParsedHttpHead {
     }
 
     var content_length: usize = 0;
+    var seen_content_length = false;
+    var seen_host = false;
     var has_upgrade_ws = false;
     var sec_key: ?[]const u8 = null;
     var accept: ?[]const u8 = null;
     var bearer_token: ?[]const u8 = null;
 
     while (lines.next()) |line| {
-        if (line.len == 0) break;
-        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+        if (line.len == 0) return error.InvalidHttp;
+        // RFC 9112 §5.2: Reject obsolete line folding (obs-fold)
+        if (line[0] == ' ' or line[0] == '\t') return error.InvalidHttp;
+        const colon = std.mem.findScalar(u8, line, ':') orelse return error.InvalidHttp;
+        // RFC 9112 §5.1: No whitespace allowed between field-name and colon
+        const name = line[0..colon];
+        if (!isValidHttpHeaderName(name)) return error.InvalidHttp;
+        const raw_val = line[colon + 1 ..];
+        if (!isValidHttpHeaderValue(raw_val)) return error.InvalidHttp;
+        const val = std.mem.trim(u8, raw_val, " \t");
+
+        if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            // Strictly reject Transfer-Encoding to eliminate CL.TE / TE.CL / TE.TE request smuggling.
+            return error.InvalidHttp;
+        } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            if (seen_content_length) return error.InvalidHttp;
+            seen_content_length = true;
+            if (val.len == 0) return error.InvalidHttp;
+            for (val) |c| {
+                if (c < '0' or c > '9') return error.InvalidHttp;
+            }
             content_length = std.fmt.parseInt(usize, val, 10) catch return error.InvalidHttp;
+        } else if (std.ascii.eqlIgnoreCase(name, "host")) {
+            if (seen_host) return error.InvalidHttp;
+            seen_host = true;
         } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
             if (std.ascii.eqlIgnoreCase(val, "websocket")) has_upgrade_ws = true;
         } else if (std.ascii.eqlIgnoreCase(name, "sec-websocket-key")) {
@@ -2194,4 +2264,93 @@ test "Wave 4B D7: extractQueryRespCounts reports truthful returned count without
     const counts = extractQueryRespCounts(frame);
     try testing.expectEqual(@as(u64, 0), counts.scanned);
     try testing.expectEqual(@as(u64, 7), counts.returned);
+}
+
+test "Wave 5A F9: Gateway parseHttpHead strictly rejects Transfer-Encoding, duplicate Content-Length, obs-fold, bare LF/CR, and malformed headers" {
+    const testing = std.testing;
+
+    // Valid HTTP/1.1 request with Content-Length and Bearer token
+    const ok_req = try parseHttpHead(
+        "POST /v1/rpc?foo=bar HTTP/1.1\r\n" ++
+            "Host: localhost:7654\r\n" ++
+            "Content-Length: 42\r\n" ++
+            "Authorization: Bearer tok123\r\n\r\n",
+    );
+    try testing.expectEqualStrings("POST", ok_req.method);
+    try testing.expectEqualStrings("/v1/rpc", ok_req.path_no_query);
+    try testing.expectEqualStrings("foo=bar", ok_req.query);
+    try testing.expectEqual(@as(usize, 42), ok_req.content_length);
+    try testing.expectEqualStrings("tok123", ok_req.bearer_token.?);
+
+    // Reject Transfer-Encoding (CL.TE / TE.CL / TE.TE smuggling)
+    try testing.expectError(
+        error.InvalidHttp,
+        parseHttpHead("POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"),
+    );
+    try testing.expectError(
+        error.InvalidHttp,
+        parseHttpHead("POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\ntransfer-encoding: chunked\r\n\r\n"),
+    );
+
+    // Reject duplicate Content-Length (both conflicting and identical)
+    try testing.expectError(
+        error.InvalidHttp,
+        parseHttpHead("POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n"),
+    );
+    try testing.expectError(
+        error.InvalidHttp,
+        parseHttpHead("POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n"),
+    );
+
+    // Reject obs-fold (lines starting with SP or HTAB)
+    try testing.expectError(
+        error.InvalidHttp,
+        parseHttpHead("GET /healthz HTTP/1.1\r\nHost: localhost\r\n folded-continuation\r\n\r\n"),
+    );
+    try testing.expectError(
+        error.InvalidHttp,
+        parseHttpHead("GET /healthz HTTP/1.1\r\nHost: localhost\r\n\tfolded-tab\r\n\r\n"),
+    );
+
+    // Reject bare LF and bare CR
+    try testing.expectError(
+        error.InvalidHttp,
+        parseHttpHead("GET /healthz HTTP/1.1\nHost: localhost\r\n\r\n"),
+    );
+    try testing.expectError(
+        error.InvalidHttp,
+        parseHttpHead("GET /healthz HTTP/1.1\r\nHost: localhost\rX-Bad: 1\r\n\r\n"),
+    );
+    try testing.expect(hasInvalidLineEndingInHeader("GET /healthz HTTP/1.1\nHost: localhost"));
+    try testing.expect(hasInvalidLineEndingInHeader("GET /healthz HTTP/1.1\rHost: localhost"));
+
+    // Reject whitespace before ':', empty header name, missing ':', non-numeric/negative Content-Length
+    try testing.expectError(
+        error.InvalidHttp,
+        parseHttpHead("POST /v1/rpc HTTP/1.1\r\nContent-Length : 5\r\n\r\n"),
+    );
+    try testing.expectError(
+        error.InvalidHttp,
+        parseHttpHead("GET /healthz HTTP/1.1\r\n: empty-name\r\n\r\n"),
+    );
+    try testing.expectError(
+        error.InvalidHttp,
+        parseHttpHead("GET /healthz HTTP/1.1\r\nMalformedNoColon\r\n\r\n"),
+    );
+    try testing.expectError(
+        error.InvalidHttp,
+        parseHttpHead("POST /v1/rpc HTTP/1.1\r\nContent-Length: -5\r\n\r\n"),
+    );
+    try testing.expectError(
+        error.InvalidHttp,
+        parseHttpHead("POST /v1/rpc HTTP/1.1\r\nContent-Length: +5\r\n\r\n"),
+    );
+    try testing.expectError(
+        error.InvalidHttp,
+        parseHttpHead("POST /v1/rpc HTTP/1.1\r\nContent-Length: 12abc\r\n\r\n"),
+    );
+    try testing.expectError(
+        error.InvalidHttp,
+        parseHttpHead("GET /healthz HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"),
+    );
 }

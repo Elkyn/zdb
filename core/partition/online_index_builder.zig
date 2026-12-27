@@ -407,6 +407,10 @@ pub const OnlineIndexBuilder = struct {
                 var last_path_seen: ?[]u8 = null;
                 defer if (last_path_seen) |p| self.allocator.free(p);
                 var reached_eof = true;
+                const ft_opt = if (def.kind == .fulltext)
+                    try self.pe.syncBuiltInFulltextIndex()
+                else
+                    null;
 
                 {
                     var it = try self.pe.lsm.iterator(seek_start, bounds.end, snap_seq);
@@ -432,6 +436,17 @@ pub const OnlineIndexBuilder = struct {
                         const rec = try storage_codec.decodeRecordValue(self.allocator, parsed.partition_id, parsed.path, kv.value);
                         defer rec.deinit(self.allocator);
                         if (rec.deleted) {
+                            if (last_path_seen) |prev| self.allocator.free(prev);
+                            last_path_seen = try self.allocator.dupe(u8, parsed.path.bytes);
+                            processed += 1;
+                            continue;
+                        }
+
+                        if (def.kind == .fulltext) {
+                            if (ft_opt) |ft| {
+                                try ft.indexDocumentDirect(partition_id, rec.path, rec.payload, rec.revision);
+                                entries_written += 1;
+                            }
                             if (last_path_seen) |prev| self.allocator.free(prev);
                             last_path_seen = try self.allocator.dupe(u8, parsed.path.bytes);
                             processed += 1;
@@ -472,6 +487,9 @@ pub const OnlineIndexBuilder = struct {
                 job.total_indexed_entries += entries_written;
 
                 if (reached_eof) {
+                    if (ft_opt) |ft| {
+                        try ft.advanceProcessedRevision(partition_id, job.snapshot_rev);
+                    }
                     job.phase = .replaying;
                     if (job.snapshot) |snap| {
                         self.pe.releaseSnapshot(snap);
@@ -549,6 +567,10 @@ pub const OnlineIndexBuilder = struct {
                 var replayed_count: usize = 0;
                 var completed_rev: u64 = job.replay_rev;
                 var stopped_early_for_budget = false;
+                const ft_opt = if (def.kind == .fulltext)
+                    try self.pe.syncBuiltInFulltextIndex()
+                else
+                    null;
 
                 var ev_idx: usize = 0;
                 while (ev_idx < events.len) : (ev_idx += 1) {
@@ -568,6 +590,19 @@ pub const OnlineIndexBuilder = struct {
                     }
                     const old_doc: ?Value = if (ev.before_indexed_fields == .object) ev.before_indexed_fields else null;
                     const new_doc: ?Value = if (ev.after_or_delta == .object) ev.after_or_delta else null;
+
+                    if (def.kind == .fulltext) {
+                        if (ft_opt) |ft| {
+                            const live_doc: ?Value = if (ev.op != .delete) new_doc else null;
+                            try ft.indexDocumentDirect(partition_id, ev.record_path, live_doc, ev.revision);
+                            replay_entries_written += 1;
+                        }
+                        replayed_count += 1;
+                        if (ev_idx + 1 >= events.len or events[ev_idx + 1].revision != ev.revision) {
+                            completed_rev = ev.revision;
+                        }
+                        continue;
+                    }
 
                     const old_keys = try IndexManager.buildRecordIndexKeys(self.allocator, partition_id, ev.record_path, old_doc, def);
                     defer freeKeys(self.allocator, old_keys);
@@ -616,6 +651,9 @@ pub const OnlineIndexBuilder = struct {
                 job.replay_rev = if (stopped_early_for_budget) completed_rev else target_rev;
                 job.total_replayed += replayed_count;
                 job.total_indexed_entries += replay_entries_written;
+                if (ft_opt) |ft| {
+                    try ft.advanceProcessedRevision(partition_id, job.replay_rev);
+                }
 
                 const latest_live = try self.pe.currentRevision(partition_id, null);
                 if (job.replay_rev >= latest_live) {
@@ -654,7 +692,11 @@ pub const OnlineIndexBuilder = struct {
                 }
 
                 var val_errors: usize = 0;
-                if (self.config.validate_on_complete) {
+                if (def.kind == .fulltext) {
+                    if (try self.pe.syncBuiltInFulltextIndex()) |ft| {
+                        _ = try ft.catchUp(partition_id, batch_limit);
+                    }
+                } else if (self.config.validate_on_complete) {
                     val_errors = try self.validateAndRepairIndex(partition_id, def);
                 }
 
@@ -1346,4 +1388,87 @@ test "Wave 4A D5: OnlineIndexBuilder enforces max_batch_bytes in backfill and re
     try testing.expect(replay_steps >= 2);
     try testing.expectEqual(BuildPhase.ready, builder.activeJobPhase("acme", 201).?);
     try testing.expectEqual(IndexState.ready, pe.index_mgr.getIndex(201).?.state);
+}
+
+test "Wave 5 F3: OnlineIndexBuilder builds .fulltext index cleanly through backfill, replay, and READY" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    var rng = io_mod.Rng.init(305);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "ob_ft_test", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    // Seed 5 documents BEFORE fulltext index exists
+    for (0..5) |i| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "seed-ft-{d}", .{i});
+        const title: []const u8 = if (i == 2) "Online Fulltext Quantum Search" else "Ordinary Note";
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "title", .value = .{ .string = title } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try pe.mutate(.{ .client_id = "c1", .mutation_id = mstr, .op = .set, .path = try Path.parse(pstr), .payload = doc }, null)).deinit(testing.allocator);
+    }
+
+    var builder = OnlineIndexBuilder.init(testing.allocator, &pe, .{
+        .max_records_per_step = 2,
+        .validate_on_complete = true,
+    });
+    defer builder.deinit();
+
+    try builder.startBuild("acme", .{
+        .id = 301,
+        .name = "posts_ft_online",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .fulltext,
+        .fields = &.{.{ .name = "title" }},
+        .state = .building,
+    });
+
+    // Step 1 backfills first 2 docs (still .building)
+    const s1 = try builder.step("acme", 301);
+    try testing.expectEqual(BuildPhase.backfilling, s1.phase);
+
+    // Write a concurrent matching document mid-build so replay phase captures it too
+    const live_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "title", .value = .{ .string = "Concurrent Quantum Update" } },
+    });
+    defer live_doc.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "live-ft-1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p9"),
+        .payload = live_doc,
+    }, null)).deinit(testing.allocator);
+
+    const done_out = try builder.runToCompletion("acme", 301);
+    try testing.expect(done_out.done);
+    try testing.expectEqual(BuildPhase.ready, done_out.phase);
+    try testing.expectEqual(IndexState.ready, pe.index_mgr.getIndex(301).?.state);
+    try testing.expect(try pe.isIndexOnlineBuildComplete(pe.index_mgr.getIndex(301).?, "acme"));
+
+    const ft = pe.activeFulltextIndex().?;
+    const hits = try ft.search("acme", "quantum", testing.allocator);
+    defer @import("fulltext.zig").FulltextIndex.freeSearchResults(testing.allocator, hits);
+    try testing.expectEqual(@as(usize, 2), hits.len);
+    try testing.expectEqualStrings("/orgs/acme/posts/p2", hits[0].bytes);
+    try testing.expectEqualStrings("/orgs/acme/posts/p9", hits[1].bytes);
 }

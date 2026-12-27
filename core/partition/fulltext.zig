@@ -2,9 +2,12 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const model = @import("../model/mod.zig");
 const codec = @import("../codec/mod.zig");
+const storage = @import("../storage/mod.zig");
 const index_mod = @import("index_manager.zig");
 const journal_mod = @import("change_journal.zig");
 const pe_mod = @import("partition_engine.zig");
+
+const SyncRwLock = storage.block_cache.SyncRwLock;
 
 const Path = model.Path;
 const Value = model.Value;
@@ -130,6 +133,7 @@ const FtWatch = struct {
 pub const FulltextIndex = struct {
     allocator: Allocator,
     pe: *PartitionEngine,
+    rwlock: SyncRwLock = .init,
     defs: std.ArrayList(OwnedFtDef) = .empty,
     partitions: std.StringHashMapUnmanaged(*PartitionInverted) = .empty,
     hooks: std.ArrayList(InvalidationHook) = .empty,
@@ -162,7 +166,33 @@ pub const FulltextIndex = struct {
         self.watches.deinit(self.allocator);
     }
 
+    pub fn hasDefId(self: *const FulltextIndex, index_id: u32) bool {
+        @constCast(&self.rwlock).lockShared();
+        defer @constCast(&self.rwlock).unlockShared();
+        for (self.defs.items) |existing| {
+            if (existing.id == index_id) return true;
+        }
+        return false;
+    }
+
+    /// Returns true if any registered def in `self.defs` is no longer active in `index_mgr`.
+    pub fn hasRemovedDef(self: *const FulltextIndex, index_mgr: *const index_mod.IndexManager) bool {
+        @constCast(&self.rwlock).lockShared();
+        defer @constCast(&self.rwlock).unlockShared();
+        for (self.defs.items) |d| {
+            const live = index_mgr.getIndex(d.id) orelse return true;
+            if (live.kind != .fulltext or live.state == .dropping) return true;
+        }
+        return false;
+    }
+
     pub fn registerIndex(self: *FulltextIndex, def: IndexDef) !void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+        try self.registerIndexLocked(def);
+    }
+
+    fn registerIndexLocked(self: *FulltextIndex, def: IndexDef) !void {
         if (def.kind != .fulltext) return error.InvalidIndexKind;
         for (self.defs.items) |existing| {
             if (existing.id == def.id) return;
@@ -171,18 +201,28 @@ pub const FulltextIndex = struct {
     }
 
     pub fn syncFromIndexManager(self: *FulltextIndex) !void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+        try self.syncFromIndexManagerLocked();
+    }
+
+    fn syncFromIndexManagerLocked(self: *FulltextIndex) !void {
         for (self.pe.index_mgr.indexes.items) |*idx| {
             if (idx.kind == .fulltext and idx.state != .dropping) {
-                try self.registerIndex(idx.asView());
+                try self.registerIndexLocked(idx.asView());
             }
         }
     }
 
     pub fn addInvalidationHook(self: *FulltextIndex, hook: InvalidationHook) Allocator.Error!void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         try self.hooks.append(self.allocator, hook);
     }
 
     pub fn removeInvalidationHook(self: *FulltextIndex, ptr: *anyopaque) void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         for (self.hooks.items, 0..) |h, i| {
             if (h.ptr == ptr) {
                 _ = self.hooks.orderedRemove(i);
@@ -192,6 +232,8 @@ pub const FulltextIndex = struct {
     }
 
     pub fn registerWatch(self: *FulltextIndex, sub_id: u64, partition_id: []const u8, query_text: []const u8) !void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         const toks = try tokenizeAlloc(self.allocator, query_text);
         errdefer freeTokenSlice(self.allocator, toks);
         const pid_dup = try self.allocator.dupe(u8, partition_id);
@@ -208,23 +250,62 @@ pub const FulltextIndex = struct {
     }
 
     pub fn unregisterWatch(self: *FulltextIndex, sub_id: u64) bool {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         const kv = self.watches.fetchRemove(sub_id) orelse return false;
         kv.value.deinit(self.allocator);
         return true;
     }
 
     pub fn processedRevision(self: *const FulltextIndex, partition_id: []const u8) u64 {
+        @constCast(&self.rwlock).lockShared();
+        defer @constCast(&self.rwlock).unlockShared();
+        return self.processedRevisionLocked(partition_id);
+    }
+
+    fn processedRevisionLocked(self: *const FulltextIndex, partition_id: []const u8) u64 {
         const part = self.partitions.get(partition_id) orelse return 0;
         return part.processed_rev;
     }
 
     /// Computes and updates `self.lag_revisions` for `partition_id`.
     pub fn lagRevisions(self: *FulltextIndex, partition_id: []const u8) anyerror!u64 {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         const live_rev = try self.pe.currentRevision(partition_id, null);
-        const proc_rev = self.processedRevision(partition_id);
+        const proc_rev = self.processedRevisionLocked(partition_id);
         const lag = live_rev -| proc_rev;
         self.lag_revisions = lag;
         return lag;
+    }
+
+    /// Directly indexes or removes a single document in `partition_id` under exclusive lock
+    /// (used by `OnlineIndexBuilder` during throttled `.fulltext` backfill/replay).
+    pub fn indexDocumentDirect(
+        self: *FulltextIndex,
+        partition_id: []const u8,
+        record_path: Path,
+        doc_opt: ?Value,
+        revision: u64,
+    ) Allocator.Error!void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+        const part = try self.getOrCreatePartition(partition_id);
+        _ = try self.applyDocumentUpdate(partition_id, part, record_path, doc_opt, revision);
+    }
+
+    /// Advances `processed_rev` for `partition_id` monotonically under exclusive lock.
+    pub fn advanceProcessedRevision(
+        self: *FulltextIndex,
+        partition_id: []const u8,
+        rev: u64,
+    ) Allocator.Error!void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+        const part = try self.getOrCreatePartition(partition_id);
+        if (rev > part.processed_rev) {
+            part.processed_rev = rev;
+        }
     }
 
     /// Consumes up to `max_events` revisions from `ChangeJournal` for `partition_id`,
@@ -234,7 +315,9 @@ pub const FulltextIndex = struct {
         partition_id: []const u8,
         max_events: usize,
     ) anyerror!JournalStepOutcome {
-        try self.syncFromIndexManager();
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+        try self.syncFromIndexManagerLocked();
 
         const part = try self.getOrCreatePartition(partition_id);
         const live_rev = try self.pe.currentRevision(partition_id, null);
@@ -336,6 +419,9 @@ pub const FulltextIndex = struct {
         mode: MatchMode,
         allocator: Allocator,
     ) Allocator.Error![]Path {
+        @constCast(&self.rwlock).lockShared();
+        defer @constCast(&self.rwlock).unlockShared();
+
         const part = self.partitions.get(partition_id) orelse return try allocator.alloc(Path, 0);
         const q_tokens = try tokenizeAlloc(allocator, query_text);
         defer freeTokenSlice(allocator, q_tokens);
@@ -423,12 +509,12 @@ pub const FulltextIndex = struct {
 
         var start: std.ArrayList(u8) = .empty;
         defer start.deinit(self.allocator);
-        try start.append(self.allocator, @intFromEnum(storage_codec.KeyFamily.record));
+        try start.append(self.allocator, @backingInt(storage_codec.KeyFamily.record));
         try storage_codec.encodeBytes(&start, self.allocator, partition_id);
 
         var end: std.ArrayList(u8) = .empty;
         defer end.deinit(self.allocator);
-        try end.append(self.allocator, @intFromEnum(storage_codec.KeyFamily.record));
+        try end.append(self.allocator, @backingInt(storage_codec.KeyFamily.record));
         try storage_codec.encodeBytesNoTerm(&end, self.allocator, partition_id);
         try end.appendSlice(self.allocator, &.{ 0x00, 0x01 });
 
@@ -706,7 +792,6 @@ fn removeStrFromList(allocator: Allocator, list: *std.ArrayList([]u8), needle: [
 test "FulltextIndex async ChangeJournal ingestion, lag_revisions, search, and Class C invalidation hook" {
     const testing = std.testing;
     const io_mod = @import("../io/mod.zig");
-    const storage = @import("../storage/mod.zig");
     const security = @import("../security/mod.zig");
 
     var rng = io_mod.Rng.init(505);

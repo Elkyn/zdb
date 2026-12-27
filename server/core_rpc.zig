@@ -438,6 +438,9 @@ pub const CoreRpcServer = struct {
     peers_by_id: std.AutoHashMapUnmanaged(u64, *CorePeerConn) = .empty,
     threads_mutex: std.Io.Mutex = .init,
     conn_threads: std.ArrayList(*WorkerSlot) = .empty,
+    flush_mutex: std.Io.Mutex = .init,
+    flush_cond: std.Io.Condition = .init,
+    flush_thread: ?std.Thread = null,
     next_delta_req_id: std.atomic.Value(u32) = .init(2_000_000),
 
     pub fn bind(runtime: *ServerRuntime) !CoreRpcServer {
@@ -500,10 +503,53 @@ pub const CoreRpcServer = struct {
 
     pub fn requestStop(self: *CoreRpcServer) void {
         self.stop_requested.store(true, .release);
+        self.flush_mutex.lockUncancelable(self.io);
+        self.flush_cond.broadcast(self.io);
+        self.flush_mutex.unlock(self.io);
+    }
+
+    fn joinFlushThread(self: *CoreRpcServer) void {
+        self.flush_mutex.lockUncancelable(self.io);
+        self.flush_cond.broadcast(self.io);
+        const ft = self.flush_thread;
+        self.flush_thread = null;
+        self.flush_mutex.unlock(self.io);
+        if (ft) |t| t.join();
+    }
+
+    fn flushLoop(self: *CoreRpcServer) void {
+        while (!self.stop_requested.load(.acquire)) {
+            self.flush_mutex.lockUncancelable(self.io);
+            if (!self.stop_requested.load(.acquire)) {
+                self.flush_cond.waitTimeout(self.io, &self.flush_mutex, .{
+                    .duration = .{
+                        .raw = std.Io.Duration.fromMilliseconds(25),
+                        .clock = .awake,
+                    },
+                }) catch {};
+            }
+            self.flush_mutex.unlock(self.io);
+
+            if (self.stop_requested.load(.acquire)) break;
+
+            // Guaranteed idle-time flush for throttled Class C invalidations and any coalesced deltas
+            // when at least one Gateway subscription is active.
+            self.runtime.lockEngineExclusive();
+            const has_active = self.realtime_engine.activeCount() > 0;
+            if (has_active) {
+                self.realtime_engine.tick() catch {};
+            }
+            self.runtime.unlockEngineExclusive();
+
+            if (has_active) {
+                self.broadcastCoreDeltas();
+            }
+        }
     }
 
     pub fn deinit(self: *CoreRpcServer) void {
         self.requestStop();
+        self.joinFlushThread();
         self.threads_mutex.lockUncancelable(self.io);
         const slots = self.conn_threads.toOwnedSlice(self.runtime.allocator) catch &.{};
         self.threads_mutex.unlock(self.io);
@@ -542,6 +588,13 @@ pub const CoreRpcServer = struct {
     }
 
     pub fn serve(self: *CoreRpcServer) void {
+        self.flush_mutex.lockUncancelable(self.io);
+        if (self.flush_thread == null and !self.stop_requested.load(.acquire)) {
+            self.flush_thread = std.Thread.spawn(.{}, flushLoop, .{self}) catch null;
+        }
+        self.flush_mutex.unlock(self.io);
+        defer self.joinFlushThread();
+
         var fds = [_]std.posix.pollfd{.{
             .fd = self.net_server.socket.handle,
             .events = std.posix.POLL.IN,
@@ -692,6 +745,19 @@ pub const CoreRpcServer = struct {
                     const json_body = pkt.payload[1..];
                     const res = self.runtime.handleAdminSecurity(allocator, auth, action, json_body) catch break;
                     defer allocator.free(res.body);
+
+                    if (res.status_code == 200) {
+                        if (std.enums.fromInt(http_ws.AdminSecurityAction, action)) |sec_act| {
+                            switch (sec_act) {
+                                .register_policy, .grant_membership, .revoke_membership => {
+                                    self.runtime.lockEngineExclusive();
+                                    self.realtime_engine.onRevocation(null) catch {};
+                                    self.runtime.unlockEngineExclusive();
+                                },
+                                else => {},
+                            }
+                        }
+                    }
 
                     var resp_buf: std.ArrayList(u8) = .empty;
                     defer resp_buf.deinit(allocator);
@@ -1801,4 +1867,202 @@ test "Wave 4B D2: CoreRpcServer Class B filtered live query suppresses non-match
         const op = std.enums.fromInt(model.ChangeOp, inv_frame[dpos]) orelse return error.InvalidEncoding;
         try testing.expectEqual(model.ChangeOp.view_invalidate, op);
     }
+}
+
+test "Wave 5A F10: CoreRpcServer background flush delivers throttled Class C view_invalidate during idle and admin_security_req propagates revocation" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const data_dir = dir_buf[0..dir_len];
+
+    var cfg = try http_ws.ServerConfig.parseSlice(alloc, &.{
+        "--mode=core",
+        "--listen=127.0.0.1:0",
+        "--core-rpc-listen=127.0.0.1:0",
+        "--data-dir",
+        data_dir,
+        "--dev",
+    }, null);
+    defer cfg.deinit();
+    const rt = try ServerRuntime.create(alloc, io, cfg);
+    defer rt.destroy();
+
+    var rpc_srv = try CoreRpcServer.bind(rt);
+    defer rpc_srv.deinit();
+    const srv_thread = try std.Thread.spawn(.{}, CoreRpcServer.serve, .{&rpc_srv});
+    defer {
+        rpc_srv.requestStop();
+        srv_thread.join();
+    }
+
+    const IdleCollector = struct {
+        alloc: Allocator,
+        io: std.Io,
+        mutex: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        frames: std.ArrayList([]u8) = .empty,
+
+        fn onDelta(ptr: *anyopaque, _: []const u8, _: u64, frame_bytes: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const dup = self.alloc.dupe(u8, frame_bytes) catch return;
+            self.mutex.lockUncancelable(self.io);
+            self.frames.append(self.alloc, dup) catch {
+                self.alloc.free(dup);
+                self.mutex.unlock(self.io);
+                return;
+            };
+            self.cond.broadcast(self.io);
+            self.mutex.unlock(self.io);
+        }
+
+        fn waitForCount(self: *@This(), target: usize, timeout_ms: i64) bool {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            const start = std.Io.Clock.awake.now(self.io).nanoseconds;
+            const deadline = start + @as(i96, timeout_ms) * std.time.ns_per_ms;
+            while (self.frames.items.len < target) {
+                const now = std.Io.Clock.awake.now(self.io).nanoseconds;
+                if (now >= deadline) return false;
+                self.cond.waitTimeout(self.io, &self.mutex, .{
+                    .duration = .{
+                        .raw = std.Io.Duration.fromNanoseconds(deadline - now),
+                        .clock = .awake,
+                    },
+                }) catch {};
+            }
+            return true;
+        }
+
+        fn deinit(self: *@This()) void {
+            for (self.frames.items) |f| self.alloc.free(f);
+            self.frames.deinit(self.alloc);
+        }
+    };
+
+    var collector = IdleCollector{ .alloc = alloc, .io = io };
+    defer collector.deinit();
+
+    var ep_buf: [64]u8 = undefined;
+    const ep = try std.fmt.bufPrint(&ep_buf, "127.0.0.1:{d}", .{rpc_srv.bound_port});
+    const client = try CoreRpcClient.connect(alloc, io, ep, .{
+        .ptr = &collector,
+        .onDelta = IdleCollector.onDelta,
+    });
+    defer client.release();
+
+    const sendSet = struct {
+        fn call(c: *CoreRpcClient, a: Allocator, req_id: u32, mid: []const u8, path: []const u8, val: []const u8) !void {
+            var p: std.ArrayList(u8) = .empty;
+            defer p.deinit(a);
+            try wire.writeBytes(&p, a, "client-burst");
+            try wire.writeBytes(&p, a, mid);
+            try wire.writeU64Le(&p, a, 0);
+            try p.append(a, 0);
+            try p.append(a, @backingInt(model.MutationOp.set));
+            try wire.writeBytes(&p, a, path);
+            const fields = [_]model.Field{
+                .{ .key = "v", .value = .{ .string = val } },
+            };
+            try wire.encodeValue(&p, a, .{ .object = &fields });
+            try wire.writeU64Le(&p, a, 0);
+            try wire.writeU64Le(&p, a, 0);
+            const frame = try wire.encodeFrame(a, .mutate_req, 0, req_id, p.items);
+            defer a.free(frame);
+            const resp = try c.callWireFrame(a, null, frame);
+            defer a.free(resp);
+            const rh = try wire.FrameHeader.decode(resp);
+            try testing.expectEqual(wire.MsgType.mutate_resp, rh.msg_type);
+        }
+    }.call;
+
+    // 1. Subscribe with Class C count_only = 1 (default 50ms throttle window)
+    var sub_c_id: u64 = 0;
+    {
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(alloc);
+        try wire.writeBytes(&p, alloc, "/orgs/acme/posts");
+        try p.append(alloc, @backingInt(SubscriptionKind.direct_collection));
+        try p.append(alloc, 0); // has_cursor = false
+        try p.append(alloc, 1); // has_spec = 1
+        try wire.writeU32Le(&p, alloc, 0); // 0 filters
+        try wire.writeU32Le(&p, alloc, 0); // 0 order_by
+        try p.append(alloc, 0); // has_limit = false
+        try wire.writeU32Le(&p, alloc, 0); // 0 or_groups
+        try p.append(alloc, 0); // has_fulltext = false
+        try p.append(alloc, 1); // count_only = 1
+        const frame = try wire.encodeFrame(alloc, .subscribe_req, 0, 100, p.items);
+        defer alloc.free(frame);
+        const resp = try client.callWireFrame(alloc, null, frame);
+        defer alloc.free(resp);
+        const rh = try wire.FrameHeader.decode(resp);
+        try testing.expectEqual(wire.MsgType.subscribe_ack, rh.msg_type);
+        var rpos: usize = wire.header_size;
+        sub_c_id = try wire.readU64Le(resp, &rpos);
+    }
+
+    // 2. First write emits immediately (outside throttle window)
+    try sendSet(client, alloc, 101, "b1", "/orgs/acme/posts/p1", "1");
+    try testing.expect(collector.waitForCount(1, 2000));
+
+    // 3. Immediate burst inside the 50ms throttle window gets coalesced/throttled
+    try sendSet(client, alloc, 102, "b2", "/orgs/acme/posts/p2", "2");
+    try sendSet(client, alloc, 103, "b3", "/orgs/acme/posts/p3", "3");
+    try sendSet(client, alloc, 104, "b4", "/orgs/acme/posts/p4", "4");
+
+    // 4. Stop writing completely (database is now idle): background 25ms flush thread MUST
+    //    automatically emit the final coalesced Class C `view_invalidate` without any further writes!
+    try testing.expect(collector.waitForCount(2, 1000));
+    {
+        collector.mutex.lockUncancelable(io);
+        defer collector.mutex.unlock(io);
+        const inv_frame = collector.frames.items[1];
+        const dh = try wire.FrameHeader.decode(inv_frame);
+        try testing.expectEqual(wire.MsgType.subscribe_delta, dh.msg_type);
+        var dpos: usize = wire.header_size;
+        const d_sid = try wire.readU64Le(inv_frame, &dpos);
+        try testing.expectEqual(sub_c_id, d_sid);
+        _ = try wire.readU64Le(inv_frame, &dpos);
+        _ = try wire.readU64Le(inv_frame, &dpos);
+        const ev_len = try wire.readU32Le(inv_frame, &dpos);
+        try testing.expectEqual(@as(u32, 1), ev_len);
+        _ = try wire.readBytesSlice(inv_frame, &dpos);
+        _ = try wire.readU64Le(inv_frame, &dpos);
+        _ = try wire.readU32Le(inv_frame, &dpos);
+        _ = try wire.readU64Le(inv_frame, &dpos);
+        _ = try wire.readBytesSlice(inv_frame, &dpos);
+        _ = try wire.readBytesSlice(inv_frame, &dpos);
+        const op = std.enums.fromInt(model.ChangeOp, inv_frame[dpos]) orelse return error.InvalidEncoding;
+        try testing.expectEqual(model.ChangeOp.view_invalidate, op);
+    }
+
+    // 5. Verify admin_security_req propagates security_version bump via CoreRpcServer.realtime_engine.onRevocation
+    const grant_res = try client.callAdminSecurity(
+        alloc,
+        null,
+        @backingInt(http_ws.AdminSecurityAction.grant_membership),
+        "{\"org_id\":\"acme\",\"uid\":\"bob\",\"role\":\"member\"}",
+    );
+    defer alloc.free(grant_res.body);
+    try testing.expectEqual(@as(u16, 200), grant_res.status_code);
+
+    const rev_res = try client.callAdminSecurity(
+        alloc,
+        null,
+        @backingInt(http_ws.AdminSecurityAction.revoke_membership),
+        "{\"org_id\":\"acme\",\"uid\":\"bob\"}",
+    );
+    defer alloc.free(rev_res.body);
+    try testing.expectEqual(@as(u16, 200), rev_res.status_code);
+    rt.lockEngineExclusive();
+    const cur_sec = rt.partition_engine.currentSecurityVersion();
+    const rt_seen_sec = rpc_srv.realtime_engine.last_seen_security_version;
+    rt.unlockEngineExclusive();
+    try testing.expect(cur_sec >= 2);
+    try testing.expectEqual(cur_sec, rt_seen_sec);
 }

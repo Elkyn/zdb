@@ -119,14 +119,9 @@ pub const Executor = struct {
     ) anyerror!QueryOutcome {
         const start_ns = engine.clock.nowNs();
 
-        if (ast.fulltext != null and engine.fulltext_index == null and engine.hasReadyFulltextDef()) {
-            if (engine.boundaries.resolveCollectionPartition(allocator, ast.collection_path)) |part_id| {
-                defer allocator.free(part_id);
-                try engine.catchUpBuiltInFulltext(part_id);
-            } else |_| {}
-        }
-
         // 1. Plan query (AST normalize, RLS injection, READY index selection, bounds)
+        // Note (F3): Executor runs strictly read-only under shared read lock; `owned_fulltext`
+        // is maintained exclusively on write/init/online-build paths.
         const has_ft = engine.activeFulltextIndex() != null;
         const plan_out = try Planner.planWithFulltext(
             allocator,

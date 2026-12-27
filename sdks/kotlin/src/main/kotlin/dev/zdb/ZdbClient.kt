@@ -60,6 +60,8 @@ interface ZdbTransport : Closeable {
     fun executeMutate(env: MutationEnvelope): MutationReceipt
     fun executeTx(tx: TxRequest): MutationReceipt
     fun pullChanges(partitionId: String, afterRevision: Long): SyncPullResp
+    fun pullChanges(partitionId: String, afterRevision: Long, afterOrdinal: Long?): SyncPullResp =
+        pullChanges(partitionId, afterRevision)
 }
 
 class ZdbEmbeddedEngine private constructor(
@@ -189,6 +191,48 @@ class ZdbEmbeddedEngine private constructor(
     }
 }
 
+sealed class ZdbConflictResolution {
+    data class RetryWith(
+        val payload: ZdbValue,
+        val op: MutationOp? = null,
+        val recordGeneration: Long? = null,
+        val overrideRecordGeneration: Boolean = false,
+        val casExpectedRevision: Long? = null,
+        val casExpectedGeneration: Long? = null
+    ) : ZdbConflictResolution()
+
+    data object Discard : ZdbConflictResolution()
+}
+
+data class ZdbConflictContext(
+    val mutation: PendingMutation,
+    val status: ZdbStatus,
+    val message: String,
+    val localValue: ZdbValue,
+    val serverValue: ZdbValue,
+    val serverRecord: RecordEnvelope? = null
+) {
+    fun retryWith(
+        payload: ZdbValue,
+        op: MutationOp? = null,
+        recordGeneration: Long? = null,
+        overrideRecordGeneration: Boolean = false,
+        casExpectedRevision: Long? = null,
+        casExpectedGeneration: Long? = null
+    ): ZdbConflictResolution = ZdbConflictResolution.RetryWith(
+        payload = payload,
+        op = op,
+        recordGeneration = recordGeneration,
+        overrideRecordGeneration = overrideRecordGeneration,
+        casExpectedRevision = casExpectedRevision,
+        casExpectedGeneration = casExpectedGeneration
+    )
+
+    fun discard(): ZdbConflictResolution = ZdbConflictResolution.Discard
+}
+
+typealias ZdbConflictResolver = (ZdbConflictContext) -> ZdbConflictResolution?
+
 data class ReconnectReport(
     val flushedCount: Int,
     val acknowledged: List<MutationReceipt>,
@@ -212,13 +256,16 @@ class ZdbClient(
     online: Boolean = true,
     val endpoint: String = "",
     val database: String = "",
-    private val baseIdentity: OfflineIdentityBinding? = null
+    private val baseIdentity: OfflineIdentityBinding? = null,
+    onConflict: ZdbConflictResolver? = null,
+    val maxSyncPullPages: Int = 1000
 ) : Closeable {
     private val lock = Any()
     @Volatile
     private var _isOnline: Boolean = online
     private val watchers = LinkedHashMap<String, WatcherEntry>()
     private var tokenRefresher: (() -> String?)? = null
+    private var conflictResolver: ZdbConflictResolver? = onConflict
 
     companion object {
         fun openEmbedded(
@@ -262,6 +309,12 @@ class ZdbClient(
     fun setTokenRefresher(refresher: (() -> String?)?) {
         synchronized(lock) { tokenRefresher = refresher }
     }
+
+    fun setConflictResolver(resolver: ZdbConflictResolver?) {
+        synchronized(lock) { conflictResolver = resolver }
+    }
+
+    fun pendingConflicts(): List<PendingConflict> = store.pendingConflicts()
 
     fun at(path: String): ZdbBuilder = ZdbBuilder(this, path)
 
@@ -473,29 +526,50 @@ class ZdbClient(
             try {
                 val receipt = transport.executeMutate(mut.toEnvelope())
                 store.assertSessionCurrent(session, "flushing outbox")
+                if (receipt.status != ZdbStatus.OK) {
+                    throw ZdbException(receipt.status, "Mutation rejected with status ${receipt.status}")
+                }
                 store.removeOutboxMutation(mut.clientId, mut.mutationId, expectedGeneration = session.authGeneration)
                 flushed++
                 acknowledged.add(receipt)
-                runCatching {
-                    val resp = transport.executeQuery(QueryRequest(path = mut.path, exactGet = true))
-                    if (store.isSessionCurrent(session)) {
-                        store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration = session.authGeneration)
-                        if (resp.items.isNotEmpty()) {
-                            store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
-                        } else {
-                            store.markAbsentFromServer(
-                                mut.path,
-                                maxOf(receipt.revision, resp.snapshotRevision),
-                                resp.databaseEpoch,
-                                expectedGeneration = session.authGeneration
-                            )
-                        }
-                    }
-                }
+                refreshLocalCacheAfterAck(mut.path, receipt, session)
             } catch (ex: ZdbException) {
                 store.assertSessionCurrent(session, "flushing outbox")
-                if (isPermanentRejection(ex.status)) {
-                    store.removeOutboxMutation(mut.clientId, mut.mutationId, expectedGeneration = session.authGeneration)
+                val resolver = synchronized(lock) { conflictResolver }
+                if (isConflictStatus(ex.status) && resolver != null) {
+                    when (val outcome = resolveOutboxConflict(mut, ex, resolver, session)) {
+                        is ConflictOutcome.Resolved -> {
+                            store.removeOutboxMutation(
+                                mut.clientId,
+                                mut.mutationId,
+                                expectedGeneration = session.authGeneration
+                            )
+                            flushed++
+                            acknowledged.add(outcome.receipt)
+                            refreshLocalCacheAfterAck(mut.path, outcome.receipt, session)
+                        }
+                        is ConflictOutcome.Discarded -> {
+                            store.removeOutboxMutation(
+                                mut.clientId,
+                                mut.mutationId,
+                                expectedGeneration = session.authGeneration
+                            )
+                            rejected.add(RejectedMutation(mut, outcome.error))
+                        }
+                        is ConflictOutcome.Unresolved -> {
+                            store.recordConflict(
+                                PendingConflict(mut, outcome.error.status, outcome.error.message ?: ""),
+                                expectedGeneration = session.authGeneration
+                            )
+                            rejected.add(RejectedMutation(mut, outcome.error))
+                        }
+                    }
+                } else if (isPermanentRejection(ex.status)) {
+                    // Durably retain unresolved conflicts/rejections instead of silently deleting them
+                    store.recordConflict(
+                        PendingConflict(mut, ex.status, ex.message ?: ""),
+                        expectedGeneration = session.authGeneration
+                    )
                     rejected.add(RejectedMutation(mut, ex))
                 } else {
                     throw ex
@@ -503,6 +577,183 @@ class ZdbClient(
             }
         }
         return FlushOutcome(flushed, acknowledged, rejected, touchedPartitions)
+    }
+
+    private sealed class ConflictOutcome {
+        data class Resolved(val receipt: MutationReceipt) : ConflictOutcome()
+        data class Discarded(val error: ZdbException) : ConflictOutcome()
+        data class Unresolved(val error: ZdbException) : ConflictOutcome()
+    }
+
+    private fun refreshLocalCacheAfterAck(path: String, receipt: MutationReceipt, session: OfflineSessionToken) {
+        runCatching {
+            val resp = transport.executeQuery(QueryRequest(path = path, exactGet = true))
+            if (store.isSessionCurrent(session)) {
+                store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration = session.authGeneration)
+                if (resp.items.isNotEmpty()) {
+                    store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
+                } else {
+                    store.markAbsentFromServer(
+                        path,
+                        maxOf(receipt.revision, resp.snapshotRevision),
+                        resp.databaseEpoch,
+                        expectedGeneration = session.authGeneration
+                    )
+                }
+            }
+        }
+    }
+
+    private fun resolveOutboxConflict(
+        originalMutation: PendingMutation,
+        initialError: ZdbException,
+        resolver: ZdbConflictResolver,
+        session: OfflineSessionToken
+    ): ConflictOutcome {
+        val boundaryPath = store.boundaries.resolve(originalMutation.path)?.boundaryPath ?: originalMutation.path
+        val maxConflictRetries = 3
+        var curMut = originalMutation
+        var curErr = initialError
+
+        for (attempt in 0 until maxConflictRetries) {
+            store.assertSessionCurrent(session, "resolving conflict")
+
+            var serverRecord: RecordEnvelope? = null
+            var serverValue: ZdbValue = ZdbValue.Absent
+            val fetchedResp = runCatching {
+                transport.executeQuery(QueryRequest(path = boundaryPath, exactGet = true))
+            }.getOrNull()
+            if (fetchedResp != null) {
+                store.assertSessionCurrent(session, "resolving conflict")
+                runCatching {
+                    store.checkAndResetOnEpochChange(
+                        fetchedResp.databaseEpoch,
+                        expectedGeneration = session.authGeneration
+                    )
+                    if (fetchedResp.items.isNotEmpty()) {
+                        store.putRecords(
+                            fetchedResp.items,
+                            fetchedResp.databaseEpoch,
+                            expectedGeneration = session.authGeneration
+                        )
+                    } else {
+                        store.markAbsentFromServer(
+                            boundaryPath,
+                            fetchedResp.snapshotRevision,
+                            fetchedResp.databaseEpoch,
+                            expectedGeneration = session.authGeneration
+                        )
+                    }
+                }
+                val first = fetchedResp.items.firstOrNull()
+                if (first != null && !first.deleted) {
+                    serverRecord = first
+                    serverValue = first.payload
+                }
+            } else {
+                val cached = store.cachedRecord(boundaryPath)
+                if (cached != null) {
+                    serverRecord = cached
+                    serverValue = cached.payload
+                }
+            }
+
+            val localOverlay = store.readWithOverlay(boundaryPath)
+            val localValue = if (localOverlay.data is ZdbValue.Absent) curMut.payload else localOverlay.data
+
+            val ctx = ZdbConflictContext(
+                mutation = curMut,
+                status = curErr.status,
+                message = curErr.message ?: "",
+                localValue = localValue,
+                serverValue = serverValue,
+                serverRecord = serverRecord
+            )
+            val decision = resolver(ctx)
+            store.assertSessionCurrent(session, "resolving conflict")
+
+            when (decision) {
+                null -> return ConflictOutcome.Unresolved(curErr)
+                is ZdbConflictResolution.Discard -> return ConflictOutcome.Discarded(curErr)
+                is ZdbConflictResolution.RetryWith -> {
+                    val nextOp = decision.op ?: curMut.op
+                    val nextMutationId = transport.nextMutationId()
+                    val nextGen = when {
+                        decision.overrideRecordGeneration -> decision.recordGeneration
+                        decision.recordGeneration != null -> decision.recordGeneration
+                        curMut.recordGeneration != null -> serverRecord?.generation
+                        else -> null
+                    }
+                    val nextCasRev = decision.casExpectedRevision
+                        ?: if (nextOp == MutationOp.COMPARE_AND_SET) {
+                            serverRecord?.revision ?: curMut.casExpectedRevision
+                        } else {
+                            curMut.casExpectedRevision
+                        }
+                    val nextCasGen = decision.casExpectedGeneration
+                        ?: if (nextOp == MutationOp.COMPARE_AND_SET) {
+                            serverRecord?.generation ?: curMut.casExpectedGeneration
+                        } else {
+                            curMut.casExpectedGeneration
+                        }
+
+                    val retryEnv = MutationEnvelope(
+                        clientId = curMut.clientId,
+                        mutationId = nextMutationId,
+                        baseRevision = serverRecord?.revision ?: curMut.baseRevision,
+                        recordGeneration = nextGen,
+                        op = nextOp,
+                        path = curMut.path,
+                        payload = decision.payload,
+                        casExpectedRevision = nextCasRev,
+                        casExpectedGeneration = nextCasGen
+                    )
+
+                    try {
+                        val receipt = transport.executeMutate(retryEnv)
+                        store.assertSessionCurrent(session, "resolving conflict")
+                        if (receipt.status == ZdbStatus.OK) {
+                            return ConflictOutcome.Resolved(receipt)
+                        }
+                        val nextErr = ZdbException(receipt.status, "Conflict retry rejected with status ${receipt.status}")
+                        if (isConflictStatus(receipt.status)) {
+                            curMut = curMut.copy(
+                                mutationId = nextMutationId,
+                                baseRevision = retryEnv.baseRevision,
+                                recordGeneration = nextGen,
+                                op = nextOp,
+                                payload = decision.payload,
+                                casExpectedRevision = nextCasRev,
+                                casExpectedGeneration = nextCasGen
+                            )
+                            curErr = nextErr
+                            continue
+                        }
+                        return ConflictOutcome.Unresolved(nextErr)
+                    } catch (retryEx: ZdbException) {
+                        store.assertSessionCurrent(session, "resolving conflict")
+                        if (isConflictStatus(retryEx.status)) {
+                            curMut = curMut.copy(
+                                mutationId = nextMutationId,
+                                baseRevision = retryEnv.baseRevision,
+                                recordGeneration = nextGen,
+                                op = nextOp,
+                                payload = decision.payload,
+                                casExpectedRevision = nextCasRev,
+                                casExpectedGeneration = nextCasGen
+                            )
+                            curErr = retryEx
+                            continue
+                        }
+                        if (isPermanentRejection(retryEx.status)) {
+                            return ConflictOutcome.Unresolved(retryEx)
+                        }
+                        throw retryEx
+                    }
+                }
+            }
+        }
+        return ConflictOutcome.Unresolved(curErr)
     }
 
     internal fun addWatch(
@@ -616,19 +867,39 @@ class ZdbClient(
         val targetPartitions = LinkedHashSet<String>()
         targetPartitions.addAll(partitions)
         targetPartitions.addAll(meta.partitionRevisions.keys)
+        targetPartitions.addAll(meta.partitionCheckpoints.keys)
         targetPartitions.addAll(flushRes.touchedPartitions)
 
+        val pageCap = maxOf(1, maxSyncPullPages)
         for (pid in targetPartitions.sorted()) {
             store.assertSessionCurrent(session, "reconnecting")
-            val afterRev = meta.partitionRevisions[pid] ?: 0L
+            var curCp = store.partitionCheckpoint(pid)
+            var pages = 0
             try {
-                val pull = transport.pullChanges(pid, afterRev)
-                store.assertSessionCurrent(session, "reconnecting")
-                if (store.checkAndResetOnEpochChange(pull.databaseEpoch, expectedGeneration = session.authGeneration)) {
-                    epochReset = true
+                while (pages < pageCap) {
+                    pages += 1
+                    store.assertSessionCurrent(session, "reconnecting")
+                    val pull = transport.pullChanges(pid, curCp.revision, curCp.normalizedOrdinal)
+                    store.assertSessionCurrent(session, "reconnecting")
+                    val didEpochReset = store.checkAndResetOnEpochChange(
+                        pull.databaseEpoch,
+                        expectedGeneration = session.authGeneration
+                    )
+                    if (didEpochReset) {
+                        epochReset = true
+                    }
+                    store.applySyncPull(pull, pid, expectedGeneration = session.authGeneration)
+                    pulledEvents += pull.events.size
+                    if (!pull.hasMore) {
+                        break
+                    }
+                    val nextCp = store.partitionCheckpoint(pid)
+                    // No-progress guard against misbehaving server returning hasMore=true without advancing
+                    if (!didEpochReset && nextCp == curCp) {
+                        break
+                    }
+                    curCp = nextCp
                 }
-                store.applySyncPull(pull, pid, expectedGeneration = session.authGeneration)
-                pulledEvents += pull.events.size
             } catch (ex: ZdbException) {
                 if (ex.status == ZdbStatus.CURSOR_EXPIRED || ex.status == ZdbStatus.FORCE_RESYNC) {
                     store.assertSessionCurrent(session, "reconnecting")
@@ -717,6 +988,14 @@ class ZdbClient(
                 expectedGeneration = session.authGeneration
             )
         }
+    }
+
+    private fun isConflictStatus(status: ZdbStatus): Boolean = when (status) {
+        ZdbStatus.RECEIPT_EXPIRED,
+        ZdbStatus.CAS_CONFLICT,
+        ZdbStatus.GENERATION_MISMATCH,
+        ZdbStatus.TX_CONFLICT -> true
+        else -> false
     }
 
     private fun isPermanentRejection(status: ZdbStatus): Boolean = when (status) {

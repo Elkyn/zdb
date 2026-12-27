@@ -178,11 +178,11 @@ private class MockServerTransport : ZdbWebSocketTransport {
                 val req = ZdbWireCodec.decodeSyncPullReq(payload)
                 lastSyncPullReq.set(req)
                 val rev = revision.get()
-                val nextOrd = (req.afterOrdinal ?: 0) + 1
+                val nextOrd = (req.afterOrdinal ?: 0L) + 1L
                 val ev = ChangeEvent(
                     partitionId = req.partitionId,
                     revision = rev,
-                    ordinal = nextOrd,
+                    ordinal = nextOrd.toInt(),
                     txId = 50L,
                     mutationId = "sync-m1",
                     recordPath = "/orgs/${req.partitionId}/posts/p1",
@@ -274,10 +274,10 @@ class ZdbRemoteClientTest {
             assertEquals("posts_likes", defs[0].name)
 
             // SyncPull with trailing afterOrdinal / hasMore / lastOrdinal
-            val pull = client.syncPull("acme", afterRevision = 1L, expectedEpoch = 1L, afterOrdinal = 3)
-            assertEquals(3, server.lastSyncPullReq.get()?.afterOrdinal)
+            val pull = client.syncPull("acme", afterRevision = 1L, expectedEpoch = 1L, afterOrdinal = 3L)
+            assertEquals(3L, server.lastSyncPullReq.get()?.afterOrdinal)
             assertTrue(pull.hasMore)
-            assertEquals(4, pull.lastOrdinal)
+            assertEquals(4L, pull.lastOrdinal)
 
             // Typed collection + kotlinx.serialization round-trip
             val posts = client.collection("/orgs/acme/typed_posts", PostModel.serializer())

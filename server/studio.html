@@ -1873,8 +1873,12 @@ async function commitDoc(op) {
   const reqBody = { path, op, payload };
   const enforceCas = document.getElementById("mCasEnforce").checked;
   if (enforceCas && state.selectedPath === path) {
-    if (state.selectedRevision !== null) reqBody.expected_revision = state.selectedRevision;
-    if (state.selectedGeneration !== null) reqBody.expected_generation = state.selectedGeneration;
+    if (state.selectedRevision !== null && state.selectedRevision !== undefined) {
+      reqBody.expected_revision = state.selectedRevision;
+    }
+    if (state.selectedGeneration !== null && state.selectedGeneration !== undefined) {
+      reqBody.expected_generation = state.selectedGeneration;
+    }
   }
 
   const r = await apiJson("/admin/mutate", {
@@ -1884,7 +1888,17 @@ async function commitDoc(op) {
   });
 
   const errCodeUpper = r.data ? String(r.data.error || "").toUpperCase() : "";
-  if (r.status === 409 || errCodeUpper === "CAS_CONFLICT" || errCodeUpper === "GENERATION_MISMATCH" || errCodeUpper === "REVISION_MISMATCH") {
+  const errSubCodeUpper = r.data ? String(r.data.code || "").toUpperCase() : "";
+  if (
+    r.status === 409 ||
+    errCodeUpper === "CAS_CONFLICT" ||
+    errCodeUpper === "TX_CONFLICT" ||
+    errCodeUpper === "GENERATION_MISMATCH" ||
+    errCodeUpper === "REVISION_MISMATCH" ||
+    errSubCodeUpper === "TX_CONFLICT" ||
+    errSubCodeUpper === "CAS_CONFLICT" ||
+    errSubCodeUpper === "GENERATION_MISMATCH"
+  ) {
     const detail = (r.data && r.data.message) ? r.data.message : `Expected rev #${reqBody.expected_revision ?? "?"} / gen #${reqBody.expected_generation ?? "?"}, but document changed on server.`;
     showCasConflict(`409 Conflict — ${detail}`);
     toast("CAS Conflict (409) — click Reload Latest to refresh", "warn");
@@ -1900,6 +1914,7 @@ async function commitDoc(op) {
     state.selectedPath = null;
     state.selectedGeneration = null;
     state.selectedRevision = null;
+    updateCasBadge();
   } else {
     state.selectedPath = path;
     if (r.data && r.data.generation !== undefined) state.selectedGeneration = r.data.generation;

@@ -522,6 +522,7 @@ function cmdRestore() {
     "archive-endpoint",
     "archive-bucket",
     "signing-key",
+    "node-id",
     "target-time",
     "target-seq",
     "server-bin",
@@ -531,7 +532,7 @@ function cmdRestore() {
   const wantsHelp = hasFlag("help") || hasFlag("h");
   if (!backupTarget || wantsHelp) {
     console.log(
-      "Usage: zdb restore <backup-id-or-path> [--data-dir ./zdb_data] [--archive-endpoint <url|dir>] [--archive-bucket zdb-backups] [--signing-key <key>] [--target-time <iso8601|unix-sec|unix-ns>] [--target-seq <u64>] [--replay-wal] [--server-bin <path>]",
+      "Usage: zdb restore <backup-id-or-path> [--data-dir ./zdb_data] [--archive-endpoint <url|dir>] [--archive-bucket zdb-backups] [--signing-key <key>] [--node-id <id>] [--target-time <iso8601|unix-sec|unix-ns>] [--target-seq <u64>] [--replay-wal] [--server-bin <path>]",
     );
     if (!backupTarget && !wantsHelp) process.exit(1);
     return;
@@ -547,6 +548,8 @@ function cmdRestore() {
   if (archiveBucket) childArgs.push("--archive-bucket", archiveBucket);
   const signingKey = getFlag("signing-key", "");
   if (signingKey) childArgs.push("--signing-key", signingKey);
+  const nodeId = getFlag("node-id", "");
+  if (nodeId) childArgs.push("--node-id", nodeId);
   const targetTime = getFlag("target-time", "");
   if (targetTime) childArgs.push("--target-time", targetTime);
   const targetSeq = getFlag("target-seq", "");
@@ -609,9 +612,10 @@ Usage:
   zdb query <col>       [--order field:desc] [--limit 50] [--token-file <path> | --token-stdin]
   zdb compact           [--url ...] [--token-file <path> | --token-stdin]
   zdb restore <backup>  [--data-dir ./zdb_data] [--archive-endpoint <url|dir>] [--archive-bucket <name>]
-                        [--target-time <iso8601|unix-sec|unix-ns>] [--target-seq <u64>] [--replay-wal]
+                        [--node-id <id>] [--target-time <iso8601|unix-sec|unix-ns>] [--target-seq <u64>] [--replay-wal]
 
 Point-In-Time Recovery (PITR) Restore Options:
+  --node-id <id>        Override WAL archive source node ID (default: auto-derived from backup descriptor)
   --target-time <ts>    UTC ISO-8601 (YYYY-MM-DDTHH:MM:SS[.fff]Z), Unix sec, or Unix ns (>1e15); implies --replay-wal
   --target-seq <u64>    Replay archived WAL up to sequence number (inclusive); implies --replay-wal
   --replay-wal          Replay all archived WAL segments after restoring the base backup snapshot

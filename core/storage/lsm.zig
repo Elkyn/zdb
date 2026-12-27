@@ -500,23 +500,29 @@ pub const LsmEngine = struct {
             eng: *LsmEngine,
         };
         var rctx = ReplayCtx{ .eng = &engine };
-        const max_wal_seq = try engine.wal.recoverAndReplay(engine.manifest.wal_min_segment, &rctx, struct {
-            fn onFrame(ctx: *ReplayCtx, seq: u64, payload: []const u8) anyerror!void {
-                if (seq < ctx.eng.manifest.next_seq) return;
-                const dec = try wal_mod.decodeBatchPayload(ctx.eng.allocator, payload);
-                defer dec.deinit(ctx.eng.allocator);
+        const flushed_seq: u64 = if (engine.manifest.next_seq > 0) engine.manifest.next_seq - 1 else 0;
+        const max_wal_seq = try engine.wal.recoverAndReplayWithFlushedSeq(
+            engine.manifest.wal_min_segment,
+            flushed_seq,
+            &rctx,
+            struct {
+                fn onFrame(ctx: *ReplayCtx, seq: u64, payload: []const u8) anyerror!void {
+                    if (seq < ctx.eng.manifest.next_seq) return;
+                    const dec = try wal_mod.decodeBatchPayload(ctx.eng.allocator, payload);
+                    defer dec.deinit(ctx.eng.allocator);
 
-                for (dec.range_deletes) |rd| {
-                    try ctx.eng.active_mem.mem.addRangeTombstone(rd.start_key, rd.end_key, seq);
+                    for (dec.range_deletes) |rd| {
+                        try ctx.eng.active_mem.mem.addRangeTombstone(rd.start_key, rd.end_key, seq);
+                    }
+                    for (dec.entries) |e| {
+                        const kind: mem_mod.ValueKind = if (e.is_tombstone) .tombstone else .put;
+                        try ctx.eng.active_mem.mem.put(e.key, seq, kind, e.value);
+                    }
+                    if (seq > ctx.eng.active_mem.max_seq) ctx.eng.active_mem.max_seq = seq;
+                    if (seq >= ctx.eng.next_seq) ctx.eng.next_seq = seq + 1;
                 }
-                for (dec.entries) |e| {
-                    const kind: mem_mod.ValueKind = if (e.is_tombstone) .tombstone else .put;
-                    try ctx.eng.active_mem.mem.put(e.key, seq, kind, e.value);
-                }
-                if (seq > ctx.eng.active_mem.max_seq) ctx.eng.active_mem.max_seq = seq;
-                if (seq >= ctx.eng.next_seq) ctx.eng.next_seq = seq + 1;
-            }
-        }.onFrame);
+            }.onFrame,
+        );
 
         if (max_wal_seq >= engine.next_seq) {
             engine.next_seq = max_wal_seq + 1;
@@ -609,11 +615,11 @@ pub const LsmEngine = struct {
         self.wal.deleteSegmentsBefore(effective_cutoff) catch {};
     }
 
-    inline fn isPoisoned(self: *const LsmEngine) bool {
+    pub inline fn isPoisoned(self: *const LsmEngine) bool {
         return @atomicLoad(bool, &self.poisoned, .acquire);
     }
 
-    inline fn setPoisoned(self: *LsmEngine) void {
+    pub inline fn setPoisoned(self: *LsmEngine) void {
         @atomicStore(bool, &self.poisoned, true, .release);
     }
 
@@ -1070,9 +1076,11 @@ pub const LsmEngine = struct {
         return self.applyBatchInternal(entries, range_deletes, sync, sync);
     }
 
-    /// Appends a WAL frame marked durable (`frame_flag_synced = true`) WITHOUT calling `fsync` yet.
+    /// Appends a WAL frame marked with `frame_flag_synced = true` and `fsync_now = false`.
     /// Callers (e.g. server-level group commit leaders) MUST call `syncWal()` before acknowledging
-    /// any writer; crash recovery will always treat these frames as durable and fail closed on corruption.
+    /// any writer; `syncWal()` fsyncs the WAL and advances `wal_durable.meta` (`persisted_durable_seq`),
+    /// so unacknowledged power-loss writeback reordering BEFORE `syncWal()` cleanly truncates on boot
+    /// while any corruption of frames `<= persisted_durable_seq` AFTER `syncWal()` fails closed!
     pub fn applyBatchDeferredSync(
         self: *LsmEngine,
         entries: []const BatchEntry,
@@ -1355,8 +1363,10 @@ pub const LsmEngine = struct {
     }
 
     /// Writes `batch` to WAL with `durable_flag = true` and `fsync_now = false` so a group-commit
-    /// leader can execute a single `syncWal()` before releasing ACKs while guaranteeing crash
-    /// recovery treats every acknowledged frame as durable and fails closed on corruption.
+    /// leader can execute a single `syncWal()` (which fsyncs WAL and persists `wal_durable.meta`)
+    /// before releasing ACKs: unacknowledged crashes before `syncWal()` cleanly truncate on boot
+    /// (above `persisted_durable_seq`), while any corruption of frames `<= persisted_durable_seq`
+    /// after `syncWal()` fails closed with `error.CorruptWal`!
     pub fn applyWriteBatchDeferredSync(self: *LsmEngine, batch: *const WriteBatch) anyerror!u64 {
         return self.applyWriteBatchInternal(batch, true, false);
     }
@@ -2675,4 +2685,99 @@ test "D6: Per-memtable refcounting keeps pinned memtable alive for iterator whil
     try testing.expectEqualStrings("a", first.key);
     try testing.expectEqualStrings("v1", first.value);
     try testing.expect((try it.next()) == null);
+}
+
+test "F2: LsmEngine deferred-sync unacknowledged reordered corruption boots cleanly, while post-syncWal final-frame & len corruption fail closed" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(2024);
+    var clock = io_mod.SimClock.init(1_000_000_000);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    // Part 1: Unacknowledged deferred-sync frames before syncWal() with reordered corruption -> boots cleanly!
+    var unacked_frame2_offset: u64 = 0;
+    {
+        var db = try LsmEngine.open(testing.allocator, sio, clock.clock(), "f2_lsm_unacked", .{});
+        defer db.close();
+
+        var wb1 = WriteBatch.init(testing.allocator);
+        defer wb1.deinit();
+        try wb1.put("acked", "v1");
+        _ = try db.applyWriteBatch(&wb1, true);
+        try testing.expectEqual(@as(u64, 1), db.durableSeq());
+
+        unacked_frame2_offset = db.wal.active_offset;
+        var wb2 = WriteBatch.init(testing.allocator);
+        defer wb2.deinit();
+        try wb2.put("unacked-2", "v2");
+        _ = try db.applyWriteBatchDeferredSync(&wb2);
+
+        var wb3 = WriteBatch.init(testing.allocator);
+        defer wb3.deinit();
+        try wb3.put("unacked-3", "v3");
+        _ = try db.applyWriteBatchDeferredSync(&wb3);
+        // Crash before syncWal()!
+    }
+    // Simulate reordered power-loss corruption of unacknowledged frame 2 while frame 3 is intact
+    {
+        const h = try sio.open("f2_lsm_unacked/wal/wal_00000001.log", .{ .read = true, .write = true });
+        defer sio.close(h);
+        var b: [1]u8 = undefined;
+        _ = try sio.preadAll(h, &b, unacked_frame2_offset + wal_mod.frame_header_bytes);
+        b[0] ^= 0xFF;
+        try sio.pwriteAll(h, &b, unacked_frame2_offset + wal_mod.frame_header_bytes);
+        try sio.fsync(h);
+    }
+    {
+        var db2 = try LsmEngine.open(testing.allocator, sio, clock.clock(), "f2_lsm_unacked", .{});
+        defer db2.close();
+
+        const v1 = (try db2.get("acked", null)).?;
+        defer testing.allocator.free(v1);
+        try testing.expectEqualStrings("v1", v1);
+        try testing.expect((try db2.get("unacked-2", null)) == null);
+        try testing.expect((try db2.get("unacked-3", null)) == null);
+
+        // Verify public atomic isPoisoned / setPoisoned API
+        try testing.expect(!db2.isPoisoned());
+        db2.setPoisoned();
+        try testing.expect(db2.isPoisoned());
+        try testing.expectError(error.EnginePoisoned, db2.get("acked", null));
+    }
+
+    // Part 2: After syncWal(), corrupting the FINAL frame (`frame_end == file_size`) fails closed!
+    var final_frame_offset: u64 = 0;
+    {
+        var db = try LsmEngine.open(testing.allocator, sio, clock.clock(), "f2_lsm_final", .{});
+        defer db.close();
+
+        var wb1 = WriteBatch.init(testing.allocator);
+        defer wb1.deinit();
+        try wb1.put("k1", "v1");
+        _ = try db.applyWriteBatchDeferredSync(&wb1);
+
+        final_frame_offset = db.wal.active_offset;
+        var wb2 = WriteBatch.init(testing.allocator);
+        defer wb2.deinit();
+        try wb2.put("k2", "v2-last");
+        _ = try db.applyWriteBatchDeferredSync(&wb2);
+
+        try db.syncWal(2);
+        try testing.expectEqual(@as(u64, 2), db.durableSeq());
+        try testing.expectEqual(@as(u64, 2), db.wal.persistedDurableSeq());
+    }
+    {
+        const h = try sio.open("f2_lsm_final/wal/wal_00000001.log", .{ .read = true, .write = true });
+        defer sio.close(h);
+        var b: [1]u8 = undefined;
+        _ = try sio.preadAll(h, &b, final_frame_offset + wal_mod.frame_header_bytes);
+        b[0] ^= 0x55;
+        try sio.pwriteAll(h, &b, final_frame_offset + wal_mod.frame_header_bytes);
+        try sio.fsync(h);
+    }
+    try testing.expectError(
+        error.CorruptWal,
+        LsmEngine.open(testing.allocator, sio, clock.clock(), "f2_lsm_final", .{}),
+    );
 }

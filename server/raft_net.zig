@@ -585,6 +585,47 @@ pub const PeerTcpRaftNetwork = struct {
         try w.flush();
     }
 
+    fn enqueueOutboundBatch(self: *PeerTcpRaftNetwork, frames: *std.ArrayList(OutboundFrame)) void {
+        if (frames.items.len == 0) return;
+        if (self.stop_requested.load(.acquire)) {
+            for (frames.items) |f| self.allocator.free(f.payload);
+            frames.clearRetainingCapacity();
+            return;
+        }
+        self.out_queue_mutex.lockUncancelable(self.io);
+        for (frames.items) |f| {
+            if (self.out_queue.items.len >= max_outbound_queue_frames) {
+                const oldest = self.out_queue.orderedRemove(0);
+                self.allocator.free(oldest.payload);
+            }
+            self.out_queue.append(self.allocator, f) catch {
+                self.allocator.free(f.payload);
+            };
+        }
+        frames.clearRetainingCapacity();
+        self.out_queue_cond.signal(self.io);
+        self.out_queue_mutex.unlock(self.io);
+    }
+
+    fn drainInboundForGroup(self: *PeerTcpRaftNetwork, group_id: u32, dst: *std.ArrayList(NetMessage)) void {
+        self.queue_mutex.lockUncancelable(self.io);
+        defer self.queue_mutex.unlock(self.io);
+        const list = self.inbound_by_group.getPtr(group_id) orelse return;
+        if (list.items.len == 0) return;
+        dst.appendSlice(self.allocator, list.items) catch return;
+        if (self.inbound_bytes_by_group.getPtr(group_id)) |gb| {
+            for (list.items) |m| {
+                gb.* -|= m.payload.len;
+                self.inbound_total_bytes -|= m.payload.len;
+            }
+        } else {
+            for (list.items) |m| {
+                self.inbound_total_bytes -|= m.payload.len;
+            }
+        }
+        list.clearRetainingCapacity();
+    }
+
     fn pollRecvForGroup(self: *PeerTcpRaftNetwork, group_id: u32, node: NodeId, allocator: Allocator) NetworkError!?NetMessage {
         if (node != self.self_id) return null;
         self.queue_mutex.lockUncancelable(self.io);
@@ -612,6 +653,41 @@ pub const PeerTcpRaftNetwork = struct {
 const GroupNetworkAdapter = struct {
     net: *PeerTcpRaftNetwork,
     group_id: u32,
+    staged_inbound: std.ArrayList(NetMessage) = .empty,
+    staged_inbound_head: usize = 0,
+    staged_outbound: std.ArrayList(OutboundFrame) = .empty,
+    defer_outbound: bool = false,
+
+    fn deinit(self: *GroupNetworkAdapter, allocator: Allocator) void {
+        for (self.staged_inbound.items[self.staged_inbound_head..]) |m| {
+            m.deinit(allocator);
+        }
+        self.staged_inbound.deinit(allocator);
+        for (self.staged_outbound.items) |f| {
+            allocator.free(f.payload);
+        }
+        self.staged_outbound.deinit(allocator);
+    }
+
+    fn hasStagedInbound(self: *const GroupNetworkAdapter) bool {
+        return self.staged_inbound_head < self.staged_inbound.items.len;
+    }
+
+    /// Drains inbound frames from the shared network queue into this group's local buffer
+    /// BEFORE `engine_mutex` is acquired so inbound network locks never contend with LSM/apply.
+    fn drainInboundFromNet(self: *GroupNetworkAdapter) void {
+        if (self.staged_inbound_head >= self.staged_inbound.items.len) {
+            self.staged_inbound.clearRetainingCapacity();
+            self.staged_inbound_head = 0;
+        }
+        self.net.drainInboundForGroup(self.group_id, &self.staged_inbound);
+    }
+
+    /// Flushes staged outbound Raft RPC frames to the async TCP sender OUTSIDE `engine_mutex`.
+    fn flushOutbound(self: *GroupNetworkAdapter) void {
+        if (self.staged_outbound.items.len == 0) return;
+        self.net.enqueueOutboundBatch(&self.staged_outbound);
+    }
 
     fn networkIO(self: *GroupNetworkAdapter) NetworkIO {
         return .{
@@ -626,11 +702,46 @@ const GroupNetworkAdapter = struct {
 
     fn sendImpl(ptr: *anyopaque, from: NodeId, to: NodeId, payload: []const u8) NetworkError!void {
         const self: *GroupNetworkAdapter = @ptrCast(@alignCast(ptr));
+        if (self.defer_outbound) {
+            if (self.net.stop_requested.load(.acquire)) return;
+            if (!self.net.peer_endpoints.contains(to)) return error.InvalidNode;
+            const dup = self.net.allocator.dupe(u8, payload) catch return error.OutOfMemory;
+            self.staged_outbound.append(self.net.allocator, .{
+                .group_id = self.group_id,
+                .from = from,
+                .to = to,
+                .payload = dup,
+            }) catch {
+                self.net.allocator.free(dup);
+                return error.OutOfMemory;
+            };
+            return;
+        }
         return self.net.sendForGroup(self.group_id, from, to, payload);
     }
 
     fn pollRecvImpl(ptr: *anyopaque, node: NodeId, allocator: Allocator) NetworkError!?NetMessage {
         const self: *GroupNetworkAdapter = @ptrCast(@alignCast(ptr));
+        if (node != self.net.self_id) return null;
+        if (self.staged_inbound_head < self.staged_inbound.items.len) {
+            const msg = self.staged_inbound.items[self.staged_inbound_head];
+            self.staged_inbound_head += 1;
+            if (self.staged_inbound_head >= self.staged_inbound.items.len) {
+                self.staged_inbound.clearRetainingCapacity();
+                self.staged_inbound_head = 0;
+            }
+            const dup = allocator.dupe(u8, msg.payload) catch {
+                self.net.allocator.free(msg.payload);
+                return error.OutOfMemory;
+            };
+            self.net.allocator.free(msg.payload);
+            return .{
+                .from = msg.from,
+                .to = msg.to,
+                .payload = dup,
+            };
+        }
+        if (self.defer_outbound) return null;
         return self.net.pollRecvForGroup(self.group_id, node, allocator);
     }
 
@@ -726,10 +837,12 @@ const RaftGroupSlot = struct {
 ///
 /// Locking architecture:
 /// - `groups_map_mutex` is a tiny leaf lock ONLY for looking up `*RaftGroupSlot` pointers.
-/// - Each `RaftGroupSlot` owns an independent `mutex` and `commit_cond`, so ticks, proposals,
-///   read barriers, and status checks on one group never stall other Raft groups.
-/// - Shared `engine_mutex` is acquired strictly inside `gs.mutex` and ONLY briefly around shared
-///   `PartitionEngine` / catalog mutations or apply steps, never across the multi-group tick loop or waits.
+/// - Each `RaftGroupSlot` owns an independent `mutex` and `commit_cond`, so status inspection,
+///   idle tick checks, inbound network draining, outbound TCP flushing, and condition waits on
+///   one group never contend on `engine_mutex` or stall other groups' slots.
+/// - Shared `engine_mutex` is acquired strictly inside `gs.mutex` ONLY when a group has pending
+///   work (shared LSM/apply or proposal append), with inbound frames pre-drained before lock
+///   acquisition and outbound Raft RPC packets flushed to TCP outside `engine_mutex`.
 pub const CoreRaftEngine = struct {
     allocator: Allocator,
     io: std.Io,
@@ -820,6 +933,7 @@ pub const CoreRaftEngine = struct {
         errdefer {
             for (groups[0..init_groups]) |*gs| {
                 gs.raft.deinit();
+                gs.adapter.deinit(allocator);
                 allocator.destroy(gs.adapter);
                 allocator.free(gs.group_name);
             }
@@ -945,12 +1059,57 @@ pub const CoreRaftEngine = struct {
         if (cb2) |c| c.onApply(c.ptr);
     }
 
+    fn hasInboundLocked(self: *CoreRaftEngine, gs: *const RaftGroupSlot) bool {
+        return gs.adapter.hasStagedInbound() or self.net.hasInboundForGroup(gs.group_id);
+    }
+
+    /// Returns `true` iff `gs` has consensus or state-machine work due right now (inbound RPCs,
+    /// unapplied committed entries, leader uncommitted entries or pending ReadIndex requests,
+    /// elapsed heartbeat/election/snapshot timers, or auto-compaction).
+    /// Called under `gs.mutex` WITHOUT `engine_mutex` so idle groups never contend on `engine_mutex`.
+    fn hasPendingWorkLocked(self: *CoreRaftEngine, gs: *const RaftGroupSlot) bool {
+        if (self.hasInboundLocked(gs)) return true;
+        const r = &gs.raft;
+        if (r.commit_index > r.applied_index) return true;
+        if (r.role == .leader and (r.pending_reads.items.len > 0 or r.log.lastIndex() > r.commit_index)) {
+            return true;
+        }
+        const now = self.net.clock.nowNs();
+        switch (r.role) {
+            .leader => {
+                if (r.peers.len > 0 and (now - r.last_heartbeat_sent_ns) >= r.config.heartbeat_interval_ns) {
+                    return true;
+                }
+            },
+            .follower, .candidate => {
+                if (now >= r.election_deadline_ns) return true;
+            },
+        }
+        if (r.inbound_snap) |*isnap| {
+            if (r.config.inbound_snapshot_timeout_ns > 0 and
+                now - isnap.last_chunk_ns > r.config.inbound_snapshot_timeout_ns)
+            {
+                return true;
+            }
+        }
+        if (r.config.auto_compact_threshold > 0 and
+            r.applied_index > r.log.snapshotIndex() + r.config.auto_compact_threshold and
+            r.applied_index > r.config.retain_log_entries)
+        {
+            return true;
+        }
+        return false;
+    }
+
     /// Runs a single Raft `step()` on `gs` while `gs.mutex` is held by the caller.
-    /// Acquires shared `engine_mutex` ONLY around `gs.raft.step()` for this group and
-    /// immediately releases it, then broadcasts `gs.commit_cond` whenever committed/applied
-    /// state, leadership/term, or ReadIndex quorum confirmation changes.
+    /// Completely skips `engine_mutex` when `hasPendingWorkLocked(gs)` is false.
+    /// When work is due, drains inbound RPCs before acquiring `engine_mutex`, holds `engine_mutex`
+    /// only around `gs.raft.step()` (LSM/apply), flushes outbound Raft RPCs to TCP outside
+    /// `engine_mutex`, and broadcasts `gs.commit_cond` on any state change.
     /// Returns `true` if `applied_index` advanced past `gs.last_applied`.
     fn stepGroupLocked(self: *CoreRaftEngine, gs: *RaftGroupSlot) bool {
+        if (!self.hasPendingWorkLocked(gs)) return false;
+
         const prev_applied = gs.raft.applied_index;
         const prev_commit = gs.raft.commit_index;
         const prev_role = gs.raft.role;
@@ -958,9 +1117,13 @@ pub const CoreRaftEngine = struct {
         const had_pending_reads = gs.raft.pending_reads.items.len > 0;
         const prev_confirmed_reads = if (had_pending_reads) countConfirmedReadsLocked(&gs.raft) else 0;
 
+        gs.adapter.drainInboundFromNet();
+        gs.adapter.defer_outbound = true;
         self.engine_mutex.lockUncancelable(self.io);
         const step_res = gs.raft.step();
         self.engine_mutex.unlock(self.io);
+        gs.adapter.defer_outbound = false;
+        gs.adapter.flushOutbound();
 
         if (step_res) |_| {
             gs.consecutive_step_errors = 0;
@@ -1041,6 +1204,7 @@ pub const CoreRaftEngine = struct {
 
         for (self.groups) |*gs| {
             gs.raft.deinit();
+            gs.adapter.deinit(self.allocator);
             self.allocator.destroy(gs.adapter);
             self.allocator.free(gs.group_name);
         }
@@ -1171,17 +1335,22 @@ pub const CoreRaftEngine = struct {
             gs.mutex.lockUncancelable(self.io);
             defer gs.mutex.unlock(self.io);
 
+            if (gs.raft.role != .leader) break :blk_wait .{ .not_leader = gs.raft.leader_id };
+
             const need_eng = anyPeerNeedsSnapshotLocked(&gs.raft);
+            gs.adapter.defer_outbound = true;
             if (need_eng) self.engine_mutex.lockUncancelable(self.io);
             const start_res = gs.raft.startReadIndex();
             if (need_eng) self.engine_mutex.unlock(self.io);
+            gs.adapter.defer_outbound = false;
+            gs.adapter.flushOutbound();
 
             const rid = switch (try start_res) {
                 .not_leader => |nl| break :blk_wait .{ .not_leader = nl.leader_hint },
                 .started => |s| s.request_id,
             };
 
-            if (gs.raft.peers.len == 0 or gs.raft.commit_index > gs.raft.applied_index or self.net.hasInboundForGroup(gs.group_id)) {
+            if (gs.raft.peers.len == 0 or gs.raft.commit_index > gs.raft.applied_index or self.hasInboundLocked(gs)) {
                 if (self.stepGroupLocked(gs)) applied_locally = true;
             }
 
@@ -1195,7 +1364,7 @@ pub const CoreRaftEngine = struct {
                     .pending => {},
                 }
 
-                if (self.net.hasInboundForGroup(gs.group_id)) {
+                if (self.hasInboundLocked(gs)) {
                     if (self.stepGroupLocked(gs)) applied_locally = true;
                     continue;
                 }
@@ -1272,11 +1441,16 @@ pub const CoreRaftEngine = struct {
         gs.mutex.lockUncancelable(self.io);
         defer gs.mutex.unlock(self.io);
 
+        if (gs.raft.role != .leader) return .{ .not_leader = gs.raft.leader_id };
+
         // Acquire shared `engine_mutex` briefly around `proposeCommand` (protects multi-group RLS precheck
-        // and any snapshot capture for lagging peers), then release immediately before waiting.
+        // and LSM log append), then flush outbound AppendEntries over TCP outside `engine_mutex`.
+        gs.adapter.defer_outbound = true;
         self.engine_mutex.lockUncancelable(self.io);
         const submit_res = gs.raft.proposeCommand(cmd);
         self.engine_mutex.unlock(self.io);
+        gs.adapter.defer_outbound = false;
+        gs.adapter.flushOutbound();
 
         const submit = submit_res catch |err| {
             if (err == error.PermissionDenied) {
@@ -1295,7 +1469,7 @@ pub const CoreRaftEngine = struct {
             .proposed => |p| p,
         };
 
-        if (gs.raft.peers.len == 0 or gs.raft.commit_index > gs.raft.applied_index or self.net.hasInboundForGroup(gs.group_id)) {
+        if (gs.raft.peers.len == 0 or gs.raft.commit_index > gs.raft.applied_index or self.hasInboundLocked(gs)) {
             if (self.stepGroupLocked(gs)) applied_locally = true;
         }
 
@@ -1309,7 +1483,7 @@ pub const CoreRaftEngine = struct {
                 .pending => {},
             }
 
-            if (self.net.hasInboundForGroup(gs.group_id)) {
+            if (self.hasInboundLocked(gs)) {
                 if (self.stepGroupLocked(gs)) applied_locally = true;
                 continue;
             }
@@ -1340,9 +1514,14 @@ pub const CoreRaftEngine = struct {
         gs.mutex.lockUncancelable(self.io);
         defer gs.mutex.unlock(self.io);
 
+        if (gs.raft.role != .leader) return .{ .not_leader = gs.raft.leader_id };
+
+        gs.adapter.defer_outbound = true;
         self.engine_mutex.lockUncancelable(self.io);
         const submit_res = gs.raft.proposeCommand(cmd);
         self.engine_mutex.unlock(self.io);
+        gs.adapter.defer_outbound = false;
+        gs.adapter.flushOutbound();
 
         const submit = try submit_res;
         const prop = switch (submit) {
@@ -1350,7 +1529,7 @@ pub const CoreRaftEngine = struct {
             .proposed => |p| p,
         };
 
-        if (gs.raft.peers.len == 0 or gs.raft.commit_index > gs.raft.applied_index or self.net.hasInboundForGroup(gs.group_id)) {
+        if (gs.raft.peers.len == 0 or gs.raft.commit_index > gs.raft.applied_index or self.hasInboundLocked(gs)) {
             if (self.stepGroupLocked(gs)) applied_locally = true;
         }
 
@@ -1391,7 +1570,7 @@ pub const CoreRaftEngine = struct {
                 return .{ .not_leader = leader_hint };
             }
 
-            if (self.net.hasInboundForGroup(gs.group_id)) {
+            if (self.hasInboundLocked(gs)) {
                 if (self.stepGroupLocked(gs)) applied_locally = true;
                 continue;
             }
@@ -1417,8 +1596,10 @@ pub const CoreRaftEngine = struct {
 
             for (0..gcount) |gi| {
                 const gs = self.getGroupSlot(@intCast(gi));
-                // Non-blocking tryLock ensures a busy Raft group (e.g. installing a snapshot or
-                // applying a large batch) NEVER stalls ticks, elections, or proposals on other groups.
+                // Per-group `gs.mutex` protects Raft state and network staging; non-blocking tryLock
+                // avoids stalling other groups' slots, while `stepGroupLocked` skips idle groups
+                // completely and acquires shared `engine_mutex` only briefly around `gs.raft.step()`
+                // for shared LSM/apply, flushing outbound TCP frames outside `engine_mutex`.
                 if (!gs.mutex.tryLock()) {
                     skipped_busy = true;
                     continue;
@@ -1687,4 +1868,16 @@ test "Wave 4B D1: condition variable wakeup delivers fast commit and ReadIndex c
         },
         else => return error.TestUnexpectedResult,
     }
+
+    // Wave 5A F7: Verify idle group skips `engine_mutex` completely (holding `engine_mutex`
+    // does NOT stall `tickLoop` or `groupStatus` when the group has no pending work).
+    engine_mutex.lockUncancelable(io);
+    io.sleep(std.Io.Duration.fromMilliseconds(25), .awake) catch {};
+    const idle_st = engine.status();
+    try testing.expectEqual(Role.leader, idle_st.role);
+    g0.mutex.lockUncancelable(io);
+    try testing.expect(!engine.hasPendingWorkLocked(g0));
+    try testing.expect(!engine.stepGroupLocked(g0));
+    g0.mutex.unlock(io);
+    engine_mutex.unlock(io);
 }

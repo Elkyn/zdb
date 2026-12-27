@@ -44,9 +44,12 @@ import {
   encodeValue,
 } from "../src/wire.ts";
 import { ZdbBuilder, ZdbCollectionRef, type WatchCallback, type WatchEvent, type ZdbTransport } from "../src/builder.ts";
+import { normalizeEnsureIndexInput } from "../src/client.ts";
 import {
+  BoundaryRegistryTs,
   MemoryPersistenceAdapter,
   MemoryStorage,
+  NormalizedRecordCache,
   OfflineZdbClient,
   type OfflineTransport,
 } from "../src/offline/index.ts";
@@ -1133,4 +1136,183 @@ test("D5-CLI: zdb index create sends id=0, defaults to state=building, and suppo
   } finally {
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
+});
+
+// --- 7. F8-TS: Multi-collection partition checkpoint isolation & online ensureIndex({ state: "building" }) ---
+
+test("F8-TS: sibling collection cached at rev 5 + full query of /posts at rev 50 does NOT skip rev 30 comment update", async () => {
+  const pullCalls: Array<{ pid: string; afterRev: bigint; afterOrdinal: number | undefined }> = [];
+  const serverComments = new Map<string, RecordEnvelope>([
+    [
+      "/orgs/acme/comments/c1",
+      {
+        partitionId: "acme",
+        path: "/orgs/acme/comments/c1",
+        revision: 5n,
+        generation: 1n,
+        deleted: false,
+        payload: { body: "v1-at-rev5" },
+      },
+    ],
+  ]);
+  const serverPosts: RecordEnvelope[] = [
+    {
+      partitionId: "acme",
+      path: "/orgs/acme/posts/p1",
+      revision: 50n,
+      generation: 1n,
+      deleted: false,
+      payload: { title: "Post at rev 50" },
+    },
+  ];
+  const journalEvents: ChangeEvent[] = [
+    {
+      partitionId: "acme",
+      revision: 30n,
+      ordinal: 0,
+      txId: 30n,
+      mutationId: "m-c1-30",
+      recordPath: "/orgs/acme/comments/c1",
+      op: ChangeOp.UPDATE,
+      changedFields: ["body"],
+      beforeIndexedFields: ABSENT,
+      afterOrDelta: { body: "v2-at-rev30" },
+    },
+    {
+      partitionId: "acme",
+      revision: 50n,
+      ordinal: 0,
+      txId: 50n,
+      mutationId: "m-p1-50",
+      recordPath: "/orgs/acme/posts/p1",
+      op: ChangeOp.INSERT,
+      changedFields: ["title"],
+      beforeIndexedFields: ABSENT,
+      afterOrDelta: { title: "Post at rev 50" },
+    },
+  ];
+
+  const transport: OfflineTransport = {
+    defaultClientId: "f8-ts-client",
+    nextMutationId: () => "f8-m1",
+    async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+      if (req.exactGet && req.path === "/orgs/acme/comments/c1") {
+        const rec = serverComments.get(req.path)!;
+        return {
+          snapshotRevision: 5n,
+          databaseEpoch: 1n,
+          count: 1n,
+          items: [rec],
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      }
+      if (!req.exactGet && req.path === "/orgs/acme/posts") {
+        return {
+          snapshotRevision: 50n,
+          databaseEpoch: 1n,
+          count: BigInt(serverPosts.length),
+          items: serverPosts,
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      }
+      return {
+        snapshotRevision: 50n,
+        databaseEpoch: 1n,
+        count: 0n,
+        items: [],
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate() {
+      throw new Error("unused");
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+    async pullChanges(partitionId, afterRevision, _expectedEpoch, afterOrdinal): Promise<SyncPullResp> {
+      const after = typeof afterRevision === "bigint" ? afterRevision : BigInt(afterRevision);
+      pullCalls.push({ pid: partitionId, afterRev: after, afterOrdinal });
+      const matching = journalEvents.filter((ev) => ev.revision > after);
+      return {
+        databaseEpoch: 1n,
+        currentRevision: 50n,
+        gcFloorRevision: 0n,
+        securityVersion: 1n,
+        events: matching,
+        hasMore: false,
+        lastOrdinal: 0xffffffff,
+      };
+    },
+  };
+
+  const client = new OfflineZdbClient({
+    transport,
+    storage: new MemoryPersistenceAdapter(),
+    warnOnMemoryFallback: false,
+    boundaryRules: [{ pattern: "/orgs/$orgId/comments/$commentId", partitionSource: "orgId" }],
+  });
+  await client.init();
+
+  // 1. Cache /orgs/acme/comments/c1 at rev 5 (no partition checkpoint yet)
+  const c1Initial = await client.at("/orgs/acme/comments/c1").get();
+  assert.deepEqual(c1Initial.data, { body: "v1-at-rev5" });
+
+  // 2. Full unfiltered query of sibling collection /orgs/acme/posts returns at rev 50
+  const postsList = await client.at("/orgs/acme/posts").list();
+  assert.equal(postsList.data.length, 1);
+
+  // 3. Reconnect MUST NOT skip rev 30 update on /orgs/acme/comments/c1!
+  await client.simulateOffline();
+  await client.reconnect();
+
+  assert.ok(pullCalls.length >= 1, "expected sync_pull for acme");
+  assert.ok(
+    pullCalls[0].afterRev <= 5n,
+    `expected partition checkpoint clamped <= 5n, got ${pullCalls[0].afterRev}`,
+  );
+
+  await client.simulateOffline();
+  const c1After = await client.at("/orgs/acme/comments/c1").get();
+  assert.deepEqual(c1After.data, { body: "v2-at-rev30" });
+
+  // 4. Reverse order: full query of /posts at rev 50 first, then sibling /comments/c1 cached at rev 5
+  const storage2 = new MemoryPersistenceAdapter();
+  const boundaries2 = BoundaryRegistryTs.createDefault();
+  boundaries2.addRule({ pattern: "/orgs/$orgId/comments/$commentId", partitionSource: "orgId" });
+  const cache2 = new NormalizedRecordCache(storage2, boundaries2);
+  await cache2.load();
+  await cache2.applyQueryResponse(
+    { path: "/orgs/acme/posts" },
+    {
+      snapshotRevision: 50n,
+      databaseEpoch: 1n,
+      count: 1n,
+      items: serverPosts,
+      nextPageCursor: null,
+      includedRefs: [],
+    },
+  );
+  assert.equal(cache2.getPartitionCheckpoint("acme").revision, 50n);
+  await cache2.putRecord(serverComments.get("/orgs/acme/comments/c1")!);
+  assert.equal(
+    cache2.getPartitionCheckpoint("acme").revision,
+    5n,
+    "caching an older sibling collection record must clamp collection-bootstrapped checkpoint",
+  );
+
+  // 5. ensureIndex input normalization allows { state: "building" } cleanly for online creation
+  const onlineDef = normalizeEnsureIndexInput({
+    name: "idx_online_comments",
+    collection_pattern: "/orgs/$orgId/comments/$commentId",
+    fields: [{ name: "createdAt", direction: "desc" }],
+    state: "building",
+  });
+  assert.equal(onlineDef.id, 0);
+  assert.equal(onlineDef.state, IndexState.BUILDING);
 });

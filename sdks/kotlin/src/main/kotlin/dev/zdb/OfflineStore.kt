@@ -176,6 +176,21 @@ data class PendingMutation(
 
 data class RejectedMutation(val mutation: PendingMutation, val error: ZdbException)
 
+data class PendingConflict(
+    val mutation: PendingMutation,
+    val status: ZdbStatus,
+    val message: String,
+    val failedAtMs: Long = System.currentTimeMillis()
+)
+
+data class PartitionJournalCheckpoint(
+    val revision: Long,
+    val ordinal: Long? = null
+) {
+    val normalizedOrdinal: Long?
+        get() = normalizeUnsignedOrdinal(ordinal)
+}
+
 data class OfflineIdentityBinding(
     val endpoint: String = "",
     val database: String = "",
@@ -351,7 +366,8 @@ data class OfflineSyncMetadata(
     var databaseEpoch: Long = 0L,
     var securityVersion: Long = 0L,
     val partitionRevisions: MutableMap<String, Long> = LinkedHashMap(),
-    var identity: OfflineIdentityBinding? = null
+    var identity: OfflineIdentityBinding? = null,
+    val partitionCheckpoints: MutableMap<String, PartitionJournalCheckpoint> = LinkedHashMap()
 )
 
 data class OfflineSessionToken(
@@ -369,6 +385,7 @@ class OfflineStore(
     private val records = LinkedHashMap<String, RecordEnvelope>()
     private val outbox = ArrayList<PendingMutation>()
     private val quarantinedBatches = ArrayList<QuarantinedOutboxBatch>()
+    private val conflicts = ArrayList<PendingConflict>()
     private val meta = OfflineSyncMetadata()
     private var identityLocked: Boolean = false
     private var hadPersistedDataOnInit: Boolean = false
@@ -381,7 +398,7 @@ class OfflineStore(
             stateFile = f
             if (f.exists() && f.length() > 0) {
                 loadLocked(f)
-                hadPersistedDataOnInit = records.isNotEmpty() || outbox.isNotEmpty()
+                hadPersistedDataOnInit = records.isNotEmpty() || outbox.isNotEmpty() || conflicts.isNotEmpty()
             }
         } else {
             stateFile = null
@@ -489,7 +506,9 @@ class OfflineStore(
             outbox.clear()
         }
         records.clear()
+        conflicts.clear()
         meta.partitionRevisions.clear()
+        meta.partitionCheckpoints.clear()
         meta.databaseEpoch = 0L
         meta.securityVersion = 0L
         meta.identity = next?.normalized()?.takeIf { it.isBound }
@@ -625,7 +644,7 @@ class OfflineStore(
         val tmp = File(f.parentFile, f.name + ".tmp")
         DataOutputStream(tmp.outputStream().buffered()).use { dos ->
             dos.writeInt(0x5A444F46) // "ZDOF"
-            dos.writeInt(2) // version 2 (adds identity binding + quarantined outbox)
+            dos.writeInt(3) // version 3 (adds durable (revision, ordinal) checkpoints + pending conflicts)
             dos.writeLong(meta.databaseEpoch)
             dos.writeLong(meta.securityVersion)
             dos.writeInt(meta.partitionRevisions.size)
@@ -659,6 +678,23 @@ class OfflineStore(
                     writePendingMutation(dos, m)
                 }
             }
+            dos.writeInt(meta.partitionCheckpoints.size)
+            for ((pid, cp) in meta.partitionCheckpoints) {
+                writeUtf8(dos, pid)
+                dos.writeLong(cp.revision)
+                val ord = cp.normalizedOrdinal
+                dos.writeBoolean(ord != null)
+                if (ord != null) {
+                    dos.writeLong(ord)
+                }
+            }
+            dos.writeInt(conflicts.size)
+            for (c in conflicts) {
+                writePendingMutation(dos, c.mutation)
+                dos.writeInt(c.status.code)
+                writeUtf8(dos, c.message)
+                dos.writeLong(c.failedAtMs)
+            }
         }
         Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
     }
@@ -668,10 +704,13 @@ class OfflineStore(
             val magic = dis.readInt()
             if (magic != 0x5A444F46) throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid OfflineStore magic")
             val ver = dis.readInt()
-            if (ver != 1 && ver != 2) throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Unsupported OfflineStore version $ver")
+            if (ver != 1 && ver != 2 && ver != 3) {
+                throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Unsupported OfflineStore version $ver")
+            }
             meta.databaseEpoch = dis.readLong()
             meta.securityVersion = dis.readLong()
             meta.partitionRevisions.clear()
+            meta.partitionCheckpoints.clear()
             val prCount = dis.readInt()
             if (prCount < 0 || prCount > WireConstants.MAX_DECODE_NODES) {
                 throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid partitionRevisions count: $prCount")
@@ -709,6 +748,7 @@ class OfflineStore(
             }
             meta.identity = null
             quarantinedBatches.clear()
+            conflicts.clear()
             if (ver >= 2) {
                 meta.identity = readIdentity(dis)
                 val qCount = dis.readInt()
@@ -730,6 +770,30 @@ class OfflineStore(
                     quarantinedBatches.add(QuarantinedOutboxBatch(prevId, nextId, ts, entries))
                 }
             }
+            if (ver >= 3) {
+                val cpCount = dis.readInt()
+                if (cpCount < 0 || cpCount > WireConstants.MAX_DECODE_NODES) {
+                    throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid partitionCheckpoints count: $cpCount")
+                }
+                for (i in 0 until cpCount) {
+                    val pid = readUtf8(dis)
+                    val rev = dis.readLong()
+                    val hasOrd = dis.readBoolean()
+                    val ord = if (hasOrd) normalizeUnsignedOrdinal(dis.readLong()) else null
+                    meta.partitionCheckpoints[pid] = PartitionJournalCheckpoint(rev, ord)
+                }
+                val cCount = dis.readInt()
+                if (cCount < 0 || cCount > WireConstants.MAX_DECODE_NODES) {
+                    throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid pendingConflicts count: $cCount")
+                }
+                for (i in 0 until cCount) {
+                    val mut = readPendingMutation(dis)
+                    val status = ZdbStatus.fromCode(dis.readInt())
+                    val msg = readUtf8(dis)
+                    val failedAt = dis.readLong()
+                    conflicts.add(PendingConflict(mut, status, msg, failedAt))
+                }
+            }
         }
     }
 
@@ -738,7 +802,8 @@ class OfflineStore(
             databaseEpoch = meta.databaseEpoch,
             securityVersion = meta.securityVersion,
             partitionRevisions = LinkedHashMap(meta.partitionRevisions),
-            identity = meta.identity
+            identity = meta.identity,
+            partitionCheckpoints = LinkedHashMap(meta.partitionCheckpoints)
         )
     }
 
@@ -747,6 +812,7 @@ class OfflineStore(
         if (meta.databaseEpoch != 0L && serverEpoch != 0L && meta.databaseEpoch != serverEpoch) {
             records.clear()
             meta.partitionRevisions.clear()
+            meta.partitionCheckpoints.clear()
             meta.databaseEpoch = serverEpoch
             saveLocked()
             return true
@@ -762,6 +828,7 @@ class OfflineStore(
         assertGenerationLocked(expectedGeneration)
         records.clear()
         meta.partitionRevisions.clear()
+        meta.partitionCheckpoints.clear()
         if (newEpoch != null) meta.databaseEpoch = newEpoch
         saveLocked()
     }
@@ -771,6 +838,7 @@ class OfflineStore(
         val cleared = records.values.filter { it.partitionId == partitionId }.map { it.path }.sorted()
         for (p in cleared) records.remove(p)
         meta.partitionRevisions.remove(partitionId)
+        meta.partitionCheckpoints.remove(partitionId)
         saveLocked()
         cleared
     }
@@ -785,7 +853,20 @@ class OfflineStore(
         if (databaseEpoch != null && databaseEpoch != 0L) meta.databaseEpoch = databaseEpoch
         val prev = meta.partitionRevisions[partitionId] ?: 0L
         if (revision > prev) meta.partitionRevisions[partitionId] = revision
+        val candidate = PartitionJournalCheckpoint(revision, null)
+        if (isCheckpointAhead(candidate, meta.partitionCheckpoints[partitionId])) {
+            meta.partitionCheckpoints[partitionId] = candidate
+        }
         saveLocked()
+    }
+
+    fun partitionCheckpoint(partitionId: String): PartitionJournalCheckpoint = synchronized(lock) {
+        val cp = meta.partitionCheckpoints[partitionId]
+        if (cp != null) {
+            PartitionJournalCheckpoint(cp.revision, cp.normalizedOrdinal)
+        } else {
+            PartitionJournalCheckpoint(meta.partitionRevisions[partitionId] ?: 0L, null)
+        }
     }
 
     fun resolvePartitionId(path: String): String? {
@@ -822,6 +903,51 @@ class OfflineStore(
         assertGenerationLocked(expectedGeneration)
         val removed = outbox.removeAll { it.clientId == clientId && it.mutationId == mutationId }
         if (removed) saveLocked()
+    }
+
+    fun recordConflict(conflict: PendingConflict, expectedGeneration: Long? = null) = synchronized(lock) {
+        if (identityLocked) {
+            throw ZdbException(ZdbStatus.PERMISSION_DENIED, "Offline store identity is locked")
+        }
+        assertGenerationLocked(expectedGeneration)
+        outbox.removeAll {
+            it.clientId == conflict.mutation.clientId && it.mutationId == conflict.mutation.mutationId
+        }
+        if (conflicts.none {
+                it.mutation.clientId == conflict.mutation.clientId &&
+                    it.mutation.mutationId == conflict.mutation.mutationId
+            }
+        ) {
+            conflicts.add(conflict)
+        }
+        saveLocked()
+    }
+
+    fun pendingConflicts(): List<PendingConflict> = synchronized(lock) {
+        if (identityLocked) emptyList() else conflicts.toList()
+    }
+
+    fun removePendingConflict(clientId: String, mutationId: String, expectedGeneration: Long? = null) =
+        synchronized(lock) {
+            if (identityLocked) {
+                throw ZdbException(ZdbStatus.PERMISSION_DENIED, "Offline store identity is locked")
+            }
+            assertGenerationLocked(expectedGeneration)
+            val removed = conflicts.removeAll {
+                it.mutation.clientId == clientId && it.mutation.mutationId == mutationId
+            }
+            if (removed) saveLocked()
+        }
+
+    fun clearPendingConflicts(expectedGeneration: Long? = null) = synchronized(lock) {
+        if (identityLocked) {
+            throw ZdbException(ZdbStatus.PERMISSION_DENIED, "Offline store identity is locked")
+        }
+        assertGenerationLocked(expectedGeneration)
+        if (conflicts.isNotEmpty()) {
+            conflicts.clear()
+            saveLocked()
+        }
     }
 
     fun hasPendingWrites(path: String): Boolean = synchronized(lock) {
@@ -907,6 +1033,7 @@ class OfflineStore(
         if (databaseEpoch != null && meta.databaseEpoch != 0L && databaseEpoch != 0L && databaseEpoch != meta.databaseEpoch) {
             records.clear()
             meta.partitionRevisions.clear()
+            meta.partitionCheckpoints.clear()
             meta.databaseEpoch = databaseEpoch
         } else if (databaseEpoch != null && databaseEpoch != 0L) {
             meta.databaseEpoch = databaseEpoch
@@ -939,10 +1066,18 @@ class OfflineStore(
         if (meta.databaseEpoch != 0L && resp.databaseEpoch != 0L && meta.databaseEpoch != resp.databaseEpoch) {
             records.clear()
             meta.partitionRevisions.clear()
+            meta.partitionCheckpoints.clear()
         }
         if (resp.databaseEpoch != 0L) meta.databaseEpoch = resp.databaseEpoch
         if (resp.securityVersion != 0L) meta.securityVersion = resp.securityVersion
         for (ev in resp.events) applyChangeEventLocked(ev)
+        val candidate = PartitionJournalCheckpoint(
+            revision = resp.currentRevision,
+            ordinal = normalizeUnsignedOrdinal(resp.lastOrdinal)
+        )
+        if (isCheckpointAhead(candidate, meta.partitionCheckpoints[partitionId])) {
+            meta.partitionCheckpoints[partitionId] = candidate
+        }
         val prev = meta.partitionRevisions[partitionId] ?: 0L
         if (resp.currentRevision > prev) meta.partitionRevisions[partitionId] = resp.currentRevision
         saveLocked()
@@ -1309,6 +1444,20 @@ class OfflineStore(
     }
 
     companion object {
+        internal fun isCheckpointAhead(
+            candidate: PartitionJournalCheckpoint,
+            prev: PartitionJournalCheckpoint?
+        ): Boolean {
+            if (prev == null) return true
+            if (candidate.revision > prev.revision) return true
+            if (candidate.revision < prev.revision) return false
+            val prevOrd = prev.normalizedOrdinal
+            val candOrd = candidate.normalizedOrdinal
+            if (prevOrd == null) return false
+            if (candOrd == null) return true
+            return candOrd > prevOrd
+        }
+
         private fun writeUtf8(dos: DataOutputStream, s: String) {
             val b = s.toByteArray(StandardCharsets.UTF_8)
             dos.writeInt(b.size)

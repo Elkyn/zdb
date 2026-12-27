@@ -241,29 +241,6 @@ pub const SchemaValidationMode = enum(u8) {
     }
 };
 
-pub const OwnedSchemaRule = struct {
-    collection_pattern: []u8,
-    match_pattern: []u8,
-    mode: SchemaValidationMode,
-    strict_fields: bool,
-    fields: []model.FieldRule,
-
-    pub fn deinit(self: OwnedSchemaRule, allocator: Allocator) void {
-        allocator.free(self.collection_pattern);
-        allocator.free(self.match_pattern);
-        for (self.fields) |f| allocator.free(f.name);
-        allocator.free(self.fields);
-    }
-
-    pub fn asCollectionSchema(self: *const OwnedSchemaRule) model.CollectionSchema {
-        return .{
-            .pattern = self.match_pattern,
-            .fields = self.fields,
-            .strict_fields = self.strict_fields,
-        };
-    }
-};
-
 fn buildSchemaMatchPatternAlloc(allocator: Allocator, collection_pattern: []const u8) Allocator.Error![]u8 {
     // Collection paths in ZDB have odd segment counts (e.g. "/notes" or "/orgs/$orgId/posts");
     // boundary record patterns have even segment counts (e.g. "/notes/$id" or "/orgs/$orgId/posts/$postId").
@@ -304,7 +281,6 @@ pub const ServerRuntime = struct {
 
     boundaries: BoundaryRegistry,
     schema_registry: SchemaRegistry,
-    schema_rules: std.ArrayList(OwnedSchemaRule) = .empty,
     rls: RlsEngine,
     security_tracker: SecurityVersionTracker,
     membership_store: MembershipStore,
@@ -324,6 +300,8 @@ pub const ServerRuntime = struct {
     index_builder_cond: std.Io.Condition = .init,
     index_builder_signaled: bool = false,
     raft_status_thread: ?std.Thread = null,
+    realtime_tick_thread: ?std.Thread = null,
+    active_ws_conns: std.atomic.Value(usize) = .init(0),
     wal_archive_client: ?*archive.ObjectStoreClient = null,
     wal_archiver: ?*archive.WalArchiver = null,
     manual_backup_seq: std.atomic.Value(u64) = .init(1),
@@ -352,6 +330,7 @@ pub const ServerRuntime = struct {
     ws_conns_by_id: std.AutoHashMapUnmanaged(u64, *WsConnection) = .empty,
     next_conn_id: std.atomic.Value(u64) = .init(1),
     next_delta_req_id: std.atomic.Value(u32) = .init(1_000_000),
+    next_studio_mut_id: std.atomic.Value(u64) = .init(1),
 
     pub fn lockEngineShared(self: *ServerRuntime) void {
         if (self.raft_engine != null) {
@@ -413,7 +392,6 @@ pub const ServerRuntime = struct {
         try partition.SecurityCatalog.loadBoundaries(allocator, &self.lsm, &self.boundaries, null);
         self.schema_registry = SchemaRegistry.init(allocator);
         errdefer self.schema_registry.deinit();
-        self.schema_rules = .empty;
         self.rls = RlsEngine.init(allocator);
         errdefer self.rls.deinit();
         self.security_tracker = SecurityVersionTracker.init(1);
@@ -505,6 +483,7 @@ pub const ServerRuntime = struct {
         self.ws_conns_by_id = .empty;
         self.next_conn_id = .init(1);
         self.next_delta_req_id = .init(1_000_000);
+        self.next_studio_mut_id = .init(1);
         self.raft_engine = null;
         self.backup_stop = .init(false);
         self.backup_thread = null;
@@ -514,6 +493,8 @@ pub const ServerRuntime = struct {
         self.index_builder_cond = .init;
         self.index_builder_signaled = false;
         self.raft_status_thread = null;
+        self.realtime_tick_thread = null;
+        self.active_ws_conns = .init(0);
         self.wal_archive_client = null;
         self.wal_archiver = null;
         self.manual_backup_seq = .init(1);
@@ -536,6 +517,31 @@ pub const ServerRuntime = struct {
             self.index_builder_signaled = true;
         }
         self.unlockEngineExclusive();
+
+        // Start continuous WAL archiver BEFORE spawning Raft/background threads so fail-closed
+        // startup errors unwind cleanly with zero leaked threads or resources (F5).
+        if (cfg.archive_endpoint.len > 0) {
+            try self.startWalArchiver();
+        } else if (cfg.backup_interval_sec > 0) {
+            self.startWalArchiver() catch |err| {
+                logger.warn(self.io, "wal_archiver", "failed to start default local WAL archiver", &.{
+                    logger.Field.str("error", @errorName(err)),
+                });
+            };
+        }
+        errdefer {
+            if (self.wal_archiver) |wa| {
+                wa.stopBackground();
+                wa.deinit();
+                self.allocator.destroy(wa);
+                self.wal_archiver = null;
+            }
+            if (self.wal_archive_client) |wc| {
+                wc.deinit();
+                self.allocator.destroy(wc);
+                self.wal_archive_client = null;
+            }
+        }
 
         // Enable real multi-node TCP Raft / Multi-Raft consensus when running `--mode=core` with `--peers`
         // unless explicitly disabled via `ZDB_RAFT_ENABLED=false` / `--raft-enabled=false`.
@@ -577,6 +583,9 @@ pub const ServerRuntime = struct {
         // Launch background OnlineIndexBuilder worker
         self.index_builder_thread = std.Thread.spawn(.{}, indexBuilderLoop, .{self}) catch null;
 
+        // Launch lightweight idle-tick worker to flush throttled Class C invalidations during idle periods (F10)
+        self.realtime_tick_thread = std.Thread.spawn(.{}, realtimeTickLoop, .{self}) catch null;
+
         if (cfg.gc_interval_sec > 0) {
             self.gc_thread = std.Thread.spawn(.{}, scheduledGcLoop, .{self}) catch null;
         }
@@ -585,54 +594,65 @@ pub const ServerRuntime = struct {
             self.backup_thread = std.Thread.spawn(.{}, scheduledBackupLoop, .{self}) catch null;
         }
 
-        // Start continuous WAL archiver when archiving or periodic backups are configured
-        if (cfg.archive_endpoint.len > 0 or cfg.backup_interval_sec > 0) {
-            self.startWalArchiverBestEffort();
-        }
-
         return self;
     }
 
-    fn startWalArchiverBestEffort(self: *ServerRuntime) void {
-        const cfg = self.config;
-        const bucket = if (cfg.archive_bucket.len > 0) cfg.archive_bucket else "zdb-backups";
-
-        const client = self.allocator.create(archive.ObjectStoreClient) catch return;
-        const init_res: anyerror!archive.ObjectStoreClient = if (cfg.archive_endpoint.len > 0) blk: {
+    fn openArchiveClient(
+        allocator: Allocator,
+        io: std.Io,
+        cfg: ServerConfig,
+        bucket: []const u8,
+    ) anyerror!archive.ObjectStoreClient {
+        var client = if (cfg.archive_endpoint.len > 0) blk: {
             if (std.mem.startsWith(u8, cfg.archive_endpoint, "http://") or
                 std.mem.startsWith(u8, cfg.archive_endpoint, "https://"))
             {
-                break :blk archive.ObjectStoreClient.initHttp(self.allocator, self.io, cfg.archive_endpoint, bucket);
+                break :blk try archive.ObjectStoreClient.initHttp(allocator, io, cfg.archive_endpoint, bucket);
             }
-            break :blk archive.ObjectStoreClient.initLocalDir(self.allocator, self.io, cfg.archive_endpoint, bucket);
+            if (std.mem.startsWith(u8, cfg.archive_endpoint, "file://")) {
+                const local_root = cfg.archive_endpoint["file://".len..];
+                if (local_root.len == 0) return error.InvalidEndpoint;
+                var c = try archive.ObjectStoreClient.initLocalDir(allocator, io, local_root, bucket);
+                errdefer c.deinit();
+                try c.ensureBucket();
+                break :blk c;
+            }
+            if (std.mem.find(u8, cfg.archive_endpoint, "://") != null) {
+                return error.InvalidEndpoint;
+            }
+            var c = try archive.ObjectStoreClient.initLocalDir(allocator, io, cfg.archive_endpoint, bucket);
+            errdefer c.deinit();
+            try c.ensureBucket();
+            break :blk c;
         } else blk: {
-            const local_arch = std.fmt.allocPrint(self.allocator, "{s}/archive", .{cfg.data_dir}) catch |err| break :blk err;
-            defer self.allocator.free(local_arch);
-            break :blk archive.ObjectStoreClient.initLocalDir(self.allocator, self.io, local_arch, bucket);
+            const local_arch = try std.fmt.allocPrint(allocator, "{s}/archive", .{cfg.data_dir});
+            defer allocator.free(local_arch);
+            break :blk try archive.ObjectStoreClient.initLocalDir(allocator, io, local_arch, bucket);
         };
-        client.* = init_res catch |err| {
-            self.allocator.destroy(client);
-            logger.warn(self.io, "wal_archiver", "failed to initialize archive object store client", &.{
+        errdefer client.deinit();
+        if (cfg.archive_signing_key.len > 0) {
+            try client.setSigningKey(cfg.archive_signing_key);
+        }
+        return client;
+    }
+
+    fn startWalArchiver(self: *ServerRuntime) anyerror!void {
+        const cfg = self.config;
+        const bucket = if (cfg.archive_bucket.len > 0) cfg.archive_bucket else "zdb-backups";
+
+        const client = try self.allocator.create(archive.ObjectStoreClient);
+        errdefer self.allocator.destroy(client);
+        client.* = openArchiveClient(self.allocator, self.io, cfg, bucket) catch |err| {
+            logger.err(self.io, "wal_archiver", "failed to initialize archive object store client", &.{
+                logger.Field.str("endpoint", cfg.archive_endpoint),
                 logger.Field.str("error", @errorName(err)),
             });
-            return;
+            return err;
         };
-        if (cfg.archive_signing_key.len > 0) {
-            client.setSigningKey(cfg.archive_signing_key) catch |err| {
-                client.deinit();
-                self.allocator.destroy(client);
-                logger.warn(self.io, "wal_archiver", "failed to configure archive signing key", &.{
-                    logger.Field.str("error", @errorName(err)),
-                });
-                return;
-            };
-        }
+        errdefer client.deinit();
 
-        const arch = self.allocator.create(archive.WalArchiver) catch {
-            client.deinit();
-            self.allocator.destroy(client);
-            return;
-        };
+        const arch = try self.allocator.create(archive.WalArchiver);
+        errdefer self.allocator.destroy(arch);
         arch.* = archive.WalArchiver.initWithOptions(
             self.allocator,
             self.io,
@@ -644,26 +664,23 @@ pub const ServerRuntime = struct {
                 .lsm = &self.lsm,
             },
         ) catch |err| {
-            self.allocator.destroy(arch);
-            client.deinit();
-            self.allocator.destroy(client);
-            logger.warn(self.io, "wal_archiver", "failed to initialize WAL archiver", &.{
+            logger.err(self.io, "wal_archiver", "failed to initialize WAL archiver", &.{
                 logger.Field.str("error", @errorName(err)),
             });
-            return;
+            return err;
         };
+        errdefer {
+            self.lsm.enableWalArchivalPin(false);
+            arch.deinit();
+        }
         arch.attachLsm(&self.lsm);
         self.lsm.enableWalArchivalPin(true);
 
         arch.startBackground(1000) catch |err| {
-            arch.deinit();
-            self.allocator.destroy(arch);
-            client.deinit();
-            self.allocator.destroy(client);
-            logger.warn(self.io, "wal_archiver", "failed to start WAL archiver background thread", &.{
+            logger.err(self.io, "wal_archiver", "failed to start WAL archiver background thread", &.{
                 logger.Field.str("error", @errorName(err)),
             });
-            return;
+            return err;
         };
 
         self.wal_archive_client = client;
@@ -1001,7 +1018,7 @@ pub const ServerRuntime = struct {
 
     pub fn refreshAtomicHealthSnapshotLocked(self: *ServerRuntime) void {
         const lstats = self.lsm.stats();
-        const lsm_healthy = !self.lsm.poisoned;
+        const lsm_healthy = !self.lsm.isPoisoned();
         self.cached_epoch_atomic.store(lstats.database_epoch, .release);
         self.cached_seq_atomic.store(lstats.current_seq, .release);
         if (self.raft_engine == null) {
@@ -1016,7 +1033,7 @@ pub const ServerRuntime = struct {
 
         self.lockEngineShared();
         const lstats = self.lsm.stats();
-        const lsm_healthy = !self.lsm.poisoned;
+        const lsm_healthy = !self.lsm.isPoisoned();
         self.unlockEngineShared();
 
         var all_healthy = lsm_healthy;
@@ -1047,6 +1064,20 @@ pub const ServerRuntime = struct {
             _ = std.posix.poll(&.{}, 50) catch {};
             if (self.backup_stop.load(.acquire)) break;
             self.refreshRaftStatusSnapshot();
+        }
+    }
+
+    fn realtimeTickLoop(self: *ServerRuntime) void {
+        while (!self.backup_stop.load(.acquire)) {
+            _ = std.posix.poll(&.{}, 25) catch {};
+            if (self.backup_stop.load(.acquire)) break;
+            if (self.active_ws_conns.load(.acquire) == 0) continue;
+            self.lockEngineShared();
+            const has_subs = self.realtime_engine.activeCount() > 0;
+            self.unlockEngineShared();
+            if (has_subs) {
+                self.broadcastPendingDeltas();
+            }
         }
     }
 
@@ -1081,62 +1112,51 @@ pub const ServerRuntime = struct {
             };
             defer self.allocator.free(name);
 
-            var client = if (self.config.archive_endpoint.len > 0)
-                archive.ObjectStoreClient.initHttp(self.allocator, self.io, self.config.archive_endpoint, bucket) catch |err| {
-                    logger.err(self.io, "backup", "failed to initialize HTTP object store client", &.{
-                        logger.Field.str("backup_id", name),
-                        logger.Field.str("endpoint", self.config.archive_endpoint),
-                        logger.Field.str("error", @errorName(err)),
-                    });
-                    self.metrics.recordBackupFailure(self.io);
-                    continue;
-                }
-            else blk: {
-                const local_arch = std.fmt.allocPrint(self.allocator, "{s}/archive", .{self.config.data_dir}) catch |err| {
-                    logger.err(self.io, "backup", "failed to format local archive path", &.{
-                        logger.Field.str("backup_id", name),
-                        logger.Field.str("error", @errorName(err)),
-                    });
-                    self.metrics.recordBackupFailure(self.io);
-                    continue;
-                };
-                defer self.allocator.free(local_arch);
-                break :blk archive.ObjectStoreClient.initLocalDir(self.allocator, self.io, local_arch, bucket) catch |err| {
-                    logger.err(self.io, "backup", "failed to initialize local archive client", &.{
-                        logger.Field.str("backup_id", name),
-                        logger.Field.str("error", @errorName(err)),
-                    });
-                    self.metrics.recordBackupFailure(self.io);
-                    continue;
-                };
+            var client = openArchiveClient(self.allocator, self.io, self.config, bucket) catch |err| {
+                logger.err(self.io, "backup", "failed to initialize archive object store client", &.{
+                    logger.Field.str("backup_id", name),
+                    logger.Field.str("endpoint", self.config.archive_endpoint),
+                    logger.Field.str("error", @errorName(err)),
+                });
+                self.metrics.recordBackupFailure(self.io);
+                continue;
             };
             defer client.deinit();
-            if (self.config.archive_signing_key.len > 0) {
-                client.setSigningKey(self.config.archive_signing_key) catch |err| {
-                    logger.err(self.io, "backup", "failed to set archive signing key", &.{
-                        logger.Field.str("backup_id", name),
-                        logger.Field.str("error", @errorName(err)),
-                    });
-                    self.metrics.recordBackupFailure(self.io);
-                    continue;
-                };
-            }
 
-            self.lockEngineExclusive();
-            const prep = archive.BackupManager.prepareBackupSnapshot(self.allocator, &self.lsm, name) catch |err| {
-                self.unlockEngineExclusive();
-                logger.err(self.io, "backup", "failed to prepare backup snapshot", &.{
+            // Capture pinned MVCC checkpoint under a brief shared lock, then release the engine
+            // lock before streaming SSTable/WAL files so concurrent reads & writes never stall (F10).
+            self.lockEngineShared();
+            const cp = self.lsm.createCheckpoint(self.allocator) catch |err| {
+                self.unlockEngineShared();
+                logger.err(self.io, "backup", "failed to create pinned backup checkpoint", &.{
                     logger.Field.str("backup_id", name),
                     logger.Field.str("error", @errorName(err)),
                 });
                 self.metrics.recordBackupFailure(self.io);
                 continue;
             };
-            self.unlockEngineExclusive();
-            defer prep.deinit(self.allocator);
+            self.unlockEngineShared();
+            defer cp.deinit(self.allocator);
 
-            const sum = archive.BackupManager.uploadBackupSnapshot(self.allocator, &prep, &client) catch |err| {
-                logger.err(self.io, "backup", "failed to upload backup snapshot", &.{
+            const lineage_id = archive.wal_archiver.loadOrCreateLineageId(self.allocator, self.io, self.config.data_dir) catch |err| {
+                logger.err(self.io, "backup", "failed to load or create backup lineage id", &.{
+                    logger.Field.str("backup_id", name),
+                    logger.Field.str("error", @errorName(err)),
+                });
+                self.metrics.recordBackupFailure(self.io);
+                continue;
+            };
+            defer self.allocator.free(lineage_id);
+
+            const sum = archive.BackupManager.streamBackupFromCheckpointWithOptions(
+                self.allocator,
+                &self.lsm,
+                &cp,
+                &client,
+                name,
+                .{ .node_id = self.config.node_id, .lineage_id = lineage_id },
+            ) catch |err| {
+                logger.err(self.io, "backup", "failed to stream backup snapshot", &.{
                     logger.Field.str("backup_id", name),
                     logger.Field.str("error", @errorName(err)),
                 });
@@ -1183,6 +1203,10 @@ pub const ServerRuntime = struct {
             rt.join();
             self.raft_status_thread = null;
         }
+        if (self.realtime_tick_thread) |rtt| {
+            rtt.join();
+            self.realtime_tick_thread = null;
+        }
         if (self.wal_archiver) |wa| {
             wa.stopBackground();
             wa.deinit();
@@ -1210,8 +1234,6 @@ pub const ServerRuntime = struct {
         self.membership_store.deinit();
         self.rls.deinit();
         self.schema_registry.deinit();
-        for (self.schema_rules.items) |rule| rule.deinit(self.allocator);
-        self.schema_rules.deinit(self.allocator);
         self.boundaries.deinit();
         self.lsm.close();
         self.storage_io.deinit();
@@ -1244,6 +1266,7 @@ pub const ServerRuntime = struct {
         errdefer _ = self.ws_conns.pop();
         try self.ws_conns_by_id.put(self.allocator, conn.id, conn);
         const ws_cnt = self.ws_conns.items.len;
+        self.active_ws_conns.store(ws_cnt, .release);
         self.ws_mutex.unlock(self.io);
 
         self.metrics.setConnectionCounts(self.io, ws_cnt, sub_cnt);
@@ -1267,6 +1290,7 @@ pub const ServerRuntime = struct {
             }
         }
         const ws_cnt = self.ws_conns.items.len;
+        self.active_ws_conns.store(ws_cnt, .release);
         self.ws_mutex.unlock(self.io);
         self.metrics.setConnectionCounts(self.io, ws_cnt, sub_cnt);
     }
@@ -1717,15 +1741,6 @@ pub const ServerRuntime = struct {
         );
     }
 
-    fn rebuildStrictSchemasLocked(self: *ServerRuntime) Allocator.Error!void {
-        self.schema_registry.schemas.clearRetainingCapacity();
-        for (self.schema_rules.items) |*rule| {
-            if (rule.mode == .strict) {
-                try self.schema_registry.addSchema(rule.asCollectionSchema());
-            }
-        }
-    }
-
     fn checkWarnSchemasLocked(self: *ServerRuntime, path: Path, payload: Value) void {
         if (payload != .object) return;
         for (self.partition_engine.owned_schemas.rules.items) |*rule| {
@@ -2084,7 +2099,7 @@ pub const ServerRuntime = struct {
             if (prev_sync and committed_count > 0) {
                 self.lsm.syncWal(committed_count) catch |sync_err| {
                     sync_failed = true;
-                    @atomicStore(bool, &self.lsm.poisoned, true, .release);
+                    self.lsm.setPoisoned();
                     for (batch) |w| {
                         if (w.result) |res| {
                             if (res) |outcome| {
@@ -2161,16 +2176,21 @@ pub const ServerRuntime = struct {
         const start_ns = self.clock.clock().nowNs();
         const is_raft = self.raft_engine != null;
         const outcome: partition.MutateOutcome = if (self.raft_engine) |re| blk: {
+            self.lockEngineShared();
+            const min_schema_ver = self.partition_engine.currentSchemaVersion();
             const gid: u32 = if (re.groupCount() > 1) blk_g: {
-                self.lockEngineShared();
                 const resolved_res = self.boundaries.resolve(allocator, env.path);
-                self.unlockEngineShared();
                 if (resolved_res) |resolved| {
                     defer resolved.deinit(allocator);
                     break :blk_g re.groupForPartition(resolved.partition_id);
                 } else |_| break :blk_g 0;
             } else 0;
-            const wait_res = re.proposeAndAwaitMutationForGroup(gid, env, auth, 5000) catch |err| {
+            self.unlockEngineShared();
+            const wait_res = re.proposeAndAwaitCommandOnGroup(gid, .{ .mutate = .{
+                .env = env,
+                .auth = auth,
+                .min_schema_version = min_schema_ver,
+            } }, 5000) catch |err| {
                 return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
             };
             switch (wait_res) {
@@ -2232,7 +2252,14 @@ pub const ServerRuntime = struct {
                 re.groupForPartition(dec.env.tx.?.partition_id)
             else
                 0;
-            const wait_res = re.proposeAndAwaitMutationForGroup(gid, dec.env, auth, 5000) catch |err| {
+            self.lockEngineShared();
+            const min_schema_ver = self.partition_engine.currentSchemaVersion();
+            self.unlockEngineShared();
+            const wait_res = re.proposeAndAwaitCommandOnGroup(gid, .{ .mutate = .{
+                .env = dec.env,
+                .auth = auth,
+                .min_schema_version = min_schema_ver,
+            } }, 5000) catch |err| {
                 return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
             };
             switch (wait_res) {
@@ -2749,7 +2776,7 @@ pub const ServerRuntime = struct {
             if (should_wake_builder) self.wakeIndexBuilder();
         }
 
-        if (self.raft_engine != null and action == 0 and state == .building and kind != .fulltext) {
+        if (self.raft_engine != null and action == 0 and state == .building) {
             const probe_def = IndexDef{
                 .id = id,
                 .name = name,
@@ -2809,19 +2836,20 @@ pub const ServerRuntime = struct {
                             .state = state,
                             .max_array_index_elements = eff_max_arr,
                         };
-                        if (state == .ready) {
-                            _ = self.partition_engine.backfillIndex(new_def) catch |err| {
-                                return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
-                            };
-                        }
                         self.partition_engine.index_mgr.addIndex(new_def) catch |err| {
                             return encodeErrorFrame(allocator, request_id, .invalid_argument, @errorName(err), "");
                         };
+                        if (state == .ready) {
+                            _ = self.partition_engine.backfillIndex(new_def) catch |err| {
+                                _ = self.partition_engine.index_mgr.removeIndex(final_id);
+                                return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+                            };
+                        }
                         _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, new_def, self.partition_engine.sync_wal) catch |err| {
                             _ = self.partition_engine.index_mgr.removeIndex(final_id);
                             return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
                         };
-                        if (state == .building and kind != .fulltext) {
+                        if (state == .building) {
                             self.enqueueOnlineIndexBuildLocked(new_def, null) catch |err| {
                                 return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
                             };
@@ -3891,7 +3919,10 @@ pub const ServerRuntime = struct {
         const mut_id = if (getJsonOptStr(obj, "mutation_id")) |m|
             try allocator.dupe(u8, m)
         else
-            try std.fmt.allocPrint(allocator, "studio-{d}", .{self.clock.clock().nowNs()});
+            try std.fmt.allocPrint(allocator, "studio-{d}-{d}", .{
+                self.clock.clock().nowNs(),
+                self.next_studio_mut_id.fetchAdd(1, .monotonic),
+            });
         defer allocator.free(mut_id);
 
         const studio_client_id = if (auth) |a|
@@ -3900,25 +3931,32 @@ pub const ServerRuntime = struct {
             try allocator.dupe(u8, "zdb-studio:anon");
         defer allocator.free(studio_client_id);
 
+        var cas_rev: u64 = expected_rev orelse 0;
         var cas_gen: u64 = expected_gen orelse 0;
-        var patch_part_id: ?[]u8 = null;
-        defer if (patch_part_id) |pp| allocator.free(pp);
-        const use_tx_cas_for_patch = (op == .patch and expected_rev != null);
-        if ((expected_rev != null and expected_gen == null and expected_rev.? > 0) or use_tx_cas_for_patch) {
+        var tx_part_id: ?[]u8 = null;
+        defer if (tx_part_id) |pp| allocator.free(pp);
+        const use_tx_cas = (op == .patch and expected_rev != null) or
+            (op == .delete and (expected_rev != null or expected_gen != null));
+        if ((expected_rev != null and expected_gen == null and expected_rev.? > 0) or
+            (op == .delete and expected_rev == null and expected_gen != null) or
+            use_tx_cas)
+        {
             self.lockEngineShared();
             if (self.partition_engine.getWithMetadata(allocator, path, auth, null)) |meta| {
                 defer meta.deinit(allocator);
                 if (expected_rev != null and expected_gen == null and expected_rev.? > 0 and meta.found and meta.revision == expected_rev.?) {
                     cas_gen = meta.generation;
+                } else if (op == .delete and expected_rev == null and expected_gen != null and meta.found and meta.generation == expected_gen.?) {
+                    cas_rev = meta.revision;
                 }
-                if (use_tx_cas_for_patch and meta.partition_id.len > 0) {
-                    patch_part_id = allocator.dupe(u8, meta.partition_id) catch null;
+                if (use_tx_cas and meta.partition_id.len > 0) {
+                    tx_part_id = allocator.dupe(u8, meta.partition_id) catch null;
                 }
             } else |_| {}
-            if (use_tx_cas_for_patch and patch_part_id == null) {
+            if (use_tx_cas and tx_part_id == null) {
                 if (self.boundaries.resolve(allocator, path)) |r| {
                     defer r.deinit(allocator);
-                    patch_part_id = allocator.dupe(u8, r.partition_id) catch null;
+                    tx_part_id = allocator.dupe(u8, r.partition_id) catch null;
                 } else |_| {}
             }
             self.unlockEngineShared();
@@ -3926,23 +3964,23 @@ pub const ServerRuntime = struct {
 
         const read_set = [_]model.mutation.ReadSetEntry{.{
             .path = path,
-            .expected_revision = expected_rev orelse 0,
+            .expected_revision = cas_rev,
             .expected_generation = cas_gen,
         }};
         const sub_ops = [_]model.TxSubOp{.{
-            .op = .patch,
+            .op = op,
             .path = path,
-            .record_generation = expected_gen,
+            .record_generation = if (op == .delete and cas_gen > 0) cas_gen else expected_gen,
             .payload = payload_val,
         }};
 
-        const env = if (use_tx_cas_for_patch) MutationEnvelope{
+        const env = if (use_tx_cas) MutationEnvelope{
             .client_id = studio_client_id,
             .mutation_id = mut_id,
             .op = .tx,
             .path = Path.root,
             .tx = .{
-                .partition_id = patch_part_id orelse "default",
+                .partition_id = tx_part_id orelse "default",
                 .read_set = &read_set,
                 .ops = &sub_ops,
             },
@@ -3953,25 +3991,30 @@ pub const ServerRuntime = struct {
             .path = path,
             .record_generation = if (op != .compare_and_set) expected_gen else null,
             .payload = payload_val,
-            .cas_expected_revision = expected_rev orelse 0,
+            .cas_expected_revision = cas_rev,
             .cas_expected_generation = cas_gen,
         };
 
         const start_ns = self.clock.clock().nowNs();
         const outcome: partition.MutateOutcome = if (self.raft_engine) |re| blk: {
+            self.lockEngineShared();
+            const min_schema_ver = self.partition_engine.currentSchemaVersion();
             const gid: u32 = if (re.groupCount() > 1) blk_g: {
-                if (use_tx_cas_for_patch) {
-                    break :blk_g re.groupForPartition(patch_part_id orelse "default");
+                if (use_tx_cas) {
+                    break :blk_g re.groupForPartition(tx_part_id orelse "default");
                 }
-                self.lockEngineShared();
                 const resolved_res = self.boundaries.resolve(allocator, env.path);
-                self.unlockEngineShared();
                 if (resolved_res) |resolved| {
                     defer resolved.deinit(allocator);
                     break :blk_g re.groupForPartition(resolved.partition_id);
                 } else |_| break :blk_g 0;
             } else 0;
-            const wait_res = re.proposeAndAwaitMutationForGroup(gid, env, auth, 5000) catch {
+            self.unlockEngineShared();
+            const wait_res = re.proposeAndAwaitCommandOnGroup(gid, .{ .mutate = .{
+                .env = env,
+                .auth = auth,
+                .min_schema_version = min_schema_ver,
+            } }, 5000) catch {
                 return .{ .status_code = 500, .body = try allocator.dupe(u8, "{\"error\":\"internal_error\"}") };
             };
             switch (wait_res) {
@@ -4230,7 +4273,7 @@ pub const ServerRuntime = struct {
                 self.partition_engine.index_mgr.findMatchingIndex(probe);
             if (applied_def) |def_applied| {
                 resolved_id = def_applied.id;
-                if (created and def_applied.state == .building and kind != .fulltext) {
+                if (created and def_applied.state == .building) {
                     self.enqueueOnlineIndexBuildLocked(def_applied, explicit_part_id) catch |err| {
                         return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"internal_error\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
                     };
@@ -4288,19 +4331,20 @@ pub const ServerRuntime = struct {
             .state = state,
             .max_array_index_elements = max_arr,
         };
-        if (state == .ready) {
-            _ = self.partition_engine.backfillIndex(new_def) catch |err| {
-                return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"internal_error\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
-            };
-        }
         self.partition_engine.index_mgr.addIndex(new_def) catch |err| {
             return .{ .status_code = 400, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"invalid_argument\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
         };
+        if (state == .ready) {
+            _ = self.partition_engine.backfillIndex(new_def) catch |err| {
+                _ = self.partition_engine.index_mgr.removeIndex(resolved_id);
+                return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"internal_error\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+            };
+        }
         _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, new_def, self.partition_engine.sync_wal) catch |err| {
             _ = self.partition_engine.index_mgr.removeIndex(resolved_id);
             return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"internal_error\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
         };
-        if (state == .building and kind != .fulltext) {
+        if (state == .building) {
             self.enqueueOnlineIndexBuildLocked(new_def, explicit_part_id) catch |err| {
                 return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"internal_error\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
             };
@@ -4584,55 +4628,56 @@ pub const ServerRuntime = struct {
         defer allocator.free(backup_id);
 
         const bucket = if (self.config.archive_bucket.len > 0) self.config.archive_bucket else "zdb-backups";
-        var client = if (self.config.archive_endpoint.len > 0)
-            archive.ObjectStoreClient.initHttp(allocator, self.io, self.config.archive_endpoint, bucket) catch |err| {
-                logger.err(self.io, "backup", "manual backup client init failed", &.{
-                    logger.Field.str("backup_id", backup_id),
-                    logger.Field.str("error", @errorName(err)),
-                });
-                self.metrics.recordBackupFailure(self.io);
-                return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"backup_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
-            }
-        else blk: {
-            const local_arch = try std.fmt.allocPrint(allocator, "{s}/archive", .{self.config.data_dir});
-            defer allocator.free(local_arch);
-            break :blk archive.ObjectStoreClient.initLocalDir(allocator, self.io, local_arch, bucket) catch |err| {
-                logger.err(self.io, "backup", "manual backup local archive init failed", &.{
-                    logger.Field.str("backup_id", backup_id),
-                    logger.Field.str("error", @errorName(err)),
-                });
-                self.metrics.recordBackupFailure(self.io);
-                return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"backup_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
-            };
-        };
-        defer client.deinit();
-        if (self.config.archive_signing_key.len > 0) {
-            client.setSigningKey(self.config.archive_signing_key) catch |err| {
-                self.metrics.recordBackupFailure(self.io);
-                return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"backup_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
-            };
-        }
-
-        self.lockEngineExclusive();
-        const prep = archive.BackupManager.prepareBackupSnapshot(allocator, &self.lsm, backup_id) catch |err| {
-            self.unlockEngineExclusive();
-            logger.err(self.io, "backup", "manual backup prepare failed", &.{
-                logger.Field.str("backup_id", backup_id),
-                logger.Field.str("error", @errorName(err)),
-            });
-            self.metrics.recordBackupFailure(self.io);
-            return .{ .status_code = 400, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"backup_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
-        };
-        self.unlockEngineExclusive();
-        defer prep.deinit(allocator);
-
-        const sum = archive.BackupManager.uploadBackupSnapshot(allocator, &prep, &client) catch |err| {
-            logger.err(self.io, "backup", "manual backup upload failed", &.{
+        var client = openArchiveClient(allocator, self.io, self.config, bucket) catch |err| {
+            logger.err(self.io, "backup", "manual backup client init failed", &.{
                 logger.Field.str("backup_id", backup_id),
                 logger.Field.str("error", @errorName(err)),
             });
             self.metrics.recordBackupFailure(self.io);
             return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"backup_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+        };
+        defer client.deinit();
+
+        // Capture pinned MVCC checkpoint under a brief shared lock and stream files outside
+        // any exclusive engine lock so manual backups never stall concurrent traffic (F10).
+        self.lockEngineShared();
+        const cp = self.lsm.createCheckpoint(allocator) catch |err| {
+            self.unlockEngineShared();
+            logger.err(self.io, "backup", "manual backup checkpoint failed", &.{
+                logger.Field.str("backup_id", backup_id),
+                logger.Field.str("error", @errorName(err)),
+            });
+            self.metrics.recordBackupFailure(self.io);
+            return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"backup_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+        };
+        self.unlockEngineShared();
+        defer cp.deinit(allocator);
+
+        const lineage_id = archive.wal_archiver.loadOrCreateLineageId(allocator, self.io, self.config.data_dir) catch |err| {
+            logger.err(self.io, "backup", "manual backup lineage id load failed", &.{
+                logger.Field.str("backup_id", backup_id),
+                logger.Field.str("error", @errorName(err)),
+            });
+            self.metrics.recordBackupFailure(self.io);
+            return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"backup_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+        };
+        defer allocator.free(lineage_id);
+
+        const sum = archive.BackupManager.streamBackupFromCheckpointWithOptions(
+            allocator,
+            &self.lsm,
+            &cp,
+            &client,
+            backup_id,
+            .{ .node_id = self.config.node_id, .lineage_id = lineage_id },
+        ) catch |err| {
+            logger.err(self.io, "backup", "manual backup stream failed", &.{
+                logger.Field.str("backup_id", backup_id),
+                logger.Field.str("error", @errorName(err)),
+            });
+            self.metrics.recordBackupFailure(self.io);
+            const code: u16 = if (err == error.InvalidBackupName or err == error.InvalidNodeId) 400 else 500;
+            return .{ .status_code = code, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"backup_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
         };
         defer sum.deinit(allocator);
 
@@ -5527,6 +5572,16 @@ pub const HttpWsServer = struct {
 
             // Check WebSocket upgrade on /ws or /v1/ws
             if ((std.mem.eql(u8, req.path_no_query, "/ws") or std.mem.eql(u8, req.path_no_query, "/v1/ws")) and req.is_websocket) {
+                if (self.isLoopbackDevGuardActive() and !isAllowedLoopbackHost(req.host)) {
+                    writeHttpResponse(stream, self.io, 403, "application/json", "{\"error\":\"forbidden\",\"message\":\"non-loopback Host header rejected\"}") catch {};
+                    return;
+                }
+                if (req.origin) |origin| {
+                    if (!isAllowedAdminOrigin(origin, req.host, self.runtime.config.listen, self.bound_port)) {
+                        writeHttpResponse(stream, self.io, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin WebSocket upgrade rejected\"}") catch {};
+                        return;
+                    }
+                }
                 const ws_key = req.sec_websocket_key orelse {
                     writeHttpResponse(stream, self.io, 400, "text/plain", "Missing Sec-WebSocket-Key") catch {};
                     return;
@@ -5606,7 +5661,7 @@ pub const HttpWsServer = struct {
         if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/readyz")) {
             // Lock-free /readyz: NEVER acquires `engine_mutex` / `engine_rwlock` so readiness probes respond
             // instantaneously even under heavy write or index backfill load.
-            const ready = self.runtime.ready_atomic.load(.acquire);
+            const ready = self.runtime.ready_atomic.load(.acquire) and !self.runtime.lsm.isPoisoned();
             const epoch = self.runtime.cached_epoch_atomic.load(.acquire);
             const cur_seq = self.runtime.cached_seq_atomic.load(.acquire);
 
@@ -5654,7 +5709,24 @@ pub const HttpWsServer = struct {
             return true;
         }
 
-        if (std.mem.startsWith(u8, req.path_no_query, "/admin/") and
+        const is_admin_path = std.mem.startsWith(u8, req.path_no_query, "/admin/") or std.mem.eql(u8, req.path_no_query, "/admin");
+        const is_studio_path = std.mem.eql(u8, req.path_no_query, "/studio") or std.mem.eql(u8, req.path_no_query, "/studio/");
+        if (is_admin_path or is_studio_path) {
+            if (self.isLoopbackDevGuardActive() and !isAllowedLoopbackHost(req.host)) {
+                writeHttpResponseWithKeepAlive(stream, self.io, 403, "application/json", "{\"error\":\"forbidden\",\"message\":\"non-loopback Host header rejected\"}", keep_alive) catch return false;
+                return true;
+            }
+        }
+        if (is_admin_path) {
+            if (req.origin) |origin| {
+                if (!isAllowedAdminOrigin(origin, req.host, self.runtime.config.listen, self.bound_port)) {
+                    writeHttpResponseWithKeepAlive(stream, self.io, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin admin request rejected\"}", keep_alive) catch return false;
+                    return true;
+                }
+            }
+        }
+
+        if (is_admin_path and
             (std.mem.eql(u8, req.method, "POST") or std.mem.eql(u8, req.method, "PUT") or std.mem.eql(u8, req.method, "DELETE")))
         {
             if (self.checkAdminCsrf(req, body)) |csrf_err_json| {
@@ -5879,9 +5951,14 @@ pub const HttpWsServer = struct {
         return true;
     }
 
+    fn isLoopbackDevGuardActive(self: *const HttpWsServer) bool {
+        return config_mod.isLoopbackListenAddr(self.runtime.config.listen) and
+            (self.runtime.config.allow_anonymous_dev or self.runtime.config.dev_mode);
+    }
+
     fn checkAdminCsrf(self: *const HttpWsServer, req: ParsedHttpHead, body: []const u8) ?[]const u8 {
         if (req.origin) |origin| {
-            if (!isAllowedAdminOrigin(origin, req.host, self.runtime.config.listen)) {
+            if (!isAllowedAdminOrigin(origin, req.host, self.runtime.config.listen, self.bound_port)) {
                 return "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin admin request rejected\"}";
             }
         }
@@ -6258,43 +6335,96 @@ fn hasInvalidLineEndingInHeader(buf: []const u8) bool {
     return false;
 }
 
-fn extractHostOnly(authority: []const u8) []const u8 {
-    const trimmed = std.mem.trim(u8, authority, " \t");
-    if (trimmed.len == 0) return "";
+const ParsedAuthority = struct {
+    host: []const u8,
+    port: ?u16,
+};
+
+fn parseAuthority(raw: []const u8) ?ParsedAuthority {
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (trimmed.len == 0) return null;
     if (trimmed[0] == '[') {
-        const end = std.mem.findScalar(u8, trimmed, ']') orelse return "";
-        return trimmed[1..end];
+        const end = std.mem.findScalar(u8, trimmed, ']') orelse return null;
+        const host = trimmed[1..end];
+        if (host.len == 0) return null;
+        const tail = trimmed[end + 1 ..];
+        if (tail.len == 0) return .{ .host = host, .port = null };
+        if (tail[0] != ':' or tail.len == 1) return null;
+        const port = std.fmt.parseInt(u16, tail[1..], 10) catch return null;
+        if (port == 0) return null;
+        return .{ .host = host, .port = port };
     }
     if (std.mem.findScalarLast(u8, trimmed, ':')) |colon| {
-        if (std.mem.findScalar(u8, trimmed[0..colon], ':') == null) {
-            return trimmed[0..colon];
-        }
+        if (std.mem.findScalar(u8, trimmed[0..colon], ':') != null) return null;
+        const host = trimmed[0..colon];
+        if (host.len == 0) return null;
+        const port_str = trimmed[colon + 1 ..];
+        if (port_str.len == 0) return null;
+        const port = std.fmt.parseInt(u16, port_str, 10) catch return null;
+        if (port == 0) return null;
+        return .{ .host = host, .port = port };
     }
-    return trimmed;
+    return .{ .host = trimmed, .port = null };
 }
 
-fn isAllowedAdminOrigin(origin: []const u8, host_hdr: ?[]const u8, listen_addr: []const u8) bool {
+fn isStrictLoopbackHostName(host: []const u8) bool {
+    return std.mem.eql(u8, host, "127.0.0.1") or
+        std.ascii.eqlIgnoreCase(host, "localhost") or
+        std.mem.eql(u8, host, "::1");
+}
+
+pub fn isAllowedLoopbackHost(host_hdr: ?[]const u8) bool {
+    const h = host_hdr orelse return false;
+    const parsed = parseAuthority(h) orelse return false;
+    return isStrictLoopbackHostName(parsed.host);
+}
+
+pub fn isAllowedAdminOrigin(origin: []const u8, host_hdr: ?[]const u8, listen_addr: []const u8, bound_port: u16) bool {
     const trimmed = std.mem.trim(u8, origin, " \t");
     if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "null")) return false;
-    const rest = if (std.ascii.startsWithIgnoreCase(trimmed, "http://"))
-        trimmed["http://".len..]
+    const default_port: u16, const rest: []const u8 = if (std.ascii.startsWithIgnoreCase(trimmed, "http://"))
+        .{ 80, trimmed["http://".len..] }
     else if (std.ascii.startsWithIgnoreCase(trimmed, "https://"))
-        trimmed["https://".len..]
+        .{ 443, trimmed["https://".len..] }
     else
         return false;
-    const authority = if (std.mem.findScalar(u8, rest, '/')) |slash| rest[0..slash] else rest;
-    if (authority.len == 0) return false;
-    const origin_host = extractHostOnly(authority);
-    if (origin_host.len == 0) return false;
+    // RFC 6454 Origin must contain only scheme://host[:port] — reject path/query/fragment/userinfo
+    for (rest) |c| {
+        if (c == '/' or c == '?' or c == '#' or c == '@') return false;
+    }
+    const origin_auth = parseAuthority(rest) orelse return false;
+    const origin_port: u16 = origin_auth.port orelse default_port;
+
+    const is_loopback_listener = config_mod.isLoopbackListenAddr(listen_addr);
+    const origin_is_loopback = isStrictLoopbackHostName(origin_auth.host);
 
     if (host_hdr) |h| {
-        const req_host = extractHostOnly(h);
-        if (req_host.len > 0 and std.ascii.eqlIgnoreCase(origin_host, req_host)) {
-            return true;
+        const host_auth = parseAuthority(h) orelse return false;
+        const host_matches = std.ascii.eqlIgnoreCase(origin_auth.host, host_auth.host) or
+            (is_loopback_listener and origin_is_loopback and isStrictLoopbackHostName(host_auth.host));
+        if (!host_matches) return false;
+
+        if (host_auth.port) |hp| {
+            return origin_port == hp;
         }
+        // Host header has no explicit port: accept matching implicit default port (e.g. reverse proxy)
+        // or the server's exact bound port when loopback/direct.
+        if (origin_auth.port == null) return true;
+        if (origin_port == default_port) return true;
+        if (bound_port != 0 and origin_port == bound_port) return true;
+        return false;
     }
-    if (config_mod.isLoopbackListenAddr(listen_addr) and config_mod.isLoopbackHost(origin_host)) {
-        return true;
+
+    if (is_loopback_listener and origin_is_loopback) {
+        const expected_port: ?u16 = if (bound_port != 0)
+            bound_port
+        else if (parseAuthority(listen_addr)) |la|
+            la.port
+        else
+            null;
+        if (expected_port) |ep| {
+            return origin_port == ep;
+        }
     }
     return false;
 }

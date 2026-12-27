@@ -50,14 +50,19 @@ pub const Receipts = struct {
         base_revision: u64,
         snapshot_seq: ?u64,
     ) anyerror!ReceiptCheck {
+        const gc_floor = try journal_mod.ChangeJournal.readGcFloor(allocator, lsm, partition_id, snapshot_seq);
         if (try lookup(allocator, lsm, partition_id, client_id, mutation_id, snapshot_seq)) |receipt| {
-            return .{ .hit = receipt };
-        }
-        if (base_revision != 0) {
-            const gc_floor = try journal_mod.ChangeJournal.readGcFloor(allocator, lsm, partition_id, snapshot_seq);
-            if (base_revision < gc_floor) {
+            // Make idempotency 100% independent of physical GC timing across replicas:
+            // any stored receipt with `revision <= gc_floor` is logically expired even if
+            // physical GC has not swept it on this replica yet.
+            if (gc_floor > 0 and receipt.revision <= gc_floor) {
+                receipt.deinit(allocator);
                 return .expired;
             }
+            return .{ .hit = receipt };
+        }
+        if (base_revision != 0 and base_revision <= gc_floor) {
+            return .expired;
         }
         return .miss;
     }
@@ -77,3 +82,98 @@ pub const Receipts = struct {
         try batch.put(key, val);
     }
 };
+
+test "Wave 5 F6: Receipts.checkIdempotencyOrExpired is 100% independent of physical GC timing" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+
+    var rng = io_mod.Rng.init(606);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+
+    // Replica A: physically GC'd (receipt swept from disk); Replica B: NOT physically GC'd (receipt still on disk).
+    // Both share identical replicated `gc_floor = 5`.
+    var sim_a = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_a.deinit();
+    var lsm_a = try LsmEngine.open(testing.allocator, sim_a.storageIO(), clock.clock(), "rcpt_a", .{});
+    defer lsm_a.close();
+
+    var sim_b = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_b.deinit();
+    var lsm_b = try LsmEngine.open(testing.allocator, sim_b.storageIO(), clock.clock(), "rcpt_b", .{});
+    defer lsm_b.close();
+
+    // Seed identical gc_floor = 5 on both replicas + live receipt rev=6 on both + expired receipt rev=3 only on Replica B
+    {
+        var wb_a = WriteBatch.init(testing.allocator);
+        defer wb_a.deinit();
+        try journal_mod.ChangeJournal.writeGcFloorToBatch(testing.allocator, &wb_a, "acme", 5);
+        try Receipts.putToBatch(testing.allocator, &wb_a, "acme", "c1", "m_live", .{
+            .revision = 6,
+            .generation = 1,
+            .status = .ok,
+            .result = .absent,
+        });
+        _ = try lsm_a.applyWriteBatch(&wb_a, true);
+    }
+    {
+        var wb_b = WriteBatch.init(testing.allocator);
+        defer wb_b.deinit();
+        try journal_mod.ChangeJournal.writeGcFloorToBatch(testing.allocator, &wb_b, "acme", 5);
+        try Receipts.putToBatch(testing.allocator, &wb_b, "acme", "c1", "m_expired", .{
+            .revision = 3,
+            .generation = 1,
+            .status = .ok,
+            .result = .absent,
+        });
+        try Receipts.putToBatch(testing.allocator, &wb_b, "acme", "c1", "m_at_floor", .{
+            .revision = 5,
+            .generation = 1,
+            .status = .ok,
+            .result = .absent,
+        });
+        try Receipts.putToBatch(testing.allocator, &wb_b, "acme", "c1", "m_live", .{
+            .revision = 6,
+            .generation = 1,
+            .status = .ok,
+            .result = .absent,
+        });
+        _ = try lsm_b.applyWriteBatch(&wb_b, true);
+    }
+
+    // 1. Retry with base_revision=2 (<= gc_floor=5): BOTH replicas return .expired!
+    const ra_exp = try Receipts.checkIdempotencyOrExpired(testing.allocator, &lsm_a, "acme", "c1", "m_expired", 2, null);
+    defer ra_exp.deinit(testing.allocator);
+    const rb_exp = try Receipts.checkIdempotencyOrExpired(testing.allocator, &lsm_b, "acme", "c1", "m_expired", 2, null);
+    defer rb_exp.deinit(testing.allocator);
+    try testing.expect(ra_exp == .expired);
+    try testing.expect(rb_exp == .expired);
+
+    // 2. Retry with base_revision=5 (== gc_floor=5): BOTH replicas return .expired!
+    const ra_fl = try Receipts.checkIdempotencyOrExpired(testing.allocator, &lsm_a, "acme", "c1", "m_at_floor", 5, null);
+    defer ra_fl.deinit(testing.allocator);
+    const rb_fl = try Receipts.checkIdempotencyOrExpired(testing.allocator, &lsm_b, "acme", "c1", "m_at_floor", 5, null);
+    defer rb_fl.deinit(testing.allocator);
+    try testing.expect(ra_fl == .expired);
+    try testing.expect(rb_fl == .expired);
+
+    // 3. Retry with base_revision=0 against unswept expired receipt (rev=3 <= gc_floor=5) on Replica B -> .expired (NOT .hit!)
+    const rb_zero = try Receipts.checkIdempotencyOrExpired(testing.allocator, &lsm_b, "acme", "c1", "m_expired", 0, null);
+    defer rb_zero.deinit(testing.allocator);
+    try testing.expect(rb_zero == .expired);
+
+    // 4. Fresh write with base_revision=0 and unseen mutation_id -> .miss on BOTH replicas!
+    const ra_fresh = try Receipts.checkIdempotencyOrExpired(testing.allocator, &lsm_a, "acme", "c1", "m_brand_new", 0, null);
+    defer ra_fresh.deinit(testing.allocator);
+    const rb_fresh = try Receipts.checkIdempotencyOrExpired(testing.allocator, &lsm_b, "acme", "c1", "m_brand_new", 0, null);
+    defer rb_fresh.deinit(testing.allocator);
+    try testing.expect(ra_fresh == .miss);
+    try testing.expect(rb_fresh == .miss);
+
+    // 5. Live receipt (rev=6 > gc_floor=5) -> .hit with revision=6 on BOTH replicas!
+    const ra_live = try Receipts.checkIdempotencyOrExpired(testing.allocator, &lsm_a, "acme", "c1", "m_live", 0, null);
+    defer ra_live.deinit(testing.allocator);
+    const rb_live = try Receipts.checkIdempotencyOrExpired(testing.allocator, &lsm_b, "acme", "c1", "m_live", 0, null);
+    defer rb_live.deinit(testing.allocator);
+    try testing.expect(ra_live == .hit and ra_live.hit.revision == 6);
+    try testing.expect(rb_live == .hit and rb_live.hit.revision == 6);
+}

@@ -650,4 +650,185 @@ class ZdbClientTest {
         assertEquals(0, store.pendingCount())
         assertNull(store.cachedRecord("/orgs/acme/posts/alice-m1"))
     }
+
+    @Test
+    fun f8UnsignedLongOrdinalsMultiPageReconnectCrashResumeAndConflictResolver() {
+        val offlineDir = tempDir("f8_parity")
+        try {
+            val pullCalls = ArrayList<Triple<String, Long, Long?>>()
+            val sentMutations = ArrayList<MutationEnvelope>()
+            val serverRecords = LinkedHashMap<String, RecordEnvelope>()
+            val conflictByMutId = LinkedHashMap<String, ZdbStatus>()
+            val journalEvents = listOf(
+                ChangeEvent("acme", 5L, 0, 5L, "tx5", "/orgs/acme/posts/p1", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Ord0")))),
+                ChangeEvent("acme", 5L, 1, 5L, "tx5", "/orgs/acme/posts/p2", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Ord1")))),
+                ChangeEvent("acme", 5L, 2, 5L, "tx5", "/orgs/acme/posts/p3", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Ord2")))),
+                ChangeEvent("acme", 5L, 3, 5L, "tx5", "/orgs/acme/posts/p4", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Ord3")))),
+                ChangeEvent("acme", 6L, 0, 6L, "tx6", "/orgs/acme/posts/p5", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Rev6"))))
+            )
+            var crashOnPullCall: Int? = 1
+            var mutSeq = 1L
+
+            val transport = object : ZdbTransport {
+                override val defaultClientId: String = "f8-kt"
+                override fun nextMutationId(): String = "f8-kt-m${mutSeq++}"
+                override fun authenticate(token: String): AuthResp = AuthResp(true, "f8-user", 1L)
+                override fun executeQuery(req: QueryRequest): QueryResponse {
+                    val rec = if (req.exactGet) serverRecords[req.path] else null
+                    val items = if (rec != null) listOf(rec) else emptyList()
+                    return QueryResponse(rec?.revision ?: 1L, 1L, items.size.toLong(), items, null, emptyList())
+                }
+                override fun executeExplain(req: QueryRequest): ExplainReport =
+                    ExplainReport(0, null, "", 0L, 0L, 0L, 0L, 0L)
+                override fun executeMutate(env: MutationEnvelope): MutationReceipt {
+                    sentMutations.add(env)
+                    val forced = conflictByMutId[env.mutationId]
+                    if (forced != null) {
+                        throw ZdbException(forced, "Forced conflict $forced")
+                    }
+                    val rec = RecordEnvelope("acme", env.path, maxOf(env.baseRevision + 1L, 20L), env.recordGeneration ?: 1L, false, env.payload)
+                    serverRecords[env.path] = rec
+                    return MutationReceipt(rec.revision, rec.generation, ZdbStatus.OK, env.payload)
+                }
+                override fun executeTx(tx: TxRequest): MutationReceipt =
+                    MutationReceipt(1L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+                override fun pullChanges(partitionId: String, afterRevision: Long): SyncPullResp =
+                    pullChanges(partitionId, afterRevision, null)
+                override fun pullChanges(partitionId: String, afterRevision: Long, afterOrdinal: Long?): SyncPullResp {
+                    val callIdx = pullCalls.size
+                    pullCalls.add(Triple(partitionId, afterRevision, afterOrdinal))
+                    if (crashOnPullCall == callIdx) {
+                        throw ZdbException(ZdbStatus.INTERNAL_ERROR, "Simulated crash on pull page $callIdx")
+                    }
+                    val matching = journalEvents.filter { ev ->
+                        if (ev.partitionId != partitionId) return@filter false
+                        val evOrd = ev.ordinal.toLong() and 0xFFFFFFFFL
+                        if (afterOrdinal != null) {
+                            ev.revision > afterRevision || (ev.revision == afterRevision && evOrd > afterOrdinal)
+                        } else {
+                            ev.revision > afterRevision
+                        }
+                    }
+                    val page = matching.take(2)
+                    val hasMore = matching.size > 2
+                    val lastEv = page.lastOrNull()
+                        ?: return SyncPullResp(1L, afterRevision, 0L, 1L, emptyList(), hasMore = false, lastOrdinal = null)
+                    val moreInSameRev = matching.drop(page.size).any { it.revision == lastEv.revision }
+                    val lastOrd = if (moreInSameRev) (lastEv.ordinal.toLong() and 0xFFFFFFFFL) else null
+                    return SyncPullResp(1L, lastEv.revision, 0L, 1L, page, hasMore = hasMore, lastOrdinal = lastOrd)
+                }
+                override fun close() {}
+            }
+
+            // 1. Multi-page mid-revision reconnect + crash-resume without losing events
+            val store1 = OfflineStore(offlineDir)
+            val client1 = ZdbClient(transport, store1, online = false)
+            assertThrows(ZdbException::class.java) {
+                client1.reconnect(partitions = listOf("acme"))
+            }
+            assertEquals(PartitionJournalCheckpoint(5L, 1L), store1.partitionCheckpoint("acme"))
+            assertNotNull(store1.cachedRecord("/orgs/acme/posts/p1"))
+            assertNotNull(store1.cachedRecord("/orgs/acme/posts/p2"))
+            assertNull(store1.cachedRecord("/orgs/acme/posts/p3"))
+
+            // Reload from disk -> durable (5L, 1L) checkpoint survives crash
+            crashOnPullCall = null
+            val store2 = OfflineStore(offlineDir)
+            assertEquals(PartitionJournalCheckpoint(5L, 1L), store2.partitionCheckpoint("acme"))
+            val client2 = ZdbClient(transport, store2, online = false)
+            val rep = client2.reconnect(partitions = listOf("acme"))
+            assertEquals(3, rep.pulledEvents)
+            assertEquals(PartitionJournalCheckpoint(6L, null), store2.partitionCheckpoint("acme"))
+            assertEquals(Triple("acme", 0L, null), pullCalls[0])
+            assertEquals(Triple("acme", 5L, 1L), pullCalls[2])
+            assertEquals(Triple("acme", 5L, null), pullCalls[3])
+            for (i in 1..5) {
+                assertNotNull(store2.cachedRecord("/orgs/acme/posts/p$i"), "Missing p$i after crash-resume")
+            }
+
+            // 2. Unsigned Long ordinal > Int.MAX_VALUE persists durably in OfflineStore without becoming negative
+            val highOrd = 0x80000005L
+            store2.applySyncPull(
+                SyncPullResp(1L, 7L, 0L, 1L, emptyList(), hasMore = true, lastOrdinal = highOrd),
+                partitionId = "acme"
+            )
+            val reloadedHigh = OfflineStore(offlineDir)
+            assertEquals(PartitionJournalCheckpoint(7L, highOrd), reloadedHigh.partitionCheckpoint("acme"))
+            assertTrue((reloadedHigh.partitionCheckpoint("acme").ordinal ?: -1L) > Int.MAX_VALUE.toLong())
+
+            // 3. RECEIPT_EXPIRED onConflict resolver retryWith fresh mutationId, discard, and durable pendingConflicts
+            serverRecords["/orgs/acme/posts/p1"] = RecordEnvelope(
+                "acme",
+                "/orgs/acme/posts/p1",
+                12L,
+                2L,
+                false,
+                ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("ServerV2")))
+            )
+            conflictByMutId["m-expired-retry"] = ZdbStatus.RECEIPT_EXPIRED
+            conflictByMutId["m-cas-discard"] = ZdbStatus.CAS_CONFLICT
+            conflictByMutId["m-no-resolver"] = ZdbStatus.RECEIPT_EXPIRED
+
+            val seenStatuses = ArrayList<ZdbStatus>()
+            val conflictStoreDir = tempDir("f8_conflicts")
+            try {
+                val cStore = OfflineStore(conflictStoreDir)
+                val cClient = ZdbClient(
+                    transport = transport,
+                    store = cStore,
+                    online = false,
+                    onConflict = { ctx ->
+                        seenStatuses.add(ctx.status)
+                        if (ctx.status == ZdbStatus.RECEIPT_EXPIRED) {
+                            ctx.retryWith(ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("MergedAfterExpired"))))
+                        } else {
+                            ctx.discard()
+                        }
+                    }
+                )
+                cClient.at("/orgs/acme/posts/p1").set(
+                    ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("LocalOld"))),
+                    MutationOptions(mutationId = "m-expired-retry")
+                )
+                cClient.at("/orgs/acme/posts/p2").set(
+                    ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("DiscardMe"))),
+                    MutationOptions(mutationId = "m-cas-discard")
+                )
+
+                val cRep = cClient.reconnect(partitions = listOf("acme"))
+                assertEquals(1, cRep.flushedCount)
+                assertEquals(1, cRep.rejected.size)
+                assertEquals(ZdbStatus.CAS_CONFLICT, cRep.rejected[0].error.status)
+                assertEquals(listOf(ZdbStatus.RECEIPT_EXPIRED, ZdbStatus.CAS_CONFLICT), seenStatuses)
+                assertTrue(cClient.pendingConflicts().isEmpty())
+                val retried = sentMutations.firstOrNull { it.path == "/orgs/acme/posts/p1" && it.mutationId != "m-expired-retry" }
+                assertNotNull(retried)
+                assertEquals(
+                    ZdbValue.Str("MergedAfterExpired"),
+                    (retried!!.payload as ZdbValue.ObjectVal).fields["title"]
+                )
+
+                // No resolver -> durable pendingConflicts() retains rejected entry across restart
+                val noResolverClient = ZdbClient(transport = transport, store = cStore, online = false, onConflict = null)
+                noResolverClient.at("/orgs/acme/posts/p3").set(
+                    ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("NeedsReview"))),
+                    MutationOptions(mutationId = "m-no-resolver")
+                )
+                val repNoRes = noResolverClient.reconnect(partitions = listOf("acme"))
+                assertEquals(1, repNoRes.rejected.size)
+                assertEquals(0, cStore.pendingCount())
+                assertEquals(1, noResolverClient.pendingConflicts().size)
+                assertEquals("m-no-resolver", noResolverClient.pendingConflicts()[0].mutation.mutationId)
+                assertEquals(ZdbStatus.RECEIPT_EXPIRED, noResolverClient.pendingConflicts()[0].status)
+
+                val reloadedConflicts = OfflineStore(conflictStoreDir)
+                assertEquals(1, reloadedConflicts.pendingConflicts().size)
+                assertEquals("m-no-resolver", reloadedConflicts.pendingConflicts()[0].mutation.mutationId)
+            } finally {
+                conflictStoreDir.deleteRecursively()
+            }
+        } finally {
+            offlineDir.deleteRecursively()
+        }
+    }
 }

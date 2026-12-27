@@ -239,9 +239,9 @@ class ZdbWireCodecTest {
             ZdbWireCodec.decodeSyncPullReq(ZdbWireCodec.decodeFrame(legacyPullReq).payload)
         )
 
-        val extPullReq = ZdbWireCodec.encodeSyncPullReq(7L, "acme", 10L, expectedEpoch = 2L, afterOrdinal = 5)
+        val extPullReq = ZdbWireCodec.encodeSyncPullReq(7L, "acme", 10L, expectedEpoch = 2L, afterOrdinal = 5L)
         assertEquals(
-            SyncPullRequest("acme", 10L, 2L, 5),
+            SyncPullRequest("acme", 10L, 2L, 5L),
             ZdbWireCodec.decodeSyncPullReq(ZdbWireCodec.decodeFrame(extPullReq).payload)
         )
 
@@ -255,7 +255,7 @@ class ZdbWireCodecTest {
         assertFalse(parsedLegacyPull.hasMore)
         assertNull(parsedLegacyPull.lastOrdinal)
 
-        val extPullResp = SyncPullResp(2L, 14L, 1L, 1L, listOf(ev), hasMore = true, lastOrdinal = 9)
+        val extPullResp = SyncPullResp(2L, 14L, 1L, 1L, listOf(ev), hasMore = true, lastOrdinal = 9L)
         val parsedExtPull = ZdbWireCodec.parseResponseFrame(
             ZdbWireCodec.encodeSyncPullResp(7L, extPullResp),
             MsgType.SYNC_PULL_RESP,
@@ -263,7 +263,7 @@ class ZdbWireCodecTest {
         )
         assertEquals(extPullResp, parsedExtPull)
         assertTrue(parsedExtPull.hasMore)
-        assertEquals(9, parsedExtPull.lastOrdinal)
+        assertEquals(9L, parsedExtPull.lastOrdinal)
 
         // 6. AdminIndexReq / AdminIndexResp
         val idxDef = IndexDef(
@@ -378,7 +378,8 @@ class ZdbWireCodecTest {
         assertEquals(ChangeOp.VIEW_EXIT, decDelta.deltas[0].op)
         assertEquals(ChangeOp.VIEW_INVALIDATE, decDelta.deltas[1].op)
 
-        // 4. Kotlin unsigned 0xFFFFFFFF lastOrdinal sentinel MUST decode as null (NOT -1!)
+        // 4. Kotlin unsigned 0xFFFFFFFF lastOrdinal sentinel MUST decode as null (NOT -1!),
+        //    and high unsigned u32 ordinals > Int.MAX_VALUE MUST stay positive Long values!
         val w = ByteWriter(64)
         w.writeU64(1L) // databaseEpoch
         w.writeU64(20L) // currentRevision
@@ -390,6 +391,22 @@ class ZdbWireCodecTest {
         val decSentinel = ZdbWireCodec.decodeSyncPullResp(w.toByteArray())
         assertTrue(decSentinel.hasMore)
         assertNull(decSentinel.lastOrdinal)
+
+        val highOrd = 0x80000001L // 2147483649L > Int.MAX_VALUE
+        val highReqFrame = ZdbWireCodec.encodeSyncPullReq(103L, "acme", 20L, expectedEpoch = 1L, afterOrdinal = highOrd)
+        val decHighReq = ZdbWireCodec.decodeSyncPullReq(ZdbWireCodec.decodeFrame(highReqFrame).payload)
+        assertEquals(highOrd, decHighReq.afterOrdinal)
+        assertTrue((decHighReq.afterOrdinal ?: -1L) > Int.MAX_VALUE.toLong())
+
+        val maxValidOrd = 0xFFFFFFFEL // 4294967294L
+        val highResp = SyncPullResp(1L, 20L, 0L, 1L, emptyList(), hasMore = true, lastOrdinal = maxValidOrd)
+        val decHighResp = ZdbWireCodec.parseResponseFrame(
+            ZdbWireCodec.encodeSyncPullResp(104L, highResp),
+            MsgType.SYNC_PULL_RESP,
+            ZdbWireCodec::decodeSyncPullResp
+        )
+        assertEquals(maxValidOrd, decHighResp.lastOrdinal)
+        assertTrue((decHighResp.lastOrdinal ?: -1L) > Int.MAX_VALUE.toLong())
 
         // 5. OfflineStore VIEW_EXIT never tombstones shared cache
         val store = OfflineStore()

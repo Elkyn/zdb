@@ -986,6 +986,14 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
         try await syncPull(partitionId: partitionId, afterRevision: afterRevision)
     }
 
+    public func pullChanges(
+        partitionId: String,
+        afterRevision: UInt64,
+        afterOrdinal: UInt32?
+    ) async throws -> SyncPullResp {
+        try await syncPull(partitionId: partitionId, afterRevision: afterRevision, afterOrdinal: afterOrdinal)
+    }
+
     // MARK: - ZdbDocumentOperations Conformance
 
     public func getRawValue(path: String) async throws -> ZdbValue {

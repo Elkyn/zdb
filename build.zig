@@ -252,6 +252,20 @@ pub fn build(b: *std.Build) void {
     });
     const run_wave4_hardening_tests = b.addRunArtifact(wave4_hardening_tests);
 
+    const wave5_production_tests = b.addTest(.{
+        .name = "zdb-wave5-production-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/wave5_production_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "core", .module = core_mod },
+                .{ .name = "server", .module = server_test_mod },
+            },
+        }),
+    });
+    const run_wave5_production_tests = b.addRunArtifact(wave5_production_tests);
+
     const c_abi_tests = b.addTest(.{
         .name = "zdb-c-abi-tests",
         .root_module = b.createModule(.{
@@ -284,6 +298,7 @@ pub fn build(b: *std.Build) void {
     test_all.dependOn(&run_wave2_server_tests.step);
     test_all.dependOn(&run_wave3_scale_tests.step);
     test_all.dependOn(&run_wave4_hardening_tests.step);
+    test_all.dependOn(&run_wave5_production_tests.step);
 
     // --- Server Binary ---
     const server_exe = b.addExecutable(.{

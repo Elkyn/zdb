@@ -1155,4 +1155,257 @@ struct ZdbSwiftTests {
         #expect(store.pendingCount() == 0)
         #expect(store.cachedRecord(at: "/orgs/acme/posts/alice-m1") == nil)
     }
+
+    // MARK: - Wave 5 F8: Multi-Page Mid-Revision Reconnect, Crash-Resume & onConflict Resolver
+
+    private final class F8MockTransport: ZdbTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        public let defaultClientId: String = "f8-swift"
+        private var mutSeq: UInt64 = 1
+
+        var pullCalls: [(partitionId: String, afterRevision: UInt64, afterOrdinal: UInt32?)] = []
+        var sentMutations: [MutationEnvelope] = []
+        var serverRecords: [String: RecordEnvelope] = [:]
+        var journalEvents: [ChangeEvent] = []
+        var pageSize: Int = 2
+        var crashOnPullCallIndex: Int? = nil
+        var conflictCodesByMutationId: [String: ZdbStatusCode] = [:]
+
+        func nextMutationId() -> String {
+            lock.withLock {
+                let s = mutSeq
+                mutSeq += 1
+                return "\(defaultClientId)-m\(s)"
+            }
+        }
+
+        func authenticate(_ token: String) async throws -> AuthResp {
+            AuthResp(authenticated: true, subject: "f8-user", securityVersion: 1)
+        }
+
+        func executeQuery(_ req: QueryRequest) async throws -> QueryResponse {
+            lock.withLock {
+                if req.exactGet, let rec = serverRecords[req.path] {
+                    return QueryResponse(snapshotRevision: rec.revision, databaseEpoch: 1, count: 1, items: [rec])
+                }
+                return QueryResponse(snapshotRevision: 1, databaseEpoch: 1, count: 0, items: [])
+            }
+        }
+
+        func executeExplain(_ req: QueryRequest) async throws -> ExplainReport {
+            ExplainReport(planKind: 0, indexId: nil, indexName: "", recordsScanned: 0, resultsReturned: 0, rlsFiltered: 0, elapsedUs: 0, estimatedCost: 0)
+        }
+
+        func executeMutate(_ env: MutationEnvelope) async throws -> MutationReceipt {
+            let forcedErr: ZdbStatusCode? = lock.withLock {
+                sentMutations.append(env)
+                return conflictCodesByMutationId[env.mutationId]
+            }
+            if let code = forcedErr {
+                throw ZdbError(code: code, message: "Forced conflict \(code)")
+            }
+            let rec = RecordEnvelope(
+                partitionId: "acme",
+                path: env.path,
+                revision: max(env.baseRevision + 1, 20),
+                generation: (env.recordGeneration ?? 1),
+                deleted: false,
+                payload: env.payload
+            )
+            lock.withLock {
+                serverRecords[env.path] = rec
+            }
+            return MutationReceipt(revision: rec.revision, generation: rec.generation, status: .ok, result: env.payload)
+        }
+
+        func executeTx(_ tx: TxRequest) async throws -> MutationReceipt {
+            MutationReceipt(revision: 1, generation: 1, status: .ok, result: .absent)
+        }
+
+        func pullChanges(partitionId: String, afterRevision: UInt64) async throws -> SyncPullResp {
+            try await pullChanges(partitionId: partitionId, afterRevision: afterRevision, afterOrdinal: nil)
+        }
+
+        func pullChanges(
+            partitionId: String,
+            afterRevision: UInt64,
+            afterOrdinal: UInt32?
+        ) async throws -> SyncPullResp {
+            let (callIdx, matching, pSize, shouldCrash): (Int, [ChangeEvent], Int, Bool) = lock.withLock {
+                let idx = pullCalls.count
+                pullCalls.append((partitionId, afterRevision, afterOrdinal))
+                let filtered = journalEvents.filter { ev in
+                    if ev.partitionId != partitionId { return false }
+                    if let ord = afterOrdinal {
+                        return ev.revision > afterRevision || (ev.revision == afterRevision && ev.ordinal > ord)
+                    }
+                    return ev.revision > afterRevision
+                }
+                return (idx, filtered, pageSize, crashOnPullCallIndex == idx)
+            }
+            if shouldCrash {
+                throw ZdbError(code: .internalError, message: "Simulated crash on pull page \(callIdx)")
+            }
+            let page = Array(matching.prefix(pSize))
+            let hasMore = matching.count > pSize
+            guard let lastEv = page.last else {
+                return SyncPullResp(
+                    databaseEpoch: 1,
+                    currentRevision: afterRevision,
+                    gcFloorRevision: 0,
+                    securityVersion: 1,
+                    events: [],
+                    hasMore: false,
+                    lastOrdinal: nil
+                )
+            }
+            let hasMoreInSameRev = matching.dropFirst(page.count).contains { $0.revision == lastEv.revision }
+            let lastOrd: UInt32? = hasMoreInSameRev ? lastEv.ordinal : nil
+            return SyncPullResp(
+                databaseEpoch: 1,
+                currentRevision: lastEv.revision,
+                gcFloorRevision: 0,
+                securityVersion: 1,
+                events: page,
+                hasMore: hasMore,
+                lastOrdinal: lastOrd
+            )
+        }
+    }
+
+    @Test("F8-Swift: Multi-page mid-revision (revision, ordinal) reconnect loop and crash-resume without losing events")
+    func testF8MultiPageMidRevisionReconnectAndCrashResume() async throws {
+        let offlineDir = try makeTempDir("f8_midrev_crash")
+        defer { try? FileManager.default.removeItem(at: offlineDir) }
+
+        let transport = F8MockTransport()
+        transport.pageSize = 2
+        transport.journalEvents = [
+            ChangeEvent(partitionId: "acme", revision: 5, ordinal: 0, txId: 5, mutationId: "tx5", recordPath: "/orgs/acme/posts/p1", op: .insert, changedFields: [], beforeIndexedFields: .absent, afterOrDelta: .object(["title": .string("Ord0")])),
+            ChangeEvent(partitionId: "acme", revision: 5, ordinal: 1, txId: 5, mutationId: "tx5", recordPath: "/orgs/acme/posts/p2", op: .insert, changedFields: [], beforeIndexedFields: .absent, afterOrDelta: .object(["title": .string("Ord1")])),
+            ChangeEvent(partitionId: "acme", revision: 5, ordinal: 2, txId: 5, mutationId: "tx5", recordPath: "/orgs/acme/posts/p3", op: .insert, changedFields: [], beforeIndexedFields: .absent, afterOrDelta: .object(["title": .string("Ord2")])),
+            ChangeEvent(partitionId: "acme", revision: 5, ordinal: 3, txId: 5, mutationId: "tx5", recordPath: "/orgs/acme/posts/p4", op: .insert, changedFields: [], beforeIndexedFields: .absent, afterOrDelta: .object(["title": .string("Ord3")])),
+            ChangeEvent(partitionId: "acme", revision: 6, ordinal: 0, txId: 6, mutationId: "tx6", recordPath: "/orgs/acme/posts/p5", op: .insert, changedFields: [], beforeIndexedFields: .absent, afterOrDelta: .object(["title": .string("Rev6")])),
+        ]
+        // Simulate crash on page index 1 (right after page 0 persisted mid-revision checkpoint (5, 1))
+        transport.crashOnPullCallIndex = 1
+
+        let store1 = try OfflineStore(storageDir: offlineDir)
+        let client1 = try ZdbClient(transport: transport, store: store1, isOnline: false)
+
+        var didCrash = false
+        do {
+            _ = try await client1.reconnect(partitions: ["acme"])
+        } catch {
+            didCrash = true
+        }
+        #expect(didCrash)
+        // Durable mid-revision checkpoint (5, 1) must be persisted with page 0 events
+        let midCp = store1.partitionCheckpoint(for: "acme")
+        #expect(midCp == PartitionJournalCheckpoint(revision: 5, ordinal: 1))
+        #expect(store1.cachedRecord(at: "/orgs/acme/posts/p1") != nil)
+        #expect(store1.cachedRecord(at: "/orgs/acme/posts/p2") != nil)
+        #expect(store1.cachedRecord(at: "/orgs/acme/posts/p3") == nil)
+
+        // Reload from disk after crash and resume reconnect cleanly
+        transport.crashOnPullCallIndex = nil
+        let store2 = try OfflineStore(storageDir: offlineDir)
+        #expect(store2.partitionCheckpoint(for: "acme") == PartitionJournalCheckpoint(revision: 5, ordinal: 1))
+        let client2 = try ZdbClient(transport: transport, store: store2, isOnline: false)
+
+        let report = try await client2.reconnect(partitions: ["acme"])
+        #expect(report.pulledEvents == 3) // ord2, ord3, rev6-ord0
+        #expect(store2.partitionCheckpoint(for: "acme") == PartitionJournalCheckpoint(revision: 6, ordinal: nil))
+
+        // Verify exact cursor progression: (0, nil) -> (5, 1) [crashed] -> (5, 1) -> (5, nil)
+        #expect(transport.pullCalls.count == 4)
+        #expect(transport.pullCalls[0].afterRevision == 0 && transport.pullCalls[0].afterOrdinal == nil)
+        #expect(transport.pullCalls[2].afterRevision == 5 && transport.pullCalls[2].afterOrdinal == 1)
+        #expect(transport.pullCalls[3].afterRevision == 5 && transport.pullCalls[3].afterOrdinal == nil)
+
+        // All 5 records must exist with zero skipped events
+        for i in 1...5 {
+            #expect(store2.cachedRecord(at: "/orgs/acme/posts/p\(i)") != nil, "Missing record p\(i)")
+        }
+    }
+
+    @Test("F8-Swift: RECEIPT_EXPIRED onConflict resolver retryWith fresh mutationId, discard, and durable pendingConflicts quarantine")
+    func testF8ConflictResolverAndDurablePendingConflicts() async throws {
+        let offlineDir = try makeTempDir("f8_conflicts")
+        defer { try? FileManager.default.removeItem(at: offlineDir) }
+
+        let transport = F8MockTransport()
+        transport.serverRecords["/orgs/acme/posts/p1"] = RecordEnvelope(
+            partitionId: "acme",
+            path: "/orgs/acme/posts/p1",
+            revision: 12,
+            generation: 2,
+            deleted: false,
+            payload: .object(["title": .string("ServerV2"), "likes": .int64(10)])
+        )
+        transport.conflictCodesByMutationId["m-expired-retry"] = .receiptExpired
+        transport.conflictCodesByMutationId["m-cas-discard"] = .casConflict
+        transport.conflictCodesByMutationId["m-no-resolver"] = .receiptExpired
+
+        // 1. With onConflict resolver: retry RECEIPT_EXPIRED with fresh mutationId & discard CAS_CONFLICT
+        let store1 = try OfflineStore(storageDir: offlineDir)
+        final class CodeRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [ZdbStatusCode] = []
+            func append(_ c: ZdbStatusCode) { lock.withLock { items.append(c) } }
+            func snapshot() -> [ZdbStatusCode] { lock.withLock { items } }
+        }
+        let recorder = CodeRecorder()
+        let client1 = try ZdbClient(
+            transport: transport,
+            store: store1,
+            isOnline: false,
+            onConflict: { ctx in
+                recorder.append(ctx.code)
+                if ctx.code == .receiptExpired {
+                    return .retryWith(.object(["title": .string("MergedAfterExpired"), "likes": .int64(11)]))
+                }
+                return .discard
+            }
+        )
+
+        _ = try await client1.at("/orgs/acme/posts/p1").set(
+            .object(["title": .string("LocalOld")]),
+            options: MutationOptions(mutationId: "m-expired-retry")
+        )
+        _ = try await client1.at("/orgs/acme/posts/p2").set(
+            .object(["title": .string("WillDiscard")]),
+            options: MutationOptions(mutationId: "m-cas-discard")
+        )
+
+        let rep1 = try await client1.reconnect(partitions: ["acme"])
+        #expect(rep1.flushedCount == 1)
+        #expect(rep1.rejected.count == 1)
+        #expect(rep1.rejected[0].error.code == .casConflict)
+        #expect(client1.pendingConflicts().isEmpty) // resolved + explicitly discarded -> none quarantined
+        #expect(recorder.snapshot() == [.receiptExpired, .casConflict])
+
+        // Verify retried mutation used a fresh mutationId != "m-expired-retry"
+        let retryMut = transport.sentMutations.first { $0.path == "/orgs/acme/posts/p1" && $0.mutationId != "m-expired-retry" }
+        #expect(retryMut != nil)
+        #expect(retryMut?.payload.objectValue?["title"] == .string("MergedAfterExpired"))
+
+        // 2. Without onConflict resolver: RECEIPT_EXPIRED must be durably retained in pendingConflicts() (NOT silently deleted!)
+        let clientNoResolver = try ZdbClient(transport: transport, store: store1, isOnline: false, onConflict: nil)
+        _ = try await clientNoResolver.at("/orgs/acme/posts/p3").set(
+            .object(["title": .string("NeedsManualReview")]),
+            options: MutationOptions(mutationId: "m-no-resolver")
+        )
+        let rep2 = try await clientNoResolver.reconnect(partitions: ["acme"])
+        #expect(rep2.rejected.count == 1)
+        #expect(store1.pendingCount() == 0)
+        #expect(clientNoResolver.pendingConflicts().count == 1)
+        #expect(clientNoResolver.pendingConflicts()[0].mutation.mutationId == "m-no-resolver")
+        #expect(clientNoResolver.pendingConflicts()[0].statusCode == .receiptExpired)
+
+        // Reload store from disk -> pendingConflicts must survive restart!
+        let reloadedStore = try OfflineStore(storageDir: offlineDir)
+        #expect(reloadedStore.pendingConflicts().count == 1)
+        #expect(reloadedStore.pendingConflicts()[0].mutation.mutationId == "m-no-resolver")
+    }
 }
