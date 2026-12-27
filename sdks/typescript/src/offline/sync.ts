@@ -47,8 +47,10 @@ import {
 import {
   BoundaryRegistryTs,
   NormalizedRecordCache,
+  canonicalQueryKey,
   type BoundaryRuleDef,
   type PartitionJournalCheckpoint,
+  type QueryCoverageEntry,
 } from "./cache.ts";
 import {
   MemoryPersistenceAdapter,
@@ -1634,8 +1636,8 @@ export class OfflineZdbClient implements ZdbTransport {
     baseReq: QueryRequest,
     session: CapturedOfflineSession,
     partitionIdHint?: string,
-  ): Promise<number> {
-    if (!this.transport) return 0;
+  ): Promise<{ count: number; completed: boolean }> {
+    if (!this.transport) return { count: 0, completed: false };
     let pageCursor: PageCursor | undefined = undefined;
     let pages = 0;
     let totalItems = 0;
@@ -1646,10 +1648,10 @@ export class OfflineZdbClient implements ZdbTransport {
 
     while (pages < this.maxSyncPullPages) {
       pages += 1;
-      if (!this.isSessionCurrent(session)) return totalItems;
+      if (!this.isSessionCurrent(session)) return { count: totalItems, completed: false };
       const pageReq: QueryRequest = pageCursor ? { ...baseReq, pageCursor } : { ...baseReq, pageCursor: undefined };
       const resp = await this.transport.executeQuery(pageReq);
-      if (!this.isSessionCurrent(session)) return totalItems;
+      if (!this.isSessionCurrent(session)) return { count: totalItems, completed: false };
 
       await this.cache.applyQueryResponse(pageReq, resp, session.authGeneration);
       totalItems += resp.items.length;
@@ -1673,12 +1675,41 @@ export class OfflineZdbClient implements ZdbTransport {
           resolvedPid,
           session.authGeneration,
         );
-        break;
+        return { count: totalItems, completed: true };
       }
       pageCursor = resp.nextPageCursor;
     }
 
-    return totalItems;
+    return { count: totalItems, completed: false };
+  }
+
+  private resolveCoverageDepth(cov: QueryCoverageEntry): { shallow: boolean; depth: number | undefined } {
+    if (cov.shallow !== undefined || cov.depth !== undefined) {
+      return { shallow: Boolean(cov.shallow), depth: cov.depth };
+    }
+    try {
+      const parsed = JSON.parse(cov.queryKey) as { shallow?: unknown; depth?: unknown };
+      return {
+        shallow: parsed.shallow === true,
+        depth: typeof parsed.depth === "number" ? parsed.depth : undefined,
+      };
+    } catch {
+      return { shallow: false, depth: undefined };
+    }
+  }
+
+  private isFullDepthUnfilteredCollectionQuery(req: QueryRequest): boolean {
+    return (
+      !req.exactGet &&
+      !req.shallow &&
+      req.depth === undefined &&
+      !req.countOnly &&
+      !(req.filters && req.filters.length > 0) &&
+      !(req.orGroups && req.orGroups.length > 0) &&
+      req.fulltext === undefined &&
+      req.limit === undefined &&
+      !(req.projection && req.projection.length > 0)
+    );
   }
 
   private async paginatedSnapshotResync(
@@ -1689,17 +1720,21 @@ export class OfflineZdbClient implements ZdbTransport {
   ): Promise<number> {
     if (!this.isOnline() || !this.transport || !this.isSessionCurrent(session)) return 0;
     const fetchedQueries = new Set<string>();
-    const resyncedCollections = new Set<string>();
+    // Only non-shallow, full-depth, unfiltered collection queries cover nested descendants.
+    const coveredCollectionPrefixes = new Set<string>();
     let totalResynced = 0;
 
     for (const handle of this.activeWatches.values()) {
       if (!this.isSessionCurrent(session)) return totalResynced;
-      const key = `${handle.exactGet ? "get" : "list"}:${handle.request.path}`;
+      const key = canonicalQueryKey({ ...handle.request, pageCursor: undefined });
       if (fetchedQueries.has(key)) continue;
       fetchedQueries.add(key);
       try {
-        totalResynced += await this.executePaginatedSnapshotQuery(handle.request, session);
-        if (!handle.exactGet) resyncedCollections.add(handle.request.path);
+        const res = await this.executePaginatedSnapshotQuery(handle.request, session);
+        totalResynced += res.count;
+        if (res.completed && this.isFullDepthUnfilteredCollectionQuery(handle.request)) {
+          coveredCollectionPrefixes.add(handle.request.path);
+        }
       } catch {
         // best effort per watched query
       }
@@ -1707,17 +1742,24 @@ export class OfflineZdbClient implements ZdbTransport {
 
     for (const cov of previouslyCoveredQueries) {
       if (!this.isSessionCurrent(session)) return totalResynced;
-      const key = `${cov.exactGet ? "get" : "list"}:${cov.path}`;
+      const { shallow, depth } = this.resolveCoverageDepth(cov);
+      const req: QueryRequest = cov.exactGet
+        ? { path: cov.path, exactGet: true }
+        : {
+            path: cov.path,
+            exactGet: false,
+            ...(shallow ? { shallow: true } : {}),
+            ...(depth !== undefined ? { depth } : {}),
+          };
+      const key = canonicalQueryKey({ ...req, pageCursor: undefined });
       if (fetchedQueries.has(key)) continue;
       fetchedQueries.add(key);
       try {
-        const req: QueryRequest = {
-          path: cov.path,
-          exactGet: cov.exactGet,
-          shallow: !cov.exactGet,
-        };
-        totalResynced += await this.executePaginatedSnapshotQuery(req, session, cov.partitionId);
-        if (!cov.exactGet) resyncedCollections.add(cov.path);
+        const res = await this.executePaginatedSnapshotQuery(req, session, cov.partitionId);
+        totalResynced += res.count;
+        if (res.completed && this.isFullDepthUnfilteredCollectionQuery(req)) {
+          coveredCollectionPrefixes.add(req.path);
+        }
       } catch {
         // best effort per previously covered query
       }
@@ -1729,31 +1771,35 @@ export class OfflineZdbClient implements ZdbTransport {
       if (!existing) {
         try {
           const req: QueryRequest = { path: bpath, exactGet: true };
-          totalResynced += await this.executePaginatedSnapshotQuery(req, session);
+          const res = await this.executePaginatedSnapshotQuery(req, session);
+          totalResynced += res.count;
         } catch {
           // best effort
         }
       }
     }
 
-    // Also resync any previously cached individual records whose parent collection was NOT already resynced
+    // Also resync any previously cached individual records (including nested descendants under
+    // shallow or depth-limited parent queries) not already covered by a full-depth collection resync.
     for (const cachedPath of previouslyCachedPaths) {
       if (!this.isSessionCurrent(session)) return totalResynced;
       if (this.cache.getRecord(cachedPath)) continue;
       let coveredByCollection = false;
-      for (const col of resyncedCollections) {
-        if (col === "/" || cachedPath.startsWith(col + "/")) {
+      for (const col of coveredCollectionPrefixes) {
+        const normCol = col.length > 1 && col.endsWith("/") ? col.slice(0, -1) : col;
+        if (normCol === "/" || cachedPath === normCol || cachedPath.startsWith(normCol + "/")) {
           coveredByCollection = true;
           break;
         }
       }
       if (coveredByCollection) continue;
-      const key = `get:${cachedPath}`;
+      const req: QueryRequest = { path: cachedPath, exactGet: true };
+      const key = canonicalQueryKey({ ...req, pageCursor: undefined });
       if (fetchedQueries.has(key)) continue;
       fetchedQueries.add(key);
       try {
-        const req: QueryRequest = { path: cachedPath, exactGet: true };
-        totalResynced += await this.executePaginatedSnapshotQuery(req, session);
+        const res = await this.executePaginatedSnapshotQuery(req, session);
+        totalResynced += res.count;
       } catch {
         // best effort
       }

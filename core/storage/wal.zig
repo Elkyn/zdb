@@ -11,6 +11,7 @@ pub const WalError = StorageError || error{
     CorruptWal,
     FrameTooLarge,
     InvalidBatchPayload,
+    DurableMetaFailed,
 };
 
 pub const wal_magic: [8]u8 = "ZDBWAL01".*;
@@ -741,9 +742,11 @@ pub const Wal = struct {
         _ = @atomicRmw(u64, &self.bytes_written, .Add, buf.len, .monotonic);
         if (fsync_now) {
             // NEVER truncate already-fsynced WAL frames if persisting `wal_durable.meta` fails!
+            // Return `error.DurableMetaFailed` so LSM advances `next_seq` past the fsynced frame(s)
+            // and fail-stops (poisons) instead of ever reusing a sequence number.
             const new_durable = self.highest_written_seq;
             if (new_durable > @atomicLoad(u64, &self.persisted_durable_seq, .acquire)) {
-                try self.persistDurableWatermark(new_durable);
+                self.persistDurableWatermark(new_durable) catch return error.DurableMetaFailed;
             }
         }
     }
@@ -753,7 +756,7 @@ pub const Wal = struct {
         try self.io.fsync(h);
         const cur_durable = @atomicLoad(u64, &self.persisted_durable_seq, .acquire);
         if (self.highest_written_seq > cur_durable) {
-            try self.persistDurableWatermark(self.highest_written_seq);
+            self.persistDurableWatermark(self.highest_written_seq) catch return error.DurableMetaFailed;
         }
     }
 
@@ -1494,7 +1497,7 @@ test "G3: Dual-slot wal_durable.meta survives torn newer slot, upgrades legacy v
         }
         const p2 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k2", .value = "v2-fsynced" }}, &.{});
         defer testing.allocator.free(p2);
-        try testing.expectError(error.InvalidHandle, wal.appendFrame(2, p2, true));
+        try testing.expectError(error.DurableMetaFailed, wal.appendFrame(2, p2, true));
         // Prevent double-close in defer wal.close()
         wal.durable_meta_handle = null;
 

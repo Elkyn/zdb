@@ -85,6 +85,10 @@ pub const RestoreFromArchiveOptions = struct {
     /// Optional explicit WAL archive node_id override. When empty (default), restore auto-derives
     /// `source_node_id` from the backup descriptor (falling back to `"node-1"` for legacy backups).
     node_id: []const u8 = "",
+    /// When false (default), mixed lineage-less / lineage-bearing backup + WAL manifest pairs fail
+    /// closed with `error.LineageMismatch`. Set to true only when intentionally restoring a legacy
+    /// backup or legacy WAL archive alongside a lineage-bearing counterpart.
+    allow_legacy_lineage: bool = false,
 };
 
 var g_backup_id_seq: std.atomic.Value(u64) = .init(1);
@@ -642,6 +646,34 @@ pub const BackupManager = struct {
         replay_wal: bool,
         node_id: []const u8,
     ) !RestoreSummary {
+        return restoreFromStorePitrForNodeInternal(
+            allocator,
+            io,
+            client,
+            backup_name,
+            target_data_dir,
+            max_total_bytes,
+            target_time_ns,
+            target_seq,
+            replay_wal,
+            node_id,
+            false,
+        );
+    }
+
+    fn restoreFromStorePitrForNodeInternal(
+        allocator: Allocator,
+        io: std.Io,
+        client: *const ObjectStoreClient,
+        backup_name: []const u8,
+        target_data_dir: []const u8,
+        max_total_bytes: u64,
+        target_time_ns: ?i64,
+        target_seq: ?u64,
+        replay_wal: bool,
+        node_id: []const u8,
+        allow_legacy_lineage: bool,
+    ) !RestoreSummary {
         if (!isSafeBackupName(backup_name)) return error.InvalidBackupName;
 
         const clean_target = std.mem.trimEnd(u8, target_data_dir, "/");
@@ -800,6 +832,7 @@ pub const BackupManager = struct {
                     target_time_ns,
                     target_seq,
                     &remaining_budget,
+                    allow_legacy_lineage,
                 );
                 wal_segments_replayed = pitr_res.segments_replayed;
                 wal_frames_replayed = pitr_res.frames_replayed;
@@ -916,7 +949,7 @@ pub const BackupManager = struct {
             }
         }
 
-        return restoreFromStorePitrForNode(
+        return restoreFromStorePitrForNodeInternal(
             allocator,
             io,
             &client,
@@ -927,6 +960,7 @@ pub const BackupManager = struct {
             opts.target_seq,
             opts.replay_wal,
             opts.node_id,
+            opts.allow_legacy_lineage,
         );
     }
 };
@@ -948,6 +982,7 @@ fn replayArchivedWalForPitr(
     target_time_ns: ?i64,
     target_seq: ?u64,
     remaining_budget: *u64,
+    allow_legacy_lineage: bool,
 ) !PitrReplayResult {
     if (target_seq) |tseq| {
         if (tseq < base_seq) {
@@ -969,9 +1004,16 @@ fn replayArchivedWalForPitr(
         return error.BackupIntegrityMismatch;
     }
 
-    // Fail closed if backup declares a lineage ID and the WAL archive manifest omits or mismatches it!
-    if (expected_lineage_id.len > 0) {
-        if (manifest.lineage_id.len == 0 or !std.mem.eql(u8, expected_lineage_id, manifest.lineage_id)) {
+    // Enforce strict lineage parity between the base backup descriptor and the WAL archive manifest:
+    // - Distinct non-empty lineages always fail closed with `error.LineageMismatch`.
+    // - Mixed lineage-bearing / lineage-less states fail closed unless `allow_legacy_lineage = true`.
+    // - Legacy backups paired with legacy manifests (both empty) remain allowed.
+    if (expected_lineage_id.len > 0 and manifest.lineage_id.len > 0) {
+        if (!std.mem.eql(u8, expected_lineage_id, manifest.lineage_id)) {
+            return error.LineageMismatch;
+        }
+    } else if (expected_lineage_id.len != manifest.lineage_id.len) {
+        if (!allow_legacy_lineage) {
             return error.LineageMismatch;
         }
     }
@@ -2496,6 +2538,12 @@ test "C3: Fail-closed PITR rejects MissingWalArchive, WalArchiveGap, and TargetS
         defer lsm.close();
         base_epoch = lsm.manifest.database_epoch;
 
+        var arch = try wal_archiver_mod.WalArchiver.initWithOptions(testing.allocator, testing.io, src_dir, &client, base_epoch, .{
+            .node_id = "node-fc",
+            .clock_override = sim_clock.clock(),
+        });
+        defer arch.deinit();
+
         _ = try lsm.applyBatch(&.{.{ .key = "k0", .value = "base" }}, &.{}, true);
         const bsum = try BackupManager.backupToStore(testing.allocator, &lsm, &client, "fc-base");
         defer bsum.deinit(testing.allocator);
@@ -2525,12 +2573,6 @@ test "C3: Fail-closed PITR rejects MissingWalArchive, WalArchiveGap, and TargetS
         );
 
         // 2. Write across 3+ WAL segments and archive under node-fc
-        var arch = try wal_archiver_mod.WalArchiver.initWithOptions(testing.allocator, testing.io, src_dir, &client, base_epoch, .{
-            .node_id = "node-fc",
-            .clock_override = sim_clock.clock(),
-        });
-        defer arch.deinit();
-
         for (1..7) |i| {
             var kbuf: [24]u8 = undefined;
             const k = try std.fmt.bufPrint(&kbuf, "k{d}", .{i});
@@ -2567,6 +2609,8 @@ test "C3: Fail-closed PITR rejects MissingWalArchive, WalArchiveGap, and TargetS
 
         const gap_man = wal_archiver_mod.WalArchiveManifest{
             .database_epoch = base_epoch,
+            .node_id = orig_man.node_id,
+            .lineage_id = orig_man.lineage_id,
             .segments = gapped,
         };
         const gap_json = try gap_man.encodeJsonAlloc(testing.allocator);
@@ -2909,5 +2953,149 @@ test "G4: Consistent-cut streamed backup has zero post-checkpoint WAL overshoot,
                 .replay_wal = true,
             }),
         );
+    }
+}
+
+test "H4-pitr: restoreFromArchive rejects mixed lineage-less/lineage-bearing states unless allow_legacy_lineage = true" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const arch_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/h4_bak_arch", .{&tmp.sub_path});
+    defer testing.allocator.free(arch_dir);
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/h4_bak_src", .{&tmp.sub_path});
+    defer testing.allocator.free(src_dir);
+    const dst_ok_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/h4_bak_dst_ok", .{&tmp.sub_path});
+    defer testing.allocator.free(dst_ok_dir);
+    const dst_err_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/h4_bak_dst_err", .{&tmp.sub_path});
+    defer testing.allocator.free(dst_err_dir);
+
+    var client = try ObjectStoreClient.initLocalDir(testing.allocator, testing.io, arch_dir, "zdb-h4-bak");
+    defer client.deinit();
+
+    try std.Io.Dir.cwd().createDirPath(testing.io, src_dir);
+    var sim_clock = io_mod.SimClock.init(1_785_000_000_000_000_000);
+    const lsm_cfg = storage.LsmConfig{
+        .wal_segment_bytes = 256,
+        .max_memtable_bytes = 64 * 1024,
+        .auto_compact_on_flush = false,
+    };
+
+    var base_epoch: u64 = 0;
+    const node_id = "node-h4-bak";
+
+    {
+        var sh = try std.Io.Dir.cwd().openDir(testing.io, src_dir, .{ .iterate = true });
+        defer sh.close(testing.io);
+        var posix = io_mod.PosixStorageIO.init(testing.allocator, testing.io, sh);
+        defer posix.deinit();
+        var lsm = try LsmEngine.open(testing.allocator, posix.storageIO(), sim_clock.clock(), ".", lsm_cfg);
+        defer lsm.close();
+        base_epoch = lsm.manifest.database_epoch;
+
+        _ = try lsm.applyBatch(&.{.{ .key = "base", .value = "v0" }}, &.{}, true);
+
+        // Take a legacy backup BEFORE `wal_lineage.id` exists (so desc.lineage_id == "")
+        const legacy_bsum = try BackupManager.backupToStoreWithOptions(testing.allocator, &lsm, &client, "legacy-snap", .{
+            .node_id = node_id,
+        });
+        defer legacy_bsum.deinit(testing.allocator);
+
+        // Now initialize WalArchiver (creates wal_lineage.id) and archive post-backup write
+        var arch = try wal_archiver_mod.WalArchiver.initWithOptions(testing.allocator, testing.io, src_dir, &client, base_epoch, .{
+            .node_id = node_id,
+            .clock_override = sim_clock.clock(),
+        });
+        defer arch.deinit();
+
+        // Also take a lineage-bearing backup
+        const lin_bsum = try BackupManager.backupToStoreWithOptions(testing.allocator, &lsm, &client, "lineage-snap", .{
+            .node_id = node_id,
+        });
+        defer lin_bsum.deinit(testing.allocator);
+
+        sim_clock.advanceNs(5 * std.time.ns_per_s);
+        _ = try lsm.applyBatch(&.{.{ .key = "post", .value = "v1" }}, &.{}, true);
+        _ = try arch.archiveOnce();
+    }
+
+    // 1. Legacy backup (`""`) + lineage-bearing manifest (`!= ""`) MUST fail closed by default!
+    try testing.expectError(
+        error.LineageMismatch,
+        BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+            .backup_id_or_path = "legacy-snap",
+            .target_data_dir = dst_err_dir,
+            .archive_endpoint = arch_dir,
+            .archive_bucket = "zdb-h4-bak",
+            .replay_wal = true,
+        }),
+    );
+
+    // 2. With explicit `allow_legacy_lineage = true`, legacy backup + lineage-bearing manifest succeeds!
+    {
+        const rsum = try BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+            .backup_id_or_path = "legacy-snap",
+            .target_data_dir = dst_ok_dir,
+            .archive_endpoint = arch_dir,
+            .archive_bucket = "zdb-h4-bak",
+            .replay_wal = true,
+            .allow_legacy_lineage = true,
+        });
+        defer rsum.deinit(testing.allocator);
+        try testing.expectEqual(@as(u64, 2), rsum.recovered_max_seq);
+    }
+
+    // 3. Distinct non-empty lineages STILL fail closed even with `allow_legacy_lineage = true`!
+    const orig_man = try wal_archiver_mod.WalArchiver.loadManifestForNode(testing.allocator, &client, base_epoch, node_id);
+    defer orig_man.deinit(testing.allocator);
+    const man_key = try wal_archiver_mod.manifestObjectKeyForNodeAlloc(testing.allocator, base_epoch, node_id);
+    defer testing.allocator.free(man_key);
+    {
+        const other_man = wal_archiver_mod.WalArchiveManifest{
+            .database_epoch = orig_man.database_epoch,
+            .node_id = node_id,
+            .lineage_id = "cafebabecafebabecafebabecafebabe",
+            .max_ts_ns = orig_man.max_ts_ns,
+            .segments = orig_man.segments,
+        };
+        const ojson = try other_man.encodeJsonAlloc(testing.allocator);
+        defer testing.allocator.free(ojson);
+        try client.putObject(man_key, ojson);
+
+        try testing.expectError(
+            error.LineageMismatch,
+            BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+                .backup_id_or_path = "lineage-snap",
+                .target_data_dir = dst_err_dir,
+                .archive_endpoint = arch_dir,
+                .archive_bucket = "zdb-h4-bak",
+                .replay_wal = true,
+                .allow_legacy_lineage = true,
+            }),
+        );
+    }
+
+    // 4. Both backup and manifest lineage-less (`""` + `""`) remains allowed by default!
+    {
+        const legacy_man = wal_archiver_mod.WalArchiveManifest{
+            .database_epoch = orig_man.database_epoch,
+            .node_id = node_id,
+            .lineage_id = "",
+            .max_ts_ns = orig_man.max_ts_ns,
+            .segments = orig_man.segments,
+        };
+        const ljson = try legacy_man.encodeJsonAlloc(testing.allocator);
+        defer testing.allocator.free(ljson);
+        try client.putObject(man_key, ljson);
+
+        const rsum = try BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+            .backup_id_or_path = "legacy-snap",
+            .target_data_dir = dst_ok_dir,
+            .archive_endpoint = arch_dir,
+            .archive_bucket = "zdb-h4-bak",
+            .replay_wal = true,
+        });
+        defer rsum.deinit(testing.allocator);
+        try testing.expectEqual(@as(u64, 2), rsum.recovered_max_seq);
     }
 }

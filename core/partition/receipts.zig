@@ -23,9 +23,17 @@ pub const ReceiptCheck = union(enum) {
     }
 };
 
+pub const SweepReceiptsResult = struct {
+    deleted_count: usize,
+    highest_swept_revision: u64,
+    has_more: bool,
+};
+
 /// Reads and writes idempotency receipts (`0x04 | partition_id | client_id | mutation_id -> MutationReceipt`)
 /// and checks `gc_floor_revision` (`0x05`) to prevent silent duplicate application or resurrection.
 pub const Receipts = struct {
+    pub const default_max_sweep_receipts: usize = 4096;
+    pub const default_max_sweep_bytes: usize = 4 * 1024 * 1024;
     pub fn lookup(
         allocator: Allocator,
         lsm: *const LsmEngine,
@@ -82,19 +90,22 @@ pub const Receipts = struct {
         try batch.put(key, val);
     }
 
-    /// Deterministically stages deletions for all `0x04` receipts of `partition_id`
-    /// with `receipt.revision <= max_revision` into `batch`.
-    /// Executed inside `RaftNode.applyDecodedCommand(.advance_gc_floor)` in the same
-    /// atomic `WriteBatch` as `gc_floor` and `applied_index` so every replica sweeps
-    /// the exact same expired receipts at the exact same Raft log index.
-    pub fn stageSweepUpToFloor(
+    /// Deterministically stages deletions for `0x04` receipts of `partition_id`
+    /// with `receipt.revision <= max_revision` into `batch`, bounded by BOTH
+    /// `max_receipts` and `max_bytes` so a single Raft apply NEVER exceeds the 32 MiB WAL frame limit.
+    /// Propagates decode errors on corrupt receipt payloads instead of silently skipping them.
+    pub fn stageSweepUpToFloorBounded(
         allocator: Allocator,
         lsm: *const LsmEngine,
         batch: *WriteBatch,
         partition_id: []const u8,
         max_revision: u64,
-    ) anyerror!usize {
-        if (max_revision == 0) return 0;
+        max_receipts: usize,
+        max_bytes: usize,
+    ) anyerror!SweepReceiptsResult {
+        if (max_revision == 0) {
+            return .{ .deleted_count = 0, .highest_swept_revision = 0, .has_more = false };
+        }
 
         var start_buf: std.ArrayList(u8) = .empty;
         defer start_buf.deinit(allocator);
@@ -111,15 +122,52 @@ pub const Receipts = struct {
         defer it.deinit();
 
         var swept: usize = 0;
+        var staged_bytes: usize = 0;
+        var highest_swept: u64 = 0;
+        var has_more = false;
+
         while (try it.next()) |kv| {
-            const rcpt = storage_codec.decodeReceiptValue(allocator, kv.value) catch continue;
+            const rcpt = try storage_codec.decodeReceiptValue(allocator, kv.value);
             defer rcpt.deinit(allocator);
             if (rcpt.revision <= max_revision) {
+                // WAL batch tombstone entry overhead is 9 bytes (flag + klen + vlen) + key.len.
+                const entry_bytes = 9 + kv.key.len;
+                if (swept >= max_receipts or max_bytes == 0 or (swept > 0 and staged_bytes +| entry_bytes > max_bytes)) {
+                    has_more = true;
+                    break;
+                }
                 try batch.delete(kv.key);
                 swept += 1;
+                staged_bytes +|= entry_bytes;
+                if (rcpt.revision > highest_swept) highest_swept = rcpt.revision;
             }
         }
-        return swept;
+        return .{
+            .deleted_count = swept,
+            .highest_swept_revision = highest_swept,
+            .has_more = has_more,
+        };
+    }
+
+    /// Deterministically stages deletions for up to 4096 / 4 MiB of `0x04` receipts of `partition_id`
+    /// with `receipt.revision <= max_revision` into `batch`.
+    pub fn stageSweepUpToFloor(
+        allocator: Allocator,
+        lsm: *const LsmEngine,
+        batch: *WriteBatch,
+        partition_id: []const u8,
+        max_revision: u64,
+    ) anyerror!usize {
+        const res = try stageSweepUpToFloorBounded(
+            allocator,
+            lsm,
+            batch,
+            partition_id,
+            max_revision,
+            default_max_sweep_receipts,
+            default_max_sweep_bytes,
+        );
+        return res.deleted_count;
     }
 };
 
@@ -272,4 +320,93 @@ test "Wave 6 G2: Receipts.stageSweepUpToFloor sweeps receipts <= floor atomicall
     const c_base = try Receipts.checkIdempotencyOrExpired(testing.allocator, &lsm, "acme", "c1", "m5", 5, null);
     defer c_base.deinit(testing.allocator);
     try testing.expect(c_base == .expired);
+}
+
+test "Wave 7 H3: stageSweepUpToFloorBounded enforces count/byte limits with has_more and propagates corrupt receipt decode errors" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+
+    var rng = io_mod.Rng.init(7301);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "rcpt_h3_bounded", .{});
+    defer lsm.close();
+
+    // Seed 7 expired receipts (rev 1..7) + 1 live receipt (rev 10)
+    {
+        var wb = WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        for (1..8) |i| {
+            var mbuf: [16]u8 = undefined;
+            const mid = try std.fmt.bufPrint(&mbuf, "m{d:0>2}", .{i});
+            try Receipts.putToBatch(testing.allocator, &wb, "acme", "c1", mid, .{
+                .revision = i,
+                .generation = 1,
+                .status = .ok,
+                .result = .absent,
+            });
+        }
+        try Receipts.putToBatch(testing.allocator, &wb, "acme", "c1", "m99_live", .{
+            .revision = 10,
+            .generation = 1,
+            .status = .ok,
+            .result = .absent,
+        });
+        _ = try lsm.applyWriteBatch(&wb, true);
+    }
+
+    // 1. Count-bounded pass (max_receipts = 3): deletes 3, reports has_more = true
+    {
+        var wb = WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        const res = try Receipts.stageSweepUpToFloorBounded(testing.allocator, &lsm, &wb, "acme", 7, 3, 1024 * 1024);
+        try testing.expectEqual(@as(usize, 3), res.deleted_count);
+        try testing.expectEqual(@as(u64, 3), res.highest_swept_revision);
+        try testing.expect(res.has_more);
+        _ = try lsm.applyWriteBatch(&wb, true);
+    }
+
+    // 2. Byte-bounded pass (max_bytes = 40 -> fits 1 receipt entry ~25B, stops before 2nd ~50B): reports has_more = true
+    {
+        var wb = WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        const res = try Receipts.stageSweepUpToFloorBounded(testing.allocator, &lsm, &wb, "acme", 7, 100, 40);
+        try testing.expectEqual(@as(usize, 1), res.deleted_count);
+        try testing.expect(res.has_more);
+        _ = try lsm.applyWriteBatch(&wb, true);
+    }
+
+    // 3. Final pass sweeps remaining 3 expired receipts and reports has_more = false while preserving rev=10
+    {
+        var wb = WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        const res = try Receipts.stageSweepUpToFloorBounded(testing.allocator, &lsm, &wb, "acme", 7, 10, 1024 * 1024);
+        try testing.expectEqual(@as(usize, 3), res.deleted_count);
+        try testing.expectEqual(@as(u64, 7), res.highest_swept_revision);
+        try testing.expect(!res.has_more);
+        _ = try lsm.applyWriteBatch(&wb, true);
+    }
+    const live = (try Receipts.lookup(testing.allocator, &lsm, "acme", "c1", "m99_live", null)).?;
+    defer live.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 10), live.revision);
+
+    // 4. Corrupt receipt payload MUST return a decode error instead of being silently skipped!
+    {
+        const bad_key = try storage_codec.encodeReceiptKey(testing.allocator, "acme", "c1", "m_corrupt");
+        defer testing.allocator.free(bad_key);
+        var wb = WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        try wb.put(bad_key, &.{ 0xDE, 0xAD, 0xBE }); // truncated/invalid receipt encoding
+        _ = try lsm.applyWriteBatch(&wb, true);
+    }
+    {
+        var wb = WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        try testing.expectError(
+            error.UnexpectedEof,
+            Receipts.stageSweepUpToFloorBounded(testing.allocator, &lsm, &wb, "acme", 10, 100, 1024 * 1024),
+        );
+    }
 }

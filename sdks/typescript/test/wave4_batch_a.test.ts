@@ -1434,3 +1434,216 @@ test("G6-TS: shallow and depth-limited queries MUST NOT bootstrap or advance par
     "shallow/depth queries must never advance existing checkpoint over older cached descendants",
   );
 });
+
+test("H4-ts: CURSOR_EXPIRED resync with shallow parent query preserves nested descendant and never sets shallow partition checkpoint", async () => {
+  // 1. Direct unit check: markQueryCoverageComplete with shallow: true or depth !== undefined
+  //    MUST NEVER bootstrap a partition checkpoint even on an empty cache!
+  {
+    const boundaries = BoundaryRegistryTs.createDefault();
+    boundaries.addRule({
+      pattern: "/orgs/$orgId/posts/$postId/comments/$commentId",
+      partitionSource: "orgId",
+      partitionIsLiteral: false,
+      bucketVar: null,
+      bucketCount: 0,
+    });
+    const cache = new NormalizedRecordCache(new MemoryStorage(), boundaries);
+    await cache.load();
+    await cache.markQueryCoverageComplete(
+      { path: "/orgs/acme/posts", shallow: true },
+      50n,
+      1n,
+      ["/orgs/acme/posts/p1"],
+      "acme",
+    );
+    assert.deepEqual(
+      cache.getPartitionCheckpoint("acme"),
+      { revision: 0n, ordinal: null },
+      "markQueryCoverageComplete with shallow: true must NEVER bootstrap a partition checkpoint",
+    );
+    await cache.markQueryCoverageComplete(
+      { path: "/orgs/acme/posts", depth: 1 },
+      60n,
+      1n,
+      ["/orgs/acme/posts/p1"],
+      "acme",
+    );
+    assert.deepEqual(
+      cache.getPartitionCheckpoint("acme"),
+      { revision: 0n, ordinal: null },
+      "markQueryCoverageComplete with depth !== undefined must NEVER bootstrap a partition checkpoint",
+    );
+  }
+
+  // 2. End-to-end CURSOR_EXPIRED resync with a shallow parent query on /orgs/acme/posts
+  //    while both /orgs/acme/posts/p1 AND nested descendant /orgs/acme/posts/p1/comments/c1 are cached:
+  //    c1 MUST be explicitly refetched & preserved (never skipped by shallow parent coverage)
+  //    and NO shallow query may set a partition checkpoint!
+  const queriesSeen: QueryRequest[] = [];
+  let postRev = 5n;
+  let commentRev = 5n;
+  let commentBody = "comment-v1";
+  let expireCursor = false;
+
+  const transport: OfflineTransport = {
+    defaultClientId: "h4-ts-client",
+    nextMutationId: () => "m-h4",
+    async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+      queriesSeen.push({ ...req });
+      if (req.exactGet && req.path === "/orgs/acme/posts/p1/comments/c1") {
+        return {
+          snapshotRevision: commentRev,
+          databaseEpoch: 1n,
+          count: 1n,
+          items: [
+            {
+              partitionId: "acme",
+              path: "/orgs/acme/posts/p1/comments/c1",
+              revision: commentRev,
+              generation: 1n,
+              deleted: false,
+              payload: { body: commentBody },
+            },
+          ],
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      }
+      if (!req.exactGet && req.path === "/orgs/acme/posts") {
+        // Shallow query returns ONLY direct child p1 — NOT nested descendant comments/c1!
+        const items: RecordEnvelope[] = [
+          {
+            partitionId: "acme",
+            path: "/orgs/acme/posts/p1",
+            revision: postRev,
+            generation: 1n,
+            deleted: false,
+            payload: { title: `Post-${postRev}` },
+          },
+        ];
+        if (!req.shallow && req.depth === undefined) {
+          items.push({
+            partitionId: "acme",
+            path: "/orgs/acme/posts/p1/comments/c1",
+            revision: commentRev,
+            generation: 1n,
+            deleted: false,
+            payload: { body: commentBody },
+          });
+        }
+        return {
+          snapshotRevision: postRev,
+          databaseEpoch: 1n,
+          count: BigInt(items.length),
+          items,
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      }
+      return {
+        snapshotRevision: postRev,
+        databaseEpoch: 1n,
+        count: 0n,
+        items: [],
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate() {
+      throw new Error("unused");
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+    async pullChanges(): Promise<SyncPullResp> {
+      if (expireCursor) {
+        throw new ZdbError(ErrorCode.CURSOR_EXPIRED, "journal cursor expired");
+      }
+      return {
+        databaseEpoch: 1n,
+        currentRevision: postRev,
+        gcFloorRevision: 0n,
+        securityVersion: 1n,
+        events: [],
+        hasMore: false,
+        lastOrdinal: 0xffffffff,
+      };
+    },
+  };
+
+  const client = new OfflineZdbClient({
+    clientId: "h4-ts-client",
+    transport,
+    storage: new MemoryStorage(),
+    online: true,
+    boundaryRules: [
+      {
+        pattern: "/orgs/$orgId/posts/$postId/comments/$commentId",
+        partitionSource: "orgId",
+        partitionIsLiteral: false,
+        bucketVar: null,
+        bucketCount: 0,
+      },
+    ],
+  });
+  await client.init();
+
+  // Cache /orgs/acme/posts/p1 via shallow parent query AND nested descendant /orgs/acme/posts/p1/comments/c1
+  // directly in the cache (simulating a descendant populated via sync/ref without its own covered query).
+  const initialPosts = await client.at("/orgs/acme/posts").shallow().list();
+  assert.equal(initialPosts.data.length, 1);
+  assert.equal(initialPosts.data[0].path, "/orgs/acme/posts/p1");
+  await client.getCache().putRecord({
+    partitionId: "acme",
+    path: "/orgs/acme/posts/p1/comments/c1",
+    revision: 5n,
+    generation: 1n,
+    deleted: false,
+    payload: { body: "comment-v1" },
+  });
+  assert.deepEqual(
+    client.getCache().getPartitionCheckpoint("acme"),
+    { revision: 0n, ordinal: null },
+    "shallow parent query must not establish a partition checkpoint",
+  );
+
+  // Advance server state and trigger CURSOR_EXPIRED resync on reconnect
+  await client.simulateOffline();
+  postRev = 55n;
+  commentRev = 55n;
+  commentBody = "comment-v2-preserved";
+  expireCursor = true;
+  queriesSeen.length = 0;
+
+  const report = await client.reconnect();
+  assert.equal(report.resynced, true);
+
+  // Verify shallow parent query was replayed as shallow AND nested descendant c1 was explicitly refetched!
+  assert.ok(
+    queriesSeen.some((q) => !q.exactGet && q.path === "/orgs/acme/posts" && q.shallow === true),
+    "expected shallow parent query to be replayed as shallow",
+  );
+  assert.ok(
+    queriesSeen.some((q) => q.exactGet === true && q.path === "/orgs/acme/posts/p1/comments/c1"),
+    "expected nested descendant c1 to be explicitly refetched during shallow parent resync",
+  );
+
+  // Verify BOTH p1 and nested descendant c1 are preserved in cache after resync!
+  await client.simulateOffline();
+  const p1After = await client.at("/orgs/acme/posts/p1").get();
+  assert.deepEqual(p1After.data, { title: "Post-55" });
+  const c1After = await client.at("/orgs/acme/posts/p1/comments/c1").get();
+  assert.deepEqual(c1After.data, { body: "comment-v2-preserved" });
+
+  // Verify NO shallow query set a partition checkpoint!
+  assert.deepEqual(
+    client.getCache().getPartitionCheckpoint("acme"),
+    { revision: 0n, ordinal: null },
+    "shallow parent resync must NEVER set a partition checkpoint",
+  );
+
+  await client.close();
+});

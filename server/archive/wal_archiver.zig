@@ -597,6 +597,7 @@ pub const WalArchiverOptions = struct {
     lsm: ?*storage.LsmEngine = null,
     on_sealed_archived: ?SealedArchivedCallback = null,
     on_sealed_archived_ctx: ?*anyopaque = null,
+    allow_legacy_lineage_adopt: bool = false,
 };
 
 /// Continuous incremental WAL archiver watching `{data_dir}/wal/wal_*.log` and uploading
@@ -619,6 +620,7 @@ pub const WalArchiver = struct {
     lsm: ?*storage.LsmEngine = null,
     on_sealed_archived: ?SealedArchivedCallback = null,
     on_sealed_archived_ctx: ?*anyopaque = null,
+    allow_legacy_lineage_adopt: bool = false,
 
     mutex: std.Io.Mutex = .init,
     /// Strictly PUBLISHED archived segments (updated ONLY after `wal_manifest.json` PUT succeeds!).
@@ -678,6 +680,7 @@ pub const WalArchiver = struct {
             .lsm = opts.lsm,
             .on_sealed_archived = opts.on_sealed_archived,
             .on_sealed_archived_ctx = opts.on_sealed_archived_ctx,
+            .allow_legacy_lineage_adopt = opts.allow_legacy_lineage_adopt,
         };
     }
 
@@ -812,6 +815,10 @@ pub const WalArchiver = struct {
             } else if (!std.mem.eql(u8, self.lineage_id, existing.lineage_id)) {
                 return error.LineageMismatch;
             }
+        } else if (self.lineage_id.len > 0 and !self.allow_legacy_lineage_adopt) {
+            // Fail closed: never silently adopt a lineage-less remote manifest into our lineage
+            // unless the operator explicitly opted into legacy lineage adoption.
+            return error.LineageMismatch;
         }
 
         for (existing.segments) |seg| {
@@ -866,6 +873,12 @@ pub const WalArchiver = struct {
         var cb_to_notify: ?SealedArchivedCallback = null;
         var cb_ctx: ?*anyopaque = null;
         var stats = WalArchiveStats{};
+        var superseded_keys: std.ArrayList([]u8) = .empty;
+        defer {
+            for (superseded_keys.items) |k| self.allocator.free(k);
+            superseded_keys.deinit(self.allocator);
+        }
+        var manifest_committed = false;
 
         {
             self.mutex.lockUncancelable(self.io);
@@ -1001,6 +1014,11 @@ pub const WalArchiver = struct {
                         copy.crc32c = seg_crc;
                         copy.byte_len = valid_slice.len;
                         copy.sealed = is_sealed;
+                        if (prev.object_key.len > 0 and !std.mem.eql(u8, prev.object_key, obj_key) and isSafeWalObjectKey(prev.object_key)) {
+                            const old_dup = try self.allocator.dupe(u8, prev.object_key);
+                            errdefer self.allocator.free(old_dup);
+                            try superseded_keys.append(self.allocator, old_dup);
+                        }
                         if (copy.object_key.len > 0) self.allocator.free(copy.object_key);
                         copy.object_key = obj_key;
                         key_owned = false;
@@ -1063,6 +1081,7 @@ pub const WalArchiver = struct {
                 // Ownership of every `ArchivedSegmentState` transferred to `self.archived`; clear map without freeing spans.
                 pending_updates.clearRetainingCapacity();
                 self.manifest_dirty = false;
+                manifest_committed = true;
             }
 
             var vit = self.archived.valueIterator();
@@ -1074,6 +1093,14 @@ pub const WalArchiver = struct {
             lsm_to_notify = self.lsm;
             cb_to_notify = self.on_sealed_archived;
             cb_ctx = self.on_sealed_archived_ctx;
+        }
+
+        // Best-effort cleanup of superseded versioned segment objects ONLY AFTER manifest PUT succeeded
+        // and `self.archived` was updated.
+        if (manifest_committed) {
+            for (superseded_keys.items) |old_key| {
+                self.client.deleteObject(old_key) catch {};
+            }
         }
 
         // Notify LSM archival pin / callback OUTSIDE `self.mutex` only AFTER manifest is durably uploaded.
@@ -1267,11 +1294,11 @@ test "WalArchiver continuous incremental WAL archiving and true PITR restore to 
             .payload = doc_v1,
         }, null)).deinit(testing.allocator);
 
-        const bsum = try backup_restore.BackupManager.backupToStore(testing.allocator, &lsm, &client, "base-snap");
-        defer bsum.deinit(testing.allocator);
-
         var archiver = try WalArchiver.init(testing.allocator, testing.io, src_dir, &client, base_epoch, sim_clock.clock());
         defer archiver.deinit();
+
+        const bsum = try backup_restore.BackupManager.backupToStore(testing.allocator, &lsm, &client, "base-snap");
+        defer bsum.deinit(testing.allocator);
 
         // T1: update p1 -> "v2" and create p2 (incremental active WAL archive!)
         sim_clock.advanceNs(10 * std.time.ns_per_s);
@@ -1819,4 +1846,97 @@ test "G4: Immutable versioned segment objects stay intact when manifest PUT fail
     defer rogue_arch.deinit();
     try testing.expect(!std.mem.eql(u8, arch.lineageId(), rogue_arch.lineageId()));
     try testing.expectError(error.LineageMismatch, rogue_arch.archiveOnce());
+}
+
+test "H4-pitr: strict legacy lineage seeding fails closed by default and superseded _v*.wal objects are deleted after manifest commit" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const arch_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/h4_wal_arch", .{&tmp.sub_path});
+    defer testing.allocator.free(arch_dir);
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/h4_wal_src", .{&tmp.sub_path});
+    defer testing.allocator.free(src_dir);
+
+    var client = try ObjectStoreClient.initLocalDir(testing.allocator, testing.io, arch_dir, "zdb-h4");
+    defer client.deinit();
+
+    try std.Io.Dir.cwd().createDirPath(testing.io, src_dir);
+    var sh = try std.Io.Dir.cwd().openDir(testing.io, src_dir, .{ .iterate = true });
+    defer sh.close(testing.io);
+    var posix = io_mod.PosixStorageIO.init(testing.allocator, testing.io, sh);
+    defer posix.deinit();
+    var sim_clock = io_mod.SimClock.init(1_780_000_000_000_000_000);
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, posix.storageIO(), sim_clock.clock(), ".", .{
+        .wal_segment_bytes = 64 * 1024, // Keep writes in active segment 1 so it grows in place
+        .max_memtable_bytes = 64 * 1024,
+        .auto_compact_on_flush = false,
+    });
+    defer lsm.close();
+
+    const epoch = lsm.manifest.database_epoch;
+    const node_id = "node-h4";
+
+    // 1. Seed a legacy remote manifest with empty `lineage_id`
+    try client.ensureBucket();
+    const legacy_man = WalArchiveManifest{
+        .database_epoch = epoch,
+        .node_id = node_id,
+        .lineage_id = "",
+        .segments = &.{},
+    };
+    const legacy_json = try legacy_man.encodeJsonAlloc(testing.allocator);
+    defer testing.allocator.free(legacy_json);
+    const man_key = try manifestObjectKeyForNodeAlloc(testing.allocator, epoch, node_id);
+    defer testing.allocator.free(man_key);
+    try client.putObject(man_key, legacy_json);
+
+    _ = try lsm.applyBatch(&.{.{ .key = "k1", .value = "v1" }}, &.{}, true);
+
+    // 2. Default WalArchiver (`allow_legacy_lineage_adopt = false`) MUST fail closed with LineageMismatch!
+    {
+        var strict_arch = try WalArchiver.initWithOptions(testing.allocator, testing.io, src_dir, &client, epoch, .{
+            .node_id = node_id,
+            .clock_override = sim_clock.clock(),
+        });
+        defer strict_arch.deinit();
+        try testing.expect(strict_arch.lineageId().len > 0);
+        try testing.expectError(error.LineageMismatch, strict_arch.archiveOnce());
+        try testing.expectEqual(@as(u64, 1), strict_arch.archiveErrorsTotal());
+    }
+
+    // 3. Opt-in `allow_legacy_lineage_adopt = true` adopts the legacy manifest cleanly and writes our lineage_id
+    var arch = try WalArchiver.initWithOptions(testing.allocator, testing.io, src_dir, &client, epoch, .{
+        .node_id = node_id,
+        .clock_override = sim_clock.clock(),
+        .allow_legacy_lineage_adopt = true,
+    });
+    defer arch.deinit();
+
+    const st1 = try arch.archiveOnce();
+    try testing.expectEqual(@as(usize, 1), st1.segments_uploaded);
+
+    const man1 = try WalArchiver.loadManifestForNode(testing.allocator, &client, epoch, node_id);
+    defer man1.deinit(testing.allocator);
+    try testing.expectEqualStrings(arch.lineageId(), man1.lineage_id);
+    try testing.expectEqual(@as(usize, 1), man1.segments.len);
+    const v1_key = try testing.allocator.dupe(u8, man1.segments[0].object_key);
+    defer testing.allocator.free(v1_key);
+    try testing.expect(std.mem.find(u8, v1_key, "_v") != null);
+    try testing.expect((try client.headObject(v1_key)) != null);
+
+    // 4. Grow active segment 1 and commit a new versioned _v*.wal object -> superseded v1_key MUST be deleted!
+    sim_clock.advanceNs(5 * std.time.ns_per_s);
+    _ = try lsm.applyBatch(&.{.{ .key = "k2", .value = "v2-grows-seg1" }}, &.{}, true);
+    const st2 = try arch.archiveOnce();
+    try testing.expectEqual(@as(usize, 1), st2.segments_uploaded);
+
+    const man2 = try WalArchiver.loadManifestForNode(testing.allocator, &client, epoch, node_id);
+    defer man2.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), man2.segments.len);
+    const v2_key = man2.segments[0].object_key;
+    try testing.expect(!std.mem.eql(u8, v1_key, v2_key));
+    try testing.expect((try client.headObject(v2_key)) != null);
+    try testing.expect((try client.headObject(v1_key)) == null);
 }

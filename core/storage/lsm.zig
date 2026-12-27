@@ -1129,7 +1129,21 @@ pub const LsmEngine = struct {
         };
 
         // Append & optionally fsync WAL completely OUTSIDE `rwlock` so concurrent readers never stall on WAL fsync!
-        try self.wal.appendFrameWithDurability(seq, payload, durable_flag, fsync_now);
+        self.wal.appendFrameWithDurability(seq, payload, durable_flag, fsync_now) catch |err| switch (err) {
+            error.DurableMetaFailed => {
+                // H1: Frame `seq` is ALREADY fsynced on disk while `wal_durable.meta` failed.
+                // Advance `next_seq` past `seq` and fail-stop (poison engine) so NO subsequent
+                // write can ever reuse sequence `seq` and cause `CorruptWal` on reopen.
+                {
+                    self.sync.rwlock.lock();
+                    defer self.sync.rwlock.unlock();
+                    if (self.next_seq <= seq) self.next_seq = seq + 1;
+                }
+                self.setPoisoned();
+                return error.DurableMetaFailed;
+            },
+            else => return err,
+        };
 
         // Once the frame is in WAL, advance `next_seq` immediately so `seq` can NEVER be reused,
         // and fail-stop (poison engine) if in-memory publication subsequently fails (e.g. OOM), forcing
@@ -1321,7 +1335,21 @@ pub const LsmEngine = struct {
         }
 
         // Flush ALL valid frames in ONE contiguous WAL write and at most ONE `fsync` OUTSIDE `rwlock`!
-        try self.wal.appendFramesWithDurability(frames, any_durable, any_fsync);
+        self.wal.appendFramesWithDurability(frames, any_durable, any_fsync) catch |err| switch (err) {
+            error.DurableMetaFailed => {
+                // H1: Frames `base_seq .. assigned - 1` are ALREADY fsynced on disk while
+                // `wal_durable.meta` failed. Advance `next_seq` past all fsynced frames and
+                // fail-stop (poison engine) so NO subsequent write can ever reuse a sequence number.
+                {
+                    self.sync.rwlock.lock();
+                    defer self.sync.rwlock.unlock();
+                    if (self.next_seq < assigned) self.next_seq = assigned;
+                }
+                self.setPoisoned();
+                return error.DurableMetaFailed;
+            },
+            else => return err,
+        };
 
         // Record group commit metrics
         _ = self.sync.group_commit_batches.fetchAdd(@intCast(valid_count), .monotonic);
@@ -1408,7 +1436,21 @@ pub const LsmEngine = struct {
         defer self.sync.write_mutex.unlock();
         if (self.isPoisoned()) return error.EnginePoisoned;
 
-        try self.wal.syncActive();
+        self.wal.syncActive() catch |err| switch (err) {
+            error.DurableMetaFailed => {
+                // H1: WAL segment is ALREADY fsynced on disk while `wal_durable.meta` failed.
+                // Ensure `next_seq` is past all written WAL frames and fail-stop (poison engine).
+                {
+                    self.sync.rwlock.lock();
+                    defer self.sync.rwlock.unlock();
+                    const wal_high = self.wal.highest_written_seq;
+                    if (self.next_seq <= wal_high) self.next_seq = wal_high + 1;
+                }
+                self.setPoisoned();
+                return error.DurableMetaFailed;
+            },
+            else => return err,
+        };
         const synced_seq: u64 = blk: {
             self.sync.rwlock.lockShared();
             defer self.sync.rwlock.unlockShared();
@@ -1695,7 +1737,21 @@ pub const LsmEngine = struct {
         defer self.sync.write_mutex.unlock();
 
         if (self.isPoisoned()) return error.EnginePoisoned;
-        try self.wal.syncActive();
+        self.wal.syncActive() catch |err| switch (err) {
+            error.DurableMetaFailed => {
+                // H1: WAL segment is ALREADY fsynced on disk while `wal_durable.meta` failed.
+                // Ensure `next_seq` is past all written WAL frames and fail-stop (poison engine).
+                {
+                    self.sync.rwlock.lock();
+                    defer self.sync.rwlock.unlock();
+                    const wal_high = self.wal.highest_written_seq;
+                    if (self.next_seq <= wal_high) self.next_seq = wal_high + 1;
+                }
+                self.setPoisoned();
+                return error.DurableMetaFailed;
+            },
+            else => return err,
+        };
 
         {
             self.sync.rwlock.lock();
@@ -2861,5 +2917,102 @@ test "G3: LsmEngine.open rejects missing intermediate unflushed WAL segment and 
             defer testing.allocator.free(got);
             try testing.expectEqualStrings(kv[1], got);
         }
+    }
+}
+
+test "Wave 7 H1: DurableMetaFailed after WAL fsync advances next_seq, poisons LSM, blocks duplicate seq, and recovers cleanly" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(7101);
+    var clock = io_mod.SimClock.init(1_000_000_000);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    // Part 1: applyBatch (sync=true) hits wal_durable.meta failure AFTER WAL fsync succeeds
+    {
+        var db = try LsmEngine.open(testing.allocator, sio, clock.clock(), "h1_apply_meta_fail", .{});
+        defer db.close();
+
+        const seq1 = try db.applyBatch(&.{.{ .key = "k1", .value = "v1" }}, &.{}, true);
+        try testing.expectEqual(@as(u64, 1), seq1);
+        const offset_after_1 = db.wal.active_offset;
+
+        // Close underlying wal_durable.meta handle so persistDurableWatermark fails AFTER WAL fsync
+        if (db.wal.durable_meta_handle) |mh| {
+            sio.close(mh);
+        }
+        try testing.expectError(
+            error.DurableMetaFailed,
+            db.applyBatch(&.{.{ .key = "k2", .value = "v2-fsynced" }}, &.{}, true),
+        );
+        // Prevent double-close in db.close()
+        db.wal.durable_meta_handle = null;
+
+        // WAL frame for seq 2 MUST remain intact on disk, next_seq MUST advance to 3, and LSM MUST be poisoned!
+        try testing.expect(db.wal.active_offset > offset_after_1);
+        try testing.expectEqual(@as(u64, 3), db.next_seq);
+        try testing.expect(db.isPoisoned());
+
+        const offset_after_2 = db.wal.active_offset;
+        // Second LSM write BEFORE reopening MUST fail with EnginePoisoned and NEVER write duplicate seq 2!
+        try testing.expectError(
+            error.EnginePoisoned,
+            db.applyBatch(&.{.{ .key = "k3", .value = "v3-blocked" }}, &.{}, true),
+        );
+        try testing.expectEqual(offset_after_2, db.wal.active_offset);
+        try testing.expectEqual(@as(u64, 3), db.next_seq);
+    }
+
+    // Reopen MUST recover cleanly with zero CorruptWal, recovering both k1 and fsynced k2 (and NOT k3)!
+    {
+        var db2 = try LsmEngine.open(testing.allocator, sio, clock.clock(), "h1_apply_meta_fail", .{});
+        defer db2.close();
+        try testing.expect(!db2.isPoisoned());
+        try testing.expectEqual(@as(u64, 3), db2.next_seq);
+
+        const v1 = (try db2.get("k1", null)).?;
+        defer testing.allocator.free(v1);
+        try testing.expectEqualStrings("v1", v1);
+
+        const v2 = (try db2.get("k2", null)).?;
+        defer testing.allocator.free(v2);
+        try testing.expectEqualStrings("v2-fsynced", v2);
+
+        try testing.expect((try db2.get("k3", null)) == null);
+    }
+
+    // Part 2: syncWal hits wal_durable.meta failure AFTER WAL fsync succeeds
+    {
+        var db = try LsmEngine.open(testing.allocator, sio, clock.clock(), "h1_syncwal_meta_fail", .{});
+        defer db.close();
+
+        var wb1 = WriteBatch.init(testing.allocator);
+        defer wb1.deinit();
+        try wb1.put("d1", "val1");
+        _ = try db.applyWriteBatchDeferredSync(&wb1);
+
+        if (db.wal.durable_meta_handle) |mh| {
+            sio.close(mh);
+        }
+        try testing.expectError(error.DurableMetaFailed, db.syncWal(1));
+        db.wal.durable_meta_handle = null;
+
+        try testing.expect(db.isPoisoned());
+        try testing.expectEqual(@as(u64, 2), db.next_seq);
+        const off_after_sync = db.wal.active_offset;
+
+        try testing.expectError(
+            error.EnginePoisoned,
+            db.applyBatch(&.{.{ .key = "d2", .value = "blocked" }}, &.{}, true),
+        );
+        try testing.expectEqual(off_after_sync, db.wal.active_offset);
+    }
+    {
+        var db2 = try LsmEngine.open(testing.allocator, sio, clock.clock(), "h1_syncwal_meta_fail", .{});
+        defer db2.close();
+        const v1 = (try db2.get("d1", null)).?;
+        defer testing.allocator.free(v1);
+        try testing.expectEqualStrings("val1", v1);
+        try testing.expect((try db2.get("d2", null)) == null);
     }
 }

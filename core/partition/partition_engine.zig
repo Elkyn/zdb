@@ -154,6 +154,7 @@ pub const PartitionEngine = struct {
             const seeded = try model.schema.cloneOwnedSchemaRules(allocator, owned_schemas.rules.items);
             errdefer model.schema.deinitOwnedSchemaRules(allocator, seeded);
             try schema_history.put(allocator, schema_ver, seeded);
+            pruneSchemaHistoryToLimit(allocator, &schema_history);
         }
 
         var pe = PartitionEngine{
@@ -508,33 +509,45 @@ pub const PartitionEngine = struct {
         }
     }
 
-    /// Validates `payload` at `record_path` against static schemas/indexes and dynamic schema rules.
-    /// - When `schema_version == 0`: validates against live `owned_schemas` (single-node / legacy behavior).
-    /// - When `schema_version == V > 0`:
-    ///   - Returns `error.SchemaVersionLagging` if `self.schema_version < V`.
-    ///   - Otherwise validates strictly against the immutable rule snapshot for EXACT version `V`
-    ///     (never validating against a newer `V + 1`).
+    fn validateMutationLive(
+        self: *const PartitionEngine,
+        record_path: Path,
+        payload: Value,
+    ) anyerror!void {
+        try self.schemas.validateWrite(record_path, payload);
+        try self.owned_schemas.validateWrite(record_path, payload);
+    }
+
+    /// Validates `payload` at `record_path` against static schemas/indexes and dynamic schema rules
+    /// at exact schema version `exact_ver`.
+    /// - When `exact_ver == 0`: treats version `0` explicitly as an empty dynamic schema rule set
+    ///   (no dynamic schema rules apply — NEVER falls back to live rules after v1 was applied!).
+    /// - When `exact_ver > 0`:
+    ///   - Returns `error.SchemaVersionLagging` if `self.schema_version < exact_ver`.
+    ///   - Validates strictly against the immutable rule snapshot for EXACT version `exact_ver`
+    ///     (never validating against a newer `exact_ver + 1`).
+    ///   - Returns `error.SchemaVersionEvicted` if `exact_ver < self.schema_version` and
+    ///     `schema_history.get(exact_ver) == null`.
     pub fn validateMutationAtSchemaVersion(
         self: *const PartitionEngine,
         record_path: Path,
         payload: Value,
-        schema_version: u64,
+        exact_ver: u64,
     ) anyerror!void {
-        if (schema_version == 0) {
-            try self.schemas.validateWrite(record_path, payload);
-            try self.owned_schemas.validateWrite(record_path, payload);
+        if (exact_ver == 0) {
+            try self.schemas.validateStaticSchemasAndIndexes(record_path, payload);
             return;
         }
-        if (self.schema_version < schema_version) {
+        if (self.schema_version < exact_ver) {
             return error.SchemaVersionLagging;
         }
         try self.schemas.validateStaticSchemasAndIndexes(record_path, payload);
         if (self.schemas_mut == null) {
             try model.schema.validateSchemaRules(self.schemas.rules.items, record_path, payload);
         }
-        if (schema_version == self.schema_version) {
+        if (exact_ver == self.schema_version) {
             try model.schema.validateSchemaRules(self.owned_schemas.rules.items, record_path, payload);
-        } else if (self.schema_history.get(schema_version)) |rules| {
+        } else if (self.schema_history.get(exact_ver)) |rules| {
             try model.schema.validateSchemaRules(rules, record_path, payload);
         } else {
             return error.SchemaVersionEvicted;
@@ -555,6 +568,7 @@ pub const PartitionEngine = struct {
             const seeded = try model.schema.cloneOwnedSchemaRules(self.allocator, self.owned_schemas.rules.items);
             errdefer model.schema.deinitOwnedSchemaRules(self.allocator, seeded);
             try next_hist.put(self.allocator, self.schema_version, seeded);
+            pruneSchemaHistoryToLimit(self.allocator, &next_hist);
         }
         clearSchemaHistoryMap(self.allocator, &self.schema_history);
         self.schema_history = next_hist;
@@ -676,6 +690,22 @@ pub const PartitionEngine = struct {
         return std.mem.readInt(u64, meta[schema_hist_meta_prefix.len..][0..8], .big);
     }
 
+    fn pruneSchemaHistoryToLimit(
+        allocator: Allocator,
+        target: *std.AutoHashMapUnmanaged(u64, []model.schema.OwnedSchemaRule),
+    ) void {
+        while (target.count() > max_schema_history_versions) {
+            var min_ver: u64 = std.math.maxInt(u64);
+            var kit = target.keyIterator();
+            while (kit.next()) |v| {
+                if (v.* < min_ver) min_ver = v.*;
+            }
+            if (target.fetchRemove(min_ver)) |old| {
+                model.schema.deinitOwnedSchemaRules(allocator, old.value);
+            } else break;
+        }
+    }
+
     fn loadPersistedSchemaHistoryFromLsm(
         allocator: Allocator,
         lsm: *const LsmEngine,
@@ -700,6 +730,9 @@ pub const PartitionEngine = struct {
                 model.schema.deinitOwnedSchemaRules(allocator, old.value);
             }
             try target.put(allocator, ver, rules);
+            // H2: Enforce bounded `max_schema_history_versions` window on reload too,
+            // retaining only the newest 64 versions if more exist on disk.
+            pruneSchemaHistoryToLimit(allocator, target);
         }
     }
 
@@ -1539,6 +1572,9 @@ pub const PartitionEngine = struct {
             if (v > 0 and self.schema_version < v) {
                 return error.SchemaVersionLagging;
             }
+            if (v > 0 and v < self.schema_version and !self.schema_history.contains(v)) {
+                return error.SchemaVersionEvicted;
+            }
         }
         env.validateEnvelope() catch return .{ .err = .invalid_argument };
 
@@ -2030,13 +2066,18 @@ pub const PartitionEngine = struct {
                 payload_owned = false;
                 return .{ .err = .record_too_large };
             };
-            self.validateMutationAtSchemaVersion(resolved.boundary_path, new_payload, exact_schema_version orelse 0) catch |err| {
+            const schema_val_res = if (exact_schema_version) |exact_ver|
+                self.validateMutationAtSchemaVersion(resolved.boundary_path, new_payload, exact_ver)
+            else
+                self.validateMutationLive(resolved.boundary_path, new_payload);
+            schema_val_res catch |err| {
                 new_payload.deinit(self.allocator);
                 payload_owned = false;
                 return switch (err) {
                     error.SchemaVersionLagging => return error.SchemaVersionLagging,
+                    error.SchemaVersionEvicted => return error.SchemaVersionEvicted,
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.SchemaValidationFailed, error.SchemaVersionEvicted => .{ .err = .schema_validation_failed },
+                    error.SchemaValidationFailed => .{ .err = .schema_validation_failed },
                     error.ArrayIndexLimitExceeded => .{ .err = .array_index_limit_exceeded },
                     error.TypeMismatch => .{ .err = .type_mismatch },
                     else => return err,

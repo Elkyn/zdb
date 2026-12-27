@@ -156,13 +156,16 @@ pub const AdvanceGcFloorCmd = struct {
     new_gc_floor: u64,
 };
 
+pub const MutateCmd = struct {
+    env: MutationEnvelope,
+    auth: ?AuthContext = null,
+    pre_authorized: bool = false,
+    min_schema_version: u64 = 0,
+    has_exact_schema_version: bool = false,
+};
+
 pub const RaftCommand = union(RaftCommandTag) {
-    mutate: struct {
-        env: MutationEnvelope,
-        auth: ?AuthContext = null,
-        pre_authorized: bool = false,
-        min_schema_version: u64 = 0,
-    },
+    mutate: MutateCmd,
     delete_subtree: DeleteSubtreeCmd,
     grant_membership: GrantMembershipCmd,
     revoke_membership: RevokeMembershipCmd,
@@ -194,10 +197,13 @@ pub fn encodeCommand(allocator: Allocator, cmd: RaftCommand) Allocator.Error![]u
         .mutate => |m| {
             try encodeFullMutationEnvelope(&buf, allocator, m.env);
             try encodeOptAuth(&buf, allocator, m.auth);
-            if (m.pre_authorized or m.min_schema_version != 0) {
+            if (m.pre_authorized or m.min_schema_version != 0 or m.has_exact_schema_version) {
                 try buf.append(allocator, @intFromBool(m.pre_authorized));
-                if (m.min_schema_version != 0) {
+                if (m.min_schema_version != 0 or m.has_exact_schema_version) {
                     try wire.writeU64Le(&buf, allocator, m.min_schema_version);
+                    if (m.has_exact_schema_version) {
+                        try buf.append(allocator, 1);
+                    }
                 }
             }
         },
@@ -295,11 +301,17 @@ pub fn decodeCommand(backing_allocator: Allocator, bytes: []const u8) !DecodedRa
                 try wire.readU64Le(bytes, &pos)
             else
                 0;
+            const has_exact_schema_ver = if (pos < bytes.len) blk_ex: {
+                const b = bytes[pos] != 0;
+                pos += 1;
+                break :blk_ex b;
+            } else (min_schema_ver > 0);
             break :blk .{ .mutate = .{
                 .env = env,
                 .auth = auth,
                 .pre_authorized = pre_auth,
                 .min_schema_version = min_schema_ver,
+                .has_exact_schema_version = has_exact_schema_ver,
             } };
         },
         .delete_subtree => blk: {
@@ -599,6 +611,11 @@ pub const RaftNode = struct {
         last_sent_ns: i64,
         last_progress_ns: i64,
     }) = .empty,
+    /// H4-raft: Peers evicted after 60s without forward InstallSnapshot ACK progress.
+    /// Value stores last chunk-0 probe timestamp (`last_sent_ns`) for resend throttling.
+    /// Evicted peers still receive throttled chunk-0 probes but NEVER pin `cached_snapshot`
+    /// or block `compactLog` until they actually send an `InstallSnapshotResp` ACK.
+    evicted_snap_peers: std.AutoHashMapUnmanaged(NodeId, i64) = .empty,
     inbound_snap: ?raft_snapshot.SnapshotStagingReceiver = null,
 
     // Proposal outcomes & pending ReadIndex requests
@@ -619,6 +636,8 @@ pub const RaftNode = struct {
     snapshot_chunks_sent: u64 = 0,
     snapshot_chunks_received: u64 = 0,
     recovered_incomplete_snapshot: bool = false,
+
+    pub const snap_pin_timeout_ns: i64 = 60 * std.time.ns_per_s;
 
     pub fn init(
         allocator: Allocator,
@@ -693,6 +712,7 @@ pub const RaftNode = struct {
         self.peer_last_ack_ns.deinit(self.allocator);
         if (self.cached_snapshot) |*cs| cs.sender.deinit(self.allocator);
         self.peer_snap_progress.deinit(self.allocator);
+        self.evicted_snap_peers.deinit(self.allocator);
         self.abortInboundSnapshot();
         var rit = self.applied_results.valueIterator();
         while (rit.next()) |slot| slot.outcome.deinit(self.allocator);
@@ -739,6 +759,7 @@ pub const RaftNode = struct {
         // 2. Drive election / heartbeat timers
         switch (self.role) {
             .leader => {
+                try self.evictStaleSnapPeers();
                 if (now - self.last_heartbeat_sent_ns >= self.config.heartbeat_interval_ns) {
                     try self.sendAppendEntriesToAll();
                     self.last_heartbeat_sent_ns = now;
@@ -771,6 +792,7 @@ pub const RaftNode = struct {
             self.votes_received.clearRetainingCapacity();
             self.pending_reads.clearRetainingCapacity();
             self.peer_snap_progress.clearRetainingCapacity();
+            self.evicted_snap_peers.clearRetainingCapacity();
             self.resetElectionTimer();
         }
     }
@@ -848,8 +870,11 @@ pub const RaftNode = struct {
         if (self.config.shard_group_count > 1) {
             switch (eff_cmd) {
                 .mutate => |*m| {
-                    if (m.min_schema_version == 0) {
-                        m.min_schema_version = self.pe.currentSchemaVersion();
+                    if (!m.has_exact_schema_version) {
+                        if (m.min_schema_version == 0) {
+                            m.min_schema_version = self.pe.currentSchemaVersion();
+                        }
+                        m.has_exact_schema_version = true;
                     }
                     if (m.auth) |auth_ctx| {
                         const allowed = try self.pe.checkMutationRls(m.env, auth_ctx);
@@ -1130,13 +1155,43 @@ pub const RaftNode = struct {
         } };
     }
 
-    /// Returns the highest log index currently safe to compact up to (G5).
-    /// While any follower has active snapshot transfer progress (`peer_snap_progress.count() > 0`)
+    fn hasActiveNonStaleSnapTransfer(self: *const RaftNode) bool {
+        if (self.peer_snap_progress.count() == 0) return false;
+        const now = self.clock.nowNs();
+        var pit = self.peer_snap_progress.iterator();
+        while (pit.next()) |e| {
+            if (now - e.value_ptr.last_progress_ns <= snap_pin_timeout_ns) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn evictStaleSnapPeers(self: *RaftNode) Allocator.Error!void {
+        if (self.peer_snap_progress.count() == 0) return;
+        const now = self.clock.nowNs();
+        var stale_peers: std.ArrayList(NodeId) = .empty;
+        defer stale_peers.deinit(self.allocator);
+        var pit = self.peer_snap_progress.iterator();
+        while (pit.next()) |e| {
+            if (now - e.value_ptr.last_progress_ns > snap_pin_timeout_ns) {
+                try stale_peers.append(self.allocator, e.key_ptr.*);
+            }
+        }
+        for (stale_peers.items) |sp| {
+            if (self.peer_snap_progress.fetchRemove(sp)) |removed| {
+                try self.evicted_snap_peers.put(self.allocator, sp, removed.value.last_sent_ns);
+            }
+        }
+    }
+
+    /// Returns the highest log index currently safe to compact up to (G5/H4-raft).
+    /// While any non-evicted follower has active non-stale snapshot transfer progress
     /// against `cached_snapshot`, compaction never advances past `cached_snapshot.?.index`
     /// unless the uncompacted suffix exceeds `config.max_pinned_log_entries`.
     pub fn maxCompactableIndex(self: *const RaftNode) u64 {
         var cap = self.applied_index;
-        if (self.peer_snap_progress.count() > 0) {
+        if (self.hasActiveNonStaleSnapTransfer()) {
             if (self.cached_snapshot) |cs| {
                 const suffix = self.applied_index -| cs.index;
                 if (suffix <= self.config.max_pinned_log_entries) {
@@ -1172,6 +1227,7 @@ pub const RaftNode = struct {
     /// Compacts the Raft log up to `target_index` (clamped to `maxCompactableIndex()` so active
     /// pinned snapshot transfers always retain their post-snapshot log suffix).
     pub fn compactLog(self: *RaftNode, target_index: u64) anyerror!void {
+        try self.evictStaleSnapPeers();
         const idx = @min(target_index, self.maxCompactableIndex());
         if (idx <= self.log.snapshotIndex()) return;
         const term = self.log.termAt(idx) orelse return;
@@ -1204,6 +1260,7 @@ pub const RaftNode = struct {
         self.votes_received.clearRetainingCapacity();
         self.pending_reads.clearRetainingCapacity();
         self.peer_snap_progress.clearRetainingCapacity();
+        self.evicted_snap_peers.clearRetainingCapacity();
         self.abortInboundSnapshot();
         self.leader_id = null;
         self.resetElectionTimer();
@@ -1288,6 +1345,7 @@ pub const RaftNode = struct {
         self.peer_hb_ack_seq.clearRetainingCapacity();
         self.peer_last_ack_ns.clearRetainingCapacity();
         self.peer_snap_progress.clearRetainingCapacity();
+        self.evicted_snap_peers.clearRetainingCapacity();
 
         const last_idx = self.log.lastIndex();
         for (self.peers) |peer| {
@@ -1815,6 +1873,9 @@ pub const RaftNode = struct {
         }
         if (self.role != .leader or resp.term != self.log.currentTerm()) return;
         try self.peer_last_ack_ns.put(self.allocator, from, self.clock.nowNs());
+        // H4-raft: Peer actively responded with an InstallSnapshotResp ACK — clear eviction
+        // so it can legitimately resume chunked transfer and pin `cached_snapshot` while active!
+        _ = self.evicted_snap_peers.remove(from);
         if (!resp.success) {
             // Reset chunk progress on follower mismatch so leader restarts cleanly from offset 0
             _ = self.peer_snap_progress.remove(from);
@@ -1839,6 +1900,20 @@ pub const RaftNode = struct {
                         prog.last_progress_ns = self.clock.nowNs();
                         try self.sendSnapshotToPeer(from);
                     }
+                }
+            } else if (self.cached_snapshot) |cs| {
+                // H4-raft: Previously evicted peer just responded to a chunk-0 probe for the current
+                // cached snapshot! Re-register its active transfer from `resp.next_offset` and continue.
+                if (cs.index == resp.last_included_index and resp.next_offset > 0 and resp.next_offset < cs.sender.total_bytes) {
+                    try self.peer_snap_progress.put(self.allocator, from, .{
+                        .index = cs.index,
+                        .term = cs.term,
+                        .offset = resp.next_offset,
+                        .chunk_len = 0,
+                        .last_sent_ns = 0,
+                        .last_progress_ns = self.clock.nowNs(),
+                    });
+                    try self.sendSnapshotToPeer(from);
                 }
             }
             return;
@@ -1972,28 +2047,25 @@ pub const RaftNode = struct {
         try self.applyCommitted();
 
         const now = self.clock.nowNs();
-        const snap_pin_timeout_ns: i64 = 60 * std.time.ns_per_s;
+        const resend_throttle_ns = self.config.heartbeat_interval_ns * 4;
 
         // Evict any stalled peer transfers that made zero forward ACK progress for > 60s
-        if (self.peer_snap_progress.count() > 0) {
-            var stale_peers: std.ArrayList(NodeId) = .empty;
-            defer stale_peers.deinit(self.allocator);
-            var pit = self.peer_snap_progress.iterator();
-            while (pit.next()) |e| {
-                if (now - e.value_ptr.last_progress_ns > snap_pin_timeout_ns) {
-                    try stale_peers.append(self.allocator, e.key_ptr.*);
+        try self.evictStaleSnapPeers();
+
+        const is_evicted = self.evicted_snap_peers.contains(peer);
+        if (is_evicted) {
+            if (self.evicted_snap_peers.get(peer)) |last_sent| {
+                if (self.cached_snapshot != null and last_sent > 0 and (now - last_sent) < resend_throttle_ns) {
+                    return; // Throttle chunk-0 probes to evicted dead peer without rebuilding or re-pinning
                 }
-            }
-            for (stale_peers.items) |sp| {
-                _ = self.peer_snap_progress.remove(sp);
             }
         }
 
         const snap_idx = self.applied_index;
         const snap_term = self.log.termAt(snap_idx) orelse self.log.snapshotTerm();
 
-        // F1: PIN `cached_snapshot` while ANY peer has active non-stale transfer progress!
-        // Only rebuild when `cached_snapshot == null`, or no active transfers exist and state advanced.
+        // F1/H4-raft: PIN `cached_snapshot` ONLY while at least one non-evicted peer has active
+        // non-stale transfer progress! Evicted dead peers never pin `cached_snapshot`.
         const chunk_max: usize = @max(@as(usize, 1024), self.config.snapshot_chunk_bytes);
         const has_active_transfers = self.peer_snap_progress.count() > 0;
         const need_rebuild = if (self.cached_snapshot) |cs|
@@ -2042,17 +2114,18 @@ pub const RaftNode = struct {
         }
 
         const cs = &self.cached_snapshot.?;
-        const resend_throttle_ns = self.config.heartbeat_interval_ns * 4;
         var offset: u64 = 0;
         var last_progress_ns: i64 = now;
 
-        if (self.peer_snap_progress.get(peer)) |prog| {
-            if (prog.index == cs.index and prog.term == cs.term) {
-                if (prog.last_sent_ns > 0 and (now - prog.last_sent_ns) < resend_throttle_ns) {
-                    return; // Avoid resending the same chunk every 40ms while in-flight
+        if (!is_evicted) {
+            if (self.peer_snap_progress.get(peer)) |prog| {
+                if (prog.index == cs.index and prog.term == cs.term) {
+                    if (prog.last_sent_ns > 0 and (now - prog.last_sent_ns) < resend_throttle_ns) {
+                        return; // Avoid resending the same chunk every 40ms while in-flight
+                    }
+                    offset = prog.offset;
+                    last_progress_ns = prog.last_progress_ns;
                 }
-                offset = prog.offset;
-                last_progress_ns = prog.last_progress_ns;
             }
         }
 
@@ -2062,14 +2135,20 @@ pub const RaftNode = struct {
         const wire_chunk = try owned_chunk.chunk.encode(self.allocator);
         defer self.allocator.free(wire_chunk);
 
-        try self.peer_snap_progress.put(self.allocator, peer, .{
-            .index = cs.index,
-            .term = cs.term,
-            .offset = owned_chunk.chunk.offset,
-            .chunk_len = owned_chunk.chunk.data.len,
-            .last_sent_ns = now,
-            .last_progress_ns = last_progress_ns,
-        });
+        if (is_evicted) {
+            // H4-raft: Send chunk-0 probe without re-inserting into `peer_snap_progress` so dead
+            // peers NEVER re-pin `cached_snapshot` or block `compactLog` until they ACK!
+            try self.evicted_snap_peers.put(self.allocator, peer, now);
+        } else {
+            try self.peer_snap_progress.put(self.allocator, peer, .{
+                .index = cs.index,
+                .term = cs.term,
+                .offset = owned_chunk.chunk.offset,
+                .chunk_len = owned_chunk.chunk.data.len,
+                .last_sent_ns = now,
+                .last_progress_ns = last_progress_ns,
+            });
+        }
 
         self.snapshots_sent += 1;
         self.snapshot_chunks_sent += 1;
@@ -2261,11 +2340,17 @@ pub const RaftNode = struct {
     fn applyDecodedCommand(self: *RaftNode, cmd: RaftCommand, entry_idx: u64) anyerror!?MutateOutcome {
         switch (cmd) {
             .mutate => |m| {
-                // G1: Multi-Raft exact schema determinism — wait for Group 0 if lagging, and
-                // validate strictly against the immutable schema snapshot for exact `min_schema_version`.
-                const exact_ver: ?u64 = if (m.min_schema_version > 0) m.min_schema_version else null;
+                // G1/H2: Multi-Raft exact schema determinism — wait for Group 0 if lagging, and
+                // validate strictly against the immutable schema snapshot for exact `min_schema_version`
+                // (including explicit version `0`, which represents an empty dynamic schema rule set).
+                // Propagates `error.SchemaVersionLagging` AND `error.SchemaVersionEvicted` without
+                // advancing `applied_index` so lagging/evicted replicas fail-stop cleanly!
+                const exact_ver: ?u64 = if (m.has_exact_schema_version or m.min_schema_version > 0)
+                    m.min_schema_version
+                else
+                    null;
                 if (exact_ver) |v| {
-                    if (self.pe.currentSchemaVersion() < v) {
+                    if (v > 0 and self.pe.currentSchemaVersion() < v) {
                         return error.SchemaVersionLagging;
                     }
                 }
@@ -2617,17 +2702,22 @@ pub const RaftNode = struct {
                 var wb = storage.WriteBatch.init(self.allocator);
                 defer wb.deinit();
                 if (eff_floor > cur_floor) {
-                    try partition.ChangeJournal.writeGcFloorToBatch(self.allocator, &wb, ag.partition_id, eff_floor);
-                    // G2: Deterministically sweep all expired 0x04 receipts (revision <= eff_floor)
-                    // in the SAME atomic WriteBatch as gc_floor + applied_index so every replica
-                    // has identical 0x04 state at the exact same Raft log index.
-                    _ = try partition.Receipts.stageSweepUpToFloor(
+                    // G2/H3: Deterministically sweep expired 0x04 receipts (revision <= eff_floor)
+                    // bounded by 4096 receipts / 4 MiB per commit so a single Raft apply NEVER
+                    // exceeds the 32 MiB WAL frame limit. Keep `gc_floor` unchanged while
+                    // `has_more == true` so expired receipts are never left behind above/below floor.
+                    const sweep_res = try partition.Receipts.stageSweepUpToFloorBounded(
                         self.allocator,
                         self.pe.lsm,
                         &wb,
                         ag.partition_id,
                         eff_floor,
+                        partition.Receipts.default_max_sweep_receipts,
+                        partition.Receipts.default_max_sweep_bytes,
                     );
+                    if (!sweep_res.has_more) {
+                        try partition.ChangeJournal.writeGcFloorToBatch(self.allocator, &wb, ag.partition_id, eff_floor);
+                    }
                 }
                 const next_hs = try self.log.stageAppliedIndexUpdate(&wb, entry_idx);
                 _ = try self.pe.lsm.applyWriteBatch(&wb, self.config.sync_writes);
@@ -5094,4 +5184,444 @@ test "Wave 6 G5: compactLog protects pinned snapshot suffix during active transf
     // Once transfer is done, compactLog advances cleanly to applied_index!
     try nodes[li].raft.compactLog(nodes[li].raft.applied_index);
     try testing.expectEqual(nodes[li].raft.applied_index, nodes[li].raft.log.snapshotIndex());
+}
+
+test "Wave 7 H2: Multi-Raft v0->v1 transition stamps explicit v0 and both v0 and v1 replicas accept identically" {
+    const testing = std.testing;
+
+    var rng_a = Rng.init(7201);
+    var rng_b = Rng.init(7202);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_net_a = io_mod.SimNetworkIO.init(testing.allocator, &clock, &rng_a, .{});
+    defer sim_net_a.deinit();
+    var sim_net_b = io_mod.SimNetworkIO.init(testing.allocator, &clock, &rng_b, .{});
+    defer sim_net_b.deinit();
+
+    const Replica = struct {
+        sim_io: io_mod.SimStorageIO,
+        lsm: storage.LsmEngine,
+        boundaries: model.BoundaryRegistry,
+        schemas: model.SchemaRegistry,
+        rls: RlsEngine,
+        pe: PartitionEngine,
+        raft: RaftNode,
+
+        fn initReplica(alloc: Allocator, rng: *Rng, clk: Clock, net: io_mod.NetworkIO, dir: []const u8) !*@This() {
+            const self = try alloc.create(@This());
+            errdefer alloc.destroy(self);
+            self.sim_io = io_mod.SimStorageIO.init(alloc, rng, .{});
+            errdefer self.sim_io.deinit();
+            self.lsm = try storage.LsmEngine.open(alloc, self.sim_io.storageIO(), clk, dir, .{});
+            errdefer self.lsm.close();
+            self.boundaries = try model.BoundaryRegistry.initDefault(alloc, 8);
+            errdefer self.boundaries.deinit();
+            self.schemas = model.SchemaRegistry.init(alloc);
+            errdefer self.schemas.deinit();
+            self.rls = RlsEngine.init(alloc);
+            errdefer self.rls.deinit();
+            self.pe = try PartitionEngine.init(alloc, &self.lsm, &self.boundaries, &self.schemas, &self.rls, null, null, .{}, clk);
+            errdefer self.pe.deinit();
+            try self.pe.attachSchemaRegistry(&self.schemas);
+            const single = [_]NodeId{1};
+            self.raft = try RaftNode.init(
+                alloc,
+                1,
+                &single,
+                .{ .group_id = "__raft_h2_v0__", .shard_group_index = 1, .shard_group_count = 2, .auto_compact_threshold = 0 },
+                clk,
+                rng,
+                net,
+                &self.pe,
+                &self.rls,
+                null,
+                null,
+                null,
+            );
+            return self;
+        }
+
+        fn deinitReplica(self: *@This(), alloc: Allocator) void {
+            self.raft.deinit();
+            self.pe.deinit();
+            self.rls.deinit();
+            self.schemas.deinit();
+            self.boundaries.deinit();
+            self.lsm.close();
+            self.sim_io.deinit();
+            alloc.destroy(self);
+        }
+    };
+
+    const rep_a = try Replica.initReplica(testing.allocator, &rng_a, clock.clock(), sim_net_a.networkIO(), "h2_v0_rep_a");
+    defer rep_a.deinitReplica(testing.allocator);
+    const rep_b = try Replica.initReplica(testing.allocator, &rng_b, clock.clock(), sim_net_b.networkIO(), "h2_v0_rep_b");
+    defer rep_b.deinitReplica(testing.allocator);
+
+    clock.advanceMs(500);
+    try rep_a.raft.step();
+    try rep_b.raft.step();
+    try testing.expect(rep_a.raft.isLeader() and rep_b.raft.isLeader());
+
+    // Replica A remains at schema_version == 0 (no dynamic schema rules).
+    // Replica B advances to schema_version == 1 with a strict rule requiring `author: string`!
+    try testing.expectEqual(@as(u64, 0), rep_a.pe.currentSchemaVersion());
+    try rep_b.pe.putSchemaRule(.{
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .mode = .strict,
+        .fields = &.{
+            .{ .name = "title", .field_type = .string, .required = true },
+            .{ .name = "author", .field_type = .string, .required = true },
+        },
+    });
+    try testing.expectEqual(@as(u64, 1), rep_b.pe.currentSchemaVersion());
+
+    // Propose a mutation without `author` on Replica A (at v0).
+    // Multi-Raft proposeCommand MUST stamp `has_exact_schema_version = true, min_schema_version = 0`!
+    const doc_v0 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "title", .value = .{ .string = "hello-v0" } },
+    });
+    defer doc_v0.deinit(testing.allocator);
+
+    const prop_a = try rep_a.raft.proposeMutation(.{
+        .client_id = "c1",
+        .mutation_id = "m-v0-transition",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p0"),
+        .payload = doc_v0,
+    }, null);
+    try testing.expect(prop_a == .proposed);
+
+    // Inspect the encoded log entry on Replica A to verify explicit v0 stamping survived wire encoding,
+    // and replicate that exact decoded command onto Replica B (already at v1!).
+    const entry_a = rep_a.raft.log.getEntry(prop_a.proposed.index).?;
+    var dec = try decodeCommand(testing.allocator, entry_a.data);
+    defer dec.deinit();
+    try testing.expect(dec.cmd == .mutate);
+    try testing.expect(dec.cmd.mutate.has_exact_schema_version);
+    try testing.expectEqual(@as(u64, 0), dec.cmd.mutate.min_schema_version);
+
+    const prop_b = try rep_b.raft.proposeCommand(dec.cmd);
+    try testing.expect(prop_b == .proposed);
+
+    try rep_a.raft.step();
+    try rep_b.raft.step();
+
+    // BOTH Replica A (at v0) AND Replica B (already at v1 with strict rule!) MUST accept identically!
+    const poll_a = rep_a.raft.pollProposal(prop_a.proposed.index, prop_a.proposed.term);
+    defer poll_a.deinit(testing.allocator);
+    const poll_b = rep_b.raft.pollProposal(prop_b.proposed.index, prop_b.proposed.term);
+    defer poll_b.deinit(testing.allocator);
+
+    try testing.expect(poll_a == .committed and poll_a.committed == .ok);
+    try testing.expect(poll_b == .committed and poll_b.committed == .ok);
+    try testing.expectEqual(poll_a.committed.ok.revision, poll_b.committed.ok.revision);
+    try testing.expectEqual(poll_a.committed.ok.generation, poll_b.committed.ok.generation);
+
+    const val_b = try rep_b.pe.get(try Path.parse("/orgs/acme/posts/p0/title"), null, null);
+    defer val_b.deinit(testing.allocator);
+    try testing.expectEqualStrings("hello-v0", val_b.string);
+}
+
+test "Wave 7 H2: Replica lagging >64 schema versions returns SchemaVersionEvicted without advancing applied_index and enforces bounded reload" {
+    const testing = std.testing;
+
+    var rng = Rng.init(7203);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+    var sim_net = io_mod.SimNetworkIO.init(testing.allocator, &clock, &rng, .{});
+    defer sim_net.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "h2_evict_rep", .{});
+    defer lsm.close();
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+    try pe.attachSchemaRegistry(&schemas);
+
+    const single = [_]NodeId{1};
+    var raft = try RaftNode.init(
+        testing.allocator,
+        1,
+        &single,
+        .{ .group_id = "__raft_h2_evict__", .shard_group_index = 1, .shard_group_count = 2, .auto_compact_threshold = 0 },
+        clock.clock(),
+        &rng,
+        sim_net.networkIO(),
+        &pe,
+        &rls,
+        null,
+        null,
+        null,
+    );
+    defer raft.deinit();
+
+    clock.advanceMs(500);
+    try raft.step();
+    try testing.expect(raft.isLeader());
+
+    // Advance schema versions v1..v70 (exceeding max_schema_history_versions == 64 so v1..v6 are evicted)
+    const rule = model.schema.SchemaRule{
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .mode = .strict,
+        .fields = &.{
+            .{ .name = "title", .field_type = .string, .required = true },
+        },
+    };
+    for (0..70) |_| {
+        try pe.putSchemaRule(rule);
+    }
+    try testing.expectEqual(@as(u64, 70), pe.currentSchemaVersion());
+    try testing.expect(pe.schema_history.count() <= PartitionEngine.max_schema_history_versions);
+    try testing.expect(pe.schema_history.get(1) == null);
+    try testing.expect(pe.schema_history.get(70) != null);
+
+    // Also verify bounded reload when >64 schema_hist:<ver> entries exist on disk:
+    // inject extra historical versions 1..5 directly into LSM and reload!
+    {
+        var wb = storage.WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        const empty_rules = try model.schema.encodeSchemaRuleSetAlloc(testing.allocator, &.{});
+        defer testing.allocator.free(empty_rules);
+        for (1..6) |old_v| {
+            const k = try PartitionEngine.encodeSchemaHistoryMetaKey(testing.allocator, old_v);
+            defer testing.allocator.free(k);
+            try wb.put(k, empty_rules);
+        }
+        _ = try lsm.applyWriteBatch(&wb, true);
+    }
+    try pe.loadPersistedSchemas();
+    try testing.expectEqual(@as(usize, PartitionEngine.max_schema_history_versions), pe.schema_history.count());
+    try testing.expect(pe.schema_history.get(1) == null);
+    try testing.expect(pe.schema_history.get(7) != null);
+    try testing.expect(pe.schema_history.get(70) != null);
+
+    // Propose a mutation stamped with evicted schema version 1 (even though payload is valid!)
+    const doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "title", .value = .{ .string = "valid-payload" } },
+    });
+    defer doc.deinit(testing.allocator);
+
+    const applied_before = raft.applied_index;
+    const prop = try raft.proposeCommand(.{ .mutate = .{
+        .env = .{
+            .client_id = "c1",
+            .mutation_id = "m-evicted-v1",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p1"),
+            .payload = doc,
+        },
+        .min_schema_version = 1,
+        .has_exact_schema_version = true,
+    } });
+    try testing.expect(prop == .proposed);
+
+    // Applying MUST fail-stop with error.SchemaVersionEvicted without advancing applied_index
+    // and WITHOUT silently rejecting with .schema_validation_failed!
+    try testing.expectError(error.SchemaVersionEvicted, raft.step());
+    try testing.expectEqual(applied_before, raft.applied_index);
+    try testing.expect(raft.applied_results.get(prop.proposed.index) == null);
+}
+
+test "Wave 7 H4-raft: Dead non-responding follower does not keep cached_snapshot pinned or block compactLog after 60s timeout" {
+    const testing = std.testing;
+
+    var rng = Rng.init(7404);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_net = io_mod.SimNetworkIO.init(testing.allocator, &clock, &rng, .{
+        .min_latency_ns = 2_000_000,
+        .max_latency_ns = 3_000_000,
+    });
+    defer sim_net.deinit();
+
+    const NodeIds = [_]NodeId{ 1, 2, 3 };
+    const NodeCtx = struct {
+        sim_io: io_mod.SimStorageIO,
+        lsm: storage.LsmEngine,
+        boundaries: model.BoundaryRegistry,
+        schemas: model.SchemaRegistry,
+        rls: RlsEngine,
+        pe: PartitionEngine,
+        raft: RaftNode,
+        node_rng: Rng,
+
+        fn initNode(alloc: Allocator, nid: NodeId, clk: Clock, net: io_mod.NetworkIO) !*@This() {
+            const self = try alloc.create(@This());
+            errdefer alloc.destroy(self);
+            self.node_rng = Rng.init(7400 + nid);
+            self.sim_io = io_mod.SimStorageIO.init(alloc, &self.node_rng, .{});
+            errdefer self.sim_io.deinit();
+            self.lsm = try storage.LsmEngine.open(alloc, self.sim_io.storageIO(), clk, "h4_node", .{});
+            errdefer self.lsm.close();
+            self.boundaries = try model.BoundaryRegistry.initDefault(alloc, 8);
+            errdefer self.boundaries.deinit();
+            self.schemas = model.SchemaRegistry.init(alloc);
+            errdefer self.schemas.deinit();
+            self.rls = RlsEngine.init(alloc);
+            errdefer self.rls.deinit();
+            self.pe = try PartitionEngine.init(alloc, &self.lsm, &self.boundaries, &self.schemas, &self.rls, null, null, .{}, clk);
+            errdefer self.pe.deinit();
+            self.raft = try RaftNode.init(
+                alloc,
+                nid,
+                &NodeIds,
+                .{
+                    .auto_compact_threshold = 0,
+                    .snapshot_chunk_bytes = 1024,
+                },
+                clk,
+                &self.node_rng,
+                net,
+                &self.pe,
+                &self.rls,
+                null,
+                null,
+                null,
+            );
+            return self;
+        }
+
+        fn deinitNode(self: *@This(), alloc: Allocator) void {
+            self.raft.deinit();
+            self.pe.deinit();
+            self.rls.deinit();
+            self.schemas.deinit();
+            self.boundaries.deinit();
+            self.lsm.close();
+            self.sim_io.deinit();
+            alloc.destroy(self);
+        }
+    };
+
+    var n1 = try NodeCtx.initNode(testing.allocator, 1, clock.clock(), sim_net.networkIO());
+    defer n1.deinitNode(testing.allocator);
+    var n2 = try NodeCtx.initNode(testing.allocator, 2, clock.clock(), sim_net.networkIO());
+    defer n2.deinitNode(testing.allocator);
+    var n3 = try NodeCtx.initNode(testing.allocator, 3, clock.clock(), sim_net.networkIO());
+    defer n3.deinitNode(testing.allocator);
+    const nodes = [_]*NodeCtx{ n1, n2, n3 };
+
+    var leader_idx: ?usize = null;
+    for (0..150) |_| {
+        clock.advanceMs(5);
+        for (nodes, 0..) |n, idx| {
+            try n.raft.step();
+            if (n.raft.isLeader()) leader_idx = idx;
+        }
+        if (leader_idx != null) break;
+    }
+    const li = leader_idx.?;
+    const dead_idx: usize = (li + 1) % 3;
+    const dead_id = nodes[dead_idx].raft.node_id;
+
+    // Partition dead follower, commit 12 records on leader + healthy follower, then compact log
+    try sim_net.isolateNode(dead_id, &NodeIds, true);
+    var big_text: [256]u8 = @splat('H');
+    for (0..12) |i| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/d{d:0>2}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "dead-seed-{d}", .{i});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "body", .value = .{ .string = &big_text } },
+        });
+        defer doc.deinit(testing.allocator);
+        _ = try nodes[li].raft.proposeMutation(.{
+            .client_id = "c1",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, null);
+        for (0..6) |_| {
+            clock.advanceMs(5);
+            for (nodes, 0..) |n, idx| {
+                if (idx != dead_idx) try n.raft.step();
+            }
+        }
+    }
+    try nodes[li].raft.compactLog(nodes[li].raft.applied_index);
+
+    // Trigger snapshot send to the dead isolated follower (gets initially registered in peer_snap_progress)
+    for (0..20) |_| {
+        clock.advanceMs(10);
+        for (nodes, 0..) |n, idx| {
+            if (idx != dead_idx) try n.raft.step();
+        }
+        if (nodes[li].raft.peer_snap_progress.count() > 0 and nodes[li].raft.cached_snapshot != null) break;
+    }
+    try testing.expectEqual(@as(usize, 1), nodes[li].raft.peer_snap_progress.count());
+    const initial_snap_idx = nodes[li].raft.cached_snapshot.?.index;
+
+    // Commit 5 more writes while dead follower stays completely unresponsive
+    for (0..5) |j| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/extra{d}", .{j});
+        const mstr = try std.fmt.bufPrint(&mbuf, "extra-{d}", .{j});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "v", .value = .{ .int64 = @intCast(j) } },
+        });
+        defer doc.deinit(testing.allocator);
+        _ = try nodes[li].raft.proposeMutation(.{
+            .client_id = "c1",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, null);
+        for (0..6) |_| {
+            clock.advanceMs(5);
+            for (nodes, 0..) |n, idx| {
+                if (idx != dead_idx) try n.raft.step();
+            }
+        }
+    }
+    try testing.expect(nodes[li].raft.applied_index > initial_snap_idx);
+
+    // Advance clock past the 60s stale timeout (62s total in 50ms ticks so heartbeats & retries keep firing!)
+    for (0..1240) |_| {
+        clock.advanceMs(50);
+        for (nodes, 0..) |n, idx| {
+            if (idx != dead_idx) try n.raft.step();
+        }
+    }
+    try testing.expect(nodes[li].raft.isLeader());
+
+    // After 60s without ACK, dead follower MUST be evicted and NOT re-pinned by heartbeat retries!
+    try testing.expectEqual(@as(usize, 0), nodes[li].raft.peer_snap_progress.count());
+    try testing.expect(nodes[li].raft.evicted_snap_peers.contains(dead_id));
+
+    // compactLog MUST now advance cleanly all the way to applied_index (strictly past initial_snap_idx)!
+    try nodes[li].raft.compactLog(nodes[li].raft.applied_index);
+    try testing.expectEqual(nodes[li].raft.applied_index, nodes[li].raft.log.snapshotIndex());
+    try testing.expect(nodes[li].raft.log.snapshotIndex() > initial_snap_idx);
+
+    // Continue heartbeats for another 1s: cached_snapshot MUST roll forward (not stay pinned at initial_snap_idx)
+    // and peer_snap_progress MUST remain 0!
+    for (0..20) |_| {
+        clock.advanceMs(50);
+        for (nodes, 0..) |n, idx| {
+            if (idx != dead_idx) try n.raft.step();
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), nodes[li].raft.peer_snap_progress.count());
+    try testing.expect(nodes[li].raft.cached_snapshot.?.index > initial_snap_idx);
+
+    // Heal dead follower -> once it sends InstallSnapshotResp ACK, it is cleared from evicted_snap_peers
+    // and catches up cleanly to leader's applied_index!
+    sim_net.healAll();
+    for (0..120) |_| {
+        clock.advanceMs(10);
+        for (nodes) |n| try n.raft.step();
+        if (nodes[dead_idx].raft.applied_index == nodes[li].raft.applied_index) break;
+    }
+    try testing.expect(!nodes[li].raft.evicted_snap_peers.contains(dead_id));
+    try testing.expectEqual(nodes[li].raft.applied_index, nodes[dead_idx].raft.applied_index);
+    try testing.expect(nodes[dead_idx].raft.snapshots_installed >= 1);
 }
