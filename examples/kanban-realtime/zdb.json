@@ -1,0 +1,23 @@
+{
+  "boundaries": [
+    {
+      "pattern": "/workspaces/$wsId/tasks/$taskId",
+      "partition_source": "wsId",
+      "partition_is_literal": false
+    }
+  ],
+  "indexes": [
+    {
+      "id": 101,
+      "name": "tasks_priority_asc",
+      "collection_pattern": "/workspaces/$wsId/tasks/$taskId",
+      "kind": "scalar",
+      "state": "ready",
+      "fields": [
+        { "name": "priority", "direction": "asc" }
+      ]
+    }
+  ],
+  "rls": [],
+  "memberships": []
+}

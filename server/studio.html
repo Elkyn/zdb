@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>ZDB Studio — Realtime Tree & Cluster Console</title>
+<style>
+  :root {
+    --bg: #0b0e14; --panel: #131924; --border: #232d3f; --text: #e6edf3;
+    --muted: #8b949e; --accent: #58a6ff; --ok: #3fb950; --warn: #d29922; --err: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--panel); gap: 12px; flex-wrap: wrap; }
+  .brand { font-weight: 700; font-size: 16px; letter-spacing: 0.4px; display: flex; align-items: center; gap: 10px; }
+  .pill { font-size: 12px; padding: 3px 9px; border-radius: 999px; background: #1c2638; border: 1px solid var(--border); color: var(--muted); }
+  .pill.ok { color: var(--ok); border-color: #264d32; background: #102418; }
+  .pill.err { color: var(--err); border-color: #5c2222; background: #261214; }
+  .controls { display: flex; gap: 8px; align-items: center; }
+  input, select, textarea, button {
+    background: #0d121b; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 7px 10px; font-size: 13px; font-family: inherit;
+  }
+  textarea, pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  button { cursor: pointer; background: #1f6feb; border-color: #388bfd; font-weight: 600; }
+  button.secondary { background: #1b2230; border-color: var(--border); font-weight: 500; }
+  button:hover { filter: brightness(1.1); }
+  main { display: grid; grid-template-columns: 320px 1fr; gap: 16px; padding: 16px; max-width: 1440px; margin: 0 auto; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 16px; }
+  .card h2 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .stat { background: #0d121b; border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+  .stat .k { font-size: 11px; color: var(--muted); }
+  .stat .v { font-size: 18px; font-weight: 700; margin-top: 2px; }
+  .list-item { padding: 7px 9px; border-radius: 6px; border: 1px solid var(--border); background: #0d121b; margin-bottom: 6px; font-size: 12px; cursor: pointer; }
+  .list-item:hover { border-color: var(--accent); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+  pre { background: #090d14; border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow: auto; max-height: 420px; font-size: 12px; margin: 8px 0 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>⚡ ZDB Studio</span>
+    <span id="statusPill" class="pill">connecting…</span>
+    <span id="metaPill" class="pill">epoch - · seq -</span>
+  </div>
+  <div class="controls">
+    <input id="tokenInput" type="password" placeholder="Admin/User Bearer JWT (optional in dev)" style="width:260px" />
+    <button class="secondary" onclick="refreshAll()">Refresh</button>
+  </div>
+</header>
+
+<main>
+  <section>
+    <div class="card">
+      <h2>Cluster &amp; Metrics</h2>
+      <div class="grid-2">
+        <div class="stat"><div class="k">Database Epoch</div><div class="v" id="stEpoch">-</div></div>
+        <div class="stat"><div class="k">LSM Seq</div><div class="v" id="stSeq">-</div></div>
+        <div class="stat"><div class="k">Security Version</div><div class="v" id="stSec">-</div></div>
+        <div class="stat"><div class="k">Active WS / Subs</div><div class="v" id="stWs">-</div></div>
+      </div>
+      <div id="raftGroupsWrap" style="margin-top:10px"></div>
+    </div>
+
+    <div class="card">
+      <h2>Boundaries <button class="secondary" style="padding:3px 7px;font-size:11px" onclick="toggleForm('bForm')">+ Add</button></h2>
+      <div id="bForm" style="display:none;margin-bottom:10px">
+        <div class="row"><input id="bPat" placeholder="/workspaces/$wsId/tasks/$taskId" style="width:100%" /></div>
+        <div class="row"><input id="bPart" placeholder="partition var (e.g. wsId)" style="flex:1" /><button onclick="addBoundary()">Save</button></div>
+      </div>
+      <div id="boundariesList"></div>
+    </div>
+
+    <div class="card">
+      <h2>Secondary Indexes</h2>
+      <div id="indexesList"></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="card">
+      <h2>Query &amp; EXPLAIN Explorer</h2>
+      <div class="row">
+        <input id="qCol" value="/orgs/acme/posts" style="flex:2" placeholder="Collection path (e.g. /orgs/acme/posts)" />
+        <input id="qOrderField" placeholder="order_by field (optional)" style="flex:1" />
+        <select id="qOrderDir"><option value="desc">DESC</option><option value="asc">ASC</option></select>
+        <input id="qLimit" type="number" value="50" style="width:78px" />
+        <button onclick="runQuery()">Run Query</button>
+      </div>
+      <div id="explainBar" class="row" style="font-size:12px;color:var(--muted)"></div>
+      <pre id="queryOut">Click "Run Query" to inspect records and EXPLAIN plan…</pre>
+    </div>
+
+    <div class="card">
+      <h2>Write / Patch Document</h2>
+      <div class="row">
+        <input id="mPath" value="/orgs/acme/posts/hello-1" style="flex:2" placeholder="/orgs/acme/posts/p1" />
+        <select id="mOp"><option value="set">SET</option><option value="patch">PATCH</option><option value="delete">DELETE</option></select>
+        <button onclick="runMutate()">Commit</button>
+      </div>
+      <textarea id="mBody" rows="4" style="width:100%">{"title":"Hello from ZDB Studio","score":100}</textarea>
+      <pre id="mutateOut" style="max-height:140px;display:none"></pre>
+    </div>
+
+    <div class="card">
+      <h2>Dynamic RLS Policy</h2>
+      <div class="row">
+        <input id="rlsPat" value="/orgs/$orgId/posts/$postId" style="flex:1" />
+        <button onclick="saveRls()">Apply RLS</button>
+      </div>
+      <textarea id="rlsBody" rows="3" style="width:100%">{"can_get":"isMember($orgId)","can_list":"isMember($orgId)","can_create":"isMember($orgId)","can_update":"isMember($orgId)","can_delete":"isMember($orgId)"}</textarea>
+      <pre id="rlsOut" style="max-height:110px;display:none"></pre>
+    </div>
+  </section>
+</main>
+
+<script>
+function authHeaders(json = true) {
+  const h = {};
+  if (json) h["Content-Type"] = "application/json";
+  const t = document.getElementById("tokenInput").value.trim();
+  if (t) h["Authorization"] = "Bearer " + t;
+  return h;
+}
+
+async function fetchJson(url, opts = {}) {
+  const r = await fetch(url, opts);
+  const txt = await r.text();
+  try { return { status: r.status, data: JSON.parse(txt) }; }
+  catch { return { status: r.status, data: { raw: txt } }; }
+}
+
+async function refreshAll() {
+  const [ready, metrics, schema] = await Promise.all([
+    fetchJson("/readyz"),
+    fetchJson("/metrics?format=json"),
+    fetchJson("/admin/schema", { headers: authHeaders(false) }),
+  ]);
+
+  const pill = document.getElementById("statusPill");
+  if (ready.status === 200 && ready.data.ready) {
+    pill.textContent = ready.data.raft_role ? ("RAFT " + ready.data.raft_role.toUpperCase()) : "READY";
+    pill.className = "pill ok";
+  } else {
+    pill.textContent = "UNAVAILABLE";
+    pill.className = "pill err";
+  }
+  document.getElementById("stEpoch").textContent = ready.data.database_epoch ?? "-";
+  document.getElementById("stSeq").textContent = ready.data.current_seq ?? "-";
+  document.getElementById("metaPill").textContent = `epoch ${ready.data.database_epoch ?? "-"} · seq ${ready.data.current_seq ?? "-"}`;
+
+  if (metrics.status === 200) {
+    const ws = metrics.data.active_ws_connections ?? 0;
+    const subs = metrics.data.active_subscriptions ?? 0;
+    document.getElementById("stWs").textContent = `${ws} / ${subs}`;
+  }
+
+  const rgWrap = document.getElementById("raftGroupsWrap");
+  if (Array.isArray(ready.data.raft_groups) && ready.data.raft_groups.length > 0) {
+    let html = "<table><tr><th>Grp</th><th>Role</th><th>Term</th><th>Leader</th><th>Applied</th></tr>";
+    for (const g of ready.data.raft_groups) {
+      html += `<tr><td>g${g.group_id}</td><td>${g.role}</td><td>${g.term}</td><td>#${g.leader_id}</td><td>${g.applied_index}</td></tr>`;
+    }
+    html += "</table>";
+    rgWrap.innerHTML = html;
+  } else {
+    rgWrap.innerHTML = "";
+  }
+
+  if (schema.status === 200) {
+    document.getElementById("stSec").textContent = schema.data.security_version ?? "-";
+    const bList = document.getElementById("boundariesList");
+    bList.innerHTML = (schema.data.boundaries || []).map(b =>
+      `<div class="list-item" onclick="selectBoundary('${b.pattern}')"><strong>${b.pattern}</strong><div style="color:var(--muted)">partition: ${b.partition_source}${b.bucket_count ? ` (${b.bucket_count} buckets)` : ""}</div></div>`
+    ).join("") || '<div style="color:var(--muted);font-size:12px">None</div>';
+
+    const iList = document.getElementById("indexesList");
+    iList.innerHTML = (schema.data.indexes || []).map(i =>
+      `<div class="list-item"><strong>#${i.id} ${i.name}</strong> <span class="pill">${i.state}</span><div style="color:var(--muted)">${i.collection_pattern} · ${(i.fields||[]).map(f=>f.name+":"+f.direction).join(", ")}</div></div>`
+    ).join("") || '<div style="color:var(--muted);font-size:12px">No secondary indexes yet</div>';
+  }
+}
+
+function selectBoundary(pat) {
+  const segs = pat.split("/").filter(Boolean);
+  if (segs.length >= 2) {
+    const col = "/" + segs.slice(0, segs.length - 1).map(s => s.startsWith("$") ? "acme" : s).join("/");
+    document.getElementById("qCol").value = col;
+    document.getElementById("mPath").value = col + "/item-1";
+    document.getElementById("rlsPat").value = pat;
+  }
+}
+
+function toggleForm(id) {
+  const el = document.getElementById(id);
+  el.style.display = el.style.display === "none" ? "block" : "none";
+}
+
+async function addBoundary() {
+  const pattern = document.getElementById("bPat").value.trim();
+  const partition_source = document.getElementById("bPart").value.trim() || "default";
+  const r = await fetchJson("/admin/boundaries", {
+    method: "POST", headers: authHeaders(),
+    body: JSON.stringify({ pattern, partition_source, partition_is_literal: !pattern.includes("$" + partition_source) }),
+  });
+  if (r.status === 200) { toggleForm("bForm"); refreshAll(); }
+  else alert("Error: " + JSON.stringify(r.data));
+}
+
+async function runQuery() {
+  const collection = document.getElementById("qCol").value.trim();
+  const orderField = document.getElementById("qOrderField").value.trim();
+  const orderDir = document.getElementById("qOrderDir").value;
+  const limit = parseInt(document.getElementById("qLimit").value, 10) || 50;
+  const body = { collection, limit, order_by: orderField ? [{ field: orderField, direction: orderDir }] : [] };
+  const r = await fetchJson("/admin/query", { method: "POST", headers: authHeaders(), body: JSON.stringify(body) });
+  if (r.status === 200 && r.data.explain) {
+    const ex = r.data.explain;
+    document.getElementById("explainBar").innerHTML =
+      `<span class="pill ok">plan: ${ex.plan_kind}</span><span class="pill">index: ${ex.index_name || "none"}</span><span class="pill">scanned: ${ex.records_scanned}</span><span class="pill">returned: ${ex.results_returned}</span><span class="pill">elapsed: ${ex.elapsed_us} µs</span>`;
+  } else {
+    document.getElementById("explainBar").innerHTML = `<span class="pill err">HTTP ${r.status}</span>`;
+  }
+  document.getElementById("queryOut").textContent = JSON.stringify(r.data, null, 2);
+}
+
+async function runMutate() {
+  const path = document.getElementById("mPath").value.trim();
+  const op = document.getElementById("mOp").value;
+  let payload = null;
+  if (op !== "delete") {
+    try { payload = JSON.parse(document.getElementById("mBody").value); }
+    catch (e) { alert("Invalid JSON: " + e.message); return; }
+  }
+  const r = await fetchJson("/admin/mutate", { method: "POST", headers: authHeaders(), body: JSON.stringify({ path, op, payload }) });
+  const out = document.getElementById("mutateOut");
+  out.style.display = "block";
+  out.textContent = JSON.stringify(r.data, null, 2);
+  if (r.status === 200) { refreshAll(); runQuery(); }
+}
+
+async function saveRls() {
+  const pattern = document.getElementById("rlsPat").value.trim();
+  let rules;
+  try { rules = JSON.parse(document.getElementById("rlsBody").value); }
+  catch (e) { alert("Invalid JSON: " + e.message); return; }
+  const r = await fetchJson("/admin/rls", { method: "POST", headers: authHeaders(), body: JSON.stringify({ pattern, ...rules }) });
+  const out = document.getElementById("rlsOut");
+  out.style.display = "block";
+  out.textContent = JSON.stringify(r.data, null, 2);
+  if (r.status === 200) refreshAll();
+}
+
+refreshAll();
+setInterval(refreshAll, 3000);
+</script>
+</body>
+</html>

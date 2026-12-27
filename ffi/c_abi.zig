@@ -142,6 +142,7 @@ pub const ZdbHandle = struct {
 
         self.boundaries = try BoundaryRegistry.initDefault(abi_alloc, msg_buckets);
         errdefer self.boundaries.deinit();
+        try partition.SecurityCatalog.loadBoundaries(abi_alloc, &self.lsm, &self.boundaries, null);
         self.schemas = SchemaRegistry.init(abi_alloc);
         errdefer self.schemas.deinit();
         self.rls = RlsEngine.init(abi_alloc);

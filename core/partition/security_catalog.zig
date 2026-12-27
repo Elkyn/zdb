@@ -18,6 +18,8 @@ const rls_policy_prefix = "rls_policy:";
 const rls_policy_end = "rls_policy;";
 const member_prefix = "member:";
 const member_end = "member;";
+const boundary_prefix = "boundary:";
+const boundary_end = "boundary;";
 const sec_ver_key = "security_version";
 const catalog_codec_version: u8 = 1;
 
@@ -220,6 +222,69 @@ pub const SecurityCatalog = struct {
                 }
                 try ms.putMembershipSilent(m.org_id, m.uid, m.role);
             }
+        }
+    }
+
+    /// Durably persists a dynamic record boundary rule under `0x05 | "__catalog__" | "boundary:<pattern>"`.
+    pub fn persistBoundary(
+        allocator: Allocator,
+        lsm: *LsmEngine,
+        pattern: []const u8,
+        partition_source: []const u8,
+        partition_is_literal: bool,
+        bucket_var: ?[]const u8,
+        bucket_count: u32,
+        sync: bool,
+    ) anyerror!u64 {
+        const meta_name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ boundary_prefix, pattern });
+        defer allocator.free(meta_name);
+        const key = try storage_codec.encodeMetaKey(allocator, catalog_partition_id, meta_name);
+        defer allocator.free(key);
+
+        var val: std.ArrayList(u8) = .empty;
+        defer val.deinit(allocator);
+        try val.append(allocator, catalog_codec_version);
+        try val.append(allocator, @intFromBool(partition_is_literal));
+        var bc4: [4]u8 = undefined;
+        std.mem.writeInt(u32, &bc4, bucket_count, .little);
+        try val.appendSlice(allocator, &bc4);
+        try appendStr(&val, allocator, pattern);
+        try appendStr(&val, allocator, partition_source);
+        try appendOptStr(&val, allocator, bucket_var);
+
+        var wb = WriteBatch.init(allocator);
+        defer wb.deinit();
+        try wb.put(key, val.items);
+        return lsm.applyWriteBatch(&wb, sync);
+    }
+
+    /// Loads all persisted dynamic boundary rules into `boundaries` (idempotent over defaults).
+    pub fn loadBoundaries(
+        allocator: Allocator,
+        lsm: *const LsmEngine,
+        boundaries: *@import("../model/mod.zig").BoundaryRegistry,
+        snapshot_seq: ?u64,
+    ) anyerror!void {
+        const start_k = try storage_codec.encodeMetaKey(allocator, catalog_partition_id, boundary_prefix);
+        defer allocator.free(start_k);
+        const end_k = try storage_codec.encodeMetaKey(allocator, catalog_partition_id, boundary_end);
+        defer allocator.free(end_k);
+
+        var it = try lsm.iterator(start_k, end_k, snapshot_seq);
+        defer it.deinit();
+        while (try it.next()) |kv| {
+            const raw = kv.value;
+            if (raw.len < 6 or raw[0] != catalog_codec_version) continue;
+            const is_lit = raw[1] != 0;
+            const bcount = std.mem.readInt(u32, raw[2..6], .little);
+            var pos: usize = 6;
+            const pat = readStr(raw, &pos, allocator) catch continue;
+            defer allocator.free(pat);
+            const psrc = readStr(raw, &pos, allocator) catch continue;
+            defer allocator.free(psrc);
+            const bvar = readOptStr(raw, &pos, allocator) catch continue;
+            defer if (bvar) |b| allocator.free(b);
+            boundaries.addOrReplaceRule(pat, psrc, is_lit, bvar, bcount) catch continue;
         }
     }
 };

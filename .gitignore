@@ -6,3 +6,5 @@ sdks/swift/.swiftpm/
 sdks/kotlin/.gradle/
 sdks/kotlin/build/
 .DS_Store
+
+examples/**/.zdb_*_data/

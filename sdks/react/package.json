@@ -1,0 +1,19 @@
+{
+  "name": "@zdb/react",
+  "version": "0.1.0",
+  "description": "React 18/19 hooks & optimistic reactive store for ZDB",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./store": "./src/store.ts"
+  },
+  "peerDependencies": {
+    "react": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

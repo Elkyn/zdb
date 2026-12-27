@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>ZDB Kanban — Blazing-Fast Offline-First Realtime Board</title>
+<style>
+  :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: ui-sans-serif, system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; justify-content:space-between; padding:14px 22px; background:var(--card); border-bottom:1px solid var(--border); gap:12px; flex-wrap:wrap; }
+  .pill { font-size:12px; padding:4px 10px; border-radius:999px; border:1px solid var(--border); background:#0d1117; }
+  .pill.online { color:var(--ok); border-color:#264d32; }
+  .pill.offline { color:var(--warn); border-color:#6e4c14; }
+  button, input { background:#0d1117; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:7px 12px; font-size:13px; }
+  button { cursor:pointer; background:#238636; border-color:#2ea043; font-weight:600; }
+  button.sec { background:#21262d; border-color:var(--border); font-weight:500; }
+  .toolbar { max-width:1200px; margin:16px auto 0; padding:0 20px; display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  .board { max-width:1200px; margin:16px auto; padding:0 20px; display:grid; grid-template-columns:repeat(3,1fr); gap:16px; }
+  @media (max-width:800px){ .board { grid-template-columns:1fr; } }
+  .col { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:12px; min-height:360px; }
+  .col h3 { margin:0 0 12px; font-size:13px; text-transform:uppercase; letter-spacing:0.8px; color:var(--muted); display:flex; justify-content:space-between; }
+  .task { background:#0d1117; border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-bottom:10px; }
+  .task.pending { border-style:dashed; border-color:var(--warn); }
+  .task-title { font-size:14px; font-weight:600; margin-bottom:8px; }
+  .task-actions { display:flex; gap:6px; flex-wrap:wrap; }
+  .task-actions button { padding:4px 8px; font-size:11px; }
+</style>
+</head>
+<body>
+<header>
+  <div style="display:flex;align-items:center;gap:10px">
+    <strong>⚡ ZDB Realtime Kanban</strong>
+    <span id="netPill" class="pill online">ONLINE · synced</span>
+    <span id="latPill" class="pill">query: - µs</span>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center">
+    <button class="sec" id="offlineBtn" onclick="toggleOffline()">✈ Go Offline</button>
+    <a href="/studio" target="_blank" style="color:var(--accent);font-size:13px;text-decoration:none">Open ZDB Studio ↗</a>
+  </div>
+</header>
+
+<div class="toolbar">
+  <input id="newTitle" placeholder="New task title…" style="flex:1;min-width:220px" onkeydown="if(event.key==='Enter')addTask()" />
+  <button onclick="addTask()">+ Add Task</button>
+</div>
+
+<div class="board">
+  <div class="col"><h3>Todo <span id="cnt-todo">0</span></h3><div id="col-todo"></div></div>
+  <div class="col"><h3>Doing <span id="cnt-doing">0</span></h3><div id="col-doing"></div></div>
+  <div class="col"><h3>Done <span id="cnt-done">0</span></h3><div id="col-done"></div></div>
+</div>
+
+<script>
+const COL = "/workspaces/demo/tasks";
+let offline = false;
+let serverItems = new Map();
+let outbox = JSON.parse(localStorage.getItem("zdb_kanban_outbox") || "[]");
+
+function saveOutbox() { localStorage.setItem("zdb_kanban_outbox", JSON.stringify(outbox)); }
+
+function updateNetBadge() {
+  const pill = document.getElementById("netPill");
+  const btn = document.getElementById("offlineBtn");
+  if (offline) {
+    pill.textContent = `OFFLINE · ${outbox.length} queued`;
+    pill.className = "pill offline";
+    btn.textContent = "🌐 Reconnect & Flush";
+  } else {
+    pill.textContent = outbox.length ? `SYNCING (${outbox.length})…` : "ONLINE · synced";
+    pill.className = "pill online";
+    btn.textContent = "✈ Go Offline";
+  }
+}
+
+function render() {
+  const merged = new Map();
+  for (const [p, v] of serverItems) merged.set(p, { ...v, pending: false });
+  for (const m of outbox) {
+    if (m.op === "delete") merged.delete(m.path);
+    else {
+      const prev = merged.get(m.path) || {};
+      merged.set(m.path, { ...(m.op === "patch" ? prev : {}), ...m.payload, pending: true });
+    }
+  }
+  const cols = { todo: [], doing: [], done: [] };
+  for (const [path, data] of merged) {
+    const st = cols[data.status] ? data.status : "todo";
+    cols[st].push({ path, ...data });
+  }
+  for (const st of ["todo", "doing", "done"]) {
+    cols[st].sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99));
+    document.getElementById(`cnt-${st}`).textContent = cols[st].length;
+    document.getElementById(`col-${st}`).innerHTML = cols[st].map(t => `
+      <div class="task ${t.pending ? "pending" : ""}">
+        <div class="task-title">${escapeHtml(t.title || t.path)} ${t.pending ? '<span style="color:var(--warn);font-size:11px">(offline)</span>' : ""}</div>
+        <div class="task-actions">
+          ${st !== "todo" ? `<button class="sec" onclick="moveTask('${t.path}','todo')">← Todo</button>` : ""}
+          ${st !== "doing" ? `<button class="sec" onclick="moveTask('${t.path}','doing')">Doing</button>` : ""}
+          ${st !== "done" ? `<button class="sec" onclick="moveTask('${t.path}','done')">Done ✓</button>` : ""}
+          <button class="sec" style="color:#f85149" onclick="deleteTask('${t.path}')">✕</button>
+        </div>
+      </div>`).join("");
+  }
+  updateNetBadge();
+}
+
+function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c])); }
+
+async function enqueueMutation(op, path, payload) {
+  const mut = { op, path, payload, mutation_id: "kb-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7) };
+  outbox.push(mut);
+  saveOutbox();
+  render(); // 0ms optimistic render!
+  if (!offline) await flushOutbox();
+}
+
+async function flushOutbox() {
+  while (!offline && outbox.length > 0) {
+    const m = outbox[0];
+    try {
+      const r = await fetch("/admin/mutate", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(m),
+      });
+      if (!r.ok) break;
+      outbox.shift();
+      saveOutbox();
+    } catch { break; }
+  }
+  await syncFromServer();
+}
+
+async function syncFromServer() {
+  if (offline) return;
+  try {
+    const r = await fetch("/admin/query", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ collection: COL, order_by: [{ field: "priority", direction: "asc" }], limit: 100 }),
+    });
+    if (!r.ok) return;
+    const data = await r.json();
+    serverItems.clear();
+    for (const it of data.items || []) serverItems.set(it.path, it.value);
+    if (data.explain) {
+      document.getElementById("latPill").textContent = `query: ${data.explain.elapsed_us} µs (${data.explain.plan_kind})`;
+    }
+    render();
+  } catch {}
+}
+
+function addTask() {
+  const input = document.getElementById("newTitle");
+  const title = input.value.trim();
+  if (!title) return;
+  input.value = "";
+  const id = "t-" + Date.now();
+  enqueueMutation("set", `${COL}/${id}`, { title, status: "todo", priority: serverItems.size + outbox.length + 1 });
+}
+
+function moveTask(path, status) { enqueueMutation("patch", path, { status }); }
+function deleteTask(path) { enqueueMutation("delete", path, null); }
+async function toggleOffline() { offline = !offline; updateNetBadge(); if (!offline) await flushOutbox(); }
+
+syncFromServer();
+setInterval(syncFromServer, 1000);
+</script>
+</body>
+</html>

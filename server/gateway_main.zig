@@ -875,12 +875,25 @@ pub const GatewayServer = struct {
             return;
         }
 
+        if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path_no_query, "/studio") or std.mem.eql(u8, req.path_no_query, "/studio/"))) {
+            writeHttpResp(stream, self.io, 200, "text/html; charset=utf-8", http_ws.studio_html) catch {};
+            return;
+        }
+
         const admin_sec_action: ?http_ws.AdminSecurityAction = if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/rls"))
             .register_policy
         else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/memberships"))
             .grant_membership
         else if (std.mem.eql(u8, req.method, "DELETE") and std.mem.eql(u8, req.path_no_query, "/admin/memberships"))
             .revoke_membership
+        else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/boundaries"))
+            .register_boundary
+        else if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/admin/schema"))
+            .get_schema
+        else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/query"))
+            .json_query
+        else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/mutate"))
+            .json_mutate
         else
             null;
 
@@ -893,8 +906,16 @@ pub const GatewayServer = struct {
                     return;
                 };
             }
-            if (!core_rpc.isAdminAuth(http_auth, self.config.allow_anonymous_dev)) {
+            const requires_admin = switch (act) {
+                .register_policy, .grant_membership, .revoke_membership, .register_boundary => true,
+                .get_schema, .json_query, .json_mutate => false,
+            };
+            if (requires_admin and !core_rpc.isAdminAuth(http_auth, self.config.allow_anonymous_dev)) {
                 writeHttpResp(stream, self.io, 403, "application/json", "{\"error\":\"permission_denied\",\"message\":\"admin privileges required\"}") catch {};
+                return;
+            }
+            if (!requires_admin and http_auth == null and !self.config.allow_anonymous_dev) {
+                writeHttpResp(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"authentication required\"}") catch {};
                 return;
             }
             const res = self.handleGatewayAdminSecurity(allocator, http_auth, @intFromEnum(act), body) catch {

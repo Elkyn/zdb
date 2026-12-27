@@ -143,6 +143,8 @@ pub const WsConnection = struct {
     }
 };
 
+pub const studio_html = @embedFile("studio.html");
+
 pub const AdminHttpResult = struct {
     status_code: u16,
     body: []u8,
@@ -152,6 +154,10 @@ pub const AdminSecurityAction = enum(u8) {
     register_policy = 1,
     grant_membership = 2,
     revoke_membership = 3,
+    register_boundary = 4,
+    get_schema = 5,
+    json_query = 6,
+    json_mutate = 7,
 };
 
 pub const ServerRuntime = struct {
@@ -205,6 +211,7 @@ pub const ServerRuntime = struct {
 
         self.boundaries = try BoundaryRegistry.initDefault(allocator, cfg.message_buckets);
         errdefer self.boundaries.deinit();
+        try partition.SecurityCatalog.loadBoundaries(allocator, &self.lsm, &self.boundaries, null);
         self.schemas = SchemaRegistry.init(allocator);
         errdefer self.schemas.deinit();
         self.rls = RlsEngine.init(allocator);
@@ -464,7 +471,113 @@ pub const ServerRuntime = struct {
         return error.PermissionDenied;
     }
 
-    fn getJsonOptStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    fn writeJsonString(out: *std.ArrayList(u8), allocator: Allocator, s: []const u8) Allocator.Error!void {
+    try out.append(allocator, '"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            else => if (ch < 0x20) {
+                try out.print(allocator, "\\u{x:0>4}", .{ch});
+            } else {
+                try out.append(allocator, ch);
+            },
+        }
+    }
+    try out.append(allocator, '"');
+}
+
+fn writeModelValueJson(out: *std.ArrayList(u8), allocator: Allocator, val: Value) Allocator.Error!void {
+    switch (val) {
+        .absent, .null => try out.appendSlice(allocator, "null"),
+        .boolean => |b| try out.appendSlice(allocator, if (b) "true" else "false"),
+        .int64 => |i| try out.print(allocator, "{d}", .{i}),
+        .float64 => |f| try out.print(allocator, "{d}", .{f}),
+        .timestamp => |ts| try out.print(allocator, "{d}", .{ts}),
+        .string => |s| try writeJsonString(out, allocator, s),
+        .bytes => |b| try writeJsonString(out, allocator, b),
+        .reference => |p| try writeJsonString(out, allocator, p.bytes),
+        .array => |arr| {
+            try out.append(allocator, '[');
+            for (arr, 0..) |item, i| {
+                if (i > 0) try out.append(allocator, ',');
+                try writeModelValueJson(out, allocator, item);
+            }
+            try out.append(allocator, ']');
+        },
+        .object => |fields| {
+            try out.append(allocator, '{');
+            for (fields, 0..) |f, i| {
+                if (i > 0) try out.append(allocator, ',');
+                try writeJsonString(out, allocator, f.key);
+                try out.append(allocator, ':');
+                try writeModelValueJson(out, allocator, f.value);
+            }
+            try out.append(allocator, '}');
+        },
+    }
+}
+
+fn jsonValueToModelValue(allocator: Allocator, jv: std.json.Value) !Value {
+    return switch (jv) {
+        .null => .null,
+        .bool => |b| .{ .boolean = b },
+        .integer => |i| .{ .int64 = i },
+        .float => |f| .{ .float64 = f },
+        .number_string => |s| blk: {
+            if (std.fmt.parseInt(i64, s, 10)) |iv| break :blk .{ .int64 = iv } else |_| {}
+            if (std.fmt.parseFloat(f64, s)) |fv| break :blk .{ .float64 = fv } else |_| {}
+            return error.InvalidArgument;
+        },
+        .string => |s| .{ .string = try allocator.dupe(u8, s) },
+        .array => |arr| blk: {
+            const elems = try allocator.alloc(Value, arr.items.len);
+            var init_len: usize = 0;
+            errdefer {
+                for (elems[0..init_len]) |el| el.deinit(allocator);
+                allocator.free(elems);
+            }
+            for (arr.items, 0..) |item, i| {
+                elems[i] = try jsonValueToModelValue(allocator, item);
+                init_len += 1;
+            }
+            break :blk .{ .array = elems };
+        },
+        .object => |obj| blk: {
+            const kvs = try allocator.alloc(Field, obj.count());
+            var init_len: usize = 0;
+            errdefer {
+                for (kvs[0..init_len]) |kv| {
+                    allocator.free(kv.key);
+                    kv.value.deinit(allocator);
+                }
+                allocator.free(kvs);
+            }
+            var it = obj.iterator();
+            var idx: usize = 0;
+            while (it.next()) |entry| {
+                const k = try allocator.dupe(u8, entry.key_ptr.*);
+                errdefer allocator.free(k);
+                const v = try jsonValueToModelValue(allocator, entry.value_ptr.*);
+                kvs[idx] = .{ .key = k, .value = v };
+                idx += 1;
+                init_len += 1;
+            }
+            const built = try model.buildCanonicalObject(allocator, kvs);
+            for (kvs) |kv| {
+                allocator.free(kv.key);
+                kv.value.deinit(allocator);
+            }
+            allocator.free(kvs);
+            break :blk built;
+        },
+    };
+}
+
+fn getJsonOptStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const v = obj.get(key) orelse return null;
     if (v == .string) return v.string;
     return null;
@@ -1188,26 +1301,42 @@ fn isAdminAuth(auth: AuthContext) bool {
         action_raw: u8,
         json_body: []const u8,
     ) !AdminHttpResult {
-        if (auth_opt) |a| {
-            if (!isAdminAuth(a)) {
+        const action = std.enums.fromInt(AdminSecurityAction, action_raw) orelse {
+            return .{
+                .status_code = 400,
+                .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"unknown admin action\"}"),
+            };
+        };
+
+        const requires_admin = switch (action) {
+            .register_policy, .grant_membership, .revoke_membership, .register_boundary => true,
+            .get_schema, .json_query, .json_mutate => false,
+        };
+
+        if (requires_admin) {
+            if (auth_opt) |a| {
+                if (!isAdminAuth(a)) {
+                    return .{
+                        .status_code = 403,
+                        .body = try allocator.dupe(u8, "{\"error\":\"permission_denied\",\"message\":\"admin privileges required\"}"),
+                    };
+                }
+            } else if (!self.config.allow_anonymous_dev) {
                 return .{
                     .status_code = 403,
-                    .body = try allocator.dupe(u8, "{\"error\":\"permission_denied\",\"message\":\"admin privileges required\"}"),
+                    .body = try allocator.dupe(u8, "{\"error\":\"permission_denied\",\"message\":\"authentication required\"}"),
                 };
             }
-        } else if (!self.config.allow_anonymous_dev) {
+        } else if (auth_opt == null and !self.config.allow_anonymous_dev) {
             return .{
-                .status_code = 403,
+                .status_code = 401,
                 .body = try allocator.dupe(u8, "{\"error\":\"permission_denied\",\"message\":\"authentication required\"}"),
             };
         }
 
-        const action = std.enums.fromInt(AdminSecurityAction, action_raw) orelse {
-            return .{
-                .status_code = 400,
-                .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"unknown admin security action\"}"),
-            };
-        };
+        if (action == .get_schema) {
+            return self.handleGetSchemaJson(allocator);
+        }
 
         var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_body, .{}) catch {
             return .{
@@ -1225,6 +1354,46 @@ fn isAdminAuth(auth: AuthContext) bool {
         const obj = parsed.value.object;
 
         switch (action) {
+            .get_schema => unreachable,
+            .register_boundary => {
+                const pat = getJsonOptStr(obj, "pattern") orelse {
+                    return .{
+                        .status_code = 400,
+                        .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing pattern\"}"),
+                    };
+                };
+                const psrc = getJsonOptStr(obj, "partition_source") orelse "default";
+                const is_lit = if (obj.get("partition_is_literal")) |v| (v == .bool and v.bool) else false;
+                const bvar = getJsonOptStr(obj, "bucket_var");
+                const bcount: u32 = if (obj.get("bucket_count")) |v| (if (v == .integer and v.integer >= 0) @intCast(v.integer) else 0) else 0;
+
+                self.engine_mutex.lockUncancelable(self.io);
+                defer self.engine_mutex.unlock(self.io);
+                self.boundaries.addOrReplaceRule(pat, psrc, is_lit, bvar, bcount) catch {
+                    return .{
+                        .status_code = 400,
+                        .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid boundary pattern\"}"),
+                    };
+                };
+                _ = try partition.SecurityCatalog.persistBoundary(
+                    allocator,
+                    &self.lsm,
+                    pat,
+                    psrc,
+                    is_lit,
+                    bvar,
+                    bcount,
+                    self.partition_engine.sync_wal,
+                );
+                var jout: std.ArrayList(u8) = .empty;
+                defer jout.deinit(allocator);
+                try jout.appendSlice(allocator, "{\"ok\":true,\"pattern\":");
+                try writeJsonString(&jout, allocator, pat);
+                try jout.append(allocator, '}');
+                return .{ .status_code = 200, .body = try jout.toOwnedSlice(allocator) };
+            },
+            .json_query => return self.handleJsonQuery(allocator, auth_opt, obj),
+            .json_mutate => return self.handleJsonMutate(allocator, auth_opt, obj),
             .register_policy => {
                 const pat = getJsonOptStr(obj, "pattern") orelse {
                     return .{
@@ -1417,6 +1586,208 @@ fn isAdminAuth(auth: AuthContext) bool {
                 return .{
                     .status_code = 200,
                     .body = try std.fmt.allocPrint(allocator, "{{\"ok\":true,\"security_version\":{d}}}", .{ev.new_security_version}),
+                };
+            },
+        }
+    }
+
+    fn handleGetSchemaJson(self: *ServerRuntime, allocator: Allocator) !AdminHttpResult {
+        self.engine_mutex.lockUncancelable(self.io);
+        defer self.engine_mutex.unlock(self.io);
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.print(allocator, "{{\"security_version\":{d},\"boundaries\":[", .{self.security_tracker.currentVersion()});
+        for (self.boundaries.rules.items, 0..) |r, i| {
+            if (i > 0) try out.append(allocator, ',');
+            try out.appendSlice(allocator, "{\"pattern\":");
+            try writeJsonString(&out, allocator, r.pattern);
+            try out.appendSlice(allocator, ",\"partition_source\":");
+            try writeJsonString(&out, allocator, r.partition_source);
+            try out.print(allocator, ",\"partition_is_literal\":{s},\"bucket_count\":{d}}}", .{
+                if (r.partition_is_literal) "true" else "false",
+                r.bucket_count,
+            });
+        }
+        try out.appendSlice(allocator, "],\"indexes\":[");
+        const defs = try self.partition_engine.index_mgr.listIndexesAlloc(allocator);
+        defer allocator.free(defs);
+        for (defs, 0..) |d, i| {
+            if (i > 0) try out.append(allocator, ',');
+            try out.print(allocator, "{{\"id\":{d},\"name\":", .{d.id});
+            try writeJsonString(&out, allocator, d.name);
+            try out.appendSlice(allocator, ",\"collection_pattern\":");
+            try writeJsonString(&out, allocator, d.collection_pattern);
+            try out.print(allocator, ",\"kind\":\"{s}\",\"state\":\"{s}\",\"fields\":[", .{ @tagName(d.kind), @tagName(d.state) });
+            for (d.fields, 0..) |f, fi| {
+                if (fi > 0) try out.append(allocator, ',');
+                try out.appendSlice(allocator, "{\"name\":");
+                try writeJsonString(&out, allocator, f.name);
+                try out.print(allocator, ",\"direction\":\"{s}\"}}", .{@tagName(f.direction)});
+            }
+            try out.appendSlice(allocator, "]}");
+        }
+        try out.appendSlice(allocator, "]}");
+        return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
+    }
+
+    fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContext, obj: std.json.ObjectMap) !AdminHttpResult {
+        const col_str = getJsonOptStr(obj, "collection") orelse {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing collection\"}") };
+        };
+        const col_path = Path.parse(col_str) catch {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_path\",\"message\":\"invalid collection path\"}") };
+        };
+
+        var order_list: std.ArrayList(wire.QueryOrderBy) = .empty;
+        defer order_list.deinit(allocator);
+        if (obj.get("order_by")) |obv| {
+            if (obv == .array) {
+                for (obv.array.items) |item| {
+                    if (item != .object) continue;
+                    const fname = getJsonOptStr(item.object, "field") orelse continue;
+                    const dir_str = getJsonOptStr(item.object, "direction") orelse "asc";
+                    const dir: SortDirection = if (std.ascii.eqlIgnoreCase(dir_str, "desc")) .desc else .asc;
+                    try order_list.append(allocator, .{ .field = fname, .direction = dir });
+                }
+            }
+        }
+
+        const limit: ?u32 = if (obj.get("limit")) |lv| (if (lv == .integer and lv.integer > 0) @intCast(lv.integer) else null) else null;
+
+        self.engine_mutex.lockUncancelable(self.io);
+        defer self.engine_mutex.unlock(self.io);
+
+        const outcome = try Executor.execute(allocator, &self.partition_engine, .{
+            .collection_path = col_path,
+            .filters = &.{},
+            .order_by = order_list.items,
+            .limit = limit,
+        }, auth, .{});
+        defer outcome.deinit(allocator);
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+
+        switch (outcome) {
+            .err => |fail| {
+                try out.print(allocator, "{{\"error\":\"{s}\",\"message\":", .{fail.code.name()});
+                try writeJsonString(&out, allocator, fail.message);
+                try out.append(allocator, '}');
+                return .{ .status_code = 400, .body = try out.toOwnedSlice(allocator) };
+            },
+            .ok => |res| {
+                try out.print(allocator, "{{\"count\":{d},\"snapshot_revision\":{d},\"explain\":{{\"plan_kind\":\"{s}\",\"index_name\":", .{
+                    res.count,
+                    res.snapshot_revision,
+                    @tagName(res.explain.plan_kind),
+                });
+                if (res.explain.index_name) |iname| {
+                    try writeJsonString(&out, allocator, iname);
+                } else {
+                    try out.appendSlice(allocator, "null");
+                }
+                try out.print(allocator, ",\"records_scanned\":{d},\"results_returned\":{d},\"rls_filtered\":{d},\"elapsed_us\":{d}}},\"items\":[", .{
+                    res.explain.records_scanned,
+                    res.explain.results_returned,
+                    res.explain.rls_filtered,
+                    res.explain.elapsed_us,
+                });
+                for (res.items, 0..) |it, i| {
+                    if (i > 0) try out.append(allocator, ',');
+                    try out.appendSlice(allocator, "{\"path\":");
+                    try writeJsonString(&out, allocator, it.path.bytes);
+                    try out.print(allocator, ",\"revision\":{d},\"generation\":{d},\"value\":", .{ it.revision, it.generation });
+                    try writeModelValueJson(&out, allocator, it.payload);
+                    try out.append(allocator, '}');
+                }
+                try out.appendSlice(allocator, "]}");
+                return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
+            },
+        }
+    }
+
+    fn handleJsonMutate(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContext, obj: std.json.ObjectMap) !AdminHttpResult {
+        const path_str = getJsonOptStr(obj, "path") orelse {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing path\"}") };
+        };
+        const path = Path.parse(path_str) catch {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_path\",\"message\":\"invalid path\"}") };
+        };
+        const op_str = getJsonOptStr(obj, "op") orelse "set";
+        const op: MutationOp = if (std.ascii.eqlIgnoreCase(op_str, "patch"))
+            .patch
+        else if (std.ascii.eqlIgnoreCase(op_str, "delete"))
+            .delete
+        else
+            .set;
+
+        const payload_val: Value = if (op == .delete)
+            .null
+        else if (obj.get("payload")) |pv|
+            jsonValueToModelValue(allocator, pv) catch {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid payload\"}") };
+            }
+        else
+            .null;
+        defer payload_val.deinit(allocator);
+
+        const mut_id = if (getJsonOptStr(obj, "mutation_id")) |m|
+            try allocator.dupe(u8, m)
+        else
+            try std.fmt.allocPrint(allocator, "studio-{d}", .{self.clock.clock().nowNs()});
+        defer allocator.free(mut_id);
+
+        const env = MutationEnvelope{
+            .client_id = "zdb-studio",
+            .mutation_id = mut_id,
+            .op = op,
+            .path = path,
+            .payload = payload_val,
+        };
+
+        const outcome: partition.MutateOutcome = if (self.raft_engine) |re| blk: {
+            const gid: u32 = if (re.groupCount() > 1) blk_g: {
+                self.engine_mutex.lockUncancelable(self.io);
+                const resolved_res = self.boundaries.resolve(allocator, env.path);
+                self.engine_mutex.unlock(self.io);
+                if (resolved_res) |resolved| {
+                    defer resolved.deinit(allocator);
+                    break :blk_g re.groupForPartition(resolved.partition_id);
+                } else |_| break :blk_g 0;
+            } else 0;
+            const wait_res = re.proposeAndAwaitMutationForGroup(gid, env, auth, 5000) catch {
+                return .{ .status_code = 500, .body = try allocator.dupe(u8, "{\"error\":\"internal_error\"}") };
+            };
+            switch (wait_res) {
+                .committed => |o| break :blk o,
+                .not_leader => return .{ .status_code = 503, .body = try allocator.dupe(u8, "{\"error\":\"not_leader\"}") },
+                .timeout => return .{ .status_code = 504, .body = try allocator.dupe(u8, "{\"error\":\"raft_timeout\"}") },
+            }
+        } else blk: {
+            self.engine_mutex.lockUncancelable(self.io);
+            const o = self.partition_engine.mutate(env, auth) catch {
+                self.engine_mutex.unlock(self.io);
+                return .{ .status_code = 500, .body = try allocator.dupe(u8, "{\"error\":\"internal_error\"}") };
+            };
+            self.engine_mutex.unlock(self.io);
+            break :blk o;
+        };
+        defer outcome.deinit(self.allocator);
+
+        switch (outcome) {
+            .err => |code| {
+                const status_code: u16 = if (code == .permission_denied) 403 else 400;
+                return .{
+                    .status_code = status_code,
+                    .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"{s}\"}}", .{code.name()}),
+                };
+            },
+            .ok => |receipt| {
+                self.broadcastPendingDeltas();
+                return .{
+                    .status_code = 200,
+                    .body = try std.fmt.allocPrint(allocator, "{{\"ok\":true,\"revision\":{d},\"generation\":{d}}}", .{ receipt.revision, receipt.generation }),
                 };
             },
         }
@@ -1812,12 +2183,25 @@ pub const HttpWsServer = struct {
             return;
         }
 
+        if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path_no_query, "/studio") or std.mem.eql(u8, req.path_no_query, "/studio/"))) {
+            writeHttpResponse(stream, self.io, 200, "text/html; charset=utf-8", studio_html) catch {};
+            return;
+        }
+
         const admin_sec_action: ?AdminSecurityAction = if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/rls"))
             .register_policy
         else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/memberships"))
             .grant_membership
         else if (std.mem.eql(u8, req.method, "DELETE") and std.mem.eql(u8, req.path_no_query, "/admin/memberships"))
             .revoke_membership
+        else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/boundaries"))
+            .register_boundary
+        else if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/admin/schema"))
+            .get_schema
+        else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/query"))
+            .json_query
+        else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/mutate"))
+            .json_mutate
         else
             null;
 

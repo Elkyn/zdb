@@ -2505,3 +2505,125 @@ test "Live Multi-Raft 3-node Core cluster (--raft-groups=4) + Gateway per-partit
         try testing.expect(std.mem.find(u8, resp, "p2") != null);
     }
 }
+
+test "Dynamic boundaries persist across restart + /studio + /admin/schema + /admin/mutate + /admin/query" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const data_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/studio_db", .{tmp.sub_path});
+    defer testing.allocator.free(data_dir);
+
+    // 1. Start server, register custom boundary /workspaces/$wsId/tasks/$taskId, write task, query with EXPLAIN, fetch /studio
+    {
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+            "--mode=single-node",
+            "--listen=127.0.0.1:0",
+            "--data-dir",
+            data_dir,
+            "--allow-anonymous-dev",
+        }, null);
+        defer cfg.deinit();
+
+        const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+        defer rt.destroy();
+        var srv = try HttpWsServer.bind(rt);
+        const th = try std.Thread.spawn(.{}, HttpWsServer.serve, .{&srv});
+        defer {
+            srv.requestStop();
+            th.join();
+            srv.deinit();
+        }
+        const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(srv.bound_port) };
+
+        // GET /studio returns embedded HTML
+        {
+            const s = try addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+            defer s.close(testing.io);
+            try sendAll(s, testing.io, "GET /studio HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            const resp = try readAllHttp(testing.allocator, s, testing.io);
+            defer testing.allocator.free(resp);
+            try testing.expect(std.mem.find(u8, resp, "200 OK") != null);
+            try testing.expect(std.mem.find(u8, resp, "ZDB Studio") != null);
+        }
+
+        // POST /admin/boundaries registers dynamic boundary
+        {
+            const resp = try sendGatewayAdminHttp(
+                testing.allocator,
+                testing.io,
+                addr,
+                "POST",
+                "/admin/boundaries",
+                null,
+                "{\"pattern\":\"/workspaces/$wsId/tasks/$taskId\",\"partition_source\":\"wsId\",\"partition_is_literal\":false}",
+            );
+            defer testing.allocator.free(resp);
+            try testing.expect(std.mem.find(u8, resp, "200 OK") != null);
+            try testing.expect(std.mem.find(u8, resp, "/workspaces/$wsId/tasks/$taskId") != null);
+        }
+
+        // POST /admin/mutate writes a document into the new custom collection
+        {
+            const resp = try sendGatewayAdminHttp(
+                testing.allocator,
+                testing.io,
+                addr,
+                "POST",
+                "/admin/mutate",
+                null,
+                "{\"path\":\"/workspaces/ws1/tasks/t1\",\"op\":\"set\",\"payload\":{\"title\":\"Ship ZDB\",\"status\":\"doing\",\"priority\":1}}",
+            );
+            defer testing.allocator.free(resp);
+            try testing.expect(std.mem.find(u8, resp, "200 OK") != null);
+            try testing.expect(std.mem.find(u8, resp, "\"ok\":true") != null);
+        }
+    }
+
+    // 2. Restart on SAME data_dir -> dynamic boundary reloaded automatically, /admin/schema & /admin/query work!
+    {
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+            "--mode=single-node",
+            "--listen=127.0.0.1:0",
+            "--data-dir",
+            data_dir,
+            "--allow-anonymous-dev",
+        }, null);
+        defer cfg.deinit();
+
+        const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+        defer rt.destroy();
+        var srv = try HttpWsServer.bind(rt);
+        const th = try std.Thread.spawn(.{}, HttpWsServer.serve, .{&srv});
+        defer {
+            srv.requestStop();
+            th.join();
+            srv.deinit();
+        }
+        const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(srv.bound_port) };
+
+        // GET /admin/schema shows persisted boundary
+        {
+            const resp = try sendGatewayAdminHttp(testing.allocator, testing.io, addr, "GET", "/admin/schema", null, "");
+            defer testing.allocator.free(resp);
+            try testing.expect(std.mem.find(u8, resp, "200 OK") != null);
+            try testing.expect(std.mem.find(u8, resp, "/workspaces/$wsId/tasks/$taskId") != null);
+        }
+
+        // POST /admin/query returns persisted task t1 + EXPLAIN
+        {
+            const resp = try sendGatewayAdminHttp(
+                testing.allocator,
+                testing.io,
+                addr,
+                "POST",
+                "/admin/query",
+                null,
+                "{\"collection\":\"/workspaces/ws1/tasks\",\"limit\":20}",
+            );
+            defer testing.allocator.free(resp);
+            try testing.expect(std.mem.find(u8, resp, "200 OK") != null);
+            try testing.expect(std.mem.find(u8, resp, "Ship ZDB") != null);
+            try testing.expect(std.mem.find(u8, resp, "\"explain\"") != null);
+        }
+    }
+}

@@ -316,6 +316,25 @@ pub const BoundaryRegistry = struct {
         });
     }
 
+    /// Idempotently registers or updates a boundary rule by `pattern`.
+    pub fn addOrReplaceRule(
+        self: *BoundaryRegistry,
+        pattern: []const u8,
+        partition_source: []const u8,
+        partition_is_literal: bool,
+        bucket_var: ?[]const u8,
+        bucket_count: u32,
+    ) BoundaryError!void {
+        for (self.rules.items, 0..) |r, idx| {
+            if (std.mem.eql(u8, r.pattern, pattern)) {
+                const old = self.rules.orderedRemove(idx);
+                old.deinit(self.allocator);
+                break;
+            }
+        }
+        try self.addRule(pattern, partition_source, partition_is_literal, bucket_var, bucket_count);
+    }
+
     /// Creates a registry pre-populated with standard ZDB record boundary patterns.
     pub fn initDefault(allocator: Allocator, message_buckets: u32) BoundaryError!BoundaryRegistry {
         var reg = BoundaryRegistry.init(allocator);
