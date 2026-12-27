@@ -142,6 +142,17 @@ pub const WsConnection = struct {
     }
 };
 
+pub const AdminHttpResult = struct {
+    status_code: u16,
+    body: []u8,
+};
+
+pub const AdminSecurityAction = enum(u8) {
+    register_policy = 1,
+    grant_membership = 2,
+    revoke_membership = 3,
+};
+
 pub const ServerRuntime = struct {
     allocator: Allocator,
     io: std.Io,
@@ -260,6 +271,7 @@ pub const ServerRuntime = struct {
                 cfg.node_id,
                 raft_listen,
                 cfg.peers,
+                cfg.cluster_secret,
                 self.clock.clock(),
                 &self.partition_engine,
                 &self.rls,
@@ -396,7 +408,13 @@ pub const ServerRuntime = struct {
         return error.PermissionDenied;
     }
 
-    fn isAdminAuth(auth: AuthContext) bool {
+    fn getJsonOptStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    if (v == .string) return v.string;
+    return null;
+}
+
+fn isAdminAuth(auth: AuthContext) bool {
         if (!auth.authenticated) return false;
         if (auth.claims != .object) return false;
         const role = auth.claims.getField("role");
@@ -1091,6 +1109,250 @@ pub const ServerRuntime = struct {
         return wire.encodeFrame(allocator, .admin_index_resp, 0, request_id, out.items);
     }
 
+    /// Handles dynamic Admin RLS / Membership HTTP endpoints (`POST /admin/rls`,
+    /// `POST /admin/memberships`, `DELETE /admin/memberships`).
+    /// Replicates via Raft in multi-node Core mode, or persists atomically via `SecurityCatalog` in standalone mode.
+    pub fn handleAdminSecurity(
+        self: *ServerRuntime,
+        allocator: Allocator,
+        auth_opt: ?AuthContext,
+        action_raw: u8,
+        json_body: []const u8,
+    ) !AdminHttpResult {
+        if (auth_opt) |a| {
+            if (!isAdminAuth(a)) {
+                return .{
+                    .status_code = 403,
+                    .body = try allocator.dupe(u8, "{\"error\":\"permission_denied\",\"message\":\"admin privileges required\"}"),
+                };
+            }
+        } else if (!self.config.allow_anonymous_dev) {
+            return .{
+                .status_code = 403,
+                .body = try allocator.dupe(u8, "{\"error\":\"permission_denied\",\"message\":\"authentication required\"}"),
+            };
+        }
+
+        const action = std.enums.fromInt(AdminSecurityAction, action_raw) orelse {
+            return .{
+                .status_code = 400,
+                .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"unknown admin security action\"}"),
+            };
+        };
+
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_body, .{}) catch {
+            return .{
+                .status_code = 400,
+                .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid JSON body\"}"),
+            };
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            return .{
+                .status_code = 400,
+                .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"JSON body must be an object\"}"),
+            };
+        }
+        const obj = parsed.value.object;
+
+        switch (action) {
+            .register_policy => {
+                const pat = getJsonOptStr(obj, "pattern") orelse {
+                    return .{
+                        .status_code = 400,
+                        .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing pattern\"}"),
+                    };
+                };
+                const raw_pol = security.RawPolicy{
+                    .pattern = pat,
+                    .can_get = getJsonOptStr(obj, "can_get"),
+                    .can_list = getJsonOptStr(obj, "can_list"),
+                    .can_create = getJsonOptStr(obj, "can_create"),
+                    .can_update = getJsonOptStr(obj, "can_update"),
+                    .can_delete = getJsonOptStr(obj, "can_delete"),
+                };
+                // Validate policy expression syntax before touching Raft or LSM
+                var compiled = security.CompiledPolicy.compile(allocator, raw_pol) catch {
+                    return .{
+                        .status_code = 400,
+                        .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid RLS policy expression\"}"),
+                    };
+                };
+                compiled.deinit(allocator);
+
+                if (self.raft_engine) |re| {
+                    const res = re.proposeAndAwaitAdminCommand(.{
+                        .register_policy = .{
+                            .partition_id = "__catalog__",
+                            .policy = raw_pol,
+                        },
+                    }, 5000) catch {
+                        return .{
+                            .status_code = 500,
+                            .body = try allocator.dupe(u8, "{\"error\":\"internal_error\",\"message\":\"raft proposal failed\"}"),
+                        };
+                    };
+                    return switch (res) {
+                        .applied => .{
+                            .status_code = 200,
+                            .body = try std.fmt.allocPrint(allocator, "{{\"ok\":true,\"security_version\":{d}}}", .{self.security_tracker.currentVersion()}),
+                        },
+                        .not_leader => .{
+                            .status_code = 503,
+                            .body = try allocator.dupe(u8, "{\"error\":\"not_leader\"}"),
+                        },
+                        .timeout => .{
+                            .status_code = 504,
+                            .body = try allocator.dupe(u8, "{\"error\":\"raft_timeout\"}"),
+                        },
+                    };
+                }
+
+                self.engine_mutex.lockUncancelable(self.io);
+                defer self.engine_mutex.unlock(self.io);
+                self.rls.registerPolicy(raw_pol) catch {
+                    return .{
+                        .status_code = 400,
+                        .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"failed to register policy\"}"),
+                    };
+                };
+                const ev = try self.membership_store.recordRuleUpdate(pat);
+                _ = try partition.SecurityCatalog.persistPolicy(
+                    allocator,
+                    &self.lsm,
+                    raw_pol,
+                    ev.new_security_version,
+                    self.partition_engine.sync_wal,
+                );
+                return .{
+                    .status_code = 200,
+                    .body = try std.fmt.allocPrint(allocator, "{{\"ok\":true,\"security_version\":{d}}}", .{ev.new_security_version}),
+                };
+            },
+            .grant_membership => {
+                const org_id = getJsonOptStr(obj, "org_id") orelse {
+                    return .{
+                        .status_code = 400,
+                        .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing org_id\"}"),
+                    };
+                };
+                const uid = getJsonOptStr(obj, "uid") orelse {
+                    return .{
+                        .status_code = 400,
+                        .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing uid\"}"),
+                    };
+                };
+                const role = getJsonOptStr(obj, "role") orelse "member";
+
+                if (self.raft_engine) |re| {
+                    const res = re.proposeAndAwaitAdminCommand(.{
+                        .grant_membership = .{
+                            .partition_id = "__catalog__",
+                            .org_id = org_id,
+                            .uid = uid,
+                            .role = role,
+                        },
+                    }, 5000) catch {
+                        return .{
+                            .status_code = 500,
+                            .body = try allocator.dupe(u8, "{\"error\":\"internal_error\",\"message\":\"raft proposal failed\"}"),
+                        };
+                    };
+                    return switch (res) {
+                        .applied => .{
+                            .status_code = 200,
+                            .body = try std.fmt.allocPrint(allocator, "{{\"ok\":true,\"security_version\":{d}}}", .{self.security_tracker.currentVersion()}),
+                        },
+                        .not_leader => .{
+                            .status_code = 503,
+                            .body = try allocator.dupe(u8, "{\"error\":\"not_leader\"}"),
+                        },
+                        .timeout => .{
+                            .status_code = 504,
+                            .body = try allocator.dupe(u8, "{\"error\":\"raft_timeout\"}"),
+                        },
+                    };
+                }
+
+                self.engine_mutex.lockUncancelable(self.io);
+                defer self.engine_mutex.unlock(self.io);
+                const ev = try self.membership_store.grantMembership(org_id, uid, role);
+                _ = try partition.SecurityCatalog.persistGrantMembership(
+                    allocator,
+                    &self.lsm,
+                    org_id,
+                    uid,
+                    role,
+                    ev.new_security_version,
+                    self.partition_engine.sync_wal,
+                );
+                return .{
+                    .status_code = 200,
+                    .body = try std.fmt.allocPrint(allocator, "{{\"ok\":true,\"security_version\":{d}}}", .{ev.new_security_version}),
+                };
+            },
+            .revoke_membership => {
+                const org_id = getJsonOptStr(obj, "org_id") orelse {
+                    return .{
+                        .status_code = 400,
+                        .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing org_id\"}"),
+                    };
+                };
+                const uid = getJsonOptStr(obj, "uid") orelse {
+                    return .{
+                        .status_code = 400,
+                        .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing uid\"}"),
+                    };
+                };
+
+                if (self.raft_engine) |re| {
+                    const res = re.proposeAndAwaitAdminCommand(.{
+                        .revoke_membership = .{
+                            .partition_id = "__catalog__",
+                            .org_id = org_id,
+                            .uid = uid,
+                        },
+                    }, 5000) catch {
+                        return .{
+                            .status_code = 500,
+                            .body = try allocator.dupe(u8, "{\"error\":\"internal_error\",\"message\":\"raft proposal failed\"}"),
+                        };
+                    };
+                    return switch (res) {
+                        .applied => .{
+                            .status_code = 200,
+                            .body = try std.fmt.allocPrint(allocator, "{{\"ok\":true,\"security_version\":{d}}}", .{self.security_tracker.currentVersion()}),
+                        },
+                        .not_leader => .{
+                            .status_code = 503,
+                            .body = try allocator.dupe(u8, "{\"error\":\"not_leader\"}"),
+                        },
+                        .timeout => .{
+                            .status_code = 504,
+                            .body = try allocator.dupe(u8, "{\"error\":\"raft_timeout\"}"),
+                        },
+                    };
+                }
+
+                self.engine_mutex.lockUncancelable(self.io);
+                defer self.engine_mutex.unlock(self.io);
+                const ev = try self.membership_store.revokeMembership(org_id, uid);
+                _ = try partition.SecurityCatalog.persistRevokeMembership(
+                    allocator,
+                    &self.lsm,
+                    org_id,
+                    uid,
+                    ev.new_security_version,
+                    self.partition_engine.sync_wal,
+                );
+                return .{
+                    .status_code = 200,
+                    .body = try std.fmt.allocPrint(allocator, "{{\"ok\":true,\"security_version\":{d}}}", .{ev.new_security_version}),
+                };
+            },
+        }
+    }
+
     pub fn broadcastPendingDeltas(self: *ServerRuntime) void {
         const PendingMsg = struct {
             conn: *WsConnection,
@@ -1428,6 +1690,35 @@ pub const HttpWsServer = struct {
             return;
         }
 
+        const admin_sec_action: ?AdminSecurityAction = if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/rls"))
+            .register_policy
+        else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/memberships"))
+            .grant_membership
+        else if (std.mem.eql(u8, req.method, "DELETE") and std.mem.eql(u8, req.path_no_query, "/admin/memberships"))
+            .revoke_membership
+        else
+            null;
+
+        if (admin_sec_action) |act| {
+            var http_auth: ?AuthContext = null;
+            defer if (http_auth) |a| a.deinit(allocator);
+            if (req.bearer_token) |tok| {
+                const sec_ver = self.runtime.security_tracker.currentVersion();
+                http_auth = self.runtime.jwt_validator.validate(tok, self.runtime.clock.clock(), sec_ver) catch {
+                    writeHttpResponse(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}") catch {};
+                    return;
+                };
+            }
+
+            const res = self.runtime.handleAdminSecurity(allocator, http_auth, @intFromEnum(act), body) catch {
+                writeHttpResponse(stream, self.io, 500, "application/json", "{\"error\":\"internal_error\"}") catch {};
+                return;
+            };
+            defer allocator.free(res.body);
+            writeHttpResponse(stream, self.io, res.status_code, "application/json", res.body) catch {};
+            return;
+        }
+
         writeHttpResponse(stream, self.io, 404, "text/plain", "Not Found") catch {};
     }
 
@@ -1578,9 +1869,12 @@ fn writeHttpResponse(
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         else => "Error",
     };
     var hdr_buf: [512]u8 = undefined;

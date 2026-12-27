@@ -3,6 +3,9 @@ const Allocator = std.mem.Allocator;
 const zdb_core = @import("core");
 const http_ws = @import("http_ws.zig");
 const archive = @import("archive/mod.zig");
+const cluster_crypto = @import("cluster_crypto.zig");
+
+const SecureChannel = cluster_crypto.SecureChannel;
 
 const model = zdb_core.model;
 const codec = zdb_core.codec;
@@ -29,6 +32,8 @@ pub const CoreRpcOp = enum(u8) {
     ping_resp = 5,
     admin_backup_req = 6,
     admin_backup_resp = 7,
+    admin_security_req = 8,
+    admin_security_resp = 9,
 };
 
 pub const RpcHeader = struct {
@@ -104,9 +109,11 @@ pub fn decodeAuthContext(allocator: Allocator, bytes: []const u8) !?AuthContext 
 }
 
 fn sendRpcPacket(
+    allocator: Allocator,
     stream: std.Io.net.Stream,
     io: std.Io,
     write_mutex: *std.Io.Mutex,
+    channel: *SecureChannel,
     op: CoreRpcOp,
     rpc_id: u64,
     auth_bytes: []const u8,
@@ -121,6 +128,17 @@ fn sendRpcPacket(
 
     write_mutex.lockUncancelable(io);
     defer write_mutex.unlock(io);
+
+    if (channel.enabled) {
+        const total = rpc_header_size + auth_bytes.len + payload.len;
+        const plain = try allocator.alloc(u8, total);
+        defer allocator.free(plain);
+        @memcpy(plain[0..rpc_header_size], &hdr);
+        if (auth_bytes.len > 0) @memcpy(plain[rpc_header_size .. rpc_header_size + auth_bytes.len], auth_bytes);
+        if (payload.len > 0) @memcpy(plain[rpc_header_size + auth_bytes.len ..], payload);
+        try channel.sendRecord(allocator, stream, io, plain);
+        return;
+    }
 
     var wbuf: [4096]u8 = undefined;
     var w = stream.writer(io, &wbuf);
@@ -174,7 +192,26 @@ fn recvRpcPacket(
     stream: std.Io.net.Stream,
     io: std.Io,
     stop: *const std.atomic.Value(bool),
+    channel: *SecureChannel,
 ) !RecvPacket {
+    if (channel.enabled) {
+        const plain = try channel.recvRecord(allocator, stream, io, stop, max_rpc_packet_bytes + rpc_header_size);
+        defer allocator.free(plain);
+        if (plain.len < rpc_header_size) return error.UnexpectedEof;
+        const hdr = try RpcHeader.decode(plain[0..rpc_header_size]);
+        const total = @as(usize, hdr.auth_len) + @as(usize, hdr.payload_len);
+        if (total > max_rpc_packet_bytes or rpc_header_size + total != plain.len) return error.FrameTooLarge;
+
+        const auth_bytes = try allocator.dupe(u8, plain[rpc_header_size .. rpc_header_size + hdr.auth_len]);
+        errdefer allocator.free(auth_bytes);
+        const payload = try allocator.dupe(u8, plain[rpc_header_size + hdr.auth_len ..]);
+        return .{
+            .hdr = hdr,
+            .auth_bytes = auth_bytes,
+            .payload = payload,
+        };
+    }
+
     var hdr_buf: [rpc_header_size]u8 = undefined;
     try readExactPoll(stream, io, stop, &hdr_buf);
     const hdr = try RpcHeader.decode(&hdr_buf);
@@ -230,6 +267,7 @@ const WorkerSlot = struct {
 const CorePeerConn = struct {
     stream: std.Io.net.Stream,
     io: std.Io,
+    channel: SecureChannel = SecureChannel.plaintext(),
     write_mutex: std.Io.Mutex = .init,
     sub_mutex: std.Io.Mutex = .init,
     sub_ids: std.ArrayList(u64) = .empty,
@@ -380,11 +418,21 @@ pub const CoreRpcServer = struct {
         defer slot.done.store(true, .release);
         const allocator = self.runtime.allocator;
 
+        const channel = SecureChannel.handshakeResponder(
+            stream,
+            self.io,
+            &self.stop_requested,
+            self.runtime.config.cluster_secret,
+        ) catch {
+            stream.close(self.io);
+            return;
+        };
+
         const peer = allocator.create(CorePeerConn) catch {
             stream.close(self.io);
             return;
         };
-        peer.* = .{ .stream = stream, .io = self.io };
+        peer.* = .{ .stream = stream, .io = self.io, .channel = channel };
 
         self.peers_mutex.lockUncancelable(self.io);
         self.peers.append(allocator, peer) catch {
@@ -420,7 +468,7 @@ pub const CoreRpcServer = struct {
         }
 
         while (!self.stop_requested.load(.acquire)) {
-            const pkt = recvRpcPacket(allocator, stream, self.io, &self.stop_requested) catch break;
+            const pkt = recvRpcPacket(allocator, stream, self.io, &self.stop_requested, &peer.channel) catch break;
             defer pkt.deinit(allocator);
 
             switch (pkt.hdr.op) {
@@ -432,14 +480,30 @@ pub const CoreRpcServer = struct {
                     var resp_buf: [16]u8 = undefined;
                     std.mem.writeInt(u64, resp_buf[0..8], lstats.database_epoch, .little);
                     std.mem.writeInt(u64, resp_buf[8..16], lstats.current_seq, .little);
-                    sendRpcPacket(stream, self.io, &peer.write_mutex, .ping_resp, pkt.hdr.rpc_id, &.{}, &resp_buf) catch break;
+                    sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .ping_resp, pkt.hdr.rpc_id, &.{}, &resp_buf) catch break;
                 },
                 .admin_backup_req => {
                     var pos: usize = 0;
                     const backup_name = wire.readBytesSlice(pkt.payload, &pos) catch "manual";
                     const resp = self.handleBackupRpc(allocator, backup_name);
                     defer allocator.free(resp);
-                    sendRpcPacket(stream, self.io, &peer.write_mutex, .admin_backup_resp, pkt.hdr.rpc_id, &.{}, resp) catch break;
+                    sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .admin_backup_resp, pkt.hdr.rpc_id, &.{}, resp) catch break;
+                },
+                .admin_security_req => {
+                    const auth = decodeAuthContext(allocator, pkt.auth_bytes) catch null;
+                    defer if (auth) |a| a.deinit(allocator);
+
+                    if (pkt.payload.len < 1) break;
+                    const action = pkt.payload[0];
+                    const json_body = pkt.payload[1..];
+                    const res = self.runtime.handleAdminSecurity(allocator, auth, action, json_body) catch break;
+                    defer allocator.free(res.body);
+
+                    var resp_buf: std.ArrayList(u8) = .empty;
+                    defer resp_buf.deinit(allocator);
+                    wire.writeU16Le(&resp_buf, allocator, res.status_code) catch break;
+                    resp_buf.appendSlice(allocator, res.body) catch break;
+                    sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .admin_security_resp, pkt.hdr.rpc_id, &.{}, resp_buf.items) catch break;
                 },
                 .wire_req => {
                     const auth = decodeAuthContext(allocator, pkt.auth_bytes) catch null;
@@ -447,7 +511,7 @@ pub const CoreRpcServer = struct {
 
                     const resp_frame = self.dispatchCoreWireFrame(allocator, peer, pkt.payload, auth) catch break;
                     defer allocator.free(resp_frame);
-                    sendRpcPacket(stream, self.io, &peer.write_mutex, .wire_resp, pkt.hdr.rpc_id, &.{}, resp_frame) catch break;
+                    sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .wire_resp, pkt.hdr.rpc_id, &.{}, resp_frame) catch break;
 
                     // If mutation/tx succeeded, push deltas both to direct WS clients and Gateway peers
                     if (pkt.payload.len >= wire.header_size) {
@@ -703,9 +767,11 @@ pub const CoreRpcServer = struct {
         for (to_push.items) |item| {
             if (item.peer.closed.load(.acquire)) continue;
             sendRpcPacket(
+                allocator,
                 item.peer.stream,
                 self.io,
                 &item.peer.write_mutex,
+                &item.peer.channel,
                 .push_delta,
                 item.sub_id,
                 &.{},
@@ -819,6 +885,7 @@ pub const CoreRpcClient = struct {
     io: std.Io,
     endpoint: []u8,
     stream: std.Io.net.Stream,
+    channel: SecureChannel = SecureChannel.plaintext(),
     write_mutex: std.Io.Mutex = .init,
     pending_mutex: std.Io.Mutex = .init,
     pending: std.AutoHashMapUnmanaged(u64, *PendingCall) = .empty,
@@ -836,7 +903,7 @@ pub const CoreRpcClient = struct {
         endpoint: []const u8,
         delta_cb: ?DeltaCallback,
     ) !*CoreRpcClient {
-        return connectWithCallbacks(allocator, io, endpoint, delta_cb, null);
+        return connectSecure(allocator, io, endpoint, "", delta_cb, null);
     }
 
     pub fn connectWithCallbacks(
@@ -846,9 +913,22 @@ pub const CoreRpcClient = struct {
         delta_cb: ?DeltaCallback,
         disconnect_cb: ?DisconnectCallback,
     ) !*CoreRpcClient {
+        return connectSecure(allocator, io, endpoint, "", delta_cb, disconnect_cb);
+    }
+
+    pub fn connectSecure(
+        allocator: Allocator,
+        io: std.Io,
+        endpoint: []const u8,
+        cluster_secret: []const u8,
+        delta_cb: ?DeltaCallback,
+        disconnect_cb: ?DisconnectCallback,
+    ) !*CoreRpcClient {
         const addr = try archive.local_object_store.resolveConnectAddress(io, endpoint);
         const stream = try addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
         errdefer stream.close(io);
+
+        const channel = try SecureChannel.handshakeInitiator(stream, io, cluster_secret);
 
         const ep_dup = try allocator.dupe(u8, endpoint);
         errdefer allocator.free(ep_dup);
@@ -860,6 +940,7 @@ pub const CoreRpcClient = struct {
             .io = io,
             .endpoint = ep_dup,
             .stream = stream,
+            .channel = channel,
             .delta_cb = delta_cb,
             .disconnect_cb = disconnect_cb,
         };
@@ -938,6 +1019,29 @@ pub const CoreRpcClient = struct {
         };
     }
 
+    pub fn callAdminSecurity(
+        self: *CoreRpcClient,
+        allocator: Allocator,
+        auth: ?AuthContext,
+        action: u8,
+        json_body: []const u8,
+    ) !http_ws.AdminHttpResult {
+        const auth_bytes = try encodeAuthContextAlloc(self.allocator, auth);
+        defer self.allocator.free(auth_bytes);
+
+        const req_buf = try self.allocator.alloc(u8, 1 + json_body.len);
+        defer self.allocator.free(req_buf);
+        req_buf[0] = action;
+        if (json_body.len > 0) @memcpy(req_buf[1..], json_body);
+
+        const raw = try self.doRpc(.admin_security_req, auth_bytes, req_buf);
+        defer self.allocator.free(raw);
+        if (raw.len < 2) return error.InvalidResponse;
+        const status_code = std.mem.readInt(u16, raw[0..2], .little);
+        const body = try allocator.dupe(u8, raw[2..]);
+        return .{ .status_code = status_code, .body = body };
+    }
+
     pub fn triggerBackup(self: *CoreRpcClient, backup_name: []const u8) !struct { ok: bool, epoch: u64, sst_count: u32 } {
         var req: std.ArrayList(u8) = .empty;
         defer req.deinit(self.allocator);
@@ -969,7 +1073,7 @@ pub const CoreRpcClient = struct {
         try self.pending.put(self.allocator, rpc_id, &call);
         self.pending_mutex.unlock(self.io);
 
-        sendRpcPacket(self.stream, self.io, &self.write_mutex, op, rpc_id, auth_bytes, payload) catch |err| {
+        sendRpcPacket(self.allocator, self.stream, self.io, &self.write_mutex, &self.channel, op, rpc_id, auth_bytes, payload) catch |err| {
             self.pending_mutex.lockUncancelable(self.io);
             _ = self.pending.remove(rpc_id);
             self.pending_mutex.unlock(self.io);
@@ -984,7 +1088,7 @@ pub const CoreRpcClient = struct {
 
     fn readerLoop(self: *CoreRpcClient) void {
         while (!self.stop_requested.load(.acquire)) {
-            const pkt = recvRpcPacket(self.allocator, self.stream, self.io, &self.stop_requested) catch break;
+            const pkt = recvRpcPacket(self.allocator, self.stream, self.io, &self.stop_requested, &self.channel) catch break;
 
             if (pkt.hdr.op == .push_delta) {
                 if (self.delta_cb) |cb| {

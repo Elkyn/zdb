@@ -198,10 +198,11 @@ pub const GatewayServer = struct {
             &.{cfg.core_rpc_listen};
 
         for (endpoints) |ep| {
-            const client = CoreRpcClient.connectWithCallbacks(
+            const client = CoreRpcClient.connectSecure(
                 allocator,
                 io,
                 ep,
+                cfg.cluster_secret,
                 .{ .ptr = self, .onDelta = onCorePushDelta },
                 .{ .ptr = self, .onDisconnect = onCoreDisconnect },
             ) catch continue;
@@ -276,10 +277,11 @@ pub const GatewayServer = struct {
                         if (now_ns < retry_after) continue;
                     }
                 }
-                const client = CoreRpcClient.connectWithCallbacks(
+                const client = CoreRpcClient.connectSecure(
                     self.allocator,
                     self.io,
                     ep,
+                    self.config.cluster_secret,
                     .{ .ptr = self, .onDelta = onCorePushDelta },
                     .{ .ptr = self, .onDisconnect = onCoreDisconnect },
                 ) catch {
@@ -819,6 +821,37 @@ pub const GatewayServer = struct {
             return;
         }
 
+        const admin_sec_action: ?http_ws.AdminSecurityAction = if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/rls"))
+            .register_policy
+        else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/memberships"))
+            .grant_membership
+        else if (std.mem.eql(u8, req.method, "DELETE") and std.mem.eql(u8, req.path_no_query, "/admin/memberships"))
+            .revoke_membership
+        else
+            null;
+
+        if (admin_sec_action) |act| {
+            var http_auth: ?AuthContext = null;
+            defer if (http_auth) |a| a.deinit(allocator);
+            if (req.bearer_token) |tok| {
+                http_auth = self.jwt_validator.validate(tok, self.clock.clock(), 1) catch {
+                    writeHttpResp(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}") catch {};
+                    return;
+                };
+            }
+            if (!core_rpc.isAdminAuth(http_auth, self.config.allow_anonymous_dev)) {
+                writeHttpResp(stream, self.io, 403, "application/json", "{\"error\":\"permission_denied\",\"message\":\"admin privileges required\"}") catch {};
+                return;
+            }
+            const res = self.handleGatewayAdminSecurity(allocator, http_auth, @intFromEnum(act), body) catch {
+                writeHttpResp(stream, self.io, 503, "application/json", "{\"error\":\"core_rpc_failed\"}") catch {};
+                return;
+            };
+            defer allocator.free(res.body);
+            writeHttpResp(stream, self.io, res.status_code, "application/json", res.body) catch {};
+            return;
+        }
+
         writeHttpResp(stream, self.io, 404, "text/plain", "Not Found") catch {};
     }
 
@@ -1149,6 +1182,69 @@ pub const GatewayServer = struct {
         return resp_frame;
     }
 
+    fn handleGatewayAdminSecurity(
+        self: *GatewayServer,
+        allocator: Allocator,
+        auth: ?AuthContext,
+        action: u8,
+        json_body: []const u8,
+    ) !http_ws.AdminHttpResult {
+        const ep_count = @max(self.configuredEndpoints().len, 1);
+        const max_rounds: usize = if (ep_count > 1) 40 else 2;
+
+        var last_not_leader: ?http_ws.AdminHttpResult = null;
+        defer if (last_not_leader) |nl| allocator.free(nl.body);
+
+        var tried_not_leader: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (tried_not_leader.items) |ep| allocator.free(ep);
+            tried_not_leader.deinit(allocator);
+        }
+
+        var round: usize = 0;
+        while (round < max_rounds) : (round += 1) {
+            for (tried_not_leader.items) |ep| allocator.free(ep);
+            tried_not_leader.clearRetainingCapacity();
+
+            var saw_not_leader = false;
+            var attempts: usize = 0;
+            while (attempts < ep_count + 1) : (attempts += 1) {
+                const client = self.acquireClientFiltered(true, tried_not_leader.items) catch break;
+                if (client.callAdminSecurity(allocator, auth, action, json_body)) |res| {
+                    if (res.status_code == 503 and std.mem.find(u8, res.body, "not_leader") != null) {
+                        self.clearPreferredLeaderIf(client.endpoint);
+                        if (allocator.dupe(u8, client.endpoint)) |ep_dup| {
+                            tried_not_leader.append(allocator, ep_dup) catch allocator.free(ep_dup);
+                        } else |_| {}
+                        client.release();
+                        if (last_not_leader) |old| allocator.free(old.body);
+                        last_not_leader = res;
+                        saw_not_leader = true;
+                        continue;
+                    }
+                    self.setPreferredLeader(client.endpoint);
+                    client.release();
+                    return res;
+                } else |_| {
+                    self.evictClient(client);
+                    client.release();
+                }
+            }
+            if (ep_count == 1) break;
+            if (saw_not_leader or round < 2) {
+                _ = std.posix.poll(&.{}, 25) catch {};
+            } else {
+                break;
+            }
+        }
+
+        if (last_not_leader) |nl| {
+            last_not_leader = null;
+            return nl;
+        }
+        return error.CoreRpcFailed;
+    }
+
     fn handleAuthReq(
         self: *GatewayServer,
         allocator: Allocator,
@@ -1225,10 +1321,12 @@ fn writeHttpResp(stream: std.Io.net.Stream, io: std.Io, status: u16, content_typ
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         else => "Error",
     };
     var hdr_buf: [512]u8 = undefined;

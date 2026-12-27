@@ -2,6 +2,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const zdb_core = @import("core");
 const archive = @import("archive/mod.zig");
+const cluster_crypto = @import("cluster_crypto.zig");
+
+const SecureChannel = cluster_crypto.SecureChannel;
 
 const model = zdb_core.model;
 const io_mod = zdb_core.io;
@@ -96,14 +99,21 @@ const ConnSlot = struct {
     done: std.atomic.Value(bool) = .init(false),
 };
 
+const OutPeerConn = struct {
+    stream: std.Io.net.Stream,
+    channel: SecureChannel,
+};
+
 /// Real multi-machine TCP `NetworkIO` transport for `zdb-server --mode=core`.
 /// Binds one TCP listener on `--raft-listen` and connects lazily to peer `host:port` endpoints.
+/// When `--cluster-secret` is set, enforces `ZDB-ENC1` (X25519 + HMAC-SHA256 + ChaCha20-Poly1305 AEAD).
 /// Wire frame: `[from_node: u32 LE][payload_len: u32 LE][payload]`.
 pub const PeerTcpRaftNetwork = struct {
     allocator: Allocator,
     io: std.Io,
     clock: io_mod.Clock,
     self_id: NodeId,
+    cluster_secret: []u8,
     server: std.Io.net.Server,
     bound_port: u16,
     stop_requested: std.atomic.Value(bool) = .init(false),
@@ -114,7 +124,7 @@ pub const PeerTcpRaftNetwork = struct {
     inbound: std.ArrayList(NetMessage) = .empty,
 
     out_mutex: std.Io.Mutex = .init,
-    out_streams: std.AutoHashMapUnmanaged(NodeId, std.Io.net.Stream) = .empty,
+    out_streams: std.AutoHashMapUnmanaged(NodeId, OutPeerConn) = .empty,
     peer_retry_after_ns: std.AutoHashMapUnmanaged(NodeId, i64) = .empty,
 
     accept_thread: ?std.Thread = null,
@@ -128,10 +138,14 @@ pub const PeerTcpRaftNetwork = struct {
         self_id: NodeId,
         raft_listen: []const u8,
         peers: []const PeerSpec,
+        cluster_secret: []const u8,
     ) !*PeerTcpRaftNetwork {
         const addr = try archive.local_object_store.parseListenAddress(raft_listen);
         var srv = try addr.listen(io, .{ .reuse_address = true, .kernel_backlog = 64 });
         errdefer srv.deinit(io);
+
+        const secret_dup = try allocator.dupe(u8, cluster_secret);
+        errdefer allocator.free(secret_dup);
 
         const self = try allocator.create(PeerTcpRaftNetwork);
         errdefer allocator.destroy(self);
@@ -141,6 +155,7 @@ pub const PeerTcpRaftNetwork = struct {
             .io = io,
             .clock = clock,
             .self_id = self_id,
+            .cluster_secret = secret_dup,
             .server = srv,
             .bound_port = srv.socket.address.getPort(),
         };
@@ -165,9 +180,9 @@ pub const PeerTcpRaftNetwork = struct {
 
         self.out_mutex.lockUncancelable(self.io);
         var sit = self.out_streams.valueIterator();
-        while (sit.next()) |s| {
-            s.shutdown(self.io, .both) catch {};
-            s.close(self.io);
+        while (sit.next()) |oc| {
+            oc.stream.shutdown(self.io, .both) catch {};
+            oc.stream.close(self.io);
         }
         self.out_streams.deinit(self.allocator);
         self.peer_retry_after_ns.deinit(self.allocator);
@@ -193,6 +208,7 @@ pub const PeerTcpRaftNetwork = struct {
         while (pit.next()) |ep| self.allocator.free(ep.*);
         self.peer_endpoints.deinit(self.allocator);
 
+        self.allocator.free(self.cluster_secret);
         self.server.deinit(self.io);
         self.allocator.destroy(self);
     }
@@ -259,28 +275,51 @@ pub const PeerTcpRaftNetwork = struct {
         defer slot.done.store(true, .release);
         defer stream.close(self.io);
 
+        var ch = SecureChannel.handshakeResponder(stream, self.io, &self.stop_requested, self.cluster_secret) catch return;
+
         while (!self.stop_requested.load(.acquire)) {
-            var hdr: [8]u8 = undefined;
-            readExactPoll(stream, self.io, &self.stop_requested, &hdr) catch break;
-            const from_id = std.mem.readInt(u32, hdr[0..4], .little);
-            const len = std.mem.readInt(u32, hdr[4..8], .little);
-            if (len > max_tcp_raft_frame) break;
-            const payload = self.allocator.alloc(u8, len) catch break;
-            readExactPoll(stream, self.io, &self.stop_requested, payload) catch {
-                self.allocator.free(payload);
-                break;
-            };
-            self.queue_mutex.lockUncancelable(self.io);
-            self.inbound.append(self.allocator, .{
-                .from = from_id,
-                .to = self.self_id,
-                .payload = payload,
-            }) catch {
-                self.allocator.free(payload);
+            if (ch.enabled) {
+                const plain = ch.recvRecord(self.allocator, stream, self.io, &self.stop_requested, max_tcp_raft_frame + 8) catch break;
+                defer self.allocator.free(plain);
+                if (plain.len < 8) break;
+                const from_id = std.mem.readInt(u32, plain[0..4], .little);
+                const len = std.mem.readInt(u32, plain[4..8], .little);
+                if (len > max_tcp_raft_frame or 8 + len != plain.len) break;
+                const payload = self.allocator.dupe(u8, plain[8 .. 8 + len]) catch break;
+                self.queue_mutex.lockUncancelable(self.io);
+                self.inbound.append(self.allocator, .{
+                    .from = from_id,
+                    .to = self.self_id,
+                    .payload = payload,
+                }) catch {
+                    self.allocator.free(payload);
+                    self.queue_mutex.unlock(self.io);
+                    break;
+                };
                 self.queue_mutex.unlock(self.io);
-                break;
-            };
-            self.queue_mutex.unlock(self.io);
+            } else {
+                var hdr: [8]u8 = undefined;
+                readExactPoll(stream, self.io, &self.stop_requested, &hdr) catch break;
+                const from_id = std.mem.readInt(u32, hdr[0..4], .little);
+                const len = std.mem.readInt(u32, hdr[4..8], .little);
+                if (len > max_tcp_raft_frame) break;
+                const payload = self.allocator.alloc(u8, len) catch break;
+                readExactPoll(stream, self.io, &self.stop_requested, payload) catch {
+                    self.allocator.free(payload);
+                    break;
+                };
+                self.queue_mutex.lockUncancelable(self.io);
+                self.inbound.append(self.allocator, .{
+                    .from = from_id,
+                    .to = self.self_id,
+                    .payload = payload,
+                }) catch {
+                    self.allocator.free(payload);
+                    self.queue_mutex.unlock(self.io);
+                    break;
+                };
+                self.queue_mutex.unlock(self.io);
+            }
         }
     }
 
@@ -302,7 +341,7 @@ pub const PeerTcpRaftNetwork = struct {
         // Best-effort Raft RPC delivery: a dead/unreachable peer must never abort
         // broadcasts (`RequestVote`/`AppendEntries`) to surviving peers.
         for (0..2) |_| {
-            const stream = self.out_streams.get(to) orelse blk: {
+            const conn_ptr = self.out_streams.getPtr(to) orelse blk: {
                 if (self.peer_retry_after_ns.get(to)) |retry_after| {
                     if (now_ns < retry_after) return;
                 }
@@ -314,22 +353,37 @@ pub const PeerTcpRaftNetwork = struct {
                     self.peer_retry_after_ns.put(self.allocator, to, now_ns + backoff_ns) catch {};
                     return;
                 };
+                const ch = SecureChannel.handshakeInitiator(s, self.io, self.cluster_secret) catch {
+                    s.close(self.io);
+                    self.peer_retry_after_ns.put(self.allocator, to, now_ns + backoff_ns) catch {};
+                    return;
+                };
                 _ = self.peer_retry_after_ns.remove(to);
-                self.out_streams.put(self.allocator, to, s) catch {
+                self.out_streams.put(self.allocator, to, .{ .stream = s, .channel = ch }) catch {
                     s.close(self.io);
                     return error.OutOfMemory;
                 };
-                break :blk s;
+                break :blk self.out_streams.getPtr(to).?;
             };
 
-            var wbuf: [4096]u8 = undefined;
-            var w = stream.writer(self.io, &wbuf);
-            if (writeFrame(&w.interface, &hdr, payload)) {
-                return;
-            } else |_| {
-                if (self.out_streams.fetchRemove(to)) |kv| {
-                    kv.value.close(self.io);
+            const send_ok = blk_send: {
+                if (conn_ptr.channel.enabled) {
+                    const plain = self.allocator.alloc(u8, 8 + payload.len) catch return error.OutOfMemory;
+                    defer self.allocator.free(plain);
+                    @memcpy(plain[0..8], &hdr);
+                    if (payload.len > 0) @memcpy(plain[8..], payload);
+                    conn_ptr.channel.sendRecord(self.allocator, conn_ptr.stream, self.io, plain) catch break :blk_send false;
+                    break :blk_send true;
+                } else {
+                    var wbuf: [4096]u8 = undefined;
+                    var w = conn_ptr.stream.writer(self.io, &wbuf);
+                    writeFrame(&w.interface, &hdr, payload) catch break :blk_send false;
+                    break :blk_send true;
                 }
+            };
+            if (send_ok) return;
+            if (self.out_streams.fetchRemove(to)) |kv| {
+                kv.value.stream.close(self.io);
             }
         }
         self.peer_retry_after_ns.put(self.allocator, to, now_ns + backoff_ns) catch {};
@@ -442,6 +496,7 @@ pub const CoreRaftEngine = struct {
         node_id_str: []const u8,
         raft_listen: []const u8,
         raw_peers: []const []const u8,
+        cluster_secret: []const u8,
         clock: io_mod.Clock,
         pe: *partition.PartitionEngine,
         rls: *security.RlsEngine,
@@ -473,7 +528,7 @@ pub const CoreRaftEngine = struct {
         const all_ids = try id_list.toOwnedSlice(allocator);
         errdefer allocator.free(all_ids);
 
-        const net = try PeerTcpRaftNetwork.init(allocator, io, clock, self_id, raft_listen, peer_specs);
+        const net = try PeerTcpRaftNetwork.init(allocator, io, clock, self_id, raft_listen, peer_specs, cluster_secret);
         errdefer net.destroy();
 
         const self = try allocator.create(CoreRaftEngine);

@@ -35,6 +35,7 @@ pub const ServerConfig = struct {
     jwt_issuer: []u8,
     jwt_audience: []u8,
     jwt_hs256_secret: []u8,
+    cluster_secret: []u8,
     node_id: []u8,
     peers: [][]u8,
     core_endpoints: [][]u8,
@@ -65,6 +66,8 @@ pub const ServerConfig = struct {
         errdefer allocator.free(jwt_audience);
         const jwt_hs256_secret = try allocator.dupe(u8, "");
         errdefer allocator.free(jwt_hs256_secret);
+        const cluster_secret = try allocator.dupe(u8, "");
+        errdefer allocator.free(cluster_secret);
         const node_id = try allocator.dupe(u8, "node-1");
         errdefer allocator.free(node_id);
 
@@ -80,6 +83,7 @@ pub const ServerConfig = struct {
             .jwt_issuer = jwt_issuer,
             .jwt_audience = jwt_audience,
             .jwt_hs256_secret = jwt_hs256_secret,
+            .cluster_secret = cluster_secret,
             .node_id = node_id,
             .peers = try allocator.alloc([]u8, 0),
             .core_endpoints = try allocator.alloc([]u8, 0),
@@ -97,6 +101,7 @@ pub const ServerConfig = struct {
         self.allocator.free(self.jwt_issuer);
         self.allocator.free(self.jwt_audience);
         self.allocator.free(self.jwt_hs256_secret);
+        self.allocator.free(self.cluster_secret);
         self.allocator.free(self.node_id);
         freeStringList(self.allocator, self.peers);
         freeStringList(self.allocator, self.core_endpoints);
@@ -186,6 +191,9 @@ pub const ServerConfig = struct {
         if (env.get("ZDB_JWT_HS256_SECRET")) |v| {
             try replaceString(cfg.allocator, &cfg.jwt_hs256_secret, v);
         }
+        if (env.get("ZDB_CLUSTER_SECRET")) |v| {
+            try replaceString(cfg.allocator, &cfg.cluster_secret, v);
+        }
         if (env.get("ZDB_ALLOW_ANONYMOUS_DEV")) |v| {
             cfg.allow_anonymous_dev = std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true");
         }
@@ -252,6 +260,8 @@ pub const ServerConfig = struct {
                 try replaceString(cfg.allocator, &cfg.jwt_audience, val);
             } else if (std.mem.eql(u8, key, "jwt-hs256-secret")) {
                 try replaceString(cfg.allocator, &cfg.jwt_hs256_secret, val);
+            } else if (std.mem.eql(u8, key, "cluster-secret")) {
+                try replaceString(cfg.allocator, &cfg.cluster_secret, val);
             } else if (std.mem.eql(u8, key, "node-id")) {
                 try replaceString(cfg.allocator, &cfg.node_id, val);
             } else if (std.mem.eql(u8, key, "peers")) {

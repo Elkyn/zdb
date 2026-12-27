@@ -1,0 +1,414 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const X25519 = std.crypto.dh.X25519;
+const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
+
+const handshake_magic = "ZENC".*;
+const handshake_msg_len: usize = 4 + 32 + 16 + 32; // magic + X25519 pub + nonce + HMAC-SHA256
+const tag_len: usize = ChaCha20Poly1305.tag_length; // 16
+
+pub const ClusterCryptoError = error{
+    InvalidMagic,
+    ClusterAuthFailed,
+    KeyExchangeFailed,
+    FrameTooLarge,
+    NonceOverflow,
+    DecryptionFailed,
+    ConnectionClosed,
+    UnexpectedEof,
+    InputOutput,
+    OutOfMemory,
+};
+
+/// Forward-secret, mutually-authenticated AEAD channel (`ZDB-ENC1`) for inter-node
+/// Raft (Core↔Core) and internal RPC (Gateway↔Core) traffic when `--cluster-secret` is set.
+///
+/// Handshake (1 RTT):
+///   1. Initiator -> Responder: `"ZENC" || E_i(32) || N_i(16) || HMAC(psk, "ZDB-ENC1-INIT" || E_i || N_i)`
+///   2. Responder verifies HMAC (constant-time), replies:
+///      `"ZENC" || E_r(32) || N_r(16) || HMAC(psk, "ZDB-ENC1-RESP" || E_i || N_i || E_r || N_r)`
+///   3. Both derive `shared = X25519(e_local, E_remote)` and directional ChaCha20-Poly1305 keys via HKDF-SHA256.
+///   4. Every frame is encrypted with a strictly monotonic 64-bit nonce counter and length AAD.
+pub const SecureChannel = struct {
+    enabled: bool = false,
+    tx_key: [32]u8 = @splat(0),
+    rx_key: [32]u8 = @splat(0),
+    tx_nonce: u64 = 0,
+    rx_nonce: u64 = 0,
+
+    pub fn plaintext() SecureChannel {
+        return .{ .enabled = false };
+    }
+
+    pub fn handshakeInitiator(
+        stream: std.Io.net.Stream,
+        io: std.Io,
+        secret: []const u8,
+    ) anyerror!SecureChannel {
+        if (secret.len == 0) return plaintext();
+
+        const kp = X25519.KeyPair.generate(io);
+        var nonce_i: [16]u8 = undefined;
+        io.random(&nonce_i);
+
+        var mac_i: [32]u8 = undefined;
+        {
+            var h = HmacSha256.init(secret);
+            h.update("ZDB-ENC1-INIT");
+            h.update(&kp.public_key);
+            h.update(&nonce_i);
+            h.final(&mac_i);
+        }
+
+        var hello_i: [handshake_msg_len]u8 = undefined;
+        @memcpy(hello_i[0..4], &handshake_magic);
+        @memcpy(hello_i[4..36], &kp.public_key);
+        @memcpy(hello_i[36..52], &nonce_i);
+        @memcpy(hello_i[52..84], &mac_i);
+
+        try writeAllStream(stream, io, &hello_i);
+
+        var hello_r: [handshake_msg_len]u8 = undefined;
+        var never_stop = std.atomic.Value(bool).init(false);
+        try readExactPollTimeout(stream, io, &never_stop, &hello_r, 5000);
+
+        if (!std.mem.eql(u8, hello_r[0..4], &handshake_magic)) return error.InvalidMagic;
+        const pub_r = hello_r[4..36].*;
+        const nonce_r = hello_r[36..52].*;
+        const got_mac_r = hello_r[52..84].*;
+
+        var expected_mac_r: [32]u8 = undefined;
+        {
+            var h = HmacSha256.init(secret);
+            h.update("ZDB-ENC1-RESP");
+            h.update(&kp.public_key);
+            h.update(&nonce_i);
+            h.update(&pub_r);
+            h.update(&nonce_r);
+            h.final(&expected_mac_r);
+        }
+        if (!std.crypto.timing_safe.eql([32]u8, got_mac_r, expected_mac_r)) {
+            return error.ClusterAuthFailed;
+        }
+
+        const shared = X25519.scalarmult(kp.secret_key, pub_r) catch return error.KeyExchangeFailed;
+        const keys = deriveDirectionalKeys(secret, &nonce_i, &nonce_r, &shared);
+
+        return .{
+            .enabled = true,
+            .tx_key = keys.i2r,
+            .rx_key = keys.r2i,
+            .tx_nonce = 0,
+            .rx_nonce = 0,
+        };
+    }
+
+    pub fn handshakeResponder(
+        stream: std.Io.net.Stream,
+        io: std.Io,
+        stop: *const std.atomic.Value(bool),
+        secret: []const u8,
+    ) anyerror!SecureChannel {
+        if (secret.len == 0) return plaintext();
+
+        var hello_i: [handshake_msg_len]u8 = undefined;
+        try readExactPollTimeout(stream, io, stop, &hello_i, 5000);
+
+        if (!std.mem.eql(u8, hello_i[0..4], &handshake_magic)) return error.InvalidMagic;
+        const pub_i = hello_i[4..36].*;
+        const nonce_i = hello_i[36..52].*;
+        const got_mac_i = hello_i[52..84].*;
+
+        var expected_mac_i: [32]u8 = undefined;
+        {
+            var h = HmacSha256.init(secret);
+            h.update("ZDB-ENC1-INIT");
+            h.update(&pub_i);
+            h.update(&nonce_i);
+            h.final(&expected_mac_i);
+        }
+        if (!std.crypto.timing_safe.eql([32]u8, got_mac_i, expected_mac_i)) {
+            return error.ClusterAuthFailed;
+        }
+
+        const kp = X25519.KeyPair.generate(io);
+        var nonce_r: [16]u8 = undefined;
+        io.random(&nonce_r);
+
+        var mac_r: [32]u8 = undefined;
+        {
+            var h = HmacSha256.init(secret);
+            h.update("ZDB-ENC1-RESP");
+            h.update(&pub_i);
+            h.update(&nonce_i);
+            h.update(&kp.public_key);
+            h.update(&nonce_r);
+            h.final(&mac_r);
+        }
+
+        var hello_r: [handshake_msg_len]u8 = undefined;
+        @memcpy(hello_r[0..4], &handshake_magic);
+        @memcpy(hello_r[4..36], &kp.public_key);
+        @memcpy(hello_r[36..52], &nonce_r);
+        @memcpy(hello_r[52..84], &mac_r);
+
+        try writeAllStream(stream, io, &hello_r);
+
+        const shared = X25519.scalarmult(kp.secret_key, pub_i) catch return error.KeyExchangeFailed;
+        const keys = deriveDirectionalKeys(secret, &nonce_i, &nonce_r, &shared);
+
+        return .{
+            .enabled = true,
+            .tx_key = keys.r2i,
+            .rx_key = keys.i2r,
+            .tx_nonce = 0,
+            .rx_nonce = 0,
+        };
+    }
+
+    /// Encrypts and writes one framed AEAD record. Caller must serialize concurrent sends on `stream`.
+    pub fn sendRecord(
+        self: *SecureChannel,
+        allocator: Allocator,
+        stream: std.Io.net.Stream,
+        io: std.Io,
+        plaintext_bytes: []const u8,
+    ) anyerror!void {
+        if (!self.enabled) {
+            try writeAllStream(stream, io, plaintext_bytes);
+            return;
+        }
+        if (self.tx_nonce == std.math.maxInt(u64)) return error.NonceOverflow;
+        const nonce = makeNonce(self.tx_nonce);
+        self.tx_nonce += 1;
+
+        var len_le: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_le, @intCast(plaintext_bytes.len), .little);
+
+        const cipher = try allocator.alloc(u8, plaintext_bytes.len);
+        defer allocator.free(cipher);
+        var tag: [tag_len]u8 = undefined;
+        ChaCha20Poly1305.encrypt(cipher, &tag, plaintext_bytes, &len_le, nonce, self.tx_key);
+
+        var wbuf: [4096]u8 = undefined;
+        var w = stream.writer(io, &wbuf);
+        try w.interface.writeAll(&len_le);
+        if (cipher.len > 0) try w.interface.writeAll(cipher);
+        try w.interface.writeAll(&tag);
+        try w.interface.flush();
+    }
+
+    /// Reads and authenticates/decrypts one AEAD record into an allocator-owned slice.
+    pub fn recvRecord(
+        self: *SecureChannel,
+        allocator: Allocator,
+        stream: std.Io.net.Stream,
+        io: std.Io,
+        stop: *const std.atomic.Value(bool),
+        max_bytes: usize,
+    ) anyerror![]u8 {
+        std.debug.assert(self.enabled);
+        if (self.rx_nonce == std.math.maxInt(u64)) return error.NonceOverflow;
+
+        var len_le: [4]u8 = undefined;
+        try readExactPoll(stream, io, stop, &len_le);
+        const plen = std.mem.readInt(u32, &len_le, .little);
+        if (plen > max_bytes) return error.FrameTooLarge;
+
+        const cipher = try allocator.alloc(u8, plen);
+        defer allocator.free(cipher);
+        if (plen > 0) {
+            try readExactPoll(stream, io, stop, cipher);
+        }
+        var tag: [tag_len]u8 = undefined;
+        try readExactPoll(stream, io, stop, &tag);
+
+        const plain = try allocator.alloc(u8, plen);
+        errdefer allocator.free(plain);
+
+        const nonce = makeNonce(self.rx_nonce);
+        ChaCha20Poly1305.decrypt(plain, cipher, tag, &len_le, nonce, self.rx_key) catch {
+            return error.DecryptionFailed;
+        };
+        self.rx_nonce += 1;
+        return plain;
+    }
+};
+
+fn deriveDirectionalKeys(
+    secret: []const u8,
+    nonce_i: *const [16]u8,
+    nonce_r: *const [16]u8,
+    shared: *const [32]u8,
+) struct { i2r: [32]u8, r2i: [32]u8 } {
+    var salt_hash = HmacSha256.init(secret);
+    salt_hash.update(nonce_i);
+    salt_hash.update(nonce_r);
+    var salt: [32]u8 = undefined;
+    salt_hash.final(&salt);
+
+    const prk = HkdfSha256.extract(&salt, shared);
+    var i2r: [32]u8 = undefined;
+    var r2i: [32]u8 = undefined;
+    HkdfSha256.expand(&i2r, "zdb-enc1-i2r", prk);
+    HkdfSha256.expand(&r2i, "zdb-enc1-r2i", prk);
+    return .{ .i2r = i2r, .r2i = r2i };
+}
+
+fn makeNonce(counter: u64) [12]u8 {
+    var n: [12]u8 = @splat(0);
+    std.mem.writeInt(u64, n[4..12], counter, .little);
+    return n;
+}
+
+fn writeAllStream(stream: std.Io.net.Stream, io: std.Io, data: []const u8) !void {
+    var wbuf: [4096]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    try w.interface.writeAll(data);
+    try w.interface.flush();
+}
+
+pub fn readExactPoll(
+    stream: std.Io.net.Stream,
+    io: std.Io,
+    stop: *const std.atomic.Value(bool),
+    buf: []u8,
+) !void {
+    var filled: usize = 0;
+    while (filled < buf.len) {
+        if (stop.load(.acquire)) return error.ConnectionClosed;
+        var fds = [_]std.posix.pollfd{.{
+            .fd = stream.socket.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const ready = std.posix.poll(&fds, 25) catch return error.InputOutput;
+        if (ready == 0) continue;
+        if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0 and
+            (fds[0].revents & std.posix.POLL.IN) == 0)
+        {
+            return error.ConnectionClosed;
+        }
+        var iov = [_][]u8{buf[filled..]};
+        const n = stream.read(io, &iov) catch return error.ConnectionClosed;
+        if (n == 0) return error.UnexpectedEof;
+        filled += n;
+    }
+}
+
+fn readExactPollTimeout(
+    stream: std.Io.net.Stream,
+    io: std.Io,
+    stop: *const std.atomic.Value(bool),
+    buf: []u8,
+    timeout_ms: u32,
+) !void {
+    var filled: usize = 0;
+    var waited_ms: u32 = 0;
+    while (filled < buf.len) {
+        if (stop.load(.acquire)) return error.ConnectionClosed;
+        var fds = [_]std.posix.pollfd{.{
+            .fd = stream.socket.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const ready = std.posix.poll(&fds, 25) catch return error.InputOutput;
+        if (ready == 0) {
+            waited_ms += 25;
+            if (waited_ms >= timeout_ms) return error.ConnectionClosed;
+            continue;
+        }
+        if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0 and
+            (fds[0].revents & std.posix.POLL.IN) == 0)
+        {
+            return error.ConnectionClosed;
+        }
+        var iov = [_][]u8{buf[filled..]};
+        const n = stream.read(io, &iov) catch return error.ConnectionClosed;
+        if (n == 0) return error.UnexpectedEof;
+        filled += n;
+    }
+}
+
+test "SecureChannel X25519 + ChaCha20-Poly1305 mutual auth handshake and wrong-secret rejection" {
+    const testing = std.testing;
+    const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var srv = try addr.listen(testing.io, .{ .reuse_address = true });
+    defer srv.deinit(testing.io);
+    const port = srv.socket.address.getPort();
+    const connect_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
+
+    const secret = "zdb-test-cluster-secret-256bit-key";
+
+    // 1. Valid mutual-auth encrypted roundtrip
+    {
+        const ServerCtx = struct {
+            srv: *std.Io.net.Server,
+            io: std.Io,
+            alloc: Allocator,
+            secret: []const u8,
+            ok: bool = false,
+
+            fn run(ctx: *@This()) void {
+                const s = ctx.srv.accept(ctx.io) catch return;
+                defer s.close(ctx.io);
+                var stop = std.atomic.Value(bool).init(false);
+                var ch = SecureChannel.handshakeResponder(s, ctx.io, &stop, ctx.secret) catch return;
+                const msg = ch.recvRecord(ctx.alloc, s, ctx.io, &stop, 4096) catch return;
+                defer ctx.alloc.free(msg);
+                if (!std.mem.eql(u8, msg, "hello-raft-encrypted")) return;
+                ch.sendRecord(ctx.alloc, s, ctx.io, "ack-from-responder") catch return;
+                ctx.ok = true;
+            }
+        };
+
+        var sctx = ServerCtx{ .srv = &srv, .io = testing.io, .alloc = testing.allocator, .secret = secret };
+        const th = try std.Thread.spawn(.{}, ServerCtx.run, .{&sctx});
+
+        const client = try connect_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+        defer client.close(testing.io);
+        var ch = try SecureChannel.handshakeInitiator(client, testing.io, secret);
+        try ch.sendRecord(testing.allocator, client, testing.io, "hello-raft-encrypted");
+        var stop = std.atomic.Value(bool).init(false);
+        const reply = try ch.recvRecord(testing.allocator, client, testing.io, &stop, 4096);
+        defer testing.allocator.free(reply);
+        try testing.expectEqualStrings("ack-from-responder", reply);
+
+        th.join();
+        try testing.expect(sctx.ok);
+    }
+
+    // 2. Wrong secret is rejected immediately on responder side
+    {
+        const RejectCtx = struct {
+            srv: *std.Io.net.Server,
+            io: std.Io,
+            secret: []const u8,
+            rejected: bool = false,
+
+            fn run(ctx: *@This()) void {
+                const s = ctx.srv.accept(ctx.io) catch return;
+                defer s.close(ctx.io);
+                var stop = std.atomic.Value(bool).init(false);
+                _ = SecureChannel.handshakeResponder(s, ctx.io, &stop, ctx.secret) catch |err| {
+                    if (err == error.ClusterAuthFailed) ctx.rejected = true;
+                    return;
+                };
+            }
+        };
+
+        var rctx = RejectCtx{ .srv = &srv, .io = testing.io, .secret = secret };
+        const th = try std.Thread.spawn(.{}, RejectCtx.run, .{&rctx});
+
+        const client = try connect_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+        defer client.close(testing.io);
+        const res = SecureChannel.handshakeInitiator(client, testing.io, "wrong-secret-attacker");
+        try testing.expectError(error.UnexpectedEof, res);
+
+        th.join();
+        try testing.expect(rctx.rejected);
+    }
+}

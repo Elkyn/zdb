@@ -7,6 +7,7 @@ pub const archive = @import("archive/mod.zig");
 pub const core_rpc = @import("core_rpc.zig");
 pub const gateway_main = @import("gateway_main.zig");
 pub const raft_net = @import("raft_net.zig");
+pub const cluster_crypto = @import("cluster_crypto.zig");
 
 const ServerConfig = config.ServerConfig;
 const ServerMode = config.ServerMode;
@@ -1478,20 +1479,69 @@ test "Gateway auto-reconnects after Core restart, notifies WS resync, and Core r
     }
 }
 
+test {
+    _ = cluster_crypto;
+}
+
 fn postGatewayRpc(allocator: std.mem.Allocator, io: std.Io, gw_addr: std.Io.net.IpAddress, frame: []const u8) ![]u8 {
+    return postGatewayRpcWithBearer(allocator, io, gw_addr, frame, null);
+}
+
+fn postGatewayRpcWithBearer(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    gw_addr: std.Io.net.IpAddress,
+    frame: []const u8,
+    bearer: ?[]const u8,
+) ![]u8 {
     const s = try gw_addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
     defer s.close(io);
-    const http_req = try std.fmt.allocPrint(
-        allocator,
-        "POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-        .{ frame.len, frame },
-    );
+    const http_req = if (bearer) |tok|
+        try std.fmt.allocPrint(
+            allocator,
+            "POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ tok, frame.len, frame },
+        )
+    else
+        try std.fmt.allocPrint(
+            allocator,
+            "POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ frame.len, frame },
+        );
     defer allocator.free(http_req);
     try sendAll(s, io, http_req);
     const raw = try readAllHttp(allocator, s, io);
     defer allocator.free(raw);
     const body_start = (std.mem.find(u8, raw, "\r\n\r\n") orelse return error.InvalidHttpResponse) + 4;
     return allocator.dupe(u8, raw[body_start..]);
+}
+
+fn sendGatewayAdminHttp(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    gw_addr: std.Io.net.IpAddress,
+    method: []const u8,
+    path: []const u8,
+    bearer: ?[]const u8,
+    json_body: []const u8,
+) ![]u8 {
+    const s = try gw_addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
+    defer s.close(io);
+    const http_req = if (bearer) |tok|
+        try std.fmt.allocPrint(
+            allocator,
+            "{s} {s} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ method, path, tok, json_body.len, json_body },
+        )
+    else
+        try std.fmt.allocPrint(
+            allocator,
+            "{s} {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ method, path, json_body.len, json_body },
+        );
+    defer allocator.free(http_req);
+    try sendAll(s, io, http_req);
+    return readAllHttp(allocator, s, io);
 }
 
 test "3-node TCP Raft Core cluster + Gateway transparent leader failover with zero lost writes" {
@@ -1797,5 +1847,262 @@ test "3-node TCP Raft Core cluster + Gateway transparent leader failover with ze
             defer val.deinit(testing.allocator);
             try testing.expect(val == .object);
         }
+    }
+}
+
+test "Encrypted 3-node TCP Raft cluster (--cluster-secret) + dynamic Admin RLS/Memberships via Gateway & failover" {
+    const testing = std.testing;
+    const model = zdb_core.model;
+    const wire = zdb_core.codec.wire_codec;
+    const security = zdb_core.security;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var raft_ports: [3]u16 = undefined;
+    {
+        var tmp_srvs: [3]std.Io.net.Server = undefined;
+        var opened: usize = 0;
+        errdefer for (tmp_srvs[0..opened]) |*srv| srv.deinit(testing.io);
+        const loop_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+        for (0..3) |i| {
+            tmp_srvs[i] = try loop_addr.listen(testing.io, .{ .reuse_address = true });
+            raft_ports[i] = tmp_srvs[i].socket.address.getPort();
+            opened += 1;
+        }
+        for (&tmp_srvs) |*srv| srv.deinit(testing.io);
+    }
+
+    const cluster_secret = "zdb-prod-enc1-cluster-secret-256bit";
+    const jwt_secret = "zdb-prod-jwt-hs256-secret-256bit";
+    const peers_arg = try std.fmt.allocPrint(
+        testing.allocator,
+        "1@127.0.0.1:{d},2@127.0.0.1:{d},3@127.0.0.1:{d}",
+        .{ raft_ports[0], raft_ports[1], raft_ports[2] },
+    );
+    defer testing.allocator.free(peers_arg);
+
+    const NodeSlot = struct {
+        cfg: ServerConfig,
+        rt: *ServerRuntime,
+        core: *CoreNode,
+        thread: std.Thread,
+        alive: bool = true,
+        rpc_ep: []u8,
+    };
+
+    var nodes: [3]NodeSlot = undefined;
+    var started_nodes: usize = 0;
+    defer {
+        for (nodes[0..started_nodes]) |*n| {
+            if (n.alive) {
+                n.core.requestStop();
+                n.thread.join();
+                n.core.deinit();
+                n.rt.destroy();
+                n.alive = false;
+            }
+            testing.allocator.free(n.rpc_ep);
+            n.cfg.deinit();
+        }
+    }
+
+    for (0..3) |i| {
+        const data_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/enc_raft_{d}", .{ tmp.sub_path, i + 1 });
+        defer testing.allocator.free(data_dir);
+        const node_id_arg = try std.fmt.allocPrint(testing.allocator, "core-{d}", .{i + 1});
+        defer testing.allocator.free(node_id_arg);
+        const raft_listen_arg = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{raft_ports[i]});
+        defer testing.allocator.free(raft_listen_arg);
+
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+            "--mode=core",
+            "--listen=127.0.0.1:0",
+            "--core-rpc-listen=127.0.0.1:0",
+            "--raft-listen",
+            raft_listen_arg,
+            "--peers",
+            peers_arg,
+            "--node-id",
+            node_id_arg,
+            "--data-dir",
+            data_dir,
+            "--cluster-secret",
+            cluster_secret,
+            "--jwt-hs256-secret",
+            jwt_secret,
+        }, null);
+        errdefer cfg.deinit();
+
+        const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+        errdefer rt.destroy();
+        const core = try CoreNode.start(rt);
+        errdefer core.deinit();
+        const rpc_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{core.bound_rpc_port});
+        errdefer testing.allocator.free(rpc_ep);
+        const th = try std.Thread.spawn(.{}, CoreNode.serve, .{core});
+
+        nodes[i] = .{ .cfg = cfg, .rt = rt, .core = core, .thread = th, .alive = true, .rpc_ep = rpc_ep };
+        started_nodes += 1;
+    }
+
+    // 1. Wait for encrypted TCP Raft cluster to elect a leader
+    var leader_idx: ?usize = null;
+    for (0..150) |_| {
+        for (0..3) |i| {
+            if (nodes[i].rt.raft_engine.?.status().role == .leader) {
+                leader_idx = i;
+                break;
+            }
+        }
+        if (leader_idx != null) break;
+        _ = std.posix.poll(&.{}, 20) catch {};
+    }
+    try testing.expect(leader_idx != null);
+
+    // 2. Verify unauthorized CoreRpcClient with wrong --cluster-secret is rejected immediately
+    {
+        const bad_res = core_rpc.CoreRpcClient.connectSecure(
+            testing.allocator,
+            testing.io,
+            nodes[0].rpc_ep,
+            "attacker-wrong-cluster-secret",
+            null,
+            null,
+        );
+        try testing.expect(std.meta.isError(bad_res));
+    }
+
+    // 3. Start Gateway with matching --cluster-secret and --jwt-hs256-secret
+    const core_eps_arg = try std.fmt.allocPrint(testing.allocator, "{s},{s},{s}", .{ nodes[0].rpc_ep, nodes[1].rpc_ep, nodes[2].rpc_ep });
+    defer testing.allocator.free(core_eps_arg);
+
+    var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=gateway",
+        "--listen=127.0.0.1:0",
+        "--core-endpoints",
+        core_eps_arg,
+        "--cluster-secret",
+        cluster_secret,
+        "--jwt-hs256-secret",
+        jwt_secret,
+    }, null);
+    defer gw_cfg.deinit();
+
+    const gw = try GatewayServer.create(testing.allocator, testing.io, gw_cfg, .{});
+    const gw_thread = try std.Thread.spawn(.{}, GatewayServer.serve, .{gw});
+    defer {
+        gw.requestStop();
+        gw_thread.join();
+        gw.destroy();
+    }
+    const gw_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(gw.bound_port) };
+    const now_sec: i64 = @divFloor(gw.clock.clock().nowNs(), std.time.ns_per_s);
+
+    const admin_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"ops\",\"role\":\"admin\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(admin_claims);
+    const admin_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"default\"}", admin_claims, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(admin_jwt);
+
+    const alice_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"alice\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(alice_claims);
+    const alice_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"default\"}", alice_claims, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(alice_jwt);
+
+    const bob_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"bob\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(bob_claims);
+    const bob_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"default\"}", bob_claims, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(bob_jwt);
+
+    // 4. Non-admin JWT is rejected with 403 on POST /admin/rls
+    {
+        const resp = try sendGatewayAdminHttp(testing.allocator, testing.io, gw_addr, "POST", "/admin/rls", alice_jwt, "{\"pattern\":\"/orgs/$orgId/posts/$postId\"}");
+        defer testing.allocator.free(resp);
+        try testing.expect(std.mem.find(u8, resp, "403 Forbidden") != null);
+    }
+
+    // 5. Admin registers RLS policy & grants alice membership via Gateway -> replicated via encrypted Raft!
+    {
+        const rls_body = "{\"pattern\":\"/orgs/$orgId/posts/$postId\",\"can_get\":\"isMember($orgId)\",\"can_list\":\"isMember($orgId)\",\"can_create\":\"isMember($orgId)\",\"can_update\":\"isMember($orgId)\",\"can_delete\":\"isMember($orgId)\"}";
+        const resp = try sendGatewayAdminHttp(testing.allocator, testing.io, gw_addr, "POST", "/admin/rls", admin_jwt, rls_body);
+        defer testing.allocator.free(resp);
+        try testing.expect(std.mem.find(u8, resp, "200 OK") != null);
+        try testing.expect(std.mem.find(u8, resp, "\"ok\":true") != null);
+    }
+    {
+        const resp = try sendGatewayAdminHttp(testing.allocator, testing.io, gw_addr, "POST", "/admin/memberships", admin_jwt, "{\"org_id\":\"acme\",\"uid\":\"alice\",\"role\":\"editor\"}");
+        defer testing.allocator.free(resp);
+        try testing.expect(std.mem.find(u8, resp, "200 OK") != null);
+    }
+
+    // 6. Verify alice can write and bob is denied (permission_denied)
+    {
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "title", .value = .{ .string = "enc-raft-post" } }});
+        defer doc.deinit(testing.allocator);
+        var mp: std.ArrayList(u8) = .empty;
+        defer mp.deinit(testing.allocator);
+        try wire.encodeMutationEnvelope(&mp, testing.allocator, .{
+            .client_id = "cli-sec",
+            .mutation_id = "m-alice-1",
+            .op = .set,
+            .path = try model.Path.parse("/orgs/acme/posts/p1"),
+            .payload = doc,
+        });
+        const mf = try wire.encodeFrame(testing.allocator, .mutate_req, 0, 501, mp.items);
+        defer testing.allocator.free(mf);
+
+        const bob_resp = try postGatewayRpcWithBearer(testing.allocator, testing.io, gw_addr, mf, bob_jwt);
+        defer testing.allocator.free(bob_resp);
+        try testing.expectEqual(wire.MsgType.error_resp, (try wire.FrameHeader.decode(bob_resp)).msg_type);
+        const code = std.mem.readInt(u16, bob_resp[wire.header_size..][0..2], .little);
+        try testing.expectEqual(@intFromEnum(model.ErrorCode.permission_denied), code);
+
+        const alice_resp = try postGatewayRpcWithBearer(testing.allocator, testing.io, gw_addr, mf, alice_jwt);
+        defer testing.allocator.free(alice_resp);
+        try testing.expectEqual(wire.MsgType.mutate_resp, (try wire.FrameHeader.decode(alice_resp)).msg_type);
+    }
+
+    // 7. Kill Raft leader! Surviving leader must STILL enforce replicated RLS & allow live revocation!
+    var killed = leader_idx.?;
+    for (0..3) |i| {
+        if (nodes[i].rt.raft_engine.?.status().role == .leader) {
+            killed = i;
+            break;
+        }
+    }
+    nodes[killed].core.requestStop();
+    nodes[killed].thread.join();
+    nodes[killed].core.deinit();
+    nodes[killed].rt.destroy();
+    nodes[killed].alive = false;
+
+    // Revoke alice via DELETE /admin/memberships across failover
+    {
+        const resp = try sendGatewayAdminHttp(testing.allocator, testing.io, gw_addr, "DELETE", "/admin/memberships", admin_jwt, "{\"org_id\":\"acme\",\"uid\":\"alice\"}");
+        defer testing.allocator.free(resp);
+        try testing.expect(std.mem.find(u8, resp, "200 OK") != null);
+    }
+
+    // Alice is now IMMEDIATELY denied writes after revocation!
+    {
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "title", .value = .{ .string = "after-revoke" } }});
+        defer doc.deinit(testing.allocator);
+        var mp: std.ArrayList(u8) = .empty;
+        defer mp.deinit(testing.allocator);
+        try wire.encodeMutationEnvelope(&mp, testing.allocator, .{
+            .client_id = "cli-sec",
+            .mutation_id = "m-alice-2",
+            .op = .set,
+            .path = try model.Path.parse("/orgs/acme/posts/p2"),
+            .payload = doc,
+        });
+        const mf = try wire.encodeFrame(testing.allocator, .mutate_req, 0, 502, mp.items);
+        defer testing.allocator.free(mf);
+
+        const alice_resp = try postGatewayRpcWithBearer(testing.allocator, testing.io, gw_addr, mf, alice_jwt);
+        defer testing.allocator.free(alice_resp);
+        try testing.expectEqual(wire.MsgType.error_resp, (try wire.FrameHeader.decode(alice_resp)).msg_type);
+        const code = std.mem.readInt(u16, alice_resp[wire.header_size..][0..2], .little);
+        try testing.expectEqual(@intFromEnum(model.ErrorCode.permission_denied), code);
     }
 }
