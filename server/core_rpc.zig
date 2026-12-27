@@ -10,14 +10,17 @@ const SecureChannel = cluster_crypto.SecureChannel;
 
 const model = zdb_core.model;
 const codec = zdb_core.codec;
+const query = zdb_core.query;
 const security = zdb_core.security;
 const realtime = zdb_core.realtime;
 
 const wire = codec.wire_codec;
 const Path = model.Path;
 const Value = model.Value;
+const QueryAst = query.QueryAst;
 const AuthContext = security.AuthContext;
 const SubscriptionKind = realtime.SubscriptionKind;
+const RealtimeEngine = realtime.RealtimeEngine;
 const ServerRuntime = http_ws.ServerRuntime;
 const HttpWsServer = http_ws.HttpWsServer;
 
@@ -343,6 +346,7 @@ const OwnedPeerSub = struct {
 };
 
 const CorePeerConn = struct {
+    conn_id: u64,
     stream: std.Io.net.Stream,
     io: std.Io,
     channel: SecureChannel = SecureChannel.plaintext(),
@@ -421,15 +425,17 @@ const CorePeerConn = struct {
 };
 
 /// Internal binary TCP RPC server for `--mode=core`, exposing `LsmEngine`, `PartitionEngine`,
-/// `Executor`, `ClassAEngine`, and `BackupManager` to stateless Gateways.
+/// `Executor`, unified `RealtimeEngine` (Class A/B/C), and `BackupManager` to stateless Gateways.
 pub const CoreRpcServer = struct {
     runtime: *ServerRuntime,
     io: std.Io,
     net_server: std.Io.net.Server,
     bound_port: u16,
+    realtime_engine: *RealtimeEngine,
     stop_requested: std.atomic.Value(bool) = .init(false),
     peers_mutex: std.Io.Mutex = .init,
     peers: std.ArrayList(*CorePeerConn) = .empty,
+    peers_by_id: std.AutoHashMapUnmanaged(u64, *CorePeerConn) = .empty,
     threads_mutex: std.Io.Mutex = .init,
     conn_threads: std.ArrayList(*WorkerSlot) = .empty,
     next_delta_req_id: std.atomic.Value(u32) = .init(2_000_000),
@@ -446,11 +452,49 @@ pub const CoreRpcServer = struct {
             .reuse_address = true,
             .kernel_backlog = 128,
         });
+        errdefer {
+            var ns = net_server;
+            ns.deinit(runtime.io);
+        }
+
+        // Dedicated unified RealtimeEngine (Class A/B/C) attached to `runtime.partition_engine`
+        // so Gateway subscriptions receive full filtered Class B views (`view_exit`) and Class C
+        // `count_only` invalidations (`view_invalidate`) without colliding with `ServerRuntime.broadcastPendingDeltas()`.
+        const rt = try runtime.allocator.create(RealtimeEngine);
+        errdefer runtime.allocator.destroy(rt);
+        const cfg = runtime.config;
+        rt.* = RealtimeEngine.init(runtime.allocator, &runtime.partition_engine, .{
+            .coalesce_window_ns = 0,
+            .backpressure = .{
+                .max_pending_bytes = if (cfg.ws_max_pending_bytes > 0)
+                    cfg.ws_max_pending_bytes *| 16
+                else
+                    16 * 1024 * 1024,
+                .max_subscriptions_per_conn = @max(@as(usize, 65536), cfg.ws_max_subs_per_conn *| 64),
+                .max_subscriptions_per_tenant = @max(@as(usize, 131072), cfg.ws_max_subs_per_conn *| 128),
+            },
+            .default_budget = .{
+                .unindexed_scan_threshold = cfg.unindexed_scan_threshold,
+            },
+        });
+        errdefer {
+            runtime.lockEngineExclusive();
+            rt.deinit();
+            runtime.unlockEngineExclusive();
+        }
+        runtime.lockEngineExclusive();
+        rt.attachListener() catch |err| {
+            runtime.unlockEngineExclusive();
+            return err;
+        };
+        runtime.unlockEngineExclusive();
+
         return .{
             .runtime = runtime,
             .io = runtime.io,
             .net_server = net_server,
             .bound_port = net_server.socket.address.getPort(),
+            .realtime_engine = rt,
         };
     }
 
@@ -471,6 +515,13 @@ pub const CoreRpcServer = struct {
         if (slots.len > 0) self.runtime.allocator.free(slots);
 
         self.peers.deinit(self.runtime.allocator);
+        self.peers_by_id.deinit(self.runtime.allocator);
+
+        self.runtime.lockEngineExclusive();
+        self.realtime_engine.deinit();
+        self.runtime.unlockEngineExclusive();
+        self.runtime.allocator.destroy(self.realtime_engine);
+
         self.net_server.deinit(self.io);
     }
 
@@ -552,10 +603,17 @@ pub const CoreRpcServer = struct {
             stream.close(self.io);
             return;
         };
-        peer.* = .{ .stream = stream, .io = self.io, .channel = channel };
+        const conn_id = self.runtime.next_conn_id.fetchAdd(1, .monotonic);
+        peer.* = .{ .conn_id = conn_id, .stream = stream, .io = self.io, .channel = channel };
 
         self.peers_mutex.lockUncancelable(self.io);
         self.peers.append(allocator, peer) catch {
+            self.peers_mutex.unlock(self.io);
+            peer.release(allocator);
+            return;
+        };
+        self.peers_by_id.put(allocator, conn_id, peer) catch {
+            _ = self.peers.pop();
             self.peers_mutex.unlock(self.io);
             peer.release(allocator);
             return;
@@ -566,16 +624,13 @@ pub const CoreRpcServer = struct {
             peer.closed.store(true, .release);
             stream.shutdown(self.io, .both) catch {};
 
-            // Unsubscribe any subscriptions owned by this Gateway peer
-            self.runtime.engine_mutex.lockUncancelable(self.io);
-            peer.sub_mutex.lockUncancelable(self.io);
-            for (peer.sub_ids.items) |entry| {
-                _ = self.runtime.class_a.unsubscribe(entry.sub_id);
-            }
-            peer.sub_mutex.unlock(self.io);
-            self.runtime.engine_mutex.unlock(self.io);
+            // Unsubscribe all Class A/B/C subscriptions owned by this Gateway peer
+            self.runtime.lockEngineExclusive();
+            self.realtime_engine.unsubscribeConnection(peer.conn_id);
+            self.runtime.unlockEngineExclusive();
 
             self.peers_mutex.lockUncancelable(self.io);
+            _ = self.peers_by_id.remove(peer.conn_id);
             for (self.peers.items, 0..) |p, i| {
                 if (p == peer) {
                     _ = self.peers.swapRemove(i);
@@ -643,6 +698,8 @@ pub const CoreRpcServer = struct {
                     wire.writeU16Le(&resp_buf, allocator, res.status_code) catch break;
                     resp_buf.appendSlice(allocator, res.body) catch break;
                     sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .admin_security_resp, pkt.hdr.rpc_id, &.{}, resp_buf.items) catch break;
+                    // Reconcile any Gateway Class B/C subscriptions affected by RLS/membership changes or JSON mutations
+                    self.broadcastCoreDeltas();
                 },
                 .refresh_sub_auth_req => {
                     const auth = resolveCoreRpcAuth(self.runtime, allocator, pkt.auth_bytes) catch {
@@ -656,9 +713,9 @@ pub const CoreRpcServer = struct {
                         var pos: usize = 0;
                         if (wire.readU64Le(pkt.payload, &pos)) |sub_id| {
                             if (peer.ownsSubIdForOwner(sub_id, a.uid)) {
-                                self.runtime.engine_mutex.lockUncancelable(self.io);
-                                const rebound = self.runtime.class_a.rebindSubscriptionAuth(sub_id, a) catch false;
-                                self.runtime.engine_mutex.unlock(self.io);
+                                self.runtime.lockEngineExclusive();
+                                const rebound = self.realtime_engine.rebindSubscriptionAuth(sub_id, a) catch false;
+                                self.runtime.unlockEngineExclusive();
                                 if (rebound) ok_byte = 1;
                             }
                         } else |_| {}
@@ -790,12 +847,51 @@ pub const CoreRpcServer = struct {
             }
         }
 
-        self.runtime.engine_mutex.lockUncancelable(self.io);
-        const outcome = self.runtime.class_a.subscribe(path, kind, auth, resume_cursor) catch |err| {
-            self.runtime.engine_mutex.unlock(self.io);
-            return http_ws.encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+        const is_query_sub = if (sub_query_spec) |s|
+            (s.filters.len > 0 or s.order_by.len > 0 or s.limit != null or s.or_groups.len > 0 or s.fulltext != null or s.count_only)
+        else
+            false;
+
+        var or_groups_const: std.ArrayList([]const wire.QueryFilter) = .empty;
+        defer or_groups_const.deinit(allocator);
+        if (sub_query_spec) |s| {
+            for (s.or_groups) |grp| {
+                try or_groups_const.append(allocator, grp);
+            }
+        }
+
+        self.runtime.lockEngineExclusive();
+        if (self.realtime_engine.backpressure.connections.get(peer.conn_id) == null) {
+            self.realtime_engine.registerConnection(peer.conn_id, "gateway") catch |err| {
+                self.runtime.unlockEngineExclusive();
+                return http_ws.encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+            };
+        }
+        const outcome = (if (is_query_sub) blk_q: {
+            const spec = sub_query_spec.?;
+            const ast = QueryAst{
+                .collection_path = path,
+                .filters = spec.filters,
+                .or_groups = or_groups_const.items,
+                .fulltext = spec.fulltext,
+                .order_by = spec.order_by,
+                .limit = spec.limit,
+                .count_only = spec.count_only,
+            };
+            break :blk_q self.realtime_engine.subscribeQuery(peer.conn_id, ast, auth, resume_cursor);
+        } else self.realtime_engine.subscribeClassA(peer.conn_id, path, kind, auth, resume_cursor)) catch |err| {
+            self.runtime.unlockEngineExclusive();
+            const code: model.ErrorCode = switch (err) {
+                error.IndexRequired => .index_required,
+                error.QueryTooExpensive => .query_too_expensive,
+                error.TooManyPartitions => .too_many_partitions,
+                error.PermissionDenied => .permission_denied,
+                error.MaxSubscriptionsExceeded => .batch_limit_exceeded,
+                else => .internal_error,
+            };
+            return http_ws.encodeErrorFrame(allocator, request_id, code, @errorName(err), "");
         };
-        self.runtime.engine_mutex.unlock(self.io);
+        self.runtime.unlockEngineExclusive();
         defer outcome.deinit(self.runtime.allocator);
 
         switch (outcome) {
@@ -821,8 +917,14 @@ pub const CoreRpcServer = struct {
                 for (ack.snapshot) |rec| {
                     try http_ws.encodeWireRecordEnvelope(&out, allocator, rec);
                 }
-                try wire.writeU32Le(&out, allocator, @intCast(ack.deltas.len));
+                const total_deltas = ack.deltas.len + ack.view_deltas.len;
+                try wire.writeU32Le(&out, allocator, @intCast(total_deltas));
                 for (ack.deltas) |ev| {
+                    try http_ws.encodeWireChangeEvent(&out, allocator, ev);
+                }
+                for (ack.view_deltas) |vd| {
+                    const ev = try realtime.viewDeltaToChangeEvent(allocator, vd, ack.cursor.partition_id);
+                    defer ev.deinit(allocator);
                     try http_ws.encodeWireChangeEvent(&out, allocator, ev);
                 }
                 return wire.encodeFrame(allocator, .subscribe_ack, 0, request_id, out.items);
@@ -848,9 +950,9 @@ pub const CoreRpcServer = struct {
         const caller_uid: ?[]const u8 = if (auth) |a| a.uid else null;
         switch (peer.removeSubIdForOwner(self.runtime.allocator, sub_id, caller_uid)) {
             .removed => {
-                self.runtime.engine_mutex.lockUncancelable(self.io);
-                _ = self.runtime.class_a.unsubscribe(sub_id);
-                self.runtime.engine_mutex.unlock(self.io);
+                self.runtime.lockEngineExclusive();
+                _ = self.realtime_engine.unsubscribe(sub_id);
+                self.runtime.unlockEngineExclusive();
                 self.runtime.refreshEngineMetrics();
             },
             .forbidden => {
@@ -914,9 +1016,9 @@ pub const CoreRpcServer = struct {
         };
         defer client.deinit();
 
-        self.runtime.engine_mutex.lockUncancelable(self.io);
+        self.runtime.lockEngineExclusive();
         const prep = archive.BackupManager.prepareBackupSnapshot(allocator, &self.runtime.lsm, eff_name) catch |err| {
-            self.runtime.engine_mutex.unlock(self.io);
+            self.runtime.unlockEngineExclusive();
             logger.err(self.io, "backup", "rpc backup prepare snapshot failed", &.{
                 logger.Field.str("backup_id", eff_name),
                 logger.Field.str("error", @errorName(err)),
@@ -924,7 +1026,7 @@ pub const CoreRpcServer = struct {
             self.runtime.metrics.recordBackupFailure(self.io);
             return encodeBackupResp(allocator, false, 0, 0);
         };
-        self.runtime.engine_mutex.unlock(self.io);
+        self.runtime.unlockEngineExclusive();
         defer prep.deinit(allocator);
 
         const sum = archive.BackupManager.uploadBackupSnapshot(allocator, &prep, &client) catch |err| {
@@ -941,7 +1043,9 @@ pub const CoreRpcServer = struct {
         return encodeBackupResp(allocator, true, sum.database_epoch, @intCast(sum.sst_count));
     }
 
-    /// Drains pending Class A deltas for all Gateway-owned subscriptions and pushes them over TCP.
+    /// Drains pending Class A/B/C deltas for all dirty Gateway-owned subscriptions in O(dirty)
+    /// and pushes them over TCP (including `ChangeOp.view_exit` for Class B exits and
+    /// `ChangeOp.view_invalidate` for Class C invalidations).
     pub fn broadcastCoreDeltas(self: *CoreRpcServer) void {
         const allocator = self.runtime.allocator;
         const PendingPush = struct {
@@ -959,41 +1063,32 @@ pub const CoreRpcServer = struct {
         }
 
         self.peers_mutex.lockUncancelable(self.io);
-        self.runtime.engine_mutex.lockUncancelable(self.io);
+        self.runtime.lockEngineExclusive();
 
         const epoch = self.runtime.partition_engine.databaseEpoch();
         const sec_ver = self.runtime.partition_engine.currentSecurityVersion();
 
-        for (self.peers.items) |peer| {
+        const dirty_ids = self.realtime_engine.takeDirtySubscriptionIds(allocator) catch &[_]u64{};
+        defer if (dirty_ids.len > 0) allocator.free(dirty_ids);
+
+        for (dirty_ids) |sid| {
+            const batch = self.realtime_engine.drainSubscriptionEvents(allocator, sid) catch continue;
+            defer batch.deinit(allocator);
+            if (batch.isEmpty()) continue;
+
+            const peer = self.peers_by_id.get(batch.conn_id) orelse continue;
             if (peer.closed.load(.acquire)) continue;
-            peer.sub_mutex.lockUncancelable(self.io);
-            for (peer.sub_ids.items) |entry| {
-                const sid = entry.sub_id;
-                const deltas = self.runtime.class_a.drainPendingDeltas(allocator, sid) catch continue;
-                defer {
-                    for (deltas) |ev| ev.deinit(allocator);
-                    allocator.free(deltas);
-                }
-                if (deltas.len == 0) continue;
 
-                var payload: std.ArrayList(u8) = .empty;
-                defer payload.deinit(allocator);
-                wire.writeU64Le(&payload, allocator, sid) catch continue;
-                wire.writeU64Le(&payload, allocator, epoch) catch continue;
-                wire.writeU64Le(&payload, allocator, sec_ver) catch continue;
-                wire.writeU32Le(&payload, allocator, @intCast(deltas.len)) catch continue;
-                var ok = true;
-                for (deltas) |ev| {
-                    http_ws.encodeWireChangeEvent(&payload, allocator, ev) catch {
-                        ok = false;
-                        break;
-                    };
-                }
-                if (!ok) continue;
-
+            if (batch.resync) |sig| {
+                var out: std.ArrayList(u8) = .empty;
+                defer out.deinit(allocator);
+                wire.writeU64Le(&out, allocator, sid) catch continue;
+                wire.writeU16Le(&out, allocator, @backingInt(sig.code)) catch continue;
+                out.append(allocator, @backingInt(sig.reason)) catch continue;
+                wire.writeBytes(&out, allocator, sig.message) catch continue;
                 if (!peer.tryRetain()) continue;
                 const req_id = self.next_delta_req_id.fetchAdd(1, .monotonic);
-                const frame = wire.encodeFrame(allocator, .subscribe_delta, 0, req_id, payload.items) catch {
+                const frame = wire.encodeFrame(allocator, .subscribe_resync, 0, req_id, out.items) catch {
                     peer.release(allocator);
                     continue;
                 };
@@ -1002,11 +1097,46 @@ pub const CoreRpcServer = struct {
                     peer.release(allocator);
                     continue;
                 };
+                continue;
             }
-            peer.sub_mutex.unlock(self.io);
+
+            const fallback_pid = self.realtime_engine.getSubscriptionPartitionId(sid) orelse "";
+            const wire_events = batch.toWireChangeEvents(allocator, fallback_pid) catch continue;
+            defer {
+                for (wire_events) |ev| ev.deinit(allocator);
+                allocator.free(wire_events);
+            }
+            if (wire_events.len == 0) continue;
+
+            var payload: std.ArrayList(u8) = .empty;
+            defer payload.deinit(allocator);
+            wire.writeU64Le(&payload, allocator, sid) catch continue;
+            wire.writeU64Le(&payload, allocator, epoch) catch continue;
+            wire.writeU64Le(&payload, allocator, sec_ver) catch continue;
+            wire.writeU32Le(&payload, allocator, @intCast(wire_events.len)) catch continue;
+            var ok = true;
+            for (wire_events) |ev| {
+                http_ws.encodeWireChangeEvent(&payload, allocator, ev) catch {
+                    ok = false;
+                    break;
+                };
+            }
+            if (!ok) continue;
+
+            if (!peer.tryRetain()) continue;
+            const req_id = self.next_delta_req_id.fetchAdd(1, .monotonic);
+            const frame = wire.encodeFrame(allocator, .subscribe_delta, 0, req_id, payload.items) catch {
+                peer.release(allocator);
+                continue;
+            };
+            to_push.append(allocator, .{ .peer = peer, .sub_id = sid, .frame = frame }) catch {
+                allocator.free(frame);
+                peer.release(allocator);
+                continue;
+            };
         }
 
-        self.runtime.engine_mutex.unlock(self.io);
+        self.runtime.unlockEngineExclusive();
         self.peers_mutex.unlock(self.io);
 
         for (to_push.items) |item| {
@@ -1426,3 +1556,249 @@ pub const CoreRpcClient = struct {
         }
     }
 };
+
+test {
+    _ = @import("raft_net.zig");
+}
+
+test "Wave 4B D2: CoreRpcServer Class B filtered live query suppresses non-matching writes, emits view_exit, and Class C count_only emits view_invalidate" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const data_dir = dir_buf[0..dir_len];
+
+    var cfg = try http_ws.ServerConfig.parseSlice(alloc, &.{
+        "--mode=core",
+        "--listen=127.0.0.1:0",
+        "--core-rpc-listen=127.0.0.1:0",
+        "--data-dir",
+        data_dir,
+        "--dev",
+    }, null);
+    defer cfg.deinit();
+    const rt = try ServerRuntime.create(alloc, io, cfg);
+    defer rt.destroy();
+
+    var rpc_srv = try CoreRpcServer.bind(rt);
+    defer rpc_srv.deinit();
+    const srv_thread = try std.Thread.spawn(.{}, CoreRpcServer.serve, .{&rpc_srv});
+    defer {
+        rpc_srv.requestStop();
+        srv_thread.join();
+    }
+
+    const DeltaCollector = struct {
+        alloc: Allocator,
+        io: std.Io,
+        mutex: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        frames: std.ArrayList([]u8) = .empty,
+
+        fn onDelta(ptr: *anyopaque, _: []const u8, _: u64, frame_bytes: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const dup = self.alloc.dupe(u8, frame_bytes) catch return;
+            self.mutex.lockUncancelable(self.io);
+            self.frames.append(self.alloc, dup) catch {
+                self.alloc.free(dup);
+                self.mutex.unlock(self.io);
+                return;
+            };
+            self.cond.broadcast(self.io);
+            self.mutex.unlock(self.io);
+        }
+
+        fn waitForCount(self: *@This(), target: usize, timeout_ms: i64) bool {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            const start = std.Io.Clock.awake.now(self.io).nanoseconds;
+            const deadline = start + @as(i96, timeout_ms) * std.time.ns_per_ms;
+            while (self.frames.items.len < target) {
+                const now = std.Io.Clock.awake.now(self.io).nanoseconds;
+                if (now >= deadline) return false;
+                self.cond.waitTimeout(self.io, &self.mutex, .{
+                    .duration = .{
+                        .raw = std.Io.Duration.fromNanoseconds(deadline - now),
+                        .clock = .awake,
+                    },
+                }) catch {};
+            }
+            return true;
+        }
+
+        fn count(self: *@This()) usize {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            return self.frames.items.len;
+        }
+
+        fn deinit(self: *@This()) void {
+            for (self.frames.items) |f| self.alloc.free(f);
+            self.frames.deinit(self.alloc);
+        }
+    };
+
+    var collector = DeltaCollector{ .alloc = alloc, .io = io };
+    defer collector.deinit();
+
+    var ep_buf: [64]u8 = undefined;
+    const ep = try std.fmt.bufPrint(&ep_buf, "127.0.0.1:{d}", .{rpc_srv.bound_port});
+    const client = try CoreRpcClient.connect(alloc, io, ep, .{
+        .ptr = &collector,
+        .onDelta = DeltaCollector.onDelta,
+    });
+    defer client.release();
+
+    // Helper to encode a SET mutation wire frame
+    const sendSet = struct {
+        fn call(c: *CoreRpcClient, a: Allocator, req_id: u32, mid: []const u8, path: []const u8, status: []const u8) !void {
+            var p: std.ArrayList(u8) = .empty;
+            defer p.deinit(a);
+            try wire.writeBytes(&p, a, "client-1");
+            try wire.writeBytes(&p, a, mid);
+            try wire.writeU64Le(&p, a, 0); // base_rev
+            try p.append(a, 0); // has_gen = false
+            try p.append(a, @backingInt(model.MutationOp.set));
+            try wire.writeBytes(&p, a, path);
+            const fields = [_]model.Field{
+                .{ .key = "status", .value = .{ .string = status } },
+            };
+            try wire.encodeValue(&p, a, .{ .object = &fields });
+            try wire.writeU64Le(&p, a, 0); // cas_expected_revision
+            try wire.writeU64Le(&p, a, 0); // cas_expected_generation
+            const frame = try wire.encodeFrame(a, .mutate_req, 0, req_id, p.items);
+            defer a.free(frame);
+            const resp = try c.callWireFrame(a, null, frame);
+            defer a.free(resp);
+            const rh = try wire.FrameHeader.decode(resp);
+            try testing.expectEqual(wire.MsgType.mutate_resp, rh.msg_type);
+        }
+    }.call;
+
+    // 1. Seed one matching doc ("open") and one non-matching doc ("closed")
+    try sendSet(client, alloc, 1, "m1", "/orgs/acme/posts/p1", "open");
+    try sendSet(client, alloc, 2, "m2", "/orgs/acme/posts/p2", "closed");
+
+    // 2. Subscribe with Class B filter: status == "open"
+    var sub_b_id: u64 = 0;
+    {
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(alloc);
+        try wire.writeBytes(&p, alloc, "/orgs/acme/posts");
+        try p.append(alloc, @backingInt(SubscriptionKind.direct_collection));
+        try p.append(alloc, 0); // has_cursor = false
+        // SubscribeQuerySpec: has_spec=1, 1 filter (status == "open"), 0 order_by, no limit, 0 or_groups, no fulltext
+        try p.append(alloc, 1);
+        try wire.writeU32Le(&p, alloc, 1); // 1 filter
+        try wire.writeBytes(&p, alloc, "status");
+        try p.append(alloc, @backingInt(wire.FilterOp.eq));
+        try wire.encodeValue(&p, alloc, .{ .string = "open" });
+        try wire.writeU32Le(&p, alloc, 0); // 0 order_by
+        try p.append(alloc, 0); // has_limit = false
+        try wire.writeU32Le(&p, alloc, 0); // 0 or_groups
+        try p.append(alloc, 0); // has_fulltext = false
+        const frame = try wire.encodeFrame(alloc, .subscribe_req, 0, 10, p.items);
+        defer alloc.free(frame);
+        const resp = try client.callWireFrame(alloc, null, frame);
+        defer alloc.free(resp);
+        const rh = try wire.FrameHeader.decode(resp);
+        try testing.expectEqual(wire.MsgType.subscribe_ack, rh.msg_type);
+
+        // Verify snapshot contains ONLY the 1 matching doc ("p1"), NOT "p2"!
+        var rpos: usize = wire.header_size;
+        sub_b_id = try wire.readU64Le(resp, &rpos);
+        const cur = try wire.decodeCursor(resp, &rpos, alloc);
+        defer cur.deinit(alloc);
+        const snap_len = try wire.readU32Le(resp, &rpos);
+        try testing.expectEqual(@as(u32, 1), snap_len);
+    }
+
+    // 3. Write a NON-MATCHING doc ("closed") -> Class B subscription MUST suppress it (0 deltas!)
+    try sendSet(client, alloc, 3, "m3", "/orgs/acme/posts/p3", "closed");
+    io.sleep(std.Io.Duration.fromMilliseconds(25), .awake) catch {};
+    try testing.expectEqual(@as(usize, 0), collector.count());
+
+    // 4. Update matching doc p1 from "open" -> "closed" -> MUST emit ChangeOp.view_exit!
+    try sendSet(client, alloc, 4, "m4", "/orgs/acme/posts/p1", "closed");
+    try testing.expect(collector.waitForCount(1, 2000));
+
+    {
+        collector.mutex.lockUncancelable(io);
+        defer collector.mutex.unlock(io);
+        const delta_frame = collector.frames.items[0];
+        const dh = try wire.FrameHeader.decode(delta_frame);
+        try testing.expectEqual(wire.MsgType.subscribe_delta, dh.msg_type);
+        var dpos: usize = wire.header_size;
+        const d_sid = try wire.readU64Le(delta_frame, &dpos);
+        try testing.expectEqual(sub_b_id, d_sid);
+        _ = try wire.readU64Le(delta_frame, &dpos); // epoch
+        _ = try wire.readU64Le(delta_frame, &dpos); // sec_ver
+        const ev_len = try wire.readU32Le(delta_frame, &dpos);
+        try testing.expectEqual(@as(u32, 1), ev_len);
+        // Decode ChangeEvent header: partition_id, rev(8), ord(4), tx_id(8), mutation_id, record_path, op(1)
+        _ = try wire.readBytesSlice(delta_frame, &dpos);
+        _ = try wire.readU64Le(delta_frame, &dpos);
+        _ = try wire.readU32Le(delta_frame, &dpos);
+        _ = try wire.readU64Le(delta_frame, &dpos);
+        _ = try wire.readBytesSlice(delta_frame, &dpos);
+        const rpath = try wire.readBytesSlice(delta_frame, &dpos);
+        try testing.expectEqualStrings("/orgs/acme/posts/p1", rpath);
+        const op = std.enums.fromInt(model.ChangeOp, delta_frame[dpos]) orelse return error.InvalidEncoding;
+        try testing.expectEqual(model.ChangeOp.view_exit, op);
+    }
+
+    // 5. Subscribe with trailing `count_only = 1` (Class C) and verify write emits `ChangeOp.view_invalidate`!
+    var sub_c_id: u64 = 0;
+    {
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(alloc);
+        try wire.writeBytes(&p, alloc, "/orgs/acme/posts");
+        try p.append(alloc, @backingInt(SubscriptionKind.direct_collection));
+        try p.append(alloc, 0); // has_cursor = false
+        try p.append(alloc, 1); // has_spec = 1
+        try wire.writeU32Le(&p, alloc, 0); // 0 filters
+        try wire.writeU32Le(&p, alloc, 0); // 0 order_by
+        try p.append(alloc, 0); // has_limit = false
+        try wire.writeU32Le(&p, alloc, 0); // 0 or_groups
+        try p.append(alloc, 0); // has_fulltext = false
+        try p.append(alloc, 1); // trailing count_only = 1
+        const frame = try wire.encodeFrame(alloc, .subscribe_req, 0, 11, p.items);
+        defer alloc.free(frame);
+        const resp = try client.callWireFrame(alloc, null, frame);
+        defer alloc.free(resp);
+        const rh = try wire.FrameHeader.decode(resp);
+        try testing.expectEqual(wire.MsgType.subscribe_ack, rh.msg_type);
+        var rpos: usize = wire.header_size;
+        sub_c_id = try wire.readU64Le(resp, &rpos);
+    }
+
+    try sendSet(client, alloc, 5, "m5", "/orgs/acme/posts/p4", "closed");
+    try testing.expect(collector.waitForCount(2, 2000));
+    {
+        collector.mutex.lockUncancelable(io);
+        defer collector.mutex.unlock(io);
+        const inv_frame = collector.frames.items[1];
+        const dh = try wire.FrameHeader.decode(inv_frame);
+        try testing.expectEqual(wire.MsgType.subscribe_delta, dh.msg_type);
+        var dpos: usize = wire.header_size;
+        const d_sid = try wire.readU64Le(inv_frame, &dpos);
+        try testing.expectEqual(sub_c_id, d_sid);
+        _ = try wire.readU64Le(inv_frame, &dpos);
+        _ = try wire.readU64Le(inv_frame, &dpos);
+        const ev_len = try wire.readU32Le(inv_frame, &dpos);
+        try testing.expectEqual(@as(u32, 1), ev_len);
+        _ = try wire.readBytesSlice(inv_frame, &dpos);
+        _ = try wire.readU64Le(inv_frame, &dpos);
+        _ = try wire.readU32Le(inv_frame, &dpos);
+        _ = try wire.readU64Le(inv_frame, &dpos);
+        _ = try wire.readBytesSlice(inv_frame, &dpos);
+        _ = try wire.readBytesSlice(inv_frame, &dpos);
+        const op = std.enums.fromInt(model.ChangeOp, inv_frame[dpos]) orelse return error.InvalidEncoding;
+        try testing.expectEqual(model.ChangeOp.view_invalidate, op);
+    }
+}

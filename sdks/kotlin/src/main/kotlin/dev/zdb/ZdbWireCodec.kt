@@ -67,7 +67,8 @@ data class SyncPullRequest(
 data class SubscribeRequest(
     val path: String,
     val kind: SubscriptionKind,
-    val cursor: Cursor? = null
+    val cursor: Cursor? = null,
+    val querySpec: SubscribeQuerySpec? = null
 )
 
 /**
@@ -173,7 +174,8 @@ object ZdbWireCodec {
         requestId: Long,
         path: String,
         kind: SubscriptionKind,
-        cursor: Cursor? = null
+        cursor: Cursor? = null,
+        querySpec: SubscribeQuerySpec? = null
     ): ByteArray {
         val w = ByteWriter(128)
         w.writeString(path)
@@ -184,6 +186,46 @@ object ZdbWireCodec {
         } else {
             w.writeU8(0)
         }
+        // Backwards-compatible trailing extension for Class B/C live query predicates
+        if (querySpec != null && !querySpec.isEmpty) {
+            w.writeU8(1)
+            w.writeU32(querySpec.filters.size)
+            for (f in querySpec.filters) {
+                w.writeString(f.field)
+                w.writeU8(f.op.code)
+                WireCodec.writeValue(w, f.value, preserveObjectAbsent = false)
+            }
+            w.writeU32(querySpec.orderBy.size)
+            for (ob in querySpec.orderBy) {
+                w.writeString(ob.field)
+                w.writeU8(ob.direction.code)
+            }
+            if (querySpec.limit != null) {
+                w.writeU8(1)
+                w.writeU32(querySpec.limit)
+            } else {
+                w.writeU8(0)
+            }
+            w.writeU32(querySpec.orGroups.size)
+            for (group in querySpec.orGroups) {
+                w.writeU32(group.size)
+                for (f in group) {
+                    w.writeString(f.field)
+                    w.writeU8(f.op.code)
+                    WireCodec.writeValue(w, f.value, preserveObjectAbsent = false)
+                }
+            }
+            if (querySpec.fulltext != null) {
+                w.writeU8(1)
+                w.writeString(querySpec.fulltext.field)
+                w.writeString(querySpec.fulltext.query)
+            } else {
+                w.writeU8(0)
+            }
+            if (querySpec.countOnly) {
+                w.writeU8(1)
+            }
+        }
         return encodeFrame(MsgType.SUBSCRIBE_REQ, requestId, w.toByteArray())
     }
 
@@ -193,7 +235,57 @@ object ZdbWireCodec {
         val kind = SubscriptionKind.fromCode(r.readU8())
         val hasCursor = r.readU8() != 0
         val cursor = if (hasCursor) WireCodec.readCursor(r) else null
-        return SubscribeRequest(path, kind, cursor)
+        var querySpec: SubscribeQuerySpec? = null
+        if (r.remaining >= 1) {
+            val hasSpec = r.readU8() != 0
+            if (hasSpec) {
+                val fcount = r.validateCount(r.readU32Unsigned(), 6, 32)
+                val filters = ArrayList<QueryFilter>(fcount)
+                for (i in 0 until fcount) {
+                    val field = r.readString()
+                    val op = FilterOp.fromCode(r.readU8())
+                    val value = WireCodec.readValue(r, 0)
+                    filters.add(QueryFilter(field, op, value))
+                }
+                val ocount = r.validateCount(r.readU32Unsigned(), 5, 24)
+                val orderBy = ArrayList<QueryOrderBy>(ocount)
+                for (i in 0 until ocount) {
+                    val field = r.readString()
+                    val dir = SortDirection.fromCode(r.readU8())
+                    orderBy.add(QueryOrderBy(field, dir))
+                }
+                val hasLimit = r.readU8() != 0
+                val limit = if (hasLimit) r.readU32() else null
+                val ogCount = r.validateCount(r.readU32Unsigned(), 4, 24)
+                val orGroups = ArrayList<List<QueryFilter>>(ogCount)
+                for (gi in 0 until ogCount) {
+                    val gLen = r.validateCount(r.readU32Unsigned(), 6, 32)
+                    val group = ArrayList<QueryFilter>(gLen)
+                    for (fi in 0 until gLen) {
+                        val field = r.readString()
+                        val op = FilterOp.fromCode(r.readU8())
+                        val value = WireCodec.readValue(r, 0)
+                        group.add(QueryFilter(field, op, value))
+                    }
+                    orGroups.add(group)
+                }
+                val hasFulltext = r.readU8() != 0
+                val fulltext = if (hasFulltext) FulltextQuery(r.readString(), r.readString()) else null
+                var countOnly = false
+                if (r.remaining >= 1) {
+                    countOnly = r.readU8() != 0
+                }
+                querySpec = SubscribeQuerySpec(
+                    filters = filters,
+                    orGroups = orGroups,
+                    orderBy = orderBy,
+                    limit = limit,
+                    fulltext = fulltext,
+                    countOnly = countOnly
+                )
+            }
+        }
+        return SubscribeRequest(path, kind, cursor, querySpec)
     }
 
     fun decodeSubscribeAck(payload: ByteArray): SubscribeAck {
@@ -340,9 +432,7 @@ object ZdbWireCodec {
         }
         if (resp.hasMore || resp.lastOrdinal != null) {
             w.writeU8(if (resp.hasMore) 1 else 0)
-            if (resp.lastOrdinal != null) {
-                w.writeU32(resp.lastOrdinal)
-            }
+            w.writeU32(resp.lastOrdinal ?: -1)
         }
         return encodeFrame(MsgType.SYNC_PULL_RESP, requestId, w.toByteArray())
     }
@@ -506,6 +596,8 @@ object ZdbWireCodec {
         val hasLimit = (flags and 0x08) != 0
         val hasPageCursor = (flags and 0x10) != 0
         val exactGet = (flags and 0x20) != 0
+        val hasOrGroups = (flags and 0x40) != 0
+        val hasFulltext = (flags and 0x80) != 0
 
         val depth = if (hasDepth) r.readU16() else null
         val fcount = r.validateCount(r.readU32Unsigned(), 6, 32)
@@ -535,11 +627,29 @@ object ZdbWireCodec {
         for (i in 0 until rcount) {
             includeRefs.add(r.readString())
         }
+        val orGroups = ArrayList<List<QueryFilter>>()
+        if (hasOrGroups) {
+            val ogCount = r.validateCount(r.readU32Unsigned(), 4, 24)
+            for (gi in 0 until ogCount) {
+                val gLen = r.validateCount(r.readU32Unsigned(), 6, 32)
+                val group = ArrayList<QueryFilter>(gLen)
+                for (fi in 0 until gLen) {
+                    val field = r.readString()
+                    val op = FilterOp.fromCode(r.readU8())
+                    val value = WireCodec.readValue(r, 0)
+                    group.add(QueryFilter(field, op, value))
+                }
+                orGroups.add(group)
+            }
+        }
+        val fulltext = if (hasFulltext) FulltextQuery(r.readString(), r.readString()) else null
         return QueryRequest(
             path = path,
             shallow = shallow,
             depth = depth,
             filters = filters,
+            orGroups = orGroups,
+            fulltext = fulltext,
             orderBy = orderBy,
             limit = limit,
             pageCursor = pageCursor,

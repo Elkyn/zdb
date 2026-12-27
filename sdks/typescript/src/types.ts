@@ -314,6 +314,7 @@ export interface SubscribeQuerySpec {
   orderBy?: QueryOrderBy[];
   limit?: number;
   fulltext?: FulltextQuery;
+  countOnly?: boolean;
 }
 
 export interface QueryRequest {
@@ -428,6 +429,8 @@ export const ChangeOp = {
   INSERT: 0,
   UPDATE: 1,
   DELETE: 2,
+  VIEW_EXIT: 3,
+  VIEW_INVALIDATE: 4,
 } as const;
 export type ChangeOp = (typeof ChangeOp)[keyof typeof ChangeOp];
 

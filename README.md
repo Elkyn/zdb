@@ -10,7 +10,7 @@
 - **Real-Time by Construction**: Binary WebSocket subscriptions (`exact_path`, `direct_collection`, `ORDER BY ... LIMIT K` live views) with cursor-based resume, automatic delta catch-up, and bounded backpressure (`FORCE_RESYNC` before OOM).
 - **Explicit, Predictable Performance**: Explicit secondary indexes (`scalar`, `composite`, `array_contains`, `fulltext`), compiled V1 RLS predicates injected **before `LIMIT`**, and deterministic simulation testing (DST) across storage, concurrency, and consensus.
 - **Local-First Offline SDKs**: Shared canonical engine compiled to WebAssembly (`wasm32-freestanding`), C-ABI (`libzdb`), and Node-API (`zdb_napi.node`) powering TypeScript, React, Swift, and Kotlin clients with optimistic mutations and idempotent outbox replay.
-- **Production Operations Built-In**: Split Core + stateless Cloud Run Gateway topology, role-separated X25519 + ChaCha20-Poly1305 AEAD inter-node transport, HTTPS OIDC JWKS with TTL caching, HMAC-authenticated SHA-256 verified backups with epoch bumping, structured JSON logs, and built-in Studio UI.
+- **Production Operations Built-In**: Split Core + stateless Cloud Run Gateway topology, role-separated X25519 + ChaCha20-Poly1305 AEAD inter-node transport, HTTPS OIDC JWKS with TTL caching, SHA-256 verified backups with optional HMAC-SHA256 signing (`ZDB_ARCHIVE_SIGNING_KEY`), archived-WAL PITR (`--target-time` / `--target-seq`) with `database_epoch` bumping, structured JSON logs, and built-in Studio UI.
 
 ---
 
@@ -26,11 +26,14 @@
 # Build the server binary
 zig build server
 
-# Start a local dev server (anonymous access, pretty logs, Studio UI, relaxed scan threshold)
+# Start a local dev server bound to loopback 127.0.0.1:7654
+# (anonymous access, pretty logs, Studio UI, relaxed scan threshold — local development only)
 ./zig-out/bin/zdb-server --dev
 # Or via the CLI:
 node cli/zdb.mjs dev
 ```
+
+> **Loopback-only `--dev` safety**: `--dev` / `--allow-anonymous-dev` is strictly for local loopback (`127.0.0.1`) development. Never run `--dev` or anonymous mode on non-loopback production interfaces; production deployments must configure JWT/JWKS verification (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET`).
 
 Open **ZDB Studio** in your browser at:
 
@@ -163,7 +166,7 @@ ZdbEmbeddedEngine.open(
         │  Stateful Core Cluster (--mode=core, 3–5 Nodes)                │
         │  ┌──────────────────┐  ┌──────────────────┐  ┌──────────────┐  │
         │  │ Raft / Multi-Raft│  │ Query Planner &  │  │ Realtime     │  │
-        │  │ (ZDB_RAFT_SECRET)│  │ Compiled V1 RLS  │  │ Class A / B  │  │
+        │  │ (ZDB_RAFT_SECRET)│  │ Compiled V1 RLS  │  │ Class A/B/C  │  │
         │  └────────┬─────────┘  └────────┬─────────┘  └──────┬───────┘  │
         │           └─────────────────────┼───────────────────┘          │
         │                                 ▼                              │
@@ -171,7 +174,8 @@ ZdbEmbeddedEngine.open(
         │                                 │                              │
         │        LsmEngine (CRC32C WAL · MemTable · SSTables · Bloom)    │
         └─────────────────────────────────┬──────────────────────────────┘
-                                          │ Verified SHA-256 / HMAC Backups
+                                          │ SHA-256 Verified Backups & Archived WAL
+                                          │ (optional HMAC via ZDB_ARCHIVE_SIGNING_KEY)
                                           ▼
                             S3 / GCS / Local Archive Store
 ```
@@ -208,7 +212,13 @@ Authentication supports `ZDB_TOKEN=<jwt>`, `--token-file <path>`, or `--token-st
 ```bash
 zdb-server --help
 zdb-server --dev
+# Restore a SHA-256 verified full backup (bumps database_epoch automatically):
 zdb-server restore auto-1-1735300000-1 --data-dir ./zdb_data --archive-endpoint http://127.0.0.1:9000
+# Point-in-Time Recovery (PITR) replaying archived WAL up to a UTC timestamp or WAL sequence:
+zdb-server restore auto-1-1735300000-1 --data-dir ./zdb_data --target-time 2026-12-27T18:00:00Z
+zdb-server restore auto-1-1735300000-1 --data-dir ./zdb_data --target-seq 4200
+# Verify optional HMAC-SHA256 backup descriptor signature (when backups were signed with the same key):
+zdb-server restore auto-1-1735300000-1 --data-dir ./zdb_data --signing-key "$ZDB_ARCHIVE_SIGNING_KEY"
 ```
 
 ---
@@ -227,9 +237,9 @@ zdb-server restore auto-1-1735300000-1 --data-dir ./zdb_data --archive-endpoint 
      docker compose -f deploy/docker-compose.yml --profile raft up --build
    ```
 3. **Kubernetes 3-Node Raft StatefulSet** (`deploy/k8s-core-statefulset.yaml`):
-   - Headless service (`zdb-core-headless`), Downward API per-pod identity (`ZDB_NODE_ID` / `POD_NAME`), 1-based `ZDB_RAFT_PEERS`, role-separated `ZDB_GATEWAY_SECRET` and `ZDB_RAFT_SECRET`, `/healthz` + `/readyz` probes, and `NetworkPolicy`.
+   - Headless service (`zdb-core-headless`), Downward API per-pod identity (`ZDB_NODE_ID` / `POD_NAME`), 1-based `ZDB_RAFT_PEERS`, role-separated `ZDB_GATEWAY_SECRET` and `ZDB_RAFT_SECRET`, independent Core-side JWT verification (`ZDB_JWKS_URL`, `ZDB_JWT_ISSUER`, `ZDB_JWT_AUDIENCE`, optional `ZDB_JWT_HS256_SECRET`), scheduled backup/GC env vars (`ZDB_BACKUP_INTERVAL_SEC`, `ZDB_GC_RETENTION_SEC`), `/healthz` + `/readyz` probes, and `NetworkPolicy`.
 4. **Cloud Run Stateless Edge Gateway** (`deploy/cloudrun-gateway.yaml`):
-   - Scales 1–100 instances with 60-minute WebSocket duration, HTTPS OIDC JWKS (`ZDB_JWKS_URL`) with 5-minute TTL cache & rate-limited unknown-`kid` refresh, and structured JSON logging (`ZDB_LOG_FORMAT=json`).
+   - Scales 1–100 instances with 60-minute WebSocket duration, Direct VPC Egress (or Serverless VPC Access connector) to private Core RPC endpoints, HTTPS OIDC JWKS (`ZDB_JWKS_URL`) with 5-minute TTL cache & rate-limited unknown-`kid` refresh, and structured JSON logging (`ZDB_LOG_FORMAT=json`).
 
 ---
 
@@ -241,6 +251,9 @@ Run the 12-workload benchmark suite (details in [`docs/BENCHMARKS.md`](docs/BENC
 # Fast CI smoke benchmark (~1–3s)
 zig build bench -- --smoke
 
+# Live-server TCP+WebSocket E2E benchmark suite (including authenticated JWT + RLS benchmark E8)
+zig build server && zig build bench -- --e2e --smoke
+
 # ReleaseFast production-scale benchmark with JSON summary
 zig build bench -Doptimize=ReleaseFast -- --json
 ```
@@ -251,10 +264,11 @@ All 15 mandatory observability metrics (HDR commit & query latency percentiles, 
 
 ## Security Highlights
 
+- **Loopback-Only `--dev` Mode**: `--dev` / `--allow-anonymous-dev` binds to `127.0.0.1` by default and is intended strictly for local development. Production deployments on non-loopback addresses must run without `--dev` and configure JWT verification (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET`).
 - **Strict RFC 8725 JWT Verification**: `HS256`, `RS256`, `ES256`, `EdDSA` with `iss`/`aud`/`exp` checks, fractional `exp` enforcement, and `JwksFetcher` supporting `https://` OIDC endpoints with 256 KiB cap, timeouts, 5-min TTL caching, and 10s anti-DoS refresh cooldown on unknown `kid`.
 - **Compiled V1 Row-Level Security (RLS)**: Evaluated before `LIMIT` to prevent hidden-record count oracles; non-admin `/explain` diagnostics are redacted.
-- **Role-Separated AEAD Cluster Transport (`ZDB-ENC2`)**: X25519 ephemeral key exchange + HKDF-SHA256 + ChaCha20-Poly1305 with distinct `ZDB_GATEWAY_SECRET` and `ZDB_RAFT_SECRET` trust domains and zero-downtime key rotation (`*_PREV`).
-- **Cryptographically Verified Backups & Restores**: Immutable `auto-{epoch}-{timestamp}-{seq}` backup IDs, per-file SHA-256 verification, optional HMAC-SHA256 descriptor signing, isolated staging directory swap (zero post-backup WAL resurrection), and automatic `database_epoch` increment.
+- **Raft Cluster Auth & Role-Separated AEAD Transport (`ZDB-ENC2`)**: X25519 ephemeral key exchange + HKDF-SHA256 + ChaCha20-Poly1305 with distinct `ZDB_GATEWAY_SECRET` (Gateway↔Core RPC) and `ZDB_RAFT_SECRET` (Core↔Core Raft consensus) trust domains and zero-downtime key rotation (`*_PREV`). Core nodes verify forwarded client JWTs independently (`ZDB_JWKS_URL` / `ZDB_JWT_ISSUER` / `ZDB_JWT_AUDIENCE`), while stateless Gateways receive only `ZDB_GATEWAY_SECRET` (never `ZDB_RAFT_SECRET`).
+- **SHA-256 Verified Backups, PITR & Restores**: Immutable `auto-{epoch}-{timestamp}-{seq}` backup IDs with per-file SHA-256 verification on restore, isolated staging-directory swap (zero post-backup WAL resurrection), Point-in-Time Recovery (PITR) via archived WAL replay (`--target-time` or `--target-seq`), and automatic `database_epoch` increment. Optional HMAC-SHA256 backup descriptor signing/verification is enabled only when a signing key is explicitly provided (`--signing-key` / `ZDB_ARCHIVE_SIGNING_KEY`); unconfigured backups rely on per-file SHA-256 checksums rather than HMAC signatures.
 
 ---
 

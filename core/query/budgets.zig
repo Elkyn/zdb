@@ -7,12 +7,14 @@ const IndexField = model.IndexField;
 const SortDirection = model.SortDirection;
 
 pub const default_max_scan_records: usize = 1_000;
+pub const default_max_count_scan_records: u32 = 100_000;
 pub const default_max_results: usize = 1_000;
 pub const default_max_partitions: usize = 1;
 pub const default_max_or_branches: usize = 32;
 
 pub const CostBudget = struct {
     max_scan_records: usize = default_max_scan_records,
+    max_count_scan_records: u32 = default_max_count_scan_records,
     max_results: usize = default_max_results,
     max_partitions: usize = default_max_partitions,
     max_or_branches: usize = default_max_or_branches,

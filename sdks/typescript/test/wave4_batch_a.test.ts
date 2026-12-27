@@ -1,0 +1,1136 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+
+import {
+  ABSENT,
+  ChangeOp,
+  ErrorCode,
+  FilterOp,
+  IndexKind,
+  IndexState,
+  MutationOp,
+  SortDirection,
+  SubscriptionKind,
+  ValueTag,
+  ZdbError,
+  type ChangeEvent,
+  type Cursor,
+  type MutationEnvelope,
+  type MutationReceipt,
+  type QueryRequest,
+  type QueryResponse,
+  type RecordEnvelope,
+  type ResultEnvelope,
+  type SubscribeAck,
+  type SubscribeQuerySpec,
+  type SyncPullResp,
+  type ZdbValue,
+} from "../src/types.ts";
+import {
+  MsgType,
+  decodeFrame,
+  decodeSubscribeDelta,
+  decodeValue,
+  encodeFrame,
+  encodeSubscribeReq,
+  encodeValue,
+} from "../src/wire.ts";
+import { ZdbBuilder, ZdbCollectionRef, type WatchCallback, type WatchEvent, type ZdbTransport } from "../src/builder.ts";
+import {
+  MemoryPersistenceAdapter,
+  MemoryStorage,
+  OfflineZdbClient,
+  type OfflineTransport,
+} from "../src/offline/index.ts";
+
+const execFileAsync = promisify(execFile);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "../../..");
+
+function makeCursor(rev = 1n): Cursor {
+  return {
+    databaseEpoch: 1n,
+    partitionId: "acme",
+    revision: rev,
+    queryHash: 0n,
+    securityVersion: 1n,
+    partitionCursors: [],
+  };
+}
+
+// --- 1. C4: Mid-transaction crash recovery with persisted (revision, ordinal) checkpoint ---
+
+test("C4: Mid-transaction crash recovery persists (revision, ordinal) checkpoint and resumes with zero skipped events", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "zdb-c4-crash-"));
+  const persistFile = path.join(tmpDir, "c4_state.json");
+  try {
+    const allEvents: ChangeEvent[] = [
+      {
+        partitionId: "acme",
+        revision: 5n,
+        ordinal: 0,
+        txId: 5n,
+        mutationId: "tx5",
+        recordPath: "/orgs/acme/posts/p1",
+        op: ChangeOp.INSERT,
+        changedFields: [],
+        beforeIndexedFields: ABSENT,
+        afterOrDelta: { title: "Tx5-Ord0" },
+      },
+      {
+        partitionId: "acme",
+        revision: 5n,
+        ordinal: 1,
+        txId: 5n,
+        mutationId: "tx5",
+        recordPath: "/orgs/acme/posts/p2",
+        op: ChangeOp.INSERT,
+        changedFields: [],
+        beforeIndexedFields: ABSENT,
+        afterOrDelta: { title: "Tx5-Ord1" },
+      },
+      {
+        partitionId: "acme",
+        revision: 5n,
+        ordinal: 2,
+        txId: 5n,
+        mutationId: "tx5",
+        recordPath: "/orgs/acme/posts/p3",
+        op: ChangeOp.INSERT,
+        changedFields: [],
+        beforeIndexedFields: ABSENT,
+        afterOrDelta: { title: "Tx5-Ord2" },
+      },
+      {
+        partitionId: "acme",
+        revision: 5n,
+        ordinal: 3,
+        txId: 5n,
+        mutationId: "tx5",
+        recordPath: "/orgs/acme/posts/p4",
+        op: ChangeOp.INSERT,
+        changedFields: [],
+        beforeIndexedFields: ABSENT,
+        afterOrDelta: { title: "Tx5-Ord3" },
+      },
+      {
+        partitionId: "acme",
+        revision: 6n,
+        ordinal: 0,
+        txId: 6n,
+        mutationId: "tx6",
+        recordPath: "/orgs/acme/posts/p5",
+        op: ChangeOp.INSERT,
+        changedFields: [],
+        beforeIndexedFields: ABSENT,
+        afterOrDelta: { title: "Tx6-Ord0" },
+      },
+    ];
+
+    const pullCalls: Array<{ rev: bigint; ordinal: number | undefined }> = [];
+    let crashOnSecondPage = true;
+
+    const transport: OfflineTransport = {
+      defaultClientId: "c4-client",
+      nextMutationId: () => "m-c4",
+      async executeQuery(): Promise<QueryResponse> {
+        return {
+          snapshotRevision: 1n,
+          databaseEpoch: 1n,
+          count: 0n,
+          items: [],
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      },
+      async executeExplain() {
+        throw new Error("unused");
+      },
+      async executeMutate() {
+        throw new Error("unused");
+      },
+      async executeTx() {
+        throw new Error("unused");
+      },
+      async pullChanges(_pid, afterRevision, _expectedEpoch, afterOrdinal): Promise<SyncPullResp> {
+        const rev = BigInt(afterRevision);
+        pullCalls.push({ rev, ordinal: afterOrdinal });
+
+        if (crashOnSecondPage && pullCalls.length === 2) {
+          crashOnSecondPage = false;
+          throw new Error("ECONNRESET: simulated mid-transaction crash between page 1 and page 2");
+        }
+
+        const remaining = allEvents.filter((e) => {
+          if (e.revision > rev) return true;
+          if (e.revision === rev && afterOrdinal !== undefined && e.ordinal > afterOrdinal) return true;
+          return false;
+        });
+        const page = remaining.slice(0, 2);
+        const hasMore = remaining.length > 2;
+        const last = page[page.length - 1];
+        return {
+          databaseEpoch: 1n,
+          currentRevision: last ? last.revision : 6n,
+          gcFloorRevision: 0n,
+          securityVersion: 1n,
+          events: page,
+          hasMore,
+          lastOrdinal: hasMore && last ? last.ordinal : 0xffffffff,
+        };
+      },
+    };
+
+    // Session 1: seed partition at rev 1, then reconnect crashes AFTER page 1 (rev=5, lastOrdinal=1)
+    const storage1 = new MemoryPersistenceAdapter({ filePath: persistFile });
+    const client1 = new OfflineZdbClient({
+      clientId: "c4-client",
+      transport,
+      storage: storage1,
+      online: true,
+    });
+    await client1.at("/orgs/acme/posts").list();
+    await assert.rejects(() => client1.reconnect(), /simulated mid-transaction crash/);
+
+    // Verify checkpoint persisted as (5n, 1) — NEVER (5n, null)!
+    assert.deepEqual(client1.getCache().getPartitionCheckpoint("acme"), {
+      revision: 5n,
+      ordinal: 1,
+    });
+    await client1.close();
+
+    // Session 2: cold restart from disk -> MUST load checkpoint (5n, 1) and resume at ordinal > 1!
+    const storage2 = new MemoryPersistenceAdapter({ filePath: persistFile });
+    const client2 = new OfflineZdbClient({
+      clientId: "c4-client",
+      transport,
+      storage: storage2,
+      online: true,
+    });
+    await client2.init();
+    assert.deepEqual(client2.getCache().getPartitionCheckpoint("acme"), {
+      revision: 5n,
+      ordinal: 1,
+    });
+
+    const report = await client2.reconnect();
+    assert.equal(report.pulledEventsCount, 3); // ord 2, ord 3 of rev 5 + ord 0 of rev 6
+
+    // Check exact pull sequence:
+    // 1. Session 1 page 1: (1n, undefined) -> received ord 0,1 of rev 5, persisted (5n, 1)
+    // 2. Session 1 page 2: (5n, 1) -> crashed!
+    // 3. Session 2 page 1: (5n, 1) -> received ord 2,3 of rev 5, persisted (5n, 3)
+    // 4. Session 2 page 2: (5n, 3) -> received ord 0 of rev 6 with lastOrdinal=0xffffffff -> persisted (6n, null)!
+    assert.deepEqual(pullCalls, [
+      { rev: 1n, ordinal: undefined },
+      { rev: 5n, ordinal: 1 },
+      { rev: 5n, ordinal: 1 },
+      { rev: 5n, ordinal: 3 },
+    ]);
+
+    // Once whole revision completes (lastOrdinal === 0xffffffff), checkpoint advances to (6n, null)!
+    assert.deepEqual(client2.getCache().getPartitionCheckpoint("acme"), {
+      revision: 6n,
+      ordinal: null,
+    });
+
+    // ZERO skipped events: all 5 records exist!
+    const allDocs = client2.at("/orgs/acme/posts").listSync().data;
+    assert.equal(allDocs.length, 5);
+    for (let i = 1; i <= 5; i++) {
+      assert.ok(allDocs.some((d) => d.path === `/orgs/acme/posts/p${i}`), `missing p${i}`);
+    }
+    await client2.close();
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// --- 2. C4: Watermark isolation — narrow get() / filtered query() MUST NOT advance journal cursor ---
+
+test("C4: Narrow point-get and filtered/limited queries MUST NOT advance partition journal sync watermark", async () => {
+  const pullCalls: Array<{ rev: bigint; ordinal: number | undefined }> = [];
+  const journalEvents: ChangeEvent[] = [
+    {
+      partitionId: "acme",
+      revision: 7n,
+      ordinal: 0,
+      txId: 7n,
+      mutationId: "m7",
+      recordPath: "/orgs/acme/posts/p-other",
+      op: ChangeOp.INSERT,
+      changedFields: [],
+      beforeIndexedFields: ABSENT,
+      afterOrDelta: { title: "Other Post Missed If Watermark Jumped", status: "archived" },
+    },
+    {
+      partitionId: "acme",
+      revision: 10n,
+      ordinal: 0,
+      txId: 10n,
+      mutationId: "m10",
+      recordPath: "/orgs/acme/posts/p-urgent",
+      op: ChangeOp.INSERT,
+      changedFields: [],
+      beforeIndexedFields: ABSENT,
+      afterOrDelta: { title: "Urgent Post", status: "urgent" },
+    },
+  ];
+
+  const transport: OfflineTransport = {
+    defaultClientId: "c4-iso",
+    nextMutationId: () => "m-iso",
+    async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+      if (req.exactGet) {
+        return {
+          snapshotRevision: 10n,
+          databaseEpoch: 1n,
+          count: 1n,
+          items: [
+            {
+              partitionId: "acme",
+              path: req.path,
+              revision: 10n,
+              generation: 1n,
+              deleted: false,
+              payload: { title: "Urgent Post", status: "urgent" },
+            },
+          ],
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      }
+      if (req.filters && req.filters.length > 0) {
+        return {
+          snapshotRevision: 12n,
+          databaseEpoch: 1n,
+          count: 1n,
+          items: [
+            {
+              partitionId: "acme",
+              path: "/orgs/acme/posts/p-urgent",
+              revision: 10n,
+              generation: 1n,
+              deleted: false,
+              payload: { title: "Urgent Post", status: "urgent" },
+            },
+          ],
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      }
+      return {
+        snapshotRevision: 5n,
+        databaseEpoch: 1n,
+        count: 0n,
+        items: [],
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate() {
+      throw new Error("unused");
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+    async pullChanges(_pid, afterRevision, _expectedEpoch, afterOrdinal): Promise<SyncPullResp> {
+      const rev = BigInt(afterRevision);
+      pullCalls.push({ rev, ordinal: afterOrdinal });
+      const events = journalEvents.filter((e) => e.revision > rev);
+      return {
+        databaseEpoch: 1n,
+        currentRevision: 12n,
+        gcFloorRevision: 0n,
+        securityVersion: 1n,
+        events,
+        hasMore: false,
+        lastOrdinal: 0xffffffff,
+      };
+    },
+  };
+
+  // Case A: Fresh client does ONLY a narrow get() at snapshotRevision=10 and a filtered query at rev=12
+  const clientA = new OfflineZdbClient({
+    clientId: "c4-iso-a",
+    transport,
+    storage: new MemoryStorage(),
+    online: true,
+  });
+  await clientA.at("/orgs/acme/posts/p-urgent").get();
+  assert.deepEqual(clientA.getCache().getPartitionCheckpoint("acme"), { revision: 0n, ordinal: null });
+  await clientA.at("/orgs/acme/posts").where("status", "==", "urgent").list();
+  assert.deepEqual(clientA.getCache().getPartitionCheckpoint("acme"), { revision: 0n, ordinal: null });
+  assert.equal(clientA.getCache().getPartitionRevision("acme"), 12n); // observed high-water mark
+
+  await clientA.reconnect();
+  assert.deepEqual(pullCalls[0], { rev: 0n, ordinal: undefined });
+  assert.deepEqual(clientA.at("/orgs/acme/posts/p-other").getSync().data, {
+    title: "Other Post Missed If Watermark Jumped",
+    status: "archived",
+  });
+  await clientA.close();
+
+  // Case B: Client with established journal checkpoint at rev 5 does narrow get() at rev 10 & filtered query at rev 12
+  pullCalls.length = 0;
+  const clientB = new OfflineZdbClient({
+    clientId: "c4-iso-b",
+    transport,
+    storage: new MemoryStorage(),
+    online: true,
+  });
+  await clientB.at("/orgs/acme/posts").list(); // unfiltered full list establishes checkpoint at rev 5
+  assert.deepEqual(clientB.getCache().getPartitionCheckpoint("acme"), { revision: 5n, ordinal: null });
+
+  await clientB.at("/orgs/acme/posts/p-urgent").get(); // rev 10 narrow get
+  await clientB.at("/orgs/acme/posts").where("status", "==", "urgent").list(); // rev 12 filtered query
+  assert.deepEqual(clientB.getCache().getPartitionCheckpoint("acme"), { revision: 5n, ordinal: null });
+
+  await clientB.reconnect();
+  assert.deepEqual(pullCalls[0], { rev: 5n, ordinal: undefined });
+  assert.deepEqual(clientB.at("/orgs/acme/posts/p-other").getSync().data, {
+    title: "Other Post Missed If Watermark Jumped",
+    status: "archived",
+  });
+  await clientB.close();
+});
+
+// --- 3. C2-SDK: RECEIPT_EXPIRED routes through onConflict without silently discarding ---
+
+test("C2-SDK: RECEIPT_EXPIRED routes to onConflict with fresh server record and retries with a new mutationId", async () => {
+  const sentMutationIds: string[] = [];
+  let serverDoc: Record<string, ZdbValue> = { title: "Server Latest", body: "Fresh Server Body" };
+  let serverRev = 10n;
+  let serverGen = 3n;
+
+  const expiredMutationIds = new Set<string>(["old-expired-mut-1", "old-expired-mut-2"]);
+
+  const transport: OfflineTransport = {
+    defaultClientId: "c2-client",
+    nextMutationId: () => "m-unused",
+    async executeQuery(): Promise<QueryResponse> {
+      return {
+        snapshotRevision: serverRev,
+        databaseEpoch: 1n,
+        count: 1n,
+        items: [
+          {
+            partitionId: "acme",
+            path: "/orgs/acme/posts/p1",
+            revision: serverRev,
+            generation: serverGen,
+            deleted: false,
+            payload: { ...serverDoc },
+          },
+        ],
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate(env: MutationEnvelope): Promise<MutationReceipt> {
+      sentMutationIds.push(env.mutationId);
+      if (expiredMutationIds.has(env.mutationId)) {
+        if (env.mutationId === "old-expired-mut-1") {
+          throw new ZdbError(ErrorCode.RECEIPT_EXPIRED, "idempotency receipt expired");
+        }
+        return {
+          revision: serverRev,
+          generation: serverGen,
+          status: ErrorCode.RECEIPT_EXPIRED,
+          result: ABSENT,
+        };
+      }
+      serverRev += 1n;
+      serverDoc = { ...(env.payload as Record<string, ZdbValue>) };
+      return {
+        revision: serverRev,
+        generation: serverGen,
+        status: ErrorCode.OK,
+        result: ABSENT,
+      };
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+    async pullChanges(): Promise<SyncPullResp> {
+      return {
+        databaseEpoch: 1n,
+        currentRevision: serverRev,
+        gcFloorRevision: 0n,
+        securityVersion: 1n,
+        events: [
+          {
+            partitionId: "acme",
+            revision: serverRev,
+            ordinal: 0,
+            txId: serverRev,
+            mutationId: sentMutationIds[sentMutationIds.length - 1] ?? "",
+            recordPath: "/orgs/acme/posts/p1",
+            op: ChangeOp.UPDATE,
+            changedFields: [],
+            beforeIndexedFields: ABSENT,
+            afterOrDelta: { ...serverDoc },
+          },
+        ],
+        hasMore: false,
+        lastOrdinal: 0xffffffff,
+      };
+    },
+  };
+
+  // Case A: thrown ZdbError(RECEIPT_EXPIRED) -> onConflict rebases & retries with fresh mutationId
+  const seenCodes: ErrorCode[] = [];
+  const rejected: ErrorCode[] = [];
+  const clientA = new OfflineZdbClient({
+    clientId: "c2-client",
+    transport,
+    storage: new MemoryStorage(),
+    online: false,
+    onOutboxReject: (e) => rejected.push(e.code),
+    onConflict: ({ code, localValue, serverValue, retryWith }) => {
+      seenCodes.push(code);
+      return retryWith({
+        ...(serverValue as Record<string, ZdbValue>),
+        title: (localValue as Record<string, ZdbValue>).title,
+      });
+    },
+  });
+  await clientA.init();
+  await clientA.at("/orgs/acme/posts/p1").set(
+    { title: "User Offline Edit Preserved" },
+    { mutationId: "old-expired-mut-1" },
+  );
+
+  const reportA = await clientA.reconnect();
+  assert.deepEqual(seenCodes, [ErrorCode.RECEIPT_EXPIRED]);
+  assert.equal(rejected.length, 0);
+  assert.equal(reportA.drain.acked.length, 1);
+  assert.equal(reportA.drain.rejected.length, 0);
+  assert.equal(sentMutationIds[0], "old-expired-mut-1");
+  assert.notEqual(sentMutationIds[1], "old-expired-mut-1", "retry MUST use a fresh mutationId");
+  assert.deepEqual(serverDoc, {
+    title: "User Offline Edit Preserved",
+    body: "Fresh Server Body",
+  });
+  await clientA.close();
+
+  // Case B: receipt.status === RECEIPT_EXPIRED -> onConflict discard() cleanly removes without reject
+  seenCodes.length = 0;
+  const clientB = new OfflineZdbClient({
+    clientId: "c2-client-b",
+    transport,
+    storage: new MemoryStorage(),
+    online: false,
+    onOutboxReject: (e) => rejected.push(e.code),
+    onConflict: ({ code, discard }) => {
+      seenCodes.push(code);
+      return discard();
+    },
+  });
+  await clientB.init();
+  await clientB.at("/orgs/acme/posts/p1").set(
+    { title: "Discarded Expired Edit" },
+    { mutationId: "old-expired-mut-2" },
+  );
+  const reportB = await clientB.reconnect();
+  assert.deepEqual(seenCodes, [ErrorCode.RECEIPT_EXPIRED]);
+  assert.equal(rejected.length, 0);
+  assert.equal(reportB.drain.discarded?.length, 1);
+  assert.equal(clientB.getOutbox().pendingCount(), 0);
+  await clientB.close();
+});
+
+// --- 4. C8-SDK: VIEW_EXIT never tombstones shared offline cache; VIEW_INVALIDATE never resets epoch ---
+
+test("C8-SDK: VIEW_EXIT removes record from filtered view only without tombstoning shared offline cache, and VIEW_INVALIDATE requeries single watch without epoch reset", async () => {
+  const todoCards: RecordEnvelope[] = [
+    {
+      partitionId: "acme",
+      path: "/orgs/acme/posts/card-1",
+      revision: 1n,
+      generation: 1n,
+      deleted: false,
+      payload: { title: "Ship Wave 4", status: "todo" },
+    },
+    {
+      partitionId: "acme",
+      path: "/orgs/acme/posts/card-2",
+      revision: 2n,
+      generation: 1n,
+      deleted: false,
+      payload: { title: "Write Docs", status: "todo" },
+    },
+  ];
+  let serverTodoSnapshot = [...todoCards];
+  const watchCallbacks = new Map<string, WatchCallback>();
+  const queryCalls: QueryRequest[] = [];
+
+  const transport: OfflineTransport = {
+    defaultClientId: "c8-offline",
+    nextMutationId: () => "m-c8",
+    async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+      queryCalls.push(req);
+      if (req.exactGet) {
+        const found = todoCards.find((r) => r.path === req.path);
+        return {
+          snapshotRevision: 2n,
+          databaseEpoch: 7n,
+          count: found ? 1n : 0n,
+          items: found ? [found] : [],
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      }
+      return {
+        snapshotRevision: 5n,
+        databaseEpoch: 7n,
+        count: BigInt(serverTodoSnapshot.length),
+        items: serverTodoSnapshot,
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate() {
+      throw new Error("unused");
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+    async subscribe(subPath, _kind, cb, _cursor, spec) {
+      const key = `${subPath}:${JSON.stringify(spec ?? null)}`;
+      watchCallbacks.set(key, cb);
+      return {
+        ack: {
+          subscriptionId: BigInt(watchCallbacks.size),
+          cursor: { ...makeCursor(2n), databaseEpoch: 7n },
+          snapshot: [],
+          deltas: [],
+        },
+        unsubscribe: async () => {
+          watchCallbacks.delete(key);
+        },
+      };
+    },
+  };
+
+  const epochResets: bigint[] = [];
+  const client = new OfflineZdbClient({
+    clientId: "c8-offline",
+    transport,
+    storage: new MemoryStorage(),
+    online: true,
+    onEpochReset: (ep) => epochResets.push(ep),
+  });
+
+  // Also cache an unrelated record to prove VIEW_INVALIDATE does NOT wipe the cache
+  await client.getCache().putRecord({
+    partitionId: "acme",
+    path: "/orgs/acme/users/u1",
+    revision: 1n,
+    generation: 1n,
+    deleted: false,
+    payload: { name: "Alice" },
+  });
+
+  const todoEvents: Array<ResultEnvelope<ZdbValue | RecordEnvelope[]>> = [];
+  const unwatchTodo = await client
+    .at("/orgs/acme/posts")
+    .where("status", "==", "todo")
+    .watch((ev) => todoEvents.push(ev));
+
+  const todoCb = Array.from(watchCallbacks.values())[0];
+  assert.ok(todoCb, "todo filtered subscription should be registered");
+  assert.equal((todoEvents[todoEvents.length - 1].data as RecordEnvelope[]).length, 2);
+
+  // 1. Push ChangeOp.VIEW_EXIT with ABSENT payload for card-1 (e.g. Kanban card moved todo -> done)
+  todoCb({
+    type: "delta",
+    subscriptionId: 1n,
+    deltas: [
+      {
+        partitionId: "acme",
+        revision: 3n,
+        ordinal: 0,
+        txId: 3n,
+        mutationId: "move-card-1",
+        recordPath: "/orgs/acme/posts/card-1",
+        op: ChangeOp.VIEW_EXIT,
+        changedFields: ["status"],
+        beforeIndexedFields: ABSENT,
+        afterOrDelta: ABSENT,
+      },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // card-1 MUST be removed from the todo filtered view...
+  const afterExitView = todoEvents[todoEvents.length - 1].data as RecordEnvelope[];
+  assert.deepEqual(
+    afterExitView.map((r) => r.path),
+    ["/orgs/acme/posts/card-2"],
+  );
+  // ...AND MUST remain ALIVE (NOT deleted/tombstoned!) in the shared offline cache!
+  const sharedCard1 = client.getCache().getRecord("/orgs/acme/posts/card-1");
+  assert.ok(sharedCard1, "card-1 must remain in shared offline cache");
+  assert.equal(sharedCard1.deleted, false, "VIEW_EXIT must NEVER tombstone shared offline cache");
+  assert.deepEqual(sharedCard1.payload, { title: "Ship Wave 4", status: "todo" });
+
+  // 2. Push ChangeOp.VIEW_INVALIDATE on todo subscription -> targeted re-query ONLY, NO database_epoch reset!
+  const queriesBeforeInv = queryCalls.length;
+  serverTodoSnapshot = [
+    {
+      partitionId: "acme",
+      path: "/orgs/acme/posts/card-3",
+      revision: 5n,
+      generation: 1n,
+      deleted: false,
+      payload: { title: "Fresh After Invalidate", status: "todo" },
+    },
+  ];
+  todoCb({
+    type: "delta",
+    subscriptionId: 1n,
+    deltas: [
+      {
+        partitionId: "acme",
+        revision: 5n,
+        ordinal: 0,
+        txId: 5n,
+        mutationId: "inv-1",
+        recordPath: "/orgs/acme/posts",
+        op: ChangeOp.VIEW_INVALIDATE,
+        changedFields: [],
+        beforeIndexedFields: ABSENT,
+        afterOrDelta: ABSENT,
+      },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(queryCalls.length, queriesBeforeInv + 1, "VIEW_INVALIDATE must trigger a targeted re-query");
+  assert.equal(epochResets.length, 0, "VIEW_INVALIDATE must NEVER trigger database_epoch reset");
+  assert.equal(client.getCache().getDatabaseEpoch(), 7n, "databaseEpoch must remain intact");
+  assert.deepEqual(
+    client.getCache().getRecord("/orgs/acme/users/u1")?.payload,
+    { name: "Alice" },
+    "unrelated cached records must survive VIEW_INVALIDATE",
+  );
+  const afterInvView = todoEvents[todoEvents.length - 1].data as RecordEnvelope[];
+  assert.deepEqual(
+    afterInvView.map((r) => r.path),
+    ["/orgs/acme/posts/card-3"],
+  );
+
+  await unwatchTodo();
+  await client.close();
+});
+
+test("C8-SDK: ZdbBuilder filtered watch handles VIEW_EXIT and VIEW_INVALIDATE + wire decode validates ChangeOp 3 & 4", async () => {
+  // 1. Wire decode test for ChangeOp.VIEW_EXIT (3) and ChangeOp.VIEW_INVALIDATE (4)
+  const buildDeltaPayload = (opCode: number): Uint8Array => {
+    const parts: Uint8Array[] = [];
+    const pushU8 = (v: number) => parts.push(new Uint8Array([v]));
+    const pushU32 = (v: number) => {
+      const b = new Uint8Array(4);
+      new DataView(b.buffer).setUint32(0, v, true);
+      parts.push(b);
+    };
+    const pushU64 = (v: bigint) => {
+      const b = new Uint8Array(8);
+      new DataView(b.buffer).setBigUint64(0, v, true);
+      parts.push(b);
+    };
+    const pushStr = (s: string) => {
+      const enc = new TextEncoder().encode(s);
+      pushU32(enc.length);
+      parts.push(enc);
+    };
+    pushU64(1n); // subscriptionId
+    pushU64(1n); // databaseEpoch
+    pushU64(1n); // securityVersion
+    pushU32(1); // count
+    pushStr("acme");
+    pushU64(9n); // revision
+    pushU32(0); // ordinal
+    pushU64(9n); // txId
+    pushStr("m-op");
+    pushStr("/orgs/acme/posts/p1");
+    pushU8(opCode);
+    pushU32(0); // changedFields
+    pushU8(ValueTag.ABSENT);
+    pushU8(ValueTag.ABSENT);
+    const total = parts.reduce((acc, p) => acc + p.length, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  };
+
+  assert.equal(decodeSubscribeDelta(buildDeltaPayload(ChangeOp.VIEW_EXIT)).deltas[0].op, ChangeOp.VIEW_EXIT);
+  assert.equal(decodeSubscribeDelta(buildDeltaPayload(ChangeOp.VIEW_INVALIDATE)).deltas[0].op, ChangeOp.VIEW_INVALIDATE);
+  assert.throws(() => decodeSubscribeDelta(buildDeltaPayload(99)), (e: unknown) => e instanceof ZdbError);
+
+  // 2. ZdbBuilder filtered watch preserves VIEW_EXIT and re-queries on VIEW_INVALIDATE
+  let pushedCb: WatchCallback | null = null;
+  let requeryCount = 0;
+  const transport: ZdbTransport = {
+    defaultClientId: "b-c8",
+    nextMutationId: () => "m",
+    async executeQuery(): Promise<QueryResponse> {
+      requeryCount += 1;
+      return {
+        snapshotRevision: 10n,
+        databaseEpoch: 1n,
+        count: 1n,
+        items: [
+          {
+            partitionId: "acme",
+            path: "/orgs/acme/posts/p2",
+            revision: 10n,
+            generation: 1n,
+            deleted: false,
+            payload: { status: "todo" },
+          },
+        ],
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate() {
+      throw new Error("unused");
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+    async subscribe(_p, _k, cb) {
+      pushedCb = cb;
+      const ack: SubscribeAck = {
+        subscriptionId: 5n,
+        cursor: makeCursor(1n),
+        snapshot: [
+          {
+            partitionId: "acme",
+            path: "/orgs/acme/posts/p1",
+            revision: 1n,
+            generation: 1n,
+            deleted: false,
+            payload: { status: "todo" },
+          },
+        ],
+        deltas: [],
+      };
+      return { ack, unsubscribe: async () => {} };
+    },
+  };
+
+  const events: WatchEvent[] = [];
+  const unsub = await new ZdbBuilder(transport, "/orgs/acme/posts")
+    .where("status", "==", "todo")
+    .watch((ev) => events.push(ev));
+
+  pushedCb!({
+    type: "delta",
+    subscriptionId: 5n,
+    deltas: [
+      {
+        partitionId: "acme",
+        revision: 2n,
+        ordinal: 0,
+        txId: 2n,
+        mutationId: "m-exit",
+        recordPath: "/orgs/acme/posts/p1",
+        op: ChangeOp.VIEW_EXIT,
+        changedFields: [],
+        beforeIndexedFields: ABSENT,
+        afterOrDelta: ABSENT,
+      },
+    ],
+  });
+  assert.equal(events.length, 2);
+  assert.equal(events[1].deltas?.[0].op, ChangeOp.VIEW_EXIT);
+  assert.equal(events[1].snapshot?.length, 0);
+
+  pushedCb!({
+    type: "delta",
+    subscriptionId: 5n,
+    deltas: [
+      {
+        partitionId: "acme",
+        revision: 10n,
+        ordinal: 0,
+        txId: 10n,
+        mutationId: "m-inv",
+        recordPath: "/orgs/acme/posts",
+        op: ChangeOp.VIEW_INVALIDATE,
+        changedFields: [],
+        beforeIndexedFields: ABSENT,
+        afterOrDelta: ABSENT,
+      },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(requeryCount, 1);
+  assert.equal(events.length, 3);
+  assert.equal(events[2].type, "snapshot");
+  assert.deepEqual(
+    events[2].snapshot?.map((r) => r.path),
+    ["/orgs/acme/posts/p2"],
+  );
+  await unsub();
+});
+
+// --- 5. D7: Safe INT64 <-> JS number, >2^53 <-> bigint, and SubscribeQuerySpec countOnly wire encoding ---
+
+test("D7: Safe INT64 round-trips as JS number in typed collection<T>(), large INT64 > 2^53 stays bigint, and SubscribeQuerySpec encodes countOnly", async () => {
+  // 1. Wire round-trip across safe and unsafe INT64 boundaries
+  const safeVal = decodeValue(encodeValue({ score: 42, neg: -9007199254740991, maxSafe: 9007199254740991 })) as Record<
+    string,
+    unknown
+  >;
+  assert.equal(typeof safeVal.score, "number");
+  assert.equal(safeVal.score, 42);
+  assert.equal(typeof safeVal.neg, "number");
+  assert.equal(safeVal.neg, Number.MIN_SAFE_INTEGER);
+  assert.equal(typeof safeVal.maxSafe, "number");
+  assert.equal(safeVal.maxSafe, Number.MAX_SAFE_INTEGER);
+
+  const bigVal = decodeValue(
+    encodeValue({ overMax: 9007199254740992n, huge: 9223372036854775807n, underMin: -9007199254740992n }),
+  ) as Record<string, unknown>;
+  assert.equal(typeof bigVal.overMax, "bigint");
+  assert.equal(bigVal.overMax, 9007199254740992n);
+  assert.equal(typeof bigVal.huge, "bigint");
+  assert.equal(bigVal.huge, 9223372036854775807n);
+  assert.equal(typeof bigVal.underMin, "bigint");
+  assert.equal(bigVal.underMin, -9007199254740992n);
+
+  // 2. Typed collection<{ score: number }>() runtime contract through wire encode/decode
+  interface Scored {
+    score: number;
+  }
+  const wireStored = new Map<string, Uint8Array>();
+  const wireTransport: ZdbTransport = {
+    defaultClientId: "d7",
+    nextMutationId: () => "m-d7",
+    async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+      const raw = wireStored.get(req.path);
+      return {
+        snapshotRevision: 1n,
+        databaseEpoch: 1n,
+        count: raw ? 1n : 0n,
+        items: raw
+          ? [
+              {
+                partitionId: "acme",
+                path: req.path,
+                revision: 1n,
+                generation: 1n,
+                deleted: false,
+                payload: decodeValue(raw),
+              },
+            ]
+          : [],
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate(env: MutationEnvelope): Promise<MutationReceipt> {
+      wireStored.set(env.path, encodeValue(env.payload ?? ABSENT));
+      return { revision: 1n, generation: 1n, status: ErrorCode.OK, result: ABSENT };
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+  };
+  const col = new ZdbCollectionRef<Scored>(wireTransport, "/orgs/acme/scores");
+  await col.doc("s1").set({ score: 123 });
+  const got = await col.doc("s1").get();
+  assert.notEqual(got, ABSENT);
+  if (got !== ABSENT) {
+    assert.equal(typeof got.score, "number");
+    assert.equal(got.score + 1, 124);
+  }
+
+  // 3. SubscribeQuerySpec trailing countOnly: u8
+  const baseSpec: SubscribeQuerySpec = {
+    filters: [{ field: "status", op: FilterOp.EQ, value: "open" }],
+  };
+  const countSpec: SubscribeQuerySpec = {
+    filters: [{ field: "status", op: FilterOp.EQ, value: "open" }],
+    countOnly: true,
+  };
+  const baseFrame = decodeFrame(
+    encodeSubscribeReq(1, "/orgs/acme/posts", SubscriptionKind.DIRECT_COLLECTION, undefined, baseSpec),
+  );
+  const countFrame = decodeFrame(
+    encodeSubscribeReq(1, "/orgs/acme/posts", SubscriptionKind.DIRECT_COLLECTION, undefined, countSpec),
+  );
+  assert.equal(countFrame.payload.length, baseFrame.payload.length + 1);
+  assert.equal(countFrame.payload[countFrame.payload.length - 1], 1);
+});
+
+// --- 6. D5-CLI: zdb index create sends id=0, defaults to building, supports --sync/--online/--wait ---
+
+test("D5-CLI: zdb index create sends id=0, defaults to state=building, and supports --sync and --wait", async () => {
+  const cliPath = path.join(repoRoot, "cli/zdb.mjs");
+  const receivedReqs: Array<{ action: number; id: number; name: string; state: number }> = [];
+  let listPollCount = 0;
+
+  const encodeAdminResp = (reqId: number, idx: { id: number; name: string; pat: string; state: number }): Buffer => {
+    const chunks: Buffer[] = [];
+    const writeStr = (s: string) => {
+      const b = Buffer.from(s, "utf8");
+      const l = Buffer.alloc(4);
+      l.writeUInt32LE(b.length, 0);
+      chunks.push(l, b);
+    };
+    chunks.push(Buffer.from([1])); // ok
+    const cnt = Buffer.alloc(4);
+    cnt.writeUInt32LE(1, 0);
+    chunks.push(cnt);
+    const idBuf = Buffer.alloc(4);
+    idBuf.writeUInt32LE(idx.id, 0);
+    chunks.push(idBuf);
+    writeStr(idx.name);
+    writeStr(idx.pat);
+    chunks.push(Buffer.from([IndexKind.SCALAR, idx.state]));
+    const fcnt = Buffer.alloc(4);
+    fcnt.writeUInt32LE(1, 0);
+    chunks.push(fcnt);
+    writeStr("status");
+    chunks.push(Buffer.from([SortDirection.ASC]));
+    const payload = Buffer.concat(chunks);
+    return Buffer.from(encodeFrame(MsgType.ADMIN_INDEX_RESP, reqId, payload));
+  };
+
+  let createdName = "";
+  let createdState = IndexState.BUILDING;
+  const srv = http.createServer((req, res) => {
+    const bodyChunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => bodyChunks.push(c));
+    req.on("end", () => {
+      const buf = Buffer.concat(bodyChunks);
+      const reqId = buf.readUInt32LE(8);
+      const action = buf.readUInt8(16);
+      const id = buf.readUInt32LE(17);
+      const nameLen = buf.readUInt32LE(21);
+      const name = buf.subarray(25, 25 + nameLen).toString("utf8");
+      const patOff = 25 + nameLen;
+      const patLen = buf.readUInt32LE(patOff);
+      const stateOff = patOff + 4 + patLen + 1;
+      const state = buf.readUInt8(stateOff);
+      receivedReqs.push({ action, id, name, state });
+
+      if (action === 0) {
+        createdName = name;
+        createdState = state;
+      } else if (action === 3) {
+        listPollCount += 1;
+        if (listPollCount >= 2) {
+          createdState = IndexState.READY;
+        }
+      }
+      const resp = encodeAdminResp(reqId, {
+        id: 77,
+        name: createdName || "idx_test",
+        pat: "/orgs/$orgId/posts/$postId",
+        state: createdState,
+      });
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.end(resp);
+    });
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const port = (srv.address() as net.AddressInfo).port;
+  const url = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Default create -> sends id=0 and state=building (0), never calls list first!
+    const r1 = await execFileAsync(process.execPath, [
+      cliPath,
+      "index",
+      "create",
+      "/orgs/$orgId/posts/$postId",
+      "status",
+      "--name",
+      "idx_online_default",
+      "--url",
+      url,
+    ]);
+    assert.equal(receivedReqs.length, 1, "must not make racy pre-flight list request");
+    assert.equal(receivedReqs[0].action, 0);
+    assert.equal(receivedReqs[0].id, 0);
+    assert.equal(receivedReqs[0].state, IndexState.BUILDING);
+    assert.match(r1.stdout, /#77/);
+    assert.match(r1.stdout, /building/);
+
+    // 2. --sync -> sends id=0 and state=ready (1)
+    receivedReqs.length = 0;
+    const r2 = await execFileAsync(process.execPath, [
+      cliPath,
+      "index",
+      "create",
+      "/orgs/$orgId/posts/$postId",
+      "status",
+      "--sync",
+      "--name",
+      "idx_sync_ready",
+      "--url",
+      url,
+    ]);
+    assert.equal(receivedReqs.length, 1);
+    assert.equal(receivedReqs[0].id, 0);
+    assert.equal(receivedReqs[0].state, IndexState.READY);
+    assert.match(r2.stdout, /ready/);
+
+    // 3. --wait -> sends id=0, state=building, then polls list until ready!
+    receivedReqs.length = 0;
+    listPollCount = 0;
+    const r3 = await execFileAsync(process.execPath, [
+      cliPath,
+      "index",
+      "create",
+      "/orgs/$orgId/posts/$postId",
+      "status",
+      "--wait",
+      "--name",
+      "idx_wait_ready",
+      "--url",
+      url,
+    ]);
+    assert.equal(receivedReqs[0].action, 0);
+    assert.equal(receivedReqs[0].id, 0);
+    assert.equal(receivedReqs[0].state, IndexState.BUILDING);
+    assert.ok(listPollCount >= 2, "expected --wait to poll until index reached ready");
+    assert.match(r3.stdout, /ready/);
+  } finally {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});

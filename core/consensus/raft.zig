@@ -63,8 +63,8 @@ pub const RaftConfig = struct {
     heartbeat_interval_ns: i64 = 40 * std.time.ns_per_ms,
     max_entries_per_append: usize = 64,
     snapshot_chunk_bytes: usize = raft_snapshot.default_snapshot_chunk_bytes,
-    /// Optional soft cap for inbound snapshots (`0` = unlimited streamed snapshots via staging file).
-    max_inbound_snapshot_bytes: usize = 0,
+    /// Cap for inbound snapshots (default 512 MiB; set `0` for unlimited).
+    max_inbound_snapshot_bytes: usize = 512 * 1024 * 1024,
     inbound_snapshot_timeout_ns: i64 = 30 * std.time.ns_per_s,
     enable_pre_vote: bool = true,
     sync_writes: bool = true,
@@ -93,6 +93,9 @@ pub const RaftCommandTag = enum(u8) {
     set_index_state = 7,
     register_boundary = 8,
     drop_index = 9,
+    put_schema = 10,
+    delete_schema = 11,
+    advance_gc_floor = 12,
 };
 
 pub const DeleteSubtreeCmd = struct {
@@ -139,6 +142,17 @@ pub const DropIndexCmd = struct {
     index_id: u32,
 };
 
+pub const PutSchemaCmd = model.schema.SchemaRule;
+
+pub const DeleteSchemaCmd = struct {
+    collection_pattern: []const u8,
+};
+
+pub const AdvanceGcFloorCmd = struct {
+    partition_id: []const u8,
+    new_gc_floor: u64,
+};
+
 pub const RaftCommand = union(RaftCommandTag) {
     mutate: struct {
         env: MutationEnvelope,
@@ -153,6 +167,9 @@ pub const RaftCommand = union(RaftCommandTag) {
     set_index_state: SetIndexStateCmd,
     register_boundary: RegisterBoundaryCmd,
     drop_index: DropIndexCmd,
+    put_schema: PutSchemaCmd,
+    delete_schema: DeleteSchemaCmd,
+    advance_gc_floor: AdvanceGcFloorCmd,
 };
 
 pub const DecodedRaftCommand = struct {
@@ -231,6 +248,18 @@ pub fn encodeCommand(allocator: Allocator, cmd: RaftCommand) Allocator.Error![]u
         },
         .drop_index => |di| {
             try wire.writeU32Le(&buf, allocator, di.index_id);
+        },
+        .put_schema => |rule| {
+            const encoded_rule = try model.schema.encodeSchemaRuleAlloc(allocator, rule);
+            defer allocator.free(encoded_rule);
+            try wire.writeBytes(&buf, allocator, encoded_rule);
+        },
+        .delete_schema => |ds| {
+            try wire.writeBytes(&buf, allocator, ds.collection_pattern);
+        },
+        .advance_gc_floor => |ag| {
+            try wire.writeBytes(&buf, allocator, ag.partition_id);
+            try wire.writeU64Le(&buf, allocator, ag.new_gc_floor);
         },
     }
     return buf.toOwnedSlice(allocator);
@@ -373,6 +402,26 @@ pub fn decodeCommand(backing_allocator: Allocator, bytes: []const u8) !DecodedRa
         .drop_index => blk: {
             const id = try wire.readU32Le(bytes, &pos);
             break :blk .{ .drop_index = .{ .index_id = id } };
+        },
+        .put_schema => blk: {
+            const raw_rule = try wire.readBytesSlice(bytes, &pos);
+            const owned = model.schema.decodeOwnedSchemaRule(alloc, raw_rule) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.CorruptCatalog => return error.InvalidEncoding,
+            };
+            break :blk .{ .put_schema = owned.asRule() };
+        },
+        .delete_schema => blk: {
+            const pat = try wire.readBytesDup(bytes, &pos, alloc);
+            break :blk .{ .delete_schema = .{ .collection_pattern = pat } };
+        },
+        .advance_gc_floor => blk: {
+            const pid = try wire.readBytesDup(bytes, &pos, alloc);
+            const floor = try wire.readU64Le(bytes, &pos);
+            break :blk .{ .advance_gc_floor = .{
+                .partition_id = pid,
+                .new_gc_floor = floor,
+            } };
         },
     };
     if (pos != bytes.len) return error.InvalidEncoding;
@@ -552,6 +601,7 @@ pub const RaftNode = struct {
     snapshots_installed: u64 = 0,
     snapshot_chunks_sent: u64 = 0,
     snapshot_chunks_received: u64 = 0,
+    recovered_incomplete_snapshot: bool = false,
 
     pub fn init(
         allocator: Allocator,
@@ -580,6 +630,16 @@ pub const RaftNode = struct {
         var log = try RaftLog.open(allocator, pe.lsm, config.group_id, config.sync_writes);
         errdefer log.deinit();
 
+        // Crash-safety (C7): detect incomplete multi-batch snapshot installation before serving any state
+        const recovered_snap = try raft_snapshot.recoverIncompleteSnapshotInstall(
+            allocator,
+            pe,
+            &log,
+            config.shard_group_index,
+            config.shard_group_count,
+            config.sync_writes,
+        );
+
         const applied = log.appliedIndex();
         var self = RaftNode{
             .allocator = allocator,
@@ -599,6 +659,7 @@ pub const RaftNode = struct {
             .commit_index = applied,
             .applied_index = applied,
             .leader_security_version_observed = pe.currentSecurityVersion(),
+            .recovered_incomplete_snapshot = recovered_snap,
         };
         try self.reloadDurableStateMachineMeta();
         self.leader_security_version_observed = pe.currentSecurityVersion();
@@ -713,7 +774,7 @@ pub const RaftNode = struct {
     pub fn validateCommand(self: *const RaftNode, cmd: RaftCommand) anyerror!void {
         switch (cmd) {
             .add_index => |def| {
-                if (def.id == 0 or def.name.len == 0 or def.collection_pattern.len == 0) {
+                if (def.collection_pattern.len == 0 or (def.id != 0 and def.name.len == 0)) {
                     return error.InvalidIndexDef;
                 }
                 if (def.kind != .fulltext and def.fields.len == 0) {
@@ -730,6 +791,15 @@ pub const RaftNode = struct {
             },
             .drop_index => |di| {
                 if (di.index_id == 0) return error.InvalidIndexDef;
+            },
+            .put_schema => |rule| {
+                if (rule.collection_pattern.len == 0) return error.InvalidPattern;
+            },
+            .delete_schema => |ds| {
+                if (ds.collection_pattern.len == 0) return error.InvalidPattern;
+            },
+            .advance_gc_floor => |ag| {
+                if (ag.partition_id.len == 0) return error.InvalidArgument;
             },
             .register_policy => |rp| {
                 var compiled = try security.CompiledPolicy.compile(self.allocator, rp.policy);
@@ -788,7 +858,7 @@ pub const RaftNode = struct {
 
         const kind: EntryKind = switch (eff_cmd) {
             .grant_membership, .revoke_membership, .register_policy => .security_mutation,
-            .add_index, .set_index_state, .register_boundary, .drop_index => .index_admin,
+            .add_index, .set_index_state, .register_boundary, .drop_index, .put_schema, .delete_schema, .advance_gc_floor => .index_admin,
             .mutate, .delete_subtree => .command,
         };
 
@@ -1460,6 +1530,8 @@ pub const RaftNode = struct {
             const now_ns = self.clock.nowNs();
             var decoded_snap_opt: ?RaftSnapshot = null;
             defer if (decoded_snap_opt) |s| s.deinit(self.allocator);
+            var installed_sec_ver: u64 = 0;
+            var installed_via_stream = false;
 
             if (raft_snapshot.SnapshotChunk.isChunkEnvelope(req.data)) {
                 const chunk = raft_snapshot.SnapshotChunk.decode(req.data) catch {
@@ -1508,7 +1580,8 @@ pub const RaftNode = struct {
                     };
                     ack_next_offset = chunk.total_bytes;
                 } else {
-                    // Multi-chunk streamed path: stages chunks into a StorageIO temp file with no 64 MiB cap.
+                    // Multi-chunk streamed path: stages chunks into a StorageIO temp file and installs
+                    // incrementally with bounded O(batch) RAM and crash-atomic marker protection.
                     if (chunk.chunk_index == 0) {
                         const need_new = if (self.inbound_snap) |*cur|
                             cur.index != req.last_included_index or
@@ -1580,20 +1653,36 @@ pub const RaftNode = struct {
                             return;
                         },
                         .complete => {
-                            const snap_or_err = self.inbound_snap.?.finishDecodeAndCleanup(self.allocator);
+                            const summary_or_err = self.inbound_snap.?.finishInstallScopedAtomicAndCleanup(
+                                self.allocator,
+                                self.pe,
+                                self.rls_engine,
+                                self.membership_store,
+                                self.security_tracker,
+                                self.boundaries_mut,
+                                &self.log,
+                                self.config.sync_writes,
+                                self.config.shard_group_index,
+                                self.config.shard_group_count,
+                            );
                             self.inbound_snap = null;
-                            decoded_snap_opt = snap_or_err catch {
-                                try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
-                                    .install_snapshot_resp = .{
-                                        .term = self.log.currentTerm(),
-                                        .last_included_index = req.last_included_index,
-                                        .success = false,
-                                        .next_offset = 0,
-                                        .done = false,
-                                    },
-                                });
-                                return;
+                            const summary = summary_or_err catch |err| switch (err) {
+                                error.CorruptSnapshot, error.CorruptSnapshotChunk, error.SnapshotChunkMismatch, error.UnexpectedEof => {
+                                    try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                                        .install_snapshot_resp = .{
+                                            .term = self.log.currentTerm(),
+                                            .last_included_index = req.last_included_index,
+                                            .success = false,
+                                            .next_offset = 0,
+                                            .done = false,
+                                        },
+                                    });
+                                    return;
+                                },
+                                else => return err,
                             };
+                            installed_sec_ver = summary.security_version;
+                            installed_via_stream = true;
                             ack_next_offset = chunk.total_bytes;
                         },
                     }
@@ -1618,27 +1707,31 @@ pub const RaftNode = struct {
                 ack_next_offset = req.data.len;
             }
 
-            const snap = &decoded_snap_opt.?;
+            if (!installed_via_stream) {
+                const snap = &decoded_snap_opt.?;
 
-            // Atomic scoped installation: commits snapshot KVs + RaftLog compaction + HardState
-            // and never modifies keys owned by other Multi-Raft groups.
-            try raft_snapshot.installSnapshotScopedAtomic(
-                self.allocator,
-                self.pe,
-                self.rls_engine,
-                self.membership_store,
-                self.security_tracker,
-                self.boundaries_mut,
-                &self.log,
-                snap,
-                self.config.sync_writes,
-                self.config.shard_group_index,
-                self.config.shard_group_count,
-            );
+                // Atomic scoped installation: commits snapshot KVs + RaftLog compaction + HardState
+                // and never modifies keys owned by other Multi-Raft groups.
+                try raft_snapshot.installSnapshotScopedAtomic(
+                    self.allocator,
+                    self.pe,
+                    self.rls_engine,
+                    self.membership_store,
+                    self.security_tracker,
+                    self.boundaries_mut,
+                    &self.log,
+                    snap,
+                    self.config.sync_writes,
+                    self.config.shard_group_index,
+                    self.config.shard_group_count,
+                );
+                installed_sec_ver = snap.security_version;
+            }
+
             self.applied_index = @max(self.applied_index, req.last_included_index);
             self.commit_index = @max(self.commit_index, req.last_included_index);
             if (self.config.shard_group_count <= 1 or self.config.shard_group_index == 0) {
-                self.leader_security_version_observed = @max(self.leader_security_version_observed, snap.security_version);
+                self.leader_security_version_observed = @max(self.leader_security_version_observed, installed_sec_ver);
             }
             self.leader_commit_observed = @max(self.leader_commit_observed, req.last_included_index);
             self.snapshots_installed += 1;
@@ -2048,7 +2141,13 @@ pub const RaftNode = struct {
                             try self.recordAppliedResult(next_idx, entry.term, .{ .err = .record_too_large });
                             continue;
                         },
-                        error.InvalidIndexDef, error.InvalidPattern, error.DuplicateIndexId, error.InvalidPath, error.InvalidUtf8 => {
+                        error.IndexIdConflict => {
+                            self.applied_index = next_idx;
+                            try self.log.setAppliedIndex(next_idx);
+                            try self.recordAppliedResult(next_idx, entry.term, .{ .err = .cas_conflict });
+                            continue;
+                        },
+                        error.InvalidIndexDef, error.InvalidPattern, error.DuplicateIndexId, error.InvalidPath, error.InvalidUtf8, error.InvalidArgument => {
                             // Deterministic semantic rejection: advance applied_index cleanly instead of wedging Raft
                             self.applied_index = next_idx;
                             try self.log.setAppliedIndex(next_idx);
@@ -2209,19 +2308,43 @@ pub const RaftNode = struct {
                 }
                 return null;
             },
-            .add_index => |def| {
-                if (def.id == 0 or def.name.len == 0 or def.collection_pattern.len == 0) {
+            .add_index => |raw_def| {
+                if (raw_def.collection_pattern.len == 0 or (raw_def.id != 0 and raw_def.name.len == 0)) {
                     return error.InvalidIndexDef;
                 }
-                if (def.kind != .fulltext and def.fields.len == 0) {
+                if (raw_def.kind != .fulltext and raw_def.fields.len == 0) {
                     return error.InvalidIndexDef;
                 }
-                if (def.kind == .array_contains and def.fields.len != 1) {
+                if (raw_def.kind == .array_contains and raw_def.fields.len != 1) {
                     return error.InvalidIndexDef;
                 }
 
-                const already_exists = (self.pe.index_mgr.getIndex(def.id) != null);
-                if (!already_exists and def.state == .ready) {
+                var def = raw_def;
+                var auto_name_buf: ?[]u8 = null;
+                defer if (auto_name_buf) |nb| self.allocator.free(nb);
+                var already_exists = false;
+
+                if (def.id == 0) {
+                    // Deterministic idempotency & auto-ID allocation strictly INSIDE Raft apply
+                    if (self.pe.index_mgr.findMatchingIndex(def)) |matched| {
+                        def = matched;
+                        already_exists = true;
+                    } else {
+                        def.id = self.pe.index_mgr.nextAutoIndexId();
+                        if (def.name.len == 0) {
+                            auto_name_buf = try std.fmt.allocPrint(self.allocator, "idx_{d}", .{def.id});
+                            def.name = auto_name_buf.?;
+                        }
+                    }
+                } else if (self.pe.index_mgr.getIndex(def.id)) |existing| {
+                    if (indexDefsCanonicalEqual(existing, def)) {
+                        already_exists = true;
+                    } else {
+                        return error.IndexIdConflict;
+                    }
+                }
+
+                if (!already_exists and def.state == .ready and def.kind != .fulltext) {
                     // Chunked WAL-safe backfill BEFORE committing catalog metadata & applied_index.
                     _ = try self.pe.backfillIndex(def);
                 }
@@ -2247,6 +2370,9 @@ pub const RaftNode = struct {
                         error.DuplicateIndexId => {},
                         else => return err,
                     };
+                    if (def.kind == .fulltext and def.state == .ready) {
+                        _ = try self.pe.backfillIndex(def);
+                    }
                 }
                 return null;
             },
@@ -2340,6 +2466,50 @@ pub const RaftNode = struct {
                 self.applied_index = entry_idx;
 
                 _ = self.pe.index_mgr.removeIndex(di.index_id);
+                _ = self.pe.syncBuiltInFulltextIndex() catch {};
+                return null;
+            },
+            .put_schema => |rule| {
+                if (rule.collection_pattern.len == 0) return error.InvalidPattern;
+                var wb = storage.WriteBatch.init(self.allocator);
+                defer wb.deinit();
+                try PartitionEngine.stageSchemaRule(self.allocator, &wb, rule);
+                const next_hs = try self.log.stageAppliedIndexUpdate(&wb, entry_idx);
+                _ = try self.pe.lsm.applyWriteBatch(&wb, self.config.sync_writes);
+                self.log.commitStagedHardState(next_hs);
+                self.applied_index = entry_idx;
+
+                try self.pe.applySchemaRuleInMemory(rule);
+                return null;
+            },
+            .delete_schema => |ds| {
+                if (ds.collection_pattern.len == 0) return error.InvalidPattern;
+                var wb = storage.WriteBatch.init(self.allocator);
+                defer wb.deinit();
+                try PartitionEngine.stageDeleteSchemaRule(self.allocator, &wb, ds.collection_pattern);
+                const next_hs = try self.log.stageAppliedIndexUpdate(&wb, entry_idx);
+                _ = try self.pe.lsm.applyWriteBatch(&wb, self.config.sync_writes);
+                self.log.commitStagedHardState(next_hs);
+                self.applied_index = entry_idx;
+
+                _ = self.pe.removeSchemaRuleInMemory(ds.collection_pattern);
+                return null;
+            },
+            .advance_gc_floor => |ag| {
+                if (ag.partition_id.len == 0) return error.InvalidArgument;
+                const cur_floor = try self.pe.gcFloorRevision(ag.partition_id, null);
+                const cur_rev = try self.pe.currentRevision(ag.partition_id, null);
+                const eff_floor = @min(ag.new_gc_floor, cur_rev);
+
+                var wb = storage.WriteBatch.init(self.allocator);
+                defer wb.deinit();
+                if (eff_floor > cur_floor) {
+                    try partition.ChangeJournal.writeGcFloorToBatch(self.allocator, &wb, ag.partition_id, eff_floor);
+                }
+                const next_hs = try self.log.stageAppliedIndexUpdate(&wb, entry_idx);
+                _ = try self.pe.lsm.applyWriteBatch(&wb, self.config.sync_writes);
+                self.log.commitStagedHardState(next_hs);
+                self.applied_index = entry_idx;
                 return null;
             },
         }
@@ -2459,6 +2629,9 @@ pub const RaftNode = struct {
             );
             st.setVersion(@max(saved_ver, persisted_sec));
         }
+
+        // 5. Reload persisted SchemaRegistry rules from 0x05 catalog
+        try self.pe.loadPersistedSchemas();
     }
 
     fn recordAppliedResult(self: *RaftNode, index: u64, term: u64, outcome: MutateOutcome) Allocator.Error!void {
@@ -2498,6 +2671,16 @@ pub const RaftNode = struct {
         }
     }
 };
+
+fn indexDefsCanonicalEqual(a: IndexDef, b: IndexDef) bool {
+    if (a.kind != b.kind) return false;
+    if (!std.mem.eql(u8, a.collection_pattern, b.collection_pattern)) return false;
+    if (a.fields.len != b.fields.len) return false;
+    for (a.fields, b.fields) |af, bf| {
+        if (!std.mem.eql(u8, af.name, bf.name) or af.direction != bf.direction) return false;
+    }
+    return true;
+}
 
 fn encodeMetaRangeBound(allocator: Allocator, group_id: []const u8, meta_prefix: []const u8) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
@@ -3655,4 +3838,257 @@ test "RaftNode streamed multi-chunk InstallSnapshot with 64 KiB chunks and term-
     try nodes[lag_idx].raft.stepDownToTerm(nodes[li].raft.currentTerm() + 1);
     try testing.expect(nodes[lag_idx].raft.inbound_snap == null);
     try testing.expectError(error.FileNotFound, nodes[lag_idx].sim_io.storageIO().open(stage_path, .{ .read = true }));
+}
+
+test "Wave 4A C1/C2/C7/D5: Raft-replicated schemas, advance_gc_floor, deterministic auto-ID, IndexIdConflict, and 512 MiB cap" {
+    const testing = std.testing;
+
+    // C7 default cap sanity check
+    try testing.expectEqual(@as(usize, 512 * 1024 * 1024), (RaftConfig{}).max_inbound_snapshot_bytes);
+
+    var rng = Rng.init(4001);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_net = io_mod.SimNetworkIO.init(testing.allocator, &clock, &rng, .{
+        .min_latency_ns = 1_000_000,
+        .max_latency_ns = 2_000_000,
+    });
+    defer sim_net.deinit();
+
+    const NodeIds = [_]NodeId{ 1, 2, 3 };
+    const NodeBox = struct {
+        sim_io: io_mod.SimStorageIO,
+        lsm: storage.LsmEngine,
+        boundaries: model.BoundaryRegistry,
+        schemas: model.SchemaRegistry,
+        rls: RlsEngine,
+        pe: PartitionEngine,
+        raft: RaftNode,
+        node_rng: Rng,
+
+        fn init(alloc: Allocator, nid: NodeId, clk: Clock, net: io_mod.NetworkIO) !*@This() {
+            const self = try alloc.create(@This());
+            errdefer alloc.destroy(self);
+            self.node_rng = Rng.init(4100 + nid);
+            self.sim_io = io_mod.SimStorageIO.init(alloc, &self.node_rng, .{});
+            errdefer self.sim_io.deinit();
+            self.lsm = try storage.LsmEngine.open(alloc, self.sim_io.storageIO(), clk, "raft_w4a", .{});
+            errdefer self.lsm.close();
+            self.boundaries = try model.BoundaryRegistry.initDefault(alloc, 8);
+            errdefer self.boundaries.deinit();
+            self.schemas = model.SchemaRegistry.init(alloc);
+            errdefer self.schemas.deinit();
+            self.rls = RlsEngine.init(alloc);
+            errdefer self.rls.deinit();
+            self.pe = try PartitionEngine.init(alloc, &self.lsm, &self.boundaries, &self.schemas, &self.rls, null, null, .{}, clk);
+            errdefer self.pe.deinit();
+            self.raft = try RaftNode.init(
+                alloc,
+                nid,
+                &NodeIds,
+                .{ .auto_compact_threshold = 0 },
+                clk,
+                &self.node_rng,
+                net,
+                &self.pe,
+                &self.rls,
+                null,
+                null,
+                null,
+            );
+            return self;
+        }
+
+        fn deinit(self: *@This(), alloc: Allocator) void {
+            self.raft.deinit();
+            self.pe.deinit();
+            self.rls.deinit();
+            self.schemas.deinit();
+            self.boundaries.deinit();
+            self.lsm.close();
+            self.sim_io.deinit();
+            alloc.destroy(self);
+        }
+    };
+
+    var nodes: [3]*NodeBox = undefined;
+    var inited: usize = 0;
+    errdefer for (nodes[0..inited]) |n| n.deinit(testing.allocator);
+    for (NodeIds, 0..) |nid, i| {
+        nodes[i] = try NodeBox.init(testing.allocator, nid, clock.clock(), sim_net.networkIO());
+        inited += 1;
+    }
+    defer for (nodes) |n| n.deinit(testing.allocator);
+
+    // Elect leader
+    var leader_idx: ?usize = null;
+    for (0..80) |_| {
+        clock.advanceMs(10);
+        for (nodes) |n| try n.raft.step();
+        for (nodes, 0..) |n, idx| {
+            if (n.raft.isLeader()) {
+                leader_idx = idx;
+                break;
+            }
+        }
+        if (leader_idx != null) break;
+    }
+    const li = leader_idx.?;
+
+    // 1. C1: Replicate put_schema (strict mode requiring title: string)
+    _ = try nodes[li].raft.proposeCommand(.{ .put_schema = .{
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .mode = .strict,
+        .fields = &.{
+            .{ .name = "title", .field_type = .string, .required = true },
+        },
+    } });
+    for (0..25) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+    }
+
+    // All 3 replicas must have the strict schema rule loaded
+    for (nodes) |n| {
+        const r = n.pe.getSchemaRule("/orgs/$orgId/posts/$postId");
+        try testing.expect(r != null);
+        try testing.expectEqual(model.schema.SchemaMode.strict, r.?.mode);
+    }
+
+    // Invalid doc (missing required title) is rejected across Raft apply
+    const bad_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "likes", .value = .{ .int64 = 1 } },
+    });
+    defer bad_doc.deinit(testing.allocator);
+    const bad_prop = try nodes[li].raft.proposeMutation(.{
+        .client_id = "c1",
+        .mutation_id = "bad-1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p_bad"),
+        .payload = bad_doc,
+    }, null);
+    for (0..25) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+    }
+    const bad_poll = nodes[li].raft.pollProposal(bad_prop.proposed.index, bad_prop.proposed.term);
+    defer bad_poll.deinit(testing.allocator);
+    try testing.expect(bad_poll == .committed);
+    try testing.expect(bad_poll.committed == .err);
+    try testing.expectEqual(ErrorCode.schema_validation_failed, bad_poll.committed.err);
+
+    // Valid docs succeed
+    const good_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "likes", .value = .{ .int64 = 10 } },
+        .{ .key = "title", .value = .{ .string = "Hello" } },
+    });
+    defer good_doc.deinit(testing.allocator);
+    for (0..4) |i| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "ok-{d}", .{i});
+        _ = try nodes[li].raft.proposeMutation(.{
+            .client_id = "c1",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = good_doc,
+        }, null);
+        for (0..15) |_| {
+            clock.advanceMs(5);
+            for (nodes) |n| try n.raft.step();
+        }
+    }
+
+    // 2. C2: Replicate advance_gc_floor("acme", 2) across all 3 replicas
+    _ = try nodes[li].raft.proposeCommand(.{ .advance_gc_floor = .{
+        .partition_id = "acme",
+        .new_gc_floor = 2,
+    } });
+    for (0..25) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+    }
+    for (nodes) |n| {
+        try testing.expectEqual(@as(u64, 2), try n.pe.gcFloorRevision("acme", null));
+    }
+
+    // 3. D5: Deterministic auto-ID (def.id == 0), idempotency, and IndexIdConflict
+    const auto_def_1 = IndexDef{
+        .id = 0,
+        .name = "posts_likes_auto",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "likes", .direction = .asc }},
+        .state = .ready,
+    };
+    // Propose twice with id=0 -> idempotent OK, single deterministic ID = 1 across all 3 replicas!
+    _ = try nodes[li].raft.proposeCommand(.{ .add_index = auto_def_1 });
+    _ = try nodes[li].raft.proposeCommand(.{ .add_index = auto_def_1 });
+    const auto_def_2 = IndexDef{
+        .id = 0,
+        .name = "posts_title_auto",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "title", .direction = .asc }},
+        .state = .ready,
+    };
+    _ = try nodes[li].raft.proposeCommand(.{ .add_index = auto_def_2 });
+    for (0..30) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+    }
+    for (nodes) |n| {
+        try testing.expectEqual(@as(usize, 2), n.pe.index_mgr.indexes.items.len);
+        try testing.expectEqual(@as(u32, 1), n.pe.index_mgr.findMatchingIndex(auto_def_1).?.id);
+        try testing.expectEqual(@as(u32, 2), n.pe.index_mgr.findMatchingIndex(auto_def_2).?.id);
+    }
+
+    // Explicit ID conflict (id=1 with different field "other") MUST return cas_conflict and NOT overwrite index 1!
+    const conflict_prop = try nodes[li].raft.proposeCommand(.{ .add_index = .{
+        .id = 1,
+        .name = "conflict_idx",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "other", .direction = .asc }},
+        .state = .ready,
+    } });
+    for (0..25) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+    }
+    const c_poll = nodes[li].raft.pollProposal(conflict_prop.proposed.index, conflict_prop.proposed.term);
+    defer c_poll.deinit(testing.allocator);
+    try testing.expect(c_poll == .committed);
+    try testing.expect(c_poll.committed == .err);
+    try testing.expectEqual(ErrorCode.cas_conflict, c_poll.committed.err);
+    try testing.expectEqualStrings("likes", nodes[li].pe.index_mgr.getIndex(1).?.fields[0].name);
+
+    // 4. C1: Delete schema via Raft -> bad_doc is now accepted!
+    _ = try nodes[li].raft.proposeCommand(.{ .delete_schema = .{
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+    } });
+    for (0..25) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+    }
+    for (nodes) |n| {
+        try testing.expect(n.pe.getSchemaRule("/orgs/$orgId/posts/$postId") == null);
+    }
+
+    const ok_now = try nodes[li].raft.proposeMutation(.{
+        .client_id = "c1",
+        .mutation_id = "now-ok",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p_now_ok"),
+        .payload = bad_doc,
+    }, null);
+    for (0..25) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+    }
+    const ok_poll = nodes[li].raft.pollProposal(ok_now.proposed.index, ok_now.proposed.term);
+    defer ok_poll.deinit(testing.allocator);
+    try testing.expect(ok_poll == .committed);
+    try testing.expect(ok_poll.committed == .ok);
 }

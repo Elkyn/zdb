@@ -37,11 +37,18 @@ public struct SubscribeRequest: Sendable, Equatable {
     public let path: String
     public let kind: SubscriptionKind
     public let cursor: Cursor?
+    public let querySpec: SubscribeQuerySpec?
 
-    public init(path: String, kind: SubscriptionKind, cursor: Cursor? = nil) {
+    public init(
+        path: String,
+        kind: SubscriptionKind,
+        cursor: Cursor? = nil,
+        querySpec: SubscribeQuerySpec? = nil
+    ) {
         self.path = path
         self.kind = kind
         self.cursor = cursor
+        self.querySpec = querySpec
     }
 }
 
@@ -290,9 +297,7 @@ extension WireCodec {
         }
         if resp.hasMore || resp.lastOrdinal != nil {
             w.writeU8(resp.hasMore ? 1 : 0)
-            if let ord = resp.lastOrdinal {
-                w.writeU32(ord)
-            }
+            w.writeU32(resp.lastOrdinal ?? UInt32.max)
         }
         return encodeFrame(msgType: .syncPullResp, requestId: requestId, payload: w.data)
     }
@@ -313,7 +318,72 @@ extension WireCodec {
         }
         let hasCursor = (try r.readU8()) != 0
         let cursor = hasCursor ? try readCursor(from: &r) : nil
-        return SubscribeRequest(path: path, kind: kind, cursor: cursor)
+        var querySpec: SubscribeQuerySpec? = nil
+        if r.remaining >= 1 {
+            let hasSpec = (try r.readU8()) != 0
+            if hasSpec {
+                let fcount = try r.validateCount(try r.readU32(), minElemBytes: 6, estDecodedElemBytes: 32)
+                var filters: [QueryFilter] = []
+                filters.reserveCapacity(fcount)
+                for _ in 0..<fcount {
+                    let field = try r.readString()
+                    let rawOp = try r.readU8()
+                    guard let op = FilterOp(rawValue: rawOp) else {
+                        throw ZdbError(code: .invalidArgument, message: "Invalid FilterOp: \(rawOp)")
+                    }
+                    let val = try readValue(from: &r, depth: 0)
+                    filters.append(QueryFilter(field: field, op: op, value: val))
+                }
+                let ocount = try r.validateCount(try r.readU32(), minElemBytes: 5, estDecodedElemBytes: 24)
+                var orderBy: [QueryOrderBy] = []
+                orderBy.reserveCapacity(ocount)
+                for _ in 0..<ocount {
+                    let field = try r.readString()
+                    let rawDir = try r.readU8()
+                    guard let dir = SortDirection(rawValue: rawDir) else {
+                        throw ZdbError(code: .invalidArgument, message: "Invalid SortDirection: \(rawDir)")
+                    }
+                    orderBy.append(QueryOrderBy(field: field, direction: dir))
+                }
+                let hasLimit = (try r.readU8()) != 0
+                let limit = hasLimit ? try r.readU32() : nil
+                let ogCount = try r.validateCount(try r.readU32(), minElemBytes: 4, estDecodedElemBytes: 24)
+                var orGroups: [[QueryFilter]] = []
+                orGroups.reserveCapacity(ogCount)
+                for _ in 0..<ogCount {
+                    let gLen = try r.validateCount(try r.readU32(), minElemBytes: 6, estDecodedElemBytes: 32)
+                    var group: [QueryFilter] = []
+                    group.reserveCapacity(gLen)
+                    for _ in 0..<gLen {
+                        let field = try r.readString()
+                        let rawOp = try r.readU8()
+                        guard let op = FilterOp(rawValue: rawOp) else {
+                            throw ZdbError(code: .invalidArgument, message: "Invalid FilterOp: \(rawOp)")
+                        }
+                        let val = try readValue(from: &r, depth: 0)
+                        group.append(QueryFilter(field: field, op: op, value: val))
+                    }
+                    orGroups.append(group)
+                }
+                let hasFulltext = (try r.readU8()) != 0
+                let fulltext: FulltextQuery? = hasFulltext
+                    ? FulltextQuery(field: try r.readString(), query: try r.readString())
+                    : nil
+                var countOnly = false
+                if r.remaining >= 1 {
+                    countOnly = (try r.readU8()) != 0
+                }
+                querySpec = SubscribeQuerySpec(
+                    filters: filters,
+                    orGroups: orGroups,
+                    orderBy: orderBy,
+                    limit: limit,
+                    fulltext: fulltext,
+                    countOnly: countOnly
+                )
+            }
+        }
+        return SubscribeRequest(path: path, kind: kind, cursor: cursor, querySpec: querySpec)
     }
 
     public static func decodeUnsubscribeReq(_ payload: Data) throws -> UInt64 {
@@ -385,6 +455,8 @@ extension WireCodec {
         let hasLimit = (flags & 0x08) != 0
         let hasPageCursor = (flags & 0x10) != 0
         let exactGet = (flags & 0x20) != 0
+        let hasOrGroups = (flags & 0x40) != 0
+        let hasFulltext = (flags & 0x80) != 0
 
         let depth = hasDepth ? try r.readU16() : nil
         let fcount = try r.validateCount(try r.readU32(), minElemBytes: 6, estDecodedElemBytes: 32)
@@ -425,11 +497,36 @@ extension WireCodec {
         for _ in 0..<rcount {
             includeRefs.append(try r.readString())
         }
+        var orGroups: [[QueryFilter]] = []
+        if hasOrGroups {
+            let ogCount = try r.validateCount(try r.readU32(), minElemBytes: 4, estDecodedElemBytes: 24)
+            orGroups.reserveCapacity(ogCount)
+            for _ in 0..<ogCount {
+                let gLen = try r.validateCount(try r.readU32(), minElemBytes: 6, estDecodedElemBytes: 32)
+                var group: [QueryFilter] = []
+                group.reserveCapacity(gLen)
+                for _ in 0..<gLen {
+                    let field = try r.readString()
+                    let rawOp = try r.readU8()
+                    guard let op = FilterOp(rawValue: rawOp) else {
+                        throw ZdbError(code: .invalidArgument, message: "Invalid FilterOp: \(rawOp)")
+                    }
+                    let val = try readValue(from: &r, depth: 0)
+                    group.append(QueryFilter(field: field, op: op, value: val))
+                }
+                orGroups.append(group)
+            }
+        }
+        let fulltext: FulltextQuery? = hasFulltext
+            ? FulltextQuery(field: try r.readString(), query: try r.readString())
+            : nil
         return QueryRequest(
             path: path,
             shallow: shallow,
             depth: depth,
             filters: filters,
+            orGroups: orGroups,
+            fulltext: fulltext,
             orderBy: orderBy,
             limit: limit,
             pageCursor: pageCursor,

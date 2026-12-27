@@ -243,11 +243,52 @@ public struct QueryOrderBy: Sendable, Equatable, Codable {
     }
 }
 
+public struct FulltextQuery: Sendable, Equatable, Codable {
+    public let field: String
+    public let query: String
+
+    public init(field: String, query: String) {
+        self.field = field
+        self.query = query
+    }
+}
+
+public struct SubscribeQuerySpec: Sendable, Equatable, Codable {
+    public let filters: [QueryFilter]
+    public let orGroups: [[QueryFilter]]
+    public let orderBy: [QueryOrderBy]
+    public let limit: UInt32?
+    public let fulltext: FulltextQuery?
+    public let countOnly: Bool
+
+    public init(
+        filters: [QueryFilter] = [],
+        orGroups: [[QueryFilter]] = [],
+        orderBy: [QueryOrderBy] = [],
+        limit: UInt32? = nil,
+        fulltext: FulltextQuery? = nil,
+        countOnly: Bool = false
+    ) {
+        self.filters = filters
+        self.orGroups = orGroups
+        self.orderBy = orderBy
+        self.limit = limit
+        self.fulltext = fulltext
+        self.countOnly = countOnly
+    }
+
+    public var isEmpty: Bool {
+        filters.isEmpty && orGroups.isEmpty && orderBy.isEmpty && limit == nil && fulltext == nil && !countOnly
+    }
+}
+
 public struct QueryRequest: Sendable, Equatable {
     public let path: String
     public let shallow: Bool
     public let depth: UInt16?
     public let filters: [QueryFilter]
+    public let orGroups: [[QueryFilter]]
+    public let fulltext: FulltextQuery?
     public let orderBy: [QueryOrderBy]
     public let limit: UInt32?
     public let pageCursor: PageCursor?
@@ -261,6 +302,8 @@ public struct QueryRequest: Sendable, Equatable {
         shallow: Bool = false,
         depth: UInt16? = nil,
         filters: [QueryFilter] = [],
+        orGroups: [[QueryFilter]] = [],
+        fulltext: FulltextQuery? = nil,
         orderBy: [QueryOrderBy] = [],
         limit: UInt32? = nil,
         pageCursor: PageCursor? = nil,
@@ -273,6 +316,8 @@ public struct QueryRequest: Sendable, Equatable {
         self.shallow = shallow
         self.depth = depth
         self.filters = filters
+        self.orGroups = orGroups
+        self.fulltext = fulltext
         self.orderBy = orderBy
         self.limit = limit
         self.pageCursor = pageCursor
@@ -491,6 +536,8 @@ public enum ChangeOp: UInt8, Sendable, Equatable, Codable {
     case insert = 0
     case update = 1
     case delete = 2
+    case viewExit = 3
+    case viewInvalidate = 4
 }
 
 public struct ChangeEvent: Sendable, Equatable, Codable {
@@ -1326,6 +1373,8 @@ public enum WireCodec {
     private static func encodeQueryPayload(_ req: QueryRequest) -> Data {
         var w = ByteWriter(capacity: 256)
         w.writeString(req.path)
+        let hasOrGroups = !req.orGroups.isEmpty
+        let hasFulltext = req.fulltext != nil
         var flags: UInt8 = 0
         if req.shallow { flags |= 0x01 }
         if req.countOnly { flags |= 0x02 }
@@ -1333,6 +1382,8 @@ public enum WireCodec {
         if req.limit != nil { flags |= 0x08 }
         if req.pageCursor != nil { flags |= 0x10 }
         if req.exactGet { flags |= 0x20 }
+        if hasOrGroups { flags |= 0x40 }
+        if hasFulltext { flags |= 0x80 }
         w.writeU8(flags)
         if let depth = req.depth {
             w.writeU16(depth)
@@ -1361,6 +1412,22 @@ public enum WireCodec {
         w.writeU32(UInt32(req.includeRefs.count))
         for rf in req.includeRefs {
             w.writeString(rf)
+        }
+        // Backwards-compatible trailing extensions for OR groups (0x40) & fulltext search (0x80)
+        if hasOrGroups {
+            w.writeU32(UInt32(req.orGroups.count))
+            for group in req.orGroups {
+                w.writeU32(UInt32(group.count))
+                for f in group {
+                    w.writeString(f.field)
+                    w.writeU8(f.op.rawValue)
+                    writeValue(f.value, to: &w)
+                }
+            }
+        }
+        if let ft = req.fulltext {
+            w.writeString(ft.field)
+            w.writeString(ft.query)
         }
         return w.data
     }
@@ -1505,7 +1572,8 @@ public enum WireCodec {
         requestId: UInt32,
         path: String,
         kind: SubscriptionKind,
-        cursor: Cursor? = nil
+        cursor: Cursor? = nil,
+        querySpec: SubscribeQuerySpec? = nil
     ) -> Data {
         var w = ByteWriter(capacity: 128)
         w.writeString(path)
@@ -1515,6 +1583,46 @@ public enum WireCodec {
             writeCursor(cursor, to: &w)
         } else {
             w.writeU8(0)
+        }
+        // Backwards-compatible trailing extension for Class B/C live query predicates
+        if let spec = querySpec, !spec.isEmpty {
+            w.writeU8(1)
+            w.writeU32(UInt32(spec.filters.count))
+            for f in spec.filters {
+                w.writeString(f.field)
+                w.writeU8(f.op.rawValue)
+                writeValue(f.value, to: &w)
+            }
+            w.writeU32(UInt32(spec.orderBy.count))
+            for ob in spec.orderBy {
+                w.writeString(ob.field)
+                w.writeU8(ob.direction.rawValue)
+            }
+            if let limit = spec.limit {
+                w.writeU8(1)
+                w.writeU32(limit)
+            } else {
+                w.writeU8(0)
+            }
+            w.writeU32(UInt32(spec.orGroups.count))
+            for group in spec.orGroups {
+                w.writeU32(UInt32(group.count))
+                for f in group {
+                    w.writeString(f.field)
+                    w.writeU8(f.op.rawValue)
+                    writeValue(f.value, to: &w)
+                }
+            }
+            if let ft = spec.fulltext {
+                w.writeU8(1)
+                w.writeString(ft.field)
+                w.writeString(ft.query)
+            } else {
+                w.writeU8(0)
+            }
+            if spec.countOnly {
+                w.writeU8(1)
+            }
         }
         return encodeFrame(msgType: .subscribeReq, requestId: requestId, payload: w.data)
     }
@@ -1614,7 +1722,8 @@ public enum WireCodec {
             hasMore = (try r.readU8()) != 0
         }
         if r.remaining >= 4 {
-            lastOrdinal = try r.readU32()
+            let rawOrdinal = try r.readU32()
+            lastOrdinal = (rawOrdinal == UInt32.max) ? nil : rawOrdinal
         }
         return SyncPullResp(
             databaseEpoch: databaseEpoch,

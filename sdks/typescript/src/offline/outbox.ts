@@ -105,7 +105,8 @@ export function isConflictErrorCode(code: ErrorCode): boolean {
     code === ErrorCode.CAS_CONFLICT ||
     code === ErrorCode.GENERATION_MISMATCH ||
     code === ErrorCode.TX_CONFLICT ||
-    code === ErrorCode.RECORD_DELETED
+    code === ErrorCode.RECORD_DELETED ||
+    code === ErrorCode.RECEIPT_EXPIRED
   );
 }
 

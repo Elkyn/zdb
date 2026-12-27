@@ -364,6 +364,7 @@ async function cmdIndex() {
       "token",
       "token-file",
       "max-array-elements",
+      "wait-timeout-ms",
     ]);
     const positionals = collectPositionals(args, 2, valueFlags);
     const collection = positionals[0];
@@ -372,7 +373,7 @@ async function cmdIndex() {
 
     if (!collection || (fieldSpecs.length === 0 && explicitKind !== "fulltext")) {
       throw new Error(
-        "Usage: zdb index create <collection> <field[:asc|desc]...> [--kind scalar|composite|array_contains|fulltext] [--name <name>] [--id <num>]",
+        "Usage: zdb index create <collection> <field[:asc|desc]...> [--kind scalar|composite|array_contains|fulltext] [--name <name>] [--id <num>] [--online|--sync] [--wait] [--state building|ready]",
       );
     }
 
@@ -382,20 +383,32 @@ async function cmdIndex() {
     });
 
     const kind = explicitKind || (fields.length > 1 ? "composite" : "scalar");
-    const state = getFlag("state", "ready");
+    const hasOnline = hasFlag("online");
+    const hasSync = hasFlag("sync");
+    const explicitState = getFlag("state", "");
+    if (hasOnline && hasSync) {
+      throw new Error("Cannot pass both --online and --sync");
+    }
+    const state = explicitState || (hasSync ? "ready" : "building");
+    if (!(state in INDEX_STATE_TO_CODE)) {
+      throw new Error(`Invalid index state "${state}"; expected building|ready|dropping`);
+    }
     const maxArr = parseInt(getFlag("max-array-elements", "64"), 10);
 
-    let id = parseInt(getFlag("id", "0"), 10);
-    if (!Number.isFinite(id) || id <= 0) {
-      const existing = await sendAdminIndexReq(3, {}, 202);
-      const maxId = existing.indexes.reduce((m, x) => Math.max(m, x.id), 0);
-      id = maxId + 1;
+    // Always send id = 0 unless explicitly specified so the server allocates IDs atomically.
+    const rawIdFlag = getFlag("id", "");
+    let id = 0;
+    if (rawIdFlag !== "") {
+      id = parseInt(rawIdFlag, 10);
+      if (!Number.isFinite(id) || id < 0) {
+        throw new Error(`Invalid --id "${rawIdFlag}"; expected non-negative integer (0 for server auto-allocation)`);
+      }
     }
 
     const defaultName = `idx_${sanitizeIdentifier(collection)}_${fields.map((f) => sanitizeIdentifier(f.name)).join("_") || kind}`;
     const name = getFlag("name", defaultName);
 
-    const res = await sendAdminIndexReq(
+    let res = await sendAdminIndexReq(
       0,
       {
         id,
@@ -408,10 +421,31 @@ async function cmdIndex() {
       },
       203,
     );
+
+    const findCreated = (indexes) =>
+      indexes.find((x) => (name && x.name === name) || (id > 0 && x.id === id));
+    let created = findCreated(res.indexes);
+
+    if (hasFlag("wait") && created && created.state === "building") {
+      const timeoutMs = parseInt(getFlag("wait-timeout-ms", "30000"), 10);
+      const deadline = Date.now() + (Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30000);
+      let pollReqId = 300;
+      while (created && created.state === "building") {
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out waiting for index #${created.id} "${created.name}" to become ready`);
+        }
+        await new Promise((r) => setTimeout(r, 100));
+        res = await sendAdminIndexReq(3, {}, pollReqId++);
+        created = findCreated(res.indexes);
+      }
+    }
+
+    const finalId = created?.id ?? id;
+    const finalState = created?.state ?? state;
     if (hasFlag("json")) {
       console.log(JSON.stringify(res, null, 2));
     } else {
-      console.log(`Created index #${id} "${name}" (${kind}, ${state}) on ${collection}`);
+      console.log(`Created index #${finalId} "${name}" (${kind}, ${finalState}) on ${collection}`);
     }
     return;
   }
@@ -567,7 +601,7 @@ function printHelp() {
 Usage:
   zdb dev               [--listen 127.0.0.1:7654] [--data-dir ./zdb_data] [--server-bin <path>]
   zdb apply -f zdb.json [--url http://127.0.0.1:7654] [--token-file <path> | --token-stdin]
-  zdb index create <collection> <fields...> [--kind scalar|composite|array_contains|fulltext] [--name <name>] [--id <num>]
+  zdb index create <collection> <fields...> [--kind scalar|composite|array_contains|fulltext] [--name <name>] [--id <num>] [--online|--sync] [--wait] [--state building|ready]
   zdb index list        [--json] [--url ...]
   zdb index drop <id>   [--url ...]
   zdb schema            [--url ...] [--token-file <path> | --token-stdin]

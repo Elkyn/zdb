@@ -31,6 +31,8 @@ pub const snapshot_version: u8 = 3;
 pub const snapshot_chunk_magic: u32 = 0x5A534348; // "ZSCH"
 pub const snapshot_chunk_header_bytes: usize = 4 + 8 + 4 + 4 + 8 + 8 + 4 + 1;
 pub const default_snapshot_chunk_bytes: usize = 4 * 1024 * 1024;
+pub const snap_installing_meta_key: []const u8 = "__raft_snap_installing__";
+pub const staging_stream_buf_bytes: usize = 64 * 1024;
 
 pub const SnapshotError = error{
     CorruptSnapshot,
@@ -471,7 +473,8 @@ pub const SnapshotStagingReceiver = struct {
         return .need_more;
     }
 
-    /// Reads the fully staged snapshot, verifies full snapshot CRC32C integrity via `RaftSnapshot.decode`,
+    /// Reads the fully staged snapshot using a bounded 64 KiB streaming reader (never allocating
+    /// the entire staging file in one contiguous slice), verifies full snapshot CRC32C integrity,
     /// and cleans up the staging file/buffer before returning the decoded snapshot.
     pub fn finishDecodeAndCleanup(self: *SnapshotStagingReceiver, allocator: Allocator) anyerror!RaftSnapshot {
         defer self.abort();
@@ -479,26 +482,423 @@ pub const SnapshotStagingReceiver = struct {
 
         if (self.staging_io) |sio| {
             const h = self.staging_handle orelse return error.InvalidHandle;
-            const total: usize = @intCast(self.total_bytes);
-            const buf = try allocator.alloc(u8, total);
-            defer allocator.free(buf);
-            if (total > 0) {
-                var off: u64 = 0;
-                const read_step: usize = 4 * 1024 * 1024;
-                while (off < self.total_bytes) {
-                    const want: usize = @intCast(@min(@as(u64, read_step), self.total_bytes - off));
-                    const start: usize = @intCast(off);
-                    const n = try sio.preadAll(h, buf[start .. start + want], off);
-                    if (n != want) return error.UnexpectedEof;
-                    off += n;
-                }
-            }
-            return RaftSnapshot.decode(allocator, buf);
+            try verifyStagedFileCrc(sio, h, self.total_bytes);
+            var reader = StagingReader.init(sio, h, self.total_bytes - 4);
+            return decodeSnapshotFromReader(allocator, &reader);
         } else {
             return RaftSnapshot.decode(allocator, self.mem_buf.items);
         }
     }
+
+    pub const StreamInstallSummary = struct {
+        snapshot_index: u64,
+        snapshot_term: u64,
+        database_epoch: u64,
+        security_version: u64,
+    };
+
+    /// Streams a verified staged snapshot directly into `PartitionEngine` in bounded WAL-safe
+    /// `WriteBatch`es with O(batch) peak RAM and crash-atomic `__raft_snap_installing__` marker
+    /// protection, then cleans up the staging temp file.
+    pub fn finishInstallScopedAtomicAndCleanup(
+        self: *SnapshotStagingReceiver,
+        allocator: Allocator,
+        pe: *PartitionEngine,
+        rls_engine: ?*RlsEngine,
+        membership_store: ?*MembershipStore,
+        security_tracker: ?*SecurityVersionTracker,
+        boundaries_mut: ?*model.BoundaryRegistry,
+        raft_log_opt: ?*raft_log.RaftLog,
+        sync_wal: bool,
+        group_index: u32,
+        group_count: u32,
+    ) anyerror!StreamInstallSummary {
+        defer self.abort();
+        if (self.next_offset != self.total_bytes) return error.SnapshotChunkMismatch;
+
+        if (self.staging_io) |sio| {
+            const h = self.staging_handle orelse return error.InvalidHandle;
+            try verifyStagedFileCrc(sio, h, self.total_bytes);
+            var reader = StagingReader.init(sio, h, self.total_bytes - 4);
+            return installSnapshotFromReaderScopedAtomic(
+                allocator,
+                &reader,
+                pe,
+                rls_engine,
+                membership_store,
+                security_tracker,
+                boundaries_mut,
+                raft_log_opt,
+                sync_wal,
+                group_index,
+                group_count,
+            );
+        } else {
+            const snap = try RaftSnapshot.decode(allocator, self.mem_buf.items);
+            defer snap.deinit(allocator);
+            try installSnapshotScopedAtomic(
+                allocator,
+                pe,
+                rls_engine,
+                membership_store,
+                security_tracker,
+                boundaries_mut,
+                raft_log_opt,
+                &snap,
+                sync_wal,
+                group_index,
+                group_count,
+            );
+            return .{
+                .snapshot_index = snap.snapshot_index,
+                .snapshot_term = snap.snapshot_term,
+                .database_epoch = snap.database_epoch,
+                .security_version = snap.security_version,
+            };
+        }
+    }
 };
+
+const StagingReader = struct {
+    sio: io_mod.StorageIO,
+    handle: io_mod.FileHandle,
+    total_body_bytes: u64,
+    file_pos: u64 = 0,
+    buf: [staging_stream_buf_bytes]u8 = undefined,
+    buf_start: usize = 0,
+    buf_end: usize = 0,
+
+    fn init(sio: io_mod.StorageIO, handle: io_mod.FileHandle, total_body_bytes: u64) StagingReader {
+        return .{
+            .sio = sio,
+            .handle = handle,
+            .total_body_bytes = total_body_bytes,
+        };
+    }
+
+    fn remaining(self: *const StagingReader) u64 {
+        return (self.total_body_bytes - self.file_pos) + (self.buf_end - self.buf_start);
+    }
+
+    fn fill(self: *StagingReader) anyerror!void {
+        if (self.buf_start < self.buf_end) return;
+        self.buf_start = 0;
+        self.buf_end = 0;
+        if (self.file_pos >= self.total_body_bytes) return;
+        const want: usize = @intCast(@min(@as(u64, self.buf.len), self.total_body_bytes - self.file_pos));
+        const n = try self.sio.preadAll(self.handle, self.buf[0..want], self.file_pos);
+        if (n != want) return error.UnexpectedEof;
+        self.file_pos += n;
+        self.buf_end = n;
+    }
+
+    fn readExact(self: *StagingReader, dst: []u8) anyerror!void {
+        var out_pos: usize = 0;
+        while (out_pos < dst.len) {
+            if (self.buf_start == self.buf_end) {
+                try self.fill();
+                if (self.buf_start == self.buf_end) return error.UnexpectedEof;
+            }
+            const avail = self.buf_end - self.buf_start;
+            const take = @min(avail, dst.len - out_pos);
+            @memcpy(dst[out_pos .. out_pos + take], self.buf[self.buf_start .. self.buf_start + take]);
+            self.buf_start += take;
+            out_pos += take;
+        }
+    }
+
+    fn readU8(self: *StagingReader) anyerror!u8 {
+        var b: [1]u8 = undefined;
+        try self.readExact(&b);
+        return b[0];
+    }
+
+    fn readU32Le(self: *StagingReader) anyerror!u32 {
+        var b: [4]u8 = undefined;
+        try self.readExact(&b);
+        return std.mem.readInt(u32, &b, .little);
+    }
+
+    fn readU64Le(self: *StagingReader) anyerror!u64 {
+        var b: [8]u8 = undefined;
+        try self.readExact(&b);
+        return std.mem.readInt(u64, &b, .little);
+    }
+
+    fn readBytesAlloc(self: *StagingReader, allocator: Allocator) anyerror![]u8 {
+        const len = try self.readU32Le();
+        if (@as(u64, len) > self.remaining()) return error.CorruptSnapshot;
+        const out = try allocator.alloc(u8, len);
+        errdefer allocator.free(out);
+        if (len > 0) try self.readExact(out);
+        return out;
+    }
+
+    fn readOptBytesAlloc(self: *StagingReader, allocator: Allocator) anyerror!?[]u8 {
+        const flag = try self.readU8();
+        if (flag == 0) return null;
+        if (flag != 1) return error.CorruptSnapshot;
+        return try self.readBytesAlloc(allocator);
+    }
+};
+
+fn verifyStagedFileCrc(sio: io_mod.StorageIO, handle: io_mod.FileHandle, total_bytes: u64) anyerror!void {
+    if (total_bytes < 4 + 1 + 32 + 8 + 4) return error.CorruptSnapshot;
+    const body_len = total_bytes - 4;
+
+    var buf: [staging_stream_buf_bytes]u8 = undefined;
+    var hasher = Crc32c.init();
+    var off: u64 = 0;
+    while (off < body_len) {
+        const want: usize = @intCast(@min(@as(u64, buf.len), body_len - off));
+        const n = try sio.preadAll(handle, buf[0..want], off);
+        if (n != want) return error.UnexpectedEof;
+        hasher.update(buf[0..want]);
+        off += n;
+    }
+
+    var crc_bytes: [4]u8 = undefined;
+    const n_crc = try sio.preadAll(handle, &crc_bytes, body_len);
+    if (n_crc != 4) return error.UnexpectedEof;
+    const expected_crc = std.mem.readInt(u32, &crc_bytes, .little);
+    if (hasher.final() != expected_crc) return error.CorruptSnapshot;
+}
+
+const StreamSnapHeader = struct {
+    ver: u8,
+    snapshot_index: u64,
+    snapshot_term: u64,
+    database_epoch: u64,
+    security_version: u64,
+    kv_count: u32,
+};
+
+fn readSnapshotHeader(reader: *StagingReader) anyerror!StreamSnapHeader {
+    const magic = reader.readU32Le() catch return error.CorruptSnapshot;
+    if (magic != snapshot_magic) return error.CorruptSnapshot;
+    const ver = reader.readU8() catch return error.UnexpectedEof;
+    if (ver != 1 and ver != 2 and ver != snapshot_version) return error.CorruptSnapshot;
+    const snap_idx = reader.readU64Le() catch return error.UnexpectedEof;
+    const snap_term = reader.readU64Le() catch return error.UnexpectedEof;
+    const db_epoch = reader.readU64Le() catch return error.UnexpectedEof;
+    const sec_ver = reader.readU64Le() catch return error.UnexpectedEof;
+    const kv_count = reader.readU32Le() catch return error.UnexpectedEof;
+    if (@as(u64, kv_count) * 8 > reader.remaining()) return error.CorruptSnapshot;
+    return .{
+        .ver = ver,
+        .snapshot_index = snap_idx,
+        .snapshot_term = snap_term,
+        .database_epoch = db_epoch,
+        .security_version = sec_ver,
+        .kv_count = kv_count,
+    };
+}
+
+const StreamSnapTail = struct {
+    members: []SnapshotMember,
+    policies: []SnapshotPolicy,
+    indexes: []SnapshotIndex,
+    boundaries: []SnapshotBoundary,
+    group_index: u32,
+    group_count: u32,
+
+    fn deinit(self: StreamSnapTail, allocator: Allocator) void {
+        for (self.members) |m| m.deinit(allocator);
+        allocator.free(self.members);
+        for (self.policies) |p| p.deinit(allocator);
+        allocator.free(self.policies);
+        for (self.indexes) |idx| idx.deinit(allocator);
+        allocator.free(self.indexes);
+        for (self.boundaries) |b| b.deinit(allocator);
+        allocator.free(self.boundaries);
+    }
+};
+
+fn readSnapshotTail(allocator: Allocator, reader: *StagingReader, ver: u8) anyerror!StreamSnapTail {
+    const m_count = reader.readU32Le() catch return error.UnexpectedEof;
+    if (@as(u64, m_count) * 12 > reader.remaining()) return error.CorruptSnapshot;
+    const members = try allocator.alloc(SnapshotMember, m_count);
+    var m_init: usize = 0;
+    errdefer {
+        for (members[0..m_init]) |m| m.deinit(allocator);
+        allocator.free(members);
+    }
+    for (0..m_count) |i| {
+        const org = try reader.readBytesAlloc(allocator);
+        errdefer allocator.free(org);
+        const uid = try reader.readBytesAlloc(allocator);
+        errdefer allocator.free(uid);
+        const role = try reader.readBytesAlloc(allocator);
+        members[i] = .{ .org_id = org, .uid = uid, .role = role };
+        m_init += 1;
+    }
+
+    var policies: []SnapshotPolicy = try allocator.alloc(SnapshotPolicy, 0);
+    var p_init: usize = 0;
+    errdefer {
+        for (policies[0..p_init]) |p| p.deinit(allocator);
+        allocator.free(policies);
+    }
+
+    var indexes: []SnapshotIndex = try allocator.alloc(SnapshotIndex, 0);
+    var idx_init: usize = 0;
+    errdefer {
+        for (indexes[0..idx_init]) |idx| idx.deinit(allocator);
+        allocator.free(indexes);
+    }
+
+    if (ver == snapshot_version) {
+        const p_count = reader.readU32Le() catch return error.UnexpectedEof;
+        if (@as(u64, p_count) * 9 > reader.remaining()) return error.CorruptSnapshot;
+        allocator.free(policies);
+        policies = try allocator.alloc(SnapshotPolicy, p_count);
+        for (0..p_count) |i| {
+            const pat = try reader.readBytesAlloc(allocator);
+            errdefer allocator.free(pat);
+            const cg = try reader.readOptBytesAlloc(allocator);
+            errdefer if (cg) |s| allocator.free(s);
+            const cl = try reader.readOptBytesAlloc(allocator);
+            errdefer if (cl) |s| allocator.free(s);
+            const cc = try reader.readOptBytesAlloc(allocator);
+            errdefer if (cc) |s| allocator.free(s);
+            const cu = try reader.readOptBytesAlloc(allocator);
+            errdefer if (cu) |s| allocator.free(s);
+            const cd = try reader.readOptBytesAlloc(allocator);
+            policies[i] = .{
+                .pattern = pat,
+                .can_get = cg,
+                .can_list = cl,
+                .can_create = cc,
+                .can_update = cu,
+                .can_delete = cd,
+            };
+            p_init += 1;
+        }
+
+        const i_count = reader.readU32Le() catch return error.UnexpectedEof;
+        if (@as(u64, i_count) * 22 > reader.remaining()) return error.CorruptSnapshot;
+        allocator.free(indexes);
+        indexes = try allocator.alloc(SnapshotIndex, i_count);
+        for (0..i_count) |i| {
+            const id = try reader.readU32Le();
+            const name = try reader.readBytesAlloc(allocator);
+            errdefer allocator.free(name);
+            const pat = try reader.readBytesAlloc(allocator);
+            errdefer allocator.free(pat);
+            const kind_b = try reader.readU8();
+            const state_b = try reader.readU8();
+            const kind = std.enums.fromInt(IndexKind, kind_b) orelse return error.CorruptSnapshot;
+            const state = std.enums.fromInt(IndexState, state_b) orelse return error.CorruptSnapshot;
+            const max_arr = try reader.readU32Le();
+            const f_count = try reader.readU32Le();
+            if (@as(u64, f_count) * 5 > reader.remaining()) return error.CorruptSnapshot;
+            const fields = try allocator.alloc(IndexField, f_count);
+            var f_init: usize = 0;
+            errdefer {
+                for (fields[0..f_init]) |f| allocator.free(f.name);
+                allocator.free(fields);
+            }
+            for (0..f_count) |fi| {
+                const fname = try reader.readBytesAlloc(allocator);
+                errdefer allocator.free(fname);
+                const dir_b = try reader.readU8();
+                const dir = std.enums.fromInt(SortDirection, dir_b) orelse return error.CorruptSnapshot;
+                fields[fi] = .{ .name = fname, .direction = dir };
+                f_init += 1;
+            }
+            indexes[i] = .{
+                .id = id,
+                .name = name,
+                .collection_pattern = pat,
+                .kind = kind,
+                .fields = fields,
+                .state = state,
+                .max_array_index_elements = max_arr,
+            };
+            idx_init += 1;
+        }
+    }
+
+    var group_index: u32 = 0;
+    var group_count: u32 = 1;
+    var boundaries: []SnapshotBoundary = try allocator.alloc(SnapshotBoundary, 0);
+    var b_init: usize = 0;
+    errdefer {
+        for (boundaries[0..b_init]) |b| b.deinit(allocator);
+        allocator.free(boundaries);
+    }
+
+    if (ver >= 3) {
+        group_index = try reader.readU32Le();
+        group_count = try reader.readU32Le();
+        if (group_count == 0) group_count = 1;
+        const b_count = try reader.readU32Le();
+        if (@as(u64, b_count) * 14 > reader.remaining()) return error.CorruptSnapshot;
+        allocator.free(boundaries);
+        boundaries = try allocator.alloc(SnapshotBoundary, b_count);
+        for (0..b_count) |bi| {
+            const pat = try reader.readBytesAlloc(allocator);
+            errdefer allocator.free(pat);
+            const psrc = try reader.readBytesAlloc(allocator);
+            errdefer allocator.free(psrc);
+            const is_lit = (try reader.readU8()) != 0;
+            const bvar = try reader.readOptBytesAlloc(allocator);
+            errdefer if (bvar) |bv| allocator.free(bv);
+            const bcnt = try reader.readU32Le();
+            boundaries[bi] = .{
+                .pattern = pat,
+                .partition_source = psrc,
+                .partition_is_literal = is_lit,
+                .bucket_var = bvar,
+                .bucket_count = bcnt,
+            };
+            b_init += 1;
+        }
+    }
+
+    if (reader.remaining() != 0) return error.CorruptSnapshot;
+
+    return .{
+        .members = members,
+        .policies = policies,
+        .indexes = indexes,
+        .boundaries = boundaries,
+        .group_index = group_index,
+        .group_count = group_count,
+    };
+}
+
+fn decodeSnapshotFromReader(allocator: Allocator, reader: *StagingReader) anyerror!RaftSnapshot {
+    const hdr = try readSnapshotHeader(reader);
+    const kvs = try allocator.alloc(SnapshotKv, hdr.kv_count);
+    var kv_init: usize = 0;
+    errdefer {
+        for (kvs[0..kv_init]) |kv| kv.deinit(allocator);
+        allocator.free(kvs);
+    }
+    for (0..hdr.kv_count) |i| {
+        const k = try reader.readBytesAlloc(allocator);
+        errdefer allocator.free(k);
+        const v = try reader.readBytesAlloc(allocator);
+        kvs[i] = .{ .key = k, .value = v };
+        kv_init += 1;
+    }
+
+    const tail = try readSnapshotTail(allocator, reader, hdr.ver);
+    return .{
+        .snapshot_index = hdr.snapshot_index,
+        .snapshot_term = hdr.snapshot_term,
+        .database_epoch = hdr.database_epoch,
+        .security_version = hdr.security_version,
+        .kvs = kvs,
+        .members = tail.members,
+        .policies = tail.policies,
+        .indexes = tail.indexes,
+        .boundaries = tail.boundaries,
+        .group_index = tail.group_index,
+        .group_count = tail.group_count,
+    };
+}
 
 fn makeStagingFilePath(
     allocator: Allocator,
@@ -1251,8 +1651,9 @@ fn compiledPolicyToSnapshotPolicy(allocator: Allocator, cp: CompiledPolicy) Allo
     };
 }
 
-/// Returns true if `key` is an internal Raft log/hard-state key stored inside `0x05`
-/// that must NOT be captured or overwritten by partition snapshots.
+/// Returns true if `key` is an internal Raft log/hard-state/install-marker or node-local
+/// operational metadata key stored inside `0x05` that must NOT be captured or overwritten by
+/// partition snapshots.
 pub fn isRaftInternalKey(allocator: Allocator, key: []const u8) Allocator.Error!bool {
     if (key.len == 0 or key[0] != @backingInt(storage_codec.KeyFamily.meta)) return false;
     var pos: usize = 1;
@@ -1266,7 +1667,139 @@ pub fn isRaftInternalKey(allocator: Allocator, key: []const u8) Allocator.Error!
         else => return false,
     };
     defer allocator.free(meta_name);
-    return raft_log.isRaftInternalMetaKey(meta_name);
+    return raft_log.isRaftInternalMetaKey(meta_name) or
+        std.mem.eql(u8, meta_name, snap_installing_meta_key) or
+        std.mem.startsWith(u8, meta_name, PartitionEngine.rev_ts_meta_prefix);
+}
+
+pub fn encodeSnapInstallingMarkerKey(allocator: Allocator, group_id: []const u8) Allocator.Error![]u8 {
+    return storage_codec.encodeMetaKey(allocator, group_id, snap_installing_meta_key);
+}
+
+pub fn writeSnapInstallingMarker(
+    allocator: Allocator,
+    lsm: *LsmEngine,
+    group_id: []const u8,
+    group_index: u32,
+    group_count: u32,
+    target_index: u64,
+    target_term: u64,
+    sync_wal: bool,
+) anyerror!void {
+    const key = try encodeSnapInstallingMarkerKey(allocator, group_id);
+    defer allocator.free(key);
+    var val: [24]u8 = undefined;
+    std.mem.writeInt(u32, val[0..4], group_index, .little);
+    std.mem.writeInt(u32, val[4..8], group_count, .little);
+    std.mem.writeInt(u64, val[8..16], target_index, .little);
+    std.mem.writeInt(u64, val[16..24], target_term, .little);
+    var wb = WriteBatch.init(allocator);
+    defer wb.deinit();
+    try wb.put(key, &val);
+    _ = try lsm.applyWriteBatch(&wb, sync_wal);
+}
+
+pub fn hasIncompleteSnapshotInstall(
+    allocator: Allocator,
+    lsm: *const LsmEngine,
+    group_id: []const u8,
+) anyerror!bool {
+    const key = try encodeSnapInstallingMarkerKey(allocator, group_id);
+    defer allocator.free(key);
+    const raw = (try lsm.getWithAllocator(allocator, key, null)) orelse return false;
+    allocator.free(raw);
+    return true;
+}
+
+/// Startup recovery check: if `__raft_snap_installing__` is present in `0x05`, the node crashed
+/// mid-snapshot-install. Wipes all partially installed scoped keys for `(group_index, group_count)`
+/// (preserving other Multi-Raft groups and Raft `current_term`/`voted_for`), resets `applied_index`
+/// and `snapshot_index`/`snapshot_term` to 0 so the leader re-sends a clean snapshot, and atomically
+/// removes the marker. Returns `true` if recovery ran.
+pub fn recoverIncompleteSnapshotInstall(
+    allocator: Allocator,
+    pe: *PartitionEngine,
+    raft_log_ptr: *raft_log.RaftLog,
+    group_index: u32,
+    group_count: u32,
+    sync_wal: bool,
+) anyerror!bool {
+    const group_id = raft_log_ptr.group_id;
+    if (!try hasIncompleteSnapshotInstall(allocator, pe.lsm, group_id)) {
+        return false;
+    }
+
+    const eff_count: u32 = if (group_count == 0) 1 else group_count;
+    const max_wal_frame: usize = @intCast(pe.lsm.wal.config.max_frame_bytes);
+    const max_batch_bytes: usize = @max(@as(usize, 64 * 1024), max_wal_frame / 4);
+
+    var wb = WriteBatch.init(allocator);
+    defer wb.deinit();
+    var batch_bytes: usize = 0;
+
+    // 1. Clear all partial scoped database keys in [0x01, 0x06)
+    const start_key = [_]u8{@backingInt(storage_codec.KeyFamily.record)};
+    const end_key = [_]u8{0x06};
+    {
+        var it = try pe.lsm.iterator(&start_key, &end_key, null);
+        defer it.deinit();
+        while (try it.next()) |existing| {
+            if (try isRaftInternalKey(allocator, existing.key)) continue;
+            if (!try keyBelongsToGroup(allocator, existing.key, group_index, eff_count)) continue;
+            try wb.delete(existing.key);
+            batch_bytes += 9 + existing.key.len;
+            if (batch_bytes >= max_batch_bytes) {
+                _ = try pe.lsm.applyWriteBatch(&wb, sync_wal);
+                wb.clear();
+                batch_bytes = 0;
+            }
+        }
+    }
+
+    // 2. Delete all Raft log entries for this group so leader installs a fresh complete snapshot
+    for (raft_log_ptr.entries.items) |e| {
+        var meta_buf: [raft_log.log_key_prefix.len + 8]u8 = undefined;
+        @memcpy(meta_buf[0..raft_log.log_key_prefix.len], raft_log.log_key_prefix);
+        std.mem.writeInt(u64, meta_buf[raft_log.log_key_prefix.len..][0..8], e.index, .big);
+        const lk = try storage_codec.encodeMetaKey(allocator, group_id, &meta_buf);
+        defer allocator.free(lk);
+        try wb.delete(lk);
+        batch_bytes += 9 + lk.len;
+        if (batch_bytes >= max_batch_bytes) {
+            _ = try pe.lsm.applyWriteBatch(&wb, sync_wal);
+            wb.clear();
+            batch_bytes = 0;
+        }
+    }
+
+    // 3. Final atomic commit: reset snapshot/applied watermarks (preserving current_term & voted_for!)
+    //    and remove `__raft_snap_installing__` marker.
+    const next_hs = raft_log.HardState{
+        .current_term = raft_log_ptr.currentTerm(),
+        .voted_for = raft_log_ptr.votedFor(),
+        .raft_applied_index = 0,
+        .snapshot_index = 0,
+        .snapshot_term = 0,
+    };
+    const hs_key = try storage_codec.encodeMetaKey(allocator, group_id, raft_log.hard_state_meta_key);
+    defer allocator.free(hs_key);
+    const hs_enc = next_hs.encode();
+    try wb.put(hs_key, &hs_enc);
+
+    const app_key = try storage_codec.encodeMetaKey(allocator, group_id, raft_log.applied_index_meta_key);
+    defer allocator.free(app_key);
+    var zero_buf: [8]u8 = @splat(0);
+    try wb.put(app_key, &zero_buf);
+
+    const marker_key = try encodeSnapInstallingMarkerKey(allocator, group_id);
+    defer allocator.free(marker_key);
+    try wb.delete(marker_key);
+
+    _ = try pe.lsm.applyWriteBatch(&wb, sync_wal);
+    try raft_log_ptr.reload();
+    pe.resetBuiltInFulltext();
+    try pe.loadPersistedSchemas();
+    return true;
 }
 
 /// Determines whether an LSM key in families `0x01..0x05` belongs to Raft shard `group_index`
@@ -1510,6 +2043,7 @@ pub fn installSnapshotScopedAtomic(
 ) anyerror!void {
     const eff_count: u32 = if (group_count == 0) 1 else group_count;
     const is_catalog_group = (eff_count <= 1 or group_index == 0);
+    const marker_group_id: []const u8 = if (raft_log_opt) |rl| rl.group_id else "__raft__";
 
     // Build lookup set of incoming keys belonging to THIS group only
     var incoming_keys: std.StringHashMapUnmanaged(void) = .empty;
@@ -1526,9 +2060,12 @@ pub fn installSnapshotScopedAtomic(
     // large streamed snapshots (>32 MiB / >64 MiB) never trip `error.FrameTooLarge`.
     // Small snapshots (<= max_batch_bytes) commit in ONE single atomic WriteBatch alongside
     // `stageCompactUpTo` + `HardState`.
+    // Whenever intermediate commits are required, a durable `__raft_snap_installing__` marker
+    // is written BEFORE the first intermediate batch and deleted atomically inside the FINAL batch.
     const max_wal_frame: usize = @intCast(pe.lsm.wal.config.max_frame_bytes);
     const max_batch_bytes: usize = @max(@as(usize, 64 * 1024), max_wal_frame / 4);
     var batch_bytes: usize = 0;
+    var marker_written = false;
 
     // 1. Delete ONLY existing database keys in [0x01, 0x06) that belong to THIS Raft group
     //    and are absent from the snapshot (preserving internal Raft keys AND all other groups' keys!).
@@ -1545,6 +2082,19 @@ pub fn installSnapshotScopedAtomic(
                 try wb.delete(existing.key);
                 batch_bytes += 9 + existing.key.len;
                 if (batch_bytes >= max_batch_bytes) {
+                    if (!marker_written) {
+                        try writeSnapInstallingMarker(
+                            allocator,
+                            pe.lsm,
+                            marker_group_id,
+                            group_index,
+                            eff_count,
+                            snap.snapshot_index,
+                            snap.snapshot_term,
+                            sync_wal,
+                        );
+                        marker_written = true;
+                    }
                     _ = try pe.lsm.applyWriteBatch(&wb, sync_wal);
                     wb.clear();
                     batch_bytes = 0;
@@ -1558,6 +2108,19 @@ pub fn installSnapshotScopedAtomic(
         if (!try keyBelongsToGroup(allocator, kv.key, group_index, eff_count)) continue;
         const entry_sz = 9 + kv.key.len + kv.value.len;
         if (batch_bytes > 0 and batch_bytes + entry_sz >= max_batch_bytes) {
+            if (!marker_written) {
+                try writeSnapInstallingMarker(
+                    allocator,
+                    pe.lsm,
+                    marker_group_id,
+                    group_index,
+                    eff_count,
+                    snap.snapshot_index,
+                    snap.snapshot_term,
+                    sync_wal,
+                );
+                marker_written = true;
+            }
             _ = try pe.lsm.applyWriteBatch(&wb, sync_wal);
             wb.clear();
             batch_bytes = 0;
@@ -1566,24 +2129,179 @@ pub fn installSnapshotScopedAtomic(
         batch_bytes += entry_sz;
     }
 
-    // 3. Stage RaftLog compaction + HardState + applied_index into the final atomic WriteBatch
+    // 3. Stage RaftLog compaction + HardState + applied_index + marker deletion into the final atomic WriteBatch
     const staged_compact: raft_log.RaftLog.StagedCompaction = if (raft_log_opt) |rl|
         try rl.stageCompactUpTo(&wb, snap.snapshot_index, snap.snapshot_term)
     else
         .{ .active = false };
+    if (marker_written) {
+        const marker_key = try encodeSnapInstallingMarkerKey(allocator, marker_group_id);
+        defer allocator.free(marker_key);
+        try wb.delete(marker_key);
+    }
 
-    // Final atomic WAL frame commits remaining snapshot data + Raft HardState/applied_index!
+    // Final atomic WAL frame commits remaining snapshot data + Raft HardState/applied_index + clears marker!
     _ = try pe.lsm.applyWriteBatch(&wb, sync_wal);
 
     if (raft_log_opt) |rl| {
         rl.commitStagedCompaction(staged_compact);
     }
 
+    pe.resetBuiltInFulltext();
+
     // 4. Only the catalog group (group 0, or single-group mode) restores global metadata/catalogs
     if (!is_catalog_group) return;
 
-    if (pe.lsm.manifest.database_epoch != snap.database_epoch) {
-        pe.lsm.manifest.database_epoch = snap.database_epoch;
+    try applyCatalogMetadataFromParts(
+        allocator,
+        pe,
+        rls_engine,
+        membership_store,
+        security_tracker,
+        boundaries_mut,
+        snap.database_epoch,
+        snap.security_version,
+        snap.members,
+        snap.policies,
+        snap.indexes,
+        snap.boundaries,
+    );
+}
+
+fn installSnapshotFromReaderScopedAtomic(
+    allocator: Allocator,
+    reader: *StagingReader,
+    pe: *PartitionEngine,
+    rls_engine: ?*RlsEngine,
+    membership_store: ?*MembershipStore,
+    security_tracker: ?*SecurityVersionTracker,
+    boundaries_mut: ?*model.BoundaryRegistry,
+    raft_log_opt: ?*raft_log.RaftLog,
+    sync_wal: bool,
+    group_index: u32,
+    group_count: u32,
+) anyerror!SnapshotStagingReceiver.StreamInstallSummary {
+    const hdr = try readSnapshotHeader(reader);
+    const eff_count: u32 = if (group_count == 0) 1 else group_count;
+    const is_catalog_group = (eff_count <= 1 or group_index == 0);
+    const marker_group_id: []const u8 = if (raft_log_opt) |rl| rl.group_id else "__raft__";
+
+    // Write durable crash-recovery marker BEFORE modifying any database keys in streaming mode.
+    try writeSnapInstallingMarker(
+        allocator,
+        pe.lsm,
+        marker_group_id,
+        group_index,
+        eff_count,
+        hdr.snapshot_index,
+        hdr.snapshot_term,
+        sync_wal,
+    );
+
+    const max_wal_frame: usize = @intCast(pe.lsm.wal.config.max_frame_bytes);
+    const max_batch_bytes: usize = @max(@as(usize, 64 * 1024), max_wal_frame / 4);
+    var wb = WriteBatch.init(allocator);
+    defer wb.deinit();
+    var batch_bytes: usize = 0;
+
+    // 1. Delete existing scoped keys in [0x01, 0x06) for THIS group only in bounded batches
+    const start_key = [_]u8{@backingInt(storage_codec.KeyFamily.record)};
+    const end_key = [_]u8{0x06};
+    {
+        var it = try pe.lsm.iterator(&start_key, &end_key, null);
+        defer it.deinit();
+        while (try it.next()) |existing| {
+            if (try isRaftInternalKey(allocator, existing.key)) continue;
+            if (!try keyBelongsToGroup(allocator, existing.key, group_index, eff_count)) continue;
+            try wb.delete(existing.key);
+            batch_bytes += 9 + existing.key.len;
+            if (batch_bytes >= max_batch_bytes) {
+                _ = try pe.lsm.applyWriteBatch(&wb, sync_wal);
+                wb.clear();
+                batch_bytes = 0;
+            }
+        }
+    }
+
+    // 2. Stream KV entries one-by-one from the bounded 64 KiB reader into WAL-safe batches
+    for (0..hdr.kv_count) |_| {
+        const k = try reader.readBytesAlloc(allocator);
+        defer allocator.free(k);
+        const v = try reader.readBytesAlloc(allocator);
+        defer allocator.free(v);
+
+        if (!try keyBelongsToGroup(allocator, k, group_index, eff_count)) continue;
+        const entry_sz = 9 + k.len + v.len;
+        if (batch_bytes > 0 and batch_bytes + entry_sz >= max_batch_bytes) {
+            _ = try pe.lsm.applyWriteBatch(&wb, sync_wal);
+            wb.clear();
+            batch_bytes = 0;
+        }
+        try wb.put(k, v);
+        batch_bytes += entry_sz;
+    }
+
+    // 3. Read catalog tail (members, policies, indexes, boundaries) before final atomic commit
+    const tail = try readSnapshotTail(allocator, reader, hdr.ver);
+    defer tail.deinit(allocator);
+
+    // 4. Final atomic WAL commit: remaining KVs + RaftLog compaction + HardState + delete marker
+    const staged_compact: raft_log.RaftLog.StagedCompaction = if (raft_log_opt) |rl|
+        try rl.stageCompactUpTo(&wb, hdr.snapshot_index, hdr.snapshot_term)
+    else
+        .{ .active = false };
+    const marker_key = try encodeSnapInstallingMarkerKey(allocator, marker_group_id);
+    defer allocator.free(marker_key);
+    try wb.delete(marker_key);
+
+    _ = try pe.lsm.applyWriteBatch(&wb, sync_wal);
+    if (raft_log_opt) |rl| {
+        rl.commitStagedCompaction(staged_compact);
+    }
+
+    pe.resetBuiltInFulltext();
+
+    if (is_catalog_group) {
+        try applyCatalogMetadataFromParts(
+            allocator,
+            pe,
+            rls_engine,
+            membership_store,
+            security_tracker,
+            boundaries_mut,
+            hdr.database_epoch,
+            hdr.security_version,
+            tail.members,
+            tail.policies,
+            tail.indexes,
+            tail.boundaries,
+        );
+    }
+
+    return .{
+        .snapshot_index = hdr.snapshot_index,
+        .snapshot_term = hdr.snapshot_term,
+        .database_epoch = hdr.database_epoch,
+        .security_version = hdr.security_version,
+    };
+}
+
+fn applyCatalogMetadataFromParts(
+    allocator: Allocator,
+    pe: *PartitionEngine,
+    rls_engine: ?*RlsEngine,
+    membership_store: ?*MembershipStore,
+    security_tracker: ?*SecurityVersionTracker,
+    boundaries_mut: ?*model.BoundaryRegistry,
+    database_epoch: u64,
+    security_version: u64,
+    members: []const SnapshotMember,
+    policies: []const SnapshotPolicy,
+    indexes: []const SnapshotIndex,
+    boundaries: []const SnapshotBoundary,
+) anyerror!void {
+    if (pe.lsm.manifest.database_epoch != database_epoch) {
+        pe.lsm.manifest.database_epoch = database_epoch;
         try pe.lsm.manifest.save();
     }
 
@@ -1596,7 +2314,7 @@ pub fn installSnapshotScopedAtomic(
         }
         ms.entries.clearRetainingCapacity();
 
-        for (snap.members) |m| {
+        for (members) |m| {
             _ = try ms.grantMembership(m.org_id, m.uid, m.role);
         }
         const drained = try ms.drainEvents(allocator);
@@ -1605,13 +2323,13 @@ pub fn installSnapshotScopedAtomic(
     }
 
     if (security_tracker) |st| {
-        st.setVersion(snap.security_version);
+        st.setVersion(security_version);
     }
 
     if (rls_engine) |rls| {
         for (rls.policies.items) |p| p.deinit(rls.allocator);
         rls.policies.clearRetainingCapacity();
-        for (snap.policies) |sp| {
+        for (policies) |sp| {
             try rls.registerPolicy(sp.asRawPolicy());
         }
     }
@@ -1619,12 +2337,12 @@ pub fn installSnapshotScopedAtomic(
     while (pe.index_mgr.indexes.items.len > 0) {
         _ = pe.index_mgr.removeIndex(pe.index_mgr.indexes.items[0].id);
     }
-    for (snap.indexes) |si| {
+    for (indexes) |si| {
         try pe.index_mgr.addIndex(si.asIndexDef());
     }
 
     if (boundaries_mut) |breg| {
-        for (snap.boundaries) |sb| {
+        for (boundaries) |sb| {
             breg.addOrReplaceRule(
                 sb.pattern,
                 sb.partition_source,
@@ -1635,13 +2353,21 @@ pub fn installSnapshotScopedAtomic(
         }
     }
 
+    // Reload all persisted SchemaRegistry rules from 0x05 catalog
+    try pe.loadPersistedSchemas();
+
+    // Reload per-partition index states from 0x05 meta keys
     var reloaded_pids: std.StringHashMapUnmanaged(void) = .empty;
     defer {
         var rit = reloaded_pids.keyIterator();
         while (rit.next()) |k| allocator.free(k.*);
         reloaded_pids.deinit(allocator);
     }
-    for (snap.kvs) |kv| {
+    const meta_start = [_]u8{@backingInt(storage_codec.KeyFamily.meta)};
+    const meta_end = [_]u8{0x06};
+    var mit = try pe.lsm.iterator(&meta_start, &meta_end, null);
+    defer mit.deinit();
+    while (try mit.next()) |kv| {
         if (kv.key.len == 0 or kv.key[0] != @backingInt(storage_codec.KeyFamily.meta)) continue;
         var pos: usize = 1;
         const pid = storage_codec.decodeBytes(kv.key, &pos, allocator) catch continue;
@@ -1946,4 +2672,132 @@ test "Streamed RaftSnapshot multi-chunk transfer (>chunk_size), per-chunk CRC32C
     defer testing.allocator.free(abort_path);
     aborted_recv.abort();
     try testing.expectError(error.FileNotFound, sim2.storageIO().open(abort_path, .{ .read = true }));
+}
+
+test "Wave 4A C7: crash-atomic __raft_snap_installing__ recovery and bounded-RAM streaming install" {
+    const testing = std.testing;
+
+    var rng = io_mod.Rng.init(4007);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+
+    // Part 1: Simulate crash mid-snapshot-install with `__raft_snap_installing__` marker present on disk
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "c7_crash_rec", .{});
+    defer lsm.close();
+    var b = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    var s = model.SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    // Seed a partial record + HardState(term=7, voted_for=2, applied=15, snap=10) + `__raft_snap_installing__`
+    const doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "k", .value = .{ .string = "half-installed" } },
+    });
+    defer doc.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "m-half",
+        .op = .set,
+        .path = try model.Path.parse("/orgs/acme/posts/half"),
+        .payload = doc,
+    }, null)).deinit(testing.allocator);
+
+    var rlog = try raft_log.RaftLog.open(testing.allocator, &lsm, "__raft__", true);
+    defer rlog.deinit();
+    try rlog.setHardState(7, 2);
+    _ = try rlog.appendEntry(7, .noop, &.{});
+    try rlog.setAppliedIndex(1);
+
+    try writeSnapInstallingMarker(testing.allocator, &lsm, "__raft__", 0, 1, 50, 7, true);
+    try testing.expect(try hasIncompleteSnapshotInstall(testing.allocator, &lsm, "__raft__"));
+
+    // Recovery MUST detect marker, wipe partial keys, preserve term=7/voted_for=2, reset applied_index=0, clear marker!
+    const did_recover = try recoverIncompleteSnapshotInstall(testing.allocator, &pe, &rlog, 0, 1, true);
+    try testing.expect(did_recover);
+    try testing.expect(!try hasIncompleteSnapshotInstall(testing.allocator, &lsm, "__raft__"));
+    try testing.expectEqual(@as(u64, 7), rlog.currentTerm());
+    try testing.expectEqual(@as(?u32, 2), rlog.votedFor());
+    try testing.expectEqual(@as(u64, 0), rlog.appliedIndex());
+    try testing.expectEqual(@as(u64, 0), rlog.snapshotIndex());
+    try testing.expectEqual(model.Value.absent, try pe.get(try model.Path.parse("/orgs/acme/posts/half"), null, null));
+
+    // Second recovery pass is a clean no-op
+    try testing.expect(!try recoverIncompleteSnapshotInstall(testing.allocator, &pe, &rlog, 0, 1, true));
+
+    // Part 2: Streaming install directly from disk staging file via finishInstallScopedAtomicAndCleanup
+    var sim_src = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_src.deinit();
+    var lsm_src = try LsmEngine.open(testing.allocator, sim_src.storageIO(), clock.clock(), "c7_stream_src", .{});
+    defer lsm_src.close();
+    var pe_src = try PartitionEngine.init(testing.allocator, &lsm_src, &b, &s, &rls, null, null, .{}, clock.clock());
+    defer pe_src.deinit();
+
+    // Persist a schema rule + 20 docs on source
+    try pe_src.putSchemaRule(.{
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .mode = .strict,
+        .fields = &.{.{ .name = "k", .field_type = .string, .required = true }},
+    });
+    for (0..20) |i| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/s{d:0>2}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "sm-{d}", .{i});
+        (try pe_src.mutate(.{ .client_id = "c1", .mutation_id = mstr, .op = .set, .path = try model.Path.parse(pstr), .payload = doc }, null)).deinit(testing.allocator);
+    }
+
+    const snap = try captureSnapshot(testing.allocator, &pe_src, null, 20, 7);
+    defer snap.deinit(testing.allocator);
+    const enc = try snap.encode(testing.allocator);
+    var sender = try SnapshotChunkSender.initAutoStaged(testing.allocator, sim_src.storageIO(), "c7_stream_src", "__raft__", 4242, enc, 2048);
+    defer sender.deinit(testing.allocator);
+
+    var recv = try SnapshotStagingReceiver.init(
+        testing.allocator,
+        20,
+        7,
+        sender.snapshot_id,
+        sender.total_bytes,
+        sender.total_chunks,
+        512 * 1024 * 1024,
+        clock.clock().nowNs(),
+        sim.storageIO(),
+        "c7_crash_rec",
+        "__raft__",
+    );
+    defer recv.deinit();
+
+    var off: u64 = 0;
+    while (off < sender.total_bytes) {
+        const oc = try sender.readChunkAtOffset(testing.allocator, off);
+        defer oc.deinit(testing.allocator);
+        const st = try recv.appendChunk(oc.chunk, clock.clock().nowNs());
+        off = recv.next_offset;
+        if (st == .complete) break;
+    }
+
+    const summary = try recv.finishInstallScopedAtomicAndCleanup(
+        testing.allocator,
+        &pe,
+        &rls,
+        null,
+        null,
+        null,
+        &rlog,
+        true,
+        0,
+        1,
+    );
+    try testing.expectEqual(@as(u64, 20), summary.snapshot_index);
+    try testing.expect(!try hasIncompleteSnapshotInstall(testing.allocator, &lsm, "__raft__"));
+    try testing.expectEqual(@as(u64, 20), rlog.snapshotIndex());
+    try testing.expect(pe.getSchemaRule("/orgs/$orgId/posts/$postId") != null);
+    const s19 = try pe.get(try model.Path.parse("/orgs/acme/posts/s19/k"), null, null);
+    defer s19.deinit(testing.allocator);
+    try testing.expectEqualStrings("half-installed", s19.string);
 }

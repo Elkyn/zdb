@@ -474,7 +474,10 @@ pub const ViewMaintainer = struct {
         errdefer spec.deinit(self.allocator);
 
         const full_ast = spec.asFullQueryAst(null, null);
-        const plan_out = try query.Planner.plan(
+        if (full_ast.fulltext != null and self.partition_engine.fulltext_index == null and self.partition_engine.hasReadyFulltextDef()) {
+            try self.partition_engine.catchUpBuiltInFulltext(partition_id);
+        }
+        const plan_out = try query.Planner.planWithFulltext(
             self.allocator,
             full_ast,
             self.partition_engine.boundaries,
@@ -483,6 +486,7 @@ pub const ViewMaintainer = struct {
             auth,
             self.partition_engine.membership,
             budget,
+            self.partition_engine.activeFulltextIndex() != null,
         );
         switch (plan_out) {
             .err => |fail| {
@@ -1037,7 +1041,10 @@ pub const ViewMaintainer = struct {
         const cur_rev = try self.partition_engine.currentRevision(view.partition_id, null);
 
         const ast_no_cursor = view.spec.asFullQueryAst(1, null);
-        const plan_out = try query.Planner.plan(
+        if (ast_no_cursor.fulltext != null and self.partition_engine.fulltext_index == null and self.partition_engine.hasReadyFulltextDef()) {
+            try self.partition_engine.catchUpBuiltInFulltext(view.partition_id);
+        }
+        const plan_out = try query.Planner.planWithFulltext(
             self.allocator,
             ast_no_cursor,
             self.partition_engine.boundaries,
@@ -1046,6 +1053,7 @@ pub const ViewMaintainer = struct {
             view.auth,
             self.partition_engine.membership,
             view.budget,
+            self.partition_engine.activeFulltextIndex() != null,
         );
         switch (plan_out) {
             .err => |fail| {

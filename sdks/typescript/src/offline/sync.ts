@@ -1,5 +1,6 @@
 import {
   ABSENT,
+  ChangeOp,
   ErrorCode,
   MutationOp,
   SubscriptionKind,
@@ -47,6 +48,7 @@ import {
   BoundaryRegistryTs,
   NormalizedRecordCache,
   type BoundaryRuleDef,
+  type PartitionJournalCheckpoint,
 } from "./cache.ts";
 import {
   MemoryPersistenceAdapter,
@@ -187,6 +189,7 @@ interface ActiveWatchHandle {
   unsubscribeLocal: () => void;
   unsubscribeRemote?: () => Promise<void>;
   cursor?: Cursor;
+  exitedPaths: Map<string, bigint>;
 }
 
 interface CapturedOfflineSession {
@@ -1128,6 +1131,9 @@ export class OfflineZdbClient implements ZdbTransport {
     for (const [pid] of this.cache.listPartitionRevisions()) {
       partitionsToSync.add(pid);
     }
+    for (const [pid] of this.cache.listPartitionCheckpoints()) {
+      partitionsToSync.add(pid);
+    }
     for (const entry of this.outbox.getPending()) {
       const res = this.boundaries.resolve(entry.path);
       if (res) partitionsToSync.add(res.partitionId);
@@ -1137,9 +1143,9 @@ export class OfflineZdbClient implements ZdbTransport {
       if (res) partitionsToSync.add(res.partitionId);
     }
 
-    const preFlushRevs = new Map<string, bigint>();
+    const preFlushCheckpoints = new Map<string, PartitionJournalCheckpoint>();
     for (const pid of partitionsToSync) {
-      preFlushRevs.set(pid, this.cache.getPartitionRevision(pid));
+      preFlushCheckpoints.set(pid, this.cache.getPartitionCheckpoint(pid));
     }
 
     // Step 2 & 3: Flush pending outbox idempotently & reconcile ACKs / conflicts / permanent rejections
@@ -1203,12 +1209,12 @@ export class OfflineZdbClient implements ZdbTransport {
       const pullFn = transport.pullChanges.bind(transport);
       for (const pid of partitionsToSync) {
         this.assertSessionCurrent(session, "reconnect pull");
-        const afterRev = preFlushRevs.get(pid) ?? 0n;
+        const startCp = preFlushCheckpoints.get(pid) ?? { revision: 0n, ordinal: null };
         const expectedEpoch =
           this.cache.getDatabaseEpoch() > 0n ? this.cache.getDatabaseEpoch() : undefined;
 
         try {
-          const loopRes = await this.pullPartitionLoop(pid, afterRev, expectedEpoch, session, pullFn);
+          const loopRes = await this.pullPartitionLoop(pid, startCp, expectedEpoch, session, pullFn);
           pulledPartitions.add(pid);
           pulledEventsCount += loopRes.eventsCount;
           if (loopRes.epochReset) {
@@ -1278,16 +1284,16 @@ export class OfflineZdbClient implements ZdbTransport {
 
         for (const pid of partitionsToSync) {
           this.assertSessionCurrent(session, "reconnect post-resync pull");
-          const snapRev = this.cache.getPartitionRevision(pid);
+          const snapCp = this.cache.getPartitionCheckpoint(pid);
           // For CURSOR_EXPIRED, only resume incremental pull from a snapshot-established revision > 0n
           // (or skip partitions with no snapshot revision so we never re-trigger CURSOR_EXPIRED on 0n).
-          if (resyncReason === "cursor_expired" && snapRev === 0n) {
+          if (resyncReason === "cursor_expired" && snapCp.revision === 0n) {
             pulledPartitions.add(pid);
             continue;
           }
           const expectedEpoch = detectedNewEpoch > 0n ? detectedNewEpoch : undefined;
           try {
-            const loopRes = await this.pullPartitionLoop(pid, snapRev, expectedEpoch, session, pullFn);
+            const loopRes = await this.pullPartitionLoop(pid, snapCp, expectedEpoch, session, pullFn);
             pulledPartitions.add(pid);
             pulledEventsCount += loopRes.eventsCount;
             if (detectedNewEpoch === 0n && this.cache.getDatabaseEpoch() > 0n) {
@@ -1371,13 +1377,13 @@ export class OfflineZdbClient implements ZdbTransport {
 
   private async pullPartitionLoop(
     partitionId: string,
-    startRevision: bigint,
+    startCheckpoint: PartitionJournalCheckpoint,
     expectedEpoch: bigint | undefined,
     session: CapturedOfflineSession,
     pullFn: NonNullable<OfflineTransport["pullChanges"]>,
   ): Promise<{ eventsCount: number; epochReset: boolean; newEpoch: bigint; pages: number }> {
-    let curRev = startRevision;
-    let curOrdinal: number | undefined = undefined;
+    let curRev = startCheckpoint.revision;
+    let curOrdinal: number | undefined = startCheckpoint.ordinal ?? undefined;
     let eventsCount = 0;
     let pages = 0;
 
@@ -1400,19 +1406,15 @@ export class OfflineZdbClient implements ZdbTransport {
       for (const ev of pullResp.events) {
         this.assertSessionCurrent(session, "reconnect pull");
         await this.acknowledgeCommittedMutationEvent(ev, session);
-        await this.cache.applyChangeEvent(ev, pullResp.securityVersion, session.authGeneration);
-        eventsCount += 1;
       }
 
-      const didReset = await this.cache.updatePartitionCursor(
+      const pageRes = await this.cache.applySyncPullPage(
         partitionId,
-        pullResp.currentRevision,
-        pullResp.databaseEpoch,
-        pullResp.securityVersion,
+        pullResp,
         session.authGeneration,
       );
       this.assertSessionCurrent(session, "reconnect pull");
-      if (didReset) {
+      if (pageRes.epochReset) {
         return {
           eventsCount,
           epochReset: true,
@@ -1420,16 +1422,14 @@ export class OfflineZdbClient implements ZdbTransport {
           pages,
         };
       }
+      eventsCount += pullResp.events.length;
 
       if (!pullResp.hasMore) {
         break;
       }
 
-      const nextRev = pullResp.currentRevision;
-      const nextOrd =
-        pullResp.lastOrdinal === undefined || pullResp.lastOrdinal === 0xffffffff
-          ? undefined
-          : pullResp.lastOrdinal;
+      const nextRev = pageRes.nextCheckpoint.revision;
+      const nextOrd = pageRes.nextCheckpoint.ordinal ?? undefined;
 
       // Safety progress guard against buggy servers returning hasMore=true without advancing cursor
       if (nextRev === curRev && nextOrd === curOrdinal && pullResp.events.length === 0) {
@@ -1780,8 +1780,118 @@ export class OfflineZdbClient implements ZdbTransport {
       orderBy: req.orderBy && req.orderBy.length > 0 ? req.orderBy : undefined,
       limit: req.limit,
       fulltext: req.fulltext,
+      countOnly: req.countOnly ? true : undefined,
     };
     return hasSubscribeQuerySpec(spec) ? spec : undefined;
+  }
+
+  private applyWatchExitFilter(
+    handle: ActiveWatchHandle,
+    env: ResultEnvelope<ZdbValue | RecordEnvelope[]>,
+  ): ResultEnvelope<ZdbValue | RecordEnvelope[]> {
+    if (handle.exitedPaths.size === 0) return env;
+    if (handle.exactGet) {
+      const resolved = this.boundaries.resolve(handle.request.path);
+      const targetPath = resolved?.boundaryPath ?? handle.request.path;
+      const exitRev = handle.exitedPaths.get(targetPath);
+      if (exitRev !== undefined && env.revision <= exitRev) {
+        return { ...env, data: ABSENT };
+      }
+      return env;
+    }
+    if (Array.isArray(env.data)) {
+      const filtered = env.data.filter((rec) => {
+        const exitRev = handle.exitedPaths.get(rec.path);
+        return exitRev === undefined || rec.revision > exitRev;
+      });
+      if (filtered.length !== env.data.length) {
+        return { ...env, data: filtered };
+      }
+    }
+    return env;
+  }
+
+  private async requerySingleWatch(
+    handle: ActiveWatchHandle,
+    session: CapturedOfflineSession,
+  ): Promise<void> {
+    if (!this.isOnline() || !this.transport || !this.isSessionCurrent(session) || !this.activeWatches.has(handle.id)) {
+      return;
+    }
+    const resp = await this.transport.executeQuery(handle.request);
+    if (!this.isSessionCurrent(session) || !this.activeWatches.has(handle.id)) {
+      return;
+    }
+    handle.exitedPaths.clear();
+    await this.cache.applyQueryResponse(handle.request, resp, session.authGeneration);
+    if (!this.isSessionCurrent(session) || !this.activeWatches.has(handle.id)) {
+      return;
+    }
+    this.mirror.reconcile(this.outbox.getPending());
+    const pending = this.mirror.hasPendingWriteAt(handle.request.path, handle.exactGet);
+    if (!pending) {
+      if (handle.exactGet) {
+        const val: ZdbValue = resp.items.length > 0 ? resp.items[0].payload : ABSENT;
+        handle.callback({
+          data: val,
+          source: "server",
+          complete: true,
+          pendingWrites: false,
+          revision: resp.snapshotRevision,
+          databaseEpoch: resp.databaseEpoch,
+          includedRefs: resp.includedRefs,
+        });
+      } else {
+        handle.callback({
+          data: resp.items,
+          source: "server",
+          complete: resp.nextPageCursor === null,
+          pendingWrites: false,
+          revision: resp.snapshotRevision,
+          databaseEpoch: resp.databaseEpoch,
+          nextPageCursor: resp.nextPageCursor ?? undefined,
+          includedRefs: resp.includedRefs,
+        });
+      }
+    } else {
+      const evaluated = this.mirror.evaluateSubscription(
+        handle.request,
+        handle.exactGet,
+        "server",
+        resp.snapshotRevision,
+      );
+      handle.callback(this.applyWatchExitFilter(handle, evaluated));
+    }
+  }
+
+  private async applyWatchDeltas(
+    handle: ActiveWatchHandle,
+    deltas: readonly ChangeEvent[],
+    session: CapturedOfflineSession,
+  ): Promise<{ invalidated: boolean; touchedSharedCache: boolean }> {
+    let invalidated = false;
+    let touchedSharedCache = false;
+    for (const d of deltas) {
+      if (!this.isSessionCurrent(session)) return { invalidated, touchedSharedCache };
+      if (d.op === ChangeOp.VIEW_INVALIDATE) {
+        invalidated = true;
+        continue;
+      }
+      if (d.op === ChangeOp.VIEW_EXIT) {
+        // Remove record from THIS filtered watch view only; NEVER tombstone/delete in shared offline cache!
+        handle.exitedPaths.set(d.recordPath, d.revision);
+        if (d.afterOrDelta !== ABSENT) {
+          await this.cache.applyChangeEvent(d, undefined, session.authGeneration);
+          touchedSharedCache = true;
+        }
+        continue;
+      }
+      handle.exitedPaths.delete(d.recordPath);
+      await this.acknowledgeCommittedMutationEvent(d, session);
+      await this.cache.applyChangeEvent(d, undefined, session.authGeneration);
+      touchedSharedCache = true;
+    }
+    return { invalidated, touchedSharedCache };
   }
 
   private async reattachRemoteSubscriptions(session: CapturedOfflineSession): Promise<void> {
@@ -1805,12 +1915,12 @@ export class OfflineZdbClient implements ZdbTransport {
         handle.cursor = ack.cursor;
         handle.unsubscribeRemote = unsubscribe;
         if (ack.snapshot.length > 0) {
+          handle.exitedPaths.clear();
           await this.cache.putRecords(ack.snapshot, session.authGeneration);
         }
-        for (const d of ack.deltas) {
-          if (!this.isSessionCurrent(session)) return;
-          await this.acknowledgeCommittedMutationEvent(d, session);
-          await this.cache.applyChangeEvent(d, undefined, session.authGeneration);
+        const { invalidated } = await this.applyWatchDeltas(handle, ack.deltas, session);
+        if (invalidated) {
+          await this.requerySingleWatch(handle, session);
         }
       } catch {
         // Keep local watch alive even if remote subscribe fails
@@ -1830,21 +1940,30 @@ export class OfflineZdbClient implements ZdbTransport {
         }
         if (ev.type === "snapshot") {
           if (ev.cursor) handle.cursor = ev.cursor;
+          handle.exitedPaths.clear();
           if (ev.snapshot && ev.snapshot.length > 0) {
             await this.cache.putRecords(ev.snapshot, session.authGeneration);
           }
-          if (ev.deltas) {
-            for (const d of ev.deltas) {
-              if (!this.isSessionCurrent(session)) return;
-              await this.acknowledgeCommittedMutationEvent(d, session);
-              await this.cache.applyChangeEvent(d, undefined, session.authGeneration);
+          if (ev.deltas && ev.deltas.length > 0) {
+            const { invalidated } = await this.applyWatchDeltas(handle, ev.deltas, session);
+            if (invalidated) {
+              await this.requerySingleWatch(handle, session);
+              return;
             }
           }
         } else if (ev.type === "delta" && ev.deltas) {
-          for (const d of ev.deltas) {
-            if (!this.isSessionCurrent(session)) return;
-            await this.acknowledgeCommittedMutationEvent(d, session);
-            await this.cache.applyChangeEvent(d, undefined, session.authGeneration);
+          const { invalidated, touchedSharedCache } = await this.applyWatchDeltas(handle, ev.deltas, session);
+          if (invalidated) {
+            // Targeted re-query for THIS subscription ONLY — NEVER reset database_epoch!
+            await this.requerySingleWatch(handle, session);
+            return;
+          }
+          if (!this.isSessionCurrent(session)) return;
+          if (!touchedSharedCache) {
+            // Pure VIEW_EXIT with ABSENT payload: only re-emit THIS filtered watch view
+            const evaluated = this.mirror.evaluateSubscription(handle.request, handle.exactGet, "server");
+            handle.callback(this.applyWatchExitFilter(handle, evaluated));
+            return;
           }
         } else if (ev.type === "resync") {
           await this.cache.resetForEpochChange(0n, session.authGeneration);
@@ -1875,22 +1994,23 @@ export class OfflineZdbClient implements ZdbTransport {
     const kind =
       opts.kind ?? (exactGet ? SubscriptionKind.EXACT_PATH : SubscriptionKind.DIRECT_COLLECTION);
 
-    const emitInitial = !this.identityLocked && (opts.emitInitialCache ?? true);
-    const unsubscribeLocal = this.mirror.subscribe(
-      request,
-      exactGet,
-      callback,
-      emitInitial,
-    );
-
     const handle: ActiveWatchHandle = {
       id: watchId,
       request,
       exactGet,
       kind,
       callback,
-      unsubscribeLocal,
+      unsubscribeLocal: () => {},
+      exitedPaths: new Map(),
     };
+
+    const emitInitial = !this.identityLocked && (opts.emitInitialCache ?? true);
+    handle.unsubscribeLocal = this.mirror.subscribe(
+      request,
+      exactGet,
+      (env) => callback(this.applyWatchExitFilter(handle, env)),
+      emitInitial,
+    );
     this.activeWatches.set(watchId, handle);
 
     if (!this.identityLocked && this.isOnline() && this.transport) {
@@ -1903,11 +2023,14 @@ export class OfflineZdbClient implements ZdbTransport {
           if (this.isSessionCurrent(session) && this.activeWatches.has(watchId)) {
             this.mirror.reconcile(this.outbox.getPending());
             callback(
-              this.mirror.evaluateSubscription(
-                request,
-                exactGet,
-                "server",
-                resp.snapshotRevision,
+              this.applyWatchExitFilter(
+                handle,
+                this.mirror.evaluateSubscription(
+                  request,
+                  exactGet,
+                  "server",
+                  resp.snapshotRevision,
+                ),
               ),
             );
           }

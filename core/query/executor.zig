@@ -119,8 +119,16 @@ pub const Executor = struct {
     ) anyerror!QueryOutcome {
         const start_ns = engine.clock.nowNs();
 
+        if (ast.fulltext != null and engine.fulltext_index == null and engine.hasReadyFulltextDef()) {
+            if (engine.boundaries.resolveCollectionPartition(allocator, ast.collection_path)) |part_id| {
+                defer allocator.free(part_id);
+                try engine.catchUpBuiltInFulltext(part_id);
+            } else |_| {}
+        }
+
         // 1. Plan query (AST normalize, RLS injection, READY index selection, bounds)
-        const plan_out = try Planner.plan(
+        const has_ft = engine.activeFulltextIndex() != null;
+        const plan_out = try Planner.planWithFulltext(
             allocator,
             ast,
             engine.boundaries,
@@ -129,6 +137,7 @@ pub const Executor = struct {
             auth,
             engine.membership,
             budget,
+            has_ft,
         );
         switch (plan_out) {
             .err => |fail| return .{ .err = fail },
@@ -212,6 +221,7 @@ pub const Executor = struct {
         const eff_sort_fields: []const QueryOrderBy = plan.order_by;
 
         const eff_limit: usize = @min(plan.limit orelse budget.max_results, budget.max_results);
+        const eff_max_scan: usize = if (plan.count_only) @as(usize, budget.max_count_scan_records) else budget.max_scan_records;
         const can_early_stop = !plan.needs_in_memory_sort and !plan.count_only;
         const base_depth = plan.collection_path.depth();
 
@@ -246,10 +256,17 @@ pub const Executor = struct {
         var rls_filtered: usize = 0;
         var streamed_count: usize = 0;
 
-        // Fast path: FulltextIndex inverted index lookup when a READY fulltext index is attached
-        if (plan.plan_kind == .fulltext_index_scan and plan.fulltext != null and engine.fulltext_index != null) {
+        // Fast path: FulltextIndex inverted index lookup when a READY fulltext index is attached or built-in
+        const active_ft = engine.activeFulltextIndex();
+        const used_fulltext_index = (plan.plan_kind == .fulltext_index_scan and plan.fulltext != null and active_ft != null);
+        const reported_plan_kind: PlanKind = if (plan.plan_kind == .fulltext_index_scan and !used_fulltext_index)
+            .primary_scan
+        else
+            plan.plan_kind;
+
+        if (used_fulltext_index) {
             const ftq = plan.fulltext.?;
-            const ft_eng = engine.fulltext_index.?;
+            const ft_eng = active_ft.?;
             const ft_mode: partition.fulltext.MatchMode = switch (ftq.match_mode) {
                 .all_terms => .all_terms,
                 .any_term => .any_term,
@@ -279,7 +296,9 @@ pub const Executor = struct {
 
             for (ft_paths[start_idx..]) |cand_path| {
                 records_scanned += 1;
-                if (records_scanned > budget.max_scan_records) {
+                const is_lookahead = can_early_stop and candidates.items.len == eff_limit;
+                const scan_limit: usize = if (is_lookahead) eff_max_scan +| 1 else eff_max_scan;
+                if (records_scanned > scan_limit) {
                     return .{ .err = .{
                         .code = .query_too_expensive,
                         .message = try allocator.dupe(u8, "max_scan_records budget exceeded"),
@@ -374,7 +393,9 @@ pub const Executor = struct {
                             .message = try allocator.dupe(u8, "unindexed scan exceeded unindexed_scan_threshold"),
                         } };
                     }
-                    if (records_scanned > budget.max_scan_records) {
+                    const is_lookahead = can_early_stop and candidates.items.len == eff_limit;
+                    const scan_limit: usize = if (is_lookahead) eff_max_scan +| 1 else eff_max_scan;
+                    if (records_scanned > scan_limit) {
                         return .{ .err = .{
                             .code = .query_too_expensive,
                             .message = try allocator.dupe(u8, "max_scan_records budget exceeded"),
@@ -492,9 +513,9 @@ pub const Executor = struct {
                 .snapshot_revision = cur_rev,
                 .included_refs = try allocator.alloc(RefResult, 0),
                 .explain = .{
-                    .plan_kind = plan.plan_kind,
-                    .index_id = plan.primary_index_id,
-                    .index_name = if (plan.primary_index_name) |n| try allocator.dupe(u8, n) else null,
+                    .plan_kind = reported_plan_kind,
+                    .index_id = if (reported_plan_kind == .primary_scan) null else plan.primary_index_id,
+                    .index_name = if (reported_plan_kind == .primary_scan) null else if (plan.primary_index_name) |n| try allocator.dupe(u8, n) else null,
                     .records_scanned = records_scanned,
                     .results_returned = 0,
                     .rls_filtered = rls_filtered,
@@ -585,9 +606,9 @@ pub const Executor = struct {
             .snapshot_revision = cur_rev,
             .included_refs = included_refs,
             .explain = .{
-                .plan_kind = plan.plan_kind,
-                .index_id = plan.primary_index_id,
-                .index_name = if (plan.primary_index_name) |n| try allocator.dupe(u8, n) else null,
+                .plan_kind = reported_plan_kind,
+                .index_id = if (reported_plan_kind == .primary_scan) null else plan.primary_index_id,
+                .index_name = if (reported_plan_kind == .primary_scan) null else if (plan.primary_index_name) |n| try allocator.dupe(u8, n) else null,
                 .records_scanned = records_scanned,
                 .results_returned = items.len,
                 .rls_filtered = rls_filtered,
@@ -865,4 +886,145 @@ fn invertOrder(ord: std.math.Order) std.math.Order {
         .gt => .lt,
         .eq => .eq,
     };
+}
+
+test "Wave 4A D4: auto-maintained FulltextIndex, honest EXPLAIN, count_only > 1000, and limit == max_scan_records lookahead" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const storage = @import("../storage/mod.zig");
+
+    var rng = io_mod.Rng.init(4004);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "exec_d4_test", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    // 1. Register a READY fulltext index WITHOUT manually calling attachFulltextIndex
+    try pe.index_mgr.addIndex(.{
+        .id = 1,
+        .name = "posts_ft",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .fulltext,
+        .fields = &.{.{ .name = "title" }},
+        .state = .ready,
+    });
+
+    // Write 1,050 documents (2 matching "antigravity", 1,048 normal)
+    for (0..1050) |i| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d:0>4}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "m-{d}", .{i});
+        const title: []const u8 = if (i == 42 or i == 1042) "Antigravity Zig Database" else "Regular Document Entry";
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "seq", .value = .{ .int64 = @intCast(i) } },
+            .{ .key = "title", .value = .{ .string = title } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "c1",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, null)).deinit(testing.allocator);
+    }
+
+    // 1a. Real FulltextIndex auto-maintained on PartitionEngine!
+    {
+        const ft_res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .fulltext = .{ .text = "antigravity", .match_mode = .all_terms },
+        }, null, .{});
+        defer ft_res.deinit(testing.allocator);
+        try testing.expect(ft_res == .ok);
+        try testing.expectEqual(PlanKind.fulltext_index_scan, ft_res.ok.explain.plan_kind);
+        try testing.expectEqual(@as(usize, 2), ft_res.ok.items.len);
+        // Only 2 candidate docs scanned via inverted index (NOT 1,050!)
+        try testing.expectEqual(@as(usize, 2), ft_res.ok.explain.records_scanned);
+    }
+
+    // 1b. Honest EXPLAIN when fulltext_index == null (Planner.planWithFulltext(..., false))
+    {
+        const no_ft_strict = try Planner.planWithFulltext(
+            testing.allocator,
+            .{
+                .collection_path = try Path.parse("/orgs/acme/posts"),
+                .fulltext = .{ .text = "antigravity" },
+            },
+            &boundaries,
+            &pe.index_mgr,
+            &rls,
+            null,
+            null,
+            .{},
+            false,
+        );
+        defer no_ft_strict.deinit(testing.allocator);
+        try testing.expect(no_ft_strict == .err);
+        try testing.expectEqual(ErrorCode.index_required, no_ft_strict.err.code);
+
+        const no_ft_dev = try Planner.planWithFulltext(
+            testing.allocator,
+            .{
+                .collection_path = try Path.parse("/orgs/acme/posts"),
+                .fulltext = .{ .text = "antigravity" },
+            },
+            &boundaries,
+            &pe.index_mgr,
+            &rls,
+            null,
+            null,
+            .{ .unindexed_scan_threshold = 2000 },
+            false,
+        );
+        defer no_ft_dev.deinit(testing.allocator);
+        try testing.expect(no_ft_dev == .ok);
+        try testing.expectEqual(PlanKind.primary_scan, no_ft_dev.ok.plan_kind);
+    }
+
+    // 2. count_only on 1,050 docs succeeds with default CostBudget (max_count_scan_records = 100_000)
+    {
+        const cnt_res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .count_only = true,
+        }, null, .{});
+        defer cnt_res.deinit(testing.allocator);
+        try testing.expect(cnt_res == .ok);
+        try testing.expectEqual(@as(usize, 1050), cnt_res.ok.count);
+    }
+
+    // 3. limit == max_scan_records (1,000) on 1,050 docs allows the +1 lookahead row cleanly!
+    {
+        const p1 = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .limit = 1000,
+        }, null, .{});
+        defer p1.deinit(testing.allocator);
+        try testing.expect(p1 == .ok);
+        try testing.expectEqual(@as(usize, 1000), p1.ok.items.len);
+        try testing.expect(p1.ok.next_page_cursor != null);
+
+        const p2 = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .limit = 1000,
+            .page_cursor = p1.ok.next_page_cursor,
+        }, null, .{});
+        defer p2.deinit(testing.allocator);
+        try testing.expect(p2 == .ok);
+        try testing.expectEqual(@as(usize, 50), p2.ok.items.len);
+        try testing.expect(p2.ok.next_page_cursor == null);
+    }
 }

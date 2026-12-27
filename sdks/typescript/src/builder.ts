@@ -333,6 +333,7 @@ export function compareRecordEnvelopes(
 function createFilteredWatchHandler<T>(
   spec: SubscribeQuerySpec,
   cb: WatchCallback<T>,
+  onInvalidate?: (subscriptionId: bigint) => Promise<RecordEnvelope[] | null>,
 ): {
   onAck: (ack: SubscribeAck) => void;
   onTransportEvent: WatchCallback<ZdbValue>;
@@ -343,6 +344,14 @@ function createFilteredWatchHandler<T>(
   let emittedPaths: string[] = [];
 
   const applyDeltaToAll = (d: ChangeEvent): void => {
+    if (d.op === ChangeOp.VIEW_INVALIDATE) {
+      return;
+    }
+    if (d.op === ChangeOp.VIEW_EXIT) {
+      // Remove from THIS filtered watch view only (not a record deletion)
+      allRecords.delete(d.recordPath);
+      return;
+    }
     if (d.op === ChangeOp.DELETE) {
       const prev = allRecords.get(d.recordPath);
       if (prev) lastKnownGeneration.set(d.recordPath, prev.generation);
@@ -447,6 +456,36 @@ function createFilteredWatchHandler<T>(
       return;
     }
     if (ev.type === "delta" && ev.deltas) {
+      if (ev.deltas.some((d) => d.op === ChangeOp.VIEW_INVALIDATE)) {
+        if (onInvalidate) {
+          void onInvalidate(ev.subscriptionId).then((refreshed) => {
+            if (refreshed !== null) {
+              allRecords.clear();
+              for (const rec of refreshed) {
+                if (!rec.deleted) {
+                  allRecords.set(rec.path, rec);
+                  lastKnownGeneration.set(rec.path, rec.generation);
+                }
+              }
+              const view = computeView();
+              emittedMap = new Map(view.map((r) => [r.path, r]));
+              emittedPaths = view.map((r) => r.path);
+              cb({
+                type: "snapshot",
+                subscriptionId: ev.subscriptionId,
+                snapshot: view as RecordEnvelope<T>[],
+                deltas: [],
+              });
+            } else {
+              cb(ev as WatchEvent<T>);
+            }
+          });
+        } else {
+          cb(ev as WatchEvent<T>);
+        }
+        return;
+      }
+
       const incomingByPath = new Map<string, ChangeEvent>();
       let maxRev = 0n;
       let lastPid = "";
@@ -463,7 +502,7 @@ function createFilteredWatchHandler<T>(
 
       const effectiveDeltas: ChangeEvent[] = [];
 
-      // 1. Records that left the matching/top-K view -> DELETE
+      // 1. Records that left the matching/top-K view -> VIEW_EXIT (if server sent VIEW_EXIT) or DELETE
       for (const [prevPath, prevRec] of emittedMap.entries()) {
         if (!nextViewMap.has(prevPath)) {
           const orig = incomingByPath.get(prevPath);
@@ -474,7 +513,7 @@ function createFilteredWatchHandler<T>(
             txId: orig?.txId ?? 0n,
             mutationId: orig?.mutationId ?? "",
             recordPath: prevPath,
-            op: ChangeOp.DELETE,
+            op: orig?.op === ChangeOp.VIEW_EXIT ? ChangeOp.VIEW_EXIT : ChangeOp.DELETE,
             changedFields: orig?.changedFields ?? [],
             beforeIndexedFields: orig?.beforeIndexedFields ?? ABSENT,
             afterOrDelta: ABSENT,
@@ -499,7 +538,12 @@ function createFilteredWatchHandler<T>(
             beforeIndexedFields: orig?.beforeIndexedFields ?? ABSENT,
             afterOrDelta: rec.payload,
           });
-        } else if (orig && orig.op !== ChangeOp.DELETE) {
+        } else if (
+          orig &&
+          orig.op !== ChangeOp.DELETE &&
+          orig.op !== ChangeOp.VIEW_EXIT &&
+          orig.op !== ChangeOp.VIEW_INVALIDATE
+        ) {
           effectiveDeltas.push({
             ...orig,
             op: ChangeOp.UPDATE,
@@ -649,6 +693,7 @@ export class ZdbBuilder<T = ZdbValue> {
       orderBy: this.orderByList.length > 0 ? [...this.orderByList] : undefined,
       limit: this.limitVal,
       fulltext: this.fulltextVal ? { ...this.fulltextVal } : undefined,
+      countOnly: this.countOnlyVal ? true : undefined,
     };
     return hasSubscribeQuerySpec(spec) ? spec : undefined;
   }
@@ -712,7 +757,17 @@ export class ZdbBuilder<T = ZdbValue> {
       opts.kind ?? (this.hasQueryModifiers ? SubscriptionKind.DIRECT_COLLECTION : SubscriptionKind.EXACT_PATH);
 
     if (querySpec) {
-      const { onAck, onTransportEvent } = createFilteredWatchHandler<T>(querySpec, cb);
+      let active = true;
+      const reqSnapshot = this.buildRequest(kind === SubscriptionKind.EXACT_PATH);
+      const { onAck, onTransportEvent } = createFilteredWatchHandler<T>(querySpec, cb, async () => {
+        if (!active) return null;
+        try {
+          const resp = await this.transport.executeQuery(reqSnapshot);
+          return active ? resp.items : null;
+        } catch {
+          return null;
+        }
+      });
       const { ack, unsubscribe } = await this.transport.subscribe(
         this.path,
         kind,
@@ -721,7 +776,10 @@ export class ZdbBuilder<T = ZdbValue> {
         querySpec,
       );
       onAck(ack);
-      return unsubscribe;
+      return async () => {
+        active = false;
+        await unsubscribe();
+      };
     }
 
     const { ack, unsubscribe } = await this.transport.subscribe(

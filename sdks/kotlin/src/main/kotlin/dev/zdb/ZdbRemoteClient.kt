@@ -134,6 +134,7 @@ private class ActiveFlowSubscription(
     val path: String,
     val kind: SubscriptionKind,
     val filters: List<QueryFilter>,
+    val querySpec: SubscribeQuerySpec? = null,
     @Volatile var serverSubscriptionId: Long? = null,
     @Volatile var cursor: Cursor? = null,
     val emitEvent: (ChangeEvent) -> Unit,
@@ -309,7 +310,7 @@ class ZdbRemoteClient(
         subsByServerId.clear()
         for (sub in subsByLocalId.values.toList()) {
             try {
-                val ack = subscribe(sub.path, sub.kind, sub.cursor)
+                val ack = subscribe(sub.path, sub.kind, sub.cursor, sub.querySpec)
                 if (subsByLocalId.containsKey(sub.localId)) {
                     sub.serverSubscriptionId = ack.subscriptionId
                     sub.cursor = ack.cursor
@@ -319,7 +320,7 @@ class ZdbRemoteClient(
             } catch (ex: ZdbException) {
                 if (ex.status == ZdbStatus.CURSOR_EXPIRED || ex.status == ZdbStatus.FORCE_RESYNC) {
                     runCatching {
-                        val ack = subscribe(sub.path, sub.kind, null)
+                        val ack = subscribe(sub.path, sub.kind, null, sub.querySpec)
                         if (subsByLocalId.containsKey(sub.localId)) {
                             sub.serverSubscriptionId = ack.subscriptionId
                             sub.cursor = ack.cursor
@@ -400,7 +401,7 @@ class ZdbRemoteClient(
                     sub.cursor = null
                     scope.launch {
                         try {
-                            val ack = subscribe(sub.path, sub.kind, null)
+                            val ack = subscribe(sub.path, sub.kind, null, sub.querySpec)
                             if (subsByLocalId.containsKey(sub.localId)) {
                                 sub.serverSubscriptionId = ack.subscriptionId
                                 sub.cursor = ack.cursor
@@ -542,6 +543,8 @@ class ZdbRemoteClient(
     suspend fun query(
         path: String,
         filters: List<QueryFilter> = emptyList(),
+        orGroups: List<List<QueryFilter>> = emptyList(),
+        fulltext: FulltextQuery? = null,
         orderBy: List<QueryOrderBy> = emptyList(),
         limit: Int? = null,
         pageCursor: PageCursor? = null,
@@ -551,6 +554,8 @@ class ZdbRemoteClient(
         QueryRequest(
             path = path,
             filters = filters,
+            orGroups = orGroups,
+            fulltext = fulltext,
             orderBy = orderBy,
             limit = limit,
             pageCursor = pageCursor,
@@ -626,10 +631,11 @@ class ZdbRemoteClient(
     suspend fun subscribe(
         path: String,
         kind: SubscriptionKind = SubscriptionKind.DIRECT_COLLECTION,
-        cursor: Cursor? = null
+        cursor: Cursor? = null,
+        querySpec: SubscribeQuerySpec? = null
     ): SubscribeAck {
         val reqId = nextRequestId()
-        val frame = ZdbWireCodec.encodeSubscribeReq(reqId, path, kind, cursor)
+        val frame = ZdbWireCodec.encodeSubscribeReq(reqId, path, kind, cursor, querySpec)
         val payload = sendRequest(reqId, frame, MsgType.SUBSCRIBE_ACK)
         return ZdbWireCodec.decodeSubscribeAck(payload)
     }
@@ -646,26 +652,40 @@ class ZdbRemoteClient(
         path: String,
         kind: SubscriptionKind = SubscriptionKind.EXACT_PATH,
         cursor: Cursor? = null
-    ): Flow<ChangeEvent> = makeWatchFlow(path, kind, emptyList(), cursor)
+    ): Flow<ChangeEvent> = makeWatchFlow(path, kind, emptyList(), null, cursor)
 
     fun watchQueryFlow(
         path: String,
         filters: List<QueryFilter> = emptyList(),
+        orGroups: List<List<QueryFilter>> = emptyList(),
+        fulltext: FulltextQuery? = null,
         orderBy: List<QueryOrderBy> = emptyList(),
         limit: Int? = null,
+        countOnly: Boolean = false,
         cursor: Cursor? = null
     ): Flow<ChangeEvent> {
-        @Suppress("UNUSED_VARIABLE")
-        val unusedOrder = orderBy
-        @Suppress("UNUSED_VARIABLE")
-        val unusedLimit = limit
-        return makeWatchFlow(path, SubscriptionKind.DIRECT_COLLECTION, filters, cursor)
+        val spec = SubscribeQuerySpec(
+            filters = filters,
+            orGroups = orGroups,
+            orderBy = orderBy,
+            limit = limit,
+            fulltext = fulltext,
+            countOnly = countOnly
+        )
+        return makeWatchFlow(
+            path = path,
+            kind = SubscriptionKind.DIRECT_COLLECTION,
+            filters = filters,
+            querySpec = if (spec.isEmpty) null else spec,
+            cursor = cursor
+        )
     }
 
     private fun makeWatchFlow(
         path: String,
         kind: SubscriptionKind,
         filters: List<QueryFilter>,
+        querySpec: SubscribeQuerySpec?,
         cursor: Cursor?
     ): Flow<ChangeEvent> = callbackFlow {
         val localId = UUID.randomUUID().toString()
@@ -674,6 +694,7 @@ class ZdbRemoteClient(
             path = path,
             kind = kind,
             filters = filters,
+            querySpec = querySpec,
             cursor = cursor,
             emitEvent = { ev -> trySend(ev) },
             failStream = { err -> close(err) }
@@ -682,7 +703,7 @@ class ZdbRemoteClient(
 
         val subscribeJob = launch {
             try {
-                val ack = subscribe(path, kind, cursor)
+                val ack = subscribe(path, kind, cursor, querySpec)
                 if (subsByLocalId.containsKey(localId)) {
                     sub.serverSubscriptionId = ack.subscriptionId
                     sub.cursor = ack.cursor
@@ -721,7 +742,7 @@ class ZdbRemoteClient(
     }
 
     private fun matchesFilters(event: ChangeEvent, filters: List<QueryFilter>): Boolean {
-        if (event.op == ChangeOp.DELETE) return true
+        if (event.op == ChangeOp.DELETE || event.op == ChangeOp.VIEW_EXIT || event.op == ChangeOp.VIEW_INVALIDATE) return true
         val fields = (event.afterOrDelta as? ZdbValue.ObjectVal)?.fields ?: return false
         for (f in filters) {
             val fieldVal = fields[f.field] ?: ZdbValue.Absent

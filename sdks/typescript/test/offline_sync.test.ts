@@ -964,40 +964,40 @@ test("Regression (Bug 3.3): Lost-ACK INCREMENT against real ZdbEmbeddedClient ne
       online: true,
     });
 
-    // Seed client cache at rev 1 (likes = 10n)
+    // Seed client cache at rev 1 (likes = 10)
     const initial = await client.at("/orgs/acme/posts/p1").get();
-    assert.equal((initial.data as Record<string, ZdbValue>).likes, 10n);
+    assert.equal((initial.data as Record<string, ZdbValue>).likes, 10);
 
-    // Client sends INCREMENT(+5n): server commits rev 2 (likes = 15n), but ACK is lost!
+    // Client sends INCREMENT(+5n): server commits rev 2 (likes = 15), but ACK is lost!
     dropNextAck = true;
     await client.at("/orgs/acme/posts/p1/likes").increment(5n);
     assert.equal(client.getOutbox().pendingCount(), 1);
-    assert.equal((client.at("/orgs/acme/posts/p1").getSync().data as Record<string, ZdbValue>).likes, 15n);
+    assert.equal((client.at("/orgs/acme/posts/p1").getSync().data as Record<string, ZdbValue>).likes, 15);
 
-    // Suppose client also happens to read rev 2 (likes = 15n) from server before reconnect drains outbox
+    // Suppose client also happens to read rev 2 (likes = 15) from server before reconnect drains outbox
     await client.executeQuery({ path: "/orgs/acme/posts/p1", exactGet: true });
     assert.equal(client.getCache().getRecord("/orgs/acme/posts/p1")?.revision, 2n);
 
     // Reconnect drains the pending INCREMENT idempotently -> server returns rev 2 receipt;
-    // confirmed cache and mirror MUST remain 15n (never 20n!)
+    // confirmed cache and mirror MUST remain 15 (never 20!)
     const report = await client.reconnect();
     assert.equal(report.drain.acked.length, 1);
     assert.equal(client.getOutbox().pendingCount(), 0);
 
     const afterReconnect = client.at("/orgs/acme/posts/p1").getSync();
     assert.equal(afterReconnect.pendingWrites, false);
-    assert.equal((afterReconnect.data as Record<string, ZdbValue>).likes, 15n);
+    assert.equal((afterReconnect.data as Record<string, ZdbValue>).likes, 15);
 
     const serverDirect = embedded.getDirect("/orgs/acme/posts/p1") as Record<string, ZdbValue>;
-    assert.equal(serverDirect.likes, 15n);
+    assert.equal(serverDirect.likes, 15);
 
     // Also verify case where cache was still at rev 1 before reconnect()
     dropNextAck = true;
     await client.at("/orgs/acme/posts/p1/likes").increment(3n);
     assert.equal(client.getOutbox().pendingCount(), 1);
     await client.reconnect();
-    assert.equal((client.at("/orgs/acme/posts/p1").getSync().data as Record<string, ZdbValue>).likes, 18n);
-    assert.equal((embedded.getDirect("/orgs/acme/posts/p1") as Record<string, ZdbValue>).likes, 18n);
+    assert.equal((client.at("/orgs/acme/posts/p1").getSync().data as Record<string, ZdbValue>).likes, 18);
+    assert.equal((embedded.getDirect("/orgs/acme/posts/p1") as Record<string, ZdbValue>).likes, 18);
 
     await client.close();
   } finally {

@@ -614,12 +614,14 @@ test("P0-1 auto-reconnect backoff + connectionState + default storage exports", 
 
 // --- 5. P1-9: INT64 vs FLOAT64 encoding + zdbInt64 / zdbFloat64 wrappers ---
 
-test("P1-9 value codec: safe JS integers encode as INT64; non-integers/unsafe/zdbFloat64 encode as FLOAT64", () => {
+test("P1-9 value codec: safe JS integers encode as INT64 and decode as JS number; >2^53 stay bigint; floats stay FLOAT64", () => {
   const safeInts = [0, 1, -1, 42, -999999, Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER];
   for (const n of safeInts) {
     const encoded = encodeValue(n);
     assert.equal(encoded[0], ValueTag.INT64, `expected INT64 tag for safe integer ${n}`);
-    assert.equal(decodeValue(encoded), BigInt(n));
+    const decoded = decodeValue(encoded);
+    assert.equal(typeof decoded, "number");
+    assert.equal(decoded, n);
   }
 
   const floats = [1.5, -0.25, -0, Number.NaN, Infinity, -Infinity, 9007199254740992];
@@ -642,11 +644,13 @@ test("P1-9 value codec: safe JS integers encode as INT64; non-integers/unsafe/zd
 
   const forcedIntBig = encodeValue(zdbInt64(9007199254740993n));
   assert.equal(forcedIntBig[0], ValueTag.INT64);
+  assert.equal(typeof decodeValue(forcedIntBig), "bigint");
   assert.equal(decodeValue(forcedIntBig), 9007199254740993n);
 
   const forcedIntNum = encodeValue(zdbInt64(7));
   assert.equal(forcedIntNum[0], ValueTag.INT64);
-  assert.equal(decodeValue(forcedIntNum), 7n);
+  assert.equal(typeof decodeValue(forcedIntNum), "number");
+  assert.equal(decodeValue(forcedIntNum), 7);
 
   assert.throws(() => zdbInt64(1.5), RangeError);
   assert.equal(compareValues(zdbInt64(42), zdbFloat64(42.0)), 0);
@@ -673,23 +677,24 @@ test("P1-8/P1-11: ZdbError parses suggestedIndex (including kind) and ensureInde
   // Test ensureIndex() with mocked registerIndex / listIndexes on ZdbClient
   const client = new ZdbClient({ url: "ws://127.0.0.1:1/ws" });
   const registered: IndexDef[] = [];
-  let rejectZeroId = true;
+  const seenSentIds: number[] = [];
+  let serverNextId = 1;
 
   (client as unknown as { registerIndex: (d: IndexDef) => Promise<IndexDef[]> }).registerIndex = async (def) => {
-    if (rejectZeroId && def.id === 0) {
-      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "InvalidIndexDef");
-    }
+    seenSentIds.push(def.id);
     if (registered.some((r) => r.name === def.name)) {
       throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "index already exists");
     }
-    registered.push(def);
+    const allocatedId = def.id === 0 ? serverNextId++ : def.id;
+    registered.push({ ...def, id: allocatedId });
     return [...registered];
   };
   (client as unknown as { listIndexes: () => Promise<IndexDef[]> }).listIndexes = async () => [...registered];
 
-  // 1. Legacy server rejecting id=0 -> ensureIndex allocates id=1 transparently
+  // 1. Always sends id=0 for server-side atomic allocation (never racy client-side nextId guessing)
   const afterFirst = await client.ensureIndex(err.suggestedIndex);
   assert.equal(afterFirst.length, 1);
+  assert.equal(seenSentIds[0], 0);
   assert.equal(afterFirst[0].id, 1);
   assert.equal(afterFirst[0].kind, "array_contains");
 
@@ -697,15 +702,15 @@ test("P1-8/P1-11: ZdbError parses suggestedIndex (including kind) and ensureInde
   const afterSecond = await client.ensureIndex(err.suggestedIndex);
   assert.equal(afterSecond.length, 1);
 
-  // 3. Modern server accepting id=0 directly
-  rejectZeroId = false;
+  // 3. Another index without id also sends id=0 and gets server-allocated id=2
   const afterThird = await client.ensureIndex({
     name: "idx_posts_status",
     collectionPattern: "/orgs/$orgId/posts/$postId",
     fields: [{ name: "status", direction: "asc" }],
   });
   assert.equal(afterThird.length, 2);
-  assert.equal(afterThird[1].id, 0);
+  assert.equal(seenSentIds[2], 0);
+  assert.equal(afterThird[1].id, 2);
 });
 
 test("P1-9/P1-11: Typed collection<T>() / doc<T>() + .or() + .fulltext() wire & local evaluation", async () => {

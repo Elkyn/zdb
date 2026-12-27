@@ -2154,8 +2154,12 @@ fn consumePrefix(list: *std.ArrayList(u8), n: usize) void {
     list.items.len = rem;
 }
 
+/// Extracts the returned record count from a wire `QueryResp` frame for Gateway metrics.
+/// Wire `QueryResp` layout: `[snapshot_rev: u64][database_epoch: u64][count: u64][items_len: u32]...`
+/// Because `QueryResp` does not carry `records_scanned` on the wire, `scanned` is reported truthfully
+/// as `0` (authoritative `records_scanned` telemetry is recorded on Core where the query executes)
+/// rather than fabricating `scanned == returned`, which would mask scan amplification.
 fn extractQueryRespCounts(frame_bytes: []const u8) struct { scanned: u64, returned: u64 } {
-    // QueryResp layout: [snapshot_rev: u64][database_epoch: u64][count: u64][items_len: u32]...
     if (frame_bytes.len < wire.header_size + 28) {
         return .{ .scanned = 0, .returned = 0 };
     }
@@ -2163,7 +2167,7 @@ fn extractQueryRespCounts(frame_bytes: []const u8) struct { scanned: u64, return
     const count = std.mem.readInt(u64, frame_bytes[base + 16 ..][0..8], .little);
     const items_len = std.mem.readInt(u32, frame_bytes[base + 24 ..][0..4], .little);
     const returned = @max(count, @as(u64, items_len));
-    return .{ .scanned = returned, .returned = returned };
+    return .{ .scanned = 0, .returned = returned };
 }
 
 pub fn loadJwksFromUrl(
@@ -2174,4 +2178,20 @@ pub fn loadJwksFromUrl(
     now_ns: i64,
 ) !void {
     _ = try jwks_fetcher_mod.loadJwksIntoCache(allocator, io, jwks, url, now_ns, jwks_fetcher_mod.default_ttl_ns);
+}
+
+test "Wave 4B D7: extractQueryRespCounts reports truthful returned count without fabricating records_scanned" {
+    const testing = std.testing;
+    var payload: [28]u8 = undefined;
+    std.mem.writeInt(u64, payload[0..8], 42, .little); // snapshot_rev
+    std.mem.writeInt(u64, payload[8..16], 1, .little); // database_epoch
+    std.mem.writeInt(u64, payload[16..24], 7, .little); // count
+    std.mem.writeInt(u32, payload[24..28], 7, .little); // items_len
+
+    const frame = try wire.encodeFrame(testing.allocator, .query_resp, 0, 1, &payload);
+    defer testing.allocator.free(frame);
+
+    const counts = extractQueryRespCounts(frame);
+    try testing.expectEqual(@as(u64, 0), counts.scanned);
+    try testing.expectEqual(@as(u64, 7), counts.returned);
 }

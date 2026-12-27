@@ -14,6 +14,7 @@ import {
   type QueryRequest,
   type QueryResponse,
   type RecordEnvelope,
+  type SyncPullResp,
   type ZdbValue,
 } from "../types.ts";
 import { bucketFnv1a, compareValues } from "../wire.ts";
@@ -442,11 +443,41 @@ export interface QueryCoverageEntry {
   updatedAtMs: number;
 }
 
+export interface PartitionJournalCheckpoint {
+  revision: bigint;
+  ordinal: number | null;
+}
+
 export interface CacheMetaState {
   databaseEpoch: bigint;
   securityVersion: bigint;
   partitionRevisions: Record<string, bigint>;
+  partitionCheckpoints?: Record<string, PartitionJournalCheckpoint>;
   identity?: OfflineIdentityBinding | null;
+}
+
+function isFullUnfilteredCollectionQuery(req: QueryRequest): boolean {
+  if (req.exactGet) return false;
+  if (req.countOnly) return false;
+  if (req.pageCursor !== undefined) return false;
+  if (req.filters && req.filters.length > 0) return false;
+  if (req.orGroups && req.orGroups.length > 0) return false;
+  if (req.fulltext !== undefined) return false;
+  if (req.limit !== undefined) return false;
+  if (req.projection && req.projection.length > 0) return false;
+  return true;
+}
+
+function isCheckpointAhead(
+  next: PartitionJournalCheckpoint,
+  prev: PartitionJournalCheckpoint | undefined,
+): boolean {
+  if (!prev) return true;
+  if (next.revision > prev.revision) return true;
+  if (next.revision < prev.revision) return false;
+  if (prev.ordinal === null) return false; // whole revision already complete
+  if (next.ordinal === null) return true; // advancing from partial ordinal to whole revision complete
+  return next.ordinal > prev.ordinal;
 }
 
 const META_STATE_KEY = "cache_meta_v1";
@@ -484,6 +515,7 @@ export class NormalizedRecordCache {
   private readonly records = new Map<string, RecordEnvelope>();
   private readonly coverage = new Map<string, QueryCoverageEntry>();
   private readonly partitionRevisions = new Map<string, bigint>();
+  private readonly partitionCheckpoints = new Map<string, PartitionJournalCheckpoint>();
   private databaseEpoch = 0n;
   private securityVersion = 0n;
   private persistedIdentity: OfflineIdentityBinding | null = null;
@@ -549,6 +581,19 @@ export class NormalizedRecordCache {
     return new Map(this.partitionRevisions);
   }
 
+  getPartitionCheckpoint(partitionId: string): PartitionJournalCheckpoint {
+    const cp = this.partitionCheckpoints.get(partitionId);
+    return cp ? { revision: cp.revision, ordinal: cp.ordinal } : { revision: 0n, ordinal: null };
+  }
+
+  listPartitionCheckpoints(): Map<string, PartitionJournalCheckpoint> {
+    const out = new Map<string, PartitionJournalCheckpoint>();
+    for (const [k, v] of this.partitionCheckpoints.entries()) {
+      out.set(k, { revision: v.revision, ordinal: v.ordinal });
+    }
+    return out;
+  }
+
   setSecurityVersion(version: bigint): void {
     this.securityVersion = version;
   }
@@ -558,6 +603,7 @@ export class NormalizedRecordCache {
     this.records.clear();
     this.coverage.clear();
     this.partitionRevisions.clear();
+    this.partitionCheckpoints.clear();
     this.databaseEpoch = 0n;
     this.securityVersion = 0n;
     this.persistedIdentity = null;
@@ -604,6 +650,22 @@ export class NormalizedRecordCache {
         for (const [pid, rev] of Object.entries(meta.partitionRevisions)) {
           this.partitionRevisions.set(pid, typeof rev === "bigint" ? rev : BigInt(rev));
         }
+        if (meta.partitionCheckpoints && typeof meta.partitionCheckpoints === "object") {
+          for (const [pid, cp] of Object.entries(meta.partitionCheckpoints)) {
+            if (!cp || typeof cp !== "object") {
+              throw new Error("corrupt_cache_checkpoint");
+            }
+            const rev = typeof cp.revision === "bigint" ? cp.revision : BigInt(cp.revision);
+            const ord = cp.ordinal === null || cp.ordinal === undefined ? null : Number(cp.ordinal);
+            if (ord !== null && (!Number.isInteger(ord) || ord < 0 || ord > 0xffffffff)) {
+              throw new Error("corrupt_cache_checkpoint_ordinal");
+            }
+            this.partitionCheckpoints.set(pid, {
+              revision: rev,
+              ordinal: ord === 0xffffffff ? null : ord,
+            });
+          }
+        }
       }
 
       const recEntries = await this.storage.entries("records");
@@ -630,6 +692,7 @@ export class NormalizedRecordCache {
       this.records.clear();
       this.coverage.clear();
       this.partitionRevisions.clear();
+      this.partitionCheckpoints.clear();
       this.databaseEpoch = 0n;
       this.securityVersion = 0n;
       await this.storage.clearNamespace("records");
@@ -653,10 +716,15 @@ export class NormalizedRecordCache {
     for (const [pid, rev] of this.partitionRevisions.entries()) {
       defineOwnField(partObj, pid, rev);
     }
+    const cpObj: Record<string, PartitionJournalCheckpoint> = {};
+    for (const [pid, cp] of this.partitionCheckpoints.entries()) {
+      defineOwnField(cpObj, pid, { revision: cp.revision, ordinal: cp.ordinal });
+    }
     const state: CacheMetaState = {
       databaseEpoch: this.databaseEpoch,
       securityVersion: this.securityVersion,
       partitionRevisions: partObj,
+      partitionCheckpoints: cpObj,
       identity: this.persistedIdentity,
     };
     await this.storage.set("meta", META_STATE_KEY, encodeJsonBytes(state));
@@ -743,6 +811,17 @@ export class NormalizedRecordCache {
       if (resp.snapshotRevision > prevRev) {
         this.partitionRevisions.set(pid, resp.snapshotRevision);
       }
+      // Only bootstrap a partition's journal sync checkpoint from a complete, unfiltered collection
+      // snapshot when no journal checkpoint exists yet. Narrow point-gets and filtered/limited queries
+      // MUST NEVER advance the partition's journal sync cursor ahead of actual journal coverage!
+      if (
+        !this.partitionCheckpoints.has(pid) &&
+        isFullUnfilteredCollectionQuery(req) &&
+        resp.nextPageCursor === null &&
+        resp.snapshotRevision > 0n
+      ) {
+        this.partitionCheckpoints.set(pid, { revision: resp.snapshotRevision, ordinal: null });
+      }
     }
 
     // Store normalized primary items
@@ -814,12 +893,45 @@ export class NormalizedRecordCache {
     ev: ChangeEvent,
     newSecurityVersion?: bigint,
     expectedGeneration?: number,
+    opts?: { skipPersistMeta?: boolean },
   ): Promise<void> {
     const gen = expectedGeneration ?? this.authGeneration;
     this.assertGeneration(gen);
     if (newSecurityVersion !== undefined) {
       this.securityVersion = newSecurityVersion;
     }
+
+    // VIEW_INVALIDATE signals a single subscription to re-query; never mutate shared records or epoch.
+    if (ev.op === ChangeOp.VIEW_INVALIDATE) {
+      return;
+    }
+
+    // VIEW_EXIT removes a record from ONE filtered watch view only; NEVER tombstone/delete it in shared cache!
+    if (ev.op === ChangeOp.VIEW_EXIT) {
+      if (ev.afterOrDelta === ABSENT) {
+        return;
+      }
+      const existing = this.records.get(ev.recordPath);
+      if (existing && ev.revision < existing.revision) {
+        return;
+      }
+      const updated: RecordEnvelope = {
+        partitionId: ev.partitionId,
+        path: ev.recordPath,
+        revision: ev.revision,
+        generation: existing?.generation ?? 1n,
+        deleted: false,
+        payload: cloneValue(ev.afterOrDelta),
+      };
+      this.records.set(updated.path, updated);
+      await this.storage.set("records", updated.path, encodeJsonBytes(updated));
+      this.assertGeneration(gen);
+      if (!opts?.skipPersistMeta) {
+        await this.persistMeta(gen);
+      }
+      return;
+    }
+
     const prevRev = this.partitionRevisions.get(ev.partitionId) ?? 0n;
     if (ev.revision > prevRev) {
       this.partitionRevisions.set(ev.partitionId, ev.revision);
@@ -879,7 +991,67 @@ export class NormalizedRecordCache {
       }
     }
 
+    if (!opts?.skipPersistMeta) {
+      await this.persistMeta(gen);
+    }
+  }
+
+  /**
+   * Applies all change events from a `SyncPullResp` page and persists the durable
+   * `(revision, ordinal)` journal checkpoint atomically after all event records are stored.
+   * Mid-revision truncated pages (`hasMore && lastOrdinal !== 0xffffffff`) persist
+   * `(currentRevision, lastOrdinal)` so crash/disconnect recovery resumes without skipping events.
+   */
+  async applySyncPullPage(
+    partitionId: string,
+    resp: SyncPullResp,
+    expectedGeneration?: number,
+  ): Promise<{ epochReset: boolean; nextCheckpoint: PartitionJournalCheckpoint }> {
+    const gen = expectedGeneration ?? this.authGeneration;
+    this.assertGeneration(gen);
+
+    if (this.databaseEpoch !== 0n && resp.databaseEpoch !== this.databaseEpoch) {
+      return {
+        epochReset: true,
+        nextCheckpoint: this.getPartitionCheckpoint(partitionId),
+      };
+    }
+    if (this.databaseEpoch === 0n && resp.databaseEpoch !== 0n) {
+      this.databaseEpoch = resp.databaseEpoch;
+    }
+    this.securityVersion = resp.securityVersion;
+
+    // 1. Persist all event records before advancing the durable journal checkpoint
+    for (const ev of resp.events) {
+      this.assertGeneration(gen);
+      await this.applyChangeEvent(ev, resp.securityVersion, gen, { skipPersistMeta: true });
+    }
+    this.assertGeneration(gen);
+
+    // 2. Compute next durable (revision, ordinal) checkpoint:
+    //    only advance to (currentRevision, null) when lastOrdinal === 0xffffffff (whole revision complete).
+    const isWholeRevisionComplete =
+      resp.lastOrdinal === undefined || resp.lastOrdinal === 0xffffffff;
+    const candidate: PartitionJournalCheckpoint = {
+      revision: resp.currentRevision,
+      ordinal: isWholeRevisionComplete ? null : resp.lastOrdinal,
+    };
+
+    const prevCp = this.partitionCheckpoints.get(partitionId);
+    if (isCheckpointAhead(candidate, prevCp)) {
+      this.partitionCheckpoints.set(partitionId, candidate);
+    }
+
+    const prevRev = this.partitionRevisions.get(partitionId) ?? 0n;
+    if (resp.currentRevision > prevRev) {
+      this.partitionRevisions.set(partitionId, resp.currentRevision);
+    }
+
     await this.persistMeta(gen);
+    return {
+      epochReset: false,
+      nextCheckpoint: this.getPartitionCheckpoint(partitionId),
+    };
   }
 
   async updatePartitionCursor(
@@ -888,6 +1060,7 @@ export class NormalizedRecordCache {
     databaseEpoch: bigint,
     securityVersion: bigint,
     expectedGeneration?: number,
+    ordinal: number | null = null,
   ): Promise<boolean> {
     const gen = expectedGeneration ?? this.authGeneration;
     this.assertGeneration(gen);
@@ -903,6 +1076,11 @@ export class NormalizedRecordCache {
     const prev = this.partitionRevisions.get(partitionId) ?? 0n;
     if (revision > prev) {
       this.partitionRevisions.set(partitionId, revision);
+    }
+    const normalizedOrdinal = ordinal === 0xffffffff ? null : ordinal;
+    const candidate: PartitionJournalCheckpoint = { revision, ordinal: normalizedOrdinal };
+    if (isCheckpointAhead(candidate, this.partitionCheckpoints.get(partitionId))) {
+      this.partitionCheckpoints.set(partitionId, candidate);
     }
     await this.persistMeta(gen);
     return reset;
@@ -963,6 +1141,9 @@ export class NormalizedRecordCache {
       if (revision > prevRev) {
         this.partitionRevisions.set(pid, revision);
       }
+      if (!this.partitionCheckpoints.has(pid) && isFullUnfilteredCollectionQuery(req) && revision > 0n) {
+        this.partitionCheckpoints.set(pid, { revision, ordinal: null });
+      }
     }
     const qKey = canonicalQueryKey({ ...req, pageCursor: undefined });
     const cov: QueryCoverageEntry = {
@@ -993,6 +1174,7 @@ export class NormalizedRecordCache {
     this.records.clear();
     this.coverage.clear();
     this.partitionRevisions.clear();
+    this.partitionCheckpoints.clear();
     this.databaseEpoch = newEpoch;
     await this.storage.clearNamespace("records");
     this.assertGeneration(gen);
@@ -1013,6 +1195,7 @@ export class NormalizedRecordCache {
     this.records.clear();
     this.coverage.clear();
     this.partitionRevisions.clear();
+    this.partitionCheckpoints.clear();
     this.databaseEpoch = 0n;
     this.securityVersion = 0n;
     this.persistedIdentity = normalized;

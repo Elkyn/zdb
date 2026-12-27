@@ -120,11 +120,14 @@ pub const Checkpoint = struct {
     seq: u64,
     manifest_bytes: []u8,
     segment_paths: [][]u8,
+    pinned_readers: []*SstableReader = &.{},
 
     pub fn deinit(self: Checkpoint, allocator: Allocator) void {
         allocator.free(self.manifest_bytes);
         for (self.segment_paths) |p| allocator.free(p);
         allocator.free(self.segment_paths);
+        for (self.pinned_readers) |r| r.release();
+        if (self.pinned_readers.len > 0) allocator.free(self.pinned_readers);
     }
 };
 
@@ -138,7 +141,8 @@ const CommitWaiter = struct {
     entries: []const BatchEntry,
     range_deletes: []const RangeDelete,
     payload: []const u8,
-    sync: bool,
+    durable_flag: bool,
+    fsync_now: bool,
     assigned_seq: u64 = 0,
     done: bool = false,
     err: ?anyerror = null,
@@ -184,11 +188,6 @@ const LsmSync = struct {
     imm_mem_count: std.atomic.Value(usize) = .init(0),
     l0_stalled: std.atomic.Value(bool) = .init(false),
 
-    /// Active iterator pinning so flushed immutable memtables are never freed while iterated.
-    iter_mutex: SyncMutex = .init,
-    active_iterators: usize = 0,
-    retired_mems: std.ArrayList(*MemTable) = .empty,
-
     /// Atomic operational metrics.
     group_commit_batches: std.atomic.Value(u64) = .init(0),
     group_commit_fsyncs: std.atomic.Value(u64) = .init(0),
@@ -210,46 +209,8 @@ const LsmSync = struct {
     }
 
     fn destroy(self: *LsmSync) void {
-        for (self.retired_mems.items) |m| m.destroy();
-        self.retired_mems.deinit(self.allocator);
         self.block_cache.destroy();
         self.allocator.destroy(self);
-    }
-
-    fn retainIterator(self: *LsmSync) void {
-        self.iter_mutex.lock();
-        self.active_iterators += 1;
-        self.iter_mutex.unlock();
-    }
-
-    fn releaseIterator(self: *LsmSync) void {
-        self.iter_mutex.lock();
-        std.debug.assert(self.active_iterators > 0);
-        self.active_iterators -= 1;
-        if (self.active_iterators == 0 and self.retired_mems.items.len > 0) {
-            var to_free = self.retired_mems;
-            self.retired_mems = .empty;
-            self.iter_mutex.unlock();
-            for (to_free.items) |m| m.destroy();
-            to_free.deinit(self.allocator);
-            return;
-        }
-        self.iter_mutex.unlock();
-    }
-
-    fn retireOrDestroyMem(self: *LsmSync, mem: *MemTable) void {
-        self.iter_mutex.lock();
-        if (self.active_iterators == 0) {
-            self.iter_mutex.unlock();
-            mem.destroy();
-            return;
-        }
-        self.retired_mems.append(self.allocator, mem) catch {
-            // Fallback shouldn't occur in practice; keep tracking best-effort
-            self.iter_mutex.unlock();
-            return;
-        };
-        self.iter_mutex.unlock();
     }
 
     fn recordMaxGroupSize(self: *LsmSync, size: u64) void {
@@ -367,27 +328,31 @@ const LsmSync = struct {
 };
 
 /// RAII pin attached as a zero-block sentinel to `SnapshotIterator` so open iterators
-/// safely own their active-memtable range snapshot and pin immutable memtables without holding `rwlock`.
+/// safely own their active-memtable range snapshot and per-memtable retained immutable memtables
+/// without holding `rwlock` or blocking reclamation of unrelated retired memtables.
 const IterPin = struct {
     allocator: Allocator,
-    sync: *LsmSync,
     snap_mem: ?*MemTable = null,
+    pinned_mems: []*MemTable = &.{},
     refcount: std.atomic.Value(u32) = .init(1),
     sentinel_reader: SstableReader = undefined,
 
-    fn create(allocator: Allocator, sync: *LsmSync, snap_mem: ?*MemTable) Allocator.Error!*IterPin {
+    fn create(
+        allocator: Allocator,
+        snap_mem: ?*MemTable,
+        pinned_mems: []*MemTable,
+    ) Allocator.Error!*IterPin {
         const pin = try allocator.create(IterPin);
         pin.* = .{
             .allocator = allocator,
-            .sync = sync,
             .snap_mem = snap_mem,
+            .pinned_mems = pinned_mems,
         };
         pin.sentinel_reader = SstableReader.initIterPinSentinel(.{
             .ctx = pin,
             .on_retain = onRetain,
             .on_release = onRelease,
         });
-        sync.retainIterator();
         return pin;
     }
 
@@ -398,8 +363,9 @@ const IterPin = struct {
     fn release(self: *IterPin) void {
         const prev = self.refcount.fetchSub(1, .acq_rel);
         if (prev == 1) {
-            if (self.snap_mem) |m| m.destroy();
-            self.sync.releaseIterator();
+            if (self.snap_mem) |m| m.release();
+            for (self.pinned_mems) |m| m.release();
+            if (self.pinned_mems.len > 0) self.allocator.free(self.pinned_mems);
             self.allocator.destroy(self);
         }
     }
@@ -435,6 +401,9 @@ pub const LsmEngine = struct {
     readers: std.AutoHashMapUnmanaged(u64, *SstableReader) = .empty,
 
     next_seq: u64 = 1,
+    durable_seq: std.atomic.Value(u64) = .init(0),
+    wal_archival_pin_enabled: bool = false,
+    archived_wal_segment_id: std.atomic.Value(u64) = .init(0),
     mem_seed_counter: u64 = 1,
     logical_bytes_written: u64 = 0,
     sst_bytes_written: u64 = 0,
@@ -552,6 +521,7 @@ pub const LsmEngine = struct {
         if (max_wal_seq >= engine.next_seq) {
             engine.next_seq = max_wal_seq + 1;
         }
+        engine.durable_seq.store(if (engine.next_seq > 0) engine.next_seq - 1 else 0, .release);
         engine.sync.l0_stalled.store(comp_mod.isWriteStalled(&engine.manifest, config.compactionConfig()), .release);
 
         return engine;
@@ -560,8 +530,8 @@ pub const LsmEngine = struct {
     pub fn close(self: *LsmEngine) void {
         self.stopBgWorker();
 
-        self.active_mem.mem.destroy();
-        for (self.imm_mems.items) |slot| slot.mem.destroy();
+        self.active_mem.mem.release();
+        for (self.imm_mems.items) |slot| slot.mem.release();
         self.imm_mems.deinit(self.allocator);
 
         var vit = self.readers.valueIterator();
@@ -579,6 +549,64 @@ pub const LsmEngine = struct {
     /// Returns the shared global SLRU SSTable block cache owned by this `LsmEngine`.
     pub fn blockCache(self: *const LsmEngine) *BlockCache {
         return self.sync.block_cache;
+    }
+
+    /// Returns the highest sequence number durably fsynced to WAL/Manifest.
+    pub fn durableSeq(self: *const LsmEngine) u64 {
+        return self.durable_seq.load(.acquire);
+    }
+
+    fn advanceDurableSeq(self: *LsmEngine, seq: u64) void {
+        var cur = self.durable_seq.load(.monotonic);
+        while (seq > cur) {
+            cur = self.durable_seq.cmpxchgWeak(cur, seq, .release, .monotonic) orelse return;
+        }
+    }
+
+    /// Enables or disables WAL archival pinning. When enabled, `LsmEngine` will never delete
+    /// any sealed WAL segment with `seg_id > archived_wal_segment_id`.
+    pub fn enableWalArchivalPin(self: *LsmEngine, enabled: bool) void {
+        @atomicStore(bool, &self.wal_archival_pin_enabled, enabled, .release);
+        if (!enabled) {
+            self.pruneObsoleteWalSegments();
+        }
+    }
+
+    pub fn isWalArchivalPinEnabled(self: *const LsmEngine) bool {
+        return @atomicLoad(bool, &self.wal_archival_pin_enabled, .acquire);
+    }
+
+    /// Advances the archived sealed WAL segment watermark and prunes any newly eligible obsolete segments.
+    pub fn setArchivedWalSegment(self: *LsmEngine, seg_id: u64) void {
+        var cur = self.archived_wal_segment_id.load(.monotonic);
+        while (seg_id > cur) {
+            cur = self.archived_wal_segment_id.cmpxchgWeak(cur, seg_id, .release, .monotonic) orelse break;
+        }
+        if (self.isWalArchivalPinEnabled()) {
+            self.pruneObsoleteWalSegments();
+        }
+    }
+
+    pub fn archivedWalSegmentId(self: *const LsmEngine) u64 {
+        return self.archived_wal_segment_id.load(.acquire);
+    }
+
+    /// Prunes sealed WAL segments strictly older than both `manifest.wal_min_segment` and
+    /// (when archival pinning is enabled) `archived_wal_segment_id + 1`.
+    pub fn pruneObsoleteWalSegments(self: *LsmEngine) void {
+        if (self.isPoisoned()) return;
+        const wal_cutoff: u64 = blk: {
+            self.sync.rwlock.lockShared();
+            defer self.sync.rwlock.unlockShared();
+            break :blk self.manifest.wal_min_segment;
+        };
+        const active_wal_seg = self.wal.activeSegmentId();
+        var effective_cutoff = @min(wal_cutoff, active_wal_seg);
+        if (self.isWalArchivalPinEnabled()) {
+            const archived_id = self.archived_wal_segment_id.load(.acquire);
+            effective_cutoff = @min(effective_cutoff, archived_id +| 1);
+        }
+        self.wal.deleteSegmentsBefore(effective_cutoff) catch {};
     }
 
     inline fn isPoisoned(self: *const LsmEngine) bool {
@@ -725,7 +753,7 @@ pub const LsmEngine = struct {
             if (slot.mem.isEmpty()) {
                 _ = self.imm_mems.orderedRemove(0);
                 self.sync.imm_mem_count.store(self.imm_mems.items.len, .release);
-                self.sync.retireOrDestroyMem(slot.mem);
+                slot.mem.release();
                 return true;
             }
             saved_next_sst_id = self.manifest.next_sst_id;
@@ -831,7 +859,6 @@ pub const LsmEngine = struct {
         committed = true;
 
         // 4. Manifest is durable on disk; commit in-memory state infallibly under `rwlock` exclusive
-        var wal_cutoff: u64 = 0;
         {
             self.sync.rwlock.lock();
             defer self.sync.rwlock.unlock();
@@ -845,13 +872,11 @@ pub const LsmEngine = struct {
             _ = self.imm_mems.orderedRemove(0);
             self.sync.imm_mem_count.store(self.imm_mems.items.len, .release);
             self.sync.l0_stalled.store(comp_mod.isWriteStalled(&self.manifest, self.config.compactionConfig()), .release);
-            wal_cutoff = self.manifest.wal_min_segment;
         }
 
-        // 5. Retire/free flushed MemTable, prune obsolete WAL segments, wake backpressure waiters
-        self.sync.retireOrDestroyMem(slot.mem);
-        const active_wal_seg = self.wal.activeSegmentId();
-        self.wal.deleteSegmentsBefore(@min(wal_cutoff, active_wal_seg)) catch {};
+        // 5. Release flushed MemTable ref (frees immediately if no iterator pins it), prune obsolete WAL segments
+        slot.mem.release();
+        self.pruneObsoleteWalSegments();
         if (is_bg_worker) {
             _ = self.sync.bg_flushes_completed.fetchAdd(1, .monotonic);
         }
@@ -1035,22 +1060,44 @@ pub const LsmEngine = struct {
     /// Atomically applies a batch of point entries and range deletes to WAL + MemTable.
     /// Assigns and returns the committed sequence number `seq`.
     /// When `config.enable_group_commit` is true, concurrent writers coalesce into a single WAL write + fsync.
-    /// Propagates `WriteStall` and `NoSpaceLeft` cleanly without partial commits.
+    /// Propagates `WriteStall`, `FrameTooLarge`, and `NoSpaceLeft` cleanly without partial commits.
     pub fn applyBatch(
         self: *LsmEngine,
         entries: []const BatchEntry,
         range_deletes: []const RangeDelete,
         sync: bool,
     ) anyerror!u64 {
+        return self.applyBatchInternal(entries, range_deletes, sync, sync);
+    }
+
+    /// Appends a WAL frame marked durable (`frame_flag_synced = true`) WITHOUT calling `fsync` yet.
+    /// Callers (e.g. server-level group commit leaders) MUST call `syncWal()` before acknowledging
+    /// any writer; crash recovery will always treat these frames as durable and fail closed on corruption.
+    pub fn applyBatchDeferredSync(
+        self: *LsmEngine,
+        entries: []const BatchEntry,
+        range_deletes: []const RangeDelete,
+    ) anyerror!u64 {
+        return self.applyBatchInternal(entries, range_deletes, true, false);
+    }
+
+    fn applyBatchInternal(
+        self: *LsmEngine,
+        entries: []const BatchEntry,
+        range_deletes: []const RangeDelete,
+        durable_flag: bool,
+        fsync_now: bool,
+    ) anyerror!u64 {
         if (self.isPoisoned()) return error.EnginePoisoned;
 
         if (self.config.enable_group_commit and can_use_threads) {
-            return self.applyBatchGroupCommit(entries, range_deletes, sync);
+            return self.applyBatchGroupCommit(entries, range_deletes, durable_flag, fsync_now);
         }
 
-        // Encode payload outside locks
+        // Encode and validate payload size outside locks
         const payload = try wal_mod.encodeBatchPayload(self.allocator, entries, range_deletes);
         defer self.allocator.free(payload);
+        if (payload.len > self.wal.config.max_frame_bytes) return error.FrameTooLarge;
 
         self.sync.write_mutex.lock();
         defer self.sync.write_mutex.unlock();
@@ -1071,29 +1118,35 @@ pub const LsmEngine = struct {
             break :blk self.next_seq;
         };
 
-        // Append & fsync WAL completely OUTSIDE `rwlock` so concurrent readers never stall on WAL fsync!
-        try self.wal.appendFrame(seq, payload, sync);
+        // Append & optionally fsync WAL completely OUTSIDE `rwlock` so concurrent readers never stall on WAL fsync!
+        try self.wal.appendFrameWithDurability(seq, payload, durable_flag, fsync_now);
 
-        // Once the frame is durable in WAL, advance `next_seq` immediately so `seq` can NEVER be reused,
+        // Once the frame is in WAL, advance `next_seq` immediately so `seq` can NEVER be reused,
         // and fail-stop (poison engine) if in-memory publication subsequently fails (e.g. OOM), forcing
         // clean WAL replay on reopen instead of serving inconsistent state.
-        self.sync.rwlock.lock();
-        defer self.sync.rwlock.unlock();
+        {
+            self.sync.rwlock.lock();
+            defer self.sync.rwlock.unlock();
 
-        self.next_seq = seq + 1;
-        errdefer self.setPoisoned();
+            self.next_seq = seq + 1;
+            errdefer self.setPoisoned();
 
-        for (range_deletes) |rd| {
-            try self.active_mem.mem.addRangeTombstone(rd.start_key, rd.end_key, seq);
-            self.logical_bytes_written += rd.start_key.len + rd.end_key.len;
+            for (range_deletes) |rd| {
+                try self.active_mem.mem.addRangeTombstone(rd.start_key, rd.end_key, seq);
+                self.logical_bytes_written += rd.start_key.len + rd.end_key.len;
+            }
+            for (entries) |e| {
+                const kind: mem_mod.ValueKind = if (e.is_tombstone) .tombstone else .put;
+                try self.active_mem.mem.put(e.key, seq, kind, e.value);
+                self.logical_bytes_written += e.key.len + (if (e.is_tombstone) 0 else e.value.len);
+            }
+
+            self.active_mem.max_seq = seq;
         }
-        for (entries) |e| {
-            const kind: mem_mod.ValueKind = if (e.is_tombstone) .tombstone else .put;
-            try self.active_mem.mem.put(e.key, seq, kind, e.value);
-            self.logical_bytes_written += e.key.len + (if (e.is_tombstone) 0 else e.value.len);
-        }
 
-        self.active_mem.max_seq = seq;
+        if (fsync_now) {
+            self.advanceDurableSeq(seq);
+        }
         return seq;
     }
 
@@ -1101,17 +1154,23 @@ pub const LsmEngine = struct {
         self: *LsmEngine,
         entries: []const BatchEntry,
         range_deletes: []const RangeDelete,
-        sync: bool,
+        durable_flag: bool,
+        fsync_now: bool,
     ) anyerror!u64 {
-        // Serialize payload in parallel across concurrent writers BEFORE acquiring any lock!
+        // Serialize and validate frame size in parallel BEFORE enqueuing so an oversized
+        // `FrameTooLarge` mutation fails ONLY this caller and never disrupts sibling writers!
         const payload = try wal_mod.encodeBatchPayload(self.allocator, entries, range_deletes);
         defer self.allocator.free(payload);
+        if (payload.len > self.wal.config.max_frame_bytes) {
+            return error.FrameTooLarge;
+        }
 
         var waiter = CommitWaiter{
             .entries = entries,
             .range_deletes = range_deletes,
             .payload = payload,
-            .sync = sync,
+            .durable_flag = durable_flag,
+            .fsync_now = fsync_now,
         };
 
         // 1. Enqueue onto FIFO waiter queue and elect leader
@@ -1174,7 +1233,9 @@ pub const LsmEngine = struct {
         while (wake_cur) |w| {
             const next_w = w.next;
             w.done = true;
-            w.err = group_err;
+            if (w.err == null) {
+                w.err = group_err;
+            }
             if (w != &waiter) {
                 w.cond.signal();
             }
@@ -1197,13 +1258,27 @@ pub const LsmEngine = struct {
         if (self.isPoisoned()) return error.EnginePoisoned;
         try self.prepareSpaceForWriteLocked();
 
+        // Defense-in-depth per-waiter frame size isolation: reject oversized waiters individually
+        // without failing innocent siblings in the same group commit batch.
+        var valid_count: usize = 0;
         var total_range_deletes: usize = 0;
+        var any_durable = false;
+        var any_fsync = false;
         {
             var w_it = group_head;
             while (w_it) |w| : (w_it = w.next) {
+                if (w.payload.len > self.wal.config.max_frame_bytes) {
+                    w.err = error.FrameTooLarge;
+                    continue;
+                }
+                valid_count += 1;
                 total_range_deletes += w.range_deletes.len;
+                if (w.durable_flag) any_durable = true;
+                if (w.fsync_now) any_fsync = true;
             }
         }
+        _ = group_count;
+        if (valid_count == 0) return;
 
         // Pre-reserve range tombstones and capture base sequence number under brief `rwlock`
         const base_seq: u64 = blk: {
@@ -1218,54 +1293,80 @@ pub const LsmEngine = struct {
             break :blk self.next_seq;
         };
 
-        // Enqueue every writer's frame into `GroupCommitQueue` with monotonically increasing seqs
-        var gcq = GroupCommitQueue.init(self.allocator);
-        defer gcq.deinit();
+        // Build contiguous CommitFrame slice directly from waiter payloads (zero extra payload copies)
+        const frames = try self.allocator.alloc(wal_mod.CommitFrame, valid_count);
+        defer self.allocator.free(frames);
 
         var assigned: u64 = base_seq;
+        var fidx: usize = 0;
         {
             var w_it = group_head;
             while (w_it) |w| : (w_it = w.next) {
+                if (w.err != null) continue;
                 w.assigned_seq = assigned;
-                try gcq.enqueue(assigned, w.payload, w.sync);
+                frames[fidx] = .{ .seq = assigned, .payload = w.payload };
+                fidx += 1;
                 assigned += 1;
             }
         }
 
-        // Flush ALL frames in ONE contiguous WAL write and at most ONE `fsync` OUTSIDE `rwlock`!
-        const flush_res = try gcq.flushDetailed(&self.wal);
+        // Flush ALL valid frames in ONE contiguous WAL write and at most ONE `fsync` OUTSIDE `rwlock`!
+        try self.wal.appendFramesWithDurability(frames, any_durable, any_fsync);
 
         // Record group commit metrics
-        _ = self.sync.group_commit_batches.fetchAdd(@intCast(group_count), .monotonic);
-        if (flush_res.synced) {
+        _ = self.sync.group_commit_batches.fetchAdd(@intCast(valid_count), .monotonic);
+        if (any_fsync) {
             _ = self.sync.group_commit_fsyncs.fetchAdd(1, .monotonic);
         }
-        self.sync.recordMaxGroupSize(@intCast(group_count));
+        self.sync.recordMaxGroupSize(@intCast(valid_count));
 
         // Publish all committed batches to `active_mem` in exact sequence order under `rwlock` exclusive
-        self.sync.rwlock.lock();
-        defer self.sync.rwlock.unlock();
+        {
+            self.sync.rwlock.lock();
+            defer self.sync.rwlock.unlock();
 
-        self.next_seq = assigned;
-        errdefer self.setPoisoned();
+            self.next_seq = assigned;
+            errdefer self.setPoisoned();
 
-        var w_it = group_head;
-        while (w_it) |w| : (w_it = w.next) {
-            const seq = w.assigned_seq;
-            for (w.range_deletes) |rd| {
-                try self.active_mem.mem.addRangeTombstone(rd.start_key, rd.end_key, seq);
-                self.logical_bytes_written += rd.start_key.len + rd.end_key.len;
+            var w_it = group_head;
+            while (w_it) |w| : (w_it = w.next) {
+                if (w.err != null) continue;
+                const seq = w.assigned_seq;
+                for (w.range_deletes) |rd| {
+                    try self.active_mem.mem.addRangeTombstone(rd.start_key, rd.end_key, seq);
+                    self.logical_bytes_written += rd.start_key.len + rd.end_key.len;
+                }
+                for (w.entries) |e| {
+                    const kind: mem_mod.ValueKind = if (e.is_tombstone) .tombstone else .put;
+                    try self.active_mem.mem.put(e.key, seq, kind, e.value);
+                    self.logical_bytes_written += e.key.len + (if (e.is_tombstone) 0 else e.value.len);
+                }
+                self.active_mem.max_seq = seq;
             }
-            for (w.entries) |e| {
-                const kind: mem_mod.ValueKind = if (e.is_tombstone) .tombstone else .put;
-                try self.active_mem.mem.put(e.key, seq, kind, e.value);
-                self.logical_bytes_written += e.key.len + (if (e.is_tombstone) 0 else e.value.len);
-            }
-            self.active_mem.max_seq = seq;
+        }
+
+        if (any_fsync and assigned > base_seq) {
+            self.advanceDurableSeq(assigned - 1);
         }
     }
 
     pub fn applyWriteBatch(self: *LsmEngine, batch: *const WriteBatch, sync: bool) anyerror!u64 {
+        return self.applyWriteBatchInternal(batch, sync, sync);
+    }
+
+    /// Writes `batch` to WAL with `durable_flag = true` and `fsync_now = false` so a group-commit
+    /// leader can execute a single `syncWal()` before releasing ACKs while guaranteeing crash
+    /// recovery treats every acknowledged frame as durable and fails closed on corruption.
+    pub fn applyWriteBatchDeferredSync(self: *LsmEngine, batch: *const WriteBatch) anyerror!u64 {
+        return self.applyWriteBatchInternal(batch, true, false);
+    }
+
+    fn applyWriteBatchInternal(
+        self: *LsmEngine,
+        batch: *const WriteBatch,
+        durable_flag: bool,
+        fsync_now: bool,
+    ) anyerror!u64 {
         const entries = try self.allocator.alloc(BatchEntry, batch.entries.items.len);
         defer self.allocator.free(entries);
         for (batch.entries.items, 0..) |e, i| {
@@ -1285,10 +1386,10 @@ pub const LsmEngine = struct {
             };
         }
 
-        return self.applyBatch(entries, rds, sync);
+        return self.applyBatchInternal(entries, rds, durable_flag, fsync_now);
     }
 
-    /// Durably fsyncs the active WAL segment and records server-level group-commit metrics.
+    /// Durably fsyncs the active WAL segment, advances `durable_seq`, and records server-level group-commit metrics.
     pub fn syncWal(self: *LsmEngine, batch_count: usize) anyerror!void {
         if (self.isPoisoned()) return error.EnginePoisoned;
         self.sync.write_mutex.lock();
@@ -1296,6 +1397,13 @@ pub const LsmEngine = struct {
         if (self.isPoisoned()) return error.EnginePoisoned;
 
         try self.wal.syncActive();
+        const synced_seq: u64 = blk: {
+            self.sync.rwlock.lockShared();
+            defer self.sync.rwlock.unlockShared();
+            break :blk if (self.next_seq > 0) self.next_seq - 1 else 0;
+        };
+        self.advanceDurableSeq(synced_seq);
+
         _ = self.sync.group_commit_fsyncs.fetchAdd(1, .monotonic);
         if (batch_count > 0) {
             _ = self.sync.group_commit_batches.fetchAdd(@intCast(batch_count), .monotonic);
@@ -1430,11 +1538,11 @@ pub const LsmEngine = struct {
         if (self.isPoisoned()) return error.EnginePoisoned;
         const snap = snapshot_seq orelse (self.next_seq - 1);
 
-        // Snapshot active memtable entries in [start_key, end_key) with seq <= snap so live writes never race
+        // Snapshot active memtable entries strictly in [start_key, end_key) with seq <= snap so live writes never race
         var snap_mem: ?*MemTable = null;
-        errdefer if (snap_mem) |m| m.destroy();
+        errdefer if (snap_mem) |m| m.release();
 
-        if (!self.active_mem.mem.isEmpty()) {
+        if (snap > 0 and !self.active_mem.mem.isEmpty()) {
             var ait = if (start_key.len > 0) self.active_mem.mem.seekIterator(start_key) else self.active_mem.mem.iterator();
             while (ait.next()) |entry| {
                 if (end_key.len > 0 and std.mem.order(u8, entry.key, end_key) != .lt) break;
@@ -1445,18 +1553,42 @@ pub const LsmEngine = struct {
                 try snap_mem.?.put(entry.key, entry.seq, entry.kind, entry.value);
             }
             for (self.active_mem.mem.range_tombstones.items) |rt| {
-                if (rt.seq <= snap) {
-                    if (snap_mem == null) {
-                        snap_mem = try MemTable.create(self.allocator, std.math.maxInt(usize), 1);
-                    }
-                    try snap_mem.?.addRangeTombstone(rt.start_key, rt.end_key, rt.seq);
+                if (rt.seq > snap) continue;
+                if (rt.end_key.len > 0 and start_key.len > 0 and std.mem.order(u8, start_key, rt.end_key) != .lt) continue;
+                if (end_key.len > 0 and std.mem.order(u8, rt.start_key, end_key) != .lt) continue;
+                if (snap_mem == null) {
+                    snap_mem = try MemTable.create(self.allocator, std.math.maxInt(usize), 1);
                 }
+                try snap_mem.?.addRangeTombstone(rt.start_key, rt.end_key, rt.seq);
             }
             if (snap_mem) |m| m.freeze();
         }
 
-        const pin = try IterPin.create(self.allocator, self.sync, snap_mem);
+        // Retain per-memtable atomic refcounts ONLY on the immutable memtables referenced by this iterator.
+        var pinned_list: std.ArrayList(*MemTable) = .empty;
+        errdefer {
+            for (pinned_list.items) |m| m.release();
+            pinned_list.deinit(self.allocator);
+        }
+        if (self.imm_mems.items.len > 0) {
+            try pinned_list.ensureTotalCapacity(self.allocator, self.imm_mems.items.len);
+            var mi: usize = self.imm_mems.items.len;
+            while (mi > 0) {
+                mi -= 1;
+                const m = self.imm_mems.items[mi].mem;
+                m.retain();
+                pinned_list.appendAssumeCapacity(m);
+            }
+        }
+        var pinned_mems_owned = try pinned_list.toOwnedSlice(self.allocator);
+        errdefer {
+            for (pinned_mems_owned) |m| m.release();
+            if (pinned_mems_owned.len > 0) self.allocator.free(pinned_mems_owned);
+        }
+
+        const pin = try IterPin.create(self.allocator, snap_mem, pinned_mems_owned);
         snap_mem = null; // Ownership transferred to `pin`
+        pinned_mems_owned = &.{}; // Ownership transferred to `pin`
         defer pin.release();
 
         var mems: std.ArrayList(*const MemTable) = .empty;
@@ -1464,10 +1596,8 @@ pub const LsmEngine = struct {
         if (pin.snap_mem) |sm| {
             try mems.append(self.allocator, sm);
         }
-        var mi: usize = self.imm_mems.items.len;
-        while (mi > 0) {
-            mi -= 1;
-            try mems.append(self.allocator, self.imm_mems.items[mi].mem);
+        for (pin.pinned_mems) |pm| {
+            try mems.append(self.allocator, pm);
         }
 
         var ssts: std.ArrayList(*const SstableReader) = .empty;
@@ -1558,6 +1688,8 @@ pub const LsmEngine = struct {
         {
             self.sync.rwlock.lock();
             defer self.sync.rwlock.unlock();
+            const synced_seq = if (self.next_seq > 0) self.next_seq - 1 else 0;
+            self.advanceDurableSeq(synced_seq);
             try self.rotateActiveMemLocked();
         }
 
@@ -1584,7 +1716,9 @@ pub const LsmEngine = struct {
     }
 
     /// Creates a consistent MVCC checkpoint (flushing active memtable to immutable SSTables)
-    /// returning the serialized Manifest and list of live SSTable relative paths for backup/archive.
+    /// returning the serialized Manifest, list of live SSTable relative paths, and retained
+    /// `*SstableReader` references so background compaction CANNOT delete checkpointed SSTables
+    /// until `Checkpoint.deinit()` runs.
     pub fn createCheckpoint(self: *LsmEngine, out_allocator: Allocator) anyerror!Checkpoint {
         if (self.isPoisoned()) return error.EnginePoisoned;
         const snap = try self.openSnapshot();
@@ -1603,11 +1737,21 @@ pub const LsmEngine = struct {
             for (paths.items) |p| out_allocator.free(p);
             paths.deinit(out_allocator);
         }
+        var pinned_readers: std.ArrayList(*SstableReader) = .empty;
+        errdefer {
+            for (pinned_readers.items) |r| r.release();
+            pinned_readers.deinit(out_allocator);
+        }
 
         for (self.manifest.levels) |lvl| {
             for (lvl.items) |meta| {
+                const reader = self.readers.get(meta.id) orelse return error.CorruptSstable;
+                try paths.ensureUnusedCapacity(out_allocator, 1);
+                try pinned_readers.ensureUnusedCapacity(out_allocator, 1);
                 const rel = try std.fmt.allocPrint(out_allocator, "sst/sst_{d:0>8}.sst", .{meta.id});
-                try paths.append(out_allocator, rel);
+                reader.retain();
+                paths.appendAssumeCapacity(rel);
+                pinned_readers.appendAssumeCapacity(reader);
             }
         }
 
@@ -1616,6 +1760,7 @@ pub const LsmEngine = struct {
             .seq = snap.seq,
             .manifest_bytes = manifest_bytes,
             .segment_paths = try paths.toOwnedSlice(out_allocator),
+            .pinned_readers = try pinned_readers.toOwnedSlice(out_allocator),
         };
     }
 
@@ -2197,4 +2342,337 @@ test "LsmEngine background flush, L0->L1 compaction, and parallel MVCC readers u
         defer testing.allocator.free(got);
         try testing.expectEqualStrings(v_exp, got);
     }
+}
+
+test "C6: LsmEngine applyWriteBatchDeferredSync + syncWal tracks durableSeq and fails closed on corruption" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(611);
+    var clock = io_mod.SimClock.init(1_000_000_000);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    var frame2_offset: u64 = 0;
+    {
+        var db = try LsmEngine.open(testing.allocator, sio, clock.clock(), "c6_deferred", .{});
+        defer db.close();
+
+        try testing.expectEqual(@as(u64, 0), db.durableSeq());
+
+        var wb1 = WriteBatch.init(testing.allocator);
+        defer wb1.deinit();
+        try wb1.put("k1", "val1");
+        const s1 = try db.applyWriteBatchDeferredSync(&wb1);
+        try testing.expectEqual(@as(u64, 1), s1);
+        try testing.expectEqual(@as(u64, 0), db.durableSeq());
+
+        frame2_offset = db.wal.active_offset;
+
+        var wb2 = WriteBatch.init(testing.allocator);
+        defer wb2.deinit();
+        try wb2.put("k2", "val2");
+        const s2 = try db.applyWriteBatchDeferredSync(&wb2);
+        try testing.expectEqual(@as(u64, 2), s2);
+
+        var wb3 = WriteBatch.init(testing.allocator);
+        defer wb3.deinit();
+        try wb3.put("k3", "val3");
+        const s3 = try db.applyWriteBatchDeferredSync(&wb3);
+        try testing.expectEqual(@as(u64, 3), s3);
+        try testing.expectEqual(@as(u64, 0), db.durableSeq());
+
+        try db.syncWal(3);
+        try testing.expectEqual(@as(u64, 3), db.durableSeq());
+    }
+
+    // Corrupt a payload byte inside frame 2: reopen MUST fail closed with CorruptWal (NOT truncate!)
+    {
+        const h = try sio.open("c6_deferred/wal/wal_00000001.log", .{ .read = true, .write = true });
+        defer sio.close(h);
+        var b: [1]u8 = undefined;
+        _ = try sio.preadAll(h, &b, frame2_offset + wal_mod.frame_header_bytes);
+        b[0] ^= 0xFF;
+        try sio.pwriteAll(h, &b, frame2_offset + wal_mod.frame_header_bytes);
+        try sio.fsync(h);
+    }
+
+    try testing.expectError(
+        error.CorruptWal,
+        LsmEngine.open(testing.allocator, sio, clock.clock(), "c6_deferred", .{}),
+    );
+}
+
+test "C6: LsmEngine GroupCommit isolates FrameTooLarge without failing sibling writers" {
+    if (comptime !can_use_threads) return;
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var posix = io_mod.PosixStorageIO.init(testing.allocator, testing.io, tmp.dir);
+    defer posix.deinit();
+    var real_clock = io_mod.RealClock.init(testing.io);
+
+    var db = try LsmEngine.open(testing.allocator, posix.storageIO(), real_clock.clock(), "c6_gc_isolate", .{
+        .wal_max_frame_bytes = 256,
+        .enable_group_commit = true,
+        .background_compaction = false,
+    });
+    defer db.close();
+
+    // 1. Concurrent writers: 6 normal writers + 2 oversized FrameTooLarge writers
+    const num_good = 6;
+    const num_bad = 2;
+    const total_threads = num_good + num_bad;
+    var ready = std.atomic.Value(u32).init(0);
+    var good_ok = std.atomic.Value(u32).init(0);
+    var bad_rejected = std.atomic.Value(u32).init(0);
+    var unexpected_err = std.atomic.Value(bool).init(false);
+
+    const Ctx = struct {
+        db: *LsmEngine,
+        tid: usize,
+        is_oversized: bool,
+        ready: *std.atomic.Value(u32),
+        good_ok: *std.atomic.Value(u32),
+        bad_rejected: *std.atomic.Value(u32),
+        unexpected_err: *std.atomic.Value(bool),
+
+        fn run(ctx: @This()) void {
+            _ = ctx.ready.fetchAdd(1, .acq_rel);
+            while (ctx.ready.load(.acquire) < total_threads) {
+                std.atomic.spinLoopHint();
+            }
+            for (0..10) |i| {
+                if (ctx.is_oversized) {
+                    var big_val: [400]u8 = @splat('Z');
+                    _ = ctx.db.applyBatch(&.{.{ .key = "oversized", .value = &big_val }}, &.{}, true) catch |err| {
+                        if (err == error.FrameTooLarge) {
+                            _ = ctx.bad_rejected.fetchAdd(1, .monotonic);
+                            continue;
+                        }
+                        ctx.unexpected_err.store(true, .monotonic);
+                        return;
+                    };
+                    ctx.unexpected_err.store(true, .monotonic);
+                    return;
+                } else {
+                    var kbuf: [32]u8 = undefined;
+                    const k = std.fmt.bufPrint(&kbuf, "ok-{d}-{d}", .{ ctx.tid, i }) catch {
+                        ctx.unexpected_err.store(true, .monotonic);
+                        return;
+                    };
+                    _ = ctx.db.applyBatch(&.{.{ .key = k, .value = "good-val" }}, &.{}, true) catch {
+                        ctx.unexpected_err.store(true, .monotonic);
+                        return;
+                    };
+                    _ = ctx.good_ok.fetchAdd(1, .monotonic);
+                }
+            }
+        }
+    };
+
+    var threads: [total_threads]std.Thread = undefined;
+    for (0..total_threads) |t| {
+        threads[t] = try std.Thread.spawn(.{}, Ctx.run, .{Ctx{
+            .db = &db,
+            .tid = t,
+            .is_oversized = (t >= num_good),
+            .ready = &ready,
+            .good_ok = &good_ok,
+            .bad_rejected = &bad_rejected,
+            .unexpected_err = &unexpected_err,
+        }});
+    }
+    for (threads) |th| th.join();
+
+    try testing.expect(!unexpected_err.load(.monotonic));
+    try testing.expectEqual(@as(u32, num_good * 10), good_ok.load(.monotonic));
+    try testing.expectEqual(@as(u32, num_bad * 10), bad_rejected.load(.monotonic));
+    try testing.expectEqual(@as(u64, num_good * 10), db.durableSeq());
+
+    // 2. Also directly test leader-level per-waiter isolation (even if an oversized waiter reached the leader).
+    const small_payload = try wal_mod.encodeBatchPayload(testing.allocator, &.{.{ .key = "sib1", .value = "v1" }}, &.{});
+    defer testing.allocator.free(small_payload);
+    var big_buf: [400]u8 = @splat('X');
+    const big_payload = try wal_mod.encodeBatchPayload(testing.allocator, &.{.{ .key = "big", .value = &big_buf }}, &.{});
+    defer testing.allocator.free(big_payload);
+    const small_payload2 = try wal_mod.encodeBatchPayload(testing.allocator, &.{.{ .key = "sib2", .value = "v2" }}, &.{});
+    defer testing.allocator.free(small_payload2);
+
+    var w3 = CommitWaiter{
+        .entries = &.{.{ .key = "sib2", .value = "v2" }},
+        .range_deletes = &.{},
+        .payload = small_payload2,
+        .durable_flag = true,
+        .fsync_now = true,
+    };
+    var w2 = CommitWaiter{
+        .entries = &.{.{ .key = "big", .value = &big_buf }},
+        .range_deletes = &.{},
+        .payload = big_payload,
+        .durable_flag = true,
+        .fsync_now = true,
+        .next = &w3,
+    };
+    var w1 = CommitWaiter{
+        .entries = &.{.{ .key = "sib1", .value = "v1" }},
+        .range_deletes = &.{},
+        .payload = small_payload,
+        .durable_flag = true,
+        .fsync_now = true,
+        .next = &w2,
+    };
+
+    try db.executeGroupCommitLeader(&w1, 3);
+    try testing.expect(w1.err == null);
+    try testing.expectEqual(error.FrameTooLarge, w2.err.?);
+    try testing.expect(w3.err == null);
+    try testing.expectEqual(w1.assigned_seq + 1, w3.assigned_seq);
+
+    const v1 = (try db.get("sib1", null)).?;
+    defer testing.allocator.free(v1);
+    try testing.expectEqualStrings("v1", v1);
+    const v2 = (try db.get("sib2", null)).?;
+    defer testing.allocator.free(v2);
+    try testing.expectEqualStrings("v2", v2);
+    try testing.expect((try db.get("big", null)) == null);
+}
+
+test "D6: Checkpoint retains SstableReaders across concurrent compaction until Checkpoint.deinit()" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(612);
+    var clock = io_mod.SimClock.init(1_000_000_000);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    var db = try LsmEngine.open(testing.allocator, sio, clock.clock(), "d6_cp_pin", .{
+        .max_memtable_bytes = 256,
+        .l0_compaction_trigger = 3,
+        .auto_compact_on_flush = false,
+    });
+    defer db.close();
+
+    // Flush 3 L0 SSTables so compaction is eligible
+    for (0..3) |i| {
+        var kbuf: [24]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kbuf, "cp-key-{d:0>3}", .{i});
+        _ = try db.applyBatch(&.{.{ .key = k, .value = "checkpoint-pinned-value" }}, &.{}, true);
+        try db.flush();
+    }
+    try testing.expectEqual(@as(usize, 3), db.manifest.levels[0].items.len);
+
+    // Take checkpoint: retains all 3 L0 SstableReaders
+    const cp = try db.createCheckpoint(testing.allocator);
+    try testing.expectEqual(@as(usize, 3), cp.segment_paths.len);
+    try testing.expectEqual(@as(usize, 3), cp.pinned_readers.len);
+
+    // Run compaction while Checkpoint is held! Old L0 SSTs are compacted into L1 and marked for deletion.
+    const cres = try db.compactStep();
+    try testing.expectEqual(CompactionStepStatus.compacted, cres.status);
+    try testing.expectEqual(@as(usize, 0), db.manifest.levels[0].items.len);
+
+    // Every SSTable file referenced by `cp` MUST still exist and be readable on disk!
+    for (cp.segment_paths) |rel| {
+        const bytes = try db.store.readSegmentBytes(testing.allocator, rel);
+        defer testing.allocator.free(bytes);
+        try testing.expect(bytes.len > sst_mod.footer_bytes);
+    }
+
+    // Copy one old L0 path to verify it is deleted as soon as `cp.deinit()` releases the readers.
+    const old_l0_path = try testing.allocator.dupe(u8, cp.segment_paths[0]);
+    defer testing.allocator.free(old_l0_path);
+
+    cp.deinit(testing.allocator);
+
+    // After Checkpoint.deinit(), the compacted old L0 SSTable file is removed!
+    try testing.expectError(error.FileNotFound, db.store.readSegmentBytes(testing.allocator, old_l0_path));
+}
+
+test "D6: WAL archival pin prevents deleting unarchived sealed WAL segments until setArchivedWalSegment advances" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(613);
+    var clock = io_mod.SimClock.init(1_000_000_000);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var db = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "d6_wal_pin", .{
+        .wal_segment_bytes = 128,
+        .max_memtable_bytes = 4096,
+        .auto_compact_on_flush = false,
+    });
+    defer db.close();
+
+    db.enableWalArchivalPin(true);
+    try testing.expect(db.isWalArchivalPinEnabled());
+
+    // Write enough to rotate across segments 1, 2, 3 and flush
+    const pad = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    for (0..6) |i| {
+        var kbuf: [24]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kbuf, "wal-pin-k-{d}", .{i});
+        _ = try db.applyBatch(&.{.{ .key = k, .value = pad }}, &.{}, true);
+    }
+    try db.flush();
+
+    try testing.expect(db.wal.activeSegmentId() >= 3);
+
+    // Because archived_wal_segment_id == 0, ALL sealed WAL segments (>= 1) MUST still exist!
+    {
+        const segs = try db.wal.listSegments(testing.allocator);
+        defer wal_mod.Wal.freeSegments(testing.allocator, segs);
+        try testing.expect(segs.len >= 3);
+        try testing.expectEqual(@as(u64, 1), segs[0].id);
+    }
+
+    // Advance archived watermark to segment 1 -> segment 1 is pruned, segment 2+ remain pinned!
+    db.setArchivedWalSegment(1);
+    try testing.expectEqual(@as(u64, 1), db.archivedWalSegmentId());
+    {
+        const segs = try db.wal.listSegments(testing.allocator);
+        defer wal_mod.Wal.freeSegments(testing.allocator, segs);
+        try testing.expectEqual(@as(u64, 2), segs[0].id);
+    }
+
+    // Advance archived watermark to activeSegmentId - 1 -> all sealed segments pruned, active kept!
+    const active_id = db.wal.activeSegmentId();
+    db.setArchivedWalSegment(active_id - 1);
+    {
+        const segs = try db.wal.listSegments(testing.allocator);
+        defer wal_mod.Wal.freeSegments(testing.allocator, segs);
+        try testing.expectEqual(@as(usize, 1), segs.len);
+        try testing.expectEqual(active_id, segs[0].id);
+    }
+}
+
+test "D6: Per-memtable refcounting keeps pinned memtable alive for iterator while unpinned retired memtables free immediately" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(614);
+    var clock = io_mod.SimClock.init(1_000_000_000);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var db = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "d6_mem_ref", .{
+        .max_memtable_bytes = 4096,
+        .auto_compact_on_flush = false,
+    });
+    defer db.close();
+
+    _ = try db.applyBatch(&.{.{ .key = "a", .value = "v1" }}, &.{}, true);
+    var it = try db.iterator("a", "b", null);
+    defer it.deinit();
+
+    // Flush several memtables while `it` remains open: each retired memtable is freed immediately
+    // (no global retired_mems list accumulating behind `it`!) and `it` remains valid.
+    for (0..5) |i| {
+        var kbuf: [24]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kbuf, "k-{d}", .{i});
+        _ = try db.applyBatch(&.{.{ .key = k, .value = "v" }}, &.{}, true);
+        try db.flush();
+    }
+
+    const first = (try it.next()).?;
+    try testing.expectEqualStrings("a", first.key);
+    try testing.expectEqualStrings("v1", first.value);
+    try testing.expect((try it.next()) == null);
 }

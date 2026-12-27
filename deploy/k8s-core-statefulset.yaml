@@ -134,6 +134,7 @@ spec:
               value: "true"
             - name: ZDB_RAFT_PEERS
               value: "1=zdb-core-0.zdb-core-headless.zdb.svc.cluster.local:9100,2=zdb-core-1.zdb-core-headless.zdb.svc.cluster.local:9100,3=zdb-core-2.zdb-core-headless.zdb.svc.cluster.local:9100"
+            # Scheduled full backups and MVCC/tombstone garbage collection
             - name: ZDB_ARCHIVE_ENDPOINT
               value: http://archive-emulator.zdb.svc.cluster.local:9000
             - name: ZDB_ARCHIVE_BUCKET
@@ -146,6 +147,20 @@ spec:
               value: "86400"
             - name: ZDB_LOG_FORMAT
               value: "json"
+            # Core binds non-loopback interfaces and independently verifies forwarded JWTs (defense-in-depth)
+            - name: ZDB_JWT_ISSUER
+              value: "https://auth.example.com/"
+            - name: ZDB_JWT_AUDIENCE
+              value: "zdb-api"
+            - name: ZDB_JWKS_URL
+              value: "https://auth.example.com/.well-known/jwks.json"
+            # Optional static HS256 secret (omit key in Secret when using asymmetric OIDC JWKS only)
+            - name: ZDB_JWT_HS256_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: zdb-cluster-secret
+                  key: jwt-hs256-secret
+                  optional: true
             # Role-separated >=32-byte AEAD secrets (Gateway<->Core vs Core<->Core Raft)
             - name: ZDB_GATEWAY_SECRET
               valueFrom:
@@ -220,3 +235,17 @@ spec:
           port: 9100
         - protocol: TCP
           port: 8080
+# ---
+# Example Kubernetes Secret (provision via ExternalSecrets / SealedSecrets / KMS; never commit real keys):
+# apiVersion: v1
+# kind: Secret
+# metadata:
+#   name: zdb-cluster-secret
+#   namespace: zdb
+# type: Opaque
+# stringData:
+#   # Distinct >=32-byte random keys for Gateway<->Core RPC vs Core<->Core Raft AEAD transport:
+#   gateway-secret: "<32+ byte random secret shared only with zdb-gateway>"
+#   raft-secret: "<32+ byte random secret shared only among zdb-core StatefulSet pods>"
+#   # Optional: only required if issuing symmetric HS256 JWTs instead of asymmetric OIDC JWKS:
+#   # jwt-hs256-secret: "<32+ byte random HS256 signing secret>"

@@ -18,6 +18,12 @@ spec:
       annotations:
         run.googleapis.com/execution-environment: gen2
         run.googleapis.com/cpu-throttling: "false"
+        # Direct VPC Egress routes private RFC 1918 traffic directly into the VPC subnet
+        # hosting the Core StatefulSet. Alternatively, replace `network-interfaces` with:
+        #   run.googleapis.com/vpc-access-connector: projects/<PROJECT>/locations/<REGION>/connectors/<CONNECTOR>
+        # Note: Cloud Run cannot resolve Kubernetes `.svc.cluster.local` DNS by default;
+        # configure Cloud DNS private forwarding / GKE private DNS peering OR point
+        # `ZDB_CORE_ENDPOINTS` at internal VPC DNS / Internal Load Balancer addresses.
         run.googleapis.com/network-interfaces: '[{"network":"default","subnetwork":"default"}]'
         run.googleapis.com/vpc-access-egress: private-ranges-only
         autoscaling.knative.dev/minScale: "1"
@@ -38,6 +44,10 @@ spec:
           env:
             - name: ZDB_MODE
               value: gateway
+            # Internal Core RPC endpoints reachable over Direct VPC Egress / VPC Access Connector
+            # (must match Core's `--core-rpc-listen` port and resolve via private VPC DNS or Cloud DNS peering).
+            # Replace `.svc.cluster.local` with private VPC DNS records (e.g. `core-0.zdb.internal:9090,...`)
+            # if Kubernetes cluster DNS is not forwarded into the Cloud Run VPC.
             - name: ZDB_CORE_ENDPOINTS
               value: "zdb-core-0.zdb-core-headless.zdb.svc.cluster.local:9090,zdb-core-1.zdb-core-headless.zdb.svc.cluster.local:9090,zdb-core-2.zdb-core-headless.zdb.svc.cluster.local:9090"
             # Role-separated >=32-byte Gateway<->Core AEAD secret (never ZDB_RAFT_SECRET)
@@ -61,6 +71,7 @@ spec:
               value: "1048576"
             - name: ZDB_WS_MAX_SUBS_PER_CONN
               value: "256"
+          # Built-in health/readiness/metrics routes (/healthz, /readyz, /metrics) are served directly by zdb-server.
           startupProbe:
             httpGet:
               path: /healthz

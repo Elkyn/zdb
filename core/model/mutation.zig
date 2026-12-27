@@ -94,6 +94,8 @@ pub const ChangeOp = enum(u8) {
     insert = 0,
     update = 1,
     delete = 2,
+    view_exit = 3,
+    view_invalidate = 4,
 };
 
 pub const ChangeEvent = struct {

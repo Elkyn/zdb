@@ -177,11 +177,32 @@ data class QueryFilter(val field: String, val op: FilterOp, val value: ZdbValue)
 
 data class QueryOrderBy(val field: String, val direction: SortDirection = SortDirection.ASC)
 
+data class FulltextQuery(val field: String, val query: String)
+
+data class SubscribeQuerySpec(
+    val filters: List<QueryFilter> = emptyList(),
+    val orGroups: List<List<QueryFilter>> = emptyList(),
+    val orderBy: List<QueryOrderBy> = emptyList(),
+    val limit: Int? = null,
+    val fulltext: FulltextQuery? = null,
+    val countOnly: Boolean = false
+) {
+    val isEmpty: Boolean
+        get() = filters.isEmpty() &&
+            orGroups.isEmpty() &&
+            orderBy.isEmpty() &&
+            limit == null &&
+            fulltext == null &&
+            !countOnly
+}
+
 data class QueryRequest(
     val path: String,
     val shallow: Boolean = false,
     val depth: Int? = null,
     val filters: List<QueryFilter> = emptyList(),
+    val orGroups: List<List<QueryFilter>> = emptyList(),
+    val fulltext: FulltextQuery? = null,
     val orderBy: List<QueryOrderBy> = emptyList(),
     val limit: Int? = null,
     val pageCursor: PageCursor? = null,
@@ -283,7 +304,9 @@ data class TxRequest(
 enum class ChangeOp(val code: Int) {
     INSERT(0),
     UPDATE(1),
-    DELETE(2);
+    DELETE(2),
+    VIEW_EXIT(3),
+    VIEW_INVALIDATE(4);
 
     companion object {
         fun fromCode(code: Int): ChangeOp =
@@ -794,6 +817,8 @@ object WireCodec {
     private fun encodeQueryPayload(req: QueryRequest): ByteArray {
         val w = ByteWriter(256)
         w.writeString(req.path)
+        val hasOrGroups = req.orGroups.isNotEmpty()
+        val hasFulltext = req.fulltext != null
         var flags = 0
         if (req.shallow) flags = flags or 0x01
         if (req.countOnly) flags = flags or 0x02
@@ -801,6 +826,8 @@ object WireCodec {
         if (req.limit != null) flags = flags or 0x08
         if (req.pageCursor != null) flags = flags or 0x10
         if (req.exactGet) flags = flags or 0x20
+        if (hasOrGroups) flags = flags or 0x40
+        if (hasFulltext) flags = flags or 0x80
         w.writeU8(flags)
         if (req.depth != null) w.writeU16(req.depth)
 
@@ -823,6 +850,23 @@ object WireCodec {
 
         w.writeU32(req.includeRefs.size)
         for (rf in req.includeRefs) w.writeString(rf)
+
+        // Backwards-compatible trailing extensions for OR groups (0x40) & fulltext search (0x80)
+        if (hasOrGroups) {
+            w.writeU32(req.orGroups.size)
+            for (group in req.orGroups) {
+                w.writeU32(group.size)
+                for (f in group) {
+                    w.writeString(f.field)
+                    w.writeU8(f.op.code)
+                    writeValue(w, f.value, preserveObjectAbsent = false)
+                }
+            }
+        }
+        if (req.fulltext != null) {
+            w.writeString(req.fulltext.field)
+            w.writeString(req.fulltext.query)
+        }
 
         return w.toByteArray()
     }
@@ -952,7 +996,8 @@ object WireCodec {
             hasMore = r.readU8() != 0
         }
         if (r.remaining >= 4) {
-            lastOrdinal = r.readU32()
+            val rawOrdinal = r.readU32()
+            lastOrdinal = if ((rawOrdinal.toLong() and 0xFFFFFFFFL) == 0xFFFFFFFFL) null else rawOrdinal
         }
         return SyncPullResp(epoch, curRev, gcFloor, secVer, events, hasMore, lastOrdinal)
     }

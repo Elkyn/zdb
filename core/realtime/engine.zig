@@ -99,6 +99,7 @@ pub const DrainedSubBatch = struct {
     view_deltas: []ViewDelta,
     invalidates: []InvalidateSignal,
     resync: ?ResyncSignal = null,
+    target_path: ?Path = null,
 
     pub fn isEmpty(self: DrainedSubBatch) bool {
         return self.events.len == 0 and
@@ -114,17 +115,18 @@ pub const DrainedSubBatch = struct {
         allocator.free(self.view_deltas);
         for (self.invalidates) |sig| sig.deinit(allocator);
         allocator.free(self.invalidates);
+        if (self.target_path) |tp| tp.deinit(allocator);
     }
 
-    /// Converts all pending Class A `events` and Class B `view_deltas` in this batch into
-    /// wire-ready `ChangeEvent`s for `SUBSCRIBE_DELTA` frame serialization.
+    /// Converts all pending Class A `events`, Class B `view_deltas`, and Class C `invalidates`
+    /// in this batch into wire-ready `ChangeEvent`s for `SUBSCRIBE_DELTA` frame serialization.
     /// Caller owns the returned slice and each `ChangeEvent`.
     pub fn toWireChangeEvents(
         self: DrainedSubBatch,
         allocator: Allocator,
         fallback_partition_id: []const u8,
     ) Allocator.Error![]ChangeEvent {
-        const total = self.events.len + self.view_deltas.len;
+        const total = self.events.len + self.view_deltas.len + self.invalidates.len;
         if (total == 0) return allocator.alloc(ChangeEvent, 0);
 
         const out = try allocator.alloc(ChangeEvent, total);
@@ -141,13 +143,19 @@ pub const DrainedSubBatch = struct {
             out[init_c] = try viewDeltaToChangeEvent(allocator, vd, fallback_partition_id);
             init_c += 1;
         }
+        for (self.invalidates) |sig| {
+            const inv_path = self.target_path orelse sig.trigger_path orelse Path.root;
+            out[init_c] = try invalidateToChangeEvent(allocator, sig, inv_path, fallback_partition_id);
+            init_c += 1;
+        }
         return out;
     }
 };
 
 /// Converts a `ViewDelta` (Class B top-K enter/update/exit/refill) into a wire `ChangeEvent`.
 /// Uses only `vd.record.?.payload` (projected/sanitized) and never exposes `vd.full_payload`
-/// or `before_indexed_fields`. `.exit` deltas always emit `.delete` with `.absent` payload.
+/// or `before_indexed_fields`. `.exit` deltas always emit `.view_exit` with `.absent` payload
+/// so clients remove the record from THAT filtered view without tombstoning it globally.
 pub fn viewDeltaToChangeEvent(
     allocator: Allocator,
     vd: ViewDelta,
@@ -166,7 +174,7 @@ pub fn viewDeltaToChangeEvent(
     const op: model.ChangeOp = switch (vd.kind) {
         .enter, .refill => .insert,
         .update => .update,
-        .exit => .delete,
+        .exit => .view_exit,
     };
     const after_val: Value = if (vd.kind == .exit)
         .absent
@@ -186,6 +194,38 @@ pub fn viewDeltaToChangeEvent(
         .changed_fields = cf,
         .before_indexed_fields = .absent,
         .after_or_delta = after_val,
+    };
+}
+
+/// Converts a Class C `InvalidateSignal` into a wire `ChangeEvent` with `ChangeOp.view_invalidate`,
+/// carrying the subscription's target collection path and `.absent` payload so clients refresh
+/// THAT count/aggregate subscription only without resetting `database_epoch`.
+pub fn invalidateToChangeEvent(
+    allocator: Allocator,
+    sig: InvalidateSignal,
+    target_path: Path,
+    fallback_partition_id: []const u8,
+) Allocator.Error!ChangeEvent {
+    const pid_src: []const u8 = if (sig.partition_id.len > 0) sig.partition_id else fallback_partition_id;
+    const pid = try allocator.dupe(u8, pid_src);
+    errdefer allocator.free(pid);
+    const mid = try allocator.dupe(u8, "");
+    errdefer allocator.free(mid);
+    const rpath = try target_path.clone(allocator);
+    errdefer rpath.deinit(allocator);
+    const cf = try allocator.alloc([]const u8, 0);
+
+    return .{
+        .partition_id = pid,
+        .revision = sig.revision,
+        .ordinal = 0,
+        .tx_id = 0,
+        .mutation_id = mid,
+        .record_path = rpath,
+        .op = .view_invalidate,
+        .changed_fields = cf,
+        .before_indexed_fields = .absent,
+        .after_or_delta = .absent,
     };
 }
 
@@ -1087,6 +1127,7 @@ pub const RealtimeEngine = struct {
                         const trig_doc: ?Value = switch (ev.op) {
                             .delete => if (ev.before_indexed_fields == .object) ev.before_indexed_fields else null,
                             .insert, .update => if (ev.after_or_delta == .object) ev.after_or_delta else null,
+                            .view_exit, .view_invalidate => null,
                         };
                         if (try self.view_maintainer.recordClassCInvalidationForEvent(
                             self.allocator,
@@ -1291,6 +1332,9 @@ pub const RealtimeEngine = struct {
             }
         }
 
+        const target_path_copy = try sub.target_path.clone(allocator);
+        errdefer target_path_copy.deinit(allocator);
+
         return .{
             .sub_id = sub_id,
             .conn_id = sub.conn_id,
@@ -1299,6 +1343,7 @@ pub const RealtimeEngine = struct {
             .view_deltas = try vd_out.toOwnedSlice(allocator),
             .invalidates = try inv_out.toOwnedSlice(allocator),
             .resync = null,
+            .target_path = target_path_copy,
         };
     }
 
@@ -1612,6 +1657,7 @@ pub const RealtimeEngine = struct {
         const doc_opt: ?Value = switch (ev.op) {
             .delete => if (ev.before_indexed_fields == .object) ev.before_indexed_fields else null,
             .insert, .update => if (ev.after_or_delta == .object) ev.after_or_delta else null,
+            .view_exit, .view_invalidate => null,
         };
         const res = switch (sub.class_a_kind) {
             .exact_path => security.filterOutboundEvent(
@@ -1666,6 +1712,7 @@ pub const RealtimeEngine = struct {
         const doc_opt: ?Value = switch (ev.op) {
             .delete => if (ev.before_indexed_fields == .object) ev.before_indexed_fields else null,
             .insert, .update => if (ev.after_or_delta == .object) ev.after_or_delta else null,
+            .view_exit, .view_invalidate => null,
         };
         const res = security.filterOutboundEventForOp(
             self.partition_engine.rls,
@@ -2647,14 +2694,14 @@ test "RealtimeEngine Class B filtered+sorted+limited top-5 live query (insert, u
         try testing.expectEqualStrings("/orgs/acme/posts/t_high", batch.view_deltas[1].record_path.bytes);
         try testing.expectEqual(@as(?usize, 0), batch.view_deltas[1].new_rank);
 
-        // Verify wire ChangeEvent conversion: exit -> .delete (absent payload), enter -> .insert
+        // Verify wire ChangeEvent conversion: exit -> .view_exit (absent payload), enter -> .insert
         const wire_evs = try batch.toWireChangeEvents(testing.allocator, "acme");
         defer {
             for (wire_evs) |ev| ev.deinit(testing.allocator);
             testing.allocator.free(wire_evs);
         }
         try testing.expectEqual(@as(usize, 2), wire_evs.len);
-        try testing.expectEqual(model.ChangeOp.delete, wire_evs[0].op);
+        try testing.expectEqual(model.ChangeOp.view_exit, wire_evs[0].op);
         try testing.expectEqual(Value.absent, wire_evs[0].after_or_delta);
         try testing.expectEqual(model.ChangeOp.insert, wire_evs[1].op);
         try testing.expectEqual(@as(i64, 60), wire_evs[1].after_or_delta.getField("priority").int64);
@@ -3018,4 +3065,175 @@ test "RealtimeEngine subscribeQuery supports or_groups and fulltext live Class B
     try testing.expectEqual(@as(usize, 1), batch.view_deltas.len);
     try testing.expectEqual(ViewDeltaKind.enter, batch.view_deltas[0].kind);
     try testing.expectEqualStrings("/orgs/acme/posts/p1", batch.view_deltas[0].record_path.bytes);
+}
+
+test "Wave 4A C8: ChangeOp.view_exit, ChangeOp.view_invalidate, Class C wire events, and outbound payload stripping" {
+    const testing = std.testing;
+    const storage = @import("../storage/mod.zig");
+
+    var rng = io_mod.Rng.init(4008);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "rt_c8_ops", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "auth != null",
+        .can_list = "auth != null",
+        .can_create = "auth != null",
+        .can_update = "auth != null",
+    });
+
+    var pe = try PartitionEngine.init(
+        testing.allocator,
+        &lsm,
+        &boundaries,
+        &schemas,
+        &rls,
+        null,
+        null,
+        .{},
+        clock.clock(),
+    );
+    defer pe.deinit();
+
+    try pe.index_mgr.addIndex(.{
+        .id = 1,
+        .name = "posts_status",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "status", .direction = .asc }},
+        .state = .ready,
+    });
+
+    var rt = RealtimeEngine.init(testing.allocator, &pe, .{ .class_c_throttle_ns = 0 });
+    defer rt.deinit();
+    try rt.attachListener();
+    try rt.registerConnection(1, "acme");
+
+    // Subscribe Class B filtered view (status == "open") and Class C count_only view
+    const sub_b = try rt.subscribeQuery(1, .{
+        .collection_path = try Path.parse("/orgs/acme/posts"),
+        .filters = &.{.{ .field = "status", .op = .eq, .value = .{ .string = "open" } }},
+        .limit = 10,
+    }, null, null);
+    defer sub_b.deinit(testing.allocator);
+    try testing.expect(sub_b == .ok);
+
+    const sub_c = try rt.subscribeQuery(1, .{
+        .collection_path = try Path.parse("/orgs/acme/posts"),
+        .count_only = true,
+    }, null, null);
+    defer sub_c.deinit(testing.allocator);
+    try testing.expect(sub_c == .ok);
+
+    // 1. Insert open post -> Class B gets .insert, Class C gets .view_invalidate targeting /orgs/acme/posts
+    const open_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "status", .value = .{ .string = "open" } },
+    });
+    defer open_doc.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "m1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p1"),
+        .payload = open_doc,
+    }, null)).deinit(testing.allocator);
+
+    {
+        const b_batch = try rt.drainSubscriptionEvents(testing.allocator, sub_b.ok.subscription_id);
+        defer b_batch.deinit(testing.allocator);
+        const b_wire = try b_batch.toWireChangeEvents(testing.allocator, "acme");
+        defer {
+            for (b_wire) |ev| ev.deinit(testing.allocator);
+            testing.allocator.free(b_wire);
+        }
+        try testing.expectEqual(@as(usize, 1), b_wire.len);
+        try testing.expectEqual(model.ChangeOp.insert, b_wire[0].op);
+
+        const c_batch = try rt.drainSubscriptionEvents(testing.allocator, sub_c.ok.subscription_id);
+        defer c_batch.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), c_batch.invalidates.len);
+        const c_wire = try c_batch.toWireChangeEvents(testing.allocator, "acme");
+        defer {
+            for (c_wire) |ev| ev.deinit(testing.allocator);
+            testing.allocator.free(c_wire);
+        }
+        try testing.expectEqual(@as(usize, 1), c_wire.len);
+        try testing.expectEqual(model.ChangeOp.view_invalidate, c_wire[0].op);
+        try testing.expectEqual(@as(u8, 4), @backingInt(c_wire[0].op));
+        try testing.expectEqualStrings("/orgs/acme/posts", c_wire[0].record_path.bytes);
+        try testing.expectEqual(Value.absent, c_wire[0].after_or_delta);
+        try testing.expectEqual(Value.absent, c_wire[0].before_indexed_fields);
+    }
+
+    // 2. Update p1 to status="closed" -> doc still exists, exits Class B view with ChangeOp.view_exit (3), NOT .delete!
+    const closed_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "status", .value = .{ .string = "closed" } },
+    });
+    defer closed_doc.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "m2",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p1"),
+        .payload = closed_doc,
+    }, null)).deinit(testing.allocator);
+
+    {
+        const b_batch = try rt.drainSubscriptionEvents(testing.allocator, sub_b.ok.subscription_id);
+        defer b_batch.deinit(testing.allocator);
+        const b_wire = try b_batch.toWireChangeEvents(testing.allocator, "acme");
+        defer {
+            for (b_wire) |ev| ev.deinit(testing.allocator);
+            testing.allocator.free(b_wire);
+        }
+        try testing.expectEqual(@as(usize, 1), b_wire.len);
+        try testing.expectEqual(model.ChangeOp.view_exit, b_wire[0].op);
+        try testing.expectEqual(@as(u8, 3), @backingInt(b_wire[0].op));
+        try testing.expectEqualStrings("/orgs/acme/posts/p1", b_wire[0].record_path.bytes);
+        try testing.expectEqual(Value.absent, b_wire[0].after_or_delta);
+    }
+
+    // 3. sanitizeOutboundChangeEvent strips payloads on .view_exit and .view_invalidate
+    const claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer claims.deinit(testing.allocator);
+    const alice = AuthContext{ .uid = "alice", .claims = claims, .security_version = 1, .authenticated = true };
+    const leaky_exit = ChangeEvent{
+        .partition_id = "acme",
+        .revision = 2,
+        .ordinal = 0,
+        .tx_id = 0,
+        .mutation_id = "",
+        .record_path = try Path.parse("/orgs/acme/posts/p1"),
+        .op = .view_exit,
+        .changed_fields = &.{},
+        .before_indexed_fields = open_doc,
+        .after_or_delta = closed_doc,
+    };
+    const sanitized = (try security.sanitizeOutboundChangeEvent(
+        testing.allocator,
+        &rls,
+        .list,
+        leaky_exit,
+        alice,
+        1,
+        1,
+        null,
+        null,
+        null,
+    )).?;
+    defer sanitized.deinit(testing.allocator);
+    try testing.expectEqual(model.ChangeOp.view_exit, sanitized.op);
+    try testing.expectEqual(Value.absent, sanitized.before_indexed_fields);
+    try testing.expectEqual(Value.absent, sanitized.after_or_delta);
 }

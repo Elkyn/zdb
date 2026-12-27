@@ -1,5 +1,6 @@
 import {
   ABSENT,
+  ChangeOp,
   ErrorCode,
   FilterOp,
   IndexKind,
@@ -17,7 +18,6 @@ import {
   zdbTimestamp,
   type AuthResp,
   type ChangeEvent,
-  type ChangeOp,
   type Cursor,
   type ExplainReport,
   type IndexDef,
@@ -95,6 +95,8 @@ export interface DecodedFrame {
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 class ByteWriter {
   private buf: Uint8Array;
@@ -491,8 +493,13 @@ function readValue(r: ByteReader, depth = 0): ZdbValue {
       if (b !== 0 && b !== 1) throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Invalid boolean byte: ${b}`);
       return b === 1;
     }
-    case ValueTag.INT64:
-      return r.readI64Le();
+    case ValueTag.INT64: {
+      const v = r.readI64Le();
+      if (v >= MIN_SAFE_BIGINT && v <= MAX_SAFE_BIGINT) {
+        return Number(v);
+      }
+      return v;
+    }
     case ValueTag.FLOAT64:
       return r.readF64Le();
     case ValueTag.TIMESTAMP:
@@ -771,7 +778,11 @@ function readChangeEvent(r: ByteReader): ChangeEvent {
   const txId = r.readU64Le();
   const mutationId = r.readString();
   const recordPath = r.readString();
-  const op = r.readU8() as ChangeOp;
+  const rawOp = r.readU8();
+  if (rawOp > ChangeOp.VIEW_INVALIDATE) {
+    throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Invalid ChangeOp: ${rawOp}`);
+  }
+  const op = rawOp as ChangeOp;
   const cfCount = r.readU32Le();
   r.validateCount(cfCount, 4, 24);
   const changedFields: string[] = [];
@@ -1009,7 +1020,8 @@ export function hasSubscribeQuerySpec(spec?: SubscribeQuerySpec): boolean {
     (spec.orGroups !== undefined && spec.orGroups.length > 0) ||
     (spec.orderBy !== undefined && spec.orderBy.length > 0) ||
     spec.limit !== undefined ||
-    spec.fulltext !== undefined
+    spec.fulltext !== undefined ||
+    spec.countOnly === true
   );
 }
 
@@ -1067,6 +1079,10 @@ export function encodeSubscribeReq(
       w.writeString(querySpec.fulltext.query);
     } else {
       w.writeU8(0);
+    }
+    // Optional trailing countOnly flag (u8): omitted when false/undefined for backwards compatibility
+    if (querySpec.countOnly) {
+      w.writeU8(1);
     }
   }
   return encodeFrame(MsgType.SUBSCRIBE_REQ, requestId, w.finish());

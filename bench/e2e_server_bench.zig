@@ -6,6 +6,7 @@ const stats_mod = @import("stats.zig");
 const model = zdb_core.model;
 const wire = zdb_core.codec.wire_codec;
 const io_mod = zdb_core.io;
+const security = zdb_core.security;
 
 const Path = model.Path;
 const Value = model.Value;
@@ -405,6 +406,9 @@ pub fn runE2eSuite(allocator: Allocator, io: std.Io, cfg_in: E2eConfig) !E2eBenc
     // 5. E2E Realtime WebSocket Fan-Out (1 writer + N active WS subscribers)
     try reports.append(allocator, try runE2eRealtimeFanout(allocator, io, srv.target, cfg, wall));
 
+    // 6. E2E Authenticated HS256 JWT + RLS (auth_req + RLS write + RLS indexed query)
+    try reports.append(allocator, try runE2eAuthJwtRls(allocator, io, cfg, wall));
+
     const total_elapsed_ns = elapsedNs(wall, total_start_ns);
     return .{
         .smoke = cfg.smoke,
@@ -506,12 +510,12 @@ fn setupIndexAndSeedDataset(
 
     const ctxs = try allocator.alloc(SeedWorkerCtx, n_seed_workers);
     defer allocator.free(ctxs);
-    const threads = try allocator.alloc(std.Thread, n_seed_workers);
+    const threads = try allocator.alloc(?std.Thread, n_seed_workers);
     defer allocator.free(threads);
+    @memset(threads, null);
 
     const per_worker = (cfg.seed_docs + n_seed_workers - 1) / n_seed_workers;
-    var spawned: usize = 0;
-    errdefer for (threads[0..spawned]) |t| t.join();
+    errdefer joinAllThreads(threads);
 
     for (0..n_seed_workers) |wi| {
         const s = @min(wi * per_worker, cfg.seed_docs);
@@ -525,9 +529,8 @@ fn setupIndexAndSeedDataset(
             .end_idx = e,
         };
         threads[wi] = try std.Thread.spawn(.{}, SeedWorkerCtx.run, .{&ctxs[wi]});
-        spawned += 1;
     }
-    for (threads[0..spawned]) |t| t.join();
+    joinAllThreads(threads);
     for (ctxs) |c| {
         if (c.err) |e| return e;
     }
@@ -615,6 +618,7 @@ fn runE2ePointGetConcurrent(
 
     var ready_count = std.atomic.Value(usize).init(0);
     var go_flag = std.atomic.Value(bool).init(false);
+    var failed_flag = std.atomic.Value(bool).init(false);
 
     const Worker = struct {
         allocator: Allocator,
@@ -626,12 +630,14 @@ fn runE2ePointGetConcurrent(
         wall: io_mod.Clock,
         ready_count: *std.atomic.Value(usize),
         go_flag: *std.atomic.Value(bool),
+        failed_flag: *std.atomic.Value(bool),
         lat: LatencyRecorder,
         err: ?anyerror = null,
 
         fn run(w: *@This()) void {
             w.runInner() catch |e| {
                 w.err = e;
+                w.failed_flag.store(true, .release);
             };
         }
 
@@ -680,36 +686,32 @@ fn runE2ePointGetConcurrent(
             .wall = wall,
             .ready_count = &ready_count,
             .go_flag = &go_flag,
+            .failed_flag = &failed_flag,
             .lat = try LatencyRecorder.initCapacity(allocator, ops_per_client),
         };
         init_w += 1;
     }
 
-    const threads = try allocator.alloc(std.Thread, n_clients);
+    const threads = try allocator.alloc(?std.Thread, n_clients);
     defer allocator.free(threads);
-    var spawned: usize = 0;
+    @memset(threads, null);
     errdefer {
         go_flag.store(true, .release);
-        for (threads[0..spawned]) |t| t.join();
+        joinAllThreads(threads);
     }
     for (0..n_clients) |ci| {
         threads[ci] = try std.Thread.spawn(.{}, Worker.run, .{&workers[ci]});
-        spawned += 1;
     }
 
     // Wait for all clients to finish TCP+WS handshake before starting timer
     while (ready_count.load(.acquire) < n_clients) {
-        var any_err = false;
-        for (workers) |w| {
-            if (w.err != null) any_err = true;
-        }
-        if (any_err) break;
+        if (failed_flag.load(.acquire)) break;
         _ = std.posix.poll(&.{}, 1) catch {};
     }
 
     const start_ns = wall.nowNs();
     go_flag.store(true, .release);
-    for (threads[0..spawned]) |t| t.join();
+    joinAllThreads(threads);
     const elapsed = elapsedNs(wall, start_ns);
 
     for (workers) |w| {
@@ -837,6 +839,7 @@ fn runE2eWritesConcurrent(
 
     var ready_count = std.atomic.Value(usize).init(0);
     var go_flag = std.atomic.Value(bool).init(false);
+    var failed_flag = std.atomic.Value(bool).init(false);
 
     const Worker = struct {
         allocator: Allocator,
@@ -847,12 +850,14 @@ fn runE2eWritesConcurrent(
         wall: io_mod.Clock,
         ready_count: *std.atomic.Value(usize),
         go_flag: *std.atomic.Value(bool),
+        failed_flag: *std.atomic.Value(bool),
         lat: LatencyRecorder,
         err: ?anyerror = null,
 
         fn run(w: *@This()) void {
             w.runInner() catch |e| {
                 w.err = e;
+                w.failed_flag.store(true, .release);
             };
         }
 
@@ -914,35 +919,31 @@ fn runE2eWritesConcurrent(
             .wall = wall,
             .ready_count = &ready_count,
             .go_flag = &go_flag,
+            .failed_flag = &failed_flag,
             .lat = try LatencyRecorder.initCapacity(allocator, ops_per_client),
         };
         init_w += 1;
     }
 
-    const threads = try allocator.alloc(std.Thread, n_clients);
+    const threads = try allocator.alloc(?std.Thread, n_clients);
     defer allocator.free(threads);
-    var spawned: usize = 0;
+    @memset(threads, null);
     errdefer {
         go_flag.store(true, .release);
-        for (threads[0..spawned]) |t| t.join();
+        joinAllThreads(threads);
     }
     for (0..n_clients) |ci| {
         threads[ci] = try std.Thread.spawn(.{}, Worker.run, .{&workers[ci]});
-        spawned += 1;
     }
 
     while (ready_count.load(.acquire) < n_clients) {
-        var any_err = false;
-        for (workers) |w| {
-            if (w.err != null) any_err = true;
-        }
-        if (any_err) break;
+        if (failed_flag.load(.acquire)) break;
         _ = std.posix.poll(&.{}, 1) catch {};
     }
 
     const start_ns = wall.nowNs();
     go_flag.store(true, .release);
-    for (threads[0..spawned]) |t| t.join();
+    joinAllThreads(threads);
     const elapsed = elapsedNs(wall, start_ns);
 
     for (workers) |w| {
@@ -1129,6 +1130,7 @@ fn runE2eRealtimeFanout(
     var round_received = std.atomic.Value(usize).init(0);
     var write_start_ns = std.atomic.Value(i64).init(0);
     var stop_flag = std.atomic.Value(bool).init(false);
+    var failed_flag = std.atomic.Value(bool).init(false);
 
     const SubWorker = struct {
         allocator: Allocator,
@@ -1140,12 +1142,14 @@ fn runE2eRealtimeFanout(
         round_received: *std.atomic.Value(usize),
         write_start_ns: *std.atomic.Value(i64),
         stop_flag: *std.atomic.Value(bool),
+        failed_flag: *std.atomic.Value(bool),
         lat: LatencyRecorder,
         err: ?anyerror = null,
 
         fn run(s: *@This()) void {
             s.runInner() catch |e| {
                 s.err = e;
+                s.failed_flag.store(true, .release);
             };
         }
 
@@ -1201,31 +1205,32 @@ fn runE2eRealtimeFanout(
             .round_received = &round_received,
             .write_start_ns = &write_start_ns,
             .stop_flag = &stop_flag,
+            .failed_flag = &failed_flag,
             .lat = try LatencyRecorder.initCapacity(allocator, n_writes),
         };
         init_s += 1;
     }
 
-    const threads = try allocator.alloc(std.Thread, n_subs);
+    const threads = try allocator.alloc(?std.Thread, n_subs);
     defer allocator.free(threads);
-    var spawned: usize = 0;
+    @memset(threads, null);
     errdefer {
         stop_flag.store(true, .release);
-        for (threads[0..spawned]) |t| t.join();
+        joinAllThreads(threads);
     }
     for (0..n_subs) |si| {
         threads[si] = try std.Thread.spawn(.{}, SubWorker.run, .{&subs[si]});
-        spawned += 1;
     }
 
     // Wait for all N subscribers to receive SUBSCRIBE_ACK
     while (ready_subs.load(.acquire) < n_subs) {
-        for (subs) |s| {
-            if (s.err) |e| {
-                stop_flag.store(true, .release);
-                for (threads[0..spawned]) |t| t.join();
-                return e;
+        if (failed_flag.load(.acquire)) {
+            stop_flag.store(true, .release);
+            joinAllThreads(threads);
+            for (subs) |s| {
+                if (s.err) |e| return e;
             }
+            return error.SubscribeFailed;
         }
         _ = std.posix.poll(&.{}, 1) catch {};
     }
@@ -1266,9 +1271,17 @@ fn runE2eRealtimeFanout(
         // Wait for all N subscribers to receive this round's SUBSCRIBE_DELTA
         const wait_deadline = wall.nowNs() + 10 * std.time.ns_per_s;
         while (round_received.load(.acquire) < n_subs) {
+            if (failed_flag.load(.acquire)) {
+                stop_flag.store(true, .release);
+                joinAllThreads(threads);
+                for (subs) |s| {
+                    if (s.err) |e| return e;
+                }
+                return error.SubscriberFailed;
+            }
             if (wall.nowNs() >= wait_deadline) {
                 stop_flag.store(true, .release);
-                for (threads[0..spawned]) |t| t.join();
+                joinAllThreads(threads);
                 return error.FanoutDeliveryTimeout;
             }
             std.Thread.yield() catch {};
@@ -1276,7 +1289,7 @@ fn runE2eRealtimeFanout(
     }
     const elapsed = elapsedNs(wall, start_ns);
 
-    for (threads[0..spawned]) |t| t.join();
+    joinAllThreads(threads);
     for (subs) |s| {
         if (s.err) |e| return e;
     }
@@ -1307,6 +1320,500 @@ fn runE2eRealtimeFanout(
         .max_us = sum.max_us,
         .detail = detail,
     };
+}
+
+// ============================================================================
+// Benchmark 6 (E8): E2E Authenticated HS256 JWT + RLS (Auth + Write + Query)
+// ============================================================================
+
+fn runE2eAuthJwtRls(
+    allocator: Allocator,
+    io: std.Io,
+    cfg: E2eConfig,
+    wall: io_mod.Clock,
+) !E2eBenchReport {
+    const jwt_secret = "zdb-e2e-bench-hs256-secret-key-32b";
+    const jwt_issuer = "https://auth.zdb.bench";
+    const jwt_audience = "zdb-api";
+
+    // Spawn a dedicated short-lived HS256 JWT-authenticated zdb-server (NO --dev)
+    const port = try pickFreeLoopbackPort(io);
+    const now_ns_u64: u64 = @bitCast(wall.nowNs());
+    const data_dir = try std.fmt.allocPrint(allocator, ".zig-cache/zdb_e2e_auth_rls_{d}", .{now_ns_u64});
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, data_dir) catch {};
+        allocator.free(data_dir);
+    }
+    try std.Io.Dir.cwd().createDirPath(io, data_dir);
+
+    const listen_arg = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{port});
+    defer allocator.free(listen_arg);
+
+    const argv = [_][]const u8{
+        cfg.server_bin,
+        "--listen",
+        listen_arg,
+        "--data-dir",
+        data_dir,
+        "--jwt-hs256-secret",
+        jwt_secret,
+        "--jwt-issuer",
+        jwt_issuer,
+        "--jwt-audience",
+        jwt_audience,
+    };
+    var child = std.process.spawn(io, .{
+        .argv = &argv,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch |err| {
+        std.debug.print(
+            "Failed to spawn authenticated server '{s}' for E8: {s}. Build it first with `zig build server`.\n",
+            .{ cfg.server_bin, @errorName(err) },
+        );
+        return err;
+    };
+    defer child.kill(io);
+
+    try waitForHealthz(allocator, io, "127.0.0.1", port, 15_000);
+
+    // Mint real HS256 JWTs for admin, alice (org alpha), and bob (org beta)
+    const now_sec: i64 = @divFloor(wall.nowNs(), std.time.ns_per_s);
+    const exp_sec = now_sec + 3600;
+    const jwt_header = "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"default\"}";
+
+    const admin_claims = try std.fmt.allocPrint(
+        allocator,
+        "{{\"sub\":\"admin\",\"role\":\"admin\",\"iss\":\"{s}\",\"aud\":\"{s}\",\"exp\":{d}}}",
+        .{ jwt_issuer, jwt_audience, exp_sec },
+    );
+    defer allocator.free(admin_claims);
+    const admin_jwt = try security.signCompactJwt(allocator, jwt_header, admin_claims, .{ .HS256 = jwt_secret });
+    defer allocator.free(admin_jwt);
+
+    const alice_claims = try std.fmt.allocPrint(
+        allocator,
+        "{{\"sub\":\"alice\",\"iss\":\"{s}\",\"aud\":\"{s}\",\"exp\":{d}}}",
+        .{ jwt_issuer, jwt_audience, exp_sec },
+    );
+    defer allocator.free(alice_claims);
+    const alice_jwt = try security.signCompactJwt(allocator, jwt_header, alice_claims, .{ .HS256 = jwt_secret });
+    defer allocator.free(alice_jwt);
+
+    const bob_claims = try std.fmt.allocPrint(
+        allocator,
+        "{{\"sub\":\"bob\",\"iss\":\"{s}\",\"aud\":\"{s}\",\"exp\":{d}}}",
+        .{ jwt_issuer, jwt_audience, exp_sec },
+    );
+    defer allocator.free(bob_claims);
+    const bob_jwt = try security.signCompactJwt(allocator, jwt_header, bob_claims, .{ .HS256 = jwt_secret });
+    defer allocator.free(bob_jwt);
+
+    // 1. Configure RLS policy & org memberships via authenticated Admin HTTP endpoints
+    try httpAdminPostJson(
+        allocator,
+        io,
+        "127.0.0.1",
+        port,
+        "/admin/rls",
+        admin_jwt,
+        "{\"pattern\":\"/orgs/$orgId/posts/$postId\"," ++
+            "\"can_get\":\"isMember($orgId)\"," ++
+            "\"can_list\":\"isMember($orgId)\"," ++
+            "\"can_create\":\"isMember($orgId) && newRecord.owner == auth.uid\"," ++
+            "\"can_update\":\"isMember($orgId) && record.owner == auth.uid && newRecord.owner == auth.uid\"," ++
+            "\"can_delete\":\"isMember($orgId) && record.owner == auth.uid\"}",
+    );
+    try httpAdminPostJson(
+        allocator,
+        io,
+        "127.0.0.1",
+        port,
+        "/admin/memberships",
+        admin_jwt,
+        "{\"org_id\":\"alpha\",\"uid\":\"alice\",\"role\":\"editor\"}",
+    );
+    try httpAdminPostJson(
+        allocator,
+        io,
+        "127.0.0.1",
+        port,
+        "/admin/memberships",
+        admin_jwt,
+        "{\"org_id\":\"beta\",\"uid\":\"bob\",\"role\":\"editor\"}",
+    );
+
+    // 2. Register composite index `(status ASC, score DESC)` via authenticated admin WS
+    {
+        var admin_ws = try WsClient.connect(allocator, io, "127.0.0.1", port, "/ws");
+        defer admin_ws.close();
+        try authenticateWsClient(&admin_ws, allocator, admin_jwt);
+
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(allocator);
+        try p.append(allocator, 0); // action = add
+        try wire.writeU32Le(&p, allocator, 0); // auto id
+        try wire.writeBytes(&p, allocator, "e8_rls_posts_status_score");
+        try wire.writeBytes(&p, allocator, "/orgs/$orgId/posts/$postId");
+        try p.append(allocator, @backingInt(IndexKind.composite));
+        try p.append(allocator, @backingInt(IndexState.ready));
+        try wire.writeU32Le(&p, allocator, 0);
+        try wire.writeU32Le(&p, allocator, 2);
+        try wire.writeBytes(&p, allocator, "status");
+        try p.append(allocator, @backingInt(SortDirection.asc));
+        try wire.writeBytes(&p, allocator, "score");
+        try p.append(allocator, @backingInt(SortDirection.desc));
+
+        const resp = try admin_ws.rpcRoundTrip(allocator, .admin_index_req, p.items);
+        defer allocator.free(resp);
+        const hdr = try wire.FrameHeader.decode(resp);
+        if (hdr.msg_type != .admin_index_resp) return error.UnexpectedResponse;
+    }
+
+    // 3. Seed alpha (alice) and beta (bob) documents under active RLS
+    const seed_per_org: usize = if (cfg.smoke) 24 else 100;
+    try seedRlsOrgDocs(allocator, io, "127.0.0.1", port, alice_jwt, "alpha", "alice", seed_per_org);
+    try seedRlsOrgDocs(allocator, io, "127.0.0.1", port, bob_jwt, "beta", "bob", seed_per_org);
+
+    // 4. Verify negative RLS isolation: alice MUST be denied writing to org beta
+    {
+        var check_ws = try WsClient.connect(allocator, io, "127.0.0.1", port, "/ws");
+        defer check_ws.close();
+        try authenticateWsClient(&check_ws, allocator, alice_jwt);
+
+        const doc = try model.buildCanonicalObject(allocator, &.{
+            .{ .key = "owner", .value = .{ .string = "alice" } },
+            .{ .key = "score", .value = .{ .int64 = 1 } },
+            .{ .key = "status", .value = .{ .string = "open" } },
+        });
+        defer doc.deinit(allocator);
+
+        var mbuf: std.ArrayList(u8) = .empty;
+        defer mbuf.deinit(allocator);
+        try wire.encodeMutationEnvelope(&mbuf, allocator, .{
+            .client_id = "e8-neg-check",
+            .mutation_id = "neg-beta-1",
+            .op = .set,
+            .path = try Path.parse("/orgs/beta/posts/forbidden"),
+            .payload = doc,
+        });
+        const req_id = check_ws.allocReqId();
+        try check_ws.sendWireFrame(.mutate_req, req_id, mbuf.items);
+        const frame = try check_ws.recvWireFrame(allocator);
+        defer allocator.free(frame);
+        const hdr = try wire.FrameHeader.decode(frame);
+        var denied = false;
+        if (hdr.msg_type == .error_resp) {
+            denied = true;
+        } else if (hdr.msg_type == .mutate_resp) {
+            var pos: usize = wire.header_size;
+            const rcpt = try wire.decodeMutationReceipt(frame, &pos, allocator);
+            defer rcpt.deinit(allocator);
+            if (rcpt.status != .ok) denied = true;
+        }
+        if (!denied) return error.RlsIsolationViolation;
+    }
+
+    // 5. Measure concurrent authenticated JWT verification + RLS write + RLS indexed query
+    const n_clients: usize = if (cfg.smoke) @min(@max(cfg.read_clients, 1), 4) else @max(cfg.read_clients, 1);
+    const rounds_per_client: usize = if (cfg.smoke) 10 else 25;
+    const ops_per_client: usize = rounds_per_client * 3; // auth_req + mutate_req + query_req
+
+    var ready_count = std.atomic.Value(usize).init(0);
+    var go_flag = std.atomic.Value(bool).init(false);
+    var failed_flag = std.atomic.Value(bool).init(false);
+
+    const AuthWorker = struct {
+        allocator: Allocator,
+        io: std.Io,
+        port: u16,
+        worker_id: usize,
+        rounds: usize,
+        jwt: []const u8,
+        org: []const u8,
+        owner: []const u8,
+        wall: io_mod.Clock,
+        ready_count: *std.atomic.Value(usize),
+        go_flag: *std.atomic.Value(bool),
+        failed_flag: *std.atomic.Value(bool),
+        lat: LatencyRecorder,
+        err: ?anyerror = null,
+
+        fn run(w: *@This()) void {
+            w.runInner() catch |e| {
+                w.err = e;
+                w.failed_flag.store(true, .release);
+            };
+        }
+
+        fn runInner(w: *@This()) !void {
+            var ws = try WsClient.connect(w.allocator, w.io, "127.0.0.1", w.port, "/ws");
+            defer ws.close();
+
+            _ = w.ready_count.fetchAdd(1, .acq_rel);
+            while (!w.go_flag.load(.acquire)) {
+                std.Thread.yield() catch {};
+            }
+
+            var pbuf: [80]u8 = undefined;
+            var mbuf: [48]u8 = undefined;
+            var cbuf: [32]u8 = undefined;
+            var col_buf: [64]u8 = undefined;
+            const cid = try std.fmt.bufPrint(&cbuf, "e8-w-{d}", .{w.worker_id});
+            const col_path = try std.fmt.bufPrint(&col_buf, "/orgs/{s}/posts", .{w.org});
+
+            var req_buf: std.ArrayList(u8) = .empty;
+            defer req_buf.deinit(w.allocator);
+
+            for (0..w.rounds) |r| {
+                // (a) Real HS256 JWT verification via auth_req
+                {
+                    const t0 = w.wall.nowNs();
+                    try authenticateWsClient(&ws, w.allocator, w.jwt);
+                    try w.lat.recordNs(elapsedNs(w.wall, t0));
+                }
+
+                // (b) RLS-checked write (`isMember($orgId) && record.owner == auth.uid`)
+                {
+                    const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/{s}/posts/w{d}_{d}", .{ w.org, w.worker_id, r });
+                    const mstr = try std.fmt.bufPrint(&mbuf, "e8-{d}-{d}", .{ w.worker_id, r });
+                    const doc = try model.buildCanonicalObject(w.allocator, &.{
+                        .{ .key = "owner", .value = .{ .string = w.owner } },
+                        .{ .key = "score", .value = .{ .int64 = @intCast(50_000 + r) } },
+                        .{ .key = "status", .value = .{ .string = "open" } },
+                    });
+                    defer doc.deinit(w.allocator);
+
+                    req_buf.clearRetainingCapacity();
+                    try wire.encodeMutationEnvelope(&req_buf, w.allocator, .{
+                        .client_id = cid,
+                        .mutation_id = mstr,
+                        .op = .set,
+                        .path = try Path.parse(pstr),
+                        .payload = doc,
+                    });
+
+                    const t0 = w.wall.nowNs();
+                    const resp = try ws.rpcRoundTrip(w.allocator, .mutate_req, req_buf.items);
+                    const dt = elapsedNs(w.wall, t0);
+                    defer w.allocator.free(resp);
+
+                    var pos: usize = wire.header_size;
+                    const rcpt = try wire.decodeMutationReceipt(resp, &pos, w.allocator);
+                    defer rcpt.deinit(w.allocator);
+                    if (rcpt.status != .ok) return error.MutationFailed;
+                    try w.lat.recordNs(dt);
+                }
+
+                // (c) RLS-checked indexed query (`can_list: isMember($orgId)` + composite index)
+                {
+                    req_buf.clearRetainingCapacity();
+                    try encodeStatusScoreQueryReq(&req_buf, w.allocator, col_path, "open", 10, null);
+
+                    const t0 = w.wall.nowNs();
+                    const resp = try ws.rpcRoundTrip(w.allocator, .query_req, req_buf.items);
+                    const dt = elapsedNs(w.wall, t0);
+                    defer w.allocator.free(resp);
+
+                    const decoded = try decodeQueryRespCursor(w.allocator, resp);
+                    defer if (decoded.next_cursor) |pc| pc.deinit(w.allocator);
+                    if (decoded.items_len != 10) return error.UnexpectedQueryResultCount;
+                    try w.lat.recordNs(dt);
+                }
+            }
+        }
+    };
+
+    const workers = try allocator.alloc(AuthWorker, n_clients);
+    defer allocator.free(workers);
+    var init_w: usize = 0;
+    defer for (workers[0..init_w]) |*w| w.lat.deinit();
+
+    for (0..n_clients) |ci| {
+        const is_alice = (ci % 2 == 0);
+        workers[ci] = .{
+            .allocator = allocator,
+            .io = io,
+            .port = port,
+            .worker_id = ci,
+            .rounds = rounds_per_client,
+            .jwt = if (is_alice) alice_jwt else bob_jwt,
+            .org = if (is_alice) "alpha" else "beta",
+            .owner = if (is_alice) "alice" else "bob",
+            .wall = wall,
+            .ready_count = &ready_count,
+            .go_flag = &go_flag,
+            .failed_flag = &failed_flag,
+            .lat = try LatencyRecorder.initCapacity(allocator, ops_per_client),
+        };
+        init_w += 1;
+    }
+
+    const threads = try allocator.alloc(?std.Thread, n_clients);
+    defer allocator.free(threads);
+    @memset(threads, null);
+    errdefer {
+        go_flag.store(true, .release);
+        joinAllThreads(threads);
+    }
+    for (0..n_clients) |ci| {
+        threads[ci] = try std.Thread.spawn(.{}, AuthWorker.run, .{&workers[ci]});
+    }
+
+    while (ready_count.load(.acquire) < n_clients) {
+        if (failed_flag.load(.acquire)) break;
+        _ = std.posix.poll(&.{}, 1) catch {};
+    }
+
+    const start_ns = wall.nowNs();
+    go_flag.store(true, .release);
+    joinAllThreads(threads);
+    const elapsed = elapsedNs(wall, start_ns);
+
+    for (workers) |w| {
+        if (w.err) |e| return e;
+    }
+
+    const total_ops = n_clients * ops_per_client;
+    var merged = try LatencyRecorder.initCapacity(allocator, total_ops);
+    defer merged.deinit();
+    for (workers) |w| {
+        for (w.lat.samples_ns.items) |s| try merged.recordNs(s);
+    }
+    const sum = merged.summarize();
+
+    const detail = try std.fmt.allocPrint(
+        allocator,
+        "{d} HS256 JWT clients x {d} rounds (auth_req + RLS write + RLS top-10 query; cross-org denial verified)",
+        .{ n_clients, rounds_per_client },
+    );
+    return .{
+        .id = 8,
+        .name = "E2E Auth JWT + RLS (auth+write+query)",
+        .clients = n_clients,
+        .ops = total_ops,
+        .elapsed_ms = @as(f64, @floatFromInt(elapsed)) / 1_000_000.0,
+        .ops_per_sec = stats_mod.calcThroughput(total_ops, elapsed),
+        .p50_us = sum.p50_us,
+        .p95_us = sum.p95_us,
+        .p99_us = sum.p99_us,
+        .max_us = sum.max_us,
+        .detail = detail,
+    };
+}
+
+fn joinAllThreads(threads: []?std.Thread) void {
+    for (threads) |*slot| {
+        if (slot.*) |t| {
+            slot.* = null;
+            t.join();
+        }
+    }
+}
+
+fn authenticateWsClient(ws: *WsClient, allocator: Allocator, jwt: []const u8) !void {
+    var p: std.ArrayList(u8) = .empty;
+    defer p.deinit(allocator);
+    try wire.writeBytes(&p, allocator, jwt);
+    const resp = try ws.rpcRoundTrip(allocator, .auth_req, p.items);
+    defer allocator.free(resp);
+    const hdr = try wire.FrameHeader.decode(resp);
+    if (hdr.msg_type != .auth_resp) return error.UnexpectedResponse;
+    if (resp.len <= wire.header_size or resp[wire.header_size] != 1) return error.AuthRejected;
+}
+
+fn seedRlsOrgDocs(
+    allocator: Allocator,
+    io: std.Io,
+    host: []const u8,
+    port: u16,
+    jwt: []const u8,
+    org: []const u8,
+    owner: []const u8,
+    count: usize,
+) !void {
+    var ws = try WsClient.connect(allocator, io, host, port, "/ws");
+    defer ws.close();
+    try authenticateWsClient(&ws, allocator, jwt);
+
+    var pbuf: [80]u8 = undefined;
+    var mbuf: [48]u8 = undefined;
+    var req_buf: std.ArrayList(u8) = .empty;
+    defer req_buf.deinit(allocator);
+
+    for (0..count) |i| {
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/{s}/posts/d{d}", .{ org, i });
+        const mstr = try std.fmt.bufPrint(&mbuf, "seed-{s}-{d}", .{ org, i });
+        const st: []const u8 = if (i % 2 == 0) "open" else "closed";
+        const score: i64 = @intCast((i * 7919 + 31) % 50_000);
+
+        const doc = try model.buildCanonicalObject(allocator, &.{
+            .{ .key = "owner", .value = .{ .string = owner } },
+            .{ .key = "score", .value = .{ .int64 = score } },
+            .{ .key = "status", .value = .{ .string = st } },
+        });
+        defer doc.deinit(allocator);
+
+        req_buf.clearRetainingCapacity();
+        try wire.encodeMutationEnvelope(&req_buf, allocator, .{
+            .client_id = "e8-seeder",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        });
+        const resp = try ws.rpcRoundTrip(allocator, .mutate_req, req_buf.items);
+        defer allocator.free(resp);
+        var pos: usize = wire.header_size;
+        const rcpt = try wire.decodeMutationReceipt(resp, &pos, allocator);
+        defer rcpt.deinit(allocator);
+        if (rcpt.status != .ok) return error.MutationFailed;
+    }
+}
+
+fn httpAdminPostJson(
+    allocator: Allocator,
+    io: std.Io,
+    host: []const u8,
+    port: u16,
+    path: []const u8,
+    bearer_jwt: []const u8,
+    json_body: []const u8,
+) !void {
+    const addr = try resolveTcpAddr(host, port);
+    const stream = try addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
+    defer stream.close(io);
+
+    const req = try std.fmt.allocPrint(
+        allocator,
+        "POST {s} HTTP/1.1\r\n" ++
+            "Host: {s}:{d}\r\n" ++
+            "Authorization: Bearer {s}\r\n" ++
+            "Content-Type: application/json\r\n" ++
+            "X-ZDB-Studio: 1\r\n" ++
+            "Content-Length: {d}\r\n" ++
+            "Connection: close\r\n\r\n" ++
+            "{s}",
+        .{ path, host, port, bearer_jwt, json_body.len, json_body },
+    );
+    defer allocator.free(req);
+    try writeStreamAll(stream, io, req);
+
+    var resp: std.ArrayList(u8) = .empty;
+    defer resp.deinit(allocator);
+    var tmp: [1024]u8 = undefined;
+    while (true) {
+        var iov = [_][]u8{&tmp};
+        const n = try stream.read(io, &iov);
+        if (n == 0) break;
+        try resp.appendSlice(allocator, tmp[0..n]);
+        if (resp.items.len > 64 * 1024) return error.ResponseTooLarge;
+    }
+    if (std.mem.find(u8, resp.items, "HTTP/1.1 200") == null) {
+        std.debug.print("E8 admin HTTP POST {s} failed:\n{s}\n", .{ path, resp.items });
+        return error.AdminHttpFailed;
+    }
 }
 
 // ============================================================================

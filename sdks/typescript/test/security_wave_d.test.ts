@@ -514,7 +514,7 @@ test("Finding #18: __proto__, constructor, and prototype round-trip as own field
   assert.equal(Object.prototype.hasOwnProperty.call(decoded, "prototype"), true);
   assert.deepEqual(decoded["__proto__"], { isAdmin: true });
   assert.equal(decoded["constructor"], "custom-ctor");
-  assert.deepEqual(decoded["prototype"], { level: 99n });
+  assert.deepEqual(decoded["prototype"], { level: 99 });
 
   // Lossless wire re-encoding
   const encoded2 = encodeValue(decoded);

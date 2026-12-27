@@ -302,4 +302,119 @@ struct ZdbWireCodecTests {
         #expect(caught?.code == .indexRequired)
         #expect(caught?.suggestedIndex?.name == "idx_likes")
     }
+
+    @Test("Wave 4 Parity: OR (0x40), fulltext (0x80), SubscribeQuerySpec (with countOnly), ChangeOp VIEW_EXIT/VIEW_INVALIDATE, SyncPull 0xFFFFFFFF -> nil, and OfflineStore VIEW_EXIT safety")
+    func testWave4WireParityAndViewEvents() throws {
+        // 1. QueryRequest with orGroups (0x40) + fulltext (0x80)
+        let extQuery = QueryRequest(
+            path: "/orgs/acme/posts",
+            filters: [QueryFilter(field: "tenant", op: .eq, value: .string("acme"))],
+            orGroups: [
+                [QueryFilter(field: "status", op: .eq, value: .string("open"))],
+                [QueryFilter(field: "score", op: .ge, value: .int64(50))],
+            ],
+            fulltext: FulltextQuery(field: "body", query: "zig realtime"),
+            orderBy: [QueryOrderBy(field: "score", direction: .desc)],
+            limit: 10
+        )
+        let extQueryFrame = ZdbWireCodec.encodeQueryReq(requestId: 101, req: extQuery)
+        let (eqHdr, eqPayload) = try ZdbWireCodec.decodeFrame(extQueryFrame)
+        #expect(eqHdr.msgType == .queryReq)
+        // Verify flags byte immediately after path string sets 0x40 | 0x80
+        let flagsOffset = 4 + "/orgs/acme/posts".utf8.count
+        #expect((eqPayload[flagsOffset] & 0xC0) == 0xC0)
+        #expect(try ZdbWireCodec.decodeQueryReq(eqPayload) == extQuery)
+
+        // 2. SubscribeReq with trailing SubscribeQuerySpec including orGroups, fulltext, and countOnly=true
+        let spec = SubscribeQuerySpec(
+            filters: [QueryFilter(field: "status", op: .eq, value: .string("todo"))],
+            orGroups: [[QueryFilter(field: "priority", op: .eq, value: .int64(1))]],
+            orderBy: [QueryOrderBy(field: "rank", direction: .asc)],
+            limit: 25,
+            fulltext: FulltextQuery(field: "title", query: "kanban"),
+            countOnly: true
+        )
+        let subFrame = ZdbWireCodec.encodeSubscribeReq(
+            requestId: 102,
+            path: "/orgs/acme/cards",
+            kind: .directCollection,
+            cursor: nil,
+            querySpec: spec
+        )
+        let (_, subPayload) = try ZdbWireCodec.decodeFrame(subFrame)
+        let decSub = try ZdbWireCodec.decodeSubscribeReq(subPayload)
+        #expect(decSub.path == "/orgs/acme/cards")
+        #expect(decSub.kind == .directCollection)
+        #expect(decSub.querySpec == spec)
+        #expect(decSub.querySpec?.countOnly == true)
+
+        // 3. ChangeOp.viewExit (3) and ChangeOp.viewInvalidate (4) roundtrip
+        let exitEv = ChangeEvent(
+            partitionId: "acme",
+            revision: 20,
+            ordinal: 0,
+            txId: 20,
+            mutationId: "m-exit",
+            recordPath: "/orgs/acme/cards/c1",
+            op: .viewExit,
+            changedFields: ["status"],
+            beforeIndexedFields: .absent,
+            afterOrDelta: .absent
+        )
+        let invEv = ChangeEvent(
+            partitionId: "acme",
+            revision: 21,
+            ordinal: 0,
+            txId: 21,
+            mutationId: "m-inv",
+            recordPath: "/orgs/acme/cards",
+            op: .viewInvalidate,
+            changedFields: [],
+            beforeIndexedFields: .absent,
+            afterOrDelta: .absent
+        )
+        let deltaFrame = ZdbWireCodec.encodeSubscribeDelta(
+            delta: SubscribeDelta(subscriptionId: 9, databaseEpoch: 1, securityVersion: 1, deltas: [exitEv, invEv])
+        )
+        let (_, deltaPayload) = try ZdbWireCodec.decodeFrame(deltaFrame)
+        let decDelta = try ZdbWireCodec.decodeSubscribeDelta(deltaPayload)
+        #expect(decDelta.deltas.count == 2)
+        #expect(decDelta.deltas[0].op == .viewExit)
+        #expect(decDelta.deltas[1].op == .viewInvalidate)
+
+        // 4. SyncPullResp trailing lastOrdinal == 0xFFFFFFFF maps cleanly to nil
+        let sentinelResp = SyncPullResp(
+            databaseEpoch: 1,
+            currentRevision: 20,
+            gcFloorRevision: 0,
+            securityVersion: 1,
+            events: [],
+            hasMore: true,
+            lastOrdinal: nil
+        )
+        let sentinelFrame = ZdbWireCodec.encodeSyncPullResp(requestId: 103, resp: sentinelResp)
+        let decSentinel = try ZdbWireCodec.parseResponseFrame(
+            sentinelFrame,
+            expectedType: .syncPullResp,
+            decode: ZdbWireCodec.decodeSyncPullResp
+        )
+        #expect(decSentinel.hasMore == true)
+        #expect(decSentinel.lastOrdinal == nil)
+
+        // 5. OfflineStore.applyChangeEvents with .viewExit NEVER tombstones shared cached record
+        let store = try OfflineStore()
+        try store.putRecord(RecordEnvelope(
+            partitionId: "acme",
+            path: "/orgs/acme/cards/c1",
+            revision: 1,
+            generation: 1,
+            deleted: false,
+            payload: .object(["title": .string("Stay Alive"), "status": .string("todo")])
+        ))
+        try store.applyChangeEvents([exitEv, invEv])
+        let cached = store.cachedEnvelopeIncludingTombstone(at: "/orgs/acme/cards/c1")
+        #expect(cached != nil)
+        #expect(cached?.deleted == false)
+        #expect(cached?.payload == .object(["title": .string("Stay Alive"), "status": .string("todo")]))
+    }
 }

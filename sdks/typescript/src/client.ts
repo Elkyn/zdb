@@ -605,8 +605,8 @@ export class ZdbClient implements ZdbTransport {
 
   /**
    * Idempotently creates an index (accepting either an `IndexDef` or an `err.suggestedIndex`
-   * directly). Sends `id = def.id ?? 0` for server-side auto-ID assignment; transparently
-   * handles already-existing indexes and legacy servers that require explicit non-zero IDs.
+   * directly). Always sends `id = def.id ?? 0` so the server allocates IDs atomically without
+   * client-side ID races, and transparently handles already-existing indexes.
    */
   async ensureIndex(def: EnsureIndexInput): Promise<IndexDef[]> {
     const normalized = normalizeEnsureIndexInput(def);
@@ -615,20 +615,16 @@ export class ZdbClient implements ZdbTransport {
     } catch (err) {
       if (!(err instanceof ZdbError)) throw err;
       const msgLower = err.message.toLowerCase();
-      const maybeExistsOrLegacyId =
+      const maybeExists =
         err.code === ErrorCode.INVALID_ARGUMENT ||
         err.code === ErrorCode.CAS_CONFLICT ||
         msgLower.includes("exist") ||
         msgLower.includes("duplicate");
-      if (!maybeExistsOrLegacyId) throw err;
+      if (!maybeExists) throw err;
 
       const existing = await this.listIndexes();
       if (existing.some((idx) => indexMatchesDef(idx, normalized))) {
         return existing;
-      }
-      if (normalized.id === 0 && err.code === ErrorCode.INVALID_ARGUMENT) {
-        const nextId = existing.reduce((max, idx) => (idx.id > max ? idx.id : max), 0) + 1;
-        return await this.registerIndex({ ...normalized, id: nextId });
       }
       throw err;
     }

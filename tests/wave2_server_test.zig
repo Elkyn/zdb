@@ -535,6 +535,8 @@ test "Auto-boundary discovery in /admin/schema + SchemaRegistry strict/warn/dele
     defer tmp.cleanup();
     const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/schema_readyz", .{&tmp.sub_path});
     defer testing.allocator.free(data_path);
+    const restore_root = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer testing.allocator.free(restore_root);
     const restore_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/restored_db", .{&tmp.sub_path});
     defer testing.allocator.free(restore_path);
 
@@ -543,6 +545,8 @@ test "Auto-boundary discovery in /admin/schema + SchemaRegistry strict/warn/dele
         "--listen=127.0.0.1:0",
         "--data-dir",
         data_path,
+        "--restore-root",
+        restore_root,
         "--dev",
     }, null);
     defer cfg.deinit();

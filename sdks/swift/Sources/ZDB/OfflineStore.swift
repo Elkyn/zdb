@@ -1023,6 +1023,25 @@ public final class OfflineStore: @unchecked Sendable {
                 deleted: true,
                 payload: .absent
             )
+        case .viewExit:
+            // Record exited a filtered view only; NEVER tombstone/delete in shared offline cache.
+            if !ev.afterOrDelta.isAbsent {
+                if let ex = existing, ev.revision < ex.revision {
+                    return
+                }
+                records[ev.recordPath] = RecordEnvelope(
+                    partitionId: ev.partitionId,
+                    path: ev.recordPath,
+                    revision: ev.revision,
+                    generation: max(existing?.generation ?? 1, 1),
+                    deleted: false,
+                    payload: ev.afterOrDelta
+                )
+            }
+            return
+        case .viewInvalidate:
+            // Single-view invalidation hint; never mutate shared records or reset epoch.
+            return
         case .insert, .update:
             let newGen: UInt64
             if ev.op == .insert {

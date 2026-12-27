@@ -21,6 +21,7 @@ pub const default_timeout_ms: u32 = 10_000; // 10 seconds
 pub const FetchError = error{
     InvalidUrl,
     UnsupportedScheme,
+    InsecureJwksScheme,
     HttpError,
     TlsFailed,
     ResponseTooLarge,
@@ -256,6 +257,20 @@ fn fetchFileJwks(
     return out;
 }
 
+fn isLoopbackJwksHost(raw_host: []const u8) bool {
+    var host = std.mem.trim(u8, raw_host, " \t\r\n");
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
+        host = host[1 .. host.len - 1];
+    }
+    if (host.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) return true;
+    if (std.mem.eql(u8, host, "::1") or std.mem.eql(u8, host, "127.0.0.1")) return true;
+    if (std.Io.net.Ip4Address.parse(host, 0)) |ip4| {
+        return ip4.bytes[0] == 127;
+    } else |_| {}
+    return false;
+}
+
 fn fetchHttpJwks(
     allocator: Allocator,
     io: std.Io,
@@ -268,7 +283,13 @@ fn fetchHttpJwks(
     if (!is_https and !std.ascii.eqlIgnoreCase(uri.scheme, "http")) {
         return error.UnsupportedScheme;
     }
-    if (uri.host == null) return error.InvalidUrl;
+    const host_comp = uri.host orelse return error.InvalidUrl;
+    var host_buf: [256]u8 = undefined;
+    const host_str = host_comp.toRaw(&host_buf) catch return error.InvalidUrl;
+    if (host_str.len == 0) return error.InvalidUrl;
+    if (!is_https and !isLoopbackJwksHost(host_str)) {
+        return error.InsecureJwksScheme;
+    }
     if (is_https and std.http.Client.disable_tls) {
         return error.TlsFailed;
     }
@@ -280,33 +301,109 @@ fn fetchHttpJwks(
     };
     defer http_client.deinit();
 
+    // Start deadline timer BEFORE connection establishment so connect + TLS + response share one budget.
     const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
     const deadline_ns = start_ns + @as(i96, timeout_ms) * std.time.ns_per_ms;
 
-    var req = http_client.request(.GET, uri, .{
-        .keep_alive = false,
-        .redirect_behavior = .not_allowed,
-        .headers = .{
-            .accept_encoding = .omit,
-        },
-    }) catch |err| {
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.TlsInitializationFailed,
-            error.CertificateBundleLoadFailure,
-            => error.TlsFailed,
-            else => error.HttpError,
+    var req = blk_req: {
+        const ConnectEvent = union(enum) {
+            conn: std.http.Client.RequestError!std.http.Client.Request,
+            timeout: void,
         };
+        const ConnectTask = struct {
+            fn run(client: *std.http.Client, target_uri: std.Uri) std.http.Client.RequestError!std.http.Client.Request {
+                return client.request(.GET, target_uri, .{
+                    .keep_alive = false,
+                    .redirect_behavior = .not_allowed,
+                    .headers = .{
+                        .accept_encoding = .omit,
+                    },
+                });
+            }
+            fn sleepTimeout(t_io: std.Io, ms: u32) void {
+                t_io.sleep(.fromMilliseconds(ms), .awake) catch {};
+            }
+        };
+
+        var sel_buf: [2]ConnectEvent = undefined;
+        var sel = std.Io.Select(ConnectEvent).init(io, &sel_buf);
+        defer {
+            while (sel.cancel()) |ev| {
+                if (ev == .conn) {
+                    if (ev.conn) |r| {
+                        var tmp_r = r;
+                        if (tmp_r.connection) |c| c.closing = true;
+                        tmp_r.deinit();
+                    } else |_| {}
+                }
+            }
+        }
+
+        const spawned_conn = if (sel.concurrent(.conn, ConnectTask.run, .{ &http_client, uri })) true else |_| false;
+        const spawned_timer = if (spawned_conn)
+            (if (sel.concurrent(.timeout, ConnectTask.sleepTimeout, .{ io, timeout_ms })) true else |_| false)
+        else
+            false;
+
+        if (spawned_conn and spawned_timer) {
+            const first = sel.await() catch return error.RequestTimedOut;
+            switch (first) {
+                .conn => |res| {
+                    break :blk_req res catch |err| {
+                        return switch (err) {
+                            error.OutOfMemory => error.OutOfMemory,
+                            error.TlsInitializationFailed,
+                            error.CertificateBundleLoadFailure,
+                            => error.TlsFailed,
+                            else => error.HttpError,
+                        };
+                    };
+                },
+                .timeout => return error.RequestTimedOut,
+            }
+        } else if (spawned_conn) {
+            const first = sel.await() catch return error.RequestTimedOut;
+            break :blk_req first.conn catch |err| {
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.TlsInitializationFailed,
+                    error.CertificateBundleLoadFailure,
+                    => error.TlsFailed,
+                    else => error.HttpError,
+                };
+            };
+        } else {
+            break :blk_req http_client.request(.GET, uri, .{
+                .keep_alive = false,
+                .redirect_behavior = .not_allowed,
+                .headers = .{
+                    .accept_encoding = .omit,
+                },
+            }) catch |err| {
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.TlsInitializationFailed,
+                    error.CertificateBundleLoadFailure,
+                    => error.TlsFailed,
+                    else => error.HttpError,
+                };
+            };
+        }
     };
     defer {
         if (req.connection) |conn| conn.closing = true;
         req.deinit();
     }
 
+    const after_connect_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    if (after_connect_ns >= deadline_ns) return error.RequestTimedOut;
+    const rem_ms_i96 = @divTrunc(deadline_ns - after_connect_ns + (std.time.ns_per_ms - 1), std.time.ns_per_ms);
+    const rem_timeout_ms: u32 = @intCast(@max(@as(i96, 1), @min(rem_ms_i96, @as(i96, timeout_ms))));
+
     var watchdog: ?SocketDeadlineWatchdog = if (req.connection) |conn| .{
         .io = io,
         .stream = conn.stream_reader.stream,
-        .timeout_ms = timeout_ms,
+        .timeout_ms = rem_timeout_ms,
     } else null;
     if (watchdog) |*wd| wd.start();
     defer if (watchdog) |*wd| wd.stop();

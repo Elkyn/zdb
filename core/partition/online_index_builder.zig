@@ -23,6 +23,7 @@ const PartitionEngine = pe_mod.PartitionEngine;
 
 pub const BuildConfig = struct {
     max_records_per_step: usize = 512,
+    max_batch_bytes: usize = 8 * 1024 * 1024,
     validate_on_complete: bool = true,
 };
 
@@ -399,6 +400,8 @@ pub const OnlineIndexBuilder = struct {
                 var wb = WriteBatch.init(self.allocator);
                 defer wb.deinit();
 
+                const byte_budget = @max(@as(usize, 1024), self.config.max_batch_bytes);
+                var batch_bytes: usize = 0;
                 var processed: usize = 0;
                 var entries_written: usize = 0;
                 var last_path_seen: ?[]u8 = null;
@@ -410,7 +413,7 @@ pub const OnlineIndexBuilder = struct {
                     defer it.deinit();
 
                     while (try it.next()) |kv| {
-                        if (processed >= batch_limit) {
+                        if (processed >= batch_limit or (processed > 0 and batch_bytes >= byte_budget)) {
                             reached_eof = false;
                             break;
                         }
@@ -420,25 +423,43 @@ pub const OnlineIndexBuilder = struct {
                             parsed.path.deinit(self.allocator);
                         }
 
-                        if (last_path_seen) |prev| self.allocator.free(prev);
-                        last_path_seen = try self.allocator.dupe(u8, parsed.path.bytes);
-                        processed += 1;
-
                         if (!BoundaryRegistry.matchPatternExact(def.collection_pattern, parsed.path)) {
+                            if (last_path_seen) |prev| self.allocator.free(prev);
+                            last_path_seen = try self.allocator.dupe(u8, parsed.path.bytes);
+                            processed += 1;
                             continue;
                         }
                         const rec = try storage_codec.decodeRecordValue(self.allocator, parsed.partition_id, parsed.path, kv.value);
                         defer rec.deinit(self.allocator);
-                        if (rec.deleted) continue;
+                        if (rec.deleted) {
+                            if (last_path_seen) |prev| self.allocator.free(prev);
+                            last_path_seen = try self.allocator.dupe(u8, parsed.path.bytes);
+                            processed += 1;
+                            continue;
+                        }
 
                         const keys = try IndexManager.buildRecordIndexKeys(self.allocator, partition_id, rec.path, rec.payload, def);
                         defer {
                             for (keys) |k| self.allocator.free(k);
                             self.allocator.free(keys);
                         }
+                        var rec_bytes: usize = 0;
+                        for (keys) |k| rec_bytes +|= 9 + k.len;
+
+                        // Stop cleanly BEFORE exceeding `max_batch_bytes` when prior records are already staged
+                        if (processed > 0 and entries_written > 0 and batch_bytes +| rec_bytes > byte_budget) {
+                            reached_eof = false;
+                            break;
+                        }
+
+                        if (last_path_seen) |prev| self.allocator.free(prev);
+                        last_path_seen = try self.allocator.dupe(u8, parsed.path.bytes);
+                        processed += 1;
+
                         for (keys) |k| {
                             try wb.put(k, &.{});
                             entries_written += 1;
+                            batch_bytes +|= 9 + k.len;
                         }
                     }
                 }
@@ -522,9 +543,29 @@ pub const OnlineIndexBuilder = struct {
                 var wb = WriteBatch.init(self.allocator);
                 defer wb.deinit();
 
+                const byte_budget = @max(@as(usize, 1024), self.config.max_batch_bytes);
+                var batch_bytes: usize = 0;
                 var replay_entries_written: usize = 0;
-                for (events) |ev| {
-                    if (!BoundaryRegistry.matchPatternExact(def.collection_pattern, ev.record_path)) continue;
+                var replayed_count: usize = 0;
+                var completed_rev: u64 = job.replay_rev;
+                var stopped_early_for_budget = false;
+
+                var ev_idx: usize = 0;
+                while (ev_idx < events.len) : (ev_idx += 1) {
+                    const ev = events[ev_idx];
+                    // Enforce byte budget cleanly at revision boundaries so `replay_rev` stays atomic
+                    if (replayed_count > 0 and ev.revision > completed_rev and batch_bytes >= byte_budget) {
+                        stopped_early_for_budget = true;
+                        break;
+                    }
+
+                    if (!BoundaryRegistry.matchPatternExact(def.collection_pattern, ev.record_path)) {
+                        replayed_count += 1;
+                        if (ev_idx + 1 >= events.len or events[ev_idx + 1].revision != ev.revision) {
+                            completed_rev = ev.revision;
+                        }
+                        continue;
+                    }
                     const old_doc: ?Value = if (ev.before_indexed_fields == .object) ev.before_indexed_fields else null;
                     const new_doc: ?Value = if (ev.after_or_delta == .object) ev.after_or_delta else null;
 
@@ -533,21 +574,47 @@ pub const OnlineIndexBuilder = struct {
                     const new_keys = try IndexManager.buildRecordIndexKeys(self.allocator, partition_id, ev.record_path, new_doc, def);
                     defer freeKeys(self.allocator, new_keys);
 
+                    var ev_bytes: usize = 0;
+                    for (old_keys) |ok| {
+                        if (!containsKey(new_keys, ok)) ev_bytes +|= 9 + ok.len;
+                    }
+                    for (new_keys) |nk| {
+                        if (!containsKey(old_keys, nk)) ev_bytes +|= 9 + nk.len;
+                    }
+
+                    if (replayed_count > 0 and ev.revision > completed_rev and batch_bytes +| ev_bytes > byte_budget) {
+                        stopped_early_for_budget = true;
+                        break;
+                    }
+                    // If a single multi-op revision alone exceeds `byte_budget`, flush idempotent 0x02 entries mid-revision
+                    if (wb.entries.items.len > 0 and batch_bytes +| ev_bytes > byte_budget) {
+                        _ = try self.pe.lsm.applyWriteBatch(&wb, self.pe.sync_wal);
+                        wb.clear();
+                        batch_bytes = 0;
+                    }
+
                     for (old_keys) |ok| {
                         if (!containsKey(new_keys, ok)) {
                             try wb.delete(ok);
+                            batch_bytes +|= 9 + ok.len;
                         }
                     }
                     for (new_keys) |nk| {
                         if (!containsKey(old_keys, nk)) {
                             try wb.put(nk, &.{});
                             replay_entries_written += 1;
+                            batch_bytes +|= 9 + nk.len;
                         }
+                    }
+
+                    replayed_count += 1;
+                    if (ev_idx + 1 >= events.len or events[ev_idx + 1].revision != ev.revision) {
+                        completed_rev = ev.revision;
                     }
                 }
 
-                job.replay_rev = target_rev;
-                job.total_replayed += events.len;
+                job.replay_rev = if (stopped_early_for_budget) completed_rev else target_rev;
+                job.total_replayed += replayed_count;
                 job.total_indexed_entries += replay_entries_written;
 
                 const latest_live = try self.pe.currentRevision(partition_id, null);
@@ -563,7 +630,7 @@ pub const OnlineIndexBuilder = struct {
                     .index_id = index_id,
                     .phase = job.phase,
                     .records_processed = 0,
-                    .replayed_events = events.len,
+                    .replayed_events = replayed_count,
                     .snapshot_revision = job.snapshot_rev,
                     .replay_revision = job.replay_rev,
                     .done = false,
@@ -738,6 +805,8 @@ pub const OnlineIndexBuilder = struct {
             }
         }
 
+        const byte_budget = @max(@as(usize, 1024), self.config.max_batch_bytes);
+        var repair_bytes: usize = 0;
         var mismatches: usize = 0;
         var wb = WriteBatch.init(self.allocator);
         defer wb.deinit();
@@ -746,18 +815,32 @@ pub const OnlineIndexBuilder = struct {
         while (eit.next()) |ek| {
             if (!actual.contains(ek.*)) {
                 mismatches += 1;
+                const esz = 9 + ek.*.len;
+                if (wb.entries.items.len > 0 and repair_bytes +| esz > byte_budget) {
+                    _ = try self.pe.lsm.applyWriteBatch(&wb, self.pe.sync_wal);
+                    wb.clear();
+                    repair_bytes = 0;
+                }
                 try wb.put(ek.*, &.{});
+                repair_bytes +|= esz;
             }
         }
         var ait = actual.keyIterator();
         while (ait.next()) |ak| {
             if (!expected.contains(ak.*)) {
                 mismatches += 1;
+                const esz = 9 + ak.*.len;
+                if (wb.entries.items.len > 0 and repair_bytes +| esz > byte_budget) {
+                    _ = try self.pe.lsm.applyWriteBatch(&wb, self.pe.sync_wal);
+                    wb.clear();
+                    repair_bytes = 0;
+                }
                 try wb.delete(ak.*);
+                repair_bytes +|= esz;
             }
         }
 
-        if (mismatches > 0) {
+        if (wb.entries.items.len > 0) {
             _ = try self.pe.lsm.applyWriteBatch(&wb, self.pe.sync_wal);
         }
         return mismatches;
@@ -1174,4 +1257,93 @@ test "OnlineIndexBuilder stepChunk/runStep progress stats and error propagation 
     const all_prog = try builder.allJobProgressAlloc(testing.allocator);
     defer testing.allocator.free(all_prog);
     try testing.expectEqual(@as(usize, 2), all_prog.len);
+}
+
+test "Wave 4A D5: OnlineIndexBuilder enforces max_batch_bytes in backfill and replay phases" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    try testing.expectEqual(@as(usize, 8 * 1024 * 1024), (BuildConfig{}).max_batch_bytes);
+
+    var rng = io_mod.Rng.init(4005);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "oib_d5_bytes", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    // Seed 12 docs with ~600-byte indexed string field
+    var big_label: [600]u8 = undefined;
+    for (0..12) |i| {
+        @memset(&big_label, @as(u8, 'a' + @as(u8, @intCast(i))));
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d:0>2}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "seed-{d}", .{i});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "label", .value = .{ .string = &big_label } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try pe.mutate(.{ .client_id = "c1", .mutation_id = mstr, .op = .set, .path = try Path.parse(pstr), .payload = doc }, null)).deinit(testing.allocator);
+    }
+
+    // Large max_records_per_step (512), tight max_batch_bytes (2048): MUST split into multiple backfill steps!
+    var builder = OnlineIndexBuilder.init(testing.allocator, &pe, .{
+        .max_records_per_step = 512,
+        .max_batch_bytes = 2048,
+        .validate_on_complete = true,
+    });
+    defer builder.deinit();
+
+    try builder.startBuild("acme", .{
+        .id = 201,
+        .name = "posts_label_bytes",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "label", .direction = .asc }},
+        .state = .building,
+    });
+
+    // First backfill step MUST stop early due to max_batch_bytes (< 12 records!)
+    const s1 = try builder.step("acme", 201);
+    try testing.expectEqual(BuildPhase.backfilling, s1.phase);
+    try testing.expect(s1.records_processed > 0 and s1.records_processed < 12);
+
+    // Write 6 more large docs concurrently so replay phase also exercises max_batch_bytes!
+    for (12..18) |i| {
+        @memset(&big_label, @as(u8, 'A' + @as(u8, @intCast(i - 12))));
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d:0>2}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "live-{d}", .{i});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "label", .value = .{ .string = &big_label } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try pe.mutate(.{ .client_id = "c1", .mutation_id = mstr, .op = .set, .path = try Path.parse(pstr), .payload = doc }, null)).deinit(testing.allocator);
+    }
+
+    var replay_steps: usize = 0;
+    var guard: usize = 0;
+    while (guard < 50) : (guard += 1) {
+        const out = try builder.step("acme", 201);
+        if (out.replayed_events > 0) replay_steps += 1;
+        if (out.done) break;
+    }
+
+    try testing.expect(replay_steps >= 2);
+    try testing.expectEqual(BuildPhase.ready, builder.activeJobPhase("acme", 201).?);
+    try testing.expectEqual(IndexState.ready, pe.index_mgr.getIndex(201).?.state);
 }

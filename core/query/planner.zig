@@ -207,6 +207,20 @@ pub const Planner = struct {
         membership: ?MembershipLookup,
         budget: CostBudget,
     ) anyerror!PlanOutcome {
+        return planWithFulltext(allocator, ast, boundaries, index_mgr, rls, auth, membership, budget, true);
+    }
+
+    pub fn planWithFulltext(
+        allocator: Allocator,
+        ast: QueryAst,
+        boundaries: *const BoundaryRegistry,
+        index_mgr: *const IndexManager,
+        rls: *const RlsEngine,
+        auth: ?AuthContext,
+        membership: ?MembershipLookup,
+        budget: CostBudget,
+        has_fulltext_index: bool,
+    ) anyerror!PlanOutcome {
         if (budget.max_partitions == 0) {
             return .{ .err = .{
                 .code = .too_many_partitions,
@@ -326,12 +340,16 @@ pub const Planner = struct {
 
         if (ast.fulltext) |ftq| {
             plan_fulltext = try OwnedFulltextQuery.fromQuery(allocator, ftq);
-            const ft_idx = selectReadyFulltextIndex(index_mgr, ast.collection_path, ftq.field);
+            const ft_idx = if (has_fulltext_index)
+                selectReadyFulltextIndex(index_mgr, ast.collection_path, ftq.field)
+            else
+                null;
             if (ft_idx) |fdef| {
                 chosen_plan_kind = .fulltext_index_scan;
                 primary_idx_id = fdef.id;
                 primary_idx_name = try allocator.dupe(u8, fdef.name);
             } else if (budget.unindexed_scan_threshold > 0) {
+                chosen_plan_kind = .primary_scan;
                 used_unindexed_scan = true;
                 plan_suggested = try buildFulltextSuggestedIndex(allocator, boundaries, ast.collection_path, ftq);
             } else {

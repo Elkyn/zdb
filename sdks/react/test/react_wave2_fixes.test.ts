@@ -400,3 +400,192 @@ test("P1-9 React store: exposes subError on subscription failure and reactive co
   unsubD();
   store.dispose();
 });
+
+test("C8-SDK React store: VIEW_EXIT removes card from filtered query only without affecting sibling views, and VIEW_INVALIDATE refreshes single query only", async () => {
+  const callbacks = new Map<string, WatchCallback>();
+  let todoQueryCalls = 0;
+  let doneQueryCalls = 0;
+  let todoServerItems: RecordEnvelope[] = [
+    {
+      partitionId: "acme",
+      path: "/orgs/acme/cards/c1",
+      revision: 1n,
+      generation: 1n,
+      deleted: false,
+      payload: { title: "Card 1", status: "todo" },
+    },
+    {
+      partitionId: "acme",
+      path: "/orgs/acme/cards/c2",
+      revision: 2n,
+      generation: 1n,
+      deleted: false,
+      payload: { title: "Card 2", status: "todo" },
+    },
+  ];
+  const doneServerItems: RecordEnvelope[] = [
+    {
+      partitionId: "acme",
+      path: "/orgs/acme/cards/c1",
+      revision: 3n,
+      generation: 1n,
+      deleted: false,
+      payload: { title: "Card 1", status: "done" },
+    },
+  ];
+
+  const transport: ZdbTransport = {
+    defaultClientId: "react-c8",
+    nextMutationId: () => "m-c8",
+    async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+      if (req.exactGet) {
+        return {
+          snapshotRevision: 3n,
+          databaseEpoch: 1n,
+          count: 1n,
+          items: [doneServerItems[0]],
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      }
+      const statusVal = req.filters?.find((f) => f.field === "status")?.value;
+      if (statusVal === "todo") {
+        todoQueryCalls += 1;
+        return {
+          snapshotRevision: 3n,
+          databaseEpoch: 1n,
+          count: BigInt(todoServerItems.length),
+          items: todoServerItems,
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      }
+      doneQueryCalls += 1;
+      return {
+        snapshotRevision: 3n,
+        databaseEpoch: 1n,
+        count: BigInt(doneServerItems.length),
+        items: doneServerItems,
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate() {
+      throw new Error("unused");
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+    async subscribe(subPath, kind, cb, _cursor, spec) {
+      const statusVal = spec?.filters?.find((f) => f.field === "status")?.value;
+      const key = kind === SubscriptionKind.EXACT_PATH ? `doc:${subPath}` : `col:${String(statusVal)}`;
+      callbacks.set(key, cb);
+      return {
+        ack: { subscriptionId: BigInt(callbacks.size), cursor: makeMockCursor(), snapshot: [], deltas: [] },
+        unsubscribe: async () => {
+          callbacks.delete(key);
+        },
+      };
+    },
+  };
+
+  const store = new ZdbReactiveStore(transport);
+  const todoOpts = { where: [{ field: "status", op: "==" as const, value: "todo" }], realtime: true };
+  const doneOpts = { where: [{ field: "status", op: "==" as const, value: "done" }], realtime: true };
+
+  const unsubTodo = store.subscribeQuery("/orgs/acme/cards", todoOpts, () => {});
+  const unsubDone = store.subscribeQuery("/orgs/acme/cards", doneOpts, () => {});
+  const unsubDoc = store.subscribeDoc("/orgs/acme/cards/c1", { realtime: true }, () => {});
+
+  for (let i = 0; i < 30; i++) {
+    if (callbacks.size === 3) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(callbacks.size, 3);
+  assert.equal(store.getQuerySnapshot("/orgs/acme/cards", todoOpts).items.length, 2);
+  assert.equal(store.getQuerySnapshot("/orgs/acme/cards", doneOpts).items.length, 1);
+  assert.ok(store.getDocSnapshot("/orgs/acme/cards/c1").data !== null);
+
+  // 1. Push VIEW_EXIT for c1 on the `todo` subscription ONLY
+  callbacks.get("col:todo")!({
+    type: "delta",
+    subscriptionId: 1n,
+    deltas: [
+      {
+        partitionId: "acme",
+        revision: 4n,
+        ordinal: 0,
+        txId: 4n,
+        mutationId: "move-c1",
+        recordPath: "/orgs/acme/cards/c1",
+        op: ChangeOp.VIEW_EXIT,
+        changedFields: ["status"],
+        beforeIndexedFields: ABSENT,
+        afterOrDelta: ABSENT,
+      },
+    ],
+  });
+
+  // `todo` view removes c1, while `done` view and `subscribeDoc` for c1 remain intact!
+  assert.deepEqual(
+    store.getQuerySnapshot("/orgs/acme/cards", todoOpts).items.map((it) => it.path),
+    ["/orgs/acme/cards/c2"],
+  );
+  assert.deepEqual(
+    store.getQuerySnapshot("/orgs/acme/cards", doneOpts).items.map((it) => it.path),
+    ["/orgs/acme/cards/c1"],
+  );
+  assert.deepEqual(store.getDocSnapshot("/orgs/acme/cards/c1").data, { title: "Card 1", status: "done" });
+
+  // 2. Push VIEW_INVALIDATE on `todo` subscription -> re-queries `todo` ONLY, never `done`!
+  const doneCallsBefore = doneQueryCalls;
+  const todoCallsBefore = todoQueryCalls;
+  todoServerItems = [
+    {
+      partitionId: "acme",
+      path: "/orgs/acme/cards/c3",
+      revision: 5n,
+      generation: 1n,
+      deleted: false,
+      payload: { title: "Card 3", status: "todo" },
+    },
+  ];
+  callbacks.get("col:todo")!({
+    type: "delta",
+    subscriptionId: 1n,
+    deltas: [
+      {
+        partitionId: "acme",
+        revision: 5n,
+        ordinal: 0,
+        txId: 5n,
+        mutationId: "inv-todo",
+        recordPath: "/orgs/acme/cards",
+        op: ChangeOp.VIEW_INVALIDATE,
+        changedFields: [],
+        beforeIndexedFields: ABSENT,
+        afterOrDelta: ABSENT,
+      },
+    ],
+  });
+
+  for (let i = 0; i < 30; i++) {
+    const cur = store.getQuerySnapshot("/orgs/acme/cards", todoOpts);
+    if (cur.items.length === 1 && cur.items[0].path === "/orgs/acme/cards/c3") break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(todoQueryCalls, todoCallsBefore + 1);
+  assert.equal(doneQueryCalls, doneCallsBefore, "VIEW_INVALIDATE must NOT re-query unrelated subscriptions");
+  assert.deepEqual(
+    store.getQuerySnapshot("/orgs/acme/cards", todoOpts).items.map((it) => it.path),
+    ["/orgs/acme/cards/c3"],
+  );
+
+  unsubTodo();
+  unsubDone();
+  unsubDoc();
+  store.dispose();
+});

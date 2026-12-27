@@ -373,6 +373,7 @@ pub fn sanitizeOutboundChangeEvent(
     const doc_opt: ?Value = switch (ev.op) {
         .delete => if (ev.before_indexed_fields == .object) ev.before_indexed_fields else null,
         .insert, .update => if (ev.after_or_delta == .object) ev.after_or_delta else null,
+        .view_exit, .view_invalidate => null,
     };
     const primary = filterOutboundEventForOp(
         rls_engine,
@@ -404,9 +405,13 @@ pub fn sanitizeOutboundChangeEvent(
     }
 
     var cloned = try ev.clone(allocator);
-    if (scrub_before) {
+    if (scrub_before or ev.op == .view_exit or ev.op == .view_invalidate) {
         cloned.before_indexed_fields.deinit(allocator);
         cloned.before_indexed_fields = .absent;
+    }
+    if (ev.op == .view_exit or ev.op == .view_invalidate) {
+        cloned.after_or_delta.deinit(allocator);
+        cloned.after_or_delta = .absent;
     }
     return cloned;
 }

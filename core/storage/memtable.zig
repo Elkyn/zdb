@@ -39,7 +39,7 @@ pub fn compareInternalKeys(
     const k_ord = std.mem.order(u8, a_key, b_key);
     if (k_ord != .eq) return k_ord;
     if (a_seq != b_seq) return std.math.order(b_seq, a_seq); // descending seq
-    return std.math.order(@intFromEnum(b_kind), @intFromEnum(a_kind));
+    return std.math.order(@backingInt(b_kind), @backingInt(a_kind));
 }
 
 const Node = struct {
@@ -72,6 +72,7 @@ pub const MemTable = struct {
     entry_count: usize = 0,
     frozen: bool = false,
     prng_state: u64,
+    ref_count: std.atomic.Value(u32) = .init(1),
     range_tombstones: std.ArrayList(RangeTombstone) = .empty,
 
     pub fn create(backing_allocator: Allocator, max_bytes: usize, rng_seed: u64) Allocator.Error!*MemTable {
@@ -92,7 +93,27 @@ pub const MemTable = struct {
         return self;
     }
 
+    pub fn retain(self: *MemTable) void {
+        _ = self.ref_count.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *MemTable) void {
+        const prev = self.ref_count.fetchSub(1, .acq_rel);
+        std.debug.assert(prev > 0);
+        if (prev == 1) {
+            self.destroyNow();
+        }
+    }
+
+    pub fn refCount(self: *const MemTable) u32 {
+        return self.ref_count.load(.acquire);
+    }
+
     pub fn destroy(self: *MemTable) void {
+        self.release();
+    }
+
+    fn destroyNow(self: *MemTable) void {
         const backing = self.backing_allocator;
         self.arena.deinit();
         backing.destroy(self);
@@ -368,4 +389,21 @@ test "MemTable SkipList ordering, MVCC versions, range tombstones, and arena cle
     const second = it.next().?;
     try testing.expectEqualStrings("a", second.key);
     try testing.expectEqual(@as(u64, 2), second.seq);
+}
+
+test "D6: MemTable per-memtable atomic refcounting retains and frees independently" {
+    const testing = std.testing;
+    const mem = try MemTable.create(testing.allocator, 4096, 77);
+    try testing.expectEqual(@as(u32, 1), mem.refCount());
+    try mem.put("k", 1, .put, "v");
+    mem.freeze();
+
+    mem.retain();
+    try testing.expectEqual(@as(u32, 2), mem.refCount());
+    // Releasing the engine's reference keeps memtable alive for the remaining reader.
+    mem.release();
+    try testing.expectEqual(@as(u32, 1), mem.refCount());
+    try testing.expectEqualStrings("v", mem.get("k", 1).found.value);
+    // Final release frees immediately without leaking.
+    mem.release();
 }

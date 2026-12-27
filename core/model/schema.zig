@@ -178,22 +178,283 @@ pub fn extractBoundedArrayElements(
     return out.toOwnedSlice(allocator);
 }
 
+pub const SchemaMode = enum(u8) {
+    off = 0,
+    warn = 1,
+    strict = 2,
+
+    pub fn toString(self: SchemaMode) []const u8 {
+        return switch (self) {
+            .off => "off",
+            .warn => "warn",
+            .strict => "strict",
+        };
+    }
+
+    pub fn parse(s: []const u8) ?SchemaMode {
+        if (std.mem.eql(u8, s, "off")) return .off;
+        if (std.mem.eql(u8, s, "warn")) return .warn;
+        if (std.mem.eql(u8, s, "strict")) return .strict;
+        return null;
+    }
+};
+
+pub const SchemaRule = struct {
+    collection_pattern: []const u8,
+    match_pattern: []const u8 = "",
+    mode: SchemaMode = .strict,
+    strict_fields: bool = false,
+    fields: []const FieldRule = &.{},
+
+    pub fn effectiveMatchPattern(self: SchemaRule) []const u8 {
+        return if (self.match_pattern.len > 0) self.match_pattern else self.collection_pattern;
+    }
+
+    pub fn asCollectionSchema(self: SchemaRule) CollectionSchema {
+        return .{
+            .pattern = self.effectiveMatchPattern(),
+            .fields = self.fields,
+            .strict_fields = self.strict_fields,
+        };
+    }
+};
+
+pub const OwnedSchemaRule = struct {
+    collection_pattern: []u8,
+    match_pattern: []u8,
+    mode: SchemaMode,
+    strict_fields: bool,
+    fields: []FieldRule,
+
+    pub fn fromRule(allocator: Allocator, rule: SchemaRule) Allocator.Error!OwnedSchemaRule {
+        const cpat = try allocator.dupe(u8, rule.collection_pattern);
+        errdefer allocator.free(cpat);
+        const mpat = try allocator.dupe(u8, rule.effectiveMatchPattern());
+        errdefer allocator.free(mpat);
+        const fields = try allocator.alloc(FieldRule, rule.fields.len);
+        var init_c: usize = 0;
+        errdefer {
+            for (fields[0..init_c]) |f| allocator.free(f.name);
+            allocator.free(fields);
+        }
+        for (rule.fields, 0..) |f, i| {
+            fields[i] = .{
+                .name = try allocator.dupe(u8, f.name),
+                .field_type = f.field_type,
+                .required = f.required,
+                .nullable = f.nullable,
+            };
+            init_c += 1;
+        }
+        return .{
+            .collection_pattern = cpat,
+            .match_pattern = mpat,
+            .mode = rule.mode,
+            .strict_fields = rule.strict_fields,
+            .fields = fields,
+        };
+    }
+
+    pub fn deinit(self: OwnedSchemaRule, allocator: Allocator) void {
+        allocator.free(self.collection_pattern);
+        allocator.free(self.match_pattern);
+        for (self.fields) |f| allocator.free(f.name);
+        allocator.free(self.fields);
+    }
+
+    pub fn asRule(self: *const OwnedSchemaRule) SchemaRule {
+        return .{
+            .collection_pattern = self.collection_pattern,
+            .match_pattern = self.match_pattern,
+            .mode = self.mode,
+            .strict_fields = self.strict_fields,
+            .fields = self.fields,
+        };
+    }
+
+    pub fn asCollectionSchema(self: *const OwnedSchemaRule) CollectionSchema {
+        return .{
+            .pattern = self.match_pattern,
+            .fields = self.fields,
+            .strict_fields = self.strict_fields,
+        };
+    }
+};
+
+pub const schema_rule_codec_version: u8 = 1;
+
+pub fn encodeSchemaRuleAlloc(allocator: Allocator, rule: SchemaRule) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+
+    try buf.append(allocator, schema_rule_codec_version);
+    try buf.append(allocator, @backingInt(rule.mode));
+    try buf.append(allocator, @intFromBool(rule.strict_fields));
+
+    var len4: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len4, @intCast(rule.collection_pattern.len), .little);
+    try buf.appendSlice(allocator, &len4);
+    try buf.appendSlice(allocator, rule.collection_pattern);
+
+    const mpat = rule.effectiveMatchPattern();
+    std.mem.writeInt(u32, &len4, @intCast(mpat.len), .little);
+    try buf.appendSlice(allocator, &len4);
+    try buf.appendSlice(allocator, mpat);
+
+    std.mem.writeInt(u32, &len4, @intCast(rule.fields.len), .little);
+    try buf.appendSlice(allocator, &len4);
+    for (rule.fields) |f| {
+        std.mem.writeInt(u32, &len4, @intCast(f.name.len), .little);
+        try buf.appendSlice(allocator, &len4);
+        try buf.appendSlice(allocator, f.name);
+        try buf.append(allocator, @backingInt(f.field_type));
+        try buf.append(allocator, @intFromBool(f.required));
+        try buf.append(allocator, @intFromBool(f.nullable));
+    }
+
+    return buf.toOwnedSlice(allocator);
+}
+
+pub fn decodeOwnedSchemaRule(allocator: Allocator, raw: []const u8) error{ CorruptCatalog, OutOfMemory }!OwnedSchemaRule {
+    if (raw.len < 3 + 12) return error.CorruptCatalog;
+    if (raw[0] != schema_rule_codec_version) return error.CorruptCatalog;
+    const mode = std.enums.fromInt(SchemaMode, raw[1]) orelse return error.CorruptCatalog;
+    if (raw[2] > 1) return error.CorruptCatalog;
+    const strict_fields = raw[2] != 0;
+    var pos: usize = 3;
+
+    if (pos + 4 > raw.len) return error.CorruptCatalog;
+    const cpat_len = std.mem.readInt(u32, raw[pos..][0..4], .little);
+    pos += 4;
+    if (pos + cpat_len > raw.len) return error.CorruptCatalog;
+    const cpat = try allocator.dupe(u8, raw[pos .. pos + cpat_len]);
+    errdefer allocator.free(cpat);
+    pos += cpat_len;
+
+    if (pos + 4 > raw.len) return error.CorruptCatalog;
+    const mpat_len = std.mem.readInt(u32, raw[pos..][0..4], .little);
+    pos += 4;
+    if (pos + mpat_len > raw.len) return error.CorruptCatalog;
+    const mpat = try allocator.dupe(u8, raw[pos .. pos + mpat_len]);
+    errdefer allocator.free(mpat);
+    pos += mpat_len;
+
+    if (pos + 4 > raw.len) return error.CorruptCatalog;
+    const fcount = std.mem.readInt(u32, raw[pos..][0..4], .little);
+    pos += 4;
+    if (@as(u64, fcount) * 7 > raw.len - pos) return error.CorruptCatalog;
+
+    const fields = try allocator.alloc(FieldRule, fcount);
+    var init_n: usize = 0;
+    errdefer {
+        for (fields[0..init_n]) |f| allocator.free(f.name);
+        allocator.free(fields);
+    }
+
+    for (0..fcount) |i| {
+        if (pos + 4 > raw.len) return error.CorruptCatalog;
+        const flen = std.mem.readInt(u32, raw[pos..][0..4], .little);
+        pos += 4;
+        if (pos + flen + 3 > raw.len) return error.CorruptCatalog;
+        const fname = try allocator.dupe(u8, raw[pos .. pos + flen]);
+        pos += flen;
+        const ftype = std.enums.fromInt(FieldType, raw[pos]) orelse {
+            allocator.free(fname);
+            return error.CorruptCatalog;
+        };
+        const req_b = raw[pos + 1];
+        const null_b = raw[pos + 2];
+        if (req_b > 1 or null_b > 1) {
+            allocator.free(fname);
+            return error.CorruptCatalog;
+        }
+        pos += 3;
+        fields[i] = .{
+            .name = fname,
+            .field_type = ftype,
+            .required = req_b != 0,
+            .nullable = null_b != 0,
+        };
+        init_n += 1;
+    }
+
+    if (pos != raw.len) return error.CorruptCatalog;
+    return .{
+        .collection_pattern = cpat,
+        .match_pattern = mpat,
+        .mode = mode,
+        .strict_fields = strict_fields,
+        .fields = fields,
+    };
+}
+
 pub const SchemaRegistry = struct {
     allocator: Allocator,
     schemas: std.ArrayList(CollectionSchema),
     indexes: std.ArrayList(IndexDef),
+    rules: std.ArrayList(OwnedSchemaRule) = .empty,
 
     pub fn init(allocator: Allocator) SchemaRegistry {
         return .{
             .allocator = allocator,
             .schemas = .empty,
             .indexes = .empty,
+            .rules = .empty,
         };
     }
 
     pub fn deinit(self: *SchemaRegistry) void {
         self.schemas.deinit(self.allocator);
         self.indexes.deinit(self.allocator);
+        self.clearRules();
+        self.rules.deinit(self.allocator);
+    }
+
+    pub fn clearRules(self: *SchemaRegistry) void {
+        for (self.rules.items) |r| r.deinit(self.allocator);
+        self.rules.clearRetainingCapacity();
+    }
+
+    pub fn putRule(self: *SchemaRegistry, rule: SchemaRule) Allocator.Error!void {
+        const owned = try OwnedSchemaRule.fromRule(self.allocator, rule);
+        errdefer owned.deinit(self.allocator);
+        for (self.rules.items) |*existing| {
+            if (std.mem.eql(u8, existing.collection_pattern, owned.collection_pattern)) {
+                existing.deinit(self.allocator);
+                existing.* = owned;
+                return;
+            }
+        }
+        try self.rules.append(self.allocator, owned);
+    }
+
+    pub fn deleteRule(self: *SchemaRegistry, collection_pattern: []const u8) bool {
+        for (self.rules.items, 0..) |r, i| {
+            if (std.mem.eql(u8, r.collection_pattern, collection_pattern)) {
+                r.deinit(self.allocator);
+                _ = self.rules.orderedRemove(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn findRule(self: *const SchemaRegistry, collection_pattern: []const u8) ?SchemaRule {
+        for (self.rules.items) |*r| {
+            if (std.mem.eql(u8, r.collection_pattern, collection_pattern)) {
+                return r.asRule();
+            }
+        }
+        return null;
+    }
+
+    pub fn findMatchingRule(self: *const SchemaRegistry, record_path: Path) ?SchemaRule {
+        for (self.rules.items) |*r| {
+            if (BoundaryRegistry.matchPatternExact(r.match_pattern, record_path)) {
+                return r.asRule();
+            }
+        }
+        return null;
     }
 
     pub fn addSchema(self: *SchemaRegistry, schema: CollectionSchema) Allocator.Error!void {
@@ -216,6 +477,12 @@ pub const SchemaRegistry = struct {
     pub fn validateWrite(self: *const SchemaRegistry, record_path: Path, payload: Value) SchemaValidationError!void {
         if (self.findSchema(record_path)) |schema| {
             try schema.validateRecord(payload);
+        }
+        for (self.rules.items) |*r| {
+            if (r.mode != .strict) continue;
+            if (BoundaryRegistry.matchPatternExact(r.match_pattern, record_path)) {
+                try r.asCollectionSchema().validateRecord(payload);
+            }
         }
 
         // Enforce bounded array indexing limits on matching array_contains indexes

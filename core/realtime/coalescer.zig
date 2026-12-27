@@ -290,15 +290,19 @@ fn mergeEvents(allocator: Allocator, prev: ChangeEvent, next: ChangeEvent) Alloc
         .insert => switch (next.op) {
             .insert, .update => .insert,
             .delete => .delete,
+            .view_exit, .view_invalidate => next.op,
         },
         .update => switch (next.op) {
             .insert, .update => .update,
             .delete => .delete,
+            .view_exit, .view_invalidate => next.op,
         },
         .delete => switch (next.op) {
             .insert, .update => .update,
             .delete => .delete,
+            .view_exit, .view_invalidate => next.op,
         },
+        .view_exit, .view_invalidate => next.op,
     };
 
     // Merge changed_fields (union without duplicates)
@@ -320,7 +324,7 @@ fn mergeEvents(allocator: Allocator, prev: ChangeEvent, next: ChangeEvent) Alloc
         try next.before_indexed_fields.clone(allocator);
     errdefer before_val.deinit(allocator);
 
-    const after_val = if (combined_op == .delete)
+    const after_val = if (combined_op == .delete or combined_op == .view_exit or combined_op == .view_invalidate)
         model.Value.absent
     else
         try next.after_or_delta.clone(allocator);

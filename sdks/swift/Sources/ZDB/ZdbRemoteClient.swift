@@ -105,6 +105,7 @@ private final class ActiveSubscription: @unchecked Sendable {
     let path: String
     let kind: SubscriptionKind
     let filters: [QueryFilter]
+    let querySpec: SubscribeQuerySpec?
     var serverSubscriptionId: UInt64?
     var cursor: Cursor?
     let continuation: AsyncThrowingStream<ZdbChangeEvent, Error>.Continuation
@@ -114,6 +115,7 @@ private final class ActiveSubscription: @unchecked Sendable {
         path: String,
         kind: SubscriptionKind,
         filters: [QueryFilter],
+        querySpec: SubscribeQuerySpec? = nil,
         cursor: Cursor?,
         continuation: AsyncThrowingStream<ZdbChangeEvent, Error>.Continuation
     ) {
@@ -121,6 +123,7 @@ private final class ActiveSubscription: @unchecked Sendable {
         self.path = path
         self.kind = kind
         self.filters = filters
+        self.querySpec = querySpec
         self.cursor = cursor
         self.continuation = continuation
     }
@@ -416,7 +419,7 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
         }
         for sub in active {
             do {
-                let ack = try await subscribe(path: sub.path, kind: sub.kind, cursor: sub.cursor)
+                let ack = try await subscribe(path: sub.path, kind: sub.kind, cursor: sub.cursor, querySpec: sub.querySpec)
                 let stillActive: Bool = lock.withLock {
                     guard subscriptionsByLocalId[sub.localId] != nil else { return false }
                     sub.serverSubscriptionId = ack.subscriptionId
@@ -430,7 +433,7 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
             } catch {
                 // Retry fresh without cursor if cursor expired
                 if let zerr = error as? ZdbError, zerr.code == .cursorExpired || zerr.code == .forceResync {
-                    if let ack = try? await subscribe(path: sub.path, kind: sub.kind, cursor: nil) {
+                    if let ack = try? await subscribe(path: sub.path, kind: sub.kind, cursor: nil, querySpec: sub.querySpec) {
                         let stillActive: Bool = lock.withLock {
                             guard subscriptionsByLocalId[sub.localId] != nil else { return false }
                             sub.serverSubscriptionId = ack.subscriptionId
@@ -587,7 +590,7 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
 
     private func resubscribeSingleAfterResync(sub: ActiveSubscription, resync: SubscribeResync) async {
         do {
-            let ack = try await subscribe(path: sub.path, kind: sub.kind, cursor: nil)
+            let ack = try await subscribe(path: sub.path, kind: sub.kind, cursor: nil, querySpec: sub.querySpec)
             let active: Bool = lock.withLock {
                 guard subscriptionsByLocalId[sub.localId] != nil else { return false }
                 sub.serverSubscriptionId = ack.subscriptionId
@@ -615,7 +618,7 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
     }
 
     private static func matchesFilters(event: ZdbChangeEvent, filters: [QueryFilter]) -> Bool {
-        if event.op == .delete { return true }
+        if event.op == .delete || event.op == .viewExit || event.op == .viewInvalidate { return true }
         guard case .object(let fields) = event.afterOrDelta else { return false }
         for f in filters {
             let fieldVal = fields[f.field] ?? .absent
@@ -732,6 +735,8 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
     public func query(
         path: String,
         filters: [QueryFilter] = [],
+        orGroups: [[QueryFilter]] = [],
+        fulltext: FulltextQuery? = nil,
         orderBy: [QueryOrderBy] = [],
         limit: UInt32? = nil,
         pageCursor: PageCursor? = nil,
@@ -741,6 +746,8 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
         try await executeQuery(QueryRequest(
             path: path,
             filters: filters,
+            orGroups: orGroups,
+            fulltext: fulltext,
             orderBy: orderBy,
             limit: limit,
             pageCursor: pageCursor,
@@ -811,10 +818,17 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
     public func subscribe(
         path: String,
         kind: SubscriptionKind = .directCollection,
-        cursor: Cursor? = nil
+        cursor: Cursor? = nil,
+        querySpec: SubscribeQuerySpec? = nil
     ) async throws -> SubscribeAck {
         let reqId = nextRequestId()
-        let frame = WireCodec.encodeSubscribeReq(requestId: reqId, path: path, kind: kind, cursor: cursor)
+        let frame = WireCodec.encodeSubscribeReq(
+            requestId: reqId,
+            path: path,
+            kind: kind,
+            cursor: cursor,
+            querySpec: querySpec
+        )
         let payload = try await sendRequest(requestId: reqId, frame: frame, expectedType: .subscribeAck)
         return try WireCodec.decodeSubscribeAck(payload)
     }
@@ -832,25 +846,41 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
         kind: SubscriptionKind = .exactPath,
         cursor: Cursor? = nil
     ) -> AsyncThrowingStream<ZdbChangeEvent, Error> {
-        makeWatchStream(path: path, kind: kind, filters: [], cursor: cursor)
+        makeWatchStream(path: path, kind: kind, filters: [], querySpec: nil, cursor: cursor)
     }
 
     public func watchQuery(
         path: String,
         filters: [QueryFilter] = [],
+        orGroups: [[QueryFilter]] = [],
+        fulltext: FulltextQuery? = nil,
         orderBy: [QueryOrderBy] = [],
         limit: UInt32? = nil,
+        countOnly: Bool = false,
         cursor: Cursor? = nil
     ) -> AsyncThrowingStream<ZdbChangeEvent, Error> {
-        _ = orderBy
-        _ = limit
-        return makeWatchStream(path: path, kind: .directCollection, filters: filters, cursor: cursor)
+        let spec = SubscribeQuerySpec(
+            filters: filters,
+            orGroups: orGroups,
+            orderBy: orderBy,
+            limit: limit,
+            fulltext: fulltext,
+            countOnly: countOnly
+        )
+        return makeWatchStream(
+            path: path,
+            kind: .directCollection,
+            filters: filters,
+            querySpec: spec.isEmpty ? nil : spec,
+            cursor: cursor
+        )
     }
 
     private func makeWatchStream(
         path: String,
         kind: SubscriptionKind,
         filters: [QueryFilter],
+        querySpec: SubscribeQuerySpec?,
         cursor: Cursor?
     ) -> AsyncThrowingStream<ZdbChangeEvent, Error> {
         let localId = UUID()
@@ -860,6 +890,7 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
                 path: path,
                 kind: kind,
                 filters: filters,
+                querySpec: querySpec,
                 cursor: cursor,
                 continuation: continuation
             )
@@ -871,7 +902,7 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
             let subscribeTask = Task { [weak self] in
                 guard let self = self else { return }
                 do {
-                    let ack = try await self.subscribe(path: path, kind: kind, cursor: cursor)
+                    let ack = try await self.subscribe(path: path, kind: kind, cursor: cursor, querySpec: querySpec)
                     let stillRegistered: Bool = self.lock.withLock {
                         guard self.subscriptionsByLocalId[localId] != nil else { return false }
                         sub.serverSubscriptionId = ack.subscriptionId

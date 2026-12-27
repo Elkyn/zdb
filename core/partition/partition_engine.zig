@@ -84,10 +84,18 @@ pub const PartitionStats = struct {
 };
 
 pub const PartitionEngine = struct {
+    pub const schema_catalog_partition_id = index_mod.IndexManager.catalog_partition_id;
+    pub const schema_meta_prefix: []const u8 = "schema:";
+    pub const schema_meta_end: []const u8 = "schema;";
+    pub const rev_ts_meta_prefix: []const u8 = "rev_ts:";
+    pub const rev_ts_meta_end: []const u8 = "rev_ts;";
+
     allocator: Allocator,
     lsm: *LsmEngine,
     boundaries: *const BoundaryRegistry,
     schemas: *const SchemaRegistry,
+    schemas_mut: ?*SchemaRegistry = null,
+    owned_schemas: SchemaRegistry,
     index_mgr: IndexManager,
     rls: *const RlsEngine,
     membership: ?MembershipLookup = null,
@@ -95,7 +103,10 @@ pub const PartitionEngine = struct {
     record_config: RecordConfig,
     clock: Clock,
     sync_wal: bool = true,
+    defer_wal_sync: bool = false,
     fulltext_index: ?*const fulltext_mod.FulltextIndex = null,
+    owned_fulltext: ?*fulltext_mod.FulltextIndex = null,
+    auto_fulltext_enabled: bool = true,
 
     listeners: std.ArrayList(EventListener) = .empty,
 
@@ -123,11 +134,17 @@ pub const PartitionEngine = struct {
         errdefer idx_mgr.deinit();
         try idx_mgr.syncFromSchemaRegistry(schemas);
         try idx_mgr.loadPersistedIndexes(lsm, null);
+
+        var owned_schemas = SchemaRegistry.init(allocator);
+        errdefer owned_schemas.deinit();
+        try loadPersistedSchemasFromLsm(allocator, lsm, &owned_schemas, null);
+
         return .{
             .allocator = allocator,
             .lsm = lsm,
             .boundaries = boundaries,
             .schemas = schemas,
+            .owned_schemas = owned_schemas,
             .index_mgr = idx_mgr,
             .rls = rls,
             .membership = membership,
@@ -138,14 +155,283 @@ pub const PartitionEngine = struct {
     }
 
     pub fn deinit(self: *PartitionEngine) void {
+        if (self.owned_fulltext) |ft| {
+            ft.deinit();
+            self.allocator.destroy(ft);
+            self.owned_fulltext = null;
+        }
         self.listeners.deinit(self.allocator);
+        self.owned_schemas.deinit();
         self.index_mgr.deinit();
+    }
+
+    inline fn applyWriteBatch(self: *PartitionEngine, wb: *const WriteBatch) anyerror!u64 {
+        if (self.defer_wal_sync) {
+            return self.lsm.applyWriteBatchDeferredSync(wb);
+        }
+        return self.lsm.applyWriteBatch(wb, self.sync_wal);
     }
 
     pub const GetResult = GetWithMetadataResult;
 
     pub fn attachFulltextIndex(self: *PartitionEngine, ft: ?*const fulltext_mod.FulltextIndex) void {
         self.fulltext_index = ft;
+    }
+
+    /// Returns the active `FulltextIndex` (explicitly attached override or built-in auto-maintained index).
+    pub fn activeFulltextIndex(self: *const PartitionEngine) ?*const fulltext_mod.FulltextIndex {
+        if (self.fulltext_index) |ft| return ft;
+        if (self.owned_fulltext) |ft| return ft;
+        return null;
+    }
+
+    pub fn hasActiveFulltextDef(self: *const PartitionEngine) bool {
+        for (self.index_mgr.indexes.items) |*idx| {
+            if (idx.kind == .fulltext and idx.state != .dropping) return true;
+        }
+        return false;
+    }
+
+    pub fn hasReadyFulltextDef(self: *const PartitionEngine) bool {
+        for (self.index_mgr.indexes.items) |*idx| {
+            if (idx.kind == .fulltext and idx.state == .ready) return true;
+        }
+        return false;
+    }
+
+    pub fn resetBuiltInFulltext(self: *PartitionEngine) void {
+        if (self.owned_fulltext) |ft| {
+            ft.deinit();
+            self.allocator.destroy(ft);
+            self.owned_fulltext = null;
+        }
+    }
+
+    /// Ensures the built-in `FulltextIndex` is initialized and synchronized with `index_mgr`
+    /// whenever at least one non-`.dropping` `.fulltext` index exists and no external override is attached.
+    pub fn syncBuiltInFulltextIndex(self: *PartitionEngine) anyerror!?*fulltext_mod.FulltextIndex {
+        if (!self.auto_fulltext_enabled or self.fulltext_index != null) return null;
+
+        var active_count: usize = 0;
+        for (self.index_mgr.indexes.items) |*idx| {
+            if (idx.kind == .fulltext and idx.state != .dropping) active_count += 1;
+        }
+        if (active_count == 0) {
+            self.resetBuiltInFulltext();
+            return null;
+        }
+
+        if (self.owned_fulltext) |ft| {
+            var defs_match = (ft.defs.items.len == active_count);
+            if (defs_match) {
+                for (self.index_mgr.indexes.items) |*idx| {
+                    if (idx.kind != .fulltext or idx.state == .dropping) continue;
+                    var found = false;
+                    for (ft.defs.items) |d| {
+                        if (d.id == idx.id) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        defs_match = false;
+                        break;
+                    }
+                }
+            }
+            if (!defs_match) {
+                self.resetBuiltInFulltext();
+            }
+        }
+
+        if (self.owned_fulltext == null) {
+            const ft = try self.allocator.create(fulltext_mod.FulltextIndex);
+            errdefer self.allocator.destroy(ft);
+            ft.* = fulltext_mod.FulltextIndex.init(self.allocator, self);
+            errdefer ft.deinit();
+            try ft.syncFromIndexManager();
+            self.owned_fulltext = ft;
+        } else {
+            self.owned_fulltext.?.pe = self;
+        }
+        return self.owned_fulltext.?;
+    }
+
+    pub fn catchUpBuiltInFulltext(self: *PartitionEngine, partition_id: []const u8) anyerror!void {
+        const ft = (try self.syncBuiltInFulltextIndex()) orelse return;
+        _ = try ft.catchUp(partition_id, 256);
+    }
+
+    pub fn backfillBuiltInFulltextAllPartitions(self: *PartitionEngine) anyerror!usize {
+        const ft = (try self.syncBuiltInFulltextIndex()) orelse return 0;
+
+        var pids: std.StringHashMapUnmanaged(void) = .empty;
+        defer {
+            var kit = pids.keyIterator();
+            while (kit.next()) |k| self.allocator.free(k.*);
+            pids.deinit(self.allocator);
+        }
+
+        const start_key = [_]u8{@backingInt(storage_codec.KeyFamily.record)};
+        const end_key = [_]u8{@backingInt(storage_codec.KeyFamily.record) + 1};
+        {
+            var it = try self.lsm.iterator(&start_key, &end_key, null);
+            defer it.deinit();
+            while (try it.next()) |kv| {
+                if (kv.key.len < 2) continue;
+                var pos: usize = 1;
+                const pid = storage_codec.decodeBytes(kv.key, &pos, self.allocator) catch continue;
+                if (!pids.contains(pid)) {
+                    try pids.put(self.allocator, pid, {});
+                } else {
+                    self.allocator.free(pid);
+                }
+            }
+        }
+
+        var total_processed: usize = 0;
+        var pit = pids.keyIterator();
+        while (pit.next()) |pid| {
+            total_processed += @intCast(try ft.catchUp(pid.*, 256));
+        }
+        return total_processed;
+    }
+
+    /// Attaches an external mutable `SchemaRegistry` and mirrors any persisted schema rules into it.
+    pub fn attachSchemaRegistry(self: *PartitionEngine, reg: *SchemaRegistry) Allocator.Error!void {
+        self.schemas = reg;
+        self.schemas_mut = reg;
+        for (self.owned_schemas.rules.items) |*r| {
+            try reg.putRule(r.asRule());
+        }
+    }
+
+    pub fn stageSchemaRule(
+        allocator: Allocator,
+        wb: *WriteBatch,
+        rule: model.schema.SchemaRule,
+    ) Allocator.Error!void {
+        const meta_name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ schema_meta_prefix, rule.collection_pattern });
+        defer allocator.free(meta_name);
+        const key = try storage_codec.encodeMetaKey(allocator, schema_catalog_partition_id, meta_name);
+        defer allocator.free(key);
+        const val = try model.schema.encodeSchemaRuleAlloc(allocator, rule);
+        defer allocator.free(val);
+        try wb.put(key, val);
+    }
+
+    pub fn stageDeleteSchemaRule(
+        allocator: Allocator,
+        wb: *WriteBatch,
+        collection_pattern: []const u8,
+    ) Allocator.Error!void {
+        const meta_name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ schema_meta_prefix, collection_pattern });
+        defer allocator.free(meta_name);
+        const key = try storage_codec.encodeMetaKey(allocator, schema_catalog_partition_id, meta_name);
+        defer allocator.free(key);
+        try wb.delete(key);
+    }
+
+    pub fn applySchemaRuleInMemory(self: *PartitionEngine, rule: model.schema.SchemaRule) Allocator.Error!void {
+        try self.owned_schemas.putRule(rule);
+        if (self.schemas_mut) |reg| {
+            try reg.putRule(rule);
+        }
+    }
+
+    pub fn removeSchemaRuleInMemory(self: *PartitionEngine, collection_pattern: []const u8) bool {
+        const removed_owned = self.owned_schemas.deleteRule(collection_pattern);
+        if (self.schemas_mut) |reg| {
+            _ = reg.deleteRule(collection_pattern);
+        }
+        return removed_owned;
+    }
+
+    /// Persists a schema rule to `0x05 | "__catalog__" | "schema:<collection_pattern>"`
+    /// and updates the live schema registry atomically.
+    pub fn putSchemaRule(self: *PartitionEngine, rule: model.schema.SchemaRule) anyerror!void {
+        if (rule.collection_pattern.len == 0) return error.InvalidPattern;
+        var wb = WriteBatch.init(self.allocator);
+        defer wb.deinit();
+        try stageSchemaRule(self.allocator, &wb, rule);
+        _ = try self.lsm.applyWriteBatch(&wb, self.sync_wal);
+        try self.applySchemaRuleInMemory(rule);
+    }
+
+    /// Deletes a schema rule from `0x05 | "__catalog__" | "schema:<collection_pattern>"`
+    /// and removes it from the live schema registry.
+    pub fn deleteSchemaRule(self: *PartitionEngine, collection_pattern: []const u8) anyerror!bool {
+        if (collection_pattern.len == 0) return false;
+        var wb = WriteBatch.init(self.allocator);
+        defer wb.deinit();
+        try stageDeleteSchemaRule(self.allocator, &wb, collection_pattern);
+        _ = try self.lsm.applyWriteBatch(&wb, self.sync_wal);
+        return self.removeSchemaRuleInMemory(collection_pattern);
+    }
+
+    /// Reloads all persisted schema rules from `0x05 | "__catalog__" | "schema:*"`.
+    pub fn loadPersistedSchemas(self: *PartitionEngine) anyerror!void {
+        self.owned_schemas.clearRules();
+        try loadPersistedSchemasFromLsm(self.allocator, self.lsm, &self.owned_schemas, null);
+        if (self.schemas_mut) |reg| {
+            reg.clearRules();
+            for (self.owned_schemas.rules.items) |*r| {
+                try reg.putRule(r.asRule());
+            }
+        }
+    }
+
+    pub fn listSchemaRulesAlloc(self: *const PartitionEngine, allocator: Allocator) Allocator.Error![]model.schema.SchemaRule {
+        const out = try allocator.alloc(model.schema.SchemaRule, self.owned_schemas.rules.items.len);
+        for (self.owned_schemas.rules.items, 0..) |*r, i| {
+            out[i] = r.asRule();
+        }
+        return out;
+    }
+
+    pub fn getSchemaRule(self: *const PartitionEngine, collection_pattern: []const u8) ?model.schema.SchemaRule {
+        return self.owned_schemas.findRule(collection_pattern);
+    }
+
+    pub fn encodeRevTsMetaKey(allocator: Allocator, partition_id: []const u8, rev: u64) Allocator.Error![]u8 {
+        var meta_name: [rev_ts_meta_prefix.len + 8]u8 = undefined;
+        @memcpy(meta_name[0..rev_ts_meta_prefix.len], rev_ts_meta_prefix);
+        std.mem.writeInt(u64, meta_name[rev_ts_meta_prefix.len..][0..8], rev, .big);
+        return storage_codec.encodeMetaKey(allocator, partition_id, &meta_name);
+    }
+
+    fn writeRevTsToBatch(
+        allocator: Allocator,
+        batch: *WriteBatch,
+        partition_id: []const u8,
+        rev: u64,
+        ts_ns: i64,
+    ) Allocator.Error!void {
+        const key = try encodeRevTsMetaKey(allocator, partition_id, rev);
+        defer allocator.free(key);
+        var buf: [8]u8 = undefined;
+        std.mem.writeInt(i64, &buf, ts_ns, .big);
+        try batch.put(key, &buf);
+    }
+
+    fn loadPersistedSchemasFromLsm(
+        allocator: Allocator,
+        lsm: *const LsmEngine,
+        target: *SchemaRegistry,
+        snapshot_seq: ?u64,
+    ) anyerror!void {
+        const start_k = try storage_codec.encodeMetaKey(allocator, schema_catalog_partition_id, schema_meta_prefix);
+        defer allocator.free(start_k);
+        const end_k = try storage_codec.encodeMetaKey(allocator, schema_catalog_partition_id, schema_meta_end);
+        defer allocator.free(end_k);
+
+        var it = try lsm.iterator(start_k, end_k, snapshot_seq);
+        defer it.deinit();
+        while (try it.next()) |kv| {
+            const owned = model.schema.decodeOwnedSchemaRule(allocator, kv.value) catch continue;
+            defer owned.deinit(allocator);
+            try target.putRule(owned.asRule());
+        }
     }
 
     pub fn addListener(self: *PartitionEngine, listener: EventListener) Allocator.Error!void {
@@ -604,8 +890,15 @@ pub const PartitionEngine = struct {
         try Receipts.putToBatch(self.allocator, &wb, part_id, client_id, mutation_id, receipt);
         try writeMetaU64ToBatch(self.allocator, &wb, part_id, journal_mod.next_revision_meta_key, new_rev + 1);
         try writeMetaU64ToBatch(self.allocator, &wb, part_id, journal_mod.next_tx_id_meta_key, tx_id + 1);
+        try writeRevTsToBatch(self.allocator, &wb, part_id, new_rev, self.clock.nowNs());
 
-        _ = try self.lsm.applyWriteBatch(&wb, self.sync_wal);
+        _ = try self.applyWriteBatch(&wb);
+        if (self.auto_fulltext_enabled and self.fulltext_index == null and self.hasActiveFulltextDef()) {
+            self.catchUpBuiltInFulltext(part_id) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            };
+        }
         self.recordCommitMetrics(start_ns);
         self.notifyListeners(events.items);
 
@@ -658,7 +951,14 @@ pub const PartitionEngine = struct {
     /// Propagates all errors (`ArrayIndexLimitExceeded`, `TypeMismatch`, `OutOfMemory`, storage
     /// errors) so callers never promote an incomplete index to `.ready`.
     pub fn backfillIndex(self: *PartitionEngine, def: model.IndexDef) anyerror!usize {
-        if (def.kind == .fulltext or def.state == .dropping) return 0;
+        if (def.state == .dropping) return 0;
+        if (def.kind == .fulltext) {
+            if (self.auto_fulltext_enabled and self.fulltext_index == null) {
+                self.resetBuiltInFulltext();
+                return try self.backfillBuiltInFulltextAllPartitions();
+            }
+            return 0;
+        }
 
         const snap = try self.openSnapshot();
         defer self.releaseSnapshot(snap);
@@ -962,6 +1262,12 @@ pub const PartitionEngine = struct {
                     receipt,
                 );
                 self.recordCommitMetrics(start_ns);
+                if (self.auto_fulltext_enabled and self.fulltext_index == null and self.hasActiveFulltextDef()) {
+                    self.catchUpBuiltInFulltext(part_id) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => {},
+                    };
+                }
                 self.notifyListeners(staged_events.items);
                 return .{ .ok = receipt };
             },
@@ -1068,6 +1374,12 @@ pub const PartitionEngine = struct {
             receipt,
         );
         self.recordCommitMetrics(start_ns);
+        if (self.auto_fulltext_enabled and self.fulltext_index == null and self.hasActiveFulltextDef()) {
+            self.catchUpBuiltInFulltext(part_id) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            };
+        }
         self.notifyListeners(staged_events.items);
         return .{ .ok = receipt };
     }
@@ -1353,6 +1665,16 @@ pub const PartitionEngine = struct {
                     error.OutOfMemory => return error.OutOfMemory,
                 } };
             };
+            self.owned_schemas.validateWrite(resolved.boundary_path, new_payload) catch |err| {
+                new_payload.deinit(self.allocator);
+                payload_owned = false;
+                return .{ .err = switch (err) {
+                    error.SchemaValidationFailed => .schema_validation_failed,
+                    error.ArrayIndexLimitExceeded => .array_index_limit_exceeded,
+                    error.TypeMismatch => .type_mismatch,
+                    error.OutOfMemory => return error.OutOfMemory,
+                } };
+            };
             // Also validate bounded arrays on any dynamically registered array_contains indexes in IndexManager
             for (self.index_mgr.indexes.items) |*idx| {
                 if (idx.kind != .array_contains or idx.state == .dropping) continue;
@@ -1514,11 +1836,12 @@ pub const PartitionEngine = struct {
         // 0x04 MutationReceipt
         try Receipts.putToBatch(self.allocator, &wb, partition_id, client_id, mutation_id, receipt);
 
-        // 0x05 next_revision & next_tx_id
+        // 0x05 next_revision, next_tx_id, and node-local revision commit timestamp
         try writeMetaU64ToBatch(self.allocator, &wb, partition_id, journal_mod.next_revision_meta_key, new_rev + 1);
         try writeMetaU64ToBatch(self.allocator, &wb, partition_id, journal_mod.next_tx_id_meta_key, tx_id + 1);
+        try writeRevTsToBatch(self.allocator, &wb, partition_id, new_rev, self.clock.nowNs());
 
-        _ = try self.lsm.applyWriteBatch(&wb, self.sync_wal);
+        _ = try self.applyWriteBatch(&wb);
     }
 
     fn readTombstoneWatermark(

@@ -306,4 +306,105 @@ class ZdbWireCodecTest {
         assertEquals(ZdbStatus.INDEX_REQUIRED, ex.status)
         assertEquals("idx_likes", ex.suggestedIndex?.name)
     }
+
+    @Test
+    fun wave4WireParityOrFulltextSubscribeSpecViewOpsAndUnsignedLastOrdinal() {
+        // 1. QueryRequest with orGroups (0x40) + fulltext (0x80)
+        val extQuery = QueryRequest(
+            path = "/orgs/acme/posts",
+            filters = listOf(QueryFilter("tenant", FilterOp.EQ, ZdbValue.Str("acme"))),
+            orGroups = listOf(
+                listOf(QueryFilter("status", FilterOp.EQ, ZdbValue.Str("open"))),
+                listOf(QueryFilter("score", FilterOp.GE, ZdbValue.Int64(50L)))
+            ),
+            fulltext = FulltextQuery("body", "zig realtime"),
+            orderBy = listOf(QueryOrderBy("score", SortDirection.DESC)),
+            limit = 10
+        )
+        val extFrame = ZdbWireCodec.decodeFrame(ZdbWireCodec.encodeQueryReq(101L, extQuery))
+        assertEquals(MsgType.QUERY_REQ, extFrame.header.msgType)
+        val flagsOffset = 4 + "/orgs/acme/posts".toByteArray(StandardCharsets.UTF_8).size
+        assertEquals(0xC0, extFrame.payload[flagsOffset].toInt() and 0xC0)
+        assertEquals(extQuery, ZdbWireCodec.decodeQueryReq(extFrame.payload))
+
+        // 2. SubscribeReq with trailing SubscribeQuerySpec including orGroups, fulltext, and countOnly = true
+        val spec = SubscribeQuerySpec(
+            filters = listOf(QueryFilter("status", FilterOp.EQ, ZdbValue.Str("todo"))),
+            orGroups = listOf(listOf(QueryFilter("priority", FilterOp.EQ, ZdbValue.Int64(1L)))),
+            orderBy = listOf(QueryOrderBy("rank", SortDirection.ASC)),
+            limit = 25,
+            fulltext = FulltextQuery("title", "kanban"),
+            countOnly = true
+        )
+        val subFrame = ZdbWireCodec.decodeFrame(
+            ZdbWireCodec.encodeSubscribeReq(102L, "/orgs/acme/cards", SubscriptionKind.DIRECT_COLLECTION, null, spec)
+        )
+        val decSub = ZdbWireCodec.decodeSubscribeReq(subFrame.payload)
+        assertEquals("/orgs/acme/cards", decSub.path)
+        assertEquals(SubscriptionKind.DIRECT_COLLECTION, decSub.kind)
+        assertEquals(spec, decSub.querySpec)
+        assertTrue(decSub.querySpec?.countOnly == true)
+
+        // 3. ChangeOp.VIEW_EXIT (3) and ChangeOp.VIEW_INVALIDATE (4)
+        val exitEv = ChangeEvent(
+            partitionId = "acme",
+            revision = 20L,
+            ordinal = 0,
+            txId = 20L,
+            mutationId = "m-exit",
+            recordPath = "/orgs/acme/cards/c1",
+            op = ChangeOp.VIEW_EXIT,
+            changedFields = listOf("status"),
+            beforeIndexedFields = ZdbValue.Absent,
+            afterOrDelta = ZdbValue.Absent
+        )
+        val invEv = ChangeEvent(
+            partitionId = "acme",
+            revision = 21L,
+            ordinal = 0,
+            txId = 21L,
+            mutationId = "m-inv",
+            recordPath = "/orgs/acme/cards",
+            op = ChangeOp.VIEW_INVALIDATE,
+            changedFields = emptyList(),
+            beforeIndexedFields = ZdbValue.Absent,
+            afterOrDelta = ZdbValue.Absent
+        )
+        val deltaFrame = ZdbWireCodec.decodeFrame(
+            ZdbWireCodec.encodeSubscribeDelta(0L, SubscribeDelta(9L, 1L, 1L, listOf(exitEv, invEv)))
+        )
+        val decDelta = ZdbWireCodec.decodeSubscribeDelta(deltaFrame.payload)
+        assertEquals(2, decDelta.deltas.size)
+        assertEquals(ChangeOp.VIEW_EXIT, decDelta.deltas[0].op)
+        assertEquals(ChangeOp.VIEW_INVALIDATE, decDelta.deltas[1].op)
+
+        // 4. Kotlin unsigned 0xFFFFFFFF lastOrdinal sentinel MUST decode as null (NOT -1!)
+        val w = ByteWriter(64)
+        w.writeU64(1L) // databaseEpoch
+        w.writeU64(20L) // currentRevision
+        w.writeU64(0L) // gcFloorRevision
+        w.writeU64(1L) // securityVersion
+        w.writeU32(0) // eventCount
+        w.writeU8(1) // hasMore = true
+        w.writeU32(-1) // 0xFFFFFFFF LE sentinel
+        val decSentinel = ZdbWireCodec.decodeSyncPullResp(w.toByteArray())
+        assertTrue(decSentinel.hasMore)
+        assertNull(decSentinel.lastOrdinal)
+
+        // 5. OfflineStore VIEW_EXIT never tombstones shared cache
+        val store = OfflineStore()
+        store.putRecord(
+            RecordEnvelope(
+                partitionId = "acme",
+                path = "/orgs/acme/cards/c1",
+                revision = 1L,
+                generation = 1L,
+                deleted = false,
+                payload = ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Stay Alive"), "status" to ZdbValue.Str("todo")))
+            )
+        )
+        store.applyChangeEvents(listOf(exitEv, invEv))
+        val cached = store.cachedEnvelopeIncludingTombstone("/orgs/acme/cards/c1")
+        assertEquals(false, cached?.deleted)
+    }
 }

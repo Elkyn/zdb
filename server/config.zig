@@ -82,6 +82,8 @@ pub const ServerConfig = struct {
     raft_listen: []u8,
     archive_endpoint: []u8,
     archive_bucket: []u8,
+    archive_signing_key: []u8,
+    restore_root: []u8,
     jwks_url: []u8,
     jwt_issuer: []u8,
     jwt_audience: []u8,
@@ -98,10 +100,12 @@ pub const ServerConfig = struct {
     message_buckets: u32 = 8,
     raft_groups: u32 = 1,
     raft_enabled: bool = false,
+    raft_enabled_explicit: bool = false,
     backup_interval_sec: u64 = 0,
     gc_interval_sec: u64 = 0,
     gc_retention_sec: u64 = 86400,
     allow_anonymous_dev: bool = false,
+    unsafe_dev_bind: bool = false,
     dev_mode: bool = false,
     unindexed_scan_threshold: u32 = 0,
     log_format: LogFormat = .json,
@@ -140,6 +144,10 @@ pub const ServerConfig = struct {
         errdefer allocator.free(archive_endpoint);
         const archive_bucket = try allocator.dupe(u8, "");
         errdefer allocator.free(archive_bucket);
+        const archive_signing_key = try allocator.dupe(u8, "");
+        errdefer allocator.free(archive_signing_key);
+        const restore_root = try allocator.dupe(u8, "");
+        errdefer allocator.free(restore_root);
         const jwks_url = try allocator.dupe(u8, "");
         errdefer allocator.free(jwks_url);
         const jwt_issuer = try allocator.dupe(u8, "");
@@ -171,6 +179,8 @@ pub const ServerConfig = struct {
             .raft_listen = raft_listen,
             .archive_endpoint = archive_endpoint,
             .archive_bucket = archive_bucket,
+            .archive_signing_key = archive_signing_key,
+            .restore_root = restore_root,
             .jwks_url = jwks_url,
             .jwt_issuer = jwt_issuer,
             .jwt_audience = jwt_audience,
@@ -194,6 +204,8 @@ pub const ServerConfig = struct {
         self.allocator.free(self.raft_listen);
         self.allocator.free(self.archive_endpoint);
         self.allocator.free(self.archive_bucket);
+        self.allocator.free(self.archive_signing_key);
+        self.allocator.free(self.restore_root);
         self.allocator.free(self.jwks_url);
         self.allocator.free(self.jwt_issuer);
         self.allocator.free(self.jwt_audience);
@@ -209,6 +221,12 @@ pub const ServerConfig = struct {
         freeStringList(self.allocator, self.core_endpoints);
     }
 
+    pub fn validate(self: *const ServerConfig) error{UnsafeDevBind}!void {
+        if (self.allow_anonymous_dev and !self.unsafe_dev_bind and !isLoopbackListenAddr(self.listen)) {
+            return error.UnsafeDevBind;
+        }
+    }
+
     pub const ParseError = Allocator.Error || error{
         InvalidMode,
         InvalidFlag,
@@ -222,6 +240,8 @@ pub const ServerConfig = struct {
         explicit_allow_anon: bool = false,
         explicit_unindexed_threshold: bool = false,
         explicit_log_format: bool = false,
+        explicit_listen: bool = false,
+        port_from_env: ?u16 = null,
         node_id_explicit: bool = false,
         node_id_from_pod_name: bool = false,
     };
@@ -298,6 +318,16 @@ pub const ServerConfig = struct {
             }
         }
 
+        // Apply PORT= env var after --dev / allow_anonymous_dev resolution so dev mode binds loopback.
+        if (state.port_from_env) |port| {
+            if (!state.explicit_listen) {
+                const bind_host: []const u8 = if (cfg.dev_mode or cfg.allow_anonymous_dev) "127.0.0.1" else "0.0.0.0";
+                const new_listen = try std.fmt.allocPrint(cfg.allocator, "{s}:{d}", .{ bind_host, port });
+                cfg.allocator.free(cfg.listen);
+                cfg.listen = new_listen;
+            }
+        }
+
         // Normalize K8s StatefulSet pod names (e.g., `zdb-core-0` -> peer ID `"1"` or 1-based ordinal)
         try resolveStatefulSetNodeId(&cfg, state);
 
@@ -339,9 +369,7 @@ pub const ServerConfig = struct {
                 recordDiag(diag, .env, "PORT", port_str, "expected TCP port integer 0..65535");
                 return error.InvalidPort;
             };
-            const new_listen = try std.fmt.allocPrint(cfg.allocator, "0.0.0.0:{d}", .{port});
-            cfg.allocator.free(cfg.listen);
-            cfg.listen = new_listen;
+            state.port_from_env = port;
         }
         if (env.get("ZDB_CORE_RPC_ADDR")) |v| {
             try replaceString(cfg.allocator, &cfg.core_rpc_listen, v);
@@ -373,6 +401,7 @@ pub const ServerConfig = struct {
         }
         if (env.get("ZDB_RAFT_ENABLED")) |v| {
             cfg.raft_enabled = parseBoolLoose(v);
+            cfg.raft_enabled_explicit = true;
         }
         if (env.get("ZDB_CORE_ENDPOINTS")) |v| {
             try replaceList(cfg.allocator, &cfg.core_endpoints, v);
@@ -382,6 +411,12 @@ pub const ServerConfig = struct {
         }
         if (env.get("ZDB_ARCHIVE_BUCKET")) |v| {
             try replaceString(cfg.allocator, &cfg.archive_bucket, v);
+        }
+        if (env.get("ZDB_ARCHIVE_SIGNING_KEY")) |v| {
+            try replaceString(cfg.allocator, &cfg.archive_signing_key, v);
+        }
+        if (env.get("ZDB_RESTORE_ROOT")) |v| {
+            try replaceString(cfg.allocator, &cfg.restore_root, v);
         }
         if (env.get("ZDB_JWKS_URL")) |v| {
             try replaceString(cfg.allocator, &cfg.jwks_url, v);
@@ -451,6 +486,9 @@ pub const ServerConfig = struct {
             cfg.allow_anonymous_dev = parseBoolLoose(v);
             state.explicit_allow_anon = true;
         }
+        if (env.get("ZDB_UNSAFE_DEV_BIND")) |v| {
+            cfg.unsafe_dev_bind = parseBoolLoose(v);
+        }
         if (env.get("ZDB_UNINDEXED_SCAN_THRESHOLD")) |v| {
             cfg.unindexed_scan_threshold = std.fmt.parseInt(u32, v, 10) catch {
                 recordDiag(diag, .env, "ZDB_UNINDEXED_SCAN_THRESHOLD", v, "expected unsigned 32-bit integer");
@@ -515,12 +553,17 @@ pub const ServerConfig = struct {
                 state.explicit_allow_anon = true;
                 continue;
             }
+            if (std.mem.eql(u8, key, "unsafe-dev-bind")) {
+                cfg.unsafe_dev_bind = if (val_opt) |v| parseBoolLoose(v) else true;
+                continue;
+            }
             if (std.mem.eql(u8, key, "dev")) {
                 cfg.dev_mode = if (val_opt) |v| parseBoolLoose(v) else true;
                 continue;
             }
             if (std.mem.eql(u8, key, "raft-enabled")) {
                 cfg.raft_enabled = if (val_opt) |v| parseBoolLoose(v) else true;
+                cfg.raft_enabled_explicit = true;
                 continue;
             }
 
@@ -547,6 +590,7 @@ pub const ServerConfig = struct {
                 try replaceString(cfg.allocator, &cfg.data_dir, val);
             } else if (std.mem.eql(u8, key, "listen")) {
                 try replaceString(cfg.allocator, &cfg.listen, val);
+                state.explicit_listen = true;
             } else if (std.mem.eql(u8, key, "core-rpc-listen")) {
                 try replaceString(cfg.allocator, &cfg.core_rpc_listen, val);
             } else if (std.mem.eql(u8, key, "raft-listen")) {
@@ -555,6 +599,10 @@ pub const ServerConfig = struct {
                 try replaceString(cfg.allocator, &cfg.archive_endpoint, val);
             } else if (std.mem.eql(u8, key, "archive-bucket")) {
                 try replaceString(cfg.allocator, &cfg.archive_bucket, val);
+            } else if (std.mem.eql(u8, key, "archive-signing-key")) {
+                try replaceString(cfg.allocator, &cfg.archive_signing_key, val);
+            } else if (std.mem.eql(u8, key, "restore-root")) {
+                try replaceString(cfg.allocator, &cfg.restore_root, val);
             } else if (std.mem.eql(u8, key, "jwks-url")) {
                 try replaceString(cfg.allocator, &cfg.jwks_url, val);
             } else if (std.mem.eql(u8, key, "jwt-issuer")) {
@@ -694,6 +742,8 @@ fn isKnownValueFlag(key: []const u8) bool {
         "raft-listen",
         "archive-endpoint",
         "archive-bucket",
+        "archive-signing-key",
+        "restore-root",
         "jwks-url",
         "jwt-issuer",
         "jwt-audience",
@@ -723,6 +773,42 @@ fn isKnownValueFlag(key: []const u8) bool {
     for (known) |k| {
         if (std.mem.eql(u8, key, k)) return true;
     }
+    return false;
+}
+
+/// Returns true if `addr` (e.g. `127.0.0.1:7654`, `localhost:7654`, `[::1]:7654`, `::1:7654`)
+/// targets a loopback interface.
+pub fn isLoopbackListenAddr(addr: []const u8) bool {
+    const trimmed = std.mem.trim(u8, addr, " \t\r\n");
+    if (trimmed.len == 0) return false;
+
+    const host: []const u8 = if (std.mem.startsWith(u8, trimmed, "[")) blk: {
+        const end = std.mem.findScalar(u8, trimmed, ']') orelse return false;
+        break :blk trimmed[1..end];
+    } else if (std.mem.startsWith(u8, trimmed, "::1") and (trimmed.len == 3 or trimmed[3] == ':')) blk: {
+        break :blk "::1";
+    } else if (std.mem.findScalarLast(u8, trimmed, ':')) |colon| blk: {
+        // Reject unbracketed non-loopback IPv6 addresses containing multiple colons
+        if (std.mem.findScalar(u8, trimmed[0..colon], ':') != null) {
+            break :blk trimmed;
+        }
+        break :blk trimmed[0..colon];
+    } else trimmed;
+
+    return isLoopbackHost(host);
+}
+
+pub fn isLoopbackHost(raw_host: []const u8) bool {
+    var host = std.mem.trim(u8, raw_host, " \t\r\n");
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
+        host = host[1 .. host.len - 1];
+    }
+    if (host.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(host, "localhost")) return true;
+    if (std.mem.eql(u8, host, "::1") or std.mem.eql(u8, host, "127.0.0.1")) return true;
+    if (std.Io.net.Ip4Address.parse(host, 0)) |ip4| {
+        return ip4.bytes[0] == 127;
+    } else |_| {}
     return false;
 }
 

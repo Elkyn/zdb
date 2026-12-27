@@ -13,10 +13,13 @@ const NodeId = network_io.NodeId;
 const NetMessage = network_io.NetMessage;
 
 /// Real OS POSIX StorageIO implementation backed by Zig 0.17.1 `std.Io.Dir` and `std.Io.File`.
+/// Internally synchronized with `std.Io.RwLock` so a single `PosixStorageIO` can be safely shared
+/// concurrently across `LsmEngine` background compaction, `WalArchiver`, `BackupManager`, and Raft.
 pub const PosixStorageIO = struct {
     allocator: Allocator,
     io: std.Io,
     base_dir: std.Io.Dir,
+    rwlock: std.Io.RwLock = .init,
     next_handle: FileHandle = 1,
     files: std.AutoHashMapUnmanaged(FileHandle, std.Io.File) = .empty,
 
@@ -29,6 +32,8 @@ pub const PosixStorageIO = struct {
     }
 
     pub fn deinit(self: *PosixStorageIO) void {
+        self.rwlock.lockUncancelable(self.io);
+        defer self.rwlock.unlock(self.io);
         var it = self.files.valueIterator();
         while (it.next()) |f| {
             f.close(self.io);
@@ -69,6 +74,9 @@ pub const PosixStorageIO = struct {
 
     fn openImpl(ptr: *anyopaque, path: []const u8, flags: OpenFlags) StorageError!FileHandle {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lockUncancelable(self.io);
+        defer self.rwlock.unlock(self.io);
+
         const file = if (flags.create)
             self.base_dir.createFile(self.io, path, .{
                 .read = flags.read,
@@ -106,6 +114,8 @@ pub const PosixStorageIO = struct {
 
     fn closeImpl(ptr: *anyopaque, handle: FileHandle) void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lockUncancelable(self.io);
+        defer self.rwlock.unlock(self.io);
         if (self.files.fetchRemove(handle)) |kv| {
             kv.value.close(self.io);
         }
@@ -113,12 +123,16 @@ pub const PosixStorageIO = struct {
 
     fn preadImpl(ptr: *anyopaque, handle: FileHandle, buf: []u8, offset: u64) StorageError!usize {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lockSharedUncancelable(self.io);
+        defer self.rwlock.unlockShared(self.io);
         const file = self.files.get(handle) orelse return error.InvalidHandle;
         return file.readPositional(self.io, &.{buf}, offset) catch |err| mapError(err);
     }
 
     fn pwriteImpl(ptr: *anyopaque, handle: FileHandle, data: []const u8, offset: u64) StorageError!usize {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lockSharedUncancelable(self.io);
+        defer self.rwlock.unlockShared(self.io);
         const file = self.files.get(handle) orelse return error.InvalidHandle;
         return file.writePositional(self.io, &.{data}, offset) catch |err| mapError(err);
     }
@@ -146,24 +160,29 @@ pub const PosixStorageIO = struct {
 
     fn fsyncImpl(ptr: *anyopaque, handle: FileHandle) StorageError!void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lockSharedUncancelable(self.io);
+        defer self.rwlock.unlockShared(self.io);
         const file = self.files.get(handle) orelse return error.InvalidHandle;
         try fsyncFd(file.handle);
     }
 
     fn truncateImpl(ptr: *anyopaque, handle: FileHandle, new_len: u64) StorageError!void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lockSharedUncancelable(self.io);
+        defer self.rwlock.unlockShared(self.io);
         const file = self.files.get(handle) orelse return error.InvalidHandle;
         file.setLength(self.io, new_len) catch |err| return mapError(err);
     }
 
     fn fileSizeImpl(ptr: *anyopaque, handle: FileHandle) StorageError!u64 {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lockSharedUncancelable(self.io);
+        defer self.rwlock.unlockShared(self.io);
         const file = self.files.get(handle) orelse return error.InvalidHandle;
         return file.length(self.io) catch |err| return mapError(err);
     }
 
-    fn syncDirImpl(ptr: *anyopaque, path: []const u8) StorageError!void {
-        const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
+    fn syncDirUnlocked(self: *PosixStorageIO, path: []const u8) StorageError!void {
         if (path.len == 0 or std.mem.eql(u8, path, ".")) {
             return fsyncFd(self.base_dir.handle);
         }
@@ -172,25 +191,39 @@ pub const PosixStorageIO = struct {
         return fsyncFd(dir.handle);
     }
 
-    fn syncParentDir(self: *PosixStorageIO, rel_path: []const u8) StorageError!void {
+    fn syncDirImpl(ptr: *anyopaque, path: []const u8) StorageError!void {
+        const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lockUncancelable(self.io);
+        defer self.rwlock.unlock(self.io);
+        return self.syncDirUnlocked(path);
+    }
+
+    fn syncParentDirUnlocked(self: *PosixStorageIO, rel_path: []const u8) StorageError!void {
         const parent = std.fs.path.dirname(rel_path) orelse ".";
-        return syncDirImpl(self, parent);
+        return self.syncDirUnlocked(parent);
     }
 
     fn renameImpl(ptr: *anyopaque, old_path: []const u8, new_path: []const u8) StorageError!void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lockUncancelable(self.io);
+        defer self.rwlock.unlock(self.io);
         self.base_dir.rename(old_path, self.base_dir, new_path, self.io) catch |err| return mapError(err);
         // fsync parent directory so atomic renames (e.g. MANIFEST.tmp -> MANIFEST) survive power loss
-        try self.syncParentDir(new_path);
+        try self.syncParentDirUnlocked(new_path);
     }
 
     fn removeImpl(ptr: *anyopaque, path: []const u8) StorageError!void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lockUncancelable(self.io);
+        defer self.rwlock.unlock(self.io);
         self.base_dir.deleteFile(self.io, path) catch |err| return mapError(err);
     }
 
     fn listDirImpl(ptr: *anyopaque, path: []const u8, allocator: Allocator) StorageError![][]u8 {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lockUncancelable(self.io);
+        defer self.rwlock.unlock(self.io);
+
         var dir = if (path.len == 0 or std.mem.eql(u8, path, "."))
             self.base_dir
         else
@@ -213,6 +246,8 @@ pub const PosixStorageIO = struct {
 
     fn mkdirAllImpl(ptr: *anyopaque, path: []const u8) StorageError!void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lockUncancelable(self.io);
+        defer self.rwlock.unlock(self.io);
         if (path.len == 0 or std.mem.eql(u8, path, ".")) return;
         self.base_dir.createDirPath(self.io, path) catch |err| return mapError(err);
     }
@@ -267,4 +302,133 @@ test "PosixStorageIO basic file lifecycle" {
     defer StorageIO.freeListDir(testing.allocator, entries);
     try testing.expectEqual(@as(usize, 1), entries.len);
     try testing.expectEqualStrings("test2.wal", entries[0]);
+}
+
+test "C5: PosixStorageIO concurrent multi-threaded open/pwrite/pread/close/listDir stress" {
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return;
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var posix = PosixStorageIO.init(testing.allocator, testing.io, tmp.dir);
+    defer posix.deinit();
+    const sio = posix.storageIO();
+
+    try sio.mkdirAll("stress");
+
+    // Pre-create a shared readable file that threads concurrently pread/fileSize while others open/write/close/listDir.
+    const shared_h = try sio.open("stress/shared.bin", .{ .read = true, .write = true, .create = true, .truncate = true });
+    const shared_payload = "ZDB-POSIX-IO-CONCURRENT-STRESS-PAYLOAD-0123456789";
+    try sio.pwriteAll(shared_h, shared_payload, 0);
+    try sio.fsync(shared_h);
+
+    const num_threads = 8;
+    const iters_per_thread = 40;
+    var failed = std.atomic.Value(bool).init(false);
+
+    const Worker = struct {
+        sio: StorageIO,
+        shared_h: FileHandle,
+        tid: usize,
+        failed: *std.atomic.Value(bool),
+
+        fn run(ctx: @This()) void {
+            var pbuf: [64]u8 = undefined;
+            var pbuf2: [64]u8 = undefined;
+            var rbuf: [64]u8 = undefined;
+            var wbuf: [64]u8 = undefined;
+
+            for (0..iters_per_thread) |i| {
+                // 1. Concurrent shared-lock pread & fileSize on shared handle
+                const sz = ctx.sio.fileSize(ctx.shared_h) catch {
+                    ctx.failed.store(true, .monotonic);
+                    return;
+                };
+                if (sz != shared_payload.len) {
+                    ctx.failed.store(true, .monotonic);
+                    return;
+                }
+                const n_shared = ctx.sio.preadAll(ctx.shared_h, rbuf[0..shared_payload.len], 0) catch {
+                    ctx.failed.store(true, .monotonic);
+                    return;
+                };
+                if (n_shared != shared_payload.len or !std.mem.eql(u8, rbuf[0..n_shared], shared_payload)) {
+                    ctx.failed.store(true, .monotonic);
+                    return;
+                }
+
+                // 2. Concurrent exclusive-lock open / pwrite / pread / truncate / close / rename / remove
+                const path1 = std.fmt.bufPrint(&pbuf, "stress/t{d}_i{d}.tmp", .{ ctx.tid, i }) catch {
+                    ctx.failed.store(true, .monotonic);
+                    return;
+                };
+                const path2 = std.fmt.bufPrint(&pbuf2, "stress/t{d}_i{d}.dat", .{ ctx.tid, i }) catch {
+                    ctx.failed.store(true, .monotonic);
+                    return;
+                };
+                const data = std.fmt.bufPrint(&wbuf, "thread-{d:0>2}-iter-{d:0>3}", .{ ctx.tid, i }) catch {
+                    ctx.failed.store(true, .monotonic);
+                    return;
+                };
+
+                const h = ctx.sio.open(path1, .{ .read = true, .write = true, .create = true, .truncate = true }) catch {
+                    ctx.failed.store(true, .monotonic);
+                    return;
+                };
+                ctx.sio.pwriteAll(h, data, 0) catch {
+                    ctx.sio.close(h);
+                    ctx.failed.store(true, .monotonic);
+                    return;
+                };
+                const n = ctx.sio.preadAll(h, rbuf[0..data.len], 0) catch {
+                    ctx.sio.close(h);
+                    ctx.failed.store(true, .monotonic);
+                    return;
+                };
+                ctx.sio.close(h);
+                if (n != data.len or !std.mem.eql(u8, rbuf[0..n], data)) {
+                    ctx.failed.store(true, .monotonic);
+                    return;
+                }
+
+                ctx.sio.rename(path1, path2) catch {
+                    ctx.failed.store(true, .monotonic);
+                    return;
+                };
+
+                // 3. Concurrent listDir
+                if (i % 4 == 0) {
+                    const names = ctx.sio.listDir("stress", testing.allocator) catch {
+                        ctx.failed.store(true, .monotonic);
+                        return;
+                    };
+                    StorageIO.freeListDir(testing.allocator, names);
+                }
+
+                ctx.sio.remove(path2) catch {
+                    ctx.failed.store(true, .monotonic);
+                    return;
+                };
+            }
+        }
+    };
+
+    var threads: [num_threads]std.Thread = undefined;
+    for (0..num_threads) |t| {
+        threads[t] = try std.Thread.spawn(.{}, Worker.run, .{Worker{
+            .sio = sio,
+            .shared_h = shared_h,
+            .tid = t,
+            .failed = &failed,
+        }});
+    }
+    for (threads) |th| th.join();
+
+    sio.close(shared_h);
+    try testing.expect(!failed.load(.monotonic));
+
+    const remaining = try sio.listDir("stress", testing.allocator);
+    defer StorageIO.freeListDir(testing.allocator, remaining);
+    try testing.expectEqual(@as(usize, 1), remaining.len);
+    try testing.expectEqualStrings("shared.bin", remaining[0]);
 }

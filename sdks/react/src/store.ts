@@ -587,8 +587,16 @@ export class ZdbReactiveStore {
       return;
     }
     if (ev.type === "delta" && ev.deltas) {
+      if (ev.deltas.some((d) => d.op === ChangeOp.VIEW_INVALIDATE)) {
+        // Trigger targeted re-query for THIS subscription ONLY (never database-wide reset!)
+        void this.refreshQuery(entry, expectedGen);
+        return;
+      }
       for (const d of ev.deltas) {
-        if (d.op === ChangeOp.DELETE) {
+        if (d.op === ChangeOp.VIEW_EXIT) {
+          // Remove from THIS filtered query view only (do NOT touch other queries/docs or mark deleted)
+          entry.serverRecords.delete(d.recordPath);
+        } else if (d.op === ChangeOp.DELETE) {
           const prev = entry.serverRecords.get(d.recordPath);
           if (prev) entry.lastKnownGeneration.set(d.recordPath, prev.generation);
           entry.serverRecords.delete(d.recordPath);
@@ -687,11 +695,18 @@ export class ZdbReactiveStore {
       return;
     }
     if (ev.type === "delta" && ev.deltas) {
+      if (ev.deltas.some((d) => d.op === ChangeOp.VIEW_INVALIDATE)) {
+        // Trigger targeted re-query for THIS document subscription ONLY
+        void this.refreshDoc(entry, expectedGen);
+        return;
+      }
       let changed = false;
       for (const d of ev.deltas) {
         if (d.recordPath !== entry.path) continue;
         changed = true;
-        if (d.op === ChangeOp.DELETE) {
+        if (d.op === ChangeOp.VIEW_EXIT) {
+          entry.serverRecord = null;
+        } else if (d.op === ChangeOp.DELETE) {
           if (entry.serverRecord) {
             entry.lastKnownGeneration = entry.serverRecord.generation;
           }

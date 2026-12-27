@@ -18,7 +18,10 @@ pub const tomb_gen_prefix: []const u8 = "tomb_gen:";
 
 pub const GcConfig = struct {
     /// Minimum number of recent revisions to retain before advancing `gc_floor_revision`.
-    retain_revisions: u64 = 100,
+    retain_revisions: u64 = 10_000,
+    /// Optional time-based minimum retention window in nanoseconds (`0` = disabled).
+    /// When `> 0`, no revision committed younger than `now_ns - retention_ns` is pruned.
+    retention_ns: u64 = 0,
     /// Maximum total keys deleted/inspected across `0x03`, `0x04`, and `0x01` per sweep step.
     max_keys_per_sweep: usize = 256,
     /// Default TTL for leased MVCC snapshots before `sweepExpiredSnapshots` reclaims them.
@@ -203,21 +206,64 @@ pub const GcManager = struct {
         return std.mem.readInt(u64, raw[0..8], .big);
     }
 
-    /// Computes the safe target `gc_floor_revision` respecting `retain_revisions` and active MVCC snapshots.
+    /// Computes the highest revision strictly older than `now_ns - config.retention_ns` using
+    /// persisted `rev_ts:` commit timestamps in `0x05`. Returns `currentRevision` when `retention_ns == 0`.
+    pub fn computeTimeBasedFloor(
+        self: *const GcManager,
+        partition_id: []const u8,
+    ) anyerror!u64 {
+        const cur_rev = try self.pe.currentRevision(partition_id, null);
+        if (self.config.retention_ns == 0 or cur_rev == 0) return cur_rev;
+
+        const now_ns = self.pe.clock.nowNs();
+        const ret_i64: i64 = @intCast(@min(self.config.retention_ns, @as(u64, std.math.maxInt(i64))));
+        const cutoff_ns: i64 = now_ns -| ret_i64;
+
+        const start_key = try encodeMetaPrefixBound(self.allocator, partition_id, PartitionEngine.rev_ts_meta_prefix);
+        defer self.allocator.free(start_key);
+        const end_key = try encodeMetaPrefixBound(self.allocator, partition_id, PartitionEngine.rev_ts_meta_end);
+        defer self.allocator.free(end_key);
+
+        var it = try self.pe.lsm.iterator(start_key, end_key, null);
+        defer it.deinit();
+
+        var max_eligible: u64 = 0;
+        while (try it.next()) |kv| {
+            if (kv.value.len < 8) continue;
+            const rev = decodeRevTsKeyRevision(self.allocator, kv.key) catch continue;
+            const ts_ns = std.mem.readInt(i64, kv.value[0..8], .big);
+            if (ts_ns < cutoff_ns) {
+                if (rev > max_eligible) max_eligible = rev;
+            } else {
+                // Encountered a revision younger than `retention_ns`: never prune this or newer revisions!
+                break;
+            }
+        }
+        return @min(max_eligible, cur_rev);
+    }
+
+    /// Computes the safe target `gc_floor_revision` respecting `retain_revisions`,
+    /// optional `retention_ns`, and active MVCC snapshots.
     pub fn computeSafeTargetFloor(
         self: *const GcManager,
         partition_id: []const u8,
         explicit_target_floor: ?u64,
     ) anyerror!u64 {
         const cur_rev = try self.pe.currentRevision(partition_id, null);
-        const retention_floor = if (explicit_target_floor) |tf|
+        var safe_floor = if (explicit_target_floor) |tf|
             @min(tf, cur_rev)
         else if (cur_rev > self.config.retain_revisions)
             cur_rev - self.config.retain_revisions
         else
             0;
 
-        var safe_floor = retention_floor;
+        if (explicit_target_floor == null and self.config.retention_ns > 0) {
+            const time_floor = try self.computeTimeBasedFloor(partition_id);
+            if (time_floor < safe_floor) {
+                safe_floor = time_floor;
+            }
+        }
+
         for (self.pe.lsm.mvcc.snapshots.items) |snap| {
             const snap_rev = try self.pe.currentRevision(partition_id, snap.seq);
             if (snap_rev < safe_floor) {
@@ -225,6 +271,25 @@ pub const GcManager = struct {
             }
         }
         return safe_floor;
+    }
+
+    /// Runs a single bounded physical reclamation sweep strictly bounded by the already-replicated
+    /// `gc_floor_revision` in `0x05` (used by Raft replicas after `RaftCommand.advance_gc_floor`).
+    /// Never advances `gc_floor_revision` locally.
+    pub fn sweepUpToReplicatedFloor(
+        self: *GcManager,
+        partition_id: []const u8,
+    ) anyerror!GcSweepStats {
+        const snapshots_expired = self.sweepExpiredSnapshots();
+        const replicated_floor = try self.pe.gcFloorRevision(partition_id, null);
+        var safe_sweep_floor = replicated_floor;
+        for (self.pe.lsm.mvcc.snapshots.items) |snap| {
+            const snap_rev = try self.pe.currentRevision(partition_id, snap.seq);
+            if (snap_rev < safe_sweep_floor) {
+                safe_sweep_floor = snap_rev;
+            }
+        }
+        return self.sweepPhysicalStep(partition_id, replicated_floor, safe_sweep_floor, false, snapshots_expired);
     }
 
     /// Runs a single bounded retention sweep step for `partition_id`.
@@ -237,14 +302,23 @@ pub const GcManager = struct {
         explicit_target_floor: ?u64,
     ) anyerror!GcSweepStats {
         const snapshots_expired = self.sweepExpiredSnapshots();
-
         const prev_floor = try self.pe.gcFloorRevision(partition_id, null);
         const target_floor = @max(prev_floor, try self.computeSafeTargetFloor(partition_id, explicit_target_floor));
+        return self.sweepPhysicalStep(partition_id, prev_floor, target_floor, true, snapshots_expired);
+    }
 
+    fn sweepPhysicalStep(
+        self: *GcManager,
+        partition_id: []const u8,
+        prev_floor: u64,
+        target_floor: u64,
+        persist_new_floor: bool,
+        snapshots_expired: usize,
+    ) anyerror!GcSweepStats {
         var stats = GcSweepStats{
             .partition_id = partition_id,
             .previous_gc_floor = prev_floor,
-            .new_gc_floor = target_floor,
+            .new_gc_floor = if (persist_new_floor) target_floor else prev_floor,
             .snapshots_expired = snapshots_expired,
         };
 
@@ -312,7 +386,7 @@ pub const GcManager = struct {
             }
         }
 
-        if (target_floor > prev_floor) {
+        if (persist_new_floor and target_floor > prev_floor) {
             try ChangeJournal.writeGcFloorToBatch(self.allocator, &wb, partition_id, target_floor);
         }
 
@@ -541,6 +615,15 @@ pub const GcManager = struct {
             }
             res.inspected += 1;
             try wb.delete(kv.key);
+            if (kv.key.len >= 12) {
+                const ord = std.mem.readInt(u32, kv.key[kv.key.len - 4 ..][0..4], .big);
+                if (ord == 0) {
+                    const rev = std.mem.readInt(u64, kv.key[kv.key.len - 12 ..][0..8], .big);
+                    const ts_key = try PartitionEngine.encodeRevTsMetaKey(self.allocator, partition_id, rev);
+                    defer self.allocator.free(ts_key);
+                    try wb.delete(ts_key);
+                }
+            }
             res.deleted += 1;
         }
         return res;
@@ -680,6 +763,27 @@ pub const GcManager = struct {
         return gop.value_ptr;
     }
 };
+
+fn encodeMetaPrefixBound(allocator: Allocator, partition_id: []const u8, meta_prefix: []const u8) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.append(allocator, @backingInt(storage_codec.KeyFamily.meta));
+    try storage_codec.encodeBytes(&buf, allocator, partition_id);
+    try storage_codec.encodeBytesNoTerm(&buf, allocator, meta_prefix);
+    return buf.toOwnedSlice(allocator);
+}
+
+fn decodeRevTsKeyRevision(allocator: Allocator, key: []const u8) !u64 {
+    if (key.len == 0 or key[0] != @backingInt(storage_codec.KeyFamily.meta)) return error.InvalidEncoding;
+    var pos: usize = 1;
+    const pid = try storage_codec.decodeBytes(key, &pos, allocator);
+    allocator.free(pid);
+    const meta = try storage_codec.decodeBytes(key, &pos, allocator);
+    defer allocator.free(meta);
+    const pfx = PartitionEngine.rev_ts_meta_prefix;
+    if (meta.len != pfx.len + 8 or !std.mem.startsWith(u8, meta, pfx)) return error.InvalidEncoding;
+    return std.mem.readInt(u64, meta[pfx.len..][0..8], .big);
+}
 
 fn encodeFamilyPartitionStartKey(allocator: Allocator, family: storage_codec.KeyFamily, partition_id: []const u8) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
@@ -1009,4 +1113,83 @@ test "GcManager runCycle purges dropped-index 0x02 keys in bounded batches, dele
     try reloaded_mgr.loadPersistedIndexes(&lsm, null);
     try testing.expect(reloaded_mgr.getIndex(10) == null);
     try testing.expect(reloaded_mgr.getIndex(20) != null);
+}
+
+test "Wave 4A C2: time-based retention_ns protects young revisions and sweepUpToReplicatedFloor respects replicated floor" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    // Verify safe production defaults
+    const default_cfg = GcConfig{};
+    try testing.expectEqual(@as(u64, 10_000), default_cfg.retain_revisions);
+    try testing.expectEqual(@as(u64, 0), default_cfg.retention_ns);
+
+    var rng = io_mod.Rng.init(4002);
+    var clock = io_mod.SimClock.init(1_000 * std.time.ns_per_s);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "gc_c2_time", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    const doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "v", .value = .{ .int64 = 1 } },
+    });
+    defer doc.deinit(testing.allocator);
+
+    // Rev 1 & 2 at t = 1000s
+    (try pe.mutate(.{ .client_id = "c1", .mutation_id = "m1", .op = .set, .path = try Path.parse("/orgs/acme/posts/p1"), .payload = doc }, null)).deinit(testing.allocator);
+    (try pe.mutate(.{ .client_id = "c1", .mutation_id = "m2", .op = .set, .path = try Path.parse("/orgs/acme/posts/p2"), .payload = doc }, null)).deinit(testing.allocator);
+
+    // Advance clock by 120s -> Rev 3 & 4 at t = 1120s
+    clock.advanceNs(120 * std.time.ns_per_s);
+    (try pe.mutate(.{ .client_id = "c1", .mutation_id = "m3", .op = .set, .path = try Path.parse("/orgs/acme/posts/p3"), .payload = doc }, null)).deinit(testing.allocator);
+    (try pe.mutate(.{ .client_id = "c1", .mutation_id = "m4", .op = .set, .path = try Path.parse("/orgs/acme/posts/p4"), .payload = doc }, null)).deinit(testing.allocator);
+
+    // Now at t = 1130s: retention_ns = 60s -> cutoff = 1070s.
+    // Rev 1 & 2 (1000s < 1070s) are eligible; Rev 3 & 4 (1120s >= 1070s) MUST be retained!
+    clock.advanceNs(10 * std.time.ns_per_s);
+    var gc = GcManager.init(testing.allocator, &pe, .{
+        .retain_revisions = 1,
+        .retention_ns = 60 * std.time.ns_per_s,
+        .max_keys_per_sweep = 64,
+    });
+    defer gc.deinit();
+
+    try testing.expectEqual(@as(u64, 2), try gc.computeTimeBasedFloor("acme"));
+    try testing.expectEqual(@as(u64, 2), try gc.computeSafeTargetFloor("acme", null));
+
+    const stats1 = try gc.sweepAll("acme", null);
+    try testing.expectEqual(@as(u64, 2), stats1.new_gc_floor);
+    try testing.expectEqual(@as(usize, 2), stats1.journal_deleted);
+
+    // Revs 3 & 4 are still readable from ChangeJournal
+    const retained = try ChangeJournal.scanFrom(testing.allocator, &lsm, "acme", 2, null);
+    defer ChangeJournal.freeEvents(testing.allocator, retained);
+    try testing.expectEqual(@as(usize, 2), retained.len);
+    try testing.expectEqual(@as(u64, 3), retained[0].revision);
+    try testing.expectEqual(@as(u64, 4), retained[1].revision);
+
+    // Advance clock another 60s (t = 1190s, cutoff = 1130s): all 4 revs are now old,
+    // so retain_revisions = 1 caps target floor at 4 - 1 = 3!
+    clock.advanceNs(60 * std.time.ns_per_s);
+    try testing.expectEqual(@as(u64, 4), try gc.computeTimeBasedFloor("acme"));
+    try testing.expectEqual(@as(u64, 3), try gc.computeSafeTargetFloor("acme", null));
+
+    // sweepUpToReplicatedFloor sweeps only up to persisted gc_floor (3) without modifying floor
+    try pe.advanceGcFloor("acme", 3);
+    const rep_stats = try gc.sweepUpToReplicatedFloor("acme");
+    try testing.expectEqual(@as(u64, 3), rep_stats.new_gc_floor);
+    try testing.expectEqual(@as(u64, 3), try pe.gcFloorRevision("acme", null));
 }

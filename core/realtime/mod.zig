@@ -35,6 +35,7 @@ pub const UnifiedSubscribeAck = engine.UnifiedSubscribeAck;
 pub const UnifiedSubscribeOutcome = engine.UnifiedSubscribeOutcome;
 pub const DrainedSubBatch = engine.DrainedSubBatch;
 pub const viewDeltaToChangeEvent = engine.viewDeltaToChangeEvent;
+pub const invalidateToChangeEvent = engine.invalidateToChangeEvent;
 pub const RealtimeEngine = engine.RealtimeEngine;
 
 test {

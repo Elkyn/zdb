@@ -1120,6 +1120,25 @@ class OfflineStore(
                     ZdbValue.Absent
                 )
             }
+            ChangeOp.VIEW_EXIT -> {
+                // Record exited a filtered view only; NEVER tombstone/delete in shared offline cache.
+                if (ev.afterOrDelta !is ZdbValue.Absent) {
+                    if (existing != null && ev.revision < existing.revision) return
+                    records[ev.recordPath] = RecordEnvelope(
+                        ev.partitionId,
+                        ev.recordPath,
+                        ev.revision,
+                        maxOf(existing?.generation ?: 1L, 1L),
+                        false,
+                        ev.afterOrDelta
+                    )
+                }
+                return
+            }
+            ChangeOp.VIEW_INVALIDATE -> {
+                // Single-view invalidation hint; never mutate shared records or reset epoch.
+                return
+            }
             ChangeOp.INSERT, ChangeOp.UPDATE -> {
                 val gen = if (ev.op == ChangeOp.INSERT && existing?.deleted == true) {
                     existing.generation + 1L

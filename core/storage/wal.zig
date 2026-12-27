@@ -453,12 +453,38 @@ pub const Wal = struct {
     }
 
     pub fn appendFrame(self: *Wal, seq: u64, payload: []const u8, sync: bool) WalError!void {
-        return self.appendFrames(&.{.{ .seq = seq, .payload = payload }}, sync);
+        return self.appendFrameWithDurability(seq, payload, sync, sync);
+    }
+
+    /// Appends a single WAL frame with independent control over the durable `frame_flag_synced` bit
+    /// (`durable_flag`) and whether `fsync` executes immediately (`fsync_now`).
+    /// Group-commit leaders pass `durable_flag = true, fsync_now = false` for every frame in a batch
+    /// and call `syncActive()` once before acknowledging writers so crash recovery ALWAYS fails closed
+    /// on corruption of those acknowledged frames.
+    pub fn appendFrameWithDurability(
+        self: *Wal,
+        seq: u64,
+        payload: []const u8,
+        durable_flag: bool,
+        fsync_now: bool,
+    ) WalError!void {
+        return self.appendFramesWithDurability(&.{.{ .seq = seq, .payload = payload }}, durable_flag, fsync_now);
     }
 
     /// Writes a batch of frames atomically into the WAL (coalesced into a single `pwriteAll` + single `fsync`).
     /// If `NoSpaceLeft` or write failure occurs, truncates the active segment back to its pre-write offset.
     pub fn appendFrames(self: *Wal, frames: []const CommitFrame, sync: bool) WalError!void {
+        return self.appendFramesWithDurability(frames, sync, sync);
+    }
+
+    /// Writes a batch of frames atomically into the WAL with explicit `durable_flag` (stored in header
+    /// and covered by CRC32C) and `fsync_now` (whether to invoke `fsync` immediately).
+    pub fn appendFramesWithDurability(
+        self: *Wal,
+        frames: []const CommitFrame,
+        durable_flag: bool,
+        fsync_now: bool,
+    ) WalError!void {
         if (frames.len == 0) return;
 
         var total_bytes: usize = 0;
@@ -477,13 +503,13 @@ pub const Wal = struct {
         var pos: usize = 0;
         for (frames) |f| {
             const payload_len: u32 = @intCast(f.payload.len);
-            const raw_len: u32 = payload_len | (if (sync) frame_flag_synced else 0);
+            const raw_len: u32 = payload_len | (if (durable_flag) frame_flag_synced else 0);
             std.mem.writeInt(u32, buf[pos..][0..4], raw_len, .little);
             std.mem.writeInt(u64, buf[pos + 8 ..][0..8], f.seq, .little);
             @memcpy(buf[pos + frame_header_bytes .. pos + frame_header_bytes + f.payload.len], f.payload);
 
             var hasher = Crc32c.init();
-            hasher.update(buf[pos..][0..4]); // raw_len (len + sync flag)
+            hasher.update(buf[pos..][0..4]); // raw_len (len + durable_flag)
             hasher.update(buf[pos + 8 .. pos + frame_header_bytes + f.payload.len]); // seq + payload
             const crc = hasher.final();
             std.mem.writeInt(u32, buf[pos + 4 ..][0..4], crc, .little);
@@ -497,7 +523,7 @@ pub const Wal = struct {
             self.io.truncate(h, prev_offset) catch {};
             return err;
         };
-        if (sync) {
+        if (fsync_now) {
             self.io.fsync(h) catch |err| {
                 self.io.truncate(h, prev_offset) catch {};
                 return err;
@@ -797,6 +823,53 @@ test "Wal recoverAndReplay rejects corrupt frame in historical rotated segment w
     defer wal2.close();
     var dummy: usize = 0;
     try testing.expectError(error.CorruptWal, wal2.recoverAndReplay(1, &dummy, struct {
+        fn onFrame(c: *usize, _: u64, _: []const u8) !void {
+            c.* += 1;
+        }
+    }.onFrame));
+}
+
+test "C6: Wal appendFrameWithDurability(durable=true, fsync=false) + syncActive fails closed on corruption" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(606);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    var frame2_offset: u64 = 0;
+    {
+        var wal = try Wal.open(testing.allocator, sio, "db_c6/wal", .{});
+        defer wal.close();
+
+        const p1 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k1", .value = "v1" }}, &.{});
+        defer testing.allocator.free(p1);
+        const p2 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k2", .value = "v2" }}, &.{});
+        defer testing.allocator.free(p2);
+        const p3 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k3", .value = "v3" }}, &.{});
+        defer testing.allocator.free(p3);
+
+        try wal.appendFrameWithDurability(1, p1, true, false);
+        frame2_offset = wal.active_offset;
+        try wal.appendFrameWithDurability(2, p2, true, false);
+        try wal.appendFrameWithDurability(3, p3, true, false);
+        try wal.syncActive();
+    }
+
+    // Flip a payload byte in frame 2 (middle of deferred-sync group)
+    {
+        const h = try sio.open("db_c6/wal/wal_00000001.log", .{ .read = true, .write = true });
+        defer sio.close(h);
+        var b: [1]u8 = undefined;
+        _ = try sio.preadAll(h, &b, frame2_offset + frame_header_bytes);
+        b[0] ^= 0xFF;
+        try sio.pwriteAll(h, &b, frame2_offset + frame_header_bytes);
+        try sio.fsync(h);
+    }
+
+    var wal2 = try Wal.open(testing.allocator, sio, "db_c6/wal", .{});
+    defer wal2.close();
+    var count: usize = 0;
+    try testing.expectError(error.CorruptWal, wal2.recoverAndReplay(1, &count, struct {
         fn onFrame(c: *usize, _: u64, _: []const u8) !void {
             c.* += 1;
         }

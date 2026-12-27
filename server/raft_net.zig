@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const zdb_core = @import("core");
 const archive = @import("archive/mod.zig");
 const cluster_crypto = @import("cluster_crypto.zig");
+const logger = @import("logger.zig");
 
 const SecureChannel = cluster_crypto.SecureChannel;
 
@@ -137,6 +138,8 @@ pub const PeerTcpRaftNetwork = struct {
     inbound_by_group: std.AutoHashMapUnmanaged(u32, std.ArrayList(NetMessage)) = .empty,
     inbound_bytes_by_group: std.AutoHashMapUnmanaged(u32, usize) = .empty,
     inbound_total_bytes: usize = 0,
+    on_inbound_wake_ptr: ?*anyopaque = null,
+    on_inbound_wake_fn: ?*const fn (ptr: *anyopaque) void = null,
 
     out_queue_mutex: std.Io.Mutex = .init,
     out_queue_cond: std.Io.Condition = .init,
@@ -271,6 +274,24 @@ pub const PeerTcpRaftNetwork = struct {
         self.allocator.destroy(self);
     }
 
+    pub fn setInboundWakeCallback(
+        self: *PeerTcpRaftNetwork,
+        ptr: ?*anyopaque,
+        cb: ?*const fn (ptr: *anyopaque) void,
+    ) void {
+        self.queue_mutex.lockUncancelable(self.io);
+        self.on_inbound_wake_ptr = ptr;
+        self.on_inbound_wake_fn = cb;
+        self.queue_mutex.unlock(self.io);
+    }
+
+    pub fn hasInboundForGroup(self: *PeerTcpRaftNetwork, group_id: u32) bool {
+        self.queue_mutex.lockUncancelable(self.io);
+        defer self.queue_mutex.unlock(self.io);
+        const list = self.inbound_by_group.getPtr(group_id) orelse return false;
+        return list.items.len > 0;
+    }
+
     fn enqueueInbound(self: *PeerTcpRaftNetwork, group_id: u32, from_id: NodeId, payload: []u8) bool {
         if (group_id >= self.num_groups) {
             self.allocator.free(payload);
@@ -281,40 +302,50 @@ pub const PeerTcpRaftNetwork = struct {
             return false;
         }
 
-        self.queue_mutex.lockUncancelable(self.io);
-        defer self.queue_mutex.unlock(self.io);
-
-        const gbytes = self.inbound_bytes_by_group.get(group_id) orelse 0;
-        if (payload.len > max_inbound_bytes_per_group or
-            gbytes > max_inbound_bytes_per_group - payload.len or
-            payload.len > max_inbound_total_bytes or
-            self.inbound_total_bytes > max_inbound_total_bytes - payload.len)
+        var wake_ptr: ?*anyopaque = null;
+        var wake_fn: ?*const fn (ptr: *anyopaque) void = null;
         {
-            self.allocator.free(payload);
-            return false;
+            self.queue_mutex.lockUncancelable(self.io);
+            defer self.queue_mutex.unlock(self.io);
+
+            const gbytes = self.inbound_bytes_by_group.get(group_id) orelse 0;
+            if (payload.len > max_inbound_bytes_per_group or
+                gbytes > max_inbound_bytes_per_group - payload.len or
+                payload.len > max_inbound_total_bytes or
+                self.inbound_total_bytes > max_inbound_total_bytes - payload.len)
+            {
+                self.allocator.free(payload);
+                return false;
+            }
+
+            const gop = self.inbound_by_group.getOrPut(self.allocator, group_id) catch {
+                self.allocator.free(payload);
+                return false;
+            };
+            if (!gop.found_existing) {
+                gop.value_ptr.* = .empty;
+            }
+            if (gop.value_ptr.items.len >= max_inbound_frames_per_group) {
+                self.allocator.free(payload);
+                return false;
+            }
+            gop.value_ptr.append(self.allocator, .{
+                .from = from_id,
+                .to = self.self_id,
+                .payload = payload,
+            }) catch {
+                self.allocator.free(payload);
+                return false;
+            };
+            self.inbound_bytes_by_group.put(self.allocator, group_id, gbytes + payload.len) catch {};
+            self.inbound_total_bytes += payload.len;
+            wake_ptr = self.on_inbound_wake_ptr;
+            wake_fn = self.on_inbound_wake_fn;
         }
 
-        const gop = self.inbound_by_group.getOrPut(self.allocator, group_id) catch {
-            self.allocator.free(payload);
-            return false;
-        };
-        if (!gop.found_existing) {
-            gop.value_ptr.* = .empty;
+        if (wake_fn) |f| {
+            if (wake_ptr) |p| f(p);
         }
-        if (gop.value_ptr.items.len >= max_inbound_frames_per_group) {
-            self.allocator.free(payload);
-            return false;
-        }
-        gop.value_ptr.append(self.allocator, .{
-            .from = from_id,
-            .to = self.self_id,
-            .payload = payload,
-        }) catch {
-            self.allocator.free(payload);
-            return false;
-        };
-        self.inbound_bytes_by_group.put(self.allocator, group_id, gbytes + payload.len) catch {};
-        self.inbound_total_bytes += payload.len;
         return true;
     }
 
@@ -680,6 +711,8 @@ const RaftGroupSlot = struct {
     adapter: *GroupNetworkAdapter,
     rng: Rng,
     raft: RaftNode,
+    mutex: std.Io.Mutex = .init,
+    commit_cond: std.Io.Condition = .init,
     last_applied: u64 = 0,
     consecutive_step_errors: u32 = 0,
     last_step_err: ?[]const u8 = null,
@@ -690,6 +723,13 @@ const RaftGroupSlot = struct {
 /// - Group 0 handles cluster-wide metadata/catalog (RLS, memberships, indexes, boundaries) and single-group workloads.
 /// - When `N > 1`, data mutations are deterministically sharded across groups `0..N-1` by `partition_id`
 ///   with staggered election timeouts so leaders naturally distribute across Core nodes for horizontal write scaling.
+///
+/// Locking architecture:
+/// - `groups_map_mutex` is a tiny leaf lock ONLY for looking up `*RaftGroupSlot` pointers.
+/// - Each `RaftGroupSlot` owns an independent `mutex` and `commit_cond`, so ticks, proposals,
+///   read barriers, and status checks on one group never stall other Raft groups.
+/// - Shared `engine_mutex` is acquired strictly inside `gs.mutex` and ONLY briefly around shared
+///   `PartitionEngine` / catalog mutations or apply steps, never across the multi-group tick loop or waits.
 pub const CoreRaftEngine = struct {
     allocator: Allocator,
     io: std.Io,
@@ -697,8 +737,12 @@ pub const CoreRaftEngine = struct {
     node_id: NodeId,
     all_ids: []NodeId,
     net: *PeerTcpRaftNetwork,
+    groups_map_mutex: std.Io.Mutex = .init,
     groups: []RaftGroupSlot,
     stop_requested: std.atomic.Value(bool) = .init(false),
+    tick_wake_mutex: std.Io.Mutex = .init,
+    tick_wake_cond: std.Io.Condition = .init,
+    tick_wake_pending: bool = false,
     tick_thread: ?std.Thread = null,
     cb_mutex: std.Io.Mutex = .init,
     on_apply_cb: ?ApplyNotifyCallback = null,
@@ -846,8 +890,123 @@ pub const CoreRaftEngine = struct {
             .groups = groups,
         };
 
+        self.net.setInboundWakeCallback(self, onNetInboundWake);
+        errdefer self.net.setInboundWakeCallback(null, null);
+
         self.tick_thread = try std.Thread.spawn(.{}, tickLoop, .{self});
         return self;
+    }
+
+    fn onNetInboundWake(ptr: *anyopaque) void {
+        const self: *CoreRaftEngine = @ptrCast(@alignCast(ptr));
+        self.wakeTickLoop();
+    }
+
+    fn wakeTickLoop(self: *CoreRaftEngine) void {
+        self.tick_wake_mutex.lockUncancelable(self.io);
+        self.tick_wake_pending = true;
+        self.tick_wake_cond.signal(self.io);
+        self.tick_wake_mutex.unlock(self.io);
+    }
+
+    fn getGroupSlot(self: *CoreRaftEngine, group_id: u32) *RaftGroupSlot {
+        self.groups_map_mutex.lockUncancelable(self.io);
+        defer self.groups_map_mutex.unlock(self.io);
+        const idx: usize = if (group_id < self.groups.len) group_id else 0;
+        return &self.groups[idx];
+    }
+
+    fn anyPeerNeedsSnapshotLocked(r: *const RaftNode) bool {
+        if (r.role != .leader) return false;
+        const snap_idx = r.log.snapshotIndex();
+        if (snap_idx == 0) return false;
+        for (r.peers) |peer| {
+            const next_idx = r.next_index.get(peer) orelse (r.log.lastIndex() + 1);
+            if (next_idx <= snap_idx) return true;
+        }
+        return false;
+    }
+
+    fn countConfirmedReadsLocked(r: *const RaftNode) usize {
+        var c: usize = 0;
+        for (r.pending_reads.items) |pr| {
+            if (pr.quorum_confirmed) c += 1;
+        }
+        return c;
+    }
+
+    fn fireApplyCallbacks(self: *CoreRaftEngine) void {
+        self.cb_mutex.lockUncancelable(self.io);
+        const cb1 = self.on_apply_cb;
+        const cb2 = self.on_core_deltas_cb;
+        self.cb_mutex.unlock(self.io);
+
+        if (cb1) |c| c.onApply(c.ptr);
+        if (cb2) |c| c.onApply(c.ptr);
+    }
+
+    /// Runs a single Raft `step()` on `gs` while `gs.mutex` is held by the caller.
+    /// Acquires shared `engine_mutex` ONLY around `gs.raft.step()` for this group and
+    /// immediately releases it, then broadcasts `gs.commit_cond` whenever committed/applied
+    /// state, leadership/term, or ReadIndex quorum confirmation changes.
+    /// Returns `true` if `applied_index` advanced past `gs.last_applied`.
+    fn stepGroupLocked(self: *CoreRaftEngine, gs: *RaftGroupSlot) bool {
+        const prev_applied = gs.raft.applied_index;
+        const prev_commit = gs.raft.commit_index;
+        const prev_role = gs.raft.role;
+        const prev_term = gs.raft.currentTerm();
+        const had_pending_reads = gs.raft.pending_reads.items.len > 0;
+        const prev_confirmed_reads = if (had_pending_reads) countConfirmedReadsLocked(&gs.raft) else 0;
+
+        self.engine_mutex.lockUncancelable(self.io);
+        const step_res = gs.raft.step();
+        self.engine_mutex.unlock(self.io);
+
+        if (step_res) |_| {
+            gs.consecutive_step_errors = 0;
+            gs.last_step_err = null;
+        } else |err| {
+            gs.consecutive_step_errors +|= 1;
+            gs.last_step_err = @errorName(err);
+            logger.err(self.io, "raft", "raft group step failed", &.{
+                logger.Field.uint("group_id", gs.group_id),
+                logger.Field.uint("term", gs.raft.currentTerm()),
+                logger.Field.uint("applied_index", gs.raft.applied_index),
+                logger.Field.uint("consecutive_errors", gs.consecutive_step_errors),
+                logger.Field.str("error", @errorName(err)),
+            });
+        }
+
+        var applied_advanced = false;
+        if (gs.raft.applied_index > gs.last_applied) {
+            gs.last_applied = gs.raft.applied_index;
+            applied_advanced = true;
+        }
+
+        const cur_confirmed_reads = if (had_pending_reads) countConfirmedReadsLocked(&gs.raft) else 0;
+        const state_changed = applied_advanced or
+            gs.raft.applied_index != prev_applied or
+            gs.raft.commit_index != prev_commit or
+            gs.raft.role != prev_role or
+            gs.raft.currentTerm() != prev_term or
+            (had_pending_reads and (cur_confirmed_reads != prev_confirmed_reads or gs.raft.pending_reads.items.len == 0));
+
+        if (state_changed) {
+            gs.commit_cond.broadcast(self.io);
+        }
+        return applied_advanced;
+    }
+
+    fn pollProposalLocked(self: *CoreRaftEngine, gs: *RaftGroupSlot, index: u64, term: u64) consensus.ProposalPollResult {
+        // Fast path: result is cached in `applied_results` or entry has not yet been applied,
+        // so `pollProposal` never touches shared `PartitionEngine` / `BoundaryRegistry`.
+        const may_lookup_receipt = (index <= gs.raft.applied_index) and !gs.raft.applied_results.contains(index);
+        if (may_lookup_receipt) {
+            self.engine_mutex.lockUncancelable(self.io);
+            defer self.engine_mutex.unlock(self.io);
+            return gs.raft.pollProposal(index, term);
+        }
+        return gs.raft.pollProposal(index, term);
     }
 
     pub fn setOnApplyCallback(self: *CoreRaftEngine, cb: ?ApplyNotifyCallback) void {
@@ -864,30 +1023,48 @@ pub const CoreRaftEngine = struct {
 
     pub fn destroy(self: *CoreRaftEngine) void {
         self.stop_requested.store(true, .release);
+        self.wakeTickLoop();
+
+        const gcount = self.groupCount();
+        for (0..gcount) |gi| {
+            const gs = self.getGroupSlot(@intCast(gi));
+            gs.mutex.lockUncancelable(self.io);
+            gs.commit_cond.broadcast(self.io);
+            gs.mutex.unlock(self.io);
+        }
+
         if (self.tick_thread) |t| t.join();
+        // Detach wakeup hook and tear down network threads BEFORE destroying `self`
+        // so no inbound reader thread can invoke `onNetInboundWake` after free.
+        self.net.setInboundWakeCallback(null, null);
+        self.net.destroy();
+
         for (self.groups) |*gs| {
             gs.raft.deinit();
             self.allocator.destroy(gs.adapter);
             self.allocator.free(gs.group_name);
         }
         self.allocator.free(self.groups);
-        self.net.destroy();
         self.allocator.free(self.all_ids);
         self.allocator.destroy(self);
     }
 
-    pub fn groupCount(self: *const CoreRaftEngine) u32 {
+    pub fn groupCount(self: *CoreRaftEngine) u32 {
+        self.groups_map_mutex.lockUncancelable(self.io);
+        defer self.groups_map_mutex.unlock(self.io);
         return @intCast(self.groups.len);
     }
 
     /// Configures the chunk size used for streamed `InstallSnapshot` transfers across all groups
     /// (default `4 MiB`, configurable e.g. `64 KiB` for tests).
     pub fn setSnapshotChunkBytes(self: *CoreRaftEngine, chunk_bytes: usize) void {
-        self.engine_mutex.lockUncancelable(self.io);
-        defer self.engine_mutex.unlock(self.io);
         const eff = @max(@as(usize, 1024), chunk_bytes);
-        for (self.groups) |*gs| {
+        const gcount = self.groupCount();
+        for (0..gcount) |gi| {
+            const gs = self.getGroupSlot(@intCast(gi));
+            gs.mutex.lockUncancelable(self.io);
             gs.raft.config.snapshot_chunk_bytes = eff;
+            gs.mutex.unlock(self.io);
         }
     }
 
@@ -902,12 +1079,12 @@ pub const CoreRaftEngine = struct {
     }
 
     pub fn groupStatus(self: *CoreRaftEngine, group_id: u32) RaftStatus {
-        self.engine_mutex.lockUncancelable(self.io);
-        defer self.engine_mutex.unlock(self.io);
-        const idx: usize = if (group_id < self.groups.len) group_id else 0;
-        const r = &self.groups[idx].raft;
+        const gs = self.getGroupSlot(group_id);
+        gs.mutex.lockUncancelable(self.io);
+        defer gs.mutex.unlock(self.io);
+        const r = &gs.raft;
         return .{
-            .group_id = self.groups[idx].group_id,
+            .group_id = gs.group_id,
             .node_id = self.node_id,
             .role = r.role,
             .term = r.currentTerm(),
@@ -919,39 +1096,22 @@ pub const CoreRaftEngine = struct {
             .snapshot_chunks_sent = r.snapshot_chunks_sent,
             .snapshot_chunks_received = r.snapshot_chunks_received,
             .raft_port = self.net.bound_port,
-            .healthy = self.groups[idx].consecutive_step_errors < 3,
-            .consecutive_step_errors = self.groups[idx].consecutive_step_errors,
+            .healthy = gs.consecutive_step_errors < 3,
+            .consecutive_step_errors = gs.consecutive_step_errors,
         };
     }
 
     pub fn allGroupStatusesAlloc(self: *CoreRaftEngine, allocator: Allocator) Allocator.Error![]RaftStatus {
-        self.engine_mutex.lockUncancelable(self.io);
-        defer self.engine_mutex.unlock(self.io);
-        const out = try allocator.alloc(RaftStatus, self.groups.len);
-        for (self.groups, 0..) |*gs, i| {
-            out[i] = .{
-                .group_id = gs.group_id,
-                .node_id = self.node_id,
-                .role = gs.raft.role,
-                .term = gs.raft.currentTerm(),
-                .leader_id = gs.raft.leader_id,
-                .commit_index = gs.raft.commit_index,
-                .applied_index = gs.raft.applied_index,
-                .snapshot_index = gs.raft.log.snapshotIndex(),
-                .snapshots_installed = gs.raft.snapshots_installed,
-                .snapshot_chunks_sent = gs.raft.snapshot_chunks_sent,
-                .snapshot_chunks_received = gs.raft.snapshot_chunks_received,
-                .raft_port = self.net.bound_port,
-                .healthy = gs.consecutive_step_errors < 3,
-                .consecutive_step_errors = gs.consecutive_step_errors,
-            };
+        const gcount = self.groupCount();
+        const out = try allocator.alloc(RaftStatus, gcount);
+        for (0..gcount) |i| {
+            out[i] = self.groupStatus(@intCast(i));
         }
         return out;
     }
 
-    fn isCatalogFreshLocked(self: *CoreRaftEngine) bool {
-        if (self.groups.len <= 1) return true;
-        const g0 = &self.groups[0].raft;
+    fn isCatalogFreshLocked(self: *CoreRaftEngine, g0_slot: *const RaftGroupSlot) bool {
+        const g0 = &g0_slot.raft;
         if (g0.applied_index < g0.commit_index) return false;
         if (g0.role == .leader) {
             return true;
@@ -965,19 +1125,31 @@ pub const CoreRaftEngine = struct {
         return true;
     }
 
+    fn isCatalogFresh(self: *CoreRaftEngine) bool {
+        if (self.groupCount() <= 1) return true;
+        const g0_slot = self.getGroupSlot(0);
+        g0_slot.mutex.lockUncancelable(self.io);
+        defer g0_slot.mutex.unlock(self.io);
+        return self.isCatalogFreshLocked(g0_slot);
+    }
+
     /// Executes a linearizable Raft `ReadIndex` barrier on `group_id` (leader quorum heartbeat +
     /// waiting until `applied_index >= read_index` in the same term).
+    /// Uses per-group mutex + `commit_cond.waitTimeout` for microsecond wakeups with zero busy-polling.
     /// In Multi-Raft mode (`groups.len > 1`), data-group reads (`group_id > 0`) also verify
     /// Group 0 security catalog freshness so a partitioned node cannot serve stale RLS/membership state.
     pub fn awaitLinearizableRead(self: *CoreRaftEngine, group_id: u32, timeout_ms: u64) anyerror!ReadBarrierResult {
-        const gidx: usize = if (group_id < self.groups.len) group_id else 0;
+        const gcount = self.groupCount();
+        const gidx: u32 = if (group_id < gcount) group_id else 0;
 
-        // If Multi-Raft and this node is also Group 0 leader, linearize Group 0 first.
-        if (self.groups.len > 1 and gidx > 0) {
-            self.engine_mutex.lockUncancelable(self.io);
-            const g0_is_leader = self.groups[0].raft.role == .leader;
-            const g0_fresh = if (g0_is_leader) true else self.isCatalogFreshLocked();
-            self.engine_mutex.unlock(self.io);
+        // If Multi-Raft and this node is also Group 0 leader, linearize Group 0 first
+        // (never nesting Group 0 and Group N mutexes).
+        if (gcount > 1 and gidx > 0) {
+            const g0_slot = self.getGroupSlot(0);
+            g0_slot.mutex.lockUncancelable(self.io);
+            const g0_is_leader = g0_slot.raft.role == .leader;
+            const g0_fresh = if (g0_is_leader) true else self.isCatalogFreshLocked(g0_slot);
+            g0_slot.mutex.unlock(self.io);
 
             if (g0_is_leader) {
                 const g0_res = try self.awaitLinearizableRead(0, timeout_ms);
@@ -990,53 +1162,69 @@ pub const CoreRaftEngine = struct {
             }
         }
 
-        self.engine_mutex.lockUncancelable(self.io);
-        const start_res = self.groups[gidx].raft.startReadIndex() catch |err| {
-            self.engine_mutex.unlock(self.io);
-            return err;
-        };
-        const rid = switch (start_res) {
-            .not_leader => |nl| {
-                self.engine_mutex.unlock(self.io);
-                return .{ .not_leader = nl.leader_hint };
-            },
-            .started => |s| s.request_id,
-        };
-        self.engine_mutex.unlock(self.io);
+        const gs = self.getGroupSlot(gidx);
+        const deadline_ns = self.net.clock.nowNs() + @as(i64, @intCast(timeout_ms)) * std.time.ns_per_ms;
+        var applied_locally = false;
+        defer if (applied_locally) self.fireApplyCallbacks();
 
-        const max_iters: usize = @max(@as(usize, 1), @as(usize, @intCast(timeout_ms / 2)));
-        for (0..max_iters) |_| {
-            if (self.stop_requested.load(.acquire)) return .{ .not_leader = null };
+        const result: ReadBarrierResult = blk_wait: {
+            gs.mutex.lockUncancelable(self.io);
+            defer gs.mutex.unlock(self.io);
 
-            self.engine_mutex.lockUncancelable(self.io);
-            self.groups[gidx].raft.step() catch |err| {
-                self.groups[gidx].consecutive_step_errors +|= 1;
-                self.groups[gidx].last_step_err = @errorName(err);
+            const need_eng = anyPeerNeedsSnapshotLocked(&gs.raft);
+            if (need_eng) self.engine_mutex.lockUncancelable(self.io);
+            const start_res = gs.raft.startReadIndex();
+            if (need_eng) self.engine_mutex.unlock(self.io);
+
+            const rid = switch (try start_res) {
+                .not_leader => |nl| break :blk_wait .{ .not_leader = nl.leader_hint },
+                .started => |s| s.request_id,
             };
-            const polled = self.groups[gidx].raft.pollReadIndex(rid);
-            const catalog_ok = if (self.groups.len > 1 and gidx > 0) self.isCatalogFreshLocked() else true;
-            self.engine_mutex.unlock(self.io);
 
-            switch (polled) {
-                .ready => {
-                    if (!catalog_ok) return .timeout;
-                    return .ready;
-                },
-                .not_leader => |nl| return .{ .not_leader = nl.leader_hint },
-                .pending => {
-                    _ = std.posix.poll(&.{}, 2) catch {};
-                },
+            if (gs.raft.peers.len == 0 or gs.raft.commit_index > gs.raft.applied_index or self.net.hasInboundForGroup(gs.group_id)) {
+                if (self.stepGroupLocked(gs)) applied_locally = true;
             }
+
+            while (true) {
+                if (self.stop_requested.load(.acquire)) break :blk_wait .{ .not_leader = null };
+
+                const polled = gs.raft.pollReadIndex(rid);
+                switch (polled) {
+                    .ready => break :blk_wait .ready,
+                    .not_leader => |nl| break :blk_wait .{ .not_leader = nl.leader_hint },
+                    .pending => {},
+                }
+
+                if (self.net.hasInboundForGroup(gs.group_id)) {
+                    if (self.stepGroupLocked(gs)) applied_locally = true;
+                    continue;
+                }
+
+                const now_ns = self.net.clock.nowNs();
+                if (now_ns >= deadline_ns) break :blk_wait .timeout;
+                const rem_ns = deadline_ns - now_ns;
+                const wait_ns: i96 = @min(@as(i96, rem_ns), @as(i96, 50 * std.time.ns_per_ms));
+                gs.commit_cond.waitTimeout(self.io, &gs.mutex, .{
+                    .duration = .{
+                        .raw = std.Io.Duration.fromNanoseconds(wait_ns),
+                        .clock = .awake,
+                    },
+                }) catch {};
+            }
+        };
+
+        if (result == .ready and gcount > 1 and gidx > 0) {
+            if (!self.isCatalogFresh()) return .timeout;
         }
-        return .timeout;
+        return result;
     }
 
     /// Compacts Raft log up to `applied_index` for `group_id` (forcing `InstallSnapshot` for lagging followers).
     pub fn compactGroupLog(self: *CoreRaftEngine, group_id: u32) anyerror!u64 {
-        self.engine_mutex.lockUncancelable(self.io);
-        defer self.engine_mutex.unlock(self.io);
-        const idx: usize = if (group_id < self.groups.len) group_id else 0;
-        const r = &self.groups[idx].raft;
+        const gs = self.getGroupSlot(group_id);
+        gs.mutex.lockUncancelable(self.io);
+        defer gs.mutex.unlock(self.io);
+        const r = &gs.raft;
         if (r.applied_index > r.log.snapshotIndex()) {
             try r.compactLog(r.applied_index);
         }
@@ -1076,11 +1264,21 @@ pub const CoreRaftEngine = struct {
         cmd: RaftCommand,
         timeout_ms: u64,
     ) anyerror!ProposeWaitResult {
-        const gidx: usize = if (group_id < self.groups.len) group_id else 0;
+        const gs = self.getGroupSlot(group_id);
+        const deadline_ns = self.net.clock.nowNs() + @as(i64, @intCast(timeout_ms)) * std.time.ns_per_ms;
+        var applied_locally = false;
+        defer if (applied_locally) self.fireApplyCallbacks();
 
+        gs.mutex.lockUncancelable(self.io);
+        defer gs.mutex.unlock(self.io);
+
+        // Acquire shared `engine_mutex` briefly around `proposeCommand` (protects multi-group RLS precheck
+        // and any snapshot capture for lagging peers), then release immediately before waiting.
         self.engine_mutex.lockUncancelable(self.io);
-        const submit = self.groups[gidx].raft.proposeCommand(cmd) catch |err| {
-            self.engine_mutex.unlock(self.io);
+        const submit_res = gs.raft.proposeCommand(cmd);
+        self.engine_mutex.unlock(self.io);
+
+        const submit = submit_res catch |err| {
             if (err == error.PermissionDenied) {
                 return .{ .committed = .{ .err = .permission_denied } };
             }
@@ -1093,32 +1291,40 @@ pub const CoreRaftEngine = struct {
             return err;
         };
         const prop = switch (submit) {
-            .not_leader => |nl| {
-                self.engine_mutex.unlock(self.io);
-                return .{ .not_leader = nl.leader_hint };
-            },
+            .not_leader => |nl| return .{ .not_leader = nl.leader_hint },
             .proposed => |p| p,
         };
-        self.engine_mutex.unlock(self.io);
 
-        const max_iters: usize = @max(@as(usize, 1), @as(usize, @intCast(timeout_ms / 2)));
-        for (0..max_iters) |_| {
+        if (gs.raft.peers.len == 0 or gs.raft.commit_index > gs.raft.applied_index or self.net.hasInboundForGroup(gs.group_id)) {
+            if (self.stepGroupLocked(gs)) applied_locally = true;
+        }
+
+        while (true) {
             if (self.stop_requested.load(.acquire)) return .{ .not_leader = null };
 
-            self.engine_mutex.lockUncancelable(self.io);
-            self.groups[gidx].raft.step() catch {};
-            const polled = self.groups[gidx].raft.pollProposal(prop.index, prop.term);
-            self.engine_mutex.unlock(self.io);
-
+            const polled = self.pollProposalLocked(gs, prop.index, prop.term);
             switch (polled) {
                 .committed => |outcome| return .{ .committed = outcome },
                 .not_leader => |nl| return .{ .not_leader = nl.leader_hint },
-                .pending => {
-                    _ = std.posix.poll(&.{}, 2) catch {};
-                },
+                .pending => {},
             }
+
+            if (self.net.hasInboundForGroup(gs.group_id)) {
+                if (self.stepGroupLocked(gs)) applied_locally = true;
+                continue;
+            }
+
+            const now_ns = self.net.clock.nowNs();
+            if (now_ns >= deadline_ns) return .timeout;
+            const rem_ns = deadline_ns - now_ns;
+            const wait_ns: i96 = @min(@as(i96, rem_ns), @as(i96, 50 * std.time.ns_per_ms));
+            gs.commit_cond.waitTimeout(self.io, &gs.mutex, .{
+                .duration = .{
+                    .raw = std.Io.Duration.fromNanoseconds(wait_ns),
+                    .clock = .awake,
+                },
+            }) catch {};
         }
-        return .timeout;
     }
 
     pub fn proposeAndAwaitAdminCommand(
@@ -1126,29 +1332,32 @@ pub const CoreRaftEngine = struct {
         cmd: RaftCommand,
         timeout_ms: u64,
     ) anyerror!AdminProposeWaitResult {
-        const gidx: usize = 0;
+        const gs = self.getGroupSlot(0);
+        const deadline_ns = self.net.clock.nowNs() + @as(i64, @intCast(timeout_ms)) * std.time.ns_per_ms;
+        var applied_locally = false;
+        defer if (applied_locally) self.fireApplyCallbacks();
+
+        gs.mutex.lockUncancelable(self.io);
+        defer gs.mutex.unlock(self.io);
 
         self.engine_mutex.lockUncancelable(self.io);
-        const submit = self.groups[gidx].raft.proposeCommand(cmd) catch |err| {
-            self.engine_mutex.unlock(self.io);
-            return err;
-        };
-        const prop = switch (submit) {
-            .not_leader => |nl| {
-                self.engine_mutex.unlock(self.io);
-                return .{ .not_leader = nl.leader_hint };
-            },
-            .proposed => |p| p,
-        };
+        const submit_res = gs.raft.proposeCommand(cmd);
         self.engine_mutex.unlock(self.io);
 
-        const max_iters: usize = @max(@as(usize, 1), @as(usize, @intCast(timeout_ms / 2)));
-        for (0..max_iters) |_| {
+        const submit = try submit_res;
+        const prop = switch (submit) {
+            .not_leader => |nl| return .{ .not_leader = nl.leader_hint },
+            .proposed => |p| p,
+        };
+
+        if (gs.raft.peers.len == 0 or gs.raft.commit_index > gs.raft.applied_index or self.net.hasInboundForGroup(gs.group_id)) {
+            if (self.stepGroupLocked(gs)) applied_locally = true;
+        }
+
+        while (true) {
             if (self.stop_requested.load(.acquire)) return .{ .not_leader = null };
 
-            self.engine_mutex.lockUncancelable(self.io);
-            const r = &self.groups[gidx].raft;
-            r.step() catch {};
+            const r = &gs.raft;
             const applied_idx = r.applied_index;
             const role = r.role;
             const cur_term = r.currentTerm();
@@ -1159,7 +1368,6 @@ pub const CoreRaftEngine = struct {
                 (if (slot.term == prop.term and slot.outcome == .err) slot.outcome.err else null)
             else
                 null;
-            self.engine_mutex.unlock(self.io);
 
             if (applied_idx >= prop.index) {
                 if (applied_err) |ec| {
@@ -1182,42 +1390,301 @@ pub const CoreRaftEngine = struct {
             if (role != .leader or cur_term != prop.term) {
                 return .{ .not_leader = leader_hint };
             }
-            _ = std.posix.poll(&.{}, 2) catch {};
+
+            if (self.net.hasInboundForGroup(gs.group_id)) {
+                if (self.stepGroupLocked(gs)) applied_locally = true;
+                continue;
+            }
+
+            const now_ns = self.net.clock.nowNs();
+            if (now_ns >= deadline_ns) return .timeout;
+            const rem_ns = deadline_ns - now_ns;
+            const wait_ns: i96 = @min(@as(i96, rem_ns), @as(i96, 50 * std.time.ns_per_ms));
+            gs.commit_cond.waitTimeout(self.io, &gs.mutex, .{
+                .duration = .{
+                    .raw = std.Io.Duration.fromNanoseconds(wait_ns),
+                    .clock = .awake,
+                },
+            }) catch {};
         }
-        return .timeout;
     }
 
     fn tickLoop(self: *CoreRaftEngine) void {
         while (!self.stop_requested.load(.acquire)) {
             var any_applied = false;
-            self.engine_mutex.lockUncancelable(self.io);
-            for (self.groups) |*gs| {
-                if (gs.raft.step()) |_| {
-                    gs.consecutive_step_errors = 0;
-                    gs.last_step_err = null;
-                } else |err| {
-                    gs.consecutive_step_errors +|= 1;
-                    gs.last_step_err = @errorName(err);
-                    std.debug.print("zdb-raft group={d} step error: {s}\n", .{ gs.group_id, @errorName(err) });
+            var skipped_busy = false;
+            const gcount = self.groupCount();
+
+            for (0..gcount) |gi| {
+                const gs = self.getGroupSlot(@intCast(gi));
+                // Non-blocking tryLock ensures a busy Raft group (e.g. installing a snapshot or
+                // applying a large batch) NEVER stalls ticks, elections, or proposals on other groups.
+                if (!gs.mutex.tryLock()) {
+                    skipped_busy = true;
+                    continue;
                 }
-                if (gs.raft.applied_index > gs.last_applied) {
-                    gs.last_applied = gs.raft.applied_index;
-                    any_applied = true;
-                }
+                const applied = self.stepGroupLocked(gs);
+                gs.mutex.unlock(self.io);
+                if (applied) any_applied = true;
             }
-            self.engine_mutex.unlock(self.io);
 
             if (any_applied) {
-                self.cb_mutex.lockUncancelable(self.io);
-                const cb1 = self.on_apply_cb;
-                const cb2 = self.on_core_deltas_cb;
-                self.cb_mutex.unlock(self.io);
-
-                if (cb1) |c| c.onApply(c.ptr);
-                if (cb2) |c| c.onApply(c.ptr);
+                self.fireApplyCallbacks();
             }
 
-            _ = std.posix.poll(&.{}, 5) catch {};
+            self.tick_wake_mutex.lockUncancelable(self.io);
+            if (!self.tick_wake_pending and !self.stop_requested.load(.acquire)) {
+                const wait_ms: i64 = if (skipped_busy) 1 else 5;
+                self.tick_wake_cond.waitTimeout(self.io, &self.tick_wake_mutex, .{
+                    .duration = .{
+                        .raw = std.Io.Duration.fromMilliseconds(wait_ms),
+                        .clock = .awake,
+                    },
+                }) catch {};
+            }
+            self.tick_wake_pending = false;
+            self.tick_wake_mutex.unlock(self.io);
         }
     }
 };
+
+test "Wave 4B D1: per-group lock independence keeps Group 1 ticking and committing while Group 0 mutex is held" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var posix_io = io_mod.PosixStorageIO.init(alloc, io, tmp.dir);
+    defer posix_io.deinit();
+    var real_clock = io_mod.RealClock.init(io);
+    const clk = real_clock.clock();
+
+    var lsm = try zdb_core.storage.LsmEngine.open(alloc, posix_io.storageIO(), clk, ".", .{
+        .enable_group_commit = false,
+        .background_compaction = false,
+    });
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(alloc, 4);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(alloc);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(alloc);
+    defer rls.deinit();
+    var tracker = security.SecurityVersionTracker.init(1);
+    var ms = security.MembershipStore.init(alloc, &tracker);
+    defer ms.deinit();
+
+    var pe = try partition.PartitionEngine.init(
+        alloc,
+        &lsm,
+        &boundaries,
+        &schemas,
+        &rls,
+        ms.lookup(),
+        &tracker,
+        .{},
+        clk,
+    );
+    defer pe.deinit();
+
+    var engine_mutex: std.Io.Mutex = .init;
+    const engine = try CoreRaftEngine.start(
+        alloc,
+        io,
+        &engine_mutex,
+        "1",
+        "127.0.0.1:0",
+        &.{}, // single-node 2-group Multi-Raft
+        "",
+        "",
+        2,
+        clk,
+        &pe,
+        &rls,
+        &ms,
+        &tracker,
+        &boundaries,
+    );
+    defer engine.destroy();
+
+    // Hold Group 0's per-group mutex to simulate Group 0 being stalled on snapshot install / heavy apply.
+    const g0 = engine.getGroupSlot(0);
+    g0.mutex.lockUncancelable(io);
+    defer g0.mutex.unlock(io);
+
+    // While Group 0 is completely blocked, Group 1 MUST still elect itself leader via tickLoop
+    // and serve groupStatus(1) without blocking on Group 0!
+    var g1_leader = false;
+    for (0..80) |_| {
+        const st1 = engine.groupStatus(1);
+        if (st1.role == .leader) {
+            g1_leader = true;
+            break;
+        }
+        io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+    }
+    try testing.expect(g1_leader);
+
+    // Propose & commit a mutation on Group 1 while Group 0's mutex is STILL held!
+    const p = try model.Path.parse("/orgs/acme/users/u1");
+    const fields = [_]model.Field{
+        .{ .key = "name", .value = .{ .string = "hello-g1" } },
+    };
+    const env = MutationEnvelope{
+        .client_id = "c1",
+        .mutation_id = "m1",
+        .op = .set,
+        .path = p,
+        .payload = .{ .object = &fields },
+    };
+    const prop_res = try engine.proposeAndAwaitMutationForGroup(1, env, null, 2000);
+    switch (prop_res) {
+        .committed => |out| {
+            defer out.deinit(alloc);
+            try testing.expect(out == .ok);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Linearizable ReadIndex on Group 1 (with Group 0 locked) would check catalog freshness;
+    // verify direct Group 1 applied_index advanced cleanly while Group 0 remained untouched.
+    const st1_after = engine.groupStatus(1);
+    try testing.expect(st1_after.applied_index >= 2);
+}
+
+test "Wave 4B D1: condition variable wakeup delivers fast commit and ReadIndex completion" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var posix_io = io_mod.PosixStorageIO.init(alloc, io, tmp.dir);
+    defer posix_io.deinit();
+    var real_clock = io_mod.RealClock.init(io);
+    const clk = real_clock.clock();
+
+    var lsm = try zdb_core.storage.LsmEngine.open(alloc, posix_io.storageIO(), clk, ".", .{
+        .enable_group_commit = false,
+        .background_compaction = false,
+    });
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(alloc, 4);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(alloc);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(alloc);
+    defer rls.deinit();
+    var tracker = security.SecurityVersionTracker.init(1);
+    var ms = security.MembershipStore.init(alloc, &tracker);
+    defer ms.deinit();
+
+    var pe = try partition.PartitionEngine.init(
+        alloc,
+        &lsm,
+        &boundaries,
+        &schemas,
+        &rls,
+        ms.lookup(),
+        &tracker,
+        .{},
+        clk,
+    );
+    defer pe.deinit();
+
+    var engine_mutex: std.Io.Mutex = .init;
+    const engine = try CoreRaftEngine.start(
+        alloc,
+        io,
+        &engine_mutex,
+        "1",
+        "127.0.0.1:0",
+        &.{},
+        "",
+        "",
+        1,
+        clk,
+        &pe,
+        &rls,
+        &ms,
+        &tracker,
+        &boundaries,
+    );
+    defer engine.destroy();
+
+    // Wait for single-node leader election
+    var elected = false;
+    for (0..80) |_| {
+        if (engine.status().role == .leader) {
+            elected = true;
+            break;
+        }
+        io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+    }
+    try testing.expect(elected);
+
+    // Measure direct condition-variable wakeup latency when commit_cond is signaled
+    const g0 = engine.getGroupSlot(0);
+    const WakeCtx = struct {
+        io: std.Io,
+        slot: *RaftGroupSlot,
+        signaled_ns: std.atomic.Value(i64) = .init(0),
+        ready: std.atomic.Value(bool) = .init(false),
+        fn run(ctx: *@This(), c: io_mod.Clock) void {
+            while (!ctx.ready.load(.acquire)) {
+                std.atomic.spinLoopHint();
+            }
+            ctx.slot.mutex.lockUncancelable(ctx.io);
+            ctx.signaled_ns.store(c.nowNs(), .release);
+            ctx.slot.commit_cond.broadcast(ctx.io);
+            ctx.slot.mutex.unlock(ctx.io);
+        }
+    };
+    var wctx = WakeCtx{ .io = io, .slot = g0 };
+    const wake_thread = try std.Thread.spawn(.{}, WakeCtx.run, .{ &wctx, clk });
+    g0.mutex.lockUncancelable(io);
+    wctx.ready.store(true, .release);
+    g0.commit_cond.waitTimeout(io, &g0.mutex, .{
+        .duration = .{
+            .raw = std.Io.Duration.fromMilliseconds(500),
+            .clock = .awake,
+        },
+    }) catch {};
+    const woken_ns = clk.nowNs();
+    g0.mutex.unlock(io);
+    wake_thread.join();
+
+    const sig_ns = wctx.signaled_ns.load(.acquire);
+    try testing.expect(sig_ns > 0);
+    // Wakeup latency must be well under 50ms (typically tens of microseconds, never a 2ms poll loop).
+    try testing.expect(woken_ns - sig_ns < 50 * std.time.ns_per_ms);
+
+    // Verify ReadIndex barrier and proposal complete cleanly through the condition-variable path
+    const rb = try engine.awaitLinearizableRead(0, 2000);
+    try testing.expectEqual(ReadBarrierResult.ready, rb);
+
+    const p = try model.Path.parse("/orgs/acme/users/fast");
+    const fields = [_]model.Field{
+        .{ .key = "name", .value = .{ .string = "ok" } },
+    };
+    const env = MutationEnvelope{
+        .client_id = "c1",
+        .mutation_id = "m-fast",
+        .op = .set,
+        .path = p,
+        .payload = .{ .object = &fields },
+    };
+    const pr = try engine.proposeAndAwaitMutation(env, null, 2000);
+    switch (pr) {
+        .committed => |out| {
+            defer out.deinit(alloc);
+            try testing.expect(out == .ok);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}

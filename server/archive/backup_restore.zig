@@ -30,6 +30,9 @@ pub const BackupError = error{
     InvalidBackupSignature,
     BackupBudgetExceeded,
     InvalidTargetDir,
+    MissingWalArchive,
+    WalArchiveGap,
+    TargetSeqNotReached,
 };
 
 pub const BackupSummary = struct {
@@ -71,18 +74,48 @@ pub const RestoreFromArchiveOptions = struct {
     target_time_ns: ?i64 = null,
     target_seq: ?u64 = null,
     replay_wal: bool = false,
+    node_id: []const u8 = wal_archiver_mod.default_node_id,
 };
 
-/// Generates a globally unique, immutable backup identifier `auto-{epoch}-{timestamp}-{seq}`
-/// that never collides across process restarts or Raft leader failovers.
+var g_backup_id_seq: std.atomic.Value(u64) = .init(1);
+const backup_stream_chunk_bytes: usize = 64 * 1024;
+
+/// Generates a collision-resistant, immutable backup identifier
+/// `auto-{epoch}-{timestamp_ms}-{caller_seq}-{global_seq}-{rand_hex}` that never collides
+/// across concurrent manual/scheduled backups, same-second requests, restarts, or leader failovers.
+pub fn generateUniqueBackupId(
+    allocator: Allocator,
+    io: std.Io,
+    epoch: u64,
+    now_ms: i64,
+    caller_seq: u64,
+) Allocator.Error![]u8 {
+    const ts_ms: u64 = if (now_ms > 0) @intCast(now_ms) else 0;
+    const global_seq = g_backup_id_seq.fetchAdd(1, .monotonic);
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    return std.fmt.allocPrint(
+        allocator,
+        "auto-{d}-{d}-{d}-{d}-{s}",
+        .{ epoch, ts_ms, caller_seq, global_seq, &rand_hex },
+    );
+}
+
+/// Generates a collision-resistant, immutable backup identifier using epoch, millisecond timestamp,
+/// caller sequence, process-wide atomic counter, and cryptographic random suffix.
 pub fn generateImmutableBackupId(
     allocator: Allocator,
     epoch: u64,
     now_sec: i64,
     seq: u64,
 ) Allocator.Error![]u8 {
-    const ts: u64 = if (now_sec > 0) @intCast(now_sec) else 0;
-    return std.fmt.allocPrint(allocator, "auto-{d}-{d}-{d}", .{ epoch, ts, seq });
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const now_ms: i64 = if (now_sec > 0) blk: {
+        const sub_ms: i64 = @intCast(@mod(@divFloor(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms), 1000));
+        break :blk now_sec * 1000 + sub_ms;
+    } else 0;
+    return generateUniqueBackupId(allocator, io, epoch, now_ms, seq);
 }
 
 const meta_magic_v2: [8]u8 = "ZDBBAK02".*;
@@ -173,9 +206,11 @@ pub const BackupManager = struct {
             if (!isSafeBackupEntryPath(rel, "sst/")) return error.InvalidBackupPath;
             const rel_dup = try allocator.dupe(u8, rel);
             errdefer allocator.free(rel_dup);
-            const bytes = try lsm.store.readSegmentBytes(allocator, rel);
-            errdefer allocator.free(bytes);
-            try sst_files.append(allocator, .{ .rel_path = rel_dup, .bytes = bytes });
+            const disk_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ lsm.store.base_dir, rel });
+            defer allocator.free(disk_rel);
+            const read_res = try readStorageFileChunked(allocator, lsm.io, disk_rel);
+            errdefer allocator.free(read_res.bytes);
+            try sst_files.append(allocator, .{ .rel_path = rel_dup, .bytes = read_res.bytes });
         }
 
         const wal_names = try lsm.io.listDir(lsm.wal.dir, allocator);
@@ -193,9 +228,9 @@ pub const BackupManager = struct {
             if (!isSafeBackupEntryPath(rel, "wal/")) return error.InvalidBackupPath;
             const disk_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ lsm.wal.dir, wname });
             defer allocator.free(disk_rel);
-            const wbytes = try readStorageFileAll(allocator, lsm.io, disk_rel);
-            errdefer allocator.free(wbytes);
-            try wal_files.append(allocator, .{ .rel_path = rel, .bytes = wbytes });
+            const read_res = try readStorageFileChunked(allocator, lsm.io, disk_rel);
+            errdefer allocator.free(read_res.bytes);
+            try wal_files.append(allocator, .{ .rel_path = rel, .bytes = read_res.bytes });
         }
 
         return .{
@@ -293,8 +328,119 @@ pub const BackupManager = struct {
         };
     }
 
-    /// Creates a consistent MVCC checkpoint (flushing active memtable to immutable SSTables)
-    /// and uploads `MANIFEST`, `SegmentStore` SSTables, and `WAL` segments to `client`
+    /// Streams a pinned `LsmEngine.Checkpoint` file-by-file from disk to `client` using bounded
+    /// 64 KiB chunk reads (never buffering the entire database in RAM at once) while the checkpoint's
+    /// retained `SstableReader` pins prevent background compaction from deleting SSTables mid-upload.
+    pub fn streamBackupFromCheckpoint(
+        allocator: Allocator,
+        lsm: *LsmEngine,
+        cp: *const storage.lsm.Checkpoint,
+        client: *const ObjectStoreClient,
+        backup_name: []const u8,
+    ) !BackupSummary {
+        if (!isSafeBackupName(backup_name)) return error.InvalidBackupName;
+
+        const wal_names = try lsm.io.listDir(lsm.wal.dir, allocator);
+        defer io_mod.StorageIO.freeListDir(allocator, wal_names);
+
+        var wal_rel_paths: std.ArrayList([]u8) = .empty;
+        defer {
+            for (wal_rel_paths.items) |p| allocator.free(p);
+            wal_rel_paths.deinit(allocator);
+        }
+        for (wal_names) |wname| {
+            if (!std.mem.endsWith(u8, wname, ".log")) continue;
+            const rel = try std.fmt.allocPrint(allocator, "wal/{s}", .{wname});
+            errdefer allocator.free(rel);
+            if (!isSafeBackupEntryPath(rel, "wal/")) return error.InvalidBackupPath;
+            try wal_rel_paths.append(allocator, rel);
+        }
+
+        if (cp.segment_paths.len + wal_rel_paths.items.len > max_backup_files) return error.CorruptBackupMeta;
+
+        try client.ensureBucket();
+        var total_bytes: u64 = 0;
+
+        var manifest_sha256: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(cp.manifest_bytes, &manifest_sha256, .{});
+        {
+            const man_key = try std.fmt.allocPrint(allocator, "backups/{s}/MANIFEST", .{backup_name});
+            defer allocator.free(man_key);
+            try client.putObject(man_key, cp.manifest_bytes);
+            total_bytes += cp.manifest_bytes.len;
+        }
+
+        const sst_entries = try allocator.alloc(BackupFileEntryRef, cp.segment_paths.len);
+        defer allocator.free(sst_entries);
+        for (cp.segment_paths, 0..) |rel, i| {
+            if (!isSafeBackupEntryPath(rel, "sst/")) return error.InvalidBackupPath;
+            const disk_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ lsm.store.base_dir, rel });
+            defer allocator.free(disk_rel);
+            const read_res = try readStorageFileChunked(allocator, lsm.io, disk_rel);
+            defer allocator.free(read_res.bytes);
+
+            const obj_key = try std.fmt.allocPrint(allocator, "backups/{s}/{s}", .{ backup_name, rel });
+            defer allocator.free(obj_key);
+            try client.putObject(obj_key, read_res.bytes);
+            total_bytes += read_res.bytes.len;
+            sst_entries[i] = .{
+                .rel_path = rel,
+                .size = read_res.bytes.len,
+                .sha256 = read_res.sha256,
+            };
+        }
+
+        const wal_entries = try allocator.alloc(BackupFileEntryRef, wal_rel_paths.items.len);
+        defer allocator.free(wal_entries);
+        for (wal_rel_paths.items, 0..) |rel, i| {
+            const wname = rel["wal/".len..];
+            const disk_rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ lsm.wal.dir, wname });
+            defer allocator.free(disk_rel);
+            const read_res = try readStorageFileChunked(allocator, lsm.io, disk_rel);
+            defer allocator.free(read_res.bytes);
+
+            const obj_key = try std.fmt.allocPrint(allocator, "backups/{s}/{s}", .{ backup_name, rel });
+            defer allocator.free(obj_key);
+            try client.putObject(obj_key, read_res.bytes);
+            total_bytes += read_res.bytes.len;
+            wal_entries[i] = .{
+                .rel_path = rel,
+                .size = read_res.bytes.len,
+                .sha256 = read_res.sha256,
+            };
+        }
+
+        const desc_bytes = try encodeBackupMeta(
+            allocator,
+            cp.database_epoch,
+            cp.seq,
+            cp.manifest_bytes.len,
+            manifest_sha256,
+            sst_entries,
+            wal_entries,
+            client.signing_key,
+        );
+        defer allocator.free(desc_bytes);
+        {
+            const meta_key = try std.fmt.allocPrint(allocator, "backups/{s}/backup_meta.bin", .{backup_name});
+            defer allocator.free(meta_key);
+            try client.putObject(meta_key, desc_bytes);
+            total_bytes += desc_bytes.len;
+        }
+
+        return .{
+            .backup_name = try allocator.dupe(u8, backup_name),
+            .database_epoch = cp.database_epoch,
+            .checkpoint_seq = cp.seq,
+            .sst_count = cp.segment_paths.len,
+            .wal_count = wal_rel_paths.items.len,
+            .total_bytes_uploaded = total_bytes,
+        };
+    }
+
+    /// Creates a consistent MVCC checkpoint (flushing active memtable to immutable SSTables and
+    /// pinning all checkpointed `SstableReader`s against background compaction) and streams
+    /// `MANIFEST`, `SegmentStore` SSTables, and `WAL` segments file-by-file to `client`
     /// under `backups/{backup_name}/`.
     pub fn backupToStore(
         allocator: Allocator,
@@ -302,9 +448,10 @@ pub const BackupManager = struct {
         client: *const ObjectStoreClient,
         backup_name: []const u8,
     ) !BackupSummary {
-        const prep = try prepareBackupSnapshot(allocator, lsm, backup_name);
-        defer prep.deinit(allocator);
-        return uploadBackupSnapshot(allocator, &prep, client);
+        if (!isSafeBackupName(backup_name)) return error.InvalidBackupName;
+        const cp = try lsm.createCheckpoint(allocator);
+        defer cp.deinit(allocator);
+        return streamBackupFromCheckpoint(allocator, lsm, &cp, client, backup_name);
     }
 
     /// Downloads and cryptographically verifies a backup into a private staging directory,
@@ -350,8 +497,8 @@ pub const BackupManager = struct {
     }
 
     /// Restores a base snapshot backup and optionally performs Point-In-Time Recovery (PITR)
-    /// by replaying CRC32C-verified archived WAL segments (`wal/<epoch>/<seg_id>.wal`) up to
-    /// `target_seq` and/or `target_time_ns` before bumping `database_epoch` and committing atomically.
+    /// by replaying CRC32C-verified archived WAL segments (`wal/<epoch>/<node_id>/<seg_id>.wal`)
+    /// up to `target_seq` and/or `target_time_ns` before bumping `database_epoch` and committing atomically.
     pub fn restoreFromStorePitr(
         allocator: Allocator,
         io: std.Io,
@@ -362,6 +509,33 @@ pub const BackupManager = struct {
         target_time_ns: ?i64,
         target_seq: ?u64,
         replay_wal: bool,
+    ) !RestoreSummary {
+        return restoreFromStorePitrForNode(
+            allocator,
+            io,
+            client,
+            backup_name,
+            target_data_dir,
+            max_total_bytes,
+            target_time_ns,
+            target_seq,
+            replay_wal,
+            wal_archiver_mod.default_node_id,
+        );
+    }
+
+    /// Node-scoped PITR restore failing closed on missing WAL archives, sequence gaps, or unreachable `target_seq`.
+    pub fn restoreFromStorePitrForNode(
+        allocator: Allocator,
+        io: std.Io,
+        client: *const ObjectStoreClient,
+        backup_name: []const u8,
+        target_data_dir: []const u8,
+        max_total_bytes: u64,
+        target_time_ns: ?i64,
+        target_seq: ?u64,
+        replay_wal: bool,
+        node_id: []const u8,
     ) !RestoreSummary {
         if (!isSafeBackupName(backup_name)) return error.InvalidBackupName;
 
@@ -388,10 +562,11 @@ pub const BackupManager = struct {
             }
         }
 
-        var rand_bytes: [8]u8 = undefined;
+        const ts_ms = nowTimestampMs(io);
+        var rand_bytes: [6]u8 = undefined;
         io.random(&rand_bytes);
         const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
-        const staging_path = try std.fmt.allocPrint(allocator, "{s}.restore_staging_{s}", .{ clean_target, &rand_hex });
+        const staging_path = try std.fmt.allocPrint(allocator, "{s}.restore_staging.{d}_{s}", .{ clean_target, ts_ms, &rand_hex });
         defer allocator.free(staging_path);
 
         const private_dir_perms: std.Io.Dir.Permissions = if (builtin.os.tag == .windows)
@@ -492,6 +667,7 @@ pub const BackupManager = struct {
                     client,
                     &lsm,
                     prev_epoch,
+                    node_id,
                     recovered_max_seq,
                     target_time_ns,
                     target_seq,
@@ -612,7 +788,7 @@ pub const BackupManager = struct {
             }
         }
 
-        return restoreFromStorePitr(
+        return restoreFromStorePitrForNode(
             allocator,
             io,
             &client,
@@ -622,6 +798,7 @@ pub const BackupManager = struct {
             opts.target_time_ns,
             opts.target_seq,
             opts.replay_wal,
+            opts.node_id,
         );
     }
 };
@@ -637,6 +814,7 @@ fn replayArchivedWalForPitr(
     client: *const ObjectStoreClient,
     lsm: *LsmEngine,
     base_epoch: u64,
+    node_id: []const u8,
     base_seq: u64,
     target_time_ns: ?i64,
     target_seq: ?u64,
@@ -644,8 +822,9 @@ fn replayArchivedWalForPitr(
 ) !PitrReplayResult {
     var result = PitrReplayResult{ .max_replayed_seq = base_seq };
 
-    const manifest = wal_archiver_mod.WalArchiver.loadManifest(allocator, client, base_epoch) catch |err| switch (err) {
-        error.NotFound => return result,
+    // Fail closed if PITR / WAL replay was requested but the WAL archive manifest is missing.
+    const manifest = wal_archiver_mod.WalArchiver.loadManifestForNode(allocator, client, base_epoch, node_id) catch |err| switch (err) {
+        error.NotFound => return error.MissingWalArchive,
         error.CorruptWalArchive, error.InvalidWalManifest => return error.BackupIntegrityMismatch,
         else => return err,
     };
@@ -667,7 +846,16 @@ fn replayArchivedWalForPitr(
     var stop_replay = false;
     for (sorted_segs) |seg| {
         if (stop_replay) break;
+        if (target_seq) |tseq| {
+            if (result.max_replayed_seq >= tseq) break;
+        }
         if (seg.max_seq <= result.max_replayed_seq) continue;
+
+        // Enforce strict sequence continuity across segments: reject missing WAL segment gaps!
+        const seg_expected_seq = result.max_replayed_seq + 1;
+        if (seg.min_seq > seg_expected_seq) {
+            return error.WalArchiveGap;
+        }
         if (target_seq) |tseq| {
             if (seg.min_seq > tseq) break;
         }
@@ -676,7 +864,10 @@ fn replayArchivedWalForPitr(
         }
         if (seg.byte_len > remaining_budget.*) return error.BackupBudgetExceeded;
 
-        const seg_key = try wal_archiver_mod.segmentObjectKeyAlloc(allocator, base_epoch, seg.segment_id);
+        const seg_key = if (manifest.used_legacy_layout)
+            try wal_archiver_mod.segmentObjectKeyAlloc(allocator, base_epoch, seg.segment_id)
+        else
+            try wal_archiver_mod.segmentObjectKeyForNodeAlloc(allocator, base_epoch, node_id, seg.segment_id);
         defer allocator.free(seg_key);
         const seg_limit: usize = @intCast(@min(seg.byte_len, wal_archiver_mod.max_wal_archive_segment_bytes));
         const raw = client.getObjectWithLimit(allocator, seg_key, seg_limit) catch |err| switch (err) {
@@ -706,6 +897,13 @@ fn replayArchivedWalForPitr(
             offset += storage.wal.frame_header_bytes + payload_len;
 
             if (seq <= result.max_replayed_seq) continue;
+
+            // Enforce strict per-frame sequence continuity (`seq == expected_seq`)
+            const expected_seq = result.max_replayed_seq + 1;
+            if (seq != expected_seq) {
+                return error.WalArchiveGap;
+            }
+
             if (target_seq) |tseq| {
                 if (seq > tseq) {
                     stop_replay = true;
@@ -733,6 +931,12 @@ fn replayArchivedWalForPitr(
 
         if (seg_applied_any) {
             result.segments_replayed += 1;
+        }
+    }
+
+    if (target_seq) |tseq| {
+        if (result.max_replayed_seq < tseq) {
+            return error.TargetSeqNotReached;
         }
     }
 
@@ -803,43 +1007,53 @@ fn commitStagedDirectory(
         return;
     }
 
-    // Target directory already exists: attempt atomic rename swap first.
-    var rand_bytes: [8]u8 = undefined;
+    // Target directory already exists: attempt crash-recoverable atomic rename swap first.
+    // Move existing `<target>` -> `<target>.restore_prev.<ts>`, rename `<staging>` -> `<target>`,
+    // fsync parent directory, and ONLY remove `<target>.restore_prev.<ts>` AFTER `<target>` is in place!
+    const ts_ms = nowTimestampMs(io);
+    var rand_bytes: [6]u8 = undefined;
     io.random(&rand_bytes);
     const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
-    const old_path = try std.fmt.allocPrint(allocator, "{s}.restore_old_{s}", .{ target_path, &rand_hex });
-    defer allocator.free(old_path);
+    const prev_path = try std.fmt.allocPrint(allocator, "{s}.restore_prev.{d}_{s}", .{ target_path, ts_ms, &rand_hex });
+    defer allocator.free(prev_path);
 
-    var swapped_old = false;
-    cwd.rename(target_path, cwd, old_path, io) catch |err| switch (err) {
+    var swapped_prev = false;
+    cwd.rename(target_path, cwd, prev_path, io) catch |err| switch (err) {
         error.FileBusy,
         error.AccessDenied,
         error.PermissionDenied,
         error.CrossDevice,
         => {
-            // Mountpoint / volume fallback: wipe every unlisted file inside `target_path`,
-            // then move all verified staged files into place and fsync.
+            // Mountpoint / volume fallback: crash-recoverable in-place swap using `.restore_prev`
+            // and `.restore_staging` inside `target_path` so failure rolls back instead of wiping!
             try replaceDirInPlace(allocator, io, staging_path, target_path);
             return;
         },
         else => return err,
     };
-    swapped_old = true;
+    swapped_prev = true;
+    fsyncParentDirPath(io, target_path);
 
     cwd.rename(staging_path, cwd, target_path, io) catch |err| {
-        if (swapped_old) {
-            cwd.rename(old_path, cwd, target_path, io) catch {};
+        if (swapped_prev) {
+            cwd.rename(prev_path, cwd, target_path, io) catch {};
+            fsyncParentDirPath(io, target_path);
         }
         return err;
     };
 
-    cwd.deleteTree(io, old_path) catch {};
+    // Fsync parent directory BEFORE deleting `<target>.restore_prev.<ts>` so the new directory
+    // is durably committed on disk first.
     fsyncParentDirPath(io, target_path);
+    cwd.deleteTree(io, prev_path) catch {};
 }
 
-/// Mountpoint-safe full replacement: removes every existing file and subdirectory inside
-/// `target_path` (including any post-backup WAL/SST/MANIFEST/CURRENT/.tmp or unlisted files)
-/// and moves every verified staged entry from `staging_path` into `target_path`.
+/// Mountpoint-safe, crash-recoverable full replacement:
+/// 1. Stages all verified files into `target_dir/.restore_staging.<ts>` BEFORE touching existing files.
+/// 2. Atomically moves all existing entries in `target_dir` into `target_dir/.restore_prev.<ts>`.
+/// 3. Atomically moves all staged entries from `.restore_staging` into `target_dir` (restoring from
+///    `.restore_prev` on any failure so `target_dir` is NEVER left half-deleted!).
+/// 4. Fsyncs `target_dir` and removes `.restore_prev` + `.restore_staging` ONLY AFTER commit.
 fn replaceDirInPlace(
     allocator: Allocator,
     io: std.Io,
@@ -850,15 +1064,89 @@ fn replaceDirInPlace(
     var target_dir = try cwd.openDir(io, target_path, .{ .iterate = true });
     defer target_dir.close(io);
 
-    // 1. Delete EVERY existing entry inside `target_dir` so zero unlisted files survive.
-    try deleteAllDirContents(allocator, io, target_dir);
+    const ts_ms = nowTimestampMs(io);
+    var rand_bytes: [6]u8 = undefined;
+    io.random(&rand_bytes);
+    const rand_hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const local_stage_name = try std.fmt.allocPrint(allocator, ".restore_staging.{d}_{s}", .{ ts_ms, &rand_hex });
+    defer allocator.free(local_stage_name);
+    const local_prev_name = try std.fmt.allocPrint(allocator, ".restore_prev.{d}_{s}", .{ ts_ms, &rand_hex });
+    defer allocator.free(local_prev_name);
 
-    // 2. Move every staged entry into `target_dir`.
-    var staging_dir = try cwd.openDir(io, staging_path, .{ .iterate = true });
-    defer staging_dir.close(io);
-    try moveDirContents(allocator, io, staging_dir, target_dir);
+    // Collect existing entries inside `target_dir` BEFORE creating scratch subdirs.
+    const existing_entries = try listDirEntries(allocator, io, target_dir);
+    defer freeDirEntries(allocator, existing_entries);
 
-    // 3. Fsync target directory and subdirectories.
+    // 1. Copy/move all verified staged files into `target_dir/.restore_staging.<ts>` first
+    //    (if this fails, existing files in `target_dir` are 100% untouched!).
+    try target_dir.createDir(io, local_stage_name, .default_dir);
+    var stage_cleaned = false;
+    errdefer if (!stage_cleaned) {
+        target_dir.deleteTree(io, local_stage_name) catch {};
+    };
+    {
+        var staging_dir = try cwd.openDir(io, staging_path, .{ .iterate = true });
+        defer staging_dir.close(io);
+        var local_stage_dir = try target_dir.openDir(io, local_stage_name, .{ .iterate = true });
+        defer local_stage_dir.close(io);
+        try moveDirContents(allocator, io, staging_dir, local_stage_dir);
+        fsyncDirHandle(local_stage_dir);
+    }
+
+    const staged_entries = blk: {
+        var local_stage_dir = try target_dir.openDir(io, local_stage_name, .{ .iterate = true });
+        defer local_stage_dir.close(io);
+        break :blk try listDirEntries(allocator, io, local_stage_dir);
+    };
+    defer freeDirEntries(allocator, staged_entries);
+
+    // 2. Move every existing entry into `target_dir/.restore_prev.<ts>` (same filesystem -> atomic rename).
+    try target_dir.createDir(io, local_prev_name, .default_dir);
+    var prev_cleaned = false;
+    var moved_existing_count: usize = 0;
+    var moved_staged_count: usize = 0;
+    var committed = false;
+    errdefer if (!committed) {
+        // Roll back any newly promoted entries and restore all original entries from `.restore_prev`!
+        if (target_dir.openDir(io, local_stage_name, .{ .iterate = true })) |lsd| {
+            var sdir = lsd;
+            defer sdir.close(io);
+            for (staged_entries[0..moved_staged_count]) |e| {
+                target_dir.rename(e.name, sdir, e.name, io) catch {};
+            }
+        } else |_| {}
+        if (target_dir.openDir(io, local_prev_name, .{ .iterate = true })) |lpd| {
+            var pdir = lpd;
+            defer pdir.close(io);
+            for (existing_entries[0..moved_existing_count]) |e| {
+                pdir.rename(e.name, target_dir, e.name, io) catch {};
+            }
+        } else |_| {}
+        fsyncDirHandle(target_dir);
+        if (!prev_cleaned) target_dir.deleteTree(io, local_prev_name) catch {};
+    };
+
+    {
+        var local_prev_dir = try target_dir.openDir(io, local_prev_name, .{ .iterate = true });
+        defer local_prev_dir.close(io);
+        for (existing_entries) |e| {
+            try target_dir.rename(e.name, local_prev_dir, e.name, io);
+            moved_existing_count += 1;
+        }
+        fsyncDirHandle(local_prev_dir);
+    }
+
+    // 3. Promote every staged entry from `.restore_staging` into `target_dir` (same filesystem -> atomic rename).
+    {
+        var local_stage_dir = try target_dir.openDir(io, local_stage_name, .{ .iterate = true });
+        defer local_stage_dir.close(io);
+        for (staged_entries) |e| {
+            try local_stage_dir.rename(e.name, target_dir, e.name, io);
+            moved_staged_count += 1;
+        }
+    }
+
+    // 4. Fsync target directory and subdirectories BEFORE removing `.restore_prev`!
     fsyncDirHandle(target_dir);
     if (target_dir.openDir(io, "sst", .{})) |d| {
         defer d.close(io);
@@ -868,21 +1156,27 @@ fn replaceDirInPlace(
         defer d.close(io);
         fsyncDirHandle(d);
     } else |_| {}
+    committed = true;
 
+    // 5. Cleanup scratch dirs ONLY AFTER new target is durably in place.
+    target_dir.deleteTree(io, local_prev_name) catch {};
+    prev_cleaned = true;
+    target_dir.deleteTree(io, local_stage_name) catch {};
+    stage_cleaned = true;
     cwd.deleteTree(io, staging_path) catch {};
 }
 
-fn deleteAllDirContents(allocator: Allocator, io: std.Io, dir: std.Io.Dir) !void {
-    const EntryInfo = struct {
-        name: []u8,
-        is_dir: bool,
-    };
-    var entries: std.ArrayList(EntryInfo) = .empty;
-    defer {
+const DirEntryInfo = struct {
+    name: []u8,
+    is_dir: bool,
+};
+
+fn listDirEntries(allocator: Allocator, io: std.Io, dir: std.Io.Dir) ![]DirEntryInfo {
+    var entries: std.ArrayList(DirEntryInfo) = .empty;
+    errdefer {
         for (entries.items) |e| allocator.free(e.name);
         entries.deinit(allocator);
     }
-
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         try entries.append(allocator, .{
@@ -890,14 +1184,18 @@ fn deleteAllDirContents(allocator: Allocator, io: std.Io, dir: std.Io.Dir) !void
             .is_dir = entry.kind == .directory,
         });
     }
+    return entries.toOwnedSlice(allocator);
+}
 
-    for (entries.items) |e| {
-        if (e.is_dir) {
-            try dir.deleteTree(io, e.name);
-        } else {
-            try dir.deleteFile(io, e.name);
-        }
-    }
+fn freeDirEntries(allocator: Allocator, entries: []DirEntryInfo) void {
+    for (entries) |e| allocator.free(e.name);
+    allocator.free(entries);
+}
+
+fn nowTimestampMs(io: std.Io) u64 {
+    const ns = std.Io.Clock.real.now(io).nanoseconds;
+    if (ns <= 0) return 0;
+    return @intCast(@divFloor(ns, std.time.ns_per_ms));
 }
 
 fn moveDirContents(
@@ -987,17 +1285,31 @@ fn fsyncParentDirPath(io: std.Io, path: []const u8) void {
     fsyncDirHandle(dir);
 }
 
-fn readStorageFileAll(allocator: Allocator, sio: io_mod.StorageIO, path: []const u8) ![]u8 {
+const ChunkedReadResult = struct {
+    bytes: []u8,
+    sha256: [32]u8,
+};
+
+/// Reads a storage file in bounded 64 KiB chunks while computing its SHA-256 digest incrementally.
+fn readStorageFileChunked(allocator: Allocator, sio: io_mod.StorageIO, path: []const u8) !ChunkedReadResult {
     const h = try sio.open(path, .{ .read = true });
     defer sio.close(h);
     const sz = try sio.fileSize(h);
     const buf = try allocator.alloc(u8, @intCast(sz));
     errdefer allocator.free(buf);
-    if (buf.len > 0) {
-        const n = try sio.preadAll(h, buf, 0);
-        if (n != buf.len) return error.UnexpectedEof;
+
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var offset: usize = 0;
+    while (offset < buf.len) {
+        const want = @min(backup_stream_chunk_bytes, buf.len - offset);
+        const n = try sio.preadAll(h, buf[offset .. offset + want], @intCast(offset));
+        if (n == 0) return error.UnexpectedEof;
+        hasher.update(buf[offset .. offset + n]);
+        offset += n;
     }
-    return buf;
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return .{ .bytes = buf, .sha256 = digest };
 }
 
 fn collectKnownPartitions(allocator: Allocator, lsm: *const LsmEngine) ![]const []u8 {
@@ -1752,25 +2064,31 @@ test "Finding #9: tampered backup objects and invalid HMAC signatures fail resto
     }
 }
 
-test "P0-5: generateImmutableBackupId produces unique safe IDs and restoreFromArchive restores by ID or path" {
+test "P0-5: generateImmutableBackupId produces collision-resistant safe IDs and restoreFromArchive restores by ID or path" {
     const testing = std.testing;
     const partition = zdb_core.partition;
     const security = zdb_core.security;
 
     const id1 = try generateImmutableBackupId(testing.allocator, 1, 1_735_300_000, 1);
     defer testing.allocator.free(id1);
-    try testing.expectEqualStrings("auto-1-1735300000-1", id1);
+    try testing.expect(std.mem.startsWith(u8, id1, "auto-1-1735300000"));
     try testing.expect(isSafeBackupName(id1));
+
+    // Same epoch, same second, same caller seq -> MUST NOT collide (global atomic seq + random hex)!
+    const id1_same_sec = try generateImmutableBackupId(testing.allocator, 1, 1_735_300_000, 1);
+    defer testing.allocator.free(id1_same_sec);
+    try testing.expect(isSafeBackupName(id1_same_sec));
+    try testing.expect(!std.mem.eql(u8, id1, id1_same_sec));
 
     const id2 = try generateImmutableBackupId(testing.allocator, 2, 1_735_300_005, 1);
     defer testing.allocator.free(id2);
-    try testing.expectEqualStrings("auto-2-1735300005-1", id2);
+    try testing.expect(std.mem.startsWith(u8, id2, "auto-2-1735300005"));
     try testing.expect(!std.mem.eql(u8, id1, id2));
 
-    // Negative timestamp clamps to 0 and remains valid
+    // Negative timestamp clamps to 0 and remains valid & collision-resistant
     const id_neg = try generateImmutableBackupId(testing.allocator, 1, -10, 7);
     defer testing.allocator.free(id_neg);
-    try testing.expectEqualStrings("auto-1-0-7", id_neg);
+    try testing.expect(std.mem.startsWith(u8, id_neg, "auto-1-0-7-"));
     try testing.expect(isSafeBackupName(id_neg));
 
     // End-to-end restoreFromArchive via direct local backup path
@@ -1833,4 +2151,132 @@ test "P0-5: generateImmutableBackupId produces unique safe IDs and restoreFromAr
     defer rsum.deinit(testing.allocator);
     try testing.expectEqualStrings(id1, rsum.backup_name);
     try testing.expectEqual(@as(u64, 2), rsum.new_epoch);
+}
+
+test "C3: Fail-closed PITR rejects MissingWalArchive, WalArchiveGap, and TargetSeqNotReached" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const arch_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/pitr_fc_arch", .{&tmp.sub_path});
+    defer testing.allocator.free(arch_dir);
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/pitr_fc_src", .{&tmp.sub_path});
+    defer testing.allocator.free(src_dir);
+    const dst_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/pitr_fc_dst", .{&tmp.sub_path});
+    defer testing.allocator.free(dst_dir);
+
+    var client = try ObjectStoreClient.initLocalDir(testing.allocator, testing.io, arch_dir, "zdb-fc");
+    defer client.deinit();
+
+    try std.Io.Dir.cwd().createDirPath(testing.io, src_dir);
+    var sim_clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    const lsm_cfg = storage.LsmConfig{
+        .wal_segment_bytes = 160,
+        .max_memtable_bytes = 64 * 1024,
+        .auto_compact_on_flush = false,
+    };
+
+    var base_epoch: u64 = 0;
+    const pad = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+    {
+        var sh = try std.Io.Dir.cwd().openDir(testing.io, src_dir, .{ .iterate = true });
+        defer sh.close(testing.io);
+        var posix = io_mod.PosixStorageIO.init(testing.allocator, testing.io, sh);
+        defer posix.deinit();
+        var lsm = try LsmEngine.open(testing.allocator, posix.storageIO(), sim_clock.clock(), ".", lsm_cfg);
+        defer lsm.close();
+        base_epoch = lsm.manifest.database_epoch;
+
+        _ = try lsm.applyBatch(&.{.{ .key = "k0", .value = "base" }}, &.{}, true);
+        const bsum = try BackupManager.backupToStore(testing.allocator, &lsm, &client, "fc-base");
+        defer bsum.deinit(testing.allocator);
+
+        // 1. Before any WAL archive exists -> PITR MUST fail closed with MissingWalArchive!
+        try testing.expectError(
+            error.MissingWalArchive,
+            BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+                .backup_id_or_path = "fc-base",
+                .target_data_dir = dst_dir,
+                .archive_endpoint = arch_dir,
+                .archive_bucket = "zdb-fc",
+                .replay_wal = true,
+                .node_id = "node-fc",
+            }),
+        );
+        try testing.expectError(
+            error.MissingWalArchive,
+            BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+                .backup_id_or_path = "fc-base",
+                .target_data_dir = dst_dir,
+                .archive_endpoint = arch_dir,
+                .archive_bucket = "zdb-fc",
+                .target_seq = 2,
+                .node_id = "node-fc",
+            }),
+        );
+
+        // 2. Write across 3+ WAL segments and archive under node-fc
+        var arch = try wal_archiver_mod.WalArchiver.initWithOptions(testing.allocator, testing.io, src_dir, &client, base_epoch, .{
+            .node_id = "node-fc",
+            .clock_override = sim_clock.clock(),
+        });
+        defer arch.deinit();
+
+        for (1..7) |i| {
+            var kbuf: [24]u8 = undefined;
+            const k = try std.fmt.bufPrint(&kbuf, "k{d}", .{i});
+            _ = try lsm.applyBatch(&.{.{ .key = k, .value = pad }}, &.{}, true);
+        }
+        try testing.expect(lsm.wal.activeSegmentId() >= 3);
+        _ = try arch.archiveOnce();
+    }
+
+    // 3. Requesting target_seq beyond max archived seq -> MUST fail closed with TargetSeqNotReached!
+    try testing.expectError(
+        error.TargetSeqNotReached,
+        BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+            .backup_id_or_path = "fc-base",
+            .target_data_dir = dst_dir,
+            .archive_endpoint = arch_dir,
+            .archive_bucket = "zdb-fc",
+            .target_seq = 999,
+            .node_id = "node-fc",
+        }),
+    );
+
+    // 4. Delete a middle segment from the manifest (creating a sequence gap!) -> MUST fail with WalArchiveGap!
+    {
+        const orig_man = try wal_archiver_mod.WalArchiver.loadManifestForNode(testing.allocator, &client, base_epoch, "node-fc");
+        defer orig_man.deinit(testing.allocator);
+        try testing.expect(orig_man.segments.len >= 3);
+
+        // Drop segment index 1 (middle segment) and re-sign manifest CRC32C
+        var gapped = try testing.allocator.alloc(wal_archiver_mod.WalSegmentMeta, orig_man.segments.len - 1);
+        defer testing.allocator.free(gapped);
+        gapped[0] = orig_man.segments[0];
+        @memcpy(gapped[1..], orig_man.segments[2..]);
+
+        const gap_man = wal_archiver_mod.WalArchiveManifest{
+            .database_epoch = base_epoch,
+            .segments = gapped,
+        };
+        const gap_json = try gap_man.encodeJsonAlloc(testing.allocator);
+        defer testing.allocator.free(gap_json);
+        const man_key = try wal_archiver_mod.manifestObjectKeyForNodeAlloc(testing.allocator, base_epoch, "node-fc");
+        defer testing.allocator.free(man_key);
+        try client.putObject(man_key, gap_json);
+
+        try testing.expectError(
+            error.WalArchiveGap,
+            BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+                .backup_id_or_path = "fc-base",
+                .target_data_dir = dst_dir,
+                .archive_endpoint = arch_dir,
+                .archive_bucket = "zdb-fc",
+                .replay_wal = true,
+                .node_id = "node-fc",
+            }),
+        );
+    }
 }

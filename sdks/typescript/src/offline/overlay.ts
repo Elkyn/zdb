@@ -28,6 +28,8 @@ import type { OutboxEntry } from "./outbox.ts";
 
 const I64_MIN = -(1n << 63n);
 const I64_MAX = (1n << 63n) - 1n;
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 export interface LocalWatchSubscription {
   id: number;
@@ -156,18 +158,28 @@ function incrementSubpathValue(
       if (numCur === null) {
         return { ok: false, code: ErrorCode.TYPE_MISMATCH };
       }
-      if (typeof numCur === "bigint") {
-        if (typeof numDelta === "bigint") {
-          const sum = numCur + numDelta;
-          if (sum < I64_MIN || sum > I64_MAX) {
-            return { ok: false, code: ErrorCode.NUMERIC_OVERFLOW };
-          }
+      const curIsInt =
+        typeof numCur === "bigint" ||
+        (Number.isInteger(numCur) && Number.isSafeInteger(numCur) && !Object.is(numCur, -0));
+      const deltaIsInt =
+        typeof numDelta === "bigint" ||
+        (Number.isInteger(numDelta) && Number.isSafeInteger(numDelta) && !Object.is(numDelta, -0));
+      if (curIsInt && deltaIsInt) {
+        const sum = BigInt(numCur) + BigInt(numDelta);
+        if (sum < I64_MIN || sum > I64_MAX) {
+          return { ok: false, code: ErrorCode.NUMERIC_OVERFLOW };
+        }
+        if (typeof numCur === "bigint" && typeof numDelta === "bigint") {
           nextVal = sum;
+        } else if (sum >= MIN_SAFE_BIGINT && sum <= MAX_SAFE_BIGINT) {
+          nextVal = Number(sum);
         } else {
-          nextVal = Number(numCur) + numDelta;
+          nextVal = sum;
         }
       } else {
-        nextVal = typeof numDelta === "bigint" ? numCur + Number(numDelta) : numCur + numDelta;
+        const curF = typeof numCur === "bigint" ? Number(numCur) : numCur;
+        const deltaF = typeof numDelta === "bigint" ? Number(numDelta) : numDelta;
+        nextVal = curF + deltaF;
       }
     }
     return { ok: true, value: setFieldInObject(root, head, nextVal) };

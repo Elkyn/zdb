@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const zdb_core = @import("core");
 const obj_mod = @import("local_object_store.zig");
+const logger = @import("../logger.zig");
 
 const io_mod = zdb_core.io;
 const storage = zdb_core.storage;
@@ -11,11 +12,13 @@ const ObjectStoreClient = obj_mod.ObjectStoreClient;
 
 pub const max_wal_manifest_bytes: usize = 8 * 1024 * 1024;
 pub const max_wal_archive_segment_bytes: usize = 64 * 1024 * 1024;
+pub const default_node_id: []const u8 = "node-1";
 
 pub const WalArchiveError = error{
     CorruptWalArchive,
     CorruptWalSegment,
     InvalidWalManifest,
+    InvalidNodeId,
     OutOfMemory,
 };
 
@@ -68,11 +71,12 @@ pub const WalSegmentMeta = struct {
     }
 };
 
-/// Epoch-scoped CRC32C-verified WAL archive manifest (`wal/<epoch>/wal_manifest.json`).
+/// Epoch- and node-scoped CRC32C-verified WAL archive manifest (`wal/<epoch>/<node_id>/wal_manifest.json`).
 pub const WalArchiveManifest = struct {
     database_epoch: u64,
     manifest_crc32c: u32 = 0,
     segments: []WalSegmentMeta,
+    used_legacy_layout: bool = false,
 
     pub fn deinit(self: WalArchiveManifest, allocator: Allocator) void {
         for (self.segments) |seg| seg.deinit(allocator);
@@ -212,12 +216,44 @@ fn encodeSegmentsArrayJson(allocator: Allocator, segments: []const WalSegmentMet
     return buf.toOwnedSlice(allocator);
 }
 
+pub fn isSafeNodeId(node_id: []const u8) bool {
+    if (node_id.len == 0 or node_id.len > 128) return false;
+    if (std.mem.eql(u8, node_id, ".") or std.mem.eql(u8, node_id, "..")) return false;
+    for (node_id) |c| {
+        if (c == '/' or c == '\\' or c == 0 or c < 0x20 or c == 0x7f) return false;
+    }
+    return true;
+}
+
+/// Legacy epoch-only WAL segment object key (`wal/<epoch>/<segment_id>.wal`).
 pub fn segmentObjectKeyAlloc(allocator: Allocator, epoch: u64, segment_id: u64) Allocator.Error![]u8 {
     return std.fmt.allocPrint(allocator, "wal/{d}/{d}.wal", .{ epoch, segment_id });
 }
 
+/// Legacy epoch-only WAL manifest object key (`wal/<epoch>/wal_manifest.json`).
 pub fn manifestObjectKeyAlloc(allocator: Allocator, epoch: u64) Allocator.Error![]u8 {
     return std.fmt.allocPrint(allocator, "wal/{d}/wal_manifest.json", .{epoch});
+}
+
+/// Node/lineage-scoped WAL segment object key (`wal/<epoch>/<node_id>/<segment_id>.wal`).
+pub fn segmentObjectKeyForNodeAlloc(
+    allocator: Allocator,
+    epoch: u64,
+    node_id: []const u8,
+    segment_id: u64,
+) Allocator.Error![]u8 {
+    if (node_id.len == 0) return segmentObjectKeyAlloc(allocator, epoch, segment_id);
+    return std.fmt.allocPrint(allocator, "wal/{d}/{s}/{d}.wal", .{ epoch, node_id, segment_id });
+}
+
+/// Node/lineage-scoped WAL manifest object key (`wal/<epoch>/<node_id>/wal_manifest.json`).
+pub fn manifestObjectKeyForNodeAlloc(
+    allocator: Allocator,
+    epoch: u64,
+    node_id: []const u8,
+) Allocator.Error![]u8 {
+    if (node_id.len == 0) return manifestObjectKeyAlloc(allocator, epoch);
+    return std.fmt.allocPrint(allocator, "wal/{d}/{s}/wal_manifest.json", .{ epoch, node_id });
 }
 
 pub const ScannedWalInfo = struct {
@@ -338,20 +374,40 @@ const ArchivedSegmentState = struct {
     }
 };
 
+pub const SealedArchivedCallback = *const fn (ctx: ?*anyopaque, max_sealed_seg_id: u64) void;
+
+pub const WalArchiverOptions = struct {
+    node_id: []const u8 = default_node_id,
+    clock_override: ?io_mod.Clock = null,
+    lsm: ?*storage.LsmEngine = null,
+    on_sealed_archived: ?SealedArchivedCallback = null,
+    on_sealed_archived_ctx: ?*anyopaque = null,
+};
+
 /// Continuous incremental WAL archiver watching `{data_dir}/wal/wal_*.log` and uploading
-/// CRC32C-verified WAL prefixes to `wal/<epoch>/<segment_id>.wal` alongside `wal/<epoch>/wal_manifest.json`.
-/// Opens live WAL segments strictly read-only and never modifies or truncates active WAL files.
+/// CRC32C-verified WAL prefixes to `wal/<epoch>/<node_id>/<segment_id>.wal` alongside
+/// `wal/<epoch>/<node_id>/wal_manifest.json`.
+/// Reloads any existing remote manifest on startup so restarts never drop archive history,
+/// skips unchanged active segments, logs errors with `archive_errors_total`, and advances
+/// `LsmEngine`'s WAL archival pin once sealed segments are durably archived.
 pub const WalArchiver = struct {
     allocator: Allocator,
     io: std.Io,
     data_dir: []u8,
+    node_id: []u8,
     client: *const ObjectStoreClient,
     database_epoch: u64,
     real_clock: io_mod.RealClock,
     clock_override: ?io_mod.Clock = null,
 
+    lsm: ?*storage.LsmEngine = null,
+    on_sealed_archived: ?SealedArchivedCallback = null,
+    on_sealed_archived_ctx: ?*anyopaque = null,
+
     mutex: std.Io.Mutex = .init,
     archived: std.AutoHashMapUnmanaged(u64, ArchivedSegmentState) = .empty,
+    manifest_loaded: bool = false,
+    archive_errors_total: std.atomic.Value(u64) = .init(0),
     stop_requested: std.atomic.Value(bool) = .init(false),
     bg_thread: ?std.Thread = null,
     poll_interval_ms: u64 = 1000,
@@ -364,14 +420,41 @@ pub const WalArchiver = struct {
         database_epoch: u64,
         clock_override: ?io_mod.Clock,
     ) Allocator.Error!WalArchiver {
+        return initWithOptions(allocator, io, data_dir, client, database_epoch, .{
+            .clock_override = clock_override,
+        });
+    }
+
+    pub fn initWithOptions(
+        allocator: Allocator,
+        io: std.Io,
+        data_dir: []const u8,
+        client: *const ObjectStoreClient,
+        database_epoch: u64,
+        opts: WalArchiverOptions,
+    ) Allocator.Error!WalArchiver {
+        const effective_node = if (isSafeNodeId(opts.node_id)) opts.node_id else default_node_id;
+        const dir_dup = try allocator.dupe(u8, data_dir);
+        errdefer allocator.free(dir_dup);
+        const node_dup = try allocator.dupe(u8, effective_node);
+        errdefer allocator.free(node_dup);
+
+        if (opts.lsm) |lsm_ptr| {
+            lsm_ptr.enableWalArchivalPin(true);
+        }
+
         return .{
             .allocator = allocator,
             .io = io,
-            .data_dir = try allocator.dupe(u8, data_dir),
+            .data_dir = dir_dup,
+            .node_id = node_dup,
             .client = client,
             .database_epoch = database_epoch,
             .real_clock = io_mod.RealClock.init(io),
-            .clock_override = clock_override,
+            .clock_override = opts.clock_override,
+            .lsm = opts.lsm,
+            .on_sealed_archived = opts.on_sealed_archived,
+            .on_sealed_archived_ctx = opts.on_sealed_archived_ctx,
         };
     }
 
@@ -380,7 +463,44 @@ pub const WalArchiver = struct {
         var it = self.archived.valueIterator();
         while (it.next()) |st| st.deinit(self.allocator);
         self.archived.deinit(self.allocator);
+        self.allocator.free(self.node_id);
         self.allocator.free(self.data_dir);
+    }
+
+    pub fn setNodeId(self: *WalArchiver, node_id: []const u8) !void {
+        if (!isSafeNodeId(node_id)) return error.InvalidNodeId;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (std.mem.eql(u8, self.node_id, node_id)) return;
+        const dup = try self.allocator.dupe(u8, node_id);
+        self.allocator.free(self.node_id);
+        self.node_id = dup;
+        var it = self.archived.valueIterator();
+        while (it.next()) |st| st.deinit(self.allocator);
+        self.archived.clearRetainingCapacity();
+        self.manifest_loaded = false;
+    }
+
+    pub fn attachLsm(self: *WalArchiver, lsm: *storage.LsmEngine) void {
+        self.mutex.lockUncancelable(self.io);
+        self.lsm = lsm;
+        self.mutex.unlock(self.io);
+        lsm.enableWalArchivalPin(true);
+    }
+
+    pub fn setSealedArchivedCallback(
+        self: *WalArchiver,
+        cb: ?SealedArchivedCallback,
+        ctx: ?*anyopaque,
+    ) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.on_sealed_archived = cb;
+        self.on_sealed_archived_ctx = ctx;
+    }
+
+    pub fn archiveErrorsTotal(self: *const WalArchiver) u64 {
+        return self.archive_errors_total.load(.acquire);
     }
 
     pub fn startBackground(self: *WalArchiver, interval_ms: u64) !void {
@@ -406,6 +526,7 @@ pub const WalArchiver = struct {
         while (it.next()) |st| st.deinit(self.allocator);
         self.archived.clearRetainingCapacity();
         self.database_epoch = new_epoch;
+        self.manifest_loaded = false;
     }
 
     fn nowNs(self: *WalArchiver) i64 {
@@ -425,134 +546,238 @@ pub const WalArchiver = struct {
         }
     }
 
-    /// Scans `{data_dir}/wal/` read-only, archives any new or grown sealed/active WAL segments
-    /// (complete CRC32C-verified frames only) to `wal/<epoch>/<segment_id>.wal`, and atomically
-    /// updates `wal/<epoch>/wal_manifest.json`.
-    pub fn archiveOnce(self: *WalArchiver) !WalArchiveStats {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+    fn ensureRemoteManifestLoadedLocked(self: *WalArchiver) !void {
+        if (self.manifest_loaded) return;
 
-        var stats = WalArchiveStats{};
-        const wal_dir_path = try std.fmt.allocPrint(self.allocator, "{s}/wal", .{self.data_dir});
-        defer self.allocator.free(wal_dir_path);
+        const man_key = try manifestObjectKeyForNodeAlloc(self.allocator, self.database_epoch, self.node_id);
+        defer self.allocator.free(man_key);
 
-        var wal_dir = std.Io.Dir.cwd().openDir(self.io, wal_dir_path, .{ .iterate = true }) catch |err| switch (err) {
-            error.FileNotFound => return stats,
+        const raw = self.client.getObjectWithLimit(self.allocator, man_key, max_wal_manifest_bytes) catch |err| switch (err) {
+            error.NotFound => {
+                self.manifest_loaded = true;
+                return;
+            },
             else => return err,
         };
-        defer wal_dir.close(self.io);
+        defer self.allocator.free(raw);
 
-        const LocalSeg = struct {
-            id: u64,
-            name: []u8,
+        const existing = try WalArchiveManifest.decodeJson(self.allocator, raw);
+        defer existing.deinit(self.allocator);
+
+        if (existing.database_epoch != self.database_epoch) {
+            return error.CorruptWalArchive;
+        }
+
+        for (existing.segments) |seg| {
+            const gop = try self.archived.getOrPut(self.allocator, seg.segment_id);
+            if (!gop.found_existing) {
+                var spans_list: std.ArrayList(SeqTimestampSpan) = .empty;
+                errdefer spans_list.deinit(self.allocator);
+                if (seg.spans.len > 0) {
+                    try spans_list.appendSlice(self.allocator, seg.spans);
+                }
+                gop.value_ptr.* = .{
+                    .segment_id = seg.segment_id,
+                    .min_seq = seg.min_seq,
+                    .max_seq = seg.max_seq,
+                    .min_ts_ns = seg.min_ts_ns,
+                    .max_ts_ns = seg.max_ts_ns,
+                    .crc32c = seg.crc32c,
+                    .byte_len = seg.byte_len,
+                    .sealed = seg.sealed,
+                    .spans = spans_list,
+                };
+            }
+        }
+        self.manifest_loaded = true;
+    }
+
+    /// Scans `{data_dir}/wal/` read-only, reloads any existing remote manifest on first run,
+    /// archives any new or grown sealed/active WAL segments (complete CRC32C-verified frames only)
+    /// to `wal/<epoch>/<node_id>/<segment_id>.wal`, atomically updates
+    /// `wal/<epoch>/<node_id>/wal_manifest.json`, and advances the WAL archival pin watermark.
+    pub fn archiveOnce(self: *WalArchiver) !WalArchiveStats {
+        return self.archiveOnceInner() catch |err| {
+            _ = self.archive_errors_total.fetchAdd(1, .monotonic);
+            logger.err(self.io, "wal_archiver", "WAL archival cycle failed", &.{
+                logger.Field.str("node_id", self.node_id),
+                logger.Field.uint("epoch", self.database_epoch),
+                logger.Field.str("error", @errorName(err)),
+            });
+            return err;
         };
-        var local_segs: std.ArrayList(LocalSeg) = .empty;
-        defer {
-            for (local_segs.items) |s| self.allocator.free(s.name);
-            local_segs.deinit(self.allocator);
-        }
+    }
 
-        var it = wal_dir.iterate();
-        while (try it.next(self.io)) |entry| {
-            if (entry.kind == .directory) continue;
-            if (parseWalSegmentFilename(entry.name)) |seg_id| {
-                try local_segs.append(self.allocator, .{
-                    .id = seg_id,
-                    .name = try self.allocator.dupe(u8, entry.name),
-                });
-            }
-        }
-        if (local_segs.items.len == 0) return stats;
+    fn archiveOnceInner(self: *WalArchiver) !WalArchiveStats {
+        var max_archived_sealed_seg_id: u64 = 0;
+        var lsm_to_notify: ?*storage.LsmEngine = null;
+        var cb_to_notify: ?SealedArchivedCallback = null;
+        var cb_ctx: ?*anyopaque = null;
+        var stats = WalArchiveStats{};
 
-        std.mem.sort(LocalSeg, local_segs.items, {}, struct {
-            fn lessThan(_: void, a: LocalSeg, b: LocalSeg) bool {
-                return a.id < b.id;
-            }
-        }.lessThan);
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
-        const highest_seg_id = local_segs.items[local_segs.items.len - 1].id;
-        const now_ns = self.nowNs();
-        var manifest_dirty = false;
-        var bucket_ensured = false;
+            // 1. Seed `archived` from any existing remote manifest so restarts never drop prior history.
+            try self.ensureRemoteManifestLoadedLocked();
 
-        for (local_segs.items) |seg| {
-            stats.segments_scanned += 1;
-            const is_active = (seg.id == highest_seg_id);
-            const is_sealed = !is_active;
+            const wal_dir_path = try std.fmt.allocPrint(self.allocator, "{s}/wal", .{self.data_dir});
+            defer self.allocator.free(wal_dir_path);
 
-            const raw = readWalFileReadOnly(self.allocator, self.io, wal_dir, seg.name) catch |err| switch (err) {
-                error.FileNotFound => continue, // Deleted by compaction concurrently
+            var wal_dir = std.Io.Dir.cwd().openDir(self.io, wal_dir_path, .{ .iterate = true }) catch |err| switch (err) {
+                error.FileNotFound => return stats,
                 else => return err,
             };
-            defer self.allocator.free(raw);
+            defer wal_dir.close(self.io);
 
-            const scan = try scanValidWalPrefix(raw, seg.id, is_active);
-            if (scan.frame_count == 0 or scan.valid_end_offset <= wal_mod.wal_header_bytes) {
-                continue;
+            const LocalSeg = struct {
+                id: u64,
+                name: []u8,
+            };
+            var local_segs: std.ArrayList(LocalSeg) = .empty;
+            defer {
+                for (local_segs.items) |s| self.allocator.free(s.name);
+                local_segs.deinit(self.allocator);
             }
 
-            const valid_slice = raw[0..scan.valid_end_offset];
-            const seg_crc = Crc32c.hash(valid_slice);
-
-            if (self.archived.getPtr(seg.id)) |prev| {
-                if (prev.byte_len == valid_slice.len and prev.crc32c == seg_crc and prev.sealed == is_sealed) {
-                    if (prev.max_seq > stats.max_archived_seq) stats.max_archived_seq = prev.max_seq;
-                    continue;
+            var it = wal_dir.iterate();
+            while (try it.next(self.io)) |entry| {
+                if (entry.kind == .directory) continue;
+                if (parseWalSegmentFilename(entry.name)) |seg_id| {
+                    try local_segs.append(self.allocator, .{
+                        .id = seg_id,
+                        .name = try self.allocator.dupe(u8, entry.name),
+                    });
                 }
             }
+            if (local_segs.items.len == 0) return stats;
 
-            if (!bucket_ensured) {
-                try self.client.ensureBucket();
-                bucket_ensured = true;
-            }
+            std.mem.sort(LocalSeg, local_segs.items, {}, struct {
+                fn lessThan(_: void, a: LocalSeg, b: LocalSeg) bool {
+                    return a.id < b.id;
+                }
+            }.lessThan);
 
-            const obj_key = try segmentObjectKeyAlloc(self.allocator, self.database_epoch, seg.id);
-            defer self.allocator.free(obj_key);
-            try self.client.putObject(obj_key, valid_slice);
+            const highest_seg_id = local_segs.items[local_segs.items.len - 1].id;
+            const now_ns = self.nowNs();
+            var manifest_dirty = false;
+            var bucket_ensured = false;
 
-            const gop = try self.archived.getOrPut(self.allocator, seg.id);
-            if (!gop.found_existing) {
-                gop.value_ptr.* = .{
-                    .segment_id = seg.id,
-                    .min_seq = scan.min_seq,
-                    .max_seq = scan.max_seq,
-                    .min_ts_ns = now_ns,
-                    .max_ts_ns = now_ns,
-                    .crc32c = seg_crc,
-                    .byte_len = valid_slice.len,
-                    .sealed = is_sealed,
+            for (local_segs.items) |seg| {
+                stats.segments_scanned += 1;
+                const is_active = (seg.id == highest_seg_id);
+                const is_sealed = !is_active;
+
+                const raw = readWalFileReadOnly(self.allocator, self.io, wal_dir, seg.name) catch |err| switch (err) {
+                    error.FileNotFound => continue, // Deleted by compaction concurrently
+                    else => return err,
                 };
-                try gop.value_ptr.spans.append(self.allocator, .{
-                    .min_seq = scan.min_seq,
-                    .max_seq = scan.max_seq,
-                    .ts_ns = now_ns,
-                });
-            } else {
-                const st = gop.value_ptr;
-                if (scan.max_seq > st.max_seq) {
-                    const span_min = @max(scan.min_seq, st.max_seq + 1);
-                    try st.spans.append(self.allocator, .{
-                        .min_seq = span_min,
+                defer self.allocator.free(raw);
+
+                const scan = try scanValidWalPrefix(raw, seg.id, is_active);
+                if (scan.frame_count == 0 or scan.valid_end_offset <= wal_mod.wal_header_bytes) {
+                    continue;
+                }
+
+                const valid_slice = raw[0..scan.valid_end_offset];
+                const seg_crc = Crc32c.hash(valid_slice);
+
+                // Skip re-uploading unchanged active or sealed segments based on (byte_len, max_seq, crc32c).
+                if (self.archived.getPtr(seg.id)) |prev| {
+                    const content_unchanged = (prev.byte_len == valid_slice.len and
+                        prev.max_seq == scan.max_seq and
+                        prev.crc32c == seg_crc);
+                    if (content_unchanged) {
+                        if (prev.max_seq > stats.max_archived_seq) stats.max_archived_seq = prev.max_seq;
+                        if (prev.sealed == is_sealed) {
+                            continue;
+                        }
+                        // Segment transitioned from active -> sealed with identical content; update manifest only.
+                        if (!prev.sealed and is_sealed) {
+                            prev.sealed = true;
+                            manifest_dirty = true;
+                            continue;
+                        }
+                    }
+                }
+
+                if (!bucket_ensured) {
+                    try self.client.ensureBucket();
+                    bucket_ensured = true;
+                }
+
+                const obj_key = try segmentObjectKeyForNodeAlloc(self.allocator, self.database_epoch, self.node_id, seg.id);
+                defer self.allocator.free(obj_key);
+                try self.client.putObject(obj_key, valid_slice);
+
+                const gop = try self.archived.getOrPut(self.allocator, seg.id);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = .{
+                        .segment_id = seg.id,
+                        .min_seq = scan.min_seq,
+                        .max_seq = scan.max_seq,
+                        .min_ts_ns = now_ns,
+                        .max_ts_ns = now_ns,
+                        .crc32c = seg_crc,
+                        .byte_len = valid_slice.len,
+                        .sealed = is_sealed,
+                    };
+                    try gop.value_ptr.spans.append(self.allocator, .{
+                        .min_seq = scan.min_seq,
                         .max_seq = scan.max_seq,
                         .ts_ns = now_ns,
                     });
-                    st.max_seq = scan.max_seq;
-                    if (now_ns > st.max_ts_ns) st.max_ts_ns = now_ns;
+                } else {
+                    const st = gop.value_ptr;
+                    if (scan.max_seq > st.max_seq) {
+                        const span_min = @max(scan.min_seq, st.max_seq + 1);
+                        try st.spans.append(self.allocator, .{
+                            .min_seq = span_min,
+                            .max_seq = scan.max_seq,
+                            .ts_ns = now_ns,
+                        });
+                        st.max_seq = scan.max_seq;
+                        if (now_ns > st.max_ts_ns) st.max_ts_ns = now_ns;
+                    }
+                    if (scan.min_seq < st.min_seq) st.min_seq = scan.min_seq;
+                    st.crc32c = seg_crc;
+                    st.byte_len = valid_slice.len;
+                    st.sealed = is_sealed;
                 }
-                if (scan.min_seq < st.min_seq) st.min_seq = scan.min_seq;
-                st.crc32c = seg_crc;
-                st.byte_len = valid_slice.len;
-                st.sealed = is_sealed;
+
+                stats.segments_uploaded += 1;
+                stats.bytes_uploaded += valid_slice.len;
+                if (scan.max_seq > stats.max_archived_seq) stats.max_archived_seq = scan.max_seq;
+                manifest_dirty = true;
             }
 
-            stats.segments_uploaded += 1;
-            stats.bytes_uploaded += valid_slice.len;
-            if (scan.max_seq > stats.max_archived_seq) stats.max_archived_seq = scan.max_seq;
-            manifest_dirty = true;
+            if (manifest_dirty) {
+                if (!bucket_ensured) {
+                    try self.client.ensureBucket();
+                }
+                try self.uploadManifestLocked();
+            }
+
+            var vit = self.archived.valueIterator();
+            while (vit.next()) |st| {
+                if (st.sealed and st.segment_id > max_archived_sealed_seg_id) {
+                    max_archived_sealed_seg_id = st.segment_id;
+                }
+            }
+            lsm_to_notify = self.lsm;
+            cb_to_notify = self.on_sealed_archived;
+            cb_ctx = self.on_sealed_archived_ctx;
         }
 
-        if (manifest_dirty) {
-            try self.uploadManifestLocked();
+        // Notify LSM archival pin / callback OUTSIDE `self.mutex` only AFTER manifest is durably uploaded.
+        if (max_archived_sealed_seg_id > 0) {
+            if (lsm_to_notify) |lsm_ptr| {
+                lsm_ptr.setArchivedWalSegment(max_archived_sealed_seg_id);
+            }
+            if (cb_to_notify) |cb| {
+                cb(cb_ctx, max_archived_sealed_seg_id);
+            }
         }
 
         return stats;
@@ -579,22 +804,50 @@ pub const WalArchiver = struct {
         const json_bytes = try manifest.encodeJsonAlloc(self.allocator);
         defer self.allocator.free(json_bytes);
 
-        const man_key = try manifestObjectKeyAlloc(self.allocator, self.database_epoch);
+        const man_key = try manifestObjectKeyForNodeAlloc(self.allocator, self.database_epoch, self.node_id);
         defer self.allocator.free(man_key);
         try self.client.putObject(man_key, json_bytes);
     }
 
-    /// Downloads and CRC32C-verifies `wal/<epoch>/wal_manifest.json` from `client`.
+    /// Downloads and CRC32C-verifies `wal/<epoch>/<node_id>/wal_manifest.json` from `client`,
+    /// falling back to legacy `wal/<epoch>/wal_manifest.json` if the node-scoped manifest is absent.
+    pub fn loadManifestForNode(
+        allocator: Allocator,
+        client: *const ObjectStoreClient,
+        database_epoch: u64,
+        node_id: []const u8,
+    ) !WalArchiveManifest {
+        if (node_id.len > 0) {
+            if (!isSafeNodeId(node_id)) return error.InvalidNodeId;
+            const node_key = try manifestObjectKeyForNodeAlloc(allocator, database_epoch, node_id);
+            defer allocator.free(node_key);
+            if (client.getObjectWithLimit(allocator, node_key, max_wal_manifest_bytes)) |raw| {
+                defer allocator.free(raw);
+                var man = try WalArchiveManifest.decodeJson(allocator, raw);
+                man.used_legacy_layout = false;
+                return man;
+            } else |err| switch (err) {
+                error.NotFound => {}, // Fall back to legacy path below
+                else => return err,
+            }
+        }
+
+        const legacy_key = try manifestObjectKeyAlloc(allocator, database_epoch);
+        defer allocator.free(legacy_key);
+        const raw = try client.getObjectWithLimit(allocator, legacy_key, max_wal_manifest_bytes);
+        defer allocator.free(raw);
+        var man = try WalArchiveManifest.decodeJson(allocator, raw);
+        man.used_legacy_layout = true;
+        return man;
+    }
+
+    /// Downloads and CRC32C-verifies the default node's WAL manifest (`node-1`), falling back to legacy layout.
     pub fn loadManifest(
         allocator: Allocator,
         client: *const ObjectStoreClient,
         database_epoch: u64,
     ) !WalArchiveManifest {
-        const man_key = try manifestObjectKeyAlloc(allocator, database_epoch);
-        defer allocator.free(man_key);
-        const raw = try client.getObjectWithLimit(allocator, man_key, max_wal_manifest_bytes);
-        defer allocator.free(raw);
-        return WalArchiveManifest.decodeJson(allocator, raw);
+        return loadManifestForNode(allocator, client, database_epoch, default_node_id);
     }
 };
 
@@ -871,7 +1124,7 @@ test "WalArchiver continuous incremental WAL archiving and true PITR restore to 
     {
         const man = try WalArchiver.loadManifest(testing.allocator, &client, base_epoch);
         defer man.deinit(testing.allocator);
-        const seg_key = try segmentObjectKeyAlloc(testing.allocator, base_epoch, man.segments[man.segments.len - 1].segment_id);
+        const seg_key = try segmentObjectKeyForNodeAlloc(testing.allocator, base_epoch, default_node_id, man.segments[man.segments.len - 1].segment_id);
         defer testing.allocator.free(seg_key);
         const bad_bytes = try client.getObject(testing.allocator, seg_key);
         defer testing.allocator.free(bad_bytes);
@@ -888,5 +1141,155 @@ test "WalArchiver continuous incremental WAL archiving and true PITR restore to 
                 .replay_wal = true,
             }),
         );
+    }
+}
+
+test "C3: WalArchiver reloads manifest on restart, namespaces by node_id, skips unchanged active segments, and advances LSM WAL pin" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const arch_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/c3_arch", .{&tmp.sub_path});
+    defer testing.allocator.free(arch_dir);
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/c3_src", .{&tmp.sub_path});
+    defer testing.allocator.free(src_dir);
+
+    var client = try ObjectStoreClient.initLocalDir(testing.allocator, testing.io, arch_dir, "zdb-c3");
+    defer client.deinit();
+
+    try std.Io.Dir.cwd().createDirPath(testing.io, src_dir);
+    var sh = try std.Io.Dir.cwd().openDir(testing.io, src_dir, .{ .iterate = true });
+    defer sh.close(testing.io);
+    var posix = io_mod.PosixStorageIO.init(testing.allocator, testing.io, sh);
+    defer posix.deinit();
+    var sim_clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, posix.storageIO(), sim_clock.clock(), ".", .{
+        .wal_segment_bytes = 128,
+        .max_memtable_bytes = 64 * 1024,
+        .auto_compact_on_flush = false,
+    });
+    defer lsm.close();
+
+    const epoch = lsm.manifest.database_epoch;
+    const pad = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+    const CbState = struct {
+        last_sealed: u64 = 0,
+        fn onSealed(ctx: ?*anyopaque, seg_id: u64) void {
+            const st: *@This() = @ptrCast(@alignCast(ctx.?));
+            st.last_sealed = seg_id;
+        }
+    };
+    var cb_state = CbState{};
+
+    // Phase 1: Archiver #1 attached to LSM with node_id="node-alpha"
+    {
+        var arch1 = try WalArchiver.initWithOptions(testing.allocator, testing.io, src_dir, &client, epoch, .{
+            .node_id = "node-alpha",
+            .clock_override = sim_clock.clock(),
+            .lsm = &lsm,
+            .on_sealed_archived = CbState.onSealed,
+            .on_sealed_archived_ctx = &cb_state,
+        });
+        defer arch1.deinit();
+
+        try testing.expect(lsm.isWalArchivalPinEnabled());
+
+        // Write across multiple segments and flush -> sealed segments MUST remain pinned until arch1 runs!
+        _ = try lsm.applyBatch(&.{.{ .key = "k1", .value = pad }}, &.{}, true);
+        _ = try lsm.applyBatch(&.{.{ .key = "k2", .value = pad }}, &.{}, true);
+        _ = try lsm.applyBatch(&.{.{ .key = "k3", .value = pad }}, &.{}, true);
+        try lsm.flush();
+        try testing.expect(lsm.wal.activeSegmentId() >= 2);
+        {
+            const segs_before = try lsm.wal.listSegments(testing.allocator);
+            defer wal_mod.Wal.freeSegments(testing.allocator, segs_before);
+            try testing.expectEqual(@as(u64, 1), segs_before[0].id);
+        }
+
+        // Archive once: uploads segments under wal/<epoch>/node-alpha/ AND unpins sealed segments in LSM!
+        const st1 = try arch1.archiveOnce();
+        try testing.expect(st1.segments_uploaded >= 2);
+        try testing.expect(cb_state.last_sealed >= 1);
+        try testing.expectEqual(cb_state.last_sealed, lsm.archivedWalSegmentId());
+
+        // Sealed segment 1 was automatically pruned from local disk after archival!
+        {
+            const segs_after = try lsm.wal.listSegments(testing.allocator);
+            defer wal_mod.Wal.freeSegments(testing.allocator, segs_after);
+            try testing.expect(segs_after[0].id > 1);
+        }
+
+        // Repeat archiveOnce with unchanged active segment -> 0 uploads!
+        const st2 = try arch1.archiveOnce();
+        try testing.expectEqual(@as(usize, 0), st2.segments_uploaded);
+    }
+
+    // Phase 2: Restart WalArchiver (new instance #2) after local segment 1 is already deleted!
+    // Write new data into a higher segment, archive -> remote manifest MUST STILL retain segment 1!
+    {
+        var arch2 = try WalArchiver.initWithOptions(testing.allocator, testing.io, src_dir, &client, epoch, .{
+            .node_id = "node-alpha",
+            .clock_override = sim_clock.clock(),
+            .lsm = &lsm,
+        });
+        defer arch2.deinit();
+
+        sim_clock.advanceNs(5 * std.time.ns_per_s);
+        _ = try lsm.applyBatch(&.{.{ .key = "k4", .value = pad }}, &.{}, true);
+        _ = try lsm.applyBatch(&.{.{ .key = "k5", .value = pad }}, &.{}, true);
+
+        const st3 = try arch2.archiveOnce();
+        try testing.expect(st3.segments_uploaded >= 1);
+        try testing.expectEqual(@as(u64, 0), arch2.archiveErrorsTotal());
+    }
+
+    // Verify node-alpha manifest still contains segment 1 AND the new higher segments!
+    {
+        const man = try WalArchiver.loadManifestForNode(testing.allocator, &client, epoch, "node-alpha");
+        defer man.deinit(testing.allocator);
+        try testing.expect(!man.used_legacy_layout);
+        try testing.expectEqual(@as(u64, 1), man.segments[0].segment_id);
+        try testing.expect(man.segments.len >= 3);
+        try testing.expectEqual(@as(u64, 5), man.segments[man.segments.len - 1].max_seq);
+
+        // Node-beta has no manifest (strict namespace isolation!)
+        try testing.expectError(
+            error.NotFound,
+            WalArchiver.loadManifestForNode(testing.allocator, &client, epoch, "node-beta"),
+        );
+    }
+
+    // Verify legacy fallback in loadManifestForNode when only legacy wal/<epoch>/wal_manifest.json exists
+    {
+        const legacy_man = WalArchiveManifest{
+            .database_epoch = 99,
+            .segments = &.{},
+        };
+        const legacy_json = try legacy_man.encodeJsonAlloc(testing.allocator);
+        defer testing.allocator.free(legacy_json);
+        const legacy_key = try manifestObjectKeyAlloc(testing.allocator, 99);
+        defer testing.allocator.free(legacy_key);
+        try client.putObject(legacy_key, legacy_json);
+
+        const loaded = try WalArchiver.loadManifestForNode(testing.allocator, &client, 99, "node-any");
+        defer loaded.deinit(testing.allocator);
+        try testing.expect(loaded.used_legacy_layout);
+        try testing.expectEqual(@as(u64, 99), loaded.database_epoch);
+    }
+
+    // Verify observable error counter when remote manifest is corrupted
+    {
+        const bad_key = try manifestObjectKeyForNodeAlloc(testing.allocator, epoch, "node-corrupt");
+        defer testing.allocator.free(bad_key);
+        try client.putObject(bad_key, "{corrupt-json");
+
+        var arch_bad = try WalArchiver.initWithOptions(testing.allocator, testing.io, src_dir, &client, epoch, .{
+            .node_id = "node-corrupt",
+        });
+        defer arch_bad.deinit();
+        try testing.expectError(error.InvalidWalManifest, arch_bad.archiveOnce());
+        try testing.expectEqual(@as(u64, 1), arch_bad.archiveErrorsTotal());
     }
 }

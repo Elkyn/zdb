@@ -378,6 +378,13 @@ pub const ServerRuntime = struct {
     }
 
     pub fn create(allocator: Allocator, io: std.Io, cfg: ServerConfig) !*ServerRuntime {
+        if (cfg.allow_anonymous_dev and !cfg.unsafe_dev_bind and !config_mod.isLoopbackListenAddr(cfg.listen)) {
+            logger.err(io, "security", "refusing to start with allow_anonymous_dev on non-loopback address without --unsafe-dev-bind", &.{
+                logger.Field.str("listen", cfg.listen),
+            });
+            return error.UnsafeDevBind;
+        }
+
         const self = try allocator.create(ServerRuntime);
         errdefer allocator.destroy(self);
 
@@ -477,7 +484,10 @@ pub const ServerRuntime = struct {
         errdefer self.realtime_engine.deinit();
         try self.realtime_engine.attachListener();
 
-        self.gc_manager = partition.GcManager.init(allocator, &self.partition_engine, .{});
+        self.gc_manager = partition.GcManager.init(allocator, &self.partition_engine, .{
+            .retention_ns = cfg.gc_retention_sec *| std.time.ns_per_s,
+            .retain_revisions = 10_000,
+        });
         errdefer self.gc_manager.deinit();
 
         self.online_index_builder = partition.OnlineIndexBuilder.init(allocator, &self.partition_engine, .{});
@@ -519,8 +529,19 @@ pub const ServerRuntime = struct {
         self.cached_raft_snapshot_atomic = .init(0);
         self.refreshAtomicHealthSnapshotLocked();
 
+        // Resume any persisted `.building` indexes BEFORE starting Raft so local recovery never races Raft apply (R2-14)
+        self.lockEngineExclusive();
+        self.resumePersistedBuildingIndexesLocked();
+        if (self.online_index_builder.hasActiveJobs()) {
+            self.index_builder_signaled = true;
+        }
+        self.unlockEngineExclusive();
+
         // Enable real multi-node TCP Raft / Multi-Raft consensus when running `--mode=core` with `--peers`
-        if (cfg.mode == .core and cfg.peers.len > 0) {
+        // unless explicitly disabled via `ZDB_RAFT_ENABLED=false` / `--raft-enabled=false`.
+        const should_start_raft = cfg.mode == .core and cfg.peers.len > 0 and
+            (cfg.raft_enabled or !cfg.raft_enabled_explicit);
+        if (should_start_raft) {
             const raft_listen = if (cfg.raft_listen.len > 0) cfg.raft_listen else "127.0.0.1:0";
             try @import("cluster_crypto.zig").validateRoleSeparatedSecrets(
                 raft_listen,
@@ -553,11 +574,7 @@ pub const ServerRuntime = struct {
             self.raft_status_thread = std.Thread.spawn(.{}, raftStatusRefreshLoop, .{self}) catch null;
         }
 
-        // Resume any persisted `.building` indexes on startup and launch background OnlineIndexBuilder worker
-        self.resumePersistedBuildingIndexesLocked();
-        if (self.online_index_builder.hasActiveJobs()) {
-            self.index_builder_signaled = true;
-        }
+        // Launch background OnlineIndexBuilder worker
         self.index_builder_thread = std.Thread.spawn(.{}, indexBuilderLoop, .{self}) catch null;
 
         if (cfg.gc_interval_sec > 0) {
@@ -600,19 +617,32 @@ pub const ServerRuntime = struct {
             });
             return;
         };
+        if (cfg.archive_signing_key.len > 0) {
+            client.setSigningKey(cfg.archive_signing_key) catch |err| {
+                client.deinit();
+                self.allocator.destroy(client);
+                logger.warn(self.io, "wal_archiver", "failed to configure archive signing key", &.{
+                    logger.Field.str("error", @errorName(err)),
+                });
+                return;
+            };
+        }
 
         const arch = self.allocator.create(archive.WalArchiver) catch {
             client.deinit();
             self.allocator.destroy(client);
             return;
         };
-        arch.* = archive.WalArchiver.init(
+        arch.* = archive.WalArchiver.initWithOptions(
             self.allocator,
             self.io,
             cfg.data_dir,
             client,
             self.lsm.manifest.database_epoch,
-            null,
+            .{
+                .node_id = cfg.node_id,
+                .lsm = &self.lsm,
+            },
         ) catch |err| {
             self.allocator.destroy(arch);
             client.deinit();
@@ -622,6 +652,8 @@ pub const ServerRuntime = struct {
             });
             return;
         };
+        arch.attachLsm(&self.lsm);
+        self.lsm.enableWalArchivalPin(true);
 
         arch.startBackground(1000) catch |err| {
             arch.deinit();
@@ -638,7 +670,7 @@ pub const ServerRuntime = struct {
         self.wal_archiver = arch;
     }
 
-    fn discoverActivePartitionsLocked(self: *const ServerRuntime, allocator: Allocator) Allocator.Error![][]u8 {
+    fn discoverActivePartitionsLocked(self: *const ServerRuntime, allocator: Allocator) anyerror![][]u8 {
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         defer seen.deinit(allocator);
         var out: std.ArrayList([]u8) = .empty;
@@ -649,34 +681,35 @@ pub const ServerRuntime = struct {
 
         const meta_start = [_]u8{@backingInt(codec.storage_codec.KeyFamily.meta)};
         const meta_end = [_]u8{@backingInt(codec.storage_codec.KeyFamily.meta) + 1};
-        const max_partitions: usize = 4096;
 
-        if (self.lsm.iterator(&meta_start, &meta_end, null)) |it_val| {
-            var it = it_val;
-            defer it.deinit();
-            var scratch_arena = std.heap.ArenaAllocator.init(allocator);
-            defer scratch_arena.deinit();
-            while (it.next() catch null) |kv| {
-                _ = scratch_arena.reset(.retain_capacity);
-                const scratch = scratch_arena.allocator();
-                var kpos: usize = 1;
-                const pid = codec.storage_codec.decodeBytes(kv.key, &kpos, scratch) catch continue;
-                if (pid.len == 0 or std.mem.eql(u8, pid, partition.IndexManager.catalog_partition_id)) continue;
-                if (!seen.contains(pid)) {
-                    if (out.items.len >= max_partitions) break;
-                    const dup = try allocator.dupe(u8, pid);
-                    errdefer allocator.free(dup);
-                    try seen.put(allocator, dup, {});
-                    try out.append(allocator, dup);
-                }
+        var it = try self.lsm.iterator(&meta_start, &meta_end, null);
+        defer it.deinit();
+        var scratch_arena = std.heap.ArenaAllocator.init(allocator);
+        defer scratch_arena.deinit();
+        while (try it.next()) |kv| {
+            _ = scratch_arena.reset(.retain_capacity);
+            const scratch = scratch_arena.allocator();
+            var kpos: usize = 1;
+            const pid = codec.storage_codec.decodeBytes(kv.key, &kpos, scratch) catch continue;
+            if (pid.len == 0 or std.mem.eql(u8, pid, partition.IndexManager.catalog_partition_id)) continue;
+            if (!seen.contains(pid)) {
+                const dup = try allocator.dupe(u8, pid);
+                errdefer allocator.free(dup);
+                try seen.put(allocator, dup, {});
+                try out.append(allocator, dup);
             }
-        } else |_| {}
+        }
 
         return out.toOwnedSlice(allocator);
     }
 
     fn resumePersistedBuildingIndexesLocked(self: *ServerRuntime) void {
-        const pids = self.discoverActivePartitionsLocked(self.allocator) catch return;
+        const pids = self.discoverActivePartitionsLocked(self.allocator) catch |err| {
+            logger.err(self.io, "index_builder", "failed to discover active partitions for index resume", &.{
+                logger.Field.str("error", @errorName(err)),
+            });
+            return;
+        };
         defer {
             for (pids) |p| self.allocator.free(p);
             self.allocator.free(pids);
@@ -735,6 +768,10 @@ pub const ServerRuntime = struct {
             if (stopping) return;
 
             while (!self.backup_stop.load(.acquire)) {
+                var raft_promote_index_id: ?u32 = null;
+                var raft_promote_name_buf: [128]u8 = undefined;
+                var raft_promote_name_len: usize = 0;
+
                 self.lockEngineExclusive();
                 const step_res = self.online_index_builder.runStep(512);
                 if (step_res) |maybe_out| {
@@ -754,12 +791,29 @@ pub const ServerRuntime = struct {
                             if (any_other_active or any_failed) {
                                 self.partition_engine.index_mgr.setIndexState(out.index_id, .building) catch {};
                             } else if (self.partition_engine.index_mgr.getIndex(out.index_id)) |ready_def| {
-                                _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, ready_def, self.partition_engine.sync_wal) catch {};
-                                self.refreshAtomicHealthSnapshotLocked();
-                                logger.info(self.io, "index_builder", "online index build completed", &.{
-                                    logger.Field.uint("index_id", out.index_id),
-                                    logger.Field.str("name", ready_def.name),
-                                });
+                                if (self.raft_engine != null) {
+                                    // Keep local catalog state `.building` until Raft commits `.ready` cluster-wide.
+                                    self.partition_engine.index_mgr.setIndexState(out.index_id, .building) catch {};
+                                    raft_promote_index_id = out.index_id;
+                                    raft_promote_name_len = @min(ready_def.name.len, raft_promote_name_buf.len);
+                                    @memcpy(raft_promote_name_buf[0..raft_promote_name_len], ready_def.name[0..raft_promote_name_len]);
+                                } else {
+                                    if (self.partition_engine.index_mgr.persistIndexDef(&self.lsm, ready_def, self.partition_engine.sync_wal)) |_| {
+                                        self.refreshAtomicHealthSnapshotLocked();
+                                        logger.info(self.io, "index_builder", "online index build completed", &.{
+                                            logger.Field.uint("index_id", out.index_id),
+                                            logger.Field.str("name", ready_def.name),
+                                        });
+                                    } else |perr| {
+                                        // Never report `.ready` in memory if durable persistence failed!
+                                        self.partition_engine.index_mgr.setIndexState(out.index_id, .building) catch {};
+                                        logger.err(self.io, "index_builder", "failed to persist READY index state; keeping index in building state", &.{
+                                            logger.Field.uint("index_id", out.index_id),
+                                            logger.Field.str("name", ready_def.name),
+                                            logger.Field.str("error", @errorName(perr)),
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -770,6 +824,41 @@ pub const ServerRuntime = struct {
                 }
                 const still_active = self.online_index_builder.hasActiveJobs();
                 self.unlockEngineExclusive();
+
+                if (raft_promote_index_id) |promote_id| {
+                    if (self.raft_engine) |re| {
+                        const promote_res = re.proposeAndAwaitAdminCommand(.{ .set_index_state = .{
+                            .partition_id = partition.IndexManager.catalog_partition_id,
+                            .index_id = promote_id,
+                            .state = .ready,
+                        } }, 5000);
+                        if (promote_res) |r| {
+                            switch (r) {
+                                .applied => {
+                                    logger.info(self.io, "index_builder", "replicated online index build READY via Raft", &.{
+                                        logger.Field.uint("index_id", promote_id),
+                                        logger.Field.str("name", raft_promote_name_buf[0..raft_promote_name_len]),
+                                    });
+                                },
+                                .not_leader => {
+                                    logger.info(self.io, "index_builder", "local online index backfill completed on follower; awaiting leader READY commit", &.{
+                                        logger.Field.uint("index_id", promote_id),
+                                    });
+                                },
+                                .timeout => {
+                                    logger.err(self.io, "index_builder", "Raft proposal timeout promoting online index to READY", &.{
+                                        logger.Field.uint("index_id", promote_id),
+                                    });
+                                },
+                            }
+                        } else |perr| {
+                            logger.err(self.io, "index_builder", "failed to propose Raft READY state for online index", &.{
+                                logger.Field.uint("index_id", promote_id),
+                                logger.Field.str("error", @errorName(perr)),
+                            });
+                        }
+                    }
+                }
 
                 if (!still_active) break;
                 std.Thread.yield() catch {};
@@ -787,9 +876,90 @@ pub const ServerRuntime = struct {
             elapsed_ms = 0;
             if (self.backup_stop.load(.acquire)) break;
 
-            self.lockEngineExclusive();
-            const pids = self.discoverActivePartitionsLocked(self.allocator) catch {
+            if (self.raft_engine) |re| {
+                self.lockEngineShared();
+                const pids = self.discoverActivePartitionsLocked(self.allocator) catch |err| {
+                    self.unlockEngineShared();
+                    logger.err(self.io, "gc", "background GC partition discovery failed", &.{
+                        logger.Field.str("error", @errorName(err)),
+                    });
+                    continue;
+                };
+                self.unlockEngineShared();
+                defer {
+                    for (pids) |p| self.allocator.free(p);
+                    self.allocator.free(pids);
+                }
+
+                var agg = partition.gc.GcCycleStats{};
+                for (pids) |pid| {
+                    if (self.backup_stop.load(.acquire)) break;
+                    const gid: u32 = if (re.groupCount() > 1) re.groupForPartition(pid) else 0;
+                    if (re.groupStatus(gid).role == .leader) {
+                        self.lockEngineShared();
+                        const cur_floor = self.partition_engine.gcFloorRevision(pid, null) catch 0;
+                        const safe_floor = self.gc_manager.computeSafeTargetFloor(pid, null) catch cur_floor;
+                        self.unlockEngineShared();
+                        if (safe_floor > cur_floor) {
+                            _ = re.proposeAndAwaitCommandOnGroup(gid, .{ .advance_gc_floor = .{
+                                .partition_id = pid,
+                                .new_gc_floor = safe_floor,
+                            } }, 5000) catch |perr| {
+                                logger.warn(self.io, "gc", "failed to replicate advance_gc_floor via Raft", &.{
+                                    logger.Field.str("partition_id", pid),
+                                    logger.Field.str("error", @errorName(perr)),
+                                });
+                            };
+                        }
+                    }
+                    // Physically sweep ONLY up to the Raft-replicated `gc_floor_revision`.
+                    self.lockEngineExclusive();
+                    const s_res = self.gc_manager.sweepUpToReplicatedFloor(pid);
+                    self.unlockEngineExclusive();
+                    if (s_res) |s| {
+                        agg.journal_deleted += s.journal_deleted;
+                        agg.receipts_deleted += s.receipts_deleted;
+                        agg.tombstones_deleted += s.tombstones_deleted;
+                        agg.snapshots_expired += s.snapshots_expired;
+                        agg.new_gc_floor = @max(agg.new_gc_floor, s.new_gc_floor);
+                        if (s.has_more) agg.has_more = true;
+                    } else |err| {
+                        logger.err(self.io, "gc", "background Raft GC sweep failed", &.{
+                            logger.Field.str("partition_id", pid),
+                            logger.Field.str("error", @errorName(err)),
+                        });
+                    }
+                }
+                self.lockEngineExclusive();
+                if (self.gc_manager.collectDroppedIndexes(null)) |d| {
+                    agg.dropped_index_keys_deleted += d.keys_deleted;
+                    agg.dropped_indexes_removed += d.indexes_removed;
+                    if (d.has_more) agg.has_more = true;
+                } else |_| {}
+                self.refreshAtomicHealthSnapshotLocked();
                 self.unlockEngineExclusive();
+
+                if (agg.journal_deleted > 0 or agg.receipts_deleted > 0 or agg.tombstones_deleted > 0 or
+                    agg.dropped_index_keys_deleted > 0 or agg.dropped_indexes_removed > 0 or agg.snapshots_expired > 0)
+                {
+                    logger.info(self.io, "gc", "background Raft GC cycle completed", &.{
+                        logger.Field.uint("journal_deleted", agg.journal_deleted),
+                        logger.Field.uint("receipts_deleted", agg.receipts_deleted),
+                        logger.Field.uint("tombstones_deleted", agg.tombstones_deleted),
+                        logger.Field.uint("dropped_index_keys_deleted", agg.dropped_index_keys_deleted),
+                        logger.Field.uint("dropped_indexes_removed", agg.dropped_indexes_removed),
+                        logger.Field.uint("snapshots_expired", agg.snapshots_expired),
+                    });
+                }
+                continue;
+            }
+
+            self.lockEngineExclusive();
+            const pids = self.discoverActivePartitionsLocked(self.allocator) catch |err| {
+                self.unlockEngineExclusive();
+                logger.err(self.io, "gc", "background GC partition discovery failed", &.{
+                    logger.Field.str("error", @errorName(err)),
+                });
                 continue;
             };
             const const_pids = self.allocator.alloc([]const u8, pids.len) catch {
@@ -941,6 +1111,16 @@ pub const ServerRuntime = struct {
                 };
             };
             defer client.deinit();
+            if (self.config.archive_signing_key.len > 0) {
+                client.setSigningKey(self.config.archive_signing_key) catch |err| {
+                    logger.err(self.io, "backup", "failed to set archive signing key", &.{
+                        logger.Field.str("backup_id", name),
+                        logger.Field.str("error", @errorName(err)),
+                    });
+                    self.metrics.recordBackupFailure(self.io);
+                    continue;
+                };
+            }
 
             self.lockEngineExclusive();
             const prep = archive.BackupManager.prepareBackupSnapshot(self.allocator, &self.lsm, name) catch |err| {
@@ -1126,11 +1306,12 @@ pub const ServerRuntime = struct {
         self.lockEngineShared();
         const ls = self.lsm.stats();
         self.unlockEngineShared();
+        const archive_errors: u64 = if (self.wal_archiver) |wa| wa.archiveErrorsTotal() else 0;
 
         const prefix = if (base.len > 0 and base[base.len - 1] == '}') base[0 .. base.len - 1] else base;
         return std.fmt.allocPrint(
             allocator,
-            "{s},\"block_cache_hits\":{d},\"block_cache_misses\":{d},\"block_cache_evictions\":{d},\"block_cache_bytes\":{d},\"group_commit_batches\":{d},\"group_commit_fsyncs\":{d},\"group_commit_max_group_size\":{d},\"bg_flushes_completed\":{d},\"bg_compactions_completed\":{d}}}",
+            "{s},\"block_cache_hits\":{d},\"block_cache_misses\":{d},\"block_cache_evictions\":{d},\"block_cache_bytes\":{d},\"group_commit_batches\":{d},\"group_commit_fsyncs\":{d},\"group_commit_max_group_size\":{d},\"bg_flushes_completed\":{d},\"bg_compactions_completed\":{d},\"archive_errors_total\":{d}}}",
             .{
                 prefix,
                 ls.block_cache_hits,
@@ -1142,6 +1323,7 @@ pub const ServerRuntime = struct {
                 ls.group_commit_max_group_size,
                 ls.bg_flushes_completed,
                 ls.bg_compactions_completed,
+                archive_errors,
             },
         );
     }
@@ -1153,6 +1335,7 @@ pub const ServerRuntime = struct {
         self.lockEngineShared();
         const ls = self.lsm.stats();
         self.unlockEngineShared();
+        const archive_errors: u64 = if (self.wal_archiver) |wa| wa.archiveErrorsTotal() else 0;
 
         return std.fmt.allocPrint(
             allocator,
@@ -1174,6 +1357,8 @@ pub const ServerRuntime = struct {
             \\bg_flushes_completed {d}
             \\# TYPE bg_compactions_completed counter
             \\bg_compactions_completed {d}
+            \\# TYPE archive_errors_total counter
+            \\archive_errors_total {d}
             \\
         ,
             .{
@@ -1187,6 +1372,7 @@ pub const ServerRuntime = struct {
                 ls.group_commit_max_group_size,
                 ls.bg_flushes_completed,
                 ls.bg_compactions_completed,
+                archive_errors,
             },
         );
     }
@@ -1311,13 +1497,27 @@ pub const ServerRuntime = struct {
                 }
             },
             .float64 => |f| {
-                if (std.math.isNan(f) or std.math.isInf(f)) {
-                    try out.appendSlice(allocator, "null");
+                if (std.math.isNan(f)) {
+                    try out.appendSlice(allocator, "{\"$f64\":\"NaN\"}");
+                } else if (std.math.isInf(f)) {
+                    if (f < 0) {
+                        try out.appendSlice(allocator, "{\"$f64\":\"-Infinity\"}");
+                    } else {
+                        try out.appendSlice(allocator, "{\"$f64\":\"Infinity\"}");
+                    }
+                } else if (@trunc(f) == f) {
+                    try out.print(allocator, "{{\"$f64\":{d}}}", .{f});
                 } else {
                     try out.print(allocator, "{d}", .{f});
                 }
             },
-            .timestamp => |ts| try out.print(allocator, "{{\"$ts\":{d}}}", .{ts}),
+            .timestamp => |ts| {
+                if (ts > js_max_safe_int or ts < -js_max_safe_int) {
+                    try out.print(allocator, "{{\"$ts\":\"{d}\"}}", .{ts});
+                } else {
+                    try out.print(allocator, "{{\"$ts\":{d}}}", .{ts});
+                }
+            },
             .string => |s| try writeJsonString(out, allocator, s),
             .bytes => |b| {
                 const enc_len = std.base64.standard.Encoder.calcSize(b.len);
@@ -1423,8 +1623,8 @@ pub const ServerRuntime = struct {
                         const f64_val: f64 = switch (fv) {
                             .float => |f| f,
                             .integer => |i| @floatFromInt(i),
-                            .string => |s| std.fmt.parseFloat(f64, s) catch return error.InvalidArgument,
-                            .number_string => |s| std.fmt.parseFloat(f64, s) catch return error.InvalidArgument,
+                            .string => |s| parseSpecialOrFloat64(s) catch return error.InvalidArgument,
+                            .number_string => |s| parseSpecialOrFloat64(s) catch return error.InvalidArgument,
                             else => return error.InvalidArgument,
                         };
                         break :blk .{ .float64 = f64_val };
@@ -1459,6 +1659,19 @@ pub const ServerRuntime = struct {
                 break :blk built;
             },
         };
+    }
+
+    fn parseSpecialOrFloat64(s: []const u8) error{InvalidArgument}!f64 {
+        if (std.ascii.eqlIgnoreCase(s, "nan")) return std.math.nan(f64);
+        if (std.ascii.eqlIgnoreCase(s, "infinity") or std.ascii.eqlIgnoreCase(s, "+infinity") or
+            std.ascii.eqlIgnoreCase(s, "inf") or std.ascii.eqlIgnoreCase(s, "+inf"))
+        {
+            return std.math.inf(f64);
+        }
+        if (std.ascii.eqlIgnoreCase(s, "-infinity") or std.ascii.eqlIgnoreCase(s, "-inf")) {
+            return -std.math.inf(f64);
+        }
+        return std.fmt.parseFloat(f64, s) catch return error.InvalidArgument;
     }
 
     fn getJsonOptStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
@@ -1515,7 +1728,7 @@ pub const ServerRuntime = struct {
 
     fn checkWarnSchemasLocked(self: *ServerRuntime, path: Path, payload: Value) void {
         if (payload != .object) return;
-        for (self.schema_rules.items) |*rule| {
+        for (self.partition_engine.owned_schemas.rules.items) |*rule| {
             if (rule.mode != .warn) continue;
             if (!BoundaryRegistry.matchPatternExact(rule.match_pattern, path)) continue;
             rule.asCollectionSchema().validateRecord(payload) catch {
@@ -1851,9 +2064,10 @@ pub const ServerRuntime = struct {
         var has_dirty_subs = false;
         {
             const prev_sync = self.partition_engine.sync_wal;
-            defer self.partition_engine.sync_wal = prev_sync;
+            const prev_defer = self.partition_engine.defer_wal_sync;
+            defer self.partition_engine.defer_wal_sync = prev_defer;
             if (prev_sync) {
-                self.partition_engine.sync_wal = false;
+                self.partition_engine.defer_wal_sync = true;
             }
 
             for (batch) |w| {
@@ -2121,7 +2335,7 @@ pub const ServerRuntime = struct {
         }
 
         const is_query_sub = if (sub_query_spec) |s|
-            (s.filters.len > 0 or s.order_by.len > 0 or s.limit != null or s.or_groups.len > 0 or s.fulltext != null)
+            (s.filters.len > 0 or s.order_by.len > 0 or s.limit != null or s.or_groups.len > 0 or s.fulltext != null or s.count_only)
         else
             false;
 
@@ -2149,6 +2363,7 @@ pub const ServerRuntime = struct {
                 .fulltext = spec.fulltext,
                 .order_by = spec.order_by,
                 .limit = spec.limit,
+                .count_only = spec.count_only,
             };
             break :blk_q self.realtime_engine.subscribeQuery(conn.id, ast, auth, resume_cursor);
         } else self.realtime_engine.subscribeClassA(conn.id, path, kind, auth, resume_cursor)) catch |err| {
@@ -2464,7 +2679,7 @@ pub const ServerRuntime = struct {
         defer if (auto_name_owned) |an| allocator.free(an);
         var already_exists_idempotent = false;
 
-        if (action == 0 and id == 0) {
+        if (action == 0 and id == 0 and self.raft_engine == null) {
             self.lockEngineShared();
             const probe_def = IndexDef{
                 .id = 0,
@@ -2488,13 +2703,14 @@ pub const ServerRuntime = struct {
         }
         const effective_name: []const u8 = auto_name_owned orelse name;
 
-        // Replicate ALL index admin mutations (add, set_state, drop) via Raft Group 0 (P1-05)
+        // Replicate ALL index admin mutations (add, set_state, drop) via Raft Group 0 (P1-05, D5)
+        // When `id == 0` in Raft mode, pass `id = 0` directly into Raft apply so auto-ID allocation is deterministic.
         if (self.raft_engine) |re| {
             if ((action == 0 and !already_exists_idempotent) or action == 1 or action == 2) {
                 const cmd: zdb_core.consensus.RaftCommand = switch (action) {
                     0 => .{ .add_index = .{
-                        .id = resolved_id,
-                        .name = effective_name,
+                        .id = id,
+                        .name = name,
                         .collection_pattern = pat,
                         .kind = kind,
                         .fields = fields,
@@ -2510,7 +2726,7 @@ pub const ServerRuntime = struct {
                     else => unreachable,
                 };
                 const res = re.proposeAndAwaitAdminCommand(cmd, 5000) catch |err| switch (err) {
-                    error.InvalidIndexDef, error.InvalidArgument => return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", ""),
+                    error.InvalidIndexDef, error.InvalidArgument, error.IndexIdConflict => return encodeErrorFrame(allocator, request_id, .invalid_argument, @errorName(err), ""),
                     error.IndexNotFound => return encodeErrorFrame(allocator, request_id, .not_found, "IndexNotFound", ""),
                     else => return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), ""),
                 };
@@ -2531,6 +2747,30 @@ pub const ServerRuntime = struct {
         defer {
             self.unlockEngineExclusive();
             if (should_wake_builder) self.wakeIndexBuilder();
+        }
+
+        if (self.raft_engine != null and action == 0 and state == .building and kind != .fulltext) {
+            const probe_def = IndexDef{
+                .id = id,
+                .name = name,
+                .collection_pattern = pat,
+                .kind = kind,
+                .fields = fields,
+                .state = state,
+                .max_array_index_elements = eff_max_arr,
+            };
+            const applied_def = if (id != 0)
+                self.partition_engine.index_mgr.getIndex(id)
+            else
+                self.partition_engine.index_mgr.findMatchingIndex(probe_def);
+            if (applied_def) |def_to_build| {
+                if (def_to_build.state == .building) {
+                    self.enqueueOnlineIndexBuildLocked(def_to_build, null) catch |err| {
+                        return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+                    };
+                    should_wake_builder = true;
+                }
+            }
         }
 
         if (self.raft_engine == null and !already_exists_idempotent) {
@@ -3057,8 +3297,10 @@ pub const ServerRuntime = struct {
     }
 
     fn appendSchemasJsonLocked(self: *ServerRuntime, out: *std.ArrayList(u8), allocator: Allocator) Allocator.Error!void {
+        const rules = try self.partition_engine.listSchemaRulesAlloc(allocator);
+        defer allocator.free(rules);
         try out.append(allocator, '[');
-        for (self.schema_rules.items, 0..) |rule, i| {
+        for (rules, 0..) |rule, i| {
             if (i > 0) try out.append(allocator, ',');
             try out.appendSlice(allocator, "{\"collection_pattern\":");
             try writeJsonString(out, allocator, rule.collection_pattern);
@@ -3658,7 +3900,53 @@ pub const ServerRuntime = struct {
             try allocator.dupe(u8, "zdb-studio:anon");
         defer allocator.free(studio_client_id);
 
-        const env = MutationEnvelope{
+        var cas_gen: u64 = expected_gen orelse 0;
+        var patch_part_id: ?[]u8 = null;
+        defer if (patch_part_id) |pp| allocator.free(pp);
+        const use_tx_cas_for_patch = (op == .patch and expected_rev != null);
+        if ((expected_rev != null and expected_gen == null and expected_rev.? > 0) or use_tx_cas_for_patch) {
+            self.lockEngineShared();
+            if (self.partition_engine.getWithMetadata(allocator, path, auth, null)) |meta| {
+                defer meta.deinit(allocator);
+                if (expected_rev != null and expected_gen == null and expected_rev.? > 0 and meta.found and meta.revision == expected_rev.?) {
+                    cas_gen = meta.generation;
+                }
+                if (use_tx_cas_for_patch and meta.partition_id.len > 0) {
+                    patch_part_id = allocator.dupe(u8, meta.partition_id) catch null;
+                }
+            } else |_| {}
+            if (use_tx_cas_for_patch and patch_part_id == null) {
+                if (self.boundaries.resolve(allocator, path)) |r| {
+                    defer r.deinit(allocator);
+                    patch_part_id = allocator.dupe(u8, r.partition_id) catch null;
+                } else |_| {}
+            }
+            self.unlockEngineShared();
+        }
+
+        const read_set = [_]model.mutation.ReadSetEntry{.{
+            .path = path,
+            .expected_revision = expected_rev orelse 0,
+            .expected_generation = cas_gen,
+        }};
+        const sub_ops = [_]model.TxSubOp{.{
+            .op = .patch,
+            .path = path,
+            .record_generation = expected_gen,
+            .payload = payload_val,
+        }};
+
+        const env = if (use_tx_cas_for_patch) MutationEnvelope{
+            .client_id = studio_client_id,
+            .mutation_id = mut_id,
+            .op = .tx,
+            .path = Path.root,
+            .tx = .{
+                .partition_id = patch_part_id orelse "default",
+                .read_set = &read_set,
+                .ops = &sub_ops,
+            },
+        } else MutationEnvelope{
             .client_id = studio_client_id,
             .mutation_id = mut_id,
             .op = op,
@@ -3666,12 +3954,15 @@ pub const ServerRuntime = struct {
             .record_generation = if (op != .compare_and_set) expected_gen else null,
             .payload = payload_val,
             .cas_expected_revision = expected_rev orelse 0,
-            .cas_expected_generation = expected_gen orelse 0,
+            .cas_expected_generation = cas_gen,
         };
 
         const start_ns = self.clock.clock().nowNs();
         const outcome: partition.MutateOutcome = if (self.raft_engine) |re| blk: {
             const gid: u32 = if (re.groupCount() > 1) blk_g: {
+                if (use_tx_cas_for_patch) {
+                    break :blk_g re.groupForPartition(patch_part_id orelse "default");
+                }
                 self.lockEngineShared();
                 const resolved_res = self.boundaries.resolve(allocator, env.path);
                 self.unlockEngineShared();
@@ -3691,7 +3982,7 @@ pub const ServerRuntime = struct {
         } else blk: {
             self.lockEngineExclusive();
             if (env.op != .delete) {
-                self.checkWarnSchemasLocked(env.path, env.payload);
+                self.checkWarnSchemasLocked(path, payload_val);
             }
             const o = self.partition_engine.mutate(env, auth) catch {
                 self.unlockEngineExclusive();
@@ -3710,7 +4001,8 @@ pub const ServerRuntime = struct {
         switch (outcome) {
             .err => |code| {
                 const is_cas_err = code == .cas_conflict or
-                    (expected_gen != null and (code == .generation_mismatch or code == .record_deleted));
+                    code == .tx_conflict or
+                    ((expected_gen != null or expected_rev != null) and (code == .generation_mismatch or code == .record_deleted));
                 if (is_cas_err) {
                     return .{
                         .status_code = 409,
@@ -3888,40 +4180,36 @@ pub const ServerRuntime = struct {
 
         if (self.raft_engine) |re| {
             var already_exists = false;
+            const probe = IndexDef{
+                .id = req_id,
+                .name = req_name,
+                .collection_pattern = pat,
+                .kind = kind,
+                .fields = fields_list.items,
+                .state = state,
+                .max_array_index_elements = max_arr,
+            };
             if (req_id == 0) {
                 self.lockEngineShared();
-                const probe = IndexDef{
-                    .id = 0,
+                if (self.partition_engine.index_mgr.findMatchingIndex(probe)) |existing| {
+                    resolved_id = existing.id;
+                    already_exists = true;
+                }
+                self.unlockEngineShared();
+            }
+            if (!already_exists) {
+                // Pass `req_id` (0 for auto-ID) directly into Raft apply so ID assignment is deterministic (D5).
+                const res = re.proposeAndAwaitAdminCommand(.{ .add_index = .{
+                    .id = req_id,
                     .name = req_name,
                     .collection_pattern = pat,
                     .kind = kind,
                     .fields = fields_list.items,
                     .state = state,
                     .max_array_index_elements = max_arr,
-                };
-                if (self.partition_engine.index_mgr.findMatchingIndex(probe)) |existing| {
-                    resolved_id = existing.id;
-                    already_exists = true;
-                } else {
-                    resolved_id = self.partition_engine.index_mgr.nextAutoIndexId();
-                }
-                self.unlockEngineShared();
-            }
-            if (!already_exists) {
-                if (req_name.len == 0) {
-                    auto_name = try std.fmt.allocPrint(allocator, "idx_{d}", .{resolved_id});
-                }
-                const eff_name = auto_name orelse req_name;
-                const res = re.proposeAndAwaitAdminCommand(.{ .add_index = .{
-                    .id = resolved_id,
-                    .name = eff_name,
-                    .collection_pattern = pat,
-                    .kind = kind,
-                    .fields = fields_list.items,
-                    .state = state,
-                    .max_array_index_elements = max_arr,
-                } }, 5000) catch {
-                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"failed to add index\"}") };
+                } }, 5000) catch |err| switch (err) {
+                    error.IndexIdConflict => return .{ .status_code = 409, .body = try allocator.dupe(u8, "{\"error\":\"index_id_conflict\",\"message\":\"index id already exists with different definition\"}") },
+                    else => return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"failed to add index\"}") },
                 };
                 switch (res) {
                     .applied => created = true,
@@ -3930,8 +4218,25 @@ pub const ServerRuntime = struct {
                 }
             }
 
-            self.lockEngineShared();
-            defer self.unlockEngineShared();
+            var wake_raft_builder = false;
+            self.lockEngineExclusive();
+            defer {
+                self.unlockEngineExclusive();
+                if (wake_raft_builder) self.wakeIndexBuilder();
+            }
+            const applied_def = if (req_id != 0)
+                self.partition_engine.index_mgr.getIndex(req_id)
+            else
+                self.partition_engine.index_mgr.findMatchingIndex(probe);
+            if (applied_def) |def_applied| {
+                resolved_id = def_applied.id;
+                if (created and def_applied.state == .building and kind != .fulltext) {
+                    self.enqueueOnlineIndexBuildLocked(def_applied, explicit_part_id) catch |err| {
+                        return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"internal_error\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+                    };
+                    wake_raft_builder = true;
+                }
+            }
             var out: std.ArrayList(u8) = .empty;
             errdefer out.deinit(allocator);
             try out.print(allocator, "{{\"ok\":true,\"id\":{d},\"created\":{s},\"indexes\":", .{
@@ -4094,20 +4399,39 @@ pub const ServerRuntime = struct {
                 return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing collection query parameter\"}") };
             };
 
+            var removed = false;
+            if (self.raft_engine) |re| {
+                self.lockEngineShared();
+                removed = self.partition_engine.getSchemaRule(target_col) != null;
+                self.unlockEngineShared();
+
+                const res = re.proposeAndAwaitAdminCommand(.{ .delete_schema = .{
+                    .collection_pattern = target_col,
+                } }, 5000) catch {
+                    return .{ .status_code = 500, .body = try allocator.dupe(u8, "{\"error\":\"internal_error\",\"message\":\"failed to replicate schema deletion\"}") };
+                };
+                switch (res) {
+                    .applied => {},
+                    .not_leader => return .{ .status_code = 503, .body = try allocator.dupe(u8, "{\"error\":\"not_leader\"}") },
+                    .timeout => return .{ .status_code = 504, .body = try allocator.dupe(u8, "{\"error\":\"raft_timeout\"}") },
+                }
+
+                self.lockEngineShared();
+                defer self.unlockEngineShared();
+                var out: std.ArrayList(u8) = .empty;
+                errdefer out.deinit(allocator);
+                try out.print(allocator, "{{\"ok\":true,\"removed\":{s},\"schemas\":", .{if (removed) "true" else "false"});
+                try self.appendSchemasJsonLocked(&out, allocator);
+                try out.append(allocator, '}');
+                return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
+            }
+
             self.lockEngineExclusive();
             defer self.unlockEngineExclusive();
-            var removed = false;
-            var i: usize = 0;
-            while (i < self.schema_rules.items.len) {
-                if (std.mem.eql(u8, self.schema_rules.items[i].collection_pattern, target_col)) {
-                    const old = self.schema_rules.orderedRemove(i);
-                    old.deinit(self.allocator);
-                    removed = true;
-                } else {
-                    i += 1;
-                }
-            }
-            try self.rebuildStrictSchemasLocked();
+            removed = self.partition_engine.deleteSchemaRule(target_col) catch |err| {
+                return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"internal_error\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+            };
+            self.refreshAtomicHealthSnapshotLocked();
 
             var out: std.ArrayList(u8) = .empty;
             errdefer out.deinit(allocator);
@@ -4137,12 +4461,17 @@ pub const ServerRuntime = struct {
         const mode = SchemaValidationMode.fromString(mode_str) catch {
             return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"mode must be strict, warn, or off\"}") };
         };
+        const model_mode: model.schema.SchemaMode = switch (mode) {
+            .off => .off,
+            .warn => .warn,
+            .strict => .strict,
+        };
         const strict_fields = if (obj.get("strict_fields")) |sf| (sf == .bool and sf.bool) else false;
 
         var rules_list: std.ArrayList(model.FieldRule) = .empty;
-        errdefer {
-            for (rules_list.items) |fr| self.allocator.free(fr.name);
-            rules_list.deinit(self.allocator);
+        defer {
+            for (rules_list.items) |fr| allocator.free(fr.name);
+            rules_list.deinit(allocator);
         }
 
         if (obj.get("fields")) |fv| {
@@ -4163,8 +4492,8 @@ pub const ServerRuntime = struct {
                     };
                     const req = if (item.object.get("required")) |rv| (rv == .bool and rv.bool) else false;
                     const nullable = if (item.object.get("nullable")) |nv| (nv == .bool and nv.bool) else false;
-                    try rules_list.append(self.allocator, .{
-                        .name = try self.allocator.dupe(u8, fname),
+                    try rules_list.append(allocator, .{
+                        .name = try allocator.dupe(u8, fname),
                         .field_type = ftype,
                         .required = req,
                         .nullable = nullable,
@@ -4173,38 +4502,46 @@ pub const ServerRuntime = struct {
             }
         }
 
-        const pat_dup = try self.allocator.dupe(u8, pat);
-        errdefer self.allocator.free(pat_dup);
-        const match_dup = try buildSchemaMatchPatternAlloc(self.allocator, pat);
-        errdefer self.allocator.free(match_dup);
-        const owned_fields = try rules_list.toOwnedSlice(self.allocator);
-        const new_rule = OwnedSchemaRule{
-            .collection_pattern = pat_dup,
+        const match_dup = try buildSchemaMatchPatternAlloc(allocator, pat);
+        defer allocator.free(match_dup);
+
+        const schema_rule = model.schema.SchemaRule{
+            .collection_pattern = pat,
             .match_pattern = match_dup,
-            .mode = mode,
+            .mode = model_mode,
             .strict_fields = strict_fields,
-            .fields = owned_fields,
+            .fields = rules_list.items,
         };
+
+        if (self.raft_engine) |re| {
+            const res = re.proposeAndAwaitAdminCommand(.{ .put_schema = schema_rule }, 5000) catch {
+                return .{ .status_code = 500, .body = try allocator.dupe(u8, "{\"error\":\"internal_error\",\"message\":\"failed to replicate schema rule\"}") };
+            };
+            switch (res) {
+                .applied => {},
+                .not_leader => return .{ .status_code = 503, .body = try allocator.dupe(u8, "{\"error\":\"not_leader\"}") },
+                .timeout => return .{ .status_code = 504, .body = try allocator.dupe(u8, "{\"error\":\"raft_timeout\"}") },
+            }
+
+            self.lockEngineShared();
+            defer self.unlockEngineShared();
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(allocator);
+            try out.appendSlice(allocator, "{\"ok\":true,\"collection_pattern\":");
+            try writeJsonString(&out, allocator, pat);
+            try out.print(allocator, ",\"mode\":\"{s}\",\"schemas\":", .{mode.toString()});
+            try self.appendSchemasJsonLocked(&out, allocator);
+            try out.append(allocator, '}');
+            return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
+        }
 
         self.lockEngineExclusive();
         defer self.unlockEngineExclusive();
 
-        var replaced = false;
-        for (self.schema_rules.items) |*existing| {
-            if (std.mem.eql(u8, existing.collection_pattern, pat)) {
-                existing.deinit(self.allocator);
-                existing.* = new_rule;
-                replaced = true;
-                break;
-            }
-        }
-        if (!replaced) {
-            self.schema_rules.append(self.allocator, new_rule) catch |err| {
-                new_rule.deinit(self.allocator);
-                return err;
-            };
-        }
-        try self.rebuildStrictSchemasLocked();
+        self.partition_engine.putSchemaRule(schema_rule) catch |err| {
+            return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"internal_error\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+        };
+        self.refreshAtomicHealthSnapshotLocked();
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
@@ -4269,6 +4606,12 @@ pub const ServerRuntime = struct {
             };
         };
         defer client.deinit();
+        if (self.config.archive_signing_key.len > 0) {
+            client.setSigningKey(self.config.archive_signing_key) catch |err| {
+                self.metrics.recordBackupFailure(self.io);
+                return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"backup_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+            };
+        }
 
         self.lockEngineExclusive();
         const prep = archive.BackupManager.prepareBackupSnapshot(allocator, &self.lsm, backup_id) catch |err| {
@@ -4308,6 +4651,66 @@ pub const ServerRuntime = struct {
         return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
     }
 
+    fn hasDotDotSegment(path: []const u8) bool {
+        var i: usize = 0;
+        while (i < path.len) {
+            while (i < path.len and (path[i] == '/' or path[i] == '\\')) : (i += 1) {}
+            const start = i;
+            while (i < path.len and path[i] != '/' and path[i] != '\\') : (i += 1) {}
+            const seg = path[start..i];
+            if (std.mem.eql(u8, seg, "..")) return true;
+        }
+        return false;
+    }
+
+    fn canonicalizePathAllowMissingLeafAlloc(io: std.Io, allocator: Allocator, raw_path: []const u8) ![]u8 {
+        const trimmed = std.mem.trimEnd(u8, raw_path, "/");
+        if (trimmed.len == 0) return error.InvalidPath;
+        if (std.Io.Dir.cwd().realPathFileAlloc(io, trimmed, allocator)) |canon| {
+            return canon;
+        } else |_| {}
+
+        // Walk up ancestors until an existing directory is found, then canonicalize that ancestor
+        // and append the verified relative tail (already proven free of `..`).
+        var split_idx: usize = trimmed.len;
+        while (std.mem.findScalarLast(u8, trimmed[0..split_idx], '/')) |slash| {
+            const parent = if (slash == 0) "/" else trimmed[0..slash];
+            if (std.Io.Dir.cwd().realPathFileAlloc(io, parent, allocator)) |canon_parent| {
+                defer allocator.free(canon_parent);
+                const tail = std.mem.trimStart(u8, trimmed[slash + 1 ..], "/");
+                const clean_parent = std.mem.trimEnd(u8, canon_parent, "/");
+                if (tail.len == 0) return allocator.dupe(u8, if (clean_parent.len == 0) "/" else clean_parent);
+                return std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_parent, tail });
+            } else |_| {}
+            if (slash == 0) break;
+            split_idx = slash;
+        }
+
+        // Relative path whose first segment does not yet exist: anchor at canonical cwd.
+        if (trimmed[0] != '/') {
+            const canon_cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
+            defer allocator.free(canon_cwd);
+            const clean_cwd = std.mem.trimEnd(u8, canon_cwd, "/");
+            return std.fmt.allocPrint(allocator, "{s}/{s}", .{ clean_cwd, trimmed });
+        }
+        return error.FileNotFound;
+    }
+
+    fn isPathStrictlyInside(child: []const u8, root: []const u8) bool {
+        const clean_child = std.mem.trimEnd(u8, child, "/");
+        const clean_root = std.mem.trimEnd(u8, root, "/");
+        if (clean_root.len == 0) return clean_child.len > 1 and clean_child[0] == '/';
+        if (clean_child.len <= clean_root.len) return false;
+        return std.mem.startsWith(u8, clean_child, clean_root) and clean_child[clean_root.len] == '/';
+    }
+
+    fn isPathSameOrNested(a: []const u8, b: []const u8) bool {
+        const ca = std.mem.trimEnd(u8, a, "/");
+        const cb = std.mem.trimEnd(u8, b, "/");
+        if (std.mem.eql(u8, ca, cb)) return true;
+        return isPathStrictlyInside(ca, cb) or isPathStrictlyInside(cb, ca);
+    }
+
     pub fn handleAdminRestoreHttp(
         self: *ServerRuntime,
         allocator: Allocator,
@@ -4315,6 +4718,13 @@ pub const ServerRuntime = struct {
         json_body: []const u8,
     ) !AdminHttpResult {
         if (try self.requireAdminHttp(allocator, auth_opt)) |denied| return denied;
+
+        if (self.config.restore_root.len == 0) {
+            return .{
+                .status_code = 403,
+                .body = try allocator.dupe(u8, "{\"error\":\"forbidden\",\"message\":\"HTTP restore requires --restore-root configuration\"}"),
+            };
+        }
 
         var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_body, .{}) catch {
             return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid JSON body\"}") };
@@ -4324,29 +4734,70 @@ pub const ServerRuntime = struct {
             return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"JSON body must be an object\"}") };
         }
         const obj = parsed.value.object;
+        if (obj.get("archive_endpoint")) |ep_v| {
+            if (ep_v != .null) {
+                return .{
+                    .status_code = 403,
+                    .body = try allocator.dupe(u8, "{\"error\":\"forbidden\",\"message\":\"caller-supplied archive_endpoint is not allowed\"}"),
+                };
+            }
+        }
         const backup_id = getJsonOptStr(obj, "backup_id") orelse getJsonOptStr(obj, "backup") orelse {
             return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing backup_id\"}") };
         };
+        if (backup_id.len == 0 or std.mem.findScalar(u8, backup_id, '/') != null or std.mem.findScalar(u8, backup_id, '\\') != null or hasDotDotSegment(backup_id)) {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid backup_id\"}") };
+        }
         const target_dir = getJsonOptStr(obj, "target_data_dir") orelse getJsonOptStr(obj, "data_dir") orelse {
             return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing target_data_dir\"}") };
         };
-        if (std.mem.eql(u8, std.mem.trimEnd(u8, target_dir, "/"), std.mem.trimEnd(u8, self.config.data_dir, "/"))) {
-            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"cannot restore directly over live running data_dir\"}") };
+        if (target_dir.len == 0 or std.mem.findScalar(u8, target_dir, 0) != null or hasDotDotSegment(target_dir)) {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"target_data_dir contains invalid path traversal\"}") };
         }
 
-        const archive_ep = getJsonOptStr(obj, "archive_endpoint") orelse self.config.archive_endpoint;
-        const archive_bucket = getJsonOptStr(obj, "archive_bucket") orelse (if (self.config.archive_bucket.len > 0) self.config.archive_bucket else "zdb-backups");
-        const effective_ep = if (archive_ep.len > 0)
-            try allocator.dupe(u8, archive_ep)
+        const canon_root = std.Io.Dir.cwd().realPathFileAlloc(self.io, self.config.restore_root, allocator) catch {
+            return .{ .status_code = 403, .body = try allocator.dupe(u8, "{\"error\":\"forbidden\",\"message\":\"configured restore_root does not exist\"}") };
+        };
+        defer allocator.free(canon_root);
+
+        const canon_data = std.Io.Dir.cwd().realPathFileAlloc(self.io, self.config.data_dir, allocator) catch {
+            return .{ .status_code = 500, .body = try allocator.dupe(u8, "{\"error\":\"internal_error\",\"message\":\"failed to canonicalize live data_dir\"}") };
+        };
+        defer allocator.free(canon_data);
+
+        const canon_target = canonicalizePathAllowMissingLeafAlloc(self.io, allocator, target_dir) catch {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"failed to canonicalize target_data_dir\"}") };
+        };
+        defer allocator.free(canon_target);
+
+        if (!isPathStrictlyInside(canon_target, canon_root)) {
+            return .{
+                .status_code = 403,
+                .body = try allocator.dupe(u8, "{\"error\":\"forbidden\",\"message\":\"target_data_dir must be strictly inside configured restore_root\"}"),
+            };
+        }
+        if (isPathSameOrNested(canon_target, canon_data)) {
+            return .{
+                .status_code = 400,
+                .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"cannot restore directly over live running data_dir\"}"),
+            };
+        }
+
+        // Always use server-configured archive endpoint and bucket (zero SSRF or arbitrary local path read).
+        const archive_bucket = if (self.config.archive_bucket.len > 0) self.config.archive_bucket else "zdb-backups";
+        const effective_ep = if (self.config.archive_endpoint.len > 0)
+            try allocator.dupe(u8, self.config.archive_endpoint)
         else
             try std.fmt.allocPrint(allocator, "{s}/archive", .{self.config.data_dir});
         defer allocator.free(effective_ep);
 
         const rsum = archive.BackupManager.restoreFromArchive(allocator, self.io, .{
             .backup_id_or_path = backup_id,
-            .target_data_dir = target_dir,
+            .target_data_dir = canon_target,
             .archive_endpoint = effective_ep,
             .archive_bucket = archive_bucket,
+            .signing_key = if (self.config.archive_signing_key.len > 0) self.config.archive_signing_key else null,
+            .node_id = self.config.node_id,
         }) catch |err| {
             logger.err(self.io, "backup", "admin restore failed", &.{
                 logger.Field.str("backup_id", backup_id),
@@ -4383,6 +4834,7 @@ pub const ServerRuntime = struct {
         defer if (target_partition) |tp| allocator.free(tp);
         var explicit_floor: ?u64 = null;
         var retain_override: ?u64 = null;
+        var retention_sec_override: ?u64 = null;
 
         if (json_body.len > 0) {
             const trimmed = std.mem.trim(u8, json_body, " \t\r\n");
@@ -4404,17 +4856,137 @@ pub const ServerRuntime = struct {
                 retain_override = parseJsonOptU64(obj, "retain_revisions") catch {
                     return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid retain_revisions\"}") };
                 };
+                retention_sec_override = parseJsonOptU64(obj, "retention_sec") catch {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid retention_sec\"}") };
+                };
             }
+        }
+
+        if (self.raft_engine) |re| {
+            var pids_owned: [][]u8 = &.{};
+            defer {
+                for (pids_owned) |p| allocator.free(p);
+                if (pids_owned.len > 0) allocator.free(pids_owned);
+            }
+            if (target_partition) |tp| {
+                pids_owned = try allocator.alloc([]u8, 1);
+                pids_owned[0] = try allocator.dupe(u8, tp);
+            } else {
+                self.lockEngineShared();
+                pids_owned = self.discoverActivePartitionsLocked(allocator) catch |err| {
+                    self.unlockEngineShared();
+                    return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"gc_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+                };
+                self.unlockEngineShared();
+            }
+
+            var stats: partition.gc.GcCycleStats = .{};
+            for (pids_owned) |pid| {
+                const gid: u32 = if (re.groupCount() > 1) re.groupForPartition(pid) else 0;
+                const is_leader = re.groupStatus(gid).role == .leader;
+                if (is_leader) {
+                    self.lockEngineExclusive();
+                    const saved_retain = self.gc_manager.config.retain_revisions;
+                    const saved_ret_ns = self.gc_manager.config.retention_ns;
+                    if (retain_override) |ro| {
+                        self.gc_manager.config.retain_revisions = ro;
+                        if (retention_sec_override == null) self.gc_manager.config.retention_ns = 0;
+                    }
+                    if (retention_sec_override) |rs| {
+                        self.gc_manager.config.retention_ns = rs *| std.time.ns_per_s;
+                    }
+                    const cur_floor = self.partition_engine.gcFloorRevision(pid, null) catch 0;
+                    const safe_floor = self.gc_manager.computeSafeTargetFloor(pid, explicit_floor) catch |err| {
+                        self.gc_manager.config.retain_revisions = saved_retain;
+                        self.gc_manager.config.retention_ns = saved_ret_ns;
+                        self.unlockEngineExclusive();
+                        return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"gc_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+                    };
+                    self.gc_manager.config.retain_revisions = saved_retain;
+                    self.gc_manager.config.retention_ns = saved_ret_ns;
+                    self.unlockEngineExclusive();
+
+                    if (safe_floor > cur_floor) {
+                        const prop = re.proposeAndAwaitCommandOnGroup(gid, .{ .advance_gc_floor = .{
+                            .partition_id = pid,
+                            .new_gc_floor = safe_floor,
+                        } }, 5000) catch |err| {
+                            return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"gc_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+                        };
+                        switch (prop) {
+                            .committed => |o| o.deinit(self.allocator),
+                            .not_leader => return .{ .status_code = 503, .body = try allocator.dupe(u8, "{\"error\":\"not_leader\"}") },
+                            .timeout => return .{ .status_code = 504, .body = try allocator.dupe(u8, "{\"error\":\"raft_timeout\"}") },
+                        }
+                    }
+                } else if (explicit_floor != null) {
+                    return .{ .status_code = 503, .body = try allocator.dupe(u8, "{\"error\":\"not_leader\"}") };
+                }
+
+                // Physically sweep ONLY up to the Raft-replicated `gc_floor_revision`.
+                self.lockEngineExclusive();
+                const s = self.gc_manager.sweepUpToReplicatedFloor(pid) catch |err| {
+                    self.unlockEngineExclusive();
+                    return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"gc_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+                };
+                self.unlockEngineExclusive();
+                stats.previous_gc_floor = @max(stats.previous_gc_floor, s.previous_gc_floor);
+                stats.new_gc_floor = @max(stats.new_gc_floor, s.new_gc_floor);
+                stats.journal_deleted += s.journal_deleted;
+                stats.receipts_deleted += s.receipts_deleted;
+                stats.tombstones_deleted += s.tombstones_deleted;
+                stats.snapshots_expired += s.snapshots_expired;
+                if (s.has_more) stats.has_more = true;
+            }
+            self.lockEngineExclusive();
+            const d = self.gc_manager.collectDroppedIndexes(null) catch |err| {
+                self.unlockEngineExclusive();
+                return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"gc_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+            };
+            stats.dropped_index_keys_deleted += d.keys_deleted;
+            stats.dropped_indexes_removed += d.indexes_removed;
+            if (d.has_more) stats.has_more = true;
+            self.refreshAtomicHealthSnapshotLocked();
+            self.unlockEngineExclusive();
+
+            return .{
+                .status_code = 200,
+                .body = try std.fmt.allocPrint(
+                    allocator,
+                    "{{\"ok\":true,\"journal_deleted\":{d},\"receipts_deleted\":{d},\"tombstones_deleted\":{d},\"dropped_index_keys_deleted\":{d},\"dropped_indexes_removed\":{d},\"snapshots_expired\":{d},\"previous_gc_floor\":{d},\"new_gc_floor\":{d},\"has_more\":{s}}}",
+                    .{
+                        stats.journal_deleted,
+                        stats.receipts_deleted,
+                        stats.tombstones_deleted,
+                        stats.dropped_index_keys_deleted,
+                        stats.dropped_indexes_removed,
+                        stats.snapshots_expired,
+                        stats.previous_gc_floor,
+                        stats.new_gc_floor,
+                        if (stats.has_more) "true" else "false",
+                    },
+                ),
+            };
         }
 
         self.lockEngineExclusive();
         defer self.unlockEngineExclusive();
 
         const saved_retain = self.gc_manager.config.retain_revisions;
+        const saved_retention_ns = self.gc_manager.config.retention_ns;
         if (retain_override) |ro| {
             self.gc_manager.config.retain_revisions = ro;
+            if (retention_sec_override == null) {
+                self.gc_manager.config.retention_ns = 0;
+            }
         }
-        defer self.gc_manager.config.retain_revisions = saved_retain;
+        if (retention_sec_override) |rs| {
+            self.gc_manager.config.retention_ns = rs *| std.time.ns_per_s;
+        }
+        defer {
+            self.gc_manager.config.retain_revisions = saved_retain;
+            self.gc_manager.config.retention_ns = saved_retention_ns;
+        }
 
         var stats: partition.gc.GcCycleStats = .{};
         if (target_partition) |pid| {
@@ -4937,6 +5509,9 @@ pub const HttpWsServer = struct {
                 }
                 if (std.mem.find(u8, raw_buf.items, "\r\n\r\n")) |idx| {
                     header_end = idx + 4;
+                } else if (hasInvalidLineEndingInHeader(raw_buf.items)) {
+                    writeHttpResponse(stream, self.io, 400, "text/plain", "Bad Request") catch {};
+                    return;
                 }
             }
 
@@ -5077,6 +5652,15 @@ pub const HttpWsServer = struct {
                 writeHttpResponseWithKeepAlive(stream, self.io, if (ready) 200 else 503, "application/json", json, keep_alive) catch return false;
             }
             return true;
+        }
+
+        if (std.mem.startsWith(u8, req.path_no_query, "/admin/") and
+            (std.mem.eql(u8, req.method, "POST") or std.mem.eql(u8, req.method, "PUT") or std.mem.eql(u8, req.method, "DELETE")))
+        {
+            if (self.checkAdminCsrf(req, body)) |csrf_err_json| {
+                writeHttpResponseWithKeepAlive(stream, self.io, 403, "application/json", csrf_err_json, keep_alive) catch return false;
+                return true;
+            }
         }
 
         if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/raft/compact")) {
@@ -5293,6 +5877,26 @@ pub const HttpWsServer = struct {
 
         writeHttpResponseWithKeepAlive(stream, self.io, 404, "text/plain", "Not Found", keep_alive) catch return false;
         return true;
+    }
+
+    fn checkAdminCsrf(self: *const HttpWsServer, req: ParsedHttpHead, body: []const u8) ?[]const u8 {
+        if (req.origin) |origin| {
+            if (!isAllowedAdminOrigin(origin, req.host, self.runtime.config.listen)) {
+                return "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin admin request rejected\"}";
+            }
+        }
+        if (req.content_type) |ct| {
+            const media = std.mem.trim(u8, if (std.mem.findScalar(u8, ct, ';')) |semi| ct[0..semi] else ct, " \t");
+            if (!std.ascii.eqlIgnoreCase(media, "application/json")) {
+                return "{\"error\":\"csrf_rejected\",\"message\":\"mutating /admin/* requests require Content-Type: application/json\"}";
+            }
+        } else {
+            const has_non_simple_hdr = (req.x_zdb_studio != null) or (req.bearer_token != null);
+            if (body.len > 0 or !has_non_simple_hdr) {
+                return "{\"error\":\"csrf_rejected\",\"message\":\"mutating /admin/* requests require Content-Type: application/json\"}";
+            }
+        }
+        return null;
     }
 
     fn serveWebSocket(self: *HttpWsServer, stream: std.Io.net.Stream, initial_bytes: []const u8) void {
@@ -5615,16 +6219,105 @@ const ParsedHttpHead = struct {
     sec_websocket_key: ?[]const u8,
     accept: ?[]const u8,
     bearer_token: ?[]const u8,
+    host: ?[]const u8 = null,
+    origin: ?[]const u8 = null,
+    content_type: ?[]const u8 = null,
+    x_zdb_studio: ?[]const u8 = null,
 };
 
-fn parseHttpHead(head: []const u8) !ParsedHttpHead {
-    var lines = std.mem.splitSequence(u8, head, "\r\n");
+fn isValidHttpHeaderName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| {
+        const ok = (c >= 'a' and c <= 'z') or
+            (c >= 'A' and c <= 'Z') or
+            (c >= '0' and c <= '9') or
+            c == '!' or c == '#' or c == '$' or c == '%' or c == '&' or
+            c == '\'' or c == '*' or c == '+' or c == '-' or c == '.' or
+            c == '^' or c == '_' or c == '`' or c == '|' or c == '~';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn isValidHttpHeaderValue(val: []const u8) bool {
+    for (val) |c| {
+        if (c == 0 or c == '\r' or c == '\n' or c == 0x7f) return false;
+        if (c < 0x20 and c != '\t') return false;
+    }
+    return true;
+}
+
+fn hasInvalidLineEndingInHeader(buf: []const u8) bool {
+    for (buf, 0..) |c, i| {
+        if (c == '\n') {
+            if (i == 0 or buf[i - 1] != '\r') return true;
+        } else if (c == '\r') {
+            if (i + 1 < buf.len and buf[i + 1] != '\n') return true;
+        }
+    }
+    return false;
+}
+
+fn extractHostOnly(authority: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, authority, " \t");
+    if (trimmed.len == 0) return "";
+    if (trimmed[0] == '[') {
+        const end = std.mem.findScalar(u8, trimmed, ']') orelse return "";
+        return trimmed[1..end];
+    }
+    if (std.mem.findScalarLast(u8, trimmed, ':')) |colon| {
+        if (std.mem.findScalar(u8, trimmed[0..colon], ':') == null) {
+            return trimmed[0..colon];
+        }
+    }
+    return trimmed;
+}
+
+fn isAllowedAdminOrigin(origin: []const u8, host_hdr: ?[]const u8, listen_addr: []const u8) bool {
+    const trimmed = std.mem.trim(u8, origin, " \t");
+    if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "null")) return false;
+    const rest = if (std.ascii.startsWithIgnoreCase(trimmed, "http://"))
+        trimmed["http://".len..]
+    else if (std.ascii.startsWithIgnoreCase(trimmed, "https://"))
+        trimmed["https://".len..]
+    else
+        return false;
+    const authority = if (std.mem.findScalar(u8, rest, '/')) |slash| rest[0..slash] else rest;
+    if (authority.len == 0) return false;
+    const origin_host = extractHostOnly(authority);
+    if (origin_host.len == 0) return false;
+
+    if (host_hdr) |h| {
+        const req_host = extractHostOnly(h);
+        if (req_host.len > 0 and std.ascii.eqlIgnoreCase(origin_host, req_host)) {
+            return true;
+        }
+    }
+    if (config_mod.isLoopbackListenAddr(listen_addr) and config_mod.isLoopbackHost(origin_host)) {
+        return true;
+    }
+    return false;
+}
+
+pub fn parseHttpHead(head: []const u8) !ParsedHttpHead {
+    if (head.len < 4 or !std.mem.endsWith(u8, head, "\r\n\r\n")) return error.InvalidHttp;
+    if (hasInvalidLineEndingInHeader(head)) return error.InvalidHttp;
+
+    var lines = std.mem.splitSequence(u8, head[0 .. head.len - 4], "\r\n");
     const req_line = lines.next() orelse return error.InvalidHttp;
+    if (req_line.len == 0) return error.InvalidHttp;
     var parts = std.mem.splitScalar(u8, req_line, ' ');
     const method = parts.next() orelse return error.InvalidHttp;
     const target = parts.next() orelse return error.InvalidHttp;
-    const version = parts.next() orelse "HTTP/1.1";
-    const is_http10 = std.ascii.eqlIgnoreCase(version, "HTTP/1.0");
+    const version = parts.next() orelse return error.InvalidHttp;
+    if (parts.next() != null) return error.InvalidHttp;
+    if (!isValidHttpHeaderName(method) or target.len == 0) return error.InvalidHttp;
+    for (target) |c| {
+        if (c <= 0x20 or c >= 0x7f) return error.InvalidHttp;
+    }
+    const is_http11 = std.mem.eql(u8, version, "HTTP/1.1");
+    const is_http10 = std.mem.eql(u8, version, "HTTP/1.0");
+    if (!is_http11 and !is_http10) return error.InvalidHttp;
 
     var path_no_query = target;
     var query_str: []const u8 = "";
@@ -5634,19 +6327,40 @@ fn parseHttpHead(head: []const u8) !ParsedHttpHead {
     }
 
     var content_length: usize = 0;
+    var seen_content_length = false;
     var has_upgrade_ws = false;
     var has_conn_close = false;
     var has_conn_keep_alive = false;
     var sec_key: ?[]const u8 = null;
     var accept: ?[]const u8 = null;
     var bearer_token: ?[]const u8 = null;
+    var host: ?[]const u8 = null;
+    var origin: ?[]const u8 = null;
+    var content_type: ?[]const u8 = null;
+    var x_zdb_studio: ?[]const u8 = null;
 
     while (lines.next()) |line| {
-        if (line.len == 0) break;
-        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+        if (line.len == 0) return error.InvalidHttp;
+        // RFC 9112 §5.2: Reject obsolete line folding (obs-fold)
+        if (line[0] == ' ' or line[0] == '\t') return error.InvalidHttp;
+        const colon = std.mem.findScalar(u8, line, ':') orelse return error.InvalidHttp;
+        // RFC 9112 §5.1: No whitespace allowed between field-name and colon
+        const name = line[0..colon];
+        if (!isValidHttpHeaderName(name)) return error.InvalidHttp;
+        const raw_val = line[colon + 1 ..];
+        if (!isValidHttpHeaderValue(raw_val)) return error.InvalidHttp;
+        const val = std.mem.trim(u8, raw_val, " \t");
+
+        if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            // Strictly reject Transfer-Encoding to eliminate CL.TE / TE.CL / TE.TE request smuggling.
+            return error.InvalidHttp;
+        } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            if (seen_content_length) return error.InvalidHttp;
+            seen_content_length = true;
+            if (val.len == 0) return error.InvalidHttp;
+            for (val) |c| {
+                if (c < '0' or c > '9') return error.InvalidHttp;
+            }
             content_length = std.fmt.parseInt(usize, val, 10) catch return error.InvalidHttp;
         } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
             if (std.ascii.eqlIgnoreCase(val, "websocket")) has_upgrade_ws = true;
@@ -5665,6 +6379,16 @@ fn parseHttpHead(head: []const u8) !ParsedHttpHead {
             if (val.len > 7 and std.ascii.eqlIgnoreCase(val[0..7], "Bearer ")) {
                 bearer_token = std.mem.trim(u8, val[7..], " \t");
             }
+        } else if (std.ascii.eqlIgnoreCase(name, "host")) {
+            if (host != null) return error.InvalidHttp;
+            host = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "origin")) {
+            if (origin != null) return error.InvalidHttp;
+            origin = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "content-type")) {
+            content_type = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "x-zdb-studio")) {
+            x_zdb_studio = val;
         }
     }
 
@@ -5683,6 +6407,10 @@ fn parseHttpHead(head: []const u8) !ParsedHttpHead {
         .sec_websocket_key = sec_key,
         .accept = accept,
         .bearer_token = bearer_token,
+        .host = host,
+        .origin = origin,
+        .content_type = content_type,
+        .x_zdb_studio = x_zdb_studio,
     };
 }
 
@@ -5947,6 +6675,7 @@ pub const DecodedSubscribeQuerySpec = struct {
     limit: ?u32 = null,
     or_groups: [][]wire.QueryFilter = &.{},
     fulltext: ?query.ast.FulltextQuery = null,
+    count_only: bool = false,
 
     pub fn deinit(self: *DecodedSubscribeQuerySpec, allocator: Allocator) void {
         for (self.filters) |f| {
@@ -6086,12 +6815,19 @@ pub fn decodeOptionalSubscribeQuerySpec(
         }
     }
 
+    var count_only = false;
+    if (pos.* < input.len) {
+        count_only = input[pos.*] != 0;
+        pos.* += 1;
+    }
+
     return .{
         .filters = filters,
         .order_by = order_by,
         .limit = limit,
         .or_groups = or_groups,
         .fulltext = fulltext,
+        .count_only = count_only,
     };
 }
 

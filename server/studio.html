@@ -236,6 +236,7 @@
   .typed-ref:hover { background: rgba(99,102,241,0.3); color: #fff; }
   .typed-bytes { background: rgba(148,163,184,0.12); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.28); }
   .typed-i64 { background: rgba(168,85,247,0.15); color: #e9d5ff; border: 1px solid rgba(168,85,247,0.35); }
+  .typed-f64 { background: rgba(245,158,11,0.14); color: #fcd34d; border: 1px solid rgba(245,158,11,0.35); }
 
   /* Inspector */
   .inspector {
@@ -269,6 +270,8 @@
   .ev-op.INSERT { background: rgba(16,185,129,0.18); color: #6ee7b7; }
   .ev-op.UPDATE { background: rgba(34,211,238,0.16); color: #67e8f9; }
   .ev-op.DELETE { background: rgba(239,68,68,0.18); color: #fca5a5; }
+  .ev-op.VIEW_EXIT { background: rgba(168,85,247,0.2); color: #e9d5ff; }
+  .ev-op.VIEW_INVALIDATE { background: rgba(245,158,11,0.22); color: #fcd34d; }
   .ev-op.RESYNC { background: rgba(245,158,11,0.2); color: #fcd34d; }
   .ev-op.SYSTEM { background: rgba(99,102,241,0.2); color: #c7d2fe; }
 
@@ -559,6 +562,7 @@
                   <button class="btn btn-ghost btn-xs" onclick="insertTypedValue('ref')" title='Insert {"$ref": "/path"}'>+ $ref</button>
                   <button class="btn btn-ghost btn-xs" onclick="insertTypedValue('bytes')" title='Insert {"$bytes": "base64"}'>+ $bytes</button>
                   <button class="btn btn-ghost btn-xs" onclick="insertTypedValue('i64')" title='Insert {"$i64": "9007199254740993"}'>+ $i64</button>
+                  <button class="btn btn-ghost btn-xs" onclick="insertTypedValue('f64')" title='Insert {"$f64": 5.0}'>+ $f64</button>
                 </div>
               </div>
               <textarea id="mBody" class="json-editor" spellcheck="false">{
@@ -839,7 +843,7 @@ const MSG = {
   PONG: 23,
   ERROR_RESP: 255,
 };
-const CHANGE_OP_NAMES = ["INSERT", "UPDATE", "DELETE"];
+const CHANGE_OP_NAMES = ["INSERT", "UPDATE", "DELETE", "VIEW_EXIT", "VIEW_INVALIDATE"];
 
 const wsState = {
   enabled: false,
@@ -891,7 +895,7 @@ function escapeHtml(s) {
 }
 
 function authHeaders(contentType = "application/json") {
-  const h = {};
+  const h = { "X-ZDB-Studio": "1" };
   if (contentType) h["Content-Type"] = contentType;
   const t = document.getElementById("tokenInput").value.trim();
   if (t) h["Authorization"] = "Bearer " + t;
@@ -978,16 +982,42 @@ function detectTypedEnvelope(v) {
   if (k === "$i64" && (typeof v.$i64 === "string" || typeof v.$i64 === "number")) {
     return { kind: "i64", val: String(v.$i64) };
   }
+  if (k === "$f64" && (typeof v.$f64 === "number" || typeof v.$f64 === "string")) {
+    return { kind: "f64", raw: v.$f64 };
+  }
   return null;
 }
 
 function formatTsInfo(raw) {
-  const num = Number(raw);
-  if (!Number.isFinite(num)) return { short: String(raw), iso: String(raw) };
-  // Handle both ms (standard JSON envelope) and µs (if > 1e14)
-  const ms = Math.abs(num) > 1e14 ? Math.trunc(num / 1000) : num;
+  const rawStr = String(raw).trim();
+  let ms = NaN;
+  if (typeof raw === "string" && /^-?\d+$/.test(rawStr)) {
+    try {
+      const bi = BigInt(rawStr);
+      const absBi = bi < 0n ? -bi : bi;
+      if (absBi > 100000000000000000n) {
+        ms = Number(bi / 1000000n);
+      } else if (absBi > 100000000000000n) {
+        ms = Number(bi / 1000n);
+      } else {
+        ms = Number(bi);
+      }
+    } catch {
+      ms = NaN;
+    }
+  } else {
+    const num = Number(raw);
+    if (Number.isFinite(num)) {
+      if (Math.abs(num) > 1e17) ms = Math.trunc(num / 1e6);
+      else if (Math.abs(num) > 1e14) ms = Math.trunc(num / 1000);
+      else ms = num;
+    }
+  }
+  if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) {
+    return { short: rawStr, iso: rawStr };
+  }
   const d = new Date(ms);
-  if (Number.isNaN(d.getTime())) return { short: String(raw), iso: String(raw) };
+  if (Number.isNaN(d.getTime())) return { short: rawStr, iso: rawStr };
   const iso = d.toISOString();
   return { short: iso.slice(0, 16).replace("T", " "), iso };
 }
@@ -1018,6 +1048,14 @@ function renderValueInlineHtml(v) {
     }
     if (env.kind === "i64") {
       return `<span class="typed-chip typed-i64" title="Exact 64-bit integer: ${escapeHtml(env.val)}">$i64 ${escapeHtml(env.val)}</span>`;
+    }
+    if (env.kind === "f64") {
+      const rawStr = String(env.raw);
+      const num = Number(env.raw);
+      const disp = Number.isFinite(num) && Number.isInteger(num) && !rawStr.includes(".") && !rawStr.includes("e") && !rawStr.includes("E")
+        ? rawStr + ".0"
+        : rawStr;
+      return `<span class="typed-chip typed-f64" title="Exact 64-bit float: ${escapeHtml(disp)}">$f64 ${escapeHtml(disp)}</span>`;
     }
   }
   if (v === null) return `<span class="kv-v" style="color:var(--dim)">null</span>`;
@@ -1064,6 +1102,7 @@ function insertTypedValue(kind) {
   else if (kind === "ref") snippet = `{"$ref": "${curCol}/doc-1"}`;
   else if (kind === "bytes") snippet = `{"$bytes": "aGVsbG8="}`;
   else if (kind === "i64") snippet = `{"$i64": "9007199254740993"}`;
+  else if (kind === "f64") snippet = `{"$f64": 5.0}`;
   if (!snippet) return;
 
   const start = ta.selectionStart ?? ta.value.length;
@@ -1177,7 +1216,7 @@ function renderFilters() {
     </div>
   `).join("") + `
     <div style="display:flex;justify-content:space-between;align-items:center;margin-top:2px">
-      <span style="font-size:11px;color:var(--dim)">Numbers, booleans, JSON arrays &amp; typed envelopes (<code>{"$ts":...}</code>, <code>{"$ref":...}</code>) are auto-parsed.</span>
+      <span style="font-size:11px;color:var(--dim)">Numbers, booleans, JSON arrays &amp; typed envelopes (<code>{"$ts":...}</code>, <code>{"$f64":...}</code>, <code>{"$ref":...}</code>) are auto-parsed.</span>
       <button type="button" class="btn btn-ghost btn-xs" onclick="clearAllFilters()">Clear all</button>
     </div>
   `;
@@ -1336,6 +1375,7 @@ function updateSdkSnippets() {
   const curlLines = [
     `curl -sS -X POST "${origin}/admin/query" \\`,
     `  -H "Content-Type: application/json" \\`,
+    `  -H "X-ZDB-Studio: 1" \\`,
   ];
   if (hasTok) {
     curlLines.push(`  -H "Authorization: Bearer $ZDB_JWT" \\`);
@@ -1363,8 +1403,8 @@ async function copySnippet(kind) {
 async function refreshAll(alsoQuery = false) {
   const [ready, metrics, schema] = await Promise.all([
     apiJson("/readyz"),
-    apiJson("/metrics?format=json"),
-    apiJson("/admin/schema", { headers: authHeaders(null) }),
+    apiJson("/metrics?format=json", { headers: authHeaders(null) }),
+    apiJson("/admin/schema", { headers: authHeaders("application/json") }),
   ]);
 
   const pill = document.getElementById("statusPill");
@@ -1775,12 +1815,14 @@ function updateCasBadge() {
   const pill = document.getElementById("casGenPill");
   const enforced = document.getElementById("mCasEnforce").checked;
   const path = document.getElementById("mPath").value.trim();
-  const hasGen = state.selectedGeneration !== null && state.selectedPath === path;
-  if (!hasGen) {
+  const hasCas = state.selectedPath === path && (state.selectedRevision !== null || state.selectedGeneration !== null);
+  if (!hasCas) {
     pill.textContent = "new doc";
     pill.className = "pill";
   } else if (enforced) {
-    pill.textContent = `CAS gen #${state.selectedGeneration}`;
+    const revStr = state.selectedRevision !== null ? `rev #${state.selectedRevision}` : "";
+    const genStr = state.selectedGeneration !== null ? `gen #${state.selectedGeneration}` : "";
+    pill.textContent = `CAS ${[revStr, genStr].filter(Boolean).join(" · ")}`;
     pill.className = "pill ok";
   } else {
     pill.textContent = "CAS off (force)";
@@ -1804,7 +1846,7 @@ async function reloadLatestDoc() {
   const found = state.items.find((it) => it.path === targetPath);
   if (found) {
     selectDoc(found, true);
-    toast(`Reloaded latest (${found.path} @ gen #${found.generation})`, "ok");
+    toast(`Reloaded latest (${found.path} @ rev #${found.revision} · gen #${found.generation})`, "ok");
   } else {
     toast("Document not found in current page (may have been deleted)", "warn");
   }
@@ -1830,18 +1872,20 @@ async function commitDoc(op) {
 
   const reqBody = { path, op, payload };
   const enforceCas = document.getElementById("mCasEnforce").checked;
-  if (enforceCas && state.selectedPath === path && state.selectedGeneration !== null) {
-    reqBody.expected_generation = state.selectedGeneration;
+  if (enforceCas && state.selectedPath === path) {
+    if (state.selectedRevision !== null) reqBody.expected_revision = state.selectedRevision;
+    if (state.selectedGeneration !== null) reqBody.expected_generation = state.selectedGeneration;
   }
 
   const r = await apiJson("/admin/mutate", {
     method: "POST",
-    headers: authHeaders(),
+    headers: authHeaders("application/json"),
     body: JSON.stringify(reqBody),
   });
 
-  if (r.status === 409 || (r.data && (String(r.data.error || "").toUpperCase() === "CAS_CONFLICT" || String(r.data.error || "").toUpperCase() === "GENERATION_MISMATCH"))) {
-    const detail = (r.data && r.data.message) ? r.data.message : `Expected gen #${reqBody.expected_generation}, but document changed on server.`;
+  const errCodeUpper = r.data ? String(r.data.error || "").toUpperCase() : "";
+  if (r.status === 409 || errCodeUpper === "CAS_CONFLICT" || errCodeUpper === "GENERATION_MISMATCH" || errCodeUpper === "REVISION_MISMATCH") {
+    const detail = (r.data && r.data.message) ? r.data.message : `Expected rev #${reqBody.expected_revision ?? "?"} / gen #${reqBody.expected_generation ?? "?"}, but document changed on server.`;
     showCasConflict(`409 Conflict — ${detail}`);
     toast("CAS Conflict (409) — click Reload Latest to refresh", "warn");
     return;
@@ -2067,7 +2111,7 @@ async function saveSchemaRule() {
 async function deleteSchemaRule(pattern) {
   const r = await apiJson("/admin/schema/rules?collection=" + encodeURIComponent(pattern), {
     method: "DELETE",
-    headers: authHeaders(null),
+    headers: authHeaders("application/json"),
   });
   if (!r.ok) {
     return toast(`Delete schema rule failed: ${(r.data && (r.data.message || r.data.error)) || r.status}`, "err");
@@ -2440,9 +2484,11 @@ function handleWsBinaryFrame(ab) {
         r.skipValue(0); // beforeIndexedFields
         r.skipValue(0); // afterOrDelta
         wsState.eventCount += 1;
+        const opName = CHANGE_OP_NAMES[opCode] || ("OP_" + opCode);
+        const displayPath = recordPath || (opName === "VIEW_INVALIDATE" ? (wsState.subscribedPath || "(view invalidated)") : "(unknown path)");
         pushLiveEvent({
-          op: CHANGE_OP_NAMES[opCode] || ("OP_" + opCode),
-          path: recordPath,
+          op: opName,
+          path: displayPath,
           fields: changedFields,
           rev: rev.toString(),
           time: nowStr,
