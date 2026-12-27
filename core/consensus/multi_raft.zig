@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const model = @import("../model/mod.zig");
 const codec = @import("../codec/mod.zig");
@@ -58,6 +59,35 @@ const wire = codec.wire_codec;
 
 pub const mux_magic: u32 = 0x5A4D5246; // "ZMRF"
 
+pub const GroupMutex = if (builtin.os.tag == .freestanding)
+    struct {
+        pub const init: @This() = .{};
+        pub fn tryLock(_: *@This()) bool {
+            return true;
+        }
+        pub fn lockUncancelable(_: *@This(), _: std.Io) void {}
+        pub fn unlock(_: *@This(), _: std.Io) void {}
+    }
+else
+    std.Io.Mutex;
+
+pub const RedirectHint = union(enum) {
+    none,
+    moved_to: []u8,
+    split_to: [2][]u8,
+
+    pub fn deinit(self: RedirectHint, allocator: Allocator) void {
+        switch (self) {
+            .none => {},
+            .moved_to => |m| allocator.free(m),
+            .split_to => |sp| {
+                allocator.free(sp[0]);
+                allocator.free(sp[1]);
+            },
+        }
+    }
+};
+
 pub const MultiRaftError = error{
     GroupAlreadyExists,
     GroupNotFound,
@@ -108,6 +138,8 @@ const GroupNetworkAdapter = struct {
     parent_net: NetworkIO,
     group_id: []const u8,
     allocator: Allocator,
+    io: ?std.Io = null,
+    inbox_mutex: GroupMutex = .init,
     inbox: std.ArrayList(NetMessage) = .empty,
 
     fn networkIO(self: *GroupNetworkAdapter) NetworkIO {
@@ -126,6 +158,12 @@ const GroupNetworkAdapter = struct {
         self.inbox.deinit(self.allocator);
     }
 
+    fn enqueueInbound(self: *GroupNetworkAdapter, msg: NetMessage) Allocator.Error!void {
+        if (self.io) |io| self.inbox_mutex.lockUncancelable(io);
+        defer if (self.io) |io| self.inbox_mutex.unlock(io);
+        try self.inbox.append(self.allocator, msg);
+    }
+
     fn sendImpl(ptr: *anyopaque, from: NodeId, to: NodeId, payload: []const u8) NetworkError!void {
         const self: *GroupNetworkAdapter = @ptrCast(@alignCast(ptr));
         const framed = encodeMuxPacket(self.allocator, self.group_id, payload) catch return error.OutOfMemory;
@@ -135,8 +173,12 @@ const GroupNetworkAdapter = struct {
 
     fn pollRecvImpl(ptr: *anyopaque, _: NodeId, allocator: Allocator) NetworkError!?NetMessage {
         const self: *GroupNetworkAdapter = @ptrCast(@alignCast(ptr));
-        if (self.inbox.items.len == 0) return null;
-        const msg = self.inbox.orderedRemove(0);
+        const msg = blk: {
+            if (self.io) |io| self.inbox_mutex.lockUncancelable(io);
+            defer if (self.io) |io| self.inbox_mutex.unlock(io);
+            if (self.inbox.items.len == 0) return null;
+            break :blk self.inbox.orderedRemove(0);
+        };
         const dup = allocator.dupe(u8, msg.payload) catch {
             self.allocator.free(msg.payload);
             return error.OutOfMemory;
@@ -153,6 +195,8 @@ const GroupNetworkAdapter = struct {
 };
 
 /// Single Raft partition group hosted inside a `MultiRaftNode`.
+/// Owns its own per-group `mutex` and `rng` so ticks, proposals, RPC handling, and apply
+/// execute independently across groups without a global node-wide serialization lock.
 pub const RaftGroupHost = struct {
     allocator: Allocator,
     group_id: []u8,
@@ -160,6 +204,10 @@ pub const RaftGroupHost = struct {
     storage_partition_id: []u8,
     replica_nodes: []NodeId,
     lsm_dir: []u8,
+
+    mutex: GroupMutex = .init,
+    ref_count: std.atomic.Value(u32) = .init(1),
+    rng: Rng,
 
     lsm: LsmEngine,
     tracker: SecurityVersionTracker,
@@ -197,6 +245,8 @@ pub const RaftGroupHost = struct {
         const lsm_dir = try sanitizeGroupDir(allocator, gid);
         errdefer allocator.free(lsm_dir);
 
+        const group_seed = rng.nextU64();
+
         self.* = .{
             .allocator = allocator,
             .group_id = gid,
@@ -204,6 +254,7 @@ pub const RaftGroupHost = struct {
             .storage_partition_id = spid,
             .replica_nodes = reps,
             .lsm_dir = lsm_dir,
+            .rng = Rng.init(group_seed),
             .lsm = try LsmEngine.open(allocator, storage_io, clock, lsm_dir, cfg.lsm_config),
             .tracker = SecurityVersionTracker.init(1),
             .ms = undefined,
@@ -249,7 +300,7 @@ pub const RaftGroupHost = struct {
             reps,
             rcfg,
             clock,
-            rng,
+            &self.rng,
             self.adapter.networkIO(),
             &self.pe,
             @constCast(rls),
@@ -259,6 +310,32 @@ pub const RaftGroupHost = struct {
         );
 
         return self;
+    }
+
+    pub fn setIo(self: *RaftGroupHost, io: std.Io) void {
+        self.adapter.io = io;
+    }
+
+    pub fn tryLock(self: *RaftGroupHost) bool {
+        return self.mutex.tryLock();
+    }
+
+    pub fn lock(self: *RaftGroupHost, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+    }
+
+    pub fn unlock(self: *RaftGroupHost, io: std.Io) void {
+        self.mutex.unlock(io);
+    }
+
+    pub fn retain(self: *RaftGroupHost) void {
+        _ = self.ref_count.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *RaftGroupHost) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            self.destroy();
+        }
     }
 
     pub fn destroy(self: *RaftGroupHost) void {
@@ -301,6 +378,12 @@ pub const MultiRaftNode = struct {
     boundaries: *const BoundaryRegistry,
     schemas: *const SchemaRegistry,
     rls: *const RlsEngine,
+
+    /// Tiny map lock protecting `groups`, `group_order`, and redirect hints.
+    /// Lock ordering rule: NEVER acquire `map_mutex` while holding any `RaftGroupHost.mutex`,
+    /// and NEVER acquire any `RaftGroupHost.mutex` while holding `map_mutex`.
+    map_mutex: GroupMutex = .init,
+    io: ?std.Io = null,
 
     groups: std.StringHashMapUnmanaged(*RaftGroupHost) = .empty,
     group_order: std.ArrayList([]const u8) = .empty,
@@ -348,10 +431,18 @@ pub const MultiRaftNode = struct {
         };
     }
 
+    pub fn setIo(self: *MultiRaftNode, io: std.Io) void {
+        self.io = io;
+        var it = self.groups.valueIterator();
+        while (it.next()) |gp| {
+            gp.*.setIo(io);
+        }
+    }
+
     pub fn deinit(self: *MultiRaftNode) void {
         for (self.group_order.items) |gid| {
             if (self.groups.fetchRemove(gid)) |kv| {
-                kv.value.destroy();
+                kv.value.release();
             }
         }
         self.group_order.deinit(self.allocator);
@@ -395,7 +486,44 @@ pub const MultiRaftNode = struct {
             self.rls,
         );
         errdefer host.destroy();
+        if (self.io) |io| host.setIo(io);
 
+        try self.groups.put(self.allocator, host.group_id, host);
+        errdefer _ = self.groups.remove(host.group_id);
+        try self.group_order.append(self.allocator, host.group_id);
+        return host;
+    }
+
+    /// Concurrency-safe group registration holding `map_mutex` only for map checks/insertion
+    /// (group LSM/Raft initialization runs outside `map_mutex`).
+    pub fn addGroupConcurrent(self: *MultiRaftNode, io: std.Io, cfg: GroupConfig) anyerror!*RaftGroupHost {
+        var seed: u64 = 0;
+        {
+            self.map_mutex.lockUncancelable(io);
+            defer self.map_mutex.unlock(io);
+            if (self.groups.contains(cfg.group_id)) return error.GroupAlreadyExists;
+            seed = self.rng.nextU64();
+        }
+
+        var local_rng = Rng.init(seed);
+        const host = try RaftGroupHost.create(
+            self.allocator,
+            self.node_id,
+            cfg,
+            self.storage_io,
+            self.network,
+            self.clock,
+            &local_rng,
+            self.boundaries,
+            self.schemas,
+            self.rls,
+        );
+        errdefer host.destroy();
+        host.setIo(io);
+
+        self.map_mutex.lockUncancelable(io);
+        defer self.map_mutex.unlock(io);
+        if (self.groups.contains(cfg.group_id)) return error.GroupAlreadyExists;
         try self.groups.put(self.allocator, host.group_id, host);
         errdefer _ = self.groups.remove(host.group_id);
         try self.group_order.append(self.allocator, host.group_id);
@@ -410,12 +538,84 @@ pub const MultiRaftNode = struct {
                     break;
                 }
             }
-            kv.value.destroy();
+            kv.value.release();
+        }
+    }
+
+    /// Concurrency-safe group removal: unlinks under brief `map_mutex`, then releases outside `map_mutex`.
+    pub fn removeGroupConcurrent(self: *MultiRaftNode, io: std.Io, group_id: []const u8) void {
+        const removed: ?*RaftGroupHost = blk: {
+            self.map_mutex.lockUncancelable(io);
+            defer self.map_mutex.unlock(io);
+            if (self.groups.fetchRemove(group_id)) |kv| {
+                for (self.group_order.items, 0..) |gid, i| {
+                    if (std.mem.eql(u8, gid, group_id)) {
+                        _ = self.group_order.orderedRemove(i);
+                        break;
+                    }
+                }
+                break :blk kv.value;
+            }
+            break :blk null;
+        };
+        if (removed) |host| {
+            host.release();
         }
     }
 
     pub fn getGroup(self: *const MultiRaftNode, group_id: []const u8) ?*RaftGroupHost {
         return self.groups.get(group_id);
+    }
+
+    /// Looks up `group_id` under brief `map_mutex` and returns a retained `*RaftGroupHost`.
+    /// Caller MUST call `grp.release()` when done. Never holds `map_mutex` on return.
+    pub fn acquireGroup(self: *MultiRaftNode, io: std.Io, group_id: []const u8) ?*RaftGroupHost {
+        self.map_mutex.lockUncancelable(io);
+        defer self.map_mutex.unlock(io);
+        const grp = self.groups.get(group_id) orelse return null;
+        grp.retain();
+        return grp;
+    }
+
+    pub fn groupCountConcurrent(self: *MultiRaftNode, io: std.Io) usize {
+        self.map_mutex.lockUncancelable(io);
+        defer self.map_mutex.unlock(io);
+        return self.groups.count();
+    }
+
+    pub fn lookupRedirectHintAlloc(self: *MultiRaftNode, io: std.Io, allocator: Allocator, group_id: []const u8) Allocator.Error!RedirectHint {
+        self.map_mutex.lockUncancelable(io);
+        defer self.map_mutex.unlock(io);
+        if (self.moved_groups.get(group_id)) |m| {
+            return .{ .moved_to = try allocator.dupe(u8, m) };
+        }
+        if (self.split_groups.get(group_id)) |sp| {
+            const a = try allocator.dupe(u8, sp[0]);
+            errdefer allocator.free(a);
+            const b = try allocator.dupe(u8, sp[1]);
+            return .{ .split_to = .{ a, b } };
+        }
+        return .none;
+    }
+
+    /// Returns a retained snapshot of all currently hosted groups under brief `map_mutex`.
+    /// Caller MUST `release()` each element and free the returned slice.
+    pub fn snapshotGroupsAlloc(self: *MultiRaftNode, io: std.Io, allocator: Allocator) Allocator.Error![]*RaftGroupHost {
+        self.map_mutex.lockUncancelable(io);
+        defer self.map_mutex.unlock(io);
+        var out: std.ArrayList(*RaftGroupHost) = .empty;
+        errdefer {
+            for (out.items) |g| g.release();
+            out.deinit(allocator);
+        }
+        try out.ensureTotalCapacity(allocator, self.group_order.items.len);
+        for (self.group_order.items) |gid| {
+            if (self.groups.get(gid)) |grp| {
+                grp.retain();
+                out.appendAssumeCapacity(grp);
+            }
+        }
+        return out.toOwnedSlice(allocator);
     }
 
     pub fn markGroupMoved(self: *MultiRaftNode, old_group_id: []const u8, new_group_id: []const u8) Allocator.Error!void {
@@ -477,7 +677,8 @@ pub const MultiRaftNode = struct {
         });
     }
 
-    /// Polls multiplexed inbound RPCs for this physical node and steps all hosted Raft groups.
+    /// Polls multiplexed inbound RPCs for this physical node and steps all hosted Raft groups
+    /// (single-threaded / deterministic DST path).
     pub fn step(self: *MultiRaftNode) anyerror!void {
         while (try self.network.pollRecv(self.node_id, self.allocator)) |raw_msg| {
             defer raw_msg.deinit(self.allocator);
@@ -485,7 +686,7 @@ pub const MultiRaftNode = struct {
             if (self.groups.get(pkt.group_id)) |grp| {
                 const dup = try self.allocator.dupe(u8, pkt.payload);
                 errdefer self.allocator.free(dup);
-                try grp.adapter.inbox.append(self.allocator, .{
+                try grp.adapter.enqueueInbound(.{
                     .from = raw_msg.from,
                     .to = raw_msg.to,
                     .payload = dup,
@@ -499,6 +700,52 @@ pub const MultiRaftNode = struct {
                 if (grp.active) {
                     try grp.raft.step();
                 }
+            }
+        }
+    }
+
+    /// Concurrency-safe inbound RPC demux: holds `map_mutex` only to resolve & retain target group,
+    /// and delivers packets into each group's leaf `inbox_mutex` without acquiring `grp.mutex`.
+    pub fn dispatchInboundConcurrent(self: *MultiRaftNode, io: std.Io) anyerror!void {
+        while (try self.network.pollRecv(self.node_id, self.allocator)) |raw_msg| {
+            defer raw_msg.deinit(self.allocator);
+            const pkt = decodeMuxPacket(raw_msg.payload) catch continue;
+            const grp = self.acquireGroup(io, pkt.group_id) orelse continue;
+            defer grp.release();
+            const dup = try self.allocator.dupe(u8, pkt.payload);
+            errdefer self.allocator.free(dup);
+            try grp.adapter.enqueueInbound(.{
+                .from = raw_msg.from,
+                .to = raw_msg.to,
+                .payload = dup,
+            });
+        }
+    }
+
+    /// Steps a single Raft group under ONLY its own per-group mutex (zero map lock held).
+    pub fn stepGroup(io: std.Io, grp: *RaftGroupHost) anyerror!void {
+        grp.lock(io);
+        defer grp.unlock(io);
+        if (grp.active) {
+            try grp.raft.step();
+        }
+    }
+
+    /// Concurrency-safe multi-group tick: dispatches inbound RPCs, takes a brief snapshot of group
+    /// pointers under `map_mutex`, then ticks each available group independently under its own `grp.mutex`
+    /// using non-blocking `tryLock()` so a busy/slow group can never stall ticks on other groups.
+    pub fn stepConcurrent(self: *MultiRaftNode, io: std.Io) anyerror!void {
+        try self.dispatchInboundConcurrent(io);
+        const hosts = try self.snapshotGroupsAlloc(io, self.allocator);
+        defer {
+            for (hosts) |h| h.release();
+            self.allocator.free(hosts);
+        }
+        for (hosts) |grp| {
+            if (!grp.tryLock()) continue;
+            defer grp.unlock(io);
+            if (grp.active) {
+                grp.raft.step() catch {};
             }
         }
     }

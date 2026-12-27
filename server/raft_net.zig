@@ -644,6 +644,8 @@ pub const RaftStatus = struct {
     applied_index: u64,
     snapshot_index: u64 = 0,
     snapshots_installed: u64 = 0,
+    snapshot_chunks_sent: u64 = 0,
+    snapshot_chunks_received: u64 = 0,
     raft_port: u16,
     healthy: bool = true,
     consecutive_step_errors: u32 = 0,
@@ -813,6 +815,8 @@ pub const CoreRaftEngine = struct {
                     .election_timeout_min_ns = min_timeout_ms * std.time.ns_per_ms,
                     .election_timeout_max_ns = max_timeout_ms * std.time.ns_per_ms,
                     .heartbeat_interval_ns = 40 * std.time.ns_per_ms,
+                    .snapshot_chunk_bytes = consensus.raft_snapshot.default_snapshot_chunk_bytes,
+                    .max_inbound_snapshot_bytes = 0, // Streamed snapshots via staging temp file (no 64 MiB hard cap)
                     .sync_writes = true,
                 },
                 clock,
@@ -876,6 +880,17 @@ pub const CoreRaftEngine = struct {
         return @intCast(self.groups.len);
     }
 
+    /// Configures the chunk size used for streamed `InstallSnapshot` transfers across all groups
+    /// (default `4 MiB`, configurable e.g. `64 KiB` for tests).
+    pub fn setSnapshotChunkBytes(self: *CoreRaftEngine, chunk_bytes: usize) void {
+        self.engine_mutex.lockUncancelable(self.io);
+        defer self.engine_mutex.unlock(self.io);
+        const eff = @max(@as(usize, 1024), chunk_bytes);
+        for (self.groups) |*gs| {
+            gs.raft.config.snapshot_chunk_bytes = eff;
+        }
+    }
+
     pub fn groupForPartition(self: *const CoreRaftEngine, partition_id: []const u8) u32 {
         if (self.groups.len <= 1) return 0;
         if (std.mem.startsWith(u8, partition_id, "__")) return 0;
@@ -901,6 +916,8 @@ pub const CoreRaftEngine = struct {
             .applied_index = r.applied_index,
             .snapshot_index = r.log.snapshotIndex(),
             .snapshots_installed = r.snapshots_installed,
+            .snapshot_chunks_sent = r.snapshot_chunks_sent,
+            .snapshot_chunks_received = r.snapshot_chunks_received,
             .raft_port = self.net.bound_port,
             .healthy = self.groups[idx].consecutive_step_errors < 3,
             .consecutive_step_errors = self.groups[idx].consecutive_step_errors,
@@ -922,6 +939,8 @@ pub const CoreRaftEngine = struct {
                 .applied_index = gs.raft.applied_index,
                 .snapshot_index = gs.raft.log.snapshotIndex(),
                 .snapshots_installed = gs.raft.snapshots_installed,
+                .snapshot_chunks_sent = gs.raft.snapshot_chunks_sent,
+                .snapshot_chunks_received = gs.raft.snapshot_chunks_received,
                 .raft_port = self.net.bound_port,
                 .healthy = gs.consecutive_step_errors < 3,
                 .consecutive_step_errors = gs.consecutive_step_errors,

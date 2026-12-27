@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const io_mod = @import("../io/mod.zig");
 const compress = @import("compress.zig");
 const bloom_mod = @import("bloom.zig");
+const block_cache_mod = @import("block_cache.zig");
 const mem_mod = @import("memtable.zig");
 const wal_mod = @import("wal.zig");
 
@@ -10,6 +11,8 @@ const StorageIO = io_mod.StorageIO;
 const StorageError = io_mod.StorageError;
 const FileHandle = io_mod.FileHandle;
 const BloomFilter = bloom_mod.BloomFilter;
+const GlobalBlockCache = block_cache_mod.BlockCache;
+const SyncMutex = block_cache_mod.SyncMutex;
 const InternalEntry = mem_mod.InternalEntry;
 const ValueKind = mem_mod.ValueKind;
 const RangeTombstone = mem_mod.RangeTombstone;
@@ -336,15 +339,29 @@ pub const SstableBuilder = struct {
     }
 };
 
-/// Immutable SSTable reader with block CRC32C verification, Bloom filters, and range tombstones.
+/// Immutable SSTable reader with block CRC32C verification, Bloom filters, range tombstones,
+/// optional shared global SLRU BlockCache, and atomic refcounting for concurrent readers/compaction.
 pub const SstableReader = struct {
-    const BlockCache = struct {
+    pub const IterPinCallbacks = struct {
+        ctx: *anyopaque,
+        on_retain: *const fn (*anyopaque) void,
+        on_release: *const fn (*anyopaque) void,
+    };
+
+    const ReaderState = struct {
+        self_ptr: *SstableReader,
+        refcount: std.atomic.Value(u32) = .init(1),
+        delete_on_close: std.atomic.Value(bool) = .init(false),
+    };
+
+    const LocalBlockCache = struct {
+        mutex: SyncMutex = .init,
         entries: []?[]u8,
         cached_bytes: usize = 0,
         max_bytes: usize = 8 * 1024 * 1024,
 
-        fn init(allocator: Allocator, num_blocks: usize) Allocator.Error!*BlockCache {
-            const c = try allocator.create(BlockCache);
+        fn init(allocator: Allocator, num_blocks: usize) Allocator.Error!*LocalBlockCache {
+            const c = try allocator.create(LocalBlockCache);
             errdefer allocator.destroy(c);
             const entries = try allocator.alloc(?[]u8, num_blocks);
             @memset(entries, null);
@@ -352,7 +369,7 @@ pub const SstableReader = struct {
             return c;
         }
 
-        fn deinit(self: *BlockCache, allocator: Allocator) void {
+        fn deinit(self: *LocalBlockCache, allocator: Allocator) void {
             for (self.entries) |e_opt| {
                 if (e_opt) |buf| allocator.free(buf);
             }
@@ -373,9 +390,14 @@ pub const SstableReader = struct {
     allocator: Allocator,
     io: StorageIO,
     handle: FileHandle,
+    path: []u8 = &.{},
+    file_id: u64 = 0,
     file_size: u64,
     blocks: []BlockHandle,
-    block_cache: *BlockCache,
+    shared_block_cache: ?*GlobalBlockCache = null,
+    local_block_cache: ?*LocalBlockCache = null,
+    state: ?*ReaderState = null,
+    iter_pin: ?IterPinCallbacks = null,
     bloom: BloomFilter,
     prefix_bloom: BloomFilter,
     range_tombstones: []RangeTombstone,
@@ -383,9 +405,41 @@ pub const SstableReader = struct {
     max_seq: u64,
     entry_count: u64,
 
+    /// Creates a lightweight zero-block sentinel reader whose `Iterator` invokes
+    /// `cb.on_retain`/`cb.on_release` for RAII lifetime pinning inside `SnapshotIterator`.
+    pub fn initIterPinSentinel(cb: IterPinCallbacks) SstableReader {
+        return .{
+            .allocator = undefined,
+            .io = undefined,
+            .handle = 0,
+            .file_size = 0,
+            .blocks = &.{},
+            .iter_pin = cb,
+            .bloom = .{},
+            .prefix_bloom = .{},
+            .range_tombstones = &.{},
+            .min_seq = 0,
+            .max_seq = 0,
+            .entry_count = 0,
+        };
+    }
+
     pub fn open(allocator: Allocator, io: StorageIO, path: []const u8) SstableError!*SstableReader {
+        return openWithCache(allocator, io, path, 0, null);
+    }
+
+    pub fn openWithCache(
+        allocator: Allocator,
+        io: StorageIO,
+        path: []const u8,
+        file_id: u64,
+        shared_cache: ?*GlobalBlockCache,
+    ) SstableError!*SstableReader {
         const h = try io.open(path, .{ .read = true, .write = false, .create = false });
         errdefer io.close(h);
+
+        const path_dup = try allocator.dupe(u8, path);
+        errdefer allocator.free(path_dup);
 
         const fsize = try io.fileSize(h);
         if (fsize < footer_bytes) return error.CorruptSstable;
@@ -441,17 +495,28 @@ pub const SstableReader = struct {
             allocator.free(rts);
         }
 
-        const bcache = try BlockCache.init(allocator, blocks.len);
-        errdefer bcache.deinit(allocator);
+        const lcache: ?*LocalBlockCache = if (shared_cache == null)
+            try LocalBlockCache.init(allocator, blocks.len)
+        else
+            null;
+        errdefer if (lcache) |lc| lc.deinit(allocator);
+
+        const rstate = try allocator.create(ReaderState);
+        errdefer allocator.destroy(rstate);
 
         const self = try allocator.create(SstableReader);
+        rstate.* = .{ .self_ptr = self };
         self.* = .{
             .allocator = allocator,
             .io = io,
             .handle = h,
+            .path = path_dup,
+            .file_id = file_id,
             .file_size = fsize,
             .blocks = blocks,
-            .block_cache = bcache,
+            .shared_block_cache = shared_cache,
+            .local_block_cache = lcache,
+            .state = rstate,
             .bloom = bf,
             .prefix_bloom = pbf,
             .range_tombstones = rts,
@@ -462,9 +527,48 @@ pub const SstableReader = struct {
         return self;
     }
 
+    pub fn retain(self: *const SstableReader) void {
+        if (self.iter_pin) |pin| {
+            pin.on_retain(pin.ctx);
+            return;
+        }
+        if (self.state) |st| {
+            _ = st.refcount.fetchAdd(1, .monotonic);
+        }
+    }
+
+    pub fn release(self: *const SstableReader) void {
+        if (self.iter_pin) |pin| {
+            pin.on_release(pin.ctx);
+            return;
+        }
+        if (self.state) |st| {
+            const prev = st.refcount.fetchSub(1, .acq_rel);
+            if (prev == 1) {
+                st.self_ptr.destroyNow();
+            }
+        }
+    }
+
+    /// Marks this SSTable file to be removed from storage once the final reference is released.
+    pub fn markForDeletion(self: *const SstableReader) void {
+        if (self.state) |st| {
+            st.delete_on_close.store(true, .release);
+        }
+    }
+
     pub fn close(self: *SstableReader) void {
+        self.release();
+    }
+
+    fn destroyNow(self: *SstableReader) void {
+        const should_delete = if (self.state) |st| st.delete_on_close.load(.acquire) else false;
         self.io.close(self.handle);
-        self.block_cache.deinit(self.allocator);
+        if (should_delete and self.path.len > 0) {
+            self.io.remove(self.path) catch {};
+        }
+        if (self.path.len > 0) self.allocator.free(self.path);
+        if (self.local_block_cache) |lc| lc.deinit(self.allocator);
         for (self.blocks) |b| self.allocator.free(b.last_key);
         self.allocator.free(self.blocks);
         self.bloom.deinit(self.allocator);
@@ -474,6 +578,7 @@ pub const SstableReader = struct {
             self.allocator.free(rt.end_key);
         }
         self.allocator.free(self.range_tombstones);
+        if (self.state) |st| self.allocator.destroy(st);
         self.allocator.destroy(self);
     }
 
@@ -593,15 +698,39 @@ pub const SstableReader = struct {
     }
 
     fn getDataBlock(self: *const SstableReader, bidx: usize) SstableError!BlockSlice {
-        if (self.block_cache.entries[bidx]) |cached| {
-            return .{ .bytes = cached, .owned = false };
+        const blk = self.blocks[bidx];
+        if (self.shared_block_cache) |cache| {
+            if (cache.get(self.allocator, self.file_id, blk.offset)) |cached| {
+                return .{ .bytes = cached, .owned = true };
+            }
+            const decomp = try self.readDataBlockUncached(blk);
+            cache.put(self.file_id, blk.offset, decomp);
+            return .{ .bytes = decomp, .owned = true };
         }
-        const decomp = try self.readDataBlockUncached(self.blocks[bidx]);
-        if (self.block_cache.cached_bytes + decomp.len <= self.block_cache.max_bytes) {
-            self.block_cache.entries[bidx] = decomp;
-            self.block_cache.cached_bytes += decomp.len;
-            return .{ .bytes = decomp, .owned = false };
+        if (self.local_block_cache) |lcache| {
+            lcache.mutex.lock();
+            if (lcache.entries[bidx]) |cached| {
+                const copy = self.allocator.dupe(u8, cached) catch {
+                    lcache.mutex.unlock();
+                    return error.OutOfMemory;
+                };
+                lcache.mutex.unlock();
+                return .{ .bytes = copy, .owned = true };
+            }
+            lcache.mutex.unlock();
+
+            const decomp = try self.readDataBlockUncached(blk);
+            lcache.mutex.lock();
+            defer lcache.mutex.unlock();
+            if (lcache.entries[bidx] == null and lcache.cached_bytes + decomp.len <= lcache.max_bytes) {
+                if (self.allocator.dupe(u8, decomp)) |stored| {
+                    lcache.entries[bidx] = stored;
+                    lcache.cached_bytes += stored.len;
+                } else |_| {}
+            }
+            return .{ .bytes = decomp, .owned = true };
         }
+        const decomp = try self.readDataBlockUncached(blk);
         return .{ .bytes = decomp, .owned = true };
     }
 
@@ -669,11 +798,13 @@ pub const SstableReader = struct {
         pos: usize = 0,
 
         pub fn init(reader: *const SstableReader) Iterator {
+            reader.retain();
             return .{ .reader = reader };
         }
 
         pub fn deinit(self: *Iterator) void {
             self.freeBlock();
+            self.reader.release();
         }
 
         pub fn seekToFirst(self: *Iterator) SstableError!void {

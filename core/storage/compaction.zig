@@ -7,6 +7,7 @@ const man_mod = @import("manifest.zig");
 const seg_mod = @import("segment_store.zig");
 const mvcc_mod = @import("mvcc.zig");
 const bloom_mod = @import("bloom.zig");
+const block_cache_mod = @import("block_cache.zig");
 
 const Clock = io_mod.Clock;
 const StorageIO = io_mod.StorageIO;
@@ -19,6 +20,14 @@ const Manifest = man_mod.Manifest;
 const SstableMeta = man_mod.SstableMeta;
 const SegmentStore = seg_mod.SegmentStore;
 const SnapshotRegistry = mvcc_mod.SnapshotRegistry;
+const BlockCache = block_cache_mod.BlockCache;
+const SyncRwLock = block_cache_mod.SyncRwLock;
+const SyncMutex = block_cache_mod.SyncMutex;
+
+pub const CompactionLocks = struct {
+    rwlock: *SyncRwLock,
+    mvcc_mutex: *SyncMutex,
+};
 
 pub const CompactionConfig = struct {
     l0_compaction_trigger: usize = 4,
@@ -153,81 +162,148 @@ pub fn runCompactionStep(
     config: CompactionConfig,
     throttler: *CompactionThrottler,
 ) anyerror!CompactionStepOutcome {
+    return runCompactionStepWithContext(
+        allocator,
+        io,
+        clock,
+        store,
+        manifest,
+        readers,
+        mvcc,
+        current_seq,
+        config,
+        throttler,
+        null,
+        null,
+    );
+}
+
+/// Concurrent-safe leveled compaction step with optional global `BlockCache` invalidation
+/// and fine-grained `CompactionLocks` (so heavy merge & SSTable I/O runs completely outside `rwlock`).
+pub fn runCompactionStepWithContext(
+    allocator: Allocator,
+    io: StorageIO,
+    clock: Clock,
+    store: *const SegmentStore,
+    manifest: *Manifest,
+    readers: *std.AutoHashMapUnmanaged(u64, *SstableReader),
+    mvcc: *const SnapshotRegistry,
+    current_seq: u64,
+    config: CompactionConfig,
+    throttler: *CompactionThrottler,
+    block_cache: ?*BlockCache,
+    locks: ?CompactionLocks,
+) anyerror!CompactionStepOutcome {
     if (!throttler.allowStep(clock, config.compaction_bytes_per_sec, config.sstable_target_file_bytes)) {
         return .{ .status = .throttled };
     }
 
-    // 1. Choose source level & input SSTables
+    // 1. Choose source level & input SSTables + retain input readers under shared read lock
     var src_level: usize = 0;
+    var dst_level: u8 = 1;
     var src_ids: std.ArrayList(u64) = .empty;
     defer src_ids.deinit(allocator);
     var dst_ids: std.ArrayList(u64) = .empty;
     defer dst_ids.deinit(allocator);
 
-    var range_min: []const u8 = &.{};
-    var range_max: []const u8 = &.{};
-    var range_unbounded = false;
-
-    if (manifest.levels[0].items.len >= config.l0_compaction_trigger) {
-        src_level = 0;
-        for (manifest.levels[0].items) |m| {
-            try src_ids.append(allocator, m.id);
-            updateCombinedRange(m, &range_min, &range_max, &range_unbounded);
-        }
-    } else {
-        var found = false;
-        var target = config.l1_max_bytes;
-        var lvl: usize = 1;
-        while (lvl + 1 < man_mod.max_levels) : (lvl += 1) {
-            if (manifest.totalBytesAtLevel(lvl) > target and manifest.levels[lvl].items.len > 0) {
-                src_level = lvl;
-                // Pick the first SSTable in lvl (or largest)
-                const m = manifest.levels[lvl].items[0];
-                try src_ids.append(allocator, m.id);
-                updateCombinedRange(m, &range_min, &range_max, &range_unbounded);
-                found = true;
-                break;
-            }
-            target *|= config.level_size_multiplier;
-        }
-        if (!found) return .{ .status = .idle };
-    }
-
-    const dst_level: u8 = @intCast(src_level + 1);
-
-    // Find overlapping SSTables in dst_level
-    for (manifest.levels[dst_level].items) |m| {
-        if (m.overlapsRange(range_min, range_max, range_unbounded)) {
-            try dst_ids.append(allocator, m.id);
-        }
-    }
-
-    // Check if dst_level is bottommost for the combined input key range
-    var full_min = range_min;
-    var full_max = range_max;
-    var full_unbounded = range_unbounded;
-    for (dst_ids.items) |id| {
-        for (manifest.levels[dst_level].items) |m| {
-            if (m.id == id) {
-                updateCombinedRange(m, &full_min, &full_max, &full_unbounded);
-                break;
-            }
-        }
+    var retained_inputs: std.ArrayList(*SstableReader) = .empty;
+    defer {
+        for (retained_inputs.items) |r| r.release();
+        retained_inputs.deinit(allocator);
     }
 
     var is_bottommost = true;
-    var deeper: usize = @as(usize, dst_level) + 1;
-    while (deeper < man_mod.max_levels) : (deeper += 1) {
-        for (manifest.levels[deeper].items) |m| {
-            if (m.overlapsRange(full_min, full_max, full_unbounded)) {
-                is_bottommost = false;
-                break;
+    var oldest_snap: u64 = current_seq;
+
+    {
+        if (locks) |lk| lk.rwlock.lockShared();
+        defer if (locks) |lk| lk.rwlock.unlockShared();
+
+        var range_min: []const u8 = &.{};
+        var range_max: []const u8 = &.{};
+        var range_unbounded = false;
+
+        if (manifest.levels[0].items.len >= config.l0_compaction_trigger) {
+            src_level = 0;
+            for (manifest.levels[0].items) |m| {
+                try src_ids.append(allocator, m.id);
+                updateCombinedRange(m, &range_min, &range_max, &range_unbounded);
+            }
+        } else {
+            var found = false;
+            var target = config.l1_max_bytes;
+            var lvl: usize = 1;
+            while (lvl + 1 < man_mod.max_levels) : (lvl += 1) {
+                if (manifest.totalBytesAtLevel(lvl) > target and manifest.levels[lvl].items.len > 0) {
+                    src_level = lvl;
+                    const m = manifest.levels[lvl].items[0];
+                    try src_ids.append(allocator, m.id);
+                    updateCombinedRange(m, &range_min, &range_max, &range_unbounded);
+                    found = true;
+                    break;
+                }
+                target *|= config.level_size_multiplier;
+            }
+            if (!found) return .{ .status = .idle };
+        }
+
+        dst_level = @intCast(src_level + 1);
+
+        // Find overlapping SSTables in dst_level
+        for (manifest.levels[dst_level].items) |m| {
+            if (m.overlapsRange(range_min, range_max, range_unbounded)) {
+                try dst_ids.append(allocator, m.id);
             }
         }
-        if (!is_bottommost) break;
+
+        // Check if dst_level is bottommost for the combined input key range
+        var full_min = range_min;
+        var full_max = range_max;
+        var full_unbounded = range_unbounded;
+        for (dst_ids.items) |id| {
+            for (manifest.levels[dst_level].items) |m| {
+                if (m.id == id) {
+                    updateCombinedRange(m, &full_min, &full_max, &full_unbounded);
+                    break;
+                }
+            }
+        }
+
+        var deeper: usize = @as(usize, dst_level) + 1;
+        while (deeper < man_mod.max_levels) : (deeper += 1) {
+            for (manifest.levels[deeper].items) |m| {
+                if (m.overlapsRange(full_min, full_max, full_unbounded)) {
+                    is_bottommost = false;
+                    break;
+                }
+            }
+            if (!is_bottommost) break;
+        }
+
+        // Retain input readers in exact merge priority order (src newest-first, then dst)
+        var si: usize = src_ids.items.len;
+        while (si > 0) {
+            si -= 1;
+            const reader = readers.get(src_ids.items[si]) orelse return error.CorruptSstable;
+            reader.retain();
+            try retained_inputs.append(allocator, reader);
+        }
+        for (dst_ids.items) |id| {
+            const reader = readers.get(id) orelse return error.CorruptSstable;
+            reader.retain();
+            try retained_inputs.append(allocator, reader);
+        }
+
+        if (locks) |lk| {
+            lk.mvcc_mutex.lock();
+            oldest_snap = mvcc.oldestPinnedSeq(current_seq);
+            lk.mvcc_mutex.unlock();
+        } else {
+            oldest_snap = mvcc.oldestPinnedSeq(current_seq);
+        }
     }
 
-    // 2. Open iterators & collect RangeTombstones across all input SSTables
+    // 2. Open iterators & collect RangeTombstones across retained input SSTables (OUTSIDE rwlock)
     var inputs: std.ArrayList(CompactionInputIter) = .empty;
     defer {
         for (inputs.items) |*inp| inp.deinit();
@@ -240,38 +316,13 @@ pub fn runCompactionStep(
     }
 
     var bytes_read: u64 = 0;
-    var rank: usize = 0;
-
-    // Add src_ids (newest first if L0: reverse order)
-    var si: usize = src_ids.items.len;
-    while (si > 0) {
-        si -= 1;
-        const id = src_ids.items[si];
-        const reader = readers.get(id) orelse return error.CorruptSstable;
+    for (retained_inputs.items, 0..) |reader, rank| {
         bytes_read += reader.file_size;
         var it = reader.iterator();
         errdefer it.deinit();
         try it.seekToFirst();
         const first = try it.next();
         try inputs.append(allocator, .{ .reader = reader, .iter = it, .rank = rank, .current = first });
-        rank += 1;
-        for (reader.range_tombstones) |rt| {
-            try all_rts.append(allocator, .{
-                .start_key = try allocator.dupe(u8, rt.start_key),
-                .end_key = try allocator.dupe(u8, rt.end_key),
-                .seq = rt.seq,
-            });
-        }
-    }
-    for (dst_ids.items) |id| {
-        const reader = readers.get(id) orelse return error.CorruptSstable;
-        bytes_read += reader.file_size;
-        var it = reader.iterator();
-        errdefer it.deinit();
-        try it.seekToFirst();
-        const first = try it.next();
-        try inputs.append(allocator, .{ .reader = reader, .iter = it, .rank = rank, .current = first });
-        rank += 1;
         for (reader.range_tombstones) |rt| {
             try all_rts.append(allocator, .{
                 .start_key = try allocator.dupe(u8, rt.start_key),
@@ -282,7 +333,6 @@ pub fn runCompactionStep(
     }
 
     // 3. Merge & filter point entries respecting oldest_snapshot_seq & RangeTombstones
-    const oldest_snap = mvcc.oldestPinnedSeq(current_seq);
 
     var merged: std.ArrayList(OwnedEntry) = .empty;
     defer {
@@ -351,6 +401,10 @@ pub fn runCompactionStep(
         try inputs.items[idx].advance();
     }
 
+    // Close input iterators early before output build & cleanup
+    for (inputs.items) |*inp| inp.deinit();
+    inputs.clearRetainingCapacity();
+
     // Filter RangeTombstones that can be dropped at bottommost level
     var surviving_rts: std.ArrayList(OwnedRt) = .empty;
     defer surviving_rts.deinit(allocator);
@@ -360,10 +414,16 @@ pub fn runCompactionStep(
     }
 
     // 4. Write output SSTables (splitting by target file size while keeping L1+ non-overlapping)
-    const saved_next_sst_id = manifest.next_sst_id;
+    const saved_next_sst_id: u64 = blk: {
+        if (locks) |lk| lk.rwlock.lock();
+        defer if (locks) |lk| lk.rwlock.unlock();
+        break :blk manifest.next_sst_id;
+    };
     var committed = false;
     errdefer if (!committed) {
+        if (locks) |lk| lk.rwlock.lock();
         manifest.next_sst_id = saved_next_sst_id;
+        if (locks) |lk| lk.rwlock.unlock();
     };
 
     var new_metas: std.ArrayList(SstableMeta) = .empty;
@@ -411,7 +471,11 @@ pub fn runCompactionStep(
         }
 
         for (chunks.items, 0..) |ch, cidx| {
-            const sst_id = manifest.allocSstId();
+            const sst_id: u64 = blk: {
+                if (locks) |lk| lk.rwlock.lock();
+                defer if (locks) |lk| lk.rwlock.unlock();
+                break :blk manifest.allocSstId();
+            };
             const sst_path = try store.sstPath(allocator, sst_id);
             defer allocator.free(sst_path);
 
@@ -465,7 +529,7 @@ pub fn runCompactionStep(
             defer stats.deinit(allocator);
             bytes_written += stats.file_size;
 
-            const reader = try SstableReader.open(allocator, io, sst_path);
+            const reader = try SstableReader.openWithCache(allocator, io, sst_path, sst_id, block_cache);
             var reader_owned = false;
             errdefer if (!reader_owned) reader.close();
             try new_readers.append(allocator, reader);
@@ -485,64 +549,94 @@ pub fn runCompactionStep(
         }
     }
 
+    const output_file_count = new_metas.items.len;
+
     // 5. Persist staged Manifest BEFORE mutating live manifest/readers so ENOSPC/IO errors leave state intact
-    try readers.ensureUnusedCapacity(allocator, @intCast(new_metas.items.len));
-    try manifest.levels[dst_level].ensureUnusedCapacity(allocator, new_metas.items.len);
+    var old_readers: std.ArrayList(*SstableReader) = .empty;
+    defer old_readers.deinit(allocator);
+    try old_readers.ensureTotalCapacity(allocator, src_ids.items.len + dst_ids.items.len);
 
     var staged = Manifest{
         .allocator = allocator,
         .io = manifest.io,
         .base_dir = manifest.base_dir,
-        .database_epoch = manifest.database_epoch,
-        .next_seq = manifest.next_seq,
-        .wal_min_segment = manifest.wal_min_segment,
-        .next_sst_id = manifest.next_sst_id,
+        .database_epoch = 0,
+        .next_seq = 0,
+        .wal_min_segment = 0,
+        .next_sst_id = 0,
     };
     defer {
         // Staged metas are borrowed slices; free only the ArrayList buffers.
         for (&staged.levels) |*lvl| lvl.deinit(allocator);
     }
 
-    for (manifest.levels, 0..) |lvl, li| {
-        for (lvl.items) |m| {
-            if (li == src_level and containsId(src_ids.items, m.id)) continue;
-            if (li == dst_level and containsId(dst_ids.items, m.id)) continue;
-            try staged.levels[li].append(allocator, m);
-        }
-    }
-    try staged.levels[dst_level].appendSlice(allocator, new_metas.items);
-    std.mem.sort(SstableMeta, staged.levels[dst_level].items, {}, struct {
-        fn lessThan(_: void, a: SstableMeta, b: SstableMeta) bool {
-            return std.mem.order(u8, a.min_key, b.min_key) == .lt;
-        }
-    }.lessThan);
+    {
+        if (locks) |lk| lk.rwlock.lock();
+        defer if (locks) |lk| lk.rwlock.unlock();
 
+        try readers.ensureUnusedCapacity(allocator, @intCast(new_metas.items.len));
+        try manifest.levels[dst_level].ensureUnusedCapacity(allocator, new_metas.items.len);
+
+        staged.database_epoch = manifest.database_epoch;
+        staged.next_seq = manifest.next_seq;
+        staged.wal_min_segment = manifest.wal_min_segment;
+        staged.next_sst_id = manifest.next_sst_id;
+
+        for (manifest.levels, 0..) |lvl, li| {
+            for (lvl.items) |m| {
+                if (li == src_level and containsId(src_ids.items, m.id)) continue;
+                if (li == dst_level and containsId(dst_ids.items, m.id)) continue;
+                try staged.levels[li].append(allocator, m);
+            }
+        }
+        try staged.levels[dst_level].appendSlice(allocator, new_metas.items);
+        std.mem.sort(SstableMeta, staged.levels[dst_level].items, {}, struct {
+            fn lessThan(_: void, a: SstableMeta, b: SstableMeta) bool {
+                return std.mem.order(u8, a.min_key, b.min_key) == .lt;
+            }
+        }.lessThan);
+    }
+
+    // Durable manifest save OUTSIDE rwlock
     try staged.save();
     committed = true;
 
-    // Manifest is now durable on disk; perform infallible in-memory updates & cleanup
-    for (src_ids.items) |id| {
-        if (manifest.removeSstable(@intCast(src_level), id)) |old| old.deinit(allocator);
-        if (readers.fetchRemove(id)) |kv| kv.value.close();
-        store.removeSst(id) catch {};
-    }
-    for (dst_ids.items) |id| {
-        if (manifest.removeSstable(dst_level, id)) |old| old.deinit(allocator);
-        if (readers.fetchRemove(id)) |kv| kv.value.close();
-        store.removeSst(id) catch {};
-    }
-    for (new_metas.items, 0..) |m, idx| {
-        manifest.levels[dst_level].appendAssumeCapacity(m);
-        readers.putAssumeCapacity(m.id, new_readers.items[idx]);
-    }
-    new_metas.clearRetainingCapacity();
-    new_readers.clearRetainingCapacity();
+    // 6. Manifest is now durable on disk; perform infallible atomic swap under rwlock exclusive
+    {
+        if (locks) |lk| lk.rwlock.lock();
+        defer if (locks) |lk| lk.rwlock.unlock();
 
-    std.mem.sort(SstableMeta, manifest.levels[dst_level].items, {}, struct {
-        fn lessThan(_: void, a: SstableMeta, b: SstableMeta) bool {
-            return std.mem.order(u8, a.min_key, b.min_key) == .lt;
+        for (src_ids.items) |id| {
+            if (manifest.removeSstable(@intCast(src_level), id)) |old| old.deinit(allocator);
+            if (readers.fetchRemove(id)) |kv| old_readers.appendAssumeCapacity(kv.value);
         }
-    }.lessThan);
+        for (dst_ids.items) |id| {
+            if (manifest.removeSstable(dst_level, id)) |old| old.deinit(allocator);
+            if (readers.fetchRemove(id)) |kv| old_readers.appendAssumeCapacity(kv.value);
+        }
+        for (new_metas.items, 0..) |m, idx| {
+            manifest.levels[dst_level].appendAssumeCapacity(m);
+            readers.putAssumeCapacity(m.id, new_readers.items[idx]);
+        }
+        new_metas.clearRetainingCapacity();
+        new_readers.clearRetainingCapacity();
+
+        std.mem.sort(SstableMeta, manifest.levels[dst_level].items, {}, struct {
+            fn lessThan(_: void, a: SstableMeta, b: SstableMeta) bool {
+                return std.mem.order(u8, a.min_key, b.min_key) == .lt;
+            }
+        }.lessThan);
+    }
+
+    // 7. Invalidate compacted SST blocks in BlockCache and mark obsolete readers for deletion
+    if (block_cache) |bc| {
+        for (src_ids.items) |id| bc.invalidateFile(id);
+        for (dst_ids.items) |id| bc.invalidateFile(id);
+    }
+    for (old_readers.items) |r| {
+        r.markForDeletion();
+        r.release();
+    }
 
     throttler.recordBytes(bytes_written);
 
@@ -551,12 +645,8 @@ pub fn runCompactionStep(
         .bytes_read = bytes_read,
         .bytes_written = bytes_written,
         .input_files = src_ids.items.len + dst_ids.items.len,
-        .output_files = chunks_count_hint(bytes_written),
+        .output_files = output_file_count,
     };
-}
-
-fn chunks_count_hint(bytes_written: u64) usize {
-    return if (bytes_written > 0) 1 else 0;
 }
 
 fn containsId(ids: []const u64, target: u64) bool {

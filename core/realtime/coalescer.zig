@@ -58,6 +58,7 @@ pub const Coalescer = struct {
     window_ns: u64,
     clock: Clock,
     subs: std.AutoHashMapUnmanaged(u64, *SubBuffer) = .empty,
+    buffered_subs: std.AutoHashMapUnmanaged(u64, void) = .empty,
     total_buffered: usize = 0,
 
     pub fn init(allocator: Allocator, window_ns: u64, clock: Clock) Coalescer {
@@ -75,6 +76,7 @@ pub const Coalescer = struct {
             self.allocator.destroy(sp.*);
         }
         self.subs.deinit(self.allocator);
+        self.buffered_subs.deinit(self.allocator);
     }
 
     pub fn registerSub(self: *Coalescer, sub_id: u64, start_revision: u64) Allocator.Error!void {
@@ -97,6 +99,7 @@ pub const Coalescer = struct {
     }
 
     pub fn unregisterSub(self: *Coalescer, sub_id: u64) void {
+        _ = self.buffered_subs.remove(sub_id);
         if (self.subs.fetchRemove(sub_id)) |kv| {
             self.total_buffered -|= kv.value.passthrough.items.len + kv.value.by_path.count();
             kv.value.deinit(self.allocator);
@@ -129,6 +132,7 @@ pub const Coalescer = struct {
 
         if (self.window_ns == 0) {
             try sub.passthrough.append(self.allocator, try ev.clone(self.allocator));
+            try self.buffered_subs.put(self.allocator, sub_id, {});
             self.total_buffered += 1;
             return true;
         }
@@ -147,6 +151,7 @@ pub const Coalescer = struct {
                 .first_seen_ns = now_ns,
                 .event = ev_dup,
             });
+            try self.buffered_subs.put(self.allocator, sub_id, {});
             self.total_buffered += 1;
         }
         return true;
@@ -202,11 +207,28 @@ pub const Coalescer = struct {
                 self.total_buffered -|= 1;
             }
         }
+        if (sub.passthrough.items.len == 0 and sub.by_path.count() == 0) {
+            _ = self.buffered_subs.remove(sub_id);
+        }
     }
 
     pub fn bufferedCount(self: *const Coalescer, sub_id: u64) usize {
         const sub = self.subs.get(sub_id) orelse return 0;
         return sub.passthrough.items.len + sub.by_path.count();
+    }
+
+    /// Returns subscription IDs that currently have buffered events (O(buffered subs)).
+    pub fn bufferedSubIdsAlloc(self: *const Coalescer, allocator: Allocator) Allocator.Error![]u64 {
+        const count = self.buffered_subs.count();
+        if (count == 0) return allocator.alloc(u64, 0);
+        const out = try allocator.alloc(u64, count);
+        var i: usize = 0;
+        var it = self.buffered_subs.keyIterator();
+        while (it.next()) |k| {
+            out[i] = k.*;
+            i += 1;
+        }
+        return out;
     }
 
     fn flushInternal(self: *Coalescer, allocator: Allocator, sub_id: u64, force: bool) Allocator.Error![]ChangeEvent {
@@ -247,6 +269,9 @@ pub const Coalescer = struct {
                     self.total_buffered -|= 1;
                 }
             }
+        }
+        if (sub.passthrough.items.len == 0 and sub.by_path.count() == 0) {
+            _ = self.buffered_subs.remove(sub_id);
         }
 
         std.mem.sort(ChangeEvent, out.items, {}, struct {

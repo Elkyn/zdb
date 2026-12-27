@@ -1,11 +1,23 @@
 pub const local_object_store = @import("local_object_store.zig");
 pub const backup_restore = @import("backup_restore.zig");
+pub const wal_archiver = @import("wal_archiver.zig");
 
 pub const LocalObjectStoreServer = local_object_store.LocalObjectStoreServer;
 pub const ObjectStoreClient = local_object_store.ObjectStoreClient;
 pub const BackupManager = backup_restore.BackupManager;
 pub const BackupSummary = backup_restore.BackupSummary;
 pub const RestoreSummary = backup_restore.RestoreSummary;
+pub const RestoreFromArchiveOptions = backup_restore.RestoreFromArchiveOptions;
+pub const WalArchiver = wal_archiver.WalArchiver;
+pub const WalSegmentMeta = wal_archiver.WalSegmentMeta;
+pub const WalArchiveManifest = wal_archiver.WalArchiveManifest;
+pub const WalArchiveStats = wal_archiver.WalArchiveStats;
+
+test {
+    _ = local_object_store;
+    _ = backup_restore;
+    _ = wal_archiver;
+}
 
 test "LocalObjectStoreServer HTTP PUT/GET/HEAD/LIST/DELETE and BackupManager restore database_epoch increment" {
     const std = @import("std");

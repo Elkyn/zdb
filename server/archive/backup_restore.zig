@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const zdb_core = @import("core");
 const obj_mod = @import("local_object_store.zig");
+const wal_archiver_mod = @import("wal_archiver.zig");
 
 const model = zdb_core.model;
 const codec = zdb_core.codec;
@@ -51,6 +52,9 @@ pub const RestoreSummary = struct {
     sst_count: usize,
     wal_count: usize,
     partitions_updated: usize,
+    wal_segments_replayed: usize = 0,
+    wal_frames_replayed: usize = 0,
+    recovered_max_seq: u64 = 0,
 
     pub fn deinit(self: RestoreSummary, allocator: Allocator) void {
         allocator.free(self.backup_name);
@@ -64,6 +68,9 @@ pub const RestoreFromArchiveOptions = struct {
     archive_bucket: []const u8 = "zdb-backups",
     signing_key: ?[]const u8 = null,
     max_total_bytes: u64 = default_max_total_backup_bytes,
+    target_time_ns: ?i64 = null,
+    target_seq: ?u64 = null,
+    replay_wal: bool = false,
 };
 
 /// Generates a globally unique, immutable backup identifier `auto-{epoch}-{timestamp}-{seq}`
@@ -329,6 +336,33 @@ pub const BackupManager = struct {
         target_data_dir: []const u8,
         max_total_bytes: u64,
     ) !RestoreSummary {
+        return restoreFromStorePitr(
+            allocator,
+            io,
+            client,
+            backup_name,
+            target_data_dir,
+            max_total_bytes,
+            null,
+            null,
+            false,
+        );
+    }
+
+    /// Restores a base snapshot backup and optionally performs Point-In-Time Recovery (PITR)
+    /// by replaying CRC32C-verified archived WAL segments (`wal/<epoch>/<seg_id>.wal`) up to
+    /// `target_seq` and/or `target_time_ns` before bumping `database_epoch` and committing atomically.
+    pub fn restoreFromStorePitr(
+        allocator: Allocator,
+        io: std.Io,
+        client: *const ObjectStoreClient,
+        backup_name: []const u8,
+        target_data_dir: []const u8,
+        max_total_bytes: u64,
+        target_time_ns: ?i64,
+        target_seq: ?u64,
+        replay_wal: bool,
+    ) !RestoreSummary {
         if (!isSafeBackupName(backup_name)) return error.InvalidBackupName;
 
         const clean_target = std.mem.trimEnd(u8, target_data_dir, "/");
@@ -374,9 +408,12 @@ pub const BackupManager = struct {
         var prev_epoch: u64 = 0;
         var new_epoch: u64 = 0;
         var updated_count: usize = 0;
+        var wal_segments_replayed: usize = 0;
+        var wal_frames_replayed: usize = 0;
+        var recovered_max_seq: u64 = 0;
 
-        // 3. Stream, verify (exact size + SHA-256 + budget), open LsmEngine, and bump epoch
-        //    entirely inside the isolated staging directory BEFORE touching `target_data_dir`.
+        // 3. Stream, verify (exact size + SHA-256 + budget), open LsmEngine, optionally replay PITR WAL,
+        //    and bump epoch entirely inside the isolated staging directory BEFORE touching `target_data_dir`.
         {
             var staging_dir = try cwd.openDir(io, staging_path, .{ .iterate = true });
             defer staging_dir.close(io);
@@ -437,7 +474,7 @@ pub const BackupManager = struct {
                 );
             }
 
-            // 3d. Open verified staged LsmEngine and atomically bump `database_epoch`
+            // 3d. Open verified staged LsmEngine, optionally replay archived PITR WAL frames, and bump `database_epoch`
             var posix_io = io_mod.PosixStorageIO.init(allocator, io, staging_dir);
             defer posix_io.deinit();
             const sio = posix_io.storageIO();
@@ -447,6 +484,26 @@ pub const BackupManager = struct {
             defer lsm.close();
 
             prev_epoch = lsm.manifest.database_epoch;
+            recovered_max_seq = if (lsm.next_seq > 0) lsm.next_seq - 1 else 0;
+
+            if (target_time_ns != null or target_seq != null or replay_wal) {
+                const pitr_res = try replayArchivedWalForPitr(
+                    allocator,
+                    client,
+                    &lsm,
+                    prev_epoch,
+                    recovered_max_seq,
+                    target_time_ns,
+                    target_seq,
+                    &remaining_budget,
+                );
+                wal_segments_replayed = pitr_res.segments_replayed;
+                wal_frames_replayed = pitr_res.frames_replayed;
+                if (pitr_res.max_replayed_seq > recovered_max_seq) {
+                    recovered_max_seq = pitr_res.max_replayed_seq;
+                }
+            }
+
             new_epoch = try lsm.bumpDatabaseEpoch();
 
             const part_ids = try collectKnownPartitions(allocator, &lsm);
@@ -494,6 +551,9 @@ pub const BackupManager = struct {
             .sst_count = desc.sst_entries.len,
             .wal_count = desc.wal_entries.len,
             .partitions_updated = updated_count,
+            .wal_segments_replayed = wal_segments_replayed,
+            .wal_frames_replayed = wal_frames_replayed,
+            .recovered_max_seq = recovered_max_seq,
         };
     }
 
@@ -552,16 +612,132 @@ pub const BackupManager = struct {
             }
         }
 
-        return restoreFromStoreWithBudget(
+        return restoreFromStorePitr(
             allocator,
             io,
             &client,
             backup_name,
             opts.target_data_dir,
             opts.max_total_bytes,
+            opts.target_time_ns,
+            opts.target_seq,
+            opts.replay_wal,
         );
     }
 };
+
+const PitrReplayResult = struct {
+    segments_replayed: usize = 0,
+    frames_replayed: usize = 0,
+    max_replayed_seq: u64 = 0,
+};
+
+fn replayArchivedWalForPitr(
+    allocator: Allocator,
+    client: *const ObjectStoreClient,
+    lsm: *LsmEngine,
+    base_epoch: u64,
+    base_seq: u64,
+    target_time_ns: ?i64,
+    target_seq: ?u64,
+    remaining_budget: *u64,
+) !PitrReplayResult {
+    var result = PitrReplayResult{ .max_replayed_seq = base_seq };
+
+    const manifest = wal_archiver_mod.WalArchiver.loadManifest(allocator, client, base_epoch) catch |err| switch (err) {
+        error.NotFound => return result,
+        error.CorruptWalArchive, error.InvalidWalManifest => return error.BackupIntegrityMismatch,
+        else => return err,
+    };
+    defer manifest.deinit(allocator);
+
+    if (manifest.database_epoch != base_epoch) {
+        return error.BackupIntegrityMismatch;
+    }
+
+    const sorted_segs = try allocator.alloc(wal_archiver_mod.WalSegmentMeta, manifest.segments.len);
+    defer allocator.free(sorted_segs);
+    @memcpy(sorted_segs, manifest.segments);
+    std.mem.sort(wal_archiver_mod.WalSegmentMeta, sorted_segs, {}, struct {
+        fn lessThan(_: void, a: wal_archiver_mod.WalSegmentMeta, b: wal_archiver_mod.WalSegmentMeta) bool {
+            return a.segment_id < b.segment_id;
+        }
+    }.lessThan);
+
+    var stop_replay = false;
+    for (sorted_segs) |seg| {
+        if (stop_replay) break;
+        if (seg.max_seq <= result.max_replayed_seq) continue;
+        if (target_seq) |tseq| {
+            if (seg.min_seq > tseq) break;
+        }
+        if (target_time_ns) |tts| {
+            if (seg.min_ts_ns > tts) break;
+        }
+        if (seg.byte_len > remaining_budget.*) return error.BackupBudgetExceeded;
+
+        const seg_key = try wal_archiver_mod.segmentObjectKeyAlloc(allocator, base_epoch, seg.segment_id);
+        defer allocator.free(seg_key);
+        const seg_limit: usize = @intCast(@min(seg.byte_len, wal_archiver_mod.max_wal_archive_segment_bytes));
+        const raw = client.getObjectWithLimit(allocator, seg_key, seg_limit) catch |err| switch (err) {
+            error.ResponseTooLarge, error.NotFound => return error.BackupIntegrityMismatch,
+            else => return err,
+        };
+        defer allocator.free(raw);
+
+        if (raw.len != seg.byte_len or storage.wal.Crc32c.hash(raw) != seg.crc32c) {
+            return error.BackupIntegrityMismatch;
+        }
+        remaining_budget.* -= raw.len;
+
+        // Validate WAL header and every frame's CRC32C before replaying
+        _ = wal_archiver_mod.scanValidWalPrefix(raw, seg.segment_id, false) catch {
+            return error.BackupIntegrityMismatch;
+        };
+
+        var offset: usize = @intCast(storage.wal.wal_header_bytes);
+        var seg_applied_any = false;
+
+        while (offset + storage.wal.frame_header_bytes <= raw.len) {
+            const raw_len = std.mem.readInt(u32, raw[offset..][0..4], .little);
+            const payload_len: usize = @intCast(raw_len & ~storage.wal.frame_flag_synced);
+            const seq = std.mem.readInt(u64, raw[offset + 8 ..][0..8], .little);
+            const payload = raw[offset + storage.wal.frame_header_bytes .. offset + storage.wal.frame_header_bytes + payload_len];
+            offset += storage.wal.frame_header_bytes + payload_len;
+
+            if (seq <= result.max_replayed_seq) continue;
+            if (target_seq) |tseq| {
+                if (seq > tseq) {
+                    stop_replay = true;
+                    break;
+                }
+            }
+            if (target_time_ns) |tts| {
+                const frame_ts = seg.timestampForSeq(seq);
+                if (frame_ts > tts) {
+                    stop_replay = true;
+                    break;
+                }
+            }
+
+            const dec = storage.wal.decodeBatchPayload(allocator, payload) catch {
+                return error.BackupIntegrityMismatch;
+            };
+            defer dec.deinit(allocator);
+
+            _ = try lsm.applyBatch(dec.entries, dec.range_deletes, true);
+            result.max_replayed_seq = seq;
+            result.frames_replayed += 1;
+            seg_applied_any = true;
+        }
+
+        if (seg_applied_any) {
+            result.segments_replayed += 1;
+        }
+    }
+
+    return result;
+}
 
 fn downloadAndVerifyStagedFile(
     allocator: Allocator,

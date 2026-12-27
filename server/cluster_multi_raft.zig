@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const zdb_core = @import("core");
 
@@ -21,6 +22,10 @@ const NodeId = io_mod.NodeId;
 const NetworkIO = io_mod.NetworkIO;
 const NetworkError = io_mod.NetworkError;
 const NetMessage = io_mod.NetMessage;
+const StorageIO = io_mod.StorageIO;
+const StorageError = io_mod.StorageError;
+const FileHandle = io_mod.FileHandle;
+const OpenFlags = io_mod.OpenFlags;
 const PosixStorageIO = io_mod.PosixStorageIO;
 const RealClock = io_mod.RealClock;
 const Rng = io_mod.Rng;
@@ -45,6 +50,224 @@ const CostBudget = query.CostBudget;
 
 const max_tcp_frame: usize = 32 * 1024 * 1024;
 const max_http_buf: usize = 4 * 1024 * 1024;
+
+/// Thread-safe POSIX `StorageIO` backing concurrent per-group Multi-Raft execution.
+/// Holds `files_mutex` ONLY for handle-table lookup/insert/remove; actual OS file I/O
+/// (`pread`, `pwrite`, `fsync`, `rename`, `mkdirAll`) runs completely lock-free in parallel across groups.
+const ConcurrentPosixStorageIO = struct {
+    allocator: Allocator,
+    io: std.Io,
+    base_dir: std.Io.Dir,
+    files_mutex: std.Io.Mutex = .init,
+    next_handle: FileHandle = 1,
+    files: std.AutoHashMapUnmanaged(FileHandle, std.Io.File) = .empty,
+
+    fn init(allocator: Allocator, io: std.Io, base_dir: std.Io.Dir) ConcurrentPosixStorageIO {
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .base_dir = base_dir,
+        };
+    }
+
+    fn deinit(self: *ConcurrentPosixStorageIO) void {
+        self.files_mutex.lockUncancelable(self.io);
+        defer self.files_mutex.unlock(self.io);
+        var it = self.files.valueIterator();
+        while (it.next()) |f| {
+            f.close(self.io);
+        }
+        self.files.deinit(self.allocator);
+    }
+
+    fn storageIO(self: *ConcurrentPosixStorageIO) StorageIO {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .open = openImpl,
+                .close = closeImpl,
+                .pread = preadImpl,
+                .pwrite = pwriteImpl,
+                .fsync = fsyncImpl,
+                .truncate = truncateImpl,
+                .fileSize = fileSizeImpl,
+                .rename = renameImpl,
+                .remove = removeImpl,
+                .listDir = listDirImpl,
+                .mkdirAll = mkdirAllImpl,
+                .syncDir = syncDirImpl,
+            },
+        };
+    }
+
+    fn mapError(err: anyerror) StorageError {
+        return switch (err) {
+            error.FileNotFound => error.FileNotFound,
+            error.PathAlreadyExists => error.PathAlreadyExists,
+            error.AccessDenied, error.PermissionDenied => error.AccessDenied,
+            error.NoSpaceLeft, error.DiskQuota => error.NoSpaceLeft,
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InputOutput,
+        };
+    }
+
+    fn getFile(self: *ConcurrentPosixStorageIO, handle: FileHandle) StorageError!std.Io.File {
+        self.files_mutex.lockUncancelable(self.io);
+        defer self.files_mutex.unlock(self.io);
+        return self.files.get(handle) orelse error.InvalidHandle;
+    }
+
+    fn openImpl(ptr: *anyopaque, path: []const u8, flags: OpenFlags) StorageError!FileHandle {
+        const self: *ConcurrentPosixStorageIO = @ptrCast(@alignCast(ptr));
+        const file = if (flags.create)
+            self.base_dir.createFile(self.io, path, .{
+                .read = flags.read,
+                .truncate = flags.truncate,
+                .exclusive = flags.exclusive,
+            }) catch |err| return mapError(err)
+        else blk: {
+            const mode: std.Io.Dir.OpenFileOptions.Mode = if (flags.read and flags.write)
+                .read_write
+            else if (flags.write)
+                .write_only
+            else
+                .read_only;
+            const f = self.base_dir.openFile(self.io, path, .{
+                .mode = mode,
+                .allow_directory = false,
+            }) catch |err| return mapError(err);
+            if (flags.truncate and flags.write) {
+                f.setLength(self.io, 0) catch |err| {
+                    f.close(self.io);
+                    return mapError(err);
+                };
+            }
+            break :blk f;
+        };
+
+        self.files_mutex.lockUncancelable(self.io);
+        defer self.files_mutex.unlock(self.io);
+        const h = self.next_handle;
+        self.next_handle += 1;
+        self.files.put(self.allocator, h, file) catch {
+            file.close(self.io);
+            return error.OutOfMemory;
+        };
+        return h;
+    }
+
+    fn closeImpl(ptr: *anyopaque, handle: FileHandle) void {
+        const self: *ConcurrentPosixStorageIO = @ptrCast(@alignCast(ptr));
+        const removed = blk: {
+            self.files_mutex.lockUncancelable(self.io);
+            defer self.files_mutex.unlock(self.io);
+            break :blk self.files.fetchRemove(handle);
+        };
+        if (removed) |kv| {
+            kv.value.close(self.io);
+        }
+    }
+
+    fn preadImpl(ptr: *anyopaque, handle: FileHandle, buf: []u8, offset: u64) StorageError!usize {
+        const self: *ConcurrentPosixStorageIO = @ptrCast(@alignCast(ptr));
+        const file = try self.getFile(handle);
+        return file.readPositional(self.io, &.{buf}, offset) catch |err| mapError(err);
+    }
+
+    fn pwriteImpl(ptr: *anyopaque, handle: FileHandle, data: []const u8, offset: u64) StorageError!usize {
+        const self: *ConcurrentPosixStorageIO = @ptrCast(@alignCast(ptr));
+        const file = try self.getFile(handle);
+        return file.writePositional(self.io, &.{data}, offset) catch |err| mapError(err);
+    }
+
+    fn fsyncFd(fd: std.posix.fd_t) StorageError!void {
+        if (builtin.os.tag == .macos) {
+            const F_FULLFSYNC: c_int = 51;
+            const rc = std.posix.system.fcntl(fd, F_FULLFSYNC, @as(usize, 0));
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => return,
+                .OPNOTSUPP, .NOSYS, .INVAL, .NOTTY => {},
+                .NOSPC => return error.NoSpaceLeft,
+                .ACCES, .PERM => return error.AccessDenied,
+                else => return error.InputOutput,
+            }
+        }
+        const rc = std.posix.system.fsync(fd);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return,
+            .NOSPC => return error.NoSpaceLeft,
+            .ACCES, .PERM => return error.AccessDenied,
+            else => return error.InputOutput,
+        }
+    }
+
+    fn fsyncImpl(ptr: *anyopaque, handle: FileHandle) StorageError!void {
+        const self: *ConcurrentPosixStorageIO = @ptrCast(@alignCast(ptr));
+        const file = try self.getFile(handle);
+        try fsyncFd(file.handle);
+    }
+
+    fn truncateImpl(ptr: *anyopaque, handle: FileHandle, new_len: u64) StorageError!void {
+        const self: *ConcurrentPosixStorageIO = @ptrCast(@alignCast(ptr));
+        const file = try self.getFile(handle);
+        file.setLength(self.io, new_len) catch |err| return mapError(err);
+    }
+
+    fn fileSizeImpl(ptr: *anyopaque, handle: FileHandle) StorageError!u64 {
+        const self: *ConcurrentPosixStorageIO = @ptrCast(@alignCast(ptr));
+        const file = try self.getFile(handle);
+        return file.length(self.io) catch |err| return mapError(err);
+    }
+
+    fn syncDirImpl(ptr: *anyopaque, path: []const u8) StorageError!void {
+        const self: *ConcurrentPosixStorageIO = @ptrCast(@alignCast(ptr));
+        if (path.len == 0 or std.mem.eql(u8, path, ".")) {
+            return fsyncFd(self.base_dir.handle);
+        }
+        var dir = self.base_dir.openDir(self.io, path, .{}) catch |err| return mapError(err);
+        defer dir.close(self.io);
+        return fsyncFd(dir.handle);
+    }
+
+    fn renameImpl(ptr: *anyopaque, old_path: []const u8, new_path: []const u8) StorageError!void {
+        const self: *ConcurrentPosixStorageIO = @ptrCast(@alignCast(ptr));
+        self.base_dir.rename(old_path, self.base_dir, new_path, self.io) catch |err| return mapError(err);
+        const parent = std.fs.path.dirname(new_path) orelse ".";
+        try syncDirImpl(ptr, parent);
+    }
+
+    fn removeImpl(ptr: *anyopaque, path: []const u8) StorageError!void {
+        const self: *ConcurrentPosixStorageIO = @ptrCast(@alignCast(ptr));
+        self.base_dir.deleteFile(self.io, path) catch |err| return mapError(err);
+    }
+
+    fn listDirImpl(ptr: *anyopaque, path: []const u8, allocator: Allocator) StorageError![][]u8 {
+        const self: *ConcurrentPosixStorageIO = @ptrCast(@alignCast(ptr));
+        const is_root = path.len == 0 or std.mem.eql(u8, path, ".");
+        var dir = if (is_root)
+            self.base_dir
+        else
+            self.base_dir.openDir(self.io, path, .{ .iterate = true }) catch |err| return mapError(err);
+        defer if (!is_root) dir.close(self.io);
+
+        var out: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (out.items) |item| allocator.free(item);
+            out.deinit(allocator);
+        }
+        var it = dir.iterate();
+        while (it.next(self.io) catch |err| return mapError(err)) |entry| {
+            try out.append(allocator, try allocator.dupe(u8, entry.name));
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    fn mkdirAllImpl(ptr: *anyopaque, path: []const u8) StorageError!void {
+        const self: *ConcurrentPosixStorageIO = @ptrCast(@alignCast(ptr));
+        if (path.len == 0 or std.mem.eql(u8, path, ".")) return;
+        self.base_dir.createDirPath(self.io, path) catch |err| return mapError(err);
+    }
+};
 
 /// Localhost TCP `NetworkIO` mesh for Multi-Raft cluster nodes.
 pub const TcpMultiRaftNetwork = struct {
@@ -282,13 +505,12 @@ pub const MultiRaftServerNode = struct {
     rng: Rng,
     clock: RealClock,
 
-    mutex: std.Io.Mutex = .init,
     stop_requested: std.atomic.Value(bool) = .init(false),
+    stack_alive: std.atomic.Value(bool) = .init(false),
 
     base_dir: std.Io.Dir = undefined,
-    storage_io: PosixStorageIO = undefined,
+    storage_io: ConcurrentPosixStorageIO = undefined,
     multi_raft: MultiRaftNode = undefined,
-    stack_alive: bool = false,
 
     http_server: std.Io.net.Server = undefined,
     http_port: u16 = 0,
@@ -336,7 +558,7 @@ pub const MultiRaftServerNode = struct {
         self.base_dir = try std.Io.Dir.cwd().openDir(io, self.data_dir, .{ .iterate = true });
         errdefer self.base_dir.close(io);
 
-        self.storage_io = PosixStorageIO.init(allocator, io, self.base_dir);
+        self.storage_io = ConcurrentPosixStorageIO.init(allocator, io, self.base_dir);
         errdefer self.storage_io.deinit();
 
         self.multi_raft = MultiRaftNode.init(
@@ -350,7 +572,8 @@ pub const MultiRaftServerNode = struct {
             schemas,
             rls,
         );
-        self.stack_alive = true;
+        self.multi_raft.setIo(io);
+        self.stack_alive.store(true, .release);
 
         self.raft_thread = try std.Thread.spawn(.{}, raftLoop, .{self});
         errdefer {
@@ -372,14 +595,11 @@ pub const MultiRaftServerNode = struct {
             t.join();
             self.http_thread = null;
         }
-        self.mutex.lockUncancelable(self.io);
-        if (self.stack_alive) {
+        if (self.stack_alive.swap(false, .acq_rel)) {
             self.multi_raft.deinit();
             self.storage_io.deinit();
             self.base_dir.close(self.io);
-            self.stack_alive = false;
         }
-        self.mutex.unlock(self.io);
     }
 
     pub fn destroy(self: *MultiRaftServerNode) void {
@@ -390,22 +610,27 @@ pub const MultiRaftServerNode = struct {
     }
 
     pub fn addGroup(self: *MultiRaftServerNode, gcfg: GroupConfig) !void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        _ = try self.multi_raft.addGroup(gcfg);
+        if (!self.stack_alive.load(.acquire)) return error.InvalidNode;
+        _ = try self.multi_raft.addGroupConcurrent(self.io, gcfg);
     }
 
     pub fn removeGroup(self: *MultiRaftServerNode, group_id: []const u8) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        self.multi_raft.removeGroup(group_id);
+        if (!self.stack_alive.load(.acquire)) return;
+        self.multi_raft.removeGroupConcurrent(self.io, group_id);
+    }
+
+    /// Acquires a retained `*RaftGroupHost` handle under brief `map_mutex`.
+    /// Caller MUST call `grp.release()` when done. Never holds `map_mutex` on return.
+    pub fn acquireGroup(self: *MultiRaftServerNode, group_id: []const u8) ?*RaftGroupHost {
+        if (!self.stack_alive.load(.acquire)) return null;
+        return self.multi_raft.acquireGroup(self.io, group_id);
     }
 
     pub fn groupStatus(self: *MultiRaftServerNode, group_id: []const u8) ?GroupStatus {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (!self.stack_alive) return null;
-        const grp = self.multi_raft.getGroup(group_id) orelse return null;
+        const grp = self.acquireGroup(group_id) orelse return null;
+        defer grp.release();
+        grp.lock(self.io);
+        defer grp.unlock(self.io);
         return .{
             .group_id = group_id,
             .node_id = self.id,
@@ -430,21 +655,25 @@ pub const MultiRaftServerNode = struct {
         moved_to: ?[]const u8 = null,
         split_to: ?[2][]const u8 = null,
     } {
+        if (!self.stack_alive.load(.acquire)) return .{ .not_leader = true };
+        const grp = self.acquireGroup(group_id) orelse {
+            self.multi_raft.map_mutex.lockUncancelable(self.io);
+            defer self.multi_raft.map_mutex.unlock(self.io);
+            if (self.multi_raft.moved_groups.get(group_id)) |m| {
+                return .{ .moved_to = m };
+            }
+            if (self.multi_raft.split_groups.get(group_id)) |sp| {
+                return .{ .split_to = .{ sp[0], sp[1] } };
+            }
+            return .{ .not_leader = true };
+        };
+        defer grp.release();
+
         var idx: u64 = 0;
         var term: u64 = 0;
         {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            if (!self.stack_alive) return .{ .not_leader = true };
-            const grp = self.multi_raft.getGroup(group_id) orelse {
-                if (self.multi_raft.moved_groups.get(group_id)) |m| {
-                    return .{ .moved_to = m };
-                }
-                if (self.multi_raft.split_groups.get(group_id)) |sp| {
-                    return .{ .split_to = .{ sp[0], sp[1] } };
-                }
-                return .{ .not_leader = true };
-            };
+            grp.lock(self.io);
+            defer grp.unlock(self.io);
             const sub = try grp.raft.proposeMutation(env, auth);
             switch (sub) {
                 .not_leader => |nl| return .{ .not_leader = true, .leader_hint = nl.leader_hint },
@@ -458,9 +687,8 @@ pub const MultiRaftServerNode = struct {
         const deadline = nowMs(self.io) + @as(i64, @intCast(timeout_ms));
         while (nowMs(self.io) < deadline) {
             {
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
-                const grp = self.multi_raft.getGroup(group_id) orelse return .{ .not_leader = true };
+                grp.lock(self.io);
+                defer grp.unlock(self.io);
                 const poll = grp.raft.pollProposal(idx, term);
                 switch (poll) {
                     .pending => {},
@@ -484,11 +712,13 @@ pub const MultiRaftServerNode = struct {
         not_leader: bool = false,
         leader_hint: ?NodeId = null,
     } {
+        const grp = self.acquireGroup(group_id) orelse return .{ .not_leader = true };
+        defer grp.release();
+
         var req_id: u64 = 0;
         {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            const grp = self.multi_raft.getGroup(group_id) orelse return .{ .not_leader = true };
+            grp.lock(self.io);
+            defer grp.unlock(self.io);
             const s = try grp.raft.startReadIndex();
             switch (s) {
                 .not_leader => |nl| return .{ .not_leader = true, .leader_hint = nl.leader_hint },
@@ -499,9 +729,8 @@ pub const MultiRaftServerNode = struct {
         const deadline = nowMs(self.io) + @as(i64, @intCast(timeout_ms));
         while (nowMs(self.io) < deadline) {
             {
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
-                const grp = self.multi_raft.getGroup(group_id) orelse return .{ .not_leader = true };
+                grp.lock(self.io);
+                defer grp.unlock(self.io);
                 const rp = grp.raft.pollReadIndex(req_id);
                 switch (rp) {
                     .pending => {},
@@ -516,11 +745,9 @@ pub const MultiRaftServerNode = struct {
 
     fn raftLoop(self: *MultiRaftServerNode) void {
         while (!self.stop_requested.load(.acquire)) {
-            self.mutex.lockUncancelable(self.io);
-            if (self.stack_alive) {
-                self.multi_raft.step() catch {};
+            if (self.stack_alive.load(.acquire)) {
+                self.multi_raft.stepConcurrent(self.io) catch {};
             }
-            self.mutex.unlock(self.io);
             sleepMs(self.io, 6);
         }
     }
@@ -546,9 +773,7 @@ pub const MultiRaftServerNode = struct {
         defer self.allocator.free(req);
 
         if (std.mem.startsWith(u8, req, "GET /healthz ")) {
-            self.mutex.lockUncancelable(self.io);
-            const gcount = self.multi_raft.groups.count();
-            self.mutex.unlock(self.io);
+            const gcount = if (self.stack_alive.load(.acquire)) self.multi_raft.groupCountConcurrent(self.io) else 0;
             const body = std.fmt.allocPrint(
                 self.allocator,
                 "{{\"node_id\":{d},\"groups\":{d},\"http_port\":{d},\"raft_port\":{d}}}",
@@ -577,6 +802,7 @@ pub const ClusterMultiRaftRunner = struct {
     boundaries: BoundaryRegistry,
     schemas: SchemaRegistry,
     rls: RlsEngine,
+    router_mutex: std.Io.Mutex = .init,
     router: PartitionRouter,
     global_index: GlobalIndexManager,
 
@@ -749,6 +975,8 @@ pub const ClusterMultiRaftRunner = struct {
             const tx = env.tx.?;
             var first_gid: ?[]const u8 = null;
             defer if (first_gid) |g| self.allocator.free(g);
+            self.router_mutex.lockUncancelable(self.io);
+            defer self.router_mutex.unlock(self.io);
             for (tx.ops) |op| {
                 const rr = self.router.resolvePath(self.allocator, &self.boundaries, op.path) catch return .{ .err = .invalid_path };
                 defer rr.deinit(self.allocator);
@@ -767,25 +995,44 @@ pub const ClusterMultiRaftRunner = struct {
         const deadline = nowMs(self.io) + @as(i64, @intCast(timeout_ms));
 
         while (nowMs(self.io) < deadline) {
-            const rr = try self.router.resolvePath(self.allocator, &self.boundaries, target_path);
+            const rr = blk: {
+                self.router_mutex.lockUncancelable(self.io);
+                defer self.router_mutex.unlock(self.io);
+                break :blk try self.router.resolvePath(self.allocator, &self.boundaries, target_path);
+            };
             defer rr.deinit(self.allocator);
 
             const nid = rr.leader_node_id orelse (if (rr.replica_nodes.len > 0) rr.replica_nodes[0] else return error.NoLeaderAvailable);
             const node = self.getNode(nid) orelse {
-                const sig = try self.router.handleNotLeader(rr.partition_id, null);
+                self.router_mutex.lockUncancelable(self.io);
+                const sig = self.router.handleNotLeader(rr.partition_id, null) catch |err| {
+                    self.router_mutex.unlock(self.io);
+                    return err;
+                };
+                self.router_mutex.unlock(self.io);
                 sig.deinit(self.allocator);
                 sleepMs(self.io, 15);
                 continue;
             };
 
             const res = node.mutateGroup(rr.group_id, env, auth, 1500) catch {
-                const sig = try self.router.handleNotLeader(rr.partition_id, null);
+                self.router_mutex.lockUncancelable(self.io);
+                const sig = self.router.handleNotLeader(rr.partition_id, null) catch |err| {
+                    self.router_mutex.unlock(self.io);
+                    return err;
+                };
+                self.router_mutex.unlock(self.io);
                 sig.deinit(self.allocator);
                 sleepMs(self.io, 15);
                 continue;
             };
             if (res.outcome) |out| return out;
-            const sig = try self.router.handleNotLeader(rr.partition_id, res.leader_hint);
+            self.router_mutex.lockUncancelable(self.io);
+            const sig = self.router.handleNotLeader(rr.partition_id, res.leader_hint) catch |err| {
+                self.router_mutex.unlock(self.io);
+                return err;
+            };
+            self.router_mutex.unlock(self.io);
             sig.deinit(self.allocator);
             sleepMs(self.io, 15);
         }
@@ -801,23 +1048,42 @@ pub const ClusterMultiRaftRunner = struct {
     ) !Value {
         const deadline = nowMs(self.io) + @as(i64, @intCast(timeout_ms));
         while (nowMs(self.io) < deadline) {
-            const rr = try self.router.resolvePath(self.allocator, &self.boundaries, path);
+            const rr = blk: {
+                self.router_mutex.lockUncancelable(self.io);
+                defer self.router_mutex.unlock(self.io);
+                break :blk try self.router.resolvePath(self.allocator, &self.boundaries, path);
+            };
             defer rr.deinit(self.allocator);
             const nid = rr.leader_node_id orelse (if (rr.replica_nodes.len > 0) rr.replica_nodes[0] else return error.NoLeaderAvailable);
             const node = self.getNode(nid) orelse {
-                const sig = try self.router.handleNotLeader(rr.partition_id, null);
+                self.router_mutex.lockUncancelable(self.io);
+                const sig = self.router.handleNotLeader(rr.partition_id, null) catch |err| {
+                    self.router_mutex.unlock(self.io);
+                    return err;
+                };
+                self.router_mutex.unlock(self.io);
                 sig.deinit(self.allocator);
                 sleepMs(self.io, 15);
                 continue;
             };
             const res = node.linearizableReadGroup(rr.group_id, path, auth, 1500) catch {
-                const sig = try self.router.handleNotLeader(rr.partition_id, null);
+                self.router_mutex.lockUncancelable(self.io);
+                const sig = self.router.handleNotLeader(rr.partition_id, null) catch |err| {
+                    self.router_mutex.unlock(self.io);
+                    return err;
+                };
+                self.router_mutex.unlock(self.io);
                 sig.deinit(self.allocator);
                 sleepMs(self.io, 15);
                 continue;
             };
             if (res.value) |v| return v;
-            const sig = try self.router.handleNotLeader(rr.partition_id, res.leader_hint);
+            self.router_mutex.lockUncancelable(self.io);
+            const sig = self.router.handleNotLeader(rr.partition_id, res.leader_hint) catch |err| {
+                self.router_mutex.unlock(self.io);
+                return err;
+            };
+            self.router_mutex.unlock(self.io);
             sig.deinit(self.allocator);
             sleepMs(self.io, 15);
         }
@@ -838,9 +1104,13 @@ pub const ClusterMultiRaftRunner = struct {
         defer self.allocator.free(old_reps);
 
         const src_leader_node = self.waitForGroupLeader(old_gid, 3000) orelse return error.NoLeaderAvailable;
-        src_leader_node.mutex.lockUncancelable(self.io);
-        const spid = try self.allocator.dupe(u8, src_leader_node.multi_raft.getGroup(old_gid).?.storage_partition_id);
-        src_leader_node.mutex.unlock(self.io);
+        const src_grp = src_leader_node.acquireGroup(old_gid) orelse return error.GroupNotFound;
+        defer src_grp.release();
+        const spid = blk: {
+            src_grp.lock(self.io);
+            defer src_grp.unlock(self.io);
+            break :blk try self.allocator.dupe(u8, src_grp.storage_partition_id);
+        };
         defer self.allocator.free(spid);
 
         for (target_replicas) |nid| {
@@ -859,49 +1129,59 @@ pub const ClusterMultiRaftRunner = struct {
             });
         }
         const dst_leader_node = self.waitForGroupLeader(target_group_id, 4000) orelse return error.NoLeaderAvailable;
+        const dst_grp = dst_leader_node.acquireGroup(target_group_id) orelse return error.GroupNotFound;
+        defer dst_grp.release();
 
-        src_leader_node.mutex.lockUncancelable(self.io);
-        defer src_leader_node.mutex.unlock(self.io);
-        if (dst_leader_node != src_leader_node) dst_leader_node.mutex.lockUncancelable(self.io);
-        defer if (dst_leader_node != src_leader_node) dst_leader_node.mutex.unlock(self.io);
-
-        const src_pe = &src_leader_node.multi_raft.getGroup(old_gid).?.pe;
-        const dst_pe = &dst_leader_node.multi_raft.getGroup(target_group_id).?.pe;
-
-        const out = try PartitionMigrator.migratePartition(
-            self.allocator,
-            &self.router,
-            src_pe,
-            dst_pe,
-            spid,
-            target_group_id,
-            dst_leader_node.id,
-            target_replicas,
-            null,
-            purge_source,
-            true,
-        );
-
-        const snap = try PartitionMigrator.capturePartitionSnapshot(self.allocator, dst_pe, spid);
-        defer snap.deinit(self.allocator);
+        // Acquire all participating group locks in deterministic pointer order (never holding map_mutex).
+        var lock_set: std.ArrayList(*RaftGroupHost) = .empty;
+        defer lock_set.deinit(self.allocator);
+        var follower_grps: std.ArrayList(*RaftGroupHost) = .empty;
+        defer {
+            for (follower_grps.items) |fg| fg.release();
+            follower_grps.deinit(self.allocator);
+        }
+        try lock_set.append(self.allocator, src_grp);
+        try lock_set.append(self.allocator, dst_grp);
         for (target_replicas) |nid| {
             if (nid == dst_leader_node.id) continue;
             const fn_node = self.getNode(nid) orelse continue;
-            if (fn_node != src_leader_node) fn_node.mutex.lockUncancelable(self.io);
-            defer if (fn_node != src_leader_node) fn_node.mutex.unlock(self.io);
-            if (fn_node.multi_raft.getGroup(target_group_id)) |fgrp| {
+            if (fn_node.acquireGroup(target_group_id)) |fgrp| {
+                try follower_grps.append(self.allocator, fgrp);
+                try lock_set.append(self.allocator, fgrp);
+            }
+        }
+
+        const locked = lockGroupsOrdered(self.io, lock_set.items);
+        var out: MigrationOutcome = undefined;
+        {
+            defer unlockGroupsOrdered(self.io, locked);
+            out = try PartitionMigrator.migratePartition(
+                self.allocator,
+                &self.router,
+                &src_grp.pe,
+                &dst_grp.pe,
+                spid,
+                target_group_id,
+                dst_leader_node.id,
+                target_replicas,
+                null,
+                purge_source,
+                true,
+            );
+            errdefer out.deinit(self.allocator);
+
+            const snap = try PartitionMigrator.capturePartitionSnapshot(self.allocator, &dst_grp.pe, spid);
+            defer snap.deinit(self.allocator);
+            for (follower_grps.items) |fgrp| {
                 try PartitionMigrator.installPartitionSnapshot(self.allocator, &fgrp.pe, spid, &snap, true);
             }
         }
 
+        // Remove source groups AFTER releasing all per-group locks (preserving strict lock hierarchy).
         if (purge_source) {
             for (old_reps) |nid| {
                 const on = self.getNode(nid) orelse continue;
-                if (on == src_leader_node or on == dst_leader_node) {
-                    on.multi_raft.removeGroup(old_gid);
-                } else {
-                    on.removeGroup(old_gid);
-                }
+                on.removeGroup(old_gid);
             }
         }
         return out;
@@ -922,9 +1202,13 @@ pub const ClusterMultiRaftRunner = struct {
         defer self.allocator.free(old_reps);
 
         const src_node = self.waitForGroupLeader(old_gid, 3000) orelse return error.NoLeaderAvailable;
-        src_node.mutex.lockUncancelable(self.io);
-        const spid = try self.allocator.dupe(u8, src_node.multi_raft.getGroup(old_gid).?.storage_partition_id);
-        src_node.mutex.unlock(self.io);
+        const src_grp = src_node.acquireGroup(old_gid) orelse return error.GroupNotFound;
+        defer src_grp.release();
+        const spid = blk: {
+            src_grp.lock(self.io);
+            defer src_grp.unlock(self.io);
+            break :blk try self.allocator.dupe(u8, src_grp.storage_partition_id);
+        };
         defer self.allocator.free(spid);
 
         for (child_a.replica_nodes) |nid| {
@@ -960,60 +1244,88 @@ pub const ClusterMultiRaftRunner = struct {
 
         const la_node = self.waitForGroupLeader(child_a.group_id, 4000) orelse return error.NoLeaderAvailable;
         const lb_node = self.waitForGroupLeader(child_b.group_id, 4000) orelse return error.NoLeaderAvailable;
+        const grp_a = la_node.acquireGroup(child_a.group_id) orelse return error.GroupNotFound;
+        defer grp_a.release();
+        const grp_b = lb_node.acquireGroup(child_b.group_id) orelse return error.GroupNotFound;
+        defer grp_b.release();
 
-        // Lock all involved nodes in deterministic ascending NodeId order to avoid deadlock
-        for (self.nodes) |n| n.mutex.lockUncancelable(self.io);
-        defer for (self.nodes) |n| n.mutex.unlock(self.io);
+        var lock_set: std.ArrayList(*RaftGroupHost) = .empty;
+        defer lock_set.deinit(self.allocator);
+        var followers_a: std.ArrayList(*RaftGroupHost) = .empty;
+        defer {
+            for (followers_a.items) |fg| fg.release();
+            followers_a.deinit(self.allocator);
+        }
+        var followers_b: std.ArrayList(*RaftGroupHost) = .empty;
+        defer {
+            for (followers_b.items) |fg| fg.release();
+            followers_b.deinit(self.allocator);
+        }
 
-        const src_pe = &src_node.multi_raft.getGroup(old_gid).?.pe;
-        const pe_a = &la_node.multi_raft.getGroup(child_a.group_id).?.pe;
-        const pe_b = &lb_node.multi_raft.getGroup(child_b.group_id).?.pe;
+        try lock_set.append(self.allocator, src_grp);
+        try lock_set.append(self.allocator, grp_a);
+        try lock_set.append(self.allocator, grp_b);
+
+        for (child_a.replica_nodes) |nid| {
+            if (nid == la_node.id) continue;
+            if (self.getNode(nid)) |fn_node| {
+                if (fn_node.acquireGroup(child_a.group_id)) |fg| {
+                    try followers_a.append(self.allocator, fg);
+                    try lock_set.append(self.allocator, fg);
+                }
+            }
+        }
+        for (child_b.replica_nodes) |nid| {
+            if (nid == lb_node.id) continue;
+            if (self.getNode(nid)) |fn_node| {
+                if (fn_node.acquireGroup(child_b.group_id)) |fg| {
+                    try followers_b.append(self.allocator, fg);
+                    try lock_set.append(self.allocator, fg);
+                }
+            }
+        }
 
         var sa = child_a;
         sa.leader_node_id = la_node.id;
         var sb = child_b;
         sb.leader_node_id = lb_node.id;
 
-        const out = try PartitionMigrator.splitPartition(
-            self.allocator,
-            &self.router,
-            src_pe,
-            pe_a,
-            pe_b,
-            spid,
-            .{ sa, sb },
-            .{ spid, spid },
-            split_key,
-            null,
-            purge_source,
-            true,
-        );
+        const locked = lockGroupsOrdered(self.io, lock_set.items);
+        var out: SplitOutcome = undefined;
+        {
+            defer unlockGroupsOrdered(self.io, locked);
+            out = try PartitionMigrator.splitPartition(
+                self.allocator,
+                &self.router,
+                &src_grp.pe,
+                &grp_a.pe,
+                &grp_b.pe,
+                spid,
+                .{ sa, sb },
+                .{ spid, spid },
+                split_key,
+                null,
+                purge_source,
+                true,
+            );
+            errdefer out.deinit(self.allocator);
 
-        const snap_a = try PartitionMigrator.capturePartitionSnapshot(self.allocator, pe_a, spid);
-        defer snap_a.deinit(self.allocator);
-        for (child_a.replica_nodes) |nid| {
-            if (nid == la_node.id) continue;
-            if (self.getNode(nid)) |fn_node| {
-                if (fn_node.multi_raft.getGroup(child_a.group_id)) |fg| {
-                    try PartitionMigrator.installPartitionSnapshot(self.allocator, &fg.pe, spid, &snap_a, true);
-                }
+            const snap_a = try PartitionMigrator.capturePartitionSnapshot(self.allocator, &grp_a.pe, spid);
+            defer snap_a.deinit(self.allocator);
+            for (followers_a.items) |fg| {
+                try PartitionMigrator.installPartitionSnapshot(self.allocator, &fg.pe, spid, &snap_a, true);
             }
-        }
 
-        const snap_b = try PartitionMigrator.capturePartitionSnapshot(self.allocator, pe_b, spid);
-        defer snap_b.deinit(self.allocator);
-        for (child_b.replica_nodes) |nid| {
-            if (nid == lb_node.id) continue;
-            if (self.getNode(nid)) |fn_node| {
-                if (fn_node.multi_raft.getGroup(child_b.group_id)) |fg| {
-                    try PartitionMigrator.installPartitionSnapshot(self.allocator, &fg.pe, spid, &snap_b, true);
-                }
+            const snap_b = try PartitionMigrator.capturePartitionSnapshot(self.allocator, &grp_b.pe, spid);
+            defer snap_b.deinit(self.allocator);
+            for (followers_b.items) |fg| {
+                try PartitionMigrator.installPartitionSnapshot(self.allocator, &fg.pe, spid, &snap_b, true);
             }
         }
 
         if (purge_source) {
             for (old_reps) |nid| {
-                if (self.getNode(nid)) |on| on.multi_raft.removeGroup(old_gid);
+                if (self.getNode(nid)) |on| on.removeGroup(old_gid);
             }
         }
         return out;
@@ -1025,38 +1337,92 @@ pub const ClusterMultiRaftRunner = struct {
         auth: ?AuthContext,
         budget: CostBudget,
     ) !ScatterGatherOutcome {
-        const resolved = try self.router.resolveCollectionPartitions(self.allocator, &self.boundaries, ast.collection_path);
+        const resolved = blk: {
+            self.router_mutex.lockUncancelable(self.io);
+            defer self.router_mutex.unlock(self.io);
+            break :blk try self.router.resolveCollectionPartitions(self.allocator, &self.boundaries, ast.collection_path);
+        };
         defer {
             for (resolved) |r| r.deinit(self.allocator);
             self.allocator.free(resolved);
         }
 
-        for (self.nodes) |n| n.mutex.lockUncancelable(self.io);
-        defer for (self.nodes) |n| n.mutex.unlock(self.io);
-
+        var held_groups: std.ArrayList(*RaftGroupHost) = .empty;
+        defer {
+            for (held_groups.items) |g| g.release();
+            held_groups.deinit(self.allocator);
+        }
+        var lock_set: std.ArrayList(*RaftGroupHost) = .empty;
+        defer lock_set.deinit(self.allocator);
         var targets: std.ArrayList(PartitionTarget) = .empty;
         defer targets.deinit(self.allocator);
+
         for (resolved) |r| {
-            const ln = self.getNodeLocked(r.group_id) orelse return error.NoLeaderAvailable;
-            const grp = ln.multi_raft.getGroup(r.group_id) orelse return error.NoLeaderAvailable;
+            const grp = self.acquireGroupLeaderWait(r.group_id, 3000) orelse return error.NoLeaderAvailable;
+            try held_groups.append(self.allocator, grp);
+            try lock_set.append(self.allocator, grp);
             try targets.append(self.allocator, .{
                 .partition_id = r.partition_id,
                 .storage_partition_id = r.storage_partition_id,
                 .engine = &grp.pe,
             });
         }
+
+        const locked = lockGroupsOrdered(self.io, lock_set.items);
+        defer unlockGroupsOrdered(self.io, locked);
         return ScatterGatherExecutor.executeTargets(self.allocator, targets.items, ast, auth, budget);
     }
 
-    fn getNodeLocked(self: *const ClusterMultiRaftRunner, group_id: []const u8) ?*MultiRaftServerNode {
+    pub fn acquireGroupLeader(self: *const ClusterMultiRaftRunner, group_id: []const u8) ?*RaftGroupHost {
         for (self.nodes) |n| {
-            if (n.multi_raft.getGroup(group_id)) |grp| {
-                if (grp.raft.isLeader()) return n;
-            }
+            const grp = n.acquireGroup(group_id) orelse continue;
+            grp.lock(self.io);
+            const is_l = grp.raft.isLeader();
+            grp.unlock(self.io);
+            if (is_l) return grp;
+            grp.release();
         }
         return null;
     }
+
+    pub fn acquireGroupLeaderWait(self: *const ClusterMultiRaftRunner, group_id: []const u8, timeout_ms: u64) ?*RaftGroupHost {
+        const deadline = nowMs(self.io) + @as(i64, @intCast(timeout_ms));
+        while (nowMs(self.io) < deadline) {
+            if (self.acquireGroupLeader(group_id)) |grp| return grp;
+            sleepMs(self.io, 10);
+        }
+        return self.acquireGroupLeader(group_id);
+    }
 };
+
+/// Sorts group handles by address, deduplicates, and locks them in strictly ascending pointer order.
+/// Guarantees deadlock-free multi-group acquisition while never holding `map_mutex`.
+fn lockGroupsOrdered(io: std.Io, groups: []*RaftGroupHost) []*RaftGroupHost {
+    if (groups.len == 0) return groups[0..0];
+    std.mem.sort(*RaftGroupHost, groups, {}, struct {
+        fn lessThan(_: void, a: *RaftGroupHost, b: *RaftGroupHost) bool {
+            return @intFromPtr(a) < @intFromPtr(b);
+        }
+    }.lessThan);
+    var unique_len: usize = 0;
+    for (groups) |g| {
+        if (unique_len == 0 or groups[unique_len - 1] != g) {
+            groups[unique_len] = g;
+            unique_len += 1;
+        }
+    }
+    const unique = groups[0..unique_len];
+    for (unique) |g| g.lock(io);
+    return unique;
+}
+
+fn unlockGroupsOrdered(io: std.Io, groups: []*RaftGroupHost) void {
+    var i: usize = groups.len;
+    while (i > 0) {
+        i -= 1;
+        groups[i].unlock(io);
+    }
+}
 
 fn nowMs(io: std.Io) i64 {
     const ts = std.Io.Clock.Timestamp.now(io, .awake);
@@ -1274,21 +1640,177 @@ test "ClusterMultiRaftRunner 3-node localhost TCP + PosixStorageIO, Gateway rout
     try testing.expectEqual(@as(i64, 50), sg.ok.items[1].payload.getField("score").int64);
     try testing.expectEqual(@as(i64, 40), sg.ok.items[2].payload.getField("score").int64);
 
-    // Async GlobalIndex catch-up
+    // Async GlobalIndex catch-up (acquiring only the 4 target per-group locks in pointer order)
     {
-        for (runner.nodes) |n| n.mutex.lockUncancelable(testing.io);
-        defer for (runner.nodes) |n| n.mutex.unlock(testing.io);
+        var held: [4]*RaftGroupHost = undefined;
+        var held_count: usize = 0;
+        defer for (held[0..held_count]) |g| g.release();
         var sources: [4]PartitionSource = undefined;
         for (0..4) |b| {
             const pid = try std.fmt.allocPrint(testing.allocator, "acme#b{d}", .{b});
             defer testing.allocator.free(pid);
             const r = runner.router.getRoute(pid).?;
-            const ln = runner.getNodeLocked(r.group_id).?;
-            const grp = ln.multi_raft.getGroup(r.group_id).?;
+            const grp = runner.acquireGroupLeaderWait(r.group_id, 3000).?;
+            held[b] = grp;
+            held_count += 1;
             sources[b] = .{ .partition_id = grp.partition_id, .storage_partition_id = grp.storage_partition_id, .engine = &grp.pe };
         }
+        var lock_arr = held;
+        const locked = lockGroupsOrdered(testing.io, &lock_arr);
+        defer unlockGroupsOrdered(testing.io, locked);
         _ = try runner.global_index.stepAll(&sources, 100);
         try testing.expectEqual(@as(u64, 0), runner.global_index.totalLagRevisions());
         try testing.expectEqual(@as(i64, 210), runner.global_index.readAggregate(1, null).sum_int);
     }
+}
+
+test "Multi-Raft per-group locking: holding one group's lock does not block concurrent proposals, reads, or ticks on other groups" {
+    const testing = std.testing;
+    const tmp_dir = ".zig-cache/tmp_multi_raft_per_group_locks";
+    std.Io.Dir.cwd().deleteTree(testing.io, tmp_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(testing.io, tmp_dir) catch {};
+
+    const runner = try ClusterMultiRaftRunner.start(testing.allocator, testing.io, .{
+        .node_count = 3,
+        .base_dir = tmp_dir,
+        .bucket_count = 4,
+    });
+    defer runner.destroy();
+
+    const reps = [_]NodeId{ 1, 2, 3 };
+    try runner.createPartitionGroup("orgA", "orgA", "grp_orgA", &reps);
+    try runner.createPartitionGroup("orgB", "orgB", "grp_orgB", &reps);
+    try runner.createPartitionGroup("orgC", "orgC", "grp_orgC", &reps);
+    try runner.createPartitionGroup("orgD", "orgD", "grp_orgD", &reps);
+
+    try testing.expect(runner.waitForAllLeaders(6000));
+
+    // 1. Hold Group A's per-group mutex across ALL 3 replicas on the main thread (simulating a stalled group).
+    //    Concurrent worker threads targeting orgB, orgC, orgD MUST still commit all mutations and reads
+    //    without blocking or deadlocking!
+    var stalled_a: [3]*RaftGroupHost = undefined;
+    for (runner.nodes, 0..) |n, i| {
+        stalled_a[i] = n.acquireGroup("grp_orgA").?;
+    }
+    defer for (stalled_a) |g| g.release();
+
+    const WorkerCtx = struct {
+        runner: *ClusterMultiRaftRunner,
+        org: []const u8,
+        group_id: []const u8,
+        writes_ok: std.atomic.Value(usize) = .init(0),
+        reads_ok: std.atomic.Value(usize) = .init(0),
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: *@This()) void {
+            const alloc = std.testing.allocator;
+            for (0..6) |i| {
+                const pstr = std.fmt.allocPrint(alloc, "/orgs/{s}/posts/item_{d}", .{ ctx.org, i }) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                defer alloc.free(pstr);
+                const mid = std.fmt.allocPrint(alloc, "{s}-m-{d}", .{ ctx.org, i }) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                defer alloc.free(mid);
+                const doc = model.buildCanonicalObject(alloc, &.{
+                    .{ .key = "v", .value = .{ .int64 = @intCast(i + 1) } },
+                }) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                defer doc.deinit(alloc);
+
+                const p = Path.parse(pstr) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                const res = ctx.runner.mutateWithGateway(.{
+                    .client_id = ctx.org,
+                    .mutation_id = mid,
+                    .op = .set,
+                    .path = p,
+                    .payload = doc,
+                }, null, 4000) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                defer res.deinit(alloc);
+                if (res != .ok) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                _ = ctx.writes_ok.fetchAdd(1, .acq_rel);
+
+                // Exercise groupStatus + linearizableRead concurrently while orgA is locked
+                const leader_node = ctx.runner.getGroupLeader(ctx.group_id) orelse {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                _ = leader_node.groupStatus(ctx.group_id);
+
+                const vpath_str = std.fmt.allocPrint(alloc, "/orgs/{s}/posts/item_{d}/v", .{ ctx.org, i }) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                defer alloc.free(vpath_str);
+                const vp = Path.parse(vpath_str) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                const got = ctx.runner.linearizableReadWithGateway(vp, null, 4000) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                defer got.deinit(alloc);
+                if (got != .int64 or got.int64 != @as(i64, @intCast(i + 1))) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                _ = ctx.reads_ok.fetchAdd(1, .acq_rel);
+            }
+        }
+    };
+
+    var workers = [_]WorkerCtx{
+        .{ .runner = runner, .org = "orgB", .group_id = "grp_orgB" },
+        .{ .runner = runner, .org = "orgC", .group_id = "grp_orgC" },
+        .{ .runner = runner, .org = "orgD", .group_id = "grp_orgD" },
+    };
+
+    // Lock all 3 replicas of grp_orgA BEFORE spawning workers and keep them locked until ALL workers finish!
+    var lock_a = stalled_a;
+    const locked_a = lockGroupsOrdered(testing.io, &lock_a);
+    {
+        defer unlockGroupsOrdered(testing.io, locked_a);
+
+        var threads: [3]std.Thread = undefined;
+        for (&workers, 0..) |*w, i| {
+            threads[i] = try std.Thread.spawn(.{}, WorkerCtx.run, .{w});
+        }
+        for (threads) |t| t.join();
+    }
+
+    for (&workers) |*w| {
+        try testing.expect(!w.failed.load(.acquire));
+        try testing.expectEqual(@as(usize, 6), w.writes_ok.load(.acquire));
+        try testing.expectEqual(@as(usize, 6), w.reads_ok.load(.acquire));
+    }
+
+    // After releasing grp_orgA's locks, grp_orgA resumes immediately and commits mutations cleanly!
+    const doc_a = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "v", .value = .{ .int64 = 99 } },
+    });
+    defer doc_a.deinit(testing.allocator);
+    const res_a = try runner.mutateWithGateway(.{
+        .client_id = "orgA",
+        .mutation_id = "a-after-unlock",
+        .op = .set,
+        .path = try Path.parse("/orgs/orgA/posts/p1"),
+        .payload = doc_a,
+    }, null, 4000);
+    defer res_a.deinit(testing.allocator);
+    try testing.expect(res_a == .ok);
 }

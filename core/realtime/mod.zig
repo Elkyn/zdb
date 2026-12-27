@@ -33,6 +33,8 @@ pub const DrainResult = backpressure.DrainResult;
 pub const RealtimeConfig = engine.RealtimeConfig;
 pub const UnifiedSubscribeAck = engine.UnifiedSubscribeAck;
 pub const UnifiedSubscribeOutcome = engine.UnifiedSubscribeOutcome;
+pub const DrainedSubBatch = engine.DrainedSubBatch;
+pub const viewDeltaToChangeEvent = engine.viewDeltaToChangeEvent;
 pub const RealtimeEngine = engine.RealtimeEngine;
 
 test {

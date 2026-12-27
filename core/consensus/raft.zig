@@ -62,8 +62,9 @@ pub const RaftConfig = struct {
     election_timeout_max_ns: i64 = 300 * std.time.ns_per_ms,
     heartbeat_interval_ns: i64 = 40 * std.time.ns_per_ms,
     max_entries_per_append: usize = 64,
-    snapshot_chunk_bytes: usize = 4 * 1024 * 1024,
-    max_inbound_snapshot_bytes: usize = 64 * 1024 * 1024,
+    snapshot_chunk_bytes: usize = raft_snapshot.default_snapshot_chunk_bytes,
+    /// Optional soft cap for inbound snapshots (`0` = unlimited streamed snapshots via staging file).
+    max_inbound_snapshot_bytes: usize = 0,
     inbound_snapshot_timeout_ns: i64 = 30 * std.time.ns_per_s,
     enable_pre_vote: bool = true,
     sync_writes: bool = true,
@@ -521,8 +522,10 @@ pub const RaftNode = struct {
     cached_snapshot: ?struct {
         index: u64,
         term: u64,
-        encoded: []u8,
+        snapshot_id: u64,
+        sender: raft_snapshot.SnapshotChunkSender,
     } = null,
+    next_snapshot_id: u64 = 1,
     peer_snap_progress: std.AutoHashMapUnmanaged(NodeId, struct {
         index: u64,
         term: u64,
@@ -530,12 +533,7 @@ pub const RaftNode = struct {
         chunk_len: usize,
         last_sent_ns: i64,
     }) = .empty,
-    inbound_snap: ?struct {
-        index: u64,
-        term: u64,
-        last_chunk_ns: i64,
-        buf: std.ArrayList(u8) = .empty,
-    } = null,
+    inbound_snap: ?raft_snapshot.SnapshotStagingReceiver = null,
 
     // Proposal outcomes & pending ReadIndex requests
     applied_results: std.AutoHashMapUnmanaged(u64, AppliedResultSlot) = .empty,
@@ -552,6 +550,8 @@ pub const RaftNode = struct {
     elections_started: u64 = 0,
     snapshots_sent: u64 = 0,
     snapshots_installed: u64 = 0,
+    snapshot_chunks_sent: u64 = 0,
+    snapshot_chunks_received: u64 = 0,
 
     pub fn init(
         allocator: Allocator,
@@ -612,9 +612,9 @@ pub const RaftNode = struct {
         self.match_index.deinit(self.allocator);
         self.peer_hb_ack_seq.deinit(self.allocator);
         self.peer_last_ack_ns.deinit(self.allocator);
-        if (self.cached_snapshot) |cs| self.allocator.free(cs.encoded);
+        if (self.cached_snapshot) |*cs| cs.sender.deinit(self.allocator);
         self.peer_snap_progress.deinit(self.allocator);
-        if (self.inbound_snap) |*isnap| isnap.buf.deinit(self.allocator);
+        self.abortInboundSnapshot();
         var rit = self.applied_results.valueIterator();
         while (rit.next()) |slot| slot.outcome.deinit(self.allocator);
         self.applied_results.deinit(self.allocator);
@@ -653,8 +653,7 @@ pub const RaftNode = struct {
             if (self.config.inbound_snapshot_timeout_ns > 0 and
                 now - isnap.last_chunk_ns > self.config.inbound_snapshot_timeout_ns)
             {
-                isnap.buf.deinit(self.allocator);
-                self.inbound_snap = null;
+                self.abortInboundSnapshot();
             }
         }
 
@@ -1066,6 +1065,13 @@ pub const RaftNode = struct {
         self.election_deadline_ns = now + timeout;
     }
 
+    fn abortInboundSnapshot(self: *RaftNode) void {
+        if (self.inbound_snap) |*isnap| {
+            isnap.deinit();
+            self.inbound_snap = null;
+        }
+    }
+
     fn stepDownToTerm(self: *RaftNode, new_term: u64) anyerror!void {
         try self.log.setHardState(new_term, null);
         self.role = .follower;
@@ -1073,6 +1079,7 @@ pub const RaftNode = struct {
         self.votes_received.clearRetainingCapacity();
         self.pending_reads.clearRetainingCapacity();
         self.peer_snap_progress.clearRetainingCapacity();
+        self.abortInboundSnapshot();
         self.leader_id = null;
         self.resetElectionTimer();
     }
@@ -1446,12 +1453,32 @@ pub const RaftNode = struct {
         self.last_leader_contact_ns = self.clock.nowNs();
         self.resetElectionTimer();
 
+        var ack_next_offset: u64 = req.offset + req.data.len;
+
         if (req.last_included_index > self.applied_index and req.last_included_index > self.log.snapshotIndex()) {
-            // Support both single-chunk (offset==0, done==true) and multi-chunk streaming snapshots (> 32 MiB)
-            var full_bytes: []const u8 = req.data;
-            var assembled_now = false;
-            if (req.offset == 0 and req.done) {
-                if (req.data.len > self.config.max_inbound_snapshot_bytes) {
+            const max_bytes: u64 = self.config.max_inbound_snapshot_bytes;
+            const now_ns = self.clock.nowNs();
+            var decoded_snap_opt: ?RaftSnapshot = null;
+            defer if (decoded_snap_opt) |s| s.deinit(self.allocator);
+
+            if (raft_snapshot.SnapshotChunk.isChunkEnvelope(req.data)) {
+                const chunk = raft_snapshot.SnapshotChunk.decode(req.data) catch {
+                    self.abortInboundSnapshot();
+                    try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                        .install_snapshot_resp = .{
+                            .term = self.log.currentTerm(),
+                            .last_included_index = req.last_included_index,
+                            .success = false,
+                            .next_offset = 0,
+                            .done = false,
+                        },
+                    });
+                    return;
+                };
+                self.snapshot_chunks_received += 1;
+
+                if (max_bytes > 0 and chunk.total_bytes > max_bytes) {
+                    self.abortInboundSnapshot();
                     try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
                         .install_snapshot_resp = .{
                             .term = self.log.currentTerm(),
@@ -1463,110 +1490,138 @@ pub const RaftNode = struct {
                     });
                     return;
                 }
-                if (self.inbound_snap) |*old| {
-                    old.buf.deinit(self.allocator);
-                    self.inbound_snap = null;
-                }
-                full_bytes = req.data;
-            } else {
-                const now_ns = self.clock.nowNs();
-                if (req.offset == 0) {
-                    // Only reset buffer if this is a new snapshot or we haven't buffered chunk 0 yet
+
+                if (chunk.chunk_index == 0 and chunk.total_chunks == 1 and chunk.done) {
+                    // Single-chunk fast path: zero temp-file overhead while still verifying per-chunk CRC32C.
+                    self.abortInboundSnapshot();
+                    decoded_snap_opt = RaftSnapshot.decode(self.allocator, chunk.data) catch {
+                        try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                            .install_snapshot_resp = .{
+                                .term = self.log.currentTerm(),
+                                .last_included_index = req.last_included_index,
+                                .success = false,
+                                .next_offset = 0,
+                                .done = false,
+                            },
+                        });
+                        return;
+                    };
+                    ack_next_offset = chunk.total_bytes;
+                } else {
+                    // Multi-chunk streamed path: stages chunks into a StorageIO temp file with no 64 MiB cap.
+                    if (chunk.chunk_index == 0) {
+                        const need_new = if (self.inbound_snap) |*cur|
+                            cur.index != req.last_included_index or
+                                cur.term != req.last_included_term or
+                                cur.snapshot_id != chunk.snapshot_id
+                        else
+                            true;
+                        if (need_new) {
+                            self.abortInboundSnapshot();
+                            self.inbound_snap = try raft_snapshot.SnapshotStagingReceiver.init(
+                                self.allocator,
+                                req.last_included_index,
+                                req.last_included_term,
+                                chunk.snapshot_id,
+                                chunk.total_bytes,
+                                chunk.total_chunks,
+                                max_bytes,
+                                now_ns,
+                                self.pe.lsm.io,
+                                self.pe.lsm.dir,
+                                self.config.group_id,
+                            );
+                        }
+                    }
+
                     if (self.inbound_snap == null or
                         self.inbound_snap.?.index != req.last_included_index or
-                        self.inbound_snap.?.term != req.last_included_term)
+                        self.inbound_snap.?.term != req.last_included_term or
+                        self.inbound_snap.?.snapshot_id != chunk.snapshot_id)
                     {
-                        if (self.inbound_snap) |*old| old.buf.deinit(self.allocator);
-                        self.inbound_snap = .{
-                            .index = req.last_included_index,
-                            .term = req.last_included_term,
-                            .last_chunk_ns = now_ns,
-                            .buf = .empty,
-                        };
+                        self.abortInboundSnapshot();
+                        try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                            .install_snapshot_resp = .{
+                                .term = self.log.currentTerm(),
+                                .last_included_index = req.last_included_index,
+                                .success = false,
+                                .next_offset = 0,
+                                .done = false,
+                            },
+                        });
+                        return;
                     }
-                }
-                if (self.inbound_snap == null or
-                    self.inbound_snap.?.index != req.last_included_index or
-                    self.inbound_snap.?.term != req.last_included_term)
-                {
-                    if (self.inbound_snap) |*old| {
-                        old.buf.deinit(self.allocator);
-                        self.inbound_snap = null;
-                    }
-                    try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
-                        .install_snapshot_resp = .{
-                            .term = self.log.currentTerm(),
-                            .last_included_index = req.last_included_index,
-                            .success = false,
-                            .next_offset = 0,
-                            .done = false,
-                        },
-                    });
-                    return;
-                }
-                const cur_len = self.inbound_snap.?.buf.items.len;
-                // Idempotent handling of duplicate/retransmitted chunks already buffered
-                if (req.offset < cur_len and req.offset + req.data.len <= cur_len and !req.done) {
-                    self.inbound_snap.?.last_chunk_ns = now_ns;
-                    try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
-                        .install_snapshot_resp = .{
-                            .term = self.log.currentTerm(),
-                            .last_included_index = req.last_included_index,
-                            .success = true,
-                            .next_offset = cur_len,
-                            .done = false,
-                        },
-                    });
-                    return;
-                }
-                if (cur_len != req.offset or
-                    req.data.len > self.config.max_inbound_snapshot_bytes or
-                    cur_len > self.config.max_inbound_snapshot_bytes - req.data.len)
-                {
-                    if (self.inbound_snap) |*old| {
-                        old.buf.deinit(self.allocator);
-                        self.inbound_snap = null;
-                    }
-                    try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
-                        .install_snapshot_resp = .{
-                            .term = self.log.currentTerm(),
-                            .last_included_index = req.last_included_index,
-                            .success = false,
-                            .next_offset = 0,
-                            .done = false,
-                        },
-                    });
-                    return;
-                }
-                self.inbound_snap.?.last_chunk_ns = now_ns;
-                try self.inbound_snap.?.buf.appendSlice(self.allocator, req.data);
-                if (!req.done) {
-                    try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
-                        .install_snapshot_resp = .{
-                            .term = self.log.currentTerm(),
-                            .last_included_index = req.last_included_index,
-                            .success = true,
-                            .next_offset = self.inbound_snap.?.buf.items.len,
-                            .done = false,
-                        },
-                    });
-                    return;
-                }
-                full_bytes = self.inbound_snap.?.buf.items;
-                assembled_now = true;
-            }
-            defer if (assembled_now) {
-                if (self.inbound_snap) |*old| {
-                    old.buf.deinit(self.allocator);
-                    self.inbound_snap = null;
-                }
-            };
 
-            const snap = try RaftSnapshot.decode(self.allocator, full_bytes);
-            defer snap.deinit(self.allocator);
+                    const status = self.inbound_snap.?.appendChunk(chunk, now_ns) catch {
+                        self.abortInboundSnapshot();
+                        try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                            .install_snapshot_resp = .{
+                                .term = self.log.currentTerm(),
+                                .last_included_index = req.last_included_index,
+                                .success = false,
+                                .next_offset = 0,
+                                .done = false,
+                            },
+                        });
+                        return;
+                    };
+
+                    switch (status) {
+                        .need_more, .duplicate => {
+                            try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                                .install_snapshot_resp = .{
+                                    .term = self.log.currentTerm(),
+                                    .last_included_index = req.last_included_index,
+                                    .success = true,
+                                    .next_offset = self.inbound_snap.?.next_offset,
+                                    .done = false,
+                                },
+                            });
+                            return;
+                        },
+                        .complete => {
+                            const snap_or_err = self.inbound_snap.?.finishDecodeAndCleanup(self.allocator);
+                            self.inbound_snap = null;
+                            decoded_snap_opt = snap_or_err catch {
+                                try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                                    .install_snapshot_resp = .{
+                                        .term = self.log.currentTerm(),
+                                        .last_included_index = req.last_included_index,
+                                        .success = false,
+                                        .next_offset = 0,
+                                        .done = false,
+                                    },
+                                });
+                                return;
+                            };
+                            ack_next_offset = chunk.total_bytes;
+                        },
+                    }
+                }
+            } else {
+                // Backwards-compatible legacy raw single-shot InstallSnapshotReq (no SnapshotChunk envelope).
+                if (req.offset != 0 or !req.done or (max_bytes > 0 and req.data.len > max_bytes)) {
+                    self.abortInboundSnapshot();
+                    try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                        .install_snapshot_resp = .{
+                            .term = self.log.currentTerm(),
+                            .last_included_index = req.last_included_index,
+                            .success = false,
+                            .next_offset = 0,
+                            .done = false,
+                        },
+                    });
+                    return;
+                }
+                self.abortInboundSnapshot();
+                decoded_snap_opt = try RaftSnapshot.decode(self.allocator, req.data);
+                ack_next_offset = req.data.len;
+            }
+
+            const snap = &decoded_snap_opt.?;
 
             // Atomic scoped installation: commits snapshot KVs + RaftLog compaction + HardState
-            // in ONE single LSM WriteBatch and never modifies keys owned by other Multi-Raft groups.
+            // and never modifies keys owned by other Multi-Raft groups.
             try raft_snapshot.installSnapshotScopedAtomic(
                 self.allocator,
                 self.pe,
@@ -1575,7 +1630,7 @@ pub const RaftNode = struct {
                 self.security_tracker,
                 self.boundaries_mut,
                 &self.log,
-                &snap,
+                snap,
                 self.config.sync_writes,
                 self.config.shard_group_index,
                 self.config.shard_group_count,
@@ -1598,7 +1653,7 @@ pub const RaftNode = struct {
                 .term = self.log.currentTerm(),
                 .last_included_index = req.last_included_index,
                 .success = true,
-                .next_offset = req.offset + req.data.len,
+                .next_offset = ack_next_offset,
                 .done = true,
             },
         });
@@ -1625,7 +1680,7 @@ pub const RaftNode = struct {
                         return; // Stale duplicate ACK for an already-acknowledged chunk
                     }
                     const total_len: u64 = if (self.cached_snapshot) |cs|
-                        (if (cs.index == prog.index and cs.term == prog.term) cs.encoded.len else 0)
+                        (if (cs.index == prog.index and cs.term == prog.term) cs.sender.total_bytes else 0)
                     else
                         0;
                     if (total_len > 0 and resp.next_offset < total_len) {
@@ -1762,8 +1817,9 @@ pub const RaftNode = struct {
         const snap_idx = self.applied_index;
         const snap_term = self.log.termAt(snap_idx) orelse self.log.snapshotTerm();
 
+        const chunk_max: usize = @max(@as(usize, 1024), self.config.snapshot_chunk_bytes);
         const need_rebuild = if (self.cached_snapshot) |cs|
-            cs.index != snap_idx or cs.term != snap_term
+            cs.index != snap_idx or cs.term != snap_term or cs.sender.chunk_size != chunk_max
         else
             true;
 
@@ -1779,17 +1835,32 @@ pub const RaftNode = struct {
             );
             defer snap.deinit(self.allocator);
             const encoded = try snap.encode(self.allocator);
-            if (self.cached_snapshot) |old| self.allocator.free(old.encoded);
+            errdefer self.allocator.free(encoded);
+
+            const snap_id = (@as(u64, self.node_id) << 40) ^ (snap_term << 20) ^ self.next_snapshot_id;
+            self.next_snapshot_id += 1;
+
+            const sender = try raft_snapshot.SnapshotChunkSender.initAutoStaged(
+                self.allocator,
+                self.pe.lsm.io,
+                self.pe.lsm.dir,
+                self.config.group_id,
+                snap_id,
+                encoded,
+                chunk_max,
+            );
+            if (self.cached_snapshot) |*old| old.sender.deinit(self.allocator);
             self.cached_snapshot = .{
                 .index = snap_idx,
                 .term = snap_term,
-                .encoded = encoded,
+                .snapshot_id = snap_id,
+                .sender = sender,
             };
             // Invalidate stale per-peer offsets when cached snapshot rolls forward
             self.peer_snap_progress.clearRetainingCapacity();
         }
 
-        const cs = self.cached_snapshot.?;
+        const cs = &self.cached_snapshot.?;
         const now = self.clock.nowNs();
         const resend_throttle_ns = self.config.heartbeat_interval_ns * 4;
         var offset: u64 = 0;
@@ -1803,30 +1874,31 @@ pub const RaftNode = struct {
             }
         }
 
-        const chunk_max: usize = @max(@as(usize, 1024), self.config.snapshot_chunk_bytes);
-        const start: usize = @intCast(@min(offset, cs.encoded.len));
-        const end: usize = @min(start + chunk_max, cs.encoded.len);
-        const chunk = cs.encoded[start..end];
-        const done = (end >= cs.encoded.len);
+        const owned_chunk = try cs.sender.readChunkAtOffset(self.allocator, offset);
+        defer owned_chunk.deinit(self.allocator);
+
+        const wire_chunk = try owned_chunk.chunk.encode(self.allocator);
+        defer self.allocator.free(wire_chunk);
 
         try self.peer_snap_progress.put(self.allocator, peer, .{
             .index = cs.index,
             .term = cs.term,
-            .offset = start,
-            .chunk_len = chunk.len,
+            .offset = owned_chunk.chunk.offset,
+            .chunk_len = owned_chunk.chunk.data.len,
             .last_sent_ns = now,
         });
 
         self.snapshots_sent += 1;
+        self.snapshot_chunks_sent += 1;
         try raft_transport.sendRpc(self.allocator, self.network, self.node_id, peer, .{
             .install_snapshot_req = .{
                 .term = self.log.currentTerm(),
                 .leader_id = self.node_id,
                 .last_included_index = cs.index,
                 .last_included_term = cs.term,
-                .offset = start,
-                .done = done,
-                .data = chunk,
+                .offset = owned_chunk.chunk.offset,
+                .done = owned_chunk.chunk.done,
+                .data = wire_chunk,
             },
         });
     }
@@ -3416,4 +3488,171 @@ test "RaftNode leader followerRead lease expiry, pollProposal 0x04 fallback afte
         } });
     }
     try testing.expect(nodes[li].raft.remote_read_responses.count() <= 3);
+}
+
+test "RaftNode streamed multi-chunk InstallSnapshot with 64 KiB chunks and term-change staging cleanup" {
+    const testing = std.testing;
+    const NodeIds = [_]NodeId{ 1, 2, 3 };
+
+    var rng = Rng.init(31415);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_net = io_mod.SimNetworkIO.init(testing.allocator, &clock, &rng, .{});
+    defer sim_net.deinit();
+
+    const StreamNode = struct {
+        sim_io: io_mod.SimStorageIO,
+        lsm: storage.LsmEngine,
+        b: model.BoundaryRegistry,
+        s: model.SchemaRegistry,
+        rls: RlsEngine,
+        tracker: SecurityVersionTracker,
+        ms: MembershipStore,
+        pe: PartitionEngine,
+        raft: RaftNode,
+        node_rng: Rng,
+
+        fn initNode(alloc: Allocator, nid: NodeId, clk: Clock, net: io_mod.NetworkIO) !*@This() {
+            const self = try alloc.create(@This());
+            errdefer alloc.destroy(self);
+            self.node_rng = Rng.init(4000 + nid);
+            self.sim_io = io_mod.SimStorageIO.init(alloc, &self.node_rng, .{});
+            errdefer self.sim_io.deinit();
+            self.lsm = try storage.LsmEngine.open(alloc, self.sim_io.storageIO(), clk, "stream_raft_db", .{});
+            errdefer self.lsm.close();
+            self.b = try model.BoundaryRegistry.initDefault(alloc, 8);
+            errdefer self.b.deinit();
+            self.s = model.SchemaRegistry.init(alloc);
+            errdefer self.s.deinit();
+            self.rls = RlsEngine.init(alloc);
+            errdefer self.rls.deinit();
+            self.tracker = SecurityVersionTracker.init(1);
+            self.ms = MembershipStore.init(alloc, &self.tracker);
+            errdefer self.ms.deinit();
+            self.pe = try PartitionEngine.init(alloc, &self.lsm, &self.b, &self.s, &self.rls, self.ms.lookup(), &self.tracker, .{}, clk);
+            errdefer self.pe.deinit();
+            self.raft = try RaftNode.init(
+                alloc,
+                nid,
+                &NodeIds,
+                .{
+                    .auto_compact_threshold = 0,
+                    .snapshot_chunk_bytes = 64 * 1024, // 64 KiB chunks to exercise multi-chunk streaming
+                    .max_inbound_snapshot_bytes = 0, // unlimited
+                },
+                clk,
+                &self.node_rng,
+                net,
+                &self.pe,
+                &self.rls,
+                &self.ms,
+                &self.tracker,
+                null,
+            );
+            return self;
+        }
+
+        fn deinitNode(self: *@This(), alloc: Allocator) void {
+            self.raft.deinit();
+            self.pe.deinit();
+            self.ms.deinit();
+            self.rls.deinit();
+            self.s.deinit();
+            self.b.deinit();
+            self.lsm.close();
+            self.sim_io.deinit();
+            alloc.destroy(self);
+        }
+    };
+
+    var nodes: [3]*StreamNode = undefined;
+    for (NodeIds, 0..) |nid, i| {
+        nodes[i] = try StreamNode.initNode(testing.allocator, nid, clock.clock(), sim_net.networkIO());
+    }
+    defer for (nodes) |n| n.deinitNode(testing.allocator);
+
+    // Elect leader
+    var leader_idx: ?usize = null;
+    for (0..200) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+        for (nodes, 0..) |n, i| {
+            if (n.raft.isLeader()) {
+                leader_idx = i;
+                break;
+            }
+        }
+        if (leader_idx != null) break;
+    }
+    try testing.expect(leader_idx != null);
+    const li = leader_idx.?;
+    const lag_idx = (li + 1) % 3;
+
+    // Isolate lagging follower so leader commits ~300 KiB of data (> 4 chunks at 64 KiB)
+    try sim_net.isolateNode(nodes[lag_idx].raft.node_id, &NodeIds, true);
+
+    var payload_buf: [4096]u8 = undefined;
+    @memset(&payload_buf, 'A');
+    for (0..36) |i| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/d{d:0>3}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "stream-m-{d}", .{i});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "body", .value = .{ .string = &payload_buf } },
+            .{ .key = "seq", .value = .{ .int64 = @intCast(i) } },
+        });
+        defer doc.deinit(testing.allocator);
+        _ = try nodes[li].raft.proposeMutation(.{
+            .client_id = "c1",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, null);
+        for (0..6) |_| {
+            clock.advanceMs(5);
+            for (nodes) |n| try n.raft.step();
+        }
+    }
+
+    // Compact leader log to force multi-chunk InstallSnapshot when lag_idx heals
+    try nodes[li].raft.compactLog(nodes[li].raft.applied_index);
+    sim_net.healAll();
+
+    for (0..200) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+        if (nodes[lag_idx].raft.snapshots_installed >= 1) break;
+    }
+
+    try testing.expectEqual(@as(u64, 1), nodes[lag_idx].raft.snapshots_installed);
+    try testing.expect(nodes[li].raft.snapshot_chunks_sent >= 4);
+    try testing.expect(nodes[lag_idx].raft.snapshot_chunks_received >= 4);
+    try testing.expect(nodes[lag_idx].raft.inbound_snap == null);
+
+    const v35 = try nodes[lag_idx].pe.get(try Path.parse("/orgs/acme/posts/d035/seq"), null, null);
+    defer v35.deinit(testing.allocator);
+    try testing.expectEqual(@as(i64, 35), v35.int64);
+
+    // Verify term change (`stepDownToTerm`) cleans up any in-flight staging temp file!
+    const fake_chunk_data = "partial-chunk-bytes-for-term-change-abort-test";
+    const chunk0 = raft_snapshot.SnapshotChunk.init(77777, 0, 2, 0, fake_chunk_data.len * 2, false, fake_chunk_data);
+    const wire0 = try chunk0.encode(testing.allocator);
+    defer testing.allocator.free(wire0);
+    try nodes[lag_idx].raft.handleRpc(nodes[li].raft.node_id, .{ .install_snapshot_req = .{
+        .term = nodes[li].raft.currentTerm(),
+        .leader_id = nodes[li].raft.node_id,
+        .last_included_index = nodes[li].raft.applied_index + 10,
+        .last_included_term = nodes[li].raft.currentTerm(),
+        .offset = 0,
+        .done = false,
+        .data = wire0,
+    } });
+    try testing.expect(nodes[lag_idx].raft.inbound_snap != null);
+    const stage_path = try testing.allocator.dupe(u8, nodes[lag_idx].raft.inbound_snap.?.staging_path.?);
+    defer testing.allocator.free(stage_path);
+
+    try nodes[lag_idx].raft.stepDownToTerm(nodes[li].raft.currentTerm() + 1);
+    try testing.expect(nodes[lag_idx].raft.inbound_snap == null);
+    try testing.expectError(error.FileNotFound, nodes[lag_idx].sim_io.storageIO().open(stage_path, .{ .read = true }));
 }

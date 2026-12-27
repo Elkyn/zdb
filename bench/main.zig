@@ -2,10 +2,12 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const stats_mod = @import("stats.zig");
 const workloads = @import("workloads.zig");
+const e2e_bench = @import("e2e_server_bench.zig");
 
 const BenchConfig = workloads.BenchConfig;
 const IoBackend = workloads.IoBackend;
 const BenchSummary = stats_mod.BenchSummary;
+const E2eConfig = e2e_bench.E2eConfig;
 
 pub fn main(init: std.process.Init) !void {
     var gpa = std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }){};
@@ -28,17 +30,31 @@ pub fn main(init: std.process.Init) !void {
     }
 
     {
-        const summary = try workloads.runAll(allocator, io, cfg.bench);
-        defer summary.deinit(allocator);
-
         var out_buf: std.ArrayList(u8) = .empty;
         defer out_buf.deinit(allocator);
 
-        try renderHumanReport(&out_buf, allocator, cfg.bench, summary);
-        if (cfg.bench.json) {
-            try out_buf.appendSlice(allocator, "\n=== JSON SUMMARY ===\n");
-            try renderJsonReport(&out_buf, allocator, cfg.bench, summary);
-            try out_buf.appendSlice(allocator, "\n=== END JSON SUMMARY ===\n");
+        if (cfg.run_embedded) {
+            const summary = try workloads.runAll(allocator, io, cfg.bench);
+            defer summary.deinit(allocator);
+
+            try renderHumanReport(&out_buf, allocator, cfg.bench, summary);
+            if (cfg.bench.json) {
+                try out_buf.appendSlice(allocator, "\n=== JSON SUMMARY ===\n");
+                try renderJsonReport(&out_buf, allocator, cfg.bench, summary);
+                try out_buf.appendSlice(allocator, "\n=== END JSON SUMMARY ===\n");
+            }
+        }
+
+        if (cfg.run_e2e) {
+            const e2e_summary = try e2e_bench.runE2eSuite(allocator, io, cfg.e2e);
+            defer e2e_summary.deinit(allocator);
+
+            try e2e_bench.renderHumanReport(&out_buf, allocator, e2e_summary);
+            if (cfg.bench.json) {
+                try out_buf.appendSlice(allocator, "\n=== E2E JSON SUMMARY ===\n");
+                try e2e_bench.renderJsonReport(&out_buf, allocator, e2e_summary);
+                try out_buf.appendSlice(allocator, "\n=== END E2E JSON SUMMARY ===\n");
+            }
         }
 
         var wbuf: [4096]u8 = undefined;
@@ -56,6 +72,9 @@ pub fn main(init: std.process.Init) !void {
 
 const ParsedCli = struct {
     bench: BenchConfig = .{},
+    e2e: E2eConfig = .{},
+    run_embedded: bool = true,
+    run_e2e: bool = false,
     show_help: bool = false,
 };
 
@@ -69,16 +88,36 @@ fn parseArgs(args: std.process.Args) !ParsedCli {
     var conns_set = false;
     var subs_set = false;
     var recs_set = false;
+    var e2e_only = false;
+    var run_all = false;
 
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             out.show_help = true;
             return out;
+        } else if (std.mem.eql(u8, arg, "--e2e")) {
+            e2e_only = true;
+        } else if (std.mem.eql(u8, arg, "--all")) {
+            run_all = true;
+        } else if (std.mem.startsWith(u8, arg, "--server-url=")) {
+            out.e2e.server_url = arg["--server-url=".len..];
+        } else if (std.mem.eql(u8, arg, "--server-url")) {
+            out.e2e.server_url = it.next() orelse return error.MissingServerUrl;
+        } else if (std.mem.startsWith(u8, arg, "--server-bin=")) {
+            out.e2e.server_bin = arg["--server-bin=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--e2e-clients=")) {
+            const c = try std.fmt.parseInt(usize, arg["--e2e-clients=".len..], 10);
+            out.e2e.read_clients = c;
+            out.e2e.write_clients = c;
+        } else if (std.mem.startsWith(u8, arg, "--e2e-subscribers=")) {
+            out.e2e.subscribers = try std.fmt.parseInt(usize, arg["--e2e-subscribers=".len..], 10);
         } else if (std.mem.eql(u8, arg, "--smoke")) {
             out.bench.smoke = true;
+            out.e2e.smoke = true;
             smoke_set = true;
         } else if (std.mem.eql(u8, arg, "--json")) {
             out.bench.json = true;
+            out.e2e.json = true;
         } else if (std.mem.startsWith(u8, arg, "--duration=")) {
             out.bench.duration_sec = try parseDurationSeconds(arg["--duration=".len..]);
             duration_set = true;
@@ -92,7 +131,9 @@ fn parseArgs(args: std.process.Args) !ParsedCli {
             out.bench.fanout_overridden = true;
             subs_set = true;
         } else if (std.mem.startsWith(u8, arg, "--records=")) {
-            out.bench.records = try std.fmt.parseInt(usize, arg["--records=".len..], 10);
+            const r = try std.fmt.parseInt(usize, arg["--records=".len..], 10);
+            out.bench.records = r;
+            out.e2e.seed_docs = r;
             recs_set = true;
         } else if (std.mem.startsWith(u8, arg, "--offline-mutations=")) {
             out.bench.offline_mutations = try std.fmt.parseInt(usize, arg["--offline-mutations=".len..], 10);
@@ -115,10 +156,20 @@ fn parseArgs(args: std.process.Args) !ParsedCli {
                 return error.InvalidIoBackend;
             }
         } else if (std.mem.startsWith(u8, arg, "--seed=")) {
-            out.bench.seed = try std.fmt.parseInt(u64, arg["--seed=".len..], 10);
+            const s = try std.fmt.parseInt(u64, arg["--seed=".len..], 10);
+            out.bench.seed = s;
+            out.e2e.seed = s;
         } else {
             return error.UnknownFlag;
         }
+    }
+
+    if (run_all) {
+        out.run_embedded = true;
+        out.run_e2e = true;
+    } else if (e2e_only) {
+        out.run_embedded = false;
+        out.run_e2e = true;
     }
 
     if (smoke_set) {
@@ -153,6 +204,12 @@ fn printUsage() void {
     std.debug.print(
         \\Usage: zdb-bench [options]
         \\  --smoke                    Fast deterministic CI mode running all 12 workloads
+        \\  --e2e                      Run real live-server TCP+WebSocket E2E benchmark suite
+        \\  --all                      Run both embedded 12-workload suite and live-server E2E suite
+        \\  --server-url=<ws://...>    Connect E2E suite to an existing live zdb-server (else auto-spawns)
+        \\  --server-bin=<path>        Server binary path for E2E auto-spawn (default: ./zig-out/bin/zdb-server)
+        \\  --e2e-clients=<N>          Concurrent WS client count for E2E point-get & write benchmarks
+        \\  --e2e-subscribers=<N>      Active WS subscriber count for E2E realtime fan-out benchmark
         \\  --json                     Emit structured JSON summary block alongside human table
         \\  --duration=<N|Ns|Nm|Nh>    Continuous load duration for workload 12 (default: 5s, smoke: 1s)
         \\  --connections=<N>          Idle connection count for workload 6 (default: 100000, smoke: 1000)

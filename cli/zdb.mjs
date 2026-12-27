@@ -483,14 +483,23 @@ async function cmdCompact() {
 }
 
 function cmdRestore() {
-  const valueFlags = new Set(["data-dir", "archive-endpoint", "archive-bucket", "signing-key", "server-bin"]);
+  const valueFlags = new Set([
+    "data-dir",
+    "archive-endpoint",
+    "archive-bucket",
+    "signing-key",
+    "target-time",
+    "target-seq",
+    "server-bin",
+  ]);
   const positionals = collectPositionals(args, 1, valueFlags);
   const backupTarget = positionals[0];
-  if (!backupTarget || hasFlag("help") || hasFlag("h")) {
+  const wantsHelp = hasFlag("help") || hasFlag("h");
+  if (!backupTarget || wantsHelp) {
     console.log(
-      "Usage: zdb restore <backup-id-or-path> [--data-dir ./zdb_data] [--archive-endpoint <url|dir>] [--archive-bucket zdb-backups] [--signing-key <key>] [--server-bin <path>]",
+      "Usage: zdb restore <backup-id-or-path> [--data-dir ./zdb_data] [--archive-endpoint <url|dir>] [--archive-bucket zdb-backups] [--signing-key <key>] [--target-time <iso8601|unix-sec|unix-ns>] [--target-seq <u64>] [--replay-wal] [--server-bin <path>]",
     );
-    if (!backupTarget) process.exit(1);
+    if (!backupTarget && !wantsHelp) process.exit(1);
     return;
   }
 
@@ -504,6 +513,16 @@ function cmdRestore() {
   if (archiveBucket) childArgs.push("--archive-bucket", archiveBucket);
   const signingKey = getFlag("signing-key", "");
   if (signingKey) childArgs.push("--signing-key", signingKey);
+  const targetTime = getFlag("target-time", "");
+  if (targetTime) childArgs.push("--target-time", targetTime);
+  const targetSeq = getFlag("target-seq", "");
+  if (targetSeq) childArgs.push("--target-seq", targetSeq);
+  const replayWalEq = args.slice(1).find((a) => a.startsWith("--replay-wal="));
+  if (replayWalEq) {
+    childArgs.push(replayWalEq);
+  } else if (hasFlag("replay-wal")) {
+    childArgs.push("--replay-wal");
+  }
 
   const res = spawnSync(bin, childArgs, { stdio: "inherit" });
   if (res.error) {
@@ -556,6 +575,12 @@ Usage:
   zdb query <col>       [--order field:desc] [--limit 50] [--token-file <path> | --token-stdin]
   zdb compact           [--url ...] [--token-file <path> | --token-stdin]
   zdb restore <backup>  [--data-dir ./zdb_data] [--archive-endpoint <url|dir>] [--archive-bucket <name>]
+                        [--target-time <iso8601|unix-sec|unix-ns>] [--target-seq <u64>] [--replay-wal]
+
+Point-In-Time Recovery (PITR) Restore Options:
+  --target-time <ts>    UTC ISO-8601 (YYYY-MM-DDTHH:MM:SS[.fff]Z), Unix sec, or Unix ns (>1e15); implies --replay-wal
+  --target-seq <u64>    Replay archived WAL up to sequence number (inclusive); implies --replay-wal
+  --replay-wal          Replay all archived WAL segments after restoring the base backup snapshot
 
 Authentication:
   ZDB_TOKEN=<jwt>       Bearer token via environment variable (recommended)
@@ -566,7 +591,9 @@ Examples:
   zdb dev
   zdb index create /orgs/\$orgId/posts/\$postId status score:desc --kind composite --name posts_status_score
   zdb index list
-  zdb restore auto-1-1735300000-1 --data-dir ./zdb_data --archive-endpoint http://127.0.0.1:9000`);
+  zdb restore auto-1-1735300000-1 --data-dir ./zdb_data --archive-endpoint http://127.0.0.1:9000
+  zdb restore auto-1-1735300000-1 --data-dir ./zdb_data --target-time 2026-12-27T18:00:00Z
+  zdb restore auto-1-1735300000-1 --data-dir ./zdb_data --target-seq 4200 --replay-wal`);
 }
 
 async function main() {

@@ -97,10 +97,43 @@ pub const ViewKey = struct {
     security_context_key: []const u8,
 };
 
+const OwnedFulltextSpec = struct {
+    field: ?[]u8,
+    text: []u8,
+    match_mode: query.FulltextMatchMode,
+
+    fn fromQuery(allocator: Allocator, ftq: query.FulltextQuery) Allocator.Error!OwnedFulltextSpec {
+        const fld = if (ftq.field) |f| try allocator.dupe(u8, f) else null;
+        errdefer if (fld) |f| allocator.free(f);
+        const txt = try allocator.dupe(u8, ftq.text);
+        return .{
+            .field = fld,
+            .text = txt,
+            .match_mode = ftq.match_mode,
+        };
+    }
+
+    fn deinit(self: OwnedFulltextSpec, allocator: Allocator) void {
+        if (self.field) |f| allocator.free(f);
+        allocator.free(self.text);
+    }
+
+    fn asQuery(self: OwnedFulltextSpec) query.FulltextQuery {
+        return .{
+            .field = self.field,
+            .text = self.text,
+            .match_mode = self.match_mode,
+        };
+    }
+};
+
 const OwnedQuerySpec = struct {
     collection_path: Path,
     filters: []QueryFilter,
     filter_tree: ?FilterNode,
+    or_groups_owned: [][]QueryFilter = &.{},
+    or_groups_view: [][]const QueryFilter = &.{},
+    fulltext: ?OwnedFulltextSpec = null,
     order_by: []QueryOrderBy,
     limit: ?u32,
     shallow: bool,
@@ -134,6 +167,50 @@ const OwnedQuerySpec = struct {
         const ft = if (ast.filter_tree) |tree| try cloneFilterNode(allocator, tree) else null;
         errdefer if (ft) |tree| deinitFilterNode(allocator, tree);
 
+        var og_owned: [][]QueryFilter = &.{};
+        var og_view: [][]const QueryFilter = &.{};
+        var og_init: usize = 0;
+        errdefer {
+            for (og_owned[0..og_init]) |grp| {
+                for (grp) |f| {
+                    allocator.free(f.field);
+                    f.value.deinit(allocator);
+                }
+                allocator.free(grp);
+            }
+            if (og_owned.len > 0) allocator.free(og_owned);
+            if (og_view.len > 0) allocator.free(og_view);
+        }
+        if (ast.or_groups.len > 0) {
+            og_owned = try allocator.alloc([]QueryFilter, ast.or_groups.len);
+            og_view = try allocator.alloc([]const QueryFilter, ast.or_groups.len);
+            for (ast.or_groups, 0..) |grp, gi| {
+                const cloned_grp = try allocator.alloc(QueryFilter, grp.len);
+                var fi_init: usize = 0;
+                errdefer {
+                    for (cloned_grp[0..fi_init]) |f| {
+                        allocator.free(f.field);
+                        f.value.deinit(allocator);
+                    }
+                    allocator.free(cloned_grp);
+                }
+                for (grp, 0..) |f, fi| {
+                    cloned_grp[fi] = .{
+                        .field = try allocator.dupe(u8, f.field),
+                        .op = f.op,
+                        .value = try f.value.clone(allocator),
+                    };
+                    fi_init += 1;
+                }
+                og_owned[gi] = cloned_grp;
+                og_view[gi] = cloned_grp;
+                og_init += 1;
+            }
+        }
+
+        const ft_spec = if (ast.fulltext) |ftq| try OwnedFulltextSpec.fromQuery(allocator, ftq) else null;
+        errdefer if (ft_spec) |fts| fts.deinit(allocator);
+
         const ob = try allocator.alloc(QueryOrderBy, ast.order_by.len);
         var ob_init: usize = 0;
         errdefer {
@@ -157,6 +234,9 @@ const OwnedQuerySpec = struct {
             .collection_path = cp,
             .filters = flt,
             .filter_tree = ft,
+            .or_groups_owned = og_owned,
+            .or_groups_view = og_view,
+            .fulltext = ft_spec,
             .order_by = ob,
             .limit = ast.limit,
             .shallow = ast.shallow,
@@ -175,6 +255,16 @@ const OwnedQuerySpec = struct {
         }
         allocator.free(self.filters);
         if (self.filter_tree) |tree| deinitFilterNode(allocator, tree);
+        for (self.or_groups_owned) |grp| {
+            for (grp) |f| {
+                allocator.free(f.field);
+                f.value.deinit(allocator);
+            }
+            allocator.free(grp);
+        }
+        if (self.or_groups_owned.len > 0) allocator.free(self.or_groups_owned);
+        if (self.or_groups_view.len > 0) allocator.free(self.or_groups_view);
+        if (self.fulltext) |fts| fts.deinit(allocator);
         for (self.order_by) |o| allocator.free(o.field);
         allocator.free(self.order_by);
         freeStringSlice(allocator, self.projection);
@@ -186,6 +276,8 @@ const OwnedQuerySpec = struct {
             .collection_path = self.collection_path,
             .filters = self.filters,
             .filter_tree = self.filter_tree,
+            .or_groups = self.or_groups_view,
+            .fulltext = if (self.fulltext) |fts| fts.asQuery() else null,
             .order_by = self.order_by,
             .limit = limit_override orelse self.limit,
             .page_cursor = page_cursor,
@@ -299,6 +391,7 @@ pub const ViewMaintainer = struct {
     sub_to_view: std.AutoHashMapUnmanaged(u64, u64) = .empty,
 
     class_c_subs: std.AutoHashMapUnmanaged(u64, *ClassCSub) = .empty,
+    pending_class_c_subs: std.AutoHashMapUnmanaged(u64, void) = .empty,
 
     pub fn init(allocator: Allocator, partition_engine: *PartitionEngine) ViewMaintainer {
         return .{
@@ -327,6 +420,7 @@ pub const ViewMaintainer = struct {
             self.allocator.destroy(cp.*);
         }
         self.class_c_subs.deinit(self.allocator);
+        self.pending_class_c_subs.deinit(self.allocator);
     }
 
     pub fn sharedViewCount(self: *const ViewMaintainer) usize {
@@ -482,6 +576,9 @@ pub const ViewMaintainer = struct {
                             .collection_path = Path.root,
                             .filters = &.{},
                             .filter_tree = null,
+                            .or_groups_owned = &.{},
+                            .or_groups_view = &.{},
+                            .fulltext = null,
                             .order_by = &.{},
                             .limit = null,
                             .shallow = false,
@@ -566,7 +663,7 @@ pub const ViewMaintainer = struct {
         }
 
         const old_idx = findRecordIndex(view.items.items, ev.record_path);
-        const matches_now = self.recordMatchesView(view, ev);
+        const matches_now = try self.recordMatchesView(view, ev);
 
         if (old_idx == null and !matches_now) {
             return null;
@@ -806,6 +903,7 @@ pub const ViewMaintainer = struct {
     }
 
     pub fn unregisterClassC(self: *ViewMaintainer, sub_id: u64) bool {
+        _ = self.pending_class_c_subs.remove(sub_id);
         const kv = self.class_c_subs.fetchRemove(sub_id) orelse return false;
         kv.value.deinit(self.allocator);
         self.allocator.destroy(kv.value);
@@ -841,6 +939,7 @@ pub const ViewMaintainer = struct {
             st.has_emitted = true;
             st.last_emitted_ns = now_ns;
             st.pending_revision = null;
+            _ = self.pending_class_c_subs.remove(sub_id);
             if (st.pending_trigger_path) |p| p.deinit(self.allocator);
             st.pending_trigger_path = null;
             if (st.pending_trigger_doc) |d| d.deinit(self.allocator);
@@ -866,21 +965,35 @@ pub const ViewMaintainer = struct {
             st.pending_trigger_path = if (trigger_path) |p| try p.clone(self.allocator) else null;
             if (st.pending_trigger_doc) |d| d.deinit(self.allocator);
             st.pending_trigger_doc = if (trigger_doc) |d| try d.clone(self.allocator) else null;
+            try self.pending_class_c_subs.put(self.allocator, sub_id, {});
         }
         return null;
     }
 
     pub fn flushClassCSignals(self: *ViewMaintainer, allocator: Allocator, now_ns: i64) Allocator.Error![]InvalidateSignal {
+        if (self.pending_class_c_subs.count() == 0) {
+            return allocator.alloc(InvalidateSignal, 0);
+        }
+
         var out: std.ArrayList(InvalidateSignal) = .empty;
         errdefer {
             for (out.items) |s| s.deinit(allocator);
             out.deinit(allocator);
         }
+        var flushed_ids: std.ArrayList(u64) = .empty;
+        defer flushed_ids.deinit(self.allocator);
 
-        var it = self.class_c_subs.valueIterator();
-        while (it.next()) |sp| {
-            const st = sp.*;
-            const rev = st.pending_revision orelse continue;
+        var pit = self.pending_class_c_subs.keyIterator();
+        while (pit.next()) |sid_ptr| {
+            const sid = sid_ptr.*;
+            const st = self.class_c_subs.get(sid) orelse {
+                try flushed_ids.append(self.allocator, sid);
+                continue;
+            };
+            const rev = st.pending_revision orelse {
+                try flushed_ids.append(self.allocator, sid);
+                continue;
+            };
             if (!st.has_emitted or st.throttle_window_ns == 0 or
                 (now_ns - st.last_emitted_ns) >= @as(i64, @intCast(st.throttle_window_ns)))
             {
@@ -907,7 +1020,11 @@ pub const ViewMaintainer = struct {
                     .trigger_path = tp,
                     .trigger_doc = td,
                 });
+                try flushed_ids.append(self.allocator, sid);
             }
+        }
+        for (flushed_ids.items) |sid| {
+            _ = self.pending_class_c_subs.remove(sid);
         }
         return out.toOwnedSlice(allocator);
     }
@@ -957,7 +1074,7 @@ pub const ViewMaintainer = struct {
                 // When `needs_in_memory_sort` is true (e.g. multi-range, array_contains, or
                 // unordered range scan sorted by path ASC), `Executor`'s PageCursor uses index
                 // fields rather than `plan.order_by`; execute a bounded top-K re-scan instead.
-                if (plan.needs_in_memory_sort) {
+                if (plan.needs_in_memory_sort or plan.plan_kind == .fulltext_index_scan or view.spec.or_groups_owned.len > 0) {
                     const topk_ast = view.spec.asFullQueryAst(@intCast(view.limit_k), null);
                     const topk_out = try Executor.execute(
                         self.allocator,
@@ -1130,7 +1247,7 @@ pub const ViewMaintainer = struct {
         return deltas.toOwnedSlice(allocator);
     }
 
-    fn recordMatchesView(self: *const ViewMaintainer, view: *const SharedView, ev: ChangeEvent) bool {
+    fn recordMatchesView(self: *const ViewMaintainer, view: *const SharedView, ev: ChangeEvent) Allocator.Error!bool {
         if (ev.op == .delete or ev.after_or_delta != .object) return false;
         const path = ev.record_path;
         const col = view.spec.collection_path;
@@ -1146,6 +1263,19 @@ pub const ViewMaintainer = struct {
         if (view.spec.filter_tree) |tree| {
             if (!matchesFilterNode(ev.after_or_delta, path, tree)) return false;
         }
+        if (view.spec.or_groups_owned.len > 0) {
+            var matched_or = false;
+            for (view.spec.or_groups_owned) |grp| {
+                if (query.matchesAllFilters(ev.after_or_delta, path, grp)) {
+                    matched_or = true;
+                    break;
+                }
+            }
+            if (!matched_or) return false;
+        }
+        if (view.spec.fulltext) |ft| {
+            if (!try matchesFulltextDoc(self.allocator, ev.after_or_delta, ft)) return false;
+        }
         if (view.auth) |ctx| {
             if (!self.partition_engine.rls.canList(path, ctx, ev.after_or_delta, self.partition_engine.membership)) {
                 return false;
@@ -1154,6 +1284,73 @@ pub const ViewMaintainer = struct {
         return true;
     }
 };
+
+fn matchesFulltextDoc(
+    allocator: Allocator,
+    doc: Value,
+    ft: OwnedFulltextSpec,
+) Allocator.Error!bool {
+    const q_tokens = try partition.fulltext.tokenizeAlloc(allocator, ft.text);
+    defer partition.fulltext.freeTokenSlice(allocator, q_tokens);
+    if (q_tokens.len == 0) return false;
+
+    const target_val: Value = if (ft.field) |fld| blk: {
+        if (fld.len == 0) break :blk doc;
+        break :blk partition.index_manager.getFieldByName(doc, fld);
+    } else doc;
+    if (target_val == .absent) return false;
+
+    var doc_set: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var kit = doc_set.keyIterator();
+        while (kit.next()) |k| allocator.free(k.*);
+        doc_set.deinit(allocator);
+    }
+    try collectValueTokensIntoSet(allocator, target_val, &doc_set);
+    if (doc_set.count() == 0) return false;
+
+    return switch (ft.match_mode) {
+        .all_terms => blk: {
+            for (q_tokens) |qt| {
+                if (!doc_set.contains(qt)) break :blk false;
+            }
+            break :blk true;
+        },
+        .any_term => blk: {
+            for (q_tokens) |qt| {
+                if (doc_set.contains(qt)) break :blk true;
+            }
+            break :blk false;
+        },
+    };
+}
+
+fn collectValueTokensIntoSet(
+    allocator: Allocator,
+    val: Value,
+    set: *std.StringHashMapUnmanaged(void),
+) Allocator.Error!void {
+    switch (val) {
+        .string => |s| {
+            const toks = try partition.fulltext.tokenizeAlloc(allocator, s);
+            defer partition.fulltext.freeTokenSlice(allocator, toks);
+            for (toks) |t| {
+                if (!set.contains(t)) {
+                    const dup = try allocator.dupe(u8, t);
+                    errdefer allocator.free(dup);
+                    try set.put(allocator, dup, {});
+                }
+            }
+        },
+        .array => |items| {
+            for (items) |item| try collectValueTokensIntoSet(allocator, item, set);
+        },
+        .object => |fields| {
+            for (fields) |f| try collectValueTokensIntoSet(allocator, f.value, set);
+        },
+        else => {},
+    }
+}
 
 pub fn buildSecurityContextKey(allocator: Allocator, auth_opt: ?AuthContext) Allocator.Error![]u8 {
     const auth = auth_opt orelse return allocator.dupe(u8, "anon");
@@ -1171,7 +1368,7 @@ fn buildCompositeViewKey(allocator: Allocator, query_hash: u64, sec_ctx_key: []c
 }
 
 fn hashValue(h: *std.hash.Wyhash, val: Value) Allocator.Error!void {
-    h.update(&.{@intFromEnum(std.meta.activeTag(val))});
+    h.update(&.{@backingInt(std.meta.activeTag(val))});
     switch (val) {
         .absent, .null => {},
         .boolean => |b| h.update(&.{@intFromBool(b)}),

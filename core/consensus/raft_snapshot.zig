@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const model = @import("../model/mod.zig");
 const codec = @import("../codec/mod.zig");
+const io_mod = @import("../io/mod.zig");
 const storage = @import("../storage/mod.zig");
 const partition = @import("../partition/mod.zig");
 const security = @import("../security/mod.zig");
@@ -27,12 +28,498 @@ const SortDirection = model.SortDirection;
 
 pub const snapshot_magic: u32 = 0x5A524653; // "ZRFS"
 pub const snapshot_version: u8 = 3;
+pub const snapshot_chunk_magic: u32 = 0x5A534348; // "ZSCH"
+pub const snapshot_chunk_header_bytes: usize = 4 + 8 + 4 + 4 + 8 + 8 + 4 + 1;
+pub const default_snapshot_chunk_bytes: usize = 4 * 1024 * 1024;
 
 pub const SnapshotError = error{
     CorruptSnapshot,
+    CorruptSnapshotChunk,
+    SnapshotChunkMismatch,
+    SnapshotTooLarge,
     UnexpectedEof,
     OutOfMemory,
 };
+
+/// Self-describing wire envelope for chunked / streamed Raft snapshot transfer.
+/// Carries per-chunk CRC32C integrity and offset metadata so arbitrarily large (>64 MiB)
+/// snapshots stream across `raft_net.zig` in bounded chunks (default 4 MiB).
+pub const SnapshotChunk = struct {
+    snapshot_id: u64,
+    chunk_index: u32,
+    total_chunks: u32,
+    offset: u64,
+    total_bytes: u64,
+    chunk_crc32c: u32,
+    done: bool,
+    data: []const u8,
+
+    pub fn init(
+        snapshot_id: u64,
+        chunk_index: u32,
+        total_chunks: u32,
+        offset: u64,
+        total_bytes: u64,
+        done: bool,
+        data: []const u8,
+    ) SnapshotChunk {
+        return .{
+            .snapshot_id = snapshot_id,
+            .chunk_index = chunk_index,
+            .total_chunks = total_chunks,
+            .offset = offset,
+            .total_bytes = total_bytes,
+            .chunk_crc32c = Crc32c.hash(data),
+            .done = done,
+            .data = data,
+        };
+    }
+
+    pub fn verifyChecksum(self: SnapshotChunk) bool {
+        return Crc32c.hash(self.data) == self.chunk_crc32c;
+    }
+
+    pub fn isChunkEnvelope(bytes: []const u8) bool {
+        if (bytes.len < snapshot_chunk_header_bytes) return false;
+        return std.mem.readInt(u32, bytes[0..4], .little) == snapshot_chunk_magic;
+    }
+
+    pub fn encode(self: SnapshotChunk, allocator: Allocator) Allocator.Error![]u8 {
+        const out = try allocator.alloc(u8, snapshot_chunk_header_bytes + self.data.len);
+        std.mem.writeInt(u32, out[0..4], snapshot_chunk_magic, .little);
+        std.mem.writeInt(u64, out[4..12], self.snapshot_id, .little);
+        std.mem.writeInt(u32, out[12..16], self.chunk_index, .little);
+        std.mem.writeInt(u32, out[16..20], self.total_chunks, .little);
+        std.mem.writeInt(u64, out[20..28], self.offset, .little);
+        std.mem.writeInt(u64, out[28..36], self.total_bytes, .little);
+        std.mem.writeInt(u32, out[36..40], self.chunk_crc32c, .little);
+        out[40] = @intFromBool(self.done);
+        if (self.data.len > 0) {
+            @memcpy(out[snapshot_chunk_header_bytes..], self.data);
+        }
+        return out;
+    }
+
+    /// Zero-copy decode of a `SnapshotChunk` envelope. Verifies magic, header invariants,
+    /// and per-chunk CRC32C (`error.CorruptSnapshotChunk` on corruption).
+    pub fn decode(bytes: []const u8) SnapshotError!SnapshotChunk {
+        if (bytes.len < snapshot_chunk_header_bytes) return error.UnexpectedEof;
+        const magic = std.mem.readInt(u32, bytes[0..4], .little);
+        if (magic != snapshot_chunk_magic) return error.CorruptSnapshotChunk;
+        const snapshot_id = std.mem.readInt(u64, bytes[4..12], .little);
+        const chunk_index = std.mem.readInt(u32, bytes[12..16], .little);
+        const total_chunks = std.mem.readInt(u32, bytes[16..20], .little);
+        const offset = std.mem.readInt(u64, bytes[20..28], .little);
+        const total_bytes = std.mem.readInt(u64, bytes[28..36], .little);
+        const chunk_crc32c = std.mem.readInt(u32, bytes[36..40], .little);
+        const done_byte = bytes[40];
+        if (done_byte > 1) return error.CorruptSnapshotChunk;
+        if (total_chunks == 0 or chunk_index >= total_chunks) return error.CorruptSnapshotChunk;
+        const data = bytes[snapshot_chunk_header_bytes..];
+        if (offset > total_bytes or data.len > total_bytes - offset) return error.CorruptSnapshotChunk;
+        if (Crc32c.hash(data) != chunk_crc32c) return error.CorruptSnapshotChunk;
+
+        return .{
+            .snapshot_id = snapshot_id,
+            .chunk_index = chunk_index,
+            .total_chunks = total_chunks,
+            .offset = offset,
+            .total_bytes = total_bytes,
+            .chunk_crc32c = chunk_crc32c,
+            .done = done_byte == 1,
+            .data = data,
+        };
+    }
+};
+
+pub const InstallSnapshotChunk = SnapshotChunk;
+
+pub const OwnedSnapshotChunk = struct {
+    chunk: SnapshotChunk,
+    owned_buf: ?[]u8 = null,
+
+    pub fn deinit(self: OwnedSnapshotChunk, allocator: Allocator) void {
+        if (self.owned_buf) |b| allocator.free(b);
+    }
+};
+
+/// Streams a snapshot in bounded `SnapshotChunk` frames (default 4 MiB, configurable for tests)
+/// from either an in-memory byte slice or a `StorageIO` backing file without a 64 MiB frame cap.
+pub const SnapshotChunkSender = struct {
+    snapshot_id: u64,
+    total_bytes: u64,
+    chunk_size: usize,
+    total_chunks: u32,
+    backing: union(enum) {
+        slice: []const u8,
+        owned_slice: []u8,
+        storage_file: struct {
+            io: io_mod.StorageIO,
+            handle: io_mod.FileHandle,
+            path: []u8,
+            delete_on_deinit: bool,
+        },
+    },
+
+    pub fn computeTotalChunks(total_bytes: u64, chunk_size: usize) u32 {
+        const eff = @max(@as(usize, 1), chunk_size);
+        if (total_bytes == 0) return 1;
+        const n = (total_bytes + eff - 1) / eff;
+        return @intCast(n);
+    }
+
+    pub fn initFromSlice(snapshot_id: u64, data: []const u8, chunk_size: usize) SnapshotChunkSender {
+        const eff = @max(@as(usize, 1024), chunk_size);
+        return .{
+            .snapshot_id = snapshot_id,
+            .total_bytes = data.len,
+            .chunk_size = eff,
+            .total_chunks = computeTotalChunks(data.len, eff),
+            .backing = .{ .slice = data },
+        };
+    }
+
+    pub fn initFromOwnedSlice(snapshot_id: u64, data: []u8, chunk_size: usize) SnapshotChunkSender {
+        const eff = @max(@as(usize, 1024), chunk_size);
+        return .{
+            .snapshot_id = snapshot_id,
+            .total_bytes = data.len,
+            .chunk_size = eff,
+            .total_chunks = computeTotalChunks(data.len, eff),
+            .backing = .{ .owned_slice = data },
+        };
+    }
+
+    /// Stages `data` into a `StorageIO` file when `data.len > chunk_size` (freeing the large RAM buffer)
+    /// or keeps small single-chunk snapshots in memory. Takes ownership of `data`.
+    pub fn initAutoStaged(
+        allocator: Allocator,
+        sio: io_mod.StorageIO,
+        staging_dir: []const u8,
+        group_tag: []const u8,
+        snapshot_id: u64,
+        data: []u8,
+        chunk_size: usize,
+    ) anyerror!SnapshotChunkSender {
+        const eff = @max(@as(usize, 1024), chunk_size);
+        if (data.len <= eff) {
+            return initFromOwnedSlice(snapshot_id, data, eff);
+        }
+        const path = try makeStagingFilePath(allocator, staging_dir, "send", group_tag, snapshot_id);
+        errdefer allocator.free(path);
+
+        const h = try sio.open(path, .{ .read = true, .write = true, .create = true, .truncate = true });
+        errdefer {
+            sio.close(h);
+            sio.remove(path) catch {};
+        }
+        try sio.pwriteAll(h, data, 0);
+        const total: u64 = data.len;
+        allocator.free(data);
+
+        return .{
+            .snapshot_id = snapshot_id,
+            .total_bytes = total,
+            .chunk_size = eff,
+            .total_chunks = computeTotalChunks(total, eff),
+            .backing = .{ .storage_file = .{
+                .io = sio,
+                .handle = h,
+                .path = path,
+                .delete_on_deinit = true,
+            } },
+        };
+    }
+
+    pub fn initFromStorageFile(
+        allocator: Allocator,
+        sio: io_mod.StorageIO,
+        file_path: []const u8,
+        snapshot_id: u64,
+        chunk_size: usize,
+        delete_on_deinit: bool,
+    ) anyerror!SnapshotChunkSender {
+        const eff = @max(@as(usize, 1024), chunk_size);
+        const path_dup = try allocator.dupe(u8, file_path);
+        errdefer allocator.free(path_dup);
+        const h = try sio.open(path_dup, .{ .read = true });
+        errdefer sio.close(h);
+        const total = try sio.fileSize(h);
+        return .{
+            .snapshot_id = snapshot_id,
+            .total_bytes = total,
+            .chunk_size = eff,
+            .total_chunks = computeTotalChunks(total, eff),
+            .backing = .{ .storage_file = .{
+                .io = sio,
+                .handle = h,
+                .path = path_dup,
+                .delete_on_deinit = delete_on_deinit,
+            } },
+        };
+    }
+
+    pub fn deinit(self: *SnapshotChunkSender, allocator: Allocator) void {
+        switch (self.backing) {
+            .slice => {},
+            .owned_slice => |buf| allocator.free(buf),
+            .storage_file => |sf| {
+                sf.io.close(sf.handle);
+                if (sf.delete_on_deinit) {
+                    sf.io.remove(sf.path) catch {};
+                }
+                allocator.free(sf.path);
+            },
+        }
+    }
+
+    pub fn readChunkAtOffset(self: *const SnapshotChunkSender, allocator: Allocator, offset: u64) anyerror!OwnedSnapshotChunk {
+        const clamped_off: u64 = @min(offset, self.total_bytes);
+        const remaining: u64 = self.total_bytes - clamped_off;
+        const len: usize = @intCast(@min(@as(u64, self.chunk_size), remaining));
+        const chunk_index: u32 = @intCast(clamped_off / self.chunk_size);
+        const done = (clamped_off + len >= self.total_bytes);
+
+        switch (self.backing) {
+            .slice => |s| {
+                const start: usize = @intCast(clamped_off);
+                return .{
+                    .chunk = SnapshotChunk.init(
+                        self.snapshot_id,
+                        chunk_index,
+                        self.total_chunks,
+                        clamped_off,
+                        self.total_bytes,
+                        done,
+                        s[start .. start + len],
+                    ),
+                };
+            },
+            .owned_slice => |s| {
+                const start: usize = @intCast(clamped_off);
+                return .{
+                    .chunk = SnapshotChunk.init(
+                        self.snapshot_id,
+                        chunk_index,
+                        self.total_chunks,
+                        clamped_off,
+                        self.total_bytes,
+                        done,
+                        s[start .. start + len],
+                    ),
+                };
+            },
+            .storage_file => |sf| {
+                const buf = try allocator.alloc(u8, len);
+                errdefer allocator.free(buf);
+                if (len > 0) {
+                    const n = try sf.io.preadAll(sf.handle, buf, clamped_off);
+                    if (n != len) return error.UnexpectedEof;
+                }
+                return .{
+                    .chunk = SnapshotChunk.init(
+                        self.snapshot_id,
+                        chunk_index,
+                        self.total_chunks,
+                        clamped_off,
+                        self.total_bytes,
+                        done,
+                        buf,
+                    ),
+                    .owned_buf = buf,
+                };
+            },
+        }
+    }
+
+    pub fn readChunkAtIndex(self: *const SnapshotChunkSender, allocator: Allocator, chunk_index: u32) anyerror!OwnedSnapshotChunk {
+        const offset: u64 = @as(u64, chunk_index) * @as(u64, self.chunk_size);
+        return self.readChunkAtOffset(allocator, offset);
+    }
+};
+
+pub const AppendChunkStatus = enum {
+    need_more,
+    duplicate,
+    complete,
+};
+
+/// Receiver-side staging reassembler for streamed `SnapshotChunk` transfers.
+/// Validates per-chunk CRC32C and writes chunks directly into a `StorageIO` temp file
+/// (or in-memory buffer when `storage_io == null`) with NO 64 MiB hard cap.
+/// Cleans up temp staging state deterministically on `abort()`, error, timeout, or `deinit()`.
+pub const SnapshotStagingReceiver = struct {
+    allocator: Allocator,
+    index: u64,
+    term: u64,
+    snapshot_id: u64,
+    total_bytes: u64,
+    total_chunks: u32,
+    next_offset: u64 = 0,
+    next_chunk_index: u32 = 0,
+    max_bytes: u64 = 0, // 0 = unlimited
+    last_chunk_ns: i64 = 0,
+    staging_io: ?io_mod.StorageIO = null,
+    staging_path: ?[]u8 = null,
+    staging_handle: ?io_mod.FileHandle = null,
+    mem_buf: std.ArrayList(u8) = .empty,
+
+    pub fn init(
+        allocator: Allocator,
+        index: u64,
+        term: u64,
+        snapshot_id: u64,
+        total_bytes: u64,
+        total_chunks: u32,
+        max_bytes: u64,
+        now_ns: i64,
+        staging_io: ?io_mod.StorageIO,
+        staging_dir: ?[]const u8,
+        group_tag: []const u8,
+    ) anyerror!SnapshotStagingReceiver {
+        if (max_bytes > 0 and total_bytes > max_bytes) return error.SnapshotTooLarge;
+        if (total_chunks == 0) return error.CorruptSnapshotChunk;
+
+        var self = SnapshotStagingReceiver{
+            .allocator = allocator,
+            .index = index,
+            .term = term,
+            .snapshot_id = snapshot_id,
+            .total_bytes = total_bytes,
+            .total_chunks = total_chunks,
+            .max_bytes = max_bytes,
+            .last_chunk_ns = now_ns,
+            .staging_io = staging_io,
+        };
+
+        if (staging_io) |sio| {
+            const dir = staging_dir orelse ".";
+            const path = try makeStagingFilePath(allocator, dir, "recv", group_tag, snapshot_id);
+            errdefer allocator.free(path);
+            const h = try sio.open(path, .{ .read = true, .write = true, .create = true, .truncate = true });
+            self.staging_path = path;
+            self.staging_handle = h;
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *SnapshotStagingReceiver) void {
+        self.abort();
+    }
+
+    /// Aborts in-flight snapshot staging and immediately closes & deletes any temp staging file.
+    pub fn abort(self: *SnapshotStagingReceiver) void {
+        if (self.staging_io) |sio| {
+            if (self.staging_handle) |h| {
+                sio.close(h);
+                self.staging_handle = null;
+            }
+            if (self.staging_path) |p| {
+                sio.remove(p) catch {};
+                self.allocator.free(p);
+                self.staging_path = null;
+            }
+        }
+        self.mem_buf.deinit(self.allocator);
+        self.mem_buf = .empty;
+    }
+
+    pub fn appendChunk(self: *SnapshotStagingReceiver, chunk: SnapshotChunk, now_ns: i64) anyerror!AppendChunkStatus {
+        if (!chunk.verifyChecksum()) return error.CorruptSnapshotChunk;
+        if (chunk.snapshot_id != self.snapshot_id or
+            chunk.total_bytes != self.total_bytes or
+            chunk.total_chunks != self.total_chunks)
+        {
+            return error.SnapshotChunkMismatch;
+        }
+        if (self.max_bytes > 0 and (chunk.data.len > self.max_bytes or self.next_offset > self.max_bytes - chunk.data.len)) {
+            return error.SnapshotTooLarge;
+        }
+
+        // Idempotent handling of duplicate/retransmitted chunk already staged
+        if (chunk.offset < self.next_offset and chunk.offset + chunk.data.len <= self.next_offset and !chunk.done) {
+            self.last_chunk_ns = now_ns;
+            return .duplicate;
+        }
+
+        if (chunk.offset != self.next_offset or chunk.chunk_index != self.next_chunk_index) {
+            return error.SnapshotChunkMismatch;
+        }
+        if (chunk.data.len > self.total_bytes - self.next_offset) {
+            return error.SnapshotChunkMismatch;
+        }
+
+        if (self.staging_io) |sio| {
+            const h = self.staging_handle orelse return error.InvalidHandle;
+            if (chunk.data.len > 0) {
+                try sio.pwriteAll(h, chunk.data, chunk.offset);
+            }
+        } else {
+            try self.mem_buf.appendSlice(self.allocator, chunk.data);
+        }
+
+        self.next_offset += chunk.data.len;
+        self.next_chunk_index += 1;
+        self.last_chunk_ns = now_ns;
+
+        if (chunk.done) {
+            if (self.next_offset != self.total_bytes or self.next_chunk_index != self.total_chunks) {
+                return error.SnapshotChunkMismatch;
+            }
+            return .complete;
+        }
+        return .need_more;
+    }
+
+    /// Reads the fully staged snapshot, verifies full snapshot CRC32C integrity via `RaftSnapshot.decode`,
+    /// and cleans up the staging file/buffer before returning the decoded snapshot.
+    pub fn finishDecodeAndCleanup(self: *SnapshotStagingReceiver, allocator: Allocator) anyerror!RaftSnapshot {
+        defer self.abort();
+        if (self.next_offset != self.total_bytes) return error.SnapshotChunkMismatch;
+
+        if (self.staging_io) |sio| {
+            const h = self.staging_handle orelse return error.InvalidHandle;
+            const total: usize = @intCast(self.total_bytes);
+            const buf = try allocator.alloc(u8, total);
+            defer allocator.free(buf);
+            if (total > 0) {
+                var off: u64 = 0;
+                const read_step: usize = 4 * 1024 * 1024;
+                while (off < self.total_bytes) {
+                    const want: usize = @intCast(@min(@as(u64, read_step), self.total_bytes - off));
+                    const start: usize = @intCast(off);
+                    const n = try sio.preadAll(h, buf[start .. start + want], off);
+                    if (n != want) return error.UnexpectedEof;
+                    off += n;
+                }
+            }
+            return RaftSnapshot.decode(allocator, buf);
+        } else {
+            return RaftSnapshot.decode(allocator, self.mem_buf.items);
+        }
+    }
+};
+
+fn makeStagingFilePath(
+    allocator: Allocator,
+    dir: []const u8,
+    role: []const u8,
+    group_tag: []const u8,
+    snapshot_id: u64,
+) Allocator.Error![]u8 {
+    var clean_tag = try allocator.alloc(u8, group_tag.len);
+    defer allocator.free(clean_tag);
+    for (group_tag, 0..) |c, i| {
+        clean_tag[i] = switch (c) {
+            'a'...'z', 'A'...'Z', '0'...'9', '_', '-' => c,
+            else => '_',
+        };
+    }
+    if (dir.len == 0 or std.mem.eql(u8, dir, ".")) {
+        return std.fmt.allocPrint(allocator, "snap_{s}_{s}_{d}.tmp", .{ role, clean_tag, snapshot_id });
+    }
+    return std.fmt.allocPrint(allocator, "{s}/snap_{s}_{s}_{d}.tmp", .{ dir, role, clean_tag, snapshot_id });
+}
 
 pub const SnapshotKv = struct {
     key: []u8,
@@ -1035,34 +1522,57 @@ pub fn installSnapshotScopedAtomic(
     var wb = WriteBatch.init(allocator);
     defer wb.deinit();
 
+    // Bound individual intermediate WriteBatches well below WAL `max_frame_bytes` so
+    // large streamed snapshots (>32 MiB / >64 MiB) never trip `error.FrameTooLarge`.
+    // Small snapshots (<= max_batch_bytes) commit in ONE single atomic WriteBatch alongside
+    // `stageCompactUpTo` + `HardState`.
+    const max_wal_frame: usize = @intCast(pe.lsm.wal.config.max_frame_bytes);
+    const max_batch_bytes: usize = @max(@as(usize, 64 * 1024), max_wal_frame / 4);
+    var batch_bytes: usize = 0;
+
     // 1. Delete ONLY existing database keys in [0x01, 0x06) that belong to THIS Raft group
     //    and are absent from the snapshot (preserving internal Raft keys AND all other groups' keys!).
     const start_key = [_]u8{@backingInt(storage_codec.KeyFamily.record)};
     const end_key = [_]u8{0x06};
-    var it = try pe.lsm.iterator(&start_key, &end_key, null);
-    defer it.deinit();
+    {
+        var it = try pe.lsm.iterator(&start_key, &end_key, null);
+        defer it.deinit();
 
-    while (try it.next()) |existing| {
-        if (try isRaftInternalKey(allocator, existing.key)) continue;
-        if (!try keyBelongsToGroup(allocator, existing.key, group_index, eff_count)) continue;
-        if (!incoming_keys.contains(existing.key)) {
-            try wb.delete(existing.key);
+        while (try it.next()) |existing| {
+            if (try isRaftInternalKey(allocator, existing.key)) continue;
+            if (!try keyBelongsToGroup(allocator, existing.key, group_index, eff_count)) continue;
+            if (!incoming_keys.contains(existing.key)) {
+                try wb.delete(existing.key);
+                batch_bytes += 9 + existing.key.len;
+                if (batch_bytes >= max_batch_bytes) {
+                    _ = try pe.lsm.applyWriteBatch(&wb, sync_wal);
+                    wb.clear();
+                    batch_bytes = 0;
+                }
+            }
         }
     }
 
     // 2. Write all snapshot KV pairs owned by THIS group
     for (snap.kvs) |kv| {
         if (!try keyBelongsToGroup(allocator, kv.key, group_index, eff_count)) continue;
+        const entry_sz = 9 + kv.key.len + kv.value.len;
+        if (batch_bytes > 0 and batch_bytes + entry_sz >= max_batch_bytes) {
+            _ = try pe.lsm.applyWriteBatch(&wb, sync_wal);
+            wb.clear();
+            batch_bytes = 0;
+        }
         try wb.put(kv.key, kv.value);
+        batch_bytes += entry_sz;
     }
 
-    // 3. Stage RaftLog compaction + HardState + applied_index into the EXACT SAME WriteBatch
+    // 3. Stage RaftLog compaction + HardState + applied_index into the final atomic WriteBatch
     const staged_compact: raft_log.RaftLog.StagedCompaction = if (raft_log_opt) |rl|
         try rl.stageCompactUpTo(&wb, snap.snapshot_index, snap.snapshot_term)
     else
         .{ .active = false };
 
-    // Single atomic WAL frame commits BOTH snapshot data and Raft HardState/applied_index!
+    // Final atomic WAL frame commits remaining snapshot data + Raft HardState/applied_index!
     _ = try pe.lsm.applyWriteBatch(&wb, sync_wal);
 
     if (raft_log_opt) |rl| {
@@ -1146,7 +1656,6 @@ pub fn installSnapshotScopedAtomic(
 
 test "RaftSnapshot captures and installs 0x01..0x05 preserving ChangeJournal, Receipts, gc_floor, security_version" {
     const testing = std.testing;
-    const io_mod = @import("../io/mod.zig");
 
     var rng = io_mod.Rng.init(42);
     var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
@@ -1267,4 +1776,174 @@ test "RaftSnapshot captures and installs 0x01..0x05 preserving ChangeJournal, Re
     try log2.reload();
     try testing.expectEqual(@as(u64, 5), log2.currentTerm());
     try testing.expectEqual(@as(?u32, 2), log2.votedFor());
+}
+
+test "Streamed RaftSnapshot multi-chunk transfer (>chunk_size), per-chunk CRC32C rejection, and staging file cleanup" {
+    const testing = std.testing;
+
+    var rng = io_mod.Rng.init(2026);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+
+    // 1. Build a multi-chunk snapshot (~220 KiB) using 64 KiB chunks (4 chunks)
+    var sim1 = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim1.deinit();
+    var lsm1 = try LsmEngine.open(testing.allocator, sim1.storageIO(), clock.clock(), "stream_src", .{});
+    defer lsm1.close();
+    var b1 = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b1.deinit();
+    var s1 = model.SchemaRegistry.init(testing.allocator);
+    defer s1.deinit();
+    var t1 = SecurityVersionTracker.init(1);
+    var ms1 = MembershipStore.init(testing.allocator, &t1);
+    defer ms1.deinit();
+    var rls1 = security.RlsEngine.init(testing.allocator);
+    defer rls1.deinit();
+    var pe1 = try PartitionEngine.init(testing.allocator, &lsm1, &b1, &s1, &rls1, ms1.lookup(), &t1, .{}, clock.clock());
+    defer pe1.deinit();
+
+    // Seed ~200 KiB of records across 50 documents
+    var big_val_buf: [4096]u8 = undefined;
+    @memset(&big_val_buf, 'Z');
+    for (0..50) |i| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/blobs/b{d:0>3}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "blob-{d}", .{i});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "data", .value = .{ .string = &big_val_buf } },
+            .{ .key = "idx", .value = .{ .int64 = @intCast(i) } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try pe1.mutate(.{
+            .client_id = "c1",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try model.Path.parse(pstr),
+            .payload = doc,
+        }, null)).deinit(testing.allocator);
+    }
+
+    const snap = try captureSnapshot(testing.allocator, &pe1, &ms1, 50, 3);
+    defer snap.deinit(testing.allocator);
+    const encoded = try snap.encode(testing.allocator);
+    try testing.expect(encoded.len > 64 * 1024 * 3); // strictly > 3 chunks of 64 KiB
+
+    // Sender stages to disk via StorageIO when > chunk_size
+    const chunk_size: usize = 64 * 1024;
+    var sender = try SnapshotChunkSender.initAutoStaged(
+        testing.allocator,
+        sim1.storageIO(),
+        "stream_src",
+        "__raft__",
+        9001,
+        encoded,
+        chunk_size,
+    );
+    defer sender.deinit(testing.allocator);
+    try testing.expect(sender.total_chunks >= 4);
+    try testing.expect(sender.backing == .storage_file);
+
+    // 2. Receiver streams chunks to disk via StorageIO staging temp file (max_bytes = 0 => unlimited!)
+    var sim2 = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim2.deinit();
+    var lsm2 = try LsmEngine.open(testing.allocator, sim2.storageIO(), clock.clock(), "stream_dst", .{});
+    defer lsm2.close();
+    var b2 = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b2.deinit();
+    var s2 = model.SchemaRegistry.init(testing.allocator);
+    defer s2.deinit();
+    var t2 = SecurityVersionTracker.init(1);
+    var ms2 = MembershipStore.init(testing.allocator, &t2);
+    defer ms2.deinit();
+    var rls2 = security.RlsEngine.init(testing.allocator);
+    defer rls2.deinit();
+    var pe2 = try PartitionEngine.init(testing.allocator, &lsm2, &b2, &s2, &rls2, ms2.lookup(), &t2, .{}, clock.clock());
+    defer pe2.deinit();
+
+    var recv = try SnapshotStagingReceiver.init(
+        testing.allocator,
+        50,
+        3,
+        sender.snapshot_id,
+        sender.total_bytes,
+        sender.total_chunks,
+        0, // unlimited (no 64 MiB cap)
+        clock.clock().nowNs(),
+        sim2.storageIO(),
+        "stream_dst",
+        "__raft__",
+    );
+    defer recv.deinit();
+    const staging_path_copy = try testing.allocator.dupe(u8, recv.staging_path.?);
+    defer testing.allocator.free(staging_path_copy);
+
+    var off: u64 = 0;
+    var chunks_transferred: u32 = 0;
+    while (off < sender.total_bytes) {
+        const owned = try sender.readChunkAtOffset(testing.allocator, off);
+        defer owned.deinit(testing.allocator);
+
+        // Wire roundtrip of SnapshotChunk envelope
+        const wire_bytes = try owned.chunk.encode(testing.allocator);
+        defer testing.allocator.free(wire_bytes);
+        try testing.expect(SnapshotChunk.isChunkEnvelope(wire_bytes));
+
+        // Corrupt 1 bit on a copy and verify immediate CRC32C rejection!
+        if (chunks_transferred == 1) {
+            const bad_wire = try testing.allocator.dupe(u8, wire_bytes);
+            defer testing.allocator.free(bad_wire);
+            bad_wire[bad_wire.len - 1] ^= 0x40;
+            try testing.expectError(error.CorruptSnapshotChunk, SnapshotChunk.decode(bad_wire));
+
+            // Also test corrupted chunk struct passed directly to appendChunk
+            var bad_chunk = owned.chunk;
+            bad_chunk.chunk_crc32c ^= 0x01;
+            try testing.expectError(error.CorruptSnapshotChunk, recv.appendChunk(bad_chunk, clock.clock().nowNs()));
+        }
+
+        const decoded_chunk = try SnapshotChunk.decode(wire_bytes);
+        const st = try recv.appendChunk(decoded_chunk, clock.clock().nowNs());
+        chunks_transferred += 1;
+
+        // Retransmit chunk 0 as an idempotent duplicate and verify it is accepted without corrupting state
+        if (chunks_transferred == 1) {
+            const dup_st = try recv.appendChunk(decoded_chunk, clock.clock().nowNs());
+            try testing.expectEqual(AppendChunkStatus.duplicate, dup_st);
+        }
+
+        off = recv.next_offset;
+        if (st == .complete) break;
+    }
+    try testing.expectEqual(sender.total_chunks, chunks_transferred);
+
+    const decoded_snap = try recv.finishDecodeAndCleanup(testing.allocator);
+    defer decoded_snap.deinit(testing.allocator);
+
+    // Staging file MUST be cleaned up after finishDecodeAndCleanup!
+    try testing.expectError(error.FileNotFound, sim2.storageIO().open(staging_path_copy, .{ .read = true }));
+
+    // Install atomically and verify data fidelity
+    try installSnapshotWithRls(testing.allocator, &pe2, &rls2, &ms2, &t2, &decoded_snap, true);
+    const v49 = try pe2.get(try model.Path.parse("/orgs/acme/blobs/b049/idx"), null, null);
+    defer v49.deinit(testing.allocator);
+    try testing.expectEqual(@as(i64, 49), v49.int64);
+
+    // 3. Verify abort() cleans up staging temp file on term change / cancel
+    var aborted_recv = try SnapshotStagingReceiver.init(
+        testing.allocator,
+        51,
+        4,
+        9002,
+        128 * 1024,
+        2,
+        0,
+        clock.clock().nowNs(),
+        sim2.storageIO(),
+        "stream_dst",
+        "__raft__",
+    );
+    const abort_path = try testing.allocator.dupe(u8, aborted_recv.staging_path.?);
+    defer testing.allocator.free(abort_path);
+    aborted_recv.abort();
+    try testing.expectError(error.FileNotFound, sim2.storageIO().open(abort_path, .{ .read = true }));
 }

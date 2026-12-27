@@ -1,5 +1,6 @@
 pub const compress = @import("compress.zig");
 pub const bloom = @import("bloom.zig");
+pub const block_cache = @import("block_cache.zig");
 pub const wal = @import("wal.zig");
 pub const memtable = @import("memtable.zig");
 pub const sstable = @import("sstable.zig");
@@ -14,6 +15,8 @@ pub const LsmConfig = lsm.LsmConfig;
 pub const LsmStats = lsm.LsmStats;
 pub const LsmError = lsm.LsmError;
 pub const Checkpoint = lsm.Checkpoint;
+pub const BlockCache = block_cache.BlockCache;
+pub const BlockCacheStats = block_cache.BlockCacheStats;
 pub const WriteBatch = wal.WriteBatch;
 pub const BatchEntry = wal.BatchEntry;
 pub const RangeDelete = wal.RangeDelete;
@@ -32,6 +35,7 @@ pub const Manifest = manifest.Manifest;
 test {
     _ = compress;
     _ = bloom;
+    _ = block_cache;
     _ = wal;
     _ = memtable;
     _ = sstable;

@@ -34,8 +34,30 @@ pub const GcSweepStats = struct {
     journal_deleted: usize = 0,
     receipts_deleted: usize = 0,
     tombstones_deleted: usize = 0,
+    dropped_index_keys_deleted: usize = 0,
+    dropped_indexes_removed: usize = 0,
     snapshots_expired: usize = 0,
     keys_inspected: usize = 0,
+    has_more: bool = false,
+};
+
+pub const DroppedIndexSweepStats = struct {
+    keys_deleted: usize = 0,
+    indexes_removed: usize = 0,
+    has_more: bool = false,
+};
+
+/// Production GC cycle summary ready for `ServerRuntime` background GC logging & metrics.
+pub const GcCycleStats = struct {
+    partition_id: []const u8 = "",
+    previous_gc_floor: u64 = 0,
+    new_gc_floor: u64 = 0,
+    journal_deleted: usize = 0,
+    receipts_deleted: usize = 0,
+    tombstones_deleted: usize = 0,
+    dropped_index_keys_deleted: usize = 0,
+    dropped_indexes_removed: usize = 0,
+    snapshots_expired: usize = 0,
     has_more: bool = false,
 };
 
@@ -78,6 +100,8 @@ pub const GcManager = struct {
     config: GcConfig,
     leases: std.ArrayList(SnapshotLease) = .empty,
     cursors: std.StringHashMapUnmanaged(PartitionSweepCursor) = .empty,
+    dropping_index_id: ?u32 = null,
+    dropping_resume_key: ?[]u8 = null,
 
     pub fn init(allocator: Allocator, pe: *PartitionEngine, config: GcConfig) GcManager {
         return .{
@@ -100,6 +124,11 @@ pub const GcManager = struct {
             e.value_ptr.deinit(self.allocator);
         }
         self.cursors.deinit(self.allocator);
+
+        if (self.dropping_resume_key) |k| {
+            self.allocator.free(k);
+            self.dropping_resume_key = null;
+        }
     }
 
     pub fn openLeasedSnapshot(
@@ -324,6 +353,161 @@ pub const GcManager = struct {
         return agg;
     }
 
+    /// Purges stale `0x02` secondary index entries for indexes in `.dropping` state in bounded batches.
+    /// Once all `0x02` entries for a `.dropping` index are deleted across all partitions, atomically
+    /// deletes its persisted `IndexDef` catalog entry from `0x05` and removes it from `IndexManager`.
+    pub fn collectDroppedIndexes(
+        self: *GcManager,
+        max_keys_override: ?usize,
+    ) anyerror!DroppedIndexSweepStats {
+        var stats = DroppedIndexSweepStats{};
+        const budget = @max(@as(usize, 1), max_keys_override orelse self.config.max_keys_per_sweep);
+        var remaining: usize = budget;
+
+        while (remaining > 0) {
+            const target_id = self.selectDroppingIndexId() orelse break;
+
+            const start_default = [_]u8{@backingInt(storage_codec.KeyFamily.index)};
+            const end_key = [_]u8{@backingInt(storage_codec.KeyFamily.index) + 1};
+            const seek_start: []const u8 = self.dropping_resume_key orelse &start_default;
+
+            var wb = WriteBatch.init(self.allocator);
+            defer wb.deinit();
+
+            var next_resume: ?[]u8 = null;
+            defer if (next_resume) |k| self.allocator.free(k);
+            var hit_budget = false;
+            var deleted_here: usize = 0;
+
+            {
+                var it = try self.pe.lsm.iterator(seek_start, &end_key, null);
+                defer it.deinit();
+
+                while (try it.next()) |kv| {
+                    const key_idx_id = extractIndexIdFromKey(kv.key) orelse continue;
+                    if (key_idx_id != target_id) continue;
+
+                    if (deleted_here >= remaining) {
+                        next_resume = try self.allocator.dupe(u8, kv.key);
+                        hit_budget = true;
+                        break;
+                    }
+                    try wb.delete(kv.key);
+                    deleted_here += 1;
+                }
+            }
+
+            if (hit_budget) {
+                if (wb.entries.items.len > 0) {
+                    _ = try self.pe.lsm.applyWriteBatch(&wb, self.pe.sync_wal);
+                }
+                if (self.dropping_resume_key) |old| self.allocator.free(old);
+                self.dropping_resume_key = next_resume;
+                next_resume = null;
+                stats.keys_deleted += deleted_here;
+                stats.has_more = true;
+                break;
+            }
+
+            // Reached EOF of 0x02 for `target_id`: delete persisted catalog definition and remove from IndexManager!
+            try self.pe.index_mgr.stageDeleteIndexDef(&wb, target_id);
+            if (wb.entries.items.len > 0) {
+                _ = try self.pe.lsm.applyWriteBatch(&wb, self.pe.sync_wal);
+            }
+            _ = self.pe.index_mgr.removeIndex(target_id);
+
+            self.dropping_index_id = null;
+            if (self.dropping_resume_key) |old| {
+                self.allocator.free(old);
+                self.dropping_resume_key = null;
+            }
+
+            stats.keys_deleted += deleted_here;
+            stats.indexes_removed += 1;
+            remaining -|= deleted_here;
+
+            if (self.findAnyDroppingIndexId() != null and remaining == 0) {
+                stats.has_more = true;
+                break;
+            }
+        }
+
+        if (!stats.has_more and self.findAnyDroppingIndexId() != null) {
+            stats.has_more = true;
+        }
+        return stats;
+    }
+
+    /// Executes one bounded production GC cycle for `partition_id`:
+    /// 1) Sweeps expired MVCC snapshots, `ChangeJournal` (`0x03`), `MutationReceipts` (`0x04`),
+    ///    and tombstones (`0x01`), advancing `gc_floor_revision`.
+    /// 2) Purges stale `0x02` entries for indexes in `.dropping` state and cleans up completed drops.
+    pub fn runCycle(
+        self: *GcManager,
+        partition_id: []const u8,
+        explicit_target_floor: ?u64,
+    ) anyerror!GcCycleStats {
+        const s = try self.sweepStep(partition_id, explicit_target_floor);
+        const d = try self.collectDroppedIndexes(null);
+        return .{
+            .partition_id = partition_id,
+            .previous_gc_floor = s.previous_gc_floor,
+            .new_gc_floor = s.new_gc_floor,
+            .journal_deleted = s.journal_deleted,
+            .receipts_deleted = s.receipts_deleted,
+            .tombstones_deleted = s.tombstones_deleted,
+            .dropped_index_keys_deleted = d.keys_deleted,
+            .dropped_indexes_removed = d.indexes_removed,
+            .snapshots_expired = s.snapshots_expired,
+            .has_more = s.has_more or d.has_more,
+        };
+    }
+
+    /// Runs one bounded GC cycle across a list of partitions + dropped-index cleanup, returning aggregated stats.
+    pub fn runCycleAllPartitions(
+        self: *GcManager,
+        partition_ids: []const []const u8,
+    ) anyerror!GcCycleStats {
+        var agg = GcCycleStats{};
+        for (partition_ids) |pid| {
+            const s = try self.sweepStep(pid, null);
+            agg.journal_deleted += s.journal_deleted;
+            agg.receipts_deleted += s.receipts_deleted;
+            agg.tombstones_deleted += s.tombstones_deleted;
+            agg.snapshots_expired += s.snapshots_expired;
+            agg.new_gc_floor = @max(agg.new_gc_floor, s.new_gc_floor);
+            if (s.has_more) agg.has_more = true;
+        }
+        const d = try self.collectDroppedIndexes(null);
+        agg.dropped_index_keys_deleted += d.keys_deleted;
+        agg.dropped_indexes_removed += d.indexes_removed;
+        if (d.has_more) agg.has_more = true;
+        return agg;
+    }
+
+    fn findAnyDroppingIndexId(self: *const GcManager) ?u32 {
+        for (self.pe.index_mgr.indexes.items) |idx| {
+            if (idx.state == .dropping) return idx.id;
+        }
+        return null;
+    }
+
+    fn selectDroppingIndexId(self: *GcManager) ?u32 {
+        if (self.dropping_index_id) |cur_id| {
+            if (self.pe.index_mgr.getIndex(cur_id)) |def| {
+                if (def.state == .dropping) return cur_id;
+            }
+            self.dropping_index_id = null;
+            if (self.dropping_resume_key) |old| {
+                self.allocator.free(old);
+                self.dropping_resume_key = null;
+            }
+        }
+        const next_id = self.findAnyDroppingIndexId() orelse return null;
+        self.dropping_index_id = next_id;
+        return next_id;
+    }
+
     const PhaseSweepResult = struct {
         deleted: usize = 0,
         inspected: usize = 0,
@@ -500,7 +684,7 @@ pub const GcManager = struct {
 fn encodeFamilyPartitionStartKey(allocator: Allocator, family: storage_codec.KeyFamily, partition_id: []const u8) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.append(allocator, @intFromEnum(family));
+    try buf.append(allocator, @backingInt(family));
     try storage_codec.encodeBytes(&buf, allocator, partition_id);
     return buf.toOwnedSlice(allocator);
 }
@@ -508,7 +692,7 @@ fn encodeFamilyPartitionStartKey(allocator: Allocator, family: storage_codec.Key
 fn encodeFamilyPartitionEndKey(allocator: Allocator, family: storage_codec.KeyFamily, partition_id: []const u8) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.append(allocator, @intFromEnum(family));
+    try buf.append(allocator, @backingInt(family));
     try storage_codec.encodeBytesNoTerm(&buf, allocator, partition_id);
     try buf.appendSlice(allocator, &.{ 0x00, 0x01 });
     return buf.toOwnedSlice(allocator);
@@ -519,6 +703,31 @@ fn appendZeroByte(allocator: Allocator, key: []const u8) Allocator.Error![]u8 {
     @memcpy(out[0..key.len], key);
     out[key.len] = 0x00;
     return out;
+}
+
+/// Zero-allocation extraction of `index_id` (u32 BE) from an encoded `0x02` secondary index key:
+/// `0x02 | enc_bytes(partition_id) | enc_u32_be(index_id) | ...`
+fn extractIndexIdFromKey(key: []const u8) ?u32 {
+    if (key.len < 7 or key[0] != @backingInt(storage_codec.KeyFamily.index)) return null;
+    var pos: usize = 1;
+    while (pos < key.len) {
+        if (key[pos] == 0x00) {
+            if (pos + 1 >= key.len) return null;
+            const next = key[pos + 1];
+            pos += 2;
+            if (next == 0x00) {
+                if (pos + 4 > key.len) return null;
+                return std.mem.readInt(u32, key[pos..][0..4], .big);
+            } else if (next == 0xFF) {
+                continue;
+            } else {
+                return null;
+            }
+        } else {
+            pos += 1;
+        }
+    }
+    return null;
 }
 
 test "GcManager sweeps journal, receipts, tombstones, expired snapshots, and prevents silent resurrection" {
@@ -684,4 +893,120 @@ test "GcManager sweeps journal, receipts, tombstones, expired snapshots, and pre
     defer recreate_res.deinit(testing.allocator);
     try testing.expect(recreate_res == .ok);
     try testing.expectEqual(@as(u64, 2), recreate_res.ok.generation);
+}
+
+test "GcManager runCycle purges dropped-index 0x02 keys in bounded batches, deletes persisted IndexDef, and reports GcCycleStats" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    var rng = io_mod.Rng.init(405);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "gc_drop_idx_test", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    const drop_def = model.IndexDef{
+        .id = 10,
+        .name = "posts_likes_drop",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "likes", .direction = .desc }},
+        .state = .ready,
+    };
+    const keep_def = model.IndexDef{
+        .id = 20,
+        .name = "posts_status_keep",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "status", .direction = .asc }},
+        .state = .ready,
+    };
+    try pe.index_mgr.addIndex(drop_def);
+    _ = try pe.index_mgr.persistIndexDef(&lsm, drop_def, true);
+    try pe.index_mgr.addIndex(keep_def);
+    _ = try pe.index_mgr.persistIndexDef(&lsm, keep_def, true);
+
+    // Seed 7 posts across two partitions ("acme" and "beta") -> 7 entries in index 10 and 7 in index 20
+    for (0..7) |i| {
+        const org = if (i < 4) "acme" else "beta";
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/{s}/posts/p{d}", .{ org, i });
+        const mstr = try std.fmt.bufPrint(&mbuf, "seed-{d}", .{i});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "likes", .value = .{ .int64 = @intCast(i * 10) } },
+            .{ .key = "status", .value = .{ .string = "live" } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "c1",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, null)).deinit(testing.allocator);
+    }
+
+    // Mark index 10 as `.dropping` (stale 0x02 keys remain on disk until GC sweeps them)
+    try pe.index_mgr.setIndexState(10, .dropping);
+    _ = try pe.index_mgr.persistIndexDef(&lsm, pe.index_mgr.getIndex(10).?, true);
+
+    var gc = GcManager.init(testing.allocator, &pe, .{
+        .retain_revisions = 1,
+        .max_keys_per_sweep = 3, // force multiple bounded batches for 7 dropped-index keys
+    });
+    defer gc.deinit();
+
+    // First cycle deletes at most 3 keys of dropped index 10 and reports has_more = true
+    const c1 = try gc.runCycle("acme", 2);
+    try testing.expectEqual(@as(usize, 3), c1.dropped_index_keys_deleted);
+    try testing.expectEqual(@as(usize, 0), c1.dropped_indexes_removed);
+    try testing.expect(c1.has_more);
+    try testing.expect(pe.index_mgr.getIndex(10) != null); // still dropping until fully purged
+
+    // Keep running cycles until all dropped index keys and catalog entry are cleaned up
+    var total_dropped_keys = c1.dropped_index_keys_deleted;
+    var total_removed = c1.dropped_indexes_removed;
+    var guard: usize = 0;
+    while (guard < 20) : (guard += 1) {
+        const cn = try gc.runCycle("acme", 2);
+        total_dropped_keys += cn.dropped_index_keys_deleted;
+        total_removed += cn.dropped_indexes_removed;
+        if (!cn.has_more) break;
+    }
+
+    try testing.expectEqual(@as(usize, 7), total_dropped_keys);
+    try testing.expectEqual(@as(usize, 1), total_removed);
+    try testing.expect(pe.index_mgr.getIndex(10) == null);
+    try testing.expect(pe.index_mgr.getIndex(20) != null);
+
+    // Verify 0 keys remain for index 10 in 0x02, while all 7 keys for live index 20 remain intact!
+    const idx_start = [_]u8{@backingInt(storage_codec.KeyFamily.index)};
+    const idx_end = [_]u8{@backingInt(storage_codec.KeyFamily.index) + 1};
+    const remaining_idx_kvs = try lsm.scan(&idx_start, &idx_end, null, testing.allocator);
+    defer storage.freeScanResults(testing.allocator, remaining_idx_kvs);
+    try testing.expectEqual(@as(usize, 7), remaining_idx_kvs.len);
+    for (remaining_idx_kvs) |kv| {
+        try testing.expectEqual(@as(?u32, 20), extractIndexIdFromKey(kv.key));
+    }
+
+    // Verify persisted IndexDef for 10 was also deleted from 0x05 __catalog__!
+    var reloaded_mgr = @import("index_manager.zig").IndexManager.init(testing.allocator);
+    defer reloaded_mgr.deinit();
+    try reloaded_mgr.loadPersistedIndexes(&lsm, null);
+    try testing.expect(reloaded_mgr.getIndex(10) == null);
+    try testing.expect(reloaded_mgr.getIndex(20) != null);
 }

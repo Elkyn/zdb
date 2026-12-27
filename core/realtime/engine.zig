@@ -87,6 +87,108 @@ pub const UnifiedSubscribeOutcome = union(enum) {
     }
 };
 
+/// Per-subscription outbound batch returned by `RealtimeEngine.drainSubscriptionEvents`.
+/// Contains RLS-sanitized `ChangeEvent`s (Class A), `ViewDelta`s (Class B, with internal
+/// unprojected `full_payload` stripped), `InvalidateSignal`s (Class C), and any
+/// backpressure `ResyncSignal`, tagged with the owning `conn_id`.
+pub const DrainedSubBatch = struct {
+    sub_id: u64,
+    conn_id: u64,
+    class: SubscriptionClass,
+    events: []ChangeEvent,
+    view_deltas: []ViewDelta,
+    invalidates: []InvalidateSignal,
+    resync: ?ResyncSignal = null,
+
+    pub fn isEmpty(self: DrainedSubBatch) bool {
+        return self.events.len == 0 and
+            self.view_deltas.len == 0 and
+            self.invalidates.len == 0 and
+            self.resync == null;
+    }
+
+    pub fn deinit(self: DrainedSubBatch, allocator: Allocator) void {
+        for (self.events) |ev| ev.deinit(allocator);
+        allocator.free(self.events);
+        for (self.view_deltas) |vd| vd.deinit(allocator);
+        allocator.free(self.view_deltas);
+        for (self.invalidates) |sig| sig.deinit(allocator);
+        allocator.free(self.invalidates);
+    }
+
+    /// Converts all pending Class A `events` and Class B `view_deltas` in this batch into
+    /// wire-ready `ChangeEvent`s for `SUBSCRIBE_DELTA` frame serialization.
+    /// Caller owns the returned slice and each `ChangeEvent`.
+    pub fn toWireChangeEvents(
+        self: DrainedSubBatch,
+        allocator: Allocator,
+        fallback_partition_id: []const u8,
+    ) Allocator.Error![]ChangeEvent {
+        const total = self.events.len + self.view_deltas.len;
+        if (total == 0) return allocator.alloc(ChangeEvent, 0);
+
+        const out = try allocator.alloc(ChangeEvent, total);
+        var init_c: usize = 0;
+        errdefer {
+            for (out[0..init_c]) |ev| ev.deinit(allocator);
+            allocator.free(out);
+        }
+        for (self.events) |ev| {
+            out[init_c] = try ev.clone(allocator);
+            init_c += 1;
+        }
+        for (self.view_deltas) |vd| {
+            out[init_c] = try viewDeltaToChangeEvent(allocator, vd, fallback_partition_id);
+            init_c += 1;
+        }
+        return out;
+    }
+};
+
+/// Converts a `ViewDelta` (Class B top-K enter/update/exit/refill) into a wire `ChangeEvent`.
+/// Uses only `vd.record.?.payload` (projected/sanitized) and never exposes `vd.full_payload`
+/// or `before_indexed_fields`. `.exit` deltas always emit `.delete` with `.absent` payload.
+pub fn viewDeltaToChangeEvent(
+    allocator: Allocator,
+    vd: ViewDelta,
+    fallback_partition_id: []const u8,
+) Allocator.Error!ChangeEvent {
+    const pid_src: []const u8 = if (vd.record) |r| r.partition_id else fallback_partition_id;
+    const pid = try allocator.dupe(u8, pid_src);
+    errdefer allocator.free(pid);
+    const mid = try allocator.dupe(u8, "");
+    errdefer allocator.free(mid);
+    const rpath = try vd.record_path.clone(allocator);
+    errdefer rpath.deinit(allocator);
+    const cf = try allocator.alloc([]const u8, 0);
+    errdefer allocator.free(cf);
+
+    const op: model.ChangeOp = switch (vd.kind) {
+        .enter, .refill => .insert,
+        .update => .update,
+        .exit => .delete,
+    };
+    const after_val: Value = if (vd.kind == .exit)
+        .absent
+    else if (vd.record) |r|
+        try r.payload.clone(allocator)
+    else
+        .absent;
+
+    return .{
+        .partition_id = pid,
+        .revision = vd.revision,
+        .ordinal = vd.ordinal,
+        .tx_id = 0,
+        .mutation_id = mid,
+        .record_path = rpath,
+        .op = op,
+        .changed_fields = cf,
+        .before_indexed_fields = .absent,
+        .after_or_delta = after_val,
+    };
+}
+
 const ActiveSub = struct {
     id: u64,
     conn_id: u64,
@@ -142,6 +244,7 @@ pub const RealtimeEngine = struct {
     last_seen_security_version: u64,
 
     subs: std.AutoHashMapUnmanaged(u64, *ActiveSub) = .empty,
+    dirty_subs: std.AutoHashMapUnmanaged(u64, void) = .empty,
     sub_index: SubscriptionIndex,
     view_maintainer: ViewMaintainer,
     coalescer: Coalescer,
@@ -186,6 +289,7 @@ pub const RealtimeEngine = struct {
             self.allocator.destroy(sp.*);
         }
         self.subs.deinit(self.allocator);
+        self.dirty_subs.deinit(self.allocator);
         self.sub_index.deinit();
         self.view_maintainer.deinit();
         self.coalescer.deinit();
@@ -199,19 +303,53 @@ pub const RealtimeEngine = struct {
     }
 
     pub fn unregisterConnection(self: *RealtimeEngine, conn_id: u64) void {
-        var to_remove: std.ArrayList(u64) = .empty;
-        defer to_remove.deinit(self.allocator);
+        if (self.backpressure.connections.get(conn_id)) |cq| {
+            // O(subs on conn_id) cleanup instead of scanning all subscriptions globally
+            while (cq.sub_ids.items.len > 0) {
+                const sid = cq.sub_ids.items[cq.sub_ids.items.len - 1];
+                if (!self.unsubscribe(sid)) {
+                    _ = cq.sub_ids.pop();
+                    _ = self.dirty_subs.remove(sid);
+                }
+            }
+        } else {
+            var to_remove: std.ArrayList(u64) = .empty;
+            defer to_remove.deinit(self.allocator);
 
-        var sit = self.subs.valueIterator();
-        while (sit.next()) |sp| {
-            if (sp.*.conn_id == conn_id) {
-                to_remove.append(self.allocator, sp.*.id) catch {};
+            var sit = self.subs.valueIterator();
+            while (sit.next()) |sp| {
+                if (sp.*.conn_id == conn_id) {
+                    to_remove.append(self.allocator, sp.*.id) catch {};
+                }
+            }
+            for (to_remove.items) |sid| {
+                _ = self.unsubscribe(sid);
             }
         }
-        for (to_remove.items) |sid| {
-            _ = self.unsubscribe(sid);
-        }
         self.backpressure.unregisterConnection(conn_id);
+    }
+
+    /// Cleans up all Class A, B, and C subscriptions, `SubscriptionIndex` entries,
+    /// `ViewMaintainer` views/throttles, `Coalescer` buffers, `BackpressureManager` state,
+    /// and `dirty_subs` entries owned by `conn_id`.
+    pub fn unsubscribeConnection(self: *RealtimeEngine, conn_id: u64) void {
+        self.unregisterConnection(conn_id);
+    }
+
+    /// Unified live query subscription helper routing `count_only` queries to Class C and
+    /// filtered/sorted/limited queries (`filters`, `order_by`, `limit`, `or_groups`, `fulltext`)
+    /// to Class B backed by `ViewMaintainer`.
+    pub fn subscribeQuery(
+        self: *RealtimeEngine,
+        conn_id: u64,
+        ast: QueryAst,
+        auth: ?AuthContext,
+        resume_cursor: ?Cursor,
+    ) anyerror!UnifiedSubscribeOutcome {
+        if (ast.count_only) {
+            return self.subscribeClassC(conn_id, ast, auth, resume_cursor);
+        }
+        return self.subscribeClassB(conn_id, ast, auth, resume_cursor);
     }
 
     // --- Subscriptions (Class A, B, C) ---
@@ -769,6 +907,7 @@ pub const RealtimeEngine = struct {
     }
 
     pub fn unsubscribe(self: *RealtimeEngine, sub_id: u64) bool {
+        _ = self.dirty_subs.remove(sub_id);
         const kv = self.subs.fetchRemove(sub_id) orelse return false;
         const sub = kv.value;
 
@@ -785,7 +924,42 @@ pub const RealtimeEngine = struct {
         return true;
     }
 
+    /// Updates an active subscription's `AuthContext` on explicit same-subject JWT refresh.
+    /// Returns `false` if `sub_id` does not exist or the authenticated subject differs.
+    pub fn rebindSubscriptionAuth(self: *RealtimeEngine, sub_id: u64, new_auth: AuthContext) Allocator.Error!bool {
+        const sub = self.subs.get(sub_id) orelse return false;
+        if (sub.auth) |old| {
+            if (!std.mem.eql(u8, old.uid, new_auth.uid)) return false;
+        }
+        const cloned = try new_auth.clone(self.allocator);
+        if (sub.auth) |old| old.deinit(self.allocator);
+        sub.auth = cloned;
+        sub.sub_security_version = self.partition_engine.currentSecurityVersion();
+        return true;
+    }
+
+    pub fn isSubscriptionExpired(self: *const RealtimeEngine, sub_id: u64) bool {
+        const sub = self.subs.get(sub_id) orelse return true;
+        const auth = sub.auth orelse return false;
+        return self.isAuthExpired(auth);
+    }
+
+    pub fn getSubscriptionConnId(self: *const RealtimeEngine, sub_id: u64) ?u64 {
+        const sub = self.subs.get(sub_id) orelse return null;
+        return sub.conn_id;
+    }
+
+    pub fn getSubscriptionPartitionId(self: *const RealtimeEngine, sub_id: u64) ?[]const u8 {
+        const sub = self.subs.get(sub_id) orelse return null;
+        return sub.partition_id;
+    }
+
     // --- Event Ingestion, Coalescing Tick, Revocation & Drain ---
+
+    /// Server-friendly alias for `ingestEvents`.
+    pub fn onCommittedEvents(self: *RealtimeEngine, events: []const ChangeEvent) anyerror!void {
+        try self.ingestEvents(events);
+    }
 
     pub fn ingestEvents(self: *RealtimeEngine, events: []const ChangeEvent) anyerror!void {
         try self.syncSecurityVersionIfNeeded();
@@ -842,6 +1016,7 @@ pub const RealtimeEngine = struct {
                                     const sp = try SharedPayload.create(self.backpressure.allocator, .{ .change_event = scrubbed });
                                     defer sp.release();
                                     const status = try self.backpressure.enqueueSharedPayload(sid, sbytes, sp);
+                                    try self.markSubDirty(sid, status);
                                     if (status == .enqueued) self.sub_index.recordFanout(1);
                                 } else {
                                     if (shared_ev == null) {
@@ -851,6 +1026,7 @@ pub const RealtimeEngine = struct {
                                         shared_ev = try SharedPayload.create(self.backpressure.allocator, .{ .change_event = cloned });
                                     }
                                     const status = try self.backpressure.enqueueSharedPayload(sid, shared_ev_bytes, shared_ev.?);
+                                    try self.markSubDirty(sid, status);
                                     if (status == .enqueued) {
                                         self.sub_index.recordFanout(1);
                                     }
@@ -890,6 +1066,7 @@ pub const RealtimeEngine = struct {
                                     shared_vd = try SharedPayload.create(self.backpressure.allocator, .{ .view_delta = cloned });
                                 }
                                 const status = try self.backpressure.enqueueSharedPayload(target_sid, vd_bytes, shared_vd.?);
+                                try self.markSubDirty(target_sid, status);
                                 if (status == .enqueued) {
                                     self.sub_index.recordFanout(1);
                                 }
@@ -921,6 +1098,7 @@ pub const RealtimeEngine = struct {
                         )) |sig| {
                             defer sig.deinit(self.allocator);
                             const status = try self.backpressure.enqueueInvalidate(sig);
+                            try self.markSubDirty(sid, status);
                             if (status == .enqueued) {
                                 self.sub_index.recordFanout(1);
                             }
@@ -932,16 +1110,15 @@ pub const RealtimeEngine = struct {
     }
 
     /// Flushes any elapsed burst-coalesced deltas and Class C throttled signals into `BackpressureManager`.
+    /// Runs in O(buffered coalescer subs + pending Class C subs) — never scans idle subscriptions.
     pub fn tick(self: *RealtimeEngine) anyerror!void {
         try self.syncSecurityVersionIfNeeded();
 
         if (self.coalescer.total_buffered > 0) {
-            var sit = self.subs.valueIterator();
-            while (sit.next()) |sp| {
-                const sub = sp.*;
-                if (sub.class == .class_a and self.coalescer.bufferedCount(sub.id) > 0) {
-                    try self.flushSubCoalescerToBackpressure(sub.id);
-                }
+            const buffered_ids = try self.coalescer.bufferedSubIdsAlloc(self.allocator);
+            defer self.allocator.free(buffered_ids);
+            for (buffered_ids) |sid| {
+                try self.flushSubCoalescerToBackpressure(sid);
             }
         }
 
@@ -953,10 +1130,191 @@ pub const RealtimeEngine = struct {
         }
         for (signals) |sig| {
             const status = try self.backpressure.enqueueInvalidate(sig);
+            try self.markSubDirty(sig.sub_id, status);
             if (status == .enqueued) {
                 self.sub_index.recordFanout(1);
             }
         }
+    }
+
+    /// Server-friendly alias for `tick`.
+    pub fn flushCoalesced(self: *RealtimeEngine) anyerror!void {
+        try self.tick();
+    }
+
+    /// Returns and clears the set of subscription IDs that currently have newly enqueued
+    /// outbound deltas, view deltas, invalidations, or backpressure resync signals.
+    /// Runs in O(dirty subscriptions) — NEVER iterates idle connections or subscriptions.
+    /// Caller owns the returned slice (`allocator.free`).
+    pub fn takeDirtySubscriptionIds(self: *RealtimeEngine, allocator: Allocator) anyerror![]u64 {
+        try self.syncSecurityVersionIfNeeded();
+        try self.tick();
+
+        const count = self.dirty_subs.count();
+        if (count == 0) return allocator.alloc(u64, 0);
+
+        const out = try allocator.alloc(u64, count);
+        var i: usize = 0;
+        var it = self.dirty_subs.keyIterator();
+        while (it.next()) |k| {
+            out[i] = k.*;
+            i += 1;
+        }
+        self.dirty_subs.clearRetainingCapacity();
+        return out;
+    }
+
+    /// Drains all pending outbound events, view deltas, invalidation signals, and/or
+    /// backpressure `ResyncSignal` for `sub_id`, with `conn_id` attached.
+    /// Always re-runs centralized RLS sanitization (`sanitizeOutboundChangeEvent`) and JWT
+    /// expiry checks at the latest `security_version` right before delivery, and strips any
+    /// internal unprojected `full_payload` / `trigger_doc` so zero unauthorized fields leak.
+    pub fn drainSubscriptionEvents(
+        self: *RealtimeEngine,
+        allocator: Allocator,
+        sub_id: u64,
+    ) anyerror!DrainedSubBatch {
+        try self.syncSecurityVersionIfNeeded();
+        try self.tick();
+        _ = self.dirty_subs.remove(sub_id);
+
+        const sub = self.subs.get(sub_id) orelse return .{
+            .sub_id = sub_id,
+            .conn_id = 0,
+            .class = .class_a,
+            .events = try allocator.alloc(ChangeEvent, 0),
+            .view_deltas = try allocator.alloc(ViewDelta, 0),
+            .invalidates = try allocator.alloc(InvalidateSignal, 0),
+            .resync = null,
+        };
+
+        const cq = self.backpressure.connections.get(sub.conn_id) orelse return .{
+            .sub_id = sub_id,
+            .conn_id = sub.conn_id,
+            .class = sub.class,
+            .events = try allocator.alloc(ChangeEvent, 0),
+            .view_deltas = try allocator.alloc(ViewDelta, 0),
+            .invalidates = try allocator.alloc(InvalidateSignal, 0),
+            .resync = null,
+        };
+
+        if (cq.force_resync_pending) {
+            cq.force_resync_pending = false;
+            return .{
+                .sub_id = sub_id,
+                .conn_id = sub.conn_id,
+                .class = sub.class,
+                .events = try allocator.alloc(ChangeEvent, 0),
+                .view_deltas = try allocator.alloc(ViewDelta, 0),
+                .invalidates = try allocator.alloc(InvalidateSignal, 0),
+                .resync = .{
+                    .code = .force_resync,
+                    .reason = .backpressure,
+                    .message = "outbound queue exceeded max_pending_bytes; resync required",
+                },
+            };
+        }
+
+        // Partition out only items belonging to `sub_id` from `cq.queue`
+        var extracted: std.ArrayList(OutboundItem) = .empty;
+        defer {
+            for (extracted.items) |it| it.deinit(self.backpressure.allocator);
+            extracted.deinit(self.allocator);
+        }
+
+        if (cq.queue.items.len > 0) {
+            var w: usize = 0;
+            var freed_bytes: usize = 0;
+            var i: usize = 0;
+            while (i < cq.queue.items.len) : (i += 1) {
+                const it = cq.queue.items[i];
+                if (it.sub_id == sub_id) {
+                    extracted.append(self.allocator, it) catch |err| {
+                        // Preserve remaining items before propagating OOM
+                        while (i < cq.queue.items.len) : (i += 1) {
+                            cq.queue.items[w] = cq.queue.items[i];
+                            w += 1;
+                        }
+                        cq.queue.items.len = w;
+                        self.releaseBackpressureBytes(cq, freed_bytes);
+                        return err;
+                    };
+                    freed_bytes += it.byte_size;
+                } else {
+                    cq.queue.items[w] = it;
+                    w += 1;
+                }
+            }
+            cq.queue.items.len = w;
+            self.releaseBackpressureBytes(cq, freed_bytes);
+        }
+
+        var events_out: std.ArrayList(ChangeEvent) = .empty;
+        errdefer {
+            for (events_out.items) |ev| ev.deinit(allocator);
+            events_out.deinit(allocator);
+        }
+        var vd_out: std.ArrayList(ViewDelta) = .empty;
+        errdefer {
+            for (vd_out.items) |vd| vd.deinit(allocator);
+            vd_out.deinit(allocator);
+        }
+        var inv_out: std.ArrayList(InvalidateSignal) = .empty;
+        errdefer {
+            for (inv_out.items) |sig| sig.deinit(allocator);
+            inv_out.deinit(allocator);
+        }
+
+        const cur_sec_ver = self.partition_engine.currentSecurityVersion();
+        for (extracted.items) |it| {
+            switch (it.payload) {
+                .change_event => |ev| {
+                    if (try self.sanitizeEventForClassASub(allocator, sub, ev, cur_sec_ver)) |sanitized| {
+                        try events_out.append(allocator, sanitized);
+                    }
+                },
+                .view_delta => |vd| {
+                    if (try self.sanitizeViewDeltaForSub(allocator, sub, vd, cur_sec_ver)) |sanitized_vd| {
+                        try vd_out.append(allocator, sanitized_vd);
+                    }
+                },
+                .invalidate => |sig| {
+                    if (self.passesInvalidateRls(sub, sig, cur_sec_ver)) {
+                        var sanitized_sig = try sig.clone(allocator);
+                        if (sanitized_sig.trigger_doc) |d| {
+                            d.deinit(allocator);
+                            sanitized_sig.trigger_doc = null;
+                        }
+                        try inv_out.append(allocator, sanitized_sig);
+                    }
+                },
+            }
+        }
+
+        return .{
+            .sub_id = sub_id,
+            .conn_id = sub.conn_id,
+            .class = sub.class,
+            .events = try events_out.toOwnedSlice(allocator),
+            .view_deltas = try vd_out.toOwnedSlice(allocator),
+            .invalidates = try inv_out.toOwnedSlice(allocator),
+            .resync = null,
+        };
+    }
+
+    /// Converts a Class B `ViewDelta` into an RLS-sanitized wire `ChangeEvent` via
+    /// `security.sanitizeOutboundChangeEvent`. Returns `null` if revoked/forbidden/expired.
+    pub fn sanitizeViewDeltaToChangeEvent(
+        self: *const RealtimeEngine,
+        allocator: Allocator,
+        sub_id: u64,
+        vd: ViewDelta,
+    ) Allocator.Error!?ChangeEvent {
+        const sub = self.subs.get(sub_id) orelse return null;
+        const cur_sec_ver = self.partition_engine.currentSecurityVersion();
+        const sanitized_vd = (try self.sanitizeViewDeltaForSub(allocator, sub, vd, cur_sec_ver)) orelse return null;
+        defer sanitized_vd.deinit(allocator);
+        return try viewDeltaToChangeEvent(allocator, sanitized_vd, sub.partition_id);
     }
 
     /// Immediately responds to a `RevocationEvent` / `security_version` bump:
@@ -991,6 +1349,12 @@ pub const RealtimeEngine = struct {
         var fctx = FilterCtx{ .engine = self, .sec_ver = cur_sec_ver };
         self.backpressure.filterConnectionQueued(conn_id, &fctx, FilterCtx.keep);
 
+        if (self.backpressure.connections.get(conn_id)) |cq| {
+            for (cq.sub_ids.items) |sid| {
+                _ = self.dirty_subs.remove(sid);
+            }
+        }
+
         return self.backpressure.drainConnection(allocator, conn_id);
     }
 
@@ -998,6 +1362,14 @@ pub const RealtimeEngine = struct {
 
     pub fn activeSubscriptionsCount(self: *const RealtimeEngine) usize {
         return self.subs.count();
+    }
+
+    pub fn activeCount(self: *const RealtimeEngine) usize {
+        return self.subs.count();
+    }
+
+    pub fn dirtySubsCount(self: *const RealtimeEngine) usize {
+        return self.dirty_subs.count();
     }
 
     pub fn sharedViewsCount(self: *const RealtimeEngine) usize {
@@ -1067,7 +1439,8 @@ pub const RealtimeEngine = struct {
                 const target_sub = self.subs.get(sid) orelse continue;
                 for (vo.deltas) |vd| {
                     if (!self.passesViewDeltaRls(target_sub, vd, new_sec_ver)) continue;
-                    _ = try self.backpressure.enqueueViewDelta(sid, vd);
+                    const status = try self.backpressure.enqueueViewDelta(sid, vd);
+                    try self.markSubDirty(sid, status);
                 }
             }
         }
@@ -1092,10 +1465,101 @@ pub const RealtimeEngine = struct {
             const sanitized = try self.sanitizeEventForClassASub(self.allocator, sub, ev, cur_sec_ver) orelse continue;
             defer sanitized.deinit(self.allocator);
             const status = try self.backpressure.enqueueChangeEvent(sub_id, sanitized);
+            try self.markSubDirty(sub_id, status);
             if (status == .enqueued) {
                 self.sub_index.recordFanout(1);
             }
         }
+    }
+
+    fn markSubDirty(self: *RealtimeEngine, sub_id: u64, status: bp_mod.EnqueueStatus) Allocator.Error!void {
+        switch (status) {
+            .enqueued, .dropped_force_resync => try self.dirty_subs.put(self.allocator, sub_id, {}),
+            .connection_not_found => {},
+        }
+    }
+
+    fn releaseBackpressureBytes(self: *RealtimeEngine, cq: anytype, bytes: usize) void {
+        if (bytes == 0) return;
+        cq.pending_bytes -|= bytes;
+        if (self.backpressure.tenants.get(cq.tenant_id)) |t| {
+            t.pending_bytes -|= bytes;
+        }
+        self.backpressure.total_pending_socket_bytes -|= bytes;
+    }
+
+    fn sanitizeViewDeltaForSub(
+        self: *const RealtimeEngine,
+        allocator: Allocator,
+        sub: *const ActiveSub,
+        vd: ViewDelta,
+        cur_sec_ver: u64,
+    ) Allocator.Error!?ViewDelta {
+        if (vd.kind == .exit) {
+            if (sub.auth) |auth| {
+                if (self.isAuthExpired(auth)) return null;
+            }
+            return .{
+                .kind = .exit,
+                .record_path = try vd.record_path.clone(allocator),
+                .old_rank = vd.old_rank,
+                .new_rank = null,
+                .record = null,
+                .full_payload = null,
+                .revision = vd.revision,
+                .ordinal = vd.ordinal,
+            };
+        }
+
+        if (sub.auth) |auth| {
+            const full_doc: Value = if (vd.full_payload) |fp|
+                fp
+            else if (vd.record) |r|
+                r.payload
+            else
+                .absent;
+            const synthetic_ev = ChangeEvent{
+                .partition_id = sub.partition_id,
+                .revision = vd.revision,
+                .ordinal = vd.ordinal,
+                .tx_id = 0,
+                .mutation_id = "",
+                .record_path = vd.record_path,
+                .op = if (vd.kind == .update) .update else .insert,
+                .changed_fields = &.{},
+                .before_indexed_fields = .absent,
+                .after_or_delta = full_doc,
+            };
+            const now_sec = @divFloor(self.partition_engine.clock.nowNs(), std.time.ns_per_s);
+            const checked = (try security.sanitizeOutboundChangeEvent(
+                allocator,
+                self.partition_engine.rls,
+                .list,
+                synthetic_ev,
+                auth,
+                sub.sub_security_version,
+                cur_sec_ver,
+                self.partition_engine.membership,
+                auth.effectiveExpSec(),
+                now_sec,
+            )) orelse return null;
+            checked.deinit(allocator);
+        }
+
+        // Return sanitized ViewDelta with ONLY projected `record` (strip internal `full_payload`)
+        const rp = try vd.record_path.clone(allocator);
+        errdefer rp.deinit(allocator);
+        const rec = if (vd.record) |r| try r.clone(allocator) else null;
+        return .{
+            .kind = vd.kind,
+            .record_path = rp,
+            .old_rank = vd.old_rank,
+            .new_rank = vd.new_rank,
+            .record = rec,
+            .full_payload = null,
+            .revision = vd.revision,
+            .ordinal = vd.ordinal,
+        };
     }
 
     fn passesOutboundItemRls(self: *const RealtimeEngine, item: OutboundItem, cur_sec_ver: u64) bool {
@@ -1877,4 +2341,681 @@ test "RealtimeEngine Gate 2 repairs: projected RLS, Class C errors & wide-wildca
     const d2_rev = try rt.drainConnection(testing.allocator, 2);
     defer d2_rev.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), d2_rev.items.len);
+}
+
+test "RealtimeEngine O(matching) dirty_subs with 1000 idle subs and zero-leak unsubscribeConnection" {
+    const testing = std.testing;
+    const storage = @import("../storage/mod.zig");
+
+    var rng = io_mod.Rng.init(3101);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "rt_dirty_1k", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(
+        testing.allocator,
+        &lsm,
+        &boundaries,
+        &schemas,
+        &rls,
+        null,
+        null,
+        .{},
+        clock.clock(),
+    );
+    defer pe.deinit();
+
+    try pe.index_mgr.addIndex(.{
+        .id = 1,
+        .name = "posts_status_prio",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .composite,
+        .fields = &.{
+            .{ .name = "status", .direction = .asc },
+            .{ .name = "priority", .direction = .desc },
+        },
+        .state = .ready,
+    });
+
+    var rt = RealtimeEngine.init(testing.allocator, &pe, .{
+        .coalesce_window_ns = 0,
+        .backpressure = .{
+            .max_subscriptions_per_conn = 2048,
+            .max_subscriptions_per_tenant = 4096,
+        },
+    });
+    defer rt.deinit();
+    try rt.attachListener();
+
+    // Register 1,000 idle exact-path subscriptions across 10 connections
+    for (1..11) |cid| {
+        try rt.registerConnection(@intCast(cid), "acme");
+    }
+    var pbuf: [64]u8 = undefined;
+    for (0..1000) |i| {
+        const cid: u64 = @intCast((i % 10) + 1);
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/idle_{d}", .{i});
+        const ack = try rt.subscribeClassA(cid, try Path.parse(pstr), .exact_path, null, null);
+        defer ack.deinit(testing.allocator);
+        try testing.expect(ack == .ok);
+    }
+
+    // Register 1 matching subscription on conn 99
+    try rt.registerConnection(99, "acme");
+    const target_ack = try rt.subscribeClassA(99, try Path.parse("/orgs/acme/posts/hot_target"), .exact_path, null, null);
+    defer target_ack.deinit(testing.allocator);
+    try testing.expect(target_ack == .ok);
+    const hot_sub_id = target_ack.ok.subscription_id;
+
+    // Also attach a Class B and Class C sub on conn 99 to test full unsubscribeConnection cleanup
+    const b_ack = try rt.subscribeQuery(99, .{
+        .collection_path = try Path.parse("/orgs/acme/posts"),
+        .filters = &.{.{ .field = "status", .op = .eq, .value = .{ .string = "rare_tag" } }},
+        .order_by = &.{.{ .field = "priority", .direction = .desc }},
+        .limit = 5,
+    }, null, null);
+    defer b_ack.deinit(testing.allocator);
+    try testing.expect(b_ack == .ok);
+
+    const c_ack = try rt.subscribeQuery(99, .{
+        .collection_path = try Path.parse("/orgs/other/posts"),
+        .count_only = true,
+    }, null, null);
+    defer c_ack.deinit(testing.allocator);
+    try testing.expect(c_ack == .ok);
+
+    try testing.expectEqual(@as(usize, 1003), rt.activeCount());
+
+    // Mutate ONLY /orgs/acme/posts/hot_target
+    const doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "priority", .value = .{ .int64 = 10 } },
+        .{ .key = "status", .value = .{ .string = "active" } },
+    });
+    defer doc.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "writer",
+        .mutation_id = "m-hot-1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/hot_target"),
+        .payload = doc,
+    }, null)).deinit(testing.allocator);
+
+    // takeDirtySubscriptionIds MUST return ONLY the 1 matching subscription!
+    const dirty = try rt.takeDirtySubscriptionIds(testing.allocator);
+    defer testing.allocator.free(dirty);
+    try testing.expectEqual(@as(usize, 1), dirty.len);
+    try testing.expectEqual(hot_sub_id, dirty[0]);
+
+    // Subsequent takeDirtySubscriptionIds is empty
+    const dirty2 = try rt.takeDirtySubscriptionIds(testing.allocator);
+    defer testing.allocator.free(dirty2);
+    try testing.expectEqual(@as(usize, 0), dirty2.len);
+
+    // drainSubscriptionEvents returns the delta with conn_id = 99 attached
+    const batch = try rt.drainSubscriptionEvents(testing.allocator, hot_sub_id);
+    defer batch.deinit(testing.allocator);
+    try testing.expectEqual(hot_sub_id, batch.sub_id);
+    try testing.expectEqual(@as(u64, 99), batch.conn_id);
+    try testing.expectEqual(SubscriptionClass.class_a, batch.class);
+    try testing.expectEqual(@as(usize, 1), batch.events.len);
+    try testing.expectEqualStrings("/orgs/acme/posts/hot_target", batch.events[0].record_path.bytes);
+    try testing.expectEqual(@as(usize, 0), rt.pendingSocketBytes());
+
+    // Mutate hot_target again to populate dirty_subs, then unsubscribeConnection(99) -> 0 leaks & clean removal
+    (try pe.mutate(.{
+        .client_id = "writer",
+        .mutation_id = "m-hot-2",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/hot_target"),
+        .payload = doc,
+    }, null)).deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), rt.dirtySubsCount());
+
+    rt.unsubscribeConnection(99);
+    try testing.expectEqual(@as(usize, 0), rt.dirtySubsCount());
+    try testing.expectEqual(@as(usize, 1000), rt.activeCount());
+    try testing.expectEqual(@as(usize, 0), rt.sharedViewsCount());
+    try testing.expectEqual(@as(usize, 0), rt.pendingSocketBytes());
+}
+
+test "RealtimeEngine Class B filtered+sorted+limited top-5 live query (insert, update, eviction, promotion, suppression)" {
+    const testing = std.testing;
+    const storage = @import("../storage/mod.zig");
+
+    var rng = io_mod.Rng.init(3102);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "rt_class_b_top5", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(
+        testing.allocator,
+        &lsm,
+        &boundaries,
+        &schemas,
+        &rls,
+        null,
+        null,
+        .{},
+        clock.clock(),
+    );
+    defer pe.deinit();
+
+    try pe.index_mgr.addIndex(.{
+        .id = 1,
+        .name = "posts_status_prio_desc",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .composite,
+        .fields = &.{
+            .{ .name = "status", .direction = .asc },
+            .{ .name = "priority", .direction = .desc },
+        },
+        .state = .ready,
+    });
+
+    var rt = RealtimeEngine.init(testing.allocator, &pe, .{});
+    defer rt.deinit();
+    try rt.attachListener();
+    try rt.registerConnection(1, "acme");
+
+    // Subscribe: where status == "open" orderBy priority desc limit 5
+    const sub_res = try rt.subscribeQuery(1, .{
+        .collection_path = try Path.parse("/orgs/acme/posts"),
+        .filters = &.{.{ .field = "status", .op = .eq, .value = .{ .string = "open" } }},
+        .order_by = &.{.{ .field = "priority", .direction = .desc }},
+        .limit = 5,
+    }, null, null);
+    defer sub_res.deinit(testing.allocator);
+    try testing.expect(sub_res == .ok);
+    const sid = sub_res.ok.subscription_id;
+    try testing.expectEqual(SubscriptionClass.class_b, sub_res.ok.class);
+
+    // 1. Insert 5 open items with priorities 10, 20, 30, 40, 50
+    for ([_]i64{ 10, 20, 30, 40, 50 }, 1..) |prio, idx| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/t{d}", .{idx});
+        const mstr = try std.fmt.bufPrint(&mbuf, "ins-{d}", .{idx});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "priority", .value = .{ .int64 = prio } },
+            .{ .key = "status", .value = .{ .string = "open" } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "w",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, null)).deinit(testing.allocator);
+    }
+
+    {
+        const dirty = try rt.takeDirtySubscriptionIds(testing.allocator);
+        defer testing.allocator.free(dirty);
+        try testing.expectEqual(@as(usize, 1), dirty.len);
+        const batch = try rt.drainSubscriptionEvents(testing.allocator, sid);
+        defer batch.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 5), batch.view_deltas.len);
+        for (batch.view_deltas) |vd| try testing.expectEqual(ViewDeltaKind.enter, vd.kind);
+    }
+
+    // 2. Non-matching write (status == "closed", priority == 999) MUST be suppressed!
+    {
+        const closed_doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "priority", .value = .{ .int64 = 999 } },
+            .{ .key = "status", .value = .{ .string = "closed" } },
+        });
+        defer closed_doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "w",
+            .mutation_id = "closed-999",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/t_closed"),
+            .payload = closed_doc,
+        }, null)).deinit(testing.allocator);
+
+        const dirty = try rt.takeDirtySubscriptionIds(testing.allocator);
+        defer testing.allocator.free(dirty);
+        try testing.expectEqual(@as(usize, 0), dirty.len);
+    }
+
+    // 3. Low-priority open item (priority == 5, below min top-5 == 10) MUST be suppressed!
+    {
+        const low_doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "priority", .value = .{ .int64 = 5 } },
+            .{ .key = "status", .value = .{ .string = "open" } },
+        });
+        defer low_doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "w",
+            .mutation_id = "open-5",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/t_low"),
+            .payload = low_doc,
+        }, null)).deinit(testing.allocator);
+
+        const dirty = try rt.takeDirtySubscriptionIds(testing.allocator);
+        defer testing.allocator.free(dirty);
+        try testing.expectEqual(@as(usize, 0), dirty.len);
+    }
+
+    // 4. High-priority open item (priority == 60) -> evicts t1 (priority 10) and enters at rank 0!
+    {
+        const high_doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "priority", .value = .{ .int64 = 60 } },
+            .{ .key = "status", .value = .{ .string = "open" } },
+        });
+        defer high_doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "w",
+            .mutation_id = "open-60",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/t_high"),
+            .payload = high_doc,
+        }, null)).deinit(testing.allocator);
+
+        const dirty = try rt.takeDirtySubscriptionIds(testing.allocator);
+        defer testing.allocator.free(dirty);
+        try testing.expectEqual(@as(usize, 1), dirty.len);
+
+        const batch = try rt.drainSubscriptionEvents(testing.allocator, sid);
+        defer batch.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), batch.view_deltas.len);
+        try testing.expectEqual(ViewDeltaKind.exit, batch.view_deltas[0].kind);
+        try testing.expectEqualStrings("/orgs/acme/posts/t1", batch.view_deltas[0].record_path.bytes);
+        try testing.expectEqual(ViewDeltaKind.enter, batch.view_deltas[1].kind);
+        try testing.expectEqualStrings("/orgs/acme/posts/t_high", batch.view_deltas[1].record_path.bytes);
+        try testing.expectEqual(@as(?usize, 0), batch.view_deltas[1].new_rank);
+
+        // Verify wire ChangeEvent conversion: exit -> .delete (absent payload), enter -> .insert
+        const wire_evs = try batch.toWireChangeEvents(testing.allocator, "acme");
+        defer {
+            for (wire_evs) |ev| ev.deinit(testing.allocator);
+            testing.allocator.free(wire_evs);
+        }
+        try testing.expectEqual(@as(usize, 2), wire_evs.len);
+        try testing.expectEqual(model.ChangeOp.delete, wire_evs[0].op);
+        try testing.expectEqual(Value.absent, wire_evs[0].after_or_delta);
+        try testing.expectEqual(model.ChangeOp.insert, wire_evs[1].op);
+        try testing.expectEqual(@as(i64, 60), wire_evs[1].after_or_delta.getField("priority").int64);
+    }
+
+    // 5. Update t2 (priority 20 -> 55) -> updates in place and moves to rank 1!
+    {
+        const upd_doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "priority", .value = .{ .int64 = 55 } },
+            .{ .key = "status", .value = .{ .string = "open" } },
+        });
+        defer upd_doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "w",
+            .mutation_id = "upd-t2",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/t2"),
+            .payload = upd_doc,
+        }, null)).deinit(testing.allocator);
+
+        const batch = try rt.drainSubscriptionEvents(testing.allocator, sid);
+        defer batch.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), batch.view_deltas.len);
+        try testing.expectEqual(ViewDeltaKind.update, batch.view_deltas[0].kind);
+        try testing.expectEqualStrings("/orgs/acme/posts/t2", batch.view_deltas[0].record_path.bytes);
+        try testing.expectEqual(@as(?usize, 1), batch.view_deltas[0].new_rank);
+    }
+
+    // 6. Close t_high (status -> "closed") -> t_high exits AND t1 (priority 10) is promoted back into top-5!
+    {
+        const close_high = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "priority", .value = .{ .int64 = 60 } },
+            .{ .key = "status", .value = .{ .string = "closed" } },
+        });
+        defer close_high.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "w",
+            .mutation_id = "close-high",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/t_high"),
+            .payload = close_high,
+        }, null)).deinit(testing.allocator);
+
+        const batch = try rt.drainSubscriptionEvents(testing.allocator, sid);
+        defer batch.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), batch.view_deltas.len);
+        try testing.expectEqual(ViewDeltaKind.exit, batch.view_deltas[0].kind);
+        try testing.expectEqualStrings("/orgs/acme/posts/t_high", batch.view_deltas[0].record_path.bytes);
+        try testing.expectEqual(ViewDeltaKind.refill, batch.view_deltas[1].kind);
+        try testing.expectEqualStrings("/orgs/acme/posts/t1", batch.view_deltas[1].record_path.bytes);
+    }
+}
+
+test "RealtimeEngine Class B/C RLS revocation and unauthorized field redaction via drainSubscriptionEvents" {
+    const testing = std.testing;
+    const storage = @import("../storage/mod.zig");
+
+    var rng = io_mod.Rng.init(3103);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "rt_rls_bc", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var tracker = security.SecurityVersionTracker.init(1);
+    var store = security.MembershipStore.init(testing.allocator, &tracker);
+    defer store.deinit();
+    _ = try store.grantMembership("acme", "alice", "member");
+    _ = try store.grantMembership("acme", "bob", "member");
+
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "isMember($orgId) && (record.visibility == 'public' || record.owner == auth.uid)",
+        .can_list = "isMember($orgId) && (record.visibility == 'public' || record.owner == auth.uid)",
+        .can_create = "isMember($orgId)",
+        .can_update = "isMember($orgId)",
+    });
+
+    var pe = try PartitionEngine.init(
+        testing.allocator,
+        &lsm,
+        &boundaries,
+        &schemas,
+        &rls,
+        store.lookup(),
+        &tracker,
+        .{},
+        clock.clock(),
+    );
+    defer pe.deinit();
+
+    try pe.index_mgr.addIndex(.{
+        .id = 1,
+        .name = "posts_score_desc",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "score", .direction = .desc }},
+        .state = .ready,
+    });
+
+    var rt = RealtimeEngine.init(testing.allocator, &pe, .{
+        .class_c_throttle_ns = 0,
+    });
+    defer rt.deinit();
+    try rt.attachListener();
+    try rt.registerConnection(1, "acme");
+
+    const claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer claims.deinit(testing.allocator);
+    const alice = AuthContext{
+        .uid = "alice",
+        .claims = claims,
+        .security_version = tracker.currentVersion(),
+        .authenticated = true,
+    };
+    const bob = AuthContext{
+        .uid = "bob",
+        .claims = claims,
+        .security_version = tracker.currentVersion(),
+        .authenticated = true,
+    };
+
+    // Class B projected subscription (projection = ["score"] omits internal "secret_note" / "owner" / "visibility")
+    const sub_b = try rt.subscribeClassB(1, .{
+        .collection_path = try Path.parse("/orgs/acme/posts"),
+        .order_by = &.{.{ .field = "score", .direction = .desc }},
+        .limit = 5,
+        .projection = &.{"score"},
+    }, alice, null);
+    defer sub_b.deinit(testing.allocator);
+    try testing.expect(sub_b == .ok);
+    const sid_b = sub_b.ok.subscription_id;
+
+    // Class C count_only subscription for Alice
+    const sub_c = try rt.subscribeClassC(1, .{
+        .collection_path = try Path.parse("/orgs/acme/posts"),
+        .count_only = true,
+    }, alice, null);
+    defer sub_c.deinit(testing.allocator);
+    try testing.expect(sub_c == .ok);
+    const sid_c = sub_c.ok.subscription_id;
+
+    // 1. Bob inserts a private post -> Alice MUST NOT receive anything on Class B or Class C!
+    const bob_priv = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "owner", .value = .{ .string = "bob" } },
+        .{ .key = "score", .value = .{ .int64 = 500 } },
+        .{ .key = "secret_note", .value = .{ .string = "top-secret-bob" } },
+        .{ .key = "visibility", .value = .{ .string = "private" } },
+    });
+    defer bob_priv.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "bob",
+        .mutation_id = "b-priv-1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p_bob_priv"),
+        .payload = bob_priv,
+    }, bob)).deinit(testing.allocator);
+
+    {
+        const dirty = try rt.takeDirtySubscriptionIds(testing.allocator);
+        defer testing.allocator.free(dirty);
+        try testing.expectEqual(@as(usize, 0), dirty.len);
+    }
+
+    // 2. Bob inserts a public post -> Alice receives ONLY projected "score" (no "secret_note", no full_payload!)
+    const bob_pub = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "owner", .value = .{ .string = "bob" } },
+        .{ .key = "score", .value = .{ .int64 = 100 } },
+        .{ .key = "secret_note", .value = .{ .string = "unprojected-internal" } },
+        .{ .key = "visibility", .value = .{ .string = "public" } },
+    });
+    defer bob_pub.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "bob",
+        .mutation_id = "b-pub-1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p_bob_pub"),
+        .payload = bob_pub,
+    }, bob)).deinit(testing.allocator);
+
+    {
+        const b_batch = try rt.drainSubscriptionEvents(testing.allocator, sid_b);
+        defer b_batch.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), b_batch.view_deltas.len);
+        const vd = b_batch.view_deltas[0];
+        try testing.expectEqual(ViewDeltaKind.enter, vd.kind);
+        // Internal full_payload MUST be stripped before delivery!
+        try testing.expect(vd.full_payload == null);
+        // Only projected field "score" present; "secret_note" and "owner" redacted!
+        try testing.expectEqual(@as(i64, 100), vd.record.?.payload.getField("score").int64);
+        try testing.expectEqual(Value.absent, vd.record.?.payload.getField("secret_note"));
+        try testing.expectEqual(Value.absent, vd.record.?.payload.getField("owner"));
+
+        // Wire ChangeEvent conversion also redacts unprojected fields & has absent before_indexed_fields
+        const wire_evs = try b_batch.toWireChangeEvents(testing.allocator, "acme");
+        defer {
+            for (wire_evs) |ev| ev.deinit(testing.allocator);
+            testing.allocator.free(wire_evs);
+        }
+        try testing.expectEqual(@as(usize, 1), wire_evs.len);
+        try testing.expectEqual(Value.absent, wire_evs[0].before_indexed_fields);
+        try testing.expectEqual(Value.absent, wire_evs[0].after_or_delta.getField("secret_note"));
+        try testing.expectEqual(@as(i64, 100), wire_evs[0].after_or_delta.getField("score").int64);
+
+        const c_batch = try rt.drainSubscriptionEvents(testing.allocator, sid_c);
+        defer c_batch.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), c_batch.invalidates.len);
+        try testing.expect(c_batch.invalidates[0].trigger_doc == null);
+    }
+
+    // 3. Bob flips p_bob_pub from public -> private -> Alice receives .exit / .delete with NO payload!
+    (try pe.mutate(.{
+        .client_id = "bob",
+        .mutation_id = "b-flip-priv",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p_bob_pub"),
+        .payload = bob_priv,
+    }, bob)).deinit(testing.allocator);
+
+    {
+        const b_batch = try rt.drainSubscriptionEvents(testing.allocator, sid_b);
+        defer b_batch.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), b_batch.view_deltas.len);
+        try testing.expectEqual(ViewDeltaKind.exit, b_batch.view_deltas[0].kind);
+        try testing.expect(b_batch.view_deltas[0].record == null);
+        try testing.expect(b_batch.view_deltas[0].full_payload == null);
+    }
+
+    // 4. Enqueue another public post, then REVOKE Alice's membership BEFORE drainSubscriptionEvents!
+    (try pe.mutate(.{
+        .client_id = "bob",
+        .mutation_id = "b-pub-2",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p_after_revoke"),
+        .payload = bob_pub,
+    }, bob)).deinit(testing.allocator);
+
+    const rev_ev = try store.revokeMembership("acme", "alice");
+    try rt.onRevocation(rev_ev);
+
+    {
+        const b_rev = try rt.drainSubscriptionEvents(testing.allocator, sid_b);
+        defer b_rev.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 0), b_rev.view_deltas.len);
+
+        const c_rev = try rt.drainSubscriptionEvents(testing.allocator, sid_c);
+        defer c_rev.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 0), c_rev.invalidates.len);
+    }
+}
+
+test "RealtimeEngine subscribeQuery supports or_groups and fulltext live Class B views" {
+    const testing = std.testing;
+    const storage = @import("../storage/mod.zig");
+
+    var rng = io_mod.Rng.init(3104);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "rt_or_ft", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(
+        testing.allocator,
+        &lsm,
+        &boundaries,
+        &schemas,
+        &rls,
+        null,
+        null,
+        .{},
+        clock.clock(),
+    );
+    defer pe.deinit();
+
+    // Allow dev-mode unindexed scan threshold so both or_groups and fulltext can run directly
+    var rt = RealtimeEngine.init(testing.allocator, &pe, .{
+        .default_budget = .{ .unindexed_scan_threshold = 1000 },
+    });
+    defer rt.deinit();
+    try rt.attachListener();
+    try rt.registerConnection(1, "acme");
+
+    const grp1 = [_]QueryFilter{.{ .field = "tag", .op = .eq, .value = .{ .string = "urgent" } }};
+    const grp2 = [_]QueryFilter{.{ .field = "tag", .op = .eq, .value = .{ .string = "pinned" } }};
+    const or_groups = [_][]const QueryFilter{ &grp1, &grp2 };
+
+    const sub_res = try rt.subscribeQuery(1, .{
+        .collection_path = try Path.parse("/orgs/acme/posts"),
+        .or_groups = &or_groups,
+        .fulltext = .{ .field = "body", .text = "zig database", .match_mode = .all_terms },
+        .order_by = &.{.{ .field = "priority", .direction = .desc }},
+        .limit = 5,
+    }, null, null);
+    defer sub_res.deinit(testing.allocator);
+    try testing.expect(sub_res == .ok);
+    const sid = sub_res.ok.subscription_id;
+
+    // 1. Matches or_groups ("urgent") AND fulltext ("zig database") -> enters!
+    const doc_match = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "Building a blazing fast Zig realtime database engine" } },
+        .{ .key = "priority", .value = .{ .int64 = 10 } },
+        .{ .key = "tag", .value = .{ .string = "urgent" } },
+    });
+    defer doc_match.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "w",
+        .mutation_id = "m-match",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p1"),
+        .payload = doc_match,
+    }, null)).deinit(testing.allocator);
+
+    // 2. Matches fulltext but fails or_groups ("normal") -> suppressed!
+    const doc_wrong_tag = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "Zig database notes" } },
+        .{ .key = "priority", .value = .{ .int64 = 99 } },
+        .{ .key = "tag", .value = .{ .string = "normal" } },
+    });
+    defer doc_wrong_tag.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "w",
+        .mutation_id = "m-wrong-tag",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p2"),
+        .payload = doc_wrong_tag,
+    }, null)).deinit(testing.allocator);
+
+    // 3. Matches or_groups ("pinned") but fails fulltext (missing "database") -> suppressed!
+    const doc_wrong_ft = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "Zig compiler tips" } },
+        .{ .key = "priority", .value = .{ .int64 = 88 } },
+        .{ .key = "tag", .value = .{ .string = "pinned" } },
+    });
+    defer doc_wrong_ft.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "w",
+        .mutation_id = "m-wrong-ft",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p3"),
+        .payload = doc_wrong_ft,
+    }, null)).deinit(testing.allocator);
+
+    const batch = try rt.drainSubscriptionEvents(testing.allocator, sid);
+    defer batch.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), batch.view_deltas.len);
+    try testing.expectEqual(ViewDeltaKind.enter, batch.view_deltas[0].kind);
+    try testing.expectEqualStrings("/orgs/acme/posts/p1", batch.view_deltas[0].record_path.bytes);
 }

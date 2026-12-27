@@ -22,7 +22,7 @@ const ChangeJournal = journal_mod.ChangeJournal;
 const PartitionEngine = pe_mod.PartitionEngine;
 
 pub const BuildConfig = struct {
-    max_records_per_step: usize = 64,
+    max_records_per_step: usize = 512,
     validate_on_complete: bool = true,
 };
 
@@ -43,6 +43,22 @@ pub const StepOutcome = struct {
     replay_revision: u64,
     done: bool,
     validation_errors: usize = 0,
+    indexed_entries: usize = 0,
+    error_name: ?[]const u8 = null,
+};
+
+/// Live progress snapshot for an online index build job, exposed for `ServerRuntime` metrics & APIs.
+pub const JobProgress = struct {
+    partition_id: []const u8,
+    index_id: u32,
+    state: BuildPhase,
+    scanned_records: u64,
+    indexed_entries: u64,
+    replayed_events: u64,
+    snapshot_revision: u64,
+    replay_revision: u64,
+    retries: u32,
+    error_name: ?[]const u8 = null,
 };
 
 const BuildJob = struct {
@@ -54,8 +70,10 @@ const BuildJob = struct {
     last_backfill_path: ?[]u8 = null,
     replay_rev: u64 = 0,
     total_backfilled: u64 = 0,
+    total_indexed_entries: u64 = 0,
     total_replayed: u64 = 0,
     retries: u32 = 0,
+    error_name: ?[]const u8 = null,
 
     fn deinit(self: *BuildJob, allocator: Allocator, pe: *PartitionEngine) void {
         if (self.snapshot) |snap| {
@@ -65,16 +83,32 @@ const BuildJob = struct {
         allocator.free(self.partition_id);
         if (self.last_backfill_path) |p| allocator.free(p);
     }
+
+    fn progress(self: *const BuildJob) JobProgress {
+        return .{
+            .partition_id = self.partition_id,
+            .index_id = self.index_id,
+            .state = self.phase,
+            .scanned_records = self.total_backfilled,
+            .indexed_entries = self.total_indexed_entries,
+            .replayed_events = self.total_replayed,
+            .snapshot_revision = self.snapshot_rev,
+            .replay_revision = self.replay_rev,
+            .retries = self.retries,
+            .error_name = self.error_name,
+        };
+    }
 };
 
 /// Online secondary index builder executing the `BUILDING -> backfill(R) -> replay(R+1..live) -> validate -> READY`
 /// protocol with throttled steps (`max_records_per_step`), crash-resume checkpoints in `0x05`,
-/// and atomic `.ready` state transition so `Planner` never observes an incomplete index.
+/// explicit `.failed` error propagation, and atomic `.ready` state transition so `Planner` never observes an incomplete index.
 pub const OnlineIndexBuilder = struct {
     allocator: Allocator,
     pe: *PartitionEngine,
     config: BuildConfig,
     jobs: std.ArrayList(*BuildJob) = .empty,
+    next_job_cursor: usize = 0,
 
     pub fn init(allocator: Allocator, pe: *PartitionEngine, config: BuildConfig) OnlineIndexBuilder {
         return .{
@@ -157,6 +191,23 @@ pub const OnlineIndexBuilder = struct {
         errdefer self.allocator.destroy(job);
 
         if (ckpt) |c| {
+            if (c.phase == .failed) {
+                self.pe.releaseSnapshot(snap);
+                job.* = .{
+                    .partition_id = try self.allocator.dupe(u8, partition_id),
+                    .index_id = index_id,
+                    .phase = .failed,
+                    .snapshot = null,
+                    .snapshot_rev = c.snapshot_rev,
+                    .replay_rev = c.replay_rev,
+                    .total_backfilled = c.total_backfilled,
+                    .total_replayed = c.total_replayed,
+                    .retries = c.retries,
+                    .error_name = "PreviousBuildFailed",
+                };
+                try self.jobs.append(self.allocator, job);
+                return true;
+            }
             const gc_floor = try self.pe.gcFloorRevision(partition_id, null);
             if (c.snapshot_rev < gc_floor) {
                 // Snapshot revision expired before crash; restart backfill cleanly at fresh snapshot.
@@ -220,11 +271,88 @@ pub const OnlineIndexBuilder = struct {
         return job.phase;
     }
 
+    pub fn jobProgress(self: *const OnlineIndexBuilder, partition_id: []const u8, index_id: u32) ?JobProgress {
+        const job = self.findJob(partition_id, index_id) orelse return null;
+        return job.progress();
+    }
+
+    pub fn allJobProgressAlloc(self: *const OnlineIndexBuilder, allocator: Allocator) Allocator.Error![]JobProgress {
+        const out = try allocator.alloc(JobProgress, self.jobs.items.len);
+        for (self.jobs.items, 0..) |job, i| {
+            out[i] = job.progress();
+        }
+        return out;
+    }
+
+    pub fn hasActiveJobs(self: *const OnlineIndexBuilder) bool {
+        for (self.jobs.items) |job| {
+            if (job.phase != .ready and job.phase != .failed) return true;
+        }
+        return false;
+    }
+
     /// Executes one throttled step (up to `config.max_records_per_step`) for `(partition_id, index_id)`.
     pub fn step(self: *OnlineIndexBuilder, partition_id: []const u8, index_id: u32) anyerror!StepOutcome {
+        return self.stepChunk(partition_id, index_id, null);
+    }
+
+    /// Executes one resumable, bounded-batch chunk (default `config.max_records_per_step`, e.g. 512)
+    /// so `ServerRuntime` can acquire and release `engine_mutex` between chunks.
+    /// Any error (`ArrayIndexLimitExceeded`, `OutOfMemory`, etc.) transitions the job to `.failed`,
+    /// releases its MVCC snapshot, records `error_name`, leaves the index non-`.ready`, and propagates `err`.
+    pub fn stepChunk(
+        self: *OnlineIndexBuilder,
+        partition_id: []const u8,
+        index_id: u32,
+        max_records_override: ?usize,
+    ) anyerror!StepOutcome {
         const job = self.findJob(partition_id, index_id) orelse return error.JobNotFound;
-        const def = self.pe.index_mgr.getIndex(index_id) orelse return error.IndexNotFound;
-        const batch_limit = @max(@as(usize, 1), self.config.max_records_per_step);
+        if (job.phase == .failed) return error.IndexBuildFailed;
+        const def = self.pe.index_mgr.getIndex(index_id) orelse {
+            self.markJobFailed(job, error.IndexNotFound);
+            return error.IndexNotFound;
+        };
+        const batch_limit = @max(@as(usize, 1), max_records_override orelse self.config.max_records_per_step);
+        return self.stepInner(job, def, batch_limit) catch |err| {
+            self.markJobFailed(job, err);
+            return err;
+        };
+    }
+
+    /// Drives one bounded chunk on the next active background build job (round-robin across queued jobs).
+    /// Returns `null` when no active (`.backfilling` / `.replaying` / `.validating`) jobs remain.
+    /// On error, the failing job is marked `.failed` (so future `runStep` calls move on to other jobs)
+    /// and the error is propagated to the caller.
+    pub fn runStep(self: *OnlineIndexBuilder, max_records_override: ?usize) anyerror!?StepOutcome {
+        const n = self.jobs.items.len;
+        if (n == 0) return null;
+        var checked: usize = 0;
+        while (checked < n) : (checked += 1) {
+            const idx = (self.next_job_cursor + checked) % n;
+            const job = self.jobs.items[idx];
+            if (job.phase == .ready or job.phase == .failed) continue;
+            self.next_job_cursor = (idx + 1) % n;
+            return try self.stepChunk(job.partition_id, job.index_id, max_records_override);
+        }
+        return null;
+    }
+
+    fn markJobFailed(self: *OnlineIndexBuilder, job: *BuildJob, err: anyerror) void {
+        if (job.snapshot) |snap| {
+            self.pe.releaseSnapshot(snap);
+            job.snapshot = null;
+        }
+        job.phase = .failed;
+        job.error_name = @errorName(err);
+        // Never allow a failed build to appear `.ready` in IndexManager.
+        self.pe.index_mgr.setIndexState(job.index_id, .building) catch {};
+        // Best-effort durable checkpoint recording `.failed` phase (ignore secondary errors on OOM/ENOSPC).
+        self.persistStateAndCheckpoint(job, .building) catch {};
+    }
+
+    fn stepInner(self: *OnlineIndexBuilder, job: *BuildJob, def: IndexDef, batch_limit: usize) anyerror!StepOutcome {
+        const partition_id = job.partition_id;
+        const index_id = job.index_id;
 
         switch (job.phase) {
             .ready => {
@@ -272,6 +400,7 @@ pub const OnlineIndexBuilder = struct {
                 defer wb.deinit();
 
                 var processed: usize = 0;
+                var entries_written: usize = 0;
                 var last_path_seen: ?[]u8 = null;
                 defer if (last_path_seen) |p| self.allocator.free(p);
                 var reached_eof = true;
@@ -309,6 +438,7 @@ pub const OnlineIndexBuilder = struct {
                         }
                         for (keys) |k| {
                             try wb.put(k, &.{});
+                            entries_written += 1;
                         }
                     }
                 }
@@ -318,6 +448,7 @@ pub const OnlineIndexBuilder = struct {
                     job.last_backfill_path = try self.allocator.dupe(u8, lp);
                 }
                 job.total_backfilled += processed;
+                job.total_indexed_entries += entries_written;
 
                 if (reached_eof) {
                     job.phase = .replaying;
@@ -343,6 +474,7 @@ pub const OnlineIndexBuilder = struct {
                     .snapshot_revision = job.snapshot_rev,
                     .replay_revision = job.replay_rev,
                     .done = false,
+                    .indexed_entries = entries_written,
                 };
             },
             .replaying => {
@@ -390,6 +522,7 @@ pub const OnlineIndexBuilder = struct {
                 var wb = WriteBatch.init(self.allocator);
                 defer wb.deinit();
 
+                var replay_entries_written: usize = 0;
                 for (events) |ev| {
                     if (!BoundaryRegistry.matchPatternExact(def.collection_pattern, ev.record_path)) continue;
                     const old_doc: ?Value = if (ev.before_indexed_fields == .object) ev.before_indexed_fields else null;
@@ -408,12 +541,14 @@ pub const OnlineIndexBuilder = struct {
                     for (new_keys) |nk| {
                         if (!containsKey(old_keys, nk)) {
                             try wb.put(nk, &.{});
+                            replay_entries_written += 1;
                         }
                     }
                 }
 
                 job.replay_rev = target_rev;
                 job.total_replayed += events.len;
+                job.total_indexed_entries += replay_entries_written;
 
                 const latest_live = try self.pe.currentRevision(partition_id, null);
                 if (job.replay_rev >= latest_live) {
@@ -432,6 +567,7 @@ pub const OnlineIndexBuilder = struct {
                     .snapshot_revision = job.snapshot_rev,
                     .replay_revision = job.replay_rev,
                     .done = false,
+                    .indexed_entries = replay_entries_written,
                 };
             },
             .validating => {
@@ -477,7 +613,7 @@ pub const OnlineIndexBuilder = struct {
 
                 const state_key = try indexStateMetaKey(self.allocator, partition_id, index_id);
                 defer self.allocator.free(state_key);
-                const state_val = [1]u8{@intFromEnum(IndexState.ready)};
+                const state_val = [1]u8{@backingInt(IndexState.ready)};
                 try wb.put(state_key, &state_val);
 
                 const ckpt_key = try indexCheckpointMetaKey(self.allocator, partition_id, index_id);
@@ -642,7 +778,7 @@ pub const OnlineIndexBuilder = struct {
 
         const state_key = try indexStateMetaKey(self.allocator, job.partition_id, job.index_id);
         defer self.allocator.free(state_key);
-        const state_val = [1]u8{@intFromEnum(state)};
+        const state_val = [1]u8{@backingInt(state)};
         try wb.put(state_key, &state_val);
 
         try self.writeCheckpointToBatch(&wb, job);
@@ -656,7 +792,7 @@ pub const OnlineIndexBuilder = struct {
         var val: std.ArrayList(u8) = .empty;
         defer val.deinit(self.allocator);
 
-        try val.append(self.allocator, @intFromEnum(job.phase));
+        try val.append(self.allocator, @backingInt(job.phase));
         try storage_codec.encodeU64Be(&val, self.allocator, job.snapshot_rev);
         try storage_codec.encodeU64Be(&val, self.allocator, job.replay_rev);
         try storage_codec.encodeU64Be(&val, self.allocator, job.total_backfilled);
@@ -735,12 +871,12 @@ fn indexCheckpointMetaKey(allocator: Allocator, partition_id: []const u8, index_
 fn encodePartitionRecordRange(allocator: Allocator, partition_id: []const u8) Allocator.Error!struct { start: []u8, end: []u8 } {
     var start: std.ArrayList(u8) = .empty;
     errdefer start.deinit(allocator);
-    try start.append(allocator, @intFromEnum(storage_codec.KeyFamily.record));
+    try start.append(allocator, @backingInt(storage_codec.KeyFamily.record));
     try storage_codec.encodeBytes(&start, allocator, partition_id);
 
     var end: std.ArrayList(u8) = .empty;
     errdefer end.deinit(allocator);
-    try end.append(allocator, @intFromEnum(storage_codec.KeyFamily.record));
+    try end.append(allocator, @backingInt(storage_codec.KeyFamily.record));
     try storage_codec.encodeBytesNoTerm(&end, allocator, partition_id);
     try end.appendSlice(allocator, &.{ 0x00, 0x01 });
 
@@ -753,13 +889,13 @@ fn encodePartitionRecordRange(allocator: Allocator, partition_id: []const u8) Al
 fn encodeIndexIdRange(allocator: Allocator, partition_id: []const u8, index_id: u32) Allocator.Error!struct { start: []u8, end: []u8 } {
     var start: std.ArrayList(u8) = .empty;
     errdefer start.deinit(allocator);
-    try start.append(allocator, @intFromEnum(storage_codec.KeyFamily.index));
+    try start.append(allocator, @backingInt(storage_codec.KeyFamily.index));
     try storage_codec.encodeBytes(&start, allocator, partition_id);
     try storage_codec.encodeU32Be(&start, allocator, index_id);
 
     var end: std.ArrayList(u8) = .empty;
     errdefer end.deinit(allocator);
-    try end.append(allocator, @intFromEnum(storage_codec.KeyFamily.index));
+    try end.append(allocator, @backingInt(storage_codec.KeyFamily.index));
     try storage_codec.encodeBytes(&end, allocator, partition_id);
     if (index_id < std.math.maxInt(u32)) {
         try storage_codec.encodeU32Be(&end, allocator, index_id + 1);
@@ -917,4 +1053,125 @@ test "OnlineIndexBuilder backfills throttled, replays concurrent writes, support
         defer top_path.deinit(testing.allocator);
         try testing.expectEqualStrings("/orgs/acme/posts/p1", top_path.bytes);
     }
+}
+
+test "OnlineIndexBuilder stepChunk/runStep progress stats and error propagation into .failed state" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    var rng = io_mod.Rng.init(302);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "ob_err_test", .{});
+    defer lsm.close();
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    // Seed 5 normal posts and 1 post with a 10-element tags array (exceeding index max_array_index_elements=4)
+    for (0..5) |i| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/ok_{d}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "ok-{d}", .{i});
+        const tags = [_]Value{ .{ .string = "zig" }, .{ .string = "zdb" } };
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "likes", .value = .{ .int64 = @intCast(i + 1) } },
+            .{ .key = "tags", .value = .{ .array = &tags } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "c1",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, null)).deinit(testing.allocator);
+    }
+
+    var big_tags: [10]Value = undefined;
+    for (0..10) |i| big_tags[i] = .{ .int64 = @intCast(i) };
+    const bad_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "likes", .value = .{ .int64 = 99 } },
+        .{ .key = "tags", .value = .{ .array = &big_tags } },
+    });
+    defer bad_doc.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "bad-arr",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/z_bad"),
+        .payload = bad_doc,
+    }, null)).deinit(testing.allocator);
+
+    var builder = OnlineIndexBuilder.init(testing.allocator, &pe, .{ .max_records_per_step = 2 });
+    defer builder.deinit();
+
+    // Job 1: valid scalar index (should complete cleanly via runStep)
+    try builder.startBuild("acme", .{
+        .id = 101,
+        .name = "posts_likes_ok",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "likes", .direction = .asc }},
+        .state = .building,
+    });
+
+    // Job 2: array_contains index with max_array_index_elements = 4 (MUST fail on z_bad!)
+    try builder.startBuild("acme", .{
+        .id = 102,
+        .name = "posts_tags_limited",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .array_contains,
+        .fields = &.{.{ .name = "tags", .direction = .asc }},
+        .state = .building,
+        .max_array_index_elements = 4,
+    });
+
+    try testing.expect(builder.hasActiveJobs());
+
+    var saw_array_limit_err = false;
+    var steps: usize = 0;
+    while (steps < 30) : (steps += 1) {
+        const res = builder.runStep(2) catch |err| {
+            try testing.expectEqual(error.ArrayIndexLimitExceeded, err);
+            saw_array_limit_err = true;
+            continue;
+        };
+        if (res == null) break;
+    }
+
+    try testing.expect(saw_array_limit_err);
+    try testing.expect(!builder.hasActiveJobs());
+
+    // Job 101 succeeded with accurate progress stats
+    const p101 = builder.jobProgress("acme", 101).?;
+    try testing.expectEqual(BuildPhase.ready, p101.state);
+    try testing.expectEqual(@as(u64, 6), p101.scanned_records);
+    try testing.expectEqual(@as(u64, 6), p101.indexed_entries);
+    try testing.expect(p101.error_name == null);
+    try testing.expectEqual(IndexState.ready, pe.index_mgr.getIndex(101).?.state);
+
+    // Job 102 transitioned to `.failed` (NEVER `.ready`), recorded `error_name`, and released its MVCC snapshot!
+    const p102 = builder.jobProgress("acme", 102).?;
+    try testing.expectEqual(BuildPhase.failed, p102.state);
+    try testing.expectEqualStrings("ArrayIndexLimitExceeded", p102.error_name.?);
+    try testing.expectEqual(IndexState.building, pe.index_mgr.getIndex(102).?.state);
+    try testing.expectEqual(@as(usize, 0), lsm.mvcc.snapshots.items.len);
+
+    // Subsequent stepChunk on failed job returns error.IndexBuildFailed
+    try testing.expectError(error.IndexBuildFailed, builder.stepChunk("acme", 102, 2));
+
+    // allJobProgressAlloc returns both jobs
+    const all_prog = try builder.allJobProgressAlloc(testing.allocator);
+    defer testing.allocator.free(all_prog);
+    try testing.expectEqual(@as(usize, 2), all_prog.len);
 }

@@ -1,0 +1,574 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const Allocator = std.mem.Allocator;
+
+pub const default_max_bytes: usize = 32 * 1024 * 1024;
+pub const num_shards: usize = 16;
+const multi_shard_min_bytes: usize = num_shards * 16 * 1024; // 256 KiB
+
+pub const can_use_threads: bool = !builtin.single_threaded and builtin.os.tag != .freestanding;
+
+fn syncIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+/// Cross-target Mutex wrapper backed by Zig 0.17.1 `std.Io.Mutex` on threaded targets
+/// and zero-cost no-op on freestanding/single-threaded targets (e.g. `wasm32-freestanding`).
+pub const SyncMutex = struct {
+    inner: if (can_use_threads) std.Io.Mutex else void = if (can_use_threads) .init else {},
+
+    pub const init: SyncMutex = .{};
+
+    pub inline fn lock(self: *SyncMutex) void {
+        if (comptime can_use_threads) {
+            self.inner.lockUncancelable(syncIo());
+        }
+    }
+
+    pub inline fn unlock(self: *SyncMutex) void {
+        if (comptime can_use_threads) {
+            self.inner.unlock(syncIo());
+        }
+    }
+};
+
+/// Cross-target Reader-Writer lock backed by Zig 0.17.1 `std.Io.RwLock`.
+pub const SyncRwLock = struct {
+    inner: if (can_use_threads) std.Io.RwLock else void = if (can_use_threads) .init else {},
+
+    pub const init: SyncRwLock = .{};
+
+    pub inline fn lock(self: *SyncRwLock) void {
+        if (comptime can_use_threads) {
+            self.inner.lockUncancelable(syncIo());
+        }
+    }
+
+    pub inline fn unlock(self: *SyncRwLock) void {
+        if (comptime can_use_threads) {
+            self.inner.unlock(syncIo());
+        }
+    }
+
+    pub inline fn lockShared(self: *SyncRwLock) void {
+        if (comptime can_use_threads) {
+            self.inner.lockSharedUncancelable(syncIo());
+        }
+    }
+
+    pub inline fn unlockShared(self: *SyncRwLock) void {
+        if (comptime can_use_threads) {
+            self.inner.unlockShared(syncIo());
+        }
+    }
+};
+
+/// Cross-target Condition variable backed by Zig 0.17.1 `std.Io.Condition`.
+pub const SyncCond = struct {
+    inner: if (can_use_threads) std.Io.Condition else void = if (can_use_threads) .init else {},
+
+    pub const init: SyncCond = .{};
+
+    pub inline fn wait(self: *SyncCond, mutex: *SyncMutex) void {
+        if (comptime can_use_threads) {
+            self.inner.waitUncancelable(syncIo(), &mutex.inner);
+        }
+    }
+
+    pub inline fn signal(self: *SyncCond) void {
+        if (comptime can_use_threads) {
+            self.inner.signal(syncIo());
+        }
+    }
+
+    pub inline fn broadcast(self: *SyncCond) void {
+        if (comptime can_use_threads) {
+            self.inner.broadcast(syncIo());
+        }
+    }
+};
+
+pub const BlockKey = struct {
+    file_id: u64,
+    block_offset: u64,
+};
+
+pub const BlockCacheStats = struct {
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    current_bytes: usize,
+    max_bytes: usize,
+};
+
+const Segment = enum(u8) {
+    probationary = 0,
+    protected = 1,
+};
+
+const CacheNode = struct {
+    key: BlockKey,
+    data: []u8,
+    segment: Segment,
+    prev: ?*CacheNode = null,
+    next: ?*CacheNode = null,
+};
+
+const LruList = struct {
+    head: ?*CacheNode = null, // MRU
+    tail: ?*CacheNode = null, // LRU
+    bytes: usize = 0,
+
+    fn pushFront(self: *LruList, node: *CacheNode) void {
+        node.prev = null;
+        node.next = self.head;
+        if (self.head) |h| {
+            h.prev = node;
+        } else {
+            self.tail = node;
+        }
+        self.head = node;
+        self.bytes += node.data.len;
+    }
+
+    fn remove(self: *LruList, node: *CacheNode) void {
+        if (node.prev) |p| {
+            p.next = node.next;
+        } else {
+            self.head = node.next;
+        }
+        if (node.next) |n| {
+            n.prev = node.prev;
+        } else {
+            self.tail = node.prev;
+        }
+        node.prev = null;
+        node.next = null;
+        self.bytes -= node.data.len;
+    }
+
+    fn popBack(self: *LruList) ?*CacheNode {
+        const t = self.tail orelse return null;
+        self.remove(t);
+        return t;
+    }
+};
+
+const BlockKeyContext = struct {
+    pub fn hash(_: @This(), key: BlockKey) u64 {
+        return hashBlockKey(key);
+    }
+
+    pub fn eql(_: @This(), a: BlockKey, b: BlockKey) bool {
+        return a.file_id == b.file_id and a.block_offset == b.block_offset;
+    }
+};
+
+fn hashBlockKey(key: BlockKey) u64 {
+    var h: u64 = key.file_id *% 0x9e3779b97f4a7c15;
+    h ^= key.block_offset *% 0xbf58476d1ce4e5b9;
+    h ^= h >> 30;
+    h *%= 0xbf58476d1ce4e5b9;
+    h ^= h >> 27;
+    h *%= 0x94d049bb133111eb;
+    h ^= h >> 31;
+    return h;
+}
+
+const CacheShard = struct {
+    mutex: SyncMutex = .init,
+    map: std.HashMapUnmanaged(BlockKey, *CacheNode, BlockKeyContext, 80) = .empty,
+    probationary: LruList = .{},
+    protected: LruList = .{},
+    used_bytes: usize = 0,
+    max_bytes: usize = 0,
+    protected_max_bytes: usize = 0,
+
+    fn deinit(self: *CacheShard, allocator: Allocator) void {
+        var it = self.map.valueIterator();
+        while (it.next()) |node_ptr| {
+            const node = node_ptr.*;
+            allocator.free(node.data);
+            allocator.destroy(node);
+        }
+        self.map.deinit(allocator);
+        self.probationary = .{};
+        self.protected = .{};
+        self.used_bytes = 0;
+    }
+
+    fn listFor(self: *CacheShard, seg: Segment) *LruList {
+        return switch (seg) {
+            .probationary => &self.probationary,
+            .protected => &self.protected,
+        };
+    }
+
+    fn promoteToProtected(self: *CacheShard, node: *CacheNode) void {
+        if (node.segment == .protected) {
+            self.protected.remove(node);
+            self.protected.pushFront(node);
+            return;
+        }
+        if (self.protected_max_bytes == 0 or node.data.len > self.protected_max_bytes) {
+            // Keep in probationary MRU if protected segment cannot fit this block
+            self.probationary.remove(node);
+            self.probationary.pushFront(node);
+            return;
+        }
+        self.probationary.remove(node);
+        node.segment = .protected;
+        self.protected.pushFront(node);
+
+        // Demote LRU entries from protected back to probationary MRU if protected exceeds its cap
+        while (self.protected.bytes > self.protected_max_bytes) {
+            const demoted = self.protected.popBack() orelse break;
+            demoted.segment = .probationary;
+            self.probationary.pushFront(demoted);
+        }
+    }
+};
+
+/// Thread-safe sharded SLRU (Segmented LRU: Probationary + Protected) global SSTable block cache.
+/// Keyed by `(file_id, block_offset)` with atomic hit/miss/eviction/byte accounting and zero-UAF copies.
+pub const BlockCache = struct {
+    allocator: Allocator,
+    max_bytes: usize,
+    active_shards: usize,
+    shards: [num_shards]CacheShard,
+
+    hits: std.atomic.Value(u64) = .init(0),
+    misses: std.atomic.Value(u64) = .init(0),
+    evictions: std.atomic.Value(u64) = .init(0),
+    current_bytes: std.atomic.Value(usize) = .init(0),
+
+    pub fn init(allocator: Allocator, max_bytes: usize) BlockCache {
+        const use_shards: usize = if (max_bytes >= multi_shard_min_bytes) num_shards else 1;
+        return initWithShards(allocator, max_bytes, use_shards);
+    }
+
+    pub fn initWithShards(allocator: Allocator, max_bytes: usize, shard_count: usize) BlockCache {
+        const clamped_shards: usize = std.math.clamp(shard_count, 1, num_shards);
+        var self = BlockCache{
+            .allocator = allocator,
+            .max_bytes = max_bytes,
+            .active_shards = clamped_shards,
+            .shards = undefined,
+        };
+        const base_budget = if (max_bytes == 0) 0 else max_bytes / clamped_shards;
+        const remainder = if (max_bytes == 0) 0 else max_bytes % clamped_shards;
+        for (0..num_shards) |i| {
+            const budget = if (i < clamped_shards)
+                base_budget + (if (i < remainder) @as(usize, 1) else 0)
+            else
+                0;
+            const prot_budget = (budget * 4) / 5; // 80% protected, 20% probationary floor
+            self.shards[i] = .{
+                .max_bytes = budget,
+                .protected_max_bytes = prot_budget,
+            };
+        }
+        return self;
+    }
+
+    pub fn create(allocator: Allocator, max_bytes: usize) Allocator.Error!*BlockCache {
+        const ptr = try allocator.create(BlockCache);
+        ptr.* = init(allocator, max_bytes);
+        return ptr;
+    }
+
+    pub fn destroy(self: *BlockCache) void {
+        const alloc = self.allocator;
+        self.deinit();
+        alloc.destroy(self);
+    }
+
+    pub fn deinit(self: *BlockCache) void {
+        for (&self.shards) |*shard| {
+            shard.mutex.lock();
+            shard.deinit(self.allocator);
+            shard.mutex.unlock();
+        }
+        self.current_bytes.store(0, .monotonic);
+    }
+
+    inline fn shardIndex(self: *const BlockCache, key: BlockKey) usize {
+        if (self.active_shards == 1) return 0;
+        return @intCast(hashBlockKey(key) % self.active_shards);
+    }
+
+    /// Looks up `(file_id, block_offset)` and returns an owned copy allocated via `allocator`.
+    /// On hit, promotes the entry to MRU / protected segment and increments `hits`.
+    /// On miss (or OOM during copy), increments `misses` and returns `null`.
+    pub fn get(self: *BlockCache, allocator: Allocator, file_id: u64, block_offset: u64) ?[]u8 {
+        if (self.max_bytes == 0) {
+            _ = self.misses.fetchAdd(1, .monotonic);
+            return null;
+        }
+        const key = BlockKey{ .file_id = file_id, .block_offset = block_offset };
+        const shard = &self.shards[self.shardIndex(key)];
+
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+
+        const node = shard.map.get(key) orelse {
+            _ = self.misses.fetchAdd(1, .monotonic);
+            return null;
+        };
+
+        const copy = allocator.dupe(u8, node.data) catch {
+            _ = self.misses.fetchAdd(1, .monotonic);
+            return null;
+        };
+
+        shard.promoteToProtected(node);
+        _ = self.hits.fetchAdd(1, .monotonic);
+        return copy;
+    }
+
+    /// Inserts or updates `(file_id, block_offset) -> data` into the probationary MRU head,
+    /// evicting LRU entries when over the shard byte budget.
+    pub fn put(self: *BlockCache, file_id: u64, block_offset: u64, data: []const u8) void {
+        if (self.max_bytes == 0 or data.len == 0) return;
+        const key = BlockKey{ .file_id = file_id, .block_offset = block_offset };
+        const shard = &self.shards[self.shardIndex(key)];
+
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+
+        if (shard.max_bytes == 0 or data.len > shard.max_bytes) return;
+
+        if (shard.map.get(key)) |existing| {
+            const new_data = self.allocator.dupe(u8, data) catch return;
+            const old_len = existing.data.len;
+            const seg_list = shard.listFor(existing.segment);
+            seg_list.remove(existing);
+            self.allocator.free(existing.data);
+            existing.data = new_data;
+            seg_list.pushFront(existing);
+
+            shard.used_bytes = shard.used_bytes - old_len + new_data.len;
+            if (new_data.len >= old_len) {
+                _ = self.current_bytes.fetchAdd(new_data.len - old_len, .monotonic);
+            } else {
+                _ = self.current_bytes.fetchSub(old_len - new_data.len, .monotonic);
+            }
+            if (existing.segment == .protected) {
+                while (shard.protected.bytes > shard.protected_max_bytes) {
+                    const demoted = shard.protected.popBack() orelse break;
+                    demoted.segment = .probationary;
+                    shard.probationary.pushFront(demoted);
+                }
+            }
+            self.evictOverBudgetLocked(shard);
+            return;
+        }
+
+        const dup = self.allocator.dupe(u8, data) catch return;
+        const node = self.allocator.create(CacheNode) catch {
+            self.allocator.free(dup);
+            return;
+        };
+        node.* = .{
+            .key = key,
+            .data = dup,
+            .segment = .probationary,
+        };
+
+        shard.map.put(self.allocator, key, node) catch {
+            self.allocator.free(dup);
+            self.allocator.destroy(node);
+            return;
+        };
+
+        shard.probationary.pushFront(node);
+        shard.used_bytes += dup.len;
+        _ = self.current_bytes.fetchAdd(dup.len, .monotonic);
+
+        self.evictOverBudgetLocked(shard);
+    }
+
+    fn evictOverBudgetLocked(self: *BlockCache, shard: *CacheShard) void {
+        while (shard.used_bytes > shard.max_bytes) {
+            const victim = shard.probationary.popBack() orelse shard.protected.popBack() orelse break;
+            _ = shard.map.remove(victim.key);
+            const vlen = victim.data.len;
+            shard.used_bytes -= vlen;
+            _ = self.current_bytes.fetchSub(vlen, .monotonic);
+            _ = self.evictions.fetchAdd(1, .monotonic);
+            self.allocator.free(victim.data);
+            self.allocator.destroy(victim);
+        }
+    }
+
+    /// Invalidates and frees all cached blocks belonging to `file_id` (e.g. after SSTable compaction).
+    pub fn invalidateFile(self: *BlockCache, file_id: u64) void {
+        if (self.max_bytes == 0) return;
+
+        var removed_keys: std.ArrayList(BlockKey) = .empty;
+        defer removed_keys.deinit(self.allocator);
+
+        for (0..self.active_shards) |i| {
+            const shard = &self.shards[i];
+            shard.mutex.lock();
+            defer shard.mutex.unlock();
+
+            removed_keys.clearRetainingCapacity();
+            var kit = shard.map.keyIterator();
+            while (kit.next()) |k| {
+                if (k.file_id == file_id) {
+                    removed_keys.append(self.allocator, k.*) catch continue;
+                }
+            }
+
+            for (removed_keys.items) |k| {
+                if (shard.map.fetchRemove(k)) |kv| {
+                    const node = kv.value;
+                    shard.listFor(node.segment).remove(node);
+                    const nlen = node.data.len;
+                    shard.used_bytes -= nlen;
+                    _ = self.current_bytes.fetchSub(nlen, .monotonic);
+                    self.allocator.free(node.data);
+                    self.allocator.destroy(node);
+                }
+            }
+        }
+    }
+
+    pub fn stats(self: *const BlockCache) BlockCacheStats {
+        return .{
+            .hits = self.hits.load(.monotonic),
+            .misses = self.misses.load(.monotonic),
+            .evictions = self.evictions.load(.monotonic),
+            .current_bytes = self.current_bytes.load(.monotonic),
+            .max_bytes = self.max_bytes,
+        };
+    }
+};
+
+test "BlockCache SLRU hit/miss, protected promotion, scan-resistant eviction, invalidation, and zero leaks" {
+    const testing = std.testing;
+
+    // 500-byte budget (1 shard -> exact deterministic accounting; protected cap = 400 bytes)
+    var cache = BlockCache.init(testing.allocator, 500);
+    defer cache.deinit();
+
+    // Miss on empty cache
+    try testing.expect(cache.get(testing.allocator, 1, 0) == null);
+    try testing.expectEqual(@as(u64, 0), cache.hits.load(.monotonic));
+    try testing.expectEqual(@as(u64, 1), cache.misses.load(.monotonic));
+
+    const b1: [100]u8 = @splat('A');
+    const b2: [100]u8 = @splat('B');
+    const b3: [100]u8 = @splat('C');
+    const b4: [100]u8 = @splat('D');
+    const b5: [100]u8 = @splat('E');
+    const b6: [100]u8 = @splat('F');
+
+    cache.put(1, 0, &b1);
+    cache.put(1, 100, &b2);
+    cache.put(2, 0, &b3);
+    try testing.expectEqual(@as(usize, 300), cache.current_bytes.load(.monotonic));
+
+    // Read (1, 0) twice -> promotes (1, 0) into protected segment!
+    {
+        const got = cache.get(testing.allocator, 1, 0).?;
+        defer testing.allocator.free(got);
+        try testing.expectEqualSlices(u8, &b1, got);
+    }
+    try testing.expectEqual(@as(u64, 1), cache.hits.load(.monotonic));
+
+    // Now flood with one-time scan blocks (b4, b5, b6) -> total would exceed 500 bytes.
+    // Probationary blocks (1, 100), (2, 0) should be evicted BEFORE protected hot block (1, 0)!
+    cache.put(3, 0, &b4);
+    cache.put(3, 100, &b5);
+    cache.put(3, 200, &b6);
+
+    try testing.expect(cache.evictions.load(.monotonic) >= 1);
+    try testing.expect(cache.current_bytes.load(.monotonic) <= 500);
+
+    // Hot protected block (1, 0) MUST still be cached (SLRU scan resistance!)
+    {
+        const got_hot = cache.get(testing.allocator, 1, 0).?;
+        defer testing.allocator.free(got_hot);
+        try testing.expectEqualSlices(u8, &b1, got_hot);
+    }
+
+    // Oldest untouched probationary block (1, 100) was evicted
+    try testing.expect(cache.get(testing.allocator, 1, 100) == null);
+
+    // Invalidate file 3 -> removes all file 3 blocks while preserving file 1
+    const bytes_before_inv = cache.current_bytes.load(.monotonic);
+    cache.invalidateFile(3);
+    try testing.expect(cache.current_bytes.load(.monotonic) < bytes_before_inv);
+    try testing.expect(cache.get(testing.allocator, 3, 200) == null);
+    {
+        const still_there = cache.get(testing.allocator, 1, 0).?;
+        defer testing.allocator.free(still_there);
+        try testing.expectEqualSlices(u8, &b1, still_there);
+    }
+
+    // Invalidate file 1 -> cache empty
+    cache.invalidateFile(1);
+    cache.invalidateFile(2);
+    try testing.expectEqual(@as(usize, 0), cache.current_bytes.load(.monotonic));
+}
+
+test "BlockCache multi-threaded sharded concurrent get/put/invalidate stress test" {
+    if (comptime !can_use_threads) return;
+    const testing = std.testing;
+
+    var cache = BlockCache.initWithShards(testing.allocator, 64 * 1024, num_shards);
+    defer cache.deinit();
+
+    const WorkerCtx = struct {
+        cache: *BlockCache,
+        tid: u64,
+        failed: *std.atomic.Value(bool),
+
+        fn run(ctx: @This()) void {
+            var buf: [256]u8 = undefined;
+            for (0..200) |i| {
+                const file_id: u64 = (ctx.tid % 4) + 1;
+                const off: u64 = @intCast((i % 32) * 256);
+                @memset(&buf, @intCast((file_id * 31 + (i % 32)) & 0xFF));
+                ctx.cache.put(file_id, off, &buf);
+
+                if (ctx.cache.get(testing.allocator, file_id, off)) |got| {
+                    defer testing.allocator.free(got);
+                    if (got.len != 256) {
+                        ctx.failed.store(true, .monotonic);
+                        return;
+                    }
+                    // Every byte in a block must be identical (no torn read!)
+                    const first = got[0];
+                    for (got[1..]) |b| {
+                        if (b != first) {
+                            ctx.failed.store(true, .monotonic);
+                            return;
+                        }
+                    }
+                }
+                if (i % 50 == 49) {
+                    ctx.cache.invalidateFile(file_id);
+                }
+            }
+        }
+    };
+
+    var failed = std.atomic.Value(bool).init(false);
+    var threads: [4]std.Thread = undefined;
+    for (0..threads.len) |t| {
+        threads[t] = try std.Thread.spawn(.{}, WorkerCtx.run, .{WorkerCtx{
+            .cache = &cache,
+            .tid = t,
+            .failed = &failed,
+        }});
+    }
+    for (threads) |th| th.join();
+
+    try testing.expect(!failed.load(.monotonic));
+    const st = cache.stats();
+    try testing.expect(st.hits > 0);
+    try testing.expect(st.current_bytes <= st.max_bytes);
+}

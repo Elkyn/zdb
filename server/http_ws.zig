@@ -54,6 +54,7 @@ const RlsEngine = security.RlsEngine;
 const MembershipStore = security.MembershipStore;
 const SecurityVersionTracker = security.SecurityVersionTracker;
 const ClassAEngine = realtime.ClassAEngine;
+const RealtimeEngine = realtime.RealtimeEngine;
 const SubscriptionKind = realtime.SubscriptionKind;
 
 pub const ServerConfig = config_mod.ServerConfig;
@@ -66,6 +67,8 @@ const max_ws_frame_bytes: usize = 8 * 1024 * 1024;
 const max_pre_auth_ws_frame_bytes: usize = 64 * 1024;
 const max_http_connections: usize = 1024;
 const http_read_timeout_ms: u32 = 15_000;
+const http_keep_alive_timeout_ms: u32 = 5_000;
+const http_max_keep_alive_requests: usize = 256;
 const ws_write_timeout_ms: i64 = 5_000;
 
 pub const WsConnection = struct {
@@ -280,6 +283,14 @@ fn buildSchemaMatchPatternAlloc(allocator: Allocator, collection_pattern: []cons
     return allocator.dupe(u8, collection_pattern);
 }
 
+const MutateWaiter = struct {
+    env: MutationEnvelope,
+    auth: ?AuthContext,
+    start_ns: i64,
+    result: ?(anyerror!partition.MutateOutcome) = null,
+    done: bool = false,
+};
+
 pub const ServerRuntime = struct {
     allocator: Allocator,
     io: std.Io,
@@ -301,13 +312,23 @@ pub const ServerRuntime = struct {
     jwt_validation_cfg: JwtValidationConfig,
     partition_engine: PartitionEngine,
     class_a: ClassAEngine,
+    realtime_engine: RealtimeEngine,
+    gc_manager: partition.GcManager,
+    online_index_builder: partition.OnlineIndexBuilder,
     raft_engine: ?*raft_net.CoreRaftEngine = null,
     backup_stop: std.atomic.Value(bool) = .init(false),
     backup_thread: ?std.Thread = null,
+    gc_thread: ?std.Thread = null,
+    index_builder_thread: ?std.Thread = null,
+    index_builder_wake_mutex: std.Io.Mutex = .init,
+    index_builder_cond: std.Io.Condition = .init,
+    index_builder_signaled: bool = false,
     raft_status_thread: ?std.Thread = null,
+    wal_archive_client: ?*archive.ObjectStoreClient = null,
+    wal_archiver: ?*archive.WalArchiver = null,
     manual_backup_seq: std.atomic.Value(u64) = .init(1),
 
-    // Lock-free /readyz atomic snapshot fields (never acquire engine_mutex on /readyz)
+    // Lock-free /readyz atomic snapshot fields (never acquire engine_mutex/engine_rwlock on /readyz)
     ready_atomic: std.atomic.Value(bool) = .init(true),
     cached_epoch_atomic: std.atomic.Value(u64) = .init(0),
     cached_seq_atomic: std.atomic.Value(u64) = .init(0),
@@ -321,10 +342,40 @@ pub const ServerRuntime = struct {
 
     metrics: MetricsRegistry = .{},
     engine_mutex: std.Io.Mutex = .init,
+    engine_rwlock: std.Io.RwLock = .init,
+    gc_mutex: std.Io.Mutex = .init,
+    gc_cond: std.Io.Condition = .init,
+    gc_leader_active: bool = false,
+    gc_queue: std.ArrayList(*MutateWaiter) = .empty,
     ws_mutex: std.Io.Mutex = .init,
     ws_conns: std.ArrayList(*WsConnection) = .empty,
+    ws_conns_by_id: std.AutoHashMapUnmanaged(u64, *WsConnection) = .empty,
     next_conn_id: std.atomic.Value(u64) = .init(1),
     next_delta_req_id: std.atomic.Value(u32) = .init(1_000_000),
+
+    pub fn lockEngineShared(self: *ServerRuntime) void {
+        if (self.raft_engine != null) {
+            self.engine_mutex.lockUncancelable(self.io);
+        }
+        self.engine_rwlock.lockSharedUncancelable(self.io);
+    }
+
+    pub fn unlockEngineShared(self: *ServerRuntime) void {
+        self.engine_rwlock.unlockShared(self.io);
+        if (self.raft_engine != null) {
+            self.engine_mutex.unlock(self.io);
+        }
+    }
+
+    pub fn lockEngineExclusive(self: *ServerRuntime) void {
+        self.engine_mutex.lockUncancelable(self.io);
+        self.engine_rwlock.lockUncancelable(self.io);
+    }
+
+    pub fn unlockEngineExclusive(self: *ServerRuntime) void {
+        self.engine_rwlock.unlock(self.io);
+        self.engine_mutex.unlock(self.io);
+    }
 
     pub fn create(allocator: Allocator, io: std.Io, cfg: ServerConfig) !*ServerRuntime {
         const self = try allocator.create(ServerRuntime);
@@ -340,9 +391,15 @@ pub const ServerRuntime = struct {
         self.base_dir = base_dir;
         self.owns_base_dir = true;
         self.storage_io = io_mod.PosixStorageIO.init(allocator, io, self.base_dir);
+        errdefer self.storage_io.deinit();
         self.clock = io_mod.RealClock.init(io);
-        self.lsm = try LsmEngine.open(allocator, self.storage_io.storageIO(), self.clock.clock(), ".", .{});
+        self.lsm = try LsmEngine.open(allocator, self.storage_io.storageIO(), self.clock.clock(), ".", .{
+            .enable_group_commit = true,
+            .background_compaction = true,
+            .block_cache_bytes = 32 * 1024 * 1024,
+        });
         errdefer self.lsm.close();
+        try self.lsm.startBackgroundWorker();
 
         self.boundaries = try BoundaryRegistry.initDefault(allocator, cfg.message_buckets);
         errdefer self.boundaries.deinit();
@@ -406,16 +463,49 @@ pub const ServerRuntime = struct {
         errdefer self.class_a.deinit();
         try self.class_a.attachListener();
 
+        self.realtime_engine = RealtimeEngine.init(allocator, &self.partition_engine, .{
+            .coalesce_window_ns = 0,
+            .backpressure = .{
+                .max_pending_bytes = if (cfg.ws_max_pending_bytes > 0) cfg.ws_max_pending_bytes else 1024 * 1024,
+                .max_subscriptions_per_conn = if (cfg.ws_max_subs_per_conn > 0) cfg.ws_max_subs_per_conn else 256,
+                .max_subscriptions_per_tenant = @max(@as(usize, 4096), cfg.ws_max_subs_per_conn *| 16),
+            },
+            .default_budget = .{
+                .unindexed_scan_threshold = cfg.unindexed_scan_threshold,
+            },
+        });
+        errdefer self.realtime_engine.deinit();
+        try self.realtime_engine.attachListener();
+
+        self.gc_manager = partition.GcManager.init(allocator, &self.partition_engine, .{});
+        errdefer self.gc_manager.deinit();
+
+        self.online_index_builder = partition.OnlineIndexBuilder.init(allocator, &self.partition_engine, .{});
+        errdefer self.online_index_builder.deinit();
+
         self.metrics = .{};
         self.engine_mutex = .init;
+        self.engine_rwlock = .init;
+        self.gc_mutex = .init;
+        self.gc_cond = .init;
+        self.gc_leader_active = false;
+        self.gc_queue = .empty;
         self.ws_mutex = .init;
         self.ws_conns = .empty;
+        self.ws_conns_by_id = .empty;
         self.next_conn_id = .init(1);
         self.next_delta_req_id = .init(1_000_000);
         self.raft_engine = null;
         self.backup_stop = .init(false);
         self.backup_thread = null;
+        self.gc_thread = null;
+        self.index_builder_thread = null;
+        self.index_builder_wake_mutex = .init;
+        self.index_builder_cond = .init;
+        self.index_builder_signaled = false;
         self.raft_status_thread = null;
+        self.wal_archive_client = null;
+        self.wal_archiver = null;
         self.manual_backup_seq = .init(1);
         self.raft_snap_mutex = .init;
         self.cached_raft_groups = .empty;
@@ -463,11 +553,280 @@ pub const ServerRuntime = struct {
             self.raft_status_thread = std.Thread.spawn(.{}, raftStatusRefreshLoop, .{self}) catch null;
         }
 
+        // Resume any persisted `.building` indexes on startup and launch background OnlineIndexBuilder worker
+        self.resumePersistedBuildingIndexesLocked();
+        if (self.online_index_builder.hasActiveJobs()) {
+            self.index_builder_signaled = true;
+        }
+        self.index_builder_thread = std.Thread.spawn(.{}, indexBuilderLoop, .{self}) catch null;
+
+        if (cfg.gc_interval_sec > 0) {
+            self.gc_thread = std.Thread.spawn(.{}, scheduledGcLoop, .{self}) catch null;
+        }
+
         if (cfg.backup_interval_sec > 0) {
             self.backup_thread = std.Thread.spawn(.{}, scheduledBackupLoop, .{self}) catch null;
         }
 
+        // Start continuous WAL archiver when archiving or periodic backups are configured
+        if (cfg.archive_endpoint.len > 0 or cfg.backup_interval_sec > 0) {
+            self.startWalArchiverBestEffort();
+        }
+
         return self;
+    }
+
+    fn startWalArchiverBestEffort(self: *ServerRuntime) void {
+        const cfg = self.config;
+        const bucket = if (cfg.archive_bucket.len > 0) cfg.archive_bucket else "zdb-backups";
+
+        const client = self.allocator.create(archive.ObjectStoreClient) catch return;
+        const init_res: anyerror!archive.ObjectStoreClient = if (cfg.archive_endpoint.len > 0) blk: {
+            if (std.mem.startsWith(u8, cfg.archive_endpoint, "http://") or
+                std.mem.startsWith(u8, cfg.archive_endpoint, "https://"))
+            {
+                break :blk archive.ObjectStoreClient.initHttp(self.allocator, self.io, cfg.archive_endpoint, bucket);
+            }
+            break :blk archive.ObjectStoreClient.initLocalDir(self.allocator, self.io, cfg.archive_endpoint, bucket);
+        } else blk: {
+            const local_arch = std.fmt.allocPrint(self.allocator, "{s}/archive", .{cfg.data_dir}) catch |err| break :blk err;
+            defer self.allocator.free(local_arch);
+            break :blk archive.ObjectStoreClient.initLocalDir(self.allocator, self.io, local_arch, bucket);
+        };
+        client.* = init_res catch |err| {
+            self.allocator.destroy(client);
+            logger.warn(self.io, "wal_archiver", "failed to initialize archive object store client", &.{
+                logger.Field.str("error", @errorName(err)),
+            });
+            return;
+        };
+
+        const arch = self.allocator.create(archive.WalArchiver) catch {
+            client.deinit();
+            self.allocator.destroy(client);
+            return;
+        };
+        arch.* = archive.WalArchiver.init(
+            self.allocator,
+            self.io,
+            cfg.data_dir,
+            client,
+            self.lsm.manifest.database_epoch,
+            null,
+        ) catch |err| {
+            self.allocator.destroy(arch);
+            client.deinit();
+            self.allocator.destroy(client);
+            logger.warn(self.io, "wal_archiver", "failed to initialize WAL archiver", &.{
+                logger.Field.str("error", @errorName(err)),
+            });
+            return;
+        };
+
+        arch.startBackground(1000) catch |err| {
+            arch.deinit();
+            self.allocator.destroy(arch);
+            client.deinit();
+            self.allocator.destroy(client);
+            logger.warn(self.io, "wal_archiver", "failed to start WAL archiver background thread", &.{
+                logger.Field.str("error", @errorName(err)),
+            });
+            return;
+        };
+
+        self.wal_archive_client = client;
+        self.wal_archiver = arch;
+    }
+
+    fn discoverActivePartitionsLocked(self: *const ServerRuntime, allocator: Allocator) Allocator.Error![][]u8 {
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(allocator);
+        var out: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (out.items) |p| allocator.free(p);
+            out.deinit(allocator);
+        }
+
+        const meta_start = [_]u8{@backingInt(codec.storage_codec.KeyFamily.meta)};
+        const meta_end = [_]u8{@backingInt(codec.storage_codec.KeyFamily.meta) + 1};
+        const max_partitions: usize = 4096;
+
+        if (self.lsm.iterator(&meta_start, &meta_end, null)) |it_val| {
+            var it = it_val;
+            defer it.deinit();
+            var scratch_arena = std.heap.ArenaAllocator.init(allocator);
+            defer scratch_arena.deinit();
+            while (it.next() catch null) |kv| {
+                _ = scratch_arena.reset(.retain_capacity);
+                const scratch = scratch_arena.allocator();
+                var kpos: usize = 1;
+                const pid = codec.storage_codec.decodeBytes(kv.key, &kpos, scratch) catch continue;
+                if (pid.len == 0 or std.mem.eql(u8, pid, partition.IndexManager.catalog_partition_id)) continue;
+                if (!seen.contains(pid)) {
+                    if (out.items.len >= max_partitions) break;
+                    const dup = try allocator.dupe(u8, pid);
+                    errdefer allocator.free(dup);
+                    try seen.put(allocator, dup, {});
+                    try out.append(allocator, dup);
+                }
+            }
+        } else |_| {}
+
+        return out.toOwnedSlice(allocator);
+    }
+
+    fn resumePersistedBuildingIndexesLocked(self: *ServerRuntime) void {
+        const pids = self.discoverActivePartitionsLocked(self.allocator) catch return;
+        defer {
+            for (pids) |p| self.allocator.free(p);
+            self.allocator.free(pids);
+        }
+        const defs = self.partition_engine.index_mgr.listIndexesAlloc(self.allocator) catch return;
+        defer self.allocator.free(defs);
+        for (defs) |d| {
+            if (d.state != .building) continue;
+            if (pids.len == 0) {
+                _ = self.online_index_builder.resumeFromDisk("default", d.id) catch {};
+            } else {
+                for (pids) |pid| {
+                    _ = self.online_index_builder.resumeFromDisk(pid, d.id) catch {};
+                }
+            }
+        }
+    }
+
+    fn enqueueOnlineIndexBuildLocked(self: *ServerRuntime, def: IndexDef, explicit_partition_id: ?[]const u8) !void {
+        if (explicit_partition_id) |pid| {
+            if (pid.len > 0) {
+                try self.online_index_builder.startBuild(pid, def);
+                return;
+            }
+        }
+        const pids = try self.discoverActivePartitionsLocked(self.allocator);
+        defer {
+            for (pids) |p| self.allocator.free(p);
+            self.allocator.free(pids);
+        }
+        if (pids.len == 0) {
+            try self.online_index_builder.startBuild("default", def);
+            return;
+        }
+        for (pids) |pid| {
+            try self.online_index_builder.startBuild(pid, def);
+        }
+    }
+
+    fn wakeIndexBuilder(self: *ServerRuntime) void {
+        self.index_builder_wake_mutex.lockUncancelable(self.io);
+        self.index_builder_signaled = true;
+        self.index_builder_cond.signal(self.io);
+        self.index_builder_wake_mutex.unlock(self.io);
+    }
+
+    fn indexBuilderLoop(self: *ServerRuntime) void {
+        while (true) {
+            self.index_builder_wake_mutex.lockUncancelable(self.io);
+            while (!self.backup_stop.load(.acquire) and !self.index_builder_signaled) {
+                self.index_builder_cond.waitUncancelable(self.io, &self.index_builder_wake_mutex);
+            }
+            self.index_builder_signaled = false;
+            const stopping = self.backup_stop.load(.acquire);
+            self.index_builder_wake_mutex.unlock(self.io);
+            if (stopping) return;
+
+            while (!self.backup_stop.load(.acquire)) {
+                self.lockEngineExclusive();
+                const step_res = self.online_index_builder.runStep(512);
+                if (step_res) |maybe_out| {
+                    if (maybe_out) |out| {
+                        if (out.done and out.phase == .ready) {
+                            var any_other_active = false;
+                            var any_failed = false;
+                            for (self.online_index_builder.jobs.items) |j| {
+                                if (j.index_id == out.index_id) {
+                                    if (j.phase == .failed) {
+                                        any_failed = true;
+                                    } else if (j.phase != .ready) {
+                                        any_other_active = true;
+                                    }
+                                }
+                            }
+                            if (any_other_active or any_failed) {
+                                self.partition_engine.index_mgr.setIndexState(out.index_id, .building) catch {};
+                            } else if (self.partition_engine.index_mgr.getIndex(out.index_id)) |ready_def| {
+                                _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, ready_def, self.partition_engine.sync_wal) catch {};
+                                self.refreshAtomicHealthSnapshotLocked();
+                                logger.info(self.io, "index_builder", "online index build completed", &.{
+                                    logger.Field.uint("index_id", out.index_id),
+                                    logger.Field.str("name", ready_def.name),
+                                });
+                            }
+                        }
+                    }
+                } else |err| {
+                    logger.err(self.io, "index_builder", "online index build step failed", &.{
+                        logger.Field.str("error", @errorName(err)),
+                    });
+                }
+                const still_active = self.online_index_builder.hasActiveJobs();
+                self.unlockEngineExclusive();
+
+                if (!still_active) break;
+                std.Thread.yield() catch {};
+            }
+        }
+    }
+
+    fn scheduledGcLoop(self: *ServerRuntime) void {
+        const interval_ms: u64 = self.config.gc_interval_sec * 1000;
+        var elapsed_ms: u64 = 0;
+        while (!self.backup_stop.load(.acquire)) {
+            _ = std.posix.poll(&.{}, 100) catch {};
+            elapsed_ms += 100;
+            if (elapsed_ms < interval_ms) continue;
+            elapsed_ms = 0;
+            if (self.backup_stop.load(.acquire)) break;
+
+            self.lockEngineExclusive();
+            const pids = self.discoverActivePartitionsLocked(self.allocator) catch {
+                self.unlockEngineExclusive();
+                continue;
+            };
+            const const_pids = self.allocator.alloc([]const u8, pids.len) catch {
+                for (pids) |p| self.allocator.free(p);
+                self.allocator.free(pids);
+                self.unlockEngineExclusive();
+                continue;
+            };
+            for (pids, 0..) |p, i| const_pids[i] = p;
+
+            const stats_res = self.gc_manager.runCycleAllPartitions(const_pids);
+            self.refreshAtomicHealthSnapshotLocked();
+            self.unlockEngineExclusive();
+
+            self.allocator.free(const_pids);
+            for (pids) |p| self.allocator.free(p);
+            self.allocator.free(pids);
+
+            if (stats_res) |st| {
+                if (st.journal_deleted > 0 or st.receipts_deleted > 0 or st.tombstones_deleted > 0 or
+                    st.dropped_index_keys_deleted > 0 or st.dropped_indexes_removed > 0 or st.snapshots_expired > 0)
+                {
+                    logger.info(self.io, "gc", "background GC cycle completed", &.{
+                        logger.Field.uint("journal_deleted", st.journal_deleted),
+                        logger.Field.uint("receipts_deleted", st.receipts_deleted),
+                        logger.Field.uint("tombstones_deleted", st.tombstones_deleted),
+                        logger.Field.uint("dropped_index_keys_deleted", st.dropped_index_keys_deleted),
+                        logger.Field.uint("dropped_indexes_removed", st.dropped_indexes_removed),
+                        logger.Field.uint("snapshots_expired", st.snapshots_expired),
+                    });
+                }
+            } else |err| {
+                logger.err(self.io, "gc", "background GC cycle failed", &.{
+                    logger.Field.str("error", @errorName(err)),
+                });
+            }
+        }
     }
 
     pub fn refreshAtomicHealthSnapshotLocked(self: *ServerRuntime) void {
@@ -485,10 +844,10 @@ pub const ServerRuntime = struct {
         const groups = re.allGroupStatusesAlloc(self.allocator) catch return;
         defer self.allocator.free(groups);
 
-        self.engine_mutex.lockUncancelable(self.io);
+        self.lockEngineShared();
         const lstats = self.lsm.stats();
         const lsm_healthy = !self.lsm.poisoned;
-        self.engine_mutex.unlock(self.io);
+        self.unlockEngineShared();
 
         var all_healthy = lsm_healthy;
         for (groups) |g| {
@@ -583,9 +942,9 @@ pub const ServerRuntime = struct {
             };
             defer client.deinit();
 
-            self.engine_mutex.lockUncancelable(self.io);
+            self.lockEngineExclusive();
             const prep = archive.BackupManager.prepareBackupSnapshot(self.allocator, &self.lsm, name) catch |err| {
-                self.engine_mutex.unlock(self.io);
+                self.unlockEngineExclusive();
                 logger.err(self.io, "backup", "failed to prepare backup snapshot", &.{
                     logger.Field.str("backup_id", name),
                     logger.Field.str("error", @errorName(err)),
@@ -593,7 +952,7 @@ pub const ServerRuntime = struct {
                 self.metrics.recordBackupFailure(self.io);
                 continue;
             };
-            self.engine_mutex.unlock(self.io);
+            self.unlockEngineExclusive();
             defer prep.deinit(self.allocator);
 
             const sum = archive.BackupManager.uploadBackupSnapshot(self.allocator, &prep, &client) catch |err| {
@@ -624,13 +983,36 @@ pub const ServerRuntime = struct {
 
     pub fn destroy(self: *ServerRuntime) void {
         self.backup_stop.store(true, .release);
+        self.index_builder_wake_mutex.lockUncancelable(self.io);
+        self.index_builder_cond.broadcast(self.io);
+        self.index_builder_wake_mutex.unlock(self.io);
+
         if (self.backup_thread) |bt| {
             bt.join();
             self.backup_thread = null;
         }
+        if (self.gc_thread) |gt| {
+            gt.join();
+            self.gc_thread = null;
+        }
+        if (self.index_builder_thread) |it| {
+            it.join();
+            self.index_builder_thread = null;
+        }
         if (self.raft_status_thread) |rt| {
             rt.join();
             self.raft_status_thread = null;
+        }
+        if (self.wal_archiver) |wa| {
+            wa.stopBackground();
+            wa.deinit();
+            self.allocator.destroy(wa);
+            self.wal_archiver = null;
+        }
+        if (self.wal_archive_client) |wc| {
+            wc.deinit();
+            self.allocator.destroy(wc);
+            self.wal_archive_client = null;
         }
         if (self.raft_engine) |re| {
             re.setOnApplyCallback(null);
@@ -639,6 +1021,9 @@ pub const ServerRuntime = struct {
             self.raft_engine = null;
         }
         self.cached_raft_groups.deinit(self.allocator);
+        self.online_index_builder.deinit();
+        self.gc_manager.deinit();
+        self.realtime_engine.deinit();
         self.class_a.deinit();
         self.partition_engine.deinit();
         self.jwks_fetcher.deinit();
@@ -654,48 +1039,73 @@ pub const ServerRuntime = struct {
             self.base_dir.close(self.io);
         }
         self.ws_conns.deinit(self.allocator);
+        self.ws_conns_by_id.deinit(self.allocator);
+        self.gc_queue.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
     pub fn registerWsConn(self: *ServerRuntime, conn: *WsConnection) !void {
+        self.lockEngineExclusive();
+        self.realtime_engine.registerConnection(conn.id, "default") catch |err| {
+            self.unlockEngineExclusive();
+            return err;
+        };
+        const sub_cnt = self.realtime_engine.activeCount() + self.class_a.activeCount();
+        self.unlockEngineExclusive();
+
         self.ws_mutex.lockUncancelable(self.io);
-        defer self.ws_mutex.unlock(self.io);
+        errdefer {
+            self.ws_mutex.unlock(self.io);
+            self.lockEngineExclusive();
+            self.realtime_engine.unsubscribeConnection(conn.id);
+            self.unlockEngineExclusive();
+        }
         try self.ws_conns.append(self.allocator, conn);
-        self.metrics.setConnectionCounts(self.io, self.ws_conns.items.len, self.class_a.activeCount());
+        errdefer _ = self.ws_conns.pop();
+        try self.ws_conns_by_id.put(self.allocator, conn.id, conn);
+        const ws_cnt = self.ws_conns.items.len;
+        self.ws_mutex.unlock(self.io);
+
+        self.metrics.setConnectionCounts(self.io, ws_cnt, sub_cnt);
     }
 
     pub fn unregisterWsConn(self: *ServerRuntime, conn: *WsConnection) void {
-        // Unsubscribe all active subscriptions owned by this connection safely under sub_mutex
-        self.engine_mutex.lockUncancelable(self.io);
+        self.lockEngineExclusive();
+        self.realtime_engine.unsubscribeConnection(conn.id);
         conn.sub_mutex.lockUncancelable(self.io);
-        for (conn.sub_ids.items) |sid| {
-            _ = self.class_a.unsubscribe(sid);
-        }
         conn.sub_ids.clearRetainingCapacity();
         conn.sub_mutex.unlock(self.io);
-        self.engine_mutex.unlock(self.io);
+        const sub_cnt = self.realtime_engine.activeCount() + self.class_a.activeCount();
+        self.unlockEngineExclusive();
 
         self.ws_mutex.lockUncancelable(self.io);
-        defer self.ws_mutex.unlock(self.io);
+        _ = self.ws_conns_by_id.remove(conn.id);
         for (self.ws_conns.items, 0..) |c, i| {
             if (c == conn) {
                 _ = self.ws_conns.swapRemove(i);
                 break;
             }
         }
-        self.metrics.setConnectionCounts(self.io, self.ws_conns.items.len, self.class_a.activeCount());
+        const ws_cnt = self.ws_conns.items.len;
+        self.ws_mutex.unlock(self.io);
+        self.metrics.setConnectionCounts(self.io, ws_cnt, sub_cnt);
     }
 
     pub fn refreshEngineMetrics(self: *ServerRuntime) void {
-        self.engine_mutex.lockUncancelable(self.io);
+        self.lockEngineShared();
         const pstats = self.partition_engine.stats();
-        const sub_cnt = self.class_a.activeCount();
+        const sub_cnt = self.realtime_engine.activeCount() + self.class_a.activeCount();
         self.refreshAtomicHealthSnapshotLocked();
-        self.engine_mutex.unlock(self.io);
+        self.unlockEngineShared();
 
         self.ws_mutex.lockUncancelable(self.io);
         const ws_cnt = self.ws_conns.items.len;
         self.ws_mutex.unlock(self.io);
+
+        self.metrics.mutex.lockUncancelable(self.io);
+        self.metrics.cache_hits = pstats.lsm.block_cache_hits;
+        self.metrics.cache_misses = pstats.lsm.block_cache_misses;
+        self.metrics.mutex.unlock(self.io);
 
         self.metrics.updateEngineGauges(
             self.io,
@@ -707,6 +1117,78 @@ pub const ServerRuntime = struct {
             0,
         );
         self.metrics.setConnectionCounts(self.io, ws_cnt, sub_cnt);
+    }
+
+    pub fn renderMetricsJsonAlloc(self: *ServerRuntime, allocator: Allocator) Allocator.Error![]u8 {
+        const base = try self.metrics.renderJsonAlloc(self.io, allocator);
+        defer allocator.free(base);
+
+        self.lockEngineShared();
+        const ls = self.lsm.stats();
+        self.unlockEngineShared();
+
+        const prefix = if (base.len > 0 and base[base.len - 1] == '}') base[0 .. base.len - 1] else base;
+        return std.fmt.allocPrint(
+            allocator,
+            "{s},\"block_cache_hits\":{d},\"block_cache_misses\":{d},\"block_cache_evictions\":{d},\"block_cache_bytes\":{d},\"group_commit_batches\":{d},\"group_commit_fsyncs\":{d},\"group_commit_max_group_size\":{d},\"bg_flushes_completed\":{d},\"bg_compactions_completed\":{d}}}",
+            .{
+                prefix,
+                ls.block_cache_hits,
+                ls.block_cache_misses,
+                ls.block_cache_evictions,
+                ls.block_cache_bytes,
+                ls.group_commit_batches,
+                ls.group_commit_fsyncs,
+                ls.group_commit_max_group_size,
+                ls.bg_flushes_completed,
+                ls.bg_compactions_completed,
+            },
+        );
+    }
+
+    pub fn renderMetricsPrometheusAlloc(self: *ServerRuntime, allocator: Allocator) Allocator.Error![]u8 {
+        const base = try self.metrics.renderPrometheusAlloc(self.io, allocator);
+        defer allocator.free(base);
+
+        self.lockEngineShared();
+        const ls = self.lsm.stats();
+        self.unlockEngineShared();
+
+        return std.fmt.allocPrint(
+            allocator,
+            \\{s}# TYPE block_cache_hits counter
+            \\block_cache_hits {d}
+            \\# TYPE block_cache_misses counter
+            \\block_cache_misses {d}
+            \\# TYPE block_cache_evictions counter
+            \\block_cache_evictions {d}
+            \\# TYPE block_cache_bytes gauge
+            \\block_cache_bytes {d}
+            \\# TYPE group_commit_batches counter
+            \\group_commit_batches {d}
+            \\# TYPE group_commit_fsyncs counter
+            \\group_commit_fsyncs {d}
+            \\# TYPE group_commit_max_group_size gauge
+            \\group_commit_max_group_size {d}
+            \\# TYPE bg_flushes_completed counter
+            \\bg_flushes_completed {d}
+            \\# TYPE bg_compactions_completed counter
+            \\bg_compactions_completed {d}
+            \\
+        ,
+            .{
+                base,
+                ls.block_cache_hits,
+                ls.block_cache_misses,
+                ls.block_cache_evictions,
+                ls.block_cache_bytes,
+                ls.group_commit_batches,
+                ls.group_commit_fsyncs,
+                ls.group_commit_max_group_size,
+                ls.bg_flushes_completed,
+                ls.bg_compactions_completed,
+            },
+        );
     }
 
     /// Dispatches a single binary Wire Codec request frame (`FrameHeader + payload`)
@@ -752,8 +1234,8 @@ pub const ServerRuntime = struct {
         path: Path,
         exact_record: bool,
     ) ?[]u8 {
-        self.engine_mutex.lockUncancelable(self.io);
-        defer self.engine_mutex.unlock(self.io);
+        self.lockEngineShared();
+        defer self.unlockEngineShared();
         if (exact_record) {
             if (self.boundaries.resolve(allocator, path)) |r| {
                 defer r.deinit(allocator);
@@ -1134,14 +1616,14 @@ pub const ServerRuntime = struct {
         // Linearizable ReadIndex barrier when Raft consensus is active (P0-E)
         if (self.raft_engine) |re| {
             const gid: u32 = if (re.groupCount() > 1) blk_g: {
-                self.engine_mutex.lockUncancelable(self.io);
+                self.lockEngineShared();
                 const pid_res = if (dec.exact_get) blk_p: {
                     if (self.boundaries.resolve(allocator, dec.ast.collection_path)) |r| {
                         defer r.deinit(allocator);
                         break :blk_p allocator.dupe(u8, r.partition_id) catch null;
                     } else |_| break :blk_p null;
                 } else (self.boundaries.resolveCollectionPartition(allocator, dec.ast.collection_path) catch null);
-                self.engine_mutex.unlock(self.io);
+                self.unlockEngineShared();
                 if (pid_res) |pid| {
                     defer allocator.free(pid);
                     break :blk_g re.groupForPartition(pid);
@@ -1163,8 +1645,8 @@ pub const ServerRuntime = struct {
             }
         }
 
-        self.engine_mutex.lockUncancelable(self.io);
-        defer self.engine_mutex.unlock(self.io);
+        self.lockEngineShared();
+        defer self.unlockEngineShared();
 
         const epoch = self.partition_engine.databaseEpoch();
         const query_budget = CostBudget{
@@ -1265,8 +1747,8 @@ pub const ServerRuntime = struct {
             }
         }
 
-        self.engine_mutex.lockUncancelable(self.io);
-        defer self.engine_mutex.unlock(self.io);
+        self.lockEngineShared();
+        defer self.unlockEngineShared();
 
         const query_budget = CostBudget{
             .unindexed_scan_threshold = self.config.unindexed_scan_threshold,
@@ -1315,6 +1797,136 @@ pub const ServerRuntime = struct {
         }
     }
 
+    /// Executes a single-node mutation using Leader-Follower Group Commit so concurrent
+    /// WebSocket writers share a single WAL `fsync` while preserving strict linearizability
+    /// and durability (no client receives an ACK until its WAL frame is fsynced).
+    fn executeMutateSingleNode(
+        self: *ServerRuntime,
+        env: MutationEnvelope,
+        auth: ?AuthContext,
+        start_ns: i64,
+    ) anyerror!partition.MutateOutcome {
+        var waiter = MutateWaiter{
+            .env = env,
+            .auth = auth,
+            .start_ns = start_ns,
+        };
+
+        self.gc_mutex.lockUncancelable(self.io);
+        self.gc_queue.append(self.allocator, &waiter) catch |err| {
+            self.gc_mutex.unlock(self.io);
+            return err;
+        };
+
+        while (!waiter.done) {
+            if (!self.gc_leader_active and self.gc_queue.items.len > 0 and self.gc_queue.items[0] == &waiter) {
+                self.gc_leader_active = true;
+                break;
+            }
+            self.gc_cond.waitUncancelable(self.io, &self.gc_mutex);
+        }
+
+        if (waiter.done) {
+            self.gc_mutex.unlock(self.io);
+            return waiter.result.?;
+        }
+
+        // We are the elected group-commit leader: drain up to 64 queued waiters (always including `&waiter`).
+        var batch_buf: [64]*MutateWaiter = undefined;
+        const batch_len = @min(self.gc_queue.items.len, batch_buf.len);
+        @memcpy(batch_buf[0..batch_len], self.gc_queue.items[0..batch_len]);
+        const remaining = self.gc_queue.items.len - batch_len;
+        if (remaining > 0) {
+            std.mem.copyForwards(*MutateWaiter, self.gc_queue.items[0..remaining], self.gc_queue.items[batch_len..]);
+        }
+        self.gc_queue.items.len = remaining;
+        self.gc_mutex.unlock(self.io);
+
+        const batch = batch_buf[0..batch_len];
+
+        // Execute the drained batch under a single exclusive engine lock + ONE WAL fsync.
+        self.lockEngineExclusive();
+        var committed_count: usize = 0;
+        var sync_failed = false;
+        var has_dirty_subs = false;
+        {
+            const prev_sync = self.partition_engine.sync_wal;
+            defer self.partition_engine.sync_wal = prev_sync;
+            if (prev_sync) {
+                self.partition_engine.sync_wal = false;
+            }
+
+            for (batch) |w| {
+                if (w.env.op != .delete) {
+                    self.checkWarnSchemasLocked(w.env.path, w.env.payload);
+                }
+                const prev_commits = self.partition_engine.commit_count;
+                w.result = self.partition_engine.mutate(w.env, w.auth);
+                if (self.partition_engine.commit_count > prev_commits) {
+                    committed_count += 1;
+                }
+            }
+
+            if (prev_sync and committed_count > 0) {
+                self.lsm.syncWal(committed_count) catch |sync_err| {
+                    sync_failed = true;
+                    @atomicStore(bool, &self.lsm.poisoned, true, .release);
+                    for (batch) |w| {
+                        if (w.result) |res| {
+                            if (res) |outcome| {
+                                if (outcome == .ok) {
+                                    outcome.deinit(self.allocator);
+                                    w.result = sync_err;
+                                }
+                            } else |_| {}
+                        }
+                    }
+                };
+            }
+
+            if (!sync_failed) {
+                self.realtime_engine.flushCoalesced() catch {};
+                has_dirty_subs = self.realtime_engine.dirtySubsCount() > 0;
+            }
+            self.refreshAtomicHealthSnapshotLocked();
+        }
+        self.unlockEngineExclusive();
+
+        // Record commit metrics for all succeeded writers in the batch while waiters are still blocked.
+        const end_ns = self.clock.clock().nowNs();
+        var any_ok = false;
+        for (batch) |w| {
+            if (w.result) |res| {
+                if (res) |outcome| {
+                    if (outcome == .ok) {
+                        any_ok = true;
+                        const lat_us: u64 = if (end_ns > w.start_ns) @intCast(@divTrunc(end_ns - w.start_ns, 1000)) else 0;
+                        self.metrics.recordCommit(self.io, lat_us);
+                        if (w.env.base_revision > 0) {
+                            self.metrics.recordOfflineReplay(self.io, lat_us);
+                        }
+                    }
+                } else |_| {}
+            }
+        }
+
+        // Broadcast pending realtime deltas ONCE for the batch when matching subscriptions are dirty.
+        if (any_ok and has_dirty_subs and !sync_failed) {
+            self.broadcastPendingDeltas();
+        }
+
+        // Mark batch done, release leadership, and wake followers (plus the next queued leader if any).
+        self.gc_mutex.lockUncancelable(self.io);
+        for (batch) |w| {
+            w.done = true;
+        }
+        self.gc_leader_active = false;
+        self.gc_cond.broadcast(self.io);
+        self.gc_mutex.unlock(self.io);
+
+        return waiter.result.?;
+    }
+
     fn handleMutateReq(
         self: *ServerRuntime,
         allocator: Allocator,
@@ -1333,11 +1945,12 @@ pub const ServerRuntime = struct {
         defer freeDecodedMutationEnvelope(allocator, env);
 
         const start_ns = self.clock.clock().nowNs();
+        const is_raft = self.raft_engine != null;
         const outcome: partition.MutateOutcome = if (self.raft_engine) |re| blk: {
             const gid: u32 = if (re.groupCount() > 1) blk_g: {
-                self.engine_mutex.lockUncancelable(self.io);
+                self.lockEngineShared();
                 const resolved_res = self.boundaries.resolve(allocator, env.path);
-                self.engine_mutex.unlock(self.io);
+                self.unlockEngineShared();
                 if (resolved_res) |resolved| {
                     defer resolved.deinit(allocator);
                     break :blk_g re.groupForPartition(resolved.partition_id);
@@ -1355,32 +1968,23 @@ pub const ServerRuntime = struct {
                 },
                 .timeout => return encodeErrorFrame(allocator, request_id, .internal_error, "raft proposal timeout", ""),
             }
-        } else blk: {
-            self.engine_mutex.lockUncancelable(self.io);
-            if (env.op != .delete) {
-                self.checkWarnSchemasLocked(env.path, env.payload);
-            }
-            const o = self.partition_engine.mutate(env, auth) catch |err| {
-                self.engine_mutex.unlock(self.io);
-                return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
-            };
-            self.refreshAtomicHealthSnapshotLocked();
-            self.engine_mutex.unlock(self.io);
-            break :blk o;
+        } else self.executeMutateSingleNode(env, auth, start_ns) catch |err| {
+            return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
         };
         defer outcome.deinit(self.allocator);
-
-        const end_ns = self.clock.clock().nowNs();
-        const lat_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
 
         switch (outcome) {
             .err => |code| return encodeErrorFrame(allocator, request_id, code, code.name(), ""),
             .ok => |receipt| {
-                self.metrics.recordCommit(self.io, lat_us);
-                if (env.base_revision > 0) {
-                    self.metrics.recordOfflineReplay(self.io, lat_us);
+                if (is_raft) {
+                    const end_ns = self.clock.clock().nowNs();
+                    const lat_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
+                    self.metrics.recordCommit(self.io, lat_us);
+                    if (env.base_revision > 0) {
+                        self.metrics.recordOfflineReplay(self.io, lat_us);
+                    }
+                    self.broadcastPendingDeltas();
                 }
-                self.broadcastPendingDeltas();
 
                 var out: std.ArrayList(u8) = .empty;
                 defer out.deinit(allocator);
@@ -1427,13 +2031,14 @@ pub const ServerRuntime = struct {
                 .timeout => return encodeErrorFrame(allocator, request_id, .internal_error, "raft proposal timeout", ""),
             }
         } else blk: {
-            self.engine_mutex.lockUncancelable(self.io);
+            self.lockEngineExclusive();
             const o = self.partition_engine.mutate(dec.env, auth) catch |err| {
-                self.engine_mutex.unlock(self.io);
+                self.unlockEngineExclusive();
                 return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
             };
+            self.realtime_engine.flushCoalesced() catch {};
             self.refreshAtomicHealthSnapshotLocked();
-            self.engine_mutex.unlock(self.io);
+            self.unlockEngineExclusive();
             break :blk o;
         };
         defer outcome.deinit(self.allocator);
@@ -1515,12 +2120,50 @@ pub const ServerRuntime = struct {
             }
         }
 
-        self.engine_mutex.lockUncancelable(self.io);
-        const outcome = self.class_a.subscribe(path, kind, auth, resume_cursor) catch |err| {
-            self.engine_mutex.unlock(self.io);
-            return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+        const is_query_sub = if (sub_query_spec) |s|
+            (s.filters.len > 0 or s.order_by.len > 0 or s.limit != null or s.or_groups.len > 0 or s.fulltext != null)
+        else
+            false;
+
+        var or_groups_const: std.ArrayList([]const wire.QueryFilter) = .empty;
+        defer or_groups_const.deinit(allocator);
+        if (sub_query_spec) |s| {
+            for (s.or_groups) |grp| {
+                try or_groups_const.append(allocator, grp);
+            }
+        }
+
+        self.lockEngineExclusive();
+        if (self.realtime_engine.backpressure.connections.get(conn.id) == null) {
+            self.realtime_engine.registerConnection(conn.id, "default") catch |err| {
+                self.unlockEngineExclusive();
+                return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+            };
+        }
+        const outcome = (if (is_query_sub) blk_q: {
+            const spec = sub_query_spec.?;
+            const ast = QueryAst{
+                .collection_path = path,
+                .filters = spec.filters,
+                .or_groups = or_groups_const.items,
+                .fulltext = spec.fulltext,
+                .order_by = spec.order_by,
+                .limit = spec.limit,
+            };
+            break :blk_q self.realtime_engine.subscribeQuery(conn.id, ast, auth, resume_cursor);
+        } else self.realtime_engine.subscribeClassA(conn.id, path, kind, auth, resume_cursor)) catch |err| {
+            self.unlockEngineExclusive();
+            const code: ErrorCode = switch (err) {
+                error.IndexRequired => .index_required,
+                error.QueryTooExpensive => .query_too_expensive,
+                error.TooManyPartitions => .too_many_partitions,
+                error.PermissionDenied => .permission_denied,
+                error.MaxSubscriptionsExceeded => .batch_limit_exceeded,
+                else => .internal_error,
+            };
+            return encodeErrorFrame(allocator, request_id, code, @errorName(err), "");
         };
-        self.engine_mutex.unlock(self.io);
+        self.unlockEngineExclusive();
         defer outcome.deinit(self.allocator);
 
         switch (outcome) {
@@ -1545,8 +2188,14 @@ pub const ServerRuntime = struct {
                 for (ack.snapshot) |rec| {
                     try encodeWireRecordEnvelope(&out, allocator, rec);
                 }
-                try wire.writeU32Le(&out, allocator, @intCast(ack.deltas.len));
+                const total_deltas = ack.deltas.len + ack.view_deltas.len;
+                try wire.writeU32Le(&out, allocator, @intCast(total_deltas));
                 for (ack.deltas) |ev| {
+                    try encodeWireChangeEvent(&out, allocator, ev);
+                }
+                for (ack.view_deltas) |vd| {
+                    const ev = try realtime.viewDeltaToChangeEvent(allocator, vd, ack.cursor.partition_id);
+                    defer ev.deinit(allocator);
                     try encodeWireChangeEvent(&out, allocator, ev);
                 }
                 return wire.encodeFrame(allocator, .subscribe_ack, 0, request_id, out.items);
@@ -1573,9 +2222,9 @@ pub const ServerRuntime = struct {
             return encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed UnsubscribeReq", "");
         };
         if (conn.removeSubId(sub_id)) {
-            self.engine_mutex.lockUncancelable(self.io);
-            _ = self.class_a.unsubscribe(sub_id);
-            self.engine_mutex.unlock(self.io);
+            self.lockEngineExclusive();
+            _ = self.realtime_engine.unsubscribe(sub_id);
+            self.unlockEngineExclusive();
             self.refreshEngineMetrics();
         }
 
@@ -1644,8 +2293,8 @@ pub const ServerRuntime = struct {
         var last_ordinal: u32 = std.math.maxInt(u32);
 
         {
-            self.engine_mutex.lockUncancelable(self.io);
-            defer self.engine_mutex.unlock(self.io);
+            self.lockEngineShared();
+            defer self.unlockEngineShared();
 
             cur_epoch = self.partition_engine.databaseEpoch();
             if (expected_epoch) |ee| {
@@ -1816,7 +2465,7 @@ pub const ServerRuntime = struct {
         var already_exists_idempotent = false;
 
         if (action == 0 and id == 0) {
-            self.engine_mutex.lockUncancelable(self.io);
+            self.lockEngineShared();
             const probe_def = IndexDef{
                 .id = 0,
                 .name = name,
@@ -1831,7 +2480,7 @@ pub const ServerRuntime = struct {
             } else {
                 resolved_id = self.partition_engine.index_mgr.nextAutoIndexId();
             }
-            self.engine_mutex.unlock(self.io);
+            self.unlockEngineShared();
 
             if (!already_exists_idempotent and name.len == 0) {
                 auto_name_owned = try std.fmt.allocPrint(allocator, "idx_{d}", .{resolved_id});
@@ -1877,8 +2526,12 @@ pub const ServerRuntime = struct {
             }
         }
 
-        self.engine_mutex.lockUncancelable(self.io);
-        defer self.engine_mutex.unlock(self.io);
+        var should_wake_builder = false;
+        self.lockEngineExclusive();
+        defer {
+            self.unlockEngineExclusive();
+            if (should_wake_builder) self.wakeIndexBuilder();
+        }
 
         if (self.raft_engine == null and !already_exists_idempotent) {
             switch (action) {
@@ -1928,6 +2581,12 @@ pub const ServerRuntime = struct {
                             _ = self.partition_engine.index_mgr.removeIndex(final_id);
                             return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
                         };
+                        if (state == .building and kind != .fulltext) {
+                            self.enqueueOnlineIndexBuildLocked(new_def, null) catch |err| {
+                                return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+                            };
+                            should_wake_builder = true;
+                        }
                         self.refreshAtomicHealthSnapshotLocked();
                     }
                 },
@@ -1955,10 +2614,14 @@ pub const ServerRuntime = struct {
                     self.refreshAtomicHealthSnapshotLocked();
                 },
                 2 => {
-                    _ = self.partition_engine.index_mgr.deletePersistedIndexDef(&self.lsm, resolved_id, self.partition_engine.sync_wal) catch |err| {
-                        return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
-                    };
-                    _ = self.partition_engine.index_mgr.removeIndex(resolved_id);
+                    if (self.partition_engine.index_mgr.getIndex(resolved_id)) |existing| {
+                        var dropping_def = existing;
+                        dropping_def.state = .dropping;
+                        self.partition_engine.index_mgr.setIndexState(resolved_id, .dropping) catch {};
+                        _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, dropping_def, self.partition_engine.sync_wal) catch |err| {
+                            return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+                        };
+                    }
                     self.refreshAtomicHealthSnapshotLocked();
                 },
                 3 => {}, // list only
@@ -2117,8 +2780,8 @@ pub const ServerRuntime = struct {
                         },
                     }
                 } else {
-                    self.engine_mutex.lockUncancelable(self.io);
-                    defer self.engine_mutex.unlock(self.io);
+                    self.lockEngineExclusive();
+                    defer self.unlockEngineExclusive();
                     // Validate by parsing in a scratch registry BEFORE persisting to LSM
                     var check_reg = model.BoundaryRegistry.init(allocator);
                     defer check_reg.deinit();
@@ -2201,22 +2864,31 @@ pub const ServerRuntime = struct {
                     };
                 }
 
-                self.engine_mutex.lockUncancelable(self.io);
-                defer self.engine_mutex.unlock(self.io);
+                self.lockEngineExclusive();
                 self.rls.registerPolicy(raw_pol) catch {
+                    self.unlockEngineExclusive();
                     return .{
                         .status_code = 400,
                         .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"failed to register policy\"}"),
                     };
                 };
-                const ev = try self.membership_store.recordRuleUpdate(pat);
-                _ = try partition.SecurityCatalog.persistPolicy(
+                const ev = self.membership_store.recordRuleUpdate(pat) catch |err| {
+                    self.unlockEngineExclusive();
+                    return err;
+                };
+                _ = partition.SecurityCatalog.persistPolicy(
                     allocator,
                     &self.lsm,
                     raw_pol,
                     ev.new_security_version,
                     self.partition_engine.sync_wal,
-                );
+                ) catch |err| {
+                    self.unlockEngineExclusive();
+                    return err;
+                };
+                self.realtime_engine.onRevocation(ev) catch {};
+                self.unlockEngineExclusive();
+                self.broadcastPendingDeltas();
                 return .{
                     .status_code = 200,
                     .body = try std.fmt.allocPrint(allocator, "{{\"ok\":true,\"security_version\":{d}}}", .{ev.new_security_version}),
@@ -2267,10 +2939,12 @@ pub const ServerRuntime = struct {
                     };
                 }
 
-                self.engine_mutex.lockUncancelable(self.io);
-                defer self.engine_mutex.unlock(self.io);
-                const ev = try self.membership_store.grantMembership(org_id, uid, role);
-                _ = try partition.SecurityCatalog.persistGrantMembership(
+                self.lockEngineExclusive();
+                const ev = self.membership_store.grantMembership(org_id, uid, role) catch |err| {
+                    self.unlockEngineExclusive();
+                    return err;
+                };
+                _ = partition.SecurityCatalog.persistGrantMembership(
                     allocator,
                     &self.lsm,
                     org_id,
@@ -2278,7 +2952,13 @@ pub const ServerRuntime = struct {
                     role,
                     ev.new_security_version,
                     self.partition_engine.sync_wal,
-                );
+                ) catch |err| {
+                    self.unlockEngineExclusive();
+                    return err;
+                };
+                self.realtime_engine.onRevocation(ev) catch {};
+                self.unlockEngineExclusive();
+                self.broadcastPendingDeltas();
                 return .{
                     .status_code = 200,
                     .body = try std.fmt.allocPrint(allocator, "{{\"ok\":true,\"security_version\":{d}}}", .{ev.new_security_version}),
@@ -2327,17 +3007,25 @@ pub const ServerRuntime = struct {
                     };
                 }
 
-                self.engine_mutex.lockUncancelable(self.io);
-                defer self.engine_mutex.unlock(self.io);
-                const ev = try self.membership_store.revokeMembership(org_id, uid);
-                _ = try partition.SecurityCatalog.persistRevokeMembership(
+                self.lockEngineExclusive();
+                const ev = self.membership_store.revokeMembership(org_id, uid) catch |err| {
+                    self.unlockEngineExclusive();
+                    return err;
+                };
+                _ = partition.SecurityCatalog.persistRevokeMembership(
                     allocator,
                     &self.lsm,
                     org_id,
                     uid,
                     ev.new_security_version,
                     self.partition_engine.sync_wal,
-                );
+                ) catch |err| {
+                    self.unlockEngineExclusive();
+                    return err;
+                };
+                self.realtime_engine.onRevocation(ev) catch {};
+                self.unlockEngineExclusive();
+                self.broadcastPendingDeltas();
                 return .{
                     .status_code = 200,
                     .body = try std.fmt.allocPrint(allocator, "{{\"ok\":true,\"security_version\":{d}}}", .{ev.new_security_version}),
@@ -2393,9 +3081,41 @@ pub const ServerRuntime = struct {
         try out.append(allocator, ']');
     }
 
+    fn appendIndexJobsJsonLocked(self: *const ServerRuntime, out: *std.ArrayList(u8), allocator: Allocator) Allocator.Error!void {
+        try out.append(allocator, '[');
+        const jobs = try self.online_index_builder.allJobProgressAlloc(allocator);
+        defer allocator.free(jobs);
+        for (jobs, 0..) |job, i| {
+            if (i > 0) try out.append(allocator, ',');
+            try out.appendSlice(allocator, "{\"partition_id\":");
+            try writeJsonString(out, allocator, job.partition_id);
+            try out.print(
+                allocator,
+                ",\"index_id\":{d},\"state\":\"{s}\",\"scanned_records\":{d},\"indexed_entries\":{d},\"replayed_events\":{d},\"snapshot_revision\":{d},\"replay_revision\":{d},\"retries\":{d},\"error_name\":",
+                .{
+                    job.index_id,
+                    @tagName(job.state),
+                    job.scanned_records,
+                    job.indexed_entries,
+                    job.replayed_events,
+                    job.snapshot_revision,
+                    job.replay_revision,
+                    job.retries,
+                },
+            );
+            if (job.error_name) |en| {
+                try writeJsonString(out, allocator, en);
+            } else {
+                try out.appendSlice(allocator, "null");
+            }
+            try out.append(allocator, '}');
+        }
+        try out.append(allocator, ']');
+    }
+
     fn handleGetSchemaJson(self: *ServerRuntime, allocator: Allocator) !AdminHttpResult {
-        self.engine_mutex.lockUncancelable(self.io);
-        defer self.engine_mutex.unlock(self.io);
+        self.lockEngineShared();
+        defer self.unlockEngineShared();
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
@@ -2483,6 +3203,8 @@ pub const ServerRuntime = struct {
         }
         try out.appendSlice(allocator, "],\"schemas\":");
         try self.appendSchemasJsonLocked(&out, allocator);
+        try out.appendSlice(allocator, ",\"index_jobs\":");
+        try self.appendIndexJobsJsonLocked(&out, allocator);
         try out.append(allocator, '}');
         return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
     }
@@ -2743,9 +3465,9 @@ pub const ServerRuntime = struct {
 
         if (self.raft_engine) |re| {
             const gid: u32 = if (re.groupCount() > 1) blk_g: {
-                self.engine_mutex.lockUncancelable(self.io);
+                self.lockEngineShared();
                 const pid_res = self.boundaries.resolveCollectionPartition(allocator, col_path) catch null;
-                self.engine_mutex.unlock(self.io);
+                self.unlockEngineShared();
                 if (pid_res) |pid| {
                     defer allocator.free(pid);
                     break :blk_g re.groupForPartition(pid);
@@ -2765,8 +3487,8 @@ pub const ServerRuntime = struct {
             }
         }
 
-        self.engine_mutex.lockUncancelable(self.io);
-        defer self.engine_mutex.unlock(self.io);
+        self.lockEngineShared();
+        defer self.unlockEngineShared();
 
         const query_budget = CostBudget{
             .unindexed_scan_threshold = self.config.unindexed_scan_threshold,
@@ -2950,9 +3672,9 @@ pub const ServerRuntime = struct {
         const start_ns = self.clock.clock().nowNs();
         const outcome: partition.MutateOutcome = if (self.raft_engine) |re| blk: {
             const gid: u32 = if (re.groupCount() > 1) blk_g: {
-                self.engine_mutex.lockUncancelable(self.io);
+                self.lockEngineShared();
                 const resolved_res = self.boundaries.resolve(allocator, env.path);
-                self.engine_mutex.unlock(self.io);
+                self.unlockEngineShared();
                 if (resolved_res) |resolved| {
                     defer resolved.deinit(allocator);
                     break :blk_g re.groupForPartition(resolved.partition_id);
@@ -2967,16 +3689,17 @@ pub const ServerRuntime = struct {
                 .timeout => return .{ .status_code = 504, .body = try allocator.dupe(u8, "{\"error\":\"raft_timeout\"}") },
             }
         } else blk: {
-            self.engine_mutex.lockUncancelable(self.io);
+            self.lockEngineExclusive();
             if (env.op != .delete) {
                 self.checkWarnSchemasLocked(env.path, env.payload);
             }
             const o = self.partition_engine.mutate(env, auth) catch {
-                self.engine_mutex.unlock(self.io);
+                self.unlockEngineExclusive();
                 return .{ .status_code = 500, .body = try allocator.dupe(u8, "{\"error\":\"internal_error\"}") };
             };
+            self.realtime_engine.flushCoalesced() catch {};
             self.refreshAtomicHealthSnapshotLocked();
-            self.engine_mutex.unlock(self.io);
+            self.unlockEngineExclusive();
             break :blk o;
         };
         defer outcome.deinit(self.allocator);
@@ -3144,7 +3867,11 @@ pub const ServerRuntime = struct {
             };
         } else 0;
 
-        const state: IndexState = if (getJsonOptStr(obj, "state")) |ss|
+        const is_online = if (obj.get("online")) |ov| (ov == .bool and ov.bool) else false;
+        const explicit_part_id = getJsonOptStr(obj, "partition_id");
+        const state: IndexState = if (is_online)
+            .building
+        else if (getJsonOptStr(obj, "state")) |ss|
             (if (std.ascii.eqlIgnoreCase(ss, "building")) .building else .ready)
         else
             .ready;
@@ -3162,7 +3889,7 @@ pub const ServerRuntime = struct {
         if (self.raft_engine) |re| {
             var already_exists = false;
             if (req_id == 0) {
-                self.engine_mutex.lockUncancelable(self.io);
+                self.lockEngineShared();
                 const probe = IndexDef{
                     .id = 0,
                     .name = req_name,
@@ -3178,7 +3905,7 @@ pub const ServerRuntime = struct {
                 } else {
                     resolved_id = self.partition_engine.index_mgr.nextAutoIndexId();
                 }
-                self.engine_mutex.unlock(self.io);
+                self.unlockEngineShared();
             }
             if (!already_exists) {
                 if (req_name.len == 0) {
@@ -3203,8 +3930,8 @@ pub const ServerRuntime = struct {
                 }
             }
 
-            self.engine_mutex.lockUncancelable(self.io);
-            defer self.engine_mutex.unlock(self.io);
+            self.lockEngineShared();
+            defer self.unlockEngineShared();
             var out: std.ArrayList(u8) = .empty;
             errdefer out.deinit(allocator);
             try out.print(allocator, "{{\"ok\":true,\"id\":{d},\"created\":{s},\"indexes\":", .{
@@ -3216,8 +3943,12 @@ pub const ServerRuntime = struct {
             return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
         }
 
-        self.engine_mutex.lockUncancelable(self.io);
-        defer self.engine_mutex.unlock(self.io);
+        var should_wake_builder = false;
+        self.lockEngineExclusive();
+        defer {
+            self.unlockEngineExclusive();
+            if (should_wake_builder) self.wakeIndexBuilder();
+        }
 
         if (req_id == 0) {
             const probe = IndexDef{
@@ -3264,6 +3995,12 @@ pub const ServerRuntime = struct {
             _ = self.partition_engine.index_mgr.removeIndex(resolved_id);
             return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"internal_error\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
         };
+        if (state == .building and kind != .fulltext) {
+            self.enqueueOnlineIndexBuildLocked(new_def, explicit_part_id) catch |err| {
+                return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"internal_error\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+            };
+            should_wake_builder = true;
+        }
         self.refreshAtomicHealthSnapshotLocked();
 
         var out: std.ArrayList(u8) = .empty;
@@ -3285,12 +4022,16 @@ pub const ServerRuntime = struct {
                 .timeout => return .{ .status_code = 504, .body = try allocator.dupe(u8, "{\"error\":\"raft_timeout\"}") },
             }
         } else {
-            self.engine_mutex.lockUncancelable(self.io);
-            defer self.engine_mutex.unlock(self.io);
-            _ = self.partition_engine.index_mgr.deletePersistedIndexDef(&self.lsm, index_id, self.partition_engine.sync_wal) catch |err| {
-                return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"internal_error\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
-            };
-            _ = self.partition_engine.index_mgr.removeIndex(index_id);
+            self.lockEngineExclusive();
+            defer self.unlockEngineExclusive();
+            if (self.partition_engine.index_mgr.getIndex(index_id)) |existing| {
+                var dropping_def = existing;
+                dropping_def.state = .dropping;
+                self.partition_engine.index_mgr.setIndexState(index_id, .dropping) catch {};
+                _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, dropping_def, self.partition_engine.sync_wal) catch |err| {
+                    return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"internal_error\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+                };
+            }
             self.refreshAtomicHealthSnapshotLocked();
             var out: std.ArrayList(u8) = .empty;
             errdefer out.deinit(allocator);
@@ -3300,8 +4041,8 @@ pub const ServerRuntime = struct {
             return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
         }
 
-        self.engine_mutex.lockUncancelable(self.io);
-        defer self.engine_mutex.unlock(self.io);
+        self.lockEngineShared();
+        defer self.unlockEngineShared();
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         try out.print(allocator, "{{\"ok\":true,\"id\":{d},\"indexes\":", .{index_id});
@@ -3353,8 +4094,8 @@ pub const ServerRuntime = struct {
                 return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing collection query parameter\"}") };
             };
 
-            self.engine_mutex.lockUncancelable(self.io);
-            defer self.engine_mutex.unlock(self.io);
+            self.lockEngineExclusive();
+            defer self.unlockEngineExclusive();
             var removed = false;
             var i: usize = 0;
             while (i < self.schema_rules.items.len) {
@@ -3445,8 +4186,8 @@ pub const ServerRuntime = struct {
             .fields = owned_fields,
         };
 
-        self.engine_mutex.lockUncancelable(self.io);
-        defer self.engine_mutex.unlock(self.io);
+        self.lockEngineExclusive();
+        defer self.unlockEngineExclusive();
 
         var replaced = false;
         for (self.schema_rules.items) |*existing| {
@@ -3529,9 +4270,9 @@ pub const ServerRuntime = struct {
         };
         defer client.deinit();
 
-        self.engine_mutex.lockUncancelable(self.io);
+        self.lockEngineExclusive();
         const prep = archive.BackupManager.prepareBackupSnapshot(allocator, &self.lsm, backup_id) catch |err| {
-            self.engine_mutex.unlock(self.io);
+            self.unlockEngineExclusive();
             logger.err(self.io, "backup", "manual backup prepare failed", &.{
                 logger.Field.str("backup_id", backup_id),
                 logger.Field.str("error", @errorName(err)),
@@ -3539,7 +4280,7 @@ pub const ServerRuntime = struct {
             self.metrics.recordBackupFailure(self.io);
             return .{ .status_code = 400, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"backup_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
         };
-        self.engine_mutex.unlock(self.io);
+        self.unlockEngineExclusive();
         defer prep.deinit(allocator);
 
         const sum = archive.BackupManager.uploadBackupSnapshot(allocator, &prep, &client) catch |err| {
@@ -3630,6 +4371,111 @@ pub const ServerRuntime = struct {
         return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
     }
 
+    pub fn handleAdminGcHttp(
+        self: *ServerRuntime,
+        allocator: Allocator,
+        auth_opt: ?AuthContext,
+        json_body: []const u8,
+    ) !AdminHttpResult {
+        if (try self.requireAdminHttp(allocator, auth_opt)) |denied| return denied;
+
+        var target_partition: ?[]u8 = null;
+        defer if (target_partition) |tp| allocator.free(tp);
+        var explicit_floor: ?u64 = null;
+        var retain_override: ?u64 = null;
+
+        if (json_body.len > 0) {
+            const trimmed = std.mem.trim(u8, json_body, " \t\r\n");
+            if (trimmed.len > 0) {
+                var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid JSON body\"}") };
+                };
+                defer parsed.deinit();
+                if (parsed.value != .object) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"JSON body must be an object\"}") };
+                }
+                const obj = parsed.value.object;
+                if (getJsonOptStr(obj, "partition_id")) |pid| {
+                    if (pid.len > 0) target_partition = try allocator.dupe(u8, pid);
+                }
+                explicit_floor = parseJsonOptU64(obj, "target_floor") catch {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid target_floor\"}") };
+                };
+                retain_override = parseJsonOptU64(obj, "retain_revisions") catch {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid retain_revisions\"}") };
+                };
+            }
+        }
+
+        self.lockEngineExclusive();
+        defer self.unlockEngineExclusive();
+
+        const saved_retain = self.gc_manager.config.retain_revisions;
+        if (retain_override) |ro| {
+            self.gc_manager.config.retain_revisions = ro;
+        }
+        defer self.gc_manager.config.retain_revisions = saved_retain;
+
+        var stats: partition.gc.GcCycleStats = .{};
+        if (target_partition) |pid| {
+            stats = self.gc_manager.runCycle(pid, explicit_floor) catch |err| {
+                return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"gc_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+            };
+        } else {
+            const pids = try self.discoverActivePartitionsLocked(allocator);
+            defer {
+                for (pids) |p| allocator.free(p);
+                allocator.free(pids);
+            }
+            if (explicit_floor != null) {
+                for (pids) |pid| {
+                    const s = self.gc_manager.sweepStep(pid, explicit_floor) catch |err| {
+                        return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"gc_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+                    };
+                    stats.journal_deleted += s.journal_deleted;
+                    stats.receipts_deleted += s.receipts_deleted;
+                    stats.tombstones_deleted += s.tombstones_deleted;
+                    stats.snapshots_expired += s.snapshots_expired;
+                    stats.new_gc_floor = @max(stats.new_gc_floor, s.new_gc_floor);
+                    if (s.has_more) stats.has_more = true;
+                }
+                const d = self.gc_manager.collectDroppedIndexes(null) catch |err| {
+                    return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"gc_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+                };
+                stats.dropped_index_keys_deleted += d.keys_deleted;
+                stats.dropped_indexes_removed += d.indexes_removed;
+                if (d.has_more) stats.has_more = true;
+            } else {
+                const const_pids = try allocator.alloc([]const u8, pids.len);
+                defer allocator.free(const_pids);
+                for (pids, 0..) |p, i| const_pids[i] = p;
+                stats = self.gc_manager.runCycleAllPartitions(const_pids) catch |err| {
+                    return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"gc_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
+                };
+            }
+        }
+        self.refreshAtomicHealthSnapshotLocked();
+
+        return .{
+            .status_code = 200,
+            .body = try std.fmt.allocPrint(
+                allocator,
+                "{{\"ok\":true,\"journal_deleted\":{d},\"receipts_deleted\":{d},\"tombstones_deleted\":{d},\"dropped_index_keys_deleted\":{d},\"dropped_indexes_removed\":{d},\"snapshots_expired\":{d},\"previous_gc_floor\":{d},\"new_gc_floor\":{d},\"has_more\":{s}}}",
+                .{
+                    stats.journal_deleted,
+                    stats.receipts_deleted,
+                    stats.tombstones_deleted,
+                    stats.dropped_index_keys_deleted,
+                    stats.dropped_indexes_removed,
+                    stats.snapshots_expired,
+                    stats.previous_gc_floor,
+                    stats.new_gc_floor,
+                    if (stats.has_more) "true" else "false",
+                },
+            ),
+        };
+    }
+
     fn revokeWsConnSubscriptions(self: *ServerRuntime, conn: *WsConnection) void {
         conn.outbound_mutex.lockUncancelable(self.io);
         var dropped_bytes: usize = 0;
@@ -3647,11 +4493,11 @@ pub const ServerRuntime = struct {
         const sids = conn.popAllSubIds(self.allocator) catch return;
         defer self.allocator.free(sids);
         if (sids.len == 0) return;
-        self.engine_mutex.lockUncancelable(self.io);
+        self.lockEngineExclusive();
         for (sids) |sid| {
-            _ = self.class_a.unsubscribe(sid);
+            _ = self.realtime_engine.unsubscribe(sid);
         }
-        self.engine_mutex.unlock(self.io);
+        self.unlockEngineExclusive();
         self.refreshEngineMetrics();
     }
 
@@ -3665,15 +4511,15 @@ pub const ServerRuntime = struct {
         defer self.allocator.free(sids);
         if (sids.len == 0) return;
 
-        self.engine_mutex.lockUncancelable(self.io);
+        self.lockEngineExclusive();
         for (sids) |sid| {
-            const ok = self.class_a.rebindSubscriptionAuth(sid, new_auth) catch false;
+            const ok = self.realtime_engine.rebindSubscriptionAuth(sid, new_auth) catch false;
             if (!ok) {
-                _ = self.class_a.unsubscribe(sid);
+                _ = self.realtime_engine.unsubscribe(sid);
                 _ = conn.removeSubId(sid);
             }
         }
-        self.engine_mutex.unlock(self.io);
+        self.unlockEngineExclusive();
         self.refreshEngineMetrics();
     }
 
@@ -3745,40 +4591,69 @@ pub const ServerRuntime = struct {
         const now_sec: i64 = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
 
         self.ws_mutex.lockUncancelable(self.io);
-        self.engine_mutex.lockUncancelable(self.io);
+        self.lockEngineExclusive();
 
         const epoch = self.partition_engine.databaseEpoch();
         const sec_ver = self.partition_engine.currentSecurityVersion();
 
-        for (self.ws_conns.items) |conn| {
+        // O(matching dirty subscriptions): NEVER scan idle connections or idle subscriptions!
+        const dirty_ids = self.realtime_engine.takeDirtySubscriptionIds(self.allocator) catch &[_]u64{};
+        defer if (dirty_ids.len > 0) self.allocator.free(dirty_ids);
+
+        for (dirty_ids) |sid| {
+            total_candidates += 1;
+            const batch = self.realtime_engine.drainSubscriptionEvents(self.allocator, sid) catch continue;
+            defer batch.deinit(self.allocator);
+            if (batch.isEmpty()) continue;
+
+            const conn = self.ws_conns_by_id.get(batch.conn_id) orelse continue;
             if (conn.closed.load(.acquire)) continue;
             if (conn.isAuthExpired(now_sec)) {
+                self.realtime_engine.unsubscribeConnection(conn.id);
                 conn.sub_mutex.lockUncancelable(self.io);
-                for (conn.sub_ids.items) |sid| {
-                    _ = self.class_a.unsubscribe(sid);
-                }
                 conn.sub_ids.clearRetainingCapacity();
                 conn.sub_mutex.unlock(self.io);
                 continue;
             }
-            conn.sub_mutex.lockUncancelable(self.io);
-            for (conn.sub_ids.items) |sid| {
-                total_candidates += 1;
-                const deltas = self.class_a.drainPendingDeltas(self.allocator, sid) catch continue;
-                defer {
-                    for (deltas) |ev| ev.deinit(self.allocator);
-                    self.allocator.free(deltas);
-                }
-                if (deltas.len == 0) continue;
 
+            if (batch.resync) |sig| {
+                var out: std.ArrayList(u8) = .empty;
+                defer out.deinit(self.allocator);
+                wire.writeU64Le(&out, self.allocator, sid) catch continue;
+                wire.writeU16Le(&out, self.allocator, @backingInt(sig.code)) catch continue;
+                out.append(self.allocator, @backingInt(sig.reason)) catch continue;
+                wire.writeBytes(&out, self.allocator, sig.message) catch continue;
+                const req_id = self.next_delta_req_id.fetchAdd(1, .monotonic);
+                const frame = wire.encodeFrame(self.allocator, .subscribe_resync, 0, req_id, out.items) catch continue;
+                if (!conn.retain()) {
+                    self.allocator.free(frame);
+                    continue;
+                }
+                to_send.append(self.allocator, .{ .conn = conn, .sub_id = sid, .frame = frame }) catch {
+                    conn.release(self.allocator);
+                    self.allocator.free(frame);
+                    continue;
+                };
+                total_fanout += 1;
+                continue;
+            }
+
+            const fallback_pid = self.realtime_engine.getSubscriptionPartitionId(sid) orelse "";
+            const wire_events = batch.toWireChangeEvents(self.allocator, fallback_pid) catch continue;
+            defer {
+                for (wire_events) |ev| ev.deinit(self.allocator);
+                self.allocator.free(wire_events);
+            }
+
+            if (wire_events.len > 0) {
                 var payload: std.ArrayList(u8) = .empty;
                 defer payload.deinit(self.allocator);
                 wire.writeU64Le(&payload, self.allocator, sid) catch continue;
                 wire.writeU64Le(&payload, self.allocator, epoch) catch continue;
                 wire.writeU64Le(&payload, self.allocator, sec_ver) catch continue;
-                wire.writeU32Le(&payload, self.allocator, @intCast(deltas.len)) catch continue;
+                wire.writeU32Le(&payload, self.allocator, @intCast(wire_events.len)) catch continue;
                 var ok = true;
-                for (deltas) |ev| {
+                for (wire_events) |ev| {
                     encodeWireChangeEvent(&payload, self.allocator, ev) catch {
                         ok = false;
                         break;
@@ -3798,11 +4673,29 @@ pub const ServerRuntime = struct {
                     continue;
                 };
                 total_fanout += 1;
+            } else if (batch.invalidates.len > 0) {
+                var out: std.ArrayList(u8) = .empty;
+                defer out.deinit(self.allocator);
+                wire.writeU64Le(&out, self.allocator, sid) catch continue;
+                wire.writeU16Le(&out, self.allocator, @backingInt(ErrorCode.force_resync)) catch continue;
+                out.append(self.allocator, @backingInt(wire.SubscribeResyncReason.backpressure)) catch continue;
+                wire.writeBytes(&out, self.allocator, "class_c_invalidate") catch continue;
+                const req_id = self.next_delta_req_id.fetchAdd(1, .monotonic);
+                const frame = wire.encodeFrame(self.allocator, .subscribe_resync, 0, req_id, out.items) catch continue;
+                if (!conn.retain()) {
+                    self.allocator.free(frame);
+                    continue;
+                }
+                to_send.append(self.allocator, .{ .conn = conn, .sub_id = sid, .frame = frame }) catch {
+                    conn.release(self.allocator);
+                    self.allocator.free(frame);
+                    continue;
+                };
+                total_fanout += 1;
             }
-            conn.sub_mutex.unlock(self.io);
         }
 
-        self.engine_mutex.unlock(self.io);
+        self.unlockEngineExclusive();
         self.ws_mutex.unlock(self.io);
 
         if (total_candidates > 0) {
@@ -4009,107 +4902,134 @@ pub const HttpWsServer = struct {
         defer raw_buf.deinit(allocator);
 
         var read_tmp: [4096]u8 = undefined;
-        var header_end: ?usize = null;
+        var req_count: usize = 0;
 
-        const http_deadline_ns: i64 = self.runtime.clock.clock().nowNs() + @as(i64, http_read_timeout_ms) * std.time.ns_per_ms;
-        while (header_end == null) {
+        while (req_count < http_max_keep_alive_requests) : (req_count += 1) {
             if (self.stop_requested.load(.acquire)) return;
-            if (self.runtime.clock.clock().nowNs() >= http_deadline_ns) {
-                writeHttpResponse(stream, self.io, 408, "text/plain", "Request Timeout") catch {};
-                return;
-            }
-            var fds = [_]std.posix.pollfd{.{
-                .fd = stream.socket.handle,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            }};
-            const ready = std.posix.poll(&fds, 50) catch return;
-            if (ready == 0) continue;
 
-            var iov = [_][]u8{&read_tmp};
-            const n = stream.read(self.io, &iov) catch return;
-            if (n == 0) return;
-            raw_buf.appendSlice(allocator, read_tmp[0..n]) catch return;
-            if (raw_buf.items.len > max_http_header_bytes) {
-                writeHttpResponse(stream, self.io, 431, "text/plain", "Headers Too Large") catch {};
-                return;
-            }
-            if (std.mem.find(u8, raw_buf.items, "\r\n\r\n")) |idx| {
-                header_end = idx + 4;
-            }
-        }
+            var header_end: ?usize = if (std.mem.find(u8, raw_buf.items, "\r\n\r\n")) |idx| idx + 4 else null;
+            const timeout_ms: u32 = if (req_count == 0) http_read_timeout_ms else http_keep_alive_timeout_ms;
+            const http_deadline_ns: i64 = self.runtime.clock.clock().nowNs() + @as(i64, timeout_ms) * std.time.ns_per_ms;
 
-        const hdr_end = header_end.?;
-        // Duplicate the header bytes before reading the HTTP body so `raw_buf` growth/reallocation
-        // can NEVER invalidate borrowed header slices in `req` (CWE-416).
-        const head_copy = allocator.dupe(u8, raw_buf.items[0..hdr_end]) catch return;
-        defer allocator.free(head_copy);
-        const req = parseHttpHead(head_copy) catch {
-            writeHttpResponse(stream, self.io, 400, "text/plain", "Bad Request") catch {};
-            return;
-        };
+            while (header_end == null) {
+                if (self.stop_requested.load(.acquire)) return;
+                if (self.runtime.clock.clock().nowNs() >= http_deadline_ns) {
+                    if (req_count == 0 or raw_buf.items.len > 0) {
+                        writeHttpResponse(stream, self.io, 408, "text/plain", "Request Timeout") catch {};
+                    }
+                    return;
+                }
+                var fds = [_]std.posix.pollfd{.{
+                    .fd = stream.socket.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const ready = std.posix.poll(&fds, 50) catch return;
+                if (ready == 0) continue;
 
-        // Check WebSocket upgrade on /ws
-        if (std.mem.eql(u8, req.path_no_query, "/ws") and req.is_websocket) {
-            const ws_key = req.sec_websocket_key orelse {
-                writeHttpResponse(stream, self.io, 400, "text/plain", "Missing Sec-WebSocket-Key") catch {};
+                var iov = [_][]u8{&read_tmp};
+                const n = stream.read(self.io, &iov) catch return;
+                if (n == 0) return;
+                raw_buf.appendSlice(allocator, read_tmp[0..n]) catch return;
+                if (raw_buf.items.len > max_http_header_bytes) {
+                    writeHttpResponse(stream, self.io, 431, "text/plain", "Headers Too Large") catch {};
+                    return;
+                }
+                if (std.mem.find(u8, raw_buf.items, "\r\n\r\n")) |idx| {
+                    header_end = idx + 4;
+                }
+            }
+
+            const hdr_end = header_end.?;
+            // Duplicate the header bytes before reading the HTTP body so `raw_buf` growth/reallocation
+            // can NEVER invalidate borrowed header slices in `req` (CWE-416).
+            const head_copy = allocator.dupe(u8, raw_buf.items[0..hdr_end]) catch return;
+            defer allocator.free(head_copy);
+            const req = parseHttpHead(head_copy) catch {
+                writeHttpResponse(stream, self.io, 400, "text/plain", "Bad Request") catch {};
                 return;
             };
-            var accept_buf: [28]u8 = undefined;
-            computeWsAccept(ws_key, &accept_buf);
 
-            var resp_buf: [512]u8 = undefined;
-            const resp = std.fmt.bufPrint(
-                &resp_buf,
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
-                .{accept_buf},
-            ) catch return;
-            writeStreamAll(stream, self.io, resp) catch return;
+            // Check WebSocket upgrade on /ws or /v1/ws
+            if ((std.mem.eql(u8, req.path_no_query, "/ws") or std.mem.eql(u8, req.path_no_query, "/v1/ws")) and req.is_websocket) {
+                const ws_key = req.sec_websocket_key orelse {
+                    writeHttpResponse(stream, self.io, 400, "text/plain", "Missing Sec-WebSocket-Key") catch {};
+                    return;
+                };
+                var accept_buf: [28]u8 = undefined;
+                computeWsAccept(ws_key, &accept_buf);
 
-            owns_stream = false;
-            self.serveWebSocket(stream, raw_buf.items[hdr_end..]);
-            return;
-        }
+                var resp_buf: [512]u8 = undefined;
+                const resp = std.fmt.bufPrint(
+                    &resp_buf,
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
+                    .{accept_buf},
+                ) catch return;
+                writeStreamAll(stream, self.io, resp) catch return;
 
-        // Read HTTP body if Content-Length specified
-        if (req.content_length > max_http_body_bytes) {
-            writeHttpResponse(stream, self.io, 413, "text/plain", "Payload Too Large") catch {};
-            return;
-        }
-        const body_deadline_ns: i64 = self.runtime.clock.clock().nowNs() + @as(i64, http_read_timeout_ms) * std.time.ns_per_ms;
-        while (raw_buf.items.len < hdr_end + req.content_length) {
-            if (self.stop_requested.load(.acquire)) return;
-            if (self.runtime.clock.clock().nowNs() >= body_deadline_ns) {
-                writeHttpResponse(stream, self.io, 408, "text/plain", "Request Timeout") catch {};
+                owns_stream = false;
+                self.serveWebSocket(stream, raw_buf.items[hdr_end..]);
                 return;
             }
-            var bfds = [_]std.posix.pollfd{.{
-                .fd = stream.socket.handle,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            }};
-            const bready = std.posix.poll(&bfds, 50) catch return;
-            if (bready == 0) continue;
-            var iov = [_][]u8{&read_tmp};
-            const n = stream.read(self.io, &iov) catch return;
-            if (n == 0) break;
-            raw_buf.appendSlice(allocator, read_tmp[0..n]) catch return;
-        }
-        const body = raw_buf.items[hdr_end..@min(raw_buf.items.len, hdr_end + req.content_length)];
 
+            // Read HTTP body if Content-Length specified
+            if (req.content_length > max_http_body_bytes) {
+                writeHttpResponse(stream, self.io, 413, "text/plain", "Payload Too Large") catch {};
+                return;
+            }
+            const body_deadline_ns: i64 = self.runtime.clock.clock().nowNs() + @as(i64, http_read_timeout_ms) * std.time.ns_per_ms;
+            while (raw_buf.items.len < hdr_end + req.content_length) {
+                if (self.stop_requested.load(.acquire)) return;
+                if (self.runtime.clock.clock().nowNs() >= body_deadline_ns) {
+                    writeHttpResponse(stream, self.io, 408, "text/plain", "Request Timeout") catch {};
+                    return;
+                }
+                var bfds = [_]std.posix.pollfd{.{
+                    .fd = stream.socket.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const bready = std.posix.poll(&bfds, 50) catch return;
+                if (bready == 0) continue;
+                var iov = [_][]u8{&read_tmp};
+                const n = stream.read(self.io, &iov) catch return;
+                if (n == 0) return;
+                raw_buf.appendSlice(allocator, read_tmp[0..n]) catch return;
+            }
+
+            const total_req_len = hdr_end + req.content_length;
+            const body = raw_buf.items[hdr_end..total_req_len];
+            const keep_alive = req.keep_alive and
+                (req_count + 1 < http_max_keep_alive_requests) and
+                !self.stop_requested.load(.acquire);
+
+            const write_ok = self.dispatchHttpRequest(allocator, stream, req, body, keep_alive);
+            consumePrefix(&raw_buf, total_req_len);
+            if (!keep_alive or !write_ok) return;
+        }
+    }
+
+    fn dispatchHttpRequest(
+        self: *HttpWsServer,
+        allocator: Allocator,
+        stream: std.Io.net.Stream,
+        req: ParsedHttpHead,
+        body: []const u8,
+        keep_alive: bool,
+    ) bool {
         if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/healthz")) {
             var buf: [256]u8 = undefined;
             const json = std.fmt.bufPrint(
                 &buf,
                 "{{\"status\":\"ok\",\"mode\":\"{s}\",\"node_id\":\"{s}\"}}",
                 .{ self.runtime.config.mode.toString(), self.runtime.config.node_id },
-            ) catch return;
-            writeHttpResponse(stream, self.io, 200, "application/json", json) catch {};
-            return;
+            ) catch return false;
+            writeHttpResponseWithKeepAlive(stream, self.io, 200, "application/json", json, keep_alive) catch return false;
+            return true;
         }
 
         if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/readyz")) {
-            // Lock-free /readyz: NEVER acquires `engine_mutex` so readiness probes respond
+            // Lock-free /readyz: NEVER acquires `engine_mutex` / `engine_rwlock` so readiness probes respond
             // instantaneously even under heavy write or index backfill load.
             const ready = self.runtime.ready_atomic.load(.acquire);
             const epoch = self.runtime.cached_epoch_atomic.load(.acquire);
@@ -4125,7 +5045,7 @@ pub const HttpWsServer = struct {
                 self.runtime.raft_snap_mutex.lockUncancelable(self.io);
                 const groups = allocator.dupe(raft_net.RaftStatus, self.runtime.cached_raft_groups.items) catch {
                     self.runtime.raft_snap_mutex.unlock(self.io);
-                    return;
+                    return false;
                 };
                 self.runtime.raft_snap_mutex.unlock(self.io);
                 defer allocator.free(groups);
@@ -4136,27 +5056,27 @@ pub const HttpWsServer = struct {
                     allocator,
                     "{{\"ready\":{s},\"database_epoch\":{d},\"current_seq\":{d},\"raft_role\":\"{s}\",\"raft_term\":{d},\"leader_id\":{d},\"applied_index\":{d},\"snapshot_index\":{d},\"raft_groups\":[",
                     .{ if (ready) "true" else "false", epoch, cur_seq, @tagName(role), term, lid, applied, snap_idx },
-                ) catch return;
+                ) catch return false;
                 for (groups, 0..) |g, gi| {
-                    if (gi > 0) jbuf.append(allocator, ',') catch return;
+                    if (gi > 0) jbuf.append(allocator, ',') catch return false;
                     jbuf.print(
                         allocator,
                         "{{\"group_id\":{d},\"role\":\"{s}\",\"term\":{d},\"leader_id\":{d},\"applied_index\":{d},\"snapshot_index\":{d},\"healthy\":{s}}}",
                         .{ g.group_id, @tagName(g.role), g.term, g.leader_id orelse 0, g.applied_index, g.snapshot_index, if (g.healthy) "true" else "false" },
-                    ) catch return;
+                    ) catch return false;
                 }
-                jbuf.appendSlice(allocator, "]}") catch return;
-                writeHttpResponse(stream, self.io, if (ready) 200 else 503, "application/json", jbuf.items) catch {};
+                jbuf.appendSlice(allocator, "]}") catch return false;
+                writeHttpResponseWithKeepAlive(stream, self.io, if (ready) 200 else 503, "application/json", jbuf.items, keep_alive) catch return false;
             } else {
                 var buf: [256]u8 = undefined;
                 const json = std.fmt.bufPrint(
                     &buf,
                     "{{\"ready\":{s},\"database_epoch\":{d},\"current_seq\":{d}}}",
                     .{ if (ready) "true" else "false", epoch, cur_seq },
-                ) catch return;
-                writeHttpResponse(stream, self.io, if (ready) 200 else 503, "application/json", json) catch {};
+                ) catch return false;
+                writeHttpResponseWithKeepAlive(stream, self.io, if (ready) 200 else 503, "application/json", json, keep_alive) catch return false;
             }
-            return;
+            return true;
         }
 
         if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/raft/compact")) {
@@ -4165,14 +5085,14 @@ pub const HttpWsServer = struct {
             if (req.bearer_token) |tok| {
                 const sec_ver = self.runtime.security_tracker.currentVersion();
                 http_auth = self.runtime.validateJwt(tok, sec_ver) catch {
-                    writeHttpResponse(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\"}") catch {};
-                    return;
+                    writeHttpResponseWithKeepAlive(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\"}", keep_alive) catch return false;
+                    return true;
                 };
             }
             const allowed = if (http_auth) |a| ServerRuntime.isAdminAuth(a) else self.runtime.config.allow_anonymous_dev;
             if (!allowed) {
-                writeHttpResponse(stream, self.io, 403, "application/json", "{\"error\":\"permission_denied\"}") catch {};
-                return;
+                writeHttpResponseWithKeepAlive(stream, self.io, 403, "application/json", "{\"error\":\"permission_denied\"}", keep_alive) catch return false;
+                return true;
             }
             if (self.runtime.raft_engine) |re| {
                 var compacted: u32 = 0;
@@ -4187,12 +5107,12 @@ pub const HttpWsServer = struct {
                     &buf,
                     "{{\"ok\":true,\"compacted_groups\":{d},\"snapshot_index\":{d}}}",
                     .{ compacted, last_snap },
-                ) catch return;
-                writeHttpResponse(stream, self.io, 200, "application/json", json) catch {};
+                ) catch return false;
+                writeHttpResponseWithKeepAlive(stream, self.io, 200, "application/json", json, keep_alive) catch return false;
             } else {
-                writeHttpResponse(stream, self.io, 400, "application/json", "{\"error\":\"raft_not_enabled\"}") catch {};
+                writeHttpResponseWithKeepAlive(stream, self.io, 400, "application/json", "{\"error\":\"raft_not_enabled\"}", keep_alive) catch return false;
             }
-            return;
+            return true;
         }
 
         if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/metrics")) {
@@ -4200,15 +5120,15 @@ pub const HttpWsServer = struct {
             const want_json = std.mem.find(u8, req.query, "format=json") != null or
                 (req.accept != null and std.mem.find(u8, req.accept.?, "application/json") != null);
             if (want_json) {
-                const json = self.runtime.metrics.renderJsonAlloc(self.io, allocator) catch return;
+                const json = self.runtime.renderMetricsJsonAlloc(allocator) catch return false;
                 defer allocator.free(json);
-                writeHttpResponse(stream, self.io, 200, "application/json", json) catch {};
+                writeHttpResponseWithKeepAlive(stream, self.io, 200, "application/json", json, keep_alive) catch return false;
             } else {
-                const prom = self.runtime.metrics.renderPrometheusAlloc(self.io, allocator) catch return;
+                const prom = self.runtime.renderMetricsPrometheusAlloc(allocator) catch return false;
                 defer allocator.free(prom);
-                writeHttpResponse(stream, self.io, 200, "text/plain; version=0.0.4", prom) catch {};
+                writeHttpResponseWithKeepAlive(stream, self.io, 200, "text/plain; version=0.0.4", prom, keep_alive) catch return false;
             }
-            return;
+            return true;
         }
 
         if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/v1/rpc")) {
@@ -4217,22 +5137,22 @@ pub const HttpWsServer = struct {
             if (req.bearer_token) |tok| {
                 const sec_ver = self.runtime.security_tracker.currentVersion();
                 http_auth = self.runtime.validateJwt(tok, sec_ver) catch {
-                    const err_frame = encodeErrorFrame(allocator, 0, .permission_denied, "invalid bearer token", "") catch return;
+                    const err_frame = encodeErrorFrame(allocator, 0, .permission_denied, "invalid bearer token", "") catch return false;
                     defer allocator.free(err_frame);
-                    writeHttpResponse(stream, self.io, 401, "application/octet-stream", err_frame) catch {};
-                    return;
+                    writeHttpResponseWithKeepAlive(stream, self.io, 401, "application/octet-stream", err_frame, keep_alive) catch return false;
+                    return true;
                 };
             }
 
-            const resp_frame = self.runtime.handleWireFrame(allocator, body, null, http_auth) catch return;
+            const resp_frame = self.runtime.handleWireFrame(allocator, body, null, http_auth) catch return false;
             defer allocator.free(resp_frame);
-            writeHttpResponse(stream, self.io, 200, "application/octet-stream", resp_frame) catch {};
-            return;
+            writeHttpResponseWithKeepAlive(stream, self.io, 200, "application/octet-stream", resp_frame, keep_alive) catch return false;
+            return true;
         }
 
         if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path_no_query, "/studio") or std.mem.eql(u8, req.path_no_query, "/studio/"))) {
-            writeHttpResponse(stream, self.io, 200, "text/html; charset=utf-8", studio_html) catch {};
-            return;
+            writeHttpResponseWithKeepAlive(stream, self.io, 200, "text/html; charset=utf-8", studio_html, keep_alive) catch return false;
+            return true;
         }
 
         const admin_sec_action: ?AdminSecurityAction = if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/rls"))
@@ -4258,18 +5178,18 @@ pub const HttpWsServer = struct {
             if (req.bearer_token) |tok| {
                 const sec_ver = self.runtime.security_tracker.currentVersion();
                 http_auth = self.runtime.validateJwt(tok, sec_ver) catch {
-                    writeHttpResponse(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}") catch {};
-                    return;
+                    writeHttpResponseWithKeepAlive(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}", keep_alive) catch return false;
+                    return true;
                 };
             }
 
             const res = self.runtime.handleAdminSecurity(allocator, http_auth, @backingInt(act), body) catch {
-                writeHttpResponse(stream, self.io, 500, "application/json", "{\"error\":\"internal_error\"}") catch {};
-                return;
+                writeHttpResponseWithKeepAlive(stream, self.io, 500, "application/json", "{\"error\":\"internal_error\"}", keep_alive) catch return false;
+                return true;
             };
             defer allocator.free(res.body);
-            writeHttpResponse(stream, self.io, res.status_code, "application/json", res.body) catch {};
-            return;
+            writeHttpResponseWithKeepAlive(stream, self.io, res.status_code, "application/json", res.body, keep_alive) catch return false;
+            return true;
         }
 
         if ((std.mem.eql(u8, req.method, "POST") or std.mem.eql(u8, req.method, "DELETE")) and
@@ -4280,17 +5200,17 @@ pub const HttpWsServer = struct {
             if (req.bearer_token) |tok| {
                 const sec_ver = self.runtime.security_tracker.currentVersion();
                 http_auth = self.runtime.validateJwt(tok, sec_ver) catch {
-                    writeHttpResponse(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}") catch {};
-                    return;
+                    writeHttpResponseWithKeepAlive(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}", keep_alive) catch return false;
+                    return true;
                 };
             }
             const res = self.runtime.handleAdminIndexHttp(allocator, http_auth, req.method, req.query, body) catch {
-                writeHttpResponse(stream, self.io, 500, "application/json", "{\"error\":\"internal_error\"}") catch {};
-                return;
+                writeHttpResponseWithKeepAlive(stream, self.io, 500, "application/json", "{\"error\":\"internal_error\"}", keep_alive) catch return false;
+                return true;
             };
             defer allocator.free(res.body);
-            writeHttpResponse(stream, self.io, res.status_code, "application/json", res.body) catch {};
-            return;
+            writeHttpResponseWithKeepAlive(stream, self.io, res.status_code, "application/json", res.body, keep_alive) catch return false;
+            return true;
         }
 
         if ((std.mem.eql(u8, req.method, "POST") or std.mem.eql(u8, req.method, "DELETE")) and
@@ -4301,17 +5221,36 @@ pub const HttpWsServer = struct {
             if (req.bearer_token) |tok| {
                 const sec_ver = self.runtime.security_tracker.currentVersion();
                 http_auth = self.runtime.validateJwt(tok, sec_ver) catch {
-                    writeHttpResponse(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}") catch {};
-                    return;
+                    writeHttpResponseWithKeepAlive(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}", keep_alive) catch return false;
+                    return true;
                 };
             }
             const res = self.runtime.handleAdminSchemaRulesHttp(allocator, http_auth, req.method, req.query, body) catch {
-                writeHttpResponse(stream, self.io, 500, "application/json", "{\"error\":\"internal_error\"}") catch {};
-                return;
+                writeHttpResponseWithKeepAlive(stream, self.io, 500, "application/json", "{\"error\":\"internal_error\"}", keep_alive) catch return false;
+                return true;
             };
             defer allocator.free(res.body);
-            writeHttpResponse(stream, self.io, res.status_code, "application/json", res.body) catch {};
-            return;
+            writeHttpResponseWithKeepAlive(stream, self.io, res.status_code, "application/json", res.body, keep_alive) catch return false;
+            return true;
+        }
+
+        if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/gc")) {
+            var http_auth: ?AuthContext = null;
+            defer if (http_auth) |a| a.deinit(allocator);
+            if (req.bearer_token) |tok| {
+                const sec_ver = self.runtime.security_tracker.currentVersion();
+                http_auth = self.runtime.validateJwt(tok, sec_ver) catch {
+                    writeHttpResponseWithKeepAlive(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}", keep_alive) catch return false;
+                    return true;
+                };
+            }
+            const res = self.runtime.handleAdminGcHttp(allocator, http_auth, body) catch {
+                writeHttpResponseWithKeepAlive(stream, self.io, 500, "application/json", "{\"error\":\"internal_error\"}", keep_alive) catch return false;
+                return true;
+            };
+            defer allocator.free(res.body);
+            writeHttpResponseWithKeepAlive(stream, self.io, res.status_code, "application/json", res.body, keep_alive) catch return false;
+            return true;
         }
 
         if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/backup")) {
@@ -4320,17 +5259,17 @@ pub const HttpWsServer = struct {
             if (req.bearer_token) |tok| {
                 const sec_ver = self.runtime.security_tracker.currentVersion();
                 http_auth = self.runtime.validateJwt(tok, sec_ver) catch {
-                    writeHttpResponse(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}") catch {};
-                    return;
+                    writeHttpResponseWithKeepAlive(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}", keep_alive) catch return false;
+                    return true;
                 };
             }
             const res = self.runtime.handleAdminBackupHttp(allocator, http_auth, body) catch {
-                writeHttpResponse(stream, self.io, 500, "application/json", "{\"error\":\"internal_error\"}") catch {};
-                return;
+                writeHttpResponseWithKeepAlive(stream, self.io, 500, "application/json", "{\"error\":\"internal_error\"}", keep_alive) catch return false;
+                return true;
             };
             defer allocator.free(res.body);
-            writeHttpResponse(stream, self.io, res.status_code, "application/json", res.body) catch {};
-            return;
+            writeHttpResponseWithKeepAlive(stream, self.io, res.status_code, "application/json", res.body, keep_alive) catch return false;
+            return true;
         }
 
         if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/restore")) {
@@ -4339,20 +5278,21 @@ pub const HttpWsServer = struct {
             if (req.bearer_token) |tok| {
                 const sec_ver = self.runtime.security_tracker.currentVersion();
                 http_auth = self.runtime.validateJwt(tok, sec_ver) catch {
-                    writeHttpResponse(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}") catch {};
-                    return;
+                    writeHttpResponseWithKeepAlive(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}", keep_alive) catch return false;
+                    return true;
                 };
             }
             const res = self.runtime.handleAdminRestoreHttp(allocator, http_auth, body) catch {
-                writeHttpResponse(stream, self.io, 500, "application/json", "{\"error\":\"internal_error\"}") catch {};
-                return;
+                writeHttpResponseWithKeepAlive(stream, self.io, 500, "application/json", "{\"error\":\"internal_error\"}", keep_alive) catch return false;
+                return true;
             };
             defer allocator.free(res.body);
-            writeHttpResponse(stream, self.io, res.status_code, "application/json", res.body) catch {};
-            return;
+            writeHttpResponseWithKeepAlive(stream, self.io, res.status_code, "application/json", res.body, keep_alive) catch return false;
+            return true;
         }
 
-        writeHttpResponse(stream, self.io, 404, "text/plain", "Not Found") catch {};
+        writeHttpResponseWithKeepAlive(stream, self.io, 404, "text/plain", "Not Found", keep_alive) catch return false;
+        return true;
     }
 
     fn serveWebSocket(self: *HttpWsServer, stream: std.Io.net.Stream, initial_bytes: []const u8) void {
@@ -4616,6 +5556,17 @@ fn writeHttpResponse(
     content_type: []const u8,
     body: []const u8,
 ) !void {
+    return writeHttpResponseWithKeepAlive(stream, io, status_code, content_type, body, false);
+}
+
+fn writeHttpResponseWithKeepAlive(
+    stream: std.Io.net.Stream,
+    io: std.Io,
+    status_code: u16,
+    content_type: []const u8,
+    body: []const u8,
+    keep_alive: bool,
+) !void {
     const reason: []const u8 = switch (status_code) {
         200 => "OK",
         400 => "Bad Request",
@@ -4631,18 +5582,19 @@ fn writeHttpResponse(
         else => "Error",
     };
     const is_html = std.mem.startsWith(u8, content_type, "text/html");
+    const conn_hdr: []const u8 = if (keep_alive) "keep-alive" else "close";
     var hdr_buf: [1024]u8 = undefined;
     const hdr = if (is_html)
         try std.fmt.bufPrint(
             &hdr_buf,
-            "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
-            .{ status_code, reason, content_type, body.len },
+            "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\nConnection: {s}\r\n\r\n",
+            .{ status_code, reason, content_type, body.len, conn_hdr },
         )
     else
         try std.fmt.bufPrint(
             &hdr_buf,
-            "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
-            .{ status_code, reason, content_type, body.len },
+            "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: {s}\r\n\r\n",
+            .{ status_code, reason, content_type, body.len, conn_hdr },
         );
     var wbuf: [4096]u8 = undefined;
     var w = stream.writer(io, &wbuf);
@@ -4659,6 +5611,7 @@ const ParsedHttpHead = struct {
     query: []const u8,
     content_length: usize,
     is_websocket: bool,
+    keep_alive: bool,
     sec_websocket_key: ?[]const u8,
     accept: ?[]const u8,
     bearer_token: ?[]const u8,
@@ -4670,6 +5623,8 @@ fn parseHttpHead(head: []const u8) !ParsedHttpHead {
     var parts = std.mem.splitScalar(u8, req_line, ' ');
     const method = parts.next() orelse return error.InvalidHttp;
     const target = parts.next() orelse return error.InvalidHttp;
+    const version = parts.next() orelse "HTTP/1.1";
+    const is_http10 = std.ascii.eqlIgnoreCase(version, "HTTP/1.0");
 
     var path_no_query = target;
     var query_str: []const u8 = "";
@@ -4680,6 +5635,8 @@ fn parseHttpHead(head: []const u8) !ParsedHttpHead {
 
     var content_length: usize = 0;
     var has_upgrade_ws = false;
+    var has_conn_close = false;
+    var has_conn_keep_alive = false;
     var sec_key: ?[]const u8 = null;
     var accept: ?[]const u8 = null;
     var bearer_token: ?[]const u8 = null;
@@ -4693,6 +5650,13 @@ fn parseHttpHead(head: []const u8) !ParsedHttpHead {
             content_length = std.fmt.parseInt(usize, val, 10) catch return error.InvalidHttp;
         } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
             if (std.ascii.eqlIgnoreCase(val, "websocket")) has_upgrade_ws = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
+            var toks = std.mem.splitScalar(u8, val, ',');
+            while (toks.next()) |raw_tok| {
+                const tok = std.mem.trim(u8, raw_tok, " \t");
+                if (std.ascii.eqlIgnoreCase(tok, "close")) has_conn_close = true;
+                if (std.ascii.eqlIgnoreCase(tok, "keep-alive")) has_conn_keep_alive = true;
+            }
         } else if (std.ascii.eqlIgnoreCase(name, "sec-websocket-key")) {
             sec_key = val;
         } else if (std.ascii.eqlIgnoreCase(name, "accept")) {
@@ -4704,12 +5668,18 @@ fn parseHttpHead(head: []const u8) !ParsedHttpHead {
         }
     }
 
+    const keep_alive = if (is_http10)
+        (has_conn_keep_alive and !has_conn_close)
+    else
+        !has_conn_close;
+
     return .{
         .method = method,
         .path_no_query = path_no_query,
         .query = query_str,
         .content_length = content_length,
         .is_websocket = has_upgrade_ws,
+        .keep_alive = keep_alive,
         .sec_websocket_key = sec_key,
         .accept = accept,
         .bearer_token = bearer_token,

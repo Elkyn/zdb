@@ -279,9 +279,14 @@ pub const GroupCommitQueue = struct {
         return self.pending.items.len;
     }
 
+    pub const FlushResult = struct {
+        frames_flushed: usize,
+        synced: bool,
+    };
+
     /// Flushes all pending commits in a single contiguous WAL write and at most one fsync.
-    pub fn flush(self: *GroupCommitQueue, wal: *Wal) WalError!usize {
-        if (self.pending.items.len == 0) return 0;
+    pub fn flushDetailed(self: *GroupCommitQueue, wal: *Wal) WalError!FlushResult {
+        if (self.pending.items.len == 0) return .{ .frames_flushed = 0, .synced = false };
         const count = self.pending.items.len;
         const frames = try self.allocator.alloc(CommitFrame, count);
         defer self.allocator.free(frames);
@@ -294,7 +299,13 @@ pub const GroupCommitQueue = struct {
 
         try wal.appendFrames(frames, needs_sync);
         self.clear();
-        return count;
+        return .{ .frames_flushed = count, .synced = needs_sync };
+    }
+
+    /// Flushes all pending commits in a single contiguous WAL write and at most one fsync.
+    pub fn flush(self: *GroupCommitQueue, wal: *Wal) WalError!usize {
+        const res = try self.flushDetailed(wal);
+        return res.frames_flushed;
     }
 };
 
@@ -341,12 +352,20 @@ pub const Wal = struct {
                 const h = try io.open(path, .{ .read = true, .write = true, .create = false });
                 errdefer io.close(h);
                 const sz = try io.fileSize(h);
-                self.active_segment_id = last.id;
                 self.active_handle = h;
                 self.active_offset = sz;
+                @atomicStore(u64, &self.active_segment_id, last.id, .release);
             }
         }
         return self;
+    }
+
+    pub fn activeSegmentId(self: *const Wal) u64 {
+        return @atomicLoad(u64, &self.active_segment_id, .acquire);
+    }
+
+    pub fn bytesWritten(self: *const Wal) u64 {
+        return @atomicLoad(u64, &self.bytes_written, .monotonic);
     }
 
     pub fn close(self: *Wal) void {
@@ -415,12 +434,12 @@ pub const Wal = struct {
         try self.io.pwriteAll(h, &hdr, 0);
         try self.io.fsync(h);
         try self.io.syncDir(self.dir);
-        self.bytes_written += wal_header_bytes;
+        _ = @atomicRmw(u64, &self.bytes_written, .Add, wal_header_bytes, .monotonic);
 
         if (self.active_handle) |old_h| {
             self.io.close(old_h);
         }
-        self.active_segment_id = seg_id;
+        @atomicStore(u64, &self.active_segment_id, seg_id, .release);
         self.active_handle = h;
         self.active_offset = wal_header_bytes;
     }
@@ -485,7 +504,7 @@ pub const Wal = struct {
             };
         }
         self.active_offset = prev_offset + buf.len;
-        self.bytes_written += buf.len;
+        _ = @atomicRmw(u64, &self.bytes_written, .Add, buf.len, .monotonic);
     }
 
     pub fn syncActive(self: *Wal) WalError!void {
@@ -658,8 +677,9 @@ pub const Wal = struct {
     pub fn deleteSegmentsBefore(self: *Wal, min_keep_segment_id: u64) StorageError!void {
         const segs = try self.listSegments(self.allocator);
         defer freeSegments(self.allocator, segs);
+        const cur_active = self.activeSegmentId();
         for (segs) |seg| {
-            if (seg.id < min_keep_segment_id and seg.id != self.active_segment_id) {
+            if (seg.id < min_keep_segment_id and seg.id != cur_active) {
                 const path = try self.segmentPath(self.allocator, seg.id);
                 defer self.allocator.free(path);
                 self.io.remove(path) catch |err| switch (err) {
