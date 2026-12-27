@@ -185,9 +185,21 @@ pub fn build(b: *std.Build) void {
     });
     const run_challenger_dist_tests = b.addRunArtifact(challenger_dist_tests);
 
+    const c_abi_tests = b.addTest(.{
+        .name = "zdb-c-abi-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("ffi/c_abi.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "core", .module = core_mod }},
+        }),
+    });
+    const run_c_abi_tests = b.addRunArtifact(c_abi_tests);
+
     // Default `zig build test` runs Jalon 0+ tests.
     const test_all = b.step("test", "Run ZDB test suite");
     test_all.dependOn(&run_core_tests.step);
+    test_all.dependOn(&run_c_abi_tests.step);
     test_all.dependOn(&run_server_tests.step);
     test_all.dependOn(&run_cluster_single_raft_tests.step);
     test_all.dependOn(&run_cluster_multi_raft_tests.step);

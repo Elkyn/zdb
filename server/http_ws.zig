@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const zdb_core = @import("core");
 const config_mod = @import("config.zig");
 const metrics_mod = @import("metrics.zig");
+const raft_net = @import("raft_net.zig");
 
 const model = zdb_core.model;
 const codec = zdb_core.codec;
@@ -161,6 +162,7 @@ pub const ServerRuntime = struct {
     jwt_validator: JwtValidator,
     partition_engine: PartitionEngine,
     class_a: ClassAEngine,
+    raft_engine: ?*raft_net.CoreRaftEngine = null,
 
     metrics: MetricsRegistry = .{},
     engine_mutex: std.Io.Mutex = .init,
@@ -196,6 +198,14 @@ pub const ServerRuntime = struct {
         self.security_tracker = SecurityVersionTracker.init(1);
         self.membership_store = MembershipStore.init(allocator, &self.security_tracker);
         errdefer self.membership_store.deinit();
+        try partition.SecurityCatalog.loadSecurityCatalog(
+            allocator,
+            &self.lsm,
+            &self.rls,
+            &self.membership_store,
+            &self.security_tracker,
+            null,
+        );
         self.jwks = JwksCache.init(allocator);
         errdefer self.jwks.deinit();
 
@@ -238,11 +248,46 @@ pub const ServerRuntime = struct {
         self.ws_conns = .empty;
         self.next_conn_id = .init(1);
         self.next_delta_req_id = .init(1_000_000);
+        self.raft_engine = null;
+
+        // Enable real multi-node TCP Raft consensus when running `--mode=core` with `--peers`
+        if (cfg.mode == .core and cfg.peers.len > 0) {
+            const raft_listen = if (cfg.raft_listen.len > 0) cfg.raft_listen else "127.0.0.1:0";
+            const re = try raft_net.CoreRaftEngine.start(
+                allocator,
+                io,
+                &self.engine_mutex,
+                cfg.node_id,
+                raft_listen,
+                cfg.peers,
+                self.clock.clock(),
+                &self.partition_engine,
+                &self.rls,
+                &self.membership_store,
+                &self.security_tracker,
+            );
+            re.setOnApplyCallback(.{
+                .ptr = self,
+                .onApply = onRaftApplyBroadcast,
+            });
+            self.raft_engine = re;
+        }
 
         return self;
     }
 
+    fn onRaftApplyBroadcast(ptr: *anyopaque) void {
+        const self: *ServerRuntime = @ptrCast(@alignCast(ptr));
+        self.broadcastPendingDeltas();
+    }
+
     pub fn destroy(self: *ServerRuntime) void {
+        if (self.raft_engine) |re| {
+            re.setOnApplyCallback(null);
+            re.setOnCoreDeltasCallback(null);
+            re.destroy();
+            self.raft_engine = null;
+        }
         self.class_a.deinit();
         self.partition_engine.deinit();
         self.jwks.deinit();
@@ -579,12 +624,28 @@ pub const ServerRuntime = struct {
         defer freeDecodedMutationEnvelope(allocator, env);
 
         const start_ns = self.clock.clock().nowNs();
-        self.engine_mutex.lockUncancelable(self.io);
-        const outcome = self.partition_engine.mutate(env, auth) catch |err| {
+        const outcome: partition.MutateOutcome = if (self.raft_engine) |re| blk: {
+            const wait_res = re.proposeAndAwaitMutation(env, auth, 5000) catch |err| {
+                return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+            };
+            switch (wait_res) {
+                .committed => |o| break :blk o,
+                .not_leader => |hint| {
+                    var hbuf: [32]u8 = undefined;
+                    const hstr = if (hint) |lid| std.fmt.bufPrint(&hbuf, "leader_id={d}", .{lid}) catch "" else "";
+                    return encodeErrorFrame(allocator, request_id, .not_leader, "not raft leader", hstr);
+                },
+                .timeout => return encodeErrorFrame(allocator, request_id, .internal_error, "raft proposal timeout", ""),
+            }
+        } else blk: {
+            self.engine_mutex.lockUncancelable(self.io);
+            const o = self.partition_engine.mutate(env, auth) catch |err| {
+                self.engine_mutex.unlock(self.io);
+                return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+            };
             self.engine_mutex.unlock(self.io);
-            return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+            break :blk o;
         };
-        self.engine_mutex.unlock(self.io);
         defer outcome.deinit(self.allocator);
 
         const end_ns = self.clock.clock().nowNs();
@@ -625,12 +686,28 @@ pub const ServerRuntime = struct {
         defer dec.deinit(allocator);
 
         const start_ns = self.clock.clock().nowNs();
-        self.engine_mutex.lockUncancelable(self.io);
-        const outcome = self.partition_engine.mutate(dec.env, auth) catch |err| {
+        const outcome: partition.MutateOutcome = if (self.raft_engine) |re| blk: {
+            const wait_res = re.proposeAndAwaitMutation(dec.env, auth, 5000) catch |err| {
+                return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+            };
+            switch (wait_res) {
+                .committed => |o| break :blk o,
+                .not_leader => |hint| {
+                    var hbuf: [32]u8 = undefined;
+                    const hstr = if (hint) |lid| std.fmt.bufPrint(&hbuf, "leader_id={d}", .{lid}) catch "" else "";
+                    return encodeErrorFrame(allocator, request_id, .not_leader, "not raft leader", hstr);
+                },
+                .timeout => return encodeErrorFrame(allocator, request_id, .internal_error, "raft proposal timeout", ""),
+            }
+        } else blk: {
+            self.engine_mutex.lockUncancelable(self.io);
+            const o = self.partition_engine.mutate(dec.env, auth) catch |err| {
+                self.engine_mutex.unlock(self.io);
+                return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+            };
             self.engine_mutex.unlock(self.io);
-            return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+            break :blk o;
         };
-        self.engine_mutex.unlock(self.io);
         defer outcome.deinit(self.allocator);
 
         const end_ns = self.clock.clock().nowNs();
@@ -917,11 +994,8 @@ pub const ServerRuntime = struct {
             fields[i] = .{ .name = fname, .direction = dir };
         }
 
-        self.engine_mutex.lockUncancelable(self.io);
-        defer self.engine_mutex.unlock(self.io);
-
-        switch (action) {
-            0 => {
+        if (self.raft_engine) |re| {
+            if (action == 0) {
                 const new_def = IndexDef{
                     .id = id,
                     .name = name,
@@ -931,37 +1005,68 @@ pub const ServerRuntime = struct {
                     .state = state,
                     .max_array_index_elements = if (max_arr > 0) max_arr else model.default_max_array_index_elements,
                 };
-                self.partition_engine.index_mgr.addIndex(new_def) catch |err| {
-                    return encodeErrorFrame(allocator, request_id, .invalid_argument, @errorName(err), "");
-                };
-                _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, new_def, self.partition_engine.sync_wal) catch |err| {
-                    _ = self.partition_engine.index_mgr.removeIndex(id);
+                const res = re.proposeAndAwaitAdminCommand(.{ .add_index = new_def }, 5000) catch |err| {
                     return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
                 };
-            },
-            1 => {
-                const prev = self.partition_engine.index_mgr.getIndex(id) orelse {
-                    return encodeErrorFrame(allocator, request_id, .not_found, "IndexNotFound", "");
-                };
-                const prev_state = prev.state;
-                self.partition_engine.index_mgr.setIndexState(id, state) catch |err| {
-                    return encodeErrorFrame(allocator, request_id, .not_found, @errorName(err), "");
-                };
-                if (self.partition_engine.index_mgr.getIndex(id)) |updated| {
-                    _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, updated, self.partition_engine.sync_wal) catch |err| {
-                        self.partition_engine.index_mgr.setIndexState(id, prev_state) catch {};
+                switch (res) {
+                    .applied => {},
+                    .not_leader => |hint| {
+                        var hbuf: [32]u8 = undefined;
+                        const hstr = if (hint) |lid| std.fmt.bufPrint(&hbuf, "leader_id={d}", .{lid}) catch "" else "";
+                        return encodeErrorFrame(allocator, request_id, .not_leader, "not raft leader", hstr);
+                    },
+                    .timeout => return encodeErrorFrame(allocator, request_id, .internal_error, "raft proposal timeout", ""),
+                }
+            }
+        }
+
+        self.engine_mutex.lockUncancelable(self.io);
+        defer self.engine_mutex.unlock(self.io);
+
+        if (self.raft_engine == null or action != 0) {
+            switch (action) {
+                0 => {
+                    const new_def = IndexDef{
+                        .id = id,
+                        .name = name,
+                        .collection_pattern = pat,
+                        .kind = kind,
+                        .fields = fields,
+                        .state = state,
+                        .max_array_index_elements = if (max_arr > 0) max_arr else model.default_max_array_index_elements,
+                    };
+                    self.partition_engine.index_mgr.addIndex(new_def) catch |err| {
+                        return encodeErrorFrame(allocator, request_id, .invalid_argument, @errorName(err), "");
+                    };
+                    _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, new_def, self.partition_engine.sync_wal) catch |err| {
+                        _ = self.partition_engine.index_mgr.removeIndex(id);
                         return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
                     };
-                }
-            },
-            2 => {
-                _ = self.partition_engine.index_mgr.deletePersistedIndexDef(&self.lsm, id, self.partition_engine.sync_wal) catch |err| {
-                    return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
-                };
-                _ = self.partition_engine.index_mgr.removeIndex(id);
-            },
-            3 => {}, // list only
-            else => return encodeErrorFrame(allocator, request_id, .invalid_argument, "unknown AdminIndex action", ""),
+                },
+                1 => {
+                    const prev = self.partition_engine.index_mgr.getIndex(id) orelse {
+                        return encodeErrorFrame(allocator, request_id, .not_found, "IndexNotFound", "");
+                    };
+                    const prev_state = prev.state;
+                    self.partition_engine.index_mgr.setIndexState(id, state) catch |err| {
+                        return encodeErrorFrame(allocator, request_id, .not_found, @errorName(err), "");
+                    };
+                    if (self.partition_engine.index_mgr.getIndex(id)) |updated| {
+                        _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, updated, self.partition_engine.sync_wal) catch |err| {
+                            self.partition_engine.index_mgr.setIndexState(id, prev_state) catch {};
+                            return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+                        };
+                    }
+                },
+                2 => {
+                    _ = self.partition_engine.index_mgr.deletePersistedIndexDef(&self.lsm, id, self.partition_engine.sync_wal) catch |err| {
+                        return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+                    };
+                    _ = self.partition_engine.index_mgr.removeIndex(id);
+                },
+                3 => {}, // list only
+                else => return encodeErrorFrame(allocator, request_id, .invalid_argument, "unknown AdminIndex action", ""),
+            }
         }
 
         const defs = try self.partition_engine.index_mgr.listIndexesAlloc(allocator);
@@ -1270,8 +1375,16 @@ pub const HttpWsServer = struct {
             const lstats = self.runtime.lsm.stats();
             self.runtime.engine_mutex.unlock(self.io);
 
-            var buf: [256]u8 = undefined;
-            const json = std.fmt.bufPrint(
+            var buf: [512]u8 = undefined;
+            const json = if (self.runtime.raft_engine) |re| blk: {
+                const rs = re.status();
+                const lid = rs.leader_id orelse 0;
+                break :blk std.fmt.bufPrint(
+                    &buf,
+                    "{{\"ready\":true,\"database_epoch\":{d},\"current_seq\":{d},\"raft_role\":\"{s}\",\"raft_term\":{d},\"leader_id\":{d},\"applied_index\":{d}}}",
+                    .{ lstats.database_epoch, lstats.current_seq, @tagName(rs.role), rs.term, lid, rs.applied_index },
+                ) catch return;
+            } else std.fmt.bufPrint(
                 &buf,
                 "{{\"ready\":true,\"database_epoch\":{d},\"current_seq\":{d}}}",
                 .{ lstats.database_epoch, lstats.current_seq },

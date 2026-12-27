@@ -6,6 +6,7 @@ pub const http_ws = @import("http_ws.zig");
 pub const archive = @import("archive/mod.zig");
 pub const core_rpc = @import("core_rpc.zig");
 pub const gateway_main = @import("gateway_main.zig");
+pub const raft_net = @import("raft_net.zig");
 
 const ServerConfig = config.ServerConfig;
 const ServerMode = config.ServerMode;
@@ -1474,5 +1475,327 @@ test "Gateway auto-reconnects after Core restart, notifies WS resync, and Core r
         defer testing.allocator.free(resp);
         try testing.expectEqual(wire.MsgType.admin_index_resp, (try wire.FrameHeader.decode(resp)).msg_type);
         try testing.expect(std.mem.find(u8, resp, "posts_score_desc") != null);
+    }
+}
+
+fn postGatewayRpc(allocator: std.mem.Allocator, io: std.Io, gw_addr: std.Io.net.IpAddress, frame: []const u8) ![]u8 {
+    const s = try gw_addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
+    defer s.close(io);
+    const http_req = try std.fmt.allocPrint(
+        allocator,
+        "POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ frame.len, frame },
+    );
+    defer allocator.free(http_req);
+    try sendAll(s, io, http_req);
+    const raw = try readAllHttp(allocator, s, io);
+    defer allocator.free(raw);
+    const body_start = (std.mem.find(u8, raw, "\r\n\r\n") orelse return error.InvalidHttpResponse) + 4;
+    return allocator.dupe(u8, raw[body_start..]);
+}
+
+test "3-node TCP Raft Core cluster + Gateway transparent leader failover with zero lost writes" {
+    const testing = std.testing;
+    const model = zdb_core.model;
+    const wire = zdb_core.codec.wire_codec;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // Reserve 3 free local TCP ports for Raft peer listeners
+    var raft_ports: [3]u16 = undefined;
+    {
+        var tmp_srvs: [3]std.Io.net.Server = undefined;
+        var opened: usize = 0;
+        errdefer {
+            for (tmp_srvs[0..opened]) |*srv| srv.deinit(testing.io);
+        }
+        const loop_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+        for (0..3) |i| {
+            tmp_srvs[i] = try loop_addr.listen(testing.io, .{ .reuse_address = true });
+            raft_ports[i] = tmp_srvs[i].socket.address.getPort();
+            opened += 1;
+        }
+        for (&tmp_srvs) |*srv| srv.deinit(testing.io);
+    }
+
+    const peers_arg = try std.fmt.allocPrint(
+        testing.allocator,
+        "1@127.0.0.1:{d},2@127.0.0.1:{d},3@127.0.0.1:{d}",
+        .{ raft_ports[0], raft_ports[1], raft_ports[2] },
+    );
+    defer testing.allocator.free(peers_arg);
+
+    const NodeSlot = struct {
+        cfg: ServerConfig,
+        rt: *ServerRuntime,
+        core: *CoreNode,
+        thread: std.Thread,
+        alive: bool = true,
+        rpc_ep: []u8,
+    };
+
+    var nodes: [3]NodeSlot = undefined;
+    var started_nodes: usize = 0;
+    defer {
+        for (nodes[0..started_nodes]) |*n| {
+            if (n.alive) {
+                n.core.requestStop();
+                n.thread.join();
+                n.core.deinit();
+                n.rt.destroy();
+                n.alive = false;
+            }
+            testing.allocator.free(n.rpc_ep);
+            n.cfg.deinit();
+        }
+    }
+
+    for (0..3) |i| {
+        const data_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/raft_node_{d}", .{ tmp.sub_path, i + 1 });
+        defer testing.allocator.free(data_dir);
+        const node_id_arg = try std.fmt.allocPrint(testing.allocator, "core-{d}", .{i + 1});
+        defer testing.allocator.free(node_id_arg);
+        const raft_listen_arg = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{raft_ports[i]});
+        defer testing.allocator.free(raft_listen_arg);
+
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+            "--mode=core",
+            "--listen=127.0.0.1:0",
+            "--core-rpc-listen=127.0.0.1:0",
+            "--raft-listen",
+            raft_listen_arg,
+            "--peers",
+            peers_arg,
+            "--node-id",
+            node_id_arg,
+            "--data-dir",
+            data_dir,
+            "--allow-anonymous-dev",
+        }, null);
+        errdefer cfg.deinit();
+
+        const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+        errdefer rt.destroy();
+        const core = try CoreNode.start(rt);
+        errdefer core.deinit();
+        const rpc_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{core.bound_rpc_port});
+        errdefer testing.allocator.free(rpc_ep);
+        const th = try std.Thread.spawn(.{}, CoreNode.serve, .{core});
+
+        nodes[i] = .{
+            .cfg = cfg,
+            .rt = rt,
+            .core = core,
+            .thread = th,
+            .alive = true,
+            .rpc_ep = rpc_ep,
+        };
+        started_nodes += 1;
+    }
+
+    // 1. Wait up to 3s for initial Raft leader election over real TCP
+    var initial_leader_idx: ?usize = null;
+    for (0..150) |_| {
+        for (0..3) |i| {
+            const st = nodes[i].rt.raft_engine.?.status();
+            if (st.role == .leader) {
+                initial_leader_idx = i;
+                break;
+            }
+        }
+        if (initial_leader_idx != null) break;
+        _ = std.posix.poll(&.{}, 20) catch {};
+    }
+    try testing.expect(initial_leader_idx != null);
+
+    // 2. Start Gateway connected to all 3 Core RPC endpoints
+    const core_eps_arg = try std.fmt.allocPrint(
+        testing.allocator,
+        "{s},{s},{s}",
+        .{ nodes[0].rpc_ep, nodes[1].rpc_ep, nodes[2].rpc_ep },
+    );
+    defer testing.allocator.free(core_eps_arg);
+
+    var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=gateway",
+        "--listen=127.0.0.1:0",
+        "--core-endpoints",
+        core_eps_arg,
+        "--allow-anonymous-dev",
+    }, null);
+    defer gw_cfg.deinit();
+
+    const gw = try GatewayServer.create(testing.allocator, testing.io, gw_cfg, .{});
+    const gw_thread = try std.Thread.spawn(.{}, GatewayServer.serve, .{gw});
+    defer {
+        gw.requestStop();
+        gw_thread.join();
+        gw.destroy();
+    }
+    const gw_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(gw.bound_port) };
+
+    // 3. Register index #9 via Gateway (transparently routed to Raft leader)
+    {
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(testing.allocator);
+        try p.append(testing.allocator, 0); // add
+        try wire.writeU32Le(&p, testing.allocator, 9);
+        try wire.writeBytes(&p, testing.allocator, "posts_amount_desc");
+        try wire.writeBytes(&p, testing.allocator, "/orgs/$orgId/posts/$postId");
+        try p.append(testing.allocator, @intFromEnum(model.IndexKind.scalar));
+        try p.append(testing.allocator, @intFromEnum(model.IndexState.ready));
+        try wire.writeU32Le(&p, testing.allocator, 64);
+        try wire.writeU32Le(&p, testing.allocator, 1);
+        try wire.writeBytes(&p, testing.allocator, "amount");
+        try p.append(testing.allocator, @intFromEnum(model.SortDirection.desc));
+
+        const f = try wire.encodeFrame(testing.allocator, .admin_index_req, 0, 100, p.items);
+        defer testing.allocator.free(f);
+        const resp = try postGatewayRpc(testing.allocator, testing.io, gw_addr, f);
+        defer testing.allocator.free(resp);
+        try testing.expectEqual(wire.MsgType.admin_index_resp, (try wire.FrameHeader.decode(resp)).msg_type);
+    }
+
+    // 4. Write pre-failover records o1 and o2 via Gateway
+    const pre_ids = [_][]const u8{ "o1", "o2" };
+    for (pre_ids, 0..) |oid, idx| {
+        const path_str = try std.fmt.allocPrint(testing.allocator, "/orgs/acme/posts/{s}", .{oid});
+        defer testing.allocator.free(path_str);
+        const mid = try std.fmt.allocPrint(testing.allocator, "mut-{s}", .{oid});
+        defer testing.allocator.free(mid);
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "amount", .value = .{ .int64 = @intCast((idx + 1) * 100) } },
+            .{ .key = "phase", .value = .{ .string = "pre-failover" } },
+        });
+        defer doc.deinit(testing.allocator);
+
+        var mp: std.ArrayList(u8) = .empty;
+        defer mp.deinit(testing.allocator);
+        try wire.encodeMutationEnvelope(&mp, testing.allocator, .{
+            .client_id = "cli-raft",
+            .mutation_id = mid,
+            .op = .set,
+            .path = try model.Path.parse(path_str),
+            .payload = doc,
+        });
+        const mf = try wire.encodeFrame(testing.allocator, .mutate_req, 0, @intCast(200 + idx), mp.items);
+        defer testing.allocator.free(mf);
+        const resp = try postGatewayRpc(testing.allocator, testing.io, gw_addr, mf);
+        defer testing.allocator.free(resp);
+        try testing.expectEqual(wire.MsgType.mutate_resp, (try wire.FrameHeader.decode(resp)).msg_type);
+    }
+
+    // 5. KILL the current Raft Leader CoreNode!
+    var killed_idx = initial_leader_idx.?;
+    for (0..3) |i| {
+        if (nodes[i].rt.raft_engine.?.status().role == .leader) {
+            killed_idx = i;
+            break;
+        }
+    }
+    nodes[killed_idx].core.requestStop();
+    nodes[killed_idx].thread.join();
+    nodes[killed_idx].core.deinit();
+    nodes[killed_idx].rt.destroy();
+    nodes[killed_idx].alive = false;
+
+    // 6. Immediately write post-failover records o3 and o4 via the SAME running Gateway!
+    //    Gateway rides out the live Raft leader election and commits on the new leader.
+    const post_ids = [_][]const u8{ "o3", "o4" };
+    for (post_ids, 0..) |oid, idx| {
+        const path_str = try std.fmt.allocPrint(testing.allocator, "/orgs/acme/posts/{s}", .{oid});
+        defer testing.allocator.free(path_str);
+        const mid = try std.fmt.allocPrint(testing.allocator, "mut-{s}", .{oid});
+        defer testing.allocator.free(mid);
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "amount", .value = .{ .int64 = @intCast((idx + 3) * 100) } },
+            .{ .key = "phase", .value = .{ .string = "post-failover" } },
+        });
+        defer doc.deinit(testing.allocator);
+
+        var mp: std.ArrayList(u8) = .empty;
+        defer mp.deinit(testing.allocator);
+        try wire.encodeMutationEnvelope(&mp, testing.allocator, .{
+            .client_id = "cli-raft",
+            .mutation_id = mid,
+            .op = .set,
+            .path = try model.Path.parse(path_str),
+            .payload = doc,
+        });
+        const mf = try wire.encodeFrame(testing.allocator, .mutate_req, 0, @intCast(300 + idx), mp.items);
+        defer testing.allocator.free(mf);
+        const resp = try postGatewayRpc(testing.allocator, testing.io, gw_addr, mf);
+        defer testing.allocator.free(resp);
+        try testing.expectEqual(wire.MsgType.mutate_resp, (try wire.FrameHeader.decode(resp)).msg_type);
+    }
+
+    // 7. Verify Gateway /readyz stays 200 OK with 1 of 3 Core nodes dead
+    {
+        const s = try gw_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+        defer s.close(testing.io);
+        try sendAll(s, testing.io, "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        const ready_resp = try readAllHttp(testing.allocator, s, testing.io);
+        defer testing.allocator.free(ready_resp);
+        try testing.expect(std.mem.find(u8, ready_resp, "\"ready\":true") != null);
+    }
+
+    // 8. Verify ALL 4 records (pre-failover + post-failover) are queryable via Gateway
+    const all_ids = [_][]const u8{ "o1", "o2", "o3", "o4" };
+    {
+        var qp: std.ArrayList(u8) = .empty;
+        defer qp.deinit(testing.allocator);
+        try wire.writeBytes(&qp, testing.allocator, "/orgs/acme/posts");
+        try qp.append(testing.allocator, 0); // flags (no limit/cursor)
+        try wire.writeU32Le(&qp, testing.allocator, 0); // filters
+        try wire.writeU32Le(&qp, testing.allocator, 1); // order_by = amount DESC (uses Raft-replicated index #9!)
+        try wire.writeBytes(&qp, testing.allocator, "amount");
+        try qp.append(testing.allocator, @intFromEnum(model.SortDirection.desc));
+        try wire.writeU32Le(&qp, testing.allocator, 0); // projections
+        try wire.writeU32Le(&qp, testing.allocator, 0); // ref_includes
+        const qf = try wire.encodeFrame(testing.allocator, .query_req, 0, 400, qp.items);
+        defer testing.allocator.free(qf);
+
+        const resp = try postGatewayRpc(testing.allocator, testing.io, gw_addr, qf);
+        defer testing.allocator.free(resp);
+        try testing.expectEqual(wire.MsgType.query_resp, (try wire.FrameHeader.decode(resp)).msg_type);
+        for (all_ids) |oid| {
+            try testing.expect(std.mem.find(u8, resp, oid) != null);
+        }
+    }
+
+    // 9. Verify BOTH surviving Core nodes converged with all 4 records and index #9
+    var leader_applied: u64 = 0;
+    for (0..3) |i| {
+        if (!nodes[i].alive) continue;
+        const st = nodes[i].rt.raft_engine.?.status();
+        if (st.role == .leader) leader_applied = st.applied_index;
+    }
+    try testing.expect(leader_applied >= 5);
+
+    for (0..100) |_| {
+        var all_caught_up = true;
+        for (0..3) |i| {
+            if (!nodes[i].alive) continue;
+            if (nodes[i].rt.raft_engine.?.status().applied_index < leader_applied) {
+                all_caught_up = false;
+            }
+        }
+        if (all_caught_up) break;
+        _ = std.posix.poll(&.{}, 20) catch {};
+    }
+
+    for (0..3) |i| {
+        if (!nodes[i].alive) continue;
+        nodes[i].rt.engine_mutex.lockUncancelable(testing.io);
+        defer nodes[i].rt.engine_mutex.unlock(testing.io);
+        try testing.expect(nodes[i].rt.partition_engine.index_mgr.getIndex(9) != null);
+        for (all_ids) |oid| {
+            const path_str = try std.fmt.allocPrint(testing.allocator, "/orgs/acme/posts/{s}", .{oid});
+            defer testing.allocator.free(path_str);
+            const val = try nodes[i].rt.partition_engine.get(try model.Path.parse(path_str), null, null);
+            defer val.deinit(testing.allocator);
+            try testing.expect(val == .object);
+        }
     }
 }

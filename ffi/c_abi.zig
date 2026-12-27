@@ -149,6 +149,14 @@ pub const ZdbHandle = struct {
         self.security_tracker = SecurityVersionTracker.init(1);
         self.membership_store = MembershipStore.init(abi_alloc, &self.security_tracker);
         errdefer self.membership_store.deinit();
+        try partition.SecurityCatalog.loadSecurityCatalog(
+            abi_alloc,
+            &self.lsm,
+            &self.rls,
+            &self.membership_store,
+            &self.security_tracker,
+            null,
+        );
         self.jwks = JwksCache.init(abi_alloc);
         errdefer self.jwks.deinit();
 
@@ -713,20 +721,38 @@ pub const ZdbHandle = struct {
                     const uid = item.object.get("uid") orelse continue;
                     const role = item.object.get("role") orelse continue;
                     if (oid == .string and uid == .string and role == .string) {
-                        _ = self.membership_store.grantMembership(oid.string, uid.string, role.string) catch return .internal_error;
+                        const ev = self.membership_store.grantMembership(oid.string, uid.string, role.string) catch return .internal_error;
+                        _ = partition.SecurityCatalog.persistGrantMembership(
+                            abi_alloc,
+                            &self.lsm,
+                            oid.string,
+                            uid.string,
+                            role.string,
+                            ev.new_security_version,
+                            self.partition_engine.sync_wal,
+                        ) catch return .internal_error;
                     }
                 }
             }
         }
 
-        self.rls.registerPolicy(.{
+        const raw_pol = security.RawPolicy{
             .pattern = pattern,
             .can_get = getJsonOptString(obj, "can_get"),
             .can_list = getJsonOptString(obj, "can_list"),
             .can_create = getJsonOptString(obj, "can_create"),
             .can_update = getJsonOptString(obj, "can_update"),
             .can_delete = getJsonOptString(obj, "can_delete"),
-        }) catch return .invalid_argument;
+        };
+        self.rls.registerPolicy(raw_pol) catch return .invalid_argument;
+        const ev_pol = self.membership_store.recordRuleUpdate(pattern) catch return .internal_error;
+        _ = partition.SecurityCatalog.persistPolicy(
+            abi_alloc,
+            &self.lsm,
+            raw_pol,
+            ev_pol.new_security_version,
+            self.partition_engine.sync_wal,
+        ) catch return .internal_error;
 
         return .ok;
     }
@@ -1568,4 +1594,100 @@ test "c_abi zdb_mutate_auth, zdb_query_auth, zdb_explain_auth and DoS count guar
     defer testing.allocator.free(dos_frame);
     try testing.expectEqual(@intFromEnum(ErrorCode.invalid_argument), zdb_query_auth(handle, dos_frame.ptr, dos_frame.len, auth_json.ptr, auth_json.len, &out_buf));
     zdb_buffer_free(&out_buf);
+}
+
+test "c_abi persists RLS policies, memberships, and security_version across close and reopen" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_z = try std.fmt.allocPrintSentinel(testing.allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path}, 0);
+    defer testing.allocator.free(tmp_z);
+
+    const alice_auth = "{\"uid\":\"alice\",\"authenticated\":true,\"claims\":{}}";
+    const bob_auth = "{\"uid\":\"bob\",\"authenticated\":true,\"claims\":{}}";
+
+    var sec_ver_before: u64 = 0;
+
+    // 1. Open, grant membership + register RLS policy, write doc d1 as alice, close
+    {
+        var handle: ?*ZdbHandle = null;
+        try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_open(tmp_z.ptr, "{\"allow_anonymous\":false}", &handle));
+        defer zdb_close(handle);
+
+        const rules =
+            \\{"memberships":[{"org_id":"org1","uid":"alice","role":"editor"}],"can_get":"isMember($orgId)","can_list":"isMember($orgId)","can_create":"isMember($orgId)","can_update":"isMember($orgId)","can_delete":"isMember($orgId)"}
+        ;
+        try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_register_policy(handle, "/orgs/$orgId/posts/$postId", rules));
+        sec_ver_before = handle.?.security_tracker.currentVersion();
+        try testing.expect(sec_ver_before > 1);
+
+        var m_payload: std.ArrayList(u8) = .empty;
+        defer m_payload.deinit(testing.allocator);
+        try wire.writeBytes(&m_payload, testing.allocator, "cli-rls");
+        try wire.writeBytes(&m_payload, testing.allocator, "mut-d1");
+        try wire.writeU64Le(&m_payload, testing.allocator, 0);
+        try m_payload.append(testing.allocator, 0);
+        try m_payload.append(testing.allocator, @intFromEnum(MutationOp.set));
+        try wire.writeBytes(&m_payload, testing.allocator, "/orgs/org1/posts/d1");
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "body", .value = .{ .string = "persisted-rls" } },
+        });
+        defer doc.deinit(testing.allocator);
+        try wire.encodeValue(&m_payload, testing.allocator, doc);
+        try wire.writeU64Le(&m_payload, testing.allocator, 0);
+        try wire.writeU64Le(&m_payload, testing.allocator, 0);
+        const m_frame = try wire.encodeFrame(testing.allocator, .mutate_req, 0, 1, m_payload.items);
+        defer testing.allocator.free(m_frame);
+
+        var out_buf: ZdbBuffer = .{};
+        try testing.expectEqual(@intFromEnum(ErrorCode.permission_denied), zdb_mutate_auth(handle, m_frame.ptr, m_frame.len, bob_auth.ptr, bob_auth.len, &out_buf));
+        zdb_buffer_free(&out_buf);
+        try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_mutate_auth(handle, m_frame.ptr, m_frame.len, alice_auth.ptr, alice_auth.len, &out_buf));
+        zdb_buffer_free(&out_buf);
+    }
+
+    // 2. Reopen on the SAME data_dir WITHOUT calling zdb_register_policy again!
+    {
+        var handle: ?*ZdbHandle = null;
+        try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_open(tmp_z.ptr, "{\"allow_anonymous\":false}", &handle));
+        defer zdb_close(handle);
+
+        try testing.expectEqual(sec_ver_before, handle.?.security_tracker.currentVersion());
+
+        var q_payload: std.ArrayList(u8) = .empty;
+        defer q_payload.deinit(testing.allocator);
+        try wire.writeBytes(&q_payload, testing.allocator, "/orgs/org1/posts");
+        try q_payload.append(testing.allocator, 0);
+        try wire.writeU32Le(&q_payload, testing.allocator, 0);
+        try wire.writeU32Le(&q_payload, testing.allocator, 0);
+        try wire.writeU32Le(&q_payload, testing.allocator, 0);
+        try wire.writeU32Le(&q_payload, testing.allocator, 0);
+        const q_frame = try wire.encodeFrame(testing.allocator, .query_req, 0, 2, q_payload.items);
+        defer testing.allocator.free(q_frame);
+
+        var out_buf: ZdbBuffer = .{};
+        // bob is STILL denied direct point-get after reopen
+        const doc_path = "/orgs/org1/posts/d1";
+        try testing.expectEqual(@intFromEnum(ErrorCode.permission_denied), zdb_get(handle, doc_path, bob_auth.ptr, bob_auth.len, &out_buf));
+        zdb_buffer_free(&out_buf);
+
+        // bob's collection query returns 0 visible rows (filtered by persisted RLS)
+        try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_query_auth(handle, q_frame.ptr, q_frame.len, bob_auth.ptr, bob_auth.len, &out_buf));
+        try testing.expect(out_buf.ptr != null and out_buf.len > 0);
+        try testing.expect(std.mem.find(u8, out_buf.ptr.?[0..out_buf.len], "persisted-rls") == null);
+        zdb_buffer_free(&out_buf);
+
+        // alice is STILL allowed point-get and collection query after reopen and sees d1
+        try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_get(handle, doc_path, alice_auth.ptr, alice_auth.len, &out_buf));
+        try testing.expect(out_buf.ptr != null and out_buf.len > 0);
+        try testing.expect(std.mem.find(u8, out_buf.ptr.?[0..out_buf.len], "persisted-rls") != null);
+        zdb_buffer_free(&out_buf);
+
+        try testing.expectEqual(@intFromEnum(ErrorCode.ok), zdb_query_auth(handle, q_frame.ptr, q_frame.len, alice_auth.ptr, alice_auth.len, &out_buf));
+        try testing.expect(out_buf.ptr != null and out_buf.len > 0);
+        const slice = out_buf.ptr.?[0..out_buf.len];
+        try testing.expect(std.mem.find(u8, slice, "persisted-rls") != null);
+        zdb_buffer_free(&out_buf);
+    }
 }

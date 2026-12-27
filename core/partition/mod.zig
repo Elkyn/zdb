@@ -7,6 +7,7 @@ pub const online_index_builder = @import("online_index_builder.zig");
 pub const gc = @import("gc.zig");
 pub const fulltext = @import("fulltext.zig");
 pub const global_index = @import("global_index.zig");
+pub const security_catalog = @import("security_catalog.zig");
 
 pub const IndexManager = index_manager.IndexManager;
 pub const IndexManagerError = index_manager.IndexManagerError;
@@ -47,6 +48,7 @@ pub const PartitionFeedLag = global_index.PartitionFeedLag;
 pub const GlobalStepOutcome = global_index.GlobalStepOutcome;
 pub const PartitionSource = global_index.PartitionSource;
 pub const GlobalIndexManager = global_index.GlobalIndexManager;
+pub const SecurityCatalog = security_catalog.SecurityCatalog;
 
 test {
     _ = index_manager;
@@ -58,6 +60,7 @@ test {
     _ = gc;
     _ = fulltext;
     _ = global_index;
+    _ = security_catalog;
     _ = @import("../sim/jalon3_dst.zig");
 }
 

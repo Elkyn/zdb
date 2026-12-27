@@ -748,7 +748,18 @@ pub const CoreNode = struct {
             .bound_http_port = http_srv.bound_port,
             .bound_rpc_port = rpc_srv.bound_port,
         };
+        if (runtime.raft_engine) |re| {
+            re.setOnCoreDeltasCallback(.{
+                .ptr = &node.rpc_srv,
+                .onApply = onRaftBroadcastCoreDeltas,
+            });
+        }
         return node;
+    }
+
+    fn onRaftBroadcastCoreDeltas(ptr: *anyopaque) void {
+        const srv: *CoreRpcServer = @ptrCast(@alignCast(ptr));
+        srv.broadcastCoreDeltas();
     }
 
     pub fn serve(self: *CoreNode) void {
@@ -768,6 +779,9 @@ pub const CoreNode = struct {
 
     pub fn deinit(self: *CoreNode) void {
         const alloc = self.runtime.allocator;
+        if (self.runtime.raft_engine) |re| {
+            re.setOnCoreDeltasCallback(null);
+        }
         self.requestStop();
         self.http_srv.deinit();
         self.rpc_srv.deinit();

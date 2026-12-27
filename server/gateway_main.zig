@@ -129,6 +129,8 @@ pub const GatewayServer = struct {
 
     clients_mutex: std.Io.Mutex = .init,
     core_clients: std.ArrayList(*CoreRpcClient) = .empty,
+    endpoint_retry_after_ns: std.AutoHashMapUnmanaged(usize, i64) = .empty,
+    preferred_leader_ep: ?[]u8 = null,
     rr_counter: std.atomic.Value(usize) = .init(0),
 
     net_server: std.Io.net.Server,
@@ -217,13 +219,25 @@ pub const GatewayServer = struct {
     }
 
     /// Acquires a live, retained `*CoreRpcClient` (caller MUST call `client.release()`).
-    /// Automatically prunes dead sockets and reconnects to configured Core endpoints.
+    /// Automatically prunes dead sockets and reconnects to configured Core endpoints
+    /// (with per-endpoint backoff when at least one healthy peer is already connected).
     pub fn acquireClient(self: *GatewayServer) !*CoreRpcClient {
+        return self.acquireClientFiltered(false, &.{});
+    }
+
+    fn acquireClientFiltered(
+        self: *GatewayServer,
+        prefer_leader: bool,
+        skip_eps: []const []const u8,
+    ) !*CoreRpcClient {
         var dead_to_release: std.ArrayList(*CoreRpcClient) = .empty;
         defer {
             for (dead_to_release.items) |dc| dc.release();
             dead_to_release.deinit(self.allocator);
         }
+
+        const now_ns = self.clock.clock().nowNs();
+        const reconnect_backoff_ns: i64 = 500 * std.time.ns_per_ms;
 
         self.clients_mutex.lockUncancelable(self.io);
         // 1. Prune disconnected clients
@@ -231,6 +245,12 @@ pub const GatewayServer = struct {
         while (i < self.core_clients.items.len) {
             const c = self.core_clients.items[i];
             if (!c.isAlive()) {
+                if (self.preferred_leader_ep) |pref| {
+                    if (std.mem.eql(u8, pref, c.endpoint)) {
+                        self.allocator.free(pref);
+                        self.preferred_leader_ep = null;
+                    }
+                }
                 _ = self.core_clients.swapRemove(i);
                 dead_to_release.append(self.allocator, c) catch c.release();
             } else {
@@ -240,8 +260,9 @@ pub const GatewayServer = struct {
 
         // 2. Reconnect any configured endpoint lacking a live client
         const endpoints = self.configuredEndpoints();
+        const has_any_live = self.core_clients.items.len > 0;
         if (self.core_clients.items.len < endpoints.len) {
-            for (endpoints) |ep| {
+            for (endpoints, 0..) |ep, ep_idx| {
                 var already_live = false;
                 for (self.core_clients.items) |c| {
                     if (std.mem.eql(u8, c.endpoint, ep) and c.isAlive()) {
@@ -250,13 +271,22 @@ pub const GatewayServer = struct {
                     }
                 }
                 if (already_live) continue;
+                if (has_any_live) {
+                    if (self.endpoint_retry_after_ns.get(ep_idx)) |retry_after| {
+                        if (now_ns < retry_after) continue;
+                    }
+                }
                 const client = CoreRpcClient.connectWithCallbacks(
                     self.allocator,
                     self.io,
                     ep,
                     .{ .ptr = self, .onDelta = onCorePushDelta },
                     .{ .ptr = self, .onDisconnect = onCoreDisconnect },
-                ) catch continue;
+                ) catch {
+                    self.endpoint_retry_after_ns.put(self.allocator, ep_idx, now_ns + reconnect_backoff_ns) catch {};
+                    continue;
+                };
+                _ = self.endpoint_retry_after_ns.remove(ep_idx);
                 self.core_clients.append(self.allocator, client) catch {
                     client.release();
                     continue;
@@ -268,17 +298,74 @@ pub const GatewayServer = struct {
             self.clients_mutex.unlock(self.io);
             return error.NoCoreEndpointAvailable;
         }
-        const idx = self.rr_counter.fetchAdd(1, .monotonic) % self.core_clients.items.len;
-        const chosen = self.core_clients.items[idx];
+
+        // 3. Pick preferred leader first when requested and not already skipped
+        if (prefer_leader) {
+            if (self.preferred_leader_ep) |pref| {
+                if (!sliceContainsEndpoint(skip_eps, pref)) {
+                    for (self.core_clients.items) |c| {
+                        if (std.mem.eql(u8, c.endpoint, pref)) {
+                            c.retain();
+                            self.clients_mutex.unlock(self.io);
+                            return c;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Otherwise pick the next non-skipped live client via round-robin
+        const n = self.core_clients.items.len;
+        const start = self.rr_counter.fetchAdd(1, .monotonic) % n;
+        var chosen_opt: ?*CoreRpcClient = null;
+        for (0..n) |off| {
+            const c = self.core_clients.items[(start + off) % n];
+            if (!sliceContainsEndpoint(skip_eps, c.endpoint)) {
+                chosen_opt = c;
+                break;
+            }
+        }
+        const chosen = chosen_opt orelse {
+            self.clients_mutex.unlock(self.io);
+            return error.AllEndpointsTried;
+        };
         chosen.retain();
         self.clients_mutex.unlock(self.io);
         return chosen;
+    }
+
+    fn setPreferredLeader(self: *GatewayServer, ep: []const u8) void {
+        self.clients_mutex.lockUncancelable(self.io);
+        defer self.clients_mutex.unlock(self.io);
+        if (self.preferred_leader_ep) |cur| {
+            if (std.mem.eql(u8, cur, ep)) return;
+            self.allocator.free(cur);
+            self.preferred_leader_ep = null;
+        }
+        self.preferred_leader_ep = self.allocator.dupe(u8, ep) catch null;
+    }
+
+    fn clearPreferredLeaderIf(self: *GatewayServer, ep: []const u8) void {
+        self.clients_mutex.lockUncancelable(self.io);
+        defer self.clients_mutex.unlock(self.io);
+        if (self.preferred_leader_ep) |cur| {
+            if (std.mem.eql(u8, cur, ep)) {
+                self.allocator.free(cur);
+                self.preferred_leader_ep = null;
+            }
+        }
     }
 
     pub fn evictClient(self: *GatewayServer, dead: *CoreRpcClient) void {
         dead.markDisconnected();
         var removed: ?*CoreRpcClient = null;
         self.clients_mutex.lockUncancelable(self.io);
+        if (self.preferred_leader_ep) |cur| {
+            if (std.mem.eql(u8, cur, dead.endpoint)) {
+                self.allocator.free(cur);
+                self.preferred_leader_ep = null;
+            }
+        }
         for (self.core_clients.items, 0..) |c, i| {
             if (c == dead) {
                 removed = self.core_clients.swapRemove(i);
@@ -438,6 +525,8 @@ pub const GatewayServer = struct {
         self.clients_mutex.lockUncancelable(self.io);
         for (self.core_clients.items) |c| c.release();
         self.core_clients.deinit(self.allocator);
+        self.endpoint_retry_after_ns.deinit(self.allocator);
+        if (self.preferred_leader_ep) |pref| self.allocator.free(pref);
         self.clients_mutex.unlock(self.io);
 
         self.sub_to_conn.deinit(self.allocator);
@@ -672,29 +761,20 @@ pub const GatewayServer = struct {
         }
 
         if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/readyz")) {
+            const max_ping_attempts: usize = @max(self.configuredEndpoints().len + 1, 2);
             const pinfo = blk: {
-                const client = self.acquireClient() catch {
-                    writeHttpResp(stream, self.io, 503, "application/json", "{\"ready\":false,\"error\":\"no core endpoint\"}") catch {};
-                    return;
-                };
-                if (client.ping()) |info| {
-                    client.release();
-                    break :blk info;
-                } else |_| {
-                    self.evictClient(client);
-                    client.release();
-                    // One automatic reconnect + retry if Core restarted
-                    const retry_client = self.acquireClient() catch {
-                        writeHttpResp(stream, self.io, 503, "application/json", "{\"ready\":false,\"error\":\"core reconnect failed\"}") catch {};
-                        return;
-                    };
-                    defer retry_client.release();
-                    break :blk retry_client.ping() catch {
-                        self.evictClient(retry_client);
-                        writeHttpResp(stream, self.io, 503, "application/json", "{\"ready\":false,\"error\":\"core ping failed\"}") catch {};
-                        return;
-                    };
+                for (0..max_ping_attempts) |_| {
+                    const client = self.acquireClient() catch continue;
+                    if (client.ping()) |info| {
+                        client.release();
+                        break :blk info;
+                    } else |_| {
+                        self.evictClient(client);
+                        client.release();
+                    }
                 }
+                writeHttpResp(stream, self.io, 503, "application/json", "{\"ready\":false,\"error\":\"core ping failed\"}") catch {};
+                return;
             };
             var buf: [256]u8 = undefined;
             const json = std.fmt.bufPrint(
@@ -968,27 +1048,78 @@ pub const GatewayServer = struct {
             }
         }
 
-        // 5. Forward over TCP to Core endpoint via CoreRpcClient (with automatic reconnect + single idempotent retry)
+        // 5. Forward over TCP to Core endpoint via CoreRpcClient with automatic reconnect,
+        //    leader stickiness, AND transparent Raft leader failover (including riding out brief elections).
         const start_ns = self.clock.clock().nowNs();
-        const resp_frame = blk: {
-            const client = self.acquireClient() catch {
-                return http_ws.encodeErrorFrame(allocator, hdr.request_id, .internal_error, "no core endpoint available", "");
-            };
-            if (client.callWireFrame(allocator, auth, frame_bytes)) |rf| {
-                client.release();
-                break :blk rf;
-            } else |_| {
-                self.evictClient(client);
-                client.release();
-                const retry_client = self.acquireClient() catch {
-                    return http_ws.encodeErrorFrame(allocator, hdr.request_id, .internal_error, "core reconnect failed", "");
+        const is_leader_op = switch (hdr.msg_type) {
+            .mutate_req, .tx_req, .admin_index_req, .admin_backup_req => true,
+            else => false,
+        };
+        const prefer_leader = is_leader_op or hdr.msg_type == .query_req or hdr.msg_type == .sync_pull_req;
+        const ep_count = @max(self.configuredEndpoints().len, 1);
+        const max_rounds: usize = if (ep_count > 1) 40 else 2;
+
+        var resp_frame_opt: ?[]u8 = null;
+        var last_not_leader_frame: ?[]u8 = null;
+        defer if (last_not_leader_frame) |f| allocator.free(f);
+
+        var tried_not_leader: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (tried_not_leader.items) |ep| allocator.free(ep);
+            tried_not_leader.deinit(allocator);
+        }
+
+        var round: usize = 0;
+        outer: while (round < max_rounds) : (round += 1) {
+            for (tried_not_leader.items) |ep| allocator.free(ep);
+            tried_not_leader.clearRetainingCapacity();
+
+            var saw_not_leader_this_round = false;
+            var attempts_this_round: usize = 0;
+            while (attempts_this_round < ep_count + 1) : (attempts_this_round += 1) {
+                const client = self.acquireClientFiltered(prefer_leader, tried_not_leader.items) catch |err| switch (err) {
+                    error.AllEndpointsTried => break,
+                    else => break,
                 };
-                defer retry_client.release();
-                break :blk retry_client.callWireFrame(allocator, auth, frame_bytes) catch {
-                    self.evictClient(retry_client);
-                    return http_ws.encodeErrorFrame(allocator, hdr.request_id, .internal_error, "core rpc failed", "");
-                };
+                if (client.callWireFrame(allocator, auth, frame_bytes)) |rf| {
+                    if (isNotLeaderErrorFrame(rf)) {
+                        self.clearPreferredLeaderIf(client.endpoint);
+                        if (allocator.dupe(u8, client.endpoint)) |ep_dup| {
+                            tried_not_leader.append(allocator, ep_dup) catch allocator.free(ep_dup);
+                        } else |_| {}
+                        client.release();
+                        if (last_not_leader_frame) |old| allocator.free(old);
+                        last_not_leader_frame = rf;
+                        saw_not_leader_this_round = true;
+                        continue;
+                    }
+                    if (is_leader_op) {
+                        self.setPreferredLeader(client.endpoint);
+                    }
+                    client.release();
+                    resp_frame_opt = rf;
+                    break :outer;
+                } else |_| {
+                    self.evictClient(client);
+                    client.release();
+                }
             }
+
+            if (ep_count == 1) break;
+            if (saw_not_leader_this_round or round < 2) {
+                // Brief election window backoff (~25ms per round, up to ~1s)
+                _ = std.posix.poll(&.{}, 25) catch {};
+            } else {
+                break;
+            }
+        }
+
+        const resp_frame = resp_frame_opt orelse blk: {
+            if (last_not_leader_frame) |nl| {
+                last_not_leader_frame = null;
+                break :blk nl;
+            }
+            return http_ws.encodeErrorFrame(allocator, hdr.request_id, .internal_error, "core rpc failed", "");
         };
         errdefer allocator.free(resp_frame);
 
@@ -1066,6 +1197,21 @@ pub const GatewayServer = struct {
 };
 
 // --- HTTP / Frame Helpers ---
+
+fn sliceContainsEndpoint(list: []const []const u8, ep: []const u8) bool {
+    for (list) |item| {
+        if (std.mem.eql(u8, item, ep)) return true;
+    }
+    return false;
+}
+
+fn isNotLeaderErrorFrame(frame_bytes: []const u8) bool {
+    const hdr = wire.FrameHeader.decode(frame_bytes) catch return false;
+    if (hdr.msg_type != .error_resp) return false;
+    if (frame_bytes.len < wire.header_size + 2) return false;
+    const code = std.mem.readInt(u16, frame_bytes[wire.header_size..][0..2], .little);
+    return code == @intFromEnum(model.ErrorCode.not_leader);
+}
 
 fn writeAll(stream: std.Io.net.Stream, io: std.Io, data: []const u8) !void {
     var wbuf: [4096]u8 = undefined;

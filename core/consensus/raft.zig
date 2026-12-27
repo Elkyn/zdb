@@ -934,7 +934,7 @@ pub const RaftNode = struct {
 
             const next_term = self.log.currentTerm() + 1;
             for (self.peers) |peer| {
-                try raft_transport.sendRpc(self.allocator, self.network, self.node_id, peer, .{
+                raft_transport.sendRpc(self.allocator, self.network, self.node_id, peer, .{
                     .request_vote_req = .{
                         .term = next_term,
                         .candidate_id = self.node_id,
@@ -942,7 +942,10 @@ pub const RaftNode = struct {
                         .last_log_term = self.log.lastTerm(),
                         .is_pre_vote = true,
                     },
-                });
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => {},
+                };
             }
             return;
         }
@@ -962,7 +965,7 @@ pub const RaftNode = struct {
         self.resetElectionTimer();
 
         for (self.peers) |peer| {
-            try raft_transport.sendRpc(self.allocator, self.network, self.node_id, peer, .{
+            raft_transport.sendRpc(self.allocator, self.network, self.node_id, peer, .{
                 .request_vote_req = .{
                     .term = new_term,
                     .candidate_id = self.node_id,
@@ -970,7 +973,10 @@ pub const RaftNode = struct {
                     .last_log_term = self.log.lastTerm(),
                     .is_pre_vote = false,
                 },
-            });
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {},
+            };
         }
     }
 
@@ -1399,7 +1405,10 @@ pub const RaftNode = struct {
     fn sendAppendEntriesToAll(self: *RaftNode) anyerror!void {
         self.next_heartbeat_seq += 1;
         for (self.peers) |peer| {
-            try self.sendReplicationToPeer(peer);
+            self.sendReplicationToPeer(peer) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {},
+            };
         }
     }
 

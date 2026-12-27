@@ -133,6 +133,34 @@ pub const MembershipStore = struct {
         return self.tracker.currentVersion();
     }
 
+    /// Inserts or updates a membership without bumping `security_version` or recording a
+    /// revocation event (used when reloading persisted catalog state on startup).
+    pub fn putMembershipSilent(
+        self: *MembershipStore,
+        org_id: []const u8,
+        uid: []const u8,
+        role: []const u8,
+    ) Allocator.Error!void {
+        const lookup_key = MemberKey{ .org_id = org_id, .uid = uid };
+        const role_copy = try self.allocator.dupe(u8, role);
+        errdefer self.allocator.free(role_copy);
+
+        if (self.entries.getPtr(lookup_key)) |existing| {
+            self.allocator.free(existing.role);
+            existing.role = role_copy;
+        } else {
+            const org_copy = try self.allocator.dupe(u8, org_id);
+            errdefer self.allocator.free(org_copy);
+            const uid_copy = try self.allocator.dupe(u8, uid);
+            errdefer self.allocator.free(uid_copy);
+            const owned_key = MemberKey{ .org_id = org_copy, .uid = uid_copy };
+            try self.entries.put(self.allocator, owned_key, .{
+                .key = owned_key,
+                .role = role_copy,
+            });
+        }
+    }
+
     pub fn grantMembership(
         self: *MembershipStore,
         org_id: []const u8,
