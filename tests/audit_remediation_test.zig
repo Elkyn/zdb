@@ -2153,3 +2153,822 @@ test "Security #1, #2, #5, #19: Role-bound SecureChannel, Core JWT verification,
         }
     }
 }
+
+// =============================================================================
+// Codex Security Daybreak Blue (Pass 2 — gpt-6.1-sol) Remediation Tests
+// =============================================================================
+
+test "Pass 2 #2: Fractional JWT exp is enforced in JwtValidator, effectiveExpSec, and ClassAEngine" {
+    var rng = io_mod.Rng.init(2002);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    const secret = "pass2-fractional-exp-hs256-secret!";
+    var jwks = security.JwksCache.init(testing.allocator);
+    defer jwks.deinit();
+    try jwks.putKey("k1", .{ .HS256 = secret }, null);
+    try jwks.setDefaultKid("k1");
+
+    const validator = security.JwtValidator.init(testing.allocator, &jwks, .{
+        .clock_skew_seconds = 0,
+        .require_exp = true,
+        .require_kid = false,
+    });
+
+    // Sign a JWT whose `exp` claim is a JSON floating-point number (1700000005.75)
+    const token = try security.signCompactJwt(
+        testing.allocator,
+        "{\"alg\":\"HS256\",\"kid\":\"k1\"}",
+        "{\"sub\":\"bob\",\"exp\":1700000005.75}",
+        .{ .HS256 = secret },
+    );
+    defer testing.allocator.free(token);
+
+    const bob = try validator.validate(token, clock.clock(), 1);
+    defer bob.deinit(testing.allocator);
+    try testing.expectEqual(@as(?i64, 1_700_000_005), bob.exp_sec);
+    try testing.expectEqual(@as(?i64, 1_700_000_005), bob.effectiveExpSec());
+
+    // NaN/Inf exp in claims fails closed to 0
+    const nan_claims = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "exp", .value = .{ .float64 = std.math.nan(f64) } },
+    });
+    defer nan_claims.deinit(testing.allocator);
+    const nan_auth = AuthContext{ .uid = "x", .claims = nan_claims, .security_version = 1, .authenticated = true };
+    try testing.expectEqual(@as(?i64, 0), nan_auth.effectiveExpSec());
+
+    // Wire into ClassAEngine and confirm delivery stops after floor(exp)
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "p2_exp_db", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/docs/$id", "orgId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/docs/$id",
+        .can_get = "auth.authenticated",
+        .can_list = "auth.authenticated",
+        .can_create = "auth.authenticated",
+        .can_update = "auth.authenticated",
+    });
+    var tr = SecurityVersionTracker.init(1);
+    var ms = MembershipStore.init(testing.allocator, &tr);
+    defer ms.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tr, .{}, clock.clock());
+    defer pe.deinit();
+    var class_a = zdb_core.realtime.ClassAEngine.init(testing.allocator, &pe);
+    defer class_a.deinit();
+    try class_a.attachListener();
+
+    const sub = try class_a.subscribe(try Path.parse("/orgs/acme/docs/d1"), .exact_path, bob, null);
+    defer sub.deinit(testing.allocator);
+    try testing.expect(sub == .ok);
+    const sid = sub.ok.subscription_id;
+
+    // Advance clock past 1700000005.75 (to +10s) -> delta MUST NOT be delivered
+    clock.advanceNs(10 * std.time.ns_per_s);
+    const doc = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "v", .value = .{ .int64 = 42 } }});
+    defer doc.deinit(testing.allocator);
+    const m = try pe.mutate(.{
+        .client_id = "c",
+        .mutation_id = "m-after-exp",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/docs/d1"),
+        .payload = doc,
+    }, null);
+    defer m.deinit(testing.allocator);
+
+    const deltas = try class_a.drainPendingDeltas(testing.allocator, sid);
+    defer {
+        for (deltas) |ev| ev.deinit(testing.allocator);
+        testing.allocator.free(deltas);
+    }
+    try testing.expectEqual(@as(usize, 0), deltas.len);
+}
+
+test "Pass 2 #3: Denied increment returns uniform permission_denied (no numeric_overflow or type_mismatch oracle)" {
+    var rng = io_mod.Rng.init(2003);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "p2_inc_oracle", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/vaults/$id", "orgId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/vaults/$id",
+        .can_get = "record.owner == auth.uid",
+        .can_list = "record.owner == auth.uid",
+        .can_create = "newRecord.owner == auth.uid",
+        .can_update = "record.owner == auth.uid",
+    });
+    var tr = SecurityVersionTracker.init(1);
+    var ms = MembershipStore.init(testing.allocator, &tr);
+    defer ms.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tr, .{}, clock.clock());
+    defer pe.deinit();
+
+    const empty_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer empty_claims.deinit(testing.allocator);
+    const alice = AuthContext{ .uid = "alice", .claims = empty_claims, .security_version = 1, .authenticated = true };
+    const bob = AuthContext{ .uid = "bob", .claims = empty_claims, .security_version = 1, .authenticated = true };
+
+    const vault_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "owner", .value = .{ .string = "alice" } },
+        .{ .key = "secret_num", .value = .{ .int64 = std.math.maxInt(i64) - 5 } },
+        .{ .key = "label", .value = .{ .string = "private" } },
+    });
+    defer vault_doc.deinit(testing.allocator);
+
+    const seed = try pe.mutate(.{
+        .client_id = "alice",
+        .mutation_id = "seed-v1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/vaults/v1"),
+        .payload = vault_doc,
+    }, alice);
+    defer seed.deinit(testing.allocator);
+    try testing.expect(seed == .ok);
+
+    // 1. Unauthorized overflowing increment MUST return permission_denied (never numeric_overflow)
+    const o1 = try pe.mutate(.{
+        .client_id = "bob",
+        .mutation_id = "probe-ovf",
+        .op = .increment,
+        .path = try Path.parse("/orgs/acme/vaults/v1/secret_num"),
+        .payload = .{ .int64 = 10 },
+    }, bob);
+    defer o1.deinit(testing.allocator);
+    try testing.expect(o1 == .err and o1.err == .permission_denied);
+
+    // 2. Unauthorized non-overflowing increment returns identical permission_denied
+    const o2 = try pe.mutate(.{
+        .client_id = "bob",
+        .mutation_id = "probe-no-ovf",
+        .op = .increment,
+        .path = try Path.parse("/orgs/acme/vaults/v1/secret_num"),
+        .payload = .{ .int64 = 1 },
+    }, bob);
+    defer o2.deinit(testing.allocator);
+    try testing.expect(o2 == .err and o2.err == .permission_denied);
+
+    // 3. Unauthorized increment on a string field MUST return permission_denied (never type_mismatch)
+    const o3 = try pe.mutate(.{
+        .client_id = "bob",
+        .mutation_id = "probe-str",
+        .op = .increment,
+        .path = try Path.parse("/orgs/acme/vaults/v1/label"),
+        .payload = .{ .int64 = 1 },
+    }, bob);
+    defer o3.deinit(testing.allocator);
+    try testing.expect(o3 == .err and o3.err == .permission_denied);
+
+    // 4. Unauthorized increment on nonexistent record MUST return permission_denied (never not_found)
+    const o4 = try pe.mutate(.{
+        .client_id = "bob",
+        .mutation_id = "probe-missing",
+        .op = .increment,
+        .path = try Path.parse("/orgs/acme/vaults/missing/secret_num"),
+        .payload = .{ .int64 = 1 },
+    }, bob);
+    defer o4.deinit(testing.allocator);
+    try testing.expect(o4 == .err and o4.err == .permission_denied);
+
+    // 5. Authorized owner still receives numeric_overflow as expected
+    const o5 = try pe.mutate(.{
+        .client_id = "alice",
+        .mutation_id = "owner-ovf",
+        .op = .increment,
+        .path = try Path.parse("/orgs/acme/vaults/v1/secret_num"),
+        .payload = .{ .int64 = 10 },
+    }, alice);
+    defer o5.deinit(testing.allocator);
+    try testing.expect(o5 == .err and o5.err == .numeric_overflow);
+}
+
+test "Pass 2 #6 & #7: Transaction op/staged-bytes caps and decodePageCursor DecodeBudget enforcement" {
+    // --- Finding #6: Transaction staged bytes & ops caps ---
+    var rng = io_mod.Rng.init(2006);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "p2_tx_cap", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/blobs/$id", "orgId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var tr = SecurityVersionTracker.init(1);
+    var ms = MembershipStore.init(testing.allocator, &tr);
+    defer ms.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tr, .{}, clock.clock());
+    defer pe.deinit();
+
+    // Seed a ~200 KiB record
+    const big = try testing.allocator.alloc(u8, 200 * 1024);
+    defer testing.allocator.free(big);
+    @memset(big, 'A');
+    const big_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "blob", .value = .{ .string = big } },
+        .{ .key = "counter", .value = .{ .int64 = 0 } },
+    });
+    defer big_doc.deinit(testing.allocator);
+    const r0 = try pe.mutate(.{
+        .client_id = "c",
+        .mutation_id = "seed-big",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/blobs/b1"),
+        .payload = big_doc,
+    }, null);
+    defer r0.deinit(testing.allocator);
+    try testing.expect(r0 == .ok);
+
+    // 60 repeated increments on 200 KiB doc would stage ~24 MiB (> 8 MiB max_tx_staged_bytes) -> batch_limit_exceeded!
+    var inc_ops: [60]model.TxSubOp = undefined;
+    const counter_path = try Path.parse("/orgs/acme/blobs/b1/counter");
+    for (&inc_ops) |*op| {
+        op.* = .{ .op = .increment, .path = counter_path, .payload = .{ .int64 = 1 } };
+    }
+    const r_big_tx = try pe.mutate(.{
+        .client_id = "c",
+        .mutation_id = "tx-amp",
+        .op = .tx,
+        .path = Path.root,
+        .tx = .{ .partition_id = "acme", .read_set = &.{}, .range_reads = &.{}, .ops = &inc_ops },
+    }, null);
+    defer r_big_tx.deinit(testing.allocator);
+    try testing.expect(r_big_tx == .err and r_big_tx.err == .batch_limit_exceeded);
+
+    // 513 tiny ops (> max_tx_ops = 512) -> batch_limit_exceeded!
+    var many_ops: [PartitionEngine.max_tx_ops + 1]model.TxSubOp = undefined;
+    for (&many_ops) |*op| {
+        op.* = .{ .op = .increment, .path = counter_path, .payload = .{ .int64 = 1 } };
+    }
+    const r_many_tx = try pe.mutate(.{
+        .client_id = "c",
+        .mutation_id = "tx-many",
+        .op = .tx,
+        .path = Path.root,
+        .tx = .{ .partition_id = "acme", .read_set = &.{}, .range_reads = &.{}, .ops = &many_ops },
+    }, null);
+    defer r_many_tx.deinit(testing.allocator);
+    try testing.expect(r_many_tx == .err and r_many_tx.err == .batch_limit_exceeded);
+
+    // --- Finding #7: decodePageCursorWithBudget enforces value count cap & shared DecodeBudget ---
+    {
+        var pc_buf: std.ArrayList(u8) = .empty;
+        defer pc_buf.deinit(testing.allocator);
+        try wire.writeU64Le(&pc_buf, testing.allocator, 1); // epoch
+        try wire.writeU64Le(&pc_buf, testing.allocator, 2); // query_hash
+        try wire.writeU64Le(&pc_buf, testing.allocator, 1); // sec_ver
+        try wire.writeU64Le(&pc_buf, testing.allocator, 1); // snap_rev
+        try wire.writeU32Le(&pc_buf, testing.allocator, wire.max_page_cursor_values + 1); // 33 > 32
+        for (0..wire.max_page_cursor_values + 1) |_| {
+            try pc_buf.append(testing.allocator, @backingInt(model.ValueTag.null));
+        }
+        try wire.writeBytes(&pc_buf, testing.allocator, "/orgs/acme/blobs/b1");
+
+        var pos: usize = 0;
+        var budget = wire.DecodeBudget{};
+        try testing.expectError(error.InvalidEncoding, wire.decodePageCursorWithBudget(pc_buf.items, &pos, testing.allocator, &budget));
+    }
+
+    // Shared budget exhaustion inside page_cursor dense arrays
+    {
+        var pc_buf: std.ArrayList(u8) = .empty;
+        defer pc_buf.deinit(testing.allocator);
+        try wire.writeU64Le(&pc_buf, testing.allocator, 1);
+        try wire.writeU64Le(&pc_buf, testing.allocator, 2);
+        try wire.writeU64Le(&pc_buf, testing.allocator, 1);
+        try wire.writeU64Le(&pc_buf, testing.allocator, 1);
+        try wire.writeU32Le(&pc_buf, testing.allocator, 8); // 8 arrays of 10,000 nulls = 80,000 > 65,536 budget
+        for (0..8) |_| {
+            try pc_buf.append(testing.allocator, @backingInt(model.ValueTag.array));
+            try wire.writeU32Le(&pc_buf, testing.allocator, 10_000);
+            try pc_buf.appendNTimes(testing.allocator, @backingInt(model.ValueTag.null), 10_000);
+        }
+        try wire.writeBytes(&pc_buf, testing.allocator, "/orgs/acme/blobs/b1");
+
+        var pos: usize = 0;
+        var budget = wire.DecodeBudget{};
+        try testing.expectError(error.InvalidEncoding, wire.decodePageCursorWithBudget(pc_buf.items, &pos, testing.allocator, &budget));
+    }
+}
+
+test "Pass 2 #10: RealtimeEngine.subscribeClassA redacts unauthorized before_indexed_fields on replay" {
+    var rng = io_mod.Rng.init(2010);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "p2_rt_engine", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/docs/$id", "orgId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/docs/$id",
+        .can_get = "record.public == true || record.owner == auth.uid",
+        .can_list = "record.public == true || record.owner == auth.uid",
+        .can_create = "auth.authenticated",
+        .can_update = "auth.authenticated",
+    });
+    var tr = SecurityVersionTracker.init(1);
+    var ms = MembershipStore.init(testing.allocator, &tr);
+    defer ms.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tr, .{}, clock.clock());
+    defer pe.deinit();
+
+    var rt_eng = zdb_core.realtime.RealtimeEngine.init(testing.allocator, &pe, .{});
+    defer rt_eng.deinit();
+    try rt_eng.attachListener();
+
+    const empty_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer empty_claims.deinit(testing.allocator);
+    const alice = AuthContext{ .uid = "alice", .claims = empty_claims, .security_version = 1, .authenticated = true };
+    const bob = AuthContext{ .uid = "bob", .claims = empty_claims, .security_version = 1, .authenticated = true };
+
+    // 1. Alice writes private doc
+    const priv = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "owner", .value = .{ .string = "alice" } },
+        .{ .key = "public", .value = .{ .boolean = false } },
+        .{ .key = "secret", .value = .{ .string = "PRIVATE_BEFORE_STATE" } },
+    });
+    defer priv.deinit(testing.allocator);
+    const m1 = try pe.mutate(.{
+        .client_id = "alice",
+        .mutation_id = "m1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/docs/d1"),
+        .payload = priv,
+    }, alice);
+    defer m1.deinit(testing.allocator);
+
+    try rt_eng.registerConnection(1, "acme");
+
+    // 2. Bob subscribes via RealtimeEngine.subscribeClassA to capture cursor before transition
+    const sub1 = try rt_eng.subscribeClassA(1, try Path.parse("/orgs/acme/docs/d1"), .exact_path, bob, null);
+    defer sub1.deinit(testing.allocator);
+    try testing.expect(sub1 == .ok);
+    const saved_cursor = sub1.ok.cursor;
+
+    // 3. Alice transitions doc private -> public
+    const pub_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "owner", .value = .{ .string = "alice" } },
+        .{ .key = "public", .value = .{ .boolean = true } },
+        .{ .key = "secret", .value = .{ .string = "PUBLIC_AFTER_STATE" } },
+    });
+    defer pub_doc.deinit(testing.allocator);
+    const m2 = try pe.mutate(.{
+        .client_id = "alice",
+        .mutation_id = "m2",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/docs/d1"),
+        .payload = pub_doc,
+    }, alice);
+    defer m2.deinit(testing.allocator);
+
+    // 4. Resume replay via RealtimeEngine.subscribeClassA MUST redact before_indexed_fields to .absent!
+    const sub2 = try rt_eng.subscribeClassA(1, try Path.parse("/orgs/acme/docs/d1"), .exact_path, bob, saved_cursor);
+    defer sub2.deinit(testing.allocator);
+    try testing.expect(sub2 == .ok);
+    try testing.expectEqual(@as(usize, 1), sub2.ok.deltas.len);
+    try testing.expectEqualStrings("PUBLIC_AFTER_STATE", sub2.ok.deltas[0].after_or_delta.getField("secret").string);
+    try testing.expect(sub2.ok.deltas[0].before_indexed_fields == .absent);
+}
+
+test "Pass 2 #4 & #8: Gateway blocks HTTP unsubscribe_req cross-user DoS and bounds pre-auth WS writes/control frames" {
+    // 1. RFC 6455 §5.5 control frame validation (>125 bytes & fragmented control frame rejected)
+    {
+        var oversized_ping: [130]u8 = @splat(0);
+        oversized_ping[0] = 0x89; // FIN + Ping
+        oversized_ping[1] = 126; // 16-bit extended len
+        std.mem.writeInt(u16, oversized_ping[2..4], 126, .big);
+        try testing.expectError(error.InvalidFrame, http_ws.parseWsFrame(&oversized_ping));
+
+        const frag_ping = [_]u8{ 0x09, 0x00 }; // FIN=0 + Ping
+        try testing.expectError(error.InvalidFrame, http_ws.parseWsFrame(&frag_ping));
+    }
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const core_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/p2_gw_sec", .{&tmp.sub_path});
+    defer testing.allocator.free(core_dir);
+    const jwt_sec = "pass2-gw-security-hs256-secret-key!";
+
+    var core_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=core",
+        "--listen=127.0.0.1:0",
+        "--core-rpc-listen=127.0.0.1:0",
+        "--data-dir",
+        core_dir,
+        "--jwt-hs256-secret",
+        jwt_sec,
+    }, null);
+    defer core_cfg.deinit();
+    const core_rt = try ServerRuntime.create(testing.allocator, testing.io, core_cfg);
+    defer core_rt.destroy();
+    try core_rt.rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$id",
+        .can_get = "auth.authenticated",
+        .can_list = "auth.authenticated",
+        .can_create = "auth.authenticated",
+        .can_update = "auth.authenticated",
+    });
+    const core_node = try core_rpc.CoreNode.start(core_rt);
+    const core_th = try std.Thread.spawn(.{}, core_rpc.CoreNode.serve, .{core_node});
+    defer {
+        core_node.requestStop();
+        core_th.join();
+        core_node.deinit();
+    }
+    const rpc_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{core_node.bound_rpc_port});
+    defer testing.allocator.free(rpc_ep);
+
+    var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=gateway",
+        "--listen=127.0.0.1:0",
+        "--core-endpoints",
+        rpc_ep,
+        "--jwt-hs256-secret",
+        jwt_sec,
+    }, null);
+    defer gw_cfg.deinit();
+    const gw = try gateway_main.GatewayServer.create(testing.allocator, testing.io, gw_cfg, .{
+        .ws_auth_deadline_ms = 120,
+        .max_unauth_ws_connections = 2,
+    });
+    const gw_th = try std.Thread.spawn(.{}, gateway_main.GatewayServer.serve, .{gw});
+    defer {
+        gw.requestStop();
+        gw_th.join();
+        gw.destroy();
+    }
+    const gw_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(gw.bound_port) };
+    const now_sec: i64 = @divFloor(gw.clock.clock().nowNs(), std.time.ns_per_s);
+
+    const alice_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"alice\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(alice_claims);
+    const alice_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"kid\":\"default\"}", alice_claims, .{ .HS256 = jwt_sec });
+    defer testing.allocator.free(alice_jwt);
+
+    const bob_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"bob\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(bob_claims);
+    const bob_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"kid\":\"default\"}", bob_claims, .{ .HS256 = jwt_sec });
+    defer testing.allocator.free(bob_jwt);
+
+    // 2. Finding #4: Alice subscribes on WS; Bob sends HTTP POST /v1/rpc unsubscribe_req(sub_id=1) -> permission_denied, Alice's sub stays alive!
+    {
+        const ws = try gw_addr.connect(testing.io, .{ .mode = .stream });
+        defer ws.close(testing.io);
+        try sendAllTcp(ws, testing.io, "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+        var rx: std.ArrayList(u8) = .empty;
+        defer rx.deinit(testing.allocator);
+        const hend = try readUntilHttpEndTcp(&rx, testing.allocator, ws, testing.io);
+        const rem0 = rx.items.len - hend;
+        if (rem0 > 0) std.mem.copyForwards(u8, rx.items[0..rem0], rx.items[hend..]);
+        rx.items.len = rem0;
+
+        // Auth as Alice
+        var ap: std.ArrayList(u8) = .empty;
+        defer ap.deinit(testing.allocator);
+        try wire.writeBytes(&ap, testing.allocator, alice_jwt);
+        const af = try wire.encodeFrame(testing.allocator, .auth_req, 0, 1, ap.items);
+        defer testing.allocator.free(af);
+        try sendMaskedWsBinaryTcp(ws, testing.io, af);
+        const ar = try readNextWsPayloadTcp(&rx, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(ar);
+        try testing.expectEqual(wire.MsgType.auth_resp, (try wire.FrameHeader.decode(ar)).msg_type);
+
+        // Subscribe to /orgs/acme/posts
+        var sp: std.ArrayList(u8) = .empty;
+        defer sp.deinit(testing.allocator);
+        try wire.writeBytes(&sp, testing.allocator, "/orgs/acme/posts");
+        try sp.append(testing.allocator, 1);
+        try sp.append(testing.allocator, 0);
+        const sf = try wire.encodeFrame(testing.allocator, .subscribe_req, 0, 2, sp.items);
+        defer testing.allocator.free(sf);
+        try sendMaskedWsBinaryTcp(ws, testing.io, sf);
+        const sr = try readNextWsPayloadTcp(&rx, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(sr);
+        try testing.expectEqual(wire.MsgType.subscribe_ack, (try wire.FrameHeader.decode(sr)).msg_type);
+        const alice_gw_sub = std.mem.readInt(u64, sr[wire.header_size..][0..8], .little);
+
+        // Bob attacks via HTTP POST /v1/rpc unsubscribe_req targeting both sub_id=1 and alice_gw_sub
+        {
+            var up: [8]u8 = undefined;
+            std.mem.writeInt(u64, &up, 1, .little);
+            const uf = try wire.encodeFrame(testing.allocator, .unsubscribe_req, 0, 99, &up);
+            defer testing.allocator.free(uf);
+            const http_req = try std.fmt.allocPrint(
+                testing.allocator,
+                "POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ bob_jwt, uf.len, uf },
+            );
+            defer testing.allocator.free(http_req);
+            const hs = try gw_addr.connect(testing.io, .{ .mode = .stream });
+            defer hs.close(testing.io);
+            try sendAllTcp(hs, testing.io, http_req);
+            var hrx: std.ArrayList(u8) = .empty;
+            defer hrx.deinit(testing.allocator);
+            var htmp: [2048]u8 = undefined;
+            while (true) {
+                var iov = [_][]u8{&htmp};
+                const n = hs.read(testing.io, &iov) catch break;
+                if (n == 0) break;
+                try hrx.appendSlice(testing.allocator, htmp[0..n]);
+            }
+            const hbody_idx = std.mem.find(u8, hrx.items, "\r\n\r\n").? + 4;
+            const hbody = hrx.items[hbody_idx..];
+            const ehdr = try wire.FrameHeader.decode(hbody);
+            try testing.expectEqual(wire.MsgType.error_resp, ehdr.msg_type);
+            const ecode = std.mem.readInt(u16, hbody[wire.header_size..][0..2], .little);
+            try testing.expectEqual(@backingInt(model.ErrorCode.permission_denied), ecode);
+        }
+
+        // Write a post on Core -> Alice's WS subscription MUST still receive the delta!
+        const pdoc = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "title", .value = .{ .string = "still-subscribed" } }});
+        defer pdoc.deinit(testing.allocator);
+        core_rt.engine_mutex.lockUncancelable(testing.io);
+        const mr = try core_rt.partition_engine.mutate(.{
+            .client_id = "c",
+            .mutation_id = "m-alive",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p1"),
+            .payload = pdoc,
+        }, null);
+        core_rt.engine_mutex.unlock(testing.io);
+        defer mr.deinit(testing.allocator);
+        core_node.rpc_srv.broadcastCoreDeltas();
+
+        const delta = try readNextWsPayloadTcp(&rx, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(delta);
+        try testing.expectEqual(wire.MsgType.subscribe_delta, (try wire.FrameHeader.decode(delta)).msg_type);
+        try testing.expectEqual(alice_gw_sub, std.mem.readInt(u64, delta[wire.header_size..][0..8], .little));
+        try testing.expect(std.mem.find(u8, delta, "still-subscribed") != null);
+    }
+
+    // 3. Finding #8: Unauthenticated WS flood (without reading responses!) releases pre-auth slots at deadline
+    {
+        const s1 = try gw_addr.connect(testing.io, .{ .mode = .stream });
+        defer s1.close(testing.io);
+        const s2 = try gw_addr.connect(testing.io, .{ .mode = .stream });
+        defer s2.close(testing.io);
+        const upg = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        try sendAllTcp(s1, testing.io, upg);
+        try sendAllTcp(s2, testing.io, upg);
+
+        // Blast control Ping frames without ever reading responses
+        var ping_frame: [2 + 4 + 125]u8 = undefined;
+        ping_frame[0] = 0x89;
+        ping_frame[1] = 0x80 | 125;
+        @memset(ping_frame[2..], 0x42);
+        for (0..32) |_| {
+            sendAllTcp(s1, testing.io, &ping_frame) catch break;
+            sendAllTcp(s2, testing.io, &ping_frame) catch break;
+        }
+
+        // Wait past the 120ms auth deadline -> Gateway MUST have evicted both and released unauth_ws_count!
+        var released = false;
+        for (0..40) |_| {
+            if (gw.unauth_ws_count.load(.acquire) == 0) {
+                released = true;
+                break;
+            }
+            _ = std.posix.poll(&.{}, 25) catch {};
+        }
+        try testing.expect(released);
+    }
+}
+
+test "Pass 2 #9: Slow direct WS subscriber does not block broadcastPendingDeltas" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/p2_slow_ws", .{&tmp.sub_path});
+    defer testing.allocator.free(data_path);
+
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=single-node",
+        "--listen=127.0.0.1:0",
+        "--data-dir",
+        data_path,
+        "--allow-anonymous-dev",
+    }, null);
+    defer cfg.deinit();
+    cfg.ws_max_pending_bytes = 2048;
+
+    const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+    defer rt.destroy();
+    var srv = try HttpWsServer.bind(rt);
+    const port = srv.bound_port;
+    const srv_th = try std.Thread.spawn(.{}, HttpWsServer.serve, .{&srv});
+    defer {
+        srv.deinit();
+        srv_th.join();
+    }
+
+    const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
+    const ws = try addr.connect(testing.io, .{ .mode = .stream });
+    defer ws.close(testing.io);
+    try sendAllTcp(ws, testing.io, "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    var rx: std.ArrayList(u8) = .empty;
+    defer rx.deinit(testing.allocator);
+    const hend = try readUntilHttpEndTcp(&rx, testing.allocator, ws, testing.io);
+    const rem0 = rx.items.len - hend;
+    if (rem0 > 0) std.mem.copyForwards(u8, rx.items[0..rem0], rx.items[hend..]);
+    rx.items.len = rem0;
+
+    // Subscribe and read SubscribeAck, then STOP reading from `ws`
+    var sp: std.ArrayList(u8) = .empty;
+    defer sp.deinit(testing.allocator);
+    try wire.writeBytes(&sp, testing.allocator, "/orgs/acme/posts");
+    try sp.append(testing.allocator, 1);
+    try sp.append(testing.allocator, 0);
+    const sf = try wire.encodeFrame(testing.allocator, .subscribe_req, 0, 1, sp.items);
+    defer testing.allocator.free(sf);
+    try sendMaskedWsBinaryTcp(ws, testing.io, sf);
+    const sr = try readNextWsPayloadTcp(&rx, testing.allocator, ws, testing.io);
+    defer testing.allocator.free(sr);
+    try testing.expectEqual(wire.MsgType.subscribe_ack, (try wire.FrameHeader.decode(sr)).msg_type);
+
+    // Emit 20 mutations of 8 KiB each without the client reading: broadcastPendingDeltas MUST stay non-blocking!
+    const payload_blob = try testing.allocator.alloc(u8, 8192);
+    defer testing.allocator.free(payload_blob);
+    @memset(payload_blob, 'X');
+    const doc = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "body", .value = .{ .string = payload_blob } }});
+    defer doc.deinit(testing.allocator);
+
+    const t0 = rt.clock.clock().nowNs();
+    for (0..20) |i| {
+        const pstr = try std.fmt.allocPrint(testing.allocator, "/orgs/acme/posts/p_{d}", .{i});
+        defer testing.allocator.free(pstr);
+        const mid = try std.fmt.allocPrint(testing.allocator, "slow-m-{d}", .{i});
+        defer testing.allocator.free(mid);
+        rt.engine_mutex.lockUncancelable(testing.io);
+        const mr = try rt.partition_engine.mutate(.{
+            .client_id = "c",
+            .mutation_id = mid,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, null);
+        rt.engine_mutex.unlock(testing.io);
+        defer mr.deinit(testing.allocator);
+        rt.broadcastPendingDeltas();
+    }
+    const elapsed_ms = @divFloor(rt.clock.clock().nowNs() - t0, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 1000);
+}
+
+test "Pass 2 #1: Raft follower fails closed on sync_pull_req and subscribe_req (no stale ACL reads)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // Allocate 3 free ephemeral ports for Raft TCP listeners
+    var raft_ports: [3]u16 = undefined;
+    for (0..3) |i| {
+        const a = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+        var probe = try a.listen(testing.io, .{ .reuse_address = true });
+        raft_ports[i] = probe.socket.address.getPort();
+        probe.deinit(testing.io);
+    }
+    const peers_arg = try std.fmt.allocPrint(
+        testing.allocator,
+        "1@127.0.0.1:{d},2@127.0.0.1:{d},3@127.0.0.1:{d}",
+        .{ raft_ports[0], raft_ports[1], raft_ports[2] },
+    );
+    defer testing.allocator.free(peers_arg);
+
+    const NodeCtx = struct {
+        cfg: ServerConfig,
+        rt: *ServerRuntime,
+        core: *core_rpc.CoreNode,
+        thread: std.Thread,
+        rpc_ep: []u8,
+    };
+    var nodes: [3]NodeCtx = undefined;
+    var started: usize = 0;
+    defer {
+        for (0..started) |i| {
+            nodes[i].core.requestStop();
+            nodes[i].thread.join();
+            nodes[i].core.deinit();
+            nodes[i].rt.destroy();
+            nodes[i].cfg.deinit();
+            testing.allocator.free(nodes[i].rpc_ep);
+        }
+    }
+
+    for (0..3) |i| {
+        const ddir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/p2_r{d}", .{ tmp.sub_path, i + 1 });
+        defer testing.allocator.free(ddir);
+        const nid = try std.fmt.allocPrint(testing.allocator, "core-{d}", .{i + 1});
+        defer testing.allocator.free(nid);
+        const rl = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{raft_ports[i]});
+        defer testing.allocator.free(rl);
+
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+            "--mode=core",
+            "--listen=127.0.0.1:0",
+            "--core-rpc-listen=127.0.0.1:0",
+            "--raft-listen",
+            rl,
+            "--peers",
+            peers_arg,
+            "--node-id",
+            nid,
+            "--data-dir",
+            ddir,
+            "--allow-anonymous-dev",
+        }, null);
+        errdefer cfg.deinit();
+        const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+        errdefer rt.destroy();
+        const core = try core_rpc.CoreNode.start(rt);
+        errdefer core.deinit();
+        const rpc_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{core.bound_rpc_port});
+        errdefer testing.allocator.free(rpc_ep);
+        const th = try std.Thread.spawn(.{}, core_rpc.CoreNode.serve, .{core});
+
+        nodes[i] = .{ .cfg = cfg, .rt = rt, .core = core, .thread = th, .rpc_ep = rpc_ep };
+        started += 1;
+    }
+
+    // Wait up to 3s for leader election
+    var leader_idx: ?usize = null;
+    for (0..150) |_| {
+        for (0..3) |i| {
+            if (nodes[i].rt.raft_engine.?.status().role == .leader) {
+                leader_idx = i;
+                break;
+            }
+        }
+        if (leader_idx != null) break;
+        _ = std.posix.poll(&.{}, 20) catch {};
+    }
+    const li = leader_idx orelse return error.NoLeaderElected;
+    const fi: usize = (li + 1) % 3;
+
+    // 1. Follower MUST reject sync_pull_req with .not_leader
+    {
+        var sp: std.ArrayList(u8) = .empty;
+        defer sp.deinit(testing.allocator);
+        try wire.writeBytes(&sp, testing.allocator, "acme");
+        try wire.writeU64Le(&sp, testing.allocator, 0);
+        const sf = try wire.encodeFrame(testing.allocator, .sync_pull_req, 0, 1, sp.items);
+        defer testing.allocator.free(sf);
+
+        const fresp = try nodes[fi].rt.handleWireFrame(testing.allocator, sf, null, null);
+        defer testing.allocator.free(fresp);
+        const fhdr = try wire.FrameHeader.decode(fresp);
+        try testing.expectEqual(wire.MsgType.error_resp, fhdr.msg_type);
+        try testing.expectEqual(@backingInt(model.ErrorCode.not_leader), std.mem.readInt(u16, fresp[wire.header_size..][0..2], .little));
+
+        // Leader succeeds linearizably!
+        const lresp = try nodes[li].rt.handleWireFrame(testing.allocator, sf, null, null);
+        defer testing.allocator.free(lresp);
+        try testing.expectEqual(wire.MsgType.sync_pull_resp, (try wire.FrameHeader.decode(lresp)).msg_type);
+    }
+
+    // 2. Follower CoreRpcServer MUST reject subscribe_req with .not_leader; Leader succeeds!
+    {
+        var subp: std.ArrayList(u8) = .empty;
+        defer subp.deinit(testing.allocator);
+        try wire.writeBytes(&subp, testing.allocator, "/orgs/acme/posts");
+        try subp.append(testing.allocator, 1);
+        try subp.append(testing.allocator, 0);
+        const subf = try wire.encodeFrame(testing.allocator, .subscribe_req, 0, 2, subp.items);
+        defer testing.allocator.free(subf);
+
+        const fcli = try core_rpc.CoreRpcClient.connect(testing.allocator, testing.io, nodes[fi].rpc_ep, null);
+        defer fcli.release();
+        const fresp = try fcli.callWireFrame(testing.allocator, null, subf);
+        defer testing.allocator.free(fresp);
+        try testing.expectEqual(wire.MsgType.error_resp, (try wire.FrameHeader.decode(fresp)).msg_type);
+        try testing.expectEqual(@backingInt(model.ErrorCode.not_leader), std.mem.readInt(u16, fresp[wire.header_size..][0..2], .little));
+
+        const lcli = try core_rpc.CoreRpcClient.connect(testing.allocator, testing.io, nodes[li].rpc_ep, null);
+        defer lcli.release();
+        const lresp = try lcli.callWireFrame(testing.allocator, null, subf);
+        defer testing.allocator.free(lresp);
+        try testing.expectEqual(wire.MsgType.subscribe_ack, (try wire.FrameHeader.decode(lresp)).msg_type);
+    }
+}

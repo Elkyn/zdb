@@ -823,8 +823,7 @@ pub const ZdbHandle = struct {
         const now_sec: i64 = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
         for (events) |ev| {
             if (auth_opt) |ctx| {
-                const exp_val = if (ctx.claims == .object) ctx.claims.getField("exp") else Value.absent;
-                const exp_opt: ?i64 = if (exp_val == .int64) exp_val.int64 else null;
+                const exp_opt: ?i64 = ctx.effectiveExpSec();
                 const sanitized = (security.sanitizeOutboundChangeEvent(
                     abi_alloc,
                     &self.rls,

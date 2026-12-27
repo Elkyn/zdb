@@ -299,6 +299,8 @@ pub fn encodeValue(buf: *std.ArrayList(u8), allocator: Allocator, val: Value) Al
 
 pub const max_decode_nodes: usize = 65_536;
 pub const max_decoded_bytes: usize = 16 * 1024 * 1024;
+pub const max_page_cursor_values: usize = 32;
+pub const max_cursor_partitions: usize = 1024;
 
 /// Shared per-frame / per-value decode resource budget preventing heap-amplification DoS
 /// (e.g., dense 1-byte null arrays expanding into massive `Value` union allocations).
@@ -462,6 +464,7 @@ pub fn decodeCursor(input: []const u8, pos: *usize, allocator: Allocator) WireEr
     const qhash = try readU64Le(input, pos);
     const sec_ver = try readU64Le(input, pos);
     const vec_len = try readU32Le(input, pos);
+    if (vec_len > max_cursor_partitions) return error.InvalidEncoding;
     try checkDecodeCount(input, pos.*, vec_len, 12);
     const vec = try allocator.alloc(PartitionRevision, vec_len);
     var init_count: usize = 0;
@@ -499,12 +502,24 @@ pub fn encodePageCursor(buf: *std.ArrayList(u8), allocator: Allocator, pc: PageC
 }
 
 pub fn decodePageCursor(input: []const u8, pos: *usize, allocator: Allocator) WireError!PageCursor {
+    var budget = DecodeBudget{};
+    return decodePageCursorWithBudget(input, pos, allocator, &budget);
+}
+
+pub fn decodePageCursorWithBudget(
+    input: []const u8,
+    pos: *usize,
+    allocator: Allocator,
+    budget: *DecodeBudget,
+) WireError!PageCursor {
     const epoch = try readU64Le(input, pos);
     const qhash = try readU64Le(input, pos);
     const sec_ver = try readU64Le(input, pos);
     const snap_rev = try readU64Le(input, pos);
     const tup_len = try readU32Le(input, pos);
     try checkDecodeCount(input, pos.*, tup_len, 1);
+    if (tup_len > max_page_cursor_values) return error.InvalidEncoding;
+    try budget.checkContainerAlloc(tup_len, @sizeOf(Value));
     const tup = try allocator.alloc(Value, tup_len);
     var init_count: usize = 0;
     errdefer {
@@ -512,10 +527,12 @@ pub fn decodePageCursor(input: []const u8, pos: *usize, allocator: Allocator) Wi
         allocator.free(tup);
     }
     for (0..tup_len) |i| {
-        tup[i] = try decodeValue(input, pos, allocator);
+        tup[i] = try decodeValueWithBudget(input, pos, allocator, budget);
         init_count += 1;
     }
-    const raw_path = try readBytesDup(input, pos, allocator);
+    const raw_path_slice = try readBytesSlice(input, pos);
+    try budget.reserve(0, raw_path_slice.len);
+    const raw_path = try allocator.dupe(u8, raw_path_slice);
     errdefer allocator.free(raw_path);
     const p = Path.parse(raw_path) catch return error.InvalidPath;
     return .{

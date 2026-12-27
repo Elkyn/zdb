@@ -535,27 +535,22 @@ public final class ZdbClient: @unchecked Sendable {
 
     @discardableResult
     public func authenticate(_ token: String) async throws -> AuthResp {
+        // Advance authGeneration BEFORE awaiting transport.authenticate() so any in-flight
+        // previous-account queries or outbox flushes are immediately invalidated.
+        let transitionGen = store.advanceAuthGeneration()
         let resp = try await transport.authenticate(token)
         let didReset = try store.reconcileAuthenticatedIdentity(
             resp,
             endpoint: endpoint,
             database: database,
             baseIdentity: baseIdentity,
-            token: token
+            token: token,
+            expectedTransitionGeneration: transitionGen
         )
         if didReset {
             notifyWatchers(affectedPath: nil)
         }
         return resp
-    }
-
-    private func requireIdentityUnlocked(_ operation: String) throws {
-        if store.isIdentityLocked {
-            throw ZdbError(
-                code: .permissionDenied,
-                message: "Offline store identity is locked; authenticate before \(operation)"
-            )
-        }
     }
 
     public var isOnline: Bool {
@@ -581,21 +576,24 @@ public final class ZdbClient: @unchecked Sendable {
     }
 
     internal func executeExactGet(_ req: QueryRequest) async throws -> ResultEnvelope<ZdbValue> {
-        try requireIdentityUnlocked("reading cached records")
+        let session = try store.requireUnlockedSession("reading cached records")
         if !isOnline {
             return store.readWithOverlay(at: req.path, includeRefs: req.includeRefs)
         }
         let resp = try await transport.executeQuery(req)
-        try store.checkAndResetOnEpochChange(resp.databaseEpoch)
+        try store.assertSessionCurrent(session, operation: "reading cached records")
+        try store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration: session.authGeneration)
         if !resp.items.isEmpty {
-            try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch)
+            try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
         } else {
             try store.markAbsentFromServer(
                 path: req.path,
                 revision: resp.snapshotRevision,
-                databaseEpoch: resp.databaseEpoch
+                databaseEpoch: resp.databaseEpoch,
+                expectedGeneration: session.authGeneration
             )
         }
+        try store.assertSessionCurrent(session, operation: "reading cached records")
         let hasPending = store.hasPendingWrites(at: req.path)
         if hasPending {
             let overlaid = store.readWithOverlay(at: req.path, includeRefs: req.includeRefs)
@@ -621,15 +619,17 @@ public final class ZdbClient: @unchecked Sendable {
     }
 
     internal func executeList(_ req: QueryRequest) async throws -> ResultEnvelope<[RecordEnvelope]> {
-        try requireIdentityUnlocked("listing cached records")
+        let session = try store.requireUnlockedSession("listing cached records")
         if !isOnline {
             return store.queryWithOverlay(req)
         }
         let resp = try await transport.executeQuery(req)
-        try store.checkAndResetOnEpochChange(resp.databaseEpoch)
+        try store.assertSessionCurrent(session, operation: "listing cached records")
+        try store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration: session.authGeneration)
         if !resp.items.isEmpty {
-            try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch)
+            try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
         }
+        try store.assertSessionCurrent(session, operation: "listing cached records")
         let hasPending = store.hasPendingWrites(at: req.path)
         let finalItems = hasPending ? store.overlayServerList(resp.items, req: req) : resp.items
         return ResultEnvelope(
@@ -645,7 +645,7 @@ public final class ZdbClient: @unchecked Sendable {
     }
 
     internal func executeCount(_ req: QueryRequest) async throws -> ResultEnvelope<UInt64> {
-        try requireIdentityUnlocked("counting cached records")
+        let session = try store.requireUnlockedSession("counting cached records")
         if !isOnline {
             let local = store.queryWithOverlay(req)
             return ResultEnvelope(
@@ -658,7 +658,9 @@ public final class ZdbClient: @unchecked Sendable {
             )
         }
         let resp = try await transport.executeQuery(req)
-        try store.checkAndResetOnEpochChange(resp.databaseEpoch)
+        try store.assertSessionCurrent(session, operation: "counting cached records")
+        try store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration: session.authGeneration)
+        try store.assertSessionCurrent(session, operation: "counting cached records")
         let hasPending = store.hasPendingWrites(at: req.path)
         let finalCount = hasPending ? UInt64(store.overlayServerList(resp.items, req: req).count) : resp.count
         return ResultEnvelope(
@@ -672,7 +674,7 @@ public final class ZdbClient: @unchecked Sendable {
     }
 
     internal func executeMutate(_ env: MutationEnvelope) async throws -> MutationReceipt {
-        try requireIdentityUnlocked("mutating records")
+        let session = try store.requireUnlockedSession("mutating records")
         let meta = store.metadata()
         let enriched = MutationEnvelope(
             clientId: env.clientId,
@@ -698,8 +700,10 @@ public final class ZdbClient: @unchecked Sendable {
                 casExpectedRevision: enriched.casExpectedRevision,
                 casExpectedGeneration: enriched.casExpectedGeneration
             )
-            try store.enqueueMutation(pending)
-            notifyWatchers(affectedPath: enriched.path)
+            try store.enqueueMutation(pending, expectedGeneration: session.authGeneration)
+            if store.isSessionCurrent(session) {
+                notifyWatchers(affectedPath: enriched.path)
+            }
             return MutationReceipt(
                 revision: enriched.baseRevision,
                 generation: enriched.recordGeneration ?? 1,
@@ -711,8 +715,9 @@ public final class ZdbClient: @unchecked Sendable {
         // Preserve strict FIFO ordering: drain any pending outbox items before submitting new online mutation.
         if store.pendingCount() > 0 {
             do {
-                _ = try await flushPendingOutbox()
+                _ = try await flushPendingOutbox(session: session)
             } catch {
+                try store.assertSessionCurrent(session, operation: "mutating records")
                 let pending = PendingMutation(
                     clientId: enriched.clientId,
                     mutationId: enriched.mutationId,
@@ -724,8 +729,10 @@ public final class ZdbClient: @unchecked Sendable {
                     casExpectedRevision: enriched.casExpectedRevision,
                     casExpectedGeneration: enriched.casExpectedGeneration
                 )
-                try store.enqueueMutation(pending)
-                notifyWatchers(affectedPath: enriched.path)
+                try store.enqueueMutation(pending, expectedGeneration: session.authGeneration)
+                if store.isSessionCurrent(session) {
+                    notifyWatchers(affectedPath: enriched.path)
+                }
                 return MutationReceipt(
                     revision: enriched.baseRevision,
                     generation: enriched.recordGeneration ?? 1,
@@ -735,30 +742,38 @@ public final class ZdbClient: @unchecked Sendable {
             }
         }
 
+        try store.assertSessionCurrent(session, operation: "mutating records")
         let receipt = try await transport.executeMutate(enriched)
+        try store.assertSessionCurrent(session, operation: "mutating records")
         // Refresh local cache for the mutated path when online
         if let resp = try? await transport.executeQuery(QueryRequest(path: enriched.path, exactGet: true)) {
-            _ = try? store.checkAndResetOnEpochChange(resp.databaseEpoch)
-            if !resp.items.isEmpty {
-                try? store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch)
-            } else {
-                try? store.markAbsentFromServer(
-                    path: enriched.path,
-                    revision: max(receipt.revision, resp.snapshotRevision),
-                    databaseEpoch: resp.databaseEpoch
-                )
+            if store.isSessionCurrent(session) {
+                _ = try? store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration: session.authGeneration)
+                if !resp.items.isEmpty {
+                    try? store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
+                } else {
+                    try? store.markAbsentFromServer(
+                        path: enriched.path,
+                        revision: max(receipt.revision, resp.snapshotRevision),
+                        databaseEpoch: resp.databaseEpoch,
+                        expectedGeneration: session.authGeneration
+                    )
+                }
             }
         }
-        notifyWatchers(affectedPath: enriched.path)
+        if store.isSessionCurrent(session) {
+            notifyWatchers(affectedPath: enriched.path)
+        }
         return receipt
     }
 
-    private func flushPendingOutbox() async throws -> (
+    private func flushPendingOutbox(session: OfflineSessionToken) async throws -> (
         flushedCount: Int,
         acknowledged: [MutationReceipt],
         rejected: [RejectedMutation],
         touchedPartitions: Set<String>
     ) {
+        try store.assertSessionCurrent(session, operation: "flushing outbox")
         let pending = store.pendingOutbox()
         var flushedCount = 0
         var acknowledged: [MutationReceipt] = []
@@ -766,29 +781,44 @@ public final class ZdbClient: @unchecked Sendable {
         var touchedPartitions = Set<String>()
 
         for mut in pending {
+            // Re-verify authGeneration & identity BEFORE EACH queued mutation send.
+            try store.assertSessionCurrent(session, operation: "flushing outbox")
             if let pid = store.resolvePartitionId(for: mut.path) {
                 touchedPartitions.insert(pid)
             }
             do {
                 let receipt = try await transport.executeMutate(mut.toEnvelope())
-                try store.removeOutboxMutation(clientId: mut.clientId, mutationId: mut.mutationId)
+                try store.assertSessionCurrent(session, operation: "flushing outbox")
+                try store.removeOutboxMutation(
+                    clientId: mut.clientId,
+                    mutationId: mut.mutationId,
+                    expectedGeneration: session.authGeneration
+                )
                 flushedCount += 1
                 acknowledged.append(receipt)
                 if let resp = try? await transport.executeQuery(QueryRequest(path: mut.path, exactGet: true)) {
-                    _ = try? store.checkAndResetOnEpochChange(resp.databaseEpoch)
-                    if !resp.items.isEmpty {
-                        try? store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch)
-                    } else {
-                        try? store.markAbsentFromServer(
-                            path: mut.path,
-                            revision: max(receipt.revision, resp.snapshotRevision),
-                            databaseEpoch: resp.databaseEpoch
-                        )
+                    if store.isSessionCurrent(session) {
+                        _ = try? store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration: session.authGeneration)
+                        if !resp.items.isEmpty {
+                            try? store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
+                        } else {
+                            try? store.markAbsentFromServer(
+                                path: mut.path,
+                                revision: max(receipt.revision, resp.snapshotRevision),
+                                databaseEpoch: resp.databaseEpoch,
+                                expectedGeneration: session.authGeneration
+                            )
+                        }
                     }
                 }
             } catch let err as ZdbError {
+                try store.assertSessionCurrent(session, operation: "flushing outbox")
                 if Self.isPermanentRejection(err.code) {
-                    try store.removeOutboxMutation(clientId: mut.clientId, mutationId: mut.mutationId)
+                    try store.removeOutboxMutation(
+                        clientId: mut.clientId,
+                        mutationId: mut.mutationId,
+                        expectedGeneration: session.authGeneration
+                    )
                     rejected.append(RejectedMutation(mutation: mut, error: err))
                 } else {
                     throw err
@@ -821,27 +851,32 @@ public final class ZdbClient: @unchecked Sendable {
         registerWatcher(entry)
 
         if !store.isIdentityLocked {
+            let session = store.captureSession()
             if isCollection, let q = query {
                 let env = try await executeList(q)
-                callback(env)
+                if store.isSessionCurrent(session) {
+                    callback(env)
+                }
             } else {
                 let env = try await executeExactGet(QueryRequest(path: path, exactGet: true))
-                let rec = RecordEnvelope(
-                    partitionId: "",
-                    path: path,
-                    revision: env.revision,
-                    generation: 1,
-                    deleted: env.data.isAbsent,
-                    payload: env.data
-                )
-                callback(ResultEnvelope(
-                    data: env.data.isAbsent ? [] : [rec],
-                    source: env.source,
-                    complete: env.complete,
-                    pendingWrites: env.pendingWrites,
-                    revision: env.revision,
-                    databaseEpoch: env.databaseEpoch
-                ))
+                if store.isSessionCurrent(session) {
+                    let rec = RecordEnvelope(
+                        partitionId: "",
+                        path: path,
+                        revision: env.revision,
+                        generation: 1,
+                        deleted: env.data.isAbsent,
+                        payload: env.data
+                    )
+                    callback(ResultEnvelope(
+                        data: env.data.isAbsent ? [] : [rec],
+                        source: env.source,
+                        complete: env.complete,
+                        pendingWrites: env.pendingWrites,
+                        revision: env.revision,
+                        databaseEpoch: env.databaseEpoch
+                    ))
+                }
             }
         }
 
@@ -905,23 +940,26 @@ public final class ZdbClient: @unchecked Sendable {
         var identityReset = false
         let refresher = onTokenRefresh ?? getTokenRefresher()
         if let token = try await refresher?() {
+            let transitionGen = store.advanceAuthGeneration()
             let authResp = try await transport.authenticate(token)
             identityReset = try store.reconcileAuthenticatedIdentity(
                 authResp,
                 endpoint: endpoint,
                 database: database,
                 baseIdentity: baseIdentity,
-                token: token
+                token: token,
+                expectedTransitionGeneration: transitionGen
             )
         }
 
         // Never replay outbox if identity is still locked!
-        try requireIdentityUnlocked("reconnecting and replaying outbox")
+        let session = try store.requireUnlockedSession("reconnecting and replaying outbox")
 
         setOnline(true)
 
         // 2 & 3. Flush pending outbox idempotently & reconcile ACKs / permanent rejections
-        let flushRes = try await flushPendingOutbox()
+        let flushRes = try await flushPendingOutbox(session: session)
+        try store.assertSessionCurrent(session, operation: "reconnecting")
 
         // 4. Pull deltas from Cursor & detect databaseEpoch reset
         var epochReset = false
@@ -936,21 +974,25 @@ public final class ZdbClient: @unchecked Sendable {
         }
 
         for pid in targetPartitions.sorted() {
+            try store.assertSessionCurrent(session, operation: "reconnecting")
             let afterRev = meta.partitionRevisions[pid] ?? 0
             do {
                 let pull = try await transport.pullChanges(partitionId: pid, afterRevision: afterRev)
-                if try store.checkAndResetOnEpochChange(pull.databaseEpoch) {
+                try store.assertSessionCurrent(session, operation: "reconnecting")
+                if try store.checkAndResetOnEpochChange(pull.databaseEpoch, expectedGeneration: session.authGeneration) {
                     epochReset = true
                 }
-                try store.applySyncPull(pull, partitionId: pid)
+                try store.applySyncPull(pull, partitionId: pid, expectedGeneration: session.authGeneration)
                 pulledEvents += pull.events.count
             } catch let err as ZdbError where err.code == .cursorExpired || err.code == .forceResync {
-                let clearedPaths = try store.resetPartitionCache(pid)
+                try store.assertSessionCurrent(session, operation: "reconnecting")
+                let clearedPaths = try store.resetPartitionCache(pid, expectedGeneration: session.authGeneration)
                 epochReset = true
-                try await resyncPartitionSnapshot(partitionId: pid, cachedPaths: clearedPaths)
+                try await resyncPartitionSnapshot(partitionId: pid, cachedPaths: clearedPaths, session: session)
             }
         }
 
+        try store.assertSessionCurrent(session, operation: "reconnecting")
         // 5 & 6. Optimistic overlay automatically reflects remaining pending outbox; notify watchers
         notifyWatchers(affectedPath: nil)
 
@@ -970,29 +1012,37 @@ public final class ZdbClient: @unchecked Sendable {
         return Array(watchers.values)
     }
 
-    private func resyncPartitionSnapshot(partitionId: String, cachedPaths: [String]) async throws {
+    private func resyncPartitionSnapshot(
+        partitionId: String,
+        cachedPaths: [String],
+        session: OfflineSessionToken
+    ) async throws {
         // Re-fetch previously cached paths cleanly at latest snapshot revision
         var latestRevision: UInt64 = 0
         var latestEpoch: UInt64 = 0
 
         for path in cachedPaths {
+            try store.assertSessionCurrent(session, operation: "resyncing partition")
             if let resp = try? await transport.executeQuery(QueryRequest(path: path, exactGet: true)) {
+                try store.assertSessionCurrent(session, operation: "resyncing partition")
                 latestEpoch = max(latestEpoch, resp.databaseEpoch)
                 latestRevision = max(latestRevision, resp.snapshotRevision)
                 if !resp.items.isEmpty {
-                    try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch)
+                    try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
                 }
             }
         }
 
         // Re-fetch active collection watchers belonging to this partition
         for w in getWatcherSnapshotList() {
+            try store.assertSessionCurrent(session, operation: "resyncing partition")
             if w.isCollection, let q = w.query {
                 if let resp = try? await transport.executeQuery(q) {
+                    try store.assertSessionCurrent(session, operation: "resyncing partition")
                     latestEpoch = max(latestEpoch, resp.databaseEpoch)
                     latestRevision = max(latestRevision, resp.snapshotRevision)
                     if !resp.items.isEmpty {
-                        try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch)
+                        try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
                     }
                 }
             }
@@ -1000,21 +1050,29 @@ public final class ZdbClient: @unchecked Sendable {
 
         // Fallback org collection snapshot when no specific paths/watchers were tracked
         if cachedPaths.isEmpty {
+            try store.assertSessionCurrent(session, operation: "resyncing partition")
             let baseOrg = partitionId.split(separator: "#").first.map(String.init) ?? partitionId
             if !baseOrg.isEmpty {
                 let orgPath = "/orgs/\(baseOrg)"
                 if let resp = try? await transport.executeQuery(QueryRequest(path: orgPath)) {
+                    try store.assertSessionCurrent(session, operation: "resyncing partition")
                     latestEpoch = max(latestEpoch, resp.databaseEpoch)
                     latestRevision = max(latestRevision, resp.snapshotRevision)
                     if !resp.items.isEmpty {
-                        try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch)
+                        try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
                     }
                 }
             }
         }
 
+        try store.assertSessionCurrent(session, operation: "resyncing partition")
         if latestRevision > 0 || latestEpoch > 0 {
-            try store.setPartitionRevision(partitionId, revision: latestRevision, databaseEpoch: latestEpoch)
+            try store.setPartitionRevision(
+                partitionId,
+                revision: latestRevision,
+                databaseEpoch: latestEpoch,
+                expectedGeneration: session.authGeneration
+            )
         }
     }
 

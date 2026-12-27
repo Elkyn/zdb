@@ -130,6 +130,7 @@ pub const AuthContext = struct {
     claims: Value, // canonical .object
     security_version: u64 = 0,
     authenticated: bool = true,
+    exp_sec: ?i64 = null,
 
     pub fn anonymous(security_version: u64) AuthContext {
         return .{
@@ -137,6 +138,25 @@ pub const AuthContext = struct {
             .claims = .{ .object = &.{} },
             .security_version = security_version,
             .authenticated = false,
+            .exp_sec = null,
+        };
+    }
+
+    /// Returns the normalized integer expiration timestamp (seconds since Unix epoch),
+    /// handling both pre-normalized `exp_sec` and integer/fractional NumericDate `exp` claims.
+    pub fn effectiveExpSec(self: AuthContext) ?i64 {
+        if (self.exp_sec) |e| return e;
+        if (self.claims != .object) return null;
+        return switch (self.claims.getField("exp")) {
+            .int64 => |i| i,
+            .float64 => |f| blk: {
+                if (!std.math.isFinite(f)) break :blk 0; // fail-closed on non-finite exp
+                const fl = @floor(f);
+                if (fl <= @as(f64, @floatFromInt(std.math.minInt(i64)))) break :blk std.math.minInt(i64);
+                if (fl >= @as(f64, @floatFromInt(std.math.maxInt(i64)))) break :blk std.math.maxInt(i64);
+                break :blk @intFromFloat(fl);
+            },
+            else => null,
         };
     }
 
@@ -149,6 +169,7 @@ pub const AuthContext = struct {
             .claims = claims_copy,
             .security_version = self.security_version,
             .authenticated = self.authenticated,
+            .exp_sec = self.exp_sec,
         };
     }
 
@@ -438,9 +459,11 @@ pub const JwtValidator = struct {
         const skew = self.config.clock_skew_seconds;
 
         // exp validation
+        var validated_exp_sec: ?i64 = null;
         if (claims_obj.get("exp")) |exp_val| {
             const exp_sec = try jsonNumericToI64(exp_val);
             if (now_sec >= exp_sec +| skew) return error.TokenExpired;
+            validated_exp_sec = exp_sec;
         } else if (self.config.require_exp) {
             return error.TokenExpired;
         }
@@ -498,6 +521,7 @@ pub const JwtValidator = struct {
             .claims = canonical_claims,
             .security_version = security_version,
             .authenticated = true,
+            .exp_sec = validated_exp_sec,
         };
     }
 };

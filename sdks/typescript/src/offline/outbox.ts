@@ -55,6 +55,8 @@ export interface OutboxDrainCallbacks {
   sendMutation(env: MutationEnvelope): Promise<MutationReceipt>;
   onAck?(entry: OutboxEntry, receipt: MutationReceipt): Promise<void> | void;
   onReject?(entry: OutboxEntry, code: ErrorCode, message: string): Promise<void> | void;
+  expectedGeneration?: number;
+  isStale?: () => boolean;
 }
 
 export interface OutboxDrainReport {
@@ -62,6 +64,7 @@ export interface OutboxDrainReport {
   rejected: Array<{ entry: OutboxEntry; code: ErrorCode; message: string }>;
   remainingCount: number;
   haltedOnTransientError: boolean;
+  abortedOnIdentityChange?: boolean;
 }
 
 const PERMANENT_ERROR_CODES = new Set<ErrorCode>([
@@ -108,9 +111,28 @@ export class PersistentOutbox {
   private readonly storage: StorageBackend;
   private readonly entriesMap = new Map<string, OutboxEntry>();
   private nextSeq = 1;
+  private generation = 1;
 
   constructor(storage: StorageBackend) {
     this.storage = storage;
+  }
+
+  getGeneration(): number {
+    return this.generation;
+  }
+
+  advanceGeneration(): number {
+    this.generation += 1;
+    return this.generation;
+  }
+
+  private assertGeneration(expectedGeneration?: number): void {
+    if (expectedGeneration !== undefined && this.generation !== expectedGeneration) {
+      throw new ZdbError(
+        ErrorCode.PERMISSION_DENIED,
+        `Stale outbox generation (${expectedGeneration} != ${this.generation}); refusing outbox mutation`,
+      );
+    }
   }
 
   async load(): Promise<void> {
@@ -129,7 +151,9 @@ export class PersistentOutbox {
     this.nextSeq = maxSeq + 1;
   }
 
-  async enqueue(input: OutboxEnqueueInput): Promise<OutboxEntry> {
+  async enqueue(input: OutboxEnqueueInput, expectedGeneration?: number): Promise<OutboxEntry> {
+    const gen = expectedGeneration ?? this.generation;
+    this.assertGeneration(gen);
     const existing = this.entriesMap.get(input.mutationId);
     if (existing) {
       const incomingPayload = cloneValue(input.payload === undefined ? ABSENT : input.payload);
@@ -164,6 +188,7 @@ export class PersistentOutbox {
     };
     this.entriesMap.set(entry.mutationId, entry);
     await this.storage.set("outbox", entry.mutationId, encodeJsonBytes(entry));
+    this.assertGeneration(gen);
     return this.cloneEntry(entry);
   }
 
@@ -213,7 +238,9 @@ export class PersistentOutbox {
     return count;
   }
 
-  async acknowledge(mutationId: string): Promise<OutboxEntry | undefined> {
+  async acknowledge(mutationId: string, expectedGeneration?: number): Promise<OutboxEntry | undefined> {
+    const gen = expectedGeneration ?? this.generation;
+    this.assertGeneration(gen);
     const entry = this.entriesMap.get(mutationId);
     if (!entry) return undefined;
     // Duplicate ACK tolerance: if already acked/deleted, return cleanly
@@ -221,10 +248,18 @@ export class PersistentOutbox {
     entry.updatedAtMs = Date.now();
     this.entriesMap.delete(mutationId);
     await this.storage.delete("outbox", mutationId);
+    this.assertGeneration(gen);
     return this.cloneEntry(entry);
   }
 
-  async reject(mutationId: string, code: ErrorCode, message: string): Promise<OutboxEntry | undefined> {
+  async reject(
+    mutationId: string,
+    code: ErrorCode,
+    message: string,
+    expectedGeneration?: number,
+  ): Promise<OutboxEntry | undefined> {
+    const gen = expectedGeneration ?? this.generation;
+    this.assertGeneration(gen);
     const entry = this.entriesMap.get(mutationId);
     if (!entry) return undefined;
     entry.status = "rejected";
@@ -232,18 +267,23 @@ export class PersistentOutbox {
     entry.errorMessage = message;
     entry.updatedAtMs = Date.now();
     await this.storage.set("outbox", mutationId, encodeJsonBytes(entry));
+    this.assertGeneration(gen);
     return this.cloneEntry(entry);
   }
 
-  async discardRejected(mutationId: string): Promise<void> {
+  async discardRejected(mutationId: string, expectedGeneration?: number): Promise<void> {
+    const gen = expectedGeneration ?? this.generation;
+    this.assertGeneration(gen);
     const entry = this.entriesMap.get(mutationId);
     if (entry && entry.status === "rejected") {
       this.entriesMap.delete(mutationId);
       await this.storage.delete("outbox", mutationId);
+      this.assertGeneration(gen);
     }
   }
 
   async clearAll(): Promise<void> {
+    this.advanceGeneration();
     this.entriesMap.clear();
     await this.storage.clearNamespace("outbox");
   }
@@ -257,9 +297,13 @@ export class PersistentOutbox {
     previousIdentity: OfflineIdentityBinding | null,
     newIdentity: OfflineIdentityBinding | null,
   ): Promise<OutboxEntry[]> {
+    this.advanceGeneration();
     const existingEntries = Array.from(this.entriesMap.values())
       .map((e) => this.cloneEntry(e))
       .sort((a, b) => a.seq - b.seq);
+
+    this.entriesMap.clear();
+    this.nextSeq = 1;
 
     if (existingEntries.length > 0) {
       const priorBatches = await this.getQuarantinedBatches();
@@ -272,8 +316,6 @@ export class PersistentOutbox {
       await this.storage.set("meta", QUARANTINE_META_KEY, encodeJsonBytes(priorBatches));
     }
 
-    this.entriesMap.clear();
-    this.nextSeq = 1;
     await this.storage.clearNamespace("outbox");
     return existingEntries;
   }
@@ -290,12 +332,21 @@ export class PersistentOutbox {
   }
 
   async drain(callbacks: OutboxDrainCallbacks): Promise<OutboxDrainReport> {
+    const drainGen = callbacks.expectedGeneration ?? this.generation;
+    const isStale = (): boolean =>
+      this.generation !== drainGen || Boolean(callbacks.isStale?.());
+
     const queue = this.getPending();
     const acked: OutboxDrainReport["acked"] = [];
     const rejected: OutboxDrainReport["rejected"] = [];
     let haltedOnTransientError = false;
+    let abortedOnIdentityChange = false;
 
     for (const item of queue) {
+      if (isStale()) {
+        abortedOnIdentityChange = true;
+        break;
+      }
       const live = this.entriesMap.get(item.mutationId);
       if (!live || (live.status !== "pending" && live.status !== "inflight")) {
         continue;
@@ -306,32 +357,62 @@ export class PersistentOutbox {
       live.updatedAtMs = Date.now();
       await this.storage.set("outbox", live.mutationId, encodeJsonBytes(live));
 
+      if (isStale()) {
+        abortedOnIdentityChange = true;
+        break;
+      }
+
       try {
         const receipt = await callbacks.sendMutation(toMutationEnvelope(live));
+        if (isStale()) {
+          abortedOnIdentityChange = true;
+          break;
+        }
         if (receipt.status !== ErrorCode.OK && isPermanentRejectionCode(receipt.status)) {
           const msg = `Server rejected mutation ${live.mutationId} with code ${receipt.status}`;
-          const rejEntry = (await this.reject(live.mutationId, receipt.status, msg)) ?? this.cloneEntry(live);
+          const rejEntry =
+            (await this.reject(live.mutationId, receipt.status, msg, drainGen)) ?? this.cloneEntry(live);
+          if (isStale()) {
+            abortedOnIdentityChange = true;
+            break;
+          }
           rejected.push({ entry: rejEntry, code: receipt.status, message: msg });
           await callbacks.onReject?.(rejEntry, receipt.status, msg);
           continue;
         }
 
-        const ackedEntry = (await this.acknowledge(live.mutationId)) ?? this.cloneEntry(live);
+        const ackedEntry =
+          (await this.acknowledge(live.mutationId, drainGen)) ?? this.cloneEntry(live);
+        if (isStale()) {
+          abortedOnIdentityChange = true;
+          break;
+        }
         acked.push({ entry: ackedEntry, receipt });
         await callbacks.onAck?.(ackedEntry, receipt);
       } catch (err) {
+        if (isStale()) {
+          abortedOnIdentityChange = true;
+          break;
+        }
         if (err instanceof ZdbError && isPermanentRejectionCode(err.code)) {
           const rejEntry =
-            (await this.reject(live.mutationId, err.code, err.message)) ?? this.cloneEntry(live);
+            (await this.reject(live.mutationId, err.code, err.message, drainGen)) ??
+            this.cloneEntry(live);
+          if (isStale()) {
+            abortedOnIdentityChange = true;
+            break;
+          }
           rejected.push({ entry: rejEntry, code: err.code, message: err.message });
           await callbacks.onReject?.(rejEntry, err.code, err.message);
           continue;
         }
 
-        // Transient/disconnect/timeout error -> revert to pending for next reconnect
-        live.status = "pending";
-        live.updatedAtMs = Date.now();
-        await this.storage.set("outbox", live.mutationId, encodeJsonBytes(live));
+        // Transient/disconnect/timeout error -> revert to pending only if still on same generation
+        if (this.entriesMap.get(live.mutationId) === live && !isStale()) {
+          live.status = "pending";
+          live.updatedAtMs = Date.now();
+          await this.storage.set("outbox", live.mutationId, encodeJsonBytes(live));
+        }
         haltedOnTransientError = true;
         break;
       }
@@ -342,6 +423,7 @@ export class PersistentOutbox {
       rejected,
       remainingCount: this.pendingCount(),
       haltedOnTransientError,
+      abortedOnIdentityChange,
     };
   }
 

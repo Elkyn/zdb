@@ -354,6 +354,11 @@ data class OfflineSyncMetadata(
     var identity: OfflineIdentityBinding? = null
 )
 
+data class OfflineSessionToken(
+    val authGeneration: Long,
+    val identity: OfflineIdentityBinding? = null
+)
+
 class OfflineStore(
     private val storageDir: File? = null,
     val boundaries: BoundaryRegistry = BoundaryRegistry.defaultRegistry(),
@@ -367,6 +372,7 @@ class OfflineStore(
     private val meta = OfflineSyncMetadata()
     private var identityLocked: Boolean = false
     private var hadPersistedDataOnInit: Boolean = false
+    private var _authGeneration: Long = 1L
 
     init {
         if (storageDir != null) {
@@ -409,6 +415,60 @@ class OfflineStore(
     val isIdentityLocked: Boolean
         get() = synchronized(lock) { identityLocked }
 
+    val authGeneration: Long
+        get() = synchronized(lock) { _authGeneration }
+
+    private fun advanceAuthGenerationLocked(): Long {
+        _authGeneration += 1L
+        if (_authGeneration == 0L) _authGeneration = 1L
+        return _authGeneration
+    }
+
+    private fun isSessionCurrentLocked(session: OfflineSessionToken): Boolean {
+        if (identityLocked || _authGeneration != session.authGeneration) return false
+        val currentId = meta.identity?.normalized()?.takeIf { it.isBound }
+        val expectedId = session.identity?.normalized()?.takeIf { it.isBound }
+        return currentId == expectedId
+    }
+
+    private fun assertGenerationLocked(expectedGeneration: Long?) {
+        if (expectedGeneration != null && (identityLocked || _authGeneration != expectedGeneration)) {
+            throw ZdbException(
+                ZdbStatus.PERMISSION_DENIED,
+                "Stale auth generation ($expectedGeneration != $_authGeneration); refusing offline store mutation"
+            )
+        }
+    }
+
+    fun advanceAuthGeneration(): Long = synchronized(lock) { advanceAuthGenerationLocked() }
+
+    fun captureSession(): OfflineSessionToken = synchronized(lock) {
+        OfflineSessionToken(_authGeneration, meta.identity?.normalized()?.takeIf { it.isBound })
+    }
+
+    fun requireUnlockedSession(operation: String): OfflineSessionToken = synchronized(lock) {
+        if (identityLocked) {
+            throw ZdbException(
+                ZdbStatus.PERMISSION_DENIED,
+                "Offline store identity is locked; authenticate before $operation"
+            )
+        }
+        OfflineSessionToken(_authGeneration, meta.identity?.normalized()?.takeIf { it.isBound })
+    }
+
+    fun isSessionCurrent(session: OfflineSessionToken): Boolean = synchronized(lock) {
+        isSessionCurrentLocked(session)
+    }
+
+    fun assertSessionCurrent(session: OfflineSessionToken, operation: String) = synchronized(lock) {
+        if (!isSessionCurrentLocked(session)) {
+            throw ZdbException(
+                ZdbStatus.PERMISSION_DENIED,
+                "Offline store session identity changed during $operation; discarding stale completion"
+            )
+        }
+    }
+
     fun boundIdentity(): OfflineIdentityBinding? = synchronized(lock) { meta.identity }
 
     fun quarantinedOutbox(): List<QuarantinedOutboxBatch> = synchronized(lock) { quarantinedBatches.toList() }
@@ -417,6 +477,7 @@ class OfflineStore(
         previous: OfflineIdentityBinding?,
         next: OfflineIdentityBinding?
     ) {
+        advanceAuthGenerationLocked()
         if (outbox.isNotEmpty()) {
             quarantinedBatches.add(
                 QuarantinedOutboxBatch(
@@ -442,8 +503,17 @@ class OfflineStore(
         endpoint: String = "",
         database: String = "",
         baseIdentity: OfflineIdentityBinding? = null,
-        token: String? = null
+        token: String? = null,
+        expectedTransitionGeneration: Long? = null
     ): Boolean = synchronized(lock) {
+        if (expectedTransitionGeneration != null && _authGeneration != expectedTransitionGeneration) {
+            throw ZdbException(
+                ZdbStatus.PERMISSION_DENIED,
+                "Concurrent identity transition superseded reconcileAuthenticatedIdentity"
+            )
+        }
+        advanceAuthGenerationLocked()
+
         val persisted = meta.identity?.normalized()?.takeIf { it.isBound }
         if (!authResp.authenticated) {
             if (persisted != null) {
@@ -672,7 +742,8 @@ class OfflineStore(
         )
     }
 
-    fun checkAndResetOnEpochChange(serverEpoch: Long): Boolean = synchronized(lock) {
+    fun checkAndResetOnEpochChange(serverEpoch: Long, expectedGeneration: Long? = null): Boolean = synchronized(lock) {
+        assertGenerationLocked(expectedGeneration)
         if (meta.databaseEpoch != 0L && serverEpoch != 0L && meta.databaseEpoch != serverEpoch) {
             records.clear()
             meta.partitionRevisions.clear()
@@ -687,14 +758,16 @@ class OfflineStore(
         false
     }
 
-    fun resetCache(newEpoch: Long? = null) = synchronized(lock) {
+    fun resetCache(newEpoch: Long? = null, expectedGeneration: Long? = null) = synchronized(lock) {
+        assertGenerationLocked(expectedGeneration)
         records.clear()
         meta.partitionRevisions.clear()
         if (newEpoch != null) meta.databaseEpoch = newEpoch
         saveLocked()
     }
 
-    fun resetPartitionCache(partitionId: String): List<String> = synchronized(lock) {
+    fun resetPartitionCache(partitionId: String, expectedGeneration: Long? = null): List<String> = synchronized(lock) {
+        assertGenerationLocked(expectedGeneration)
         val cleared = records.values.filter { it.partitionId == partitionId }.map { it.path }.sorted()
         for (p in cleared) records.remove(p)
         meta.partitionRevisions.remove(partitionId)
@@ -702,7 +775,13 @@ class OfflineStore(
         cleared
     }
 
-    fun setPartitionRevision(partitionId: String, revision: Long, databaseEpoch: Long? = null) = synchronized(lock) {
+    fun setPartitionRevision(
+        partitionId: String,
+        revision: Long,
+        databaseEpoch: Long? = null,
+        expectedGeneration: Long? = null
+    ) = synchronized(lock) {
+        assertGenerationLocked(expectedGeneration)
         if (databaseEpoch != null && databaseEpoch != 0L) meta.databaseEpoch = databaseEpoch
         val prev = meta.partitionRevisions[partitionId] ?: 0L
         if (revision > prev) meta.partitionRevisions[partitionId] = revision
@@ -717,10 +796,11 @@ class OfflineStore(
         }
     }
 
-    fun enqueueMutation(mutation: PendingMutation) = synchronized(lock) {
+    fun enqueueMutation(mutation: PendingMutation, expectedGeneration: Long? = null) = synchronized(lock) {
         if (identityLocked) {
             throw ZdbException(ZdbStatus.PERMISSION_DENIED, "Offline store identity is locked; authenticate before mutating")
         }
+        assertGenerationLocked(expectedGeneration)
         if (outbox.none { it.clientId == mutation.clientId && it.mutationId == mutation.mutationId }) {
             outbox.add(mutation)
             saveLocked()
@@ -735,10 +815,11 @@ class OfflineStore(
         if (identityLocked) 0 else outbox.size
     }
 
-    fun removeOutboxMutation(clientId: String, mutationId: String) = synchronized(lock) {
+    fun removeOutboxMutation(clientId: String, mutationId: String, expectedGeneration: Long? = null) = synchronized(lock) {
         if (identityLocked) {
             throw ZdbException(ZdbStatus.PERMISSION_DENIED, "Offline store identity is locked")
         }
+        assertGenerationLocked(expectedGeneration)
         val removed = outbox.removeAll { it.clientId == clientId && it.mutationId == mutationId }
         if (removed) saveLocked()
     }
@@ -755,19 +836,27 @@ class OfflineStore(
         }
     }
 
-    fun putRecord(envelope: RecordEnvelope, databaseEpoch: Long? = null) = synchronized(lock) {
+    fun putRecord(envelope: RecordEnvelope, databaseEpoch: Long? = null, expectedGeneration: Long? = null) = synchronized(lock) {
+        assertGenerationLocked(expectedGeneration)
         updateEpochLocked(databaseEpoch)
         putEnvelopeLocked(envelope)
         saveLocked()
     }
 
-    fun putRecords(envelopes: List<RecordEnvelope>, databaseEpoch: Long? = null) = synchronized(lock) {
+    fun putRecords(envelopes: List<RecordEnvelope>, databaseEpoch: Long? = null, expectedGeneration: Long? = null) = synchronized(lock) {
+        assertGenerationLocked(expectedGeneration)
         updateEpochLocked(databaseEpoch)
         for (env in envelopes) putEnvelopeLocked(env)
         saveLocked()
     }
 
-    fun markAbsentFromServer(path: String, revision: Long, databaseEpoch: Long? = null) = synchronized(lock) {
+    fun markAbsentFromServer(
+        path: String,
+        revision: Long,
+        databaseEpoch: Long? = null,
+        expectedGeneration: Long? = null
+    ) = synchronized(lock) {
+        assertGenerationLocked(expectedGeneration)
         updateEpochLocked(databaseEpoch)
         val res = boundaries.resolve(path)
         if (res != null) {
@@ -845,7 +934,8 @@ class OfflineStore(
         }
     }
 
-    fun applySyncPull(resp: SyncPullResp, partitionId: String) = synchronized(lock) {
+    fun applySyncPull(resp: SyncPullResp, partitionId: String, expectedGeneration: Long? = null) = synchronized(lock) {
+        assertGenerationLocked(expectedGeneration)
         if (meta.databaseEpoch != 0L && resp.databaseEpoch != 0L && meta.databaseEpoch != resp.databaseEpoch) {
             records.clear()
             meta.partitionRevisions.clear()
@@ -858,8 +948,14 @@ class OfflineStore(
         saveLocked()
     }
 
-    fun applyChangeEvents(events: List<ChangeEvent>, databaseEpoch: Long? = null, securityVersion: Long? = null) =
+    fun applyChangeEvents(
+        events: List<ChangeEvent>,
+        databaseEpoch: Long? = null,
+        securityVersion: Long? = null,
+        expectedGeneration: Long? = null
+    ) =
         synchronized(lock) {
+            assertGenerationLocked(expectedGeneration)
             updateEpochLocked(databaseEpoch)
             if (securityVersion != null && securityVersion != 0L) meta.securityVersion = securityVersion
             for (ev in events) applyChangeEventLocked(ev)

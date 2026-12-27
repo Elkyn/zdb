@@ -930,10 +930,46 @@ pub const CoreRaftEngine = struct {
         return out;
     }
 
+    fn isCatalogFreshLocked(self: *CoreRaftEngine) bool {
+        if (self.groups.len <= 1) return true;
+        const g0 = &self.groups[0].raft;
+        if (g0.applied_index < g0.commit_index) return false;
+        if (g0.role == .leader) {
+            return true;
+        }
+        if (g0.leader_id == null) return false;
+        const now_ns = self.net.clock.nowNs();
+        if (g0.last_leader_contact_ns == 0) return false;
+        if (now_ns - g0.last_leader_contact_ns > g0.config.election_timeout_max_ns) return false;
+        if (g0.applied_index < g0.leader_commit_observed) return false;
+        if (g0.pe.currentSecurityVersion() < g0.leader_security_version_observed) return false;
+        return true;
+    }
+
     /// Executes a linearizable Raft `ReadIndex` barrier on `group_id` (leader quorum heartbeat +
     /// waiting until `applied_index >= read_index` in the same term).
+    /// In Multi-Raft mode (`groups.len > 1`), data-group reads (`group_id > 0`) also verify
+    /// Group 0 security catalog freshness so a partitioned node cannot serve stale RLS/membership state.
     pub fn awaitLinearizableRead(self: *CoreRaftEngine, group_id: u32, timeout_ms: u64) anyerror!ReadBarrierResult {
         const gidx: usize = if (group_id < self.groups.len) group_id else 0;
+
+        // If Multi-Raft and this node is also Group 0 leader, linearize Group 0 first.
+        if (self.groups.len > 1 and gidx > 0) {
+            self.engine_mutex.lockUncancelable(self.io);
+            const g0_is_leader = self.groups[0].raft.role == .leader;
+            const g0_fresh = if (g0_is_leader) true else self.isCatalogFreshLocked();
+            self.engine_mutex.unlock(self.io);
+
+            if (g0_is_leader) {
+                const g0_res = try self.awaitLinearizableRead(0, timeout_ms);
+                switch (g0_res) {
+                    .ready => {},
+                    else => return g0_res,
+                }
+            } else if (!g0_fresh) {
+                return .timeout;
+            }
+        }
 
         self.engine_mutex.lockUncancelable(self.io);
         const start_res = self.groups[gidx].raft.startReadIndex() catch |err| {
@@ -959,10 +995,14 @@ pub const CoreRaftEngine = struct {
                 self.groups[gidx].last_step_err = @errorName(err);
             };
             const polled = self.groups[gidx].raft.pollReadIndex(rid);
+            const catalog_ok = if (self.groups.len > 1 and gidx > 0) self.isCatalogFreshLocked() else true;
             self.engine_mutex.unlock(self.io);
 
             switch (polled) {
-                .ready => return .ready,
+                .ready => {
+                    if (!catalog_ok) return .timeout;
+                    return .ready;
+                },
                 .not_leader => |nl| return .{ .not_leader = nl.leader_hint },
                 .pending => {
                     _ = std.posix.poll(&.{}, 2) catch {};

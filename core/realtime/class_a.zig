@@ -579,9 +579,7 @@ pub const ClassAEngine = struct {
     }
 
     fn extractAuthExpSec(auth: AuthContext) ?i64 {
-        if (auth.claims != .object) return null;
-        const exp_val = auth.claims.getField("exp");
-        return if (exp_val == .int64) exp_val.int64 else null;
+        return auth.effectiveExpSec();
     }
 
     fn registerSubscription(

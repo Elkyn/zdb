@@ -12,8 +12,11 @@ import { fileURLToPath } from "node:url";
 
 import {
   ABSENT,
+  ChangeOp,
   ErrorCode,
   MutationOp,
+  RefStatus,
+  SubscriptionKind,
   ValueTag,
   ZdbError,
   isZdbRef,
@@ -25,9 +28,11 @@ import {
   type QueryResponse,
   type RecordEnvelope,
   type ResultEnvelope,
+  type SubscribeAck,
   type SyncPullResp,
   type ZdbValue,
 } from "../src/types.ts";
+import type { WatchCallback, WatchEvent } from "../src/builder.ts";
 import {
   MAX_DECODE_NODES,
   MAX_DEPTH,
@@ -648,4 +653,284 @@ test("Finding #20: CLI hides --token from help, supports --token-file/--token-st
     await fs.rm(tmpDir, { recursive: true, force: true });
     await new Promise<void>((resolve) => mockSrv.close(() => resolve()));
   }
+});
+
+// --- Pass 2 Finding #5: Previous-account responses & outbox drains after identity switch ---
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("Pass 2 Finding #5: Stale in-flight query, includedRefs, watch callbacks, and outbox drains cannot pollute new account", async () => {
+  const tokenAlice = makeFakeJwt({
+    iss: "https://auth.example.com",
+    aud: "zdb-api",
+    tenant_id: "tenant-1",
+    sub: "alice",
+  });
+  const tokenBob = makeFakeJwt({
+    iss: "https://auth.example.com",
+    aud: "zdb-api",
+    tenant_id: "tenant-1",
+    sub: "bob",
+  });
+
+  const alicePrimaryRec: RecordEnvelope = {
+    partitionId: "acme",
+    path: "/orgs/acme/posts/alice-secret",
+    revision: 10n,
+    generation: 1n,
+    deleted: false,
+    payload: { title: "Alice Confidential", authorRef: { __zdbType: "ref", path: "/orgs/acme/users/alice-profile" } },
+  };
+  const aliceIncludedRec: RecordEnvelope = {
+    partitionId: "acme",
+    path: "/orgs/acme/users/alice-profile",
+    revision: 10n,
+    generation: 1n,
+    deleted: false,
+    payload: { ssn: "000-00-0000" },
+  };
+
+  let nextQueryDeferred: ReturnType<typeof createDeferred<QueryResponse>> | null = null;
+  let nextMutateDeferred: ReturnType<typeof createDeferred<MutationReceipt>> | null = null;
+  let capturedWatchCb: WatchCallback | null = null;
+  let unsubscribedCount = 0;
+
+  const transport = new AuthAwareMockTransport();
+  const origQuery = transport.executeQuery.bind(transport);
+  transport.executeQuery = async (req: QueryRequest): Promise<QueryResponse> => {
+    if (nextQueryDeferred) {
+      const d = nextQueryDeferred;
+      nextQueryDeferred = null;
+      return d.promise;
+    }
+    return origQuery(req);
+  };
+  const origMutate = transport.executeMutate.bind(transport);
+  transport.executeMutate = async (env: MutationEnvelope): Promise<MutationReceipt> => {
+    if (nextMutateDeferred) {
+      const d = nextMutateDeferred;
+      nextMutateDeferred = null;
+      transport.sentMutations.push({ subject: transport.currentSubject, env });
+      return d.promise;
+    }
+    return origMutate(env);
+  };
+  transport.subscribe = async (
+    _path: string,
+    _kind: SubscriptionKind,
+    onEvent: WatchCallback,
+  ): Promise<{ ack: SubscribeAck; unsubscribe: () => Promise<void> }> => {
+    capturedWatchCb = onEvent;
+    return {
+      ack: {
+        subscriptionId: 1n,
+        cursor: {
+          databaseEpoch: 1n,
+          partitionId: "acme",
+          revision: 10n,
+          queryHash: 0n,
+          securityVersion: 1n,
+          partitionCursors: [],
+        },
+        snapshot: [],
+        deltas: [],
+      },
+      unsubscribe: async () => {
+        unsubscribedCount += 1;
+      },
+    };
+  };
+
+  const client = new OfflineZdbClient({
+    url: "ws://127.0.0.1:7654/v1/ws",
+    database: "prod",
+    transport,
+    storage: new MemoryPersistenceAdapter(),
+    online: true,
+  });
+
+  // 1. Authenticate Alice and attach a watch (captures remote WS callback)
+  await client.authenticate(tokenAlice);
+  const aliceGen = client.getAuthGeneration();
+  const watchDeliveries: Array<ResultEnvelope<ZdbValue | RecordEnvelope[]>> = [];
+  const unwatch = await client.at("/orgs/acme/posts/alice-secret").watch((env) => {
+    watchDeliveries.push(env);
+  });
+  assert.ok(capturedWatchCb !== null, "Remote watch callback should be registered");
+
+  // 2. Start Alice's executeQuery AND executeQueryEnvelope (with includedRefs) using deferred promises
+  const deferredExec = createDeferred<QueryResponse>();
+  nextQueryDeferred = deferredExec;
+  const aliceRawQueryPromise = client.executeQuery({
+    path: "/orgs/acme/posts/alice-secret",
+    exactGet: true,
+    includeRefs: ["authorRef"],
+  });
+
+  const deferredEnv = createDeferred<QueryResponse>();
+  nextQueryDeferred = deferredEnv;
+  const aliceEnvQueryPromise = client.at("/orgs/acme/posts/alice-secret").include("authorRef").get();
+
+  // Also start an online Alice mutation that will fail transiently after Bob logs in
+  const deferredTransientMut = createDeferred<MutationReceipt>();
+  nextMutateDeferred = deferredTransientMut;
+  const aliceTransientMutPromise = client
+    .at("/orgs/acme/posts/alice-transient")
+    .set({ title: "Should Not Enter Bob Outbox" });
+
+  // 3. While Alice's requests are in flight, Bob authenticates on the SAME client!
+  await client.authenticate(tokenBob);
+  assert.equal(client.getBoundIdentity()?.subject, "bob");
+  assert.ok(client.getAuthGeneration() > aliceGen);
+  assert.ok(unsubscribedCount >= 1, "Alice remote watch should be detached on identity switch");
+
+  const deliveriesBeforeStale = watchDeliveries.length;
+
+  // 4. Release Alice's deferred responses + delayed WS delta + transient mutation failure
+  const aliceResp: QueryResponse = {
+    snapshotRevision: 10n,
+    databaseEpoch: 1n,
+    count: 1n,
+    items: [alicePrimaryRec],
+    nextPageCursor: null,
+    includedRefs: [{ path: aliceIncludedRec.path, status: RefStatus.OK, record: aliceIncludedRec }],
+  };
+  deferredExec.resolve(aliceResp);
+  deferredEnv.resolve(aliceResp);
+  deferredTransientMut.reject(new Error("simulated network disconnect"));
+
+  await assert.rejects(
+    () => aliceRawQueryPromise,
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.PERMISSION_DENIED,
+  );
+  await assert.rejects(
+    () => aliceEnvQueryPromise,
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.PERMISSION_DENIED,
+  );
+  await assert.rejects(
+    () => aliceTransientMutPromise,
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.PERMISSION_DENIED,
+  );
+
+  // Fire delayed remote watch delta from Alice's old subscription
+  const delayedEvent: WatchEvent = {
+    type: "delta",
+    deltas: [
+      {
+        partitionId: "acme",
+        revision: 11n,
+        ordinal: 0,
+        txId: 1n,
+        mutationId: "m-alice-delta",
+        recordPath: "/orgs/acme/posts/alice-secret",
+        op: ChangeOp.INSERT,
+        changedFields: [],
+        beforeIndexedFields: ABSENT,
+        afterOrDelta: { title: "Alice Delayed Watch Delta" },
+      },
+    ],
+  };
+  capturedWatchCb!(delayedEvent);
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Verify direct store-boundary stale generation write is also rejected
+  await assert.rejects(
+    () => client.getCache().putRecord(alicePrimaryRec, aliceGen),
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.PERMISSION_DENIED,
+  );
+
+  // Bob's cache, mirror, outbox, watch callbacks, and offline reads must have ZERO Alice data!
+  assert.equal(watchDeliveries.length, deliveriesBeforeStale, "Stale watch delta must not notify Bob");
+  assert.equal(client.getCache().getRecord("/orgs/acme/posts/alice-secret"), undefined);
+  assert.equal(client.getCache().getRecord("/orgs/acme/users/alice-profile"), undefined);
+  assert.equal(client.getOutbox().pendingCount(), 0, "Transient Alice mutation must not enqueue into Bob outbox");
+
+  await client.simulateOffline();
+  const bobOfflinePrimary = await client.at("/orgs/acme/posts/alice-secret").get();
+  assert.equal(bobOfflinePrimary.data, ABSENT);
+  const bobOfflineIncluded = await client.at("/orgs/acme/users/alice-profile").get();
+  assert.equal(bobOfflineIncluded.data, ABSENT);
+
+  await unwatch();
+  await client.close();
+});
+
+test("Pass 2 Finding #5: In-flight outbox drain stops immediately when identity switches mid-drain", async () => {
+  const tokenAlice = makeFakeJwt({
+    iss: "https://auth.example.com",
+    aud: "zdb-api",
+    tenant_id: "tenant-1",
+    sub: "alice",
+  });
+  const tokenBob = makeFakeJwt({
+    iss: "https://auth.example.com",
+    aud: "zdb-api",
+    tenant_id: "tenant-1",
+    sub: "bob",
+  });
+
+  const m1Entered = createDeferred<void>();
+  const m1Release = createDeferred<MutationReceipt>();
+  const transport = new AuthAwareMockTransport();
+  let mutateCalls = 0;
+  transport.executeMutate = async (env: MutationEnvelope): Promise<MutationReceipt> => {
+    mutateCalls += 1;
+    transport.sentMutations.push({ subject: transport.currentSubject, env });
+    if (mutateCalls === 1) {
+      m1Entered.resolve();
+      return m1Release.promise;
+    }
+    return { revision: 2n, generation: 1n, status: ErrorCode.OK, result: ABSENT };
+  };
+
+  const client = new OfflineZdbClient({
+    url: "ws://127.0.0.1:7654/v1/ws",
+    database: "prod",
+    transport,
+    storage: new MemoryPersistenceAdapter(),
+    online: true,
+  });
+
+  await client.authenticate(tokenAlice);
+  await client.simulateOffline();
+  await client.at("/orgs/acme/posts/alice-m1").set({ title: "M1" });
+  await client.at("/orgs/acme/posts/alice-m2").set({ title: "M2" });
+  assert.equal(client.getOutbox().pendingCount(), 2);
+
+  // Start Alice's reconnect/drain; wait until M1 is in flight
+  const reconnectPromise = client.reconnect();
+  await m1Entered.promise;
+
+  // Switch identity to Bob while M1 is suspended!
+  await client.authenticate(tokenBob);
+  assert.equal(client.getBoundIdentity()?.subject, "bob");
+  assert.equal(client.getOutbox().pendingCount(), 0);
+
+  // Reject M1 with a transient error (also tests that M1 is NOT resurrected into Bob's outbox!)
+  m1Release.reject(new Error("transient network error after switch"));
+
+  await assert.rejects(
+    () => reconnectPromise,
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.PERMISSION_DENIED,
+  );
+
+  // M2 must NEVER have been sent (especially never under Bob's subject), and Bob's outbox stays empty!
+  assert.equal(mutateCalls, 1, "Second Alice mutation must never be sent after identity switch");
+  assert.equal(
+    transport.sentMutations.filter((m) => m.subject === "bob").length,
+    0,
+    "No Alice mutation may ever be sent under Bob's session",
+  );
+  assert.equal(client.getOutbox().pendingCount(), 0, "Stale transient failure must not re-persist Alice outbox entry");
+  assert.equal(client.getCache().getRecord("/orgs/acme/posts/alice-m1"), undefined);
+
+  await client.close();
 });

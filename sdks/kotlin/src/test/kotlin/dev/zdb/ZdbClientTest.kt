@@ -14,6 +14,10 @@ import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.Base64
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class ZdbClientTest {
     private fun tempDir(prefix: String): File =
@@ -496,5 +500,155 @@ class ZdbClientTest {
         ByteBuffer.wrap(dense, 1, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(overNodes)
         for (i in 5 until dense.size) dense[i] = ZdbValueTag.NULL.code.toByte()
         assertThrows(ZdbException::class.java) { WireCodec.decodeValue(dense) }
+    }
+
+    @Test
+    fun pass2Finding5StaleGenerationCacheAndOutboxFlush() {
+        val tokenAlice = makeFakeJwt("""{"iss":"https://auth.example.com","aud":"zdb-api","tenant_id":"tenant-1","sub":"alice"}""")
+        val tokenBob = makeFakeJwt("""{"iss":"https://auth.example.com","aud":"zdb-api","tenant_id":"tenant-1","sub":"bob"}""")
+
+        val aliceSecret = RecordEnvelope(
+            partitionId = "acme",
+            path = "/orgs/acme/posts/alice-secret",
+            revision = 10L,
+            generation = 1L,
+            deleted = false,
+            payload = ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Alice Top Secret")))
+        )
+
+        val queryEntered = CountDownLatch(1)
+        val queryRelease = CountDownLatch(1)
+        val mutateEntered = CountDownLatch(1)
+        val mutateRelease = CountDownLatch(1)
+        val holdQuery = AtomicBoolean(false)
+        val holdMutate = AtomicBoolean(false)
+
+        val transport = object : ZdbTransport {
+            override val defaultClientId: String = "kt-gated"
+            private val lock = Any()
+            private var seq = 1L
+            private var currentSubject = ""
+            val sentMutations = ArrayList<Pair<String, MutationEnvelope>>()
+
+            override fun close() {}
+            override fun nextMutationId(): String = synchronized(lock) { "gated-${seq++}" }
+
+            override fun authenticate(token: String): AuthResp {
+                val claims = OfflineIdentityBinding.decodeJwtClaims(token)
+                val sub = claims.subject.ifEmpty { token }
+                synchronized(lock) { currentSubject = sub }
+                return AuthResp(authenticated = true, subject = sub, securityVersion = 1L)
+            }
+
+            override fun executeQuery(req: QueryRequest): QueryResponse {
+                if (holdQuery.compareAndSet(true, false)) {
+                    queryEntered.countDown()
+                    assertTrue(queryRelease.await(5, TimeUnit.SECONDS))
+                    return QueryResponse(10L, 1L, 1L, listOf(aliceSecret), null, emptyList())
+                }
+                return QueryResponse(1L, 1L, 0L, emptyList(), null, emptyList())
+            }
+
+            override fun executeExplain(req: QueryRequest): ExplainReport =
+                ExplainReport(0, null, "", 0L, 0L, 0L, 0L, 0L)
+
+            override fun executeMutate(env: MutationEnvelope): MutationReceipt {
+                synchronized(lock) {
+                    sentMutations.add(currentSubject to env)
+                }
+                if (holdMutate.compareAndSet(true, false)) {
+                    mutateEntered.countDown()
+                    assertTrue(mutateRelease.await(5, TimeUnit.SECONDS))
+                }
+                return MutationReceipt(20L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+            }
+
+            override fun executeTx(tx: TxRequest): MutationReceipt =
+                MutationReceipt(2L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+
+            override fun pullChanges(partitionId: String, afterRevision: Long): SyncPullResp =
+                SyncPullResp(1L, 1L, 0L, 1L, emptyList())
+        }
+
+        val store = OfflineStore()
+        val client = ZdbClient(
+            transport = transport,
+            store = store,
+            online = true,
+            endpoint = "ws://127.0.0.1:7654/v1/ws",
+            database = "prod"
+        )
+
+        // 1. Alice authenticates and starts a blocked query on a worker thread
+        client.authenticate(tokenAlice)
+        val aliceGen = store.authGeneration
+        holdQuery.set(true)
+        val queryErr = AtomicReference<Throwable?>(null)
+        val queryThread = Thread {
+            try {
+                client.at("/orgs/acme/posts/alice-secret").get()
+            } catch (t: Throwable) {
+                queryErr.set(t)
+            }
+        }
+        queryThread.start()
+        assertTrue(queryEntered.await(5, TimeUnit.SECONDS))
+
+        // 2. While Alice's query is in flight, Bob authenticates on the same client/store
+        client.authenticate(tokenBob)
+        assertEquals("bob", store.boundIdentity()?.subject)
+        assertTrue(store.authGeneration > aliceGen)
+
+        // 3. Release Alice's delayed query response -> must fail & NEVER populate Bob's cache!
+        queryRelease.countDown()
+        queryThread.join(5000)
+        val qEx = queryErr.get() as? ZdbException
+        assertNotNull(qEx)
+        assertEquals(ZdbStatus.PERMISSION_DENIED, qEx!!.status)
+        assertNull(store.cachedRecord("/orgs/acme/posts/alice-secret"))
+
+        // Direct store-boundary stale generation write must also fail
+        val directEx = assertThrows(ZdbException::class.java) {
+            store.putRecord(aliceSecret, databaseEpoch = 1L, expectedGeneration = aliceGen)
+        }
+        assertEquals(ZdbStatus.PERMISSION_DENIED, directEx.status)
+
+        client.isOnline = false
+        assertTrue(client.at("/orgs/acme/posts/alice-secret").get().data is ZdbValue.Absent)
+
+        // 4. In-flight outbox flush stops immediately when identity switches mid-drain
+        client.isOnline = true
+        client.authenticate(tokenAlice)
+        client.isOnline = false
+        client.at("/orgs/acme/posts/alice-m1").set(ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("M1"))))
+        client.at("/orgs/acme/posts/alice-m2").set(ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("M2"))))
+        assertEquals(2, store.pendingCount())
+
+        holdMutate.set(true)
+        val flushErr = AtomicReference<Throwable?>(null)
+        val flushThread = Thread {
+            try {
+                client.reconnect()
+            } catch (t: Throwable) {
+                flushErr.set(t)
+            }
+        }
+        flushThread.start()
+        assertTrue(mutateEntered.await(5, TimeUnit.SECONDS))
+
+        // Switch to Bob while M1 is suspended in transport.executeMutate
+        client.authenticate(tokenBob)
+        assertEquals("bob", store.boundIdentity()?.subject)
+        assertEquals(0, store.pendingCount())
+
+        mutateRelease.countDown()
+        flushThread.join(5000)
+        val fEx = flushErr.get() as? ZdbException
+        assertNotNull(fEx)
+        assertEquals(ZdbStatus.PERMISSION_DENIED, fEx!!.status)
+        assertEquals(1, transport.sentMutations.size, "Second Alice mutation must never be sent after account switch")
+        assertTrue(transport.sentMutations.none { it.first == "bob" }, "No Alice mutation may be sent under Bob")
+        assertEquals(0, store.pendingCount())
+        assertNull(store.cachedRecord("/orgs/acme/posts/alice-m1"))
     }
 }

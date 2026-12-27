@@ -23,7 +23,9 @@ const CoreRpcClient = core_rpc.CoreRpcClient;
 const max_http_header_bytes: usize = 32 * 1024;
 const max_http_body_bytes: usize = 4 * 1024 * 1024;
 const max_ws_frame_bytes: usize = 8 * 1024 * 1024;
+const max_pre_auth_ws_frame_bytes: usize = 64 * 1024;
 const http_read_timeout_ms: u32 = 15_000;
+const ws_write_timeout_ms: i64 = 5_000;
 
 pub const GatewayQuotaConfig = struct {
     max_ws_connections: usize = 10_000,
@@ -160,12 +162,26 @@ pub const GwWsConn = struct {
         try http_ws.writeWsFrame(self.stream, self.io, 0x2, payload);
     }
 
-    fn sendWsPong(self: *GwWsConn, payload: []const u8) !void {
+    fn sendWsBinaryBounded(self: *GwWsConn, payload: []const u8, clock: io_mod.Clock, deadline_ns: i64) !void {
         if (self.closed.load(.acquire)) return error.ConnectionClosed;
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
         if (self.closed.load(.acquire)) return error.ConnectionClosed;
-        try http_ws.writeWsFrame(self.stream, self.io, 0xA, payload);
+        try http_ws.writeWsFrameBounded(self.stream, 0x2, payload, clock, deadline_ns);
+    }
+
+    fn sendWsPongBounded(self: *GwWsConn, payload: []const u8, clock: io_mod.Clock, deadline_ns: i64) !void {
+        if (self.closed.load(.acquire)) return error.ConnectionClosed;
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        if (self.closed.load(.acquire)) return error.ConnectionClosed;
+        try http_ws.writeWsFrameBounded(self.stream, 0xA, payload, clock, deadline_ns);
+    }
+
+    fn sendWsCloseBounded(self: *GwWsConn, clock: io_mod.Clock, deadline_ns: i64) void {
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        http_ws.writeWsFrameBounded(self.stream, 0x8, &.{}, clock, deadline_ns) catch {};
     }
 
     fn sendWsClose(self: *GwWsConn) void {
@@ -820,9 +836,10 @@ pub const GatewayServer = struct {
             conn.outbound_mutex.unlock(self.io);
 
             // Re-check JWT expiry immediately before writing outbound WebSocket delta
-            const now_sec: i64 = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
+            const now_ns = self.clock.clock().nowNs();
+            const now_sec: i64 = @divFloor(now_ns, std.time.ns_per_s);
             const expired = conn.isAuthExpired(now_sec);
-            const send_ok = if (expired) false else (if (conn.sendWsBinary(msg)) true else |_| false);
+            const send_ok = if (expired) false else (if (conn.sendWsBinaryBounded(msg, self.clock.clock(), now_ns + ws_write_timeout_ms * std.time.ns_per_ms)) true else |_| false);
 
             conn.outbound_mutex.lockUncancelable(self.io);
             conn.inflight_bytes -= msg.len;
@@ -833,6 +850,7 @@ pub const GatewayServer = struct {
 
             if (!send_ok) {
                 conn.closed.store(true, .release);
+                conn.stream.shutdown(self.io, .both) catch {};
                 return;
             }
             self.metrics.recordSubscriptionDispatch(self.io, 1, 1);
@@ -1238,8 +1256,7 @@ pub const GatewayServer = struct {
             .raw_jwt = pre_raw_jwt,
         };
         if (pre_auth) |a| {
-            const exp_val = if (a.claims == .object) a.claims.getField("exp") else model.Value.absent;
-            conn.setAuthExp(if (exp_val == .int64) exp_val.int64 else null);
+            conn.setAuthExp(a.effectiveExpSec());
         }
 
         var registered_in_pool = false;
@@ -1318,8 +1335,9 @@ pub const GatewayServer = struct {
         while (!self.stop_requested.load(.acquire)) {
             const loop_now_ns = self.clock.clock().nowNs();
             const loop_now_sec = @divFloor(loop_now_ns, std.time.ns_per_s);
-            if (!self.config.allow_anonymous_dev and conn.auth == null and loop_now_ns >= auth_deadline_ns) {
-                conn.sendWsClose();
+            const is_pre_auth = !self.config.allow_anonymous_dev and conn.auth == null;
+            if (is_pre_auth and loop_now_ns >= auth_deadline_ns) {
+                conn.sendWsCloseBounded(self.clock.clock(), loop_now_ns + 250 * std.time.ns_per_ms);
                 return;
             }
             if (conn.auth != null and conn.isAuthExpired(loop_now_sec)) {
@@ -1330,7 +1348,7 @@ pub const GatewayServer = struct {
                 conn.auth = null;
                 conn.raw_jwt = null;
                 conn.setAuthExp(null);
-                conn.sendWsClose();
+                conn.sendWsCloseBounded(self.clock.clock(), loop_now_ns + 250 * std.time.ns_per_ms);
                 return;
             }
 
@@ -1338,10 +1356,16 @@ pub const GatewayServer = struct {
                 const parsed = http_ws.parseWsFrame(rx_buf.items) catch |err| switch (err) {
                     error.NeedMoreData => break,
                     error.FrameTooLarge, error.InvalidFrame => {
-                        conn.sendWsClose();
+                        conn.sendWsCloseBounded(self.clock.clock(), self.clock.clock().nowNs() + 250 * std.time.ns_per_ms);
                         return;
                     },
                 };
+
+                const cur_pre_auth = !self.config.allow_anonymous_dev and conn.auth == null;
+                if (cur_pre_auth and parsed.payload.len > max_pre_auth_ws_frame_bytes) {
+                    conn.sendWsCloseBounded(self.clock.clock(), @min(auth_deadline_ns, self.clock.clock().nowNs() + 250 * std.time.ns_per_ms));
+                    return;
+                }
 
                 var unmasked_owned: ?[]u8 = null;
                 defer if (unmasked_owned) |u| allocator.free(u);
@@ -1354,16 +1378,17 @@ pub const GatewayServer = struct {
 
                 switch (parsed.opcode) {
                     0x8 => {
-                        conn.sendWsClose();
+                        conn.sendWsCloseBounded(self.clock.clock(), self.clock.clock().nowNs() + 250 * std.time.ns_per_ms);
                         consumePrefix(&rx_buf, parsed.total_len);
                         return;
                     },
                     0x9 => {
-                        // Ping frames NEVER extend pre-auth deadline or expired JWT lifetime
+                        // Ping frames NEVER extend pre-auth deadline or expired JWT lifetime,
+                        // and pre-auth pongs are strictly bounded by `auth_deadline_ns`.
                         const p_now_ns = self.clock.clock().nowNs();
                         const p_now_sec = @divFloor(p_now_ns, std.time.ns_per_s);
-                        if (!self.config.allow_anonymous_dev and conn.auth == null and p_now_ns >= auth_deadline_ns) {
-                            conn.sendWsClose();
+                        if (cur_pre_auth and p_now_ns >= auth_deadline_ns) {
+                            conn.sendWsCloseBounded(self.clock.clock(), p_now_ns + 250 * std.time.ns_per_ms);
                             return;
                         }
                         if (conn.auth != null and conn.isAuthExpired(p_now_sec)) {
@@ -1374,10 +1399,11 @@ pub const GatewayServer = struct {
                             conn.auth = null;
                             conn.raw_jwt = null;
                             conn.setAuthExp(null);
-                            conn.sendWsClose();
+                            conn.sendWsCloseBounded(self.clock.clock(), p_now_ns + 250 * std.time.ns_per_ms);
                             return;
                         }
-                        conn.sendWsPong(msg_payload) catch return;
+                        const write_deadline = if (cur_pre_auth) auth_deadline_ns else p_now_ns + ws_write_timeout_ms * std.time.ns_per_ms;
+                        conn.sendWsPongBounded(msg_payload, self.clock.clock(), write_deadline) catch return;
                     },
                     0xA => {},
                     0x1, 0x2, 0x0 => {
@@ -1396,7 +1422,9 @@ pub const GatewayServer = struct {
                             }
                             const resp = self.handleGatewayWireFrame(allocator, msg_payload, conn, null, null) catch return;
                             defer allocator.free(resp);
-                            conn.sendWsBinary(resp) catch return;
+                            const post_pre_auth = !self.config.allow_anonymous_dev and conn.auth == null;
+                            const write_deadline = if (post_pre_auth) auth_deadline_ns else self.clock.clock().nowNs() + ws_write_timeout_ms * std.time.ns_per_ms;
+                            conn.sendWsBinaryBounded(resp, self.clock.clock(), write_deadline) catch return;
 
                             // Promote connection to full pool & spawn writer thread once authenticated
                             if (!registered_in_pool and (conn.auth != null or self.config.allow_anonymous_dev)) {
@@ -1423,8 +1451,9 @@ pub const GatewayServer = struct {
                             }
                         } else {
                             frag_buf.appendSlice(allocator, msg_payload) catch return;
-                            if (frag_buf.items.len > max_ws_frame_bytes) {
-                                conn.sendWsClose();
+                            const frag_limit = if (cur_pre_auth) max_pre_auth_ws_frame_bytes else max_ws_frame_bytes;
+                            if (frag_buf.items.len > frag_limit) {
+                                conn.sendWsCloseBounded(self.clock.clock(), self.clock.clock().nowNs() + 250 * std.time.ns_per_ms);
                                 return;
                             }
                             if (parsed.fin) {
@@ -1443,7 +1472,9 @@ pub const GatewayServer = struct {
                                 const resp = self.handleGatewayWireFrame(allocator, frag_buf.items, conn, null, null) catch return;
                                 defer allocator.free(resp);
                                 frag_buf.clearRetainingCapacity();
-                                conn.sendWsBinary(resp) catch return;
+                                const post_pre_auth = !self.config.allow_anonymous_dev and conn.auth == null;
+                                const write_deadline = if (post_pre_auth) auth_deadline_ns else self.clock.clock().nowNs() + ws_write_timeout_ms * std.time.ns_per_ms;
+                                conn.sendWsBinaryBounded(resp, self.clock.clock(), write_deadline) catch return;
 
                                 if (!registered_in_pool and (conn.auth != null or self.config.allow_anonymous_dev)) {
                                     if (unauth_slot_held) {
@@ -1471,7 +1502,7 @@ pub const GatewayServer = struct {
                         }
                     },
                     else => {
-                        conn.sendWsClose();
+                        conn.sendWsCloseBounded(self.clock.clock(), self.clock.clock().nowNs() + 250 * std.time.ns_per_ms);
                         return;
                     },
                 }
@@ -1489,7 +1520,7 @@ pub const GatewayServer = struct {
                 const now_ns = self.clock.clock().nowNs();
                 const now_sec = @divFloor(now_ns, std.time.ns_per_s);
                 if (!self.config.allow_anonymous_dev and conn.auth == null and now_ns >= auth_deadline_ns) {
-                    conn.sendWsClose();
+                    conn.sendWsCloseBounded(self.clock.clock(), now_ns + 250 * std.time.ns_per_ms);
                     return;
                 }
                 if (conn.auth != null and conn.isAuthExpired(now_sec)) {
@@ -1500,13 +1531,13 @@ pub const GatewayServer = struct {
                     conn.auth = null;
                     conn.raw_jwt = null;
                     conn.setAuthExp(null);
-                    conn.sendWsClose();
+                    conn.sendWsCloseBounded(self.clock.clock(), now_ns + 250 * std.time.ns_per_ms);
                     return;
                 }
                 if (self.config.ws_idle_timeout_sec > 0) {
                     const idle_limit_ns: i64 = @intCast(self.config.ws_idle_timeout_sec * std.time.ns_per_s);
                     if (now_ns - last_activity_ns >= idle_limit_ns) {
-                        conn.sendWsClose();
+                        conn.sendWsCloseBounded(self.clock.clock(), now_ns + 250 * std.time.ns_per_ms);
                         return;
                     }
                 }
@@ -1517,6 +1548,10 @@ pub const GatewayServer = struct {
             const n = stream.read(self.io, &iov) catch return;
             if (n == 0) return;
             last_activity_ns = self.clock.clock().nowNs();
+            if (!self.config.allow_anonymous_dev and conn.auth == null and rx_buf.items.len + n > max_pre_auth_ws_frame_bytes + 16) {
+                conn.sendWsCloseBounded(self.clock.clock(), last_activity_ns + 250 * std.time.ns_per_ms);
+                return;
+            }
             rx_buf.appendSlice(allocator, tmp[0..n]) catch return;
         }
     }
@@ -1537,8 +1572,11 @@ pub const GatewayServer = struct {
         }
         const payload = frame_bytes[wire.header_size .. wire.header_size + hdr.payload_len];
 
-        // 1. Handle Ping locally
+        // 1. Handle Ping locally (unauthenticated WS clients cannot use wire Ping as a pre-auth echo)
         if (hdr.msg_type == .ping) {
+            if (ws_conn != null and ws_conn.?.auth == null and !self.config.allow_anonymous_dev) {
+                return http_ws.encodeErrorFrame(allocator, hdr.request_id, .permission_denied, "authentication required", "");
+            }
             return wire.encodeFrame(allocator, .pong, 0, hdr.request_id, payload);
         }
 
@@ -1576,9 +1614,14 @@ pub const GatewayServer = struct {
             }
         }
 
-        if (hdr.msg_type == .unsubscribe_req and ws_conn != null and payload.len >= 8) {
+        if (hdr.msg_type == .unsubscribe_req) {
+            const conn = ws_conn orelse {
+                return http_ws.encodeErrorFrame(allocator, hdr.request_id, .permission_denied, "unsubscribe requires owning WebSocket connection", "");
+            };
+            if (payload.len < 8) {
+                return http_ws.encodeErrorFrame(allocator, hdr.request_id, .invalid_argument, "malformed UnsubscribeReq", "");
+            }
             const unsub_gw_id = std.mem.readInt(u64, payload[0..8], .little);
-            const conn = ws_conn.?;
             if (conn.popSubByGwId(unsub_gw_id)) |se| {
                 defer allocator.free(se.endpoint);
                 self.conns_mutex.lockUncancelable(self.io);
@@ -1621,7 +1664,7 @@ pub const GatewayServer = struct {
             .mutate_req, .tx_req, .admin_index_req, .admin_backup_req => true,
             else => false,
         };
-        const prefer_leader = is_leader_op or hdr.msg_type == .query_req or hdr.msg_type == .sync_pull_req;
+        const prefer_leader = is_leader_op or hdr.msg_type == .query_req or hdr.msg_type == .sync_pull_req or hdr.msg_type == .subscribe_req;
         const route_hash = extractWireRouteHash(hdr.msg_type, payload);
         const ep_count = @max(self.configuredEndpoints().len, 1);
         const max_rounds: usize = if (ep_count > 1) 40 else 2;
@@ -1662,7 +1705,7 @@ pub const GatewayServer = struct {
                         saw_not_leader_this_round = true;
                         continue;
                     }
-                    if (is_leader_op) {
+                    if (is_leader_op or hdr.msg_type == .subscribe_req) {
                         self.setRouteLeader(route_hash, client.endpoint);
                     }
                     resp_endpoint = allocator.dupe(u8, client.endpoint) catch null;
@@ -1834,8 +1877,7 @@ pub const GatewayServer = struct {
         defer allocator.free(subject_dup);
 
         if (ws_conn) |conn| {
-            const exp_val = auth_ctx.claims.getField("exp");
-            const exp_sec: ?i64 = if (exp_val == .int64) exp_val.int64 else null;
+            const exp_sec: ?i64 = auth_ctx.effectiveExpSec();
             const cloned = try auth_ctx.clone(allocator);
             auth_ctx.deinit(allocator);
             const jwt_dup = try allocator.dupe(u8, token);
@@ -1949,7 +1991,7 @@ fn extractWireRouteHash(msg_type: wire.MsgType, payload: []const u8) ?u64 {
             const pid = wire.readBytesSlice(payload, &pos) catch return null;
             return model.fnv1a64(pid);
         },
-        .query_req => wire.readBytesSlice(payload, &pos) catch return null,
+        .query_req, .subscribe_req => wire.readBytesSlice(payload, &pos) catch return null,
         .sync_pull_req => {
             const pid = wire.readBytesSlice(payload, &pos) catch return null;
             return model.fnv1a64(pid);

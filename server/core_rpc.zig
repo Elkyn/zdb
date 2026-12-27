@@ -336,13 +336,18 @@ const WorkerSlot = struct {
     done: std.atomic.Value(bool) = .init(false),
 };
 
+const OwnedPeerSub = struct {
+    sub_id: u64,
+    owner_uid: []u8,
+};
+
 const CorePeerConn = struct {
     stream: std.Io.net.Stream,
     io: std.Io,
     channel: SecureChannel = SecureChannel.plaintext(),
     write_mutex: std.Io.Mutex = .init,
     sub_mutex: std.Io.Mutex = .init,
-    sub_ids: std.ArrayList(u64) = .empty,
+    sub_ids: std.ArrayList(OwnedPeerSub) = .empty,
     ref_count: std.atomic.Value(usize) = .init(1),
     closed: std.atomic.Value(bool) = .init(false),
 
@@ -367,35 +372,49 @@ const CorePeerConn = struct {
         }
     }
 
-    fn addSubId(self: *CorePeerConn, allocator: Allocator, sub_id: u64) Allocator.Error!void {
+    fn addSubIdWithOwner(self: *CorePeerConn, allocator: Allocator, sub_id: u64, owner_uid: []const u8) Allocator.Error!void {
+        const uid_dup = try allocator.dupe(u8, owner_uid);
+        errdefer allocator.free(uid_dup);
         self.sub_mutex.lockUncancelable(self.io);
         defer self.sub_mutex.unlock(self.io);
-        try self.sub_ids.append(allocator, sub_id);
+        try self.sub_ids.append(allocator, .{ .sub_id = sub_id, .owner_uid = uid_dup });
     }
 
-    fn removeSubId(self: *CorePeerConn, sub_id: u64) bool {
+    fn removeSubIdForOwner(self: *CorePeerConn, allocator: Allocator, sub_id: u64, caller_uid: ?[]const u8) enum { removed, forbidden, not_found } {
         self.sub_mutex.lockUncancelable(self.io);
         defer self.sub_mutex.unlock(self.io);
-        for (self.sub_ids.items, 0..) |sid, i| {
-            if (sid == sub_id) {
-                _ = self.sub_ids.swapRemove(i);
-                return true;
+        for (self.sub_ids.items, 0..) |entry, i| {
+            if (entry.sub_id == sub_id) {
+                const allowed = if (caller_uid) |cuid|
+                    std.mem.eql(u8, entry.owner_uid, cuid)
+                else
+                    entry.owner_uid.len == 0;
+                if (!allowed) return .forbidden;
+                const rem = self.sub_ids.swapRemove(i);
+                allocator.free(rem.owner_uid);
+                return .removed;
             }
         }
-        return false;
+        return .not_found;
     }
 
-    fn ownsSubId(self: *CorePeerConn, sub_id: u64) bool {
+    fn ownsSubIdForOwner(self: *CorePeerConn, sub_id: u64, caller_uid: ?[]const u8) bool {
         self.sub_mutex.lockUncancelable(self.io);
         defer self.sub_mutex.unlock(self.io);
-        for (self.sub_ids.items) |sid| {
-            if (sid == sub_id) return true;
+        for (self.sub_ids.items) |entry| {
+            if (entry.sub_id == sub_id) {
+                return if (caller_uid) |cuid|
+                    std.mem.eql(u8, entry.owner_uid, cuid)
+                else
+                    entry.owner_uid.len == 0;
+            }
         }
         return false;
     }
 
     fn deinit(self: *CorePeerConn, allocator: Allocator) void {
         self.channel.deinit();
+        for (self.sub_ids.items) |entry| allocator.free(entry.owner_uid);
         self.sub_ids.deinit(allocator);
     }
 };
@@ -549,8 +568,8 @@ pub const CoreRpcServer = struct {
             // Unsubscribe any subscriptions owned by this Gateway peer
             self.runtime.engine_mutex.lockUncancelable(self.io);
             peer.sub_mutex.lockUncancelable(self.io);
-            for (peer.sub_ids.items) |sid| {
-                _ = self.runtime.class_a.unsubscribe(sid);
+            for (peer.sub_ids.items) |entry| {
+                _ = self.runtime.class_a.unsubscribe(entry.sub_id);
             }
             peer.sub_mutex.unlock(self.io);
             self.runtime.engine_mutex.unlock(self.io);
@@ -636,7 +655,7 @@ pub const CoreRpcServer = struct {
                     if (auth) |a| {
                         var pos: usize = 0;
                         if (wire.readU64Le(pkt.payload, &pos)) |sub_id| {
-                            if (peer.ownsSubId(sub_id)) {
+                            if (peer.ownsSubIdForOwner(sub_id, a.uid)) {
                                 self.runtime.engine_mutex.lockUncancelable(self.io);
                                 const rebound = self.runtime.class_a.rebindSubscriptionAuth(sub_id, a) catch false;
                                 self.runtime.engine_mutex.unlock(self.io);
@@ -695,7 +714,7 @@ pub const CoreRpcServer = struct {
 
         return switch (hdr.msg_type) {
             .subscribe_req => self.handleCoreSubscribe(allocator, peer, hdr.request_id, payload, auth),
-            .unsubscribe_req => self.handleCoreUnsubscribe(allocator, peer, hdr.request_id, payload),
+            .unsubscribe_req => self.handleCoreUnsubscribe(allocator, peer, hdr.request_id, payload, auth),
             .admin_index_req => {
                 if (!isAdminAuth(auth, self.runtime.config.allow_anonymous_dev)) {
                     return http_ws.encodeErrorFrame(allocator, hdr.request_id, .permission_denied, "admin privileges required", "");
@@ -757,6 +776,16 @@ pub const CoreRpcServer = struct {
             };
         }
 
+        // Fail closed on Raft followers / partitioned nodes so stale ACL/membership state
+        // cannot serve protected snapshots or journal deltas after revocation.
+        if (self.runtime.raft_engine != null) {
+            const part_opt = self.runtime.resolvePartitionForPathAlloc(allocator, path, kind == .exact_path);
+            defer if (part_opt) |p| allocator.free(p);
+            if (try self.runtime.ensureLinearizableReadForPartition(allocator, request_id, part_opt)) |err_frame| {
+                return err_frame;
+            }
+        }
+
         self.runtime.engine_mutex.lockUncancelable(self.io);
         const outcome = self.runtime.class_a.subscribe(path, kind, auth, resume_cursor) catch |err| {
             self.runtime.engine_mutex.unlock(self.io);
@@ -776,7 +805,8 @@ pub const CoreRpcServer = struct {
                 return wire.encodeFrame(allocator, .subscribe_resync, 0, request_id, out.items);
             },
             .ok => |ack| {
-                try peer.addSubId(self.runtime.allocator, ack.subscription_id);
+                const owner_uid: []const u8 = if (auth) |a| a.uid else "";
+                try peer.addSubIdWithOwner(self.runtime.allocator, ack.subscription_id, owner_uid);
                 self.runtime.refreshEngineMetrics();
 
                 var out: std.ArrayList(u8) = .empty;
@@ -802,16 +832,27 @@ pub const CoreRpcServer = struct {
         peer: *CorePeerConn,
         request_id: u32,
         payload: []const u8,
+        auth: ?AuthContext,
     ) ![]u8 {
+        if (auth == null and !self.runtime.config.allow_anonymous_dev) {
+            return http_ws.encodeErrorFrame(allocator, request_id, .permission_denied, "authentication required", "");
+        }
         var pos: usize = 0;
         const sub_id = wire.readU64Le(payload, &pos) catch {
             return http_ws.encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed UnsubscribeReq", "");
         };
-        if (peer.removeSubId(sub_id)) {
-            self.runtime.engine_mutex.lockUncancelable(self.io);
-            _ = self.runtime.class_a.unsubscribe(sub_id);
-            self.runtime.engine_mutex.unlock(self.io);
-            self.runtime.refreshEngineMetrics();
+        const caller_uid: ?[]const u8 = if (auth) |a| a.uid else null;
+        switch (peer.removeSubIdForOwner(self.runtime.allocator, sub_id, caller_uid)) {
+            .removed => {
+                self.runtime.engine_mutex.lockUncancelable(self.io);
+                _ = self.runtime.class_a.unsubscribe(sub_id);
+                self.runtime.engine_mutex.unlock(self.io);
+                self.runtime.refreshEngineMetrics();
+            },
+            .forbidden => {
+                return http_ws.encodeErrorFrame(allocator, request_id, .permission_denied, "cannot unsubscribe another user's subscription", "");
+            },
+            .not_found => {},
         }
 
         var out: [8]u8 = undefined;
@@ -880,7 +921,8 @@ pub const CoreRpcServer = struct {
         for (self.peers.items) |peer| {
             if (peer.closed.load(.acquire)) continue;
             peer.sub_mutex.lockUncancelable(self.io);
-            for (peer.sub_ids.items) |sid| {
+            for (peer.sub_ids.items) |entry| {
+                const sid = entry.sub_id;
                 const deltas = self.runtime.class_a.drainPendingDeltas(allocator, sid) catch continue;
                 defer {
                     for (deltas) |ev| ev.deinit(allocator);

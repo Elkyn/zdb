@@ -561,12 +561,38 @@ pub const PartitionEngine = struct {
         return count;
     }
 
+    pub const max_tx_ops: usize = 512;
+    pub const max_tx_read_set: usize = 512;
+    pub const max_tx_range_reads: usize = 64;
+    pub const max_tx_staged_bytes: usize = 8 * 1024 * 1024;
+
+    /// Returns true iff `ctx` has read or write visibility into the existing/absent record so
+    /// semantic write errors (numeric_overflow, type_mismatch, cas_conflict, not_found, generation_mismatch)
+    /// are safe to return; otherwise callers receive uniform `.permission_denied` (prevents field/existence oracles).
+    fn canInspectRecordForWriteError(
+        self: *const PartitionEngine,
+        boundary_path: Path,
+        ctx: AuthContext,
+        prev_live: bool,
+        prev_payload: Value,
+    ) bool {
+        if (prev_live) {
+            return self.rls.canGet(boundary_path, ctx, prev_payload, self.membership) or
+                self.rls.canUpdate(boundary_path, ctx, prev_payload, prev_payload, self.membership);
+        }
+        return self.rls.canGet(boundary_path, ctx, null, self.membership) or
+            self.rls.canCreate(boundary_path, ctx, Value{ .object = &.{} }, self.membership);
+    }
+
     /// Evaluates RLS write authorization for a mutation or transaction without mutating storage.
     /// For `.tx`, sequentially stages every sub-operation in memory and authorizes each transition
     /// against the live staged state (matching `executeTx`), plus authorizes `read_set`/`range_reads`.
     pub fn checkMutationRls(self: *PartitionEngine, env: MutationEnvelope, auth: AuthContext) anyerror!bool {
         if (env.op == .tx) {
             const tx = env.tx orelse return false;
+            if (tx.ops.len > max_tx_ops or tx.read_set.len > max_tx_read_set or tx.range_reads.len > max_tx_range_reads) {
+                return error.BatchLimitExceeded;
+            }
             const part_id = tx.partition_id;
             const new_rev = try self.nextRevision(part_id, null);
             const cur_rev = if (new_rev > 0) new_rev - 1 else 0;
@@ -596,6 +622,7 @@ pub const PartitionEngine = struct {
                 for (staged_events.items) |ev| ev.deinit(self.allocator);
                 staged_events.deinit(self.allocator);
             }
+            var staged_bytes: usize = 0;
 
             for (tx.ops, 0..) |sub, idx| {
                 const step = try self.applySingleOp(
@@ -603,6 +630,7 @@ pub const PartitionEngine = struct {
                     &pre_records,
                     &staged_records,
                     &staged_events,
+                    &staged_bytes,
                     sub,
                     new_rev,
                     0,
@@ -614,6 +642,7 @@ pub const PartitionEngine = struct {
                     .err => |code| switch (code) {
                         .permission_denied => return false,
                         .record_too_large => return error.RecordTooLarge,
+                        .batch_limit_exceeded => return error.BatchLimitExceeded,
                         else => return true, // Let apply return exact semantic status (e.g. not_found/cas_mismatch)
                     },
                     .ok => {},
@@ -657,7 +686,12 @@ pub const PartitionEngine = struct {
             defer candidate.deinit(self.allocator);
             return self.rls.canUpdate(resolved.boundary_path, auth, prev_payload, candidate, self.membership);
         } else {
-            if (env.op == .patch or env.op == .delete) return error.NotFound;
+            if (env.op == .patch or env.op == .delete) {
+                if (!self.canInspectRecordForWriteError(resolved.boundary_path, auth, false, prev_payload)) {
+                    return false;
+                }
+                return error.NotFound;
+            }
             const candidate = switch (env.op) {
                 .set, .compare_and_set => if (is_boundary)
                     (if (env.payload == .object) try env.payload.clone(self.allocator) else return false)
@@ -725,11 +759,13 @@ pub const PartitionEngine = struct {
             .cas_expected_generation = env.cas_expected_generation,
         };
 
+        var staged_bytes: usize = 0;
         const step = try self.applySingleOp(
             part_id,
             &pre_records,
             &staged_records,
             &staged_events,
+            &staged_bytes,
             sub,
             new_rev,
             tx_id,
@@ -767,6 +803,9 @@ pub const PartitionEngine = struct {
 
     fn executeTx(self: *PartitionEngine, env: MutationEnvelope, auth: ?AuthContext) anyerror!MutateOutcome {
         const tx = env.tx.?;
+        if (tx.ops.len > max_tx_ops or tx.read_set.len > max_tx_read_set or tx.range_reads.len > max_tx_range_reads) {
+            return .{ .err = .batch_limit_exceeded };
+        }
         const part_id = tx.partition_id;
 
         // 1. Idempotency & GC floor
@@ -822,6 +861,7 @@ pub const PartitionEngine = struct {
             staged_events.deinit(self.allocator);
         }
 
+        var staged_bytes: usize = 0;
         var last_gen: u64 = 0;
         for (tx.ops, 0..) |sub, idx| {
             const step = try self.applySingleOp(
@@ -829,6 +869,7 @@ pub const PartitionEngine = struct {
                 &pre_records,
                 &staged_records,
                 &staged_events,
+                &staged_bytes,
                 sub,
                 new_rev,
                 tx_id,
@@ -875,6 +916,7 @@ pub const PartitionEngine = struct {
         pre_records: *std.StringHashMapUnmanaged(?RecordEnvelope),
         staged_records: *std.StringHashMapUnmanaged(RecordEnvelope),
         staged_events: *std.ArrayList(ChangeEvent),
+        staged_bytes: *usize,
         sub: TxSubOp,
         new_rev: u64,
         tx_id: u64,
@@ -915,26 +957,37 @@ pub const PartitionEngine = struct {
 
         const is_boundary = resolved.subpath.len == 0;
 
+        const prev_payload: Value = if (effective_existing) |ex| (if (ex.deleted) Value{ .object = &.{} } else ex.payload) else Value{ .object = &.{} };
+        const prev_live = effective_existing != null and !effective_existing.?.deleted;
+
         if (sub.op != .compare_and_set) {
             if (sub.record_generation) |expected_gen| {
+                var gen_err: ?ErrorCode = null;
                 if (expected_gen == 0) {
                     if (effective_existing) |ex| {
-                        if (!ex.deleted) return .{ .err = .generation_mismatch };
+                        if (!ex.deleted) gen_err = .generation_mismatch;
                     }
                 } else {
-                    const ex = effective_existing orelse return .{ .err = .generation_mismatch };
-                    if (ex.deleted) {
-                        return .{ .err = if (ex.generation == expected_gen) .record_deleted else .generation_mismatch };
+                    if (effective_existing) |ex| {
+                        if (ex.deleted) {
+                            gen_err = if (ex.generation == expected_gen) .record_deleted else .generation_mismatch;
+                        } else if (ex.generation != expected_gen) {
+                            gen_err = .generation_mismatch;
+                        }
+                    } else {
+                        gen_err = .generation_mismatch;
                     }
-                    if (ex.generation != expected_gen) {
-                        return .{ .err = .generation_mismatch };
+                }
+                if (gen_err) |code| {
+                    if (auth) |ctx| {
+                        if (!self.canInspectRecordForWriteError(resolved.boundary_path, ctx, prev_live, prev_payload)) {
+                            return .{ .err = .permission_denied };
+                        }
                     }
+                    return .{ .err = code };
                 }
             }
         }
-
-        const prev_payload: Value = if (effective_existing) |ex| (if (ex.deleted) Value{ .object = &.{} } else ex.payload) else Value{ .object = &.{} };
-        const prev_live = effective_existing != null and !effective_existing.?.deleted;
 
         var new_payload: Value = undefined;
         var new_gen: u64 = undefined;
@@ -963,7 +1016,14 @@ pub const PartitionEngine = struct {
                     }
                     new_payload = setSubpath(self.allocator, prev_payload, resolved.subpath, sub.payload) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        error.TypeMismatch => return .{ .err = .type_mismatch },
+                        error.TypeMismatch => {
+                            if (auth) |ctx| {
+                                if (!self.canInspectRecordForWriteError(resolved.boundary_path, ctx, prev_live, prev_payload)) {
+                                    return .{ .err = .permission_denied };
+                                }
+                            }
+                            return .{ .err = .type_mismatch };
+                        },
                     };
                 }
                 new_gen = if (effective_existing) |ex| (if (ex.deleted) ex.generation + 1 else ex.generation) else 1;
@@ -972,6 +1032,11 @@ pub const PartitionEngine = struct {
             .patch => {
                 if (sub.payload != .object) return .{ .err = .type_mismatch };
                 if (!prev_live) {
+                    if (auth) |ctx| {
+                        if (!self.canInspectRecordForWriteError(resolved.boundary_path, ctx, prev_live, prev_payload)) {
+                            return .{ .err = .permission_denied };
+                        }
+                    }
                     if (effective_existing) |ex| {
                         if (ex.deleted) return .{ .err = .record_deleted };
                     }
@@ -984,8 +1049,14 @@ pub const PartitionEngine = struct {
                 }
                 new_payload = patchSubpath(self.allocator, prev_payload, resolved.subpath, sub.payload.object) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.TypeMismatch => return .{ .err = .type_mismatch },
-                    error.NotFound => return .{ .err = .not_found },
+                    error.TypeMismatch, error.NotFound => {
+                        if (auth) |ctx| {
+                            if (!self.canInspectRecordForWriteError(resolved.boundary_path, ctx, prev_live, prev_payload)) {
+                                return .{ .err = .permission_denied };
+                            }
+                        }
+                        return .{ .err = if (err == error.TypeMismatch) .type_mismatch else .not_found };
+                    },
                 };
                 new_gen = effective_existing.?.generation;
                 change_op = .update;
@@ -995,8 +1066,15 @@ pub const PartitionEngine = struct {
                 if (sub.payload != .int64 and sub.payload != .float64) return .{ .err = .type_mismatch };
                 new_payload = incrementSubpath(self.allocator, prev_payload, resolved.subpath, sub.payload) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.TypeMismatch => return .{ .err = .type_mismatch },
-                    error.NumericOverflow => return .{ .err = .numeric_overflow },
+                    error.TypeMismatch, error.NumericOverflow => {
+                        // Never expose overflow or field-type oracle on inaccessible records before RLS
+                        if (auth) |ctx| {
+                            if (!self.canInspectRecordForWriteError(resolved.boundary_path, ctx, prev_live, prev_payload)) {
+                                return .{ .err = .permission_denied };
+                            }
+                        }
+                        return .{ .err = if (err == error.NumericOverflow) .numeric_overflow else .type_mismatch };
+                    },
                 };
                 new_gen = if (effective_existing) |ex| (if (ex.deleted) ex.generation + 1 else ex.generation) else 1;
                 change_op = if (prev_live) .update else .insert;
@@ -1004,11 +1082,15 @@ pub const PartitionEngine = struct {
             .compare_and_set => {
                 const cur_rev: u64 = if (effective_existing) |ex| ex.revision else 0;
                 const cur_gen: u64 = if (effective_existing) |ex| ex.generation else 0;
-                if (cur_rev != sub.cas_expected_revision or cur_gen != sub.cas_expected_generation) {
+                if (cur_rev != sub.cas_expected_revision or cur_gen != sub.cas_expected_generation or
+                    (effective_existing != null and effective_existing.?.deleted))
+                {
+                    if (auth) |ctx| {
+                        if (!self.canInspectRecordForWriteError(resolved.boundary_path, ctx, prev_live, prev_payload)) {
+                            return .{ .err = .permission_denied };
+                        }
+                    }
                     return .{ .err = .cas_conflict };
-                }
-                if (effective_existing) |ex| {
-                    if (ex.deleted) return .{ .err = .cas_conflict };
                 }
                 if (is_boundary) {
                     if (sub.payload != .object) return .{ .err = .type_mismatch };
@@ -1022,7 +1104,14 @@ pub const PartitionEngine = struct {
                     }
                     new_payload = setSubpath(self.allocator, prev_payload, resolved.subpath, sub.payload) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        error.TypeMismatch => return .{ .err = .type_mismatch },
+                        error.TypeMismatch => {
+                            if (auth) |ctx| {
+                                if (!self.canInspectRecordForWriteError(resolved.boundary_path, ctx, prev_live, prev_payload)) {
+                                    return .{ .err = .permission_denied };
+                                }
+                            }
+                            return .{ .err = .type_mismatch };
+                        },
                     };
                 }
                 new_gen = if (effective_existing) |ex| ex.generation else 1;
@@ -1036,6 +1125,11 @@ pub const PartitionEngine = struct {
                     change_op = .delete;
                 } else {
                     if (!prev_live) {
+                        if (auth) |ctx| {
+                            if (!self.canInspectRecordForWriteError(resolved.boundary_path, ctx, prev_live, prev_payload)) {
+                                return .{ .err = .permission_denied };
+                            }
+                        }
                         if (effective_existing) |ex| {
                             if (ex.deleted) return .{ .err = .record_deleted };
                         }
@@ -1043,7 +1137,14 @@ pub const PartitionEngine = struct {
                     }
                     new_payload = setSubpath(self.allocator, prev_payload, resolved.subpath, .absent) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        error.TypeMismatch => return .{ .err = .type_mismatch },
+                        error.TypeMismatch => {
+                            if (auth) |ctx| {
+                                if (!self.canInspectRecordForWriteError(resolved.boundary_path, ctx, prev_live, prev_payload)) {
+                                    return .{ .err = .permission_denied };
+                                }
+                            }
+                            return .{ .err = .type_mismatch };
+                        },
                     };
                     new_gen = effective_existing.?.generation;
                     change_op = .update;
@@ -1105,6 +1206,17 @@ pub const PartitionEngine = struct {
                 self.allocator.free(elems);
             }
         }
+
+        // Enforce aggregate transaction staging memory budget BEFORE cloning before/after event images
+        const est_before_bytes: usize = if (prev_live) model.estimatePayloadBytes(prev_payload) else 0;
+        const est_after_bytes: usize = if (new_deleted) 0 else model.estimatePayloadBytes(new_payload);
+        const est_ev_bytes = est_before_bytes +| est_after_bytes +| resolved.boundary_path.bytes.len +| partition_id.len;
+        if (est_ev_bytes > max_tx_staged_bytes or staged_bytes.* > max_tx_staged_bytes - est_ev_bytes) {
+            new_payload.deinit(self.allocator);
+            payload_owned = false;
+            return .{ .err = .batch_limit_exceeded };
+        }
+        staged_bytes.* += est_ev_bytes;
 
         // Build ChangeEvent BEFORE replacing/freeing any prior staged RecordEnvelope
         // that `prev_payload` may borrow from.

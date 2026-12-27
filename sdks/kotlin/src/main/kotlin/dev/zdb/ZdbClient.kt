@@ -235,27 +235,22 @@ class ZdbClient(
     }
 
     fun authenticate(token: String): AuthResp {
+        // Advance authGeneration BEFORE calling transport.authenticate() so any in-flight
+        // previous-account queries or outbox flushes are immediately invalidated.
+        val transitionGen = store.advanceAuthGeneration()
         val resp = transport.authenticate(token)
         val didReset = store.reconcileAuthenticatedIdentity(
             authResp = resp,
             endpoint = endpoint,
             database = database,
             baseIdentity = baseIdentity,
-            token = token
+            token = token,
+            expectedTransitionGeneration = transitionGen
         )
         if (didReset) {
             notifyWatchers(null)
         }
         return resp
-    }
-
-    private fun requireIdentityUnlocked(operation: String) {
-        if (store.isIdentityLocked) {
-            throw ZdbException(
-                ZdbStatus.PERMISSION_DENIED,
-                "Offline store identity is locked; authenticate before $operation"
-            )
-        }
     }
 
     var isOnline: Boolean
@@ -275,17 +270,24 @@ class ZdbClient(
     }
 
     internal fun executeExactGet(req: QueryRequest): ResultEnvelope<ZdbValue> {
-        requireIdentityUnlocked("reading cached records")
+        val session = store.requireUnlockedSession("reading cached records")
         if (!_isOnline) {
             return store.readWithOverlay(req.path, req.includeRefs)
         }
         val resp = transport.executeQuery(req)
-        store.checkAndResetOnEpochChange(resp.databaseEpoch)
+        store.assertSessionCurrent(session, "reading cached records")
+        store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration = session.authGeneration)
         if (resp.items.isNotEmpty()) {
-            store.putRecords(resp.items, resp.databaseEpoch)
+            store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
         } else {
-            store.markAbsentFromServer(req.path, resp.snapshotRevision, resp.databaseEpoch)
+            store.markAbsentFromServer(
+                req.path,
+                resp.snapshotRevision,
+                resp.databaseEpoch,
+                expectedGeneration = session.authGeneration
+            )
         }
+        store.assertSessionCurrent(session, "reading cached records")
         val hasPending = store.hasPendingWrites(req.path)
         if (hasPending) {
             val overlaid = store.readWithOverlay(req.path, req.includeRefs)
@@ -311,15 +313,17 @@ class ZdbClient(
     }
 
     internal fun executeList(req: QueryRequest): ResultEnvelope<List<RecordEnvelope>> {
-        requireIdentityUnlocked("listing cached records")
+        val session = store.requireUnlockedSession("listing cached records")
         if (!_isOnline) {
             return store.queryWithOverlay(req)
         }
         val resp = transport.executeQuery(req)
-        store.checkAndResetOnEpochChange(resp.databaseEpoch)
+        store.assertSessionCurrent(session, "listing cached records")
+        store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration = session.authGeneration)
         if (resp.items.isNotEmpty()) {
-            store.putRecords(resp.items, resp.databaseEpoch)
+            store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
         }
+        store.assertSessionCurrent(session, "listing cached records")
         val hasPending = store.hasPendingWrites(req.path)
         val finalItems = if (hasPending) store.overlayServerList(resp.items, req) else resp.items
         return ResultEnvelope(
@@ -335,7 +339,7 @@ class ZdbClient(
     }
 
     internal fun executeCount(req: QueryRequest): ResultEnvelope<Long> {
-        requireIdentityUnlocked("counting cached records")
+        val session = store.requireUnlockedSession("counting cached records")
         if (!_isOnline) {
             val local = store.queryWithOverlay(req)
             return ResultEnvelope(
@@ -348,7 +352,9 @@ class ZdbClient(
             )
         }
         val resp = transport.executeQuery(req)
-        store.checkAndResetOnEpochChange(resp.databaseEpoch)
+        store.assertSessionCurrent(session, "counting cached records")
+        store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration = session.authGeneration)
+        store.assertSessionCurrent(session, "counting cached records")
         val hasPending = store.hasPendingWrites(req.path)
         val finalCount = if (hasPending) store.overlayServerList(resp.items, req).size.toLong() else resp.count
         return ResultEnvelope(
@@ -362,7 +368,7 @@ class ZdbClient(
     }
 
     internal fun executeMutate(env: MutationEnvelope): MutationReceipt {
-        requireIdentityUnlocked("mutating records")
+        val session = store.requireUnlockedSession("mutating records")
         val meta = store.metadata()
         val maxRev = meta.partitionRevisions.values.maxOrNull() ?: 0L
         val enriched = env.copy(baseRevision = if (env.baseRevision != 0L) env.baseRevision else maxRev)
@@ -379,8 +385,10 @@ class ZdbClient(
                 casExpectedRevision = enriched.casExpectedRevision,
                 casExpectedGeneration = enriched.casExpectedGeneration
             )
-            store.enqueueMutation(pending)
-            notifyWatchers(enriched.path)
+            store.enqueueMutation(pending, expectedGeneration = session.authGeneration)
+            if (store.isSessionCurrent(session)) {
+                notifyWatchers(enriched.path)
+            }
             return MutationReceipt(
                 revision = enriched.baseRevision,
                 generation = enriched.recordGeneration ?: 1L,
@@ -391,8 +399,9 @@ class ZdbClient(
 
         if (store.pendingCount() > 0) {
             try {
-                flushPendingOutbox()
+                flushPendingOutbox(session)
             } catch (_: Throwable) {
+                store.assertSessionCurrent(session, "mutating records")
                 val pending = PendingMutation(
                     clientId = enriched.clientId,
                     mutationId = enriched.mutationId,
@@ -404,8 +413,10 @@ class ZdbClient(
                     casExpectedRevision = enriched.casExpectedRevision,
                     casExpectedGeneration = enriched.casExpectedGeneration
                 )
-                store.enqueueMutation(pending)
-                notifyWatchers(enriched.path)
+                store.enqueueMutation(pending, expectedGeneration = session.authGeneration)
+                if (store.isSessionCurrent(session)) {
+                    notifyWatchers(enriched.path)
+                }
                 return MutationReceipt(
                     revision = enriched.baseRevision,
                     generation = enriched.recordGeneration ?: 1L,
@@ -415,17 +426,28 @@ class ZdbClient(
             }
         }
 
+        store.assertSessionCurrent(session, "mutating records")
         val receipt = transport.executeMutate(enriched)
+        store.assertSessionCurrent(session, "mutating records")
         runCatching {
             val resp = transport.executeQuery(QueryRequest(path = enriched.path, exactGet = true))
-            store.checkAndResetOnEpochChange(resp.databaseEpoch)
-            if (resp.items.isNotEmpty()) {
-                store.putRecords(resp.items, resp.databaseEpoch)
-            } else {
-                store.markAbsentFromServer(enriched.path, maxOf(receipt.revision, resp.snapshotRevision), resp.databaseEpoch)
+            if (store.isSessionCurrent(session)) {
+                store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration = session.authGeneration)
+                if (resp.items.isNotEmpty()) {
+                    store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
+                } else {
+                    store.markAbsentFromServer(
+                        enriched.path,
+                        maxOf(receipt.revision, resp.snapshotRevision),
+                        resp.databaseEpoch,
+                        expectedGeneration = session.authGeneration
+                    )
+                }
             }
         }
-        notifyWatchers(enriched.path)
+        if (store.isSessionCurrent(session)) {
+            notifyWatchers(enriched.path)
+        }
         return receipt
     }
 
@@ -436,7 +458,8 @@ class ZdbClient(
         val touchedPartitions: Set<String>
     )
 
-    private fun flushPendingOutbox(): FlushOutcome {
+    private fun flushPendingOutbox(session: OfflineSessionToken): FlushOutcome {
+        store.assertSessionCurrent(session, "flushing outbox")
         val pending = store.pendingOutbox()
         var flushed = 0
         val acknowledged = ArrayList<MutationReceipt>()
@@ -444,24 +467,35 @@ class ZdbClient(
         val touchedPartitions = LinkedHashSet<String>()
 
         for (mut in pending) {
+            // Re-verify authGeneration & identity BEFORE EACH queued mutation send.
+            store.assertSessionCurrent(session, "flushing outbox")
             store.resolvePartitionId(mut.path)?.let { touchedPartitions.add(it) }
             try {
                 val receipt = transport.executeMutate(mut.toEnvelope())
-                store.removeOutboxMutation(mut.clientId, mut.mutationId)
+                store.assertSessionCurrent(session, "flushing outbox")
+                store.removeOutboxMutation(mut.clientId, mut.mutationId, expectedGeneration = session.authGeneration)
                 flushed++
                 acknowledged.add(receipt)
                 runCatching {
                     val resp = transport.executeQuery(QueryRequest(path = mut.path, exactGet = true))
-                    store.checkAndResetOnEpochChange(resp.databaseEpoch)
-                    if (resp.items.isNotEmpty()) {
-                        store.putRecords(resp.items, resp.databaseEpoch)
-                    } else {
-                        store.markAbsentFromServer(mut.path, maxOf(receipt.revision, resp.snapshotRevision), resp.databaseEpoch)
+                    if (store.isSessionCurrent(session)) {
+                        store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration = session.authGeneration)
+                        if (resp.items.isNotEmpty()) {
+                            store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
+                        } else {
+                            store.markAbsentFromServer(
+                                mut.path,
+                                maxOf(receipt.revision, resp.snapshotRevision),
+                                resp.databaseEpoch,
+                                expectedGeneration = session.authGeneration
+                            )
+                        }
                     }
                 }
             } catch (ex: ZdbException) {
+                store.assertSessionCurrent(session, "flushing outbox")
                 if (isPermanentRejection(ex.status)) {
-                    store.removeOutboxMutation(mut.clientId, mut.mutationId)
+                    store.removeOutboxMutation(mut.clientId, mut.mutationId, expectedGeneration = session.authGeneration)
                     rejected.add(RejectedMutation(mut, ex))
                 } else {
                     throw ex
@@ -482,25 +516,31 @@ class ZdbClient(
         synchronized(lock) { watchers[id] = entry }
 
         if (!store.isIdentityLocked) {
+            val session = store.captureSession()
             if (isCollection && query != null) {
-                callback(executeList(query))
+                val res = executeList(query)
+                if (store.isSessionCurrent(session)) {
+                    callback(res)
+                }
             } else {
                 val env = executeExactGet(QueryRequest(path = path, exactGet = true))
-                val items = if (env.data is ZdbValue.Absent) {
-                    emptyList()
-                } else {
-                    listOf(RecordEnvelope("", path, env.revision, 1L, false, env.data))
-                }
-                callback(
-                    ResultEnvelope(
-                        data = items,
-                        source = env.source,
-                        complete = env.complete,
-                        pendingWrites = env.pendingWrites,
-                        revision = env.revision,
-                        databaseEpoch = env.databaseEpoch
+                if (store.isSessionCurrent(session)) {
+                    val items = if (env.data is ZdbValue.Absent) {
+                        emptyList()
+                    } else {
+                        listOf(RecordEnvelope("", path, env.revision, 1L, false, env.data))
+                    }
+                    callback(
+                        ResultEnvelope(
+                            data = items,
+                            source = env.source,
+                            complete = env.complete,
+                            pendingWrites = env.pendingWrites,
+                            revision = env.revision,
+                            databaseEpoch = env.databaseEpoch
+                        )
                     )
-                )
+                }
             }
         }
 
@@ -550,22 +590,25 @@ class ZdbClient(
         val refresher = onTokenRefresh ?: synchronized(lock) { tokenRefresher }
         val token = refresher?.invoke()
         if (token != null) {
+            val transitionGen = store.advanceAuthGeneration()
             val authResp = transport.authenticate(token)
             identityReset = store.reconcileAuthenticatedIdentity(
                 authResp = authResp,
                 endpoint = endpoint,
                 database = database,
                 baseIdentity = baseIdentity,
-                token = token
+                token = token,
+                expectedTransitionGeneration = transitionGen
             )
         }
 
         // Never replay outbox if identity is still locked!
-        requireIdentityUnlocked("reconnecting and replaying outbox")
+        val session = store.requireUnlockedSession("reconnecting and replaying outbox")
 
         _isOnline = true
 
-        val flushRes = flushPendingOutbox()
+        val flushRes = flushPendingOutbox(session)
+        store.assertSessionCurrent(session, "reconnecting")
 
         var epochReset = false
         var pulledEvents = 0
@@ -576,25 +619,29 @@ class ZdbClient(
         targetPartitions.addAll(flushRes.touchedPartitions)
 
         for (pid in targetPartitions.sorted()) {
+            store.assertSessionCurrent(session, "reconnecting")
             val afterRev = meta.partitionRevisions[pid] ?: 0L
             try {
                 val pull = transport.pullChanges(pid, afterRev)
-                if (store.checkAndResetOnEpochChange(pull.databaseEpoch)) {
+                store.assertSessionCurrent(session, "reconnecting")
+                if (store.checkAndResetOnEpochChange(pull.databaseEpoch, expectedGeneration = session.authGeneration)) {
                     epochReset = true
                 }
-                store.applySyncPull(pull, pid)
+                store.applySyncPull(pull, pid, expectedGeneration = session.authGeneration)
                 pulledEvents += pull.events.size
             } catch (ex: ZdbException) {
                 if (ex.status == ZdbStatus.CURSOR_EXPIRED || ex.status == ZdbStatus.FORCE_RESYNC) {
-                    val cleared = store.resetPartitionCache(pid)
+                    store.assertSessionCurrent(session, "reconnecting")
+                    val cleared = store.resetPartitionCache(pid, expectedGeneration = session.authGeneration)
                     epochReset = true
-                    resyncPartitionSnapshot(pid, cleared)
+                    resyncPartitionSnapshot(pid, cleared, session)
                 } else {
                     throw ex
                 }
             }
         }
 
+        store.assertSessionCurrent(session, "reconnecting")
         notifyWatchers(null)
         return ReconnectReport(
             flushedCount = flushRes.flushedCount,
@@ -606,45 +653,69 @@ class ZdbClient(
         )
     }
 
-    private fun resyncPartitionSnapshot(partitionId: String, cachedPaths: List<String>) {
+    private fun resyncPartitionSnapshot(
+        partitionId: String,
+        cachedPaths: List<String>,
+        session: OfflineSessionToken
+    ) {
         var latestRevision = 0L
         var latestEpoch = 0L
 
         for (path in cachedPaths) {
-            runCatching {
-                val resp = transport.executeQuery(QueryRequest(path = path, exactGet = true))
+            store.assertSessionCurrent(session, "resyncing partition")
+            val resp = runCatching {
+                transport.executeQuery(QueryRequest(path = path, exactGet = true))
+            }.getOrNull()
+            store.assertSessionCurrent(session, "resyncing partition")
+            if (resp != null) {
                 latestEpoch = maxOf(latestEpoch, resp.databaseEpoch)
                 latestRevision = maxOf(latestRevision, resp.snapshotRevision)
-                if (resp.items.isNotEmpty()) store.putRecords(resp.items, resp.databaseEpoch)
+                if (resp.items.isNotEmpty()) {
+                    store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
+                }
             }
         }
 
         val currentWatchers = synchronized(lock) { watchers.values.toList() }
         for (w in currentWatchers) {
+            store.assertSessionCurrent(session, "resyncing partition")
             if (w.isCollection && w.query != null) {
-                runCatching {
-                    val resp = transport.executeQuery(w.query)
+                val resp = runCatching { transport.executeQuery(w.query) }.getOrNull()
+                store.assertSessionCurrent(session, "resyncing partition")
+                if (resp != null) {
                     latestEpoch = maxOf(latestEpoch, resp.databaseEpoch)
                     latestRevision = maxOf(latestRevision, resp.snapshotRevision)
-                    if (resp.items.isNotEmpty()) store.putRecords(resp.items, resp.databaseEpoch)
+                    if (resp.items.isNotEmpty()) {
+                        store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
+                    }
                 }
             }
         }
 
         if (cachedPaths.isEmpty()) {
+            store.assertSessionCurrent(session, "resyncing partition")
             val baseOrg = partitionId.substringBefore('#')
             if (baseOrg.isNotEmpty()) {
-                runCatching {
-                    val resp = transport.executeQuery(QueryRequest(path = "/orgs/$baseOrg"))
+                val resp = runCatching { transport.executeQuery(QueryRequest(path = "/orgs/$baseOrg")) }.getOrNull()
+                store.assertSessionCurrent(session, "resyncing partition")
+                if (resp != null) {
                     latestEpoch = maxOf(latestEpoch, resp.databaseEpoch)
                     latestRevision = maxOf(latestRevision, resp.snapshotRevision)
-                    if (resp.items.isNotEmpty()) store.putRecords(resp.items, resp.databaseEpoch)
+                    if (resp.items.isNotEmpty()) {
+                        store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
+                    }
                 }
             }
         }
 
+        store.assertSessionCurrent(session, "resyncing partition")
         if (latestRevision > 0L || latestEpoch > 0L) {
-            store.setPartitionRevision(partitionId, latestRevision, latestEpoch)
+            store.setPartitionRevision(
+                partitionId,
+                latestRevision,
+                latestEpoch,
+                expectedGeneration = session.authGeneration
+            )
         }
     }
 

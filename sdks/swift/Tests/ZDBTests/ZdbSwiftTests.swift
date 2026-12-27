@@ -905,4 +905,258 @@ struct ZdbSwiftTests {
             _ = try WireCodec.decodeValue(dense)
         }
     }
+
+    // MARK: - Pass 2 Finding #5: Stale Generation Cache & Outbox Flush Protection
+
+    private final class GatedIdentityTransport: ZdbTransport, @unchecked Sendable {
+        let defaultClientId = "swift-gated"
+        private let lock = NSLock()
+        private var seq: UInt64 = 1
+        private var currentSubject: String = ""
+        var sentMutations: [(subject: String, env: MutationEnvelope)] = []
+
+        private var queryEnteredCont: CheckedContinuation<Void, Never>?
+        private var queryReleaseCont: CheckedContinuation<QueryResponse, Error>?
+        private var holdNextQuery = false
+
+        private var mutateEnteredCont: CheckedContinuation<Void, Never>?
+        private var mutateReleaseCont: CheckedContinuation<MutationReceipt, Error>?
+        private var holdNextMutate = false
+
+        func armHoldNextQuery() {
+            lock.withLock { holdNextQuery = true }
+        }
+
+        func armHoldNextMutate() {
+            lock.withLock { holdNextMutate = true }
+        }
+
+        func waitUntilQueryEntered() async {
+            await withCheckedContinuation { cont in
+                lock.withLock {
+                    if queryReleaseCont != nil {
+                        cont.resume()
+                    } else {
+                        queryEnteredCont = cont
+                    }
+                }
+            }
+        }
+
+        func releaseQuery(with resp: QueryResponse) {
+            let cont: CheckedContinuation<QueryResponse, Error>? = lock.withLock {
+                let c = queryReleaseCont
+                queryReleaseCont = nil
+                return c
+            }
+            cont?.resume(returning: resp)
+        }
+
+        func waitUntilMutateEntered() async {
+            await withCheckedContinuation { cont in
+                lock.withLock {
+                    if mutateReleaseCont != nil {
+                        cont.resume()
+                    } else {
+                        mutateEnteredCont = cont
+                    }
+                }
+            }
+        }
+
+        func releaseMutate(with receipt: MutationReceipt) {
+            let cont: CheckedContinuation<MutationReceipt, Error>? = lock.withLock {
+                let c = mutateReleaseCont
+                mutateReleaseCont = nil
+                return c
+            }
+            cont?.resume(returning: receipt)
+        }
+
+        func nextMutationId() -> String {
+            lock.withLock {
+                let id = "gated-\(seq)"
+                seq += 1
+                return id
+            }
+        }
+
+        func authenticate(_ token: String) async throws -> AuthResp {
+            let claims = OfflineIdentityBinding.decodeJwtClaims(token)
+            let sub = claims.subject.isEmpty ? token : claims.subject
+            lock.withLock { currentSubject = sub }
+            return AuthResp(authenticated: true, subject: sub, securityVersion: 1)
+        }
+
+        func executeQuery(_ req: QueryRequest) async throws -> QueryResponse {
+            let shouldHold = lock.withLock { () -> Bool in
+                if holdNextQuery {
+                    holdNextQuery = false
+                    return true
+                }
+                return false
+            }
+            if shouldHold {
+                return try await withCheckedThrowingContinuation { cont in
+                    let notify: CheckedContinuation<Void, Never>? = lock.withLock {
+                        queryReleaseCont = cont
+                        let n = queryEnteredCont
+                        queryEnteredCont = nil
+                        return n
+                    }
+                    notify?.resume()
+                }
+            }
+            return QueryResponse(snapshotRevision: 1, databaseEpoch: 1, count: 0, items: [], nextPageCursor: nil, includedRefs: [])
+        }
+
+        func executeExplain(_ req: QueryRequest) async throws -> ExplainReport {
+            ExplainReport(planKind: 0, indexId: nil, indexName: "", recordsScanned: 0, resultsReturned: 0, rlsFiltered: 0, elapsedUs: 0, estimatedCost: 0)
+        }
+
+        func executeMutate(_ env: MutationEnvelope) async throws -> MutationReceipt {
+            let shouldHold = lock.withLock { () -> Bool in
+                sentMutations.append((currentSubject, env))
+                if holdNextMutate {
+                    holdNextMutate = false
+                    return true
+                }
+                return false
+            }
+            if shouldHold {
+                return try await withCheckedThrowingContinuation { cont in
+                    let notify: CheckedContinuation<Void, Never>? = lock.withLock {
+                        mutateReleaseCont = cont
+                        let n = mutateEnteredCont
+                        mutateEnteredCont = nil
+                        return n
+                    }
+                    notify?.resume()
+                }
+            }
+            return MutationReceipt(revision: 2, generation: 1, status: .ok, result: .absent)
+        }
+
+        func executeTx(_ tx: TxRequest) async throws -> MutationReceipt {
+            MutationReceipt(revision: 2, generation: 1, status: .ok, result: .absent)
+        }
+
+        func pullChanges(partitionId: String, afterRevision: UInt64) async throws -> SyncPullResp {
+            SyncPullResp(databaseEpoch: 1, currentRevision: 1, gcFloorRevision: 0, securityVersion: 1, events: [])
+        }
+    }
+
+    @Test("Pass 2 Finding #5: Stale generation query completion and outbox flush are rejected across account switch")
+    func testPass2Finding5StaleGenerationCacheAndOutboxFlush() async throws {
+        let tokenAlice = try Self.makeFakeJwt([
+            "iss": "https://auth.example.com",
+            "aud": "zdb-api",
+            "tenant_id": "tenant-1",
+            "sub": "alice",
+        ])
+        let tokenBob = try Self.makeFakeJwt([
+            "iss": "https://auth.example.com",
+            "aud": "zdb-api",
+            "tenant_id": "tenant-1",
+            "sub": "bob",
+        ])
+
+        let transport = GatedIdentityTransport()
+        let store = try OfflineStore()
+        let client = try ZdbClient(
+            transport: transport,
+            store: store,
+            isOnline: true,
+            endpoint: "ws://127.0.0.1:7654/v1/ws",
+            database: "prod"
+        )
+
+        // 1. Alice authenticates and launches a gated online query
+        _ = try await client.authenticate(tokenAlice)
+        let aliceGen = store.authGeneration
+        transport.armHoldNextQuery()
+
+        let aliceQueryTask = Task {
+            try await client.at("/orgs/acme/posts/alice-secret").get()
+        }
+        await transport.waitUntilQueryEntered()
+
+        // 2. While Alice's query is in flight, Bob authenticates on the same client/store
+        _ = try await client.authenticate(tokenBob)
+        #expect(store.boundIdentity()?.subject == "bob")
+        #expect(store.authGeneration > aliceGen)
+
+        // 3. Alice's delayed response arrives -> must be rejected and NEVER populate Bob's cache!
+        let aliceSecret = RecordEnvelope(
+            partitionId: "acme",
+            path: "/orgs/acme/posts/alice-secret",
+            revision: 10,
+            generation: 1,
+            deleted: false,
+            payload: .object(["title": .string("Alice Top Secret")])
+        )
+        transport.releaseQuery(with: QueryResponse(
+            snapshotRevision: 10,
+            databaseEpoch: 1,
+            count: 1,
+            items: [aliceSecret],
+            nextPageCursor: nil,
+            includedRefs: []
+        ))
+
+        var queryRejected = false
+        do {
+            _ = try await aliceQueryTask.value
+        } catch let err as ZdbError {
+            queryRejected = (err.code == .permissionDenied)
+        }
+        #expect(queryRejected)
+        #expect(store.cachedRecord(at: "/orgs/acme/posts/alice-secret") == nil)
+
+        // Direct store-boundary stale generation write must also fail
+        var directRejected = false
+        do {
+            try store.putRecord(aliceSecret, databaseEpoch: 1, expectedGeneration: aliceGen)
+        } catch let err as ZdbError {
+            directRejected = (err.code == .permissionDenied)
+        }
+        #expect(directRejected)
+
+        client.setOnline(false)
+        let bobOfflineRead = try await client.at("/orgs/acme/posts/alice-secret").get()
+        #expect(bobOfflineRead.data.isAbsent)
+
+        // 4. In-flight outbox flush stops immediately when identity switches mid-drain
+        client.setOnline(true)
+        _ = try await client.authenticate(tokenAlice)
+        client.setOnline(false)
+        _ = try await client.at("/orgs/acme/posts/alice-m1").set(.object(["title": .string("M1")]))
+        _ = try await client.at("/orgs/acme/posts/alice-m2").set(.object(["title": .string("M2")]))
+        #expect(store.pendingCount() == 2)
+
+        transport.armHoldNextMutate()
+        let aliceReconnectTask = Task {
+            try await client.reconnect()
+        }
+        await transport.waitUntilMutateEntered()
+
+        // Switch to Bob while Alice's M1 is suspended in transport.executeMutate
+        _ = try await client.authenticate(tokenBob)
+        #expect(store.boundIdentity()?.subject == "bob")
+        #expect(store.pendingCount() == 0)
+
+        transport.releaseMutate(with: MutationReceipt(revision: 20, generation: 1, status: .ok, result: .absent))
+
+        var reconnectRejected = false
+        do {
+            _ = try await aliceReconnectTask.value
+        } catch let err as ZdbError {
+            reconnectRejected = (err.code == .permissionDenied)
+        }
+        #expect(reconnectRejected)
+        #expect(transport.sentMutations.count == 1, "Second Alice mutation must never be sent after account switch")
+        #expect(transport.sentMutations.filter { $0.subject == "bob" }.isEmpty, "No Alice mutation may be sent under Bob")
+        #expect(store.pendingCount() == 0)
+        #expect(store.cachedRecord(at: "/orgs/acme/posts/alice-m1") == nil)
+    }
 }

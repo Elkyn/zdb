@@ -1,8 +1,10 @@
 import {
   ABSENT,
   ChangeOp,
+  ErrorCode,
   FilterOp,
   SortDirection,
+  ZdbError,
   defineOwnField,
   hasOwn,
   isZdbTaggedValue,
@@ -472,17 +474,41 @@ export class NormalizedRecordCache {
   private databaseEpoch = 0n;
   private securityVersion = 0n;
   private persistedIdentity: OfflineIdentityBinding | null = null;
+  private authGeneration = 1;
 
   constructor(storage: StorageBackend, boundaries = BoundaryRegistryTs.createDefault()) {
     this.storage = storage;
     this.boundaries = boundaries;
   }
 
+  getAuthGeneration(): number {
+    return this.authGeneration;
+  }
+
+  advanceAuthGeneration(): number {
+    this.authGeneration += 1;
+    return this.authGeneration;
+  }
+
+  private assertGeneration(expectedGeneration?: number): void {
+    if (expectedGeneration !== undefined && this.authGeneration !== expectedGeneration) {
+      throw new ZdbError(
+        ErrorCode.PERMISSION_DENIED,
+        `Stale auth generation (${expectedGeneration} != ${this.authGeneration}); refusing cache mutation`,
+      );
+    }
+  }
+
   getIdentityBinding(): OfflineIdentityBinding | null {
     return this.persistedIdentity ? { ...this.persistedIdentity } : null;
   }
 
-  async setIdentityBinding(identity: OfflineIdentityBinding | null): Promise<void> {
+  async setIdentityBinding(
+    identity: OfflineIdentityBinding | null,
+    expectedGeneration?: number,
+  ): Promise<void> {
+    const gen = expectedGeneration ?? this.authGeneration;
+    this.assertGeneration(gen);
     const normalized = identity && isIdentityBound(identity) ? normalizeIdentity(identity) : null;
     this.persistedIdentity = normalized;
     if (normalized) {
@@ -490,7 +516,8 @@ export class NormalizedRecordCache {
     } else {
       await this.storage.delete("meta", IDENTITY_META_KEY);
     }
-    await this.persistMeta();
+    this.assertGeneration(gen);
+    await this.persistMeta(gen);
   }
 
   getDatabaseEpoch(): bigint {
@@ -607,7 +634,8 @@ export class NormalizedRecordCache {
     }
   }
 
-  private async persistMeta(): Promise<void> {
+  private async persistMeta(expectedGeneration?: number): Promise<void> {
+    this.assertGeneration(expectedGeneration);
     const partObj: Record<string, bigint> = {};
     for (const [pid, rev] of this.partitionRevisions.entries()) {
       defineOwnField(partObj, pid, rev);
@@ -619,6 +647,7 @@ export class NormalizedRecordCache {
       identity: this.persistedIdentity,
     };
     await this.storage.set("meta", META_STATE_KEY, encodeJsonBytes(state));
+    this.assertGeneration(expectedGeneration);
   }
 
   getRecord(boundaryPath: string): RecordEnvelope | undefined {
@@ -642,20 +671,27 @@ export class NormalizedRecordCache {
     return out;
   }
 
-  async putRecord(rec: RecordEnvelope): Promise<void> {
+  async putRecord(rec: RecordEnvelope, expectedGeneration?: number): Promise<void> {
+    const gen = expectedGeneration ?? this.authGeneration;
+    this.assertGeneration(gen);
     const cloned = cloneRecordEnvelope(rec);
     this.records.set(cloned.path, cloned);
     const prevRev = this.partitionRevisions.get(cloned.partitionId) ?? 0n;
     if (cloned.revision > prevRev) {
       this.partitionRevisions.set(cloned.partitionId, cloned.revision);
-      await this.persistMeta();
+      await this.persistMeta(gen);
     }
+    this.assertGeneration(gen);
     await this.storage.set("records", cloned.path, encodeJsonBytes(cloned));
+    this.assertGeneration(gen);
   }
 
-  async putRecords(recs: RecordEnvelope[]): Promise<void> {
+  async putRecords(recs: RecordEnvelope[], expectedGeneration?: number): Promise<void> {
+    const gen = expectedGeneration ?? this.authGeneration;
+    this.assertGeneration(gen);
     let metaDirty = false;
     for (const rec of recs) {
+      this.assertGeneration(gen);
       const cloned = cloneRecordEnvelope(rec);
       this.records.set(cloned.path, cloned);
       const prevRev = this.partitionRevisions.get(cloned.partitionId) ?? 0n;
@@ -664,20 +700,28 @@ export class NormalizedRecordCache {
         metaDirty = true;
       }
       await this.storage.set("records", cloned.path, encodeJsonBytes(cloned));
+      this.assertGeneration(gen);
     }
     if (metaDirty) {
-      await this.persistMeta();
+      await this.persistMeta(gen);
     }
   }
 
-  async applyQueryResponse(req: QueryRequest, resp: QueryResponse): Promise<boolean> {
+  async applyQueryResponse(
+    req: QueryRequest,
+    resp: QueryResponse,
+    expectedGeneration?: number,
+  ): Promise<boolean> {
+    const gen = expectedGeneration ?? this.authGeneration;
+    this.assertGeneration(gen);
     let epochReset = false;
     if (this.databaseEpoch !== 0n && resp.databaseEpoch !== this.databaseEpoch) {
-      await this.resetForEpochChange(resp.databaseEpoch);
+      await this.resetForEpochChange(resp.databaseEpoch, gen);
       epochReset = true;
     } else if (this.databaseEpoch === 0n && resp.databaseEpoch !== 0n) {
       this.databaseEpoch = resp.databaseEpoch;
     }
+    this.assertGeneration(gen);
 
     const resolved = this.boundaries.resolve(req.path);
     const pid = resolved?.partitionId ?? (resp.items[0]?.partitionId ?? "");
@@ -690,9 +734,11 @@ export class NormalizedRecordCache {
 
     // Store normalized primary items
     for (const item of resp.items) {
+      this.assertGeneration(gen);
       const cloned = cloneRecordEnvelope(item);
       this.records.set(cloned.path, cloned);
       await this.storage.set("records", cloned.path, encodeJsonBytes(cloned));
+      this.assertGeneration(gen);
       const itemRev = this.partitionRevisions.get(cloned.partitionId) ?? 0n;
       if (cloned.revision > itemRev) {
         this.partitionRevisions.set(cloned.partitionId, cloned.revision);
@@ -702,14 +748,17 @@ export class NormalizedRecordCache {
     // Store normalized includedRefs records
     for (const ref of resp.includedRefs) {
       if (ref.record) {
+        this.assertGeneration(gen);
         const cloned = cloneRecordEnvelope(ref.record);
         this.records.set(cloned.path, cloned);
         await this.storage.set("records", cloned.path, encodeJsonBytes(cloned));
+        this.assertGeneration(gen);
       }
     }
 
     // If exactGet returned no items and target is a boundary path, record tombstone/absence at snapshotRevision
     if (req.exactGet && resp.items.length === 0 && resolved && resolved.subpath === "") {
+      this.assertGeneration(gen);
       const existing = this.records.get(resolved.boundaryPath);
       const tomb: RecordEnvelope = {
         partitionId: resolved.partitionId,
@@ -721,9 +770,11 @@ export class NormalizedRecordCache {
       };
       this.records.set(tomb.path, tomb);
       await this.storage.set("records", tomb.path, encodeJsonBytes(tomb));
+      this.assertGeneration(gen);
     }
 
     if (!req.pageCursor) {
+      this.assertGeneration(gen);
       const qKey = canonicalQueryKey(req);
       const cov: QueryCoverageEntry = {
         queryKey: qKey,
@@ -739,13 +790,20 @@ export class NormalizedRecordCache {
       };
       this.coverage.set(qKey, cov);
       await this.storage.set("queryCoverage", qKey, encodeJsonBytes(cov));
+      this.assertGeneration(gen);
     }
 
-    await this.persistMeta();
+    await this.persistMeta(gen);
     return epochReset;
   }
 
-  async applyChangeEvent(ev: ChangeEvent, newSecurityVersion?: bigint): Promise<void> {
+  async applyChangeEvent(
+    ev: ChangeEvent,
+    newSecurityVersion?: bigint,
+    expectedGeneration?: number,
+  ): Promise<void> {
+    const gen = expectedGeneration ?? this.authGeneration;
+    this.assertGeneration(gen);
     if (newSecurityVersion !== undefined) {
       this.securityVersion = newSecurityVersion;
     }
@@ -769,6 +827,7 @@ export class NormalizedRecordCache {
       };
       this.records.set(tomb.path, tomb);
       await this.storage.set("records", tomb.path, encodeJsonBytes(tomb));
+      this.assertGeneration(gen);
     } else {
       const nextGen =
         ev.op === ChangeOp.INSERT
@@ -788,10 +847,12 @@ export class NormalizedRecordCache {
       };
       this.records.set(updated.path, updated);
       await this.storage.set("records", updated.path, encodeJsonBytes(updated));
+      this.assertGeneration(gen);
     }
 
     // Update revision on matching query coverage entries in this partition
     for (const [k, cov] of this.coverage.entries()) {
+      this.assertGeneration(gen);
       if (cov.partitionId === ev.partitionId && ev.revision > cov.revision) {
         const updatedCov: QueryCoverageEntry = {
           ...cov,
@@ -801,10 +862,11 @@ export class NormalizedRecordCache {
         };
         this.coverage.set(k, updatedCov);
         await this.storage.set("queryCoverage", k, encodeJsonBytes(updatedCov));
+        this.assertGeneration(gen);
       }
     }
 
-    await this.persistMeta();
+    await this.persistMeta(gen);
   }
 
   async updatePartitionCursor(
@@ -812,20 +874,24 @@ export class NormalizedRecordCache {
     revision: bigint,
     databaseEpoch: bigint,
     securityVersion: bigint,
+    expectedGeneration?: number,
   ): Promise<boolean> {
+    const gen = expectedGeneration ?? this.authGeneration;
+    this.assertGeneration(gen);
     let reset = false;
     if (this.databaseEpoch !== 0n && databaseEpoch !== this.databaseEpoch) {
-      await this.resetForEpochChange(databaseEpoch);
+      await this.resetForEpochChange(databaseEpoch, gen);
       reset = true;
     } else {
       this.databaseEpoch = databaseEpoch;
     }
+    this.assertGeneration(gen);
     this.securityVersion = securityVersion;
     const prev = this.partitionRevisions.get(partitionId) ?? 0n;
     if (revision > prev) {
       this.partitionRevisions.set(partitionId, revision);
     }
-    await this.persistMeta();
+    await this.persistMeta(gen);
     return reset;
   }
 
@@ -868,28 +934,43 @@ export class NormalizedRecordCache {
     return Array.from(this.coverage.values());
   }
 
-  async resetForEpochChange(newEpoch: bigint): Promise<void> {
+  async resetForEpochChange(newEpoch: bigint, expectedGeneration?: number): Promise<void> {
+    const gen = expectedGeneration ?? this.authGeneration;
+    this.assertGeneration(gen);
     this.records.clear();
     this.coverage.clear();
     this.partitionRevisions.clear();
     this.databaseEpoch = newEpoch;
     await this.storage.clearNamespace("records");
+    this.assertGeneration(gen);
     await this.storage.clearNamespace("queryCoverage");
-    await this.persistMeta();
+    this.assertGeneration(gen);
+    await this.persistMeta(gen);
   }
 
-  async resetForIdentityChange(newIdentity: OfflineIdentityBinding | null): Promise<void> {
+  async resetForIdentityChange(
+    newIdentity: OfflineIdentityBinding | null,
+    expectedGeneration?: number,
+  ): Promise<void> {
+    if (expectedGeneration !== undefined) {
+      this.assertGeneration(expectedGeneration);
+    }
+    const gen = expectedGeneration ?? this.advanceAuthGeneration();
+    const normalized = newIdentity && isIdentityBound(newIdentity) ? normalizeIdentity(newIdentity) : null;
     this.records.clear();
     this.coverage.clear();
     this.partitionRevisions.clear();
     this.databaseEpoch = 0n;
     this.securityVersion = 0n;
+    this.persistedIdentity = normalized;
     await this.storage.clearNamespace("records");
+    this.assertGeneration(gen);
     await this.storage.clearNamespace("queryCoverage");
-    await this.setIdentityBinding(newIdentity);
+    this.assertGeneration(gen);
+    await this.setIdentityBinding(normalized, gen);
   }
 
-  async evictAndReset(): Promise<void> {
-    await this.resetForEpochChange(0n);
+  async evictAndReset(expectedGeneration?: number): Promise<void> {
+    await this.resetForEpochChange(0n, expectedGeneration);
   }
 }

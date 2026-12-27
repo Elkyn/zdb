@@ -288,15 +288,13 @@ pub const RealtimeEngine = struct {
                 if (!matchesClassATarget(sub.target_path, sub.class_a_kind, ev.record_path)) continue;
                 if (!sub.shouldAcceptEvent(ev.revision, ev.ordinal)) continue;
                 sub.markEventSeen(ev.revision, ev.ordinal);
-                if (!self.passesOutboundRls(sub, ev, cur_sec_ver)) {
-                    if (try self.buildVisibilityRevokedDeleteIfNeeded(sub, ev, cur_sec_ver)) |del_ev| {
-                        if (ev.revision > latest_rev) latest_rev = ev.revision;
-                        try deltas.append(self.allocator, del_ev);
-                    }
-                    continue;
+                if (try self.sanitizeEventForClassASub(self.allocator, sub, ev, cur_sec_ver)) |sanitized| {
+                    if (ev.revision > latest_rev) latest_rev = ev.revision;
+                    try deltas.append(self.allocator, sanitized);
+                } else if (try self.buildVisibilityRevokedDeleteIfNeeded(sub, ev, cur_sec_ver)) |del_ev| {
+                    if (ev.revision > latest_rev) latest_rev = ev.revision;
+                    try deltas.append(self.allocator, del_ev);
                 }
-                if (ev.revision > latest_rev) latest_rev = ev.revision;
-                try deltas.append(self.allocator, try ev.clone(self.allocator));
             }
 
             try self.coalescer.registerSub(sub_id, latest_rev);
@@ -435,15 +433,13 @@ pub const RealtimeEngine = struct {
             if (!matchesClassATarget(sub.target_path, sub.class_a_kind, ev.record_path)) continue;
             if (!sub.shouldAcceptEvent(ev.revision, ev.ordinal)) continue;
             sub.markEventSeen(ev.revision, ev.ordinal);
-            if (!self.passesOutboundRls(sub, ev, cur_sec_ver)) {
-                if (try self.buildVisibilityRevokedDeleteIfNeeded(sub, ev, cur_sec_ver)) |del_ev| {
-                    if (ev.revision > cursor_rev) cursor_rev = ev.revision;
-                    try deltas.append(self.allocator, del_ev);
-                }
-                continue;
+            if (try self.sanitizeEventForClassASub(self.allocator, sub, ev, cur_sec_ver)) |sanitized| {
+                if (ev.revision > cursor_rev) cursor_rev = ev.revision;
+                try deltas.append(self.allocator, sanitized);
+            } else if (try self.buildVisibilityRevokedDeleteIfNeeded(sub, ev, cur_sec_ver)) |del_ev| {
+                if (ev.revision > cursor_rev) cursor_rev = ev.revision;
+                try deltas.append(self.allocator, del_ev);
             }
-            if (ev.revision > cursor_rev) cursor_rev = ev.revision;
-            try deltas.append(self.allocator, try ev.clone(self.allocator));
         }
 
         try self.coalescer.registerSub(sub_id, cursor_rev);
@@ -1023,8 +1019,9 @@ pub const RealtimeEngine = struct {
         }
         const cur_sec_ver = self.partition_engine.currentSecurityVersion();
         for (ready) |ev| {
-            if (!self.passesOutboundRls(sub, ev, cur_sec_ver)) continue;
-            const status = try self.backpressure.enqueueChangeEvent(sub_id, ev);
+            const sanitized = try self.sanitizeEventForClassASub(self.allocator, sub, ev, cur_sec_ver) orelse continue;
+            defer sanitized.deinit(self.allocator);
+            const status = try self.backpressure.enqueueChangeEvent(sub_id, sanitized);
             if (status == .enqueued) {
                 self.sub_index.recordFanout(1);
             }
@@ -1040,8 +1037,39 @@ pub const RealtimeEngine = struct {
         };
     }
 
+    fn sanitizeEventForClassASub(
+        self: *const RealtimeEngine,
+        allocator: Allocator,
+        sub: *const ActiveSub,
+        ev: ChangeEvent,
+        cur_sec_ver: u64,
+    ) Allocator.Error!?ChangeEvent {
+        const auth = sub.auth orelse return try ev.clone(allocator);
+        const op: security.Operation = switch (sub.class_a_kind) {
+            .exact_path => .get,
+            .direct_collection => .list,
+        };
+        const now_sec = @divFloor(self.partition_engine.clock.nowNs(), std.time.ns_per_s);
+        return security.sanitizeOutboundChangeEvent(
+            allocator,
+            self.partition_engine.rls,
+            op,
+            ev,
+            auth,
+            sub.sub_security_version,
+            cur_sec_ver,
+            self.partition_engine.membership,
+            auth.effectiveExpSec(),
+            now_sec,
+        );
+    }
+
     fn passesOutboundRls(self: *const RealtimeEngine, sub: *const ActiveSub, ev: ChangeEvent, cur_sec_ver: u64) bool {
         const auth = sub.auth orelse return true;
+        if (auth.effectiveExpSec()) |exp| {
+            const now_sec = @divFloor(self.partition_engine.clock.nowNs(), std.time.ns_per_s);
+            if (now_sec >= exp) return false;
+        }
         const doc_opt: ?Value = switch (ev.op) {
             .delete => if (ev.before_indexed_fields == .object) ev.before_indexed_fields else null,
             .insert, .update => if (ev.after_or_delta == .object) ev.after_or_delta else null,
@@ -1148,12 +1176,9 @@ pub const RealtimeEngine = struct {
         cur_sec_ver: u64,
     ) bool {
         const auth = sub.auth orelse return true;
-        if (auth.claims == .object) {
-            const exp_val = auth.claims.getField("exp");
-            if (exp_val == .int64) {
-                const now_sec = @divFloor(self.partition_engine.clock.nowNs(), std.time.ns_per_s);
-                if (now_sec >= exp_val.int64) return false;
-            }
+        if (auth.effectiveExpSec()) |exp| {
+            const now_sec = @divFloor(self.partition_engine.clock.nowNs(), std.time.ns_per_s);
+            if (now_sec >= exp) return false;
         }
         const res = switch (sub.class_a_kind) {
             .exact_path => security.filterOutboundEvent(

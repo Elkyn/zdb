@@ -417,6 +417,16 @@ private struct PersistedSnapshot: Codable {
     }
 }
 
+public struct OfflineSessionToken: Sendable, Equatable {
+    public let authGeneration: UInt64
+    public let identity: OfflineIdentityBinding?
+
+    public init(authGeneration: UInt64, identity: OfflineIdentityBinding? = nil) {
+        self.authGeneration = authGeneration
+        self.identity = identity
+    }
+}
+
 public final class OfflineStore: @unchecked Sendable {
     private let lock = NSLock()
     private let storageDir: URL?
@@ -429,6 +439,7 @@ public final class OfflineStore: @unchecked Sendable {
     private var meta = OfflineSyncMetadata()
     private var identityLocked: Bool = false
     private var hadPersistedDataOnInit: Bool = false
+    private var _authGeneration: UInt64 = 1
 
     public init(
         storageDir: URL? = nil,
@@ -495,10 +506,90 @@ public final class OfflineStore: @unchecked Sendable {
         try data.write(to: file, options: [.atomic])
     }
 
+    @discardableResult
+    private func advanceAuthGenerationLocked() -> UInt64 {
+        _authGeneration &+= 1
+        if _authGeneration == 0 {
+            _authGeneration = 1
+        }
+        return _authGeneration
+    }
+
+    private func isSessionCurrentLocked(_ session: OfflineSessionToken) -> Bool {
+        guard !identityLocked, _authGeneration == session.authGeneration else {
+            return false
+        }
+        let currentId = meta.identity?.isBound == true ? meta.identity : nil
+        let expectedId = session.identity?.isBound == true ? session.identity : nil
+        return currentId == expectedId
+    }
+
+    private func assertGenerationLocked(_ expectedGeneration: UInt64?) throws {
+        if let expectedGen = expectedGeneration {
+            if identityLocked || _authGeneration != expectedGen {
+                throw ZdbError(
+                    code: .permissionDenied,
+                    message: "Stale auth generation (\(expectedGen) != \(_authGeneration)); refusing offline store mutation"
+                )
+            }
+        }
+    }
+
+    public var authGeneration: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _authGeneration
+    }
+
+    @discardableResult
+    public func advanceAuthGeneration() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return advanceAuthGenerationLocked()
+    }
+
+    public func captureSession() -> OfflineSessionToken {
+        lock.lock()
+        defer { lock.unlock() }
+        let currentId = meta.identity?.isBound == true ? meta.identity : nil
+        return OfflineSessionToken(authGeneration: _authGeneration, identity: currentId)
+    }
+
+    public func requireUnlockedSession(_ operation: String) throws -> OfflineSessionToken {
+        lock.lock()
+        defer { lock.unlock() }
+        if identityLocked {
+            throw ZdbError(
+                code: .permissionDenied,
+                message: "Offline store identity is locked; authenticate before \(operation)"
+            )
+        }
+        let currentId = meta.identity?.isBound == true ? meta.identity : nil
+        return OfflineSessionToken(authGeneration: _authGeneration, identity: currentId)
+    }
+
+    public func isSessionCurrent(_ session: OfflineSessionToken) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isSessionCurrentLocked(session)
+    }
+
+    public func assertSessionCurrent(_ session: OfflineSessionToken, operation: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if !isSessionCurrentLocked(session) {
+            throw ZdbError(
+                code: .permissionDenied,
+                message: "Offline store session identity changed during \(operation); discarding stale completion"
+            )
+        }
+    }
+
     private func isolateForIdentityMismatchLocked(
         previous: OfflineIdentityBinding?,
         next: OfflineIdentityBinding?
     ) throws {
+        _ = advanceAuthGenerationLocked()
         if !outbox.isEmpty {
             quarantinedBatches.append(QuarantinedOutboxBatch(
                 previousIdentity: previous,
@@ -543,10 +634,19 @@ public final class OfflineStore: @unchecked Sendable {
         endpoint: String = "",
         database: String = "",
         baseIdentity: OfflineIdentityBinding? = nil,
-        token: String? = nil
+        token: String? = nil,
+        expectedTransitionGeneration: UInt64? = nil
     ) throws -> Bool {
         lock.lock()
         defer { lock.unlock() }
+
+        if let expectedGen = expectedTransitionGeneration, _authGeneration != expectedGen {
+            throw ZdbError(
+                code: .permissionDenied,
+                message: "Concurrent identity transition superseded reconcileAuthenticatedIdentity"
+            )
+        }
+        _ = advanceAuthGenerationLocked()
 
         let persisted = meta.identity?.isBound == true ? meta.identity : nil
         guard authResp.authenticated else {
@@ -601,9 +701,10 @@ public final class OfflineStore: @unchecked Sendable {
 
     /// Returns true if an epoch change was detected and the cache was reset.
     @discardableResult
-    public func checkAndResetOnEpochChange(_ serverEpoch: UInt64) throws -> Bool {
+    public func checkAndResetOnEpochChange(_ serverEpoch: UInt64, expectedGeneration: UInt64? = nil) throws -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        try assertGenerationLocked(expectedGeneration)
         if meta.databaseEpoch != 0 && serverEpoch != 0 && meta.databaseEpoch != serverEpoch {
             records.removeAll()
             meta.partitionRevisions.removeAll()
@@ -618,9 +719,10 @@ public final class OfflineStore: @unchecked Sendable {
         return false
     }
 
-    public func resetCache(newEpoch: UInt64? = nil) throws {
+    public func resetCache(newEpoch: UInt64? = nil, expectedGeneration: UInt64? = nil) throws {
         lock.lock()
         defer { lock.unlock() }
+        try assertGenerationLocked(expectedGeneration)
         records.removeAll()
         meta.partitionRevisions.removeAll()
         if let e = newEpoch {
@@ -631,9 +733,10 @@ public final class OfflineStore: @unchecked Sendable {
 
     /// Clears cached records for `partitionId`, resets its revision cursor, and returns the previously cached paths.
     @discardableResult
-    public func resetPartitionCache(_ partitionId: String) throws -> [String] {
+    public func resetPartitionCache(_ partitionId: String, expectedGeneration: UInt64? = nil) throws -> [String] {
         lock.lock()
         defer { lock.unlock() }
+        try assertGenerationLocked(expectedGeneration)
         var clearedPaths: [String] = []
         for (path, env) in records where env.partitionId == partitionId {
             clearedPaths.append(path)
@@ -646,9 +749,15 @@ public final class OfflineStore: @unchecked Sendable {
         return clearedPaths.sorted()
     }
 
-    public func setPartitionRevision(_ partitionId: String, revision: UInt64, databaseEpoch: UInt64? = nil) throws {
+    public func setPartitionRevision(
+        _ partitionId: String,
+        revision: UInt64,
+        databaseEpoch: UInt64? = nil,
+        expectedGeneration: UInt64? = nil
+    ) throws {
         lock.lock()
         defer { lock.unlock() }
+        try assertGenerationLocked(expectedGeneration)
         if let e = databaseEpoch, e != 0 {
             meta.databaseEpoch = e
         }
@@ -674,12 +783,13 @@ public final class OfflineStore: @unchecked Sendable {
 
     // MARK: - Outbox Operations
 
-    public func enqueueMutation(_ mutation: PendingMutation) throws {
+    public func enqueueMutation(_ mutation: PendingMutation, expectedGeneration: UInt64? = nil) throws {
         lock.lock()
         defer { lock.unlock() }
         if identityLocked {
             throw ZdbError(code: .permissionDenied, message: "Offline store identity is locked; authenticate before mutating")
         }
+        try assertGenerationLocked(expectedGeneration)
         if !outbox.contains(where: { $0.clientId == mutation.clientId && $0.mutationId == mutation.mutationId }) {
             outbox.append(mutation)
             try persistLocked()
@@ -700,12 +810,17 @@ public final class OfflineStore: @unchecked Sendable {
         return outbox.count
     }
 
-    public func removeOutboxMutation(clientId: String, mutationId: String) throws {
+    public func removeOutboxMutation(
+        clientId: String,
+        mutationId: String,
+        expectedGeneration: UInt64? = nil
+    ) throws {
         lock.lock()
         defer { lock.unlock() }
         if identityLocked {
             throw ZdbError(code: .permissionDenied, message: "Offline store identity is locked")
         }
+        try assertGenerationLocked(expectedGeneration)
         let before = outbox.count
         outbox.removeAll { $0.clientId == clientId && $0.mutationId == mutationId }
         if outbox.count != before {
@@ -729,17 +844,27 @@ public final class OfflineStore: @unchecked Sendable {
 
     // MARK: - Cache Operations
 
-    public func putRecord(_ envelope: RecordEnvelope, databaseEpoch: UInt64? = nil) throws {
+    public func putRecord(
+        _ envelope: RecordEnvelope,
+        databaseEpoch: UInt64? = nil,
+        expectedGeneration: UInt64? = nil
+    ) throws {
         lock.lock()
         defer { lock.unlock() }
+        try assertGenerationLocked(expectedGeneration)
         try updateEpochLocked(databaseEpoch)
         putEnvelopeLocked(envelope)
         try persistLocked()
     }
 
-    public func putRecords(_ envelopes: [RecordEnvelope], databaseEpoch: UInt64? = nil) throws {
+    public func putRecords(
+        _ envelopes: [RecordEnvelope],
+        databaseEpoch: UInt64? = nil,
+        expectedGeneration: UInt64? = nil
+    ) throws {
         lock.lock()
         defer { lock.unlock() }
+        try assertGenerationLocked(expectedGeneration)
         try updateEpochLocked(databaseEpoch)
         for envelope in envelopes {
             putEnvelopeLocked(envelope)
@@ -748,9 +873,15 @@ public final class OfflineStore: @unchecked Sendable {
     }
 
     /// Evicts or tombstones a cached record/subpath when the server reports `.absent`.
-    public func markAbsentFromServer(path: String, revision: UInt64, databaseEpoch: UInt64? = nil) throws {
+    public func markAbsentFromServer(
+        path: String,
+        revision: UInt64,
+        databaseEpoch: UInt64? = nil,
+        expectedGeneration: UInt64? = nil
+    ) throws {
         lock.lock()
         defer { lock.unlock() }
+        try assertGenerationLocked(expectedGeneration)
         try updateEpochLocked(databaseEpoch)
         if let resolved = boundaries.resolve(path) {
             if resolved.subpath.isEmpty {
@@ -826,9 +957,14 @@ public final class OfflineStore: @unchecked Sendable {
         }
     }
 
-    public func applySyncPull(_ resp: SyncPullResp, partitionId: String) throws {
+    public func applySyncPull(
+        _ resp: SyncPullResp,
+        partitionId: String,
+        expectedGeneration: UInt64? = nil
+    ) throws {
         lock.lock()
         defer { lock.unlock() }
+        try assertGenerationLocked(expectedGeneration)
         if meta.databaseEpoch != 0 && resp.databaseEpoch != 0 && meta.databaseEpoch != resp.databaseEpoch {
             records.removeAll()
             meta.partitionRevisions.removeAll()
@@ -849,9 +985,15 @@ public final class OfflineStore: @unchecked Sendable {
         try persistLocked()
     }
 
-    public func applyChangeEvents(_ events: [ChangeEvent], databaseEpoch: UInt64? = nil, securityVersion: UInt64? = nil) throws {
+    public func applyChangeEvents(
+        _ events: [ChangeEvent],
+        databaseEpoch: UInt64? = nil,
+        securityVersion: UInt64? = nil,
+        expectedGeneration: UInt64? = nil
+    ) throws {
         lock.lock()
         defer { lock.unlock() }
+        try assertGenerationLocked(expectedGeneration)
         if let e = databaseEpoch, meta.databaseEpoch != 0 && e != 0 && e != meta.databaseEpoch {
             records.removeAll()
             meta.partitionRevisions.removeAll()

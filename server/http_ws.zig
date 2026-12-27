@@ -59,8 +59,10 @@ const ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const max_http_header_bytes: usize = 32 * 1024;
 const max_http_body_bytes: usize = 4 * 1024 * 1024;
 const max_ws_frame_bytes: usize = 8 * 1024 * 1024;
+const max_pre_auth_ws_frame_bytes: usize = 64 * 1024;
 const max_http_connections: usize = 1024;
 const http_read_timeout_ms: u32 = 15_000;
+const ws_write_timeout_ms: i64 = 5_000;
 
 pub const WsConnection = struct {
     id: u64,
@@ -74,6 +76,12 @@ pub const WsConnection = struct {
     has_auth_exp: std.atomic.Value(bool) = .init(false),
     auth_exp_sec_atomic: std.atomic.Value(i64) = .init(0),
     auth_generation: std.atomic.Value(u64) = .init(0),
+    outbound_mutex: std.Io.Mutex = .init,
+    outbound_cond: std.Io.Condition = .init,
+    outbound_queue: std.ArrayList([]u8) = .empty,
+    queued_bytes: usize = 0,
+    inflight_bytes: usize = 0,
+    resync_sent: bool = false,
     closed: std.atomic.Value(bool) = .init(false),
     ref_count: std.atomic.Value(usize) = .init(1),
 
@@ -115,6 +123,8 @@ pub const WsConnection = struct {
     }
 
     pub fn deinit(self: *WsConnection, allocator: Allocator) void {
+        for (self.outbound_queue.items) |item| allocator.free(item);
+        self.outbound_queue.deinit(allocator);
         self.sub_ids.deinit(allocator);
         if (self.auth) |a| a.deinit(allocator);
     }
@@ -157,12 +167,26 @@ pub const WsConnection = struct {
         try writeWsFrame(self.stream, self.io, 0x2, payload);
     }
 
-    pub fn sendWsPong(self: *WsConnection, payload: []const u8) !void {
+    pub fn sendWsBinaryBounded(self: *WsConnection, payload: []const u8, clock: io_mod.Clock, deadline_ns: i64) !void {
         if (self.closed.load(.acquire)) return error.ConnectionClosed;
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
         if (self.closed.load(.acquire)) return error.ConnectionClosed;
-        try writeWsFrame(self.stream, self.io, 0xA, payload);
+        try writeWsFrameBounded(self.stream, 0x2, payload, clock, deadline_ns);
+    }
+
+    pub fn sendWsPongBounded(self: *WsConnection, payload: []const u8, clock: io_mod.Clock, deadline_ns: i64) !void {
+        if (self.closed.load(.acquire)) return error.ConnectionClosed;
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        if (self.closed.load(.acquire)) return error.ConnectionClosed;
+        try writeWsFrameBounded(self.stream, 0xA, payload, clock, deadline_ns);
+    }
+
+    pub fn sendWsCloseBounded(self: *WsConnection, clock: io_mod.Clock, deadline_ns: i64) void {
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        writeWsFrameBounded(self.stream, 0x8, &.{}, clock, deadline_ns) catch {};
     }
 
     pub fn sendWsClose(self: *WsConnection) void {
@@ -488,7 +512,12 @@ pub const ServerRuntime = struct {
         const payload = frame_bytes[wire.header_size .. wire.header_size + hdr.payload_len];
 
         return switch (hdr.msg_type) {
-            .ping => wire.encodeFrame(allocator, .pong, 0, hdr.request_id, payload),
+            .ping => blk: {
+                if (ws_conn != null and ws_conn.?.auth == null and !self.config.allow_anonymous_dev) {
+                    break :blk encodeErrorFrame(allocator, hdr.request_id, .permission_denied, "authentication required", "");
+                }
+                break :blk wire.encodeFrame(allocator, .pong, 0, hdr.request_id, payload);
+            },
             .auth_req => self.handleAuthReq(allocator, hdr.request_id, payload, ws_conn),
             .query_req => self.handleQueryReq(allocator, hdr.request_id, payload, ws_conn, http_auth),
             .explain_req => self.handleExplainReq(allocator, hdr.request_id, payload, ws_conn, http_auth),
@@ -499,6 +528,48 @@ pub const ServerRuntime = struct {
             .sync_pull_req => self.handleSyncPullReq(allocator, hdr.request_id, payload, ws_conn, http_auth),
             .admin_index_req => self.handleAdminIndexReq(allocator, hdr.request_id, payload, ws_conn, http_auth),
             else => encodeErrorFrame(allocator, hdr.request_id, .invalid_argument, "unsupported message type", ""),
+        };
+    }
+
+    pub fn resolvePartitionForPathAlloc(
+        self: *ServerRuntime,
+        allocator: Allocator,
+        path: Path,
+        exact_record: bool,
+    ) ?[]u8 {
+        self.engine_mutex.lockUncancelable(self.io);
+        defer self.engine_mutex.unlock(self.io);
+        if (exact_record) {
+            if (self.boundaries.resolve(allocator, path)) |r| {
+                defer r.deinit(allocator);
+                return allocator.dupe(u8, r.partition_id) catch null;
+            } else |_| {}
+        }
+        return self.boundaries.resolveCollectionPartition(allocator, path) catch null;
+    }
+
+    pub fn ensureLinearizableReadForPartition(
+        self: *ServerRuntime,
+        allocator: Allocator,
+        request_id: u32,
+        part_id: ?[]const u8,
+    ) !?[]u8 {
+        const re = self.raft_engine orelse return null;
+        const gid: u32 = if (re.groupCount() > 1)
+            (if (part_id) |pid| re.groupForPartition(pid) else 0)
+        else
+            0;
+        const barrier = re.awaitLinearizableRead(gid, 3000) catch |err| {
+            return try encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+        };
+        return switch (barrier) {
+            .ready => null,
+            .not_leader => |hint| blk: {
+                var hbuf: [32]u8 = undefined;
+                const hstr = if (hint) |lid| std.fmt.bufPrint(&hbuf, "leader_id={d}", .{lid}) catch "" else "";
+                break :blk try encodeErrorFrame(allocator, request_id, .not_leader, "not raft leader", hstr);
+            },
+            .timeout => try encodeErrorFrame(allocator, request_id, .internal_error, "linearizable read barrier timeout", ""),
         };
     }
 
@@ -684,8 +755,7 @@ pub const ServerRuntime = struct {
         defer allocator.free(subject_dup);
 
         if (ws_conn) |conn| {
-            const exp_val = auth_ctx.claims.getField("exp");
-            const exp_sec: ?i64 = if (exp_val == .int64) exp_val.int64 else null;
+            const exp_sec: ?i64 = auth_ctx.effectiveExpSec();
             const cloned = try auth_ctx.clone(self.allocator);
             auth_ctx.deinit(self.allocator);
 
@@ -858,6 +928,14 @@ pub const ServerRuntime = struct {
         };
         defer dec.deinit(allocator);
 
+        if (self.raft_engine != null) {
+            const part_opt = self.resolvePartitionForPathAlloc(allocator, dec.ast.collection_path, dec.exact_get);
+            defer if (part_opt) |p| allocator.free(p);
+            if (try self.ensureLinearizableReadForPartition(allocator, request_id, part_opt)) |err_frame| {
+                return err_frame;
+            }
+        }
+
         self.engine_mutex.lockUncancelable(self.io);
         defer self.engine_mutex.unlock(self.io);
 
@@ -988,8 +1066,9 @@ pub const ServerRuntime = struct {
             return encodeErrorFrame(allocator, request_id, .permission_denied, "authentication required", "");
         };
 
-        var dec = decodeTxReq(allocator, payload) catch {
-            return encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed TxReq", "");
+        var dec = decodeTxReq(allocator, payload) catch |err| switch (err) {
+            error.BatchLimitExceeded => return encodeErrorFrame(allocator, request_id, .batch_limit_exceeded, "transaction limit exceeded", ""),
+            else => return encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed TxReq", ""),
         };
         defer dec.deinit(allocator);
 
@@ -1084,6 +1163,14 @@ pub const ServerRuntime = struct {
             resume_cursor = wire.decodeCursor(payload, &pos, allocator) catch {
                 return encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed Cursor", "");
             };
+        }
+
+        if (self.raft_engine != null) {
+            const part_opt = self.resolvePartitionForPathAlloc(allocator, path, kind == .exact_path);
+            defer if (part_opt) |p| allocator.free(p);
+            if (try self.ensureLinearizableReadForPartition(allocator, request_id, part_opt)) |err_frame| {
+                return err_frame;
+            }
         }
 
         self.engine_mutex.lockUncancelable(self.io);
@@ -1185,6 +1272,12 @@ pub const ServerRuntime = struct {
             }
         }
 
+        if (self.raft_engine != null) {
+            if (try self.ensureLinearizableReadForPartition(allocator, request_id, part_id)) |err_frame| {
+                return err_frame;
+            }
+        }
+
         self.engine_mutex.lockUncancelable(self.io);
         defer self.engine_mutex.unlock(self.io);
 
@@ -1214,8 +1307,7 @@ pub const ServerRuntime = struct {
         const now_sec: i64 = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
         for (raw_events) |ev| {
             if (auth) |ctx| {
-                const exp_val = if (ctx.claims == .object) ctx.claims.getField("exp") else Value.absent;
-                const exp_opt: ?i64 = if (exp_val == .int64) exp_val.int64 else null;
+                const exp_opt: ?i64 = ctx.effectiveExpSec();
                 // sync_pull enumerates partition-wide change history, so it MUST require `.list`
                 // authorization (never `.get`) and independently redact unauthorized `before_indexed_fields`.
                 const sanitized = try security.sanitizeOutboundChangeEvent(
@@ -2076,6 +2168,19 @@ pub const ServerRuntime = struct {
     }
 
     fn revokeWsConnSubscriptions(self: *ServerRuntime, conn: *WsConnection) void {
+        conn.outbound_mutex.lockUncancelable(self.io);
+        var dropped_bytes: usize = 0;
+        for (conn.outbound_queue.items) |item| {
+            dropped_bytes += item.len;
+            self.allocator.free(item);
+        }
+        conn.outbound_queue.clearRetainingCapacity();
+        conn.queued_bytes = 0;
+        conn.outbound_mutex.unlock(self.io);
+        if (dropped_bytes > 0) {
+            self.metrics.addPendingSocketBytes(self.io, -@as(i64, @intCast(dropped_bytes)));
+        }
+
         const sids = conn.popAllSubIds(self.allocator) catch return;
         defer self.allocator.free(sids);
         if (sids.len == 0) return;
@@ -2109,16 +2214,65 @@ pub const ServerRuntime = struct {
         self.refreshEngineMetrics();
     }
 
+    fn wsWriterWorker(self: *ServerRuntime, conn: *WsConnection) void {
+        defer conn.release(self.allocator);
+
+        while (true) {
+            conn.outbound_mutex.lockUncancelable(self.io);
+            while (conn.outbound_queue.items.len == 0 and !conn.closed.load(.acquire)) {
+                conn.outbound_cond.waitUncancelable(self.io, &conn.outbound_mutex);
+            }
+            if (conn.closed.load(.acquire)) {
+                var rem_bytes: usize = 0;
+                for (conn.outbound_queue.items) |item| {
+                    rem_bytes += item.len;
+                    self.allocator.free(item);
+                }
+                conn.outbound_queue.clearRetainingCapacity();
+                conn.queued_bytes = 0;
+                conn.outbound_mutex.unlock(self.io);
+                if (rem_bytes > 0) {
+                    self.metrics.addPendingSocketBytes(self.io, -@as(i64, @intCast(rem_bytes)));
+                }
+                return;
+            }
+
+            const msg = conn.outbound_queue.orderedRemove(0);
+            conn.queued_bytes -= msg.len;
+            conn.inflight_bytes += msg.len;
+            conn.outbound_mutex.unlock(self.io);
+
+            const now_ns = self.clock.clock().nowNs();
+            const now_sec: i64 = @divFloor(now_ns, std.time.ns_per_s);
+            const expired = conn.isAuthExpired(now_sec);
+            const send_ok = if (expired) false else (if (conn.sendWsBinaryBounded(msg, self.clock.clock(), now_ns + ws_write_timeout_ms * std.time.ns_per_ms)) true else |_| false);
+
+            conn.outbound_mutex.lockUncancelable(self.io);
+            conn.inflight_bytes -= msg.len;
+            conn.outbound_mutex.unlock(self.io);
+
+            self.metrics.addPendingSocketBytes(self.io, -@as(i64, @intCast(msg.len)));
+            self.allocator.free(msg);
+
+            if (!send_ok) {
+                conn.closed.store(true, .release);
+                conn.stream.shutdown(self.io, .both) catch {};
+                return;
+            }
+        }
+    }
+
     pub fn broadcastPendingDeltas(self: *ServerRuntime) void {
         const PendingMsg = struct {
             conn: *WsConnection,
-            frame: []u8,
+            sub_id: u64,
+            frame: ?[]u8,
         };
         var to_send: std.ArrayList(PendingMsg) = .empty;
         defer {
             for (to_send.items) |m| {
                 m.conn.release(self.allocator);
-                self.allocator.free(m.frame);
+                if (m.frame) |f| self.allocator.free(f);
             }
             to_send.deinit(self.allocator);
         }
@@ -2175,7 +2329,7 @@ pub const ServerRuntime = struct {
                     self.allocator.free(frame);
                     continue;
                 }
-                to_send.append(self.allocator, .{ .conn = conn, .frame = frame }) catch {
+                to_send.append(self.allocator, .{ .conn = conn, .sub_id = sid, .frame = frame }) catch {
                     conn.release(self.allocator);
                     self.allocator.free(frame);
                     continue;
@@ -2192,10 +2346,75 @@ pub const ServerRuntime = struct {
             self.metrics.recordSubscriptionDispatch(self.io, total_candidates, total_fanout);
         }
 
-        for (to_send.items) |msg| {
-            self.metrics.addPendingSocketBytes(self.io, @intCast(msg.frame.len));
-            msg.conn.sendWsBinaryFrame(msg.frame) catch {};
-            self.metrics.addPendingSocketBytes(self.io, -@as(i64, @intCast(msg.frame.len)));
+        // Non-blocking enqueue into each WsConnection's bounded outbound queue so slow/stalled
+        // subscribers NEVER block Raft apply ticks or mutation commit threads.
+        for (to_send.items) |*msg| {
+            const frame = msg.frame orelse continue;
+            const conn = msg.conn;
+
+            conn.outbound_mutex.lockUncancelable(self.io);
+            if (conn.closed.load(.acquire)) {
+                conn.outbound_mutex.unlock(self.io);
+                continue;
+            }
+
+            const cur_pending = conn.queued_bytes + conn.inflight_bytes;
+            if (self.config.ws_max_pending_bytes > 0 and
+                cur_pending + frame.len > self.config.ws_max_pending_bytes)
+            {
+                var dropped_bytes: usize = 0;
+                for (conn.outbound_queue.items) |item| {
+                    dropped_bytes += item.len;
+                    self.allocator.free(item);
+                }
+                conn.outbound_queue.clearRetainingCapacity();
+                conn.queued_bytes = 0;
+                if (dropped_bytes > 0) {
+                    self.metrics.addPendingSocketBytes(self.io, -@as(i64, @intCast(dropped_bytes)));
+                }
+
+                if (!conn.resync_sent) {
+                    conn.resync_sent = true;
+                    var out: std.ArrayList(u8) = .empty;
+                    defer out.deinit(self.allocator);
+                    if (wire.writeU64Le(&out, self.allocator, msg.sub_id)) |_| {
+                        if (wire.writeU16Le(&out, self.allocator, @backingInt(ErrorCode.force_resync))) |_| {
+                            if (out.append(self.allocator, @backingInt(wire.SubscribeResyncReason.backpressure))) |_| {
+                                if (wire.writeBytes(&out, self.allocator, "ws max_pending_bytes exceeded")) |_| {
+                                    if (wire.encodeFrame(self.allocator, .subscribe_resync, 0, 0, out.items)) |resync_frame| {
+                                        conn.outbound_queue.append(self.allocator, resync_frame) catch {
+                                            self.allocator.free(resync_frame);
+                                        };
+                                        if (conn.outbound_queue.items.len > 0) {
+                                            conn.queued_bytes += resync_frame.len;
+                                            self.metrics.addPendingSocketBytes(self.io, @intCast(resync_frame.len));
+                                            conn.outbound_cond.signal(self.io);
+                                        }
+                                    } else |_| {}
+                                } else |_| {}
+                            } else |_| {}
+                        } else |_| {}
+                    } else |_| {}
+                    conn.outbound_mutex.unlock(self.io);
+                } else {
+                    // Already notified of backpressure and still stalled: disconnect slow client.
+                    conn.closed.store(true, .release);
+                    conn.outbound_cond.broadcast(self.io);
+                    conn.outbound_mutex.unlock(self.io);
+                    conn.stream.shutdown(self.io, .both) catch {};
+                }
+                continue;
+            }
+
+            conn.outbound_queue.append(self.allocator, frame) catch {
+                conn.outbound_mutex.unlock(self.io);
+                continue;
+            };
+            msg.frame = null; // ownership transferred to outbound_queue
+            conn.queued_bytes += frame.len;
+            conn.outbound_cond.signal(self.io);
+            conn.outbound_mutex.unlock(self.io);
+            self.metrics.addPendingSocketBytes(self.io, @intCast(frame.len));
         }
     }
 };
@@ -2599,8 +2818,20 @@ pub const HttpWsServer = struct {
             conn.release(allocator);
             return;
         };
+        var writer_thread: ?std.Thread = null;
+        if (self.runtime.config.allow_anonymous_dev and conn.retain()) {
+            writer_thread = std.Thread.spawn(.{}, ServerRuntime.wsWriterWorker, .{ self.runtime, conn }) catch blk: {
+                conn.release(allocator);
+                break :blk null;
+            };
+        }
         defer {
             conn.closed.store(true, .release);
+            stream.shutdown(self.io, .both) catch {};
+            conn.outbound_mutex.lockUncancelable(self.io);
+            conn.outbound_cond.broadcast(self.io);
+            conn.outbound_mutex.unlock(self.io);
+            if (writer_thread) |wt| wt.join();
             self.runtime.unregisterWsConn(conn);
             conn.release(allocator);
         }
@@ -2620,11 +2851,11 @@ pub const HttpWsServer = struct {
         const auth_deadline_ns: i64 = connect_ns + @as(i64, self.runtime.config.ws_auth_deadline_ms) * std.time.ns_per_ms;
 
         var tmp: [4096]u8 = undefined;
-        while (!self.stop_requested.load(.acquire)) {
+        while (!self.stop_requested.load(.acquire) and !conn.closed.load(.acquire)) {
             const loop_now_ns = self.runtime.clock.clock().nowNs();
             const loop_now_sec = @divFloor(loop_now_ns, std.time.ns_per_s);
             if (!self.runtime.config.allow_anonymous_dev and conn.auth == null and loop_now_ns >= auth_deadline_ns) {
-                conn.sendWsClose();
+                conn.sendWsCloseBounded(self.runtime.clock.clock(), loop_now_ns + 250 * std.time.ns_per_ms);
                 return;
             }
             if (conn.auth != null and conn.isAuthExpired(loop_now_sec)) {
@@ -2632,7 +2863,7 @@ pub const HttpWsServer = struct {
                 if (conn.auth) |old| old.deinit(self.runtime.allocator);
                 conn.auth = null;
                 conn.setAuthExp(null);
-                conn.sendWsClose();
+                conn.sendWsCloseBounded(self.runtime.clock.clock(), loop_now_ns + 250 * std.time.ns_per_ms);
                 return;
             }
 
@@ -2641,10 +2872,16 @@ pub const HttpWsServer = struct {
                 const parsed = parseWsFrame(rx_buf.items) catch |err| switch (err) {
                     error.NeedMoreData => break,
                     error.FrameTooLarge, error.InvalidFrame => {
-                        conn.sendWsClose();
+                        conn.sendWsCloseBounded(self.runtime.clock.clock(), self.runtime.clock.clock().nowNs() + 250 * std.time.ns_per_ms);
                         return;
                     },
                 };
+
+                const cur_pre_auth = !self.runtime.config.allow_anonymous_dev and conn.auth == null;
+                if (cur_pre_auth and parsed.payload.len > max_pre_auth_ws_frame_bytes) {
+                    conn.sendWsCloseBounded(self.runtime.clock.clock(), @min(auth_deadline_ns, self.runtime.clock.clock().nowNs() + 250 * std.time.ns_per_ms));
+                    return;
+                }
 
                 const payload_slice = parsed.payload;
                 var unmasked_owned: ?[]u8 = null;
@@ -2661,15 +2898,15 @@ pub const HttpWsServer = struct {
 
                 switch (parsed.opcode) {
                     0x8 => { // Close
-                        conn.sendWsClose();
+                        conn.sendWsCloseBounded(self.runtime.clock.clock(), self.runtime.clock.clock().nowNs() + 250 * std.time.ns_per_ms);
                         consumePrefix(&rx_buf, parsed.total_len);
                         return;
                     },
                     0x9 => { // Ping — never extends pre-auth deadline or expired JWT
                         const p_now_ns = self.runtime.clock.clock().nowNs();
                         const p_now_sec = @divFloor(p_now_ns, std.time.ns_per_s);
-                        if (!self.runtime.config.allow_anonymous_dev and conn.auth == null and p_now_ns >= auth_deadline_ns) {
-                            conn.sendWsClose();
+                        if (cur_pre_auth and p_now_ns >= auth_deadline_ns) {
+                            conn.sendWsCloseBounded(self.runtime.clock.clock(), p_now_ns + 250 * std.time.ns_per_ms);
                             return;
                         }
                         if (conn.auth != null and conn.isAuthExpired(p_now_sec)) {
@@ -2677,10 +2914,11 @@ pub const HttpWsServer = struct {
                             if (conn.auth) |old| old.deinit(self.runtime.allocator);
                             conn.auth = null;
                             conn.setAuthExp(null);
-                            conn.sendWsClose();
+                            conn.sendWsCloseBounded(self.runtime.clock.clock(), p_now_ns + 250 * std.time.ns_per_ms);
                             return;
                         }
-                        conn.sendWsPong(msg_payload) catch return;
+                        const write_deadline = if (cur_pre_auth) auth_deadline_ns else p_now_ns + ws_write_timeout_ms * std.time.ns_per_ms;
+                        conn.sendWsPongBounded(msg_payload, self.runtime.clock.clock(), write_deadline) catch return;
                     },
                     0xA => {}, // Pong
                     0x1, 0x2, 0x0 => {
@@ -2697,11 +2935,20 @@ pub const HttpWsServer = struct {
                             }
                             const resp = self.runtime.handleWireFrame(allocator, msg_payload, conn, null) catch return;
                             defer allocator.free(resp);
-                            conn.sendWsBinaryFrame(resp) catch return;
+                            const post_pre_auth = !self.runtime.config.allow_anonymous_dev and conn.auth == null;
+                            const write_deadline = if (post_pre_auth) auth_deadline_ns else self.runtime.clock.clock().nowNs() + ws_write_timeout_ms * std.time.ns_per_ms;
+                            conn.sendWsBinaryBounded(resp, self.runtime.clock.clock(), write_deadline) catch return;
+                            if (writer_thread == null and (conn.auth != null or self.runtime.config.allow_anonymous_dev) and conn.retain()) {
+                                writer_thread = std.Thread.spawn(.{}, ServerRuntime.wsWriterWorker, .{ self.runtime, conn }) catch blk: {
+                                    conn.release(allocator);
+                                    break :blk null;
+                                };
+                            }
                         } else {
                             frag_buf.appendSlice(allocator, msg_payload) catch return;
-                            if (frag_buf.items.len > max_ws_frame_bytes) {
-                                conn.sendWsClose();
+                            const frag_limit = if (cur_pre_auth) max_pre_auth_ws_frame_bytes else max_ws_frame_bytes;
+                            if (frag_buf.items.len > frag_limit) {
+                                conn.sendWsCloseBounded(self.runtime.clock.clock(), self.runtime.clock.clock().nowNs() + 250 * std.time.ns_per_ms);
                                 return;
                             }
                             if (parsed.fin) {
@@ -2717,12 +2964,20 @@ pub const HttpWsServer = struct {
                                 const resp = self.runtime.handleWireFrame(allocator, frag_buf.items, conn, null) catch return;
                                 defer allocator.free(resp);
                                 frag_buf.clearRetainingCapacity();
-                                conn.sendWsBinaryFrame(resp) catch return;
+                                const post_pre_auth = !self.runtime.config.allow_anonymous_dev and conn.auth == null;
+                                const write_deadline = if (post_pre_auth) auth_deadline_ns else self.runtime.clock.clock().nowNs() + ws_write_timeout_ms * std.time.ns_per_ms;
+                                conn.sendWsBinaryBounded(resp, self.runtime.clock.clock(), write_deadline) catch return;
+                                if (writer_thread == null and (conn.auth != null or self.runtime.config.allow_anonymous_dev) and conn.retain()) {
+                                    writer_thread = std.Thread.spawn(.{}, ServerRuntime.wsWriterWorker, .{ self.runtime, conn }) catch blk: {
+                                        conn.release(allocator);
+                                        break :blk null;
+                                    };
+                                }
                             }
                         }
                     },
                     else => {
-                        conn.sendWsClose();
+                        conn.sendWsCloseBounded(self.runtime.clock.clock(), self.runtime.clock.clock().nowNs() + 250 * std.time.ns_per_ms);
                         return;
                     },
                 }
@@ -2740,7 +2995,7 @@ pub const HttpWsServer = struct {
                 const idle_now_ns = self.runtime.clock.clock().nowNs();
                 const idle_now_sec = @divFloor(idle_now_ns, std.time.ns_per_s);
                 if (!self.runtime.config.allow_anonymous_dev and conn.auth == null and idle_now_ns >= auth_deadline_ns) {
-                    conn.sendWsClose();
+                    conn.sendWsCloseBounded(self.runtime.clock.clock(), idle_now_ns + 250 * std.time.ns_per_ms);
                     return;
                 }
                 if (conn.auth != null and conn.isAuthExpired(idle_now_sec)) {
@@ -2748,11 +3003,11 @@ pub const HttpWsServer = struct {
                     if (conn.auth) |old| old.deinit(self.runtime.allocator);
                     conn.auth = null;
                     conn.setAuthExp(null);
-                    conn.sendWsClose();
+                    conn.sendWsCloseBounded(self.runtime.clock.clock(), idle_now_ns + 250 * std.time.ns_per_ms);
                     return;
                 }
                 if (idle_timeout_ns > 0 and (idle_now_ns - last_activity_ns) >= idle_timeout_ns) {
-                    conn.sendWsClose();
+                    conn.sendWsCloseBounded(self.runtime.clock.clock(), idle_now_ns + 250 * std.time.ns_per_ms);
                     return;
                 }
                 continue;
@@ -2762,6 +3017,10 @@ pub const HttpWsServer = struct {
             const n = stream.read(self.io, &iov) catch return;
             if (n == 0) return;
             last_activity_ns = self.runtime.clock.clock().nowNs();
+            if (!self.runtime.config.allow_anonymous_dev and conn.auth == null and rx_buf.items.len + n > max_pre_auth_ws_frame_bytes + 16) {
+                conn.sendWsCloseBounded(self.runtime.clock.clock(), last_activity_ns + 250 * std.time.ns_per_ms);
+                return;
+            }
             rx_buf.appendSlice(allocator, tmp[0..n]) catch return;
         }
     }
@@ -2942,6 +3201,8 @@ pub fn parseWsFrame(buf: []const u8) error{ NeedMoreData, FrameTooLarge, Invalid
         pos += 8;
     }
     if (len > max_ws_frame_bytes) return error.FrameTooLarge;
+    // RFC 6455 §5.5: Control frames (opcodes 0x8..0xF) MUST NOT be fragmented and MUST have payload <= 125 bytes.
+    if (opcode >= 0x8 and (!fin or len > 125)) return error.InvalidFrame;
 
     var mask_key: [4]u8 = .{ 0, 0, 0, 0 };
     if (masked) {
@@ -2960,6 +3221,85 @@ pub fn parseWsFrame(buf: []const u8) error{ NeedMoreData, FrameTooLarge, Invalid
         .payload = buf[pos .. pos + plen],
         .total_len = pos + plen,
     };
+}
+
+pub fn writeAllBounded(
+    fd: std.posix.fd_t,
+    data: []const u8,
+    clock: io_mod.Clock,
+    deadline_ns: i64,
+) error{ WriteTimeout, ConnectionClosed }!void {
+    var sent: usize = 0;
+    while (sent < data.len) {
+        const now_ns = clock.nowNs();
+        if (now_ns >= deadline_ns) return error.WriteTimeout;
+        const rem_ns = deadline_ns - now_ns;
+        const rem_ms: i32 = @intCast(@min(@max(@divFloor(rem_ns, std.time.ns_per_ms), 1), 100));
+        var fds = [_]std.posix.pollfd{.{
+            .fd = fd,
+            .events = std.posix.POLL.OUT,
+            .revents = 0,
+        }};
+        const ready = std.posix.poll(&fds, rem_ms) catch return error.ConnectionClosed;
+        if (ready == 0) continue;
+        if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0 and
+            (fds[0].revents & std.posix.POLL.OUT) == 0)
+        {
+            return error.ConnectionClosed;
+        }
+        const chunk = data[sent..];
+        var iovecs = [_]std.posix.iovec_const{.{
+            .base = chunk.ptr,
+            .len = chunk.len,
+        }};
+        const msg: std.posix.msghdr_const = .{
+            .name = null,
+            .namelen = 0,
+            .iov = &iovecs,
+            .iovlen = 1,
+            .control = null,
+            .controllen = 0,
+            .flags = 0,
+        };
+        const flags = std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT;
+        const rc = std.posix.system.sendmsg(fd, &msg, flags);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                const n: usize = @intCast(rc);
+                if (n == 0) return error.ConnectionClosed;
+                sent += n;
+            },
+            .AGAIN, .INTR => continue,
+            else => return error.ConnectionClosed,
+        }
+    }
+}
+
+pub fn writeWsFrameBounded(
+    stream: std.Io.net.Stream,
+    opcode: u4,
+    payload: []const u8,
+    clock: io_mod.Clock,
+    deadline_ns: i64,
+) error{ WriteTimeout, ConnectionClosed }!void {
+    var hdr: [10]u8 = undefined;
+    var hlen: usize = 2;
+    hdr[0] = 0x80 | @as(u8, opcode);
+    if (payload.len < 126) {
+        hdr[1] = @intCast(payload.len);
+    } else if (payload.len <= std.math.maxInt(u16)) {
+        hdr[1] = 126;
+        std.mem.writeInt(u16, hdr[2..4], @intCast(payload.len), .big);
+        hlen = 4;
+    } else {
+        hdr[1] = 127;
+        std.mem.writeInt(u64, hdr[2..10], payload.len, .big);
+        hlen = 10;
+    }
+    try writeAllBounded(stream.socket.handle, hdr[0..hlen], clock, deadline_ns);
+    if (payload.len > 0) {
+        try writeAllBounded(stream.socket.handle, payload, clock, deadline_ns);
+    }
 }
 
 pub fn writeWsFrame(stream: std.Io.net.Stream, io: std.Io, opcode: u4, payload: []const u8) !void {
@@ -3221,7 +3561,7 @@ fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQueryPayl
     }
 
     const limit: ?u32 = if (has_limit) try wire.readU32Le(input, &pos) else null;
-    const page_cursor: ?wire.PageCursor = if (has_pc) try wire.decodePageCursor(input, &pos, allocator) else null;
+    const page_cursor: ?wire.PageCursor = if (has_pc) try wire.decodePageCursorWithBudget(input, &pos, allocator, &budget) else null;
     errdefer if (page_cursor) |pc| pc.deinit(allocator);
 
     const proj_count = try wire.readU32Le(input, &pos);
@@ -3407,6 +3747,7 @@ fn decodeTxReq(allocator: Allocator, input: []const u8) !DecodedTxReq {
 
     const rs_count = try wire.readU32Le(input, &pos);
     try checkDecodeCount(input, pos, rs_count, 20);
+    if (rs_count > PartitionEngine.max_tx_read_set) return error.BatchLimitExceeded;
     const read_set = try allocator.alloc(ReadSetEntry, rs_count);
     var rs_init: usize = 0;
     errdefer {
@@ -3425,6 +3766,7 @@ fn decodeTxReq(allocator: Allocator, input: []const u8) !DecodedTxReq {
 
     const rr_count = try wire.readU32Le(input, &pos);
     try checkDecodeCount(input, pos, rr_count, 20);
+    if (rr_count > PartitionEngine.max_tx_range_reads) return error.BatchLimitExceeded;
     const range_reads = try allocator.alloc(RangeReadEntry, rr_count);
     var rr_init: usize = 0;
     errdefer {
@@ -3447,6 +3789,7 @@ fn decodeTxReq(allocator: Allocator, input: []const u8) !DecodedTxReq {
 
     const ops_count = try wire.readU32Le(input, &pos);
     try checkDecodeCount(input, pos, ops_count, 23);
+    if (ops_count > PartitionEngine.max_tx_ops) return error.BatchLimitExceeded;
     const ops = try allocator.alloc(TxSubOp, ops_count);
     var ops_init: usize = 0;
     errdefer {
