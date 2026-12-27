@@ -16,7 +16,7 @@ const EntryKind = raft_log.EntryKind;
 const LogEntry = raft_log.LogEntry;
 
 pub const rpc_magic: u32 = 0x5A524654; // "ZRFT"
-pub const rpc_version: u8 = 1;
+pub const rpc_version: u8 = 2;
 
 pub const TransportError = error{
     InvalidMagic,
@@ -695,6 +695,16 @@ test "RaftTransport RPC binary framing roundtrips and checksum verification" {
         .security_version = 3,
     } });
     defer testing.allocator.free(raw);
+    try testing.expectEqual(rpc_version, raw[4]);
+
+    // Wave 8 I3-raft: Incompatible Wave 6 (v1) frame with valid CRC32C MUST be rejected with UnsupportedVersion!
+    const v1_frame = try testing.allocator.dupe(u8, raw);
+    defer testing.allocator.free(v1_frame);
+    v1_frame[4] = 1;
+    const v1_crc = Crc32c.hash(v1_frame[0 .. v1_frame.len - 4]);
+    std.mem.writeInt(u32, v1_frame[v1_frame.len - 4 ..][0..4], v1_crc, .little);
+    try testing.expectError(error.UnsupportedVersion, decodeRpc(testing.allocator, v1_frame));
+
     raw[raw.len - 1] ^= 0xFF;
     try testing.expectError(error.CorruptChecksum, decodeRpc(testing.allocator, raw));
 }

@@ -10,6 +10,8 @@ const storage_codec = codec.storage_codec;
 const WriteBatch = storage.WriteBatch;
 const LsmEngine = storage.LsmEngine;
 
+pub const CorruptReceiptError = error{CorruptReceipt};
+
 pub const ReceiptCheck = union(enum) {
     hit: MutationReceipt,
     miss: void,
@@ -46,7 +48,10 @@ pub const Receipts = struct {
         defer allocator.free(key);
         const raw = (try lsm.getWithAllocator(allocator, key, snapshot_seq)) orelse return null;
         defer allocator.free(raw);
-        return try storage_codec.decodeReceiptValue(allocator, raw);
+        return storage_codec.decodeReceiptValue(allocator, raw) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.CorruptReceipt,
+        };
     }
 
     pub fn checkIdempotencyOrExpired(
@@ -127,12 +132,22 @@ pub const Receipts = struct {
         var has_more = false;
 
         while (try it.next()) |kv| {
-            const rcpt = try storage_codec.decodeReceiptValue(allocator, kv.value);
+            const rcpt = storage_codec.decodeReceiptValue(allocator, kv.value) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.CorruptReceipt,
+            };
             defer rcpt.deinit(allocator);
             if (rcpt.revision <= max_revision) {
                 // WAL batch tombstone entry overhead is 9 bytes (flag + klen + vlen) + key.len.
                 const entry_bytes = 9 + kv.key.len;
-                if (swept >= max_receipts or max_bytes == 0 or (swept > 0 and staged_bytes +| entry_bytes > max_bytes)) {
+                if (swept >= max_receipts) {
+                    has_more = true;
+                    break;
+                }
+                if (staged_bytes +| entry_bytes > max_bytes) {
+                    // Enforce `max_bytes` strictly even on the first receipt so a single oversized
+                    // tombstone entry never bypasses the byte cap.
+                    if (swept == 0) return error.RecordTooLarge;
                     has_more = true;
                     break;
                 }
@@ -378,6 +393,16 @@ test "Wave 7 H3: stageSweepUpToFloorBounded enforces count/byte limits with has_
         _ = try lsm.applyWriteBatch(&wb, true);
     }
 
+    // 2b. Strict byte cap on first receipt (max_bytes smaller than single delete entry): returns error.RecordTooLarge!
+    {
+        var wb = WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        try testing.expectError(
+            error.RecordTooLarge,
+            Receipts.stageSweepUpToFloorBounded(testing.allocator, &lsm, &wb, "acme", 7, 100, 5),
+        );
+    }
+
     // 3. Final pass sweeps remaining 3 expired receipts and reports has_more = false while preserving rev=10
     {
         var wb = WriteBatch.init(testing.allocator);
@@ -392,7 +417,7 @@ test "Wave 7 H3: stageSweepUpToFloorBounded enforces count/byte limits with has_
     defer live.deinit(testing.allocator);
     try testing.expectEqual(@as(u64, 10), live.revision);
 
-    // 4. Corrupt receipt payload MUST return a decode error instead of being silently skipped!
+    // 4. Corrupt receipt payload MUST return error.CorruptReceipt instead of raw decode errors (UnexpectedEof / InvalidUtf8)!
     {
         const bad_key = try storage_codec.encodeReceiptKey(testing.allocator, "acme", "c1", "m_corrupt");
         defer testing.allocator.free(bad_key);
@@ -405,7 +430,33 @@ test "Wave 7 H3: stageSweepUpToFloorBounded enforces count/byte limits with has_
         var wb = WriteBatch.init(testing.allocator);
         defer wb.deinit();
         try testing.expectError(
-            error.UnexpectedEof,
+            error.CorruptReceipt,
+            Receipts.stageSweepUpToFloorBounded(testing.allocator, &lsm, &wb, "acme", 10, 100, 1024 * 1024),
+        );
+    }
+
+    // 5. Corrupt UTF-8 inside receipt payload MUST also map to error.CorruptReceipt (never raw error.InvalidUtf8)!
+    {
+        const bad_key = try storage_codec.encodeReceiptKey(testing.allocator, "acme", "c1", "m_corrupt");
+        defer testing.allocator.free(bad_key);
+        const raw_valid = try storage_codec.encodeReceiptValue(testing.allocator, .{
+            .revision = 2,
+            .generation = 1,
+            .status = .ok,
+            .result = .{ .string = "abc" },
+        });
+        defer testing.allocator.free(raw_valid);
+        raw_valid[raw_valid.len - 1] = 0xFF; // corrupt UTF-8 byte in string payload
+        var wb = WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        try wb.put(bad_key, raw_valid);
+        _ = try lsm.applyWriteBatch(&wb, true);
+    }
+    {
+        var wb = WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        try testing.expectError(
+            error.CorruptReceipt,
             Receipts.stageSweepUpToFloorBounded(testing.allocator, &lsm, &wb, "acme", 10, 100, 1024 * 1024),
         );
     }

@@ -51,6 +51,7 @@ import {
   MemoryStorage,
   NormalizedRecordCache,
   OfflineZdbClient,
+  type OfflineResyncEvent,
   type OfflineTransport,
 } from "../src/offline/index.ts";
 
@@ -1644,6 +1645,169 @@ test("H4-ts: CURSOR_EXPIRED resync with shallow parent query preserves nested de
     { revision: 0n, ordinal: null },
     "shallow parent resync must NEVER set a partition checkpoint",
   );
+
+  await client.close();
+});
+
+test("I3-ts: CURSOR_EXPIRED resync surfaces incomplete/failedPaths when descendant exactGet fails and self-heals on next reconnect", async () => {
+  const descendantPath = "/orgs/acme/posts/p1/comments/c1";
+  let failDescendantGet = true;
+  let descendantGetAttempts = 0;
+  let expireCursor = false;
+  let postRev = 5n;
+  let commentRev = 5n;
+  let commentBody = "comment-v1";
+
+  const transport: OfflineTransport = {
+    defaultClientId: "i3-ts-client",
+    nextMutationId: () => "m-i3",
+    async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+      if (req.exactGet && req.path === descendantPath) {
+        descendantGetAttempts += 1;
+        if (failDescendantGet) {
+          throw new Error("ECONNRESET: transient failure fetching nested descendant");
+        }
+        return {
+          snapshotRevision: commentRev,
+          databaseEpoch: 1n,
+          count: 1n,
+          items: [
+            {
+              partitionId: "acme",
+              path: descendantPath,
+              revision: commentRev,
+              generation: 1n,
+              deleted: false,
+              payload: { body: commentBody },
+            },
+          ],
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      }
+      if (!req.exactGet && req.path === "/orgs/acme/posts") {
+        return {
+          snapshotRevision: postRev,
+          databaseEpoch: 1n,
+          count: 1n,
+          items: [
+            {
+              partitionId: "acme",
+              path: "/orgs/acme/posts/p1",
+              revision: postRev,
+              generation: 1n,
+              deleted: false,
+              payload: { title: `Post-${postRev}` },
+            },
+          ],
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      }
+      return {
+        snapshotRevision: postRev,
+        databaseEpoch: 1n,
+        count: 0n,
+        items: [],
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate() {
+      throw new Error("unused");
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+    async pullChanges(): Promise<SyncPullResp> {
+      if (expireCursor) {
+        expireCursor = false;
+        throw new ZdbError(ErrorCode.CURSOR_EXPIRED, "journal cursor expired");
+      }
+      return {
+        databaseEpoch: 1n,
+        currentRevision: postRev,
+        gcFloorRevision: 0n,
+        securityVersion: 1n,
+        events: [],
+        hasMore: false,
+        lastOrdinal: 0xffffffff,
+      };
+    },
+  };
+
+  const resyncEvents: OfflineResyncEvent[] = [];
+  const client = new OfflineZdbClient({
+    clientId: "i3-ts-client",
+    transport,
+    storage: new MemoryStorage(),
+    online: true,
+    onResync: (ev) => resyncEvents.push(ev),
+    boundaryRules: [
+      {
+        pattern: "/orgs/$orgId/posts/$postId/comments/$commentId",
+        partitionSource: "orgId",
+        partitionIsLiteral: false,
+        bucketVar: null,
+        bucketCount: 0,
+      },
+    ],
+  });
+  await client.init();
+
+  // Seed shallow parent query + nested descendant in local cache
+  await client.at("/orgs/acme/posts").shallow().list();
+  await client.getCache().putRecord({
+    partitionId: "acme",
+    path: descendantPath,
+    revision: 5n,
+    generation: 1n,
+    deleted: false,
+    payload: { body: "comment-v1" },
+  });
+
+  // Go offline, advance server, trigger CURSOR_EXPIRED while descendant GET fails
+  await client.simulateOffline();
+  postRev = 42n;
+  commentRev = 42n;
+  commentBody = "comment-v2-self-healed";
+  expireCursor = true;
+  failDescendantGet = true;
+  descendantGetAttempts = 0;
+
+  // Reconnect #1: descendant GET fails (initial + 1 retry = 2 attempts) -> MUST report incomplete: true + failedPaths!
+  const report1 = await client.reconnect();
+  assert.equal(report1.resynced, true);
+  assert.equal(report1.incomplete, true);
+  assert.deepEqual(report1.failedPaths, [descendantPath]);
+  assert.equal(descendantGetAttempts, 2, "expected 1 initial attempt + 1 retry on transient error");
+  assert.equal(resyncEvents.length, 1);
+  assert.equal(resyncEvents[0].incomplete, true);
+  assert.deepEqual(resyncEvents[0].failedPaths, [descendantPath]);
+  assert.deepEqual(client.getPendingResyncPaths(), [descendantPath]);
+  // Cache was reset on CURSOR_EXPIRED so descendant is not yet present
+  assert.equal(client.getCache().getRecord(descendantPath), undefined);
+
+  // Reconnect #2: transport recovers (no CURSOR_EXPIRED needed!) -> pendingResyncPaths automatically retried!
+  await client.simulateOffline();
+  failDescendantGet = false;
+  descendantGetAttempts = 0;
+
+  const report2 = await client.reconnect();
+  assert.equal(report2.incomplete, false);
+  assert.deepEqual(report2.failedPaths, []);
+  assert.equal(descendantGetAttempts, 1);
+  assert.deepEqual(client.getPendingResyncPaths(), []);
+
+  // Verify descendant c1 was automatically recovered into cache!
+  await client.simulateOffline();
+  const c1After = await client.at(descendantPath).get();
+  assert.deepEqual(c1After.data, { body: "comment-v2-self-healed" });
+  const p1After = await client.at("/orgs/acme/posts/p1").get();
+  assert.deepEqual(p1After.data, { title: "Post-42" });
 
   await client.close();
 });

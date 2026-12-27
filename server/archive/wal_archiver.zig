@@ -436,6 +436,28 @@ pub fn versionedSegmentObjectKeyForNodeAlloc(
     return std.fmt.allocPrint(allocator, "wal/{d}/{s}/{d}_v{d}_{x:0>8}.wal", .{ epoch, node_id, segment_id, byte_len, crc32c });
 }
 
+/// Strictly validates that `key` matches the EXACT immutable versioned segment key owned by
+/// `(epoch, node_id, seg_id, byte_len, crc32c)`:
+/// `wal/<epoch>/<node_id>/<seg_id>_v<byte_len>_<crc32c_hex>.wal` (or without `<node_id>/` if empty).
+/// Refuses unversioned `.wal` files and keys belonging to another epoch, node, segment, size, or CRC.
+pub fn isOwnedVersionedSegmentKey(
+    key: []const u8,
+    epoch: u64,
+    node_id: []const u8,
+    seg_id: u64,
+    byte_len: u64,
+    crc32c: u32,
+) bool {
+    if (!isSafeWalObjectKey(key)) return false;
+    if (node_id.len > 0 and !isSafeNodeId(node_id)) return false;
+    var buf: [512]u8 = undefined;
+    const expected = if (node_id.len == 0)
+        std.fmt.bufPrint(&buf, "wal/{d}/{d}_v{d}_{x:0>8}.wal", .{ epoch, seg_id, byte_len, crc32c }) catch return false
+    else
+        std.fmt.bufPrint(&buf, "wal/{d}/{s}/{d}_v{d}_{x:0>8}.wal", .{ epoch, node_id, seg_id, byte_len, crc32c }) catch return false;
+    return std.mem.eql(u8, key, expected);
+}
+
 /// Node/lineage-scoped WAL manifest object key (`wal/<epoch>/<node_id>/wal_manifest.json`).
 pub fn manifestObjectKeyForNodeAlloc(
     allocator: Allocator,
@@ -589,6 +611,11 @@ const ArchivedSegmentState = struct {
     }
 };
 
+const PendingDelete = struct {
+    object_key: []u8,
+    superseded_at_ns: i64,
+};
+
 pub const SealedArchivedCallback = *const fn (ctx: ?*anyopaque, max_sealed_seg_id: u64) void;
 
 pub const WalArchiverOptions = struct {
@@ -598,6 +625,7 @@ pub const WalArchiverOptions = struct {
     on_sealed_archived: ?SealedArchivedCallback = null,
     on_sealed_archived_ctx: ?*anyopaque = null,
     allow_legacy_lineage_adopt: bool = false,
+    superseded_grace_ns: i64 = 60 * std.time.ns_per_s,
 };
 
 /// Continuous incremental WAL archiver watching `{data_dir}/wal/wal_*.log` and uploading
@@ -621,10 +649,13 @@ pub const WalArchiver = struct {
     on_sealed_archived: ?SealedArchivedCallback = null,
     on_sealed_archived_ctx: ?*anyopaque = null,
     allow_legacy_lineage_adopt: bool = false,
+    superseded_grace_ns: i64 = 60 * std.time.ns_per_s,
 
     mutex: std.Io.Mutex = .init,
     /// Strictly PUBLISHED archived segments (updated ONLY after `wal_manifest.json` PUT succeeds!).
     archived: std.AutoHashMapUnmanaged(u64, ArchivedSegmentState) = .empty,
+    /// Ownership-validated superseded versioned segment keys awaiting restore grace-window expiration.
+    pending_deletes: std.ArrayList(PendingDelete) = .empty,
     manifest_loaded: bool = false,
     manifest_dirty: bool = false,
     archive_errors_total: std.atomic.Value(u64) = .init(0),
@@ -681,6 +712,7 @@ pub const WalArchiver = struct {
             .on_sealed_archived = opts.on_sealed_archived,
             .on_sealed_archived_ctx = opts.on_sealed_archived_ctx,
             .allow_legacy_lineage_adopt = opts.allow_legacy_lineage_adopt,
+            .superseded_grace_ns = opts.superseded_grace_ns,
         };
     }
 
@@ -689,6 +721,8 @@ pub const WalArchiver = struct {
         var it = self.archived.valueIterator();
         while (it.next()) |st| st.deinit(self.allocator);
         self.archived.deinit(self.allocator);
+        for (self.pending_deletes.items) |pd| self.allocator.free(pd.object_key);
+        self.pending_deletes.deinit(self.allocator);
         if (self.lineage_id.len > 0) self.allocator.free(self.lineage_id);
         self.allocator.free(self.node_id);
         self.allocator.free(self.data_dir);
@@ -878,7 +912,11 @@ pub const WalArchiver = struct {
             for (superseded_keys.items) |k| self.allocator.free(k);
             superseded_keys.deinit(self.allocator);
         }
-        var manifest_committed = false;
+        var due_deletes: std.ArrayList([]u8) = .empty;
+        defer {
+            for (due_deletes.items) |k| self.allocator.free(k);
+            due_deletes.deinit(self.allocator);
+        }
 
         {
             self.mutex.lockUncancelable(self.io);
@@ -891,216 +929,267 @@ pub const WalArchiver = struct {
             const wal_dir_path = try std.fmt.allocPrint(self.allocator, "{s}/wal", .{self.data_dir});
             defer self.allocator.free(wal_dir_path);
 
-            var wal_dir = std.Io.Dir.cwd().openDir(self.io, wal_dir_path, .{ .iterate = true }) catch |err| switch (err) {
-                error.FileNotFound => return stats,
+            var wal_dir_opt: ?std.Io.Dir = std.Io.Dir.cwd().openDir(self.io, wal_dir_path, .{ .iterate = true }) catch |err| switch (err) {
+                error.FileNotFound => null,
                 else => return err,
             };
-            defer wal_dir.close(self.io);
+            defer if (wal_dir_opt) |*d| d.close(self.io);
 
-            const LocalSeg = struct {
-                id: u64,
-                name: []u8,
-            };
-            var local_segs: std.ArrayList(LocalSeg) = .empty;
-            defer {
-                for (local_segs.items) |s| self.allocator.free(s.name);
-                local_segs.deinit(self.allocator);
-            }
-
-            var it = wal_dir.iterate();
-            while (try it.next(self.io)) |entry| {
-                if (entry.kind == .directory) continue;
-                if (parseWalSegmentFilename(entry.name)) |seg_id| {
-                    try local_segs.append(self.allocator, .{
-                        .id = seg_id,
-                        .name = try self.allocator.dupe(u8, entry.name),
-                    });
+            if (wal_dir_opt) |wal_dir| {
+                const LocalSeg = struct {
+                    id: u64,
+                    name: []u8,
+                };
+                var local_segs: std.ArrayList(LocalSeg) = .empty;
+                defer {
+                    for (local_segs.items) |s| self.allocator.free(s.name);
+                    local_segs.deinit(self.allocator);
                 }
-            }
 
-            // Stage ALL segment mutations in `pending_updates` and NEVER mutate `self.archived`
-            // (published state) until `putObject(manifest_key, ...)` succeeds!
-            var pending_updates: std.AutoHashMapUnmanaged(u64, ArchivedSegmentState) = .empty;
-            defer {
-                var pit = pending_updates.valueIterator();
-                while (pit.next()) |pst| pst.deinit(self.allocator);
-                pending_updates.deinit(self.allocator);
-            }
-
-            var bucket_ensured = false;
-
-            if (local_segs.items.len > 0) {
-                std.mem.sort(LocalSeg, local_segs.items, {}, struct {
-                    fn lessThan(_: void, a: LocalSeg, b: LocalSeg) bool {
-                        return a.id < b.id;
+                var it = wal_dir.iterate();
+                while (try it.next(self.io)) |entry| {
+                    if (entry.kind == .directory) continue;
+                    if (parseWalSegmentFilename(entry.name)) |seg_id| {
+                        try local_segs.append(self.allocator, .{
+                            .id = seg_id,
+                            .name = try self.allocator.dupe(u8, entry.name),
+                        });
                     }
-                }.lessThan);
+                }
 
-                const highest_seg_id = local_segs.items[local_segs.items.len - 1].id;
-                const now_ns = self.nowNs();
+                // Stage ALL segment mutations in `pending_updates` and NEVER mutate `self.archived`
+                // (published state) until `putObject(manifest_key, ...)` succeeds!
+                var pending_updates: std.AutoHashMapUnmanaged(u64, ArchivedSegmentState) = .empty;
+                defer {
+                    var pit = pending_updates.valueIterator();
+                    while (pit.next()) |pst| pst.deinit(self.allocator);
+                    pending_updates.deinit(self.allocator);
+                }
 
-                for (local_segs.items) |seg| {
-                    stats.segments_scanned += 1;
-                    const is_active = (seg.id == highest_seg_id);
-                    const is_sealed = !is_active;
+                var bucket_ensured = false;
 
-                    const raw = readWalFileReadOnly(self.allocator, self.io, wal_dir, seg.name) catch |err| switch (err) {
-                        error.FileNotFound => continue, // Deleted by compaction concurrently
-                        else => return err,
-                    };
-                    defer self.allocator.free(raw);
+                if (local_segs.items.len > 0) {
+                    std.mem.sort(LocalSeg, local_segs.items, {}, struct {
+                        fn lessThan(_: void, a: LocalSeg, b: LocalSeg) bool {
+                            return a.id < b.id;
+                        }
+                    }.lessThan);
 
-                    const scan = try scanValidWalPrefix(raw, seg.id, is_active);
-                    if (scan.frame_count == 0 or scan.valid_end_offset <= wal_mod.wal_header_bytes) {
-                        continue;
-                    }
+                    const highest_seg_id = local_segs.items[local_segs.items.len - 1].id;
+                    const now_ns = self.nowNs();
 
-                    const valid_slice = raw[0..scan.valid_end_offset];
-                    const seg_crc = Crc32c.hash(valid_slice);
+                    for (local_segs.items) |seg| {
+                        stats.segments_scanned += 1;
+                        const is_active = (seg.id == highest_seg_id);
+                        const is_sealed = !is_active;
 
-                    // Check against strictly PUBLISHED state (`self.archived`).
-                    if (self.archived.getPtr(seg.id)) |prev| {
-                        const content_unchanged = (prev.byte_len == valid_slice.len and
-                            prev.max_seq == scan.max_seq and
-                            prev.crc32c == seg_crc);
-                        if (content_unchanged) {
-                            if (prev.max_seq > stats.max_archived_seq) stats.max_archived_seq = prev.max_seq;
-                            if (prev.sealed == is_sealed) {
-                                continue;
-                            }
-                            // Segment transitioned active -> sealed with identical bytes: stage in `pending_updates` only!
-                            if (!prev.sealed and is_sealed) {
-                                var staged = try prev.clone(self.allocator);
-                                errdefer staged.deinit(self.allocator);
-                                staged.sealed = true;
-                                try pending_updates.put(self.allocator, seg.id, staged);
-                                self.manifest_dirty = true;
-                                continue;
+                        const raw = readWalFileReadOnly(self.allocator, self.io, wal_dir, seg.name) catch |err| switch (err) {
+                            error.FileNotFound => continue, // Deleted by compaction concurrently
+                            else => return err,
+                        };
+                        defer self.allocator.free(raw);
+
+                        const scan = try scanValidWalPrefix(raw, seg.id, is_active);
+                        if (scan.frame_count == 0 or scan.valid_end_offset <= wal_mod.wal_header_bytes) {
+                            continue;
+                        }
+
+                        const valid_slice = raw[0..scan.valid_end_offset];
+                        const seg_crc = Crc32c.hash(valid_slice);
+
+                        // Check against strictly PUBLISHED state (`self.archived`).
+                        if (self.archived.getPtr(seg.id)) |prev| {
+                            const content_unchanged = (prev.byte_len == valid_slice.len and
+                                prev.max_seq == scan.max_seq and
+                                prev.crc32c == seg_crc);
+                            if (content_unchanged) {
+                                if (prev.max_seq > stats.max_archived_seq) stats.max_archived_seq = prev.max_seq;
+                                if (prev.sealed == is_sealed) {
+                                    continue;
+                                }
+                                // Segment transitioned active -> sealed with identical bytes: stage in `pending_updates` only!
+                                if (!prev.sealed and is_sealed) {
+                                    var staged = try prev.clone(self.allocator);
+                                    errdefer staged.deinit(self.allocator);
+                                    staged.sealed = true;
+                                    try pending_updates.put(self.allocator, seg.id, staged);
+                                    self.manifest_dirty = true;
+                                    continue;
+                                }
                             }
                         }
-                    }
 
-                    if (!bucket_ensured) {
-                        try self.client.ensureBucket();
-                        bucket_ensured = true;
-                    }
+                        if (!bucket_ensured) {
+                            try self.client.ensureBucket();
+                            bucket_ensured = true;
+                        }
 
-                    const obj_key = try versionedSegmentObjectKeyForNodeAlloc(
-                        self.allocator,
-                        self.database_epoch,
-                        self.node_id,
-                        seg.id,
-                        valid_slice.len,
-                        seg_crc,
-                    );
-                    var key_owned = true;
-                    errdefer if (key_owned) self.allocator.free(obj_key);
-                    try self.client.putObject(obj_key, valid_slice);
+                        const obj_key = try versionedSegmentObjectKeyForNodeAlloc(
+                            self.allocator,
+                            self.database_epoch,
+                            self.node_id,
+                            seg.id,
+                            valid_slice.len,
+                            seg_crc,
+                        );
+                        var key_owned = true;
+                        errdefer if (key_owned) self.allocator.free(obj_key);
+                        try self.client.putObject(obj_key, valid_slice);
 
-                    var staged: ArchivedSegmentState = if (self.archived.getPtr(seg.id)) |prev| blk: {
-                        var copy = try prev.clone(self.allocator);
-                        errdefer copy.deinit(self.allocator);
-                        if (scan.max_seq > copy.max_seq) {
-                            const span_min = @max(scan.min_seq, copy.max_seq + 1);
-                            try copy.spans.append(self.allocator, .{
-                                .min_seq = span_min,
+                        var staged: ArchivedSegmentState = if (self.archived.getPtr(seg.id)) |prev| blk: {
+                            var copy = try prev.clone(self.allocator);
+                            errdefer copy.deinit(self.allocator);
+                            if (scan.max_seq > copy.max_seq) {
+                                const span_min = @max(scan.min_seq, copy.max_seq + 1);
+                                try copy.spans.append(self.allocator, .{
+                                    .min_seq = span_min,
+                                    .max_seq = scan.max_seq,
+                                    .ts_ns = now_ns,
+                                });
+                                copy.max_seq = scan.max_seq;
+                                if (now_ns > copy.max_ts_ns) copy.max_ts_ns = now_ns;
+                            }
+                            if (scan.min_seq < copy.min_seq) copy.min_seq = scan.min_seq;
+                            copy.crc32c = seg_crc;
+                            copy.byte_len = valid_slice.len;
+                            copy.sealed = is_sealed;
+                            if (prev.object_key.len > 0 and
+                                !std.mem.eql(u8, prev.object_key, obj_key) and
+                                isOwnedVersionedSegmentKey(
+                                    prev.object_key,
+                                    self.database_epoch,
+                                    self.node_id,
+                                    prev.segment_id,
+                                    prev.byte_len,
+                                    prev.crc32c,
+                                ))
+                            {
+                                const old_dup = try self.allocator.dupe(u8, prev.object_key);
+                                errdefer self.allocator.free(old_dup);
+                                try superseded_keys.append(self.allocator, old_dup);
+                            }
+                            if (copy.object_key.len > 0) self.allocator.free(copy.object_key);
+                            copy.object_key = obj_key;
+                            key_owned = false;
+                            break :blk copy;
+                        } else blk: {
+                            var fresh = ArchivedSegmentState{
+                                .segment_id = seg.id,
+                                .min_seq = scan.min_seq,
+                                .max_seq = scan.max_seq,
+                                .min_ts_ns = now_ns,
+                                .max_ts_ns = now_ns,
+                                .crc32c = seg_crc,
+                                .byte_len = valid_slice.len,
+                                .sealed = is_sealed,
+                                .object_key = obj_key,
+                            };
+                            key_owned = false;
+                            errdefer fresh.deinit(self.allocator);
+                            try fresh.spans.append(self.allocator, .{
+                                .min_seq = scan.min_seq,
                                 .max_seq = scan.max_seq,
                                 .ts_ns = now_ns,
                             });
-                            copy.max_seq = scan.max_seq;
-                            if (now_ns > copy.max_ts_ns) copy.max_ts_ns = now_ns;
-                        }
-                        if (scan.min_seq < copy.min_seq) copy.min_seq = scan.min_seq;
-                        copy.crc32c = seg_crc;
-                        copy.byte_len = valid_slice.len;
-                        copy.sealed = is_sealed;
-                        if (prev.object_key.len > 0 and !std.mem.eql(u8, prev.object_key, obj_key) and isSafeWalObjectKey(prev.object_key)) {
-                            const old_dup = try self.allocator.dupe(u8, prev.object_key);
-                            errdefer self.allocator.free(old_dup);
-                            try superseded_keys.append(self.allocator, old_dup);
-                        }
-                        if (copy.object_key.len > 0) self.allocator.free(copy.object_key);
-                        copy.object_key = obj_key;
-                        key_owned = false;
-                        break :blk copy;
-                    } else blk: {
-                        var fresh = ArchivedSegmentState{
-                            .segment_id = seg.id,
-                            .min_seq = scan.min_seq,
-                            .max_seq = scan.max_seq,
-                            .min_ts_ns = now_ns,
-                            .max_ts_ns = now_ns,
-                            .crc32c = seg_crc,
-                            .byte_len = valid_slice.len,
-                            .sealed = is_sealed,
-                            .object_key = obj_key,
+                            break :blk fresh;
                         };
-                        key_owned = false;
-                        errdefer fresh.deinit(self.allocator);
-                        try fresh.spans.append(self.allocator, .{
-                            .min_seq = scan.min_seq,
-                            .max_seq = scan.max_seq,
-                            .ts_ns = now_ns,
-                        });
-                        break :blk fresh;
-                    };
-                    errdefer staged.deinit(self.allocator);
+                        errdefer staged.deinit(self.allocator);
 
-                    try pending_updates.put(self.allocator, seg.id, staged);
+                        try pending_updates.put(self.allocator, seg.id, staged);
 
-                    stats.segments_uploaded += 1;
-                    stats.bytes_uploaded += valid_slice.len;
-                    if (scan.max_seq > stats.max_archived_seq) stats.max_archived_seq = scan.max_seq;
-                    self.manifest_dirty = true;
-                }
-            }
-
-            if (self.manifest_dirty or pending_updates.count() > 0) {
-                self.manifest_dirty = true;
-                if (!bucket_ensured) {
-                    try self.client.ensureBucket();
-                }
-                // Upload manifest from merged view (`self.archived` + `pending_updates`).
-                // If this fails, `self.archived` is untouched, `self.manifest_dirty` stays `true`,
-                // and `lsm.setArchivedWalSegment(...)` is NEVER advanced!
-                try self.uploadManifestWithPendingLocked(&pending_updates);
-
-                // Manifest PUT succeeded! Commit `pending_updates` into `self.archived` infallibly.
-                try self.archived.ensureUnusedCapacity(self.allocator, pending_updates.count());
-                var pit = pending_updates.iterator();
-                while (pit.next()) |entry| {
-                    const seg_id = entry.key_ptr.*;
-                    const new_st = entry.value_ptr.*;
-                    if (self.archived.getPtr(seg_id)) |old_st| {
-                        old_st.deinit(self.allocator);
-                        old_st.* = new_st;
-                    } else {
-                        self.archived.putAssumeCapacity(seg_id, new_st);
+                        stats.segments_uploaded += 1;
+                        stats.bytes_uploaded += valid_slice.len;
+                        if (scan.max_seq > stats.max_archived_seq) stats.max_archived_seq = scan.max_seq;
+                        self.manifest_dirty = true;
                     }
                 }
-                // Ownership of every `ArchivedSegmentState` transferred to `self.archived`; clear map without freeing spans.
-                pending_updates.clearRetainingCapacity();
-                self.manifest_dirty = false;
-                manifest_committed = true;
+
+                if (self.manifest_dirty or pending_updates.count() > 0) {
+                    self.manifest_dirty = true;
+                    if (!bucket_ensured) {
+                        try self.client.ensureBucket();
+                    }
+                    // Upload manifest from merged view (`self.archived` + `pending_updates`).
+                    // If this fails, `self.archived` is untouched, `self.manifest_dirty` stays `true`,
+                    // and `lsm.setArchivedWalSegment(...)` is NEVER advanced!
+                    try self.uploadManifestWithPendingLocked(&pending_updates);
+
+                    // Manifest PUT succeeded! Commit `pending_updates` into `self.archived` infallibly.
+                    try self.archived.ensureUnusedCapacity(self.allocator, pending_updates.count());
+                    if (superseded_keys.items.len > 0) {
+                        try self.pending_deletes.ensureUnusedCapacity(self.allocator, superseded_keys.items.len);
+                    }
+                    var pit = pending_updates.iterator();
+                    while (pit.next()) |entry| {
+                        const seg_id = entry.key_ptr.*;
+                        const new_st = entry.value_ptr.*;
+                        if (self.archived.getPtr(seg_id)) |old_st| {
+                            old_st.deinit(self.allocator);
+                            old_st.* = new_st;
+                        } else {
+                            self.archived.putAssumeCapacity(seg_id, new_st);
+                        }
+                    }
+                    // Ownership of every `ArchivedSegmentState` transferred to `self.archived`; clear map without freeing spans.
+                    pending_updates.clearRetainingCapacity();
+                    self.manifest_dirty = false;
+
+                    // Enqueue validated owned superseded keys with the commit timestamp so in-flight
+                    // restores have a grace window before deletion.
+                    if (superseded_keys.items.len > 0) {
+                        const superseded_at_ns = self.nowNs();
+                        for (superseded_keys.items) |old_key| {
+                            self.pending_deletes.appendAssumeCapacity(.{
+                                .object_key = old_key,
+                                .superseded_at_ns = superseded_at_ns,
+                            });
+                        }
+                        superseded_keys.clearRetainingCapacity();
+                    }
+                }
+
+                var vit = self.archived.valueIterator();
+                while (vit.next()) |st| {
+                    if (st.sealed and st.segment_id > max_archived_sealed_seg_id) {
+                        max_archived_sealed_seg_id = st.segment_id;
+                    }
+                }
+                lsm_to_notify = self.lsm;
+                cb_to_notify = self.on_sealed_archived;
+                cb_ctx = self.on_sealed_archived_ctx;
             }
 
-            var vit = self.archived.valueIterator();
-            while (vit.next()) |st| {
-                if (st.sealed and st.segment_id > max_archived_sealed_seg_id) {
-                    max_archived_sealed_seg_id = st.segment_id;
+            // Collect any superseded objects whose restore grace window has elapsed.
+            if (self.pending_deletes.items.len > 0) {
+                const drain_now_ns = self.nowNs();
+                var due_count: usize = 0;
+                for (self.pending_deletes.items) |pd| {
+                    const elapsed_ns: i128 = @as(i128, drain_now_ns) - @as(i128, pd.superseded_at_ns);
+                    if (self.superseded_grace_ns <= 0 or elapsed_ns >= @as(i128, self.superseded_grace_ns)) {
+                        due_count += 1;
+                    }
+                }
+                if (due_count > 0) {
+                    try due_deletes.ensureUnusedCapacity(self.allocator, due_count);
+                    var write_idx: usize = 0;
+                    for (self.pending_deletes.items) |pd| {
+                        const elapsed_ns: i128 = @as(i128, drain_now_ns) - @as(i128, pd.superseded_at_ns);
+                        if (self.superseded_grace_ns <= 0 or elapsed_ns >= @as(i128, self.superseded_grace_ns)) {
+                            due_deletes.appendAssumeCapacity(pd.object_key);
+                        } else {
+                            self.pending_deletes.items[write_idx] = pd;
+                            write_idx += 1;
+                        }
+                    }
+                    self.pending_deletes.shrinkRetainingCapacity(write_idx);
                 }
             }
-            lsm_to_notify = self.lsm;
-            cb_to_notify = self.on_sealed_archived;
-            cb_ctx = self.on_sealed_archived_ctx;
         }
 
-        // Best-effort cleanup of superseded versioned segment objects ONLY AFTER manifest PUT succeeded
-        // and `self.archived` was updated.
-        if (manifest_committed) {
-            for (superseded_keys.items) |old_key| {
-                self.client.deleteObject(old_key) catch {};
-            }
+        // Best-effort cleanup of grace-expired, ownership-validated superseded versioned segment objects
+        // OUTSIDE `self.mutex`.
+        for (due_deletes.items) |old_key| {
+            self.client.deleteObject(old_key) catch {};
         }
 
         // Notify LSM archival pin / callback OUTSIDE `self.mutex` only AFTER manifest is durably uploaded.
@@ -1911,6 +2000,7 @@ test "H4-pitr: strict legacy lineage seeding fails closed by default and superse
         .node_id = node_id,
         .clock_override = sim_clock.clock(),
         .allow_legacy_lineage_adopt = true,
+        .superseded_grace_ns = 0,
     });
     defer arch.deinit();
 
@@ -1939,4 +2029,241 @@ test "H4-pitr: strict legacy lineage seeding fails closed by default and superse
     try testing.expect(!std.mem.eql(u8, v1_key, v2_key));
     try testing.expect((try client.headObject(v2_key)) != null);
     try testing.expect((try client.headObject(v1_key)) == null);
+}
+
+test "I3-pitr: WalArchiver enforces ownership validation and 60s restore grace window before deleting superseded WAL segments" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // 1. Direct unit checks for `isOwnedVersionedSegmentKey`
+    try testing.expect(isOwnedVersionedSegmentKey(
+        "wal/7/node-a/12_v4096_01ab23cd.wal",
+        7,
+        "node-a",
+        12,
+        4096,
+        0x01ab23cd,
+    ));
+    // Unversioned `.wal` key MUST be rejected
+    try testing.expect(!isOwnedVersionedSegmentKey(
+        "wal/7/node-a/12.wal",
+        7,
+        "node-a",
+        12,
+        4096,
+        0x01ab23cd,
+    ));
+    // Foreign node key MUST be rejected
+    try testing.expect(!isOwnedVersionedSegmentKey(
+        "wal/7/node-b/12_v4096_01ab23cd.wal",
+        7,
+        "node-a",
+        12,
+        4096,
+        0x01ab23cd,
+    ));
+    // Foreign epoch key MUST be rejected
+    try testing.expect(!isOwnedVersionedSegmentKey(
+        "wal/8/node-a/12_v4096_01ab23cd.wal",
+        7,
+        "node-a",
+        12,
+        4096,
+        0x01ab23cd,
+    ));
+    // Mismatched segment id / byte_len / crc32c MUST be rejected
+    try testing.expect(!isOwnedVersionedSegmentKey(
+        "wal/7/node-a/13_v4096_01ab23cd.wal",
+        7,
+        "node-a",
+        12,
+        4096,
+        0x01ab23cd,
+    ));
+    try testing.expect(!isOwnedVersionedSegmentKey(
+        "wal/7/node-a/12_v4097_01ab23cd.wal",
+        7,
+        "node-a",
+        12,
+        4096,
+        0x01ab23cd,
+    ));
+    try testing.expect(!isOwnedVersionedSegmentKey(
+        "wal/7/node-a/12_v4096_deadbeef.wal",
+        7,
+        "node-a",
+        12,
+        4096,
+        0x01ab23cd,
+    ));
+    // Path traversal MUST be rejected
+    try testing.expect(!isOwnedVersionedSegmentKey(
+        "wal/7/../node-a/12_v4096_01ab23cd.wal",
+        7,
+        "node-a",
+        12,
+        4096,
+        0x01ab23cd,
+    ));
+
+    const arch_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/i3_wal_arch", .{&tmp.sub_path});
+    defer testing.allocator.free(arch_dir);
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/i3_wal_src", .{&tmp.sub_path});
+    defer testing.allocator.free(src_dir);
+
+    var client = try ObjectStoreClient.initLocalDir(testing.allocator, testing.io, arch_dir, "zdb-i3");
+    defer client.deinit();
+
+    try std.Io.Dir.cwd().createDirPath(testing.io, src_dir);
+    var sh = try std.Io.Dir.cwd().openDir(testing.io, src_dir, .{ .iterate = true });
+    defer sh.close(testing.io);
+    var posix = io_mod.PosixStorageIO.init(testing.allocator, testing.io, sh);
+    defer posix.deinit();
+    var sim_clock = io_mod.SimClock.init(1_790_000_000_000_000_000);
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, posix.storageIO(), sim_clock.clock(), ".", .{
+        .wal_segment_bytes = 64 * 1024, // Keep writes in active segment 1 so it grows in place
+        .max_memtable_bytes = 64 * 1024,
+        .auto_compact_on_flush = false,
+    });
+    defer lsm.close();
+
+    const epoch = lsm.manifest.database_epoch;
+    const node_id = "node-i3";
+
+    // 2. Grace window test (default 60s): superseded key retained until 60s elapses, then deleted!
+    {
+        var arch = try WalArchiver.initWithOptions(testing.allocator, testing.io, src_dir, &client, epoch, .{
+            .node_id = node_id,
+            .clock_override = sim_clock.clock(),
+        });
+        defer arch.deinit();
+        try testing.expectEqual(@as(i64, 60 * std.time.ns_per_s), arch.superseded_grace_ns);
+
+        _ = try lsm.applyBatch(&.{.{ .key = "k1", .value = "v1" }}, &.{}, true);
+        _ = try arch.archiveOnce();
+
+        const man1 = try WalArchiver.loadManifestForNode(testing.allocator, &client, epoch, node_id);
+        defer man1.deinit(testing.allocator);
+        const v1_key = try testing.allocator.dupe(u8, man1.segments[0].object_key);
+        defer testing.allocator.free(v1_key);
+        try testing.expect((try client.headObject(v1_key)) != null);
+
+        // Supersede segment 1 at T+5s -> v1_key MUST STILL exist immediately after commit!
+        sim_clock.advanceNs(5 * std.time.ns_per_s);
+        _ = try lsm.applyBatch(&.{.{ .key = "k2", .value = "v2" }}, &.{}, true);
+        _ = try arch.archiveOnce();
+
+        const man2 = try WalArchiver.loadManifestForNode(testing.allocator, &client, epoch, node_id);
+        defer man2.deinit(testing.allocator);
+        const v2_key = try testing.allocator.dupe(u8, man2.segments[0].object_key);
+        defer testing.allocator.free(v2_key);
+        try testing.expect(!std.mem.eql(u8, v1_key, v2_key));
+        try testing.expect((try client.headObject(v2_key)) != null);
+        try testing.expect((try client.headObject(v1_key)) != null);
+
+        // At +59s after supersede: v1_key MUST STILL be retained!
+        sim_clock.advanceNs(59 * std.time.ns_per_s);
+        const st_mid = try arch.archiveOnce();
+        try testing.expectEqual(@as(usize, 0), st_mid.segments_uploaded);
+        try testing.expect((try client.headObject(v1_key)) != null);
+
+        // At +60s after supersede: v1_key MUST be deleted (even with 0 new WAL writes)!
+        sim_clock.advanceNs(1 * std.time.ns_per_s);
+        const st_done = try arch.archiveOnce();
+        try testing.expectEqual(@as(usize, 0), st_done.segments_uploaded);
+        try testing.expect((try client.headObject(v1_key)) == null);
+        try testing.expect((try client.headObject(v2_key)) != null);
+    }
+
+    // 3. Ownership-safe refusal: if remote manifest points segment 1 at an unversioned `.wal` key
+    //    or a foreign-node key, WalArchiver MUST NEVER delete those objects when superseding segment 1!
+    const lineage_id = (try readLineageIdOptional(testing.allocator, testing.io, src_dir)).?;
+    defer testing.allocator.free(lineage_id);
+
+    const man_key = try manifestObjectKeyForNodeAlloc(testing.allocator, epoch, node_id);
+    defer testing.allocator.free(man_key);
+
+    // Case 3a: unversioned `.wal` key
+    {
+        const unversioned_key = try segmentObjectKeyForNodeAlloc(testing.allocator, epoch, node_id, 1);
+        defer testing.allocator.free(unversioned_key);
+        try client.putObject(unversioned_key, "legacy-unversioned-bytes");
+
+        var segs = [_]WalSegmentMeta{.{
+            .segment_id = 1,
+            .min_seq = 1,
+            .max_seq = 1,
+            .min_ts_ns = sim_clock.clock().nowNs(),
+            .max_ts_ns = sim_clock.clock().nowNs(),
+            .crc32c = 0x11111111,
+            .byte_len = 24,
+            .sealed = false,
+            .object_key = unversioned_key,
+        }};
+        const seeded = WalArchiveManifest{
+            .database_epoch = epoch,
+            .node_id = node_id,
+            .lineage_id = lineage_id,
+            .max_ts_ns = segs[0].max_ts_ns,
+            .segments = &segs,
+        };
+        const raw = try seeded.encodeJsonAlloc(testing.allocator);
+        defer testing.allocator.free(raw);
+        try client.putObject(man_key, raw);
+
+        var arch = try WalArchiver.initWithOptions(testing.allocator, testing.io, src_dir, &client, epoch, .{
+            .node_id = node_id,
+            .clock_override = sim_clock.clock(),
+            .superseded_grace_ns = 0,
+        });
+        defer arch.deinit();
+
+        const st = try arch.archiveOnce();
+        try testing.expectEqual(@as(usize, 1), st.segments_uploaded);
+        // Unversioned object MUST remain untouched!
+        try testing.expect((try client.headObject(unversioned_key)) != null);
+    }
+
+    // Case 3b: foreign-node versioned key
+    {
+        const foreign_key = try versionedSegmentObjectKeyForNodeAlloc(testing.allocator, epoch, "foreign-node", 1, 24, 0x22222222);
+        defer testing.allocator.free(foreign_key);
+        try client.putObject(foreign_key, "foreign-node-wal-bytes!!");
+
+        var segs = [_]WalSegmentMeta{.{
+            .segment_id = 1,
+            .min_seq = 1,
+            .max_seq = 1,
+            .min_ts_ns = sim_clock.clock().nowNs(),
+            .max_ts_ns = sim_clock.clock().nowNs(),
+            .crc32c = 0x22222222,
+            .byte_len = 24,
+            .sealed = false,
+            .object_key = foreign_key,
+        }};
+        const seeded = WalArchiveManifest{
+            .database_epoch = epoch,
+            .node_id = node_id,
+            .lineage_id = lineage_id,
+            .max_ts_ns = segs[0].max_ts_ns,
+            .segments = &segs,
+        };
+        const raw = try seeded.encodeJsonAlloc(testing.allocator);
+        defer testing.allocator.free(raw);
+        try client.putObject(man_key, raw);
+
+        var arch = try WalArchiver.initWithOptions(testing.allocator, testing.io, src_dir, &client, epoch, .{
+            .node_id = node_id,
+            .clock_override = sim_clock.clock(),
+            .superseded_grace_ns = 0,
+        });
+        defer arch.deinit();
+
+        const st = try arch.archiveOnce();
+        try testing.expectEqual(@as(usize, 1), st.segments_uploaded);
+        // Foreign-node object MUST remain untouched!
+        try testing.expect((try client.headObject(foreign_key)) != null);
+    }
 }

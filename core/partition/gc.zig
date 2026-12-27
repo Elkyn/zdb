@@ -664,7 +664,10 @@ pub const GcManager = struct {
             if (last_key) |prev| self.allocator.free(prev);
             last_key = try appendZeroByte(self.allocator, kv.key);
 
-            const rcpt = storage_codec.decodeReceiptValue(self.allocator, kv.value) catch continue;
+            const rcpt = storage_codec.decodeReceiptValue(self.allocator, kv.value) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.CorruptReceipt,
+            };
             defer rcpt.deinit(self.allocator);
 
             if (rcpt.revision <= target_floor) {
@@ -1195,4 +1198,49 @@ test "Wave 4A C2: time-based retention_ns protects young revisions and sweepUpTo
     const rep_stats = try gc.sweepUpToReplicatedFloor("acme");
     try testing.expectEqual(@as(u64, 3), rep_stats.new_gc_floor);
     try testing.expectEqual(@as(u64, 3), try pe.gcFloorRevision("acme", null));
+}
+
+test "Wave 8 I1: GcManager.sweepReceipts propagates error.CorruptReceipt on corrupt receipt payload" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    var rng = io_mod.Rng.init(8101);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "gc_i1_corrupt", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    const doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "v", .value = .{ .int64 = 1 } },
+    });
+    defer doc.deinit(testing.allocator);
+    (try pe.mutate(.{ .client_id = "c1", .mutation_id = "m1", .op = .set, .path = try Path.parse("/orgs/acme/posts/p1"), .payload = doc }, null)).deinit(testing.allocator);
+    (try pe.mutate(.{ .client_id = "c1", .mutation_id = "m2", .op = .set, .path = try Path.parse("/orgs/acme/posts/p2"), .payload = doc }, null)).deinit(testing.allocator);
+
+    // Corrupt a receipt entry on disk
+    const bad_key = try storage_codec.encodeReceiptKey(testing.allocator, "acme", "c1", "m_corrupt");
+    defer testing.allocator.free(bad_key);
+    {
+        var wb = WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        try wb.put(bad_key, &.{ 0xBA, 0xAD });
+        _ = try lsm.applyWriteBatch(&wb, true);
+    }
+
+    var gc = GcManager.init(testing.allocator, &pe, .{ .retain_revisions = 1, .max_keys_per_sweep = 64 });
+    defer gc.deinit();
+    try testing.expectError(error.CorruptReceipt, gc.sweepAll("acme", 1));
 }

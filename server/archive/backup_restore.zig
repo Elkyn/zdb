@@ -971,6 +971,35 @@ const PitrReplayResult = struct {
     max_replayed_seq: u64 = 0,
 };
 
+fn validatePitrManifest(
+    manifest: wal_archiver_mod.WalArchiveManifest,
+    base_epoch: u64,
+    expected_lineage_id: []const u8,
+    allow_legacy_lineage: bool,
+) !void {
+    if (manifest.database_epoch != base_epoch) {
+        return error.BackupIntegrityMismatch;
+    }
+
+    // Enforce strict lineage parity between the base backup descriptor and the WAL archive manifest:
+    // - Distinct non-empty lineages always fail closed with `error.LineageMismatch`.
+    // - Mixed lineage-bearing / lineage-less states fail closed unless `allow_legacy_lineage = true`.
+    // - Legacy backups paired with legacy manifests (both empty) remain allowed.
+    if (expected_lineage_id.len > 0 and manifest.lineage_id.len > 0) {
+        if (!std.mem.eql(u8, expected_lineage_id, manifest.lineage_id)) {
+            return error.LineageMismatch;
+        }
+    } else if (expected_lineage_id.len != manifest.lineage_id.len) {
+        if (!allow_legacy_lineage) {
+            return error.LineageMismatch;
+        }
+    }
+}
+
+fn walSegmentMetaLessThan(_: void, a: wal_archiver_mod.WalSegmentMeta, b: wal_archiver_mod.WalSegmentMeta) bool {
+    return a.segment_id < b.segment_id;
+}
+
 fn replayArchivedWalForPitr(
     allocator: Allocator,
     client: *const ObjectStoreClient,
@@ -993,39 +1022,19 @@ fn replayArchivedWalForPitr(
     var result = PitrReplayResult{ .max_replayed_seq = base_seq };
 
     // Fail closed if PITR / WAL replay was requested but the WAL archive manifest is missing.
-    const manifest = wal_archiver_mod.WalArchiver.loadManifestForNode(allocator, client, base_epoch, node_id) catch |err| switch (err) {
+    var manifest = wal_archiver_mod.WalArchiver.loadManifestForNode(allocator, client, base_epoch, node_id) catch |err| switch (err) {
         error.NotFound => return error.MissingWalArchive,
         error.CorruptWalArchive, error.InvalidWalManifest => return error.BackupIntegrityMismatch,
         else => return err,
     };
     defer manifest.deinit(allocator);
 
-    if (manifest.database_epoch != base_epoch) {
-        return error.BackupIntegrityMismatch;
-    }
+    try validatePitrManifest(manifest, base_epoch, expected_lineage_id, allow_legacy_lineage);
 
-    // Enforce strict lineage parity between the base backup descriptor and the WAL archive manifest:
-    // - Distinct non-empty lineages always fail closed with `error.LineageMismatch`.
-    // - Mixed lineage-bearing / lineage-less states fail closed unless `allow_legacy_lineage = true`.
-    // - Legacy backups paired with legacy manifests (both empty) remain allowed.
-    if (expected_lineage_id.len > 0 and manifest.lineage_id.len > 0) {
-        if (!std.mem.eql(u8, expected_lineage_id, manifest.lineage_id)) {
-            return error.LineageMismatch;
-        }
-    } else if (expected_lineage_id.len != manifest.lineage_id.len) {
-        if (!allow_legacy_lineage) {
-            return error.LineageMismatch;
-        }
-    }
-
-    const sorted_segs = try allocator.alloc(wal_archiver_mod.WalSegmentMeta, manifest.segments.len);
+    var sorted_segs = try allocator.alloc(wal_archiver_mod.WalSegmentMeta, manifest.segments.len);
     defer allocator.free(sorted_segs);
     @memcpy(sorted_segs, manifest.segments);
-    std.mem.sort(wal_archiver_mod.WalSegmentMeta, sorted_segs, {}, struct {
-        fn lessThan(_: void, a: wal_archiver_mod.WalSegmentMeta, b: wal_archiver_mod.WalSegmentMeta) bool {
-            return a.segment_id < b.segment_id;
-        }
-    }.lessThan);
+    std.mem.sort(wal_archiver_mod.WalSegmentMeta, sorted_segs, {}, walSegmentMetaLessThan);
 
     // Fail closed if `target_time_ns` exceeds the WAL archive's observed time horizon!
     if (target_time_ns) |tts| {
@@ -1039,12 +1048,18 @@ fn replayArchivedWalForPitr(
     }
 
     var stop_replay = false;
-    for (sorted_segs) |seg| {
+    var manifest_reloaded = false;
+    var seg_idx: usize = 0;
+    while (seg_idx < sorted_segs.len) {
         if (stop_replay) break;
+        const seg = sorted_segs[seg_idx];
         if (target_seq) |tseq| {
             if (result.max_replayed_seq >= tseq) break;
         }
-        if (seg.max_seq <= result.max_replayed_seq) continue;
+        if (seg.max_seq <= result.max_replayed_seq) {
+            seg_idx += 1;
+            continue;
+        }
 
         // Enforce strict sequence continuity across segments: reject missing WAL segment gaps!
         const seg_expected_seq = result.max_replayed_seq + 1;
@@ -1069,7 +1084,46 @@ fn replayArchivedWalForPitr(
         defer allocator.free(seg_key);
         const seg_limit: usize = @intCast(@min(seg.byte_len, wal_archiver_mod.max_wal_archive_segment_bytes));
         const raw = client.getObjectWithLimit(allocator, seg_key, seg_limit) catch |err| switch (err) {
-            error.ResponseTooLarge, error.NotFound => return error.BackupIntegrityMismatch,
+            error.ResponseTooLarge => return error.BackupIntegrityMismatch,
+            error.NotFound => {
+                // If the source archived a newer version of this segment and superseded the old
+                // versioned object while restore was running, reload the remote manifest ONCE and
+                // retry fetching this segment with its refreshed metadata and `object_key`.
+                if (manifest_reloaded) return error.BackupIntegrityMismatch;
+                manifest_reloaded = true;
+                const cur_seg_id = seg.segment_id;
+
+                const new_manifest = wal_archiver_mod.WalArchiver.loadManifestForNode(allocator, client, base_epoch, node_id) catch |reload_err| switch (reload_err) {
+                    error.NotFound => return error.MissingWalArchive,
+                    error.CorruptWalArchive, error.InvalidWalManifest => return error.BackupIntegrityMismatch,
+                    else => return reload_err,
+                };
+                errdefer new_manifest.deinit(allocator);
+
+                try validatePitrManifest(new_manifest, base_epoch, expected_lineage_id, allow_legacy_lineage);
+
+                const new_sorted = try allocator.alloc(wal_archiver_mod.WalSegmentMeta, new_manifest.segments.len);
+                errdefer allocator.free(new_sorted);
+                @memcpy(new_sorted, new_manifest.segments);
+                std.mem.sort(wal_archiver_mod.WalSegmentMeta, new_sorted, {}, walSegmentMetaLessThan);
+
+                var found_idx: ?usize = null;
+                for (new_sorted, 0..) |cand, ci| {
+                    if (cand.segment_id == cur_seg_id) {
+                        found_idx = ci;
+                        break;
+                    }
+                }
+                const next_idx = found_idx orelse return error.BackupIntegrityMismatch;
+
+                // Swap ownership cleanly (infallible from here through `continue`).
+                manifest.deinit(allocator);
+                allocator.free(sorted_segs);
+                manifest = new_manifest;
+                sorted_segs = new_sorted;
+                seg_idx = next_idx;
+                continue;
+            },
             else => return err,
         };
         defer allocator.free(raw);
@@ -1130,6 +1184,7 @@ fn replayArchivedWalForPitr(
         if (seg_applied_any) {
             result.segments_replayed += 1;
         }
+        seg_idx += 1;
     }
 
     if (target_seq) |tseq| {
@@ -3097,5 +3152,252 @@ test "H4-pitr: restoreFromArchive rejects mixed lineage-less/lineage-bearing sta
         });
         defer rsum.deinit(testing.allocator);
         try testing.expectEqual(@as(u64, 2), rsum.recovered_max_seq);
+    }
+}
+
+test "I3-pitr: replayArchivedWalForPitr reloads manifest ONCE on segment NotFound and fails closed if still missing" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const arch_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/i3_pitr_arch", .{&tmp.sub_path});
+    defer testing.allocator.free(arch_dir);
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/i3_pitr_src", .{&tmp.sub_path});
+    defer testing.allocator.free(src_dir);
+    const dst_ok_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/i3_pitr_dst_ok", .{&tmp.sub_path});
+    defer testing.allocator.free(dst_ok_dir);
+    const dst_err_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/i3_pitr_dst_err", .{&tmp.sub_path});
+    defer testing.allocator.free(dst_err_dir);
+
+    const bucket = "zdb-i3-pitr";
+    var local_client = try ObjectStoreClient.initLocalDir(testing.allocator, testing.io, arch_dir, bucket);
+    defer local_client.deinit();
+
+    try std.Io.Dir.cwd().createDirPath(testing.io, src_dir);
+    var sim_clock = io_mod.SimClock.init(1_795_000_000_000_000_000);
+    const lsm_cfg = storage.LsmConfig{
+        .wal_segment_bytes = 64 * 1024, // Keep writes in active segment 1 so v2 supersedes v1!
+        .max_memtable_bytes = 64 * 1024,
+        .auto_compact_on_flush = false,
+    };
+
+    var base_epoch: u64 = 0;
+    const node_id = "node-i3-retry";
+    var stale_man_json: []u8 = &.{};
+    defer if (stale_man_json.len > 0) testing.allocator.free(stale_man_json);
+    var fresh_man_json: []u8 = &.{};
+    defer if (fresh_man_json.len > 0) testing.allocator.free(fresh_man_json);
+    var v1_key: []u8 = &.{};
+    defer if (v1_key.len > 0) testing.allocator.free(v1_key);
+
+    {
+        var sh = try std.Io.Dir.cwd().openDir(testing.io, src_dir, .{ .iterate = true });
+        defer sh.close(testing.io);
+        var posix = io_mod.PosixStorageIO.init(testing.allocator, testing.io, sh);
+        defer posix.deinit();
+        var lsm = try LsmEngine.open(testing.allocator, posix.storageIO(), sim_clock.clock(), ".", lsm_cfg);
+        defer lsm.close();
+        base_epoch = lsm.manifest.database_epoch;
+
+        var arch = try wal_archiver_mod.WalArchiver.initWithOptions(testing.allocator, testing.io, src_dir, &local_client, base_epoch, .{
+            .node_id = node_id,
+            .clock_override = sim_clock.clock(),
+            .superseded_grace_ns = 0,
+        });
+        defer arch.deinit();
+
+        _ = try lsm.applyBatch(&.{.{ .key = "k0", .value = "base" }}, &.{}, true);
+        const bsum = try BackupManager.backupToStoreWithOptions(testing.allocator, &lsm, &local_client, "i3-snap", .{
+            .node_id = node_id,
+        });
+        defer bsum.deinit(testing.allocator);
+
+        // Archive v1 of segment 1 and capture its stale manifest JSON + v1_key
+        sim_clock.advanceNs(5 * std.time.ns_per_s);
+        _ = try lsm.applyBatch(&.{.{ .key = "k1", .value = "v1" }}, &.{}, true);
+        _ = try arch.archiveOnce();
+
+        const man_key = try wal_archiver_mod.manifestObjectKeyForNodeAlloc(testing.allocator, base_epoch, node_id);
+        defer testing.allocator.free(man_key);
+        stale_man_json = try local_client.getObject(testing.allocator, man_key);
+        const man1 = try wal_archiver_mod.WalArchiveManifest.decodeJson(testing.allocator, stale_man_json);
+        defer man1.deinit(testing.allocator);
+        v1_key = try testing.allocator.dupe(u8, man1.segments[0].object_key);
+
+        // Grow segment 1 and archive v2 -> v1_key is deleted, manifest now points to v2_key!
+        sim_clock.advanceNs(5 * std.time.ns_per_s);
+        _ = try lsm.applyBatch(&.{.{ .key = "k2", .value = "v2-fresh" }}, &.{}, true);
+        _ = try arch.archiveOnce();
+        try testing.expect((try local_client.headObject(v1_key)) == null);
+        fresh_man_json = try local_client.getObject(testing.allocator, man_key);
+    }
+
+    const man_rel = try wal_archiver_mod.manifestObjectKeyForNodeAlloc(testing.allocator, base_epoch, node_id);
+    defer testing.allocator.free(man_rel);
+
+    const MockServer = struct {
+        io: std.Io,
+        allocator: Allocator,
+        local_client: *const ObjectStoreClient,
+        bucket_prefix: []const u8,
+        man_key: []const u8,
+        first_manifest: []const u8,
+        second_manifest: []const u8,
+        manifest_gets: std.atomic.Value(usize) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+        net_server: std.Io.net.Server,
+
+        fn serve(self: *@This()) void {
+            var fds = [_]std.posix.pollfd{.{
+                .fd = self.net_server.socket.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            while (!self.stop.load(.acquire)) {
+                const ready = std.posix.poll(&fds, 20) catch break;
+                if (ready == 0) continue;
+                if ((fds[0].revents & std.posix.POLL.IN) == 0) continue;
+                const stream = self.net_server.accept(self.io) catch continue;
+                defer stream.close(self.io);
+
+                var req_buf: [4096]u8 = undefined;
+                var total: usize = 0;
+                while (total < req_buf.len) {
+                    var iov = [_][]u8{req_buf[total..]};
+                    const n = stream.read(self.io, &iov) catch break;
+                    if (n == 0) break;
+                    total += n;
+                    if (std.mem.find(u8, req_buf[0..total], "\r\n\r\n") != null) break;
+                }
+                const line_end = std.mem.find(u8, req_buf[0..total], "\r\n") orelse continue;
+                var toks = std.mem.splitScalar(u8, req_buf[0..line_end], ' ');
+                _ = toks.next() orelse continue;
+                const path = toks.next() orelse continue;
+                if (!std.mem.startsWith(u8, path, self.bucket_prefix)) {
+                    writeSimpleResp(self.io, stream, 404, "NotFound");
+                    continue;
+                }
+                const key = path[self.bucket_prefix.len..];
+                if (std.mem.eql(u8, key, self.man_key)) {
+                    const count = self.manifest_gets.fetchAdd(1, .acq_rel);
+                    const body = if (count == 0) self.first_manifest else self.second_manifest;
+                    writeSimpleResp(self.io, stream, 200, body);
+                    continue;
+                }
+                if (self.local_client.getObject(self.allocator, key)) |data| {
+                    defer self.allocator.free(data);
+                    writeSimpleResp(self.io, stream, 200, data);
+                } else |_| {
+                    writeSimpleResp(self.io, stream, 404, "NotFound");
+                }
+            }
+        }
+
+        fn writeSimpleResp(io_ctx: std.Io, stream: std.Io.net.Stream, status: u16, body: []const u8) void {
+            var hdr_buf: [256]u8 = undefined;
+            const reason = if (status == 200) "OK" else "Not Found";
+            const hdr = std.fmt.bufPrint(
+                &hdr_buf,
+                "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                .{ status, reason, body.len },
+            ) catch return;
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(io_ctx, &wbuf);
+            w.interface.writeAll(hdr) catch return;
+            if (body.len > 0) {
+                w.interface.writeAll(body) catch return;
+            }
+            w.interface.flush() catch return;
+        }
+    };
+
+    const bucket_prefix = try std.fmt.allocPrint(testing.allocator, "/{s}/", .{bucket});
+    defer testing.allocator.free(bucket_prefix);
+
+    // Case 1: First manifest is stale (points to deleted v1_key -> 404); single manifest reload
+    // fetches fresh_man_json (v2_key -> 200) and PITR restore succeeds cleanly!
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+        const net_srv = try addr.listen(testing.io, .{ .reuse_address = true });
+        const port = net_srv.socket.address.getPort();
+        var mock = MockServer{
+            .io = testing.io,
+            .allocator = testing.allocator,
+            .local_client = &local_client,
+            .bucket_prefix = bucket_prefix,
+            .man_key = man_rel,
+            .first_manifest = stale_man_json,
+            .second_manifest = fresh_man_json,
+            .net_server = net_srv,
+        };
+        defer mock.net_server.deinit(testing.io);
+        const srv_thread = try std.Thread.spawn(.{}, MockServer.serve, .{&mock});
+        defer {
+            mock.stop.store(true, .release);
+            srv_thread.join();
+        }
+
+        const endpoint = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}", .{port});
+        defer testing.allocator.free(endpoint);
+
+        const rsum = try BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+            .backup_id_or_path = "i3-snap",
+            .target_data_dir = dst_ok_dir,
+            .archive_endpoint = endpoint,
+            .archive_bucket = bucket,
+            .replay_wal = true,
+        });
+        defer rsum.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), mock.manifest_gets.load(.acquire));
+        try testing.expectEqual(@as(u64, 3), rsum.recovered_max_seq);
+
+        var dh = try std.Io.Dir.cwd().openDir(testing.io, dst_ok_dir, .{ .iterate = true });
+        defer dh.close(testing.io);
+        var posix = io_mod.PosixStorageIO.init(testing.allocator, testing.io, dh);
+        defer posix.deinit();
+        var lsm = try LsmEngine.open(testing.allocator, posix.storageIO(), sim_clock.clock(), ".", lsm_cfg);
+        defer lsm.close();
+        const got2 = (try lsm.get("k2", null)).?;
+        defer testing.allocator.free(got2);
+        try testing.expectEqualStrings("v2-fresh", got2);
+    }
+
+    // Case 2: Refreshed manifest STILL points to missing v1_key -> retries manifest reload ONCE
+    // (total 2 manifest GETs) and fails closed with BackupIntegrityMismatch!
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+        const net_srv = try addr.listen(testing.io, .{ .reuse_address = true });
+        const port = net_srv.socket.address.getPort();
+        var mock = MockServer{
+            .io = testing.io,
+            .allocator = testing.allocator,
+            .local_client = &local_client,
+            .bucket_prefix = bucket_prefix,
+            .man_key = man_rel,
+            .first_manifest = stale_man_json,
+            .second_manifest = stale_man_json,
+            .net_server = net_srv,
+        };
+        defer mock.net_server.deinit(testing.io);
+        const srv_thread = try std.Thread.spawn(.{}, MockServer.serve, .{&mock});
+        defer {
+            mock.stop.store(true, .release);
+            srv_thread.join();
+        }
+
+        const endpoint = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}", .{port});
+        defer testing.allocator.free(endpoint);
+
+        try testing.expectError(
+            error.BackupIntegrityMismatch,
+            BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+                .backup_id_or_path = "i3-snap",
+                .target_data_dir = dst_err_dir,
+                .archive_endpoint = endpoint,
+                .archive_bucket = bucket,
+                .replay_wal = true,
+            }),
+        );
+        try testing.expectEqual(@as(usize, 2), mock.manifest_gets.load(.acquire));
     }
 }
