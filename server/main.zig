@@ -2625,5 +2625,58 @@ test "Dynamic boundaries persist across restart + /studio + /admin/schema + /adm
             try testing.expect(std.mem.find(u8, resp, "Ship ZDB") != null);
             try testing.expect(std.mem.find(u8, resp, "\"explain\"") != null);
         }
+
+        // Zero-config schemaless auto-boundary: write & query arbitrary /notes and /projects/p1/cards WITHOUT registering any boundary!
+        {
+            const r1 = try sendGatewayAdminHttp(
+                testing.allocator,
+                testing.io,
+                addr,
+                "POST",
+                "/admin/mutate",
+                null,
+                "{\"path\":\"/notes/n1\",\"op\":\"set\",\"payload\":{\"text\":\"zero-config note\"}}",
+            );
+            defer testing.allocator.free(r1);
+            try testing.expect(std.mem.find(u8, r1, "200 OK") != null);
+
+            const r2 = try sendGatewayAdminHttp(
+                testing.allocator,
+                testing.io,
+                addr,
+                "POST",
+                "/admin/mutate",
+                null,
+                "{\"path\":\"/projects/p1/cards/c1\",\"op\":\"set\",\"payload\":{\"title\":\"nested zero-config card\"}}",
+            );
+            defer testing.allocator.free(r2);
+            try testing.expect(std.mem.find(u8, r2, "200 OK") != null);
+
+            const q1 = try sendGatewayAdminHttp(
+                testing.allocator,
+                testing.io,
+                addr,
+                "POST",
+                "/admin/query",
+                null,
+                "{\"collection\":\"/notes\",\"limit\":10}",
+            );
+            defer testing.allocator.free(q1);
+            try testing.expect(std.mem.find(u8, q1, "200 OK") != null);
+            try testing.expect(std.mem.find(u8, q1, "zero-config note") != null);
+
+            const q2 = try sendGatewayAdminHttp(
+                testing.allocator,
+                testing.io,
+                addr,
+                "POST",
+                "/admin/query",
+                null,
+                "{\"collection\":\"/projects/p1/cards\",\"limit\":10}",
+            );
+            defer testing.allocator.free(q2);
+            try testing.expect(std.mem.find(u8, q2, "200 OK") != null);
+            try testing.expect(std.mem.find(u8, q2, "nested zero-config card") != null);
+        }
     }
 }

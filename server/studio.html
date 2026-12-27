@@ -253,7 +253,7 @@
     <!-- TAB 1: DATA EXPLORER -->
     <section id="view-explorer" class="view active">
       <div class="explorer-bar">
-        <input id="qCol" value="/orgs/acme/posts" style="flex:2;min-width:220px;font-family:var(--mono)" placeholder="/workspaces/demo/tasks" />
+        <input id="qCol" value="/orgs/acme/posts" style="flex:2;min-width:220px;font-family:var(--mono)" placeholder="Any collection path, e.g. /notes or /projects/p1/tasks (0-config)" />
         <input id="qOrderField" placeholder="order_by field" style="width:150px;font-family:var(--mono)" />
         <select id="qOrderDir" style="width:86px">
           <option value="desc">DESC</option>
@@ -313,7 +313,7 @@
         <div class="page-header">
           <div>
             <h1 class="page-title">Schema, Boundaries &amp; Secondary Indexes</h1>
-            <p class="page-sub">Dynamic record boundaries and explicit indexes persisted in <code>0x05 | "__catalog__"</code>.</p>
+            <p class="page-sub"><strong>Zero-config schemaless mode is active:</strong> any path like <code>/notes/n1</code> or <code>/projects/p1/cards/c1</code> works automatically. Add explicit boundaries only for custom Multi-Raft sharding or bucketing.</p>
           </div>
         </div>
 

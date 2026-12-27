@@ -247,6 +247,10 @@ pub const BoundaryError = error{
 pub const BoundaryRegistry = struct {
     allocator: Allocator,
     rules: std.ArrayList(BoundaryRule),
+    /// When enabled, paths that don't match an explicit boundary rule automatically resolve
+    /// using Firestore-style alternating collection/doc depth (`/col/doc`, `/a/b/col/doc`,
+    /// odd depths >= 3 treated as document subpaths), partitioned by the root segment.
+    auto_boundary: bool = false,
 
     pub fn init(allocator: Allocator) BoundaryRegistry {
         return .{
@@ -335,10 +339,12 @@ pub const BoundaryRegistry = struct {
         try self.addRule(pattern, partition_source, partition_is_literal, bucket_var, bucket_count);
     }
 
-    /// Creates a registry pre-populated with standard ZDB record boundary patterns.
+    /// Creates a registry pre-populated with standard ZDB record boundary patterns
+    /// and zero-config `auto_boundary` fallback enabled for schemaless arbitrary collections.
     pub fn initDefault(allocator: Allocator, message_buckets: u32) BoundaryError!BoundaryRegistry {
         var reg = BoundaryRegistry.init(allocator);
         errdefer reg.deinit();
+        reg.auto_boundary = true;
         try reg.addRule("/orgs/$orgId", "orgId", false, null, 0);
         try reg.addRule("/orgs/$orgId/users/$userId", "orgId", false, null, 0);
         try reg.addRule("/orgs/$orgId/posts/$postId", "orgId", false, null, 0);
@@ -386,7 +392,21 @@ pub const BoundaryRegistry = struct {
             }
         }
 
-        const rule = if (best_idx) |bi| self.rules.items[bi] else return error.NoMatchingBoundary;
+        const rule = if (best_idx) |bi| self.rules.items[bi] else {
+            if (self.auto_boundary and path_seg_len >= 2) {
+                const doc_depth: usize = if ((path_seg_len & 1) == 0) path_seg_len else path_seg_len - 1;
+                const partition_id = try allocator.dupe(u8, path_segs[0]);
+                const boundary_path = path.prefixSegments(doc_depth);
+                const subpath = path.relativeSubpath(boundary_path) orelse "";
+                return .{
+                    .partition_id = partition_id,
+                    .boundary_path = boundary_path,
+                    .subpath = subpath,
+                    .rule_pattern = "/auto",
+                };
+            }
+            return error.NoMatchingBoundary;
+        };
 
         var base_partition: ?[]const u8 = if (rule.partition_is_literal) rule.partition_source else null;
         var bucket_val: ?[]const u8 = null;
@@ -423,6 +443,71 @@ pub const BoundaryRegistry = struct {
             .subpath = subpath,
             .rule_pattern = rule.pattern,
         };
+    }
+
+    /// Resolves the `partition_id` for a collection/subscription target path.
+    /// Priority:
+    /// 1. Explicit boundary rule whose collection prefix matches `target_path`
+    ///    (e.g. rule `/workspaces/$wsId/tasks/$taskId` for collection `/workspaces/ws1/tasks` -> `"ws1"`).
+    /// 2. Explicit boundary rule matching `target_path` directly (e.g. `/orgs/$orgId` for `/orgs/acme`).
+    /// 3. Zero-config `auto_boundary` fallback (`segs[0]`) when enabled and `target_path` is non-root.
+    pub fn resolveCollectionPartition(self: *const BoundaryRegistry, allocator: Allocator, target_path: Path) BoundaryError![]u8 {
+        var segs: [max_depth][]const u8 = undefined;
+        var seg_len: usize = 0;
+        var it = target_path.segments();
+        while (it.next()) |s| {
+            if (seg_len >= max_depth) return error.NoMatchingBoundary;
+            segs[seg_len] = s;
+            seg_len += 1;
+        }
+        if (seg_len == 0) return error.NoMatchingBoundary;
+
+        // 1. Explicit rule whose parent collection prefix matches `target_path`
+        for (self.rules.items) |rule| {
+            if (rule.segments.len != seg_len + 1) continue;
+            var matched = true;
+            for (rule.segments[0..seg_len], 0..) |rseg, i| {
+                switch (rseg) {
+                    .literal => |lit| {
+                        if (!std.mem.eql(u8, lit, segs[i])) {
+                            matched = false;
+                            break;
+                        }
+                    },
+                    .param => {},
+                }
+            }
+            if (!matched) continue;
+            if (rule.partition_is_literal) return allocator.dupe(u8, rule.partition_source);
+            for (rule.segments[0..seg_len], 0..) |rseg, i| {
+                switch (rseg) {
+                    .param => |pname| {
+                        if (std.mem.eql(u8, pname, rule.partition_source)) {
+                            return allocator.dupe(u8, segs[i]);
+                        }
+                    },
+                    .literal => {},
+                }
+            }
+        }
+
+        // 2. Explicit rule matching `target_path` directly (without auto_boundary fallback)
+        var saved = self.*;
+        saved.auto_boundary = false;
+        if (saved.resolve(allocator, target_path)) |res| {
+            defer res.deinit(allocator);
+            return allocator.dupe(u8, res.partition_id);
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NoMatchingBoundary => {},
+            else => return err,
+        }
+
+        // 3. Zero-config auto-boundary fallback
+        if (self.auto_boundary) {
+            return allocator.dupe(u8, segs[0]);
+        }
+        return error.NoMatchingBoundary;
     }
 
     /// Matches a path pattern against a path for exact depth (useful for schemas / RLS).

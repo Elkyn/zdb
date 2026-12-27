@@ -627,38 +627,7 @@ pub const ClassAEngine = struct {
     }
 
     fn resolveTargetPartition(self: *const ClassAEngine, target_path: Path) ![]u8 {
-        if (self.partition_engine.boundaries.resolve(self.allocator, target_path)) |res| {
-            defer res.deinit(self.allocator);
-            return self.allocator.dupe(u8, res.partition_id);
-        } else |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.NoMatchingBoundary => {
-                var segs: [model.path.max_depth][]const u8 = undefined;
-                var seg_len: usize = 0;
-                var it = target_path.segments();
-                while (it.next()) |s| {
-                    segs[seg_len] = s;
-                    seg_len += 1;
-                }
-                for (self.partition_engine.boundaries.rules.items) |rule| {
-                    if (!@import("../query/planner.zig").matchCollectionPrefix(rule.pattern, target_path)) continue;
-                    if (rule.partition_is_literal) return self.allocator.dupe(u8, rule.partition_source);
-                    for (rule.segments, 0..) |rseg, i| {
-                        if (i >= seg_len) break;
-                        switch (rseg) {
-                            .param => |pname| {
-                                if (std.mem.eql(u8, pname, rule.partition_source)) {
-                                    return self.allocator.dupe(u8, segs[i]);
-                                }
-                            },
-                            .literal => {},
-                        }
-                    }
-                }
-                return error.NoMatchingBoundary;
-            },
-            else => return err,
-        }
+        return self.partition_engine.boundaries.resolveCollectionPartition(self.allocator, target_path);
     }
 
     fn onPartitionEvents(ptr: *anyopaque, events: []const ChangeEvent) void {

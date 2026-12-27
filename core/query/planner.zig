@@ -477,41 +477,7 @@ fn resolveCollectionPartition(
     boundaries: *const BoundaryRegistry,
     collection_path: Path,
 ) ![]u8 {
-    if (boundaries.resolve(allocator, collection_path)) |res| {
-        defer res.deinit(allocator);
-        return allocator.dupe(u8, res.partition_id);
-    } else |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NoMatchingBoundary => {
-            // Fallback: match a boundary rule whose collection prefix matches `collection_path`
-            var segs: [model.path.max_depth][]const u8 = undefined;
-            var seg_len: usize = 0;
-            var it = collection_path.segments();
-            while (it.next()) |s| {
-                segs[seg_len] = s;
-                seg_len += 1;
-            }
-            for (boundaries.rules.items) |rule| {
-                if (!matchCollectionPrefix(rule.pattern, collection_path)) continue;
-                if (rule.partition_is_literal) {
-                    return allocator.dupe(u8, rule.partition_source);
-                }
-                for (rule.segments, 0..) |rseg, i| {
-                    if (i >= seg_len) break;
-                    switch (rseg) {
-                        .param => |pname| {
-                            if (std.mem.eql(u8, pname, rule.partition_source)) {
-                                return allocator.dupe(u8, segs[i]);
-                            }
-                        },
-                        .literal => {},
-                    }
-                }
-            }
-            return error.NoMatchingBoundary;
-        },
-        else => return err,
-    }
+    return boundaries.resolveCollectionPartition(allocator, collection_path);
 }
 
 pub fn matchCollectionPrefix(pattern: []const u8, collection_path: Path) bool {
