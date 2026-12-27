@@ -1,0 +1,1061 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const zdb_core = @import("core");
+const config_mod = @import("config.zig");
+const metrics_mod = @import("metrics.zig");
+const http_ws = @import("http_ws.zig");
+const core_rpc = @import("core_rpc.zig");
+const archive = @import("archive/mod.zig");
+
+const model = zdb_core.model;
+const codec = zdb_core.codec;
+const io_mod = zdb_core.io;
+const security = zdb_core.security;
+
+const wire = codec.wire_codec;
+const AuthContext = security.AuthContext;
+const JwksCache = security.JwksCache;
+const JwtValidator = security.JwtValidator;
+const ServerConfig = config_mod.ServerConfig;
+const MetricsRegistry = metrics_mod.MetricsRegistry;
+const CoreRpcClient = core_rpc.CoreRpcClient;
+
+const max_http_header_bytes: usize = 32 * 1024;
+const max_http_body_bytes: usize = 4 * 1024 * 1024;
+const max_ws_frame_bytes: usize = 8 * 1024 * 1024;
+
+pub const GatewayQuotaConfig = struct {
+    max_ws_connections: usize = 10_000,
+    max_subs_per_conn: usize = 256,
+    max_pending_bytes_per_conn: usize = 1024 * 1024,
+};
+
+pub const GwWsConn = struct {
+    id: u64,
+    stream: std.Io.net.Stream,
+    io: std.Io,
+    write_mutex: std.Io.Mutex = .init,
+    sub_mutex: std.Io.Mutex = .init,
+    sub_ids: std.ArrayList(u64) = .empty,
+    auth: ?AuthContext = null,
+
+    outbound_mutex: std.Io.Mutex = .init,
+    outbound_cond: std.Io.Condition = .init,
+    outbound_queue: std.ArrayList([]u8) = .empty,
+    queued_bytes: usize = 0,
+    inflight_bytes: usize = 0,
+    resync_sent: bool = false,
+
+    ref_count: std.atomic.Value(usize) = .init(1),
+    closed: std.atomic.Value(bool) = .init(false),
+
+    fn tryRetain(self: *GwWsConn) bool {
+        while (true) {
+            if (self.closed.load(.acquire)) return false;
+            const cur = self.ref_count.load(.acquire);
+            if (cur == 0) return false;
+            if (self.ref_count.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire) == null) return true;
+        }
+    }
+
+    fn release(self: *GwWsConn, allocator: Allocator) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            self.stream.close(self.io);
+            self.deinit(allocator);
+            allocator.destroy(self);
+        }
+    }
+
+    fn deinit(self: *GwWsConn, allocator: Allocator) void {
+        for (self.outbound_queue.items) |item| allocator.free(item);
+        self.outbound_queue.deinit(allocator);
+        self.sub_ids.deinit(allocator);
+        if (self.auth) |a| a.deinit(allocator);
+    }
+
+    fn subCount(self: *GwWsConn) usize {
+        self.sub_mutex.lockUncancelable(self.io);
+        defer self.sub_mutex.unlock(self.io);
+        return self.sub_ids.items.len;
+    }
+
+    fn addSubId(self: *GwWsConn, allocator: Allocator, sub_id: u64) Allocator.Error!void {
+        self.sub_mutex.lockUncancelable(self.io);
+        defer self.sub_mutex.unlock(self.io);
+        try self.sub_ids.append(allocator, sub_id);
+    }
+
+    fn sendWsBinary(self: *GwWsConn, payload: []const u8) !void {
+        if (self.closed.load(.acquire)) return error.ConnectionClosed;
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        if (self.closed.load(.acquire)) return error.ConnectionClosed;
+        try http_ws.writeWsFrame(self.stream, self.io, 0x2, payload);
+    }
+
+    fn sendWsPong(self: *GwWsConn, payload: []const u8) !void {
+        if (self.closed.load(.acquire)) return error.ConnectionClosed;
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        if (self.closed.load(.acquire)) return error.ConnectionClosed;
+        try http_ws.writeWsFrame(self.stream, self.io, 0xA, payload);
+    }
+
+    fn sendWsClose(self: *GwWsConn) void {
+        self.write_mutex.lockUncancelable(self.io);
+        defer self.write_mutex.unlock(self.io);
+        http_ws.writeWsFrame(self.stream, self.io, 0x8, &.{}) catch {};
+    }
+};
+
+const WorkerSlot = struct {
+    thread: std.Thread,
+    done: std.atomic.Value(bool) = .init(false),
+};
+
+/// Stateless HTTP/WebSocket edge Gateway (`--mode=gateway`).
+/// Validates JWTs locally, enforces connection/subscription/pending-byte quotas,
+/// forwards operations over TCP to `--core-endpoints`, and streams pushed deltas to WS clients.
+pub const GatewayServer = struct {
+    allocator: Allocator,
+    io: std.Io,
+    config: ServerConfig,
+    quotas: GatewayQuotaConfig,
+    clock: io_mod.RealClock,
+
+    jwks: JwksCache,
+    jwt_validator: JwtValidator,
+    metrics: MetricsRegistry = .{},
+
+    clients_mutex: std.Io.Mutex = .init,
+    core_clients: std.ArrayList(*CoreRpcClient) = .empty,
+    rr_counter: std.atomic.Value(usize) = .init(0),
+
+    net_server: std.Io.net.Server,
+    bound_port: u16,
+    stop_requested: std.atomic.Value(bool) = .init(false),
+
+    conns_mutex: std.Io.Mutex = .init,
+    ws_conns: std.ArrayList(*GwWsConn) = .empty,
+    sub_to_conn: std.AutoHashMapUnmanaged(u64, *GwWsConn) = .empty,
+    next_conn_id: std.atomic.Value(u64) = .init(1),
+
+    threads_mutex: std.Io.Mutex = .init,
+    conn_threads: std.ArrayList(*WorkerSlot) = .empty,
+
+    pub fn create(
+        allocator: Allocator,
+        io: std.Io,
+        cfg: ServerConfig,
+        quotas: GatewayQuotaConfig,
+    ) !*GatewayServer {
+        const self = try allocator.create(GatewayServer);
+        errdefer allocator.destroy(self);
+
+        const addr = try archive.local_object_store.parseListenAddress(cfg.listen);
+        var net_server = try addr.listen(io, .{
+            .reuse_address = true,
+            .kernel_backlog = 128,
+        });
+        errdefer net_server.deinit(io);
+
+        var jwks = JwksCache.init(allocator);
+        errdefer jwks.deinit();
+        var clock = io_mod.RealClock.init(io);
+        if (cfg.jwt_hs256_secret.len > 0) {
+            try jwks.putKey("default", .{ .HS256 = cfg.jwt_hs256_secret }, null);
+            try jwks.setDefaultKid("default");
+        }
+        if (cfg.jwks_url.len > 0) {
+            try loadJwksFromUrl(allocator, io, &jwks, cfg.jwks_url, clock.clock().nowNs());
+        }
+
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .config = cfg,
+            .quotas = quotas,
+            .clock = clock,
+            .jwks = jwks,
+            .jwt_validator = undefined,
+            .net_server = net_server,
+            .bound_port = net_server.socket.address.getPort(),
+        };
+        self.jwt_validator = JwtValidator.init(allocator, &self.jwks, .{
+            .expected_issuer = if (cfg.jwt_issuer.len > 0) cfg.jwt_issuer else null,
+            .expected_audience = if (cfg.jwt_audience.len > 0) cfg.jwt_audience else null,
+            .clock_skew_seconds = 30,
+            .require_exp = true,
+            .require_kid = false,
+        });
+
+        // Connect to configured Core endpoints
+        const endpoints: []const []const u8 = if (cfg.core_endpoints.len > 0)
+            cfg.core_endpoints
+        else
+            &.{cfg.core_rpc_listen};
+
+        for (endpoints) |ep| {
+            const client = CoreRpcClient.connect(allocator, io, ep, .{
+                .ptr = self,
+                .onDelta = onCorePushDelta,
+            }) catch continue;
+            try self.core_clients.append(allocator, client);
+        }
+
+        return self;
+    }
+
+    pub fn ensureConnected(self: *GatewayServer) !*CoreRpcClient {
+        self.clients_mutex.lockUncancelable(self.io);
+        defer self.clients_mutex.unlock(self.io);
+
+        if (self.core_clients.items.len == 0) {
+            const endpoints: []const []const u8 = if (self.config.core_endpoints.len > 0)
+                self.config.core_endpoints
+            else
+                &.{self.config.core_rpc_listen};
+
+            for (endpoints) |ep| {
+                const client = CoreRpcClient.connect(self.allocator, self.io, ep, .{
+                    .ptr = self,
+                    .onDelta = onCorePushDelta,
+                }) catch continue;
+                try self.core_clients.append(self.allocator, client);
+            }
+        }
+        if (self.core_clients.items.len == 0) return error.NoCoreEndpointAvailable;
+        const idx = self.rr_counter.fetchAdd(1, .monotonic) % self.core_clients.items.len;
+        return self.core_clients.items[idx];
+    }
+
+    pub fn requestStop(self: *GatewayServer) void {
+        self.stop_requested.store(true, .release);
+    }
+
+    fn reapFinishedThreads(self: *GatewayServer) void {
+        self.threads_mutex.lockUncancelable(self.io);
+        defer self.threads_mutex.unlock(self.io);
+        var i: usize = 0;
+        while (i < self.conn_threads.items.len) {
+            const slot = self.conn_threads.items[i];
+            if (slot.done.load(.acquire)) {
+                slot.thread.join();
+                self.allocator.destroy(slot);
+                _ = self.conn_threads.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub fn serve(self: *GatewayServer) void {
+        var fds = [_]std.posix.pollfd{.{
+            .fd = self.net_server.socket.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+
+        while (!self.stop_requested.load(.acquire)) {
+            self.reapFinishedThreads();
+            const ready = std.posix.poll(&fds, 50) catch break;
+            if (ready == 0) continue;
+            if ((fds[0].revents & std.posix.POLL.IN) == 0) continue;
+
+            const stream = self.net_server.accept(self.io) catch continue;
+            const slot = self.allocator.create(WorkerSlot) catch {
+                stream.close(self.io);
+                continue;
+            };
+            slot.* = .{ .thread = undefined };
+            slot.thread = std.Thread.spawn(.{}, connectionWorkerEntry, .{ self, stream, slot }) catch {
+                self.allocator.destroy(slot);
+                stream.close(self.io);
+                continue;
+            };
+            self.threads_mutex.lockUncancelable(self.io);
+            self.conn_threads.append(self.allocator, slot) catch {
+                slot.thread.detach();
+                // Cannot safely destroy slot once detached; worker clears done, avoid leak by marking detached? Actually append rarely fails.
+            };
+            self.threads_mutex.unlock(self.io);
+        }
+    }
+
+    pub fn destroy(self: *GatewayServer) void {
+        self.requestStop();
+
+        self.threads_mutex.lockUncancelable(self.io);
+        const slots = self.conn_threads.toOwnedSlice(self.allocator) catch &.{};
+        self.threads_mutex.unlock(self.io);
+        for (slots) |slot| {
+            slot.thread.join();
+            self.allocator.destroy(slot);
+        }
+        if (slots.len > 0) self.allocator.free(slots);
+
+        self.clients_mutex.lockUncancelable(self.io);
+        for (self.core_clients.items) |c| c.deinit();
+        self.core_clients.deinit(self.allocator);
+        self.clients_mutex.unlock(self.io);
+
+        self.sub_to_conn.deinit(self.allocator);
+        self.ws_conns.deinit(self.allocator);
+        self.jwks.deinit();
+        self.net_server.deinit(self.io);
+        self.allocator.destroy(self);
+    }
+
+    fn onCorePushDelta(ptr: *anyopaque, sub_id: u64, frame_bytes: []const u8) void {
+        const self: *GatewayServer = @ptrCast(@alignCast(ptr));
+
+        self.conns_mutex.lockUncancelable(self.io);
+        const conn = self.sub_to_conn.get(sub_id) orelse {
+            self.conns_mutex.unlock(self.io);
+            return;
+        };
+        if (!conn.tryRetain()) {
+            self.conns_mutex.unlock(self.io);
+            return;
+        }
+        self.conns_mutex.unlock(self.io);
+        defer conn.release(self.allocator);
+
+        conn.outbound_mutex.lockUncancelable(self.io);
+        if (conn.closed.load(.acquire)) {
+            conn.outbound_mutex.unlock(self.io);
+            return;
+        }
+
+        const cur_pending = conn.queued_bytes + conn.inflight_bytes;
+        if (self.quotas.max_pending_bytes_per_conn > 0 and
+            cur_pending + frame_bytes.len > self.quotas.max_pending_bytes_per_conn)
+        {
+            var dropped_bytes: usize = 0;
+            for (conn.outbound_queue.items) |item| {
+                dropped_bytes += item.len;
+                self.allocator.free(item);
+            }
+            conn.outbound_queue.clearRetainingCapacity();
+            conn.queued_bytes = 0;
+            if (dropped_bytes > 0) {
+                self.metrics.addPendingSocketBytes(self.io, -@as(i64, @intCast(dropped_bytes)));
+            }
+
+            if (!conn.resync_sent) {
+                conn.resync_sent = true;
+                var out: std.ArrayList(u8) = .empty;
+                defer out.deinit(self.allocator);
+                if (wire.writeU64Le(&out, self.allocator, sub_id)) |_| {
+                    if (wire.writeU16Le(&out, self.allocator, @intFromEnum(model.ErrorCode.force_resync))) |_| {
+                        if (out.append(self.allocator, @intFromEnum(wire.SubscribeResyncReason.backpressure))) |_| {
+                            if (wire.writeBytes(&out, self.allocator, "gateway max_pending_bytes exceeded")) |_| {
+                                if (wire.encodeFrame(self.allocator, .subscribe_resync, 0, 0, out.items)) |resync_frame| {
+                                    conn.outbound_queue.append(self.allocator, resync_frame) catch {
+                                        self.allocator.free(resync_frame);
+                                    };
+                                    if (conn.outbound_queue.items.len > 0) {
+                                        conn.queued_bytes += resync_frame.len;
+                                        self.metrics.addPendingSocketBytes(self.io, @intCast(resync_frame.len));
+                                        conn.outbound_cond.signal(self.io);
+                                    }
+                                } else |_| {}
+                            } else |_| {}
+                        } else |_| {}
+                    } else |_| {}
+                } else |_| {}
+            }
+            conn.outbound_mutex.unlock(self.io);
+            return;
+        }
+
+        const copy = self.allocator.dupe(u8, frame_bytes) catch {
+            conn.outbound_mutex.unlock(self.io);
+            return;
+        };
+        conn.outbound_queue.append(self.allocator, copy) catch {
+            self.allocator.free(copy);
+            conn.outbound_mutex.unlock(self.io);
+            return;
+        };
+        conn.queued_bytes += copy.len;
+        conn.outbound_cond.signal(self.io);
+        conn.outbound_mutex.unlock(self.io);
+
+        self.metrics.addPendingSocketBytes(self.io, @intCast(copy.len));
+    }
+
+    fn wsWriterWorker(self: *GatewayServer, conn: *GwWsConn) void {
+        defer conn.release(self.allocator);
+
+        while (true) {
+            conn.outbound_mutex.lockUncancelable(self.io);
+            while (conn.outbound_queue.items.len == 0 and
+                !conn.closed.load(.acquire) and
+                !self.stop_requested.load(.acquire))
+            {
+                conn.outbound_cond.waitUncancelable(self.io, &conn.outbound_mutex);
+            }
+            if (conn.closed.load(.acquire) or self.stop_requested.load(.acquire)) {
+                var rem_bytes: usize = 0;
+                for (conn.outbound_queue.items) |item| {
+                    rem_bytes += item.len;
+                    self.allocator.free(item);
+                }
+                conn.outbound_queue.clearRetainingCapacity();
+                conn.queued_bytes = 0;
+                conn.outbound_mutex.unlock(self.io);
+                if (rem_bytes > 0) {
+                    self.metrics.addPendingSocketBytes(self.io, -@as(i64, @intCast(rem_bytes)));
+                }
+                return;
+            }
+
+            const msg = conn.outbound_queue.orderedRemove(0);
+            conn.queued_bytes -= msg.len;
+            conn.inflight_bytes += msg.len;
+            conn.outbound_mutex.unlock(self.io);
+
+            const send_ok = if (conn.sendWsBinary(msg)) true else |_| false;
+
+            conn.outbound_mutex.lockUncancelable(self.io);
+            conn.inflight_bytes -= msg.len;
+            conn.outbound_mutex.unlock(self.io);
+
+            self.metrics.addPendingSocketBytes(self.io, -@as(i64, @intCast(msg.len)));
+            self.allocator.free(msg);
+
+            if (!send_ok) {
+                conn.closed.store(true, .release);
+                return;
+            }
+            self.metrics.recordSubscriptionDispatch(self.io, 1, 1);
+        }
+    }
+
+    fn connectionWorkerEntry(self: *GatewayServer, stream: std.Io.net.Stream, slot: *WorkerSlot) void {
+        defer slot.done.store(true, .release);
+        self.connectionWorker(stream);
+    }
+
+    fn connectionWorker(self: *GatewayServer, stream: std.Io.net.Stream) void {
+        var owns_stream = true;
+        defer if (owns_stream) stream.close(self.io);
+        const allocator = self.allocator;
+
+        var raw_buf: std.ArrayList(u8) = .empty;
+        defer raw_buf.deinit(allocator);
+
+        var read_tmp: [4096]u8 = undefined;
+        var header_end: ?usize = null;
+
+        while (header_end == null) {
+            if (self.stop_requested.load(.acquire)) return;
+            var fds = [_]std.posix.pollfd{.{
+                .fd = stream.socket.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const ready = std.posix.poll(&fds, 50) catch return;
+            if (ready == 0) continue;
+
+            var iov = [_][]u8{&read_tmp};
+            const n = stream.read(self.io, &iov) catch return;
+            if (n == 0) return;
+            raw_buf.appendSlice(allocator, read_tmp[0..n]) catch return;
+            if (raw_buf.items.len > max_http_header_bytes) {
+                writeHttpResp(stream, self.io, 431, "text/plain", "Headers Too Large") catch {};
+                return;
+            }
+            if (std.mem.find(u8, raw_buf.items, "\r\n\r\n")) |idx| {
+                header_end = idx + 4;
+            }
+        }
+
+        const hdr_end = header_end.?;
+        const req = parseHttpHead(raw_buf.items[0..hdr_end]) catch {
+            writeHttpResp(stream, self.io, 400, "text/plain", "Bad Request") catch {};
+            return;
+        };
+
+        if (std.mem.eql(u8, req.path_no_query, "/ws") and req.is_websocket) {
+            self.conns_mutex.lockUncancelable(self.io);
+            const active_ws = self.ws_conns.items.len;
+            self.conns_mutex.unlock(self.io);
+            if (active_ws >= self.quotas.max_ws_connections) {
+                writeHttpResp(stream, self.io, 503, "text/plain", "Connection Quota Exceeded") catch {};
+                return;
+            }
+
+            const ws_key = req.sec_websocket_key orelse {
+                writeHttpResp(stream, self.io, 400, "text/plain", "Missing Sec-WebSocket-Key") catch {};
+                return;
+            };
+            var accept_buf: [28]u8 = undefined;
+            http_ws.computeWsAccept(ws_key, &accept_buf);
+
+            var resp_buf: [512]u8 = undefined;
+            const resp = std.fmt.bufPrint(
+                &resp_buf,
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
+                .{accept_buf},
+            ) catch return;
+            writeAll(stream, self.io, resp) catch return;
+
+            owns_stream = false;
+            self.serveWebSocket(stream, raw_buf.items[hdr_end..]);
+            return;
+        }
+
+        if (req.content_length > max_http_body_bytes) {
+            writeHttpResp(stream, self.io, 413, "text/plain", "Payload Too Large") catch {};
+            return;
+        }
+        while (raw_buf.items.len < hdr_end + req.content_length) {
+            var iov = [_][]u8{&read_tmp};
+            const n = stream.read(self.io, &iov) catch return;
+            if (n == 0) break;
+            raw_buf.appendSlice(allocator, read_tmp[0..n]) catch return;
+        }
+        const body = raw_buf.items[hdr_end..@min(raw_buf.items.len, hdr_end + req.content_length)];
+
+        if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/healthz")) {
+            var buf: [256]u8 = undefined;
+            const json = std.fmt.bufPrint(
+                &buf,
+                "{{\"status\":\"ok\",\"mode\":\"gateway\",\"node_id\":\"{s}\"}}",
+                .{self.config.node_id},
+            ) catch return;
+            writeHttpResp(stream, self.io, 200, "application/json", json) catch {};
+            return;
+        }
+
+        if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/readyz")) {
+            const client = self.ensureConnected() catch {
+                writeHttpResp(stream, self.io, 503, "application/json", "{\"ready\":false,\"error\":\"no core endpoint\"}") catch {};
+                return;
+            };
+            const pinfo = client.ping() catch {
+                writeHttpResp(stream, self.io, 503, "application/json", "{\"ready\":false,\"error\":\"core ping failed\"}") catch {};
+                return;
+            };
+            var buf: [256]u8 = undefined;
+            const json = std.fmt.bufPrint(
+                &buf,
+                "{{\"ready\":true,\"mode\":\"gateway\",\"database_epoch\":{d},\"current_seq\":{d}}}",
+                .{ pinfo.database_epoch, pinfo.current_seq },
+            ) catch return;
+            writeHttpResp(stream, self.io, 200, "application/json", json) catch {};
+            return;
+        }
+
+        if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/metrics")) {
+            const want_json = std.mem.find(u8, req.query, "format=json") != null or
+                (req.accept != null and std.mem.find(u8, req.accept.?, "application/json") != null);
+            if (want_json) {
+                const json = self.metrics.renderJsonAlloc(self.io, allocator) catch return;
+                defer allocator.free(json);
+                writeHttpResp(stream, self.io, 200, "application/json", json) catch {};
+            } else {
+                const prom = self.metrics.renderPrometheusAlloc(self.io, allocator) catch return;
+                defer allocator.free(prom);
+                writeHttpResp(stream, self.io, 200, "text/plain; version=0.0.4", prom) catch {};
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/v1/rpc")) {
+            var http_auth: ?AuthContext = null;
+            defer if (http_auth) |a| a.deinit(allocator);
+            if (req.bearer_token) |tok| {
+                http_auth = self.jwt_validator.validate(tok, self.clock.clock(), 1) catch {
+                    const err_frame = http_ws.encodeErrorFrame(allocator, 0, .permission_denied, "invalid bearer token", "") catch return;
+                    defer allocator.free(err_frame);
+                    writeHttpResp(stream, self.io, 401, "application/octet-stream", err_frame) catch {};
+                    return;
+                };
+            }
+
+            const resp_frame = self.handleGatewayWireFrame(allocator, body, null, http_auth) catch return;
+            defer allocator.free(resp_frame);
+            writeHttpResp(stream, self.io, 200, "application/octet-stream", resp_frame) catch {};
+            return;
+        }
+
+        writeHttpResp(stream, self.io, 404, "text/plain", "Not Found") catch {};
+    }
+
+    fn serveWebSocket(self: *GatewayServer, stream: std.Io.net.Stream, initial_bytes: []const u8) void {
+        const allocator = self.allocator;
+        const conn = allocator.create(GwWsConn) catch {
+            stream.close(self.io);
+            return;
+        };
+        conn.* = .{
+            .id = self.next_conn_id.fetchAdd(1, .monotonic),
+            .stream = stream,
+            .io = self.io,
+        };
+
+        self.conns_mutex.lockUncancelable(self.io);
+        self.ws_conns.append(allocator, conn) catch {
+            self.conns_mutex.unlock(self.io);
+            conn.release(allocator);
+            return;
+        };
+        const ws_cnt = self.ws_conns.items.len;
+        const sub_cnt = self.sub_to_conn.count();
+        self.conns_mutex.unlock(self.io);
+        self.metrics.setConnectionCounts(self.io, ws_cnt, sub_cnt);
+
+        var writer_thread: ?std.Thread = null;
+        if (conn.tryRetain()) {
+            writer_thread = std.Thread.spawn(.{}, wsWriterWorker, .{ self, conn }) catch blk: {
+                conn.release(allocator);
+                break :blk null;
+            };
+        }
+
+        defer {
+            conn.closed.store(true, .release);
+            stream.shutdown(self.io, .both) catch {};
+
+            conn.outbound_mutex.lockUncancelable(self.io);
+            conn.outbound_cond.broadcast(self.io);
+            conn.outbound_mutex.unlock(self.io);
+
+            if (writer_thread) |wt| wt.join();
+
+            // Unsubscribe all subscriptions owned by this client from Core
+            conn.sub_mutex.lockUncancelable(self.io);
+            for (conn.sub_ids.items) |sid| {
+                self.conns_mutex.lockUncancelable(self.io);
+                _ = self.sub_to_conn.remove(sid);
+                self.conns_mutex.unlock(self.io);
+
+                if (self.ensureConnected()) |client| {
+                    var payload: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &payload, sid, .little);
+                    if (wire.encodeFrame(allocator, .unsubscribe_req, 0, 0, &payload)) |f| {
+                        defer allocator.free(f);
+                        if (client.callWireFrame(allocator, conn.auth, f)) |r| {
+                            allocator.free(r);
+                        } else |_| {}
+                    } else |_| {}
+                } else |_| {}
+            }
+            conn.sub_mutex.unlock(self.io);
+
+            self.conns_mutex.lockUncancelable(self.io);
+            for (self.ws_conns.items, 0..) |c, i| {
+                if (c == conn) {
+                    _ = self.ws_conns.swapRemove(i);
+                    break;
+                }
+            }
+            const rem_ws = self.ws_conns.items.len;
+            const rem_subs = self.sub_to_conn.count();
+            self.conns_mutex.unlock(self.io);
+            self.metrics.setConnectionCounts(self.io, rem_ws, rem_subs);
+
+            conn.release(allocator);
+        }
+
+        var rx_buf: std.ArrayList(u8) = .empty;
+        defer rx_buf.deinit(allocator);
+        if (initial_bytes.len > 0) {
+            rx_buf.appendSlice(allocator, initial_bytes) catch return;
+        }
+
+        var frag_buf: std.ArrayList(u8) = .empty;
+        defer frag_buf.deinit(allocator);
+
+        var last_activity_ns: i64 = self.clock.clock().nowNs();
+        var tmp: [4096]u8 = undefined;
+        while (!self.stop_requested.load(.acquire)) {
+            while (true) {
+                const parsed = http_ws.parseWsFrame(rx_buf.items) catch |err| switch (err) {
+                    error.NeedMoreData => break,
+                    error.FrameTooLarge, error.InvalidFrame => {
+                        conn.sendWsClose();
+                        return;
+                    },
+                };
+
+                var unmasked_owned: ?[]u8 = null;
+                defer if (unmasked_owned) |u| allocator.free(u);
+                const msg_payload: []const u8 = if (parsed.masked) blk: {
+                    const u = allocator.alloc(u8, parsed.payload.len) catch return;
+                    for (parsed.payload, 0..) |b, i| u[i] = b ^ parsed.mask_key[i & 3];
+                    unmasked_owned = u;
+                    break :blk u;
+                } else parsed.payload;
+
+                switch (parsed.opcode) {
+                    0x8 => {
+                        conn.sendWsClose();
+                        consumePrefix(&rx_buf, parsed.total_len);
+                        return;
+                    },
+                    0x9 => conn.sendWsPong(msg_payload) catch return,
+                    0xA => {},
+                    0x1, 0x2, 0x0 => {
+                        if (parsed.fin and frag_buf.items.len == 0) {
+                            const resp = self.handleGatewayWireFrame(allocator, msg_payload, conn, null) catch return;
+                            defer allocator.free(resp);
+                            conn.sendWsBinary(resp) catch return;
+                        } else {
+                            frag_buf.appendSlice(allocator, msg_payload) catch return;
+                            if (frag_buf.items.len > max_ws_frame_bytes) {
+                                conn.sendWsClose();
+                                return;
+                            }
+                            if (parsed.fin) {
+                                const resp = self.handleGatewayWireFrame(allocator, frag_buf.items, conn, null) catch return;
+                                defer allocator.free(resp);
+                                frag_buf.clearRetainingCapacity();
+                                conn.sendWsBinary(resp) catch return;
+                            }
+                        }
+                    },
+                    else => {
+                        conn.sendWsClose();
+                        return;
+                    },
+                }
+
+                consumePrefix(&rx_buf, parsed.total_len);
+            }
+
+            var fds = [_]std.posix.pollfd{.{
+                .fd = stream.socket.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const ready = std.posix.poll(&fds, 50) catch return;
+            if (ready == 0) {
+                if (self.config.ws_idle_timeout_sec > 0) {
+                    const now_ns = self.clock.clock().nowNs();
+                    const idle_limit_ns: i64 = @intCast(self.config.ws_idle_timeout_sec * std.time.ns_per_s);
+                    if (now_ns - last_activity_ns >= idle_limit_ns) {
+                        conn.sendWsClose();
+                        return;
+                    }
+                }
+                continue;
+            }
+
+            var iov = [_][]u8{&tmp};
+            const n = stream.read(self.io, &iov) catch return;
+            if (n == 0) return;
+            last_activity_ns = self.clock.clock().nowNs();
+            rx_buf.appendSlice(allocator, tmp[0..n]) catch return;
+        }
+    }
+
+    fn handleGatewayWireFrame(
+        self: *GatewayServer,
+        allocator: Allocator,
+        frame_bytes: []const u8,
+        ws_conn: ?*GwWsConn,
+        http_auth: ?AuthContext,
+    ) ![]u8 {
+        const hdr = wire.FrameHeader.decode(frame_bytes) catch {
+            return http_ws.encodeErrorFrame(allocator, 0, .invalid_argument, "invalid wire frame header", "");
+        };
+        if (wire.header_size + hdr.payload_len > frame_bytes.len) {
+            return http_ws.encodeErrorFrame(allocator, hdr.request_id, .invalid_argument, "truncated frame payload", "");
+        }
+        const payload = frame_bytes[wire.header_size .. wire.header_size + hdr.payload_len];
+
+        // 1. Handle Ping locally
+        if (hdr.msg_type == .ping) {
+            return wire.encodeFrame(allocator, .pong, 0, hdr.request_id, payload);
+        }
+
+        // 2. Handle AuthReq locally at the edge via JwtValidator
+        if (hdr.msg_type == .auth_req) {
+            return self.handleAuthReq(allocator, hdr.request_id, payload, ws_conn);
+        }
+
+        // 3. Enforce authentication & admin authorization
+        const auth: ?AuthContext = if (ws_conn) |c|
+            c.auth
+        else if (http_auth) |a|
+            a
+        else if (self.config.allow_anonymous_dev)
+            null
+        else {
+            return http_ws.encodeErrorFrame(allocator, hdr.request_id, .permission_denied, "authentication required", "");
+        };
+
+        if (hdr.msg_type == .admin_index_req or hdr.msg_type == .admin_backup_req) {
+            if (!core_rpc.isAdminAuth(auth, self.config.allow_anonymous_dev)) {
+                return http_ws.encodeErrorFrame(allocator, hdr.request_id, .permission_denied, "admin privileges required", "");
+            }
+        }
+
+        // 4. Enforce subscription quota on SubscribeReq
+        if (hdr.msg_type == .subscribe_req) {
+            const conn = ws_conn orelse {
+                return http_ws.encodeErrorFrame(allocator, hdr.request_id, .invalid_argument, "subscribe requires WebSocket connection", "");
+            };
+            if (conn.subCount() >= self.quotas.max_subs_per_conn) {
+                return http_ws.encodeErrorFrame(allocator, hdr.request_id, .query_too_expensive, "max_subscriptions_per_conn exceeded", "");
+            }
+        }
+
+        // 5. Forward over TCP to Core endpoint via CoreRpcClient
+        const client = self.ensureConnected() catch {
+            return http_ws.encodeErrorFrame(allocator, hdr.request_id, .internal_error, "no core endpoint available", "");
+        };
+        const start_ns = self.clock.clock().nowNs();
+        const resp_frame = client.callWireFrame(allocator, auth, frame_bytes) catch {
+            return http_ws.encodeErrorFrame(allocator, hdr.request_id, .internal_error, "core rpc failed", "");
+        };
+        errdefer allocator.free(resp_frame);
+
+        const end_ns = self.clock.clock().nowNs();
+        const lat_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
+
+        if (wire.FrameHeader.decode(resp_frame)) |rhdr| {
+            if (rhdr.msg_type == .mutate_resp or rhdr.msg_type == .tx_resp) {
+                self.metrics.recordCommit(self.io, lat_us);
+            } else if (rhdr.msg_type == .query_resp) {
+                self.metrics.recordQuery(self.io, 1, 1);
+            } else if (rhdr.msg_type == .subscribe_ack and ws_conn != null) {
+                if (resp_frame.len >= wire.header_size + 8) {
+                    const sub_id = std.mem.readInt(u64, resp_frame[wire.header_size..][0..8], .little);
+                    const conn = ws_conn.?;
+                    conn.addSubId(allocator, sub_id) catch {};
+                    self.conns_mutex.lockUncancelable(self.io);
+                    self.sub_to_conn.put(allocator, sub_id, conn) catch {};
+                    const ws_cnt = self.ws_conns.items.len;
+                    const sub_cnt = self.sub_to_conn.count();
+                    self.conns_mutex.unlock(self.io);
+                    self.metrics.setConnectionCounts(self.io, ws_cnt, sub_cnt);
+                }
+            }
+        } else |_| {}
+
+        return resp_frame;
+    }
+
+    fn handleAuthReq(
+        self: *GatewayServer,
+        allocator: Allocator,
+        request_id: u32,
+        payload: []const u8,
+        ws_conn: ?*GwWsConn,
+    ) ![]u8 {
+        var pos: usize = 0;
+        const token = wire.readBytesSlice(payload, &pos) catch {
+            return http_ws.encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed AuthReq", "");
+        };
+
+        if (token.len == 0 and self.config.allow_anonymous_dev) {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(allocator);
+            try out.append(allocator, 0);
+            try wire.writeBytes(&out, allocator, "");
+            try wire.writeU64Le(&out, allocator, 1);
+            return wire.encodeFrame(allocator, .auth_resp, 0, request_id, out.items);
+        }
+
+        const auth_ctx = self.jwt_validator.validate(token, self.clock.clock(), 1) catch |err| {
+            return http_ws.encodeErrorFrame(allocator, request_id, .permission_denied, "JWT validation failed", @errorName(err));
+        };
+        errdefer auth_ctx.deinit(allocator);
+
+        const subject_dup = try allocator.dupe(u8, auth_ctx.uid);
+        defer allocator.free(subject_dup);
+
+        if (ws_conn) |conn| {
+            const cloned = try auth_ctx.clone(allocator);
+            auth_ctx.deinit(allocator);
+            if (conn.auth) |old| old.deinit(allocator);
+            conn.auth = cloned;
+        } else {
+            auth_ctx.deinit(allocator);
+        }
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        try out.append(allocator, 1);
+        try wire.writeBytes(&out, allocator, subject_dup);
+        try wire.writeU64Le(&out, allocator, 1);
+        return wire.encodeFrame(allocator, .auth_resp, 0, request_id, out.items);
+    }
+};
+
+// --- HTTP / Frame Helpers ---
+
+fn writeAll(stream: std.Io.net.Stream, io: std.Io, data: []const u8) !void {
+    var wbuf: [4096]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    try w.interface.writeAll(data);
+    try w.interface.flush();
+}
+
+fn writeHttpResp(stream: std.Io.net.Stream, io: std.Io, status: u16, content_type: []const u8, body: []const u8) !void {
+    const reason: []const u8 = switch (status) {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
+        else => "Error",
+    };
+    var hdr_buf: [512]u8 = undefined;
+    const hdr = try std.fmt.bufPrint(
+        &hdr_buf,
+        "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ status, reason, content_type, body.len },
+    );
+    var wbuf: [4096]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    try w.interface.writeAll(hdr);
+    if (body.len > 0) try w.interface.writeAll(body);
+    try w.interface.flush();
+}
+
+const ParsedHttpHead = struct {
+    method: []const u8,
+    path_no_query: []const u8,
+    query: []const u8,
+    content_length: usize,
+    is_websocket: bool,
+    sec_websocket_key: ?[]const u8,
+    accept: ?[]const u8,
+    bearer_token: ?[]const u8,
+};
+
+fn parseHttpHead(head: []const u8) !ParsedHttpHead {
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    const req_line = lines.next() orelse return error.InvalidHttp;
+    var parts = std.mem.splitScalar(u8, req_line, ' ');
+    const method = parts.next() orelse return error.InvalidHttp;
+    const target = parts.next() orelse return error.InvalidHttp;
+
+    var path_no_query = target;
+    var query_str: []const u8 = "";
+    if (std.mem.findScalar(u8, target, '?')) |qidx| {
+        path_no_query = target[0..qidx];
+        query_str = target[qidx + 1 ..];
+    }
+
+    var content_length: usize = 0;
+    var has_upgrade_ws = false;
+    var sec_key: ?[]const u8 = null;
+    var accept: ?[]const u8 = null;
+    var bearer_token: ?[]const u8 = null;
+
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            content_length = std.fmt.parseInt(usize, val, 10) catch return error.InvalidHttp;
+        } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
+            if (std.ascii.eqlIgnoreCase(val, "websocket")) has_upgrade_ws = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "sec-websocket-key")) {
+            sec_key = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "accept")) {
+            accept = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "authorization")) {
+            if (val.len > 7 and std.ascii.eqlIgnoreCase(val[0..7], "Bearer ")) {
+                bearer_token = std.mem.trim(u8, val[7..], " \t");
+            }
+        }
+    }
+
+    return .{
+        .method = method,
+        .path_no_query = path_no_query,
+        .query = query_str,
+        .content_length = content_length,
+        .is_websocket = has_upgrade_ws,
+        .sec_websocket_key = sec_key,
+        .accept = accept,
+        .bearer_token = bearer_token,
+    };
+}
+
+fn consumePrefix(list: *std.ArrayList(u8), n: usize) void {
+    if (n == 0) return;
+    if (n >= list.items.len) {
+        list.clearRetainingCapacity();
+        return;
+    }
+    const rem = list.items.len - n;
+    std.mem.copyForwards(u8, list.items[0..rem], list.items[n..]);
+    list.items.len = rem;
+}
+
+pub fn loadJwksFromUrl(
+    allocator: Allocator,
+    io: std.Io,
+    jwks: *JwksCache,
+    url: []const u8,
+    now_ns: i64,
+) !void {
+    const json_bytes: []u8 = if (std.mem.startsWith(u8, url, "http://")) blk: {
+        const rest = url["http://".len..];
+        const slash_idx = std.mem.findScalar(u8, rest, '/');
+        const host_port = if (slash_idx) |idx| rest[0..idx] else rest;
+        const path = if (slash_idx) |idx| rest[idx..] else "/";
+
+        const addr = try archive.local_object_store.resolveConnectAddress(io, host_port);
+        var stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET {s} HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n\r\n",
+            .{ path, host_port },
+        );
+        defer allocator.free(req);
+        try writeAll(stream, io, req);
+
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(allocator);
+        var tmp: [4096]u8 = undefined;
+        while (raw.items.len < max_http_body_bytes) {
+            var iov = [_][]u8{&tmp};
+            const n = stream.read(io, &iov) catch break;
+            if (n == 0) break;
+            try raw.appendSlice(allocator, tmp[0..n]);
+        }
+        const hdr_end = std.mem.find(u8, raw.items, "\r\n\r\n") orelse return error.InvalidHttpResponse;
+        const head = raw.items[0..hdr_end];
+        const first_line_end = std.mem.find(u8, head, "\r\n") orelse head.len;
+        const status_line = head[0..first_line_end];
+        var sp = std.mem.splitScalar(u8, status_line, ' ');
+        _ = sp.next();
+        const code_str = sp.next() orelse return error.InvalidHttpResponse;
+        const status = std.fmt.parseInt(u16, code_str, 10) catch return error.InvalidHttpResponse;
+        if (status != 200) return error.JwksFetchFailed;
+        break :blk try allocator.dupe(u8, raw.items[hdr_end + 4 ..]);
+    } else blk: {
+        const file_path = if (std.mem.startsWith(u8, url, "file://")) url["file://".len..] else url;
+        const f = try std.Io.Dir.cwd().openFile(io, file_path, .{ .mode = .read_only });
+        defer f.close(io);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var buf: [4096]u8 = undefined;
+        var r = f.reader(io, &buf);
+        var tmp: [4096]u8 = undefined;
+        while (out.items.len < max_http_body_bytes) {
+            const n = try r.interface.readSliceShort(&tmp);
+            if (n == 0) break;
+            try out.appendSlice(allocator, tmp[0..n]);
+        }
+        break :blk try out.toOwnedSlice(allocator);
+    };
+    defer allocator.free(json_bytes);
+
+    _ = try jwks.loadFromJwksJson(json_bytes, now_ns, null);
+}

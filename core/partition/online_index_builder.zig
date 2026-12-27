@@ -1,0 +1,920 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const model = @import("../model/mod.zig");
+const codec = @import("../codec/mod.zig");
+const storage = @import("../storage/mod.zig");
+const index_mod = @import("index_manager.zig");
+const journal_mod = @import("change_journal.zig");
+const pe_mod = @import("partition_engine.zig");
+
+const Path = model.Path;
+const Value = model.Value;
+const IndexDef = model.IndexDef;
+const IndexState = model.IndexState;
+const BoundaryRegistry = model.BoundaryRegistry;
+const ChangeEvent = model.ChangeEvent;
+const storage_codec = codec.storage_codec;
+const LsmEngine = storage.LsmEngine;
+const WriteBatch = storage.WriteBatch;
+const Snapshot = storage.Snapshot;
+const IndexManager = index_mod.IndexManager;
+const ChangeJournal = journal_mod.ChangeJournal;
+const PartitionEngine = pe_mod.PartitionEngine;
+
+pub const BuildConfig = struct {
+    max_records_per_step: usize = 64,
+    validate_on_complete: bool = true,
+};
+
+pub const BuildPhase = enum(u8) {
+    backfilling = 0,
+    replaying = 1,
+    validating = 2,
+    ready = 3,
+    failed = 4,
+};
+
+pub const StepOutcome = struct {
+    index_id: u32,
+    phase: BuildPhase,
+    records_processed: usize,
+    replayed_events: usize,
+    snapshot_revision: u64,
+    replay_revision: u64,
+    done: bool,
+    validation_errors: usize = 0,
+};
+
+const BuildJob = struct {
+    partition_id: []u8,
+    index_id: u32,
+    phase: BuildPhase = .backfilling,
+    snapshot: ?Snapshot = null,
+    snapshot_rev: u64 = 0,
+    last_backfill_path: ?[]u8 = null,
+    replay_rev: u64 = 0,
+    total_backfilled: u64 = 0,
+    total_replayed: u64 = 0,
+    retries: u32 = 0,
+
+    fn deinit(self: *BuildJob, allocator: Allocator, pe: *PartitionEngine) void {
+        if (self.snapshot) |snap| {
+            pe.releaseSnapshot(snap);
+            self.snapshot = null;
+        }
+        allocator.free(self.partition_id);
+        if (self.last_backfill_path) |p| allocator.free(p);
+    }
+};
+
+/// Online secondary index builder executing the `BUILDING -> backfill(R) -> replay(R+1..live) -> validate -> READY`
+/// protocol with throttled steps (`max_records_per_step`), crash-resume checkpoints in `0x05`,
+/// and atomic `.ready` state transition so `Planner` never observes an incomplete index.
+pub const OnlineIndexBuilder = struct {
+    allocator: Allocator,
+    pe: *PartitionEngine,
+    config: BuildConfig,
+    jobs: std.ArrayList(*BuildJob) = .empty,
+
+    pub fn init(allocator: Allocator, pe: *PartitionEngine, config: BuildConfig) OnlineIndexBuilder {
+        return .{
+            .allocator = allocator,
+            .pe = pe,
+            .config = config,
+        };
+    }
+
+    pub fn deinit(self: *OnlineIndexBuilder) void {
+        for (self.jobs.items) |job| {
+            job.deinit(self.allocator, self.pe);
+            self.allocator.destroy(job);
+        }
+        self.jobs.deinit(self.allocator);
+    }
+
+    /// Registers an index in `.building` state (persisted to `0x05`) and starts an online backfill job.
+    /// If the index is already registered in `IndexManager`, ensures its state is `.building` before starting.
+    pub fn startBuild(
+        self: *OnlineIndexBuilder,
+        partition_id: []const u8,
+        def: IndexDef,
+    ) anyerror!void {
+        if (self.findJob(partition_id, def.id) != null) return;
+
+        var build_def = def;
+        build_def.state = .building;
+
+        if (self.pe.index_mgr.getIndex(def.id) == null) {
+            try self.pe.index_mgr.addIndex(build_def);
+        } else {
+            try self.pe.index_mgr.setIndexState(def.id, .building);
+        }
+
+        const snap = try self.pe.openSnapshot();
+        errdefer self.pe.releaseSnapshot(snap);
+        const snap_rev = try self.pe.currentRevision(partition_id, snap.seq);
+
+        const job = try self.allocator.create(BuildJob);
+        errdefer self.allocator.destroy(job);
+        job.* = .{
+            .partition_id = try self.allocator.dupe(u8, partition_id),
+            .index_id = def.id,
+            .phase = .backfilling,
+            .snapshot = snap,
+            .snapshot_rev = snap_rev,
+            .replay_rev = snap_rev,
+        };
+        errdefer allocatorFreeJobFields(self.allocator, job);
+
+        try self.persistStateAndCheckpoint(job, .building);
+        try self.jobs.append(self.allocator, job);
+    }
+
+    /// Attempts to resume any `.building` index build job persisted in `0x05` after a crash/reopen.
+    /// Returns true if a job was resumed (or already active), false if no checkpoint existed.
+    pub fn resumeFromDisk(
+        self: *OnlineIndexBuilder,
+        partition_id: []const u8,
+        index_id: u32,
+    ) anyerror!bool {
+        if (self.findJob(partition_id, index_id) != null) return true;
+        if (self.pe.index_mgr.getIndex(index_id) == null) return false;
+
+        try self.pe.index_mgr.loadIndexStates(self.pe.lsm, partition_id, null);
+        const idx_def = self.pe.index_mgr.getIndex(index_id) orelse return false;
+        if (idx_def.state != .building) return false;
+
+        const ckpt = try self.loadCheckpoint(partition_id, index_id);
+        defer if (ckpt) |c| {
+            if (c.last_path) |p| self.allocator.free(p);
+        };
+
+        const snap = try self.pe.openSnapshot();
+        errdefer self.pe.releaseSnapshot(snap);
+        const snap_rev = try self.pe.currentRevision(partition_id, snap.seq);
+
+        const job = try self.allocator.create(BuildJob);
+        errdefer self.allocator.destroy(job);
+
+        if (ckpt) |c| {
+            const gc_floor = try self.pe.gcFloorRevision(partition_id, null);
+            if (c.snapshot_rev < gc_floor) {
+                // Snapshot revision expired before crash; restart backfill cleanly at fresh snapshot.
+                job.* = .{
+                    .partition_id = try self.allocator.dupe(u8, partition_id),
+                    .index_id = index_id,
+                    .phase = .backfilling,
+                    .snapshot = snap,
+                    .snapshot_rev = snap_rev,
+                    .replay_rev = snap_rev,
+                    .retries = c.retries + 1,
+                };
+            } else {
+                const owned_last_path: ?[]u8 = if (c.last_path) |p| try self.allocator.dupe(u8, p) else null;
+                errdefer if (owned_last_path) |p| self.allocator.free(p);
+
+                // Resume scan from last_backfill_path under fresh snapshot `snap`, then replay
+                // ChangeJournal from `min(c.snapshot_rev, snap_rev)` (or `c.replay_rev`) up to live
+                // so any concurrent updates on keys `< last_path` are reconciled idempotently.
+                const resume_phase: BuildPhase = if (c.phase == .replaying or c.phase == .validating) .replaying else .backfilling;
+                const resume_replay_rev: u64 = if (resume_phase == .replaying)
+                    @min(c.replay_rev, snap_rev)
+                else
+                    @min(c.snapshot_rev, snap_rev);
+
+                job.* = .{
+                    .partition_id = try self.allocator.dupe(u8, partition_id),
+                    .index_id = index_id,
+                    .phase = resume_phase,
+                    .snapshot = if (resume_phase == .backfilling) snap else null,
+                    .snapshot_rev = resume_replay_rev,
+                    .last_backfill_path = owned_last_path,
+                    .replay_rev = resume_replay_rev,
+                    .total_backfilled = c.total_backfilled,
+                    .total_replayed = c.total_replayed,
+                    .retries = c.retries + 1,
+                };
+                if (resume_phase != .backfilling) {
+                    self.pe.releaseSnapshot(snap);
+                }
+            }
+        } else {
+            job.* = .{
+                .partition_id = try self.allocator.dupe(u8, partition_id),
+                .index_id = index_id,
+                .phase = .backfilling,
+                .snapshot = snap,
+                .snapshot_rev = snap_rev,
+                .replay_rev = snap_rev,
+                .retries = 1,
+            };
+        }
+
+        try self.persistStateAndCheckpoint(job, .building);
+        try self.jobs.append(self.allocator, job);
+        return true;
+    }
+
+    pub fn activeJobPhase(self: *const OnlineIndexBuilder, partition_id: []const u8, index_id: u32) ?BuildPhase {
+        const job = self.findJob(partition_id, index_id) orelse return null;
+        return job.phase;
+    }
+
+    /// Executes one throttled step (up to `config.max_records_per_step`) for `(partition_id, index_id)`.
+    pub fn step(self: *OnlineIndexBuilder, partition_id: []const u8, index_id: u32) anyerror!StepOutcome {
+        const job = self.findJob(partition_id, index_id) orelse return error.JobNotFound;
+        const def = self.pe.index_mgr.getIndex(index_id) orelse return error.IndexNotFound;
+        const batch_limit = @max(@as(usize, 1), self.config.max_records_per_step);
+
+        switch (job.phase) {
+            .ready => {
+                return .{
+                    .index_id = index_id,
+                    .phase = .ready,
+                    .records_processed = 0,
+                    .replayed_events = 0,
+                    .snapshot_revision = job.snapshot_rev,
+                    .replay_revision = job.replay_rev,
+                    .done = true,
+                };
+            },
+            .failed => return error.IndexBuildFailed,
+            .backfilling => {
+                if (job.snapshot == null) {
+                    const snap = try self.pe.openSnapshot();
+                    job.snapshot = snap;
+                    const srev = try self.pe.currentRevision(partition_id, snap.seq);
+                    if (job.snapshot_rev == 0) job.snapshot_rev = srev;
+                    job.replay_rev = @min(job.replay_rev, srev);
+                }
+
+                const snap_seq = job.snapshot.?.seq;
+                const bounds = try encodePartitionRecordRange(self.allocator, partition_id);
+                defer {
+                    self.allocator.free(bounds.start);
+                    self.allocator.free(bounds.end);
+                }
+
+                const seek_start = if (job.last_backfill_path) |lp| blk: {
+                    const p = Path.parse(lp) catch break :blk try self.allocator.dupe(u8, bounds.start);
+                    const k = try storage_codec.encodeRecordKey(self.allocator, partition_id, p);
+                    errdefer self.allocator.free(k);
+                    // Append 0x00 so seek starts strictly after `last_backfill_path`.
+                    const k_next = try self.allocator.alloc(u8, k.len + 1);
+                    @memcpy(k_next[0..k.len], k);
+                    k_next[k.len] = 0x00;
+                    self.allocator.free(k);
+                    break :blk k_next;
+                } else try self.allocator.dupe(u8, bounds.start);
+                defer self.allocator.free(seek_start);
+
+                var wb = WriteBatch.init(self.allocator);
+                defer wb.deinit();
+
+                var processed: usize = 0;
+                var last_path_seen: ?[]u8 = null;
+                defer if (last_path_seen) |p| self.allocator.free(p);
+                var reached_eof = true;
+
+                {
+                    var it = try self.pe.lsm.iterator(seek_start, bounds.end, snap_seq);
+                    defer it.deinit();
+
+                    while (try it.next()) |kv| {
+                        if (processed >= batch_limit) {
+                            reached_eof = false;
+                            break;
+                        }
+                        const parsed = try pe_mod.decodeRecordKey(self.allocator, kv.key);
+                        defer {
+                            self.allocator.free(parsed.partition_id);
+                            parsed.path.deinit(self.allocator);
+                        }
+
+                        if (last_path_seen) |prev| self.allocator.free(prev);
+                        last_path_seen = try self.allocator.dupe(u8, parsed.path.bytes);
+                        processed += 1;
+
+                        if (!BoundaryRegistry.matchPatternExact(def.collection_pattern, parsed.path)) {
+                            continue;
+                        }
+                        const rec = try storage_codec.decodeRecordValue(self.allocator, parsed.partition_id, parsed.path, kv.value);
+                        defer rec.deinit(self.allocator);
+                        if (rec.deleted) continue;
+
+                        const keys = try IndexManager.buildRecordIndexKeys(self.allocator, partition_id, rec.path, rec.payload, def);
+                        defer {
+                            for (keys) |k| self.allocator.free(k);
+                            self.allocator.free(keys);
+                        }
+                        for (keys) |k| {
+                            try wb.put(k, &.{});
+                        }
+                    }
+                }
+
+                if (last_path_seen) |lp| {
+                    if (job.last_backfill_path) |old| self.allocator.free(old);
+                    job.last_backfill_path = try self.allocator.dupe(u8, lp);
+                }
+                job.total_backfilled += processed;
+
+                if (reached_eof) {
+                    job.phase = .replaying;
+                    if (job.snapshot) |snap| {
+                        self.pe.releaseSnapshot(snap);
+                        job.snapshot = null;
+                    }
+                }
+
+                try self.writeCheckpointToBatch(&wb, job);
+                if (wb.entries.items.len > 0) {
+                    _ = try self.pe.lsm.applyWriteBatch(&wb, self.pe.sync_wal);
+                }
+
+                // Keep IndexManager state strictly .building throughout backfill
+                try self.pe.index_mgr.setIndexState(index_id, .building);
+
+                return .{
+                    .index_id = index_id,
+                    .phase = job.phase,
+                    .records_processed = processed,
+                    .replayed_events = 0,
+                    .snapshot_revision = job.snapshot_rev,
+                    .replay_revision = job.replay_rev,
+                    .done = false,
+                };
+            },
+            .replaying => {
+                const live_rev = try self.pe.currentRevision(partition_id, null);
+                if (job.replay_rev >= live_rev) {
+                    job.phase = .validating;
+                    try self.persistStateAndCheckpoint(job, .building);
+                    return .{
+                        .index_id = index_id,
+                        .phase = .validating,
+                        .records_processed = 0,
+                        .replayed_events = 0,
+                        .snapshot_revision = job.snapshot_rev,
+                        .replay_revision = job.replay_rev,
+                        .done = false,
+                    };
+                }
+
+                const target_rev = @min(live_rev, job.replay_rev + @as(u64, @intCast(batch_limit)));
+                const events = ChangeJournal.scanRange(
+                    self.allocator,
+                    self.pe.lsm,
+                    partition_id,
+                    job.replay_rev,
+                    target_rev,
+                    null,
+                ) catch |err| switch (err) {
+                    error.CursorExpired => {
+                        // GC advanced past replay_rev: restart backfill cleanly with a new snapshot.
+                        try self.restartJobFromScratch(job);
+                        return .{
+                            .index_id = index_id,
+                            .phase = job.phase,
+                            .records_processed = 0,
+                            .replayed_events = 0,
+                            .snapshot_revision = job.snapshot_rev,
+                            .replay_revision = job.replay_rev,
+                            .done = false,
+                        };
+                    },
+                    else => return err,
+                };
+                defer ChangeJournal.freeEvents(self.allocator, events);
+
+                var wb = WriteBatch.init(self.allocator);
+                defer wb.deinit();
+
+                for (events) |ev| {
+                    if (!BoundaryRegistry.matchPatternExact(def.collection_pattern, ev.record_path)) continue;
+                    const old_doc: ?Value = if (ev.before_indexed_fields == .object) ev.before_indexed_fields else null;
+                    const new_doc: ?Value = if (ev.after_or_delta == .object) ev.after_or_delta else null;
+
+                    const old_keys = try IndexManager.buildRecordIndexKeys(self.allocator, partition_id, ev.record_path, old_doc, def);
+                    defer freeKeys(self.allocator, old_keys);
+                    const new_keys = try IndexManager.buildRecordIndexKeys(self.allocator, partition_id, ev.record_path, new_doc, def);
+                    defer freeKeys(self.allocator, new_keys);
+
+                    for (old_keys) |ok| {
+                        if (!containsKey(new_keys, ok)) {
+                            try wb.delete(ok);
+                        }
+                    }
+                    for (new_keys) |nk| {
+                        if (!containsKey(old_keys, nk)) {
+                            try wb.put(nk, &.{});
+                        }
+                    }
+                }
+
+                job.replay_rev = target_rev;
+                job.total_replayed += events.len;
+
+                const latest_live = try self.pe.currentRevision(partition_id, null);
+                if (job.replay_rev >= latest_live) {
+                    job.phase = .validating;
+                }
+
+                try self.writeCheckpointToBatch(&wb, job);
+                _ = try self.pe.lsm.applyWriteBatch(&wb, self.pe.sync_wal);
+                try self.pe.index_mgr.setIndexState(index_id, .building);
+
+                return .{
+                    .index_id = index_id,
+                    .phase = job.phase,
+                    .records_processed = 0,
+                    .replayed_events = events.len,
+                    .snapshot_revision = job.snapshot_rev,
+                    .replay_revision = job.replay_rev,
+                    .done = false,
+                };
+            },
+            .validating => {
+                // Ensure no new writes slipped in before validation/promotion.
+                const live_rev = try self.pe.currentRevision(partition_id, null);
+                if (job.replay_rev < live_rev) {
+                    job.phase = .replaying;
+                    return .{
+                        .index_id = index_id,
+                        .phase = .replaying,
+                        .records_processed = 0,
+                        .replayed_events = 0,
+                        .snapshot_revision = job.snapshot_rev,
+                        .replay_revision = job.replay_rev,
+                        .done = false,
+                    };
+                }
+
+                var val_errors: usize = 0;
+                if (self.config.validate_on_complete) {
+                    val_errors = try self.validateAndRepairIndex(partition_id, def);
+                }
+
+                // Re-check live revision after validation; if concurrent writes landed, replay them first.
+                const post_val_rev = try self.pe.currentRevision(partition_id, null);
+                if (post_val_rev > job.replay_rev) {
+                    job.phase = .replaying;
+                    return .{
+                        .index_id = index_id,
+                        .phase = .replaying,
+                        .records_processed = 0,
+                        .replayed_events = 0,
+                        .snapshot_revision = job.snapshot_rev,
+                        .replay_revision = job.replay_rev,
+                        .done = false,
+                        .validation_errors = val_errors,
+                    };
+                }
+
+                // Atomically promote index_state:<id> -> .ready and delete build checkpoint in 0x05.
+                var wb = WriteBatch.init(self.allocator);
+                defer wb.deinit();
+
+                const state_key = try indexStateMetaKey(self.allocator, partition_id, index_id);
+                defer self.allocator.free(state_key);
+                const state_val = [1]u8{@intFromEnum(IndexState.ready)};
+                try wb.put(state_key, &state_val);
+
+                const ckpt_key = try indexCheckpointMetaKey(self.allocator, partition_id, index_id);
+                defer self.allocator.free(ckpt_key);
+                try wb.delete(ckpt_key);
+
+                _ = try self.pe.lsm.applyWriteBatch(&wb, self.pe.sync_wal);
+                try self.pe.index_mgr.setIndexState(index_id, .ready);
+                job.phase = .ready;
+
+                return .{
+                    .index_id = index_id,
+                    .phase = .ready,
+                    .records_processed = 0,
+                    .replayed_events = 0,
+                    .snapshot_revision = job.snapshot_rev,
+                    .replay_revision = job.replay_rev,
+                    .done = true,
+                    .validation_errors = val_errors,
+                };
+            },
+        }
+    }
+
+    /// Runs `step()` until the index transitions to `.ready`.
+    pub fn runToCompletion(self: *OnlineIndexBuilder, partition_id: []const u8, index_id: u32) anyerror!StepOutcome {
+        while (true) {
+            const res = try self.step(partition_id, index_id);
+            if (res.done) return res;
+        }
+    }
+
+    fn restartJobFromScratch(self: *OnlineIndexBuilder, job: *BuildJob) anyerror!void {
+        if (job.snapshot) |old| {
+            self.pe.releaseSnapshot(old);
+            job.snapshot = null;
+        }
+        const snap = try self.pe.openSnapshot();
+        errdefer self.pe.releaseSnapshot(snap);
+        const srev = try self.pe.currentRevision(job.partition_id, snap.seq);
+
+        if (job.last_backfill_path) |p| {
+            self.allocator.free(p);
+            job.last_backfill_path = null;
+        }
+        job.snapshot = snap;
+        job.snapshot_rev = srev;
+        job.replay_rev = srev;
+        job.phase = .backfilling;
+        job.retries += 1;
+        try self.persistStateAndCheckpoint(job, .building);
+    }
+
+    /// Verifies that `0x02` entries for `(partition_id, def.id)` match the live `0x01` snapshot
+    /// 1-to-1 (repairing any discrepancies if a crash occurred mid-replay) and returns mismatch count found.
+    fn validateAndRepairIndex(self: *OnlineIndexBuilder, partition_id: []const u8, def: IndexDef) anyerror!usize {
+        const snap = try self.pe.openSnapshot();
+        defer self.pe.releaseSnapshot(snap);
+
+        var expected: std.StringHashMapUnmanaged(void) = .empty;
+        defer {
+            var kit = expected.keyIterator();
+            while (kit.next()) |k| self.allocator.free(k.*);
+            expected.deinit(self.allocator);
+        }
+
+        {
+            const rec_bounds = try encodePartitionRecordRange(self.allocator, partition_id);
+            defer {
+                self.allocator.free(rec_bounds.start);
+                self.allocator.free(rec_bounds.end);
+            }
+            var rit = try self.pe.lsm.iterator(rec_bounds.start, rec_bounds.end, snap.seq);
+            defer rit.deinit();
+
+            while (try rit.next()) |kv| {
+                const parsed = try pe_mod.decodeRecordKey(self.allocator, kv.key);
+                defer {
+                    self.allocator.free(parsed.partition_id);
+                    parsed.path.deinit(self.allocator);
+                }
+                if (!BoundaryRegistry.matchPatternExact(def.collection_pattern, parsed.path)) continue;
+                const rec = try storage_codec.decodeRecordValue(self.allocator, parsed.partition_id, parsed.path, kv.value);
+                defer rec.deinit(self.allocator);
+                if (rec.deleted) continue;
+
+                const keys = try IndexManager.buildRecordIndexKeys(self.allocator, partition_id, rec.path, rec.payload, def);
+                defer {
+                    for (keys) |k| self.allocator.free(k);
+                    self.allocator.free(keys);
+                }
+                for (keys) |k| {
+                    if (!expected.contains(k)) {
+                        const kd = try self.allocator.dupe(u8, k);
+                        try expected.put(self.allocator, kd, {});
+                    }
+                }
+            }
+        }
+
+        var actual: std.StringHashMapUnmanaged(void) = .empty;
+        defer {
+            var kit = actual.keyIterator();
+            while (kit.next()) |k| self.allocator.free(k.*);
+            actual.deinit(self.allocator);
+        }
+
+        {
+            const idx_bounds = try encodeIndexIdRange(self.allocator, partition_id, def.id);
+            defer {
+                self.allocator.free(idx_bounds.start);
+                self.allocator.free(idx_bounds.end);
+            }
+            var iit = try self.pe.lsm.iterator(idx_bounds.start, idx_bounds.end, snap.seq);
+            defer iit.deinit();
+
+            while (try iit.next()) |kv| {
+                if (!actual.contains(kv.key)) {
+                    const kd = try self.allocator.dupe(u8, kv.key);
+                    try actual.put(self.allocator, kd, {});
+                }
+            }
+        }
+
+        var mismatches: usize = 0;
+        var wb = WriteBatch.init(self.allocator);
+        defer wb.deinit();
+
+        var eit = expected.keyIterator();
+        while (eit.next()) |ek| {
+            if (!actual.contains(ek.*)) {
+                mismatches += 1;
+                try wb.put(ek.*, &.{});
+            }
+        }
+        var ait = actual.keyIterator();
+        while (ait.next()) |ak| {
+            if (!expected.contains(ak.*)) {
+                mismatches += 1;
+                try wb.delete(ak.*);
+            }
+        }
+
+        if (mismatches > 0) {
+            _ = try self.pe.lsm.applyWriteBatch(&wb, self.pe.sync_wal);
+        }
+        return mismatches;
+    }
+
+    fn findJob(self: *const OnlineIndexBuilder, partition_id: []const u8, index_id: u32) ?*BuildJob {
+        for (self.jobs.items) |job| {
+            if (job.index_id == index_id and std.mem.eql(u8, job.partition_id, partition_id)) {
+                return job;
+            }
+        }
+        return null;
+    }
+
+    fn persistStateAndCheckpoint(self: *OnlineIndexBuilder, job: *const BuildJob, state: IndexState) anyerror!void {
+        var wb = WriteBatch.init(self.allocator);
+        defer wb.deinit();
+
+        const state_key = try indexStateMetaKey(self.allocator, job.partition_id, job.index_id);
+        defer self.allocator.free(state_key);
+        const state_val = [1]u8{@intFromEnum(state)};
+        try wb.put(state_key, &state_val);
+
+        try self.writeCheckpointToBatch(&wb, job);
+        _ = try self.pe.lsm.applyWriteBatch(&wb, self.pe.sync_wal);
+    }
+
+    fn writeCheckpointToBatch(self: *OnlineIndexBuilder, wb: *WriteBatch, job: *const BuildJob) Allocator.Error!void {
+        const ckpt_key = try indexCheckpointMetaKey(self.allocator, job.partition_id, job.index_id);
+        defer self.allocator.free(ckpt_key);
+
+        var val: std.ArrayList(u8) = .empty;
+        defer val.deinit(self.allocator);
+
+        try val.append(self.allocator, @intFromEnum(job.phase));
+        try storage_codec.encodeU64Be(&val, self.allocator, job.snapshot_rev);
+        try storage_codec.encodeU64Be(&val, self.allocator, job.replay_rev);
+        try storage_codec.encodeU64Be(&val, self.allocator, job.total_backfilled);
+        try storage_codec.encodeU64Be(&val, self.allocator, job.total_replayed);
+        try storage_codec.encodeU32Be(&val, self.allocator, job.retries);
+        const lp = job.last_backfill_path orelse "";
+        try storage_codec.encodeU32Be(&val, self.allocator, @intCast(lp.len));
+        try val.appendSlice(self.allocator, lp);
+
+        try wb.put(ckpt_key, val.items);
+    }
+
+    const DecodedCkpt = struct {
+        phase: BuildPhase,
+        snapshot_rev: u64,
+        replay_rev: u64,
+        total_backfilled: u64,
+        total_replayed: u64,
+        retries: u32,
+        last_path: ?[]u8,
+    };
+
+    fn loadCheckpoint(self: *const OnlineIndexBuilder, partition_id: []const u8, index_id: u32) anyerror!?DecodedCkpt {
+        const ckpt_key = try indexCheckpointMetaKey(self.allocator, partition_id, index_id);
+        defer self.allocator.free(ckpt_key);
+        const raw = (try self.pe.lsm.getWithAllocator(self.allocator, ckpt_key, null)) orelse return null;
+        defer self.allocator.free(raw);
+
+        if (raw.len < 1 + 8 * 4 + 4 + 4) return null;
+        const phase = std.enums.fromInt(BuildPhase, raw[0]) orelse return null;
+        var pos: usize = 1;
+        const snap_rev = std.mem.readInt(u64, raw[pos..][0..8], .big);
+        pos += 8;
+        const replay_rev = std.mem.readInt(u64, raw[pos..][0..8], .big);
+        pos += 8;
+        const total_bf = std.mem.readInt(u64, raw[pos..][0..8], .big);
+        pos += 8;
+        const total_rp = std.mem.readInt(u64, raw[pos..][0..8], .big);
+        pos += 8;
+        const retries = std.mem.readInt(u32, raw[pos..][0..4], .big);
+        pos += 4;
+        const lp_len = std.mem.readInt(u32, raw[pos..][0..4], .big);
+        pos += 4;
+        if (pos + lp_len > raw.len) return null;
+        const lp: ?[]u8 = if (lp_len > 0) try self.allocator.dupe(u8, raw[pos .. pos + lp_len]) else null;
+
+        return .{
+            .phase = phase,
+            .snapshot_rev = snap_rev,
+            .replay_rev = replay_rev,
+            .total_backfilled = total_bf,
+            .total_replayed = total_rp,
+            .retries = retries,
+            .last_path = lp,
+        };
+    }
+};
+
+fn allocatorFreeJobFields(allocator: Allocator, job: *BuildJob) void {
+    allocator.free(job.partition_id);
+    if (job.last_backfill_path) |p| allocator.free(p);
+}
+
+fn indexStateMetaKey(allocator: Allocator, partition_id: []const u8, index_id: u32) Allocator.Error![]u8 {
+    const meta_name = try std.fmt.allocPrint(allocator, "index_state:{d}", .{index_id});
+    defer allocator.free(meta_name);
+    return storage_codec.encodeMetaKey(allocator, partition_id, meta_name);
+}
+
+fn indexCheckpointMetaKey(allocator: Allocator, partition_id: []const u8, index_id: u32) Allocator.Error![]u8 {
+    const meta_name = try std.fmt.allocPrint(allocator, "index_build_ckpt:{d}", .{index_id});
+    defer allocator.free(meta_name);
+    return storage_codec.encodeMetaKey(allocator, partition_id, meta_name);
+}
+
+fn encodePartitionRecordRange(allocator: Allocator, partition_id: []const u8) Allocator.Error!struct { start: []u8, end: []u8 } {
+    var start: std.ArrayList(u8) = .empty;
+    errdefer start.deinit(allocator);
+    try start.append(allocator, @intFromEnum(storage_codec.KeyFamily.record));
+    try storage_codec.encodeBytes(&start, allocator, partition_id);
+
+    var end: std.ArrayList(u8) = .empty;
+    errdefer end.deinit(allocator);
+    try end.append(allocator, @intFromEnum(storage_codec.KeyFamily.record));
+    try storage_codec.encodeBytesNoTerm(&end, allocator, partition_id);
+    try end.appendSlice(allocator, &.{ 0x00, 0x01 });
+
+    return .{
+        .start = try start.toOwnedSlice(allocator),
+        .end = try end.toOwnedSlice(allocator),
+    };
+}
+
+fn encodeIndexIdRange(allocator: Allocator, partition_id: []const u8, index_id: u32) Allocator.Error!struct { start: []u8, end: []u8 } {
+    var start: std.ArrayList(u8) = .empty;
+    errdefer start.deinit(allocator);
+    try start.append(allocator, @intFromEnum(storage_codec.KeyFamily.index));
+    try storage_codec.encodeBytes(&start, allocator, partition_id);
+    try storage_codec.encodeU32Be(&start, allocator, index_id);
+
+    var end: std.ArrayList(u8) = .empty;
+    errdefer end.deinit(allocator);
+    try end.append(allocator, @intFromEnum(storage_codec.KeyFamily.index));
+    try storage_codec.encodeBytes(&end, allocator, partition_id);
+    if (index_id < std.math.maxInt(u32)) {
+        try storage_codec.encodeU32Be(&end, allocator, index_id + 1);
+    } else {
+        try storage_codec.encodeU32Be(&end, allocator, index_id);
+        try end.append(allocator, 0xFF);
+    }
+
+    return .{
+        .start = try start.toOwnedSlice(allocator),
+        .end = try end.toOwnedSlice(allocator),
+    };
+}
+
+fn containsKey(haystack: []const []u8, needle: []const u8) bool {
+    for (haystack) |item| {
+        if (std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
+}
+
+fn freeKeys(allocator: Allocator, keys: [][]u8) void {
+    for (keys) |k| allocator.free(k);
+    allocator.free(keys);
+}
+
+test "OnlineIndexBuilder backfills throttled, replays concurrent writes, supports crash-resume, and transitions to READY" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    var rng = io_mod.Rng.init(301);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    const idx_def = IndexDef{
+        .id = 10,
+        .name = "posts_likes",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "likes", .direction = .desc }},
+        .state = .building,
+    };
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    {
+        var lsm = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "ob_test", .{});
+        defer lsm.close();
+
+        var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+        defer pe.deinit();
+
+        // Seed 5 initial posts before index exists
+        for (1..6) |i| {
+            var pbuf: [64]u8 = undefined;
+            var mbuf: [32]u8 = undefined;
+            const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d}", .{i});
+            const mstr = try std.fmt.bufPrint(&mbuf, "seed-{d}", .{i});
+            const doc = try model.buildCanonicalObject(testing.allocator, &.{
+                .{ .key = "likes", .value = .{ .int64 = @intCast(i * 10) } },
+            });
+            defer doc.deinit(testing.allocator);
+            (try pe.mutate(.{
+                .client_id = "c1",
+                .mutation_id = mstr,
+                .op = .set,
+                .path = try Path.parse(pstr),
+                .payload = doc,
+            }, null)).deinit(testing.allocator);
+        }
+
+        var builder = OnlineIndexBuilder.init(testing.allocator, &pe, .{ .max_records_per_step = 2 });
+        defer builder.deinit();
+
+        try builder.startBuild("acme", idx_def);
+        try testing.expectEqual(IndexState.building, pe.index_mgr.getIndex(10).?.state);
+
+        // Step 1: backfill 2 records (still building)
+        const s1 = try builder.step("acme", 10);
+        try testing.expect(!s1.done);
+        try testing.expectEqual(BuildPhase.backfilling, s1.phase);
+        try testing.expectEqual(IndexState.building, pe.index_mgr.getIndex(10).?.state);
+
+        // Concurrent mutations while backfill is in progress
+        (try pe.mutate(.{
+            .client_id = "c1",
+            .mutation_id = "conc-upd",
+            .op = .increment,
+            .path = try Path.parse("/orgs/acme/posts/p1/likes"),
+            .payload = .{ .int64 = 500 },
+        }, null)).deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "c1",
+            .mutation_id = "conc-del",
+            .op = .delete,
+            .path = try Path.parse("/orgs/acme/posts/p2"),
+        }, null)).deinit(testing.allocator);
+        const doc6 = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "likes", .value = .{ .int64 = 250 } },
+        });
+        defer doc6.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "c1",
+            .mutation_id = "conc-ins",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p6"),
+            .payload = doc6,
+        }, null)).deinit(testing.allocator);
+    }
+
+    // Simulate restart/crash-resume in a new LsmEngine + PartitionEngine + OnlineIndexBuilder
+    {
+        var lsm2 = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "ob_test", .{});
+        defer lsm2.close();
+
+        var pe2 = try PartitionEngine.init(testing.allocator, &lsm2, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+        defer pe2.deinit();
+        try pe2.index_mgr.addIndex(idx_def);
+
+        var builder2 = OnlineIndexBuilder.init(testing.allocator, &pe2, .{ .max_records_per_step = 2 });
+        defer builder2.deinit();
+
+        const resumed = try builder2.resumeFromDisk("acme", 10);
+        try testing.expect(resumed);
+        try testing.expectEqual(IndexState.building, pe2.index_mgr.getIndex(10).?.state);
+
+        const done_res = try builder2.runToCompletion("acme", 10);
+        try testing.expect(done_res.done);
+        try testing.expectEqual(BuildPhase.ready, done_res.phase);
+        try testing.expectEqual(IndexState.ready, pe2.index_mgr.getIndex(10).?.state);
+
+        // Verify persisted index state is .ready on disk
+        try pe2.index_mgr.setIndexState(10, .building);
+        try pe2.index_mgr.loadIndexStates(&lsm2, "acme", null);
+        try testing.expectEqual(IndexState.ready, pe2.index_mgr.getIndex(10).?.state);
+
+        // Verify 0x02 entries: p1 (510), p6 (250), p5 (50), p4 (40), p3 (30); p2 deleted
+        const bounds = try encodeIndexIdRange(testing.allocator, "acme", 10);
+        defer {
+            testing.allocator.free(bounds.start);
+            testing.allocator.free(bounds.end);
+        }
+        const entries = try lsm2.scan(bounds.start, bounds.end, null, testing.allocator);
+        defer storage.freeScanResults(testing.allocator, entries);
+        try testing.expectEqual(@as(usize, 5), entries.len);
+
+        const top_path = try IndexManager.decodeIndexKeyPath(testing.allocator, entries[0].key, idx_def);
+        defer top_path.deinit(testing.allocator);
+        try testing.expectEqualStrings("/orgs/acme/posts/p1", top_path.bytes);
+    }
+}

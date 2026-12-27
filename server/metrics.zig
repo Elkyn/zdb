@@ -1,0 +1,342 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+/// Logarithmic-bucket HDR-style latency histogram (values in microseconds).
+/// Covers `[0, 60_000_000]` us (0 us to 60 s) with fine granularity at low latencies
+/// and logarithmic precision across 64 buckets.
+pub const HdrHistogram = struct {
+    // Bucket 0: 0 us
+    // Bucket b (1..63): [2^(b-1), 2^b - 1] us; wait: let's also subdivide each power-of-2 into 4 sub-buckets!
+    // Sub-bucket scheme: 24 powers of 2 * 4 sub-buckets = 96 buckets + 1 zero bucket + 1 overflow bucket = 98 buckets.
+    pub const num_buckets: usize = 128;
+
+    counts: [num_buckets]u64 = @splat(0),
+    total_count: u64 = 0,
+    total_sum_us: u64 = 0,
+    min_us: u64 = std.math.maxInt(u64),
+    max_us: u64 = 0,
+
+    pub fn record(self: *HdrHistogram, value_us: u64) void {
+        const idx = bucketIndex(value_us);
+        self.counts[idx] += 1;
+        self.total_count += 1;
+        self.total_sum_us +|= value_us;
+        if (value_us < self.min_us) self.min_us = value_us;
+        if (value_us > self.max_us) self.max_us = value_us;
+    }
+
+    pub fn percentile(self: *const HdrHistogram, permille: u64) u64 {
+        if (self.total_count == 0) return 0;
+        const target = ((self.total_count * permille) + 999) / 1000;
+        const clamped_target = @max(@as(u64, 1), @min(target, self.total_count));
+
+        var cumulative: u64 = 0;
+        for (self.counts, 0..) |c, idx| {
+            if (c == 0) continue;
+            cumulative += c;
+            if (cumulative >= clamped_target) {
+                const upper = bucketUpperBound(idx);
+                return @min(upper, self.max_us);
+            }
+        }
+        return self.max_us;
+    }
+
+    fn bucketIndex(value_us: u64) usize {
+        if (value_us < 16) return @intCast(value_us);
+        // Bit position of MSB (>= 4)
+        const msb: usize = 63 - @as(usize, @clz(value_us));
+        const sub = @as(usize, @intCast((value_us >> @intCast(msb - 2)) & 0x3));
+        const idx = 16 + ((msb - 4) * 4) + sub;
+        return @min(idx, num_buckets - 1);
+    }
+
+    fn bucketUpperBound(idx: usize) u64 {
+        if (idx < 16) return @intCast(idx);
+        if (idx >= num_buckets - 1) return std.math.maxInt(u64);
+        const rel = idx - 16;
+        const msb: u6 = @intCast(4 + (rel / 4));
+        const sub: u64 = @intCast(rel % 4);
+        const base: u64 = (@as(u64, 1) << msb) | (sub << (msb - 2));
+        const step: u64 = @as(u64, 1) << (msb - 2);
+        return base + step - 1;
+    }
+};
+
+pub const MetricsSnapshot = struct {
+    commit_latency_p50: u64,
+    commit_latency_p95: u64,
+    commit_latency_p99: u64,
+    commit_latency_p999: u64,
+    write_amplification: f64,
+    index_entries_per_write: f64,
+    records_scanned_per_result: f64,
+    subscription_candidates_per_write: f64,
+    subscription_fanout: f64,
+    changefeed_lag: u64,
+    pending_socket_bytes: u64,
+    offline_replay_latency: u64,
+    transaction_conflict_rate: f64,
+    cache_hit_ratio: f64,
+    storage_bytes_per_record: f64,
+
+    // Additional operational counters
+    commits_total: u64,
+    queries_total: u64,
+    active_ws_connections: u64,
+    active_subscriptions: u64,
+};
+
+/// Thread-safe server & engine observability metrics registry (SPEC §4.2 / §10.2).
+pub const MetricsRegistry = struct {
+    mutex: std.Io.Mutex = .init,
+    commit_hist: HdrHistogram = .{},
+    offline_replay_hist: HdrHistogram = .{},
+
+    commits_total: u64 = 0,
+    queries_total: u64 = 0,
+    total_records_scanned: u64 = 0,
+    total_query_results: u64 = 0,
+    total_sub_candidates: u64 = 0,
+    total_sub_fanout_deliveries: u64 = 0,
+    total_sub_writes: u64 = 0,
+
+    write_amplification: f64 = 1.0,
+    index_entries_per_write: f64 = 0.0,
+    changefeed_lag: u64 = 0,
+    pending_socket_bytes: u64 = 0,
+    transaction_conflict_rate: f64 = 0.0,
+    cache_hits: u64 = 0,
+    cache_misses: u64 = 0,
+    storage_bytes: u64 = 0,
+    approx_record_count: u64 = 0,
+    active_ws_connections: u64 = 0,
+    active_subscriptions: u64 = 0,
+
+    pub fn recordCommit(self: *MetricsRegistry, io: std.Io, latency_us: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.commit_hist.record(latency_us);
+        self.commits_total += 1;
+    }
+
+    pub fn recordQuery(self: *MetricsRegistry, io: std.Io, records_scanned: u64, results_returned: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.queries_total += 1;
+        self.total_records_scanned +|= records_scanned;
+        self.total_query_results +|= results_returned;
+    }
+
+    pub fn recordSubscriptionDispatch(self: *MetricsRegistry, io: std.Io, candidates: u64, fanout_delivered: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.total_sub_writes += 1;
+        self.total_sub_candidates +|= candidates;
+        self.total_sub_fanout_deliveries +|= fanout_delivered;
+    }
+
+    pub fn recordOfflineReplay(self: *MetricsRegistry, io: std.Io, latency_us: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.offline_replay_hist.record(latency_us);
+    }
+
+    pub fn recordCacheLookup(self: *MetricsRegistry, io: std.Io, hit: bool) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (hit) {
+            self.cache_hits += 1;
+        } else {
+            self.cache_misses += 1;
+        }
+    }
+
+    pub fn addPendingSocketBytes(self: *MetricsRegistry, io: std.Io, delta: i64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (delta >= 0) {
+            self.pending_socket_bytes +|= @as(u64, @intCast(delta));
+        } else {
+            const sub: u64 = @intCast(-delta);
+            self.pending_socket_bytes = if (self.pending_socket_bytes > sub) self.pending_socket_bytes - sub else 0;
+        }
+    }
+
+    pub fn setConnectionCounts(self: *MetricsRegistry, io: std.Io, ws_conns: u64, subs: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.active_ws_connections = ws_conns;
+        self.active_subscriptions = subs;
+    }
+
+    pub fn updateEngineGauges(
+        self: *MetricsRegistry,
+        io: std.Io,
+        write_amplification: f64,
+        index_entries_per_write: f64,
+        transaction_conflict_rate: f64,
+        storage_bytes: u64,
+        approx_record_count: u64,
+        changefeed_lag: u64,
+    ) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.write_amplification = write_amplification;
+        self.index_entries_per_write = index_entries_per_write;
+        self.transaction_conflict_rate = transaction_conflict_rate;
+        self.storage_bytes = storage_bytes;
+        self.approx_record_count = approx_record_count;
+        self.changefeed_lag = changefeed_lag;
+    }
+
+    pub fn snapshot(self: *MetricsRegistry, io: std.Io) MetricsSnapshot {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        const scanned_per_res: f64 = if (self.total_query_results == 0)
+            @floatFromInt(self.total_records_scanned)
+        else
+            @as(f64, @floatFromInt(self.total_records_scanned)) / @as(f64, @floatFromInt(self.total_query_results));
+
+        const sub_cands: f64 = if (self.total_sub_writes == 0)
+            0.0
+        else
+            @as(f64, @floatFromInt(self.total_sub_candidates)) / @as(f64, @floatFromInt(self.total_sub_writes));
+
+        const sub_fanout: f64 = if (self.total_sub_writes == 0)
+            0.0
+        else
+            @as(f64, @floatFromInt(self.total_sub_fanout_deliveries)) / @as(f64, @floatFromInt(self.total_sub_writes));
+
+        const total_cache = self.cache_hits + self.cache_misses;
+        const cache_ratio: f64 = if (total_cache == 0)
+            1.0
+        else
+            @as(f64, @floatFromInt(self.cache_hits)) / @as(f64, @floatFromInt(total_cache));
+
+        const bytes_per_rec: f64 = if (self.approx_record_count == 0)
+            0.0
+        else
+            @as(f64, @floatFromInt(self.storage_bytes)) / @as(f64, @floatFromInt(self.approx_record_count));
+
+        return .{
+            .commit_latency_p50 = self.commit_hist.percentile(500),
+            .commit_latency_p95 = self.commit_hist.percentile(950),
+            .commit_latency_p99 = self.commit_hist.percentile(990),
+            .commit_latency_p999 = self.commit_hist.percentile(999),
+            .write_amplification = self.write_amplification,
+            .index_entries_per_write = self.index_entries_per_write,
+            .records_scanned_per_result = scanned_per_res,
+            .subscription_candidates_per_write = sub_cands,
+            .subscription_fanout = sub_fanout,
+            .changefeed_lag = self.changefeed_lag,
+            .pending_socket_bytes = self.pending_socket_bytes,
+            .offline_replay_latency = self.offline_replay_hist.percentile(950),
+            .transaction_conflict_rate = self.transaction_conflict_rate,
+            .cache_hit_ratio = cache_ratio,
+            .storage_bytes_per_record = bytes_per_rec,
+            .commits_total = self.commits_total,
+            .queries_total = self.queries_total,
+            .active_ws_connections = self.active_ws_connections,
+            .active_subscriptions = self.active_subscriptions,
+        };
+    }
+
+    pub fn renderPrometheusAlloc(self: *MetricsRegistry, io: std.Io, allocator: Allocator) Allocator.Error![]u8 {
+        const s = self.snapshot(io);
+        return std.fmt.allocPrint(
+            allocator,
+            \\# TYPE commit_latency_p50 gauge
+            \\commit_latency_p50 {d}
+            \\# TYPE commit_latency_p95 gauge
+            \\commit_latency_p95 {d}
+            \\# TYPE commit_latency_p99 gauge
+            \\commit_latency_p99 {d}
+            \\# TYPE commit_latency_p999 gauge
+            \\commit_latency_p999 {d}
+            \\# TYPE write_amplification gauge
+            \\write_amplification {d:.4}
+            \\# TYPE index_entries_per_write gauge
+            \\index_entries_per_write {d:.4}
+            \\# TYPE records_scanned_per_result gauge
+            \\records_scanned_per_result {d:.4}
+            \\# TYPE subscription_candidates_per_write gauge
+            \\subscription_candidates_per_write {d:.4}
+            \\# TYPE subscription_fanout gauge
+            \\subscription_fanout {d:.4}
+            \\# TYPE changefeed_lag gauge
+            \\changefeed_lag {d}
+            \\# TYPE pending_socket_bytes gauge
+            \\pending_socket_bytes {d}
+            \\# TYPE offline_replay_latency gauge
+            \\offline_replay_latency {d}
+            \\# TYPE transaction_conflict_rate gauge
+            \\transaction_conflict_rate {d:.6}
+            \\# TYPE cache_hit_ratio gauge
+            \\cache_hit_ratio {d:.4}
+            \\# TYPE storage_bytes_per_record gauge
+            \\storage_bytes_per_record {d:.4}
+            \\# TYPE zdb_commits_total counter
+            \\zdb_commits_total {d}
+            \\# TYPE zdb_queries_total counter
+            \\zdb_queries_total {d}
+            \\# TYPE zdb_active_ws_connections gauge
+            \\zdb_active_ws_connections {d}
+            \\# TYPE zdb_active_subscriptions gauge
+            \\zdb_active_subscriptions {d}
+            \\
+        ,
+            .{
+                s.commit_latency_p50,
+                s.commit_latency_p95,
+                s.commit_latency_p99,
+                s.commit_latency_p999,
+                s.write_amplification,
+                s.index_entries_per_write,
+                s.records_scanned_per_result,
+                s.subscription_candidates_per_write,
+                s.subscription_fanout,
+                s.changefeed_lag,
+                s.pending_socket_bytes,
+                s.offline_replay_latency,
+                s.transaction_conflict_rate,
+                s.cache_hit_ratio,
+                s.storage_bytes_per_record,
+                s.commits_total,
+                s.queries_total,
+                s.active_ws_connections,
+                s.active_subscriptions,
+            },
+        );
+    }
+
+    pub fn renderJsonAlloc(self: *MetricsRegistry, io: std.Io, allocator: Allocator) Allocator.Error![]u8 {
+        const s = self.snapshot(io);
+        return std.fmt.allocPrint(
+            allocator,
+            "{{\"commit_latency_p50\":{d},\"commit_latency_p95\":{d},\"commit_latency_p99\":{d},\"commit_latency_p999\":{d},\"write_amplification\":{d:.4},\"index_entries_per_write\":{d:.4},\"records_scanned_per_result\":{d:.4},\"subscription_candidates_per_write\":{d:.4},\"subscription_fanout\":{d:.4},\"changefeed_lag\":{d},\"pending_socket_bytes\":{d},\"offline_replay_latency\":{d},\"transaction_conflict_rate\":{d:.6},\"cache_hit_ratio\":{d:.4},\"storage_bytes_per_record\":{d:.4},\"commits_total\":{d},\"queries_total\":{d},\"active_ws_connections\":{d},\"active_subscriptions\":{d}}}",
+            .{
+                s.commit_latency_p50,
+                s.commit_latency_p95,
+                s.commit_latency_p99,
+                s.commit_latency_p999,
+                s.write_amplification,
+                s.index_entries_per_write,
+                s.records_scanned_per_result,
+                s.subscription_candidates_per_write,
+                s.subscription_fanout,
+                s.changefeed_lag,
+                s.pending_socket_bytes,
+                s.offline_replay_latency,
+                s.transaction_conflict_rate,
+                s.cache_hit_ratio,
+                s.storage_bytes_per_record,
+                s.commits_total,
+                s.queries_total,
+                s.active_ws_connections,
+                s.active_subscriptions,
+            },
+        );
+    }
+};

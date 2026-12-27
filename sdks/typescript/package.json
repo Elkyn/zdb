@@ -1,0 +1,20 @@
+{
+  "name": "@zdb/sdk",
+  "version": "0.1.0",
+  "description": "ZDB TypeScript SDK (Binary WebSocket + Node N-API Embedded Client)",
+  "type": "module",
+  "exports": {
+    ".": "./src/client.ts",
+    "./types": "./src/types.ts",
+    "./wire": "./src/wire.ts",
+    "./builder": "./src/builder.ts",
+    "./node": "./src/node_napi.ts",
+    "./offline": "./src/offline/index.ts"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

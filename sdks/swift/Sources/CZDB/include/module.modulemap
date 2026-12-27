@@ -1,0 +1,4 @@
+module CZDB {
+    header "czdb.h"
+    export *
+}

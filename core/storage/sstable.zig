@@ -1,0 +1,843 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const io_mod = @import("../io/mod.zig");
+const compress = @import("compress.zig");
+const bloom_mod = @import("bloom.zig");
+const mem_mod = @import("memtable.zig");
+const wal_mod = @import("wal.zig");
+
+const StorageIO = io_mod.StorageIO;
+const StorageError = io_mod.StorageError;
+const FileHandle = io_mod.FileHandle;
+const BloomFilter = bloom_mod.BloomFilter;
+const InternalEntry = mem_mod.InternalEntry;
+const ValueKind = mem_mod.ValueKind;
+const RangeTombstone = mem_mod.RangeTombstone;
+const Crc32c = wal_mod.Crc32c;
+
+pub const SstableError = StorageError || compress.CompressError || bloom_mod.BloomError || error{
+    CorruptSstable,
+};
+
+pub const sstable_magic: u64 = 0x5A44425353543031; // "ZDBSST01"
+pub const footer_bytes: usize = 84;
+pub const default_block_bytes: usize = 8192;
+pub const max_uncompressed_block_bytes: usize = 16 * 1024 * 1024;
+
+pub const SstableConfig = struct {
+    block_bytes: usize = default_block_bytes,
+    bloom_bits_per_key: u8 = bloom_mod.default_bits_per_key,
+};
+
+pub const BlockHandle = struct {
+    last_key: []u8,
+    offset: u64,
+    size: u32,
+};
+
+pub const SstableBuildStats = struct {
+    file_size: u64,
+    entry_count: u64,
+    min_seq: u64,
+    max_seq: u64,
+    min_key: []u8,
+    max_key: []u8,
+    has_unbounded_range_del: bool,
+
+    pub fn deinit(self: SstableBuildStats, allocator: Allocator) void {
+        allocator.free(self.min_key);
+        allocator.free(self.max_key);
+    }
+};
+
+pub const SstableLookupResult = union(enum) {
+    not_found,
+    deleted: u64,
+    found: struct {
+        value: []u8,
+        seq: u64,
+    },
+
+    pub fn deinit(self: SstableLookupResult, allocator: Allocator) void {
+        switch (self) {
+            .found => |f| allocator.free(f.value),
+            else => {},
+        }
+    }
+};
+
+/// Streams sorted internal entries (`key ASC, seq DESC`) and range tombstones into an immutable SSTable.
+pub const SstableBuilder = struct {
+    allocator: Allocator,
+    io: StorageIO,
+    handle: FileHandle,
+    path: []u8,
+    config: SstableConfig,
+
+    offset: u64 = 0,
+    raw_block: std.ArrayList(u8) = .empty,
+    last_block_key: []u8 = &.{},
+    blocks: std.ArrayList(BlockHandle) = .empty,
+    keys_for_bloom: std.ArrayList([]u8) = .empty,
+    prefixes_for_bloom: std.ArrayList([]u8) = .empty,
+    last_bloom_key: []u8 = &.{},
+    range_tombstones: std.ArrayList(RangeTombstone) = .empty,
+
+    min_key: []u8 = &.{},
+    max_key: []u8 = &.{},
+    min_seq: u64 = std.math.maxInt(u64),
+    max_seq: u64 = 0,
+    entry_count: u64 = 0,
+    has_unbounded_range_del: bool = false,
+    finished: bool = false,
+
+    pub fn init(allocator: Allocator, io: StorageIO, path: []const u8, config: SstableConfig) SstableError!SstableBuilder {
+        const h = try io.open(path, .{ .read = true, .write = true, .create = true, .truncate = true });
+        errdefer {
+            io.close(h);
+            io.remove(path) catch {};
+        }
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .handle = h,
+            .path = try allocator.dupe(u8, path),
+            .config = config,
+        };
+    }
+
+    pub fn deinit(self: *SstableBuilder) void {
+        if (!self.finished) {
+            self.io.close(self.handle);
+            self.io.remove(self.path) catch {};
+        }
+        self.allocator.free(self.path);
+        self.raw_block.deinit(self.allocator);
+        if (self.last_block_key.len > 0) self.allocator.free(self.last_block_key);
+        for (self.blocks.items) |b| self.allocator.free(b.last_key);
+        self.blocks.deinit(self.allocator);
+        for (self.keys_for_bloom.items) |k| self.allocator.free(k);
+        self.keys_for_bloom.deinit(self.allocator);
+        for (self.prefixes_for_bloom.items) |p| self.allocator.free(p);
+        self.prefixes_for_bloom.deinit(self.allocator);
+        if (self.last_bloom_key.len > 0) self.allocator.free(self.last_bloom_key);
+        for (self.range_tombstones.items) |rt| {
+            self.allocator.free(rt.start_key);
+            self.allocator.free(rt.end_key);
+        }
+        self.range_tombstones.deinit(self.allocator);
+        if (self.min_key.len > 0) self.allocator.free(self.min_key);
+        if (self.max_key.len > 0) self.allocator.free(self.max_key);
+    }
+
+    fn updateBounds(self: *SstableBuilder, key: []const u8) Allocator.Error!void {
+        if (self.min_key.len == 0 or std.mem.order(u8, key, self.min_key) == .lt) {
+            if (self.min_key.len > 0) self.allocator.free(self.min_key);
+            self.min_key = try self.allocator.dupe(u8, key);
+        }
+        if (self.max_key.len == 0 or std.mem.order(u8, key, self.max_key) == .gt) {
+            if (self.max_key.len > 0) self.allocator.free(self.max_key);
+            self.max_key = try self.allocator.dupe(u8, key);
+        }
+    }
+
+    /// Appends an internal entry. Entries MUST arrive in strict `(key ASC, seq DESC)` order.
+    pub fn addEntry(self: *SstableBuilder, entry: InternalEntry) SstableError!void {
+        if (self.min_key.len == 0) {
+            self.min_key = try self.allocator.dupe(u8, entry.key);
+        }
+        if (self.max_key.len > 0) self.allocator.free(self.max_key);
+        self.max_key = try self.allocator.dupe(u8, entry.key);
+
+        if (entry.seq < self.min_seq) self.min_seq = entry.seq;
+        if (entry.seq > self.max_seq) self.max_seq = entry.seq;
+        self.entry_count += 1;
+
+        // Track unique user keys & prefixes for Bloom filters
+        if (self.last_bloom_key.len == 0 or !std.mem.eql(u8, self.last_bloom_key, entry.key)) {
+            if (self.last_bloom_key.len > 0) self.allocator.free(self.last_bloom_key);
+            self.last_bloom_key = try self.allocator.dupe(u8, entry.key);
+            try self.keys_for_bloom.append(self.allocator, try self.allocator.dupe(u8, entry.key));
+            if (bloom_mod.extractKeyPrefix(entry.key)) |pfx| {
+                try self.prefixes_for_bloom.append(self.allocator, try self.allocator.dupe(u8, pfx));
+            }
+        }
+
+        // Encode entry into raw_block: key_len(4) | seq(8) | kind(1) | val_len(4) | key | val
+        const val_slice = if (entry.kind == .put) entry.value else &.{};
+        var hdr: [17]u8 = undefined;
+        std.mem.writeInt(u32, hdr[0..4], @intCast(entry.key.len), .little);
+        std.mem.writeInt(u64, hdr[4..12], entry.seq, .little);
+        hdr[12] = @intFromEnum(entry.kind);
+        std.mem.writeInt(u32, hdr[13..17], @intCast(val_slice.len), .little);
+
+        try self.raw_block.appendSlice(self.allocator, &hdr);
+        try self.raw_block.appendSlice(self.allocator, entry.key);
+        if (val_slice.len > 0) {
+            try self.raw_block.appendSlice(self.allocator, val_slice);
+        }
+
+        if (self.last_block_key.len > 0) self.allocator.free(self.last_block_key);
+        self.last_block_key = try self.allocator.dupe(u8, entry.key);
+
+        if (self.raw_block.items.len >= self.config.block_bytes) {
+            try self.flushDataBlock();
+        }
+    }
+
+    pub fn addRangeTombstone(self: *SstableBuilder, rt: RangeTombstone) SstableError!void {
+        const sk = try self.allocator.dupe(u8, rt.start_key);
+        errdefer self.allocator.free(sk);
+        const ek = try self.allocator.dupe(u8, rt.end_key);
+        errdefer self.allocator.free(ek);
+
+        try self.range_tombstones.append(self.allocator, .{
+            .start_key = sk,
+            .end_key = ek,
+            .seq = rt.seq,
+        });
+
+        try self.updateBounds(rt.start_key);
+        if (rt.end_key.len > 0) {
+            try self.updateBounds(rt.end_key);
+        } else {
+            self.has_unbounded_range_del = true;
+        }
+        if (rt.seq < self.min_seq) self.min_seq = rt.seq;
+        if (rt.seq > self.max_seq) self.max_seq = rt.seq;
+    }
+
+    fn flushDataBlock(self: *SstableBuilder) SstableError!void {
+        if (self.raw_block.items.len == 0) return;
+
+        const comp = try compress.compress(self.allocator, self.raw_block.items);
+        defer self.allocator.free(comp);
+
+        const crc = Crc32c.hash(comp);
+        var crc_bytes: [4]u8 = undefined;
+        std.mem.writeInt(u32, &crc_bytes, crc, .little);
+
+        const block_offset = self.offset;
+        try self.io.pwriteAll(self.handle, comp, self.offset);
+        self.offset += comp.len;
+        try self.io.pwriteAll(self.handle, &crc_bytes, self.offset);
+        self.offset += 4;
+
+        try self.blocks.append(self.allocator, .{
+            .last_key = self.last_block_key,
+            .offset = block_offset,
+            .size = @intCast(comp.len + 4),
+        });
+        self.last_block_key = &.{};
+        self.raw_block.clearRetainingCapacity();
+    }
+
+    fn writeMetaBlock(self: *SstableBuilder, data: []const u8) SstableError!struct { offset: u64, size: u32 } {
+        const off = self.offset;
+        if (data.len > 0) {
+            try self.io.pwriteAll(self.handle, data, off);
+            self.offset += data.len;
+        }
+        const crc = Crc32c.hash(data);
+        var crc_bytes: [4]u8 = undefined;
+        std.mem.writeInt(u32, &crc_bytes, crc, .little);
+        try self.io.pwriteAll(self.handle, &crc_bytes, self.offset);
+        self.offset += 4;
+        return .{ .offset = off, .size = @intCast(data.len + 4) };
+    }
+
+    pub fn finish(self: *SstableBuilder) SstableError!SstableBuildStats {
+        try self.flushDataBlock();
+
+        // 1. Index block
+        var idx_buf: std.ArrayList(u8) = .empty;
+        defer idx_buf.deinit(self.allocator);
+        var cnt_bytes: [4]u8 = undefined;
+        std.mem.writeInt(u32, &cnt_bytes, @intCast(self.blocks.items.len), .little);
+        try idx_buf.appendSlice(self.allocator, &cnt_bytes);
+        for (self.blocks.items) |blk| {
+            var meta: [16]u8 = undefined;
+            std.mem.writeInt(u32, meta[0..4], @intCast(blk.last_key.len), .little);
+            std.mem.writeInt(u64, meta[4..12], blk.offset, .little);
+            std.mem.writeInt(u32, meta[12..16], blk.size, .little);
+            try idx_buf.appendSlice(self.allocator, &meta);
+            try idx_buf.appendSlice(self.allocator, blk.last_key);
+        }
+        const idx_loc = try self.writeMetaBlock(idx_buf.items);
+
+        // 2. Full-key Bloom filter
+        var bf = try BloomFilter.init(self.allocator, self.keys_for_bloom.items.len, self.config.bloom_bits_per_key);
+        defer bf.deinit(self.allocator);
+        for (self.keys_for_bloom.items) |k| bf.add(k);
+        var bf_buf: std.ArrayList(u8) = .empty;
+        defer bf_buf.deinit(self.allocator);
+        try bf.serialize(&bf_buf, self.allocator);
+        const bf_loc = try self.writeMetaBlock(bf_buf.items);
+
+        // 3. Prefix Bloom filter
+        var pbf = try BloomFilter.init(self.allocator, self.prefixes_for_bloom.items.len, self.config.bloom_bits_per_key);
+        defer pbf.deinit(self.allocator);
+        for (self.prefixes_for_bloom.items) |p| pbf.add(p);
+        var pbf_buf: std.ArrayList(u8) = .empty;
+        defer pbf_buf.deinit(self.allocator);
+        try pbf.serialize(&pbf_buf, self.allocator);
+        const pbf_loc = try self.writeMetaBlock(pbf_buf.items);
+
+        // 4. Range tombstone meta block
+        var rt_buf: std.ArrayList(u8) = .empty;
+        defer rt_buf.deinit(self.allocator);
+        std.mem.writeInt(u32, &cnt_bytes, @intCast(self.range_tombstones.items.len), .little);
+        try rt_buf.appendSlice(self.allocator, &cnt_bytes);
+        for (self.range_tombstones.items) |rt| {
+            var rth: [16]u8 = undefined;
+            std.mem.writeInt(u32, rth[0..4], @intCast(rt.start_key.len), .little);
+            std.mem.writeInt(u32, rth[4..8], @intCast(rt.end_key.len), .little);
+            std.mem.writeInt(u64, rth[8..16], rt.seq, .little);
+            try rt_buf.appendSlice(self.allocator, &rth);
+            try rt_buf.appendSlice(self.allocator, rt.start_key);
+            try rt_buf.appendSlice(self.allocator, rt.end_key);
+        }
+        const rt_loc = try self.writeMetaBlock(rt_buf.items);
+
+        // 5. Footer (84 bytes)
+        const min_s = if (self.min_seq == std.math.maxInt(u64)) 0 else self.min_seq;
+        var ftr: [footer_bytes]u8 = undefined;
+        std.mem.writeInt(u64, ftr[0..8], idx_loc.offset, .little);
+        std.mem.writeInt(u32, ftr[8..12], idx_loc.size, .little);
+        std.mem.writeInt(u64, ftr[12..20], bf_loc.offset, .little);
+        std.mem.writeInt(u32, ftr[20..24], bf_loc.size, .little);
+        std.mem.writeInt(u64, ftr[24..32], pbf_loc.offset, .little);
+        std.mem.writeInt(u32, ftr[32..36], pbf_loc.size, .little);
+        std.mem.writeInt(u64, ftr[36..44], rt_loc.offset, .little);
+        std.mem.writeInt(u32, ftr[44..48], rt_loc.size, .little);
+        std.mem.writeInt(u64, ftr[48..56], min_s, .little);
+        std.mem.writeInt(u64, ftr[56..64], self.max_seq, .little);
+        std.mem.writeInt(u64, ftr[64..72], self.entry_count, .little);
+        const ftr_crc = Crc32c.hash(ftr[0..72]);
+        std.mem.writeInt(u32, ftr[72..76], ftr_crc, .little);
+        std.mem.writeInt(u64, ftr[76..84], sstable_magic, .little);
+
+        try self.io.pwriteAll(self.handle, &ftr, self.offset);
+        self.offset += footer_bytes;
+        try self.io.fsync(self.handle);
+        self.io.close(self.handle);
+        self.finished = true;
+
+        return .{
+            .file_size = self.offset,
+            .entry_count = self.entry_count,
+            .min_seq = min_s,
+            .max_seq = self.max_seq,
+            .min_key = try self.allocator.dupe(u8, self.min_key),
+            .max_key = try self.allocator.dupe(u8, self.max_key),
+            .has_unbounded_range_del = self.has_unbounded_range_del,
+        };
+    }
+};
+
+/// Immutable SSTable reader with block CRC32C verification, Bloom filters, and range tombstones.
+pub const SstableReader = struct {
+    const BlockCache = struct {
+        entries: []?[]u8,
+        cached_bytes: usize = 0,
+        max_bytes: usize = 8 * 1024 * 1024,
+
+        fn init(allocator: Allocator, num_blocks: usize) Allocator.Error!*BlockCache {
+            const c = try allocator.create(BlockCache);
+            errdefer allocator.destroy(c);
+            const entries = try allocator.alloc(?[]u8, num_blocks);
+            @memset(entries, null);
+            c.* = .{ .entries = entries };
+            return c;
+        }
+
+        fn deinit(self: *BlockCache, allocator: Allocator) void {
+            for (self.entries) |e_opt| {
+                if (e_opt) |buf| allocator.free(buf);
+            }
+            allocator.free(self.entries);
+            allocator.destroy(self);
+        }
+    };
+
+    const BlockSlice = struct {
+        bytes: []const u8,
+        owned: bool,
+
+        fn release(self: BlockSlice, allocator: Allocator) void {
+            if (self.owned) allocator.free(self.bytes);
+        }
+    };
+
+    allocator: Allocator,
+    io: StorageIO,
+    handle: FileHandle,
+    file_size: u64,
+    blocks: []BlockHandle,
+    block_cache: *BlockCache,
+    bloom: BloomFilter,
+    prefix_bloom: BloomFilter,
+    range_tombstones: []RangeTombstone,
+    min_seq: u64,
+    max_seq: u64,
+    entry_count: u64,
+
+    pub fn open(allocator: Allocator, io: StorageIO, path: []const u8) SstableError!*SstableReader {
+        const h = try io.open(path, .{ .read = true, .write = false, .create = false });
+        errdefer io.close(h);
+
+        const fsize = try io.fileSize(h);
+        if (fsize < footer_bytes) return error.CorruptSstable;
+
+        var ftr: [footer_bytes]u8 = undefined;
+        if (try io.preadAll(h, &ftr, fsize - footer_bytes) != footer_bytes) {
+            return error.CorruptSstable;
+        }
+        const magic = std.mem.readInt(u64, ftr[76..84], .little);
+        if (magic != sstable_magic) return error.CorruptSstable;
+        const expected_crc = std.mem.readInt(u32, ftr[72..76], .little);
+        if (Crc32c.hash(ftr[0..72]) != expected_crc) return error.CorruptSstable;
+
+        const idx_off = std.mem.readInt(u64, ftr[0..8], .little);
+        const idx_sz = std.mem.readInt(u32, ftr[8..12], .little);
+        const bf_off = std.mem.readInt(u64, ftr[12..20], .little);
+        const bf_sz = std.mem.readInt(u32, ftr[20..24], .little);
+        const pbf_off = std.mem.readInt(u64, ftr[24..32], .little);
+        const pbf_sz = std.mem.readInt(u32, ftr[32..36], .little);
+        const rt_off = std.mem.readInt(u64, ftr[36..44], .little);
+        const rt_sz = std.mem.readInt(u32, ftr[44..48], .little);
+        const min_seq = std.mem.readInt(u64, ftr[48..56], .little);
+        const max_seq = std.mem.readInt(u64, ftr[56..64], .little);
+        const entry_count = std.mem.readInt(u64, ftr[64..72], .little);
+
+        // Read & verify meta blocks
+        const idx_raw = try readVerifiedBlock(allocator, io, h, fsize, idx_off, idx_sz);
+        defer allocator.free(idx_raw);
+        const blocks = try parseIndexBlock(allocator, idx_raw);
+        errdefer {
+            for (blocks) |b| allocator.free(b.last_key);
+            allocator.free(blocks);
+        }
+
+        const bf_raw = try readVerifiedBlock(allocator, io, h, fsize, bf_off, bf_sz);
+        defer allocator.free(bf_raw);
+        var bf = try BloomFilter.deserialize(allocator, bf_raw);
+        errdefer bf.deinit(allocator);
+
+        const pbf_raw = try readVerifiedBlock(allocator, io, h, fsize, pbf_off, pbf_sz);
+        defer allocator.free(pbf_raw);
+        var pbf = try BloomFilter.deserialize(allocator, pbf_raw);
+        errdefer pbf.deinit(allocator);
+
+        const rt_raw = try readVerifiedBlock(allocator, io, h, fsize, rt_off, rt_sz);
+        defer allocator.free(rt_raw);
+        const rts = try parseRangeTombstones(allocator, rt_raw);
+        errdefer {
+            for (rts) |rt| {
+                allocator.free(rt.start_key);
+                allocator.free(rt.end_key);
+            }
+            allocator.free(rts);
+        }
+
+        const bcache = try BlockCache.init(allocator, blocks.len);
+        errdefer bcache.deinit(allocator);
+
+        const self = try allocator.create(SstableReader);
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .handle = h,
+            .file_size = fsize,
+            .blocks = blocks,
+            .block_cache = bcache,
+            .bloom = bf,
+            .prefix_bloom = pbf,
+            .range_tombstones = rts,
+            .min_seq = min_seq,
+            .max_seq = max_seq,
+            .entry_count = entry_count,
+        };
+        return self;
+    }
+
+    pub fn close(self: *SstableReader) void {
+        self.io.close(self.handle);
+        self.block_cache.deinit(self.allocator);
+        for (self.blocks) |b| self.allocator.free(b.last_key);
+        self.allocator.free(self.blocks);
+        self.bloom.deinit(self.allocator);
+        self.prefix_bloom.deinit(self.allocator);
+        for (self.range_tombstones) |rt| {
+            self.allocator.free(rt.start_key);
+            self.allocator.free(rt.end_key);
+        }
+        self.allocator.free(self.range_tombstones);
+        self.allocator.destroy(self);
+    }
+
+    fn readVerifiedBlock(
+        allocator: Allocator,
+        io: StorageIO,
+        h: FileHandle,
+        file_size: u64,
+        offset: u64,
+        size: u32,
+    ) SstableError![]u8 {
+        if (size < 4 or offset + size > file_size) return error.CorruptSstable;
+        const raw = try allocator.alloc(u8, size);
+        defer allocator.free(raw);
+        if (try io.preadAll(h, raw, offset) != size) return error.CorruptSstable;
+
+        const data_len = size - 4;
+        const expected_crc = std.mem.readInt(u32, raw[data_len..][0..4], .little);
+        if (Crc32c.hash(raw[0..data_len]) != expected_crc) return error.CorruptSstable;
+
+        return allocator.dupe(u8, raw[0..data_len]);
+    }
+
+    fn parseIndexBlock(allocator: Allocator, raw: []const u8) SstableError![]BlockHandle {
+        if (raw.len < 4) return error.CorruptSstable;
+        const count = std.mem.readInt(u32, raw[0..4], .little);
+        var pos: usize = 4;
+        if (@as(u64, count) * 16 > raw.len - pos) return error.CorruptSstable;
+
+        const out = try allocator.alloc(BlockHandle, count);
+        var init_n: usize = 0;
+        errdefer {
+            for (out[0..init_n]) |b| allocator.free(b.last_key);
+            allocator.free(out);
+        }
+
+        for (0..count) |i| {
+            if (pos + 16 > raw.len) return error.CorruptSstable;
+            const klen = std.mem.readInt(u32, raw[pos..][0..4], .little);
+            const off = std.mem.readInt(u64, raw[pos + 4 ..][0..8], .little);
+            const sz = std.mem.readInt(u32, raw[pos + 12 ..][0..4], .little);
+            pos += 16;
+            if (pos + klen > raw.len) return error.CorruptSstable;
+            const lk = try allocator.dupe(u8, raw[pos .. pos + klen]);
+            pos += klen;
+            out[i] = .{ .last_key = lk, .offset = off, .size = sz };
+            init_n += 1;
+        }
+        if (pos != raw.len) return error.CorruptSstable;
+        return out;
+    }
+
+    fn parseRangeTombstones(allocator: Allocator, raw: []const u8) SstableError![]RangeTombstone {
+        if (raw.len < 4) return error.CorruptSstable;
+        const count = std.mem.readInt(u32, raw[0..4], .little);
+        var pos: usize = 4;
+        if (@as(u64, count) * 16 > raw.len - pos) return error.CorruptSstable;
+
+        const out = try allocator.alloc(RangeTombstone, count);
+        var init_n: usize = 0;
+        errdefer {
+            for (out[0..init_n]) |rt| {
+                allocator.free(rt.start_key);
+                allocator.free(rt.end_key);
+            }
+            allocator.free(out);
+        }
+
+        for (0..count) |i| {
+            if (pos + 16 > raw.len) return error.CorruptSstable;
+            const sk_len = std.mem.readInt(u32, raw[pos..][0..4], .little);
+            const ek_len = std.mem.readInt(u32, raw[pos + 4 ..][0..4], .little);
+            const seq = std.mem.readInt(u64, raw[pos + 8 ..][0..8], .little);
+            pos += 16;
+            if (pos + sk_len + ek_len > raw.len) return error.CorruptSstable;
+            const sk = try allocator.dupe(u8, raw[pos .. pos + sk_len]);
+            pos += sk_len;
+            errdefer allocator.free(sk);
+            const ek = try allocator.dupe(u8, raw[pos .. pos + ek_len]);
+            pos += ek_len;
+            out[i] = .{ .start_key = sk, .end_key = ek, .seq = seq };
+            init_n += 1;
+        }
+        if (pos != raw.len) return error.CorruptSstable;
+        return out;
+    }
+
+    pub fn mayContain(self: *const SstableReader, user_key: []const u8) bool {
+        return self.bloom.mayContain(user_key);
+    }
+
+    pub fn mayContainPrefix(self: *const SstableReader, prefix: []const u8) bool {
+        return self.prefix_bloom.mayContain(prefix);
+    }
+
+    pub fn maxCoveringRangeTombstone(self: *const SstableReader, user_key: []const u8, snapshot_seq: u64) ?u64 {
+        var best: ?u64 = null;
+        for (self.range_tombstones) |rt| {
+            if (rt.seq > snapshot_seq) continue;
+            if (!rt.covers(user_key)) continue;
+            if (best == null or rt.seq > best.?) best = rt.seq;
+        }
+        return best;
+    }
+
+    fn readDataBlockUncached(self: *const SstableReader, blk: BlockHandle) SstableError![]u8 {
+        if (blk.size < 4 or blk.offset + blk.size > self.file_size) return error.CorruptSstable;
+        const raw = try self.allocator.alloc(u8, blk.size);
+        defer self.allocator.free(raw);
+        if (try self.io.preadAll(self.handle, raw, blk.offset) != blk.size) return error.CorruptSstable;
+
+        const data_len = blk.size - 4;
+        const expected_crc = std.mem.readInt(u32, raw[data_len..][0..4], .little);
+        if (Crc32c.hash(raw[0..data_len]) != expected_crc) return error.CorruptSstable;
+
+        return compress.decompress(self.allocator, raw[0..data_len], max_uncompressed_block_bytes);
+    }
+
+    fn getDataBlock(self: *const SstableReader, bidx: usize) SstableError!BlockSlice {
+        if (self.block_cache.entries[bidx]) |cached| {
+            return .{ .bytes = cached, .owned = false };
+        }
+        const decomp = try self.readDataBlockUncached(self.blocks[bidx]);
+        if (self.block_cache.cached_bytes + decomp.len <= self.block_cache.max_bytes) {
+            self.block_cache.entries[bidx] = decomp;
+            self.block_cache.cached_bytes += decomp.len;
+            return .{ .bytes = decomp, .owned = false };
+        }
+        return .{ .bytes = decomp, .owned = true };
+    }
+
+    fn findBlockIndex(self: *const SstableReader, target_key: []const u8) usize {
+        var lo: usize = 0;
+        var hi: usize = self.blocks.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (std.mem.order(u8, self.blocks[mid].last_key, target_key) == .lt) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    pub fn get(self: *const SstableReader, user_key: []const u8, snapshot_seq: u64, out_allocator: Allocator) SstableError!SstableLookupResult {
+        const rt_seq = self.maxCoveringRangeTombstone(user_key, snapshot_seq);
+        if (!self.bloom.mayContain(user_key) or self.blocks.len == 0) {
+            if (rt_seq) |rseq| return .{ .deleted = rseq };
+            return .not_found;
+        }
+
+        const start_blk = self.findBlockIndex(user_key);
+        var bidx = start_blk;
+        while (bidx < self.blocks.len) : (bidx += 1) {
+            const blk_slice = try self.getDataBlock(bidx);
+            defer blk_slice.release(self.allocator);
+            const decomp = blk_slice.bytes;
+
+            var pos: usize = 0;
+            while (pos < decomp.len) {
+                const entry = try decodeEntry(decomp, &pos);
+                const ord = std.mem.order(u8, entry.key, user_key);
+                if (ord == .lt) continue;
+                if (ord == .gt) {
+                    if (rt_seq) |rseq| return .{ .deleted = rseq };
+                    return .not_found;
+                }
+                if (entry.seq > snapshot_seq) continue;
+
+                if (rt_seq) |rseq| {
+                    if (rseq > entry.seq) return .{ .deleted = rseq };
+                }
+                if (entry.kind == .tombstone) {
+                    return .{ .deleted = entry.seq };
+                }
+                return .{ .found = .{
+                    .value = try out_allocator.dupe(u8, entry.value),
+                    .seq = entry.seq,
+                } };
+            }
+        }
+
+        if (rt_seq) |rseq| return .{ .deleted = rseq };
+        return .not_found;
+    }
+
+    pub const Iterator = struct {
+        reader: *const SstableReader,
+        block_idx: usize = 0,
+        block_buf: []const u8 = &.{},
+        block_owned: bool = false,
+        pos: usize = 0,
+
+        pub fn init(reader: *const SstableReader) Iterator {
+            return .{ .reader = reader };
+        }
+
+        pub fn deinit(self: *Iterator) void {
+            self.freeBlock();
+        }
+
+        pub fn seekToFirst(self: *Iterator) SstableError!void {
+            self.freeBlock();
+            self.block_idx = 0;
+            self.pos = 0;
+            if (self.reader.blocks.len > 0) {
+                const bs = try self.reader.getDataBlock(0);
+                self.block_buf = bs.bytes;
+                self.block_owned = bs.owned;
+            }
+        }
+
+        pub fn seek(self: *Iterator, target_key: []const u8) SstableError!void {
+            self.freeBlock();
+            self.pos = 0;
+            if (self.reader.blocks.len == 0) {
+                self.block_idx = 0;
+                return;
+            }
+            const bidx = self.reader.findBlockIndex(target_key);
+            self.block_idx = bidx;
+            if (bidx >= self.reader.blocks.len) return;
+            const bs = try self.reader.getDataBlock(bidx);
+            self.block_buf = bs.bytes;
+            self.block_owned = bs.owned;
+
+            // Advance pos to first entry with key >= target_key
+            while (self.pos < self.block_buf.len) {
+                const saved_pos = self.pos;
+                const entry = try decodeEntry(self.block_buf, &self.pos);
+                if (std.mem.order(u8, entry.key, target_key) != .lt) {
+                    self.pos = saved_pos;
+                    return;
+                }
+            }
+            // If all entries in block were < target_key, advance to next block
+            try self.advanceBlock();
+        }
+
+        fn freeBlock(self: *Iterator) void {
+            if (self.block_owned and self.block_buf.len > 0) {
+                self.reader.allocator.free(self.block_buf);
+            }
+            self.block_buf = &.{};
+            self.block_owned = false;
+        }
+
+        fn advanceBlock(self: *Iterator) SstableError!void {
+            self.freeBlock();
+            self.pos = 0;
+            self.block_idx += 1;
+            if (self.block_idx < self.reader.blocks.len) {
+                const bs = try self.reader.getDataBlock(self.block_idx);
+                self.block_buf = bs.bytes;
+                self.block_owned = bs.owned;
+            }
+        }
+
+        /// Returns next entry; slices remain valid until next call to `next`/`seek`/`deinit`.
+        pub fn next(self: *Iterator) SstableError!?InternalEntry {
+            while (true) {
+                if (self.block_idx >= self.reader.blocks.len) return null;
+                if (self.pos < self.block_buf.len) {
+                    return try decodeEntry(self.block_buf, &self.pos);
+                }
+                try self.advanceBlock();
+            }
+        }
+    };
+
+    pub fn iterator(self: *const SstableReader) Iterator {
+        return Iterator.init(self);
+    }
+};
+
+fn decodeEntry(buf: []const u8, pos: *usize) SstableError!InternalEntry {
+    if (pos.* + 17 > buf.len) return error.CorruptSstable;
+    const klen = std.mem.readInt(u32, buf[pos.*..][0..4], .little);
+    const seq = std.mem.readInt(u64, buf[pos.* + 4 ..][0..8], .little);
+    const kind = std.enums.fromInt(ValueKind, buf[pos.* + 12]) orelse return error.CorruptSstable;
+    const vlen = std.mem.readInt(u32, buf[pos.* + 13 ..][0..4], .little);
+    pos.* += 17;
+    if (pos.* + klen + vlen > buf.len) return error.CorruptSstable;
+    const key = buf[pos.* .. pos.* + klen];
+    pos.* += klen;
+    const val = buf[pos.* .. pos.* + vlen];
+    pos.* += vlen;
+    return .{
+        .key = key,
+        .seq = seq,
+        .kind = kind,
+        .value = val,
+    };
+}
+
+test "SstableBuilder and SstableReader compression, bloom, prefix bloom, MVCC, range tombstones, and CRC verification" {
+    const testing = std.testing;
+    const codec = @import("../codec/mod.zig").storage_codec;
+    const Path = @import("../model/mod.zig").Path;
+
+    var rng = io_mod.Rng.init(777);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    const k1 = try codec.encodeRecordKey(testing.allocator, "acme", try Path.parse("/orgs/acme/posts/p1"));
+    defer testing.allocator.free(k1);
+    const k2 = try codec.encodeRecordKey(testing.allocator, "acme", try Path.parse("/orgs/acme/posts/p2"));
+    defer testing.allocator.free(k2);
+    const k3 = try codec.encodeRecordKey(testing.allocator, "beta", try Path.parse("/orgs/beta/posts/p1"));
+    defer testing.allocator.free(k3);
+
+    {
+        var b = try SstableBuilder.init(testing.allocator, sio, "sst/001.sst", .{ .block_bytes = 64 });
+        defer b.deinit();
+
+        try b.addEntry(.{ .key = k1, .seq = 5, .kind = .put, .value = "v1-new" });
+        try b.addEntry(.{ .key = k1, .seq = 2, .kind = .put, .value = "v1-old" });
+        try b.addEntry(.{ .key = k2, .seq = 3, .kind = .put, .value = "v2" });
+        try b.addEntry(.{ .key = k3, .seq = 4, .kind = .put, .value = "v3" });
+        try b.addRangeTombstone(.{ .start_key = k2, .end_key = k3, .seq = 6 });
+
+        const stats = try b.finish();
+        defer stats.deinit(testing.allocator);
+        try testing.expectEqual(@as(u64, 4), stats.entry_count);
+    }
+
+    const r = try SstableReader.open(testing.allocator, sio, "sst/001.sst");
+    defer r.close();
+
+    // Prefix bloom check
+    const acme_pfx = bloom_mod.extractKeyPrefix(k1).?;
+    try testing.expect(r.mayContainPrefix(acme_pfx));
+
+    // Snapshot 2 sees v1-old
+    {
+        const res = try r.get(k1, 2, testing.allocator);
+        defer res.deinit(testing.allocator);
+        try testing.expectEqualStrings("v1-old", res.found.value);
+    }
+    // Snapshot 5 sees v1-new
+    {
+        const res = try r.get(k1, 5, testing.allocator);
+        defer res.deinit(testing.allocator);
+        try testing.expectEqualStrings("v1-new", res.found.value);
+    }
+    // Snapshot 6 sees k2 deleted by range tombstone, k3 alive (half-open [k2, k3))
+    {
+        const res2 = try r.get(k2, 6, testing.allocator);
+        defer res2.deinit(testing.allocator);
+        try testing.expectEqual(@as(u64, 6), res2.deleted);
+
+        const res3 = try r.get(k3, 6, testing.allocator);
+        defer res3.deinit(testing.allocator);
+        try testing.expectEqualStrings("v3", res3.found.value);
+    }
+
+    // Iterator seek check
+    var it = r.iterator();
+    defer it.deinit();
+    try it.seek(k2);
+    const e2 = (try it.next()).?;
+    try testing.expectEqualSlices(u8, k2, e2.key);
+    const e3 = (try it.next()).?;
+    try testing.expectEqualSlices(u8, k3, e3.key);
+    try testing.expect((try it.next()) == null);
+}

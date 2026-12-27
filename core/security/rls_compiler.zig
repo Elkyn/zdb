@@ -1,0 +1,834 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const model = @import("../model/mod.zig");
+const jwt = @import("jwt.zig");
+const parser = @import("rls_parser.zig");
+
+const Value = model.Value;
+const Path = model.Path;
+const BoundaryRegistry = model.BoundaryRegistry;
+const AuthContext = jwt.AuthContext;
+const Expr = parser.Expr;
+const BinaryOp = parser.BinaryOp;
+const Operation = parser.Operation;
+const RawPolicy = parser.RawPolicy;
+const ParseError = parser.ParseError;
+
+pub const MembershipLookup = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        isMember: *const fn (ptr: *anyopaque, org_id: []const u8, uid: []const u8, required_role: ?[]const u8) bool,
+    };
+
+    pub fn isMember(self: MembershipLookup, org_id: []const u8, uid: []const u8, required_role: ?[]const u8) bool {
+        return self.vtable.isMember(self.ptr, org_id, uid, required_role);
+    }
+};
+
+pub const PathVar = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+pub const PredicateOp = enum(u8) {
+    eq = 0,
+    neq = 1,
+    lt = 2,
+    lte = 3,
+    gt = 4,
+    gte = 5,
+    in_list = 6,
+    array_contains = 7,
+
+    pub fn flip(self: PredicateOp) ?PredicateOp {
+        return switch (self) {
+            .eq => .eq,
+            .neq => .neq,
+            .lt => .gt,
+            .lte => .gte,
+            .gt => .lt,
+            .gte => .lte,
+            .in_list, .array_contains => null,
+        };
+    }
+};
+
+pub const IndexablePredicate = struct {
+    field_path: []const []const u8,
+    field_name: []const u8,
+    op: PredicateOp,
+    value: Value,
+
+    pub fn clone(self: IndexablePredicate, allocator: Allocator) Allocator.Error!IndexablePredicate {
+        const fp = try allocator.alloc([]const u8, self.field_path.len);
+        var init_count: usize = 0;
+        errdefer {
+            for (fp[0..init_count]) |s| allocator.free(s);
+            allocator.free(fp);
+        }
+        for (self.field_path, 0..) |s, i| {
+            fp[i] = try allocator.dupe(u8, s);
+            init_count += 1;
+        }
+        const fname = try allocator.dupe(u8, self.field_name);
+        errdefer allocator.free(fname);
+        const val = try self.value.clone(allocator);
+        return .{
+            .field_path = fp,
+            .field_name = fname,
+            .op = self.op,
+            .value = val,
+        };
+    }
+
+    pub fn deinit(self: IndexablePredicate, allocator: Allocator) void {
+        for (self.field_path) |s| allocator.free(s);
+        allocator.free(self.field_path);
+        allocator.free(self.field_name);
+        self.value.deinit(allocator);
+    }
+};
+
+pub const ListPlanConstraint = struct {
+    allowed: bool,
+    predicates: []const IndexablePredicate,
+    has_residual: bool,
+
+    pub fn deinit(self: ListPlanConstraint, allocator: Allocator) void {
+        for (self.predicates) |p| p.deinit(allocator);
+        allocator.free(self.predicates);
+    }
+};
+
+pub const CompiledRule = struct {
+    root: Expr,
+
+    pub fn compile(allocator: Allocator, src: []const u8) ParseError!CompiledRule {
+        return .{ .root = try parser.parseRule(allocator, src) };
+    }
+
+    pub fn deinit(self: CompiledRule, allocator: Allocator) void {
+        self.root.deinit(allocator);
+    }
+
+    pub fn evaluate(
+        self: *const CompiledRule,
+        auth: AuthContext,
+        path_vars: []const PathVar,
+        old_record: ?Value,
+        new_record: ?Value,
+        membership: ?MembershipLookup,
+    ) bool {
+        return evalBool(&self.root, auth, path_vars, old_record, new_record, membership);
+    }
+
+    /// Extracts planner-injectable conjunctive predicates for `canList` queries so RLS
+    /// always executes BEFORE `LIMIT`, cursor pagination, and aggregations.
+    pub fn extractListConstraints(
+        self: *const CompiledRule,
+        allocator: Allocator,
+        auth: AuthContext,
+        path_vars: []const PathVar,
+        membership: ?MembershipLookup,
+    ) Allocator.Error!ListPlanConstraint {
+        var preds: std.ArrayList(IndexablePredicate) = .empty;
+        errdefer {
+            for (preds.items) |p| p.deinit(allocator);
+            preds.deinit(allocator);
+        }
+
+        var has_residual = false;
+        const feasible = try collectConjunctivePredicates(
+            allocator,
+            &self.root,
+            auth,
+            path_vars,
+            membership,
+            &preds,
+            &has_residual,
+        );
+        if (!feasible) {
+            for (preds.items) |p| p.deinit(allocator);
+            preds.deinit(allocator);
+            return .{
+                .allowed = false,
+                .predicates = &.{},
+                .has_residual = false,
+            };
+        }
+
+        return .{
+            .allowed = true,
+            .predicates = try preds.toOwnedSlice(allocator),
+            .has_residual = has_residual,
+        };
+    }
+};
+
+pub const CompiledPolicy = struct {
+    pattern: []const u8,
+    can_get: ?CompiledRule = null,
+    can_list: ?CompiledRule = null,
+    can_create: ?CompiledRule = null,
+    can_update: ?CompiledRule = null,
+    can_delete: ?CompiledRule = null,
+
+    pub fn compile(allocator: Allocator, raw: RawPolicy) ParseError!CompiledPolicy {
+        const pat = try allocator.dupe(u8, raw.pattern);
+        errdefer allocator.free(pat);
+
+        const cg = if (raw.can_get) |s| try CompiledRule.compile(allocator, s) else null;
+        errdefer if (cg) |r| r.deinit(allocator);
+
+        const cl = if (raw.can_list) |s| try CompiledRule.compile(allocator, s) else null;
+        errdefer if (cl) |r| r.deinit(allocator);
+
+        const cc = if (raw.can_create) |s| try CompiledRule.compile(allocator, s) else null;
+        errdefer if (cc) |r| r.deinit(allocator);
+
+        const cu = if (raw.can_update) |s| try CompiledRule.compile(allocator, s) else null;
+        errdefer if (cu) |r| r.deinit(allocator);
+
+        const cd = if (raw.can_delete) |s| try CompiledRule.compile(allocator, s) else null;
+
+        return .{
+            .pattern = pat,
+            .can_get = cg,
+            .can_list = cl,
+            .can_create = cc,
+            .can_update = cu,
+            .can_delete = cd,
+        };
+    }
+
+    pub fn deinit(self: CompiledPolicy, allocator: Allocator) void {
+        allocator.free(self.pattern);
+        if (self.can_get) |r| r.deinit(allocator);
+        if (self.can_list) |r| r.deinit(allocator);
+        if (self.can_create) |r| r.deinit(allocator);
+        if (self.can_update) |r| r.deinit(allocator);
+        if (self.can_delete) |r| r.deinit(allocator);
+    }
+
+    pub fn ruleFor(self: *const CompiledPolicy, op: Operation) ?*const CompiledRule {
+        return switch (op) {
+            .get => if (self.can_get) |*r| r else null,
+            .list => if (self.can_list) |*r| r else null,
+            .create => if (self.can_create) |*r| r else null,
+            .update => if (self.can_update) |*r| r else null,
+            .delete => if (self.can_delete) |*r| r else null,
+        };
+    }
+};
+
+/// Compiled RLS policy engine. Default-deny when no matching policy or operation rule exists.
+pub const RlsEngine = struct {
+    allocator: Allocator,
+    policies: std.ArrayList(CompiledPolicy),
+
+    pub fn init(allocator: Allocator) RlsEngine {
+        return .{
+            .allocator = allocator,
+            .policies = .empty,
+        };
+    }
+
+    pub fn deinit(self: *RlsEngine) void {
+        for (self.policies.items) |p| p.deinit(self.allocator);
+        self.policies.deinit(self.allocator);
+    }
+
+    pub fn registerPolicy(self: *RlsEngine, raw: RawPolicy) ParseError!void {
+        const compiled = try CompiledPolicy.compile(self.allocator, raw);
+        errdefer compiled.deinit(self.allocator);
+
+        for (self.policies.items, 0..) |existing, i| {
+            if (std.mem.eql(u8, existing.pattern, compiled.pattern)) {
+                existing.deinit(self.allocator);
+                self.policies.items[i] = compiled;
+                return;
+            }
+        }
+        try self.policies.append(self.allocator, compiled);
+    }
+
+    pub fn findPolicyForPath(self: *const RlsEngine, path: Path) ?*const CompiledPolicy {
+        var best: ?*const CompiledPolicy = null;
+        var best_literals: usize = 0;
+        for (self.policies.items) |*p| {
+            if (BoundaryRegistry.matchPatternExact(p.pattern, path)) {
+                const lits = countPatternLiterals(p.pattern);
+                if (best == null or lits > best_literals) {
+                    best = p;
+                    best_literals = lits;
+                }
+            }
+        }
+        return best;
+    }
+
+    /// Finds the matching policy for a collection `list` query. Accepts either an exact
+    /// record path/pattern or a collection prefix (e.g. `/orgs/acme/posts` matching `/orgs/$orgId/posts/$postId`).
+    pub fn findPolicyForList(self: *const RlsEngine, target_path: Path) ?*const CompiledPolicy {
+        if (self.findPolicyForPath(target_path)) |exact| return exact;
+        var best: ?*const CompiledPolicy = null;
+        var best_literals: usize = 0;
+        for (self.policies.items) |*p| {
+            if (matchCollectionPrefix(p.pattern, target_path)) {
+                const lits = countPatternLiterals(p.pattern);
+                if (best == null or lits > best_literals) {
+                    best = p;
+                    best_literals = lits;
+                }
+            }
+        }
+        return best;
+    }
+
+    pub fn evaluate(
+        self: *const RlsEngine,
+        op: Operation,
+        path: Path,
+        auth: AuthContext,
+        old_record: ?Value,
+        new_record: ?Value,
+        membership: ?MembershipLookup,
+    ) bool {
+        const policy = (if (op == .list) self.findPolicyForList(path) else self.findPolicyForPath(path)) orelse return false;
+        const rule = policy.ruleFor(op) orelse return false;
+
+        var vars_buf: [model.path.max_depth]PathVar = undefined;
+        const path_vars = extractPathVarsInto(policy.pattern, path, &vars_buf);
+        return rule.evaluate(auth, path_vars, old_record, new_record, membership);
+    }
+
+    pub fn canGet(self: *const RlsEngine, path: Path, auth: AuthContext, record: ?Value, membership: ?MembershipLookup) bool {
+        return self.evaluate(.get, path, auth, record, null, membership);
+    }
+
+    pub fn canList(self: *const RlsEngine, path: Path, auth: AuthContext, record: ?Value, membership: ?MembershipLookup) bool {
+        return self.evaluate(.list, path, auth, record, null, membership);
+    }
+
+    pub fn canCreate(self: *const RlsEngine, path: Path, auth: AuthContext, new_record: ?Value, membership: ?MembershipLookup) bool {
+        return self.evaluate(.create, path, auth, null, new_record, membership);
+    }
+
+    pub fn canUpdate(self: *const RlsEngine, path: Path, auth: AuthContext, old_record: ?Value, new_record: ?Value, membership: ?MembershipLookup) bool {
+        return self.evaluate(.update, path, auth, old_record, new_record, membership);
+    }
+
+    pub fn canDelete(self: *const RlsEngine, path: Path, auth: AuthContext, old_record: ?Value, membership: ?MembershipLookup) bool {
+        return self.evaluate(.delete, path, auth, old_record, null, membership);
+    }
+
+    /// Extracts planner-injectable predicates for `canList` against `collection_or_record_path`.
+    pub fn extractListPredicates(
+        self: *const RlsEngine,
+        allocator: Allocator,
+        collection_or_record_path: Path,
+        auth: AuthContext,
+        membership: ?MembershipLookup,
+    ) Allocator.Error!ListPlanConstraint {
+        const policy = self.findPolicyForList(collection_or_record_path) orelse return .{
+            .allowed = false,
+            .predicates = &.{},
+            .has_residual = false,
+        };
+        const rule = policy.ruleFor(.list) orelse return .{
+            .allowed = false,
+            .predicates = &.{},
+            .has_residual = false,
+        };
+
+        var vars_buf: [model.path.max_depth]PathVar = undefined;
+        const path_vars = extractPathVarsInto(policy.pattern, collection_or_record_path, &vars_buf);
+        return rule.extractListConstraints(allocator, auth, path_vars, membership);
+    }
+};
+
+/// Extracts bound `$var` segments from `path` matching `pattern` (exact or collection-prefix).
+pub fn extractPathVarsAlloc(allocator: Allocator, pattern: []const u8, path: Path) Allocator.Error![]PathVar {
+    var buf: [model.path.max_depth]PathVar = undefined;
+    const slice = extractPathVarsInto(pattern, path, &buf);
+    return allocator.dupe(PathVar, slice);
+}
+
+fn extractPathVarsInto(pattern: []const u8, path: Path, buf: *[model.path.max_depth]PathVar) []PathVar {
+    if (pattern.len < 2 or pattern[0] != '/') return buf[0..0];
+    var pat_it = std.mem.splitScalar(u8, pattern[1..], '/');
+    var path_it = path.segments();
+    var count: usize = 0;
+
+    while (pat_it.next()) |p_seg| {
+        const v_seg = path_it.next() orelse break;
+        if (p_seg.len > 1 and p_seg[0] == '$') {
+            buf[count] = .{ .name = p_seg[1..], .value = v_seg };
+            count += 1;
+        }
+    }
+    return buf[0..count];
+}
+
+fn matchCollectionPrefix(pattern: []const u8, collection_path: Path) bool {
+    if (pattern.len < 2 or pattern[0] != '/') return false;
+    var pat_segs: [model.path.max_depth][]const u8 = undefined;
+    var pat_len: usize = 0;
+    var pat_it = std.mem.splitScalar(u8, pattern[1..], '/');
+    while (pat_it.next()) |s| {
+        if (pat_len >= model.path.max_depth) return false;
+        pat_segs[pat_len] = s;
+        pat_len += 1;
+    }
+    if (pat_len < 2) return false;
+    // Collection prefix omits the final `$docId` param segment
+    const last_seg = pat_segs[pat_len - 1];
+    if (last_seg.len == 0 or last_seg[0] != '$') return false;
+
+    var col_segs: [model.path.max_depth][]const u8 = undefined;
+    var col_len: usize = 0;
+    var col_it = collection_path.segments();
+    while (col_it.next()) |s| {
+        if (col_len >= model.path.max_depth) return false;
+        col_segs[col_len] = s;
+        col_len += 1;
+    }
+    if (col_len != pat_len - 1) return false;
+
+    for (0..col_len) |i| {
+        const ps = pat_segs[i];
+        if (ps.len > 0 and ps[0] == '$') continue;
+        if (std.mem.eql(u8, ps, "*")) continue;
+        if (!std.mem.eql(u8, ps, col_segs[i])) return false;
+    }
+    return true;
+}
+
+fn countPatternLiterals(pattern: []const u8) usize {
+    if (pattern.len < 2 or pattern[0] != '/') return 0;
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, pattern[1..], '/');
+    while (it.next()) |seg| {
+        if (seg.len > 0 and seg[0] != '$' and !std.mem.eql(u8, seg, "*")) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+fn collectConjunctivePredicates(
+    allocator: Allocator,
+    expr: *const Expr,
+    auth: AuthContext,
+    path_vars: []const PathVar,
+    membership: ?MembershipLookup,
+    preds: *std.ArrayList(IndexablePredicate),
+    has_residual: *bool,
+) Allocator.Error!bool {
+    switch (expr.*) {
+        .binary => |b| {
+            if (b.op == .and_op) {
+                const ok_l = try collectConjunctivePredicates(allocator, b.lhs, auth, path_vars, membership, preds, has_residual);
+                if (!ok_l) return false;
+                const ok_r = try collectConjunctivePredicates(allocator, b.rhs, auth, path_vars, membership, preds, has_residual);
+                return ok_r;
+            }
+            if (b.op == .or_op) {
+                has_residual.* = true;
+                return true;
+            }
+            // Comparison or `in`
+            if (try tryExtractPredicate(allocator, b.op, b.lhs, b.rhs, auth, path_vars)) |pred_opt| {
+                if (pred_opt) |pred| {
+                    try preds.append(allocator, pred);
+                } else {
+                    // Impossible statically (e.g. record.ownerId == auth.uid when unauthenticated)
+                    return false;
+                }
+                return true;
+            }
+            // Static (record-independent) comparison? Evaluate at plan time!
+            if (!usesRecord(b.lhs) and !usesRecord(b.rhs)) {
+                return evalBool(expr, auth, path_vars, null, null, membership);
+            }
+            has_residual.* = true;
+            return true;
+        },
+        .is_member => {
+            if (!usesRecord(expr)) {
+                return evalBool(expr, auth, path_vars, null, null, membership);
+            }
+            has_residual.* = true;
+            return true;
+        },
+        .auth_authenticated, .literal => {
+            return evalBool(expr, auth, path_vars, null, null, membership);
+        },
+        .not => |inner| {
+            if (!usesRecord(inner)) {
+                return evalBool(expr, auth, path_vars, null, null, membership);
+            }
+            has_residual.* = true;
+            return true;
+        },
+        else => {
+            if (!usesRecord(expr)) {
+                return evalBool(expr, auth, path_vars, null, null, membership);
+            }
+            has_residual.* = true;
+            return true;
+        },
+    }
+}
+
+/// Returns:
+/// - `null` (outer): not an indexable single-field predicate (fallback to residual)
+/// - `optional == null` (inner null): predicate is statically unsatisfiable (`false`)
+/// - `optional == pred`: extracted indexable predicate
+fn tryExtractPredicate(
+    allocator: Allocator,
+    op: BinaryOp,
+    lhs: *const Expr,
+    rhs: *const Expr,
+    auth: AuthContext,
+    path_vars: []const PathVar,
+) Allocator.Error!??IndexablePredicate {
+    // Handle `val in record.arrayField` -> array_contains
+    if (op == .in_op and rhs.* == .record_field and !usesRecord(lhs)) {
+        const val = evalStaticValue(lhs, auth, path_vars) orelse return @as(?IndexablePredicate, null);
+        if (val == .absent) {
+            return @as(?IndexablePredicate, null); // impossible
+        }
+        const pred = try makeIndexablePredicate(allocator, rhs.record_field, .array_contains, val);
+        return @as(?IndexablePredicate, pred);
+    }
+
+    // Handle `record.field in [lit1, lit2, ...]` -> in_list
+    if (op == .in_op and lhs.* == .record_field and rhs.* == .list) {
+        var vals = try allocator.alloc(Value, rhs.list.len);
+        var init_count: usize = 0;
+        errdefer {
+            for (vals[0..init_count]) |v| v.deinit(allocator);
+            allocator.free(vals);
+        }
+        for (rhs.list) |item_expr| {
+            if (usesRecord(&item_expr)) {
+                for (vals[0..init_count]) |v| v.deinit(allocator);
+                allocator.free(vals);
+                return null;
+            }
+            const item_val = evalStaticValue(&item_expr, auth, path_vars) orelse {
+                for (vals[0..init_count]) |v| v.deinit(allocator);
+                allocator.free(vals);
+                return null;
+            };
+            if (item_val == .absent) continue;
+            vals[init_count] = try item_val.clone(allocator);
+            init_count += 1;
+        }
+        if (init_count == 0) {
+            allocator.free(vals);
+            return @as(?IndexablePredicate, null); // `in []` is always false
+        }
+        const shrunk = try allocator.realloc(vals, init_count);
+        const arr_val: Value = .{ .array = shrunk };
+        const fp = try dupeSegments(allocator, lhs.record_field);
+        errdefer freeSegments(allocator, fp);
+        const fname = try joinSegments(allocator, lhs.record_field);
+        return @as(?IndexablePredicate, IndexablePredicate{
+            .field_path = fp,
+            .field_name = fname,
+            .op = .in_list,
+            .value = arr_val,
+        });
+    }
+
+    const pred_op: PredicateOp = switch (op) {
+        .eq => .eq,
+        .neq => .neq,
+        .lt => .lt,
+        .lte => .lte,
+        .gt => .gt,
+        .gte => .gte,
+        else => return null,
+    };
+
+    if (lhs.* == .record_field and !usesRecord(rhs)) {
+        const val = evalStaticValue(rhs, auth, path_vars) orelse return null;
+        if (val == .absent) return @as(?IndexablePredicate, null); // unsatisfiable
+        const pred = try makeIndexablePredicate(allocator, lhs.record_field, pred_op, val);
+        return @as(?IndexablePredicate, pred);
+    }
+
+    if (rhs.* == .record_field and !usesRecord(lhs)) {
+        const flipped = pred_op.flip() orelse return null;
+        const val = evalStaticValue(lhs, auth, path_vars) orelse return null;
+        if (val == .absent) return @as(?IndexablePredicate, null); // unsatisfiable
+        const pred = try makeIndexablePredicate(allocator, rhs.record_field, flipped, val);
+        return @as(?IndexablePredicate, pred);
+    }
+
+    return null;
+}
+
+fn makeIndexablePredicate(
+    allocator: Allocator,
+    field_segs: []const []const u8,
+    op: PredicateOp,
+    val: Value,
+) Allocator.Error!IndexablePredicate {
+    const fp = try dupeSegments(allocator, field_segs);
+    errdefer freeSegments(allocator, fp);
+    const fname = try joinSegments(allocator, field_segs);
+    errdefer allocator.free(fname);
+    const val_copy = try val.clone(allocator);
+    return .{
+        .field_path = fp,
+        .field_name = fname,
+        .op = op,
+        .value = val_copy,
+    };
+}
+
+fn dupeSegments(allocator: Allocator, segs: []const []const u8) Allocator.Error![]const []const u8 {
+    const out = try allocator.alloc([]const u8, segs.len);
+    var init_count: usize = 0;
+    errdefer {
+        for (out[0..init_count]) |s| allocator.free(s);
+        allocator.free(out);
+    }
+    for (segs, 0..) |s, i| {
+        out[i] = try allocator.dupe(u8, s);
+        init_count += 1;
+    }
+    return out;
+}
+
+fn freeSegments(allocator: Allocator, segs: []const []const u8) void {
+    for (segs) |s| allocator.free(s);
+    allocator.free(segs);
+}
+
+fn joinSegments(allocator: Allocator, segs: []const []const u8) Allocator.Error![]u8 {
+    if (segs.len == 0) return allocator.dupe(u8, "");
+    var total_len: usize = segs.len - 1;
+    for (segs) |s| total_len += s.len;
+    const out = try allocator.alloc(u8, total_len);
+    var pos: usize = 0;
+    for (segs, 0..) |s, i| {
+        if (i > 0) {
+            out[pos] = '.';
+            pos += 1;
+        }
+        @memcpy(out[pos .. pos + s.len], s);
+        pos += s.len;
+    }
+    return out;
+}
+
+fn usesRecord(expr: *const Expr) bool {
+    return switch (expr.*) {
+        .record_self, .record_field, .new_record_self, .new_record_field => true,
+        .literal, .auth_obj, .auth_uid, .auth_authenticated, .auth_claim, .path_var => false,
+        .list => |items| blk: {
+            for (items) |*item| {
+                if (usesRecord(item)) break :blk true;
+            }
+            break :blk false;
+        },
+        .is_member => |m| usesRecord(m.org_expr),
+        .not => |inner| usesRecord(inner),
+        .binary => |b| usesRecord(b.lhs) or usesRecord(b.rhs),
+    };
+}
+
+fn evalStaticValue(expr: *const Expr, auth: AuthContext, path_vars: []const PathVar) ?Value {
+    return switch (expr.*) {
+        .literal => |v| v,
+        .auth_uid => if (auth.authenticated and auth.uid.len > 0) .{ .string = auth.uid } else .absent,
+        .auth_authenticated => .{ .boolean = auth.authenticated },
+        .auth_claim => |segs| if (!auth.authenticated) .absent else lookupNested(auth.claims, segs),
+        .path_var => |name| if (findPathVar(path_vars, name)) |val| .{ .string = val } else .absent,
+        else => null,
+    };
+}
+
+fn evalBool(
+    expr: *const Expr,
+    auth: AuthContext,
+    path_vars: []const PathVar,
+    old_record: ?Value,
+    new_record: ?Value,
+    membership: ?MembershipLookup,
+) bool {
+    return switch (expr.*) {
+        .literal => |v| v == .boolean and v.boolean,
+        .auth_authenticated => auth.authenticated,
+        .not => |inner| !evalBool(inner, auth, path_vars, old_record, new_record, membership),
+        .is_member => |m| blk: {
+            if (!auth.authenticated or auth.uid.len == 0) break :blk false;
+            const lookup = membership orelse break :blk false;
+            const org_val = evalValue(m.org_expr, auth, path_vars, old_record, new_record);
+            if (org_val != .string or org_val.string.len == 0) break :blk false;
+            if (m.roles.len == 0) {
+                break :blk lookup.isMember(org_val.string, auth.uid, null);
+            }
+            for (m.roles) |role| {
+                if (lookup.isMember(org_val.string, auth.uid, role)) break :blk true;
+            }
+            break :blk false;
+        },
+        .binary => |b| switch (b.op) {
+            .and_op => evalBool(b.lhs, auth, path_vars, old_record, new_record, membership) and
+                evalBool(b.rhs, auth, path_vars, old_record, new_record, membership),
+            .or_op => evalBool(b.lhs, auth, path_vars, old_record, new_record, membership) or
+                evalBool(b.rhs, auth, path_vars, old_record, new_record, membership),
+            .eq, .neq, .lt, .lte, .gt, .gte => evalComparison(b.op, b.lhs, b.rhs, auth, path_vars, old_record, new_record),
+            .in_op => evalIn(b.lhs, b.rhs, auth, path_vars, old_record, new_record),
+        },
+        .auth_claim => |segs| blk: {
+            if (!auth.authenticated) break :blk false;
+            const v = lookupNested(auth.claims, segs);
+            break :blk v == .boolean and v.boolean;
+        },
+        .record_field => |segs| blk: {
+            const rec = old_record orelse break :blk false;
+            const v = lookupNested(rec, segs);
+            break :blk v == .boolean and v.boolean;
+        },
+        .new_record_field => |segs| blk: {
+            const rec = new_record orelse break :blk false;
+            const v = lookupNested(rec, segs);
+            break :blk v == .boolean and v.boolean;
+        },
+        else => false,
+    };
+}
+
+fn evalComparison(
+    op: BinaryOp,
+    lhs: *const Expr,
+    rhs: *const Expr,
+    auth: AuthContext,
+    path_vars: []const PathVar,
+    old_record: ?Value,
+    new_record: ?Value,
+) bool {
+    // Explicit nullity checks on `auth`, `auth.uid`, `record`, `newRecord`
+    if (op == .eq or op == .neq) {
+        const want_null = (op == .eq);
+        if (isNullLiteral(rhs)) {
+            if (checkNullability(lhs.*, auth, old_record, new_record)) |is_null| {
+                return if (want_null) is_null else !is_null;
+            }
+        }
+        if (isNullLiteral(lhs)) {
+            if (checkNullability(rhs.*, auth, old_record, new_record)) |is_null| {
+                return if (want_null) is_null else !is_null;
+            }
+        }
+    }
+
+    const lv = evalValue(lhs, auth, path_vars, old_record, new_record);
+    const rv = evalValue(rhs, auth, path_vars, old_record, new_record);
+
+    // SPEC §3.1: any comparison involving an `absent` field evaluates to `false`.
+    if (lv == .absent or rv == .absent) return false;
+
+    const ord = Value.compare(lv, rv);
+    return switch (op) {
+        .eq => ord == .eq,
+        .neq => ord != .eq,
+        .lt => ord == .lt,
+        .lte => ord == .lt or ord == .eq,
+        .gt => ord == .gt,
+        .gte => ord == .gt or ord == .eq,
+        else => false,
+    };
+}
+
+fn isNullLiteral(expr: *const Expr) bool {
+    return expr.* == .literal and expr.literal == .null;
+}
+
+fn checkNullability(expr: Expr, auth: AuthContext, old_record: ?Value, new_record: ?Value) ?bool {
+    return switch (expr) {
+        .auth_obj => !auth.authenticated,
+        .auth_uid => !auth.authenticated or auth.uid.len == 0,
+        .record_self => old_record == null,
+        .new_record_self => new_record == null,
+        else => null,
+    };
+}
+
+fn evalIn(
+    lhs: *const Expr,
+    rhs: *const Expr,
+    auth: AuthContext,
+    path_vars: []const PathVar,
+    old_record: ?Value,
+    new_record: ?Value,
+) bool {
+    const lv = evalValue(lhs, auth, path_vars, old_record, new_record);
+    if (lv == .absent) return false;
+
+    switch (rhs.*) {
+        .list => |items| {
+            for (items) |*item_expr| {
+                const iv = evalValue(item_expr, auth, path_vars, old_record, new_record);
+                if (iv == .absent) continue;
+                if (Value.compare(lv, iv) == .eq) return true;
+            }
+            return false;
+        },
+        else => {
+            const rv = evalValue(rhs, auth, path_vars, old_record, new_record);
+            if (rv != .array) return false;
+            for (rv.array) |elem| {
+                if (elem == .absent) continue;
+                if (Value.compare(lv, elem) == .eq) return true;
+            }
+            return false;
+        },
+    }
+}
+
+fn evalValue(
+    expr: *const Expr,
+    auth: AuthContext,
+    path_vars: []const PathVar,
+    old_record: ?Value,
+    new_record: ?Value,
+) Value {
+    return switch (expr.*) {
+        .literal => |v| v,
+        .auth_uid => if (auth.authenticated and auth.uid.len > 0) .{ .string = auth.uid } else .absent,
+        .auth_authenticated => .{ .boolean = auth.authenticated },
+        .auth_claim => |segs| if (!auth.authenticated) .absent else lookupNested(auth.claims, segs),
+        .path_var => |name| if (findPathVar(path_vars, name)) |val| .{ .string = val } else .absent,
+        .record_self => old_record orelse .absent,
+        .record_field => |segs| if (old_record) |rec| lookupNested(rec, segs) else .absent,
+        .new_record_self => new_record orelse .absent,
+        .new_record_field => |segs| if (new_record) |rec| lookupNested(rec, segs) else .absent,
+        else => .absent,
+    };
+}
+
+fn findPathVar(path_vars: []const PathVar, name: []const u8) ?[]const u8 {
+    for (path_vars) |pv| {
+        if (std.mem.eql(u8, pv.name, name)) return pv.value;
+    }
+    return null;
+}
+
+fn lookupNested(root: Value, segs: []const []const u8) Value {
+    var cur = root;
+    for (segs) |seg| {
+        if (cur != .object) return .absent;
+        cur = cur.getField(seg);
+        if (cur == .absent) return .absent;
+    }
+    return cur;
+}

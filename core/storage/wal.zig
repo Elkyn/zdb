@@ -1,0 +1,677 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const io_mod = @import("../io/mod.zig");
+const StorageIO = io_mod.StorageIO;
+const StorageError = io_mod.StorageError;
+const FileHandle = io_mod.FileHandle;
+
+pub const Crc32c = std.hash.crc.@"CRC-32/ISCSI";
+
+pub const WalError = StorageError || error{
+    CorruptWal,
+    FrameTooLarge,
+    InvalidBatchPayload,
+};
+
+pub const wal_magic: [8]u8 = "ZDBWAL01".*;
+pub const wal_header_bytes: u64 = 16;
+pub const frame_header_bytes: usize = 16; // len: u32 | crc32c: u32 | seq: u64
+pub const default_max_segment_bytes: u64 = 16 * 1024 * 1024;
+pub const default_max_frame_bytes: u32 = 32 * 1024 * 1024;
+
+pub const WalConfig = struct {
+    max_segment_bytes: u64 = default_max_segment_bytes,
+    max_frame_bytes: u32 = default_max_frame_bytes,
+};
+
+pub const BatchEntry = struct {
+    key: []const u8,
+    value: []const u8 = &.{},
+    is_tombstone: bool = false,
+};
+
+pub const RangeDelete = struct {
+    start_key: []const u8,
+    end_key: []const u8,
+};
+
+/// Atomic multi-key write batch across families `0x01..0x05` + range tombstones.
+pub const WriteBatch = struct {
+    allocator: Allocator,
+    entries: std.ArrayList(OwnedEntry) = .empty,
+    range_deletes: std.ArrayList(OwnedRangeDelete) = .empty,
+
+    const OwnedEntry = struct {
+        key: []u8,
+        value: []u8,
+        is_tombstone: bool,
+    };
+
+    const OwnedRangeDelete = struct {
+        start_key: []u8,
+        end_key: []u8,
+    };
+
+    pub fn init(allocator: Allocator) WriteBatch {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *WriteBatch) void {
+        self.clear();
+        self.entries.deinit(self.allocator);
+        self.range_deletes.deinit(self.allocator);
+    }
+
+    pub fn clear(self: *WriteBatch) void {
+        for (self.entries.items) |e| {
+            self.allocator.free(e.key);
+            self.allocator.free(e.value);
+        }
+        self.entries.clearRetainingCapacity();
+        for (self.range_deletes.items) |rd| {
+            self.allocator.free(rd.start_key);
+            self.allocator.free(rd.end_key);
+        }
+        self.range_deletes.clearRetainingCapacity();
+    }
+
+    pub fn put(self: *WriteBatch, key: []const u8, value: []const u8) Allocator.Error!void {
+        const k = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(k);
+        const v = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(v);
+        try self.entries.append(self.allocator, .{ .key = k, .value = v, .is_tombstone = false });
+    }
+
+    pub fn delete(self: *WriteBatch, key: []const u8) Allocator.Error!void {
+        const k = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(k);
+        try self.entries.append(self.allocator, .{ .key = k, .value = &.{}, .is_tombstone = true });
+    }
+
+    pub fn deleteRange(self: *WriteBatch, start_key: []const u8, end_key: []const u8) Allocator.Error!void {
+        const sk = try self.allocator.dupe(u8, start_key);
+        errdefer self.allocator.free(sk);
+        const ek = try self.allocator.dupe(u8, end_key);
+        errdefer self.allocator.free(ek);
+        try self.range_deletes.append(self.allocator, .{ .start_key = sk, .end_key = ek });
+    }
+
+    pub fn serialize(self: *const WriteBatch, buf: *std.ArrayList(u8), allocator: Allocator) Allocator.Error!void {
+        var hdr: [8]u8 = undefined;
+        std.mem.writeInt(u32, hdr[0..4], @intCast(self.entries.items.len), .little);
+        std.mem.writeInt(u32, hdr[4..8], @intCast(self.range_deletes.items.len), .little);
+        try buf.appendSlice(allocator, &hdr);
+
+        for (self.entries.items) |e| {
+            try buf.append(allocator, @intFromBool(e.is_tombstone));
+            var lens: [8]u8 = undefined;
+            std.mem.writeInt(u32, lens[0..4], @intCast(e.key.len), .little);
+            std.mem.writeInt(u32, lens[4..8], @intCast(e.value.len), .little);
+            try buf.appendSlice(allocator, &lens);
+            try buf.appendSlice(allocator, e.key);
+            try buf.appendSlice(allocator, e.value);
+        }
+
+        for (self.range_deletes.items) |rd| {
+            var lens: [8]u8 = undefined;
+            std.mem.writeInt(u32, lens[0..4], @intCast(rd.start_key.len), .little);
+            std.mem.writeInt(u32, lens[4..8], @intCast(rd.end_key.len), .little);
+            try buf.appendSlice(allocator, &lens);
+            try buf.appendSlice(allocator, rd.start_key);
+            try buf.appendSlice(allocator, rd.end_key);
+        }
+    }
+};
+
+pub fn encodeBatchPayload(
+    allocator: Allocator,
+    entries: []const BatchEntry,
+    range_deletes: []const RangeDelete,
+) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+
+    var hdr: [8]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], @intCast(entries.len), .little);
+    std.mem.writeInt(u32, hdr[4..8], @intCast(range_deletes.len), .little);
+    try buf.appendSlice(allocator, &hdr);
+
+    for (entries) |e| {
+        try buf.append(allocator, @intFromBool(e.is_tombstone));
+        var lens: [8]u8 = undefined;
+        std.mem.writeInt(u32, lens[0..4], @intCast(e.key.len), .little);
+        const vlen: usize = if (e.is_tombstone) 0 else e.value.len;
+        std.mem.writeInt(u32, lens[4..8], @intCast(vlen), .little);
+        try buf.appendSlice(allocator, &lens);
+        try buf.appendSlice(allocator, e.key);
+        if (!e.is_tombstone and e.value.len > 0) {
+            try buf.appendSlice(allocator, e.value);
+        }
+    }
+
+    for (range_deletes) |rd| {
+        var lens: [8]u8 = undefined;
+        std.mem.writeInt(u32, lens[0..4], @intCast(rd.start_key.len), .little);
+        std.mem.writeInt(u32, lens[4..8], @intCast(rd.end_key.len), .little);
+        try buf.appendSlice(allocator, &lens);
+        try buf.appendSlice(allocator, rd.start_key);
+        try buf.appendSlice(allocator, rd.end_key);
+    }
+
+    return buf.toOwnedSlice(allocator);
+}
+
+pub const DecodedBatch = struct {
+    entries: []BatchEntry,
+    range_deletes: []RangeDelete,
+
+    pub fn deinit(self: DecodedBatch, allocator: Allocator) void {
+        allocator.free(self.entries);
+        allocator.free(self.range_deletes);
+    }
+};
+
+/// Zero-copy decode of a WAL batch payload (slices point into `payload`).
+pub fn decodeBatchPayload(allocator: Allocator, payload: []const u8) error{ InvalidBatchPayload, OutOfMemory }!DecodedBatch {
+    if (payload.len < 8) return error.InvalidBatchPayload;
+    const entry_count = std.mem.readInt(u32, payload[0..4], .little);
+    const rd_count = std.mem.readInt(u32, payload[4..8], .little);
+    var pos: usize = 8;
+
+    // Sanity check minimum bytes per item before allocating
+    if (@as(u64, entry_count) * 9 + @as(u64, rd_count) * 8 > payload.len - pos) {
+        return error.InvalidBatchPayload;
+    }
+
+    const entries = try allocator.alloc(BatchEntry, entry_count);
+    errdefer allocator.free(entries);
+    const rds = try allocator.alloc(RangeDelete, rd_count);
+    errdefer allocator.free(rds);
+
+    for (0..entry_count) |i| {
+        if (pos + 9 > payload.len) return error.InvalidBatchPayload;
+        const tomb = payload[pos];
+        if (tomb > 1) return error.InvalidBatchPayload;
+        const klen = std.mem.readInt(u32, payload[pos + 1 ..][0..4], .little);
+        const vlen = std.mem.readInt(u32, payload[pos + 5 ..][0..4], .little);
+        pos += 9;
+        if (pos + klen + vlen > payload.len) return error.InvalidBatchPayload;
+        const k = payload[pos .. pos + klen];
+        pos += klen;
+        const v = payload[pos .. pos + vlen];
+        pos += vlen;
+        entries[i] = .{
+            .key = k,
+            .value = v,
+            .is_tombstone = tomb == 1,
+        };
+    }
+
+    for (0..rd_count) |i| {
+        if (pos + 8 > payload.len) return error.InvalidBatchPayload;
+        const sk_len = std.mem.readInt(u32, payload[pos..][0..4], .little);
+        const ek_len = std.mem.readInt(u32, payload[pos + 4 ..][0..4], .little);
+        pos += 8;
+        if (pos + sk_len + ek_len > payload.len) return error.InvalidBatchPayload;
+        const sk = payload[pos .. pos + sk_len];
+        pos += sk_len;
+        const ek = payload[pos .. pos + ek_len];
+        pos += ek_len;
+        rds[i] = .{
+            .start_key = sk,
+            .end_key = ek,
+        };
+    }
+
+    if (pos != payload.len) return error.InvalidBatchPayload;
+    return .{
+        .entries = entries,
+        .range_deletes = rds,
+    };
+}
+
+pub const CommitFrame = struct {
+    seq: u64,
+    payload: []const u8,
+};
+
+pub const QueuedCommit = struct {
+    seq: u64,
+    payload: []u8,
+    sync: bool,
+};
+
+/// Group commit queue coalescing concurrent write batches onto a single WAL pwrite + fsync.
+pub const GroupCommitQueue = struct {
+    allocator: Allocator,
+    pending: std.ArrayList(QueuedCommit) = .empty,
+
+    pub fn init(allocator: Allocator) GroupCommitQueue {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *GroupCommitQueue) void {
+        self.clear();
+        self.pending.deinit(self.allocator);
+    }
+
+    pub fn clear(self: *GroupCommitQueue) void {
+        for (self.pending.items) |item| {
+            self.allocator.free(item.payload);
+        }
+        self.pending.clearRetainingCapacity();
+    }
+
+    pub fn enqueue(self: *GroupCommitQueue, seq: u64, payload: []const u8, sync: bool) Allocator.Error!void {
+        const dup = try self.allocator.dupe(u8, payload);
+        errdefer self.allocator.free(dup);
+        try self.pending.append(self.allocator, .{
+            .seq = seq,
+            .payload = dup,
+            .sync = sync,
+        });
+    }
+
+    pub fn pendingCount(self: *const GroupCommitQueue) usize {
+        return self.pending.items.len;
+    }
+
+    /// Flushes all pending commits in a single contiguous WAL write and at most one fsync.
+    pub fn flush(self: *GroupCommitQueue, wal: *Wal) WalError!usize {
+        if (self.pending.items.len == 0) return 0;
+        const count = self.pending.items.len;
+        const frames = try self.allocator.alloc(CommitFrame, count);
+        defer self.allocator.free(frames);
+
+        var needs_sync = false;
+        for (self.pending.items, 0..) |item, i| {
+            frames[i] = .{ .seq = item.seq, .payload = item.payload };
+            if (item.sync) needs_sync = true;
+        }
+
+        try wal.appendFrames(frames, needs_sync);
+        self.clear();
+        return count;
+    }
+};
+
+pub const SegmentInfo = struct {
+    id: u64,
+    filename: []u8,
+};
+
+/// Segmented append-only Write-Ahead Log over `StorageIO`.
+/// Frame layout: `len: u32 LE | crc32c: u32 LE | seq: u64 LE | payload: [len]u8`.
+pub const Wal = struct {
+    allocator: Allocator,
+    io: StorageIO,
+    dir: []u8,
+    config: WalConfig,
+    active_segment_id: u64 = 1,
+    active_handle: ?FileHandle = null,
+    active_offset: u64 = 0,
+    bytes_written: u64 = 0,
+
+    pub fn open(allocator: Allocator, io: StorageIO, dir: []const u8, config: WalConfig) WalError!Wal {
+        try io.mkdirAll(dir);
+        var self = Wal{
+            .allocator = allocator,
+            .io = io,
+            .dir = try allocator.dupe(u8, dir),
+            .config = config,
+        };
+        errdefer self.close();
+
+        const segs = try self.listSegments(allocator);
+        defer freeSegments(allocator, segs);
+
+        if (segs.len == 0) {
+            try self.createSegment(1);
+        } else {
+            const last = segs[segs.len - 1];
+            const path = try self.segmentPath(allocator, last.id);
+            defer allocator.free(path);
+            const h = try io.open(path, .{ .read = true, .write = true, .create = false });
+            errdefer io.close(h);
+            const sz = try io.fileSize(h);
+            self.active_segment_id = last.id;
+            self.active_handle = h;
+            self.active_offset = sz;
+        }
+        return self;
+    }
+
+    pub fn close(self: *Wal) void {
+        if (self.active_handle) |h| {
+            self.io.close(h);
+            self.active_handle = null;
+        }
+        self.allocator.free(self.dir);
+    }
+
+    pub fn segmentPath(self: *const Wal, allocator: Allocator, seg_id: u64) Allocator.Error![]u8 {
+        return std.fmt.allocPrint(allocator, "{s}/wal_{d:0>8}.log", .{ self.dir, seg_id });
+    }
+
+    pub fn listSegments(self: *const Wal, allocator: Allocator) StorageError![]SegmentInfo {
+        const names = try self.io.listDir(self.dir, allocator);
+        defer StorageIO.freeListDir(allocator, names);
+
+        var out: std.ArrayList(SegmentInfo) = .empty;
+        errdefer {
+            for (out.items) |s| allocator.free(s.filename);
+            out.deinit(allocator);
+        }
+
+        for (names) |name| {
+            if (parseSegmentId(name)) |id| {
+                try out.append(allocator, .{
+                    .id = id,
+                    .filename = try allocator.dupe(u8, name),
+                });
+            }
+        }
+        std.mem.sort(SegmentInfo, out.items, {}, struct {
+            fn lessThan(_: void, a: SegmentInfo, b: SegmentInfo) bool {
+                return a.id < b.id;
+            }
+        }.lessThan);
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn freeSegments(allocator: Allocator, segs: []SegmentInfo) void {
+        for (segs) |s| allocator.free(s.filename);
+        allocator.free(segs);
+    }
+
+    fn parseSegmentId(name: []const u8) ?u64 {
+        if (!std.mem.startsWith(u8, name, "wal_") or !std.mem.endsWith(u8, name, ".log")) return null;
+        const inner = name[4 .. name.len - 4];
+        if (inner.len == 0) return null;
+        return std.fmt.parseInt(u64, inner, 10) catch null;
+    }
+
+    fn createSegment(self: *Wal, seg_id: u64) WalError!void {
+        const path = try self.segmentPath(self.allocator, seg_id);
+        defer self.allocator.free(path);
+
+        const h = try self.io.open(path, .{ .read = true, .write = true, .create = true, .truncate = true });
+        errdefer {
+            self.io.close(h);
+            self.io.remove(path) catch {};
+        }
+
+        var hdr: [wal_header_bytes]u8 = undefined;
+        @memcpy(hdr[0..8], &wal_magic);
+        std.mem.writeInt(u64, hdr[8..16], seg_id, .little);
+        try self.io.pwriteAll(h, &hdr, 0);
+        try self.io.fsync(h);
+        self.bytes_written += wal_header_bytes;
+
+        if (self.active_handle) |old_h| {
+            self.io.close(old_h);
+        }
+        self.active_segment_id = seg_id;
+        self.active_handle = h;
+        self.active_offset = wal_header_bytes;
+    }
+
+    pub fn rotateSegment(self: *Wal) WalError!void {
+        if (self.active_handle) |h| {
+            try self.io.fsync(h);
+        }
+        const next_id = self.active_segment_id + 1;
+        try self.createSegment(next_id);
+    }
+
+    pub fn appendFrame(self: *Wal, seq: u64, payload: []const u8, sync: bool) WalError!void {
+        return self.appendFrames(&.{.{ .seq = seq, .payload = payload }}, sync);
+    }
+
+    /// Writes a batch of frames atomically into the WAL (coalesced into a single `pwriteAll` + single `fsync`).
+    /// If `NoSpaceLeft` or write failure occurs, truncates the active segment back to its pre-write offset.
+    pub fn appendFrames(self: *Wal, frames: []const CommitFrame, sync: bool) WalError!void {
+        if (frames.len == 0) return;
+
+        var total_bytes: usize = 0;
+        for (frames) |f| {
+            if (f.payload.len > self.config.max_frame_bytes) return error.FrameTooLarge;
+            total_bytes += frame_header_bytes + f.payload.len;
+        }
+
+        if (self.active_offset > wal_header_bytes and self.active_offset + total_bytes > self.config.max_segment_bytes) {
+            try self.rotateSegment();
+        }
+
+        const buf = try self.allocator.alloc(u8, total_bytes);
+        defer self.allocator.free(buf);
+
+        var pos: usize = 0;
+        for (frames) |f| {
+            const payload_len: u32 = @intCast(f.payload.len);
+            std.mem.writeInt(u32, buf[pos..][0..4], payload_len, .little);
+            std.mem.writeInt(u64, buf[pos + 8 ..][0..8], f.seq, .little);
+            @memcpy(buf[pos + frame_header_bytes .. pos + frame_header_bytes + f.payload.len], f.payload);
+
+            var hasher = Crc32c.init();
+            hasher.update(buf[pos..][0..4]); // len
+            hasher.update(buf[pos + 8 .. pos + frame_header_bytes + f.payload.len]); // seq + payload
+            const crc = hasher.final();
+            std.mem.writeInt(u32, buf[pos + 4 ..][0..4], crc, .little);
+
+            pos += frame_header_bytes + f.payload.len;
+        }
+
+        const h = self.active_handle orelse return error.InvalidHandle;
+        const prev_offset = self.active_offset;
+        self.io.pwriteAll(h, buf, prev_offset) catch |err| {
+            self.io.truncate(h, prev_offset) catch {};
+            return err;
+        };
+        if (sync) {
+            self.io.fsync(h) catch |err| {
+                self.io.truncate(h, prev_offset) catch {};
+                return err;
+            };
+        }
+        self.active_offset = prev_offset + buf.len;
+        self.bytes_written += buf.len;
+    }
+
+    pub fn syncActive(self: *Wal) WalError!void {
+        const h = self.active_handle orelse return;
+        try self.io.fsync(h);
+    }
+
+    /// Recovers and replays WAL frames from segments `>= min_segment_id`.
+    /// Torn or corrupt tail frames are cleanly truncated via `truncate` + `fsync`.
+    pub fn recoverAndReplay(
+        self: *Wal,
+        min_segment_id: u64,
+        ctx: anytype,
+        comptime onFrame: fn (ctx: @TypeOf(ctx), seq: u64, payload: []const u8) anyerror!void,
+    ) anyerror!u64 {
+        const segs = try self.listSegments(self.allocator);
+        defer freeSegments(self.allocator, segs);
+
+        var max_seq: u64 = 0;
+
+        for (segs) |seg| {
+            if (seg.id < min_segment_id) continue;
+            const path = try self.segmentPath(self.allocator, seg.id);
+            defer self.allocator.free(path);
+
+            const is_active = (seg.id == self.active_segment_id);
+            const h = if (is_active)
+                self.active_handle orelse try self.io.open(path, .{ .read = true, .write = true })
+            else
+                try self.io.open(path, .{ .read = true, .write = true });
+            defer if (!is_active) self.io.close(h);
+
+            const file_size = try self.io.fileSize(h);
+            if (file_size < wal_header_bytes) {
+                // Incomplete header on crash before first fsync
+                if (is_active) {
+                    var hdr: [wal_header_bytes]u8 = undefined;
+                    @memcpy(hdr[0..8], &wal_magic);
+                    std.mem.writeInt(u64, hdr[8..16], seg.id, .little);
+                    try self.io.truncate(h, 0);
+                    try self.io.pwriteAll(h, &hdr, 0);
+                    try self.io.fsync(h);
+                    self.active_offset = wal_header_bytes;
+                }
+                continue;
+            }
+
+            var hdr: [wal_header_bytes]u8 = undefined;
+            const hdr_read = try self.io.preadAll(h, &hdr, 0);
+            if (hdr_read != wal_header_bytes or !std.mem.eql(u8, hdr[0..8], &wal_magic)) {
+                return error.CorruptWal;
+            }
+
+            var offset: u64 = wal_header_bytes;
+            var truncated = false;
+
+            while (offset < file_size) {
+                if (file_size - offset < frame_header_bytes) {
+                    truncated = true;
+                    break;
+                }
+                var fhdr: [frame_header_bytes]u8 = undefined;
+                const nr = try self.io.preadAll(h, &fhdr, offset);
+                if (nr != frame_header_bytes) {
+                    truncated = true;
+                    break;
+                }
+
+                const payload_len = std.mem.readInt(u32, fhdr[0..4], .little);
+                const expected_crc = std.mem.readInt(u32, fhdr[4..8], .little);
+                const seq = std.mem.readInt(u64, fhdr[8..16], .little);
+
+                if (payload_len > self.config.max_frame_bytes or offset + frame_header_bytes + payload_len > file_size) {
+                    truncated = true;
+                    break;
+                }
+
+                const payload = try self.allocator.alloc(u8, payload_len);
+                defer self.allocator.free(payload);
+                const pr = try self.io.preadAll(h, payload, offset + frame_header_bytes);
+                if (pr != payload_len) {
+                    truncated = true;
+                    break;
+                }
+
+                var hasher = Crc32c.init();
+                hasher.update(fhdr[0..4]);
+                hasher.update(fhdr[8..16]);
+                hasher.update(payload);
+                if (hasher.final() != expected_crc) {
+                    truncated = true;
+                    break;
+                }
+
+                try onFrame(ctx, seq, payload);
+                if (seq > max_seq) max_seq = seq;
+                offset += frame_header_bytes + payload_len;
+            }
+
+            if (truncated) {
+                try self.io.truncate(h, offset);
+                try self.io.fsync(h);
+            }
+            if (is_active) {
+                self.active_offset = offset;
+            }
+        }
+
+        return max_seq;
+    }
+
+    /// Removes obsolete WAL segments strictly older than `min_keep_segment_id`.
+    pub fn deleteSegmentsBefore(self: *Wal, min_keep_segment_id: u64) StorageError!void {
+        const segs = try self.listSegments(self.allocator);
+        defer freeSegments(self.allocator, segs);
+        for (segs) |seg| {
+            if (seg.id < min_keep_segment_id and seg.id != self.active_segment_id) {
+                const path = try self.segmentPath(self.allocator, seg.id);
+                defer self.allocator.free(path);
+                self.io.remove(path) catch |err| switch (err) {
+                    error.FileNotFound => {},
+                    else => return err,
+                };
+            }
+        }
+    }
+};
+
+test "Wal group commit, segment rotation, torn tail truncation, and ENOSPC rollback" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(101);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    {
+        var wal = try Wal.open(testing.allocator, sio, "db/wal", .{ .max_segment_bytes = 256 });
+        defer wal.close();
+
+        var q = GroupCommitQueue.init(testing.allocator);
+        defer q.deinit();
+
+        const p1 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k1", .value = "v1" }}, &.{});
+        defer testing.allocator.free(p1);
+        const p2 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k2", .value = "v2" }}, &.{
+            .{ .start_key = "a", .end_key = "b" },
+        });
+        defer testing.allocator.free(p2);
+
+        try q.enqueue(1, p1, false);
+        try q.enqueue(2, p2, true);
+        try testing.expectEqual(@as(usize, 2), try q.flush(&wal));
+
+        // Force rotation by appending larger frame
+        const big = try testing.allocator.alloc(u8, 240);
+        defer testing.allocator.free(big);
+        @memset(big, 'x');
+        const p3 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "big", .value = big }}, &.{});
+        defer testing.allocator.free(p3);
+        try wal.appendFrame(3, p3, true);
+        try testing.expectEqual(@as(u64, 2), wal.active_segment_id);
+
+        // Append torn/unflushed garbage at tail of segment 2
+        const h = wal.active_handle.?;
+        try sio.pwriteAll(h, &.{ 100, 0, 0, 0, 1, 2, 3, 4 }, wal.active_offset);
+        try sio.fsync(h);
+    }
+
+    // Reopen and verify recovery truncates torn tail and replays seq 1, 2, 3 cleanly
+    var wal2 = try Wal.open(testing.allocator, sio, "db/wal", .{ .max_segment_bytes = 256 });
+    defer wal2.close();
+
+    var replayed: std.ArrayList(u64) = .empty;
+    defer replayed.deinit(testing.allocator);
+    const Ctx = struct {
+        alloc: Allocator,
+        seqs: *std.ArrayList(u64),
+    };
+    var ctx = Ctx{ .alloc = testing.allocator, .seqs = &replayed };
+    const max_seq = try wal2.recoverAndReplay(1, &ctx, struct {
+        fn onFrame(c: *Ctx, seq: u64, payload: []const u8) !void {
+            const dec = try decodeBatchPayload(c.alloc, payload);
+            defer dec.deinit(c.alloc);
+            try c.seqs.append(c.alloc, seq);
+        }
+    }.onFrame);
+
+    try testing.expectEqual(@as(u64, 3), max_seq);
+    try testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, replayed.items);
+
+    // ENOSPC rollback leaves active_offset unchanged and zero partial frames
+    sim.faults.enospc_after_bytes = sim.totalBytesUsed() + 10;
+    const p4 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k4", .value = "0123456789abcdef" }}, &.{});
+    defer testing.allocator.free(p4);
+    const off_before = wal2.active_offset;
+    try testing.expectError(error.NoSpaceLeft, wal2.appendFrame(4, p4, true));
+    try testing.expectEqual(off_before, wal2.active_offset);
+}

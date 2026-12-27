@@ -1,0 +1,207 @@
+#ifndef ZDB_H
+#define ZDB_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * Canonical ZDB status codes matching `core/model/record.zig` ErrorCode.
+ */
+typedef enum ZdbStatus {
+    ZDB_STATUS_OK = 0,
+    ZDB_STATUS_GENERATION_MISMATCH = 1,
+    ZDB_STATUS_RECORD_DELETED = 2,
+    ZDB_STATUS_CAS_CONFLICT = 3,
+    ZDB_STATUS_TX_CONFLICT = 4,
+    ZDB_STATUS_CROSS_PARTITION_TX_NOT_SUPPORTED = 5,
+    ZDB_STATUS_TYPE_MISMATCH = 6,
+    ZDB_STATUS_NUMERIC_OVERFLOW = 7,
+    ZDB_STATUS_RECEIPT_EXPIRED = 8,
+    ZDB_STATUS_BATCH_LIMIT_EXCEEDED = 9,
+    ZDB_STATUS_INDEX_REQUIRED = 10,
+    ZDB_STATUS_QUERY_TOO_EXPENSIVE = 11,
+    ZDB_STATUS_TOO_MANY_PARTITIONS = 12,
+    ZDB_STATUS_PERMISSION_DENIED = 13,
+    ZDB_STATUS_CURSOR_EXPIRED = 14,
+    ZDB_STATUS_FORCE_RESYNC = 15,
+    ZDB_STATUS_RECORD_TOO_LARGE = 16,
+    ZDB_STATUS_SCHEMA_VALIDATION_FAILED = 17,
+    ZDB_STATUS_ARRAY_INDEX_LIMIT_EXCEEDED = 18,
+    ZDB_STATUS_INVALID_PATH = 19,
+    ZDB_STATUS_INVALID_ARGUMENT = 20,
+    ZDB_STATUS_NOT_FOUND = 21,
+    ZDB_STATUS_NOT_LEADER = 22,
+    ZDB_STATUS_PARTITION_MOVED = 23,
+    ZDB_STATUS_PARTITION_SPLIT = 24,
+    ZDB_STATUS_INTERNAL_ERROR = 255
+} ZdbStatus;
+
+/**
+ * Arena-backed output buffer returned by ZDB C-ABI calls.
+ * Must be released via `zdb_buffer_free(&buf)`.
+ */
+typedef struct ZdbBuffer {
+    uint8_t* ptr;
+    size_t len;
+    size_t cap;
+    void* arena_handle;
+} ZdbBuffer;
+
+/** Opaque handle to an open local ZDB engine instance. */
+typedef struct ZdbHandle ZdbHandle;
+
+/** Returns the C-ABI version number (currently 1). */
+uint32_t zdb_abi_version(void);
+
+/** Releases an arena-backed buffer returned by any ZDB C-ABI function. */
+void zdb_buffer_free(ZdbBuffer* buf);
+
+/**
+ * Opens an embedded ZDB database at `data_dir`.
+ * `config_json_or_null` may be NULL or a UTF-8 JSON object string supporting:
+ *   { "allow_anonymous": true, "message_buckets": 8, "sync_wal": true,
+ *     "max_payload_bytes": 262144, "jwt_hs256_secret": "...",
+ *     "jwt_issuer": "...", "jwt_audience": "..." }
+ */
+ZdbStatus zdb_open(const char* data_dir, const char* config_json_or_null, ZdbHandle** out);
+
+/** Closes and frees an open `ZdbHandle`. Safe to call with NULL. */
+void zdb_close(ZdbHandle* handle);
+
+/**
+ * Executes a Wire Codec mutation (`MutateReq` or `TxReq`, with 16-byte `FrameHeader`).
+ * Writes a Wire Codec response frame (`MutateResp`, `TxResp`, or `ErrorResp`) to `out`.
+ */
+ZdbStatus zdb_mutate(ZdbHandle* handle, const uint8_t* wire_req, size_t req_len, ZdbBuffer* out);
+
+/**
+ * Authenticated variant of `zdb_mutate`. `auth_ctx_or_null` accepts either a JSON
+ * auth object (e.g. `{"uid":"u1","authenticated":true,"claims":{...}}`) or a raw JWT.
+ */
+ZdbStatus zdb_mutate_auth(
+    ZdbHandle* handle,
+    const uint8_t* wire_req,
+    size_t req_len,
+    const uint8_t* auth_ctx_or_null,
+    size_t auth_len,
+    ZdbBuffer* out
+);
+
+/**
+ * Executes a Wire Codec query (`QueryReq` with 16-byte `FrameHeader`).
+ * Writes a Wire Codec response frame (`QueryResp` or `ErrorResp`) to `out`.
+ */
+ZdbStatus zdb_query(ZdbHandle* handle, const uint8_t* wire_req, size_t req_len, ZdbBuffer* out);
+
+/**
+ * Authenticated variant of `zdb_query`.
+ */
+ZdbStatus zdb_query_auth(
+    ZdbHandle* handle,
+    const uint8_t* wire_req,
+    size_t req_len,
+    const uint8_t* auth_ctx_or_null,
+    size_t auth_len,
+    ZdbBuffer* out
+);
+
+/**
+ * Reads a record or subpath directly at `path`.
+ * `auth_ctx_or_null` may be NULL, a UTF-8 JSON AuthContext object
+ * (`{"uid":"alice","authenticated":true}`), or a compact JWT string.
+ * On ZDB_STATUS_OK, `out` receives the canonical Wire-encoded `Value`
+ * (where tag 0x00 represents `absent`).
+ */
+ZdbStatus zdb_get(
+    ZdbHandle* handle,
+    const char* path,
+    const uint8_t* auth_ctx_or_null,
+    size_t auth_len,
+    ZdbBuffer* out
+);
+
+/**
+ * Registers or updates a secondary index definition.
+ * `index_def_wire_or_json` may be either a UTF-8 JSON object:
+ *   {"id":1,"name":"...","collection_pattern":"/orgs/$orgId/posts/$postId",
+ *    "kind":"scalar|composite|array_contains","state":"ready|building|dropping",
+ *    "fields":[{"name":"score","direction":"desc"}]}
+ * or a Wire Codec `AdminIndexReq` payload.
+ */
+ZdbStatus zdb_register_index(
+    ZdbHandle* handle,
+    const uint8_t* index_def_wire_or_json,
+    size_t def_len
+);
+
+/**
+ * Registers a compiled RLS policy for `pattern`.
+ * `rules_json` is a UTF-8 JSON object with optional fields:
+ *   {"can_get":"...","can_list":"...","can_create":"...","can_update":"...","can_delete":"..."}
+ */
+ZdbStatus zdb_register_policy(
+    ZdbHandle* handle,
+    const char* pattern,
+    const char* rules_json
+);
+
+/**
+ * Pulls `ChangeEvent`s for `partition_id` strictly after `after_rev`.
+ * Writes a Wire Codec `SyncPullResp` frame (or `ErrorResp` on CURSOR_EXPIRED) to `out`.
+ */
+ZdbStatus zdb_pull_changes(
+    ZdbHandle* handle,
+    const char* partition_id,
+    uint64_t after_rev,
+    ZdbBuffer* out
+);
+
+/**
+ * Explains a Wire Codec `QueryReq` / `ExplainReq` (with 16-byte `FrameHeader`).
+ * Writes a Wire Codec `ExplainResp` (or `ErrorResp`) frame to `out`.
+ */
+ZdbStatus zdb_explain(ZdbHandle* handle, const uint8_t* wire_req, size_t req_len, ZdbBuffer* out);
+
+/**
+ * Authenticated variant of `zdb_explain`.
+ */
+ZdbStatus zdb_explain_auth(
+    ZdbHandle* handle,
+    const uint8_t* wire_req,
+    size_t req_len,
+    const uint8_t* auth_ctx_or_null,
+    size_t auth_len,
+    ZdbBuffer* out
+);
+
+/**
+ * Emits engine & storage statistics as UTF-8 JSON into `out`.
+ */
+ZdbStatus zdb_stats_json(ZdbHandle* handle, ZdbBuffer* out);
+
+/**
+ * Compares two canonical Wire-encoded `Value` buffers using ZDB's strict total order.
+ * Sets `*out_cmp` to -1, 0, or +1.
+ */
+ZdbStatus zdb_value_compare(
+    const uint8_t* a_enc,
+    size_t a_len,
+    const uint8_t* b_enc,
+    size_t b_len,
+    int32_t* out_cmp
+);
+
+/**
+ * Deterministic 64-bit FNV-1a bucket hash modulo `n`, identical across Zig, TS, Swift, Kotlin.
+ */
+uint32_t zdb_bucket_fnv1a(const char* id, size_t id_len, uint32_t n);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ZDB_H */

@@ -1,0 +1,1503 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const model = @import("../model/mod.zig");
+const codec = @import("../codec/mod.zig");
+const io_mod = @import("../io/mod.zig");
+const storage = @import("../storage/mod.zig");
+const security = @import("../security/mod.zig");
+const index_mod = @import("index_manager.zig");
+const journal_mod = @import("change_journal.zig");
+const receipts_mod = @import("receipts.zig");
+const tx_mod = @import("tx_executor.zig");
+
+const Path = model.Path;
+const Value = model.Value;
+const Field = model.Field;
+const BoundaryRegistry = model.BoundaryRegistry;
+const SchemaRegistry = model.SchemaRegistry;
+const RecordConfig = model.RecordConfig;
+const RecordEnvelope = model.RecordEnvelope;
+const ErrorCode = model.ErrorCode;
+const MutationEnvelope = model.MutationEnvelope;
+const MutationReceipt = model.MutationReceipt;
+const TxSubOp = model.TxSubOp;
+const ChangeEvent = model.ChangeEvent;
+const ChangeOp = model.ChangeOp;
+const storage_codec = codec.storage_codec;
+const Clock = io_mod.Clock;
+const LsmEngine = storage.LsmEngine;
+const LsmStats = storage.LsmStats;
+const WriteBatch = storage.WriteBatch;
+const Snapshot = storage.Snapshot;
+const AuthContext = security.AuthContext;
+const RlsEngine = security.RlsEngine;
+const MembershipLookup = security.MembershipLookup;
+const SecurityVersionTracker = security.SecurityVersionTracker;
+const IndexManager = index_mod.IndexManager;
+const ChangeJournal = journal_mod.ChangeJournal;
+const Receipts = receipts_mod.Receipts;
+const TxExecutor = tx_mod.TxExecutor;
+
+pub const MutateOutcome = union(enum) {
+    ok: MutationReceipt,
+    err: ErrorCode,
+
+    pub fn deinit(self: MutateOutcome, allocator: Allocator) void {
+        switch (self) {
+            .ok => |r| r.deinit(allocator),
+            .err => {},
+        }
+    }
+};
+
+pub const EventListener = struct {
+    ptr: *anyopaque,
+    onEvents: *const fn (ptr: *anyopaque, events: []const ChangeEvent) void,
+};
+
+pub const PartitionStats = struct {
+    commit_count: u64,
+    commit_latency_last_us: u64,
+    commit_latency_p50_us: u64,
+    commit_latency_p95_us: u64,
+    commit_latency_p99_us: u64,
+    commit_latency_p999_us: u64,
+    index_entries_per_write: f64,
+    tx_total: u64,
+    tx_conflicts: u64,
+    transaction_conflict_rate: f64,
+    lsm: LsmStats,
+};
+
+pub const PartitionEngine = struct {
+    allocator: Allocator,
+    lsm: *LsmEngine,
+    boundaries: *const BoundaryRegistry,
+    schemas: *const SchemaRegistry,
+    index_mgr: IndexManager,
+    rls: *const RlsEngine,
+    membership: ?MembershipLookup = null,
+    security_tracker: ?*const SecurityVersionTracker = null,
+    record_config: RecordConfig,
+    clock: Clock,
+    sync_wal: bool = true,
+
+    listeners: std.ArrayList(EventListener) = .empty,
+
+    // Observability metrics
+    commit_count: u64 = 0,
+    commit_latency_last_us: u64 = 0,
+    commit_latency_ring: [256]u64 = @splat(0),
+    commit_latency_ring_len: usize = 0,
+    commit_latency_ring_pos: usize = 0,
+    tx_total: u64 = 0,
+    tx_conflicts: u64 = 0,
+
+    pub fn init(
+        allocator: Allocator,
+        lsm: *LsmEngine,
+        boundaries: *const BoundaryRegistry,
+        schemas: *const SchemaRegistry,
+        rls: *const RlsEngine,
+        membership: ?MembershipLookup,
+        security_tracker: ?*const SecurityVersionTracker,
+        record_config: RecordConfig,
+        clock: Clock,
+    ) anyerror!PartitionEngine {
+        var idx_mgr = IndexManager.init(allocator);
+        errdefer idx_mgr.deinit();
+        try idx_mgr.syncFromSchemaRegistry(schemas);
+        return .{
+            .allocator = allocator,
+            .lsm = lsm,
+            .boundaries = boundaries,
+            .schemas = schemas,
+            .index_mgr = idx_mgr,
+            .rls = rls,
+            .membership = membership,
+            .security_tracker = security_tracker,
+            .record_config = record_config,
+            .clock = clock,
+        };
+    }
+
+    pub fn deinit(self: *PartitionEngine) void {
+        self.listeners.deinit(self.allocator);
+        self.index_mgr.deinit();
+    }
+
+    pub fn addListener(self: *PartitionEngine, listener: EventListener) Allocator.Error!void {
+        try self.listeners.append(self.allocator, listener);
+    }
+
+    pub fn removeListener(self: *PartitionEngine, ptr: *anyopaque) void {
+        for (self.listeners.items, 0..) |l, i| {
+            if (l.ptr == ptr) {
+                _ = self.listeners.orderedRemove(i);
+                return;
+            }
+        }
+    }
+
+    pub fn openSnapshot(self: *PartitionEngine) Allocator.Error!Snapshot {
+        return self.lsm.openSnapshot();
+    }
+
+    pub fn releaseSnapshot(self: *PartitionEngine, snap: Snapshot) void {
+        self.lsm.releaseSnapshot(snap);
+    }
+
+    pub fn databaseEpoch(self: *const PartitionEngine) u64 {
+        return self.lsm.manifest.database_epoch;
+    }
+
+    pub fn currentSecurityVersion(self: *const PartitionEngine) u64 {
+        if (self.security_tracker) |t| return t.currentVersion();
+        return 1;
+    }
+
+    pub fn readMetaU64(
+        self: *const PartitionEngine,
+        partition_id: []const u8,
+        meta_key: []const u8,
+        default_val: u64,
+        snapshot_seq: ?u64,
+    ) anyerror!u64 {
+        const key = try storage_codec.encodeMetaKey(self.allocator, partition_id, meta_key);
+        defer self.allocator.free(key);
+        const raw = (try self.lsm.getWithAllocator(self.allocator, key, snapshot_seq)) orelse return default_val;
+        defer self.allocator.free(raw);
+        if (raw.len < 8) return default_val;
+        return std.mem.readInt(u64, raw[0..8], .big);
+    }
+
+    fn writeMetaU64ToBatch(
+        allocator: Allocator,
+        batch: *WriteBatch,
+        partition_id: []const u8,
+        meta_key: []const u8,
+        val: u64,
+    ) Allocator.Error!void {
+        const key = try storage_codec.encodeMetaKey(allocator, partition_id, meta_key);
+        defer allocator.free(key);
+        var buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &buf, val, .big);
+        try batch.put(key, &buf);
+    }
+
+    pub fn nextRevision(self: *const PartitionEngine, partition_id: []const u8, snapshot_seq: ?u64) anyerror!u64 {
+        return self.readMetaU64(partition_id, journal_mod.next_revision_meta_key, 1, snapshot_seq);
+    }
+
+    pub fn currentRevision(self: *const PartitionEngine, partition_id: []const u8, snapshot_seq: ?u64) anyerror!u64 {
+        const next_rev = try self.nextRevision(partition_id, snapshot_seq);
+        return if (next_rev > 0) next_rev - 1 else 0;
+    }
+
+    pub fn gcFloorRevision(self: *const PartitionEngine, partition_id: []const u8, snapshot_seq: ?u64) anyerror!u64 {
+        return ChangeJournal.readGcFloor(self.allocator, self.lsm, partition_id, snapshot_seq);
+    }
+
+    pub fn advanceGcFloor(self: *PartitionEngine, partition_id: []const u8, new_floor: u64) anyerror!void {
+        const cur = try self.gcFloorRevision(partition_id, null);
+        if (new_floor <= cur) return;
+        var wb = WriteBatch.init(self.allocator);
+        defer wb.deinit();
+        try ChangeJournal.writeGcFloorToBatch(self.allocator, &wb, partition_id, new_floor);
+        _ = try self.lsm.applyWriteBatch(&wb, self.sync_wal);
+    }
+
+    /// Reads a path (boundary record or subpath projection) at `snapshot_seq` (or latest).
+    /// Enforces `RlsEngine.canGet` when `auth != null`.
+    pub fn get(
+        self: *const PartitionEngine,
+        path: Path,
+        auth: ?AuthContext,
+        snapshot_seq: ?u64,
+    ) anyerror!Value {
+        const resolved = self.boundaries.resolve(self.allocator, path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.NoMatchingBoundary,
+        };
+        defer resolved.deinit(self.allocator);
+
+        const rec_opt = try self.getEnvelopeDirect(resolved.partition_id, resolved.boundary_path, snapshot_seq);
+        const rec = rec_opt orelse return .absent;
+        defer rec.deinit(self.allocator);
+
+        if (rec.deleted) return .absent;
+
+        if (auth) |ctx| {
+            if (!self.rls.canGet(resolved.boundary_path, ctx, rec.payload, self.membership)) {
+                return error.PermissionDenied;
+            }
+        }
+
+        const projected = rec.projectSubpath(resolved.subpath);
+        return try projected.clone(self.allocator);
+    }
+
+    pub fn getEnvelope(
+        self: *const PartitionEngine,
+        boundary_path: Path,
+        snapshot_seq: ?u64,
+    ) anyerror!?RecordEnvelope {
+        const resolved = self.boundaries.resolve(self.allocator, boundary_path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        defer resolved.deinit(self.allocator);
+        return self.getEnvelopeDirect(resolved.partition_id, resolved.boundary_path, snapshot_seq);
+    }
+
+    pub fn getEnvelopeDirect(
+        self: *const PartitionEngine,
+        partition_id: []const u8,
+        boundary_path: Path,
+        snapshot_seq: ?u64,
+    ) anyerror!?RecordEnvelope {
+        return self.getEnvelopeDirectWithAllocator(self.allocator, partition_id, boundary_path, snapshot_seq);
+    }
+
+    pub fn getEnvelopeDirectWithAllocator(
+        self: *const PartitionEngine,
+        target_allocator: Allocator,
+        partition_id: []const u8,
+        boundary_path: Path,
+        snapshot_seq: ?u64,
+    ) anyerror!?RecordEnvelope {
+        const rec_key = try storage_codec.encodeRecordKey(target_allocator, partition_id, boundary_path);
+        defer target_allocator.free(rec_key);
+        const raw = (try self.lsm.getWithAllocator(target_allocator, rec_key, snapshot_seq)) orelse return null;
+        defer target_allocator.free(raw);
+        return try storage_codec.decodeRecordValue(target_allocator, partition_id, boundary_path, raw);
+    }
+
+    /// Bounded `shallow`/`depth` subtree read (`max_scan_records`, default 1,000).
+    pub fn readTree(
+        self: *const PartitionEngine,
+        allocator: Allocator,
+        prefix_path: Path,
+        shallow: bool,
+        max_depth: ?u16,
+        auth: ?AuthContext,
+        snapshot_seq: ?u64,
+    ) anyerror![]RecordEnvelope {
+        const resolved = self.boundaries.resolve(self.allocator, prefix_path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.NoMatchingBoundary,
+        };
+        defer resolved.deinit(self.allocator);
+
+        const eff_depth: ?usize = if (shallow) 1 else if (max_depth) |d| @as(usize, d) else null;
+        const base_depth = prefix_path.depth();
+
+        var out: std.ArrayList(RecordEnvelope) = .empty;
+        errdefer {
+            for (out.items) |r| r.deinit(allocator);
+            out.deinit(allocator);
+        }
+
+        var scanned: usize = 0;
+
+        // Check exact prefix_path if it is itself a record boundary
+        if (!shallow and (eff_depth == null or eff_depth.? >= 0)) {
+            if (try self.getEnvelopeDirect(resolved.partition_id, prefix_path, snapshot_seq)) |rec| {
+                defer rec.deinit(self.allocator);
+                scanned += 1;
+                if (scanned > self.record_config.max_scan_records) return error.QueryTooExpensive;
+                if (!rec.deleted) {
+                    if (auth == null or self.rls.canGet(rec.path, auth.?, rec.payload, self.membership)) {
+                        try out.append(allocator, try rec.clone(allocator));
+                    }
+                }
+            }
+        }
+
+        const range = try storage_codec.encodeRecordPrefixRange(self.allocator, resolved.partition_id, prefix_path);
+        defer range.deinit(self.allocator);
+
+        var it = try self.lsm.iterator(range.start, range.end, snapshot_seq);
+        defer it.deinit();
+
+        while (try it.next()) |kv| {
+            scanned += 1;
+            if (scanned > self.record_config.max_scan_records) {
+                return error.QueryTooExpensive;
+            }
+            const parsed = try decodeRecordKey(self.allocator, kv.key);
+            defer {
+                self.allocator.free(parsed.partition_id);
+                parsed.path.deinit(self.allocator);
+            }
+
+            if (eff_depth) |md| {
+                const d = parsed.path.depth();
+                if (d < base_depth or (d - base_depth) > md) continue;
+                if (shallow and d == base_depth) continue;
+            }
+
+            const rec = try storage_codec.decodeRecordValue(self.allocator, parsed.partition_id, parsed.path, kv.value);
+            defer rec.deinit(self.allocator);
+            if (rec.deleted) continue;
+
+            if (auth) |ctx| {
+                if (!self.rls.canGet(rec.path, ctx, rec.payload, self.membership)) continue;
+            }
+            try out.append(allocator, try rec.clone(allocator));
+        }
+
+        return out.toOwnedSlice(allocator);
+    }
+
+    /// Bounded synchronous subtree delete (`max_sync_delete_records = 256` -> `BATCH_LIMIT_EXCEEDED`).
+    pub fn deleteSubtree(
+        self: *PartitionEngine,
+        prefix_path: Path,
+        client_id: []const u8,
+        mutation_id: []const u8,
+        base_revision: u64,
+        auth: ?AuthContext,
+    ) anyerror!MutateOutcome {
+        if (client_id.len == 0 or client_id.len > model.mutation.max_client_id_bytes or
+            mutation_id.len == 0 or mutation_id.len > model.mutation.max_mutation_id_bytes)
+        {
+            return .{ .err = .invalid_argument };
+        }
+
+        const resolved = self.boundaries.resolve(self.allocator, prefix_path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .err = .invalid_path },
+        };
+        defer resolved.deinit(self.allocator);
+
+        const part_id = resolved.partition_id;
+
+        const rcheck = try Receipts.checkIdempotencyOrExpired(
+            self.allocator,
+            self.lsm,
+            part_id,
+            client_id,
+            mutation_id,
+            base_revision,
+            null,
+        );
+        switch (rcheck) {
+            .hit => |receipt| return .{ .ok = receipt },
+            .expired => return .{ .err = .receipt_expired },
+            .miss => {},
+        }
+
+        const start_ns = self.clock.nowNs();
+        var targets: std.ArrayList(RecordEnvelope) = .empty;
+        defer {
+            for (targets.items) |r| r.deinit(self.allocator);
+            targets.deinit(self.allocator);
+        }
+
+        // Include exact prefix_path if it is a live boundary record
+        if (try self.getEnvelopeDirect(part_id, prefix_path, null)) |rec| {
+            if (!rec.deleted) {
+                try targets.append(self.allocator, rec);
+            } else {
+                rec.deinit(self.allocator);
+            }
+        }
+
+        const range = try storage_codec.encodeRecordPrefixRange(self.allocator, part_id, prefix_path);
+        defer range.deinit(self.allocator);
+
+        var it = try self.lsm.iterator(range.start, range.end, null);
+        defer it.deinit();
+
+        while (try it.next()) |kv| {
+            const parsed = try decodeRecordKey(self.allocator, kv.key);
+            defer {
+                self.allocator.free(parsed.partition_id);
+                parsed.path.deinit(self.allocator);
+            }
+            const rec = try storage_codec.decodeRecordValue(self.allocator, parsed.partition_id, parsed.path, kv.value);
+            if (rec.deleted) {
+                rec.deinit(self.allocator);
+                continue;
+            }
+            if (targets.items.len >= self.record_config.max_sync_delete_records) {
+                rec.deinit(self.allocator);
+                return .{ .err = .batch_limit_exceeded };
+            }
+            try targets.append(self.allocator, rec);
+        }
+
+        if (auth) |ctx| {
+            for (targets.items) |rec| {
+                if (!self.rls.canDelete(rec.path, ctx, rec.payload, self.membership)) {
+                    return .{ .err = .permission_denied };
+                }
+            }
+        }
+
+        const new_rev = try self.nextRevision(part_id, null);
+        const tx_id = try self.readMetaU64(part_id, journal_mod.next_tx_id_meta_key, 1, null);
+
+        var wb = WriteBatch.init(self.allocator);
+        defer wb.deinit();
+
+        var events: std.ArrayList(ChangeEvent) = .empty;
+        defer {
+            for (events.items) |ev| ev.deinit(self.allocator);
+            events.deinit(self.allocator);
+        }
+
+        var last_gen: u64 = 0;
+        for (targets.items, 0..) |rec, idx| {
+            const empty_obj = Value{ .object = &.{} };
+            const tomb = RecordEnvelope{
+                .partition_id = part_id,
+                .path = rec.path,
+                .revision = new_rev,
+                .generation = rec.generation,
+                .deleted = true,
+                .payload = empty_obj,
+            };
+            const rk = try storage_codec.encodeRecordKey(self.allocator, part_id, rec.path);
+            defer self.allocator.free(rk);
+            const rv = try storage_codec.encodeRecordValue(self.allocator, tomb);
+            defer self.allocator.free(rv);
+            try wb.put(rk, rv);
+
+            _ = try self.index_mgr.stageRecordIndexUpdates(
+                self.allocator,
+                &wb,
+                part_id,
+                rec.path,
+                rec.payload,
+                null,
+            );
+
+            const cf = try computeChangedFields(self.allocator, rec.payload, empty_obj);
+            errdefer {
+                for (cf) |s| self.allocator.free(s);
+                self.allocator.free(cf);
+            }
+            const ev = ChangeEvent{
+                .partition_id = try self.allocator.dupe(u8, part_id),
+                .revision = new_rev,
+                .ordinal = @intCast(idx),
+                .tx_id = tx_id,
+                .mutation_id = try self.allocator.dupe(u8, mutation_id),
+                .record_path = try rec.path.clone(self.allocator),
+                .op = .delete,
+                .changed_fields = cf,
+                .before_indexed_fields = try rec.payload.clone(self.allocator),
+                .after_or_delta = .absent,
+            };
+            try events.append(self.allocator, ev);
+            try ChangeJournal.appendToBatch(self.allocator, &wb, ev);
+            last_gen = rec.generation;
+        }
+
+        const receipt = MutationReceipt{
+            .revision = new_rev,
+            .generation = last_gen,
+            .status = .ok,
+            .result = .absent,
+        };
+        try Receipts.putToBatch(self.allocator, &wb, part_id, client_id, mutation_id, receipt);
+        try writeMetaU64ToBatch(self.allocator, &wb, part_id, journal_mod.next_revision_meta_key, new_rev + 1);
+        try writeMetaU64ToBatch(self.allocator, &wb, part_id, journal_mod.next_tx_id_meta_key, tx_id + 1);
+
+        _ = try self.lsm.applyWriteBatch(&wb, self.sync_wal);
+        self.recordCommitMetrics(start_ns);
+        self.notifyListeners(events.items);
+
+        return .{ .ok = try receipt.clone(self.allocator) };
+    }
+
+    pub fn mutate(self: *PartitionEngine, env: MutationEnvelope, auth: ?AuthContext) anyerror!MutateOutcome {
+        env.validateEnvelope() catch return .{ .err = .invalid_argument };
+
+        if (env.op == .tx) {
+            return self.executeTx(env, auth);
+        }
+
+        const resolved = self.boundaries.resolve(self.allocator, env.path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .err = .invalid_path },
+        };
+        defer resolved.deinit(self.allocator);
+
+        const part_id = resolved.partition_id;
+
+        // 1. Idempotency receipt & GC floor check
+        const rcheck = try Receipts.checkIdempotencyOrExpired(
+            self.allocator,
+            self.lsm,
+            part_id,
+            env.client_id,
+            env.mutation_id,
+            env.base_revision,
+            null,
+        );
+        switch (rcheck) {
+            .hit => |receipt| return .{ .ok = receipt },
+            .expired => return .{ .err = .receipt_expired },
+            .miss => {},
+        }
+
+        const start_ns = self.clock.nowNs();
+        const new_rev = try self.nextRevision(part_id, null);
+        const tx_id = try self.readMetaU64(part_id, journal_mod.next_tx_id_meta_key, 1, null);
+
+        var pre_records: std.StringHashMapUnmanaged(?RecordEnvelope) = .empty;
+        defer deinitOptionalRecordMap(self.allocator, &pre_records);
+        var staged_records: std.StringHashMapUnmanaged(RecordEnvelope) = .empty;
+        defer deinitRecordMap(self.allocator, &staged_records);
+        var staged_events: std.ArrayList(ChangeEvent) = .empty;
+        defer {
+            for (staged_events.items) |ev| ev.deinit(self.allocator);
+            staged_events.deinit(self.allocator);
+        }
+
+        const sub = TxSubOp{
+            .op = env.op,
+            .path = env.path,
+            .record_generation = env.record_generation,
+            .payload = env.payload,
+            .cas_expected_revision = env.cas_expected_revision,
+            .cas_expected_generation = env.cas_expected_generation,
+        };
+
+        const step = try self.applySingleOp(
+            part_id,
+            &pre_records,
+            &staged_records,
+            &staged_events,
+            sub,
+            new_rev,
+            tx_id,
+            env.mutation_id,
+            0,
+            auth,
+        );
+
+        switch (step) {
+            .err => |code| return .{ .err = code },
+            .ok => |gen| {
+                const receipt = MutationReceipt{
+                    .revision = new_rev,
+                    .generation = gen,
+                    .status = .ok,
+                    .result = .absent,
+                };
+                try self.commitBatch(
+                    part_id,
+                    env.client_id,
+                    env.mutation_id,
+                    new_rev,
+                    tx_id,
+                    &pre_records,
+                    &staged_records,
+                    staged_events.items,
+                    receipt,
+                );
+                self.recordCommitMetrics(start_ns);
+                self.notifyListeners(staged_events.items);
+                return .{ .ok = receipt };
+            },
+        }
+    }
+
+    fn executeTx(self: *PartitionEngine, env: MutationEnvelope, auth: ?AuthContext) anyerror!MutateOutcome {
+        const tx = env.tx.?;
+        const part_id = tx.partition_id;
+
+        // 1. Idempotency & GC floor
+        const rcheck = try Receipts.checkIdempotencyOrExpired(
+            self.allocator,
+            self.lsm,
+            part_id,
+            env.client_id,
+            env.mutation_id,
+            env.base_revision,
+            null,
+        );
+        switch (rcheck) {
+            .hit => |receipt| return .{ .ok = receipt },
+            .expired => return .{ .err = .receipt_expired },
+            .miss => {},
+        }
+
+        self.tx_total += 1;
+        const start_ns = self.clock.nowNs();
+        const new_rev = try self.nextRevision(part_id, null);
+        const cur_rev = if (new_rev > 0) new_rev - 1 else 0;
+        const gc_floor = try self.gcFloorRevision(part_id, null);
+
+        // 2. OCC validation (single-partition, read_set, range_reads via ChangeJournal)
+        const occ_status = try TxExecutor.validateOcc(
+            self.allocator,
+            self.lsm,
+            self.boundaries,
+            &self.index_mgr,
+            tx,
+            cur_rev,
+            gc_floor,
+            null,
+        );
+        if (occ_status != .ok) {
+            if (occ_status == .tx_conflict) self.tx_conflicts += 1;
+            return .{ .err = occ_status };
+        }
+
+        const tx_id = try self.readMetaU64(part_id, journal_mod.next_tx_id_meta_key, 1, null);
+
+        var pre_records: std.StringHashMapUnmanaged(?RecordEnvelope) = .empty;
+        defer deinitOptionalRecordMap(self.allocator, &pre_records);
+        var staged_records: std.StringHashMapUnmanaged(RecordEnvelope) = .empty;
+        defer deinitRecordMap(self.allocator, &staged_records);
+        var staged_events: std.ArrayList(ChangeEvent) = .empty;
+        defer {
+            for (staged_events.items) |ev| ev.deinit(self.allocator);
+            staged_events.deinit(self.allocator);
+        }
+
+        var last_gen: u64 = 0;
+        for (tx.ops, 0..) |sub, idx| {
+            const step = try self.applySingleOp(
+                part_id,
+                &pre_records,
+                &staged_records,
+                &staged_events,
+                sub,
+                new_rev,
+                tx_id,
+                env.mutation_id,
+                @intCast(idx),
+                auth,
+            );
+            switch (step) {
+                .err => |code| return .{ .err = code },
+                .ok => |gen| last_gen = gen,
+            }
+        }
+
+        const receipt = MutationReceipt{
+            .revision = new_rev,
+            .generation = last_gen,
+            .status = .ok,
+            .result = .absent,
+        };
+        try self.commitBatch(
+            part_id,
+            env.client_id,
+            env.mutation_id,
+            new_rev,
+            tx_id,
+            &pre_records,
+            &staged_records,
+            staged_events.items,
+            receipt,
+        );
+        self.recordCommitMetrics(start_ns);
+        self.notifyListeners(staged_events.items);
+        return .{ .ok = receipt };
+    }
+
+    const StepResult = union(enum) {
+        ok: u64,
+        err: ErrorCode,
+    };
+
+    fn applySingleOp(
+        self: *PartitionEngine,
+        partition_id: []const u8,
+        pre_records: *std.StringHashMapUnmanaged(?RecordEnvelope),
+        staged_records: *std.StringHashMapUnmanaged(RecordEnvelope),
+        staged_events: *std.ArrayList(ChangeEvent),
+        sub: TxSubOp,
+        new_rev: u64,
+        tx_id: u64,
+        mutation_id: []const u8,
+        ordinal: u32,
+        auth: ?AuthContext,
+    ) anyerror!StepResult {
+        const resolved = self.boundaries.resolve(self.allocator, sub.path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .err = .invalid_path },
+        };
+        defer resolved.deinit(self.allocator);
+
+        // Ensure pre_records caches the pre-mutation disk state once per boundary path
+        if (!pre_records.contains(resolved.boundary_path.bytes)) {
+            const disk_rec = try self.getEnvelopeDirect(partition_id, resolved.boundary_path, null);
+            errdefer if (disk_rec) |r| r.deinit(self.allocator);
+            const pkey = try self.allocator.dupe(u8, resolved.boundary_path.bytes);
+            errdefer self.allocator.free(pkey);
+            try pre_records.put(self.allocator, pkey, disk_rec);
+        }
+
+        const existing_opt: ?RecordEnvelope = staged_records.get(resolved.boundary_path.bytes) orelse
+            (pre_records.get(resolved.boundary_path.bytes) orelse null);
+
+        const tomb_gen_opt: ?u64 = if (existing_opt == null)
+            try self.readTombstoneWatermark(partition_id, resolved.boundary_path, null)
+        else
+            null;
+        const effective_existing: ?RecordEnvelope = existing_opt orelse if (tomb_gen_opt) |tg| RecordEnvelope{
+            .partition_id = partition_id,
+            .path = resolved.boundary_path,
+            .revision = 0,
+            .generation = tg,
+            .deleted = true,
+            .payload = .{ .object = &.{} },
+        } else null;
+
+        const is_boundary = resolved.subpath.len == 0;
+
+        if (sub.op != .compare_and_set) {
+            if (sub.record_generation) |expected_gen| {
+                if (expected_gen == 0) {
+                    if (effective_existing) |ex| {
+                        if (!ex.deleted) return .{ .err = .generation_mismatch };
+                    }
+                } else {
+                    const ex = effective_existing orelse return .{ .err = .generation_mismatch };
+                    if (ex.deleted) {
+                        return .{ .err = if (ex.generation == expected_gen) .record_deleted else .generation_mismatch };
+                    }
+                    if (ex.generation != expected_gen) {
+                        return .{ .err = .generation_mismatch };
+                    }
+                }
+            }
+        }
+
+        const prev_payload: Value = if (effective_existing) |ex| (if (ex.deleted) Value{ .object = &.{} } else ex.payload) else Value{ .object = &.{} };
+        const prev_live = effective_existing != null and !effective_existing.?.deleted;
+
+        var new_payload: Value = undefined;
+        var new_gen: u64 = undefined;
+        var new_deleted: bool = false;
+        var change_op: ChangeOp = undefined;
+
+        switch (sub.op) {
+            .tx => return .{ .err = .invalid_argument },
+            .set => {
+                if (is_boundary) {
+                    if (sub.payload != .object) return .{ .err = .type_mismatch };
+                    new_payload = model.buildCanonicalObject(self.allocator, sub.payload.object) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return .{ .err = .invalid_argument },
+                    };
+                } else {
+                    if (sub.payload != .absent) {
+                        sub.payload.validate() catch return .{ .err = .invalid_argument };
+                    }
+                    new_payload = setSubpath(self.allocator, prev_payload, resolved.subpath, sub.payload) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.TypeMismatch => return .{ .err = .type_mismatch },
+                    };
+                }
+                new_gen = if (effective_existing) |ex| (if (ex.deleted) ex.generation + 1 else ex.generation) else 1;
+                change_op = if (prev_live) .update else .insert;
+            },
+            .patch => {
+                if (sub.payload != .object) return .{ .err = .type_mismatch };
+                if (!prev_live) {
+                    if (effective_existing) |ex| {
+                        if (ex.deleted) return .{ .err = .record_deleted };
+                    }
+                    return .{ .err = .not_found };
+                }
+                for (sub.payload.object) |f| {
+                    if (f.value != .absent) {
+                        f.value.validate() catch return .{ .err = .invalid_argument };
+                    }
+                }
+                new_payload = patchSubpath(self.allocator, prev_payload, resolved.subpath, sub.payload.object) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.TypeMismatch => return .{ .err = .type_mismatch },
+                    error.NotFound => return .{ .err = .not_found },
+                };
+                new_gen = effective_existing.?.generation;
+                change_op = .update;
+            },
+            .increment => {
+                if (is_boundary) return .{ .err = .type_mismatch };
+                if (sub.payload != .int64 and sub.payload != .float64) return .{ .err = .type_mismatch };
+                new_payload = incrementSubpath(self.allocator, prev_payload, resolved.subpath, sub.payload) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.TypeMismatch => return .{ .err = .type_mismatch },
+                    error.NumericOverflow => return .{ .err = .numeric_overflow },
+                };
+                new_gen = if (effective_existing) |ex| (if (ex.deleted) ex.generation + 1 else ex.generation) else 1;
+                change_op = if (prev_live) .update else .insert;
+            },
+            .compare_and_set => {
+                const cur_rev: u64 = if (effective_existing) |ex| ex.revision else 0;
+                const cur_gen: u64 = if (effective_existing) |ex| ex.generation else 0;
+                if (cur_rev != sub.cas_expected_revision or cur_gen != sub.cas_expected_generation) {
+                    return .{ .err = .cas_conflict };
+                }
+                if (effective_existing) |ex| {
+                    if (ex.deleted) return .{ .err = .cas_conflict };
+                }
+                if (is_boundary) {
+                    if (sub.payload != .object) return .{ .err = .type_mismatch };
+                    new_payload = model.buildCanonicalObject(self.allocator, sub.payload.object) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return .{ .err = .invalid_argument },
+                    };
+                } else {
+                    if (sub.payload != .absent) {
+                        sub.payload.validate() catch return .{ .err = .invalid_argument };
+                    }
+                    new_payload = setSubpath(self.allocator, prev_payload, resolved.subpath, sub.payload) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.TypeMismatch => return .{ .err = .type_mismatch },
+                    };
+                }
+                new_gen = if (effective_existing) |ex| ex.generation else 1;
+                change_op = if (prev_live) .update else .insert;
+            },
+            .delete => {
+                if (is_boundary) {
+                    new_payload = .{ .object = try self.allocator.alloc(Field, 0) };
+                    new_deleted = true;
+                    new_gen = if (effective_existing) |ex| ex.generation else 0;
+                    change_op = .delete;
+                } else {
+                    if (!prev_live) {
+                        if (effective_existing) |ex| {
+                            if (ex.deleted) return .{ .err = .record_deleted };
+                        }
+                        return .{ .err = .not_found };
+                    }
+                    new_payload = setSubpath(self.allocator, prev_payload, resolved.subpath, .absent) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.TypeMismatch => return .{ .err = .type_mismatch },
+                    };
+                    new_gen = effective_existing.?.generation;
+                    change_op = .update;
+                }
+            },
+        }
+        var payload_owned = true;
+        errdefer if (payload_owned) new_payload.deinit(self.allocator);
+
+        // Enforce RLS write policy
+        if (auth) |ctx| {
+            const allowed = if (new_deleted)
+                self.rls.canDelete(resolved.boundary_path, ctx, if (prev_live) prev_payload else null, self.membership)
+            else if (prev_live)
+                self.rls.canUpdate(resolved.boundary_path, ctx, prev_payload, new_payload, self.membership)
+            else
+                self.rls.canCreate(resolved.boundary_path, ctx, new_payload, self.membership);
+            if (!allowed) {
+                new_payload.deinit(self.allocator);
+                payload_owned = false;
+                return .{ .err = .permission_denied };
+            }
+        }
+
+        // Enforce payload size limit, schemas, and bounded array indexing
+        if (!new_deleted) {
+            model.enforcePayloadLimit(new_payload, self.record_config) catch {
+                new_payload.deinit(self.allocator);
+                payload_owned = false;
+                return .{ .err = .record_too_large };
+            };
+            self.schemas.validateWrite(resolved.boundary_path, new_payload) catch |err| {
+                new_payload.deinit(self.allocator);
+                payload_owned = false;
+                return .{ .err = switch (err) {
+                    error.SchemaValidationFailed => .schema_validation_failed,
+                    error.ArrayIndexLimitExceeded => .array_index_limit_exceeded,
+                    error.TypeMismatch => .type_mismatch,
+                    error.OutOfMemory => return error.OutOfMemory,
+                } };
+            };
+            // Also validate bounded arrays on any dynamically registered array_contains indexes in IndexManager
+            for (self.index_mgr.indexes.items) |*idx| {
+                if (idx.kind != .array_contains or idx.state == .dropping) continue;
+                if (!BoundaryRegistry.matchPatternExact(idx.collection_pattern, resolved.boundary_path)) continue;
+                if (idx.fields.len == 0) continue;
+                const fv = index_mod.getFieldByName(new_payload, idx.fields[0].name);
+                if (fv == .absent or fv == .null) continue;
+                const elems = model.extractBoundedArrayElements(self.allocator, fv, idx.max_array_index_elements) catch |err| {
+                    new_payload.deinit(self.allocator);
+                    payload_owned = false;
+                    return .{ .err = switch (err) {
+                        error.ArrayIndexLimitExceeded => .array_index_limit_exceeded,
+                        error.TypeMismatch => .type_mismatch,
+                        error.SchemaValidationFailed => .schema_validation_failed,
+                        error.OutOfMemory => return error.OutOfMemory,
+                    } };
+                };
+                self.allocator.free(elems);
+            }
+        }
+
+        // Build ChangeEvent BEFORE replacing/freeing any prior staged RecordEnvelope
+        // that `prev_payload` may borrow from.
+        const cf = try computeChangedFields(self.allocator, prev_payload, new_payload);
+        var cf_owned = true;
+        errdefer if (cf_owned) {
+            for (cf) |s| self.allocator.free(s);
+            self.allocator.free(cf);
+        };
+
+        const ev_pid = try self.allocator.dupe(u8, partition_id);
+        errdefer self.allocator.free(ev_pid);
+        const ev_mid = try self.allocator.dupe(u8, mutation_id);
+        errdefer self.allocator.free(ev_mid);
+        const ev_path = try resolved.boundary_path.clone(self.allocator);
+        errdefer ev_path.deinit(self.allocator);
+        const ev_before = if (prev_live) try prev_payload.clone(self.allocator) else Value.absent;
+        errdefer ev_before.deinit(self.allocator);
+        const ev_after = if (new_deleted) Value.absent else try new_payload.clone(self.allocator);
+        errdefer ev_after.deinit(self.allocator);
+
+        cf_owned = false;
+        var ev_owned = true;
+        const ev = ChangeEvent{
+            .partition_id = ev_pid,
+            .revision = new_rev,
+            .ordinal = ordinal,
+            .tx_id = tx_id,
+            .mutation_id = ev_mid,
+            .record_path = ev_path,
+            .op = change_op,
+            .changed_fields = cf,
+            .before_indexed_fields = ev_before,
+            .after_or_delta = ev_after,
+        };
+        errdefer if (ev_owned) ev.deinit(self.allocator);
+
+        const rec_pid = try self.allocator.dupe(u8, partition_id);
+        errdefer self.allocator.free(rec_pid);
+        const rec_path = try resolved.boundary_path.clone(self.allocator);
+        errdefer rec_path.deinit(self.allocator);
+
+        payload_owned = false;
+        var rec_owned = true;
+        const new_rec = RecordEnvelope{
+            .partition_id = rec_pid,
+            .path = rec_path,
+            .revision = new_rev,
+            .generation = new_gen,
+            .deleted = new_deleted,
+            .payload = new_payload,
+        };
+        errdefer if (rec_owned) new_rec.deinit(self.allocator);
+
+        if (staged_records.getPtr(resolved.boundary_path.bytes)) |slot| {
+            const old_rec = slot.*;
+            slot.* = new_rec;
+            rec_owned = false;
+            old_rec.deinit(self.allocator);
+        } else {
+            const skey = try self.allocator.dupe(u8, resolved.boundary_path.bytes);
+            errdefer self.allocator.free(skey);
+            try staged_records.put(self.allocator, skey, new_rec);
+            rec_owned = false;
+        }
+
+        try staged_events.append(self.allocator, ev);
+        ev_owned = false;
+
+        return .{ .ok = new_gen };
+    }
+
+    fn commitBatch(
+        self: *PartitionEngine,
+        partition_id: []const u8,
+        client_id: []const u8,
+        mutation_id: []const u8,
+        new_rev: u64,
+        tx_id: u64,
+        pre_records: *const std.StringHashMapUnmanaged(?RecordEnvelope),
+        staged_records: *const std.StringHashMapUnmanaged(RecordEnvelope),
+        events: []const ChangeEvent,
+        receipt: MutationReceipt,
+    ) anyerror!void {
+        var wb = WriteBatch.init(self.allocator);
+        defer wb.deinit();
+
+        // 0x01 records + 0x02 index diffs
+        var it = staged_records.iterator();
+        while (it.next()) |e| {
+            const new_rec = e.value_ptr.*;
+            const rk = try storage_codec.encodeRecordKey(self.allocator, partition_id, new_rec.path);
+            defer self.allocator.free(rk);
+            const rv = try storage_codec.encodeRecordValue(self.allocator, new_rec);
+            defer self.allocator.free(rv);
+            try wb.put(rk, rv);
+
+            const pre_opt = pre_records.get(e.key_ptr.*) orelse null;
+            const old_doc: ?Value = if (pre_opt) |pr| (if (pr.deleted) null else pr.payload) else null;
+            const new_doc: ?Value = if (new_rec.deleted) null else new_rec.payload;
+
+            _ = try self.index_mgr.stageRecordIndexUpdates(
+                self.allocator,
+                &wb,
+                partition_id,
+                new_rec.path,
+                old_doc,
+                new_doc,
+            );
+
+            // Clear any GC tombstone generation watermark now that 0x01 holds the authoritative generation.
+            if (pre_opt == null) {
+                if (try self.readTombstoneWatermark(partition_id, new_rec.path, null) != null) {
+                    const meta_name = try std.fmt.allocPrint(self.allocator, "tomb_gen:{s}", .{new_rec.path.bytes});
+                    defer self.allocator.free(meta_name);
+                    const tomb_key = try storage_codec.encodeMetaKey(self.allocator, partition_id, meta_name);
+                    defer self.allocator.free(tomb_key);
+                    try wb.delete(tomb_key);
+                }
+            }
+        }
+
+        // 0x03 ChangeEvents
+        for (events) |ev| {
+            try ChangeJournal.appendToBatch(self.allocator, &wb, ev);
+        }
+
+        // 0x04 MutationReceipt
+        try Receipts.putToBatch(self.allocator, &wb, partition_id, client_id, mutation_id, receipt);
+
+        // 0x05 next_revision & next_tx_id
+        try writeMetaU64ToBatch(self.allocator, &wb, partition_id, journal_mod.next_revision_meta_key, new_rev + 1);
+        try writeMetaU64ToBatch(self.allocator, &wb, partition_id, journal_mod.next_tx_id_meta_key, tx_id + 1);
+
+        _ = try self.lsm.applyWriteBatch(&wb, self.sync_wal);
+    }
+
+    fn readTombstoneWatermark(
+        self: *const PartitionEngine,
+        partition_id: []const u8,
+        boundary_path: Path,
+        snapshot_seq: ?u64,
+    ) anyerror!?u64 {
+        const meta_name = try std.fmt.allocPrint(self.allocator, "tomb_gen:{s}", .{boundary_path.bytes});
+        defer self.allocator.free(meta_name);
+        const key = try storage_codec.encodeMetaKey(self.allocator, partition_id, meta_name);
+        defer self.allocator.free(key);
+        const raw = (try self.lsm.getWithAllocator(self.allocator, key, snapshot_seq)) orelse return null;
+        defer self.allocator.free(raw);
+        if (raw.len < 8) return null;
+        return std.mem.readInt(u64, raw[0..8], .big);
+    }
+
+    fn notifyListeners(self: *PartitionEngine, events: []const ChangeEvent) void {
+        if (events.len == 0) return;
+        for (self.listeners.items) |l| {
+            l.onEvents(l.ptr, events);
+        }
+    }
+
+    fn recordCommitMetrics(self: *PartitionEngine, start_ns: i64) void {
+        const end_ns = self.clock.nowNs();
+        const diff_ns: u64 = if (end_ns > start_ns) @intCast(end_ns - start_ns) else 0;
+        const lat_us: u64 = diff_ns / 1000;
+        self.commit_count += 1;
+        self.commit_latency_last_us = lat_us;
+        self.commit_latency_ring[self.commit_latency_ring_pos] = lat_us;
+        self.commit_latency_ring_pos = (self.commit_latency_ring_pos + 1) % self.commit_latency_ring.len;
+        if (self.commit_latency_ring_len < self.commit_latency_ring.len) {
+            self.commit_latency_ring_len += 1;
+        }
+    }
+
+    pub fn stats(self: *const PartitionEngine) PartitionStats {
+        var sorted: [256]u64 = undefined;
+        const n = self.commit_latency_ring_len;
+        if (n > 0) {
+            @memcpy(sorted[0..n], self.commit_latency_ring[0..n]);
+            std.mem.sort(u64, sorted[0..n], {}, std.sort.asc(u64));
+        }
+
+        const conflict_rate: f64 = if (self.tx_total == 0)
+            0.0
+        else
+            @as(f64, @floatFromInt(self.tx_conflicts)) / @as(f64, @floatFromInt(self.tx_total));
+
+        return .{
+            .commit_count = self.commit_count,
+            .commit_latency_last_us = self.commit_latency_last_us,
+            .commit_latency_p50_us = percentile(sorted[0..n], 500),
+            .commit_latency_p95_us = percentile(sorted[0..n], 950),
+            .commit_latency_p99_us = percentile(sorted[0..n], 990),
+            .commit_latency_p999_us = percentile(sorted[0..n], 999),
+            .index_entries_per_write = self.index_mgr.indexEntriesPerWrite(),
+            .tx_total = self.tx_total,
+            .tx_conflicts = self.tx_conflicts,
+            .transaction_conflict_rate = conflict_rate,
+            .lsm = self.lsm.stats(),
+        };
+    }
+};
+
+fn percentile(sorted: []const u64, permille: usize) u64 {
+    if (sorted.len == 0) return 0;
+    const idx = ((sorted.len - 1) * permille) / 1000;
+    return sorted[idx];
+}
+
+pub fn decodeRecordKey(
+    allocator: Allocator,
+    key: []const u8,
+) anyerror!struct { partition_id: []u8, path: Path } {
+    if (key.len == 0 or key[0] != @intFromEnum(storage_codec.KeyFamily.record)) {
+        return error.InvalidEncoding;
+    }
+    var pos: usize = 1;
+    const pid = try storage_codec.decodeBytes(key, &pos, allocator);
+    errdefer allocator.free(pid);
+    const raw_path = try storage_codec.decodeBytes(key, &pos, allocator);
+    errdefer allocator.free(raw_path);
+    const p = Path.parse(raw_path) catch return error.InvalidPath;
+    return .{ .partition_id = pid, .path = p };
+}
+
+fn deinitRecordMap(allocator: Allocator, map: *std.StringHashMapUnmanaged(RecordEnvelope)) void {
+    var it = map.iterator();
+    while (it.next()) |e| {
+        allocator.free(e.key_ptr.*);
+        e.value_ptr.deinit(allocator);
+    }
+    map.deinit(allocator);
+}
+
+fn deinitOptionalRecordMap(allocator: Allocator, map: *std.StringHashMapUnmanaged(?RecordEnvelope)) void {
+    var it = map.iterator();
+    while (it.next()) |e| {
+        allocator.free(e.key_ptr.*);
+        if (e.value_ptr.*) |r| r.deinit(allocator);
+    }
+    map.deinit(allocator);
+}
+
+// --- Subpath & Object Mutation Helpers (identical semantics to ReferenceEngine) ---
+
+fn setSubpath(allocator: Allocator, root: Value, subpath: []const u8, new_val: Value) error{ TypeMismatch, OutOfMemory }!Value {
+    if (subpath.len == 0) {
+        return try new_val.clone(allocator);
+    }
+    if (root != .object) return error.TypeMismatch;
+
+    const slash = std.mem.findScalar(u8, subpath, '/');
+    const head = if (slash) |idx| subpath[0..idx] else subpath;
+    const tail = if (slash) |idx| subpath[idx + 1 ..] else "";
+
+    if (tail.len == 0) {
+        return replaceFieldInObject(allocator, root.object, head, new_val);
+    }
+
+    const existing_child = root.getField(head);
+    const child_base: Value = switch (existing_child) {
+        .absent => .{ .object = &.{} },
+        .object => existing_child,
+        else => return error.TypeMismatch,
+    };
+    const updated_child = try setSubpath(allocator, child_base, tail, new_val);
+    defer updated_child.deinit(allocator);
+    return replaceFieldInObject(allocator, root.object, head, updated_child);
+}
+
+fn patchSubpath(
+    allocator: Allocator,
+    root: Value,
+    subpath: []const u8,
+    patch_fields: []const Field,
+) error{ TypeMismatch, NotFound, OutOfMemory }!Value {
+    if (subpath.len == 0) {
+        if (root != .object) return error.TypeMismatch;
+        var cur = try root.clone(allocator);
+        errdefer cur.deinit(allocator);
+        for (patch_fields) |pf| {
+            const next = try replaceFieldInObject(allocator, cur.object, pf.key, pf.value);
+            cur.deinit(allocator);
+            cur = next;
+        }
+        return cur;
+    }
+    if (root != .object) return error.TypeMismatch;
+    const slash = std.mem.findScalar(u8, subpath, '/');
+    const head = if (slash) |idx| subpath[0..idx] else subpath;
+    const tail = if (slash) |idx| subpath[idx + 1 ..] else "";
+
+    const child = root.getField(head);
+    if (child == .absent) return error.NotFound;
+    if (child != .object) return error.TypeMismatch;
+
+    const updated_child = try patchSubpath(allocator, child, tail, patch_fields);
+    defer updated_child.deinit(allocator);
+    return replaceFieldInObject(allocator, root.object, head, updated_child);
+}
+
+fn incrementSubpath(
+    allocator: Allocator,
+    root: Value,
+    subpath: []const u8,
+    delta: Value,
+) error{ TypeMismatch, NumericOverflow, OutOfMemory }!Value {
+    if (root != .object) return error.TypeMismatch;
+    const slash = std.mem.findScalar(u8, subpath, '/');
+    const head = if (slash) |idx| subpath[0..idx] else subpath;
+    const tail = if (slash) |idx| subpath[idx + 1 ..] else "";
+
+    if (tail.len == 0) {
+        const cur = root.getField(head);
+        const next_val: Value = switch (cur) {
+            .absent => switch (delta) {
+                .int64 => |d| .{ .int64 = d },
+                .float64 => |d| .{ .float64 = d },
+                else => return error.TypeMismatch,
+            },
+            .int64 => |ci| switch (delta) {
+                .int64 => |di| .{ .int64 = std.math.add(i64, ci, di) catch return error.NumericOverflow },
+                .float64 => |df| .{ .float64 = @as(f64, @floatFromInt(ci)) + df },
+                else => return error.TypeMismatch,
+            },
+            .float64 => |cf| switch (delta) {
+                .int64 => |di| .{ .float64 = cf + @as(f64, @floatFromInt(di)) },
+                .float64 => |df| .{ .float64 = cf + df },
+                else => return error.TypeMismatch,
+            },
+            else => return error.TypeMismatch,
+        };
+        return replaceFieldInObject(allocator, root.object, head, next_val);
+    }
+
+    const existing_child = root.getField(head);
+    const child_base: Value = switch (existing_child) {
+        .absent => .{ .object = &.{} },
+        .object => existing_child,
+        else => return error.TypeMismatch,
+    };
+    const updated_child = try incrementSubpath(allocator, child_base, tail, delta);
+    defer updated_child.deinit(allocator);
+    return replaceFieldInObject(allocator, root.object, head, updated_child);
+}
+
+fn replaceFieldInObject(
+    allocator: Allocator,
+    fields: []const Field,
+    key: []const u8,
+    new_val: Value,
+) Allocator.Error!Value {
+    var list: std.ArrayList(Field) = .empty;
+    errdefer {
+        for (list.items) |f| {
+            allocator.free(f.key);
+            f.value.deinit(allocator);
+        }
+        list.deinit(allocator);
+    }
+
+    var inserted = false;
+    for (fields) |f| {
+        const ord = std.mem.order(u8, f.key, key);
+        if (ord == .gt and !inserted) {
+            if (new_val != .absent) {
+                const nk = try allocator.dupe(u8, key);
+                errdefer allocator.free(nk);
+                const nv = try new_val.clone(allocator);
+                try list.append(allocator, .{ .key = nk, .value = nv });
+            }
+            inserted = true;
+        }
+        if (ord == .eq) {
+            inserted = true;
+            if (new_val != .absent) {
+                const nk = try allocator.dupe(u8, key);
+                errdefer allocator.free(nk);
+                const nv = try new_val.clone(allocator);
+                try list.append(allocator, .{ .key = nk, .value = nv });
+            }
+        } else {
+            const k = try allocator.dupe(u8, f.key);
+            errdefer allocator.free(k);
+            const v = try f.value.clone(allocator);
+            try list.append(allocator, .{ .key = k, .value = v });
+        }
+    }
+
+    if (!inserted and new_val != .absent) {
+        const nk = try allocator.dupe(u8, key);
+        errdefer allocator.free(nk);
+        const nv = try new_val.clone(allocator);
+        try list.append(allocator, .{ .key = nk, .value = nv });
+    }
+
+    return .{ .object = try list.toOwnedSlice(allocator) };
+}
+
+fn computeChangedFields(allocator: Allocator, before: Value, after: Value) Allocator.Error![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (list.items) |s| allocator.free(s);
+        list.deinit(allocator);
+    }
+    const bf = if (before == .object) before.object else &[_]Field{};
+    const af = if (after == .object) after.object else &[_]Field{};
+
+    for (bf) |f| {
+        const av = after.getField(f.key);
+        if (av == .absent or Value.compare(f.value, av) != .eq) {
+            try list.append(allocator, try allocator.dupe(u8, f.key));
+        }
+    }
+    for (af) |f| {
+        if (before.getField(f.key) == .absent) {
+            try list.append(allocator, try allocator.dupe(u8, f.key));
+        }
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+test "PartitionEngine multi-op same-record TX combinations without UAF or leaks" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(909);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "tx_same_rec", .{});
+    defer lsm.close();
+
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    try schemas.addIndex(.{
+        .id = 1,
+        .name = "posts_likes",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "likes", .direction = .asc }},
+        .state = .ready,
+    });
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(
+        testing.allocator,
+        &lsm,
+        &boundaries,
+        &schemas,
+        &rls,
+        null,
+        null,
+        .{},
+        clock.clock(),
+    );
+    defer pe.deinit();
+
+    // 1. TX combining set + increment + patch + subpath delete on the SAME new record (/orgs/acme/posts/p3)
+    const init_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "likes", .value = .{ .int64 = 10 } },
+        .{ .key = "temp", .value = .{ .string = "drop-me" } },
+        .{ .key = "title", .value = .{ .string = "Hello" } },
+    });
+    defer init_doc.deinit(testing.allocator);
+
+    const patch_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "title", .value = .{ .string = "Updated" } },
+    });
+    defer patch_doc.deinit(testing.allocator);
+
+    const tx1 = try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "tx-multi-1",
+        .op = .tx,
+        .path = Path.root,
+        .tx = .{
+            .partition_id = "acme",
+            .ops = &.{
+                .{ .op = .set, .path = try Path.parse("/orgs/acme/posts/p3"), .payload = init_doc },
+                .{ .op = .increment, .path = try Path.parse("/orgs/acme/posts/p3/likes"), .payload = .{ .int64 = 5 } },
+                .{ .op = .patch, .path = try Path.parse("/orgs/acme/posts/p3"), .payload = patch_doc },
+                .{ .op = .delete, .path = try Path.parse("/orgs/acme/posts/p3/temp") },
+            },
+        },
+    }, null);
+    defer tx1.deinit(testing.allocator);
+    try testing.expect(tx1 == .ok);
+    try testing.expectEqual(@as(u64, 1), tx1.ok.revision);
+    try testing.expectEqual(@as(u64, 1), tx1.ok.generation);
+
+    const env3 = (try pe.getEnvelope(try Path.parse("/orgs/acme/posts/p3"), null)).?;
+    defer env3.deinit(testing.allocator);
+    try testing.expect(!env3.deleted);
+    try testing.expectEqual(@as(i64, 15), env3.projectSubpath("likes").int64);
+    try testing.expectEqualStrings("Updated", env3.projectSubpath("title").string);
+    try testing.expectEqual(Value.absent, env3.projectSubpath("temp"));
+
+    // 2. TX combining patch + increment + boundary delete + recreate set on the SAME existing record
+    const patch2 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "title", .value = .{ .string = "BeforeDelete" } },
+    });
+    defer patch2.deinit(testing.allocator);
+
+    const reborn_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "likes", .value = .{ .int64 = 100 } },
+        .{ .key = "title", .value = .{ .string = "Reborn" } },
+    });
+    defer reborn_doc.deinit(testing.allocator);
+
+    const tx2 = try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "tx-multi-2",
+        .op = .tx,
+        .path = Path.root,
+        .tx = .{
+            .partition_id = "acme",
+            .ops = &.{
+                .{ .op = .patch, .path = try Path.parse("/orgs/acme/posts/p3"), .payload = patch2 },
+                .{ .op = .increment, .path = try Path.parse("/orgs/acme/posts/p3/likes"), .payload = .{ .int64 = 2 } },
+                .{ .op = .delete, .path = try Path.parse("/orgs/acme/posts/p3") },
+                .{ .op = .set, .path = try Path.parse("/orgs/acme/posts/p3"), .payload = reborn_doc },
+            },
+        },
+    }, null);
+    defer tx2.deinit(testing.allocator);
+    try testing.expect(tx2 == .ok);
+    try testing.expectEqual(@as(u64, 2), tx2.ok.revision);
+    try testing.expectEqual(@as(u64, 2), tx2.ok.generation);
+
+    const env3_after = (try pe.getEnvelope(try Path.parse("/orgs/acme/posts/p3"), null)).?;
+    defer env3_after.deinit(testing.allocator);
+    try testing.expect(!env3_after.deleted);
+    try testing.expectEqual(@as(i64, 100), env3_after.projectSubpath("likes").int64);
+    try testing.expectEqualStrings("Reborn", env3_after.projectSubpath("title").string);
+
+    // 3. TX combining set + boundary delete (final state is tombstone)
+    const tx3 = try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "tx-multi-3",
+        .op = .tx,
+        .path = Path.root,
+        .tx = .{
+            .partition_id = "acme",
+            .ops = &.{
+                .{ .op = .increment, .path = try Path.parse("/orgs/acme/posts/p3/likes"), .payload = .{ .int64 = 1 } },
+                .{ .op = .delete, .path = try Path.parse("/orgs/acme/posts/p3") },
+            },
+        },
+    }, null);
+    defer tx3.deinit(testing.allocator);
+    try testing.expect(tx3 == .ok);
+    try testing.expectEqual(@as(u64, 2), tx3.ok.generation);
+
+    const env3_tomb = (try pe.getEnvelope(try Path.parse("/orgs/acme/posts/p3"), null)).?;
+    defer env3_tomb.deinit(testing.allocator);
+    try testing.expect(env3_tomb.deleted);
+    try testing.expectEqual(@as(u64, 2), env3_tomb.generation);
+
+    const events = try ChangeJournal.scanFrom(testing.allocator, &lsm, "acme", 0, null);
+    defer ChangeJournal.freeEvents(testing.allocator, events);
+    try testing.expectEqual(@as(usize, 10), events.len);
+}

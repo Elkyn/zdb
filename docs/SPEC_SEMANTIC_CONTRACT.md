@@ -1,0 +1,115 @@
+# ZDB Semantic Contract (`SPEC_SEMANTIC_CONTRACT.md`)
+
+**Status**: Canonical (Jalon 0)
+**Scope**: Data model, total ordering, path/record boundaries, mutation primitives, idempotency, OCC transactions, schemas, and RLS evaluation rules.
+
+---
+
+## 1. Canonical `Value` Type System
+
+Every value in ZDB (storage, wire, WASM, N-API, C-ABI, and SDKs) conforms to the 11-variant `Value` union:
+
+| Tag | Name | Payload | Notes |
+| :---: | :--- | :--- | :--- |
+| `0` | `absent` | `void` | Missing field or `deleteField` sentinel in `patch`; never persisted inside `object`. |
+| `1` | `null` | `void` | Explicit JSON/ZDB `null`. |
+| `2` | `boolean` | `bool` | `false < true`. |
+| `3` | `int64` | `i64` | Exact 64-bit signed integer (`BigInt` in JS/TS). |
+| `4` | `float64` | `f64` | IEEE-754 binary64. |
+| `5` | `timestamp` | `i64` | UTC microseconds since Unix epoch (`1970-01-01T00:00:00Z`). |
+| `6` | `string` | `[]const u8` | Valid UTF-8, binary collation. |
+| `7` | `bytes` | `[]const u8` | Arbitrary byte slice. |
+| `8` | `reference` | `Path` | Validated canonical `Path`. |
+| `9` | `array` | `[]const Value` | Ordered sequence of `Value`. |
+| `10` | `object` | `[]const Field` | Keys strictly sorted ascending by UTF-8 byte order, unique keys, no persisted `absent`. |
+
+---
+
+## 2. Strict Total Ordering (`Value.compare`)
+
+1. **Type Rank**:
+   `absent (0) < null (1) < boolean (2) < number{int64, float64} (3) < timestamp (4) < string (5) < bytes (6) < reference (7) < array (8) < object (9)`.
+2. **`boolean`**: `false < true`.
+3. **`number` (`int64` and `float64` unified)**:
+   - Special values: `-Inf < all finite numbers < +Inf < NaN`.
+   - All `NaN` bit patterns compare equal (`.eq`) in total index order.
+   - `-0.0 == +0.0 == int64(0)`.
+   - Exact cross-type finite comparison (`i: i64` vs `f: f64`):
+     - If `f < -9223372036854775808.0` (`-2^63`) => `i > f`.
+     - If `f >= 9223372036854775808.0` (`+2^63`) => `i < f`.
+     - Otherwise `trunc_f = @trunc(f)` fits losslessly in `i64`. Compare `i` against `@as(i64, @intFromFloat(trunc_f))`, breaking ties by the sign of `f - trunc_f`.
+4. **`timestamp`**: Signed `i64` numeric order.
+5. **`string`, `bytes`, `reference`**: Bytewise lexicographical (`std.mem.order(u8, a, b)`).
+6. **`array`**: Lexicographical element-by-element `Value.compare`; shorter prefix `<` longer array.
+7. **`object`**: Lexicographical `(key, Value.compare(val))` over canonically sorted keys; shorter prefix `<` longer object.
+
+---
+
+## 3. `absent` vs `null` Semantics
+
+- Persisted `object` payloads **never** store `absent` fields.
+- Any filter (`==`, `!=`, `<`, `<=`, `>`, `>=`, `IN`, `array_contains`) on field `f` evaluates to **`false`** when `f` is `absent`:
+  - `where("age", "!=", 18)` matches documents with `age: null` or `age: 20`, and does **not** match documents lacking `age`.
+  - `where("age", "==", null)` matches documents with `age: null` only.
+- Secondary index entries omit records where any indexed scalar field is `absent`.
+- Filter equality `a == b` uses `Value.compare(a, b) == .eq` (so `int64(5) == float64(5.0)` is `true`).
+- In `patch(path, fields)`, a field value of `absent` deletes that key (`deleteField`), while `null` sets the key to `Value.null`.
+
+---
+
+## 4. Canonical `Path`, `RECORD` Boundaries & Partition Bucketing
+
+- **Path Grammar**:
+  - Must start with `/`.
+  - No trailing `/` (except root `/`).
+  - No empty segments (`//`), no `.` or `..` segments.
+  - Valid UTF-8 without `\0`.
+  - Max depth: `32` segments (root `/` is depth `0`).
+  - Max segment length: `512` bytes.
+- **Boundary Resolution**:
+  - `BoundaryRegistry` matches longest/most-specific pattern (most segments, breaking ties by literal segment count).
+  - Example default patterns:
+    - `/orgs/$orgId` -> `partition_id = orgId`
+    - `/orgs/$orgId/users/$userId` -> `partition_id = orgId`
+    - `/orgs/$orgId/posts/$postId` -> `partition_id = orgId`
+    - `/orgs/$orgId/messages/$messageId` -> `partition_id = "{orgId}#b{bucket(messageId, N)}"`
+- **Deterministic `bucket(id, N)`**:
+  - **FNV-1a 64-bit** (`offset_basis = 0xcbf29ce484222325`, `prime = 0x100000001b3`) over UTF-8 bytes of `id`, modulo `N` (`u32`). Identical across Zig, TypeScript, Swift, and Kotlin.
+- **Record Envelope**:
+  - `{ partition_id, path, revision: u64, generation: u64, deleted: bool, payload: Value.object }`.
+  - Payload size limit: configurable default `256 KiB`, hard ceiling `1 MiB` (`RECORD_TOO_LARGE`).
+  - `generation` starts at `1` on initial creation; `delete` at boundary writes a tombstone preserving `generation`; subsequent recreation increments `generation` to `prev_gen + 1`.
+
+---
+
+## 5. Mutation Primitives, Idempotency & OCC Transactions
+
+Every write submits `MutationEnvelope { client_id, mutation_id, base_revision, record_generation, op, path, payload }`:
+
+- **`set(path, val)`**:
+  - At boundary: replaces record payload (must be `.object`). Enforces `record_generation` (`null` = blind; `0` = create-only; `>= 1` = must match live generation).
+  - At subpath: creates parent record if missing (`gen = 1` or `prev_gen + 1` if tombstone and blind) and missing intermediate `.object` containers; returns `TYPE_MISMATCH` if any intermediate segment is non-object.
+- **`patch(path, fields)`**:
+  - Shallow top-level field replacement (`absent` = `deleteField`, `null` = `Value.null`). Rejects missing (`NOT_FOUND`) or tombstoned (`RECORD_DELETED`) records and generation mismatches (`GENERATION_MISMATCH`).
+- **`increment(path, delta)`**:
+  - Atomic `i64`/`f64` addition (`i64 + i64` checked overflow -> `NUMERIC_OVERFLOW`; mixed `i64`/`f64` -> `f64`). Initializes from `0` if field is `absent`; rejects non-numeric existing values with `TYPE_MISMATCH`.
+- **`compareAndSet(path, expected_rev, expected_gen, val)`**:
+  - Succeeds iff `(revision, generation) == (expected_rev, expected_gen)` on a live record (or `(0, 0)` when creating absent record); else `CAS_CONFLICT`.
+- **`delete(path, expected_gen?)`**:
+  - At boundary: writes tombstone preserving `generation`, clears payload, bumps `revision`.
+  - At subpath: deletes only the target field, bumps `revision`, preserves record and `generation`.
+- **`transaction(partition_id, read_set, range_reads, ops)`**:
+  - Strictly single-partition OCC; cross-partition ops/reads fail with `CROSS_PARTITION_TX_NOT_SUPPORTED`.
+  - Validates every `(path, expected_rev, expected_gen)` in `read_set` and every `(index_id, start_key, end_key, snapshot_rev)` in `range_reads` against `ChangeJournal` (`snapshot_rev + 1 .. current_rev`), aborting with `TX_CONFLICT` on point or phantom conflict.
+- **Idempotency & GC Floor**:
+  - Receipt lookup `(partition_id, client_id, mutation_id)` returns stored `MutationReceipt` without re-execution.
+  - Unseen mutations with `base_revision != 0 && base_revision < gc_floor_revision` fail with `RECEIPT_EXPIRED`.
+
+---
+
+## 6. Optional Schemas & Explicit Indexes
+
+- Schemaless by default; optional `CollectionSchema` per path pattern enforces field types and required fields (`SCHEMA_VALIDATION_FAILED`).
+- Explicit indexes (`scalar`, `composite`, `array_contains`, `fulltext`).
+- Bounded `array_contains` indexes extract deduplicated scalar elements capped at `max_array_index_elements` (default `64`; exceeded -> `ARRAY_INDEX_LIMIT_EXCEEDED`).
+- Only `READY` indexes may be selected by query planners (`BUILDING` and `DROPPING` are excluded).

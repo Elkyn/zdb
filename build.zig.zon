@@ -1,0 +1,16 @@
+.{
+    .name = .zdb,
+    .version = "0.1.0",
+    .fingerprint = 0x40a9a439a2256e5,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "core",
+        "server",
+        "ffi",
+        "bench",
+        "docs",
+    },
+}

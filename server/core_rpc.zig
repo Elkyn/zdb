@@ -1,0 +1,954 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const zdb_core = @import("core");
+const http_ws = @import("http_ws.zig");
+const archive = @import("archive/mod.zig");
+
+const model = zdb_core.model;
+const codec = zdb_core.codec;
+const security = zdb_core.security;
+const realtime = zdb_core.realtime;
+
+const wire = codec.wire_codec;
+const Path = model.Path;
+const Value = model.Value;
+const AuthContext = security.AuthContext;
+const SubscriptionKind = realtime.SubscriptionKind;
+const ServerRuntime = http_ws.ServerRuntime;
+const HttpWsServer = http_ws.HttpWsServer;
+
+pub const rpc_magic: u32 = 0x5A435250; // "ZCRP"
+pub const rpc_header_size: usize = 24;
+const max_rpc_packet_bytes: usize = 16 * 1024 * 1024;
+
+pub const CoreRpcOp = enum(u8) {
+    wire_req = 1,
+    wire_resp = 2,
+    push_delta = 3,
+    ping_req = 4,
+    ping_resp = 5,
+    admin_backup_req = 6,
+    admin_backup_resp = 7,
+};
+
+pub const RpcHeader = struct {
+    magic: u32 = rpc_magic,
+    op: CoreRpcOp,
+    flags: u8 = 0,
+    reserved: u16 = 0,
+    rpc_id: u64,
+    auth_len: u32,
+    payload_len: u32,
+
+    pub fn encode(self: RpcHeader) [rpc_header_size]u8 {
+        var buf: [rpc_header_size]u8 = undefined;
+        std.mem.writeInt(u32, buf[0..4], self.magic, .little);
+        buf[4] = @intFromEnum(self.op);
+        buf[5] = self.flags;
+        std.mem.writeInt(u16, buf[6..8], self.reserved, .little);
+        std.mem.writeInt(u64, buf[8..16], self.rpc_id, .little);
+        std.mem.writeInt(u32, buf[16..20], self.auth_len, .little);
+        std.mem.writeInt(u32, buf[20..24], self.payload_len, .little);
+        return buf;
+    }
+
+    pub fn decode(bytes: []const u8) !RpcHeader {
+        if (bytes.len < rpc_header_size) return error.UnexpectedEof;
+        const magic = std.mem.readInt(u32, bytes[0..4], .little);
+        if (magic != rpc_magic) return error.InvalidMagic;
+        const op = std.enums.fromInt(CoreRpcOp, bytes[4]) orelse return error.UnknownMessageType;
+        return .{
+            .magic = magic,
+            .op = op,
+            .flags = bytes[5],
+            .reserved = std.mem.readInt(u16, bytes[6..8], .little),
+            .rpc_id = std.mem.readInt(u64, bytes[8..16], .little),
+            .auth_len = std.mem.readInt(u32, bytes[16..20], .little),
+            .payload_len = std.mem.readInt(u32, bytes[20..24], .little),
+        };
+    }
+};
+
+pub fn encodeAuthContextAlloc(allocator: Allocator, auth_opt: ?AuthContext) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    if (auth_opt) |auth| {
+        try buf.append(allocator, 1);
+        try buf.append(allocator, @intFromBool(auth.authenticated));
+        try wire.writeBytes(&buf, allocator, auth.uid);
+        try wire.writeU64Le(&buf, allocator, auth.security_version);
+        try wire.encodeValue(&buf, allocator, auth.claims);
+    } else {
+        try buf.append(allocator, 0);
+    }
+    return buf.toOwnedSlice(allocator);
+}
+
+pub fn decodeAuthContext(allocator: Allocator, bytes: []const u8) !?AuthContext {
+    if (bytes.len == 0) return null;
+    if (bytes[0] == 0) return null;
+    var pos: usize = 1;
+    if (pos >= bytes.len) return error.UnexpectedEof;
+    const authenticated = bytes[pos] != 0;
+    pos += 1;
+    const uid = try wire.readBytesDup(bytes, &pos, allocator);
+    errdefer allocator.free(uid);
+    const sec_ver = try wire.readU64Le(bytes, &pos);
+    const claims = try wire.decodeValue(bytes, &pos, allocator);
+    return .{
+        .uid = uid,
+        .claims = claims,
+        .security_version = sec_ver,
+        .authenticated = authenticated,
+    };
+}
+
+fn sendRpcPacket(
+    stream: std.Io.net.Stream,
+    io: std.Io,
+    write_mutex: *std.Io.Mutex,
+    op: CoreRpcOp,
+    rpc_id: u64,
+    auth_bytes: []const u8,
+    payload: []const u8,
+) !void {
+    const hdr = (RpcHeader{
+        .op = op,
+        .rpc_id = rpc_id,
+        .auth_len = @intCast(auth_bytes.len),
+        .payload_len = @intCast(payload.len),
+    }).encode();
+
+    write_mutex.lockUncancelable(io);
+    defer write_mutex.unlock(io);
+
+    var wbuf: [4096]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    try w.interface.writeAll(&hdr);
+    if (auth_bytes.len > 0) try w.interface.writeAll(auth_bytes);
+    if (payload.len > 0) try w.interface.writeAll(payload);
+    try w.interface.flush();
+}
+
+const RecvPacket = struct {
+    hdr: RpcHeader,
+    auth_bytes: []u8,
+    payload: []u8,
+
+    fn deinit(self: RecvPacket, allocator: Allocator) void {
+        allocator.free(self.auth_bytes);
+        allocator.free(self.payload);
+    }
+};
+
+fn readExactPoll(
+    stream: std.Io.net.Stream,
+    io: std.Io,
+    stop: *const std.atomic.Value(bool),
+    buf: []u8,
+) !void {
+    var filled: usize = 0;
+    while (filled < buf.len) {
+        if (stop.load(.acquire)) return error.ConnectionClosed;
+        var fds = [_]std.posix.pollfd{.{
+            .fd = stream.socket.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const ready = std.posix.poll(&fds, 50) catch return error.InputOutput;
+        if (ready == 0) continue;
+        if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0 and
+            (fds[0].revents & std.posix.POLL.IN) == 0)
+        {
+            return error.ConnectionClosed;
+        }
+        var iov = [_][]u8{buf[filled..]};
+        const n = stream.read(io, &iov) catch return error.ConnectionClosed;
+        if (n == 0) return error.UnexpectedEof;
+        filled += n;
+    }
+}
+
+fn recvRpcPacket(
+    allocator: Allocator,
+    stream: std.Io.net.Stream,
+    io: std.Io,
+    stop: *const std.atomic.Value(bool),
+) !RecvPacket {
+    var hdr_buf: [rpc_header_size]u8 = undefined;
+    try readExactPoll(stream, io, stop, &hdr_buf);
+    const hdr = try RpcHeader.decode(&hdr_buf);
+    const total = @as(usize, hdr.auth_len) + @as(usize, hdr.payload_len);
+    if (total > max_rpc_packet_bytes) return error.FrameTooLarge;
+
+    const auth_bytes = try allocator.alloc(u8, hdr.auth_len);
+    errdefer allocator.free(auth_bytes);
+    if (auth_bytes.len > 0) {
+        try readExactPoll(stream, io, stop, auth_bytes);
+    }
+
+    const payload = try allocator.alloc(u8, hdr.payload_len);
+    errdefer allocator.free(payload);
+    if (payload.len > 0) {
+        try readExactPoll(stream, io, stop, payload);
+    }
+
+    return .{
+        .hdr = hdr,
+        .auth_bytes = auth_bytes,
+        .payload = payload,
+    };
+}
+
+pub fn isAdminAuth(auth_opt: ?AuthContext, allow_anonymous_dev: bool) bool {
+    const auth = auth_opt orelse return allow_anonymous_dev;
+    if (!auth.authenticated) return false;
+    if (auth.claims != .object) return false;
+
+    const admin_flag = auth.claims.getField("admin");
+    if (admin_flag == .boolean and admin_flag.boolean) return true;
+
+    const role = auth.claims.getField("role");
+    if (role == .string and std.mem.eql(u8, role.string, "admin")) return true;
+
+    const roles = auth.claims.getField("roles");
+    if (roles == .array) {
+        for (roles.array) |r| {
+            if (r == .string and std.mem.eql(u8, r.string, "admin")) return true;
+        }
+    }
+    return false;
+}
+
+// --- Core Side: CoreRpcServer & CoreNode ---
+
+const WorkerSlot = struct {
+    thread: std.Thread,
+    done: std.atomic.Value(bool) = .init(false),
+};
+
+const CorePeerConn = struct {
+    stream: std.Io.net.Stream,
+    io: std.Io,
+    write_mutex: std.Io.Mutex = .init,
+    sub_mutex: std.Io.Mutex = .init,
+    sub_ids: std.ArrayList(u64) = .empty,
+    ref_count: std.atomic.Value(usize) = .init(1),
+    closed: std.atomic.Value(bool) = .init(false),
+
+    fn tryRetain(self: *CorePeerConn) bool {
+        var cur = self.ref_count.load(.acquire);
+        while (cur > 0) {
+            if (self.closed.load(.acquire)) return false;
+            if (self.ref_count.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire)) |prev| {
+                cur = prev;
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn release(self: *CorePeerConn, allocator: Allocator) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            self.stream.close(self.io);
+            self.deinit(allocator);
+            allocator.destroy(self);
+        }
+    }
+
+    fn addSubId(self: *CorePeerConn, allocator: Allocator, sub_id: u64) Allocator.Error!void {
+        self.sub_mutex.lockUncancelable(self.io);
+        defer self.sub_mutex.unlock(self.io);
+        try self.sub_ids.append(allocator, sub_id);
+    }
+
+    fn removeSubId(self: *CorePeerConn, sub_id: u64) void {
+        self.sub_mutex.lockUncancelable(self.io);
+        defer self.sub_mutex.unlock(self.io);
+        for (self.sub_ids.items, 0..) |sid, i| {
+            if (sid == sub_id) {
+                _ = self.sub_ids.swapRemove(i);
+                return;
+            }
+        }
+    }
+
+    fn deinit(self: *CorePeerConn, allocator: Allocator) void {
+        self.sub_ids.deinit(allocator);
+    }
+};
+
+/// Internal binary TCP RPC server for `--mode=core`, exposing `LsmEngine`, `PartitionEngine`,
+/// `Executor`, `ClassAEngine`, and `BackupManager` to stateless Gateways.
+pub const CoreRpcServer = struct {
+    runtime: *ServerRuntime,
+    io: std.Io,
+    net_server: std.Io.net.Server,
+    bound_port: u16,
+    stop_requested: std.atomic.Value(bool) = .init(false),
+    peers_mutex: std.Io.Mutex = .init,
+    peers: std.ArrayList(*CorePeerConn) = .empty,
+    threads_mutex: std.Io.Mutex = .init,
+    conn_threads: std.ArrayList(*WorkerSlot) = .empty,
+    next_delta_req_id: std.atomic.Value(u32) = .init(2_000_000),
+
+    pub fn bind(runtime: *ServerRuntime) !CoreRpcServer {
+        const addr = try archive.local_object_store.parseListenAddress(runtime.config.core_rpc_listen);
+        const net_server = try addr.listen(runtime.io, .{
+            .reuse_address = true,
+            .kernel_backlog = 128,
+        });
+        return .{
+            .runtime = runtime,
+            .io = runtime.io,
+            .net_server = net_server,
+            .bound_port = net_server.socket.address.getPort(),
+        };
+    }
+
+    pub fn requestStop(self: *CoreRpcServer) void {
+        self.stop_requested.store(true, .release);
+    }
+
+    pub fn deinit(self: *CoreRpcServer) void {
+        self.requestStop();
+        self.threads_mutex.lockUncancelable(self.io);
+        const slots = self.conn_threads.toOwnedSlice(self.runtime.allocator) catch &.{};
+        self.threads_mutex.unlock(self.io);
+
+        for (slots) |slot| {
+            slot.thread.join();
+            self.runtime.allocator.destroy(slot);
+        }
+        if (slots.len > 0) self.runtime.allocator.free(slots);
+
+        self.peers.deinit(self.runtime.allocator);
+        self.net_server.deinit(self.io);
+    }
+
+    fn reapFinishedThreads(self: *CoreRpcServer) void {
+        self.threads_mutex.lockUncancelable(self.io);
+        defer self.threads_mutex.unlock(self.io);
+        var i: usize = 0;
+        while (i < self.conn_threads.items.len) {
+            const slot = self.conn_threads.items[i];
+            if (slot.done.load(.acquire)) {
+                slot.thread.join();
+                self.runtime.allocator.destroy(slot);
+                _ = self.conn_threads.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub fn serve(self: *CoreRpcServer) void {
+        var fds = [_]std.posix.pollfd{.{
+            .fd = self.net_server.socket.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+
+        while (!self.stop_requested.load(.acquire)) {
+            self.reapFinishedThreads();
+            const ready = std.posix.poll(&fds, 50) catch break;
+            if (ready == 0) continue;
+            if ((fds[0].revents & std.posix.POLL.IN) == 0) continue;
+
+            const stream = self.net_server.accept(self.io) catch continue;
+            const slot = self.runtime.allocator.create(WorkerSlot) catch {
+                stream.close(self.io);
+                continue;
+            };
+            slot.* = .{ .thread = undefined };
+            slot.thread = std.Thread.spawn(.{}, peerWorker, .{ self, stream, slot }) catch {
+                self.runtime.allocator.destroy(slot);
+                stream.close(self.io);
+                continue;
+            };
+            self.threads_mutex.lockUncancelable(self.io);
+            self.conn_threads.append(self.runtime.allocator, slot) catch {
+                slot.thread.detach();
+                self.runtime.allocator.destroy(slot);
+            };
+            self.threads_mutex.unlock(self.io);
+        }
+    }
+
+    fn peerWorker(self: *CoreRpcServer, stream: std.Io.net.Stream, slot: *WorkerSlot) void {
+        defer slot.done.store(true, .release);
+        const allocator = self.runtime.allocator;
+
+        const peer = allocator.create(CorePeerConn) catch {
+            stream.close(self.io);
+            return;
+        };
+        peer.* = .{ .stream = stream, .io = self.io };
+
+        self.peers_mutex.lockUncancelable(self.io);
+        self.peers.append(allocator, peer) catch {
+            self.peers_mutex.unlock(self.io);
+            peer.release(allocator);
+            return;
+        };
+        self.peers_mutex.unlock(self.io);
+
+        defer {
+            peer.closed.store(true, .release);
+            stream.shutdown(self.io, .both) catch {};
+
+            // Unsubscribe any subscriptions owned by this Gateway peer
+            self.runtime.engine_mutex.lockUncancelable(self.io);
+            peer.sub_mutex.lockUncancelable(self.io);
+            for (peer.sub_ids.items) |sid| {
+                _ = self.runtime.class_a.unsubscribe(sid);
+            }
+            peer.sub_mutex.unlock(self.io);
+            self.runtime.engine_mutex.unlock(self.io);
+
+            self.peers_mutex.lockUncancelable(self.io);
+            for (self.peers.items, 0..) |p, i| {
+                if (p == peer) {
+                    _ = self.peers.swapRemove(i);
+                    break;
+                }
+            }
+            self.peers_mutex.unlock(self.io);
+
+            peer.release(allocator);
+        }
+
+        while (!self.stop_requested.load(.acquire)) {
+            const pkt = recvRpcPacket(allocator, stream, self.io, &self.stop_requested) catch break;
+            defer pkt.deinit(allocator);
+
+            switch (pkt.hdr.op) {
+                .ping_req => {
+                    self.runtime.engine_mutex.lockUncancelable(self.io);
+                    const lstats = self.runtime.lsm.stats();
+                    self.runtime.engine_mutex.unlock(self.io);
+
+                    var resp_buf: [16]u8 = undefined;
+                    std.mem.writeInt(u64, resp_buf[0..8], lstats.database_epoch, .little);
+                    std.mem.writeInt(u64, resp_buf[8..16], lstats.current_seq, .little);
+                    sendRpcPacket(stream, self.io, &peer.write_mutex, .ping_resp, pkt.hdr.rpc_id, &.{}, &resp_buf) catch break;
+                },
+                .admin_backup_req => {
+                    var pos: usize = 0;
+                    const backup_name = wire.readBytesSlice(pkt.payload, &pos) catch "manual";
+                    const resp = self.handleBackupRpc(allocator, backup_name);
+                    defer allocator.free(resp);
+                    sendRpcPacket(stream, self.io, &peer.write_mutex, .admin_backup_resp, pkt.hdr.rpc_id, &.{}, resp) catch break;
+                },
+                .wire_req => {
+                    const auth = decodeAuthContext(allocator, pkt.auth_bytes) catch null;
+                    defer if (auth) |a| a.deinit(allocator);
+
+                    const resp_frame = self.dispatchCoreWireFrame(allocator, peer, pkt.payload, auth) catch break;
+                    defer allocator.free(resp_frame);
+                    sendRpcPacket(stream, self.io, &peer.write_mutex, .wire_resp, pkt.hdr.rpc_id, &.{}, resp_frame) catch break;
+
+                    // If mutation/tx succeeded, push deltas both to direct WS clients and Gateway peers
+                    if (pkt.payload.len >= wire.header_size) {
+                        if (wire.FrameHeader.decode(pkt.payload)) |whdr| {
+                            if (whdr.msg_type == .mutate_req or whdr.msg_type == .tx_req) {
+                                self.broadcastCoreDeltas();
+                            }
+                        } else |_| {}
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn dispatchCoreWireFrame(
+        self: *CoreRpcServer,
+        allocator: Allocator,
+        peer: *CorePeerConn,
+        frame_bytes: []const u8,
+        auth: ?AuthContext,
+    ) ![]u8 {
+        const hdr = wire.FrameHeader.decode(frame_bytes) catch {
+            return http_ws.encodeErrorFrame(allocator, 0, .invalid_argument, "invalid wire frame header", "");
+        };
+        if (wire.header_size + hdr.payload_len > frame_bytes.len) {
+            return http_ws.encodeErrorFrame(allocator, hdr.request_id, .invalid_argument, "truncated frame payload", "");
+        }
+        const payload = frame_bytes[wire.header_size .. wire.header_size + hdr.payload_len];
+
+        return switch (hdr.msg_type) {
+            .subscribe_req => self.handleCoreSubscribe(allocator, peer, hdr.request_id, payload, auth),
+            .unsubscribe_req => self.handleCoreUnsubscribe(allocator, peer, hdr.request_id, payload),
+            .admin_index_req => {
+                if (!isAdminAuth(auth, self.runtime.config.allow_anonymous_dev)) {
+                    return http_ws.encodeErrorFrame(allocator, hdr.request_id, .permission_denied, "admin privileges required", "");
+                }
+                return self.runtime.handleWireFrame(allocator, frame_bytes, null, auth);
+            },
+            .admin_backup_req => {
+                if (!isAdminAuth(auth, self.runtime.config.allow_anonymous_dev)) {
+                    return http_ws.encodeErrorFrame(allocator, hdr.request_id, .permission_denied, "admin privileges required", "");
+                }
+                var pos: usize = 0;
+                const bname = wire.readBytesSlice(payload, &pos) catch "rpc-backup";
+                const resp_p = self.handleBackupRpc(allocator, bname);
+                defer allocator.free(resp_p);
+                return wire.encodeFrame(allocator, .admin_backup_resp, 0, hdr.request_id, resp_p);
+            },
+            else => self.runtime.handleWireFrame(allocator, frame_bytes, null, auth),
+        };
+    }
+
+    fn handleCoreSubscribe(
+        self: *CoreRpcServer,
+        allocator: Allocator,
+        peer: *CorePeerConn,
+        request_id: u32,
+        payload: []const u8,
+        auth: ?AuthContext,
+    ) ![]u8 {
+        if (auth == null and !self.runtime.config.allow_anonymous_dev) {
+            return http_ws.encodeErrorFrame(allocator, request_id, .permission_denied, "authentication required", "");
+        }
+
+        var pos: usize = 0;
+        const raw_path = wire.readBytesSlice(payload, &pos) catch {
+            return http_ws.encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed SubscribeReq", "");
+        };
+        const path = Path.parse(raw_path) catch {
+            return http_ws.encodeErrorFrame(allocator, request_id, .invalid_path, "invalid subscription path", "");
+        };
+        if (pos >= payload.len) {
+            return http_ws.encodeErrorFrame(allocator, request_id, .invalid_argument, "missing subscription kind", "");
+        }
+        const kind = std.enums.fromInt(SubscriptionKind, payload[pos]) orelse {
+            return http_ws.encodeErrorFrame(allocator, request_id, .invalid_argument, "invalid subscription kind", "");
+        };
+        pos += 1;
+
+        if (pos >= payload.len) {
+            return http_ws.encodeErrorFrame(allocator, request_id, .invalid_argument, "missing cursor flag", "");
+        }
+        const has_cursor = payload[pos] != 0;
+        pos += 1;
+
+        var resume_cursor: ?wire.Cursor = null;
+        defer if (resume_cursor) |c| c.deinit(allocator);
+        if (has_cursor) {
+            resume_cursor = wire.decodeCursor(payload, &pos, allocator) catch {
+                return http_ws.encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed Cursor", "");
+            };
+        }
+
+        self.runtime.engine_mutex.lockUncancelable(self.io);
+        const outcome = self.runtime.class_a.subscribe(path, kind, auth, resume_cursor) catch |err| {
+            self.runtime.engine_mutex.unlock(self.io);
+            return http_ws.encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+        };
+        self.runtime.engine_mutex.unlock(self.io);
+        defer outcome.deinit(self.runtime.allocator);
+
+        switch (outcome) {
+            .resync => |sig| {
+                var out: std.ArrayList(u8) = .empty;
+                defer out.deinit(allocator);
+                try wire.writeU64Le(&out, allocator, 0);
+                try wire.writeU16Le(&out, allocator, @intFromEnum(sig.code));
+                try out.append(allocator, @intFromEnum(sig.reason));
+                try wire.writeBytes(&out, allocator, sig.message);
+                return wire.encodeFrame(allocator, .subscribe_resync, 0, request_id, out.items);
+            },
+            .ok => |ack| {
+                try peer.addSubId(self.runtime.allocator, ack.subscription_id);
+                self.runtime.refreshEngineMetrics();
+
+                var out: std.ArrayList(u8) = .empty;
+                defer out.deinit(allocator);
+                try wire.writeU64Le(&out, allocator, ack.subscription_id);
+                try wire.encodeCursor(&out, allocator, ack.cursor);
+                try wire.writeU32Le(&out, allocator, @intCast(ack.snapshot.len));
+                for (ack.snapshot) |rec| {
+                    try http_ws.encodeWireRecordEnvelope(&out, allocator, rec);
+                }
+                try wire.writeU32Le(&out, allocator, @intCast(ack.deltas.len));
+                for (ack.deltas) |ev| {
+                    try http_ws.encodeWireChangeEvent(&out, allocator, ev);
+                }
+                return wire.encodeFrame(allocator, .subscribe_ack, 0, request_id, out.items);
+            },
+        }
+    }
+
+    fn handleCoreUnsubscribe(
+        self: *CoreRpcServer,
+        allocator: Allocator,
+        peer: *CorePeerConn,
+        request_id: u32,
+        payload: []const u8,
+    ) ![]u8 {
+        var pos: usize = 0;
+        const sub_id = wire.readU64Le(payload, &pos) catch {
+            return http_ws.encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed UnsubscribeReq", "");
+        };
+        peer.removeSubId(sub_id);
+        self.runtime.engine_mutex.lockUncancelable(self.io);
+        _ = self.runtime.class_a.unsubscribe(sub_id);
+        self.runtime.engine_mutex.unlock(self.io);
+        self.runtime.refreshEngineMetrics();
+
+        var out: [8]u8 = undefined;
+        std.mem.writeInt(u64, &out, sub_id, .little);
+        return wire.encodeFrame(allocator, .pong, 0, request_id, &out);
+    }
+
+    fn handleBackupRpc(self: *CoreRpcServer, allocator: Allocator, backup_name: []const u8) []u8 {
+        const cfg = self.runtime.config;
+        const bucket = if (cfg.archive_bucket.len > 0) cfg.archive_bucket else "zdb-backups";
+
+        var client = if (cfg.archive_endpoint.len > 0)
+            archive.ObjectStoreClient.initHttp(allocator, self.io, cfg.archive_endpoint, bucket) catch {
+                return encodeBackupResp(allocator, false, 0, 0);
+            }
+        else blk: {
+            const local_arch = std.fmt.allocPrint(allocator, "{s}/archive", .{cfg.data_dir}) catch {
+                return encodeBackupResp(allocator, false, 0, 0);
+            };
+            defer allocator.free(local_arch);
+            break :blk archive.ObjectStoreClient.initLocalDir(allocator, self.io, local_arch, bucket) catch {
+                return encodeBackupResp(allocator, false, 0, 0);
+            };
+        };
+        defer client.deinit();
+
+        self.runtime.engine_mutex.lockUncancelable(self.io);
+        const sum = archive.BackupManager.backupToStore(allocator, &self.runtime.lsm, &client, backup_name) catch {
+            self.runtime.engine_mutex.unlock(self.io);
+            return encodeBackupResp(allocator, false, 0, 0);
+        };
+        self.runtime.engine_mutex.unlock(self.io);
+        defer sum.deinit(allocator);
+
+        return encodeBackupResp(allocator, true, sum.database_epoch, @intCast(sum.sst_count));
+    }
+
+    /// Drains pending Class A deltas for all Gateway-owned subscriptions and pushes them over TCP.
+    pub fn broadcastCoreDeltas(self: *CoreRpcServer) void {
+        const allocator = self.runtime.allocator;
+        const PendingPush = struct {
+            peer: *CorePeerConn,
+            sub_id: u64,
+            frame: []u8,
+        };
+        var to_push: std.ArrayList(PendingPush) = .empty;
+        defer {
+            for (to_push.items) |p| {
+                allocator.free(p.frame);
+                p.peer.release(allocator);
+            }
+            to_push.deinit(allocator);
+        }
+
+        self.peers_mutex.lockUncancelable(self.io);
+        self.runtime.engine_mutex.lockUncancelable(self.io);
+
+        const epoch = self.runtime.partition_engine.databaseEpoch();
+        const sec_ver = self.runtime.partition_engine.currentSecurityVersion();
+
+        for (self.peers.items) |peer| {
+            if (peer.closed.load(.acquire)) continue;
+            peer.sub_mutex.lockUncancelable(self.io);
+            for (peer.sub_ids.items) |sid| {
+                const deltas = self.runtime.class_a.drainPendingDeltas(allocator, sid) catch continue;
+                defer {
+                    for (deltas) |ev| ev.deinit(allocator);
+                    allocator.free(deltas);
+                }
+                if (deltas.len == 0) continue;
+
+                var payload: std.ArrayList(u8) = .empty;
+                defer payload.deinit(allocator);
+                wire.writeU64Le(&payload, allocator, sid) catch continue;
+                wire.writeU64Le(&payload, allocator, epoch) catch continue;
+                wire.writeU64Le(&payload, allocator, sec_ver) catch continue;
+                wire.writeU32Le(&payload, allocator, @intCast(deltas.len)) catch continue;
+                var ok = true;
+                for (deltas) |ev| {
+                    http_ws.encodeWireChangeEvent(&payload, allocator, ev) catch {
+                        ok = false;
+                        break;
+                    };
+                }
+                if (!ok) continue;
+
+                if (!peer.tryRetain()) continue;
+                const req_id = self.next_delta_req_id.fetchAdd(1, .monotonic);
+                const frame = wire.encodeFrame(allocator, .subscribe_delta, 0, req_id, payload.items) catch {
+                    peer.release(allocator);
+                    continue;
+                };
+                to_push.append(allocator, .{ .peer = peer, .sub_id = sid, .frame = frame }) catch {
+                    allocator.free(frame);
+                    peer.release(allocator);
+                    continue;
+                };
+            }
+            peer.sub_mutex.unlock(self.io);
+        }
+
+        self.runtime.engine_mutex.unlock(self.io);
+        self.peers_mutex.unlock(self.io);
+
+        for (to_push.items) |item| {
+            if (item.peer.closed.load(.acquire)) continue;
+            sendRpcPacket(
+                item.peer.stream,
+                self.io,
+                &item.peer.write_mutex,
+                .push_delta,
+                item.sub_id,
+                &.{},
+                item.frame,
+            ) catch {};
+        }
+    }
+};
+
+fn encodeBackupResp(allocator: Allocator, ok: bool, epoch: u64, sst_count: u32) []u8 {
+    var out = allocator.alloc(u8, 13) catch return &.{};
+    out[0] = @intFromBool(ok);
+    std.mem.writeInt(u64, out[1..9], epoch, .little);
+    std.mem.writeInt(u32, out[9..13], sst_count, .little);
+    return out;
+}
+
+/// Complete `--mode=core` server runner binding HTTP admin (`/healthz`, `/readyz`, `/metrics`)
+/// on `--listen` AND internal binary `CoreRpcServer` on `--core-rpc-listen`.
+pub const CoreNode = struct {
+    runtime: *ServerRuntime,
+    http_srv: HttpWsServer,
+    rpc_srv: CoreRpcServer,
+    bound_http_port: u16,
+    bound_rpc_port: u16,
+
+    pub fn start(runtime: *ServerRuntime) !*CoreNode {
+        const node = try runtime.allocator.create(CoreNode);
+        errdefer runtime.allocator.destroy(node);
+
+        var http_srv = try HttpWsServer.bind(runtime);
+        errdefer http_srv.deinit();
+        var rpc_srv = try CoreRpcServer.bind(runtime);
+        errdefer rpc_srv.deinit();
+
+        node.* = .{
+            .runtime = runtime,
+            .http_srv = http_srv,
+            .rpc_srv = rpc_srv,
+            .bound_http_port = http_srv.bound_port,
+            .bound_rpc_port = rpc_srv.bound_port,
+        };
+        return node;
+    }
+
+    pub fn serve(self: *CoreNode) void {
+        const rpc_thread = std.Thread.spawn(.{}, CoreRpcServer.serve, .{&self.rpc_srv}) catch {
+            self.http_srv.serve();
+            return;
+        };
+        self.http_srv.serve();
+        self.rpc_srv.requestStop();
+        rpc_thread.join();
+    }
+
+    pub fn requestStop(self: *CoreNode) void {
+        self.http_srv.requestStop();
+        self.rpc_srv.requestStop();
+    }
+
+    pub fn deinit(self: *CoreNode) void {
+        const alloc = self.runtime.allocator;
+        self.requestStop();
+        self.http_srv.deinit();
+        self.rpc_srv.deinit();
+        alloc.destroy(self);
+    }
+};
+
+// --- Gateway Side: CoreRpcClient ---
+
+pub const DeltaCallback = struct {
+    ptr: *anyopaque,
+    onDelta: *const fn (ptr: *anyopaque, sub_id: u64, frame_bytes: []const u8) void,
+};
+
+const PendingCall = struct {
+    done: std.Io.Event = .unset,
+    resp_op: ?CoreRpcOp = null,
+    resp_payload: []u8 = &.{},
+    failed: bool = false,
+};
+
+pub const PingInfo = struct {
+    database_epoch: u64,
+    current_seq: u64,
+};
+
+/// Thread-safe multiplexed TCP RPC client used by `--mode=gateway` to talk to `--core-endpoints`.
+pub const CoreRpcClient = struct {
+    allocator: Allocator,
+    io: std.Io,
+    endpoint: []u8,
+    stream: std.Io.net.Stream,
+    write_mutex: std.Io.Mutex = .init,
+    pending_mutex: std.Io.Mutex = .init,
+    pending: std.AutoHashMapUnmanaged(u64, *PendingCall) = .empty,
+    next_rpc_id: std.atomic.Value(u64) = .init(1),
+    stop_requested: std.atomic.Value(bool) = .init(false),
+    delta_cb: ?DeltaCallback = null,
+    reader_thread: ?std.Thread = null,
+
+    pub fn connect(
+        allocator: Allocator,
+        io: std.Io,
+        endpoint: []const u8,
+        delta_cb: ?DeltaCallback,
+    ) !*CoreRpcClient {
+        const addr = try archive.local_object_store.resolveConnectAddress(io, endpoint);
+        const stream = try addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
+        errdefer stream.close(io);
+
+        const ep_dup = try allocator.dupe(u8, endpoint);
+        errdefer allocator.free(ep_dup);
+
+        const client = try allocator.create(CoreRpcClient);
+        errdefer allocator.destroy(client);
+        client.* = .{
+            .allocator = allocator,
+            .io = io,
+            .endpoint = ep_dup,
+            .stream = stream,
+            .delta_cb = delta_cb,
+        };
+        client.reader_thread = try std.Thread.spawn(.{}, readerLoop, .{client});
+        return client;
+    }
+
+    pub fn deinit(self: *CoreRpcClient) void {
+        self.stop_requested.store(true, .release);
+        if (self.reader_thread) |t| t.join();
+
+        self.pending_mutex.lockUncancelable(self.io);
+        var pit = self.pending.valueIterator();
+        while (pit.next()) |cp| {
+            cp.*.failed = true;
+            cp.*.done.set(self.io);
+        }
+        self.pending.deinit(self.allocator);
+        self.pending_mutex.unlock(self.io);
+
+        self.stream.close(self.io);
+        self.allocator.free(self.endpoint);
+        self.allocator.destroy(self);
+    }
+
+    pub fn callWireFrame(
+        self: *CoreRpcClient,
+        allocator: Allocator,
+        auth: ?AuthContext,
+        frame_bytes: []const u8,
+    ) ![]u8 {
+        const auth_bytes = try encodeAuthContextAlloc(self.allocator, auth);
+        defer self.allocator.free(auth_bytes);
+
+        const raw = try self.doRpc(.wire_req, auth_bytes, frame_bytes);
+        defer self.allocator.free(raw);
+        return allocator.dupe(u8, raw);
+    }
+
+    pub fn ping(self: *CoreRpcClient) !PingInfo {
+        const raw = try self.doRpc(.ping_req, &.{}, &.{});
+        defer self.allocator.free(raw);
+        if (raw.len < 16) return error.InvalidResponse;
+        return .{
+            .database_epoch = std.mem.readInt(u64, raw[0..8], .little),
+            .current_seq = std.mem.readInt(u64, raw[8..16], .little),
+        };
+    }
+
+    pub fn triggerBackup(self: *CoreRpcClient, backup_name: []const u8) !struct { ok: bool, epoch: u64, sst_count: u32 } {
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(self.allocator);
+        try wire.writeBytes(&req, self.allocator, backup_name);
+        const raw = try self.doRpc(.admin_backup_req, &.{}, req.items);
+        defer self.allocator.free(raw);
+        if (raw.len < 13) return error.InvalidResponse;
+        return .{
+            .ok = raw[0] != 0,
+            .epoch = std.mem.readInt(u64, raw[1..9], .little),
+            .sst_count = std.mem.readInt(u32, raw[9..13], .little),
+        };
+    }
+
+    fn doRpc(
+        self: *CoreRpcClient,
+        op: CoreRpcOp,
+        auth_bytes: []const u8,
+        payload: []const u8,
+    ) ![]u8 {
+        const rpc_id = self.next_rpc_id.fetchAdd(1, .monotonic);
+        var call = PendingCall{};
+
+        self.pending_mutex.lockUncancelable(self.io);
+        try self.pending.put(self.allocator, rpc_id, &call);
+        self.pending_mutex.unlock(self.io);
+
+        sendRpcPacket(self.stream, self.io, &self.write_mutex, op, rpc_id, auth_bytes, payload) catch |err| {
+            self.pending_mutex.lockUncancelable(self.io);
+            _ = self.pending.remove(rpc_id);
+            self.pending_mutex.unlock(self.io);
+            return err;
+        };
+
+        call.done.waitUncancelable(self.io);
+        if (call.failed) return error.CoreRpcFailed;
+        return call.resp_payload;
+    }
+
+    fn readerLoop(self: *CoreRpcClient) void {
+        while (!self.stop_requested.load(.acquire)) {
+            const pkt = recvRpcPacket(self.allocator, self.stream, self.io, &self.stop_requested) catch break;
+
+            if (pkt.hdr.op == .push_delta) {
+                if (self.delta_cb) |cb| {
+                    cb.onDelta(cb.ptr, pkt.hdr.rpc_id, pkt.payload);
+                }
+                pkt.deinit(self.allocator);
+                continue;
+            }
+
+            self.pending_mutex.lockUncancelable(self.io);
+            const kv_opt = self.pending.fetchRemove(pkt.hdr.rpc_id);
+            self.pending_mutex.unlock(self.io);
+
+            if (kv_opt) |kv| {
+                self.allocator.free(pkt.auth_bytes);
+                kv.value.resp_op = pkt.hdr.op;
+                kv.value.resp_payload = pkt.payload;
+                kv.value.done.set(self.io);
+            } else {
+                pkt.deinit(self.allocator);
+            }
+        }
+
+        // Fail any remaining waiters on disconnect
+        self.pending_mutex.lockUncancelable(self.io);
+        var pit = self.pending.valueIterator();
+        while (pit.next()) |cp| {
+            cp.*.failed = true;
+            cp.*.done.set(self.io);
+        }
+        self.pending.clearRetainingCapacity();
+        self.pending_mutex.unlock(self.io);
+    }
+};

@@ -1,0 +1,566 @@
+import {
+  ABSENT,
+  ErrorCode,
+  MutationOp,
+  RefStatus,
+  type QueryRequest,
+  type RecordEnvelope,
+  type RefResult,
+  type ResultEnvelope,
+  type ZdbValue,
+} from "../types.ts";
+import { isZdbRef } from "../types.ts";
+import {
+  BoundaryRegistryTs,
+  NormalizedRecordCache,
+  cloneRecordEnvelope,
+  cloneValue,
+  evalQueryRecords,
+  getFieldByPath,
+  pathHasPrefix,
+} from "./cache.ts";
+import type { OutboxEntry } from "./outbox.ts";
+
+const I64_MIN = -(1n << 63n);
+const I64_MAX = (1n << 63n) - 1n;
+
+export interface LocalWatchSubscription {
+  id: number;
+  request: QueryRequest;
+  exactGet: boolean;
+  callback: (env: ResultEnvelope<ZdbValue | RecordEnvelope[]>) => void;
+}
+
+export interface OverlayApplyResult {
+  statuses: ErrorCode[];
+  dirtyPaths: Set<string>;
+}
+
+function isPlainObject(v: ZdbValue): v is Record<string, ZdbValue> {
+  return (
+    v !== ABSENT &&
+    v !== undefined &&
+    v !== null &&
+    typeof v === "object" &&
+    !Array.isArray(v) &&
+    !(v instanceof Uint8Array) &&
+    !("__zdbType" in v)
+  );
+}
+
+function setFieldInObject(
+  obj: Record<string, ZdbValue>,
+  key: string,
+  val: ZdbValue,
+): Record<string, ZdbValue> {
+  const out: Record<string, ZdbValue> = { ...obj };
+  if (val === ABSENT || val === undefined) {
+    delete out[key];
+  } else {
+    out[key] = cloneValue(val);
+  }
+  return out;
+}
+
+function setSubpathValue(
+  root: Record<string, ZdbValue>,
+  subpath: string,
+  newVal: ZdbValue,
+): { ok: true; value: Record<string, ZdbValue> } | { ok: false; code: ErrorCode } {
+  const slash = subpath.indexOf("/");
+  const head = slash === -1 ? subpath : subpath.slice(0, slash);
+  const tail = slash === -1 ? "" : subpath.slice(slash + 1);
+
+  if (tail === "") {
+    return { ok: true, value: setFieldInObject(root, head, newVal) };
+  }
+
+  const existing = head in root ? root[head] : ABSENT;
+  let childBase: Record<string, ZdbValue>;
+  if (existing === ABSENT || existing === undefined) {
+    childBase = {};
+  } else if (isPlainObject(existing)) {
+    childBase = existing;
+  } else {
+    return { ok: false, code: ErrorCode.TYPE_MISMATCH };
+  }
+
+  const childRes = setSubpathValue(childBase, tail, newVal);
+  if (!childRes.ok) return childRes;
+  return { ok: true, value: setFieldInObject(root, head, childRes.value) };
+}
+
+function patchSubpathValue(
+  root: Record<string, ZdbValue>,
+  subpath: string,
+  patchFields: Record<string, ZdbValue>,
+): { ok: true; value: Record<string, ZdbValue> } | { ok: false; code: ErrorCode } {
+  if (subpath === "") {
+    let cur: Record<string, ZdbValue> = { ...root };
+    for (const [k, v] of Object.entries(patchFields)) {
+      if (v === undefined) continue;
+      cur = setFieldInObject(cur, k, v);
+    }
+    return { ok: true, value: cur };
+  }
+
+  const slash = subpath.indexOf("/");
+  const head = slash === -1 ? subpath : subpath.slice(0, slash);
+  const tail = slash === -1 ? "" : subpath.slice(slash + 1);
+
+  const existing = head in root ? root[head] : ABSENT;
+  if (existing === ABSENT || existing === undefined) {
+    return { ok: false, code: ErrorCode.NOT_FOUND };
+  }
+  if (!isPlainObject(existing)) {
+    return { ok: false, code: ErrorCode.TYPE_MISMATCH };
+  }
+
+  const childRes = patchSubpathValue(existing, tail, patchFields);
+  if (!childRes.ok) return childRes;
+  return { ok: true, value: setFieldInObject(root, head, childRes.value) };
+}
+
+function incrementSubpathValue(
+  root: Record<string, ZdbValue>,
+  subpath: string,
+  delta: ZdbValue,
+): { ok: true; value: Record<string, ZdbValue> } | { ok: false; code: ErrorCode } {
+  if (typeof delta !== "bigint" && typeof delta !== "number") {
+    return { ok: false, code: ErrorCode.TYPE_MISMATCH };
+  }
+  const slash = subpath.indexOf("/");
+  const head = slash === -1 ? subpath : subpath.slice(0, slash);
+  const tail = slash === -1 ? "" : subpath.slice(slash + 1);
+
+  if (tail === "") {
+    const cur = head in root ? root[head] : ABSENT;
+    let nextVal: ZdbValue;
+    if (cur === ABSENT || cur === undefined) {
+      nextVal = delta;
+    } else if (typeof cur === "bigint") {
+      if (typeof delta === "bigint") {
+        const sum = cur + delta;
+        if (sum < I64_MIN || sum > I64_MAX) {
+          return { ok: false, code: ErrorCode.NUMERIC_OVERFLOW };
+        }
+        nextVal = sum;
+      } else {
+        nextVal = Number(cur) + delta;
+      }
+    } else if (typeof cur === "number") {
+      nextVal = typeof delta === "bigint" ? cur + Number(delta) : cur + delta;
+    } else {
+      return { ok: false, code: ErrorCode.TYPE_MISMATCH };
+    }
+    return { ok: true, value: setFieldInObject(root, head, nextVal) };
+  }
+
+  const existing = head in root ? root[head] : ABSENT;
+  let childBase: Record<string, ZdbValue>;
+  if (existing === ABSENT || existing === undefined) {
+    childBase = {};
+  } else if (isPlainObject(existing)) {
+    childBase = existing;
+  } else {
+    return { ok: false, code: ErrorCode.TYPE_MISMATCH };
+  }
+  const childRes = incrementSubpathValue(childBase, tail, delta);
+  if (!childRes.ok) return childRes;
+  return { ok: true, value: setFieldInObject(root, head, childRes.value) };
+}
+
+export function applyMutationToRecordMap(
+  recMap: Map<string, RecordEnvelope>,
+  boundaries: BoundaryRegistryTs,
+  entry: Pick<
+    OutboxEntry,
+    "op" | "path" | "recordGeneration" | "payload" | "casExpectedRevision" | "casExpectedGeneration"
+  >,
+): ErrorCode {
+  if (entry.op === MutationOp.TX) return ErrorCode.INVALID_ARGUMENT;
+  const resolved = boundaries.resolve(entry.path);
+  if (!resolved) return ErrorCode.INVALID_PATH;
+
+  const existing = recMap.get(resolved.boundaryPath);
+  const isBoundary = resolved.subpath === "";
+
+  if (entry.op !== MutationOp.COMPARE_AND_SET && entry.recordGeneration !== null && entry.recordGeneration !== undefined) {
+    const expectedGen = entry.recordGeneration;
+    if (expectedGen === 0n) {
+      if (existing && !existing.deleted) return ErrorCode.GENERATION_MISMATCH;
+    } else {
+      if (!existing) return ErrorCode.GENERATION_MISMATCH;
+      if (existing.deleted) {
+        return existing.generation === expectedGen ? ErrorCode.RECORD_DELETED : ErrorCode.GENERATION_MISMATCH;
+      }
+      if (existing.generation !== expectedGen) return ErrorCode.GENERATION_MISMATCH;
+    }
+  }
+
+  const prevLive = existing !== undefined && !existing.deleted;
+  const prevPayload: Record<string, ZdbValue> =
+    prevLive && isPlainObject(existing.payload) ? existing.payload : {};
+
+  let newPayload: Record<string, ZdbValue>;
+  let newGen: bigint;
+  let newDeleted = false;
+
+  switch (entry.op) {
+    case MutationOp.SET: {
+      if (isBoundary) {
+        if (!isPlainObject(entry.payload)) return ErrorCode.TYPE_MISMATCH;
+        newPayload = cloneValue(entry.payload) as Record<string, ZdbValue>;
+      } else {
+        const res = setSubpathValue(prevPayload, resolved.subpath, entry.payload);
+        if (!res.ok) return res.code;
+        newPayload = res.value;
+      }
+      newGen = existing ? (existing.deleted ? existing.generation + 1n : existing.generation) : 1n;
+      break;
+    }
+    case MutationOp.PATCH: {
+      if (!isPlainObject(entry.payload)) return ErrorCode.TYPE_MISMATCH;
+      if (!prevLive) {
+        return existing?.deleted ? ErrorCode.RECORD_DELETED : ErrorCode.NOT_FOUND;
+      }
+      const res = patchSubpathValue(prevPayload, resolved.subpath, entry.payload);
+      if (!res.ok) return res.code;
+      newPayload = res.value;
+      newGen = existing.generation;
+      break;
+    }
+    case MutationOp.INCREMENT: {
+      if (isBoundary) return ErrorCode.TYPE_MISMATCH;
+      const res = incrementSubpathValue(prevPayload, resolved.subpath, entry.payload);
+      if (!res.ok) return res.code;
+      newPayload = res.value;
+      newGen = existing ? (existing.deleted ? existing.generation + 1n : existing.generation) : 1n;
+      break;
+    }
+    case MutationOp.COMPARE_AND_SET: {
+      const curRev = existing?.revision ?? 0n;
+      const curGen = existing?.generation ?? 0n;
+      if (
+        curRev !== (entry.casExpectedRevision ?? 0n) ||
+        curGen !== (entry.casExpectedGeneration ?? 0n) ||
+        existing?.deleted
+      ) {
+        return ErrorCode.CAS_CONFLICT;
+      }
+      if (isBoundary) {
+        if (!isPlainObject(entry.payload)) return ErrorCode.TYPE_MISMATCH;
+        newPayload = cloneValue(entry.payload) as Record<string, ZdbValue>;
+      } else {
+        const res = setSubpathValue(prevPayload, resolved.subpath, entry.payload);
+        if (!res.ok) return res.code;
+        newPayload = res.value;
+      }
+      newGen = existing ? existing.generation : 1n;
+      break;
+    }
+    case MutationOp.DELETE: {
+      if (isBoundary) {
+        newPayload = {};
+        newDeleted = true;
+        newGen = existing ? existing.generation : 0n;
+      } else {
+        if (!prevLive) {
+          return existing?.deleted ? ErrorCode.RECORD_DELETED : ErrorCode.NOT_FOUND;
+        }
+        const res = setSubpathValue(prevPayload, resolved.subpath, ABSENT);
+        if (!res.ok) return res.code;
+        newPayload = res.value;
+        newGen = existing.generation;
+      }
+      break;
+    }
+    default:
+      return ErrorCode.INVALID_ARGUMENT;
+  }
+
+  recMap.set(resolved.boundaryPath, {
+    partitionId: resolved.partitionId,
+    path: resolved.boundaryPath,
+    revision: existing ? existing.revision + 1n : 1n,
+    generation: newGen,
+    deleted: newDeleted,
+    payload: newPayload,
+  });
+  return ErrorCode.OK;
+}
+
+export class ReactiveMirror {
+  private readonly cache: NormalizedRecordCache;
+  private readonly boundaries: BoundaryRegistryTs;
+  private readonly overlayMap = new Map<string, RecordEnvelope>();
+  private readonly dirtyPaths = new Set<string>();
+  private readonly watchers = new Map<number, LocalWatchSubscription>();
+  private nextWatcherId = 1;
+
+  constructor(cache: NormalizedRecordCache, boundaries = BoundaryRegistryTs.createDefault()) {
+    this.cache = cache;
+    this.boundaries = boundaries;
+  }
+
+  /**
+   * Rebuilds the in-RAM reactive mirror from confirmed cache + pending outbox
+   * entries in deterministic FIFO order. Zero FFI/WASM calls on read paths.
+   */
+  reconcile(pendingOutbox: readonly OutboxEntry[]): OverlayApplyResult {
+    this.overlayMap.clear();
+    this.dirtyPaths.clear();
+
+    for (const rec of this.cache.getAllRecords()) {
+      this.overlayMap.set(rec.path, rec);
+    }
+
+    const statuses: ErrorCode[] = [];
+    for (const entry of pendingOutbox) {
+      const code = applyMutationToRecordMap(this.overlayMap, this.boundaries, entry);
+      statuses.push(code);
+      if (code === ErrorCode.OK) {
+        const resolved = this.boundaries.resolve(entry.path);
+        if (resolved) {
+          this.dirtyPaths.add(resolved.boundaryPath);
+        }
+      }
+    }
+
+    return {
+      statuses,
+      dirtyPaths: new Set(this.dirtyPaths),
+    };
+  }
+
+  applyReconciledState(
+    reconciledRecords: readonly RecordEnvelope[],
+    pendingOutbox: readonly OutboxEntry[],
+    opStatuses: readonly ErrorCode[],
+  ): OverlayApplyResult {
+    this.overlayMap.clear();
+    this.dirtyPaths.clear();
+
+    for (const rec of reconciledRecords) {
+      this.overlayMap.set(rec.path, cloneRecordEnvelope(rec));
+    }
+
+    for (let i = 0; i < pendingOutbox.length; i++) {
+      if (opStatuses[i] === ErrorCode.OK) {
+        const resolved = this.boundaries.resolve(pendingOutbox[i].path);
+        if (resolved) {
+          this.dirtyPaths.add(resolved.boundaryPath);
+        }
+      }
+    }
+
+    return {
+      statuses: [...opStatuses],
+      dirtyPaths: new Set(this.dirtyPaths),
+    };
+  }
+
+  hasPendingWriteAt(rawPath: string, exactGet = false): boolean {
+    if (exactGet) {
+      const resolved = this.boundaries.resolve(rawPath);
+      if (resolved) {
+        return this.dirtyPaths.has(resolved.boundaryPath);
+      }
+      return this.dirtyPaths.has(rawPath);
+    }
+    for (const dirty of this.dirtyPaths) {
+      if (pathHasPrefix(dirty, rawPath)) return true;
+    }
+    return false;
+  }
+
+  hasAnyPendingWrites(): boolean {
+    return this.dirtyPaths.size > 0;
+  }
+
+  getRecordSync(boundaryPath: string): RecordEnvelope | undefined {
+    const rec = this.overlayMap.get(boundaryPath);
+    return rec ? cloneRecordEnvelope(rec) : undefined;
+  }
+
+  /**
+   * 0ms synchronous RAM read for exact path or subpath projection.
+   */
+  getSync(req: QueryRequest): ResultEnvelope<ZdbValue> {
+    const resolved = this.boundaries.resolve(req.path);
+    const cov = this.cache.checkQueryCoverage({ ...req, exactGet: true });
+    const epoch = this.cache.getDatabaseEpoch();
+
+    if (!resolved) {
+      return {
+        data: ABSENT,
+        source: "cache",
+        complete: false,
+        pendingWrites: false,
+        revision: 0n,
+        databaseEpoch: epoch,
+        includedRefs: [],
+      };
+    }
+
+    const rec = this.overlayMap.get(resolved.boundaryPath);
+    const pending = this.dirtyPaths.has(resolved.boundaryPath);
+    const rev = this.cache.getPartitionRevision(resolved.partitionId);
+
+    if (!rec || rec.deleted) {
+      return {
+        data: ABSENT,
+        source: "cache",
+        complete: cov.covered && cov.complete,
+        pendingWrites: pending,
+        revision: rec?.revision ?? rev,
+        databaseEpoch: epoch,
+        includedRefs: [],
+      };
+    }
+
+    const val = resolved.subpath === "" ? rec.payload : getFieldByPath(rec.payload, resolved.subpath);
+    const includedRefs =
+      req.includeRefs && req.includeRefs.length > 0
+        ? this.resolveRefsSync([rec], req.includeRefs)
+        : [];
+
+    return {
+      data: cloneValue(val),
+      source: "cache",
+      complete: cov.covered && cov.complete,
+      pendingWrites: pending,
+      revision: rec.revision > rev ? rec.revision : rev,
+      databaseEpoch: epoch,
+      includedRefs,
+    };
+  }
+
+  /**
+   * 0ms synchronous RAM query evaluation over the reactive overlay.
+   */
+  listSync(req: QueryRequest): ResultEnvelope<RecordEnvelope[]> {
+    const cov = this.cache.checkQueryCoverage({ ...req, exactGet: false });
+    const { items } = evalQueryRecords(this.overlayMap.values(), req);
+    const clonedItems = items.map(cloneRecordEnvelope);
+    const pending = this.hasPendingWriteAt(req.path);
+    const includedRefs =
+      req.includeRefs && req.includeRefs.length > 0
+        ? this.resolveRefsSync(clonedItems, req.includeRefs)
+        : [];
+
+    return {
+      data: clonedItems,
+      source: "cache",
+      complete: cov.covered && cov.complete,
+      pendingWrites: pending,
+      revision: cov.revision,
+      databaseEpoch: this.cache.getDatabaseEpoch(),
+      includedRefs,
+    };
+  }
+
+  countSync(req: QueryRequest): ResultEnvelope<bigint> {
+    const cov = this.cache.checkQueryCoverage({ ...req, exactGet: false });
+    const { count } = evalQueryRecords(this.overlayMap.values(), { ...req, countOnly: true });
+    return {
+      data: BigInt(count),
+      source: "cache",
+      complete: cov.covered && cov.complete,
+      pendingWrites: this.hasPendingWriteAt(req.path),
+      revision: cov.revision,
+      databaseEpoch: this.cache.getDatabaseEpoch(),
+    };
+  }
+
+  resolveRefsSync(records: readonly RecordEnvelope[], includeRefs: readonly string[]): RefResult[] {
+    if (includeRefs.length === 0 || records.length === 0) return [];
+    const seen = new Set<string>();
+    const results: RefResult[] = [];
+
+    for (const rec of records) {
+      if (rec.deleted) continue;
+      for (const field of includeRefs) {
+        const val = getFieldByPath(rec.payload, field);
+        if (!isZdbRef(val)) continue;
+        if (seen.has(val.path)) continue;
+        seen.add(val.path);
+
+        const target = this.overlayMap.get(val.path);
+        if (!target || target.deleted) {
+          results.push({
+            path: val.path,
+            status: RefStatus.NOT_FOUND,
+            record: null,
+          });
+        } else {
+          results.push({
+            path: val.path,
+            status: RefStatus.OK,
+            record: cloneRecordEnvelope(target),
+          });
+        }
+      }
+    }
+
+    results.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    return results;
+  }
+
+  evaluateSubscription(
+    request: QueryRequest,
+    exactGet: boolean,
+    sourceOverride?: "cache" | "server",
+    serverRevision?: bigint,
+  ): ResultEnvelope<ZdbValue | RecordEnvelope[]> {
+    const env = exactGet ? this.getSync(request) : this.listSync(request);
+    if (sourceOverride === "server" && !env.pendingWrites) {
+      return {
+        ...env,
+        source: "server",
+        complete: true,
+        revision: serverRevision ?? env.revision,
+      };
+    }
+    return env;
+  }
+
+  subscribe(
+    request: QueryRequest,
+    exactGet: boolean,
+    callback: (env: ResultEnvelope<ZdbValue | RecordEnvelope[]>) => void,
+    emitInitial = true,
+  ): () => void {
+    const id = this.nextWatcherId++;
+    const sub: LocalWatchSubscription = {
+      id,
+      request,
+      exactGet,
+      callback,
+    };
+    this.watchers.set(id, sub);
+    if (emitInitial) {
+      callback(this.evaluateSubscription(request, exactGet));
+    }
+    return () => {
+      this.watchers.delete(id);
+    };
+  }
+
+  notifyAll(opts: { source?: "cache" | "server"; revision?: bigint; paths?: Iterable<string> } = {}): void {
+    const changed = opts.paths ? Array.from(opts.paths) : null;
+    for (const sub of this.watchers.values()) {
+      if (changed && changed.length > 0) {
+        const relevant = changed.some(
+          (p) => pathHasPrefix(p, sub.request.path) || pathHasPrefix(sub.request.path, p),
+        );
+        if (!relevant) continue;
+      }
+      sub.callback(this.evaluateSubscription(sub.request, sub.exactGet, opts.source, opts.revision));
+    }
+  }
+
+  watcherCount(): number {
+    return this.watchers.size;
+  }
+}

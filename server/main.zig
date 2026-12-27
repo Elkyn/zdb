@@ -1,0 +1,1230 @@
+const std = @import("std");
+const zdb_core = @import("core");
+pub const config = @import("config.zig");
+pub const metrics = @import("metrics.zig");
+pub const http_ws = @import("http_ws.zig");
+pub const archive = @import("archive/mod.zig");
+pub const core_rpc = @import("core_rpc.zig");
+pub const gateway_main = @import("gateway_main.zig");
+
+const ServerConfig = config.ServerConfig;
+const ServerMode = config.ServerMode;
+const ServerRuntime = http_ws.ServerRuntime;
+const HttpWsServer = http_ws.HttpWsServer;
+const CoreNode = core_rpc.CoreNode;
+const GatewayServer = gateway_main.GatewayServer;
+
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
+
+    var cfg = ServerConfig.parseFromProcess(allocator, init.minimal.args, init.environ_map) catch |err| {
+        std.debug.print("zdb-server argument/env error: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    defer cfg.deinit();
+
+    switch (cfg.mode) {
+        .single_node => {
+            const runtime = try ServerRuntime.create(allocator, io, cfg);
+            defer runtime.destroy();
+
+            var srv = try HttpWsServer.bind(runtime);
+            defer srv.deinit();
+
+            std.debug.print(
+                "zdb-server listening on {s} (bound port {d}, mode={s}, data_dir={s})\n",
+                .{ cfg.listen, srv.bound_port, cfg.mode.toString(), cfg.data_dir },
+            );
+            srv.serve();
+        },
+        .core => {
+            if (cfg.raft_listen.len > 0) {
+                const raft_addr = try archive.local_object_store.parseListenAddress(cfg.raft_listen);
+                std.debug.print(
+                    "ZDB Core mode banner: node_id={s} listen={s} core_rpc_listen={s} raft_listen={s} (port {d}) peers={d} data_dir={s}\n",
+                    .{ cfg.node_id, cfg.listen, cfg.core_rpc_listen, cfg.raft_listen, raft_addr.getPort(), cfg.peers.len, cfg.data_dir },
+                );
+            } else {
+                std.debug.print(
+                    "ZDB Core mode banner: node_id={s} listen={s} core_rpc_listen={s} raft_listen={s} peers={d} data_dir={s}\n",
+                    .{ cfg.node_id, cfg.listen, cfg.core_rpc_listen, cfg.raft_listen, cfg.peers.len, cfg.data_dir },
+                );
+            }
+            const runtime = try ServerRuntime.create(allocator, io, cfg);
+            defer runtime.destroy();
+
+            const core_node = try CoreNode.start(runtime);
+            defer core_node.deinit();
+
+            std.debug.print(
+                "zdb-core listening http={s} (port {d}) rpc={s} (port {d}) raft={s} peers={d} data_dir={s}\n",
+                .{ cfg.listen, core_node.bound_http_port, cfg.core_rpc_listen, core_node.bound_rpc_port, cfg.raft_listen, cfg.peers.len, cfg.data_dir },
+            );
+            core_node.serve();
+        },
+        .gateway => {
+            std.debug.print(
+                "ZDB Gateway mode banner: node_id={s} listen={s} core_endpoints={d} jwks_url={s}\n",
+                .{ cfg.node_id, cfg.listen, cfg.core_endpoints.len, cfg.jwks_url },
+            );
+            const gw = try GatewayServer.create(allocator, io, cfg, .{
+                .max_subs_per_conn = cfg.ws_max_subs_per_conn,
+                .max_pending_bytes_per_conn = cfg.ws_max_pending_bytes,
+            });
+            defer gw.destroy();
+
+            std.debug.print(
+                "zdb-gateway listening on {s} (port {d}, core_endpoints={d})\n",
+                .{ cfg.listen, gw.bound_port, gw.core_clients.items.len },
+            );
+            gw.serve();
+        },
+    }
+}
+
+// --- Unit & Localhost Loopback Integration Tests (`zig build test-jalon1`, `zig build test-jalon3`) ---
+
+test {
+    _ = config;
+    _ = metrics;
+    _ = http_ws;
+    _ = archive;
+    _ = core_rpc;
+    _ = gateway_main;
+}
+
+test "ServerConfig parses CLI flags and environment variables" {
+    const testing = std.testing;
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+
+    try env.put("PORT", "9090");
+    try env.put("ZDB_CORE_ENDPOINTS", "127.0.0.1:7655, 127.0.0.1:7665");
+    try env.put("ZDB_ARCHIVE_ENDPOINT", "http://127.0.0.1:9000");
+    try env.put("ZDB_ARCHIVE_BUCKET", "zdb-backups");
+    try env.put("ZDB_JWKS_URL", "http://127.0.0.1:8080/.well-known/jwks.json");
+    try env.put("ZDB_JWT_ISSUER", "https://issuer.local");
+    try env.put("ZDB_JWT_AUDIENCE", "zdb-api");
+
+    const argv = [_][]const u8{
+        "--mode=gateway",
+        "--data-dir",
+        "/tmp/zdb_cfg_test",
+        "--core-rpc-listen=127.0.0.1:7755",
+        "--raft-listen=127.0.0.1:7756",
+        "--node-id=gw-1",
+        "--peers=n1:7756,n2:7757",
+    };
+
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &argv, &env);
+    defer cfg.deinit();
+
+    try testing.expectEqual(ServerMode.gateway, cfg.mode);
+    try testing.expectEqualStrings("0.0.0.0:9090", cfg.listen);
+    try testing.expectEqualStrings("/tmp/zdb_cfg_test", cfg.data_dir);
+    try testing.expectEqualStrings("127.0.0.1:7755", cfg.core_rpc_listen);
+    try testing.expectEqualStrings("127.0.0.1:7756", cfg.raft_listen);
+    try testing.expectEqualStrings("http://127.0.0.1:9000", cfg.archive_endpoint);
+    try testing.expectEqualStrings("zdb-backups", cfg.archive_bucket);
+    try testing.expectEqualStrings("http://127.0.0.1:8080/.well-known/jwks.json", cfg.jwks_url);
+    try testing.expectEqualStrings("https://issuer.local", cfg.jwt_issuer);
+    try testing.expectEqualStrings("zdb-api", cfg.jwt_audience);
+    try testing.expectEqualStrings("gw-1", cfg.node_id);
+    try testing.expectEqual(@as(usize, 2), cfg.peers.len);
+    try testing.expectEqual(@as(usize, 2), cfg.core_endpoints.len);
+}
+
+test "MetricsRegistry HDR histogram percentiles and Prometheus/JSON rendering" {
+    const testing = std.testing;
+    var reg: metrics.MetricsRegistry = .{};
+
+    for (1..1001) |i| {
+        reg.recordCommit(testing.io, @intCast(i));
+    }
+    reg.recordQuery(testing.io, 10, 5);
+    reg.recordSubscriptionDispatch(testing.io, 4, 2);
+    reg.recordOfflineReplay(testing.io, 250);
+    reg.recordCacheLookup(testing.io, true);
+    reg.recordCacheLookup(testing.io, false);
+    reg.updateEngineGauges(testing.io, 1.25, 2.5, 0.01, 4096, 100, 3);
+
+    const snap = reg.snapshot(testing.io);
+    try testing.expect(snap.commit_latency_p50 >= 490 and snap.commit_latency_p50 <= 520);
+    try testing.expect(snap.commit_latency_p95 >= 940 and snap.commit_latency_p95 <= 1000);
+    try testing.expect(snap.commit_latency_p99 >= 980 and snap.commit_latency_p99 <= 1000);
+    try testing.expect(snap.commit_latency_p999 >= 990 and snap.commit_latency_p999 <= 1000);
+
+    const prom = try reg.renderPrometheusAlloc(testing.io, testing.allocator);
+    defer testing.allocator.free(prom);
+    const required_names = [_][]const u8{
+        "commit_latency_p50",
+        "commit_latency_p95",
+        "commit_latency_p99",
+        "commit_latency_p999",
+        "write_amplification",
+        "index_entries_per_write",
+        "records_scanned_per_result",
+        "subscription_candidates_per_write",
+        "subscription_fanout",
+        "changefeed_lag",
+        "pending_socket_bytes",
+        "offline_replay_latency",
+        "transaction_conflict_rate",
+        "cache_hit_ratio",
+        "storage_bytes_per_record",
+    };
+    for (required_names) |mname| {
+        try testing.expect(std.mem.find(u8, prom, mname) != null);
+    }
+
+    const json = try reg.renderJsonAlloc(testing.io, testing.allocator);
+    defer testing.allocator.free(json);
+    for (required_names) |mname| {
+        try testing.expect(std.mem.find(u8, json, mname) != null);
+    }
+}
+
+test "Localhost HTTP + RFC 6455 Binary WebSocket server end-to-end" {
+    const testing = std.testing;
+    const wire = zdb_core.codec.wire_codec;
+    const model = zdb_core.model;
+    const security = zdb_core.security;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/srv_data", .{&tmp.sub_path});
+    defer testing.allocator.free(data_path);
+
+    const hmac_secret = "test-zdb-server-hs256-secret-key";
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=single-node",
+        "--listen=127.0.0.1:0",
+        "--data-dir",
+        data_path,
+        "--jwt-hs256-secret",
+        hmac_secret,
+        "--jwt-issuer",
+        "https://auth.zdb.local",
+        "--jwt-audience",
+        "zdb-api",
+    }, null);
+    defer cfg.deinit();
+
+    const runtime = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+    defer runtime.destroy();
+
+    // Register RLS policy, membership, and ready index
+    _ = try runtime.membership_store.grantMembership("acme", "alice", "editor");
+    try runtime.rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "isMember($orgId)",
+        .can_list = "isMember($orgId)",
+        .can_create = "isMember($orgId)",
+        .can_update = "isMember($orgId)",
+        .can_delete = "isMember($orgId)",
+    });
+    try runtime.partition_engine.index_mgr.addIndex(.{
+        .id = 1,
+        .name = "posts_status_score",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .composite,
+        .fields = &.{
+            .{ .name = "status", .direction = .asc },
+            .{ .name = "score", .direction = .desc },
+        },
+        .state = .ready,
+    });
+
+    var srv = try HttpWsServer.bind(runtime);
+    const port = srv.bound_port;
+    const srv_thread = try std.Thread.spawn(.{}, HttpWsServer.serve, .{&srv});
+    defer {
+        srv.deinit();
+        srv_thread.join();
+    }
+
+    const loopback_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
+
+    // 1. GET /healthz
+    {
+        const s = try loopback_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+        defer s.close(testing.io);
+        try sendAll(s, testing.io, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        const resp = try readAllHttp(testing.allocator, s, testing.io);
+        defer testing.allocator.free(resp);
+        try testing.expect(std.mem.find(u8, resp, "200 OK") != null);
+        try testing.expect(std.mem.find(u8, resp, "\"status\":\"ok\"") != null);
+    }
+
+    // 2. GET /readyz and GET /metrics?format=json
+    {
+        const s = try loopback_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+        defer s.close(testing.io);
+        try sendAll(s, testing.io, "GET /metrics?format=json HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        const resp = try readAllHttp(testing.allocator, s, testing.io);
+        defer testing.allocator.free(resp);
+        try testing.expect(std.mem.find(u8, resp, "commit_latency_p999") != null);
+    }
+
+    // 3. POST /v1/rpc Ping -> Pong
+    {
+        const ping_frame = try wire.encodeFrame(testing.allocator, .ping, 0, 77, "zdb-ping");
+        defer testing.allocator.free(ping_frame);
+        const http_req = try std.fmt.allocPrint(
+            testing.allocator,
+            "POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ ping_frame.len, ping_frame },
+        );
+        defer testing.allocator.free(http_req);
+
+        const s = try loopback_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+        defer s.close(testing.io);
+        try sendAll(s, testing.io, http_req);
+        const resp = try readAllHttp(testing.allocator, s, testing.io);
+        defer testing.allocator.free(resp);
+        const body_start = std.mem.find(u8, resp, "\r\n\r\n").? + 4;
+        const body = resp[body_start..];
+        const hdr = try wire.FrameHeader.decode(body);
+        try testing.expectEqual(wire.MsgType.pong, hdr.msg_type);
+        try testing.expectEqual(@as(u32, 77), hdr.request_id);
+        try testing.expectEqualStrings("zdb-ping", body[wire.header_size..]);
+    }
+
+    // 4. WebSocket Upgrade on /ws + AuthReq + SubscribeReq + MutateReq (live SubscribeDelta!) + QueryReq
+    {
+        const ws = try loopback_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+        defer ws.close(testing.io);
+
+        const ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+        var expected_accept: [28]u8 = undefined;
+        http_ws.computeWsAccept(ws_key, &expected_accept);
+
+        const upgrade_req =
+            "GET /ws HTTP/1.1\r\n" ++
+            "Host: localhost\r\n" ++
+            "Upgrade: websocket\r\n" ++
+            "Connection: Upgrade\r\n" ++
+            "Sec-WebSocket-Key: " ++ ws_key ++ "\r\n" ++
+            "Sec-WebSocket-Version: 13\r\n\r\n";
+        try sendAll(ws, testing.io, upgrade_req);
+
+        var rx_buf: std.ArrayList(u8) = .empty;
+        defer rx_buf.deinit(testing.allocator);
+        const hdr_end = try readUntilHttpEnd(&rx_buf, testing.allocator, ws, testing.io);
+        const hs_resp = rx_buf.items[0..hdr_end];
+        try testing.expect(std.mem.find(u8, hs_resp, "101 Switching Protocols") != null);
+        try testing.expect(std.mem.find(u8, hs_resp, &expected_accept) != null);
+        consumeHead(&rx_buf, hdr_end);
+
+        // AuthReq with valid HS256 JWT (exp far in future)
+        const now_sec: i64 = @divFloor(runtime.clock.clock().nowNs(), std.time.ns_per_s);
+        const claims_json = try std.fmt.allocPrint(
+            testing.allocator,
+            "{{\"sub\":\"alice\",\"iss\":\"https://auth.zdb.local\",\"aud\":\"zdb-api\",\"exp\":{d}}}",
+            .{now_sec + 3600},
+        );
+        defer testing.allocator.free(claims_json);
+
+        const jwt = try security.signCompactJwt(
+            testing.allocator,
+            \\{"alg":"HS256","typ":"JWT","kid":"default"}
+            ,
+            claims_json,
+            .{ .HS256 = hmac_secret },
+        );
+        defer testing.allocator.free(jwt);
+
+        {
+            var p: std.ArrayList(u8) = .empty;
+            defer p.deinit(testing.allocator);
+            try wire.writeBytes(&p, testing.allocator, jwt);
+            const f = try wire.encodeFrame(testing.allocator, .auth_req, 0, 1, p.items);
+            defer testing.allocator.free(f);
+            try sendMaskedWsBinary(ws, testing.io, f);
+        }
+        {
+            const resp = try readNextWsPayload(&rx_buf, testing.allocator, ws, testing.io);
+            defer testing.allocator.free(resp);
+            const hdr = try wire.FrameHeader.decode(resp);
+            try testing.expectEqual(wire.MsgType.auth_resp, hdr.msg_type);
+            try testing.expectEqual(@as(u8, 1), resp[wire.header_size]);
+        }
+
+        // SubscribeReq on /orgs/acme/posts (direct_collection = 1)
+        {
+            var p: std.ArrayList(u8) = .empty;
+            defer p.deinit(testing.allocator);
+            try wire.writeBytes(&p, testing.allocator, "/orgs/acme/posts");
+            try p.append(testing.allocator, 1); // direct_collection
+            try p.append(testing.allocator, 0); // has_cursor = false
+            const f = try wire.encodeFrame(testing.allocator, .subscribe_req, 0, 2, p.items);
+            defer testing.allocator.free(f);
+            try sendMaskedWsBinary(ws, testing.io, f);
+        }
+        var sub_id: u64 = 0;
+        {
+            const resp = try readNextWsPayload(&rx_buf, testing.allocator, ws, testing.io);
+            defer testing.allocator.free(resp);
+            const hdr = try wire.FrameHeader.decode(resp);
+            try testing.expectEqual(wire.MsgType.subscribe_ack, hdr.msg_type);
+            var pos: usize = wire.header_size;
+            sub_id = try wire.readU64Le(resp, &pos);
+            try testing.expect(sub_id > 0);
+        }
+
+        // MutateReq: set /orgs/acme/posts/p1
+        {
+            const doc = try model.buildCanonicalObject(testing.allocator, &.{
+                .{ .key = "score", .value = .{ .int64 = 42 } },
+                .{ .key = "status", .value = .{ .string = "open" } },
+            });
+            defer doc.deinit(testing.allocator);
+
+            var p: std.ArrayList(u8) = .empty;
+            defer p.deinit(testing.allocator);
+            try wire.encodeMutationEnvelope(&p, testing.allocator, .{
+                .client_id = "ws-client-1",
+                .mutation_id = "mut-1",
+                .op = .set,
+                .path = try model.Path.parse("/orgs/acme/posts/p1"),
+                .payload = doc,
+            });
+            const f = try wire.encodeFrame(testing.allocator, .mutate_req, 0, 3, p.items);
+            defer testing.allocator.free(f);
+            try sendMaskedWsBinary(ws, testing.io, f);
+        }
+
+        // Expect both MutateResp AND pushed SubscribeDelta (in either order)
+        var got_mutate_resp = false;
+        var got_delta = false;
+        while (!got_mutate_resp or !got_delta) {
+            const msg = try readNextWsPayload(&rx_buf, testing.allocator, ws, testing.io);
+            defer testing.allocator.free(msg);
+            const hdr = try wire.FrameHeader.decode(msg);
+            if (hdr.msg_type == .mutate_resp) {
+                var pos: usize = wire.header_size;
+                const rcpt = try wire.decodeMutationReceipt(msg, &pos, testing.allocator);
+                defer rcpt.deinit(testing.allocator);
+                try testing.expectEqual(@as(u64, 1), rcpt.revision);
+                got_mutate_resp = true;
+            } else if (hdr.msg_type == .subscribe_delta) {
+                var pos: usize = wire.header_size;
+                const d_sub_id = try wire.readU64Le(msg, &pos);
+                try testing.expectEqual(sub_id, d_sub_id);
+                got_delta = true;
+            } else {
+                return error.UnexpectedMessageType;
+            }
+        }
+
+        // QueryReq on /orgs/acme/posts where status == "open" orderBy score DESC
+        {
+            var p: std.ArrayList(u8) = .empty;
+            defer p.deinit(testing.allocator);
+            try wire.writeBytes(&p, testing.allocator, "/orgs/acme/posts");
+            try p.append(testing.allocator, 0x08); // has_limit
+            try wire.writeU32Le(&p, testing.allocator, 1); // 1 filter
+            try wire.writeBytes(&p, testing.allocator, "status");
+            try p.append(testing.allocator, @intFromEnum(wire.FilterOp.eq));
+            try wire.encodeValue(&p, testing.allocator, .{ .string = "open" });
+            try wire.writeU32Le(&p, testing.allocator, 1); // 1 order_by
+            try wire.writeBytes(&p, testing.allocator, "score");
+            try p.append(testing.allocator, @intFromEnum(model.SortDirection.desc));
+            try wire.writeU32Le(&p, testing.allocator, 10); // limit
+            try wire.writeU32Le(&p, testing.allocator, 0); // projection
+            try wire.writeU32Le(&p, testing.allocator, 0); // include_refs
+
+            const f = try wire.encodeFrame(testing.allocator, .query_req, 0, 4, p.items);
+            defer testing.allocator.free(f);
+            try sendMaskedWsBinary(ws, testing.io, f);
+        }
+        {
+            const resp = try readNextWsPayload(&rx_buf, testing.allocator, ws, testing.io);
+            defer testing.allocator.free(resp);
+            const hdr = try wire.FrameHeader.decode(resp);
+            try testing.expectEqual(wire.MsgType.query_resp, hdr.msg_type);
+            var pos: usize = wire.header_size;
+            _ = try wire.readU64Le(resp, &pos); // snapshot_rev
+            _ = try wire.readU64Le(resp, &pos); // epoch
+            const cnt = try wire.readU64Le(resp, &pos);
+            try testing.expectEqual(@as(u64, 1), cnt);
+        }
+    }
+}
+
+fn sendAll(stream: std.Io.net.Stream, io: std.Io, data: []const u8) !void {
+    var wbuf: [4096]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    try w.interface.writeAll(data);
+    try w.interface.flush();
+}
+
+fn readAllHttp(allocator: std.mem.Allocator, stream: std.Io.net.Stream, io: std.Io) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var tmp: [2048]u8 = undefined;
+    while (true) {
+        var iov = [_][]u8{&tmp};
+        const n = try stream.read(io, &iov);
+        if (n == 0) break;
+        try out.appendSlice(allocator, tmp[0..n]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn readUntilHttpEnd(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, stream: std.Io.net.Stream, io: std.Io) !usize {
+    var tmp: [1024]u8 = undefined;
+    while (true) {
+        if (std.mem.find(u8, buf.items, "\r\n\r\n")) |idx| return idx + 4;
+        var iov = [_][]u8{&tmp};
+        const n = try stream.read(io, &iov);
+        if (n == 0) return error.UnexpectedEof;
+        try buf.appendSlice(allocator, tmp[0..n]);
+    }
+}
+
+fn consumeHead(buf: *std.ArrayList(u8), n: usize) void {
+    if (n >= buf.items.len) {
+        buf.clearRetainingCapacity();
+        return;
+    }
+    const rem = buf.items.len - n;
+    std.mem.copyForwards(u8, buf.items[0..rem], buf.items[n..]);
+    buf.items.len = rem;
+}
+
+fn sendMaskedWsBinary(stream: std.Io.net.Stream, io: std.Io, payload: []const u8) !void {
+    var hdr: [14]u8 = undefined;
+    var hlen: usize = 2;
+    hdr[0] = 0x82; // FIN + binary
+    if (payload.len < 126) {
+        hdr[1] = 0x80 | @as(u8, @intCast(payload.len));
+    } else if (payload.len <= std.math.maxInt(u16)) {
+        hdr[1] = 0x80 | 126;
+        std.mem.writeInt(u16, hdr[2..4], @intCast(payload.len), .big);
+        hlen = 4;
+    } else {
+        hdr[1] = 0x80 | 127;
+        std.mem.writeInt(u64, hdr[2..10], payload.len, .big);
+        hlen = 10;
+    }
+    const mask = [4]u8{ 0x12, 0x34, 0x56, 0x78 };
+    @memcpy(hdr[hlen .. hlen + 4], &mask);
+    hlen += 4;
+
+    var wbuf: [4096]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    try w.interface.writeAll(hdr[0..hlen]);
+    for (payload, 0..) |b, i| {
+        try w.interface.writeByte(b ^ mask[i & 3]);
+    }
+    try w.interface.flush();
+}
+
+fn readNextWsPayload(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, stream: std.Io.net.Stream, io: std.Io) ![]u8 {
+    var tmp: [2048]u8 = undefined;
+    while (true) {
+        const parsed = http_ws.parseWsFrame(buf.items) catch |err| switch (err) {
+            error.NeedMoreData => {
+                var iov = [_][]u8{&tmp};
+                const n = try stream.read(io, &iov);
+                if (n == 0) return error.UnexpectedEof;
+                try buf.appendSlice(allocator, tmp[0..n]);
+                continue;
+            },
+            else => return err,
+        };
+        const out = try allocator.dupe(u8, parsed.payload);
+        consumeHead(buf, parsed.total_len);
+        return out;
+    }
+}
+
+test "Jalon 3 end-to-end localhost Core <-> Gateway split + LocalObjectStore HTTP backup/restore database_epoch bump" {
+    const testing = std.testing;
+    const wire = zdb_core.codec.wire_codec;
+    const model = zdb_core.model;
+    const security = zdb_core.security;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const store_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/objstore", .{&tmp.sub_path});
+    defer testing.allocator.free(store_dir);
+    const core_data_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/core_data", .{&tmp.sub_path});
+    defer testing.allocator.free(core_data_dir);
+    const restored_data_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/restored_data", .{&tmp.sub_path});
+    defer testing.allocator.free(restored_data_dir);
+
+    // 1. Start local HTTP S3/GCS emulator
+    const obj_srv = try archive.LocalObjectStoreServer.start(testing.allocator, testing.io, store_dir, "127.0.0.1:0");
+    const obj_thread = try std.Thread.spawn(.{}, archive.LocalObjectStoreServer.serve, .{obj_srv});
+    defer {
+        obj_srv.requestStop();
+        obj_thread.join();
+        obj_srv.destroy();
+    }
+    const archive_ep = try obj_srv.endpointAlloc(testing.allocator);
+    defer testing.allocator.free(archive_ep);
+
+    // 2. Start Stateful Core node (`--mode=core`)
+    var core_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=core",
+        "--listen=127.0.0.1:0",
+        "--core-rpc-listen=127.0.0.1:0",
+        "--data-dir",
+        core_data_dir,
+        "--archive-endpoint",
+        archive_ep,
+        "--archive-bucket=zdb-backups",
+        "--node-id=core-1",
+    }, null);
+    defer core_cfg.deinit();
+
+    const core_rt = try ServerRuntime.create(testing.allocator, testing.io, core_cfg);
+    defer core_rt.destroy();
+
+    _ = try core_rt.membership_store.grantMembership("acme", "alice", "editor");
+    try core_rt.rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "isMember($orgId)",
+        .can_list = "isMember($orgId)",
+        .can_create = "isMember($orgId)",
+        .can_update = "isMember($orgId)",
+        .can_delete = "isMember($orgId)",
+    });
+    try core_rt.partition_engine.index_mgr.addIndex(.{
+        .id = 1,
+        .name = "posts_status_score",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .composite,
+        .fields = &.{
+            .{ .name = "status", .direction = .asc },
+            .{ .name = "score", .direction = .desc },
+        },
+        .state = .ready,
+    });
+
+    const core_node = try CoreNode.start(core_rt);
+    const core_thread = try std.Thread.spawn(.{}, CoreNode.serve, .{core_node});
+    defer {
+        core_node.requestStop();
+        core_thread.join();
+        core_node.deinit();
+    }
+
+    const core_rpc_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{core_node.bound_rpc_port});
+    defer testing.allocator.free(core_rpc_ep);
+
+    // Verify Core /healthz and /readyz directly
+    {
+        const core_http_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(core_node.bound_http_port) };
+        const s = try core_http_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+        defer s.close(testing.io);
+        try sendAll(s, testing.io, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        const resp = try readAllHttp(testing.allocator, s, testing.io);
+        defer testing.allocator.free(resp);
+        try testing.expect(std.mem.find(u8, resp, "200 OK") != null);
+        try testing.expect(std.mem.find(u8, resp, "\"ready\":true") != null);
+    }
+
+    // 3. Start Stateless Gateway (`--mode=gateway`) pointing to Core's RPC endpoint
+    const hmac_secret = "gw-core-hs256-secret-key-256bits";
+    var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=gateway",
+        "--listen=127.0.0.1:0",
+        "--core-endpoints",
+        core_rpc_ep,
+        "--jwt-hs256-secret",
+        hmac_secret,
+        "--jwt-issuer",
+        "https://auth.zdb.local",
+        "--jwt-audience",
+        "zdb-api",
+        "--node-id=gw-1",
+    }, null);
+    defer gw_cfg.deinit();
+
+    const gw = try GatewayServer.create(testing.allocator, testing.io, gw_cfg, .{
+        .max_ws_connections = 64,
+        .max_subs_per_conn = 2,
+        .max_pending_bytes_per_conn = 1024 * 1024,
+    });
+    const gw_thread = try std.Thread.spawn(.{}, GatewayServer.serve, .{gw});
+    defer {
+        gw.requestStop();
+        gw_thread.join();
+        gw.destroy();
+    }
+
+    const gw_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(gw.bound_port) };
+
+    // Verify Gateway /healthz, /readyz, /metrics
+    {
+        const s = try gw_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+        defer s.close(testing.io);
+        try sendAll(s, testing.io, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        const resp = try readAllHttp(testing.allocator, s, testing.io);
+        defer testing.allocator.free(resp);
+        try testing.expect(std.mem.find(u8, resp, "200 OK") != null);
+        try testing.expect(std.mem.find(u8, resp, "\"mode\":\"gateway\"") != null);
+    }
+
+    // Build valid JWT for Alice
+    const now_sec: i64 = @divFloor(gw.clock.clock().nowNs(), std.time.ns_per_s);
+    const claims_json = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"sub\":\"alice\",\"iss\":\"https://auth.zdb.local\",\"aud\":\"zdb-api\",\"exp\":{d}}}",
+        .{now_sec + 3600},
+    );
+    defer testing.allocator.free(claims_json);
+    const jwt = try security.signCompactJwt(
+        testing.allocator,
+        \\{"alg":"HS256","typ":"JWT","kid":"default"}
+        ,
+        claims_json,
+        .{ .HS256 = hmac_secret },
+    );
+    defer testing.allocator.free(jwt);
+
+    // 4. WebSocket client -> Gateway -> Core: Auth + Subscribe + Mutate (live SubscribeDelta push!) + Query + Quota check
+    var saved_cursor: ?wire.Cursor = null;
+    defer if (saved_cursor) |c| c.deinit(testing.allocator);
+
+    {
+        const ws = try gw_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+        defer ws.close(testing.io);
+
+        const ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+        try sendAll(
+            ws,
+            testing.io,
+            "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++
+                ws_key ++ "\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        );
+
+        var rx_buf: std.ArrayList(u8) = .empty;
+        defer rx_buf.deinit(testing.allocator);
+        const hdr_end = try readUntilHttpEnd(&rx_buf, testing.allocator, ws, testing.io);
+        try testing.expect(std.mem.find(u8, rx_buf.items[0..hdr_end], "101 Switching Protocols") != null);
+        consumeHead(&rx_buf, hdr_end);
+
+        // AuthReq handled at Gateway edge
+        {
+            var p: std.ArrayList(u8) = .empty;
+            defer p.deinit(testing.allocator);
+            try wire.writeBytes(&p, testing.allocator, jwt);
+            const f = try wire.encodeFrame(testing.allocator, .auth_req, 0, 1, p.items);
+            defer testing.allocator.free(f);
+            try sendMaskedWsBinary(ws, testing.io, f);
+        }
+        {
+            const resp = try readNextWsPayload(&rx_buf, testing.allocator, ws, testing.io);
+            defer testing.allocator.free(resp);
+            const hdr = try wire.FrameHeader.decode(resp);
+            try testing.expectEqual(wire.MsgType.auth_resp, hdr.msg_type);
+            try testing.expectEqual(@as(u8, 1), resp[wire.header_size]);
+        }
+
+        // SubscribeReq forwarded Gateway -> Core
+        {
+            var p: std.ArrayList(u8) = .empty;
+            defer p.deinit(testing.allocator);
+            try wire.writeBytes(&p, testing.allocator, "/orgs/acme/posts");
+            try p.append(testing.allocator, 1); // direct_collection
+            try p.append(testing.allocator, 0); // has_cursor = false
+            const f = try wire.encodeFrame(testing.allocator, .subscribe_req, 0, 2, p.items);
+            defer testing.allocator.free(f);
+            try sendMaskedWsBinary(ws, testing.io, f);
+        }
+        var sub_id: u64 = 0;
+        {
+            const resp = try readNextWsPayload(&rx_buf, testing.allocator, ws, testing.io);
+            defer testing.allocator.free(resp);
+            const hdr = try wire.FrameHeader.decode(resp);
+            try testing.expectEqual(wire.MsgType.subscribe_ack, hdr.msg_type);
+            var pos: usize = wire.header_size;
+            sub_id = try wire.readU64Le(resp, &pos);
+            saved_cursor = try wire.decodeCursor(resp, &pos, testing.allocator);
+            try testing.expect(sub_id > 0);
+        }
+
+        // MutateReq via Gateway -> Core -> triggers live SubscribeDelta pushed back through Gateway to WS!
+        {
+            const doc = try model.buildCanonicalObject(testing.allocator, &.{
+                .{ .key = "score", .value = .{ .int64 = 88 } },
+                .{ .key = "status", .value = .{ .string = "open" } },
+            });
+            defer doc.deinit(testing.allocator);
+
+            var p: std.ArrayList(u8) = .empty;
+            defer p.deinit(testing.allocator);
+            try wire.encodeMutationEnvelope(&p, testing.allocator, .{
+                .client_id = "gw-client-1",
+                .mutation_id = "gw-mut-1",
+                .op = .set,
+                .path = try model.Path.parse("/orgs/acme/posts/p1"),
+                .payload = doc,
+            });
+            const f = try wire.encodeFrame(testing.allocator, .mutate_req, 0, 3, p.items);
+            defer testing.allocator.free(f);
+            try sendMaskedWsBinary(ws, testing.io, f);
+        }
+
+        var got_mut_resp = false;
+        var got_delta = false;
+        while (!got_mut_resp or !got_delta) {
+            const msg = try readNextWsPayload(&rx_buf, testing.allocator, ws, testing.io);
+            defer testing.allocator.free(msg);
+            const hdr = try wire.FrameHeader.decode(msg);
+            if (hdr.msg_type == .mutate_resp) {
+                var pos: usize = wire.header_size;
+                const rcpt = try wire.decodeMutationReceipt(msg, &pos, testing.allocator);
+                defer rcpt.deinit(testing.allocator);
+                try testing.expectEqual(@as(u64, 1), rcpt.revision);
+                got_mut_resp = true;
+            } else if (hdr.msg_type == .subscribe_delta) {
+                var pos: usize = wire.header_size;
+                const d_sub_id = try wire.readU64Le(msg, &pos);
+                try testing.expectEqual(sub_id, d_sub_id);
+                got_delta = true;
+            } else {
+                return error.UnexpectedMessageType;
+            }
+        }
+
+        // Enforce Gateway subscription quota (max_subs_per_conn = 2 -> 3rd subscribe fails!)
+        for ([_][]const u8{ "/orgs/acme/posts/p1", "/orgs/acme/posts/p2" }, 0..) |spath, idx| {
+            var p: std.ArrayList(u8) = .empty;
+            defer p.deinit(testing.allocator);
+            try wire.writeBytes(&p, testing.allocator, spath);
+            try p.append(testing.allocator, 0);
+            try p.append(testing.allocator, 0);
+            const f = try wire.encodeFrame(testing.allocator, .subscribe_req, 0, @intCast(10 + idx), p.items);
+            defer testing.allocator.free(f);
+            try sendMaskedWsBinary(ws, testing.io, f);
+
+            const resp = try readNextWsPayload(&rx_buf, testing.allocator, ws, testing.io);
+            defer testing.allocator.free(resp);
+            const hdr = try wire.FrameHeader.decode(resp);
+            if (idx == 0) {
+                try testing.expectEqual(wire.MsgType.subscribe_ack, hdr.msg_type);
+            } else {
+                try testing.expectEqual(wire.MsgType.error_resp, hdr.msg_type);
+            }
+        }
+    }
+
+    // 5. Trigger Core backup over RPC to LocalObjectStoreServer HTTP, then restore to new dir & verify database_epoch++
+    var rpc_client = try core_rpc.CoreRpcClient.connect(testing.allocator, testing.io, core_rpc_ep, null);
+    defer rpc_client.deinit();
+
+    const bres = try rpc_client.triggerBackup("e2e-snap-1");
+    try testing.expect(bres.ok);
+    try testing.expectEqual(@as(u64, 1), bres.epoch);
+    try testing.expect(bres.sst_count >= 1);
+
+    var obj_client = try archive.ObjectStoreClient.initHttp(testing.allocator, testing.io, archive_ep, "zdb-backups");
+    defer obj_client.deinit();
+    const rsum = try archive.BackupManager.restoreFromStore(testing.allocator, testing.io, &obj_client, "e2e-snap-1", restored_data_dir);
+    defer rsum.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 2), rsum.new_epoch);
+
+    // Start restored Core node and verify cursor with epoch=1 triggers SubscribeResync (epoch_changed)
+    var rest_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=core",
+        "--listen=127.0.0.1:0",
+        "--core-rpc-listen=127.0.0.1:0",
+        "--data-dir",
+        restored_data_dir,
+        "--node-id=core-restored",
+    }, null);
+    defer rest_cfg.deinit();
+
+    const rest_rt = try ServerRuntime.create(testing.allocator, testing.io, rest_cfg);
+    defer rest_rt.destroy();
+    try testing.expectEqual(@as(u64, 2), rest_rt.partition_engine.databaseEpoch());
+    try testing.expectEqual(@as(u64, 2), try rest_rt.partition_engine.readMetaU64("acme", "database_epoch", 0, null));
+
+    const resync_out = try rest_rt.class_a.subscribe(
+        try model.Path.parse("/orgs/acme/posts"),
+        .direct_collection,
+        null,
+        saved_cursor.?,
+    );
+    defer resync_out.deinit(testing.allocator);
+    try testing.expect(resync_out == .resync);
+    try testing.expectEqual(model.ErrorCode.force_resync, resync_out.resync.code);
+    try testing.expectEqual(wire.SubscribeResyncReason.epoch_changed, resync_out.resync.reason);
+}
+
+test "Wave 2: Gateway & Core enforce admin privileges on admin_index_req and admin_backup_req" {
+    const testing = std.testing;
+    const wire = zdb_core.codec.wire_codec;
+    const model = zdb_core.model;
+    const security = zdb_core.security;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const store_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/objstore", .{&tmp.sub_path});
+    defer testing.allocator.free(store_dir);
+    const core_data_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/core_data", .{&tmp.sub_path});
+    defer testing.allocator.free(core_data_dir);
+
+    const obj_srv = try archive.LocalObjectStoreServer.start(testing.allocator, testing.io, store_dir, "127.0.0.1:0");
+    const obj_thread = try std.Thread.spawn(.{}, archive.LocalObjectStoreServer.serve, .{obj_srv});
+    defer {
+        obj_srv.requestStop();
+        obj_thread.join();
+        obj_srv.destroy();
+    }
+    const archive_ep = try obj_srv.endpointAlloc(testing.allocator);
+    defer testing.allocator.free(archive_ep);
+
+    var core_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=core",
+        "--listen=127.0.0.1:0",
+        "--core-rpc-listen=127.0.0.1:0",
+        "--raft-listen=127.0.0.1:0",
+        "--peers=node1=127.0.0.1:9100",
+        "--data-dir",
+        core_data_dir,
+        "--archive-endpoint",
+        archive_ep,
+        "--archive-bucket=zdb-backups",
+        "--node-id=core-admin-test",
+    }, null);
+    defer core_cfg.deinit();
+
+    const core_rt = try ServerRuntime.create(testing.allocator, testing.io, core_cfg);
+    defer core_rt.destroy();
+
+    const core_node = try CoreNode.start(core_rt);
+    const core_thread = try std.Thread.spawn(.{}, CoreNode.serve, .{core_node});
+    defer {
+        core_node.requestStop();
+        core_thread.join();
+        core_node.deinit();
+    }
+    const core_rpc_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{core_node.bound_rpc_port});
+    defer testing.allocator.free(core_rpc_ep);
+
+    const hmac_secret = "wave2-admin-auth-secret-key-256b";
+    var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=gateway",
+        "--listen=127.0.0.1:0",
+        "--core-endpoints",
+        core_rpc_ep,
+        "--jwt-hs256-secret",
+        hmac_secret,
+        "--jwt-issuer",
+        "https://auth.zdb.local",
+        "--jwt-audience",
+        "zdb-api",
+    }, null);
+    defer gw_cfg.deinit();
+
+    const gw = try GatewayServer.create(testing.allocator, testing.io, gw_cfg, .{});
+    const gw_thread = try std.Thread.spawn(.{}, GatewayServer.serve, .{gw});
+    defer {
+        gw.requestStop();
+        gw_thread.join();
+        gw.destroy();
+    }
+    const gw_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(gw.bound_port) };
+    const now_sec: i64 = @divFloor(gw.clock.clock().nowNs(), std.time.ns_per_s);
+
+    const alice_claims = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"sub\":\"alice\",\"role\":\"editor\",\"iss\":\"https://auth.zdb.local\",\"aud\":\"zdb-api\",\"exp\":{d}}}",
+        .{now_sec + 3600},
+    );
+    defer testing.allocator.free(alice_claims);
+    const alice_jwt = try security.signCompactJwt(
+        testing.allocator,
+        \\{"alg":"HS256","typ":"JWT","kid":"default"}
+        ,
+        alice_claims,
+        .{ .HS256 = hmac_secret },
+    );
+    defer testing.allocator.free(alice_jwt);
+
+    const admin_claims = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"sub\":\"ops-admin\",\"role\":\"admin\",\"iss\":\"https://auth.zdb.local\",\"aud\":\"zdb-api\",\"exp\":{d}}}",
+        .{now_sec + 3600},
+    );
+    defer testing.allocator.free(admin_claims);
+    const admin_jwt = try security.signCompactJwt(
+        testing.allocator,
+        \\{"alg":"HS256","typ":"JWT","kid":"default"}
+        ,
+        admin_claims,
+        .{ .HS256 = hmac_secret },
+    );
+    defer testing.allocator.free(admin_jwt);
+
+    // Build admin_backup_req wire frame
+    var bp: std.ArrayList(u8) = .empty;
+    defer bp.deinit(testing.allocator);
+    try wire.writeBytes(&bp, testing.allocator, "admin-auth-snap");
+    const backup_frame = try wire.encodeFrame(testing.allocator, .admin_backup_req, 0, 101, bp.items);
+    defer testing.allocator.free(backup_frame);
+
+    // 1. Gateway rejects non-admin JWT with permission_denied
+    {
+        const s = try gw_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+        defer s.close(testing.io);
+        const http_req = try std.fmt.allocPrint(
+            testing.allocator,
+            "POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ alice_jwt, backup_frame.len, backup_frame },
+        );
+        defer testing.allocator.free(http_req);
+        try sendAll(s, testing.io, http_req);
+        const resp = try readAllHttp(testing.allocator, s, testing.io);
+        defer testing.allocator.free(resp);
+        const body_start = std.mem.find(u8, resp, "\r\n\r\n").? + 4;
+        const body = resp[body_start..];
+        const hdr = try wire.FrameHeader.decode(body);
+        try testing.expectEqual(wire.MsgType.error_resp, hdr.msg_type);
+        const code = std.mem.readInt(u16, body[wire.header_size..][0..2], .little);
+        try testing.expectEqual(@intFromEnum(model.ErrorCode.permission_denied), code);
+    }
+
+    // 2. Direct CoreRpcServer also rejects non-admin AuthContext
+    {
+        var rpc_client = try core_rpc.CoreRpcClient.connect(testing.allocator, testing.io, core_rpc_ep, null);
+        defer rpc_client.deinit();
+
+        const non_admin_claims = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "role", .value = .{ .string = "editor" } },
+        });
+        defer non_admin_claims.deinit(testing.allocator);
+        const non_admin_auth = security.AuthContext{
+            .uid = "alice",
+            .claims = non_admin_claims,
+            .security_version = 1,
+            .authenticated = true,
+        };
+        const resp = try rpc_client.callWireFrame(testing.allocator, non_admin_auth, backup_frame);
+        defer testing.allocator.free(resp);
+        const hdr = try wire.FrameHeader.decode(resp);
+        try testing.expectEqual(wire.MsgType.error_resp, hdr.msg_type);
+        const code = std.mem.readInt(u16, resp[wire.header_size..][0..2], .little);
+        try testing.expectEqual(@intFromEnum(model.ErrorCode.permission_denied), code);
+    }
+
+    // 3. Gateway allows admin JWT for admin_backup_req
+    {
+        const s = try gw_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+        defer s.close(testing.io);
+        const http_req = try std.fmt.allocPrint(
+            testing.allocator,
+            "POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ admin_jwt, backup_frame.len, backup_frame },
+        );
+        defer testing.allocator.free(http_req);
+        try sendAll(s, testing.io, http_req);
+        const resp = try readAllHttp(testing.allocator, s, testing.io);
+        defer testing.allocator.free(resp);
+        const body_start = std.mem.find(u8, resp, "\r\n\r\n").? + 4;
+        const body = resp[body_start..];
+        const hdr = try wire.FrameHeader.decode(body);
+        try testing.expectEqual(wire.MsgType.admin_backup_resp, hdr.msg_type);
+    }
+}
+
+test "Wave 2: GatewayServer loads JWKS from file:// jwks_url and enforces backpressure FORCE_RESYNC" {
+    const testing = std.testing;
+    const wire = zdb_core.codec.wire_codec;
+    const model = zdb_core.model;
+    const security = zdb_core.security;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const core_data_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/core_data", .{&tmp.sub_path});
+    defer testing.allocator.free(core_data_dir);
+    const jwks_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/jwks.json", .{&tmp.sub_path});
+    defer testing.allocator.free(jwks_path);
+
+    // Encode HS256 secret as JWK oct key and write to jwks.json
+    const secret = "wave2-jwks-file-hs256-secret-key";
+    var b64_buf: [128]u8 = undefined;
+    const k_b64 = std.base64.url_safe_no_pad.Encoder.encode(&b64_buf, secret);
+    const jwks_json = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"keys\":[{{\"kty\":\"oct\",\"alg\":\"HS256\",\"kid\":\"jwks-k1\",\"k\":\"{s}\"}}]}}",
+        .{k_b64},
+    );
+    defer testing.allocator.free(jwks_json);
+    {
+        const f = try std.Io.Dir.cwd().createFile(testing.io, jwks_path, .{});
+        defer f.close(testing.io);
+        var wbuf: [1024]u8 = undefined;
+        var w = f.writer(testing.io, &wbuf);
+        try w.interface.writeAll(jwks_json);
+        try w.interface.flush();
+    }
+
+    const jwks_url = try std.fmt.allocPrint(testing.allocator, "file://{s}", .{jwks_path});
+    defer testing.allocator.free(jwks_url);
+
+    var core_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=core",
+        "--listen=127.0.0.1:0",
+        "--core-rpc-listen=127.0.0.1:0",
+        "--data-dir",
+        core_data_dir,
+        "--node-id=core-bp-test",
+    }, null);
+    defer core_cfg.deinit();
+
+    const core_rt = try ServerRuntime.create(testing.allocator, testing.io, core_cfg);
+    defer core_rt.destroy();
+    _ = try core_rt.membership_store.grantMembership("acme", "alice", "editor");
+    try core_rt.rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "isMember($orgId)",
+        .can_list = "isMember($orgId)",
+        .can_create = "isMember($orgId)",
+        .can_update = "isMember($orgId)",
+        .can_delete = "isMember($orgId)",
+    });
+
+    const core_node = try CoreNode.start(core_rt);
+    const core_thread = try std.Thread.spawn(.{}, CoreNode.serve, .{core_node});
+    defer {
+        core_node.requestStop();
+        core_thread.join();
+        core_node.deinit();
+    }
+    const core_rpc_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{core_node.bound_rpc_port});
+    defer testing.allocator.free(core_rpc_ep);
+
+    // Configure Gateway with jwks_url ONLY (no --jwt-hs256-secret) and tiny max_pending_bytes_per_conn = 64
+    var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=gateway",
+        "--listen=127.0.0.1:0",
+        "--core-endpoints",
+        core_rpc_ep,
+        "--jwks-url",
+        jwks_url,
+        "--jwt-issuer",
+        "https://auth.zdb.local",
+        "--jwt-audience",
+        "zdb-api",
+    }, null);
+    defer gw_cfg.deinit();
+
+    const gw = try GatewayServer.create(testing.allocator, testing.io, gw_cfg, .{
+        .max_ws_connections = 32,
+        .max_subs_per_conn = 8,
+        .max_pending_bytes_per_conn = 64,
+    });
+    const gw_thread = try std.Thread.spawn(.{}, GatewayServer.serve, .{gw});
+    defer {
+        gw.requestStop();
+        gw_thread.join();
+        gw.destroy();
+    }
+    const gw_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(gw.bound_port) };
+    const now_sec: i64 = @divFloor(gw.clock.clock().nowNs(), std.time.ns_per_s);
+
+    const claims = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"sub\":\"alice\",\"iss\":\"https://auth.zdb.local\",\"aud\":\"zdb-api\",\"exp\":{d}}}",
+        .{now_sec + 3600},
+    );
+    defer testing.allocator.free(claims);
+    const jwt = try security.signCompactJwt(
+        testing.allocator,
+        \\{"alg":"HS256","typ":"JWT","kid":"jwks-k1"}
+        ,
+        claims,
+        .{ .HS256 = secret },
+    );
+    defer testing.allocator.free(jwt);
+
+    const ws = try gw_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+    defer ws.close(testing.io);
+    try sendAll(ws, testing.io,
+        "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" ++
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+
+    var rx_buf: std.ArrayList(u8) = .empty;
+    defer rx_buf.deinit(testing.allocator);
+    const hdr_end = try readUntilHttpEnd(&rx_buf, testing.allocator, ws, testing.io);
+    consumeHead(&rx_buf, hdr_end);
+
+    // AuthReq validated against JWKS loaded from file:// url
+    {
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(testing.allocator);
+        try wire.writeBytes(&p, testing.allocator, jwt);
+        const f = try wire.encodeFrame(testing.allocator, .auth_req, 0, 1, p.items);
+        defer testing.allocator.free(f);
+        try sendMaskedWsBinary(ws, testing.io, f);
+        const resp = try readNextWsPayload(&rx_buf, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(resp);
+        const hdr = try wire.FrameHeader.decode(resp);
+        try testing.expectEqual(wire.MsgType.auth_resp, hdr.msg_type);
+        try testing.expectEqual(@as(u8, 1), resp[wire.header_size]);
+    }
+
+    // SubscribeReq
+    {
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(testing.allocator);
+        try wire.writeBytes(&p, testing.allocator, "/orgs/acme/posts");
+        try p.append(testing.allocator, 1); // direct_collection
+        try p.append(testing.allocator, 0); // has_cursor = false
+        const f = try wire.encodeFrame(testing.allocator, .subscribe_req, 0, 2, p.items);
+        defer testing.allocator.free(f);
+        try sendMaskedWsBinary(ws, testing.io, f);
+        const resp = try readNextWsPayload(&rx_buf, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(resp);
+        const hdr = try wire.FrameHeader.decode(resp);
+        try testing.expectEqual(wire.MsgType.subscribe_ack, hdr.msg_type);
+    }
+
+    // Trigger mutation; delta (>64 bytes) overflows max_pending_bytes_per_conn and emits subscribe_resync (FORCE_RESYNC)
+    {
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "title", .value = .{ .string = "backpressure-overflow-payload-that-exceeds-64-bytes-quota" } },
+        });
+        defer doc.deinit(testing.allocator);
+        var mp: std.ArrayList(u8) = .empty;
+        defer mp.deinit(testing.allocator);
+        try wire.encodeMutationEnvelope(&mp, testing.allocator, .{
+            .client_id = "cli-bp",
+            .mutation_id = "mut-bp-1",
+            .op = .set,
+            .path = try model.Path.parse("/orgs/acme/posts/bp1"),
+            .payload = doc,
+        });
+        const mf = try wire.encodeFrame(testing.allocator, .mutate_req, 0, 3, mp.items);
+        defer testing.allocator.free(mf);
+        try sendMaskedWsBinary(ws, testing.io, mf);
+
+        var got_resync = false;
+        var tries: usize = 0;
+        while (!got_resync and tries < 4) : (tries += 1) {
+            const resp = try readNextWsPayload(&rx_buf, testing.allocator, ws, testing.io);
+            defer testing.allocator.free(resp);
+            const hdr = try wire.FrameHeader.decode(resp);
+            if (hdr.msg_type == .subscribe_resync) {
+                var pos: usize = wire.header_size;
+                _ = try wire.readU64Le(resp, &pos);
+                const err_code = try wire.readU16Le(resp, &pos);
+                try testing.expectEqual(@intFromEnum(model.ErrorCode.force_resync), err_code);
+                got_resync = true;
+            }
+        }
+        try testing.expect(got_resync);
+    }
+}

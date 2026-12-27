@@ -1,0 +1,416 @@
+export const ABSENT: unique symbol = Symbol.for("zdb.absent");
+
+export interface ZdbRef {
+  readonly __zdbType: "ref";
+  readonly path: string;
+}
+
+export function zdbRef(path: string): ZdbRef {
+  if (!path.startsWith("/")) {
+    throw new Error(`Invalid ZDB reference path: ${path}`);
+  }
+  return { __zdbType: "ref", path };
+}
+
+export function isZdbRef(v: unknown): v is ZdbRef {
+  return typeof v === "object" && v !== null && (v as ZdbRef).__zdbType === "ref" && typeof (v as ZdbRef).path === "string";
+}
+
+export interface ZdbTimestamp {
+  readonly __zdbType: "timestamp";
+  readonly micros: bigint;
+}
+
+export function zdbTimestamp(micros: bigint | number): ZdbTimestamp {
+  return {
+    __zdbType: "timestamp",
+    micros: typeof micros === "bigint" ? micros : BigInt(Math.trunc(micros)),
+  };
+}
+
+export function isZdbTimestamp(v: unknown): v is ZdbTimestamp {
+  return typeof v === "object" && v !== null && (v as ZdbTimestamp).__zdbType === "timestamp" && typeof (v as ZdbTimestamp).micros === "bigint";
+}
+
+export type ZdbValue =
+  | typeof ABSENT
+  | null
+  | boolean
+  | bigint
+  | number
+  | ZdbTimestamp
+  | string
+  | Uint8Array
+  | ZdbRef
+  | readonly ZdbValue[]
+  | { readonly [key: string]: ZdbValue };
+
+export const ValueTag = {
+  ABSENT: 0,
+  NULL: 1,
+  BOOLEAN: 2,
+  INT64: 3,
+  FLOAT64: 4,
+  TIMESTAMP: 5,
+  STRING: 6,
+  BYTES: 7,
+  REFERENCE: 8,
+  ARRAY: 9,
+  OBJECT: 10,
+} as const;
+export type ValueTag = (typeof ValueTag)[keyof typeof ValueTag];
+
+export const ErrorCode = {
+  OK: 0,
+  GENERATION_MISMATCH: 1,
+  RECORD_DELETED: 2,
+  CAS_CONFLICT: 3,
+  TX_CONFLICT: 4,
+  CROSS_PARTITION_TX_NOT_SUPPORTED: 5,
+  TYPE_MISMATCH: 6,
+  NUMERIC_OVERFLOW: 7,
+  RECEIPT_EXPIRED: 8,
+  BATCH_LIMIT_EXCEEDED: 9,
+  INDEX_REQUIRED: 10,
+  QUERY_TOO_EXPENSIVE: 11,
+  TOO_MANY_PARTITIONS: 12,
+  PERMISSION_DENIED: 13,
+  CURSOR_EXPIRED: 14,
+  FORCE_RESYNC: 15,
+  RECORD_TOO_LARGE: 16,
+  SCHEMA_VALIDATION_FAILED: 17,
+  ARRAY_INDEX_LIMIT_EXCEEDED: 18,
+  INVALID_PATH: 19,
+  INVALID_ARGUMENT: 20,
+  NOT_FOUND: 21,
+  NOT_LEADER: 22,
+  PARTITION_MOVED: 23,
+  PARTITION_SPLIT: 24,
+  INTERNAL_ERROR: 255,
+} as const;
+export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];
+
+export interface SuggestedIndexField {
+  name: string;
+  direction: "asc" | "desc";
+}
+
+export interface SuggestedIndex {
+  name: string;
+  collection_pattern: string;
+  fields: SuggestedIndexField[];
+}
+
+export class ZdbError extends Error {
+  readonly code: ErrorCode;
+  readonly detail: string;
+  readonly suggestedIndex?: SuggestedIndex;
+
+  constructor(code: ErrorCode, message: string, detail = "") {
+    super(message);
+    this.name = "ZdbError";
+    this.code = code;
+    this.detail = detail;
+    if (code === ErrorCode.INDEX_REQUIRED && detail.startsWith("{")) {
+      try {
+        this.suggestedIndex = JSON.parse(detail) as SuggestedIndex;
+      } catch {
+        // ignore invalid detail JSON
+      }
+    }
+  }
+}
+
+export interface ResultEnvelope<T> {
+  data: T;
+  source: "cache" | "server";
+  complete: boolean;
+  pendingWrites: boolean;
+  revision: bigint;
+  databaseEpoch?: bigint;
+  nextPageCursor?: PageCursor;
+  includedRefs?: RefResult[];
+}
+
+export interface PartitionRevision {
+  partitionId: string;
+  revision: bigint;
+}
+
+export interface Cursor {
+  databaseEpoch: bigint;
+  partitionId: string;
+  revision: bigint;
+  queryHash: bigint;
+  securityVersion: bigint;
+  partitionCursors: PartitionRevision[];
+}
+
+export interface PageCursor {
+  databaseEpoch: bigint;
+  queryHash: bigint;
+  securityVersion: bigint;
+  snapshotRevision: bigint;
+  lastSortTuple: ZdbValue[];
+  lastPath: string;
+}
+
+export const FilterOp = {
+  EQ: 0,
+  NE: 1,
+  LT: 2,
+  LE: 3,
+  GT: 4,
+  GE: 5,
+  IN: 6,
+  ARRAY_CONTAINS: 7,
+} as const;
+export type FilterOp = (typeof FilterOp)[keyof typeof FilterOp];
+
+export type FilterOpInput = FilterOp | "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "array-contains" | "array_contains";
+
+export const SortDirection = {
+  ASC: 0,
+  DESC: 1,
+} as const;
+export type SortDirection = (typeof SortDirection)[keyof typeof SortDirection];
+
+export type SortDirectionInput = SortDirection | "asc" | "desc";
+
+export interface QueryFilter {
+  field: string;
+  op: FilterOp;
+  value: ZdbValue;
+}
+
+export interface QueryOrderBy {
+  field: string;
+  direction: SortDirection;
+}
+
+export interface QueryRequest {
+  path: string;
+  shallow?: boolean;
+  depth?: number;
+  filters?: QueryFilter[];
+  orderBy?: QueryOrderBy[];
+  limit?: number;
+  pageCursor?: PageCursor;
+  projection?: string[];
+  countOnly?: boolean;
+  includeRefs?: string[];
+  exactGet?: boolean;
+}
+
+export interface RecordEnvelope<T = ZdbValue> {
+  partitionId: string;
+  path: string;
+  revision: bigint;
+  generation: bigint;
+  deleted: boolean;
+  payload: T;
+}
+
+export const RefStatus = {
+  OK: 0,
+  NOT_FOUND: 1,
+  PERMISSION_DENIED: 2,
+} as const;
+export type RefStatus = (typeof RefStatus)[keyof typeof RefStatus];
+
+export interface RefResult {
+  path: string;
+  status: RefStatus;
+  record: RecordEnvelope | null;
+}
+
+export interface QueryResponse {
+  snapshotRevision: bigint;
+  databaseEpoch: bigint;
+  count: bigint;
+  items: RecordEnvelope[];
+  nextPageCursor: PageCursor | null;
+  includedRefs: RefResult[];
+}
+
+export const MutationOp = {
+  SET: 0,
+  PATCH: 1,
+  INCREMENT: 2,
+  COMPARE_AND_SET: 3,
+  DELETE: 4,
+  TX: 5,
+} as const;
+export type MutationOp = (typeof MutationOp)[keyof typeof MutationOp];
+
+export interface MutationEnvelope {
+  clientId: string;
+  mutationId: string;
+  baseRevision?: bigint;
+  recordGeneration?: bigint | null;
+  op: MutationOp;
+  path: string;
+  payload?: ZdbValue;
+  casExpectedRevision?: bigint;
+  casExpectedGeneration?: bigint;
+}
+
+export interface MutationReceipt {
+  revision: bigint;
+  generation: bigint;
+  status: ErrorCode;
+  result: ZdbValue;
+}
+
+export interface ReadSetEntry {
+  path: string;
+  expectedRevision: bigint;
+  expectedGeneration: bigint;
+}
+
+export interface RangeReadEntry {
+  indexId: number;
+  startKey: Uint8Array;
+  endKey: Uint8Array;
+  snapshotRevision: bigint;
+}
+
+export interface TxSubOp {
+  op: MutationOp;
+  path: string;
+  recordGeneration?: bigint | null;
+  payload?: ZdbValue;
+  casExpectedRevision?: bigint;
+  casExpectedGeneration?: bigint;
+}
+
+export interface TxRequest {
+  clientId: string;
+  mutationId: string;
+  baseRevision?: bigint;
+  partitionId: string;
+  readSet?: ReadSetEntry[];
+  rangeReads?: RangeReadEntry[];
+  ops: TxSubOp[];
+}
+
+export const ChangeOp = {
+  INSERT: 0,
+  UPDATE: 1,
+  DELETE: 2,
+} as const;
+export type ChangeOp = (typeof ChangeOp)[keyof typeof ChangeOp];
+
+export interface ChangeEvent {
+  partitionId: string;
+  revision: bigint;
+  ordinal: number;
+  txId: bigint;
+  mutationId: string;
+  recordPath: string;
+  op: ChangeOp;
+  changedFields: string[];
+  beforeIndexedFields: ZdbValue;
+  afterOrDelta: ZdbValue;
+}
+
+export const SubscriptionKind = {
+  EXACT_PATH: 0,
+  DIRECT_COLLECTION: 1,
+} as const;
+export type SubscriptionKind = (typeof SubscriptionKind)[keyof typeof SubscriptionKind];
+
+export const SubscribeResyncReason = {
+  CURSOR_EXPIRED: 1,
+  EPOCH_CHANGED: 2,
+  BACKPRESSURE: 3,
+  SECURITY_REVOKED: 4,
+  PARTITION_MOVED: 5,
+  PARTITION_SPLIT: 6,
+} as const;
+export type SubscribeResyncReason = (typeof SubscribeResyncReason)[keyof typeof SubscribeResyncReason];
+
+export interface SubscribeAck {
+  subscriptionId: bigint;
+  cursor: Cursor;
+  snapshot: RecordEnvelope[];
+  deltas: ChangeEvent[];
+}
+
+export interface SubscribeDelta {
+  subscriptionId: bigint;
+  databaseEpoch: bigint;
+  securityVersion: bigint;
+  deltas: ChangeEvent[];
+}
+
+export interface SubscribeResync {
+  subscriptionId: bigint;
+  code: ErrorCode;
+  reason: SubscribeResyncReason;
+  message: string;
+}
+
+export interface AuthResp {
+  authenticated: boolean;
+  subject: string;
+  securityVersion: bigint;
+}
+
+export interface SyncPullResp {
+  databaseEpoch: bigint;
+  currentRevision: bigint;
+  gcFloorRevision: bigint;
+  securityVersion: bigint;
+  events: ChangeEvent[];
+}
+
+export interface ExplainReport {
+  planKind: number;
+  indexId: number | null;
+  indexName: string;
+  recordsScanned: bigint;
+  resultsReturned: bigint;
+  rlsFiltered: bigint;
+  elapsedUs: bigint;
+  estimatedCost: bigint;
+}
+
+export const IndexKind = {
+  SCALAR: 0,
+  COMPOSITE: 1,
+  ARRAY_CONTAINS: 2,
+  FULLTEXT: 3,
+} as const;
+export type IndexKind = (typeof IndexKind)[keyof typeof IndexKind];
+
+export const IndexState = {
+  BUILDING: 0,
+  READY: 1,
+  DROPPING: 2,
+} as const;
+export type IndexState = (typeof IndexState)[keyof typeof IndexState];
+
+export interface IndexFieldDef {
+  name: string;
+  direction?: "asc" | "desc" | SortDirection;
+}
+
+export interface IndexDef {
+  id: number;
+  name: string;
+  collectionPattern: string;
+  kind?: IndexKind | "scalar" | "composite" | "array_contains" | "fulltext";
+  state?: IndexState | "building" | "ready" | "dropping";
+  maxArrayIndexElements?: number;
+  fields: IndexFieldDef[];
+}
+
+export interface PolicyDef {
+  canGet?: string;
+  canList?: string;
+  canCreate?: string;
+  canUpdate?: string;
+  canDelete?: string;
+  memberships?: Array<{ orgId: string; uid: string; role: string }>;
+}

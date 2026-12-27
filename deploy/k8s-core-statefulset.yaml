@@ -1,0 +1,179 @@
+# ZDB Core Kubernetes StatefulSet & Services (3-Node Raft HA)
+# Declarative manifest only (R5: never applied to live cloud clusters).
+apiVersion: v1
+kind: Service
+metadata:
+  name: zdb-core-headless
+  namespace: zdb
+  labels:
+    app.kubernetes.io/name: zdb
+    app.kubernetes.io/component: core
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: zdb
+    app.kubernetes.io/component: core
+  ports:
+    - name: core-rpc
+      port: 9090
+      targetPort: core-rpc
+    - name: raft
+      port: 9100
+      targetPort: raft
+    - name: http-admin
+      port: 8080
+      targetPort: http-admin
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zdb-core
+  namespace: zdb
+  labels:
+    app.kubernetes.io/name: zdb
+    app.kubernetes.io/component: core
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: zdb
+    app.kubernetes.io/component: core
+  ports:
+    - name: core-rpc
+      port: 9090
+      targetPort: core-rpc
+    - name: http-admin
+      port: 8080
+      targetPort: http-admin
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: zdb-core
+  namespace: zdb
+  labels:
+    app.kubernetes.io/name: zdb
+    app.kubernetes.io/component: core
+spec:
+  serviceName: zdb-core-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: zdb
+      app.kubernetes.io/component: core
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: zdb
+        app.kubernetes.io/component: core
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: zdb
+                    app.kubernetes.io/component: core
+                topologyKey: topology.kubernetes.io/zone
+      containers:
+        - name: zdb-core
+          image: ghcr.io/zdb-io/zdb-core:0.1.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--mode=core"
+            - "--data-dir=/var/lib/zdb"
+            - "--listen=0.0.0.0:8080"
+            - "--core-rpc-listen=0.0.0.0:9090"
+            - "--raft-listen=0.0.0.0:9100"
+          ports:
+            - name: http-admin
+              containerPort: 8080
+              protocol: TCP
+            - name: core-rpc
+              containerPort: 9090
+              protocol: TCP
+            - name: raft
+              containerPort: 9100
+              protocol: TCP
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: PORT
+              value: "8080"
+            - name: ZDB_MODE
+              value: core
+            - name: ZDB_DATA_DIR
+              value: /var/lib/zdb
+            - name: ZDB_RAFT_ENABLED
+              value: "true"
+            - name: ZDB_RAFT_CLUSTER_SIZE
+              value: "3"
+            - name: ZDB_RAFT_HEADLESS_SERVICE
+              value: zdb-core-headless.zdb.svc.cluster.local
+            - name: ZDB_RAFT_PEERS
+              value: "0=zdb-core-0.zdb-core-headless.zdb.svc.cluster.local:9100,1=zdb-core-1.zdb-core-headless.zdb.svc.cluster.local:9100,2=zdb-core-2.zdb-core-headless.zdb.svc.cluster.local:9100"
+            - name: ZDB_ARCHIVE_ENDPOINT
+              value: http://archive-emulator.zdb.svc.cluster.local:9000
+            - name: ZDB_ARCHIVE_BUCKET
+              value: zdb-backups
+            - name: ZDB_METRICS_PATH
+              value: /metrics
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http-admin
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http-admin
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: "1000m"
+              memory: "2Gi"
+            limits:
+              cpu: "4000m"
+              memory: "8Gi"
+          volumeMounts:
+            - name: zdb-data
+              mountPath: /var/lib/zdb
+  volumeClaimTemplates:
+    - metadata:
+        name: zdb-data
+        labels:
+          app.kubernetes.io/name: zdb
+          app.kubernetes.io/component: core
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 100Gi

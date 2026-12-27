@@ -1,0 +1,110 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const model = @import("../model/mod.zig");
+const codec = @import("../codec/mod.zig");
+
+pub const Path = model.Path;
+pub const Value = model.Value;
+pub const SortDirection = model.SortDirection;
+pub const FilterOp = codec.wire_codec.FilterOp;
+pub const QueryFilter = codec.wire_codec.QueryFilter;
+pub const QueryOrderBy = codec.wire_codec.QueryOrderBy;
+pub const PageCursor = codec.wire_codec.PageCursor;
+
+pub const FilterNode = union(enum) {
+    predicate: QueryFilter,
+    and_nodes: []const FilterNode,
+    or_nodes: []const FilterNode,
+};
+
+pub const QueryAst = struct {
+    collection_path: Path,
+    filters: []const QueryFilter = &.{},
+    filter_tree: ?FilterNode = null,
+    order_by: []const QueryOrderBy = &.{},
+    limit: ?u32 = null,
+    page_cursor: ?PageCursor = null,
+    shallow: bool = false,
+    depth: ?u16 = null,
+    projection: []const []const u8 = &.{},
+    count_only: bool = false,
+    include_refs: []const []const u8 = &.{},
+};
+
+pub fn queryHash(ast: QueryAst) u64 {
+    var h = std.hash.Wyhash.init(0x5A44425F515259);
+    h.update(ast.collection_path.bytes);
+    h.update(&.{ @intFromBool(ast.shallow), @intFromBool(ast.count_only) });
+    if (ast.depth) |d| {
+        var dbuf: [2]u8 = undefined;
+        std.mem.writeInt(u16, &dbuf, d, .little);
+        h.update(&dbuf);
+    }
+    for (ast.filters) |f| hashFilter(&h, f);
+    if (ast.filter_tree) |ft| hashFilterNode(&h, ft);
+    for (ast.order_by) |ob| {
+        h.update(ob.field);
+        h.update(&.{@intFromEnum(ob.direction)});
+    }
+    for (ast.projection) |p| h.update(p);
+    for (ast.include_refs) |r| h.update(r);
+    return h.final();
+}
+
+fn hashFilterNode(h: *std.hash.Wyhash, node: FilterNode) void {
+    switch (node) {
+        .predicate => |f| {
+            h.update(&.{0x01});
+            hashFilter(h, f);
+        },
+        .and_nodes => |nodes| {
+            h.update(&.{0x02});
+            for (nodes) |n| hashFilterNode(h, n);
+        },
+        .or_nodes => |nodes| {
+            h.update(&.{0x03});
+            for (nodes) |n| hashFilterNode(h, n);
+        },
+    }
+}
+
+fn hashFilter(h: *std.hash.Wyhash, f: QueryFilter) void {
+    h.update(f.field);
+    h.update(&.{@intFromEnum(f.op)});
+    hashValue(h, f.value);
+}
+
+fn hashValue(h: *std.hash.Wyhash, val: Value) void {
+    h.update(&.{@intFromEnum(std.meta.activeTag(val))});
+    switch (val) {
+        .absent, .null => {},
+        .boolean => |b| h.update(&.{@intFromBool(b)}),
+        .int64 => |i| {
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(i64, &buf, i, .little);
+            h.update(&buf);
+        },
+        .float64 => |f| {
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &buf, @bitCast(f), .little);
+            h.update(&buf);
+        },
+        .timestamp => |t| {
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(i64, &buf, t, .little);
+            h.update(&buf);
+        },
+        .string => |s| h.update(s),
+        .bytes => |b| h.update(b),
+        .reference => |p| h.update(p.bytes),
+        .array => |arr| {
+            for (arr) |item| hashValue(h, item);
+        },
+        .object => |fields| {
+            for (fields) |f| {
+                h.update(f.key);
+                hashValue(h, f.value);
+            }
+        },
+    }
+}

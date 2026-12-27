@@ -1,0 +1,1217 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import {
+  ABSENT,
+  ChangeOp,
+  ErrorCode,
+  IndexKind,
+  IndexState,
+  MutationOp,
+  RefStatus,
+  ZdbError,
+  zdbRef,
+  type ChangeEvent,
+  type MutationEnvelope,
+  type MutationReceipt,
+  type QueryRequest,
+  type QueryResponse,
+  type RecordEnvelope,
+  type ResultEnvelope,
+  type SyncPullResp,
+  type ZdbValue,
+} from "../src/types.ts";
+import { ZdbClient } from "../src/client.ts";
+import { ZdbEmbeddedClient } from "../src/node_napi.ts";
+import {
+  IndexedDbStorageAdapter,
+  MemoryPersistenceAdapter,
+  OfflineZdbClient,
+  OpfsStorageAdapter,
+  WasmWorkerClient,
+  attachWasmWorkerPort,
+  type OfflineTransport,
+  type TransferableWorkerLike,
+  type WorkerPortLike,
+} from "../src/offline/index.ts";
+
+class MockOfflineServerTransport implements OfflineTransport {
+  readonly defaultClientId = "mock-client";
+  private nextMut = 1;
+  databaseEpoch = 1n;
+  securityVersion = 1n;
+  revision = 0n;
+  readonly records = new Map<string, RecordEnvelope>();
+  readonly changeLog: ChangeEvent[] = [];
+  readonly receipts = new Map<string, MutationReceipt>();
+  readonly authTokens: string[] = [];
+  readonly mutateCalls: MutationEnvelope[] = [];
+  failFirstMutateTransient = false;
+  private transientFailedOnce = false;
+  forceResyncOnPull = false;
+
+  nextMutationId(): string {
+    return `mock-${this.nextMut++}`;
+  }
+
+  async authenticate(token: string) {
+    this.authTokens.push(token);
+    return {
+      authenticated: true,
+      subject: "alice",
+      securityVersion: this.securityVersion,
+    };
+  }
+
+  async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+    if (req.exactGet) {
+      const rec = this.records.get(req.path);
+      const items = rec && !rec.deleted ? [rec] : [];
+      return {
+        snapshotRevision: this.revision,
+        databaseEpoch: this.databaseEpoch,
+        count: BigInt(items.length),
+        items,
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    }
+    const items: RecordEnvelope[] = [];
+    for (const r of this.records.values()) {
+      if (!r.deleted && r.path.startsWith(req.path + "/")) {
+        items.push(r);
+      }
+    }
+    items.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    return {
+      snapshotRevision: this.revision,
+      databaseEpoch: this.databaseEpoch,
+      count: BigInt(items.length),
+      items,
+      nextPageCursor: null,
+      includedRefs: [],
+    };
+  }
+
+  async executeExplain() {
+    throw new Error("not used");
+  }
+
+  async executeMutate(env: MutationEnvelope): Promise<MutationReceipt> {
+    this.mutateCalls.push(env);
+    if (this.failFirstMutateTransient && !this.transientFailedOnce) {
+      this.transientFailedOnce = true;
+      throw new Error("ECONNRESET transient disconnect");
+    }
+
+    const receiptKey = `${env.clientId}:${env.mutationId}`;
+    const existingReceipt = this.receipts.get(receiptKey);
+    if (existingReceipt) {
+      return existingReceipt;
+    }
+
+    const existing = this.records.get(env.path);
+    if (env.recordGeneration !== undefined && env.recordGeneration !== null) {
+      if (env.recordGeneration === 0n) {
+        if (existing && !existing.deleted) {
+          throw new ZdbError(ErrorCode.GENERATION_MISMATCH, "record already exists");
+        }
+      } else {
+        if (!existing) {
+          throw new ZdbError(ErrorCode.GENERATION_MISMATCH, "record missing");
+        }
+        if (existing.deleted) {
+          if (existing.generation === env.recordGeneration) {
+            throw new ZdbError(ErrorCode.RECORD_DELETED, "record was deleted");
+          }
+          throw new ZdbError(ErrorCode.GENERATION_MISMATCH, "generation mismatch");
+        }
+        if (existing.generation !== env.recordGeneration) {
+          throw new ZdbError(ErrorCode.GENERATION_MISMATCH, "generation mismatch");
+        }
+      }
+    }
+
+    this.revision += 1n;
+    const prevLive = existing !== undefined && !existing.deleted;
+    let nextGen = existing ? (existing.deleted ? existing.generation + 1n : existing.generation) : 1n;
+    let nextDeleted = false;
+    let nextPayload: Record<string, ZdbValue> =
+      prevLive && typeof existing.payload === "object" && existing.payload !== null
+        ? { ...(existing.payload as Record<string, ZdbValue>) }
+        : {};
+
+    if (env.op === MutationOp.SET) {
+      nextPayload = { ...(env.payload as Record<string, ZdbValue>) };
+    } else if (env.op === MutationOp.PATCH) {
+      if (!prevLive) {
+        throw new ZdbError(existing?.deleted ? ErrorCode.RECORD_DELETED : ErrorCode.NOT_FOUND, "missing");
+      }
+      for (const [k, v] of Object.entries(env.payload as Record<string, ZdbValue>)) {
+        if (v === ABSENT) delete nextPayload[k];
+        else nextPayload[k] = v;
+      }
+      nextGen = existing.generation;
+    } else if (env.op === MutationOp.DELETE) {
+      nextDeleted = true;
+      nextPayload = {};
+      nextGen = existing ? existing.generation : 0n;
+    }
+
+    const updated: RecordEnvelope = {
+      partitionId: "acme",
+      path: env.path,
+      revision: this.revision,
+      generation: nextGen,
+      deleted: nextDeleted,
+      payload: nextPayload,
+    };
+    this.records.set(env.path, updated);
+    this.changeLog.push({
+      partitionId: "acme",
+      revision: this.revision,
+      ordinal: 0,
+      txId: this.revision,
+      mutationId: env.mutationId,
+      recordPath: env.path,
+      op: nextDeleted ? ChangeOp.DELETE : prevLive ? ChangeOp.UPDATE : ChangeOp.INSERT,
+      changedFields: [],
+      beforeIndexedFields: ABSENT,
+      afterOrDelta: nextDeleted ? ABSENT : nextPayload,
+    });
+
+    const receipt: MutationReceipt = {
+      revision: this.revision,
+      generation: nextGen,
+      status: ErrorCode.OK,
+      result: ABSENT,
+    };
+    this.receipts.set(receiptKey, receipt);
+    return receipt;
+  }
+
+  async executeTx(): Promise<MutationReceipt> {
+    throw new Error("not used");
+  }
+
+  async pullChanges(
+    _partitionId: string,
+    afterRevision: bigint | number,
+    expectedEpoch?: bigint | number,
+  ): Promise<SyncPullResp> {
+    const after = BigInt(afterRevision);
+    if (this.forceResyncOnPull || (expectedEpoch !== undefined && BigInt(expectedEpoch) !== this.databaseEpoch)) {
+      throw new ZdbError(ErrorCode.FORCE_RESYNC, "database_epoch changed");
+    }
+    const events = this.changeLog.filter((e) => e.revision > after);
+    return {
+      databaseEpoch: this.databaseEpoch,
+      currentRevision: this.revision,
+      gcFloorRevision: 0n,
+      securityVersion: this.securityVersion,
+      events,
+    };
+  }
+
+  serverDelete(pathStr: string): void {
+    const existing = this.records.get(pathStr);
+    this.revision += 1n;
+    const gen = existing ? existing.generation : 1n;
+    this.records.set(pathStr, {
+      partitionId: "acme",
+      path: pathStr,
+      revision: this.revision,
+      generation: gen,
+      deleted: true,
+      payload: {},
+    });
+    this.changeLog.push({
+      partitionId: "acme",
+      revision: this.revision,
+      ordinal: 0,
+      txId: this.revision,
+      mutationId: `srv-del-${this.revision}`,
+      recordPath: pathStr,
+      op: ChangeOp.DELETE,
+      changedFields: [],
+      beforeIndexedFields: ABSENT,
+      afterOrDelta: ABSENT,
+    });
+  }
+
+  simulateBackupRestore(newEpoch: bigint, resetRecords: RecordEnvelope[]): void {
+    this.databaseEpoch = newEpoch;
+    this.records.clear();
+    this.changeLog.length = 0;
+    this.receipts.clear();
+    this.revision = 0n;
+    for (const r of resetRecords) {
+      if (r.revision > this.revision) this.revision = r.revision;
+      this.records.set(r.path, r);
+    }
+  }
+}
+
+test("Offline airplane mode: 0ms RAM optimistic overlay, persistence across restart, and honest ResultEnvelope", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "zdb-off-1-"));
+  const persistFile = path.join(tmpDir, "offline_store.json");
+  try {
+    const server = new MockOfflineServerTransport();
+    await server.executeMutate({
+      clientId: "seed",
+      mutationId: "seed-1",
+      op: MutationOp.SET,
+      path: "/orgs/acme/posts/p1",
+      payload: { title: "Initial", likes: 10n, status: "open" },
+    });
+
+    const storage1 = new MemoryPersistenceAdapter({ filePath: persistFile });
+    const client1 = new OfflineZdbClient({
+      clientId: "c1",
+      transport: server,
+      storage: storage1,
+      online: true,
+    });
+
+    // Sync initial state online
+    const onlineRes = await client1.at("/orgs/acme/posts/p1").get();
+    assert.equal(onlineRes.source, "server");
+    assert.equal(onlineRes.pendingWrites, false);
+    assert.deepEqual((onlineRes.data as Record<string, ZdbValue>).likes, 10n);
+
+    // Watch reactive stream
+    const watchedEvents: Array<ResultEnvelope<ZdbValue | RecordEnvelope[]>> = [];
+    const unwatch = await client1.at("/orgs/acme/posts/p1").watch((ev) => {
+      watchedEvents.push(ev);
+    });
+
+    // Enter airplane mode
+    await client1.simulateOffline();
+
+    // Perform offline mutations
+    await client1.at("/orgs/acme/posts/p1").patch({ title: "Edited Offline" });
+    await client1.at("/orgs/acme/posts/p1/likes").increment(5n);
+    await client1.at("/orgs/acme/posts/p2").set({ title: "New Offline Post", likes: 1n, status: "open" });
+
+    // Hot synchronous RAM reads (0 FFI/WASM calls, sub-millisecond)
+    const t0 = performance.now();
+    for (let i = 0; i < 500; i++) {
+      const syncEnv = client1.at("/orgs/acme/posts/p1").getSync();
+      assert.equal(syncEnv.source, "cache");
+      assert.equal(syncEnv.pendingWrites, true);
+      assert.equal((syncEnv.data as Record<string, ZdbValue>).title, "Edited Offline");
+      assert.equal((syncEnv.data as Record<string, ZdbValue>).likes, 15n);
+    }
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 100, `500 RAM mirror reads should be near-instant, took ${elapsedMs}ms`);
+
+    const listEnv = await client1.at("/orgs/acme/posts").where("status", "==", "open").get();
+    assert.equal(listEnv.source, "cache");
+    assert.equal(listEnv.pendingWrites, true);
+    assert.equal((listEnv.data as RecordEnvelope[]).length, 2);
+
+    // Watcher received immediate optimistic notifications
+    const lastWatched = watchedEvents[watchedEvents.length - 1];
+    assert.equal(lastWatched.source, "cache");
+    assert.equal(lastWatched.pendingWrites, true);
+    assert.equal((lastWatched.data as Record<string, ZdbValue>).likes, 15n);
+
+    await unwatch();
+    await client1.close();
+
+    // Simulate app restart from persisted file
+    const storage2 = new MemoryPersistenceAdapter({ filePath: persistFile });
+    const client2 = new OfflineZdbClient({
+      clientId: "c1",
+      transport: server,
+      storage: storage2,
+      online: false,
+    });
+    await client2.init();
+    assert.equal(client2.getOutbox().pendingCount(), 3);
+
+    const restored = client2.at("/orgs/acme/posts/p1").getSync();
+    assert.equal(restored.source, "cache");
+    assert.equal(restored.pendingWrites, true);
+    assert.equal((restored.data as Record<string, ZdbValue>).title, "Edited Offline");
+    assert.equal((restored.data as Record<string, ZdbValue>).likes, 15n);
+
+    await client2.close();
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Idempotent reconnect flush, JWT refresh, and duplicate ACK tolerance", async () => {
+  const server = new MockOfflineServerTransport();
+  let tokenCounter = 1;
+  const client = new OfflineZdbClient({
+    clientId: "c-idem",
+    transport: server,
+    refreshToken: async () => `jwt-v${tokenCounter++}`,
+    online: false,
+  });
+  await client.init();
+
+  await client.at("/orgs/acme/posts/p1").set({ title: "First" }, { mutationId: "m-fixed-1" });
+  await client.at("/orgs/acme/posts/p2").set({ title: "Second" }, { mutationId: "m-fixed-2" });
+
+  // Simulate transient failure on first flush attempt (halts FIFO safely)
+  server.failFirstMutateTransient = true;
+  const report1 = await client.reconnect();
+  assert.equal(report1.refreshedJwt, true);
+  assert.equal(report1.drain.haltedOnTransientError, true);
+  assert.equal(client.getOutbox().pendingCount(), 2);
+
+  // Retry reconnect: flushes both idempotently
+  const report2 = await client.reconnect();
+  assert.equal(report2.drain.haltedOnTransientError, false);
+  assert.equal(report2.drain.acked.length, 2);
+  assert.equal(client.getOutbox().pendingCount(), 0);
+  assert.deepEqual(server.authTokens, ["jwt-v1", "jwt-v2"]);
+
+  // Duplicate ACK tolerance: acknowledging already-acked mutationId is a clean no-op
+  const dupAck = await client.getOutbox().acknowledge("m-fixed-1");
+  assert.equal(dupAck, undefined);
+
+  // Re-sending same mutationId directly to server returns same cached receipt idempotently
+  const r1 = await server.executeMutate({
+    clientId: "c-idem",
+    mutationId: "m-fixed-1",
+    op: MutationOp.SET,
+    path: "/orgs/acme/posts/p1",
+    payload: { title: "First" },
+  });
+  assert.equal(r1.revision, 1n);
+
+  const liveRead = await client.at("/orgs/acme/posts/p1").get();
+  assert.equal(liveRead.source, "server");
+  assert.equal(liveRead.pendingWrites, false);
+  assert.deepEqual(liveRead.data, { title: "First" });
+
+  await client.close();
+});
+
+test("Tombstone generation conflict rejection on reconnect prevents silent resurrection", async () => {
+  const server = new MockOfflineServerTransport();
+  await server.executeMutate({
+    clientId: "seed",
+    mutationId: "seed-alice",
+    op: MutationOp.SET,
+    path: "/orgs/acme/users/alice",
+    payload: { name: "Alice", role: "member" },
+  });
+
+  const rejections: Array<{ code: ErrorCode; mutationId: string }> = [];
+  const client = new OfflineZdbClient({
+    clientId: "c-tomb",
+    transport: server,
+    online: true,
+    onOutboxReject: (ev) => rejections.push({ code: ev.code, mutationId: ev.entry.mutationId }),
+  });
+
+  const initial = await client.at("/orgs/acme/users/alice").get();
+  assert.deepEqual(initial.data, { name: "Alice", role: "member" });
+  const watchedStates: Array<ResultEnvelope<ZdbValue | RecordEnvelope[]>> = [];
+  const unwatch = await client.at("/orgs/acme/users/alice").watch((ev) => watchedStates.push(ev));
+
+  // Client goes offline; meanwhile server deletes /orgs/acme/users/alice (tombstone gen = 1)
+  await client.simulateOffline();
+  server.serverDelete("/orgs/acme/users/alice");
+
+  // Offline client tries to patch with expected recordGeneration = 1
+  await client.at("/orgs/acme/users/alice").patch(
+    { name: "Alice Renamed Offline" },
+    { recordGeneration: 1n },
+  );
+  assert.equal(client.at("/orgs/acme/users/alice").getSync().pendingWrites, true);
+
+  // Reconnect: server rejects with RECORD_DELETED; overlay rolls back cleanly without resurrection
+  const syncReport = await client.reconnect();
+  assert.equal(syncReport.drain.rejected.length, 1);
+  assert.equal(syncReport.drain.rejected[0].code, ErrorCode.RECORD_DELETED);
+  assert.equal(rejections.length, 1);
+  assert.equal(rejections[0].code, ErrorCode.RECORD_DELETED);
+  assert.equal(client.getOutbox().pendingCount(), 0);
+
+  const afterSync = client.at("/orgs/acme/users/alice").getSync();
+  assert.equal(afterSync.data, ABSENT);
+  assert.equal(afterSync.pendingWrites, false);
+  assert.equal(server.records.get("/orgs/acme/users/alice")?.deleted, true);
+
+  const finalWatched = watchedStates[watchedStates.length - 1];
+  assert.equal(finalWatched.data, ABSENT);
+  assert.equal(finalWatched.source, "server");
+
+  await unwatch();
+  await client.close();
+});
+
+test("database_epoch backup-restore change triggers clean snapshot reset", async () => {
+  const server = new MockOfflineServerTransport();
+  await server.executeMutate({
+    clientId: "seed",
+    mutationId: "seed-1",
+    op: MutationOp.SET,
+    path: "/orgs/acme/posts/p1",
+    payload: { title: "Before Backup" },
+  });
+  await server.executeMutate({
+    clientId: "seed",
+    mutationId: "seed-2",
+    op: MutationOp.SET,
+    path: "/orgs/acme/posts/p2",
+    payload: { title: "Will Be Rolled Back" },
+  });
+
+  const epochResets: bigint[] = [];
+  const client = new OfflineZdbClient({
+    clientId: "c-epoch",
+    transport: server,
+    online: true,
+    onEpochReset: (ep) => epochResets.push(ep),
+  });
+
+  const watchedLists: Array<ResultEnvelope<ZdbValue | RecordEnvelope[]>> = [];
+  const unwatch = await client.at("/orgs/acme/posts").watchCollection((ev) => watchedLists.push(ev));
+  assert.equal(client.at("/orgs/acme/posts").listSync().data.length, 2);
+
+  await client.simulateOffline();
+
+  // Server restores from older backup -> database_epoch bumps from 1 to 2, p2 is gone!
+  server.simulateBackupRestore(2n, [
+    {
+      partitionId: "acme",
+      path: "/orgs/acme/posts/p1",
+      revision: 1n,
+      generation: 1n,
+      deleted: false,
+      payload: { title: "Restored Snapshot" },
+    },
+  ]);
+
+  const report = await client.reconnect();
+  assert.equal(report.epochReset, true);
+  assert.ok(epochResets.length >= 1);
+  assert.equal(client.getCache().getDatabaseEpoch(), 2n);
+
+  const listAfter = client.at("/orgs/acme/posts").listSync().data;
+  assert.equal(listAfter.length, 1);
+  assert.equal(listAfter[0].path, "/orgs/acme/posts/p1");
+  assert.deepEqual(listAfter[0].payload, { title: "Restored Snapshot" });
+
+  await unwatch();
+  await client.close();
+});
+
+test("Browser cache eviction recovery for Memory, IndexedDB, and OPFS adapters", async () => {
+  // 1. MemoryPersistenceAdapter eviction recovery preserving outbox
+  const mem = new MemoryPersistenceAdapter();
+  const server = new MockOfflineServerTransport();
+  await server.executeMutate({
+    clientId: "seed",
+    mutationId: "s1",
+    op: MutationOp.SET,
+    path: "/orgs/acme/posts/p1",
+    payload: { title: "Cached" },
+  });
+
+  const c1 = new OfflineZdbClient({ clientId: "ev1", transport: server, storage: mem, online: true });
+  await c1.at("/orgs/acme/posts/p1").get();
+  await c1.simulateOffline();
+  await c1.at("/orgs/acme/posts/p2").set({ title: "Pending Write" });
+
+  // Simulate Safari/Chrome evicting records while leaving manifest & outbox intact
+  await mem.simulateEviction("drop_records");
+
+  const evictedEvents: string[] = [];
+  const c2 = new OfflineZdbClient({
+    clientId: "ev1",
+    transport: server,
+    storage: mem,
+    online: false,
+    onStorageEviction: (r) => evictedEvents.push(r.reason ?? "evicted"),
+  });
+  const report = await c2.init();
+  assert.equal(report.intact, false);
+  assert.equal(report.resetPerformed, true);
+  assert.equal(evictedEvents.length, 1);
+
+  // Stale cached p1 is gone (recoverable miss), while pending outbox p2 is preserved!
+  assert.equal(c2.at("/orgs/acme/posts/p1").getSync().data, ABSENT);
+  assert.equal(c2.getOutbox().pendingCount(), 1);
+  assert.deepEqual(c2.at("/orgs/acme/posts/p2").getSync().data, { title: "Pending Write" });
+  await c2.close();
+
+  // 2. IndexedDbStorageAdapter structural mock + eviction check
+  const idbStores = new Map<string, Map<string, unknown>>();
+  const mockIdbFactory = {
+    open(_name: string) {
+      const req = {
+        result: null as unknown,
+        error: null,
+        onsuccess: null as ((ev: unknown) => void) | null,
+        onerror: null as ((ev: unknown) => void) | null,
+        onupgradeneeded: null as ((ev: unknown) => void) | null,
+      };
+      queueMicrotask(() => {
+        const db = {
+          objectStoreNames: { contains: (n: string) => idbStores.has(n) },
+          createObjectStore(n: string) {
+            idbStores.set(n, new Map());
+            return makeStore(n);
+          },
+          transaction(names: string | string[]) {
+            void names;
+            return {
+              objectStore: (n: string) => makeStore(n),
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+            };
+          },
+          close() {},
+        };
+        function makeStore(name: string) {
+          const map = idbStores.get(name)!;
+          const makeReq = <T>(fn: () => T) => {
+            const r = {
+              result: undefined as unknown as T,
+              error: null,
+              onsuccess: null as ((ev: unknown) => void) | null,
+              onerror: null as ((ev: unknown) => void) | null,
+            };
+            queueMicrotask(() => {
+              r.result = fn();
+              r.onsuccess?.({});
+            });
+            return r;
+          };
+          return {
+            get: (k: string) => makeReq(() => map.get(k)),
+            put: (v: unknown, k?: string) => makeReq(() => { map.set(k!, v); return k; }),
+            delete: (k: string) => makeReq(() => { map.delete(k); return undefined; }),
+            clear: () => makeReq(() => { map.clear(); return undefined; }),
+            openCursor: () => {
+              const iter = Array.from(map.entries());
+              let idx = 0;
+              const r = {
+                result: null as { key: unknown; value: unknown; continue(): void } | null,
+                error: null,
+                onsuccess: null as ((ev: unknown) => void) | null,
+                onerror: null as ((ev: unknown) => void) | null,
+              };
+              const step = () => {
+                if (idx >= iter.length) {
+                  r.result = null;
+                } else {
+                  const [k, v] = iter[idx++];
+                  r.result = { key: k, value: v, continue: () => queueMicrotask(step) };
+                }
+                r.onsuccess?.({});
+              };
+              queueMicrotask(step);
+              return r;
+            },
+          };
+        }
+        req.result = db;
+        req.onupgradeneeded?.({});
+        req.onsuccess?.({});
+      });
+      return req;
+    },
+  };
+
+  const idb = new IndexedDbStorageAdapter("test_idb", mockIdbFactory);
+  await idb.set("records", "/orgs/acme/posts/p1", new Uint8Array([1, 2, 3]));
+  assert.equal((await idb.checkIntegrityOrReset()).intact, true);
+  // Evict coverage/record directly in underlying IDB store
+  idbStores.get("records")!.clear();
+  const idbEvict = await idb.checkIntegrityOrReset();
+  assert.equal(idbEvict.intact, false);
+  assert.equal(idbEvict.resetPerformed, true);
+  await idb.close();
+
+  // 3. OpfsStorageAdapter structural mock + eviction check
+  type MockFile = { data: Uint8Array };
+  type MockDir = Map<string, MockFile | MockDir>;
+  const rootOpfs: MockDir = new Map();
+  function wrapDir(name: string, dir: MockDir) {
+    return {
+      kind: "directory" as const,
+      name,
+      async getDirectoryHandle(subName: string, opts?: { create?: boolean }) {
+        let child = dir.get(subName);
+        if (!child) {
+          if (!opts?.create) throw new Error("NotFound");
+          child = new Map();
+          dir.set(subName, child);
+        }
+        return wrapDir(subName, child as MockDir);
+      },
+      async getFileHandle(fileName: string, opts?: { create?: boolean }) {
+        let file = dir.get(fileName) as MockFile | undefined;
+        if (!file) {
+          if (!opts?.create) throw new Error("NotFound");
+          file = { data: new Uint8Array(0) };
+          dir.set(fileName, file);
+        }
+        return {
+          kind: "file" as const,
+          name: fileName,
+          async getFile() {
+            return { arrayBuffer: async () => file!.data.slice().buffer };
+          },
+          async createWritable() {
+            return {
+              async write(d: Uint8Array) { file!.data = d.slice(); },
+              async close() {},
+            };
+          },
+        };
+      },
+      async removeEntry(entryName: string) {
+        dir.delete(entryName);
+      },
+      async *entries() {
+        for (const [k, v] of dir.entries()) {
+          if (v instanceof Map) {
+            yield [k, wrapDir(k, v)] as [string, ReturnType<typeof wrapDir>];
+          } else {
+            yield [
+              k,
+              {
+                kind: "file" as const,
+                name: k,
+                async getFile() {
+                  return { arrayBuffer: async () => v.data.slice().buffer };
+                },
+                async createWritable() {
+                  return {
+                    async write(d: Uint8Array) { v.data = d.slice(); },
+                    async close() {},
+                  };
+                },
+              },
+            ] as [string, { kind: "file"; name: string; getFile: () => Promise<{ arrayBuffer: () => Promise<ArrayBuffer> }>; createWritable: () => Promise<{ write: (d: Uint8Array) => Promise<void>; close: () => Promise<void> }> }];
+          }
+        }
+      },
+    };
+  }
+
+  const opfs = new OpfsStorageAdapter("test_opfs", async () => wrapDir("root", rootOpfs));
+  await opfs.set("records", "/orgs/acme/posts/p1", new Uint8Array([4, 5, 6]));
+  assert.equal((await opfs.checkIntegrityOrReset()).intact, true);
+  // Evict records folder directly
+  const baseDir = rootOpfs.get("test_opfs") as MockDir;
+  (baseDir.get("records") as MockDir).clear();
+  const opfsEvict = await opfs.checkIntegrityOrReset();
+  assert.equal(opfsEvict.intact, false);
+  assert.equal(opfsEvict.resetPerformed, true);
+  await opfs.close();
+});
+
+test("Transferable ArrayBuffer Web Worker roundtrip over MessageChannel", async () => {
+  const channel = new MessageChannel();
+  attachWasmWorkerPort(channel.port2 as unknown as WorkerPortLike);
+
+  const workerPort = channel.port1 as unknown as TransferableWorkerLike;
+  const workerClient = new WasmWorkerClient({ worker: workerPort });
+
+  assert.equal(workerClient.isUsingWorker(), true);
+  assert.equal(await workerClient.version(), 1);
+
+  // Verify Transferable ArrayBuffer detachment on dispatchCommand
+  const { response, transferred } = await workerClient.dispatchCommand(1, new Uint8Array(0));
+  assert.equal(transferred, true);
+  assert.equal(new DataView(response.buffer, response.byteOffset, 4).getUint32(0, true), 1);
+
+  assert.equal(await workerClient.valueCompare(9007199254740993n, 9007199254740992.0), 1);
+  const bRes = await workerClient.bucketFnv1a("foobar", 16);
+  assert.equal(bRes.hash, 0x85944171f73967e8n);
+
+  const recOut = await workerClient.reconcileOverlay(
+    [
+      {
+        partitionId: "acme",
+        path: "/orgs/acme/posts/p1",
+        revision: 1n,
+        generation: 1n,
+        deleted: false,
+        payload: { count: 10n },
+      },
+    ],
+    [
+      {
+        clientId: "w1",
+        mutationId: "wm1",
+        baseRevision: 1n,
+        recordGeneration: 1n,
+        op: MutationOp.INCREMENT,
+        path: "/orgs/acme/posts/p1/count",
+        payload: 7n,
+      },
+    ],
+  );
+  assert.deepEqual(recOut.opStatuses, [ErrorCode.OK]);
+  assert.equal((recOut.records[0].payload as Record<string, ZdbValue>).count, 17n);
+
+  await workerClient.close();
+  channel.port1.close();
+  channel.port2.close();
+});
+
+test("E2E live zdb-server WebSocket + batch include ref resolution + offline reconnect", async () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const serverBin = path.resolve(here, "../../../zig-out/bin/zdb-server");
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "zdb-e2e-srv-"));
+
+  const child = spawn(
+    serverBin,
+    [
+      "--mode=single-node",
+      "--listen=127.0.0.1:0",
+      `--data-dir=${dataDir}`,
+      "--allow-anonymous-dev",
+    ],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+
+  try {
+    const port = await new Promise<number>((resolve, reject) => {
+      let stderrText = "";
+      const timer = setTimeout(() => reject(new Error(`Server startup timeout: ${stderrText}`)), 10_000);
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderrText += chunk.toString("utf8");
+        const m = stderrText.match(/bound port (\d+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(Number(m[1]));
+        }
+      });
+      child.on("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`zdb-server exited early (${code}): ${stderrText}`));
+      });
+    });
+
+    const wsUrl = `ws://127.0.0.1:${port}/ws`;
+
+    // Seed author and posts via raw ZdbClient & register composite index
+    const admin = new ZdbClient({ url: wsUrl, clientId: "admin-1" });
+    await admin.connect();
+    await admin.registerIndex({
+      id: 1,
+      name: "posts_status_score",
+      collectionPattern: "/orgs/$orgId/posts/$postId",
+      kind: IndexKind.COMPOSITE,
+      state: IndexState.READY,
+      fields: [
+        { name: "status", direction: "asc" },
+        { name: "score", direction: "desc" },
+      ],
+    });
+    await admin.at("/orgs/acme/users/u1").set({ name: "Alice", tier: "pro" });
+    await admin.at("/orgs/acme/posts/p1").set({
+      title: "Alpha",
+      status: "open",
+      score: 10n,
+      author: zdbRef("/orgs/acme/users/u1"),
+    });
+    await admin.at("/orgs/acme/posts/p2").set({
+      title: "Beta",
+      status: "open",
+      score: 25n,
+      author: zdbRef("/orgs/acme/users/u1"),
+    });
+    await admin.close();
+
+    // Connect OfflineZdbClient over live WebSocket
+    const offline = new OfflineZdbClient({
+      url: wsUrl,
+      clientId: "offline-e2e",
+      online: true,
+    });
+    await offline.connect();
+
+    // Online query with batch include("author")
+    const onlineQ = await offline
+      .at("/orgs/acme/posts")
+      .where("status", "==", "open")
+      .orderBy("score", "desc")
+      .limit(10)
+      .include("author")
+      .get();
+
+    assert.equal(onlineQ.source, "server");
+    assert.equal(onlineQ.pendingWrites, false);
+    const onlineItems = onlineQ.data as RecordEnvelope[];
+    assert.equal(onlineItems.length, 2);
+    assert.equal(onlineItems[0].path, "/orgs/acme/posts/p2");
+    assert.equal(onlineItems[1].path, "/orgs/acme/posts/p1");
+    assert.equal(onlineQ.includedRefs?.length, 1);
+    assert.equal(onlineQ.includedRefs?.[0].path, "/orgs/acme/users/u1");
+    assert.equal(onlineQ.includedRefs?.[0].status, RefStatus.OK);
+    assert.deepEqual(onlineQ.includedRefs?.[0].record?.payload, { name: "Alice", tier: "pro" });
+
+    // Go offline and verify cached query + batch include ref resolution + optimistic write
+    await offline.simulateOffline();
+
+    await offline.at("/orgs/acme/posts/p3").set({
+      title: "Offline Gamma",
+      status: "open",
+      score: 50n,
+      author: zdbRef("/orgs/acme/users/u1"),
+    });
+
+    const cachedQ = await offline
+      .at("/orgs/acme/posts")
+      .where("status", "==", "open")
+      .orderBy("score", "desc")
+      .limit(10)
+      .include("author")
+      .get();
+
+    assert.equal(cachedQ.source, "cache");
+    assert.equal(cachedQ.pendingWrites, true);
+    const cachedItems = cachedQ.data as RecordEnvelope[];
+    assert.equal(cachedItems.length, 3);
+    assert.equal(cachedItems[0].path, "/orgs/acme/posts/p3");
+    assert.equal(cachedQ.includedRefs?.length, 1);
+    assert.equal(cachedQ.includedRefs?.[0].status, RefStatus.OK);
+    assert.deepEqual(cachedQ.includedRefs?.[0].record?.payload, { name: "Alice", tier: "pro" });
+
+    // Reconnect and flush p3 to live zdb-server
+    const syncReport = await offline.reconnect();
+    assert.equal(syncReport.drain.acked.length, 1);
+    assert.equal(offline.getOutbox().pendingCount(), 0);
+    await offline.close();
+
+    // Verify with a fresh online ZdbClient that p3 is durably committed on zdb-server
+    const verifier = new ZdbClient({ url: wsUrl, clientId: "verifier" });
+    await verifier.connect();
+    const serverP3 = await verifier.at("/orgs/acme/posts/p3").get();
+    assert.equal(serverP3.source, "server");
+    assert.equal((serverP3.data as Record<string, ZdbValue>).title, "Offline Gamma");
+    await verifier.close();
+  } finally {
+    child.kill("SIGKILL");
+    await new Promise<void>((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        resolve();
+        return;
+      }
+      child.once("exit", () => resolve());
+    });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("Regression (Bug 3.3): Lost-ACK INCREMENT against real ZdbEmbeddedClient never double-applies", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "zdb-lost-ack-"));
+  const embedded = ZdbEmbeddedClient.open(tmpDir, { allowAnonymous: true, clientId: "emb-1" });
+  try {
+    await embedded.at("/orgs/acme/posts/p1").set({ likes: 10n });
+
+    let dropNextAck = false;
+    const lostAckTransport: OfflineTransport = {
+      defaultClientId: "lost-ack-client",
+      nextMutationId: () => embedded.nextMutationId(),
+      executeQuery: (req) => embedded.executeQuery(req),
+      executeExplain: (req) => embedded.executeExplain(req),
+      executeTx: (tx) => embedded.executeTx(tx),
+      pullChanges: (pid, afterRev) => embedded.pullChanges(pid, afterRev),
+      async executeMutate(env) {
+        const receipt = await embedded.executeMutate(env);
+        if (dropNextAck) {
+          dropNextAck = false;
+          throw new Error("ECONNRESET: socket closed before ACK delivered");
+        }
+        return receipt;
+      },
+    };
+
+    const client = new OfflineZdbClient({
+      clientId: "lost-ack-client",
+      transport: lostAckTransport,
+      online: true,
+    });
+
+    // Seed client cache at rev 1 (likes = 10n)
+    const initial = await client.at("/orgs/acme/posts/p1").get();
+    assert.equal((initial.data as Record<string, ZdbValue>).likes, 10n);
+
+    // Client sends INCREMENT(+5n): server commits rev 2 (likes = 15n), but ACK is lost!
+    dropNextAck = true;
+    await client.at("/orgs/acme/posts/p1/likes").increment(5n);
+    assert.equal(client.getOutbox().pendingCount(), 1);
+    assert.equal((client.at("/orgs/acme/posts/p1").getSync().data as Record<string, ZdbValue>).likes, 15n);
+
+    // Suppose client also happens to read rev 2 (likes = 15n) from server before reconnect drains outbox
+    await client.executeQuery({ path: "/orgs/acme/posts/p1", exactGet: true });
+    assert.equal(client.getCache().getRecord("/orgs/acme/posts/p1")?.revision, 2n);
+
+    // Reconnect drains the pending INCREMENT idempotently -> server returns rev 2 receipt;
+    // confirmed cache and mirror MUST remain 15n (never 20n!)
+    const report = await client.reconnect();
+    assert.equal(report.drain.acked.length, 1);
+    assert.equal(client.getOutbox().pendingCount(), 0);
+
+    const afterReconnect = client.at("/orgs/acme/posts/p1").getSync();
+    assert.equal(afterReconnect.pendingWrites, false);
+    assert.equal((afterReconnect.data as Record<string, ZdbValue>).likes, 15n);
+
+    const serverDirect = embedded.getDirect("/orgs/acme/posts/p1") as Record<string, ZdbValue>;
+    assert.equal(serverDirect.likes, 15n);
+
+    // Also verify case where cache was still at rev 1 before reconnect()
+    dropNextAck = true;
+    await client.at("/orgs/acme/posts/p1/likes").increment(3n);
+    assert.equal(client.getOutbox().pendingCount(), 1);
+    await client.reconnect();
+    assert.equal((client.at("/orgs/acme/posts/p1").getSync().data as Record<string, ZdbValue>).likes, 18n);
+    assert.equal((embedded.getDirect("/orgs/acme/posts/p1") as Record<string, ZdbValue>).likes, 18n);
+
+    await client.close();
+  } finally {
+    embedded.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Regression (Bug 3.2b & 3.2c): Multi-partition database_epoch rollback & Step 2 flush retention", async () => {
+  class MultiPartServerTransport extends MockOfflineServerTransport {
+    private partitionFromPath(p: string): string {
+      const segs = p.split("/").filter(Boolean);
+      return segs[1] ?? "acme";
+    }
+
+    override async executeMutate(env: MutationEnvelope): Promise<MutationReceipt> {
+      const res = await super.executeMutate(env);
+      const pid = this.partitionFromPath(env.path);
+      const rec = this.records.get(env.path);
+      if (rec) {
+        this.records.set(env.path, { ...rec, partitionId: pid });
+      }
+      const lastEv = this.changeLog[this.changeLog.length - 1];
+      if (lastEv && lastEv.recordPath === env.path) {
+        this.changeLog[this.changeLog.length - 1] = { ...lastEv, partitionId: pid };
+      }
+      return res;
+    }
+
+    override async pullChanges(
+      partitionId: string,
+      afterRevision: bigint | number,
+      expectedEpoch?: bigint | number,
+    ): Promise<SyncPullResp> {
+      if (expectedEpoch !== undefined && BigInt(expectedEpoch) !== this.databaseEpoch) {
+        throw new ZdbError(ErrorCode.FORCE_RESYNC, "database_epoch changed");
+      }
+      const after = BigInt(afterRevision);
+      const events = this.changeLog.filter(
+        (e) => e.partitionId === partitionId && e.revision > after,
+      );
+      return {
+        databaseEpoch: this.databaseEpoch,
+        currentRevision: this.revision,
+        gcFloorRevision: 0n,
+        securityVersion: this.securityVersion,
+        events,
+      };
+    }
+  }
+
+  const server = new MultiPartServerTransport();
+  await server.executeMutate({
+    clientId: "seed",
+    mutationId: "s-a1",
+    op: MutationOp.SET,
+    path: "/orgs/orgA/posts/a1",
+    payload: { title: "OrgA v1" },
+  });
+  await server.executeMutate({
+    clientId: "seed",
+    mutationId: "s-b1",
+    op: MutationOp.SET,
+    path: "/orgs/orgB/posts/b1",
+    payload: { title: "OrgB v1" },
+  });
+
+  const client = new OfflineZdbClient({
+    clientId: "multi-part-c",
+    transport: server,
+    online: true,
+  });
+
+  // Watch BOTH partitions so both are tracked at epoch 1
+  const unwatchA = await client.at("/orgs/orgA/posts").watchCollection(() => {});
+  const unwatchB = await client.at("/orgs/orgB/posts").watchCollection(() => {});
+  assert.equal(client.at("/orgs/orgA/posts").listSync().data.length, 1);
+  assert.equal(client.at("/orgs/orgB/posts").listSync().data.length, 1);
+
+  // Go offline and stage a write in orgB (no watch on /orgs/orgB/posts/b_flushed directly,
+  // and also check an unwatched path /orgs/orgC/posts/c_flushed!)
+  await client.simulateOffline();
+  await client.at("/orgs/orgB/posts/b_flushed").set({ title: "Flushed In Step 2" });
+  await client.at("/orgs/orgC/posts/c_flushed").set({ title: "Unwatched Flushed In Step 2" });
+
+  // Server restores backup -> epoch bumps 1 -> 2 across all partitions
+  server.simulateBackupRestore(2n, [
+    {
+      partitionId: "orgA",
+      path: "/orgs/orgA/posts/a1",
+      revision: 1n,
+      generation: 1n,
+      deleted: false,
+      payload: { title: "OrgA Restored Epoch 2" },
+    },
+    {
+      partitionId: "orgB",
+      path: "/orgs/orgB/posts/b1",
+      revision: 2n,
+      generation: 1n,
+      deleted: false,
+      payload: { title: "OrgB Restored Epoch 2" },
+    },
+  ]);
+
+  // Reconnect: Step 2 flushes b_flushed & c_flushed into epoch 2;
+  // Step 4 detects epoch change on orgA and MUST reset + pull ALL partitions (orgA, orgB, orgC)
+  // AND retain Step 2 flushed writes!
+  const report = await client.reconnect();
+  assert.equal(report.epochReset, true);
+  assert.equal(report.newDatabaseEpoch, 2n);
+  assert.ok(report.pulledPartitions.includes("orgA"));
+  assert.ok(report.pulledPartitions.includes("orgB"));
+  assert.ok(report.pulledPartitions.includes("orgC"));
+
+  const orgAList = client.at("/orgs/orgA/posts").listSync().data;
+  const orgBList = client.at("/orgs/orgB/posts").listSync().data;
+  assert.equal(orgAList.length, 1);
+  assert.deepEqual(orgAList[0].payload, { title: "OrgA Restored Epoch 2" });
+  assert.equal(orgBList.length, 2);
+  assert.deepEqual(
+    orgBList.find((r) => r.path === "/orgs/orgB/posts/b_flushed")?.payload,
+    { title: "Flushed In Step 2" },
+  );
+  assert.deepEqual(client.at("/orgs/orgC/posts/c_flushed").getSync().data, {
+    title: "Unwatched Flushed In Step 2",
+  });
+
+  await unwatchA();
+  await unwatchB();
+  await client.close();
+});
+
+test("Regression (Bug 3.1d): Corrupt cache JSON bytes self-heal on init() while preserving outbox", async () => {
+  const storage = new MemoryPersistenceAdapter();
+  const server = new MockOfflineServerTransport();
+  await server.executeMutate({
+    clientId: "seed",
+    mutationId: "s1",
+    op: MutationOp.SET,
+    path: "/orgs/acme/posts/p1",
+    payload: { title: "Valid Before Corruption" },
+  });
+
+  const c1 = new OfflineZdbClient({ clientId: "corrupt-1", transport: server, storage, online: true });
+  await c1.at("/orgs/acme/posts/p1").get();
+  await c1.simulateOffline();
+  await c1.at("/orgs/acme/posts/p2").set({ title: "Must Survive Corrupt Cache" });
+  await c1.close();
+
+  // Case A: Corrupt JSON bytes in "records" while integrity manifest matches keys
+  await storage.set("records", "/orgs/acme/posts/p1", new TextEncoder().encode("{corrupt json!!!"));
+
+  const evictionReports: string[] = [];
+  const c2 = new OfflineZdbClient({
+    clientId: "corrupt-1",
+    transport: server,
+    storage,
+    online: false,
+    onStorageEviction: (r) => evictionReports.push(r.reason ?? ""),
+  });
+  const reportA = await c2.init();
+  assert.equal(reportA.intact, false);
+  assert.equal(reportA.resetPerformed, true);
+  assert.ok(evictionReports[0].includes("corrupt_cache_data"));
+  assert.equal(c2.at("/orgs/acme/posts/p1").getSync().data, ABSENT);
+  assert.equal(c2.getOutbox().pendingCount(), 1);
+  assert.deepEqual(c2.at("/orgs/acme/posts/p2").getSync().data, {
+    title: "Must Survive Corrupt Cache",
+  });
+  await c2.close();
+
+  // Case B: Corrupt JSON bytes in "meta" cache_meta_v1
+  await storage.set("meta", "cache_meta_v1", new TextEncoder().encode("not-valid-json"));
+  const c3 = new OfflineZdbClient({
+    clientId: "corrupt-1",
+    transport: server,
+    storage,
+    online: false,
+  });
+  const reportB = await c3.init();
+  assert.equal(reportB.intact, false);
+  assert.equal(reportB.resetPerformed, true);
+  assert.equal(c3.getOutbox().pendingCount(), 1);
+  await c3.close();
+});
+
+test("Regression (Shard 6 Finding 7): reconnect() Step 5 applies wasmBridge.reconcileOverlay output to mirror", async () => {
+  const channel = new MessageChannel();
+  attachWasmWorkerPort(channel.port2 as unknown as WorkerPortLike);
+  const wasmClient = new WasmWorkerClient({
+    worker: channel.port1 as unknown as TransferableWorkerLike,
+  });
+
+  // Spy/wrap wasmClient.reconcileOverlay to verify its output is consumed by ReactiveMirror
+  let wasmCallCount = 0;
+  const origReconcile = wasmClient.reconcileOverlay.bind(wasmClient);
+  wasmClient.reconcileOverlay = async (records, outbox, rules) => {
+    wasmCallCount += 1;
+    const res = await origReconcile(records, outbox, rules);
+    // Tag payload via WASM path so we can prove mirror holds WASM-produced state (not JS mirror.reconcile)
+    return {
+      opStatuses: res.opStatuses,
+      records: res.records.map((r) =>
+        r.path === "/orgs/acme/posts/p_wasm"
+          ? { ...r, payload: { ...(r.payload as Record<string, ZdbValue>), reconciledByWasm: true } }
+          : r,
+      ),
+    };
+  };
+
+  const server = new MockOfflineServerTransport();
+  const client = new OfflineZdbClient({
+    clientId: "wasm-step5",
+    transport: server,
+    wasmBridge: wasmClient,
+    online: false,
+  });
+  await client.init();
+
+  await client.at("/orgs/acme/posts/p_wasm").set({ title: "Pending WASM" });
+
+  // Force transient failure during drain so p_wasm remains in outbox for Step 5
+  server.failFirstMutateTransient = true;
+  const report = await client.reconnect();
+  assert.equal(report.drain.haltedOnTransientError, true);
+  assert.equal(wasmCallCount, 1);
+
+  const mirrorRec = client.getMirror().getRecordSync("/orgs/acme/posts/p_wasm");
+  assert.ok(mirrorRec);
+  assert.equal((mirrorRec.payload as Record<string, ZdbValue>).reconciledByWasm, true);
+  assert.equal(client.at("/orgs/acme/posts/p_wasm").getSync().pendingWrites, true);
+
+  await client.close();
+  await wasmClient.close();
+  channel.port1.close();
+  channel.port2.close();
+});

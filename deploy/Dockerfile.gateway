@@ -1,0 +1,77 @@
+# ZDB Stateless Gateway Multi-Stage Dockerfile
+# Runs zdb-server in --mode=gateway (HTTP/WebSocket edge, JWT/OIDC auth, routing, fan-out).
+# Configured with Cloud Run / stateless container defaults (PORT=8080, /healthz, /metrics).
+# Local verification only (R5): never provisioned against live cloud infrastructure.
+
+ARG ZIG_VERSION=0.17.1
+ARG DEBIAN_BASE=debian:bookworm-slim
+
+FROM ${DEBIAN_BASE} AS builder
+
+ARG ZIG_VERSION
+ARG TARGETARCH
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eu; \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) ZIG_ARCH="x86_64" ;; \
+      arm64) ZIG_ARCH="aarch64" ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    ZIG_TARBALL="zig-${ZIG_ARCH}-linux-${ZIG_VERSION}.tar.xz"; \
+    curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TARBALL}" -o "/tmp/${ZIG_TARBALL}"; \
+    tar -xJf "/tmp/${ZIG_TARBALL}" -C /opt; \
+    ln -s "/opt/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig; \
+    rm -f "/tmp/${ZIG_TARBALL}"; \
+    zig version
+
+WORKDIR /src
+
+# Copy build graph and pure-Zig workspace sources (zero external dependencies)
+COPY build.zig build.zig.zon ./
+COPY core ./core
+COPY server ./server
+COPY ffi ./ffi
+COPY bench ./bench
+
+RUN zig build server -Doptimize=ReleaseSafe --prefix /out
+
+FROM ${DEBIAN_BASE} AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --gid 10001 zdb \
+    && useradd --uid 10001 --gid zdb --home-dir /nonexistent --shell /usr/sbin/nologin zdb
+
+COPY --from=builder /out/bin/zdb-server /usr/local/bin/zdb-server
+
+ENV PORT=8080 \
+    ZDB_MODE=gateway \
+    ZDB_CORE_ENDPOINTS=zdb-core:9090 \
+    ZDB_HEALTH_PATH=/healthz \
+    ZDB_METRICS_PATH=/metrics \
+    ZDB_WS_IDLE_TIMEOUT_SEC=3600 \
+    ZDB_WS_MAX_PENDING_BYTES=1048576 \
+    ZDB_WS_MAX_SUBS_PER_CONN=256 \
+    ZDB_JWT_ISSUER="" \
+    ZDB_JWT_AUDIENCE="" \
+    ZDB_JWKS_URL=""
+
+EXPOSE 8080
+
+USER zdb:zdb
+WORKDIR /
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${PORT:-8080}/healthz" || exit 1
+
+ENTRYPOINT ["/usr/local/bin/zdb-server"]
+CMD ["--mode=gateway"]

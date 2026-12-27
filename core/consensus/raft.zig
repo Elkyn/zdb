@@ -1,0 +1,2954 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const model = @import("../model/mod.zig");
+const codec = @import("../codec/mod.zig");
+const io_mod = @import("../io/mod.zig");
+const storage = @import("../storage/mod.zig");
+const partition = @import("../partition/mod.zig");
+const query = @import("../query/mod.zig");
+const security = @import("../security/mod.zig");
+const realtime = @import("../realtime/mod.zig");
+const raft_log = @import("raft_log.zig");
+const raft_snapshot = @import("raft_snapshot.zig");
+const raft_transport = @import("raft_transport.zig");
+
+const Path = model.Path;
+const Value = model.Value;
+const ErrorCode = model.ErrorCode;
+const MutationEnvelope = model.MutationEnvelope;
+const MutationOp = model.MutationOp;
+const MutationReceipt = model.MutationReceipt;
+const TxSubOp = model.TxSubOp;
+const TxPayload = model.TxPayload;
+const ReadSetEntry = model.ReadSetEntry;
+const RangeReadEntry = model.RangeReadEntry;
+const IndexDef = model.IndexDef;
+const IndexField = model.IndexField;
+const IndexKind = model.IndexKind;
+const IndexState = model.IndexState;
+const SortDirection = model.SortDirection;
+const wire = codec.wire_codec;
+const storage_codec = codec.storage_codec;
+const Clock = io_mod.Clock;
+const Rng = io_mod.Rng;
+const NetworkIO = io_mod.NetworkIO;
+const NodeId = io_mod.NodeId;
+const PartitionEngine = partition.PartitionEngine;
+const MutateOutcome = partition.MutateOutcome;
+const AuthContext = security.AuthContext;
+const RlsEngine = security.RlsEngine;
+const RawPolicy = security.RawPolicy;
+const MembershipStore = security.MembershipStore;
+const SecurityVersionTracker = security.SecurityVersionTracker;
+const RealtimeEngine = realtime.RealtimeEngine;
+
+pub const Role = enum {
+    follower,
+    candidate,
+    leader,
+};
+
+pub const EntryKind = raft_log.EntryKind;
+pub const LogEntry = raft_log.LogEntry;
+pub const RaftLog = raft_log.RaftLog;
+pub const RaftSnapshot = raft_snapshot.RaftSnapshot;
+pub const RaftRpcMessage = raft_transport.RaftRpcMessage;
+
+pub const RaftConfig = struct {
+    group_id: []const u8 = "__raft__",
+    election_timeout_min_ns: i64 = 150 * std.time.ns_per_ms,
+    election_timeout_max_ns: i64 = 300 * std.time.ns_per_ms,
+    heartbeat_interval_ns: i64 = 40 * std.time.ns_per_ms,
+    max_entries_per_append: usize = 64,
+    enable_pre_vote: bool = true,
+    sync_writes: bool = true,
+    auto_compact_threshold: u64 = 256,
+    retain_log_entries: u64 = 32,
+    max_cached_results: usize = 1024,
+    read_index_timeout_ns: i64 = 5 * std.time.ns_per_s,
+};
+
+const acl_member_meta_prefix: []const u8 = "raft_acl_member:";
+const acl_member_meta_prefix_end: []const u8 = "raft_acl_member;";
+const rls_policy_meta_prefix: []const u8 = "raft_rls_policy:";
+const rls_policy_meta_prefix_end: []const u8 = "raft_rls_policy;";
+const index_def_meta_prefix: []const u8 = "raft_index_def:";
+const index_def_meta_prefix_end: []const u8 = "raft_index_def;";
+const index_state_meta_prefix: []const u8 = "raft_index_state:";
+const index_state_meta_prefix_end: []const u8 = "raft_index_state;";
+
+pub const RaftCommandTag = enum(u8) {
+    mutate = 1,
+    delete_subtree = 2,
+    grant_membership = 3,
+    revoke_membership = 4,
+    register_policy = 5,
+    add_index = 6,
+    set_index_state = 7,
+};
+
+pub const DeleteSubtreeCmd = struct {
+    prefix_path: Path,
+    client_id: []const u8,
+    mutation_id: []const u8,
+    base_revision: u64 = 0,
+    auth: ?AuthContext = null,
+};
+
+pub const GrantMembershipCmd = struct {
+    partition_id: []const u8,
+    org_id: []const u8,
+    uid: []const u8,
+    role: []const u8,
+};
+
+pub const RevokeMembershipCmd = struct {
+    partition_id: []const u8,
+    org_id: []const u8,
+    uid: []const u8,
+};
+
+pub const RegisterPolicyCmd = struct {
+    partition_id: []const u8,
+    policy: RawPolicy,
+};
+
+pub const SetIndexStateCmd = struct {
+    partition_id: []const u8,
+    index_id: u32,
+    state: IndexState,
+};
+
+pub const RaftCommand = union(RaftCommandTag) {
+    mutate: struct {
+        env: MutationEnvelope,
+        auth: ?AuthContext = null,
+    },
+    delete_subtree: DeleteSubtreeCmd,
+    grant_membership: GrantMembershipCmd,
+    revoke_membership: RevokeMembershipCmd,
+    register_policy: RegisterPolicyCmd,
+    add_index: IndexDef,
+    set_index_state: SetIndexStateCmd,
+};
+
+pub const DecodedRaftCommand = struct {
+    cmd: RaftCommand,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *DecodedRaftCommand) void {
+        self.arena.deinit();
+    }
+};
+
+pub fn encodeCommand(allocator: Allocator, cmd: RaftCommand) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+
+    try buf.append(allocator, @intFromEnum(std.meta.activeTag(cmd)));
+    switch (cmd) {
+        .mutate => |m| {
+            try encodeFullMutationEnvelope(&buf, allocator, m.env);
+            try encodeOptAuth(&buf, allocator, m.auth);
+        },
+        .delete_subtree => |d| {
+            try wire.writeBytes(&buf, allocator, d.prefix_path.bytes);
+            try wire.writeBytes(&buf, allocator, d.client_id);
+            try wire.writeBytes(&buf, allocator, d.mutation_id);
+            try wire.writeU64Le(&buf, allocator, d.base_revision);
+            try encodeOptAuth(&buf, allocator, d.auth);
+        },
+        .grant_membership => |g| {
+            try wire.writeBytes(&buf, allocator, g.partition_id);
+            try wire.writeBytes(&buf, allocator, g.org_id);
+            try wire.writeBytes(&buf, allocator, g.uid);
+            try wire.writeBytes(&buf, allocator, g.role);
+        },
+        .revoke_membership => |r| {
+            try wire.writeBytes(&buf, allocator, r.partition_id);
+            try wire.writeBytes(&buf, allocator, r.org_id);
+            try wire.writeBytes(&buf, allocator, r.uid);
+        },
+        .register_policy => |rp| {
+            try wire.writeBytes(&buf, allocator, rp.partition_id);
+            try wire.writeBytes(&buf, allocator, rp.policy.pattern);
+            try writeOptBytes(&buf, allocator, rp.policy.can_get);
+            try writeOptBytes(&buf, allocator, rp.policy.can_list);
+            try writeOptBytes(&buf, allocator, rp.policy.can_create);
+            try writeOptBytes(&buf, allocator, rp.policy.can_update);
+            try writeOptBytes(&buf, allocator, rp.policy.can_delete);
+        },
+        .add_index => |def| {
+            try wire.writeU32Le(&buf, allocator, def.id);
+            try wire.writeBytes(&buf, allocator, def.name);
+            try wire.writeBytes(&buf, allocator, def.collection_pattern);
+            try buf.append(allocator, @intFromEnum(def.kind));
+            try buf.append(allocator, @intFromEnum(def.state));
+            try wire.writeU32Le(&buf, allocator, @intCast(def.max_array_index_elements));
+            try wire.writeU32Le(&buf, allocator, @intCast(def.fields.len));
+            for (def.fields) |f| {
+                try wire.writeBytes(&buf, allocator, f.name);
+                try buf.append(allocator, @intFromEnum(f.direction));
+            }
+        },
+        .set_index_state => |s| {
+            try wire.writeBytes(&buf, allocator, s.partition_id);
+            try wire.writeU32Le(&buf, allocator, s.index_id);
+            try buf.append(allocator, @intFromEnum(s.state));
+        },
+    }
+    return buf.toOwnedSlice(allocator);
+}
+
+pub fn decodeCommand(backing_allocator: Allocator, bytes: []const u8) !DecodedRaftCommand {
+    var arena = std.heap.ArenaAllocator.init(backing_allocator);
+    errdefer arena.deinit();
+    const alloc = arena.allocator();
+
+    if (bytes.len == 0) return error.UnexpectedEof;
+    var pos: usize = 0;
+    const tag = std.enums.fromInt(RaftCommandTag, bytes[pos]) orelse return error.InvalidEncoding;
+    pos += 1;
+
+    const cmd: RaftCommand = switch (tag) {
+        .mutate => blk: {
+            const env = try decodeFullMutationEnvelope(alloc, bytes, &pos);
+            const auth = try decodeOptAuth(alloc, bytes, &pos);
+            break :blk .{ .mutate = .{ .env = env, .auth = auth } };
+        },
+        .delete_subtree => blk: {
+            const pbytes = try wire.readBytesDup(bytes, &pos, alloc);
+            const p = Path.parse(pbytes) catch return error.InvalidPath;
+            const cid = try wire.readBytesDup(bytes, &pos, alloc);
+            const mid = try wire.readBytesDup(bytes, &pos, alloc);
+            const base_rev = try wire.readU64Le(bytes, &pos);
+            const auth = try decodeOptAuth(alloc, bytes, &pos);
+            break :blk .{ .delete_subtree = .{
+                .prefix_path = p,
+                .client_id = cid,
+                .mutation_id = mid,
+                .base_revision = base_rev,
+                .auth = auth,
+            } };
+        },
+        .grant_membership => blk: {
+            const pid = try wire.readBytesDup(bytes, &pos, alloc);
+            const org = try wire.readBytesDup(bytes, &pos, alloc);
+            const uid = try wire.readBytesDup(bytes, &pos, alloc);
+            const role = try wire.readBytesDup(bytes, &pos, alloc);
+            break :blk .{ .grant_membership = .{
+                .partition_id = pid,
+                .org_id = org,
+                .uid = uid,
+                .role = role,
+            } };
+        },
+        .revoke_membership => blk: {
+            const pid = try wire.readBytesDup(bytes, &pos, alloc);
+            const org = try wire.readBytesDup(bytes, &pos, alloc);
+            const uid = try wire.readBytesDup(bytes, &pos, alloc);
+            break :blk .{ .revoke_membership = .{
+                .partition_id = pid,
+                .org_id = org,
+                .uid = uid,
+            } };
+        },
+        .register_policy => blk: {
+            const pid = try wire.readBytesDup(bytes, &pos, alloc);
+            const pattern = try wire.readBytesDup(bytes, &pos, alloc);
+            const cg = try readOptBytes(alloc, bytes, &pos);
+            const cl = try readOptBytes(alloc, bytes, &pos);
+            const cc = try readOptBytes(alloc, bytes, &pos);
+            const cu = try readOptBytes(alloc, bytes, &pos);
+            const cd = try readOptBytes(alloc, bytes, &pos);
+            break :blk .{ .register_policy = .{
+                .partition_id = pid,
+                .policy = .{
+                    .pattern = pattern,
+                    .can_get = cg,
+                    .can_list = cl,
+                    .can_create = cc,
+                    .can_update = cu,
+                    .can_delete = cd,
+                },
+            } };
+        },
+        .add_index => blk: {
+            const id = try wire.readU32Le(bytes, &pos);
+            const name = try wire.readBytesDup(bytes, &pos, alloc);
+            const pat = try wire.readBytesDup(bytes, &pos, alloc);
+            if (pos + 2 > bytes.len) return error.UnexpectedEof;
+            const kind = std.enums.fromInt(IndexKind, bytes[pos]) orelse return error.InvalidEncoding;
+            const state = std.enums.fromInt(IndexState, bytes[pos + 1]) orelse return error.InvalidEncoding;
+            pos += 2;
+            const max_arr = try wire.readU32Le(bytes, &pos);
+            const fcount = try wire.readU32Le(bytes, &pos);
+            const fields = try alloc.alloc(IndexField, fcount);
+            for (0..fcount) |i| {
+                const fname = try wire.readBytesDup(bytes, &pos, alloc);
+                if (pos >= bytes.len) return error.UnexpectedEof;
+                const dir = std.enums.fromInt(SortDirection, bytes[pos]) orelse return error.InvalidEncoding;
+                pos += 1;
+                fields[i] = .{ .name = fname, .direction = dir };
+            }
+            break :blk .{ .add_index = .{
+                .id = id,
+                .name = name,
+                .collection_pattern = pat,
+                .kind = kind,
+                .fields = fields,
+                .state = state,
+                .max_array_index_elements = max_arr,
+            } };
+        },
+        .set_index_state => blk: {
+            const pid = try wire.readBytesDup(bytes, &pos, alloc);
+            const id = try wire.readU32Le(bytes, &pos);
+            if (pos >= bytes.len) return error.UnexpectedEof;
+            const state = std.enums.fromInt(IndexState, bytes[pos]) orelse return error.InvalidEncoding;
+            pos += 1;
+            break :blk .{ .set_index_state = .{
+                .partition_id = pid,
+                .index_id = id,
+                .state = state,
+            } };
+        },
+    };
+    if (pos != bytes.len) return error.InvalidEncoding;
+    return .{ .cmd = cmd, .arena = arena };
+}
+
+pub const ProposalSubmitResult = union(enum) {
+    proposed: struct {
+        index: u64,
+        term: u64,
+    },
+    not_leader: struct {
+        leader_hint: ?NodeId,
+    },
+};
+
+pub const ProposalPollResult = union(enum) {
+    pending,
+    committed: MutateOutcome,
+    not_leader: struct {
+        leader_hint: ?NodeId,
+    },
+
+    pub fn deinit(self: ProposalPollResult, allocator: Allocator) void {
+        switch (self) {
+            .committed => |o| o.deinit(allocator),
+            else => {},
+        }
+    }
+};
+
+pub const ReadIndexStartResult = union(enum) {
+    started: struct {
+        request_id: u64,
+        read_index: u64,
+    },
+    not_leader: struct {
+        leader_hint: ?NodeId,
+    },
+};
+
+pub const ReadIndexPollResult = union(enum) {
+    pending,
+    ready: struct {
+        read_index: u64,
+        applied_index: u64,
+        security_version: u64,
+    },
+    not_leader: struct {
+        leader_hint: ?NodeId,
+    },
+};
+
+pub const FollowerReadOptions = struct {
+    max_lag_entries: u64 = 4,
+    max_staleness_ns: i64 = 200 * std.time.ns_per_ms,
+    min_security_version: u64 = 0,
+};
+
+pub const FollowerFallbackReason = enum {
+    no_leader,
+    lease_expired,
+    replication_lag,
+    stale_security_version,
+    leader_commit_unconfirmed,
+};
+
+pub const FollowerReadOutcome = union(enum) {
+    ok: struct {
+        value: Value,
+        served_by_follower: bool,
+        applied_index: u64,
+        security_version: u64,
+    },
+    permission_denied,
+    fallback_read_index: struct {
+        leader_hint: ?NodeId,
+        reason: FollowerFallbackReason,
+    },
+
+    pub fn deinit(self: FollowerReadOutcome, allocator: Allocator) void {
+        switch (self) {
+            .ok => |r| r.value.deinit(allocator),
+            else => {},
+        }
+    }
+};
+
+const PendingRead = struct {
+    id: u64,
+    read_index: u64,
+    term: u64,
+    min_hb_seq: u64,
+    created_ns: i64,
+    from_peer: ?NodeId = null, // non-null if requested via ReadIndexReq RPC
+    quorum_confirmed: bool = false,
+};
+
+const AppliedResultSlot = struct {
+    term: u64,
+    outcome: MutateOutcome,
+};
+
+/// Single-Group Raft consensus node driving a deterministic `PartitionEngine` state machine.
+pub const RaftNode = struct {
+    allocator: Allocator,
+    node_id: NodeId,
+    peers: []NodeId, // excluding self
+    total_nodes: usize,
+    config: RaftConfig,
+
+    clock: Clock,
+    rng: *Rng,
+    network: NetworkIO,
+
+    pe: *PartitionEngine,
+    rls_engine: ?*RlsEngine,
+    membership_store: ?*MembershipStore,
+    security_tracker: ?*SecurityVersionTracker,
+    realtime_engine: ?*RealtimeEngine,
+
+    log: RaftLog,
+    role: Role = .follower,
+    leader_id: ?NodeId = null,
+    commit_index: u64 = 0,
+    applied_index: u64 = 0,
+    term_start_index: u64 = 0,
+
+    // Election & pre-vote tracking
+    in_pre_vote: bool = false,
+    votes_received: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    election_deadline_ns: i64 = 0,
+    last_heartbeat_sent_ns: i64 = 0,
+    last_leader_contact_ns: i64 = 0,
+
+    // Leader replication state
+    next_index: std.AutoHashMapUnmanaged(NodeId, u64) = .empty,
+    match_index: std.AutoHashMapUnmanaged(NodeId, u64) = .empty,
+    peer_hb_ack_seq: std.AutoHashMapUnmanaged(NodeId, u64) = .empty,
+    peer_last_ack_ns: std.AutoHashMapUnmanaged(NodeId, i64) = .empty,
+    next_heartbeat_seq: u64 = 1,
+    leader_commit_observed: u64 = 0,
+    leader_security_version_observed: u64 = 1,
+
+    // Snapshot cache for InstallSnapshot to lagging followers
+    cached_snapshot: ?struct {
+        index: u64,
+        term: u64,
+        encoded: []u8,
+    } = null,
+
+    // Proposal outcomes & pending ReadIndex requests
+    applied_results: std.AutoHashMapUnmanaged(u64, AppliedResultSlot) = .empty,
+    applied_result_order: std.ArrayList(u64) = .empty,
+    applied_result_head: usize = 0,
+    pending_reads: std.ArrayList(PendingRead) = .empty,
+    next_read_id: u64 = 1,
+
+    // Remote ReadIndex responses received by followers (request_id -> ReadIndexResp), bounded
+    remote_read_responses: std.AutoHashMapUnmanaged(u64, raft_transport.ReadIndexResp) = .empty,
+    remote_read_response_order: std.ArrayList(u64) = .empty,
+
+    // Stats for DST assertions
+    elections_started: u64 = 0,
+    snapshots_sent: u64 = 0,
+    snapshots_installed: u64 = 0,
+
+    pub fn init(
+        allocator: Allocator,
+        node_id: NodeId,
+        all_nodes: []const NodeId,
+        config: RaftConfig,
+        clock: Clock,
+        rng: *Rng,
+        network: NetworkIO,
+        pe: *PartitionEngine,
+        rls_engine: ?*RlsEngine,
+        membership_store: ?*MembershipStore,
+        security_tracker: ?*SecurityVersionTracker,
+        realtime_engine: ?*RealtimeEngine,
+    ) anyerror!RaftNode {
+        var peer_list: std.ArrayList(NodeId) = .empty;
+        errdefer peer_list.deinit(allocator);
+        for (all_nodes) |nid| {
+            if (nid != node_id) {
+                try peer_list.append(allocator, nid);
+            }
+        }
+        const peers = try peer_list.toOwnedSlice(allocator);
+        errdefer allocator.free(peers);
+
+        var log = try RaftLog.open(allocator, pe.lsm, config.group_id, config.sync_writes);
+        errdefer log.deinit();
+
+        const applied = log.appliedIndex();
+        var self = RaftNode{
+            .allocator = allocator,
+            .node_id = node_id,
+            .peers = peers,
+            .total_nodes = peers.len + 1,
+            .config = config,
+            .clock = clock,
+            .rng = rng,
+            .network = network,
+            .pe = pe,
+            .rls_engine = rls_engine,
+            .membership_store = membership_store,
+            .security_tracker = security_tracker,
+            .realtime_engine = realtime_engine,
+            .log = log,
+            .commit_index = applied,
+            .applied_index = applied,
+            .leader_security_version_observed = pe.currentSecurityVersion(),
+        };
+        try self.reloadDurableStateMachineMeta();
+        self.leader_security_version_observed = pe.currentSecurityVersion();
+        self.resetElectionTimer();
+        return self;
+    }
+
+    pub fn deinit(self: *RaftNode) void {
+        self.votes_received.deinit(self.allocator);
+        self.next_index.deinit(self.allocator);
+        self.match_index.deinit(self.allocator);
+        self.peer_hb_ack_seq.deinit(self.allocator);
+        self.peer_last_ack_ns.deinit(self.allocator);
+        if (self.cached_snapshot) |cs| self.allocator.free(cs.encoded);
+        var rit = self.applied_results.valueIterator();
+        while (rit.next()) |slot| slot.outcome.deinit(self.allocator);
+        self.applied_results.deinit(self.allocator);
+        self.applied_result_order.deinit(self.allocator);
+        self.pending_reads.deinit(self.allocator);
+        self.remote_read_responses.deinit(self.allocator);
+        self.remote_read_response_order.deinit(self.allocator);
+        self.log.deinit();
+        self.allocator.free(self.peers);
+    }
+
+    pub fn quorum(self: *const RaftNode) usize {
+        return (self.total_nodes / 2) + 1;
+    }
+
+    pub fn isLeader(self: *const RaftNode) bool {
+        return self.role == .leader;
+    }
+
+    pub fn currentTerm(self: *const RaftNode) u64 {
+        return self.log.currentTerm();
+    }
+
+    /// Drives timers, incoming RPCs, commit advancement, and deterministic state-machine application.
+    pub fn step(self: *RaftNode) anyerror!void {
+        const now = self.clock.nowNs();
+
+        // 1. Drain all available inbound RPCs
+        while (try raft_transport.pollRecvRpc(self.allocator, self.network, self.node_id)) |env| {
+            defer env.deinit(self.allocator);
+            try self.handleRpc(env.from, env.msg);
+        }
+
+        // 2. Drive election / heartbeat timers
+        switch (self.role) {
+            .leader => {
+                if (now - self.last_heartbeat_sent_ns >= self.config.heartbeat_interval_ns) {
+                    try self.sendAppendEntriesToAll();
+                    self.last_heartbeat_sent_ns = now;
+                }
+            },
+            .follower, .candidate => {
+                if (now >= self.election_deadline_ns) {
+                    try self.onElectionTimeout();
+                }
+            },
+        }
+
+        // 3. Advance commit index (single-node or quorum) & apply state machine
+        if (self.role == .leader) {
+            self.advanceLeaderCommitIndex();
+            self.updatePendingReads();
+        }
+        try self.applyCommitted();
+
+        // 4. Optional automatic log compaction
+        if (self.config.auto_compact_threshold > 0 and
+            self.applied_index > self.log.snapshotIndex() + self.config.auto_compact_threshold and
+            self.applied_index > self.config.retain_log_entries)
+        {
+            const target = self.applied_index - self.config.retain_log_entries;
+            try self.compactLog(target);
+        }
+    }
+
+    /// Forces graceful leader stepdown (for testing / maintenance).
+    pub fn stepDown(self: *RaftNode) void {
+        if (self.role == .leader) {
+            self.role = .follower;
+            self.leader_id = null;
+            self.in_pre_vote = false;
+            self.votes_received.clearRetainingCapacity();
+            self.pending_reads.clearRetainingCapacity();
+            self.resetElectionTimer();
+        }
+    }
+
+    /// Proposes a `MutationEnvelope` through Raft consensus.
+    /// Notice: `revision`, `generation`, `ChangeEvent`, and `MutationReceipt` are NEVER assigned here;
+    /// they are computed deterministically inside `applyCommitted()` on every replica!
+    pub fn proposeMutation(self: *RaftNode, env: MutationEnvelope, auth: ?AuthContext) anyerror!ProposalSubmitResult {
+        return self.proposeCommand(.{ .mutate = .{ .env = env, .auth = auth } });
+    }
+
+    pub fn proposeCommand(self: *RaftNode, cmd: RaftCommand) anyerror!ProposalSubmitResult {
+        if (self.role != .leader) {
+            return .{ .not_leader = .{ .leader_hint = self.leader_id } };
+        }
+        const encoded = try encodeCommand(self.allocator, cmd);
+        defer self.allocator.free(encoded);
+
+        const kind: EntryKind = switch (cmd) {
+            .grant_membership, .revoke_membership, .register_policy => .security_mutation,
+            .add_index, .set_index_state => .index_admin,
+            .mutate, .delete_subtree => .command,
+        };
+
+        const entry = try self.log.appendEntry(self.log.currentTerm(), kind, encoded);
+        try self.sendAppendEntriesToAll();
+        self.last_heartbeat_sent_ns = self.clock.nowNs();
+        self.advanceLeaderCommitIndex();
+
+        return .{ .proposed = .{
+            .index = entry.index,
+            .term = entry.term,
+        } };
+    }
+
+    /// Checks whether proposal `(index, term)` has been committed & applied, or lost leadership.
+    /// Falls back to `0x04` `MutationReceipt` lookup if `index` was already applied and evicted from `applied_results`,
+    /// never returning `.pending` indefinitely for already-applied entries.
+    pub fn pollProposal(self: *RaftNode, index: u64, expected_term: u64) ProposalPollResult {
+        if (self.applied_results.fetchRemove(index)) |kv| {
+            if (kv.value.term == expected_term) {
+                return .{ .committed = kv.value.outcome };
+            } else {
+                kv.value.outcome.deinit(self.allocator);
+                return .{ .not_leader = .{ .leader_hint = self.leader_id } };
+            }
+        }
+        if (self.role != .leader or self.log.currentTerm() != expected_term) {
+            return .{ .not_leader = .{ .leader_hint = self.leader_id } };
+        }
+        if (index <= self.applied_index) {
+            const term_ok = if (self.log.termAt(index)) |t|
+                (t == expected_term)
+            else
+                (index <= self.log.snapshotIndex() and index > self.term_start_index);
+            if (term_ok) {
+                if (self.lookupAppliedReceipt(index)) |receipt| {
+                    return .{ .committed = .{ .ok = receipt } };
+                }
+            }
+            return .{ .not_leader = .{ .leader_hint = self.leader_id } };
+        }
+        if (self.log.termAt(index)) |t| {
+            if (t != expected_term) {
+                return .{ .not_leader = .{ .leader_hint = self.leader_id } };
+            }
+        }
+        return .pending;
+    }
+
+    fn lookupAppliedReceipt(self: *RaftNode, index: u64) ?MutationReceipt {
+        const entry = self.log.getEntry(index) orelse return null;
+        if (entry.kind != .command) return null;
+        var dec = decodeCommand(self.allocator, entry.data) catch return null;
+        defer dec.deinit();
+        switch (dec.cmd) {
+            .mutate => |m| {
+                if (m.env.op == .tx) {
+                    const tx = m.env.tx orelse return null;
+                    return partition.Receipts.lookup(
+                        self.allocator,
+                        self.pe.lsm,
+                        tx.partition_id,
+                        m.env.client_id,
+                        m.env.mutation_id,
+                        null,
+                    ) catch null;
+                }
+                const resolved = self.pe.boundaries.resolve(self.allocator, m.env.path) catch return null;
+                defer resolved.deinit(self.allocator);
+                return partition.Receipts.lookup(
+                    self.allocator,
+                    self.pe.lsm,
+                    resolved.partition_id,
+                    m.env.client_id,
+                    m.env.mutation_id,
+                    null,
+                ) catch null;
+            },
+            .delete_subtree => |d| {
+                const resolved = self.pe.boundaries.resolve(self.allocator, d.prefix_path) catch return null;
+                defer resolved.deinit(self.allocator);
+                return partition.Receipts.lookup(
+                    self.allocator,
+                    self.pe.lsm,
+                    resolved.partition_id,
+                    d.client_id,
+                    d.mutation_id,
+                    null,
+                ) catch null;
+            },
+            else => return null,
+        }
+    }
+
+    /// Starts a linearizable `ReadIndex` barrier on the Leader.
+    pub fn startReadIndex(self: *RaftNode) anyerror!ReadIndexStartResult {
+        if (self.role != .leader) {
+            return .{ .not_leader = .{ .leader_hint = self.leader_id } };
+        }
+        self.updatePendingReads();
+        if (self.config.max_cached_results > 0) {
+            while (self.pending_reads.items.len >= self.config.max_cached_results) {
+                _ = self.pending_reads.orderedRemove(0);
+            }
+        }
+        const read_idx = @max(self.commit_index, self.term_start_index);
+        self.next_heartbeat_seq += 1;
+        const hb_seq = self.next_heartbeat_seq;
+        const rid = self.next_read_id;
+        self.next_read_id += 1;
+
+        const pr = PendingRead{
+            .id = rid,
+            .read_index = read_idx,
+            .term = self.log.currentTerm(),
+            .min_hb_seq = hb_seq,
+            .created_ns = self.clock.nowNs(),
+            .quorum_confirmed = (self.peers.len == 0),
+        };
+        try self.pending_reads.append(self.allocator, pr);
+
+        if (self.peers.len > 0) {
+            try self.sendAppendEntriesToAll();
+            self.last_heartbeat_sent_ns = self.clock.nowNs();
+        }
+        return .{ .started = .{
+            .request_id = rid,
+            .read_index = read_idx,
+        } };
+    }
+
+    pub fn takeRemoteReadResponse(self: *RaftNode, request_id: u64) ?raft_transport.ReadIndexResp {
+        const kv = self.remote_read_responses.fetchRemove(request_id) orelse return null;
+        return kv.value;
+    }
+
+    pub fn pollReadIndex(self: *RaftNode, request_id: u64) ReadIndexPollResult {
+        if (self.role != .leader) {
+            return .{ .not_leader = .{ .leader_hint = self.leader_id } };
+        }
+        self.updatePendingReads();
+        for (self.pending_reads.items, 0..) |pr, i| {
+            if (pr.id != request_id) continue;
+            if (pr.term != self.log.currentTerm()) {
+                _ = self.pending_reads.swapRemove(i);
+                return .{ .not_leader = .{ .leader_hint = self.leader_id } };
+            }
+            if (pr.quorum_confirmed and self.commit_index >= pr.read_index and self.applied_index >= pr.read_index) {
+                const sec_ver = self.pe.currentSecurityVersion();
+                _ = self.pending_reads.swapRemove(i);
+                return .{ .ready = .{
+                    .read_index = pr.read_index,
+                    .applied_index = self.applied_index,
+                    .security_version = sec_ver,
+                } };
+            }
+            return .pending;
+        }
+        return .{ .not_leader = .{ .leader_hint = self.leader_id } };
+    }
+
+    /// Evaluates whether this node can serve a bounded-staleness follower read, checking BOTH:
+    /// 1) bounded replication lag (`leader_commit - applied_index <= max_lag_entries` and recent leader contact), and
+    /// 2) `security_version` watermark (`local_sec_ver >= min_security_version` and `local_sec_ver >= leader_security_version_observed`).
+    /// Falls back cleanly to leader `ReadIndex` whenever stale or after recent ACL revocation!
+    pub fn followerRead(
+        self: *const RaftNode,
+        path: Path,
+        auth: ?AuthContext,
+        opts: FollowerReadOptions,
+    ) anyerror!FollowerReadOutcome {
+        const local_sec_ver = self.pe.currentSecurityVersion();
+
+        if (self.role == .leader) {
+            if (self.commit_index < self.term_start_index) {
+                return .{ .fallback_read_index = .{
+                    .leader_hint = self.node_id,
+                    .reason = .leader_commit_unconfirmed,
+                } };
+            }
+            if (local_sec_ver < opts.min_security_version) {
+                return .{ .fallback_read_index = .{
+                    .leader_hint = self.node_id,
+                    .reason = .stale_security_version,
+                } };
+            }
+            if (self.peers.len > 0) {
+                const now = self.clock.nowNs();
+                var fresh_acks: usize = 1; // self
+                for (self.peers) |peer| {
+                    if (self.peer_last_ack_ns.get(peer)) |ack_ns| {
+                        if (now - ack_ns <= opts.max_staleness_ns) {
+                            fresh_acks += 1;
+                        }
+                    }
+                }
+                if (fresh_acks < self.quorum()) {
+                    return .{ .fallback_read_index = .{
+                        .leader_hint = self.node_id,
+                        .reason = .lease_expired,
+                    } };
+                }
+            }
+            const val = self.pe.get(path, auth, null) catch |err| switch (err) {
+                error.PermissionDenied => return .permission_denied,
+                else => return err,
+            };
+            return .{ .ok = .{
+                .value = val,
+                .served_by_follower = false,
+                .applied_index = self.applied_index,
+                .security_version = local_sec_ver,
+            } };
+        }
+
+        const l_hint = self.leader_id orelse return .{ .fallback_read_index = .{
+            .leader_hint = null,
+            .reason = .no_leader,
+        } };
+
+        const now = self.clock.nowNs();
+        if (self.last_leader_contact_ns == 0 or now - self.last_leader_contact_ns > opts.max_staleness_ns) {
+            return .{ .fallback_read_index = .{
+                .leader_hint = l_hint,
+                .reason = .lease_expired,
+            } };
+        }
+
+        if (local_sec_ver < opts.min_security_version or local_sec_ver < self.leader_security_version_observed) {
+            return .{ .fallback_read_index = .{
+                .leader_hint = l_hint,
+                .reason = .stale_security_version,
+            } };
+        }
+
+        if (self.leader_commit_observed > self.applied_index and
+            (self.leader_commit_observed - self.applied_index) > opts.max_lag_entries)
+        {
+            return .{ .fallback_read_index = .{
+                .leader_hint = l_hint,
+                .reason = .replication_lag,
+            } };
+        }
+
+        const val = self.pe.get(path, auth, null) catch |err| switch (err) {
+            error.PermissionDenied => return .permission_denied,
+            else => return err,
+        };
+        return .{ .ok = .{
+            .value = val,
+            .served_by_follower = true,
+            .applied_index = self.applied_index,
+            .security_version = local_sec_ver,
+        } };
+    }
+
+    /// Compacts the Raft log up to `target_index` (must be `<= applied_index`) and invalidates stale cached snapshot.
+    pub fn compactLog(self: *RaftNode, target_index: u64) anyerror!void {
+        const idx = @min(target_index, self.applied_index);
+        if (idx <= self.log.snapshotIndex()) return;
+        const term = self.log.termAt(idx) orelse return;
+        try self.log.compactUpTo(idx, term);
+    }
+
+    // --- Internal Raft Protocol Handlers ---
+
+    fn resetElectionTimer(self: *RaftNode) void {
+        const now = self.clock.nowNs();
+        const timeout = self.rng.intRange(
+            i64,
+            self.config.election_timeout_min_ns,
+            self.config.election_timeout_max_ns,
+        );
+        self.election_deadline_ns = now + timeout;
+    }
+
+    fn stepDownToTerm(self: *RaftNode, new_term: u64) anyerror!void {
+        try self.log.setHardState(new_term, null);
+        self.role = .follower;
+        self.in_pre_vote = false;
+        self.votes_received.clearRetainingCapacity();
+        self.pending_reads.clearRetainingCapacity();
+        self.leader_id = null;
+        self.resetElectionTimer();
+    }
+
+    fn onElectionTimeout(self: *RaftNode) anyerror!void {
+        if (self.peers.len == 0) {
+            try self.log.setHardState(self.log.currentTerm() + 1, self.node_id);
+            try self.becomeLeader();
+            return;
+        }
+
+        if (self.config.enable_pre_vote and self.role == .follower and !self.in_pre_vote) {
+            self.in_pre_vote = true;
+            self.votes_received.clearRetainingCapacity();
+            try self.votes_received.put(self.allocator, self.node_id, {});
+            self.resetElectionTimer();
+
+            const next_term = self.log.currentTerm() + 1;
+            for (self.peers) |peer| {
+                try raft_transport.sendRpc(self.allocator, self.network, self.node_id, peer, .{
+                    .request_vote_req = .{
+                        .term = next_term,
+                        .candidate_id = self.node_id,
+                        .last_log_index = self.log.lastIndex(),
+                        .last_log_term = self.log.lastTerm(),
+                        .is_pre_vote = true,
+                    },
+                });
+            }
+            return;
+        }
+
+        try self.startRealElection();
+    }
+
+    fn startRealElection(self: *RaftNode) anyerror!void {
+        const new_term = self.log.currentTerm() + 1;
+        try self.log.setHardState(new_term, self.node_id);
+        self.role = .candidate;
+        self.in_pre_vote = false;
+        self.leader_id = null;
+        self.elections_started += 1;
+        self.votes_received.clearRetainingCapacity();
+        try self.votes_received.put(self.allocator, self.node_id, {});
+        self.resetElectionTimer();
+
+        for (self.peers) |peer| {
+            try raft_transport.sendRpc(self.allocator, self.network, self.node_id, peer, .{
+                .request_vote_req = .{
+                    .term = new_term,
+                    .candidate_id = self.node_id,
+                    .last_log_index = self.log.lastIndex(),
+                    .last_log_term = self.log.lastTerm(),
+                    .is_pre_vote = false,
+                },
+            });
+        }
+    }
+
+    fn becomeLeader(self: *RaftNode) anyerror!void {
+        self.role = .leader;
+        self.in_pre_vote = false;
+        self.leader_id = self.node_id;
+        self.votes_received.clearRetainingCapacity();
+
+        // Append a noop entry in the new term (Figure 2 / ReadIndex barrier requirement)
+        const noop = try self.log.appendEntry(self.log.currentTerm(), .noop, &.{});
+        self.term_start_index = noop.index;
+
+        self.next_index.clearRetainingCapacity();
+        self.match_index.clearRetainingCapacity();
+        self.peer_hb_ack_seq.clearRetainingCapacity();
+        self.peer_last_ack_ns.clearRetainingCapacity();
+
+        const last_idx = self.log.lastIndex();
+        for (self.peers) |peer| {
+            try self.next_index.put(self.allocator, peer, last_idx + 1);
+            try self.match_index.put(self.allocator, peer, 0);
+            try self.peer_hb_ack_seq.put(self.allocator, peer, 0);
+        }
+
+        try self.sendAppendEntriesToAll();
+        self.last_heartbeat_sent_ns = self.clock.nowNs();
+        self.advanceLeaderCommitIndex();
+    }
+
+    fn handleRpc(self: *RaftNode, from: NodeId, msg: RaftRpcMessage) anyerror!void {
+        switch (msg) {
+            .request_vote_req => |req| try self.onRequestVoteReq(from, req),
+            .request_vote_resp => |resp| try self.onRequestVoteResp(from, resp),
+            .append_entries_req => |req| try self.onAppendEntriesReq(from, req),
+            .append_entries_resp => |resp| try self.onAppendEntriesResp(from, resp),
+            .install_snapshot_req => |req| try self.onInstallSnapshotReq(from, req),
+            .install_snapshot_resp => |resp| try self.onInstallSnapshotResp(from, resp),
+            .read_index_req => |req| try self.onReadIndexReq(from, req),
+            .read_index_resp => |resp| try self.recordRemoteReadResponse(resp),
+            .client_proposal_req => |req| try self.onClientProposalReq(from, req),
+            .client_proposal_resp => {},
+        }
+    }
+
+    fn onRequestVoteReq(self: *RaftNode, from: NodeId, req: raft_transport.RequestVoteReq) anyerror!void {
+        const my_last_term = self.log.lastTerm();
+        const my_last_idx = self.log.lastIndex();
+        const log_ok = (req.last_log_term > my_last_term) or
+            (req.last_log_term == my_last_term and req.last_log_index >= my_last_idx);
+
+        if (req.is_pre_vote) {
+            const now = self.clock.nowNs();
+            const leader_recent = (self.role == .leader) or
+                (self.last_leader_contact_ns != 0 and now - self.last_leader_contact_ns < self.config.election_timeout_min_ns);
+            const grant = !leader_recent and req.term >= self.log.currentTerm() and log_ok;
+            try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                .request_vote_resp = .{
+                    .term = self.log.currentTerm(),
+                    .vote_granted = grant,
+                    .is_pre_vote = true,
+                },
+            });
+            return;
+        }
+
+        if (req.term > self.log.currentTerm()) {
+            try self.stepDownToTerm(req.term);
+        }
+
+        var grant = false;
+        if (req.term == self.log.currentTerm()) {
+            const vf = self.log.votedFor();
+            if ((vf == null or vf.? == req.candidate_id) and log_ok) {
+                grant = true;
+                try self.log.setHardState(req.term, req.candidate_id);
+                self.resetElectionTimer();
+            }
+        }
+
+        try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+            .request_vote_resp = .{
+                .term = self.log.currentTerm(),
+                .vote_granted = grant,
+                .is_pre_vote = false,
+            },
+        });
+    }
+
+    fn onRequestVoteResp(self: *RaftNode, from: NodeId, resp: raft_transport.RequestVoteResp) anyerror!void {
+        if (resp.is_pre_vote) {
+            if (self.role != .follower or !self.in_pre_vote) return;
+            if (resp.term > self.log.currentTerm()) {
+                try self.stepDownToTerm(resp.term);
+                return;
+            }
+            if (resp.vote_granted) {
+                try self.votes_received.put(self.allocator, from, {});
+                if (self.votes_received.count() >= self.quorum()) {
+                    try self.startRealElection();
+                }
+            }
+            return;
+        }
+
+        if (resp.term > self.log.currentTerm()) {
+            try self.stepDownToTerm(resp.term);
+            return;
+        }
+        if (self.role != .candidate or resp.term != self.log.currentTerm()) return;
+        if (resp.vote_granted) {
+            try self.votes_received.put(self.allocator, from, {});
+            if (self.votes_received.count() >= self.quorum()) {
+                try self.becomeLeader();
+            }
+        }
+    }
+
+    fn onAppendEntriesReq(self: *RaftNode, from: NodeId, req: raft_transport.AppendEntriesReq) anyerror!void {
+        if (req.term < self.log.currentTerm()) {
+            try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                .append_entries_resp = .{
+                    .term = self.log.currentTerm(),
+                    .success = false,
+                    .match_index = 0,
+                    .heartbeat_seq = req.heartbeat_seq,
+                },
+            });
+            return;
+        }
+
+        if (req.term > self.log.currentTerm()) {
+            try self.stepDownToTerm(req.term);
+        } else if (self.role != .follower) {
+            self.role = .follower;
+            self.in_pre_vote = false;
+            self.votes_received.clearRetainingCapacity();
+            self.pending_reads.clearRetainingCapacity();
+        }
+
+        self.leader_id = req.leader_id;
+        self.last_leader_contact_ns = self.clock.nowNs();
+        self.leader_commit_observed = req.leader_commit;
+        self.leader_security_version_observed = req.security_version;
+        self.resetElectionTimer();
+
+        // Consistency check at prev_log_index (including prev_log_index == 0 when snapshotIndex() > 0)
+        if (req.prev_log_index < self.log.snapshotIndex()) {
+            try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                .append_entries_resp = .{
+                    .term = self.log.currentTerm(),
+                    .success = false,
+                    .match_index = self.log.snapshotIndex(),
+                    .conflict_index = self.log.snapshotIndex() + 1,
+                    .conflict_term = 0,
+                    .heartbeat_seq = req.heartbeat_seq,
+                },
+            });
+            return;
+        }
+        if (req.prev_log_index > 0) {
+            const local_term_opt = self.log.termAt(req.prev_log_index);
+            if (local_term_opt == null) {
+                try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                    .append_entries_resp = .{
+                        .term = self.log.currentTerm(),
+                        .success = false,
+                        .match_index = 0,
+                        .conflict_index = self.log.lastIndex() + 1,
+                        .conflict_term = 0,
+                        .heartbeat_seq = req.heartbeat_seq,
+                    },
+                });
+                return;
+            }
+            if (local_term_opt.? != req.prev_log_term) {
+                const cterm = local_term_opt.?;
+                const cidx = self.log.firstIndexOfTerm(cterm);
+                try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                    .append_entries_resp = .{
+                        .term = self.log.currentTerm(),
+                        .success = false,
+                        .match_index = 0,
+                        .conflict_index = cidx,
+                        .conflict_term = cterm,
+                        .heartbeat_seq = req.heartbeat_seq,
+                    },
+                });
+                return;
+            }
+        }
+
+        if (req.entries.len > 0) {
+            try self.log.appendFromLeader(req.prev_log_index, req.entries);
+        }
+
+        const last_new_idx = if (req.entries.len > 0)
+            req.entries[req.entries.len - 1].index
+        else
+            req.prev_log_index;
+
+        const next_commit = @min(req.leader_commit, last_new_idx);
+        if (next_commit > self.commit_index) {
+            self.commit_index = next_commit;
+        }
+
+        try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+            .append_entries_resp = .{
+                .term = self.log.currentTerm(),
+                .success = true,
+                .match_index = last_new_idx,
+                .heartbeat_seq = req.heartbeat_seq,
+            },
+        });
+    }
+
+    fn onAppendEntriesResp(self: *RaftNode, from: NodeId, resp: raft_transport.AppendEntriesResp) anyerror!void {
+        if (resp.term > self.log.currentTerm()) {
+            try self.stepDownToTerm(resp.term);
+            return;
+        }
+        if (self.role != .leader or resp.term != self.log.currentTerm()) return;
+
+        try self.peer_last_ack_ns.put(self.allocator, from, self.clock.nowNs());
+
+        if (resp.success) {
+            const prev_match = self.match_index.get(from) orelse 0;
+            if (resp.match_index > prev_match) {
+                try self.match_index.put(self.allocator, from, resp.match_index);
+            }
+            const new_match = @max(prev_match, resp.match_index);
+            try self.next_index.put(self.allocator, from, new_match + 1);
+
+            const prev_hb = self.peer_hb_ack_seq.get(from) orelse 0;
+            if (resp.heartbeat_seq > prev_hb) {
+                try self.peer_hb_ack_seq.put(self.allocator, from, resp.heartbeat_seq);
+            }
+
+            self.advanceLeaderCommitIndex();
+            self.updatePendingReads();
+        } else {
+            var next_idx: u64 = 1;
+            if (resp.conflict_term != 0) {
+                var found_idx: ?u64 = null;
+                var idx = self.log.lastIndex();
+                while (idx > self.log.snapshotIndex()) : (idx -= 1) {
+                    if (self.log.termAt(idx)) |t| {
+                        if (t == resp.conflict_term) {
+                            found_idx = idx;
+                            break;
+                        }
+                    }
+                }
+                next_idx = if (found_idx) |fi| fi + 1 else @max(1, resp.conflict_index);
+            } else if (resp.conflict_index > 0) {
+                next_idx = resp.conflict_index;
+            } else {
+                const cur_next = self.next_index.get(from) orelse 1;
+                next_idx = if (cur_next > 1) cur_next - 1 else 1;
+            }
+            try self.next_index.put(self.allocator, from, next_idx);
+            try self.sendReplicationToPeer(from);
+        }
+    }
+
+    fn onInstallSnapshotReq(self: *RaftNode, from: NodeId, req: raft_transport.InstallSnapshotReq) anyerror!void {
+        if (req.term < self.log.currentTerm()) {
+            try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                .install_snapshot_resp = .{
+                    .term = self.log.currentTerm(),
+                    .last_included_index = req.last_included_index,
+                    .success = false,
+                },
+            });
+            return;
+        }
+
+        if (req.term > self.log.currentTerm()) {
+            try self.stepDownToTerm(req.term);
+        } else if (self.role != .follower) {
+            self.role = .follower;
+            self.in_pre_vote = false;
+            self.votes_received.clearRetainingCapacity();
+            self.pending_reads.clearRetainingCapacity();
+        }
+
+        self.leader_id = req.leader_id;
+        self.last_leader_contact_ns = self.clock.nowNs();
+        self.resetElectionTimer();
+
+        if (req.last_included_index > self.applied_index and req.last_included_index > self.log.snapshotIndex()) {
+            const snap = try RaftSnapshot.decode(self.allocator, req.data);
+            defer snap.deinit(self.allocator);
+
+            try raft_snapshot.installSnapshotWithRls(
+                self.allocator,
+                self.pe,
+                self.rls_engine,
+                self.membership_store,
+                self.security_tracker,
+                &snap,
+                self.config.sync_writes,
+            );
+            try self.log.compactUpTo(req.last_included_index, req.last_included_term);
+            self.applied_index = @max(self.applied_index, req.last_included_index);
+            self.commit_index = @max(self.commit_index, req.last_included_index);
+            self.leader_security_version_observed = @max(self.leader_security_version_observed, snap.security_version);
+            self.leader_commit_observed = @max(self.leader_commit_observed, req.last_included_index);
+            self.snapshots_installed += 1;
+
+            if (self.realtime_engine) |rt| {
+                try rt.onRevocation(null);
+            }
+        }
+
+        try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+            .install_snapshot_resp = .{
+                .term = self.log.currentTerm(),
+                .last_included_index = req.last_included_index,
+                .success = true,
+            },
+        });
+    }
+
+    fn onInstallSnapshotResp(self: *RaftNode, from: NodeId, resp: raft_transport.InstallSnapshotResp) anyerror!void {
+        if (resp.term > self.log.currentTerm()) {
+            try self.stepDownToTerm(resp.term);
+            return;
+        }
+        if (self.role != .leader or resp.term != self.log.currentTerm()) return;
+        try self.peer_last_ack_ns.put(self.allocator, from, self.clock.nowNs());
+        if (resp.success) {
+            const prev_match = self.match_index.get(from) orelse 0;
+            if (resp.last_included_index > prev_match) {
+                try self.match_index.put(self.allocator, from, resp.last_included_index);
+            }
+            try self.next_index.put(self.allocator, from, @max(prev_match, resp.last_included_index) + 1);
+            self.advanceLeaderCommitIndex();
+        }
+    }
+
+    fn onReadIndexReq(self: *RaftNode, from: NodeId, req: raft_transport.ReadIndexReq) anyerror!void {
+        if (self.role != .leader) {
+            try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                .read_index_resp = .{
+                    .request_id = req.request_id,
+                    .ok = false,
+                    .read_index = 0,
+                    .leader_hint = self.leader_id,
+                    .security_version = self.pe.currentSecurityVersion(),
+                },
+            });
+            return;
+        }
+
+        self.updatePendingReads();
+        if (self.config.max_cached_results > 0) {
+            while (self.pending_reads.items.len >= self.config.max_cached_results) {
+                const evicted = self.pending_reads.orderedRemove(0);
+                if (evicted.from_peer) |peer| {
+                    raft_transport.sendRpc(self.allocator, self.network, self.node_id, peer, .{
+                        .read_index_resp = .{
+                            .request_id = evicted.id,
+                            .ok = false,
+                            .read_index = 0,
+                            .leader_hint = self.node_id,
+                            .security_version = self.pe.currentSecurityVersion(),
+                        },
+                    }) catch {};
+                }
+            }
+        }
+
+        const read_idx = @max(self.commit_index, self.term_start_index);
+        self.next_heartbeat_seq += 1;
+        const hb_seq = self.next_heartbeat_seq;
+        try self.pending_reads.append(self.allocator, .{
+            .id = req.request_id,
+            .read_index = read_idx,
+            .term = self.log.currentTerm(),
+            .min_hb_seq = hb_seq,
+            .created_ns = self.clock.nowNs(),
+            .from_peer = from,
+            .quorum_confirmed = (self.peers.len == 0),
+        });
+        try self.sendAppendEntriesToAll();
+        self.last_heartbeat_sent_ns = self.clock.nowNs();
+    }
+
+    fn onClientProposalReq(self: *RaftNode, from: NodeId, req: raft_transport.ClientProposalReq) anyerror!void {
+        if (self.role != .leader) {
+            try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+                .client_proposal_resp = .{
+                    .request_id = req.request_id,
+                    .ok = false,
+                    .leader_hint = self.leader_id,
+                    .log_index = 0,
+                    .revision = 0,
+                    .generation = 0,
+                    .error_code = @intFromEnum(ErrorCode.not_leader),
+                    .payload = &.{},
+                },
+            });
+            return;
+        }
+
+        const entry = try self.log.appendEntry(self.log.currentTerm(), req.kind, req.data);
+        try self.sendAppendEntriesToAll();
+        self.last_heartbeat_sent_ns = self.clock.nowNs();
+        self.advanceLeaderCommitIndex();
+
+        try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
+            .client_proposal_resp = .{
+                .request_id = req.request_id,
+                .ok = true,
+                .leader_hint = self.node_id,
+                .log_index = entry.index,
+                .revision = 0,
+                .generation = 0,
+                .error_code = @intFromEnum(ErrorCode.ok),
+                .payload = &.{},
+            },
+        });
+    }
+
+    fn sendAppendEntriesToAll(self: *RaftNode) anyerror!void {
+        self.next_heartbeat_seq += 1;
+        for (self.peers) |peer| {
+            try self.sendReplicationToPeer(peer);
+        }
+    }
+
+    fn sendReplicationToPeer(self: *RaftNode, peer: NodeId) anyerror!void {
+        const next_idx = self.next_index.get(peer) orelse (self.log.lastIndex() + 1);
+        if (next_idx <= self.log.snapshotIndex()) {
+            try self.sendSnapshotToPeer(peer);
+            return;
+        }
+
+        const prev_idx = if (next_idx > 1) next_idx - 1 else 0;
+        const prev_term = self.log.termAt(prev_idx) orelse {
+            try self.sendSnapshotToPeer(peer);
+            return;
+        };
+
+        const entries = try self.log.sliceFrom(self.allocator, next_idx, self.config.max_entries_per_append);
+        defer {
+            for (entries) |e| e.deinit(self.allocator);
+            self.allocator.free(entries);
+        }
+
+        try raft_transport.sendRpc(self.allocator, self.network, self.node_id, peer, .{
+            .append_entries_req = .{
+                .term = self.log.currentTerm(),
+                .leader_id = self.node_id,
+                .prev_log_index = prev_idx,
+                .prev_log_term = prev_term,
+                .leader_commit = self.commit_index,
+                .security_version = self.pe.currentSecurityVersion(),
+                .heartbeat_seq = self.next_heartbeat_seq,
+                .entries = entries,
+            },
+        });
+    }
+
+    fn sendSnapshotToPeer(self: *RaftNode, peer: NodeId) anyerror!void {
+        // Ensure applied state catches up before capturing snapshot if possible
+        try self.applyCommitted();
+
+        const snap_idx = self.applied_index;
+        const snap_term = self.log.termAt(snap_idx) orelse self.log.snapshotTerm();
+
+        const need_rebuild = if (self.cached_snapshot) |cs|
+            cs.index != snap_idx or cs.term != snap_term
+        else
+            true;
+
+        if (need_rebuild) {
+            const snap = try raft_snapshot.captureSnapshot(
+                self.allocator,
+                self.pe,
+                self.membership_store,
+                snap_idx,
+                snap_term,
+            );
+            defer snap.deinit(self.allocator);
+            const encoded = try snap.encode(self.allocator);
+            if (self.cached_snapshot) |old| self.allocator.free(old.encoded);
+            self.cached_snapshot = .{
+                .index = snap_idx,
+                .term = snap_term,
+                .encoded = encoded,
+            };
+        }
+
+        const cs = self.cached_snapshot.?;
+        self.snapshots_sent += 1;
+        try raft_transport.sendRpc(self.allocator, self.network, self.node_id, peer, .{
+            .install_snapshot_req = .{
+                .term = self.log.currentTerm(),
+                .leader_id = self.node_id,
+                .last_included_index = cs.index,
+                .last_included_term = cs.term,
+                .offset = 0,
+                .done = true,
+                .data = cs.encoded,
+            },
+        });
+    }
+
+    fn advanceLeaderCommitIndex(self: *RaftNode) void {
+        if (self.role != .leader) return;
+        const last_idx = self.log.lastIndex();
+        const cur_term = self.log.currentTerm();
+        const q = self.quorum();
+
+        var n = last_idx;
+        while (n > self.commit_index) : (n -= 1) {
+            const t = self.log.termAt(n) orelse break;
+            if (t != cur_term) continue;
+            var count: usize = 1; // self
+            for (self.peers) |peer| {
+                const m = self.match_index.get(peer) orelse 0;
+                if (m >= n) count += 1;
+            }
+            if (count >= q) {
+                self.commit_index = n;
+                break;
+            }
+        }
+    }
+
+    fn updatePendingReads(self: *RaftNode) void {
+        if (self.role != .leader) return;
+        const q = self.quorum();
+        const now = self.clock.nowNs();
+        const cur_term = self.log.currentTerm();
+        var i: usize = 0;
+        while (i < self.pending_reads.items.len) {
+            var pr = &self.pending_reads.items[i];
+            if (pr.term != cur_term or (self.config.read_index_timeout_ns > 0 and now - pr.created_ns > self.config.read_index_timeout_ns)) {
+                const expired = self.pending_reads.swapRemove(i);
+                if (expired.from_peer) |target| {
+                    raft_transport.sendRpc(self.allocator, self.network, self.node_id, target, .{
+                        .read_index_resp = .{
+                            .request_id = expired.id,
+                            .ok = false,
+                            .read_index = 0,
+                            .leader_hint = self.leader_id,
+                            .security_version = self.pe.currentSecurityVersion(),
+                        },
+                    }) catch {};
+                }
+                continue;
+            }
+            if (!pr.quorum_confirmed) {
+                var acks: usize = 1;
+                for (self.peers) |peer| {
+                    const seq = self.peer_hb_ack_seq.get(peer) orelse 0;
+                    if (seq >= pr.min_hb_seq) acks += 1;
+                }
+                if (acks >= q) {
+                    pr.quorum_confirmed = true;
+                }
+            }
+            if (pr.from_peer != null and pr.quorum_confirmed and
+                self.commit_index >= pr.read_index and self.applied_index >= pr.read_index)
+            {
+                const target = pr.from_peer.?;
+                const rid = pr.id;
+                const ridx = pr.read_index;
+                _ = self.pending_reads.swapRemove(i);
+                raft_transport.sendRpc(self.allocator, self.network, self.node_id, target, .{
+                    .read_index_resp = .{
+                        .request_id = rid,
+                        .ok = true,
+                        .read_index = ridx,
+                        .leader_hint = self.node_id,
+                        .security_version = self.pe.currentSecurityVersion(),
+                    },
+                }) catch {};
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    fn recordRemoteReadResponse(self: *RaftNode, resp: raft_transport.ReadIndexResp) Allocator.Error!void {
+        if (self.config.max_cached_results == 0) return;
+        if (!self.remote_read_responses.contains(resp.request_id)) {
+            while (self.remote_read_responses.count() >= self.config.max_cached_results and
+                self.remote_read_response_order.items.len > 0)
+            {
+                const old_id = self.remote_read_response_order.orderedRemove(0);
+                _ = self.remote_read_responses.remove(old_id);
+            }
+            try self.remote_read_response_order.append(self.allocator, resp.request_id);
+        }
+        try self.remote_read_responses.put(self.allocator, resp.request_id, resp);
+    }
+
+    /// Deterministic State Machine `apply()`:
+    /// Executes committed log entries strictly in log order, computing `revision`, `generation`,
+    /// `ChangeEvent` (`0x03`), `MutationReceipt` (`0x04`), and `security_version` inside `apply()`.
+    fn applyCommitted(self: *RaftNode) anyerror!void {
+        if (self.applied_index >= self.commit_index) return;
+
+        while (self.applied_index < self.commit_index) {
+            const next_idx = self.applied_index + 1;
+            const entry = self.log.getEntry(next_idx) orelse break;
+
+            switch (entry.kind) {
+                .noop => {
+                    self.applied_index = next_idx;
+                    try self.log.setAppliedIndex(next_idx);
+                },
+                .command, .security_mutation, .index_admin => {
+                    var dec = try decodeCommand(self.allocator, entry.data);
+                    defer dec.deinit();
+
+                    const outcome_opt = try self.applyDecodedCommand(dec.cmd, next_idx);
+                    if (outcome_opt) |outcome| {
+                        try self.recordAppliedResult(next_idx, entry.term, outcome);
+                    }
+                },
+            }
+        }
+
+        if (self.role == .leader) {
+            self.updatePendingReads();
+        }
+    }
+
+    fn applyDecodedCommand(self: *RaftNode, cmd: RaftCommand, entry_idx: u64) anyerror!?MutateOutcome {
+        switch (cmd) {
+            .mutate => |m| {
+                const outcome = try self.pe.mutate(m.env, m.auth);
+                self.applied_index = entry_idx;
+                try self.log.setAppliedIndex(entry_idx);
+                return outcome;
+            },
+            .delete_subtree => |d| {
+                const outcome = try self.pe.deleteSubtree(
+                    d.prefix_path,
+                    d.client_id,
+                    d.mutation_id,
+                    d.base_revision,
+                    d.auth,
+                );
+                self.applied_index = entry_idx;
+                try self.log.setAppliedIndex(entry_idx);
+                return outcome;
+            },
+            .grant_membership => |g| {
+                const cur_ver: u64 = if (self.security_tracker) |st|
+                    st.currentVersion()
+                else if (self.membership_store) |ms|
+                    ms.currentVersion()
+                else
+                    1;
+                const new_ver = cur_ver + 1;
+
+                var wb = storage.WriteBatch.init(self.allocator);
+                defer wb.deinit();
+
+                const member_key = try encodeAclMemberStorageKey(self.allocator, self.config.group_id, g.org_id, g.uid);
+                defer self.allocator.free(member_key);
+                const member_val = try self.allocator.alloc(u8, 1 + g.role.len);
+                defer self.allocator.free(member_val);
+                member_val[0] = 1;
+                if (g.role.len > 0) @memcpy(member_val[1..], g.role);
+                try wb.put(member_key, member_val);
+
+                if (self.membership_store != null or self.security_tracker != null) {
+                    try self.stageSecurityVersion(&wb, g.partition_id, new_ver);
+                }
+                const next_hs = try self.log.stageAppliedIndexUpdate(&wb, entry_idx);
+                _ = try self.pe.lsm.applyWriteBatch(&wb, self.config.sync_writes);
+                self.log.commitStagedHardState(next_hs);
+                self.applied_index = entry_idx;
+
+                if (self.membership_store) |ms| {
+                    const rev_ev = try ms.grantMembership(g.org_id, g.uid, g.role);
+                    if (self.realtime_engine) |rt| {
+                        try rt.onRevocation(rev_ev);
+                    }
+                } else if (self.security_tracker) |st| {
+                    st.setVersion(new_ver);
+                }
+                return null;
+            },
+            .revoke_membership => |r| {
+                const will_bump = if (self.membership_store) |ms|
+                    ms.hasMembership(r.org_id, r.uid)
+                else
+                    (self.security_tracker != null);
+                const cur_ver: u64 = if (self.security_tracker) |st|
+                    st.currentVersion()
+                else if (self.membership_store) |ms|
+                    ms.currentVersion()
+                else
+                    1;
+                const new_ver = if (will_bump) cur_ver + 1 else cur_ver;
+
+                var wb = storage.WriteBatch.init(self.allocator);
+                defer wb.deinit();
+
+                const member_key = try encodeAclMemberStorageKey(self.allocator, self.config.group_id, r.org_id, r.uid);
+                defer self.allocator.free(member_key);
+                try wb.put(member_key, &.{0});
+
+                if (will_bump) {
+                    try self.stageSecurityVersion(&wb, r.partition_id, new_ver);
+                }
+                const next_hs = try self.log.stageAppliedIndexUpdate(&wb, entry_idx);
+                _ = try self.pe.lsm.applyWriteBatch(&wb, self.config.sync_writes);
+                self.log.commitStagedHardState(next_hs);
+                self.applied_index = entry_idx;
+
+                if (self.membership_store) |ms| {
+                    const rev_ev = try ms.revokeMembership(r.org_id, r.uid);
+                    if (self.realtime_engine) |rt| {
+                        try rt.onRevocation(rev_ev);
+                    }
+                } else if (self.security_tracker) |st| {
+                    st.setVersion(new_ver);
+                }
+                return null;
+            },
+            .register_policy => |rp| {
+                // Compile/validate policy before committing durable state
+                var compiled = try security.CompiledPolicy.compile(self.allocator, rp.policy);
+                compiled.deinit(self.allocator);
+
+                const cur_ver: u64 = if (self.security_tracker) |st|
+                    st.currentVersion()
+                else if (self.membership_store) |ms|
+                    ms.currentVersion()
+                else
+                    1;
+                const new_ver = cur_ver + 1;
+
+                var wb = storage.WriteBatch.init(self.allocator);
+                defer wb.deinit();
+
+                const pol_key = try encodeRlsPolicyStorageKey(self.allocator, self.config.group_id, rp.policy.pattern);
+                defer self.allocator.free(pol_key);
+                const pol_val = try encodeRawPolicyValue(self.allocator, rp.policy);
+                defer self.allocator.free(pol_val);
+                try wb.put(pol_key, pol_val);
+
+                if (self.membership_store != null or self.security_tracker != null) {
+                    try self.stageSecurityVersion(&wb, rp.partition_id, new_ver);
+                }
+                const next_hs = try self.log.stageAppliedIndexUpdate(&wb, entry_idx);
+                _ = try self.pe.lsm.applyWriteBatch(&wb, self.config.sync_writes);
+                self.log.commitStagedHardState(next_hs);
+                self.applied_index = entry_idx;
+
+                if (self.rls_engine) |rls| {
+                    try rls.registerPolicy(rp.policy);
+                }
+                if (self.membership_store) |ms| {
+                    const rev_ev = try ms.recordRuleUpdate(rp.policy.pattern);
+                    if (self.realtime_engine) |rt| {
+                        try rt.onRevocation(rev_ev);
+                    }
+                } else if (self.security_tracker) |st| {
+                    st.setVersion(new_ver);
+                }
+                return null;
+            },
+            .add_index => |def| {
+                if (def.id == 0 or def.name.len == 0 or def.collection_pattern.len == 0) {
+                    return error.InvalidIndexDef;
+                }
+                if (def.kind != .fulltext and def.fields.len == 0) {
+                    return error.InvalidIndexDef;
+                }
+                if (def.kind == .array_contains and def.fields.len != 1) {
+                    return error.InvalidIndexDef;
+                }
+
+                const already_exists = (self.pe.index_mgr.getIndex(def.id) != null);
+                var wb = storage.WriteBatch.init(self.allocator);
+                defer wb.deinit();
+
+                if (!already_exists) {
+                    const idx_key = try encodeIndexDefStorageKey(self.allocator, self.config.group_id, def.id);
+                    defer self.allocator.free(idx_key);
+                    const idx_val = try encodeIndexDefValue(self.allocator, def);
+                    defer self.allocator.free(idx_val);
+                    try wb.put(idx_key, idx_val);
+                }
+                const next_hs = try self.log.stageAppliedIndexUpdate(&wb, entry_idx);
+                _ = try self.pe.lsm.applyWriteBatch(&wb, self.config.sync_writes);
+                self.log.commitStagedHardState(next_hs);
+                self.applied_index = entry_idx;
+
+                if (!already_exists) {
+                    self.pe.index_mgr.addIndex(def) catch |err| switch (err) {
+                        error.DuplicateIndexId => {},
+                        else => return err,
+                    };
+                }
+                return null;
+            },
+            .set_index_state => |s| {
+                if (self.pe.index_mgr.getIndex(s.index_id) == null) {
+                    return error.IndexNotFound;
+                }
+
+                var wb = storage.WriteBatch.init(self.allocator);
+                defer wb.deinit();
+
+                const meta_name = try std.fmt.allocPrint(self.allocator, "index_state:{d}", .{s.index_id});
+                defer self.allocator.free(meta_name);
+                const part_state_key = try storage_codec.encodeMetaKey(self.allocator, s.partition_id, meta_name);
+                defer self.allocator.free(part_state_key);
+                const raft_state_key = try encodeIndexStateStorageKey(self.allocator, self.config.group_id, s.index_id);
+                defer self.allocator.free(raft_state_key);
+
+                const state_val = [1]u8{@intFromEnum(s.state)};
+                try wb.put(part_state_key, &state_val);
+                try wb.put(raft_state_key, &state_val);
+
+                const next_hs = try self.log.stageAppliedIndexUpdate(&wb, entry_idx);
+                _ = try self.pe.lsm.applyWriteBatch(&wb, self.config.sync_writes);
+                self.log.commitStagedHardState(next_hs);
+                self.applied_index = entry_idx;
+
+                try self.pe.index_mgr.setIndexState(s.index_id, s.state);
+                return null;
+            },
+        }
+    }
+
+    fn stageSecurityVersion(self: *RaftNode, wb: *storage.WriteBatch, partition_id: []const u8, ver: u64) Allocator.Error!void {
+        const key_p = try storage_codec.encodeMetaKey(
+            self.allocator,
+            partition_id,
+            partition.change_journal.security_version_meta_key,
+        );
+        defer self.allocator.free(key_p);
+        const key_g = try storage_codec.encodeMetaKey(
+            self.allocator,
+            self.config.group_id,
+            partition.change_journal.security_version_meta_key,
+        );
+        defer self.allocator.free(key_g);
+
+        var buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &buf, ver, .big);
+        try wb.put(key_p, &buf);
+        try wb.put(key_g, &buf);
+    }
+
+    fn reloadDurableStateMachineMeta(self: *RaftNode) anyerror!void {
+        // 1. Reload persisted IndexDefs
+        {
+            const start_k = try encodeMetaRangeBound(self.allocator, self.config.group_id, index_def_meta_prefix);
+            defer self.allocator.free(start_k);
+            const end_k = try encodeMetaRangeBound(self.allocator, self.config.group_id, index_def_meta_prefix_end);
+            defer self.allocator.free(end_k);
+
+            var it = try self.pe.lsm.iterator(start_k, end_k, null);
+            defer it.deinit();
+            while (try it.next()) |kv| {
+                var arena = std.heap.ArenaAllocator.init(self.allocator);
+                defer arena.deinit();
+                const def = try decodeIndexDefValue(arena.allocator(), kv.value);
+                self.pe.index_mgr.addIndex(def) catch |err| switch (err) {
+                    error.DuplicateIndexId => {},
+                    else => return err,
+                };
+            }
+        }
+
+        // 2. Reload persisted IndexStates
+        {
+            const start_k = try encodeMetaRangeBound(self.allocator, self.config.group_id, index_state_meta_prefix);
+            defer self.allocator.free(start_k);
+            const end_k = try encodeMetaRangeBound(self.allocator, self.config.group_id, index_state_meta_prefix_end);
+            defer self.allocator.free(end_k);
+
+            var it = try self.pe.lsm.iterator(start_k, end_k, null);
+            defer it.deinit();
+            while (try it.next()) |kv| {
+                if (kv.value.len < 1) continue;
+                const idx_id = try decodeIndexStateKeyId(self.allocator, kv.key);
+                const state = std.enums.fromInt(IndexState, kv.value[0]) orelse continue;
+                self.pe.index_mgr.setIndexState(idx_id, state) catch |err| switch (err) {
+                    error.IndexNotFound => {},
+                };
+            }
+        }
+
+        // 3. Reload persisted RLS policies
+        if (self.rls_engine) |rls| {
+            const start_k = try encodeMetaRangeBound(self.allocator, self.config.group_id, rls_policy_meta_prefix);
+            defer self.allocator.free(start_k);
+            const end_k = try encodeMetaRangeBound(self.allocator, self.config.group_id, rls_policy_meta_prefix_end);
+            defer self.allocator.free(end_k);
+
+            var it = try self.pe.lsm.iterator(start_k, end_k, null);
+            defer it.deinit();
+            while (try it.next()) |kv| {
+                var arena = std.heap.ArenaAllocator.init(self.allocator);
+                defer arena.deinit();
+                const policy = try decodeRawPolicyValue(arena.allocator(), kv.value);
+                try rls.registerPolicy(policy);
+            }
+        }
+
+        // 4. Reload persisted ACL memberships & synchronize SecurityVersionTracker
+        const saved_ver: u64 = if (self.security_tracker) |st| st.currentVersion() else 1;
+        if (self.membership_store) |ms| {
+            const start_k = try encodeMetaRangeBound(self.allocator, self.config.group_id, acl_member_meta_prefix);
+            defer self.allocator.free(start_k);
+            const end_k = try encodeMetaRangeBound(self.allocator, self.config.group_id, acl_member_meta_prefix_end);
+            defer self.allocator.free(end_k);
+
+            var it = try self.pe.lsm.iterator(start_k, end_k, null);
+            defer it.deinit();
+            while (try it.next()) |kv| {
+                if (kv.value.len == 0) continue;
+                const parsed = try decodeAclMemberStorageKey(self.allocator, kv.key);
+                defer {
+                    self.allocator.free(parsed.org_id);
+                    self.allocator.free(parsed.uid);
+                }
+                if (kv.value[0] == 1) {
+                    _ = try ms.grantMembership(parsed.org_id, parsed.uid, kv.value[1..]);
+                } else if (kv.value[0] == 0) {
+                    _ = try ms.revokeMembership(parsed.org_id, parsed.uid);
+                }
+            }
+            const drained = try ms.drainEvents(self.allocator);
+            for (drained) |ev| ev.deinit(self.allocator);
+            self.allocator.free(drained);
+        }
+
+        if (self.security_tracker) |st| {
+            const persisted_sec = try self.pe.readMetaU64(
+                self.config.group_id,
+                partition.change_journal.security_version_meta_key,
+                0,
+                null,
+            );
+            st.setVersion(@max(saved_ver, persisted_sec));
+        }
+    }
+
+    fn recordAppliedResult(self: *RaftNode, index: u64, term: u64, outcome: MutateOutcome) Allocator.Error!void {
+        if (self.config.max_cached_results == 0) {
+            outcome.deinit(self.allocator);
+            return;
+        }
+        if (self.applied_results.fetchRemove(index)) |old| {
+            old.value.outcome.deinit(self.allocator);
+        }
+        try self.applied_results.put(self.allocator, index, .{
+            .term = term,
+            .outcome = outcome,
+        });
+        try self.applied_result_order.append(self.allocator, index);
+
+        while (self.applied_results.count() > self.config.max_cached_results and
+            self.applied_result_head < self.applied_result_order.items.len)
+        {
+            const old_idx = self.applied_result_order.items[self.applied_result_head];
+            self.applied_result_head += 1;
+            if (self.applied_results.fetchRemove(old_idx)) |kv| {
+                kv.value.outcome.deinit(self.allocator);
+            }
+        }
+        if (self.applied_result_head > self.config.max_cached_results and
+            self.applied_result_head * 2 >= self.applied_result_order.items.len)
+        {
+            const rem = self.applied_result_order.items.len - self.applied_result_head;
+            std.mem.copyForwards(
+                u64,
+                self.applied_result_order.items[0..rem],
+                self.applied_result_order.items[self.applied_result_head..],
+            );
+            self.applied_result_order.shrinkRetainingCapacity(rem);
+            self.applied_result_head = 0;
+        }
+    }
+};
+
+fn encodeMetaRangeBound(allocator: Allocator, group_id: []const u8, meta_prefix: []const u8) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.append(allocator, @intFromEnum(storage_codec.KeyFamily.meta));
+    try storage_codec.encodeBytes(&buf, allocator, group_id);
+    try storage_codec.encodeBytesNoTerm(&buf, allocator, meta_prefix);
+    return buf.toOwnedSlice(allocator);
+}
+
+fn encodeAclMemberStorageKey(allocator: Allocator, group_id: []const u8, org_id: []const u8, uid: []const u8) Allocator.Error![]u8 {
+    var meta: std.ArrayList(u8) = .empty;
+    defer meta.deinit(allocator);
+    try meta.appendSlice(allocator, acl_member_meta_prefix);
+    try storage_codec.encodeBytes(&meta, allocator, org_id);
+    try storage_codec.encodeBytes(&meta, allocator, uid);
+    return storage_codec.encodeMetaKey(allocator, group_id, meta.items);
+}
+
+fn decodeAclMemberStorageKey(allocator: Allocator, key: []const u8) !struct { org_id: []u8, uid: []u8 } {
+    if (key.len == 0 or key[0] != @intFromEnum(storage_codec.KeyFamily.meta)) return error.CorruptRaftState;
+    var pos: usize = 1;
+    const gid = try storage_codec.decodeBytes(key, &pos, allocator);
+    allocator.free(gid);
+    const meta = try storage_codec.decodeBytes(key, &pos, allocator);
+    defer allocator.free(meta);
+    if (!std.mem.startsWith(u8, meta, acl_member_meta_prefix)) return error.CorruptRaftState;
+    var mpos: usize = acl_member_meta_prefix.len;
+    const org_id = try storage_codec.decodeBytes(meta, &mpos, allocator);
+    errdefer allocator.free(org_id);
+    const uid = try storage_codec.decodeBytes(meta, &mpos, allocator);
+    return .{ .org_id = org_id, .uid = uid };
+}
+
+fn encodeRlsPolicyStorageKey(allocator: Allocator, group_id: []const u8, pattern: []const u8) Allocator.Error![]u8 {
+    var meta: std.ArrayList(u8) = .empty;
+    defer meta.deinit(allocator);
+    try meta.appendSlice(allocator, rls_policy_meta_prefix);
+    try meta.appendSlice(allocator, pattern);
+    return storage_codec.encodeMetaKey(allocator, group_id, meta.items);
+}
+
+fn encodeRawPolicyValue(allocator: Allocator, policy: RawPolicy) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try wire.writeBytes(&buf, allocator, policy.pattern);
+    try writeOptBytes(&buf, allocator, policy.can_get);
+    try writeOptBytes(&buf, allocator, policy.can_list);
+    try writeOptBytes(&buf, allocator, policy.can_create);
+    try writeOptBytes(&buf, allocator, policy.can_update);
+    try writeOptBytes(&buf, allocator, policy.can_delete);
+    return buf.toOwnedSlice(allocator);
+}
+
+fn decodeRawPolicyValue(alloc: Allocator, bytes: []const u8) !RawPolicy {
+    var pos: usize = 0;
+    const pat = try wire.readBytesDup(bytes, &pos, alloc);
+    const cg = try readOptBytes(alloc, bytes, &pos);
+    const cl = try readOptBytes(alloc, bytes, &pos);
+    const cc = try readOptBytes(alloc, bytes, &pos);
+    const cu = try readOptBytes(alloc, bytes, &pos);
+    const cd = try readOptBytes(alloc, bytes, &pos);
+    if (pos != bytes.len) return error.InvalidEncoding;
+    return .{
+        .pattern = pat,
+        .can_get = cg,
+        .can_list = cl,
+        .can_create = cc,
+        .can_update = cu,
+        .can_delete = cd,
+    };
+}
+
+fn encodeIndexDefStorageKey(allocator: Allocator, group_id: []const u8, index_id: u32) Allocator.Error![]u8 {
+    var meta: [index_def_meta_prefix.len + 4]u8 = undefined;
+    @memcpy(meta[0..index_def_meta_prefix.len], index_def_meta_prefix);
+    std.mem.writeInt(u32, meta[index_def_meta_prefix.len..][0..4], index_id, .big);
+    return storage_codec.encodeMetaKey(allocator, group_id, &meta);
+}
+
+fn encodeIndexStateStorageKey(allocator: Allocator, group_id: []const u8, index_id: u32) Allocator.Error![]u8 {
+    var meta: [index_state_meta_prefix.len + 4]u8 = undefined;
+    @memcpy(meta[0..index_state_meta_prefix.len], index_state_meta_prefix);
+    std.mem.writeInt(u32, meta[index_state_meta_prefix.len..][0..4], index_id, .big);
+    return storage_codec.encodeMetaKey(allocator, group_id, &meta);
+}
+
+fn decodeIndexStateKeyId(allocator: Allocator, key: []const u8) !u32 {
+    if (key.len == 0 or key[0] != @intFromEnum(storage_codec.KeyFamily.meta)) return error.CorruptRaftState;
+    var pos: usize = 1;
+    const gid = try storage_codec.decodeBytes(key, &pos, allocator);
+    allocator.free(gid);
+    const meta = try storage_codec.decodeBytes(key, &pos, allocator);
+    defer allocator.free(meta);
+    if (meta.len != index_state_meta_prefix.len + 4 or !std.mem.startsWith(u8, meta, index_state_meta_prefix)) {
+        return error.CorruptRaftState;
+    }
+    return std.mem.readInt(u32, meta[index_state_meta_prefix.len..][0..4], .big);
+}
+
+fn encodeIndexDefValue(allocator: Allocator, def: IndexDef) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try wire.writeU32Le(&buf, allocator, def.id);
+    try wire.writeBytes(&buf, allocator, def.name);
+    try wire.writeBytes(&buf, allocator, def.collection_pattern);
+    try buf.append(allocator, @intFromEnum(def.kind));
+    try buf.append(allocator, @intFromEnum(def.state));
+    try wire.writeU32Le(&buf, allocator, @intCast(def.max_array_index_elements));
+    try wire.writeU32Le(&buf, allocator, @intCast(def.fields.len));
+    for (def.fields) |f| {
+        try wire.writeBytes(&buf, allocator, f.name);
+        try buf.append(allocator, @intFromEnum(f.direction));
+    }
+    return buf.toOwnedSlice(allocator);
+}
+
+fn decodeIndexDefValue(alloc: Allocator, bytes: []const u8) !IndexDef {
+    var pos: usize = 0;
+    const id = try wire.readU32Le(bytes, &pos);
+    const name = try wire.readBytesDup(bytes, &pos, alloc);
+    const pat = try wire.readBytesDup(bytes, &pos, alloc);
+    if (pos + 2 > bytes.len) return error.UnexpectedEof;
+    const kind = std.enums.fromInt(IndexKind, bytes[pos]) orelse return error.InvalidEncoding;
+    const state = std.enums.fromInt(IndexState, bytes[pos + 1]) orelse return error.InvalidEncoding;
+    pos += 2;
+    const max_arr = try wire.readU32Le(bytes, &pos);
+    const fcount = try wire.readU32Le(bytes, &pos);
+    const fields = try alloc.alloc(IndexField, fcount);
+    for (0..fcount) |i| {
+        const fname = try wire.readBytesDup(bytes, &pos, alloc);
+        if (pos >= bytes.len) return error.UnexpectedEof;
+        const dir = std.enums.fromInt(SortDirection, bytes[pos]) orelse return error.InvalidEncoding;
+        pos += 1;
+        fields[i] = .{ .name = fname, .direction = dir };
+    }
+    if (pos != bytes.len) return error.InvalidEncoding;
+    return .{
+        .id = id,
+        .name = name,
+        .collection_pattern = pat,
+        .kind = kind,
+        .fields = fields,
+        .state = state,
+        .max_array_index_elements = max_arr,
+    };
+}
+
+// --- Deterministic Command Serialization Helpers ---
+
+fn encodeFullMutationEnvelope(buf: *std.ArrayList(u8), allocator: Allocator, env: MutationEnvelope) Allocator.Error!void {
+    try wire.encodeMutationEnvelope(buf, allocator, env);
+    if (env.tx) |tx| {
+        try buf.append(allocator, 1);
+        try wire.writeBytes(buf, allocator, tx.partition_id);
+        try wire.writeU32Le(buf, allocator, @intCast(tx.read_set.len));
+        for (tx.read_set) |rs| {
+            try wire.writeBytes(buf, allocator, rs.path.bytes);
+            try wire.writeU64Le(buf, allocator, rs.expected_revision);
+            try wire.writeU64Le(buf, allocator, rs.expected_generation);
+        }
+        try wire.writeU32Le(buf, allocator, @intCast(tx.range_reads.len));
+        for (tx.range_reads) |rr| {
+            try wire.writeU32Le(buf, allocator, rr.index_id);
+            try wire.writeBytes(buf, allocator, rr.start_key);
+            try wire.writeBytes(buf, allocator, rr.end_key);
+            try wire.writeU64Le(buf, allocator, rr.snapshot_revision);
+        }
+        try wire.writeU32Le(buf, allocator, @intCast(tx.ops.len));
+        for (tx.ops) |op| {
+            try buf.append(allocator, @intFromEnum(op.op));
+            try wire.writeBytes(buf, allocator, op.path.bytes);
+            if (op.record_generation) |g| {
+                try buf.append(allocator, 1);
+                try wire.writeU64Le(buf, allocator, g);
+            } else {
+                try buf.append(allocator, 0);
+            }
+            try wire.encodeValue(buf, allocator, op.payload);
+            try wire.writeU64Le(buf, allocator, op.cas_expected_revision);
+            try wire.writeU64Le(buf, allocator, op.cas_expected_generation);
+        }
+    } else {
+        try buf.append(allocator, 0);
+    }
+}
+
+fn decodeFullMutationEnvelope(alloc: Allocator, bytes: []const u8, pos: *usize) !MutationEnvelope {
+    const cid = try wire.readBytesDup(bytes, pos, alloc);
+    const mid = try wire.readBytesDup(bytes, pos, alloc);
+    const base_rev = try wire.readU64Le(bytes, pos);
+    if (pos.* >= bytes.len) return error.UnexpectedEof;
+    const has_gen = bytes[pos.*];
+    pos.* += 1;
+    const rec_gen: ?u64 = if (has_gen == 1) try wire.readU64Le(bytes, pos) else null;
+    if (pos.* >= bytes.len) return error.UnexpectedEof;
+    const op = std.enums.fromInt(MutationOp, bytes[pos.*]) orelse return error.InvalidEncoding;
+    pos.* += 1;
+    const path_bytes = try wire.readBytesDup(bytes, pos, alloc);
+    const path = Path.parse(path_bytes) catch return error.InvalidPath;
+    const payload = try wire.decodeValue(bytes, pos, alloc);
+    const cas_rev = try wire.readU64Le(bytes, pos);
+    const cas_gen = try wire.readU64Le(bytes, pos);
+
+    if (pos.* >= bytes.len) return error.UnexpectedEof;
+    const has_tx = bytes[pos.*];
+    pos.* += 1;
+    var tx_opt: ?TxPayload = null;
+    if (has_tx == 1) {
+        const part_id = try wire.readBytesDup(bytes, pos, alloc);
+        const rs_len = try wire.readU32Le(bytes, pos);
+        const rs = try alloc.alloc(ReadSetEntry, rs_len);
+        for (0..rs_len) |i| {
+            const rp_bytes = try wire.readBytesDup(bytes, pos, alloc);
+            const rp = Path.parse(rp_bytes) catch return error.InvalidPath;
+            const erev = try wire.readU64Le(bytes, pos);
+            const egen = try wire.readU64Le(bytes, pos);
+            rs[i] = .{ .path = rp, .expected_revision = erev, .expected_generation = egen };
+        }
+        const rr_len = try wire.readU32Le(bytes, pos);
+        const rr = try alloc.alloc(RangeReadEntry, rr_len);
+        for (0..rr_len) |i| {
+            const iid = try wire.readU32Le(bytes, pos);
+            const sk = try wire.readBytesDup(bytes, pos, alloc);
+            const ek = try wire.readBytesDup(bytes, pos, alloc);
+            const srev = try wire.readU64Le(bytes, pos);
+            rr[i] = .{ .index_id = iid, .start_key = sk, .end_key = ek, .snapshot_revision = srev };
+        }
+        const ops_len = try wire.readU32Le(bytes, pos);
+        const ops = try alloc.alloc(TxSubOp, ops_len);
+        for (0..ops_len) |i| {
+            if (pos.* >= bytes.len) return error.UnexpectedEof;
+            const sop = std.enums.fromInt(MutationOp, bytes[pos.*]) orelse return error.InvalidEncoding;
+            pos.* += 1;
+            const sp_bytes = try wire.readBytesDup(bytes, pos, alloc);
+            const sp = Path.parse(sp_bytes) catch return error.InvalidPath;
+            if (pos.* >= bytes.len) return error.UnexpectedEof;
+            const sg_flag = bytes[pos.*];
+            pos.* += 1;
+            const sg: ?u64 = if (sg_flag == 1) try wire.readU64Le(bytes, pos) else null;
+            const spay = try wire.decodeValue(bytes, pos, alloc);
+            const screv = try wire.readU64Le(bytes, pos);
+            const scgen = try wire.readU64Le(bytes, pos);
+            ops[i] = .{
+                .op = sop,
+                .path = sp,
+                .record_generation = sg,
+                .payload = spay,
+                .cas_expected_revision = screv,
+                .cas_expected_generation = scgen,
+            };
+        }
+        tx_opt = .{
+            .partition_id = part_id,
+            .read_set = rs,
+            .range_reads = rr,
+            .ops = ops,
+        };
+    }
+
+    return .{
+        .client_id = cid,
+        .mutation_id = mid,
+        .base_revision = base_rev,
+        .record_generation = rec_gen,
+        .op = op,
+        .path = path,
+        .payload = payload,
+        .cas_expected_revision = cas_rev,
+        .cas_expected_generation = cas_gen,
+        .tx = tx_opt,
+    };
+}
+
+fn encodeOptAuth(buf: *std.ArrayList(u8), allocator: Allocator, auth_opt: ?AuthContext) Allocator.Error!void {
+    if (auth_opt) |a| {
+        try buf.append(allocator, 1);
+        try buf.append(allocator, @intFromBool(a.authenticated));
+        try wire.writeBytes(buf, allocator, a.uid);
+        try wire.writeU64Le(buf, allocator, a.security_version);
+        try wire.encodeValue(buf, allocator, a.claims);
+    } else {
+        try buf.append(allocator, 0);
+    }
+}
+
+fn decodeOptAuth(alloc: Allocator, bytes: []const u8, pos: *usize) !?AuthContext {
+    if (pos.* >= bytes.len) return error.UnexpectedEof;
+    const flag = bytes[pos.*];
+    pos.* += 1;
+    if (flag == 0) return null;
+    if (pos.* >= bytes.len) return error.UnexpectedEof;
+    const authed = bytes[pos.*] != 0;
+    pos.* += 1;
+    const uid = try wire.readBytesDup(bytes, pos, alloc);
+    const sec_ver = try wire.readU64Le(bytes, pos);
+    const claims = try wire.decodeValue(bytes, pos, alloc);
+    return .{
+        .uid = uid,
+        .claims = claims,
+        .security_version = sec_ver,
+        .authenticated = authed,
+    };
+}
+
+fn writeOptBytes(buf: *std.ArrayList(u8), allocator: Allocator, opt: ?[]const u8) Allocator.Error!void {
+    if (opt) |s| {
+        try buf.append(allocator, 1);
+        try wire.writeBytes(buf, allocator, s);
+    } else {
+        try buf.append(allocator, 0);
+    }
+}
+
+fn readOptBytes(alloc: Allocator, bytes: []const u8, pos: *usize) !?[]const u8 {
+    if (pos.* >= bytes.len) return error.UnexpectedEof;
+    const flag = bytes[pos.*];
+    pos.* += 1;
+    if (flag == 0) return null;
+    return try wire.readBytesDup(bytes, pos, alloc);
+}
+
+test "RaftNode 3-node election, deterministic apply, ReadIndex, followerRead fallback, and InstallSnapshot" {
+    const testing = std.testing;
+
+    var rng = Rng.init(2026);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_net = io_mod.SimNetworkIO.init(testing.allocator, &clock, &rng, .{
+        .min_latency_ns = 1_000_000,
+        .max_latency_ns = 3_000_000,
+    });
+    defer sim_net.deinit();
+
+    const NodeIds = [_]NodeId{ 1, 2, 3 };
+    const NodeCtx = struct {
+        sim_io: io_mod.SimStorageIO,
+        lsm: storage.LsmEngine,
+        boundaries: model.BoundaryRegistry,
+        schemas: model.SchemaRegistry,
+        rls: RlsEngine,
+        tracker: SecurityVersionTracker,
+        ms: MembershipStore,
+        pe: PartitionEngine,
+        rt: RealtimeEngine,
+        raft: RaftNode,
+        node_rng: Rng,
+
+        fn initNode(alloc: Allocator, nid: NodeId, clk: Clock, net: io_mod.NetworkIO, base_seed: u64) !*@This() {
+            const self = try alloc.create(@This());
+            errdefer alloc.destroy(self);
+            self.node_rng = Rng.init(base_seed + nid);
+            self.sim_io = io_mod.SimStorageIO.init(alloc, &self.node_rng, .{});
+            errdefer self.sim_io.deinit();
+            self.lsm = try storage.LsmEngine.open(alloc, self.sim_io.storageIO(), clk, "raft_node", .{});
+            errdefer self.lsm.close();
+            self.boundaries = try model.BoundaryRegistry.initDefault(alloc, 8);
+            errdefer self.boundaries.deinit();
+            self.schemas = model.SchemaRegistry.init(alloc);
+            errdefer self.schemas.deinit();
+            self.rls = RlsEngine.init(alloc);
+            errdefer self.rls.deinit();
+            try self.rls.registerPolicy(.{
+                .pattern = "/orgs/$orgId/posts/$postId",
+                .can_get = "isMember($orgId)",
+                .can_list = "isMember($orgId)",
+                .can_create = "isMember($orgId)",
+                .can_update = "isMember($orgId)",
+                .can_delete = "isMember($orgId)",
+            });
+            self.tracker = SecurityVersionTracker.init(1);
+            self.ms = MembershipStore.init(alloc, &self.tracker);
+            errdefer self.ms.deinit();
+            _ = try self.ms.grantMembership("acme", "alice", "editor");
+            self.pe = try PartitionEngine.init(alloc, &self.lsm, &self.boundaries, &self.schemas, &self.rls, self.ms.lookup(), &self.tracker, .{}, clk);
+            errdefer self.pe.deinit();
+            self.rt = RealtimeEngine.init(alloc, &self.pe, .{});
+            errdefer self.rt.deinit();
+            try self.rt.attachListener();
+            self.raft = try RaftNode.init(
+                alloc,
+                nid,
+                &NodeIds,
+                .{ .auto_compact_threshold = 0 },
+                clk,
+                &self.node_rng,
+                net,
+                &self.pe,
+                &self.rls,
+                &self.ms,
+                &self.tracker,
+                &self.rt,
+            );
+            return self;
+        }
+
+        fn deinitNode(self: *@This(), alloc: Allocator) void {
+            self.raft.deinit();
+            self.rt.deinit();
+            self.pe.deinit();
+            self.ms.deinit();
+            self.rls.deinit();
+            self.schemas.deinit();
+            self.boundaries.deinit();
+            self.lsm.close();
+            self.sim_io.deinit();
+            alloc.destroy(self);
+        }
+    };
+
+    var nodes: [3]*NodeCtx = undefined;
+    for (NodeIds, 0..) |nid, i| {
+        nodes[i] = try NodeCtx.initNode(testing.allocator, nid, clock.clock(), sim_net.networkIO(), 100);
+    }
+    defer for (nodes) |n| n.deinitNode(testing.allocator);
+
+    // Run until a leader is elected
+    var leader_idx: ?usize = null;
+    for (0..200) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+        for (nodes, 0..) |n, i| {
+            if (n.raft.isLeader()) {
+                leader_idx = i;
+                break;
+            }
+        }
+        if (leader_idx != null) break;
+    }
+    try testing.expect(leader_idx != null);
+    const li = leader_idx.?;
+    const follower_idx: usize = (li + 1) % 3;
+
+    // Allow initial leader AppendEntries heartbeat to reach followers
+    for (0..5) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+    }
+
+    // Non-leader proposal returns NOT_LEADER with leader_hint
+    const non_leader_res = try nodes[follower_idx].raft.proposeMutation(.{
+        .client_id = "c1",
+        .mutation_id = "m0",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p0"),
+        .payload = Value{ .object = &.{} },
+    }, null);
+    try testing.expect(non_leader_res == .not_leader);
+    try testing.expectEqual(nodes[li].raft.node_id, non_leader_res.not_leader.leader_hint.?);
+
+    // Propose a mutation on leader
+    const claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer claims.deinit(testing.allocator);
+    const alice = AuthContext{
+        .uid = "alice",
+        .claims = claims,
+        .security_version = 2,
+        .authenticated = true,
+    };
+
+    const doc1 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "title", .value = .{ .string = "raft-v1" } },
+    });
+    defer doc1.deinit(testing.allocator);
+
+    const prop = try nodes[li].raft.proposeMutation(.{
+        .client_id = "alice",
+        .mutation_id = "m1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p1"),
+        .payload = doc1,
+    }, alice);
+    try testing.expect(prop == .proposed);
+
+    // Step until committed & applied on all nodes
+    var receipt_opt: ?MutateOutcome = null;
+    for (0..40) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+        if (receipt_opt == null) {
+            const p = nodes[li].raft.pollProposal(prop.proposed.index, prop.proposed.term);
+            switch (p) {
+                .committed => |o| receipt_opt = o,
+                .pending => {},
+                .not_leader => return error.TestUnexpectedResult,
+            }
+        }
+    }
+    try testing.expect(receipt_opt != null);
+    defer receipt_opt.?.deinit(testing.allocator);
+    try testing.expect(receipt_opt.? == .ok);
+    try testing.expectEqual(@as(u64, 1), receipt_opt.?.ok.revision);
+
+    // Linearizable ReadIndex on leader
+    const ri = try nodes[li].raft.startReadIndex();
+    try testing.expect(ri == .started);
+    var ri_ready = false;
+    for (0..20) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+        const rpoll = nodes[li].raft.pollReadIndex(ri.started.request_id);
+        if (rpoll == .ready) {
+            ri_ready = true;
+            break;
+        }
+    }
+    try testing.expect(ri_ready);
+
+    // Fresh followerRead succeeds on follower
+    const fr_ok = try nodes[follower_idx].raft.followerRead(try Path.parse("/orgs/acme/posts/p1/title"), alice, .{});
+    defer fr_ok.deinit(testing.allocator);
+    try testing.expect(fr_ok == .ok);
+    try testing.expect(fr_ok.ok.served_by_follower);
+    try testing.expectEqualStrings("raft-v1", fr_ok.ok.value.string);
+
+    // ACL revocation via Raft + isolate follower_idx temporarily -> followerRead falls back due to stale security_version!
+    try sim_net.isolateNode(nodes[follower_idx].raft.node_id, &NodeIds, true);
+    const rev_prop = try nodes[li].raft.proposeCommand(.{ .revoke_membership = .{
+        .partition_id = "acme",
+        .org_id = "acme",
+        .uid = "alice",
+    } });
+    try testing.expect(rev_prop == .proposed);
+    for (0..20) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+    }
+
+    // Isolated follower's lease expires -> fallback_read_index; even with large max_staleness_ns, min_security_version triggers fallback!
+    const fr_stale = try nodes[follower_idx].raft.followerRead(try Path.parse("/orgs/acme/posts/p1/title"), alice, .{
+        .max_staleness_ns = 60 * std.time.ns_per_s,
+        .min_security_version = 3,
+    });
+    defer fr_stale.deinit(testing.allocator);
+    try testing.expect(fr_stale == .fallback_read_index);
+    try testing.expectEqual(FollowerFallbackReason.stale_security_version, fr_stale.fallback_read_index.reason);
+
+    // Compact leader log and heal follower -> InstallSnapshot catches up follower cleanly!
+    try nodes[li].raft.compactLog(nodes[li].raft.applied_index);
+    sim_net.healAll();
+    for (0..40) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+    }
+
+    // After catch-up, follower has revoked Alice and security_version == 3
+    try testing.expectEqual(@as(u64, 3), nodes[follower_idx].tracker.currentVersion());
+    const fr_denied = try nodes[follower_idx].raft.followerRead(try Path.parse("/orgs/acme/posts/p1/title"), alice, .{
+        .min_security_version = 3,
+    });
+    defer fr_denied.deinit(testing.allocator);
+    try testing.expect(fr_denied == .permission_denied);
+}
+
+test "RaftNode onAppendEntriesReq commit_index safety, prev_log_index=0 after snapshot, and InstallSnapshot suffix discard" {
+    const testing = std.testing;
+    const NodeIds = [_]NodeId{ 1, 2 };
+
+    var rng = Rng.init(777);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_net = io_mod.SimNetworkIO.init(testing.allocator, &clock, &rng, .{});
+    defer sim_net.deinit();
+
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "ae_safety", .{});
+    defer lsm.close();
+    var b = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    var s = model.SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var tracker = SecurityVersionTracker.init(1);
+    var ms = MembershipStore.init(testing.allocator, &tracker);
+    defer ms.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tracker, .{}, clock.clock());
+    defer pe.deinit();
+
+    var node = try RaftNode.init(
+        testing.allocator,
+        2,
+        &NodeIds,
+        .{ .auto_compact_threshold = 0 },
+        clock.clock(),
+        &rng,
+        sim_net.networkIO(),
+        &pe,
+        &rls,
+        &ms,
+        &tracker,
+        null,
+    );
+    defer node.deinit();
+
+    // Populate follower with uncommitted stale term-1 entries [1, 2, 3], commit_index = 1
+    _ = try node.log.appendEntry(1, .noop, &.{});
+    _ = try node.log.appendEntry(1, .noop, &.{});
+    _ = try node.log.appendEntry(1, .noop, &.{});
+    node.commit_index = 1;
+    node.applied_index = 1;
+
+    // 1. Heartbeat with prev_log_index=1, leader_commit=3 MUST NOT advance commit_index past last_new_idx=1!
+    try node.handleRpc(1, .{ .append_entries_req = .{
+        .term = 2,
+        .leader_id = 1,
+        .prev_log_index = 1,
+        .prev_log_term = 1,
+        .leader_commit = 3,
+        .security_version = 1,
+        .heartbeat_seq = 1,
+        .entries = &.{},
+    } });
+    try testing.expectEqual(@as(u64, 1), node.commit_index);
+
+    // 2. AppendEntries matching entry 2 with leader_commit=3 advances commit_index to last_new_idx=2 (not 3!)
+    const match_e2 = [_]LogEntry{.{ .index = 2, .term = 1, .kind = .noop, .data = &.{} }};
+    try node.handleRpc(1, .{ .append_entries_req = .{
+        .term = 2,
+        .leader_id = 1,
+        .prev_log_index = 1,
+        .prev_log_term = 1,
+        .leader_commit = 3,
+        .security_version = 1,
+        .heartbeat_seq = 2,
+        .entries = &match_e2,
+    } });
+    try testing.expectEqual(@as(u64, 2), node.commit_index);
+
+    // 3. InstallSnapshot at (index=3, term=2) MUST discard uncommitted conflicting suffix (e.g., entry 4 from term 1)
+    _ = try node.log.appendEntry(1, .noop, &.{}); // index 4, term 1
+    const snap = try raft_snapshot.captureSnapshot(testing.allocator, &pe, &ms, 3, 2);
+    defer snap.deinit(testing.allocator);
+    const snap_bytes = try snap.encode(testing.allocator);
+    defer testing.allocator.free(snap_bytes);
+
+    try node.handleRpc(1, .{ .install_snapshot_req = .{
+        .term = 2,
+        .leader_id = 1,
+        .last_included_index = 3,
+        .last_included_term = 2,
+        .data = snap_bytes,
+    } });
+    try testing.expectEqual(@as(u64, 3), node.log.snapshotIndex());
+    try testing.expectEqual(@as(u64, 3), node.log.lastIndex());
+    try testing.expectEqual(@as(?LogEntry, null), node.log.getEntry(4));
+
+    // 4. AppendEntries with prev_log_index=0 when snapshotIndex() > 0 MUST reject cleanly instead of error.IndexCompacted
+    const stale_e1 = [_]LogEntry{.{ .index = 1, .term = 1, .kind = .noop, .data = &.{} }};
+    try node.handleRpc(1, .{ .append_entries_req = .{
+        .term = 2,
+        .leader_id = 1,
+        .prev_log_index = 0,
+        .prev_log_term = 0,
+        .leader_commit = 0,
+        .security_version = 1,
+        .heartbeat_seq = 3,
+        .entries = &stale_e1,
+    } });
+
+    // Advance simulated network clock so SimNetworkIO delivers the response RPC
+    clock.advanceMs(10);
+    sim_net.networkIO().tick();
+
+    // Verify rejection RPC was sent to leader (node 1) with conflict_index = snapshotIndex() + 1 = 4
+    var found_reject = false;
+    while (try raft_transport.pollRecvRpc(testing.allocator, sim_net.networkIO(), 1)) |env| {
+        defer env.deinit(testing.allocator);
+        if (env.msg == .append_entries_resp and !env.msg.append_entries_resp.success and env.msg.append_entries_resp.heartbeat_seq == 3) {
+            try testing.expectEqual(@as(u64, 4), env.msg.append_entries_resp.conflict_index);
+            found_reject = true;
+        }
+    }
+    try testing.expect(found_reject);
+}
+
+test "RaftNode crash recovery persists ACLs, RLS policies, IndexDefs, IndexStates without double-bumping security_version" {
+    const testing = std.testing;
+    const SingleNode = [_]NodeId{1};
+
+    var rng = Rng.init(888);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_net = io_mod.SimNetworkIO.init(testing.allocator, &clock, &rng, .{});
+    defer sim_net.deinit();
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var expected_sec_ver: u64 = 0;
+
+    // Phase 1: Boot single-node Raft, apply ACL grant, revoke, RLS policy, IndexDef, SetIndexState, then crash
+    {
+        var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "crash_meta", .{});
+        defer lsm.close();
+        var b = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+        defer b.deinit();
+        var s = model.SchemaRegistry.init(testing.allocator);
+        defer s.deinit();
+        var rls = RlsEngine.init(testing.allocator);
+        defer rls.deinit();
+        var tracker = SecurityVersionTracker.init(1);
+        var ms = MembershipStore.init(testing.allocator, &tracker);
+        defer ms.deinit();
+        var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tracker, .{}, clock.clock());
+        defer pe.deinit();
+
+        var node = try RaftNode.init(
+            testing.allocator,
+            1,
+            &SingleNode,
+            .{ .auto_compact_threshold = 0 },
+            clock.clock(),
+            &rng,
+            sim_net.networkIO(),
+            &pe,
+            &rls,
+            &ms,
+            &tracker,
+            null,
+        );
+        defer node.deinit();
+
+        // Elect self
+        clock.advanceMs(400);
+        try node.step();
+        try testing.expect(node.isLeader());
+
+        _ = try node.proposeCommand(.{ .grant_membership = .{
+            .partition_id = "acme",
+            .org_id = "acme",
+            .uid = "alice",
+            .role = "admin",
+        } });
+        _ = try node.proposeCommand(.{ .grant_membership = .{
+            .partition_id = "acme",
+            .org_id = "acme",
+            .uid = "bob",
+            .role = "viewer",
+        } });
+        _ = try node.proposeCommand(.{ .revoke_membership = .{
+            .partition_id = "acme",
+            .org_id = "acme",
+            .uid = "bob",
+        } });
+        _ = try node.proposeCommand(.{ .register_policy = .{
+            .partition_id = "acme",
+            .policy = .{
+                .pattern = "/orgs/$orgId/notes/$noteId",
+                .can_get = "isMember($orgId)",
+                .can_create = "isMember($orgId, 'admin')",
+            },
+        } });
+        _ = try node.proposeCommand(.{ .add_index = .{
+            .id = 42,
+            .name = "notes_priority",
+            .collection_pattern = "/orgs/$orgId/notes/$noteId",
+            .kind = .scalar,
+            .fields = &.{.{ .name = "priority", .direction = .desc }},
+            .state = .building,
+        } });
+        _ = try node.proposeCommand(.{ .set_index_state = .{
+            .partition_id = "acme",
+            .index_id = 42,
+            .state = .ready,
+        } });
+        try node.step();
+
+        try testing.expect(ms.hasMembership("acme", "alice"));
+        try testing.expect(!ms.hasMembership("acme", "bob"));
+        try testing.expect(rls.findPolicyForPath(try Path.parse("/orgs/acme/notes/n1")) != null);
+        try testing.expectEqual(IndexState.ready, pe.index_mgr.getIndex(42).?.state);
+        expected_sec_ver = tracker.currentVersion();
+        try testing.expectEqual(@as(u64, 5), expected_sec_ver);
+    }
+
+    // Phase 2: Simulated crash + cold restart with EMPTY in-memory RlsEngine, MembershipStore, IndexManager
+    try sim_io.crash();
+    {
+        var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "crash_meta", .{});
+        defer lsm.close();
+        var b = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+        defer b.deinit();
+        var s = model.SchemaRegistry.init(testing.allocator);
+        defer s.deinit();
+        var rls = RlsEngine.init(testing.allocator);
+        defer rls.deinit();
+        var tracker = SecurityVersionTracker.init(1);
+        var ms = MembershipStore.init(testing.allocator, &tracker);
+        defer ms.deinit();
+        var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tracker, .{}, clock.clock());
+        defer pe.deinit();
+
+        var node = try RaftNode.init(
+            testing.allocator,
+            1,
+            &SingleNode,
+            .{ .auto_compact_threshold = 0 },
+            clock.clock(),
+            &rng,
+            sim_net.networkIO(),
+            &pe,
+            &rls,
+            &ms,
+            &tracker,
+            null,
+        );
+        defer node.deinit();
+
+        // Everything must be restored cleanly without double-bumping security_version
+        try testing.expectEqual(expected_sec_ver, tracker.currentVersion());
+        try testing.expect(ms.isMember("acme", "alice", "admin"));
+        try testing.expect(!ms.hasMembership("acme", "bob"));
+        try testing.expect(rls.findPolicyForPath(try Path.parse("/orgs/acme/notes/n1")) != null);
+        const idx = pe.index_mgr.getIndex(42) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("notes_priority", idx.name);
+        try testing.expectEqual(IndexState.ready, idx.state);
+    }
+}
+
+test "RaftNode leader followerRead lease expiry, pollProposal 0x04 fallback after eviction, and bounded read queues" {
+    const testing = std.testing;
+    const NodeIds = [_]NodeId{ 1, 2, 3 };
+
+    var rng = Rng.init(999);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_net = io_mod.SimNetworkIO.init(testing.allocator, &clock, &rng, .{});
+    defer sim_net.deinit();
+
+    const MiniCtx = struct {
+        sim_io: io_mod.SimStorageIO,
+        lsm: storage.LsmEngine,
+        b: model.BoundaryRegistry,
+        s: model.SchemaRegistry,
+        rls: RlsEngine,
+        tracker: SecurityVersionTracker,
+        ms: MembershipStore,
+        pe: PartitionEngine,
+        raft: RaftNode,
+        node_rng: Rng,
+
+        fn initNode(alloc: Allocator, nid: NodeId, clk: Clock, net: io_mod.NetworkIO) !*@This() {
+            const self = try alloc.create(@This());
+            errdefer alloc.destroy(self);
+            self.node_rng = Rng.init(900 + nid);
+            self.sim_io = io_mod.SimStorageIO.init(alloc, &self.node_rng, .{});
+            errdefer self.sim_io.deinit();
+            self.lsm = try storage.LsmEngine.open(alloc, self.sim_io.storageIO(), clk, "lease_db", .{});
+            errdefer self.lsm.close();
+            self.b = try model.BoundaryRegistry.initDefault(alloc, 8);
+            errdefer self.b.deinit();
+            self.s = model.SchemaRegistry.init(alloc);
+            errdefer self.s.deinit();
+            self.rls = RlsEngine.init(alloc);
+            errdefer self.rls.deinit();
+            try self.rls.registerPolicy(.{
+                .pattern = "/orgs/$orgId/posts/$postId",
+                .can_get = "isMember($orgId)",
+                .can_create = "isMember($orgId)",
+                .can_update = "isMember($orgId)",
+            });
+            self.tracker = SecurityVersionTracker.init(1);
+            self.ms = MembershipStore.init(alloc, &self.tracker);
+            errdefer self.ms.deinit();
+            _ = try self.ms.grantMembership("acme", "alice", "editor");
+            self.pe = try PartitionEngine.init(alloc, &self.lsm, &self.b, &self.s, &self.rls, self.ms.lookup(), &self.tracker, .{}, clk);
+            errdefer self.pe.deinit();
+            self.raft = try RaftNode.init(
+                alloc,
+                nid,
+                &NodeIds,
+                .{
+                    .auto_compact_threshold = 0,
+                    .max_cached_results = 3,
+                    .read_index_timeout_ns = 100 * std.time.ns_per_ms,
+                },
+                clk,
+                &self.node_rng,
+                net,
+                &self.pe,
+                &self.rls,
+                &self.ms,
+                &self.tracker,
+                null,
+            );
+            return self;
+        }
+
+        fn deinitNode(self: *@This(), alloc: Allocator) void {
+            self.raft.deinit();
+            self.pe.deinit();
+            self.ms.deinit();
+            self.rls.deinit();
+            self.s.deinit();
+            self.b.deinit();
+            self.lsm.close();
+            self.sim_io.deinit();
+            alloc.destroy(self);
+        }
+    };
+
+    var nodes: [3]*MiniCtx = undefined;
+    for (NodeIds, 0..) |nid, i| {
+        nodes[i] = try MiniCtx.initNode(testing.allocator, nid, clock.clock(), sim_net.networkIO());
+    }
+    defer for (nodes) |n| n.deinitNode(testing.allocator);
+
+    var leader_idx: ?usize = null;
+    for (0..200) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+        for (nodes, 0..) |n, i| {
+            if (n.raft.isLeader()) {
+                leader_idx = i;
+                break;
+            }
+        }
+        if (leader_idx != null) break;
+    }
+    const li = leader_idx.?;
+    for (0..5) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+    }
+
+    const alice = AuthContext{
+        .uid = "alice",
+        .claims = .{ .object = &.{} },
+        .security_version = 2,
+        .authenticated = true,
+    };
+
+    // Propose 6 mutations (exceeding max_cached_results = 3)
+    var first_prop: ?ProposalSubmitResult = null;
+    for (0..6) |i| {
+        var mid_buf: [16]u8 = undefined;
+        const mid = try std.fmt.bufPrint(&mid_buf, "ev-{d}", .{i});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "v", .value = .{ .int64 = @intCast(i) } },
+        });
+        defer doc.deinit(testing.allocator);
+        const sub = try nodes[li].raft.proposeMutation(.{
+            .client_id = "alice",
+            .mutation_id = mid,
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p1"),
+            .payload = doc,
+        }, alice);
+        if (i == 0) first_prop = sub;
+    }
+    for (0..10) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+    }
+
+    // applied_results is bounded to max_cached_results (3), and pollProposal for evicted #0 hits 0x04 receipt!
+    try testing.expect(nodes[li].raft.applied_results.count() <= 3);
+    const p0 = nodes[li].raft.pollProposal(first_prop.?.proposed.index, first_prop.?.proposed.term);
+    defer p0.deinit(testing.allocator);
+    try testing.expect(p0 == .committed);
+    try testing.expect(p0.committed == .ok);
+    try testing.expectEqual(@as(u64, 1), p0.committed.ok.revision);
+
+    // Leader followerRead succeeds while quorum lease is fresh
+    const lr_fresh = try nodes[li].raft.followerRead(try Path.parse("/orgs/acme/posts/p1/v"), alice, .{});
+    defer lr_fresh.deinit(testing.allocator);
+    try testing.expect(lr_fresh == .ok);
+
+    // Isolate leader and advance beyond max_staleness_ns -> leader followerRead MUST fall back with .lease_expired
+    try sim_net.isolateNode(nodes[li].raft.node_id, &NodeIds, true);
+    clock.advanceMs(250);
+    const lr_stale = try nodes[li].raft.followerRead(try Path.parse("/orgs/acme/posts/p1/v"), alice, .{});
+    defer lr_stale.deinit(testing.allocator);
+    try testing.expect(lr_stale == .fallback_read_index);
+    try testing.expectEqual(FollowerFallbackReason.lease_expired, lr_stale.fallback_read_index.reason);
+
+    // Bounded pending_reads timeout cleanup and bounded remote_read_responses
+    _ = try nodes[li].raft.startReadIndex();
+    try testing.expect(nodes[li].raft.pending_reads.items.len > 0);
+    clock.advanceMs(150);
+    try nodes[li].raft.step();
+    try testing.expectEqual(@as(usize, 0), nodes[li].raft.pending_reads.items.len);
+
+    for (1..10) |rid| {
+        try nodes[li].raft.handleRpc(NodeIds[(li + 1) % 3], .{ .read_index_resp = .{
+            .request_id = rid,
+            .ok = true,
+            .read_index = 1,
+            .leader_hint = nodes[li].raft.node_id,
+            .security_version = 2,
+        } });
+    }
+    try testing.expect(nodes[li].raft.remote_read_responses.count() <= 3);
+}

@@ -1,0 +1,1219 @@
+import Foundation
+import CZDB
+
+public enum ResultSource: String, Sendable, Equatable, Codable {
+    case cache
+    case server
+}
+
+public struct ResultEnvelope<T: Sendable>: Sendable {
+    public let data: T
+    public let source: ResultSource
+    public let complete: Bool
+    public let pendingWrites: Bool
+    public let revision: UInt64
+    public let databaseEpoch: UInt64
+    public let nextPageCursor: PageCursor?
+    public let includedRefs: [RefResult]
+
+    public init(
+        data: T,
+        source: ResultSource,
+        complete: Bool,
+        pendingWrites: Bool,
+        revision: UInt64,
+        databaseEpoch: UInt64 = 0,
+        nextPageCursor: PageCursor? = nil,
+        includedRefs: [RefResult] = []
+    ) {
+        self.data = data
+        self.source = source
+        self.complete = complete
+        self.pendingWrites = pendingWrites
+        self.revision = revision
+        self.databaseEpoch = databaseEpoch
+        self.nextPageCursor = nextPageCursor
+        self.includedRefs = includedRefs
+    }
+}
+
+public struct EmbeddedOpenOptions: Sendable {
+    public var allowAnonymous: Bool?
+    public var messageBuckets: UInt32?
+    public var syncWal: Bool?
+    public var maxPayloadBytes: Int?
+    public var jwtHs256Secret: String?
+    public var jwtIssuer: String?
+    public var jwtAudience: String?
+
+    public init(
+        allowAnonymous: Bool? = nil,
+        messageBuckets: UInt32? = nil,
+        syncWal: Bool? = nil,
+        maxPayloadBytes: Int? = nil,
+        jwtHs256Secret: String? = nil,
+        jwtIssuer: String? = nil,
+        jwtAudience: String? = nil
+    ) {
+        self.allowAnonymous = allowAnonymous
+        self.messageBuckets = messageBuckets
+        self.syncWal = syncWal
+        self.maxPayloadBytes = maxPayloadBytes
+        self.jwtHs256Secret = jwtHs256Secret
+        self.jwtIssuer = jwtIssuer
+        self.jwtAudience = jwtAudience
+    }
+
+    internal func toJsonString() throws -> String? {
+        var dict: [String: Any] = [:]
+        if let v = allowAnonymous { dict["allow_anonymous"] = v }
+        if let v = messageBuckets { dict["message_buckets"] = Int(v) }
+        if let v = syncWal { dict["sync_wal"] = v }
+        if let v = maxPayloadBytes { dict["max_payload_bytes"] = v }
+        if let v = jwtHs256Secret { dict["jwt_hs256_secret"] = v }
+        if let v = jwtIssuer { dict["jwt_issuer"] = v }
+        if let v = jwtAudience { dict["jwt_audience"] = v }
+        if dict.isEmpty { return nil }
+        let data = try JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys])
+        return String(data: data, encoding: .utf8)
+    }
+}
+
+public struct MutationOptions: Sendable {
+    public var clientId: String?
+    public var mutationId: String?
+    public var baseRevision: UInt64?
+    public var recordGeneration: UInt64?
+
+    public init(
+        clientId: String? = nil,
+        mutationId: String? = nil,
+        baseRevision: UInt64? = nil,
+        recordGeneration: UInt64? = nil
+    ) {
+        self.clientId = clientId
+        self.mutationId = mutationId
+        self.baseRevision = baseRevision
+        self.recordGeneration = recordGeneration
+    }
+}
+
+public protocol ZdbTransport: AnyObject, Sendable {
+    var defaultClientId: String { get }
+    func nextMutationId() -> String
+    func authenticate(_ token: String) async throws -> AuthResp
+    func executeQuery(_ req: QueryRequest) async throws -> QueryResponse
+    func executeExplain(_ req: QueryRequest) async throws -> ExplainReport
+    func executeMutate(_ env: MutationEnvelope) async throws -> MutationReceipt
+    func executeTx(_ tx: TxRequest) async throws -> MutationReceipt
+    func pullChanges(partitionId: String, afterRevision: UInt64) async throws -> SyncPullResp
+}
+
+/// Direct C-ABI wrapper around `libzdb` (`ffi/include/zdb.h`).
+public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var handle: OpaquePointer?
+    public let defaultClientId: String
+    private var nextReqSeq: UInt32 = 1
+    private var nextMutSeq: UInt64 = 1
+
+    private init(handle: OpaquePointer, clientId: String) {
+        self.handle = handle
+        self.defaultClientId = clientId
+    }
+
+    deinit {
+        close()
+    }
+
+    public static func abiVersion() -> UInt32 {
+        zdb_abi_version()
+    }
+
+    public static func open(
+        dataDir: String,
+        options: EmbeddedOpenOptions = EmbeddedOpenOptions(),
+        clientId: String = "swift-local"
+    ) throws -> ZdbEmbeddedEngine {
+        let cfgJson = try options.toJsonString()
+        var outHandle: OpaquePointer?
+        let status: ZdbStatus = dataDir.withCString { dirPtr in
+            if let cfg = cfgJson {
+                return cfg.withCString { cfgPtr in
+                    zdb_open(dirPtr, cfgPtr, &outHandle)
+                }
+            } else {
+                return zdb_open(dirPtr, nil, &outHandle)
+            }
+        }
+        let code = ZdbStatusCode(cStatus: status)
+        guard code == .ok, let h = outHandle else {
+            throw ZdbError(code: code, message: "zdb_open failed for \(dataDir)")
+        }
+        return ZdbEmbeddedEngine(handle: h, clientId: clientId)
+    }
+
+    public func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        if let h = handle {
+            zdb_close(h)
+            handle = nil
+        }
+    }
+
+    private func requireHandleLocked() throws -> OpaquePointer {
+        guard let h = handle else {
+            throw ZdbError(code: .internalError, message: "ZdbEmbeddedEngine handle is closed")
+        }
+        return h
+    }
+
+    private func nextRequestIdLocked() -> UInt32 {
+        let id = nextReqSeq
+        nextReqSeq &+= 1
+        if nextReqSeq == 0 { nextReqSeq = 1 }
+        return id
+    }
+
+    public func nextMutationId() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        let seq = nextMutSeq
+        nextMutSeq += 1
+        return "\(defaultClientId)-\(seq)"
+    }
+
+    public static func valueCompare(_ a: ZdbValue, _ b: ZdbValue) throws -> ComparisonResult {
+        let aData = WireCodec.encodeValue(a)
+        let bData = WireCodec.encodeValue(b)
+        var cmp: Int32 = 0
+        let status = aData.withUnsafeBytes { aBuf in
+            bData.withUnsafeBytes { bBuf in
+                zdb_value_compare(
+                    aBuf.bindMemory(to: UInt8.self).baseAddress,
+                    aData.count,
+                    bBuf.bindMemory(to: UInt8.self).baseAddress,
+                    bData.count,
+                    &cmp
+                )
+            }
+        }
+        let code = ZdbStatusCode(cStatus: status)
+        guard code == .ok else {
+            throw ZdbError(code: code, message: "zdb_value_compare failed")
+        }
+        if cmp < 0 { return .orderedAscending }
+        if cmp > 0 { return .orderedDescending }
+        return .orderedSame
+    }
+
+    public static func bucketFnv1a(_ id: String, n: UInt32) -> UInt32 {
+        let data = Data(id.utf8)
+        return data.withUnsafeBytes { buf in
+            let ptr = buf.bindMemory(to: CChar.self).baseAddress
+            return zdb_bucket_fnv1a(ptr, data.count, n)
+        }
+    }
+
+    public func authenticate(_ token: String) async throws -> AuthResp {
+        AuthResp(authenticated: true, subject: defaultClientId, securityVersion: 1)
+    }
+
+    public func getDirect(_ path: String, authContext: String? = nil) throws -> ZdbValue {
+        lock.lock()
+        defer { lock.unlock() }
+        let h = try requireHandleLocked()
+        var outBuf = ZdbBuffer()
+        defer { zdb_buffer_free(&outBuf) }
+
+        let status: ZdbStatus = path.withCString { pathPtr in
+            if let auth = authContext {
+                let authData = Data(auth.utf8)
+                return authData.withUnsafeBytes { abuf in
+                    zdb_get(h, pathPtr, abuf.bindMemory(to: UInt8.self).baseAddress, authData.count, &outBuf)
+                }
+            } else {
+                return zdb_get(h, pathPtr, nil, 0, &outBuf)
+            }
+        }
+        let code = ZdbStatusCode(cStatus: status)
+        guard code == .ok else {
+            throw ZdbError(code: code, message: "zdb_get failed for \(path)")
+        }
+        guard let ptr = outBuf.ptr, outBuf.len > 0 else {
+            return .absent
+        }
+        return try WireCodec.decodeValue(Data(bytes: ptr, count: outBuf.len))
+    }
+
+    public func registerIndex(_ def: IndexDef) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let h = try requireHandleLocked()
+
+        let fieldsJson: [[String: Any]] = def.fields.map {
+            ["name": $0.name, "direction": $0.direction == .desc ? "desc" : "asc"]
+        }
+        let payload: [String: Any] = [
+            "id": Int(def.id),
+            "name": def.name,
+            "collection_pattern": def.collectionPattern,
+            "kind": def.kind.jsonName,
+            "state": def.state.jsonName,
+            "max_array_index_elements": Int(def.maxArrayIndexElements),
+            "fields": fieldsJson,
+        ]
+        let jsonData = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        let status = jsonData.withUnsafeBytes { buf in
+            zdb_register_index(h, buf.bindMemory(to: UInt8.self).baseAddress, jsonData.count)
+        }
+        let code = ZdbStatusCode(cStatus: status)
+        if code != .ok {
+            throw ZdbError(code: code, message: "zdb_register_index failed for \(def.name)")
+        }
+    }
+
+    public func registerPolicy(pattern: String, policy: PolicyDef) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let h = try requireHandleLocked()
+
+        var payload: [String: Any] = [:]
+        if let v = policy.canGet { payload["can_get"] = v }
+        if let v = policy.canList { payload["can_list"] = v }
+        if let v = policy.canCreate { payload["can_create"] = v }
+        if let v = policy.canUpdate { payload["can_update"] = v }
+        if let v = policy.canDelete { payload["can_delete"] = v }
+        if !policy.memberships.isEmpty {
+            payload["memberships"] = policy.memberships.map {
+                ["org_id": $0.orgId, "uid": $0.uid, "role": $0.role]
+            }
+        }
+        let jsonData = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        let jsonStr = String(data: jsonData, encoding: .utf8) ?? "{}"
+        let status = pattern.withCString { pPtr in
+            jsonStr.withCString { rPtr in
+                zdb_register_policy(h, pPtr, rPtr)
+            }
+        }
+        let code = ZdbStatusCode(cStatus: status)
+        if code != .ok {
+            throw ZdbError(code: code, message: "zdb_register_policy failed for \(pattern)")
+        }
+    }
+
+    public func executeMutateSync(_ env: MutationEnvelope) throws -> MutationReceipt {
+        lock.lock()
+        defer { lock.unlock() }
+        let h = try requireHandleLocked()
+        let reqId = nextRequestIdLocked()
+        let frame = WireCodec.encodeMutateReq(requestId: reqId, env: env)
+        var outBuf = ZdbBuffer()
+        defer { zdb_buffer_free(&outBuf) }
+
+        let status = frame.withUnsafeBytes { buf in
+            zdb_mutate(h, buf.bindMemory(to: UInt8.self).baseAddress, frame.count, &outBuf)
+        }
+        return try decodeFrameResponse(status: status, outBuf: outBuf, expectedType: .mutateResp) {
+            try WireCodec.decodeMutationReceipt($0)
+        }
+    }
+
+    public func executeTxSync(_ tx: TxRequest) throws -> MutationReceipt {
+        lock.lock()
+        defer { lock.unlock() }
+        let h = try requireHandleLocked()
+        let reqId = nextRequestIdLocked()
+        let frame = WireCodec.encodeTxReq(requestId: reqId, tx: tx)
+        var outBuf = ZdbBuffer()
+        defer { zdb_buffer_free(&outBuf) }
+
+        let status = frame.withUnsafeBytes { buf in
+            zdb_mutate(h, buf.bindMemory(to: UInt8.self).baseAddress, frame.count, &outBuf)
+        }
+        return try decodeFrameResponse(status: status, outBuf: outBuf, expectedType: .txResp) {
+            try WireCodec.decodeMutationReceipt($0)
+        }
+    }
+
+    public func executeQuerySync(_ req: QueryRequest) throws -> QueryResponse {
+        lock.lock()
+        defer { lock.unlock() }
+        let h = try requireHandleLocked()
+        let reqId = nextRequestIdLocked()
+        let frame = WireCodec.encodeQueryReq(requestId: reqId, req: req)
+        var outBuf = ZdbBuffer()
+        defer { zdb_buffer_free(&outBuf) }
+
+        let status = frame.withUnsafeBytes { buf in
+            zdb_query(h, buf.bindMemory(to: UInt8.self).baseAddress, frame.count, &outBuf)
+        }
+        return try decodeFrameResponse(status: status, outBuf: outBuf, expectedType: .queryResp) {
+            try WireCodec.decodeQueryResp($0)
+        }
+    }
+
+    public func executeExplainSync(_ req: QueryRequest) throws -> ExplainReport {
+        lock.lock()
+        defer { lock.unlock() }
+        let h = try requireHandleLocked()
+        let reqId = nextRequestIdLocked()
+        let frame = WireCodec.encodeExplainReq(requestId: reqId, req: req)
+        var outBuf = ZdbBuffer()
+        defer { zdb_buffer_free(&outBuf) }
+
+        let status = frame.withUnsafeBytes { buf in
+            zdb_explain(h, buf.bindMemory(to: UInt8.self).baseAddress, frame.count, &outBuf)
+        }
+        return try decodeFrameResponse(status: status, outBuf: outBuf, expectedType: .explainResp) {
+            try WireCodec.decodeExplainResp($0)
+        }
+    }
+
+    public func pullChangesSync(partitionId: String, afterRevision: UInt64) throws -> SyncPullResp {
+        lock.lock()
+        defer { lock.unlock() }
+        let h = try requireHandleLocked()
+        var outBuf = ZdbBuffer()
+        defer { zdb_buffer_free(&outBuf) }
+
+        let status = partitionId.withCString { pidPtr in
+            zdb_pull_changes(h, pidPtr, afterRevision, &outBuf)
+        }
+        return try decodeFrameResponse(status: status, outBuf: outBuf, expectedType: .syncPullResp) {
+            try WireCodec.decodeSyncPullResp($0)
+        }
+    }
+
+    public func statsJson() throws -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        let h = try requireHandleLocked()
+        var outBuf = ZdbBuffer()
+        defer { zdb_buffer_free(&outBuf) }
+
+        let status = zdb_stats_json(h, &outBuf)
+        let code = ZdbStatusCode(cStatus: status)
+        guard code == .ok, let ptr = outBuf.ptr else {
+            throw ZdbError(code: code, message: "zdb_stats_json failed")
+        }
+        let data = Data(bytes: ptr, count: outBuf.len)
+        return String(data: data, encoding: .utf8) ?? "{}"
+    }
+
+    public func stats() throws -> [String: Double] {
+        let json = try statsJson()
+        guard let data = json.data(using: .utf8),
+              let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        var out: [String: Double] = [:]
+        for (k, v) in obj {
+            if let num = v as? NSNumber {
+                out[k] = num.doubleValue
+            }
+        }
+        return out
+    }
+
+    // Async ZdbTransport conformance
+    public func executeQuery(_ req: QueryRequest) async throws -> QueryResponse {
+        try executeQuerySync(req)
+    }
+
+    public func executeExplain(_ req: QueryRequest) async throws -> ExplainReport {
+        try executeExplainSync(req)
+    }
+
+    public func executeMutate(_ env: MutationEnvelope) async throws -> MutationReceipt {
+        try executeMutateSync(env)
+    }
+
+    public func executeTx(_ tx: TxRequest) async throws -> MutationReceipt {
+        try executeTxSync(tx)
+    }
+
+    public func pullChanges(partitionId: String, afterRevision: UInt64) async throws -> SyncPullResp {
+        try pullChangesSync(partitionId: partitionId, afterRevision: afterRevision)
+    }
+
+    private func decodeFrameResponse<T>(
+        status: ZdbStatus,
+        outBuf: ZdbBuffer,
+        expectedType: MsgType,
+        decode: (Data) throws -> T
+    ) throws -> T {
+        if let ptr = outBuf.ptr, outBuf.len > 0 {
+            let data = Data(bytes: ptr, count: outBuf.len)
+            return try WireCodec.parseResponseFrame(data, expectedType: expectedType, decode: decode)
+        }
+        let code = ZdbStatusCode(cStatus: status)
+        throw ZdbError(code: code, message: "C-ABI call failed with status \(code)")
+    }
+}
+
+// MARK: - Watchers, Reconnection & Offline-First ZdbClient
+
+public struct ReconnectReport: Sendable, Equatable {
+    public let flushedCount: Int
+    public let acknowledged: [MutationReceipt]
+    public let rejected: [RejectedMutation]
+    public let epochReset: Bool
+    public let pulledEvents: Int
+
+    public init(
+        flushedCount: Int,
+        acknowledged: [MutationReceipt],
+        rejected: [RejectedMutation],
+        epochReset: Bool,
+        pulledEvents: Int
+    ) {
+        self.flushedCount = flushedCount
+        self.acknowledged = acknowledged
+        self.rejected = rejected
+        self.epochReset = epochReset
+        self.pulledEvents = pulledEvents
+    }
+}
+
+private struct WatcherEntry {
+    let id: UUID
+    let path: String
+    let isCollection: Bool
+    let query: QueryRequest?
+    let callback: @Sendable (ResultEnvelope<[RecordEnvelope]>) -> Void
+}
+
+public final class ZdbClient: @unchecked Sendable {
+    public let transport: ZdbTransport
+    public let store: OfflineStore
+    private let lock = NSLock()
+
+    private var _isOnline: Bool = true
+    private var watchers: [UUID: WatcherEntry] = [:]
+    private var tokenRefresher: (@Sendable () async throws -> String?)?
+
+    public init(transport: ZdbTransport, store: OfflineStore? = nil, isOnline: Bool = true) throws {
+        self.transport = transport
+        self.store = try store ?? OfflineStore()
+        self._isOnline = isOnline
+    }
+
+    public static func openEmbedded(
+        dataDir: String,
+        offlineDir: URL? = nil,
+        options: EmbeddedOpenOptions = EmbeddedOpenOptions(),
+        clientId: String = "swift-local"
+    ) throws -> ZdbClient {
+        let engine = try ZdbEmbeddedEngine.open(dataDir: dataDir, options: options, clientId: clientId)
+        let store = try OfflineStore(storageDir: offlineDir)
+        return try ZdbClient(transport: engine, store: store, isOnline: true)
+    }
+
+    public var isOnline: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isOnline
+    }
+
+    public func setOnline(_ online: Bool) {
+        lock.lock()
+        _isOnline = online
+        lock.unlock()
+    }
+
+    public func setTokenRefresher(_ refresher: (@Sendable () async throws -> String?)?) {
+        lock.lock()
+        tokenRefresher = refresher
+        lock.unlock()
+    }
+
+    public func at(_ path: String) -> ZdbBuilder {
+        ZdbBuilder(client: self, path: path)
+    }
+
+    internal func executeExactGet(_ req: QueryRequest) async throws -> ResultEnvelope<ZdbValue> {
+        if !isOnline {
+            return store.readWithOverlay(at: req.path, includeRefs: req.includeRefs)
+        }
+        let resp = try await transport.executeQuery(req)
+        try store.checkAndResetOnEpochChange(resp.databaseEpoch)
+        if !resp.items.isEmpty {
+            try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch)
+        } else {
+            try store.markAbsentFromServer(
+                path: req.path,
+                revision: resp.snapshotRevision,
+                databaseEpoch: resp.databaseEpoch
+            )
+        }
+        let hasPending = store.hasPendingWrites(at: req.path)
+        if hasPending {
+            let overlaid = store.readWithOverlay(at: req.path, includeRefs: req.includeRefs)
+            return ResultEnvelope(
+                data: overlaid.data,
+                source: .server,
+                complete: false,
+                pendingWrites: true,
+                revision: max(resp.snapshotRevision, overlaid.revision),
+                databaseEpoch: resp.databaseEpoch,
+                includedRefs: req.includeRefs.isEmpty ? resp.includedRefs : overlaid.includedRefs
+            )
+        }
+        return ResultEnvelope(
+            data: resp.items.first?.payload ?? .absent,
+            source: .server,
+            complete: true,
+            pendingWrites: false,
+            revision: resp.snapshotRevision,
+            databaseEpoch: resp.databaseEpoch,
+            includedRefs: resp.includedRefs
+        )
+    }
+
+    internal func executeList(_ req: QueryRequest) async throws -> ResultEnvelope<[RecordEnvelope]> {
+        if !isOnline {
+            return store.queryWithOverlay(req)
+        }
+        let resp = try await transport.executeQuery(req)
+        try store.checkAndResetOnEpochChange(resp.databaseEpoch)
+        if !resp.items.isEmpty {
+            try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch)
+        }
+        let hasPending = store.hasPendingWrites(at: req.path)
+        let finalItems = hasPending ? store.overlayServerList(resp.items, req: req) : resp.items
+        return ResultEnvelope(
+            data: finalItems,
+            source: .server,
+            complete: !hasPending,
+            pendingWrites: hasPending,
+            revision: resp.snapshotRevision,
+            databaseEpoch: resp.databaseEpoch,
+            nextPageCursor: resp.nextPageCursor,
+            includedRefs: resp.includedRefs
+        )
+    }
+
+    internal func executeCount(_ req: QueryRequest) async throws -> ResultEnvelope<UInt64> {
+        if !isOnline {
+            let local = store.queryWithOverlay(req)
+            return ResultEnvelope(
+                data: UInt64(local.data.count),
+                source: .cache,
+                complete: false,
+                pendingWrites: local.pendingWrites,
+                revision: local.revision,
+                databaseEpoch: local.databaseEpoch
+            )
+        }
+        let resp = try await transport.executeQuery(req)
+        try store.checkAndResetOnEpochChange(resp.databaseEpoch)
+        let hasPending = store.hasPendingWrites(at: req.path)
+        let finalCount = hasPending ? UInt64(store.overlayServerList(resp.items, req: req).count) : resp.count
+        return ResultEnvelope(
+            data: finalCount,
+            source: .server,
+            complete: !hasPending,
+            pendingWrites: hasPending,
+            revision: resp.snapshotRevision,
+            databaseEpoch: resp.databaseEpoch
+        )
+    }
+
+    internal func executeMutate(_ env: MutationEnvelope) async throws -> MutationReceipt {
+        let meta = store.metadata()
+        let enriched = MutationEnvelope(
+            clientId: env.clientId,
+            mutationId: env.mutationId,
+            baseRevision: env.baseRevision != 0 ? env.baseRevision : (meta.partitionRevisions.values.max() ?? 0),
+            recordGeneration: env.recordGeneration,
+            op: env.op,
+            path: env.path,
+            payload: env.payload,
+            casExpectedRevision: env.casExpectedRevision,
+            casExpectedGeneration: env.casExpectedGeneration
+        )
+
+        if !isOnline {
+            let pending = PendingMutation(
+                clientId: enriched.clientId,
+                mutationId: enriched.mutationId,
+                baseRevision: enriched.baseRevision,
+                recordGeneration: enriched.recordGeneration,
+                op: enriched.op,
+                path: enriched.path,
+                payload: enriched.payload,
+                casExpectedRevision: enriched.casExpectedRevision,
+                casExpectedGeneration: enriched.casExpectedGeneration
+            )
+            try store.enqueueMutation(pending)
+            notifyWatchers(affectedPath: enriched.path)
+            return MutationReceipt(
+                revision: enriched.baseRevision,
+                generation: enriched.recordGeneration ?? 1,
+                status: .ok,
+                result: enriched.payload
+            )
+        }
+
+        // Preserve strict FIFO ordering: drain any pending outbox items before submitting new online mutation.
+        if store.pendingCount() > 0 {
+            do {
+                _ = try await flushPendingOutbox()
+            } catch {
+                let pending = PendingMutation(
+                    clientId: enriched.clientId,
+                    mutationId: enriched.mutationId,
+                    baseRevision: enriched.baseRevision,
+                    recordGeneration: enriched.recordGeneration,
+                    op: enriched.op,
+                    path: enriched.path,
+                    payload: enriched.payload,
+                    casExpectedRevision: enriched.casExpectedRevision,
+                    casExpectedGeneration: enriched.casExpectedGeneration
+                )
+                try store.enqueueMutation(pending)
+                notifyWatchers(affectedPath: enriched.path)
+                return MutationReceipt(
+                    revision: enriched.baseRevision,
+                    generation: enriched.recordGeneration ?? 1,
+                    status: .ok,
+                    result: enriched.payload
+                )
+            }
+        }
+
+        let receipt = try await transport.executeMutate(enriched)
+        // Refresh local cache for the mutated path when online
+        if let resp = try? await transport.executeQuery(QueryRequest(path: enriched.path, exactGet: true)) {
+            _ = try? store.checkAndResetOnEpochChange(resp.databaseEpoch)
+            if !resp.items.isEmpty {
+                try? store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch)
+            } else {
+                try? store.markAbsentFromServer(
+                    path: enriched.path,
+                    revision: max(receipt.revision, resp.snapshotRevision),
+                    databaseEpoch: resp.databaseEpoch
+                )
+            }
+        }
+        notifyWatchers(affectedPath: enriched.path)
+        return receipt
+    }
+
+    private func flushPendingOutbox() async throws -> (
+        flushedCount: Int,
+        acknowledged: [MutationReceipt],
+        rejected: [RejectedMutation],
+        touchedPartitions: Set<String>
+    ) {
+        let pending = store.pendingOutbox()
+        var flushedCount = 0
+        var acknowledged: [MutationReceipt] = []
+        var rejected: [RejectedMutation] = []
+        var touchedPartitions = Set<String>()
+
+        for mut in pending {
+            if let pid = store.resolvePartitionId(for: mut.path) {
+                touchedPartitions.insert(pid)
+            }
+            do {
+                let receipt = try await transport.executeMutate(mut.toEnvelope())
+                try store.removeOutboxMutation(clientId: mut.clientId, mutationId: mut.mutationId)
+                flushedCount += 1
+                acknowledged.append(receipt)
+                if let resp = try? await transport.executeQuery(QueryRequest(path: mut.path, exactGet: true)) {
+                    _ = try? store.checkAndResetOnEpochChange(resp.databaseEpoch)
+                    if !resp.items.isEmpty {
+                        try? store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch)
+                    } else {
+                        try? store.markAbsentFromServer(
+                            path: mut.path,
+                            revision: max(receipt.revision, resp.snapshotRevision),
+                            databaseEpoch: resp.databaseEpoch
+                        )
+                    }
+                }
+            } catch let err as ZdbError {
+                if Self.isPermanentRejection(err.code) {
+                    try store.removeOutboxMutation(clientId: mut.clientId, mutationId: mut.mutationId)
+                    rejected.append(RejectedMutation(mutation: mut, error: err))
+                } else {
+                    throw err
+                }
+            }
+        }
+        return (flushedCount, acknowledged, rejected, touchedPartitions)
+    }
+
+    private func registerWatcher(_ entry: WatcherEntry) {
+        lock.lock()
+        watchers[entry.id] = entry
+        lock.unlock()
+    }
+
+    private func getTokenRefresher() -> (@Sendable () async throws -> String?)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return tokenRefresher
+    }
+
+    internal func addWatch(
+        path: String,
+        isCollection: Bool,
+        query: QueryRequest?,
+        callback: @escaping @Sendable (ResultEnvelope<[RecordEnvelope]>) -> Void
+    ) async throws -> () -> Void {
+        let id = UUID()
+        let entry = WatcherEntry(id: id, path: path, isCollection: isCollection, query: query, callback: callback)
+        registerWatcher(entry)
+
+        if isCollection, let q = query {
+            let env = try await executeList(q)
+            callback(env)
+        } else {
+            let env = try await executeExactGet(QueryRequest(path: path, exactGet: true))
+            let rec = RecordEnvelope(
+                partitionId: "",
+                path: path,
+                revision: env.revision,
+                generation: 1,
+                deleted: env.data.isAbsent,
+                payload: env.data
+            )
+            callback(ResultEnvelope(
+                data: env.data.isAbsent ? [] : [rec],
+                source: env.source,
+                complete: env.complete,
+                pendingWrites: env.pendingWrites,
+                revision: env.revision,
+                databaseEpoch: env.databaseEpoch
+            ))
+        }
+
+        return { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            self.watchers.removeValue(forKey: id)
+            self.lock.unlock()
+        }
+    }
+
+    private func notifyWatchers(affectedPath: String? = nil) {
+        lock.lock()
+        let currentWatchers = Array(watchers.values)
+        lock.unlock()
+
+        for w in currentWatchers {
+            if let ap = affectedPath {
+                let related = w.path == ap || ap.hasPrefix(w.path + "/") || w.path.hasPrefix(ap + "/") || w.path == "/"
+                if !related { continue }
+            }
+            if w.isCollection, let q = w.query {
+                let env = store.queryWithOverlay(q)
+                w.callback(env)
+            } else {
+                let env = store.readWithOverlay(at: w.path)
+                let recs: [RecordEnvelope] = env.data.isAbsent ? [] : [
+                    RecordEnvelope(
+                        partitionId: "",
+                        path: w.path,
+                        revision: env.revision,
+                        generation: 1,
+                        deleted: false,
+                        payload: env.data
+                    )
+                ]
+                w.callback(ResultEnvelope(
+                    data: recs,
+                    source: env.source,
+                    complete: env.complete,
+                    pendingWrites: env.pendingWrites,
+                    revision: env.revision,
+                    databaseEpoch: env.databaseEpoch
+                ))
+            }
+        }
+    }
+
+    /// Resumable 6-step offline reconnection sequence (SPEC §4.1):
+    /// 1. Refresh JWT
+    /// 2. Flush pending outbox mutations idempotently
+    /// 3. Reconcile ACKs and permanent rejections
+    /// 4. Pull deltas from Cursor (clean snapshot reset on `databaseEpoch` change or `CURSOR_EXPIRED`)
+    /// 5. Re-apply remaining pending outbox mutations to optimistic overlay
+    /// 6. Emit updated snapshots to UI subscribers
+    public func reconnect(
+        partitions: [String] = [],
+        onTokenRefresh: (@Sendable () async throws -> String?)? = nil
+    ) async throws -> ReconnectReport {
+        // 1. Refresh JWT
+        let refresher = onTokenRefresh ?? getTokenRefresher()
+        if let token = try await refresher?() {
+            _ = try await transport.authenticate(token)
+        }
+
+        setOnline(true)
+
+        // 2 & 3. Flush pending outbox idempotently & reconcile ACKs / permanent rejections
+        let flushRes = try await flushPendingOutbox()
+
+        // 4. Pull deltas from Cursor & detect databaseEpoch reset
+        var epochReset = false
+        var pulledEvents = 0
+        let meta = store.metadata()
+        var targetPartitions = Set(partitions)
+        for p in meta.partitionRevisions.keys {
+            targetPartitions.insert(p)
+        }
+        for p in flushRes.touchedPartitions {
+            targetPartitions.insert(p)
+        }
+
+        for pid in targetPartitions.sorted() {
+            let afterRev = meta.partitionRevisions[pid] ?? 0
+            do {
+                let pull = try await transport.pullChanges(partitionId: pid, afterRevision: afterRev)
+                if try store.checkAndResetOnEpochChange(pull.databaseEpoch) {
+                    epochReset = true
+                }
+                try store.applySyncPull(pull, partitionId: pid)
+                pulledEvents += pull.events.count
+            } catch let err as ZdbError where err.code == .cursorExpired || err.code == .forceResync {
+                let clearedPaths = try store.resetPartitionCache(pid)
+                epochReset = true
+                try await resyncPartitionSnapshot(partitionId: pid, cachedPaths: clearedPaths)
+            }
+        }
+
+        // 5 & 6. Optimistic overlay automatically reflects remaining pending outbox; notify watchers
+        notifyWatchers(affectedPath: nil)
+
+        return ReconnectReport(
+            flushedCount: flushRes.flushedCount,
+            acknowledged: flushRes.acknowledged,
+            rejected: flushRes.rejected,
+            epochReset: epochReset,
+            pulledEvents: pulledEvents
+        )
+    }
+
+    private func getWatcherSnapshotList() -> [WatcherEntry] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(watchers.values)
+    }
+
+    private func resyncPartitionSnapshot(partitionId: String, cachedPaths: [String]) async throws {
+        // Re-fetch previously cached paths cleanly at latest snapshot revision
+        var latestRevision: UInt64 = 0
+        var latestEpoch: UInt64 = 0
+
+        for path in cachedPaths {
+            if let resp = try? await transport.executeQuery(QueryRequest(path: path, exactGet: true)) {
+                latestEpoch = max(latestEpoch, resp.databaseEpoch)
+                latestRevision = max(latestRevision, resp.snapshotRevision)
+                if !resp.items.isEmpty {
+                    try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch)
+                }
+            }
+        }
+
+        // Re-fetch active collection watchers belonging to this partition
+        for w in getWatcherSnapshotList() {
+            if w.isCollection, let q = w.query {
+                if let resp = try? await transport.executeQuery(q) {
+                    latestEpoch = max(latestEpoch, resp.databaseEpoch)
+                    latestRevision = max(latestRevision, resp.snapshotRevision)
+                    if !resp.items.isEmpty {
+                        try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch)
+                    }
+                }
+            }
+        }
+
+        // Fallback org collection snapshot when no specific paths/watchers were tracked
+        if cachedPaths.isEmpty {
+            let baseOrg = partitionId.split(separator: "#").first.map(String.init) ?? partitionId
+            if !baseOrg.isEmpty {
+                let orgPath = "/orgs/\(baseOrg)"
+                if let resp = try? await transport.executeQuery(QueryRequest(path: orgPath)) {
+                    latestEpoch = max(latestEpoch, resp.databaseEpoch)
+                    latestRevision = max(latestRevision, resp.snapshotRevision)
+                    if !resp.items.isEmpty {
+                        try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch)
+                    }
+                }
+            }
+        }
+
+        if latestRevision > 0 || latestEpoch > 0 {
+            try store.setPartitionRevision(partitionId, revision: latestRevision, databaseEpoch: latestEpoch)
+        }
+    }
+
+    private static func isPermanentRejection(_ code: ZdbStatusCode) -> Bool {
+        switch code {
+        case .generationMismatch,
+             .recordDeleted,
+             .casConflict,
+             .txConflict,
+             .crossPartitionTxNotSupported,
+             .typeMismatch,
+             .numericOverflow,
+             .receiptExpired,
+             .batchLimitExceeded,
+             .permissionDenied,
+             .recordTooLarge,
+             .schemaValidationFailed,
+             .arrayIndexLimitExceeded,
+             .invalidPath,
+             .invalidArgument:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+// MARK: - Fluent Builder
+
+public final class ZdbBuilder: @unchecked Sendable {
+    private let client: ZdbClient
+    private let path: String
+    private var filters: [QueryFilter] = []
+    private var orderByList: [QueryOrderBy] = []
+    private var limitVal: UInt32?
+    private var shallowVal = false
+    private var depthVal: UInt16?
+    private var projectionList: [String] = []
+    private var countOnlyVal = false
+    private var includeRefsList: [String] = []
+    private var pageCursorVal: PageCursor?
+    private var hasQueryModifiers = false
+
+    internal init(client: ZdbClient, path: String) {
+        self.client = client
+        self.path = path
+    }
+
+    @discardableResult
+    public func `where`(_ field: String, _ op: FilterOp, _ value: ZdbValue) -> ZdbBuilder {
+        hasQueryModifiers = true
+        filters.append(QueryFilter(field: field, op: op, value: value))
+        return self
+    }
+
+    @discardableResult
+    public func `where`(_ field: String, _ op: String, _ value: ZdbValue) throws -> ZdbBuilder {
+        hasQueryModifiers = true
+        filters.append(QueryFilter(field: field, op: try FilterOp.parse(op), value: value))
+        return self
+    }
+
+    @discardableResult
+    public func orderBy(_ field: String, _ direction: SortDirection = .asc) -> ZdbBuilder {
+        hasQueryModifiers = true
+        orderByList.append(QueryOrderBy(field: field, direction: direction))
+        return self
+    }
+
+    @discardableResult
+    public func orderBy(_ field: String, _ direction: String) throws -> ZdbBuilder {
+        hasQueryModifiers = true
+        orderByList.append(QueryOrderBy(field: field, direction: try SortDirection.parse(direction)))
+        return self
+    }
+
+    @discardableResult
+    public func limit(_ n: UInt32) -> ZdbBuilder {
+        hasQueryModifiers = true
+        limitVal = n
+        return self
+    }
+
+    @discardableResult
+    public func shallow(_ enabled: Bool = true) -> ZdbBuilder {
+        hasQueryModifiers = true
+        shallowVal = enabled
+        return self
+    }
+
+    @discardableResult
+    public func depth(_ n: UInt16) -> ZdbBuilder {
+        hasQueryModifiers = true
+        depthVal = n
+        return self
+    }
+
+    @discardableResult
+    public func select(_ fields: String...) -> ZdbBuilder {
+        hasQueryModifiers = true
+        projectionList.append(contentsOf: fields)
+        return self
+    }
+
+    @discardableResult
+    public func countOnly(_ enabled: Bool = true) -> ZdbBuilder {
+        hasQueryModifiers = true
+        countOnlyVal = enabled
+        return self
+    }
+
+    @discardableResult
+    public func include(_ refFields: String...) -> ZdbBuilder {
+        includeRefsList.append(contentsOf: refFields)
+        return self
+    }
+
+    @discardableResult
+    public func cursor(_ pc: PageCursor) -> ZdbBuilder {
+        hasQueryModifiers = true
+        pageCursorVal = pc
+        return self
+    }
+
+    public func buildRequest(exactGet: Bool) -> QueryRequest {
+        QueryRequest(
+            path: path,
+            shallow: shallowVal,
+            depth: depthVal,
+            filters: filters,
+            orderBy: orderByList,
+            limit: limitVal,
+            pageCursor: pageCursorVal,
+            projection: projectionList,
+            countOnly: countOnlyVal,
+            includeRefs: includeRefsList,
+            exactGet: exactGet
+        )
+    }
+
+    public func get() async throws -> ResultEnvelope<ZdbValue> {
+        try await client.executeExactGet(buildRequest(exactGet: true))
+    }
+
+    public func list() async throws -> ResultEnvelope<[RecordEnvelope]> {
+        try await client.executeList(buildRequest(exactGet: false))
+    }
+
+    public func count() async throws -> ResultEnvelope<UInt64> {
+        countOnlyVal = true
+        hasQueryModifiers = true
+        return try await client.executeCount(buildRequest(exactGet: false))
+    }
+
+    public func explain() async throws -> ExplainReport {
+        try await client.transport.executeExplain(buildRequest(exactGet: false))
+    }
+
+    public func watch(_ callback: @escaping @Sendable (ResultEnvelope<[RecordEnvelope]>) -> Void) async throws -> () -> Void {
+        let query = hasQueryModifiers ? buildRequest(exactGet: false) : nil
+        return try await client.addWatch(path: path, isCollection: hasQueryModifiers, query: query, callback: callback)
+    }
+
+    @discardableResult
+    public func set(_ value: ZdbValue, options: MutationOptions = MutationOptions()) async throws -> MutationReceipt {
+        try await client.executeMutate(MutationEnvelope(
+            clientId: options.clientId ?? client.transport.defaultClientId,
+            mutationId: options.mutationId ?? client.transport.nextMutationId(),
+            baseRevision: options.baseRevision ?? 0,
+            recordGeneration: options.recordGeneration,
+            op: .set,
+            path: path,
+            payload: value
+        ))
+    }
+
+    @discardableResult
+    public func patch(_ fields: [String: ZdbValue], options: MutationOptions = MutationOptions()) async throws -> MutationReceipt {
+        try await client.executeMutate(MutationEnvelope(
+            clientId: options.clientId ?? client.transport.defaultClientId,
+            mutationId: options.mutationId ?? client.transport.nextMutationId(),
+            baseRevision: options.baseRevision ?? 0,
+            recordGeneration: options.recordGeneration,
+            op: .patch,
+            path: path,
+            payload: .object(fields)
+        ))
+    }
+
+    @discardableResult
+    public func increment(_ delta: Int64, options: MutationOptions = MutationOptions()) async throws -> MutationReceipt {
+        try await client.executeMutate(MutationEnvelope(
+            clientId: options.clientId ?? client.transport.defaultClientId,
+            mutationId: options.mutationId ?? client.transport.nextMutationId(),
+            baseRevision: options.baseRevision ?? 0,
+            recordGeneration: options.recordGeneration,
+            op: .increment,
+            path: path,
+            payload: .int64(delta)
+        ))
+    }
+
+    @discardableResult
+    public func increment(_ delta: Double, options: MutationOptions = MutationOptions()) async throws -> MutationReceipt {
+        try await client.executeMutate(MutationEnvelope(
+            clientId: options.clientId ?? client.transport.defaultClientId,
+            mutationId: options.mutationId ?? client.transport.nextMutationId(),
+            baseRevision: options.baseRevision ?? 0,
+            recordGeneration: options.recordGeneration,
+            op: .increment,
+            path: path,
+            payload: .float64(delta)
+        ))
+    }
+
+    @discardableResult
+    public func compareAndSet(
+        expectedRevision: UInt64,
+        expectedGeneration: UInt64,
+        value: ZdbValue,
+        options: MutationOptions = MutationOptions()
+    ) async throws -> MutationReceipt {
+        try await client.executeMutate(MutationEnvelope(
+            clientId: options.clientId ?? client.transport.defaultClientId,
+            mutationId: options.mutationId ?? client.transport.nextMutationId(),
+            baseRevision: options.baseRevision ?? 0,
+            recordGeneration: options.recordGeneration,
+            op: .compareAndSet,
+            path: path,
+            payload: value,
+            casExpectedRevision: expectedRevision,
+            casExpectedGeneration: expectedGeneration
+        ))
+    }
+
+    @discardableResult
+    public func delete(options: MutationOptions = MutationOptions()) async throws -> MutationReceipt {
+        try await client.executeMutate(MutationEnvelope(
+            clientId: options.clientId ?? client.transport.defaultClientId,
+            mutationId: options.mutationId ?? client.transport.nextMutationId(),
+            baseRevision: options.baseRevision ?? 0,
+            recordGeneration: options.recordGeneration,
+            op: .delete,
+            path: path,
+            payload: .absent
+        ))
+    }
+
+    @discardableResult
+    public func transaction(
+        partitionId: String,
+        readSet: [ReadSetEntry] = [],
+        rangeReads: [RangeReadEntry] = [],
+        ops: [TxSubOp],
+        options: MutationOptions = MutationOptions()
+    ) async throws -> MutationReceipt {
+        try await client.transport.executeTx(TxRequest(
+            clientId: options.clientId ?? client.transport.defaultClientId,
+            mutationId: options.mutationId ?? client.transport.nextMutationId(),
+            baseRevision: options.baseRevision ?? 0,
+            partitionId: partitionId,
+            readSet: readSet,
+            rangeReads: rangeReads,
+            ops: ops
+        ))
+    }
+}

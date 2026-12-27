@@ -1,0 +1,82 @@
+# ZDB Core / Single-Node Multi-Stage Dockerfile
+# Supports:
+#   - --mode=core        (Stateful Core RPC + Raft + LSM/WAL + Admin/Metrics HTTP)
+#   - --mode=single-node (Unified HTTP/WS + Core + LSM/WAL)
+# Local verification only (R5): never provisioned against live cloud infrastructure.
+
+ARG ZIG_VERSION=0.17.1
+ARG DEBIAN_BASE=debian:bookworm-slim
+
+FROM ${DEBIAN_BASE} AS builder
+
+ARG ZIG_VERSION
+ARG TARGETARCH
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eu; \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) ZIG_ARCH="x86_64" ;; \
+      arm64) ZIG_ARCH="aarch64" ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    ZIG_TARBALL="zig-${ZIG_ARCH}-linux-${ZIG_VERSION}.tar.xz"; \
+    curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TARBALL}" -o "/tmp/${ZIG_TARBALL}"; \
+    tar -xJf "/tmp/${ZIG_TARBALL}" -C /opt; \
+    ln -s "/opt/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig; \
+    rm -f "/tmp/${ZIG_TARBALL}"; \
+    zig version
+
+WORKDIR /src
+
+# Copy build graph and pure-Zig workspace sources (zero external dependencies)
+COPY build.zig build.zig.zon ./
+COPY core ./core
+COPY server ./server
+COPY ffi ./ffi
+COPY bench ./bench
+
+RUN zig build server -Doptimize=ReleaseSafe --prefix /out
+
+FROM ${DEBIAN_BASE} AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --gid 10001 zdb \
+    && useradd --uid 10001 --gid zdb --home-dir /var/lib/zdb --shell /usr/sbin/nologin zdb \
+    && mkdir -p /var/lib/zdb /var/lib/zdb/archive \
+    && chown -R zdb:zdb /var/lib/zdb
+
+COPY --from=builder /out/bin/zdb-server /usr/local/bin/zdb-server
+
+ENV PORT=8080 \
+    ZDB_MODE=core \
+    ZDB_DATA_DIR=/var/lib/zdb \
+    ZDB_HTTP_ADDR=0.0.0.0:8080 \
+    ZDB_CORE_RPC_ADDR=0.0.0.0:9090 \
+    ZDB_RAFT_ADDR=0.0.0.0:9100 \
+    ZDB_METRICS_PATH=/metrics \
+    ZDB_HEALTH_PATH=/healthz
+
+VOLUME ["/var/lib/zdb"]
+
+# 8080: Admin HTTP (/healthz, /readyz, /metrics) & client HTTP+WS in --mode=single-node
+# 9090: Internal Core binary RPC (for stateless Gateways)
+# 9100: Raft peer consensus transport
+EXPOSE 8080 9090 9100
+
+USER zdb:zdb
+WORKDIR /var/lib/zdb
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${PORT:-8080}/healthz" || exit 1
+
+ENTRYPOINT ["/usr/local/bin/zdb-server"]
+CMD ["--mode=core", "--data-dir=/var/lib/zdb", "--listen=0.0.0.0:8080", "--core-rpc-listen=0.0.0.0:9090"]

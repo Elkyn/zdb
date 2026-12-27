@@ -1,0 +1,1023 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const model = @import("../model/mod.zig");
+const codec = @import("../codec/mod.zig");
+const storage = @import("../storage/mod.zig");
+const partition = @import("../partition/mod.zig");
+const security = @import("../security/mod.zig");
+const raft_log = @import("raft_log.zig");
+
+const storage_codec = codec.storage_codec;
+const wire = codec.wire_codec;
+const LsmEngine = storage.LsmEngine;
+const WriteBatch = storage.WriteBatch;
+const Crc32c = storage.wal.Crc32c;
+const PartitionEngine = partition.PartitionEngine;
+const MembershipStore = security.MembershipStore;
+const SecurityVersionTracker = security.SecurityVersionTracker;
+const RlsEngine = security.RlsEngine;
+const RawPolicy = security.RawPolicy;
+const CompiledPolicy = security.CompiledPolicy;
+const Expr = security.Expr;
+const IndexDef = model.IndexDef;
+const IndexField = model.IndexField;
+const IndexKind = model.IndexKind;
+const IndexState = model.IndexState;
+const SortDirection = model.SortDirection;
+
+pub const snapshot_magic: u32 = 0x5A524653; // "ZRFS"
+pub const snapshot_version: u8 = 2;
+
+pub const SnapshotError = error{
+    CorruptSnapshot,
+    UnexpectedEof,
+    OutOfMemory,
+};
+
+pub const SnapshotKv = struct {
+    key: []u8,
+    value: []u8,
+
+    pub fn deinit(self: SnapshotKv, allocator: Allocator) void {
+        allocator.free(self.key);
+        allocator.free(self.value);
+    }
+};
+
+pub const SnapshotMember = struct {
+    org_id: []u8,
+    uid: []u8,
+    role: []u8,
+
+    pub fn deinit(self: SnapshotMember, allocator: Allocator) void {
+        allocator.free(self.org_id);
+        allocator.free(self.uid);
+        allocator.free(self.role);
+    }
+};
+
+pub const SnapshotPolicy = struct {
+    pattern: []u8,
+    can_get: ?[]u8 = null,
+    can_list: ?[]u8 = null,
+    can_create: ?[]u8 = null,
+    can_update: ?[]u8 = null,
+    can_delete: ?[]u8 = null,
+
+    pub fn deinit(self: SnapshotPolicy, allocator: Allocator) void {
+        allocator.free(self.pattern);
+        if (self.can_get) |s| allocator.free(s);
+        if (self.can_list) |s| allocator.free(s);
+        if (self.can_create) |s| allocator.free(s);
+        if (self.can_update) |s| allocator.free(s);
+        if (self.can_delete) |s| allocator.free(s);
+    }
+
+    pub fn clone(self: SnapshotPolicy, allocator: Allocator) Allocator.Error!SnapshotPolicy {
+        const pat = try allocator.dupe(u8, self.pattern);
+        errdefer allocator.free(pat);
+        const cg = if (self.can_get) |s| try allocator.dupe(u8, s) else null;
+        errdefer if (cg) |s| allocator.free(s);
+        const cl = if (self.can_list) |s| try allocator.dupe(u8, s) else null;
+        errdefer if (cl) |s| allocator.free(s);
+        const cc = if (self.can_create) |s| try allocator.dupe(u8, s) else null;
+        errdefer if (cc) |s| allocator.free(s);
+        const cu = if (self.can_update) |s| try allocator.dupe(u8, s) else null;
+        errdefer if (cu) |s| allocator.free(s);
+        const cd = if (self.can_delete) |s| try allocator.dupe(u8, s) else null;
+        return .{
+            .pattern = pat,
+            .can_get = cg,
+            .can_list = cl,
+            .can_create = cc,
+            .can_update = cu,
+            .can_delete = cd,
+        };
+    }
+
+    pub fn asRawPolicy(self: *const SnapshotPolicy) RawPolicy {
+        return .{
+            .pattern = self.pattern,
+            .can_get = self.can_get,
+            .can_list = self.can_list,
+            .can_create = self.can_create,
+            .can_update = self.can_update,
+            .can_delete = self.can_delete,
+        };
+    }
+};
+
+pub const SnapshotIndex = struct {
+    id: u32,
+    name: []u8,
+    collection_pattern: []u8,
+    kind: IndexKind,
+    fields: []IndexField,
+    state: IndexState,
+    max_array_index_elements: usize,
+
+    pub fn fromDef(allocator: Allocator, def: IndexDef) Allocator.Error!SnapshotIndex {
+        const name = try allocator.dupe(u8, def.name);
+        errdefer allocator.free(name);
+        const pat = try allocator.dupe(u8, def.collection_pattern);
+        errdefer allocator.free(pat);
+        const fields = try allocator.alloc(IndexField, def.fields.len);
+        var init_count: usize = 0;
+        errdefer {
+            for (fields[0..init_count]) |f| allocator.free(f.name);
+            allocator.free(fields);
+        }
+        for (def.fields, 0..) |f, i| {
+            fields[i] = .{
+                .name = try allocator.dupe(u8, f.name),
+                .direction = f.direction,
+            };
+            init_count += 1;
+        }
+        return .{
+            .id = def.id,
+            .name = name,
+            .collection_pattern = pat,
+            .kind = def.kind,
+            .fields = fields,
+            .state = def.state,
+            .max_array_index_elements = def.max_array_index_elements,
+        };
+    }
+
+    pub fn deinit(self: SnapshotIndex, allocator: Allocator) void {
+        allocator.free(self.name);
+        allocator.free(self.collection_pattern);
+        for (self.fields) |f| allocator.free(f.name);
+        allocator.free(self.fields);
+    }
+
+    pub fn clone(self: SnapshotIndex, allocator: Allocator) Allocator.Error!SnapshotIndex {
+        return SnapshotIndex.fromDef(allocator, self.asIndexDef());
+    }
+
+    pub fn asIndexDef(self: *const SnapshotIndex) IndexDef {
+        return .{
+            .id = self.id,
+            .name = self.name,
+            .collection_pattern = self.collection_pattern,
+            .kind = self.kind,
+            .fields = self.fields,
+            .state = self.state,
+            .max_array_index_elements = self.max_array_index_elements,
+        };
+    }
+};
+
+/// Full deterministic partition state snapshot across key families `0x01..0x05`
+/// (records, secondary indexes, retained `ChangeJournal` `0x03`, `MutationReceipts` `0x04`,
+/// `gc_floor_revision`, `security_version`, `database_epoch`, `next_revision`, membership,
+/// RLS policies, and index definitions).
+pub const RaftSnapshot = struct {
+    snapshot_index: u64,
+    snapshot_term: u64,
+    database_epoch: u64,
+    security_version: u64,
+    kvs: []SnapshotKv,
+    members: []SnapshotMember,
+    policies: []SnapshotPolicy = &.{},
+    indexes: []SnapshotIndex = &.{},
+
+    pub fn deinit(self: RaftSnapshot, allocator: Allocator) void {
+        for (self.kvs) |kv| kv.deinit(allocator);
+        allocator.free(self.kvs);
+        for (self.members) |m| m.deinit(allocator);
+        allocator.free(self.members);
+        for (self.policies) |p| p.deinit(allocator);
+        allocator.free(self.policies);
+        for (self.indexes) |idx| idx.deinit(allocator);
+        allocator.free(self.indexes);
+    }
+
+    pub fn clone(self: RaftSnapshot, allocator: Allocator) Allocator.Error!RaftSnapshot {
+        const kvs = try allocator.alloc(SnapshotKv, self.kvs.len);
+        var kv_init: usize = 0;
+        errdefer {
+            for (kvs[0..kv_init]) |kv| kv.deinit(allocator);
+            allocator.free(kvs);
+        }
+        for (self.kvs, 0..) |kv, i| {
+            const k = try allocator.dupe(u8, kv.key);
+            errdefer allocator.free(k);
+            const v = try allocator.dupe(u8, kv.value);
+            kvs[i] = .{ .key = k, .value = v };
+            kv_init += 1;
+        }
+
+        const members = try allocator.alloc(SnapshotMember, self.members.len);
+        var m_init: usize = 0;
+        errdefer {
+            for (members[0..m_init]) |m| m.deinit(allocator);
+            allocator.free(members);
+        }
+        for (self.members, 0..) |m, i| {
+            const org = try allocator.dupe(u8, m.org_id);
+            errdefer allocator.free(org);
+            const uid = try allocator.dupe(u8, m.uid);
+            errdefer allocator.free(uid);
+            const role = try allocator.dupe(u8, m.role);
+            members[i] = .{ .org_id = org, .uid = uid, .role = role };
+            m_init += 1;
+        }
+
+        const policies = try allocator.alloc(SnapshotPolicy, self.policies.len);
+        var p_init: usize = 0;
+        errdefer {
+            for (policies[0..p_init]) |p| p.deinit(allocator);
+            allocator.free(policies);
+        }
+        for (self.policies, 0..) |p, i| {
+            policies[i] = try p.clone(allocator);
+            p_init += 1;
+        }
+
+        const indexes = try allocator.alloc(SnapshotIndex, self.indexes.len);
+        var idx_init: usize = 0;
+        errdefer {
+            for (indexes[0..idx_init]) |idx| idx.deinit(allocator);
+            allocator.free(indexes);
+        }
+        for (self.indexes, 0..) |idx, i| {
+            indexes[i] = try idx.clone(allocator);
+            idx_init += 1;
+        }
+
+        return .{
+            .snapshot_index = self.snapshot_index,
+            .snapshot_term = self.snapshot_term,
+            .database_epoch = self.database_epoch,
+            .security_version = self.security_version,
+            .kvs = kvs,
+            .members = members,
+            .policies = policies,
+            .indexes = indexes,
+        };
+    }
+
+    pub fn encode(self: *const RaftSnapshot, allocator: Allocator) Allocator.Error![]u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(allocator);
+
+        try wire.writeU32Le(&buf, allocator, snapshot_magic);
+        try buf.append(allocator, snapshot_version);
+        try wire.writeU64Le(&buf, allocator, self.snapshot_index);
+        try wire.writeU64Le(&buf, allocator, self.snapshot_term);
+        try wire.writeU64Le(&buf, allocator, self.database_epoch);
+        try wire.writeU64Le(&buf, allocator, self.security_version);
+
+        try wire.writeU32Le(&buf, allocator, @intCast(self.kvs.len));
+        for (self.kvs) |kv| {
+            try wire.writeBytes(&buf, allocator, kv.key);
+            try wire.writeBytes(&buf, allocator, kv.value);
+        }
+
+        try wire.writeU32Le(&buf, allocator, @intCast(self.members.len));
+        for (self.members) |m| {
+            try wire.writeBytes(&buf, allocator, m.org_id);
+            try wire.writeBytes(&buf, allocator, m.uid);
+            try wire.writeBytes(&buf, allocator, m.role);
+        }
+
+        try wire.writeU32Le(&buf, allocator, @intCast(self.policies.len));
+        for (self.policies) |p| {
+            try wire.writeBytes(&buf, allocator, p.pattern);
+            try writeOptBytes(&buf, allocator, p.can_get);
+            try writeOptBytes(&buf, allocator, p.can_list);
+            try writeOptBytes(&buf, allocator, p.can_create);
+            try writeOptBytes(&buf, allocator, p.can_update);
+            try writeOptBytes(&buf, allocator, p.can_delete);
+        }
+
+        try wire.writeU32Le(&buf, allocator, @intCast(self.indexes.len));
+        for (self.indexes) |idx| {
+            try wire.writeU32Le(&buf, allocator, idx.id);
+            try wire.writeBytes(&buf, allocator, idx.name);
+            try wire.writeBytes(&buf, allocator, idx.collection_pattern);
+            try buf.append(allocator, @intFromEnum(idx.kind));
+            try buf.append(allocator, @intFromEnum(idx.state));
+            try wire.writeU32Le(&buf, allocator, @intCast(idx.max_array_index_elements));
+            try wire.writeU32Le(&buf, allocator, @intCast(idx.fields.len));
+            for (idx.fields) |f| {
+                try wire.writeBytes(&buf, allocator, f.name);
+                try buf.append(allocator, @intFromEnum(f.direction));
+            }
+        }
+
+        const crc = Crc32c.hash(buf.items);
+        try wire.writeU32Le(&buf, allocator, crc);
+        return buf.toOwnedSlice(allocator);
+    }
+
+    pub fn decode(allocator: Allocator, bytes: []const u8) SnapshotError!RaftSnapshot {
+        if (bytes.len < 4 + 1 + 32 + 8 + 4) return error.CorruptSnapshot;
+        const body = bytes[0 .. bytes.len - 4];
+        const expected_crc = std.mem.readInt(u32, bytes[bytes.len - 4 ..][0..4], .little);
+        if (Crc32c.hash(body) != expected_crc) return error.CorruptSnapshot;
+
+        var pos: usize = 0;
+        const magic = wire.readU32Le(body, &pos) catch return error.CorruptSnapshot;
+        if (magic != snapshot_magic) return error.CorruptSnapshot;
+        if (pos >= body.len) return error.UnexpectedEof;
+        const ver = body[pos];
+        pos += 1;
+        if (ver != 1 and ver != snapshot_version) return error.CorruptSnapshot;
+
+        const snap_idx = wire.readU64Le(body, &pos) catch return error.UnexpectedEof;
+        const snap_term = wire.readU64Le(body, &pos) catch return error.UnexpectedEof;
+        const db_epoch = wire.readU64Le(body, &pos) catch return error.UnexpectedEof;
+        const sec_ver = wire.readU64Le(body, &pos) catch return error.UnexpectedEof;
+
+        const kv_count = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
+        if (@as(u64, kv_count) * 8 > body.len - pos) return error.CorruptSnapshot;
+        const kvs = try allocator.alloc(SnapshotKv, kv_count);
+        var kv_init: usize = 0;
+        errdefer {
+            for (kvs[0..kv_init]) |kv| kv.deinit(allocator);
+            allocator.free(kvs);
+        }
+        for (0..kv_count) |i| {
+            const k = wire.readBytesDup(body, &pos, allocator) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.CorruptSnapshot,
+            };
+            errdefer allocator.free(k);
+            const v = wire.readBytesDup(body, &pos, allocator) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.CorruptSnapshot,
+            };
+            kvs[i] = .{ .key = k, .value = v };
+            kv_init += 1;
+        }
+
+        const m_count = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
+        if (@as(u64, m_count) * 12 > body.len - pos) return error.CorruptSnapshot;
+        const members = try allocator.alloc(SnapshotMember, m_count);
+        var m_init: usize = 0;
+        errdefer {
+            for (members[0..m_init]) |m| m.deinit(allocator);
+            allocator.free(members);
+        }
+        for (0..m_count) |i| {
+            const org = wire.readBytesDup(body, &pos, allocator) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.CorruptSnapshot,
+            };
+            errdefer allocator.free(org);
+            const uid = wire.readBytesDup(body, &pos, allocator) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.CorruptSnapshot,
+            };
+            errdefer allocator.free(uid);
+            const role = wire.readBytesDup(body, &pos, allocator) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.CorruptSnapshot,
+            };
+            members[i] = .{ .org_id = org, .uid = uid, .role = role };
+            m_init += 1;
+        }
+
+        var policies: []SnapshotPolicy = &.{};
+        var p_init: usize = 0;
+        errdefer {
+            for (policies[0..p_init]) |p| p.deinit(allocator);
+            if (policies.len > 0) allocator.free(policies);
+        }
+
+        var indexes: []SnapshotIndex = &.{};
+        var idx_init: usize = 0;
+        errdefer {
+            for (indexes[0..idx_init]) |idx| idx.deinit(allocator);
+            if (indexes.len > 0) allocator.free(indexes);
+        }
+
+        if (ver == snapshot_version) {
+            const p_count = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
+            if (@as(u64, p_count) * 9 > body.len - pos) return error.CorruptSnapshot;
+            policies = try allocator.alloc(SnapshotPolicy, p_count);
+            for (0..p_count) |i| {
+                const pat = wire.readBytesDup(body, &pos, allocator) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.CorruptSnapshot,
+                };
+                errdefer allocator.free(pat);
+                const cg = try readOptBytesSnap(allocator, body, &pos);
+                errdefer if (cg) |s| allocator.free(s);
+                const cl = try readOptBytesSnap(allocator, body, &pos);
+                errdefer if (cl) |s| allocator.free(s);
+                const cc = try readOptBytesSnap(allocator, body, &pos);
+                errdefer if (cc) |s| allocator.free(s);
+                const cu = try readOptBytesSnap(allocator, body, &pos);
+                errdefer if (cu) |s| allocator.free(s);
+                const cd = try readOptBytesSnap(allocator, body, &pos);
+                policies[i] = .{
+                    .pattern = pat,
+                    .can_get = cg,
+                    .can_list = cl,
+                    .can_create = cc,
+                    .can_update = cu,
+                    .can_delete = cd,
+                };
+                p_init += 1;
+            }
+
+            const i_count = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
+            if (@as(u64, i_count) * 22 > body.len - pos) return error.CorruptSnapshot;
+            indexes = try allocator.alloc(SnapshotIndex, i_count);
+            for (0..i_count) |i| {
+                const id = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
+                const name = wire.readBytesDup(body, &pos, allocator) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.CorruptSnapshot,
+                };
+                errdefer allocator.free(name);
+                const pat = wire.readBytesDup(body, &pos, allocator) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.CorruptSnapshot,
+                };
+                errdefer allocator.free(pat);
+                if (pos + 2 > body.len) return error.UnexpectedEof;
+                const kind = std.enums.fromInt(IndexKind, body[pos]) orelse return error.CorruptSnapshot;
+                const state = std.enums.fromInt(IndexState, body[pos + 1]) orelse return error.CorruptSnapshot;
+                pos += 2;
+                const max_arr = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
+                const f_count = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
+                if (@as(u64, f_count) * 5 > body.len - pos) return error.CorruptSnapshot;
+                const fields = try allocator.alloc(IndexField, f_count);
+                var f_init: usize = 0;
+                errdefer {
+                    for (fields[0..f_init]) |f| allocator.free(f.name);
+                    allocator.free(fields);
+                }
+                for (0..f_count) |fi| {
+                    const fname = wire.readBytesDup(body, &pos, allocator) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return error.CorruptSnapshot,
+                    };
+                    errdefer allocator.free(fname);
+                    if (pos >= body.len) return error.UnexpectedEof;
+                    const dir = std.enums.fromInt(SortDirection, body[pos]) orelse return error.CorruptSnapshot;
+                    pos += 1;
+                    fields[fi] = .{ .name = fname, .direction = dir };
+                    f_init += 1;
+                }
+                indexes[i] = .{
+                    .id = id,
+                    .name = name,
+                    .collection_pattern = pat,
+                    .kind = kind,
+                    .fields = fields,
+                    .state = state,
+                    .max_array_index_elements = max_arr,
+                };
+                idx_init += 1;
+            }
+        }
+
+        if (pos != body.len) return error.CorruptSnapshot;
+
+        return .{
+            .snapshot_index = snap_idx,
+            .snapshot_term = snap_term,
+            .database_epoch = db_epoch,
+            .security_version = sec_ver,
+            .kvs = kvs,
+            .members = members,
+            .policies = policies,
+            .indexes = indexes,
+        };
+    }
+};
+
+fn writeOptBytes(buf: *std.ArrayList(u8), allocator: Allocator, opt: ?[]const u8) Allocator.Error!void {
+    if (opt) |s| {
+        try buf.append(allocator, 1);
+        try wire.writeBytes(buf, allocator, s);
+    } else {
+        try buf.append(allocator, 0);
+    }
+}
+
+fn readOptBytesSnap(allocator: Allocator, body: []const u8, pos: *usize) SnapshotError!?[]u8 {
+    if (pos.* >= body.len) return error.UnexpectedEof;
+    const flag = body[pos.*];
+    pos.* += 1;
+    if (flag == 0) return null;
+    if (flag != 1) return error.CorruptSnapshot;
+    return wire.readBytesDup(body, pos, allocator) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.CorruptSnapshot,
+    };
+}
+
+fn exprToCel(buf: *std.ArrayList(u8), allocator: Allocator, expr: *const Expr) Allocator.Error!void {
+    switch (expr.*) {
+        .literal => |v| switch (v) {
+            .null => try buf.appendSlice(allocator, "null"),
+            .boolean => |b| try buf.appendSlice(allocator, if (b) "true" else "false"),
+            .int64 => |n| {
+                const s = try std.fmt.allocPrint(allocator, "{d}", .{n});
+                defer allocator.free(s);
+                try buf.appendSlice(allocator, s);
+            },
+            .float64 => |f| {
+                const s = try std.fmt.allocPrint(allocator, "{d}", .{f});
+                defer allocator.free(s);
+                try buf.appendSlice(allocator, s);
+                if (std.mem.indexOfAny(u8, s, ".eE") == null) {
+                    try buf.appendSlice(allocator, ".0");
+                }
+            },
+            .string => |s| try appendQuotedCelString(buf, allocator, s),
+            else => try buf.appendSlice(allocator, "null"),
+        },
+        .auth_obj => try buf.appendSlice(allocator, "auth"),
+        .auth_uid => try buf.appendSlice(allocator, "auth.uid"),
+        .auth_authenticated => try buf.appendSlice(allocator, "auth.authenticated"),
+        .auth_claim => |segs| {
+            try buf.appendSlice(allocator, "auth.claims");
+            for (segs) |seg| {
+                try buf.append(allocator, '.');
+                try buf.appendSlice(allocator, seg);
+            }
+        },
+        .path_var => |name| {
+            try buf.append(allocator, '$');
+            try buf.appendSlice(allocator, name);
+        },
+        .record_self => try buf.appendSlice(allocator, "record"),
+        .record_field => |segs| {
+            try buf.appendSlice(allocator, "record");
+            for (segs) |seg| {
+                try buf.append(allocator, '.');
+                try buf.appendSlice(allocator, seg);
+            }
+        },
+        .new_record_self => try buf.appendSlice(allocator, "newRecord"),
+        .new_record_field => |segs| {
+            try buf.appendSlice(allocator, "newRecord");
+            for (segs) |seg| {
+                try buf.append(allocator, '.');
+                try buf.appendSlice(allocator, seg);
+            }
+        },
+        .list => |items| {
+            try buf.append(allocator, '[');
+            for (items, 0..) |*it, i| {
+                if (i > 0) try buf.appendSlice(allocator, ", ");
+                try exprToCel(buf, allocator, it);
+            }
+            try buf.append(allocator, ']');
+        },
+        .is_member => |m| {
+            try buf.appendSlice(allocator, "isMember(");
+            try exprToCel(buf, allocator, m.org_expr);
+            if (m.roles.len > 0) {
+                try buf.appendSlice(allocator, ", [");
+                for (m.roles, 0..) |r, i| {
+                    if (i > 0) try buf.appendSlice(allocator, ", ");
+                    try appendQuotedCelString(buf, allocator, r);
+                }
+                try buf.append(allocator, ']');
+            }
+            try buf.append(allocator, ')');
+        },
+        .not => |inner| {
+            try buf.appendSlice(allocator, "!(");
+            try exprToCel(buf, allocator, inner);
+            try buf.append(allocator, ')');
+        },
+        .binary => |b| {
+            try buf.append(allocator, '(');
+            try exprToCel(buf, allocator, b.lhs);
+            const op_str: []const u8 = switch (b.op) {
+                .eq => " == ",
+                .neq => " != ",
+                .lt => " < ",
+                .lte => " <= ",
+                .gt => " > ",
+                .gte => " >= ",
+                .in_op => " in ",
+                .and_op => " && ",
+                .or_op => " || ",
+            };
+            try buf.appendSlice(allocator, op_str);
+            try exprToCel(buf, allocator, b.rhs);
+            try buf.append(allocator, ')');
+        },
+    }
+}
+
+fn appendQuotedCelString(buf: *std.ArrayList(u8), allocator: Allocator, s: []const u8) Allocator.Error!void {
+    try buf.append(allocator, '"');
+    for (s) |ch| {
+        switch (ch) {
+            '\\' => try buf.appendSlice(allocator, "\\\\"),
+            '"' => try buf.appendSlice(allocator, "\\\""),
+            '\n' => try buf.appendSlice(allocator, "\\n"),
+            '\r' => try buf.appendSlice(allocator, "\\r"),
+            '\t' => try buf.appendSlice(allocator, "\\t"),
+            else => try buf.append(allocator, ch),
+        }
+    }
+    try buf.append(allocator, '"');
+}
+
+fn ruleToCelOpt(allocator: Allocator, rule_opt: ?security.CompiledRule) Allocator.Error!?[]u8 {
+    const rule = rule_opt orelse return null;
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try exprToCel(&buf, allocator, &rule.root);
+    return try buf.toOwnedSlice(allocator);
+}
+
+fn compiledPolicyToSnapshotPolicy(allocator: Allocator, cp: CompiledPolicy) Allocator.Error!SnapshotPolicy {
+    const pat = try allocator.dupe(u8, cp.pattern);
+    errdefer allocator.free(pat);
+    const cg = try ruleToCelOpt(allocator, cp.can_get);
+    errdefer if (cg) |s| allocator.free(s);
+    const cl = try ruleToCelOpt(allocator, cp.can_list);
+    errdefer if (cl) |s| allocator.free(s);
+    const cc = try ruleToCelOpt(allocator, cp.can_create);
+    errdefer if (cc) |s| allocator.free(s);
+    const cu = try ruleToCelOpt(allocator, cp.can_update);
+    errdefer if (cu) |s| allocator.free(s);
+    const cd = try ruleToCelOpt(allocator, cp.can_delete);
+    return .{
+        .pattern = pat,
+        .can_get = cg,
+        .can_list = cl,
+        .can_create = cc,
+        .can_update = cu,
+        .can_delete = cd,
+    };
+}
+
+/// Returns true if `key` is an internal Raft log/hard-state key stored inside `0x05`
+/// that must NOT be captured or overwritten by partition snapshots.
+pub fn isRaftInternalKey(allocator: Allocator, key: []const u8) Allocator.Error!bool {
+    if (key.len == 0 or key[0] != @intFromEnum(storage_codec.KeyFamily.meta)) return false;
+    var pos: usize = 1;
+    const pid = storage_codec.decodeBytes(key, &pos, allocator) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    allocator.free(pid);
+    const meta_name = storage_codec.decodeBytes(key, &pos, allocator) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer allocator.free(meta_name);
+    return raft_log.isRaftInternalMetaKey(meta_name);
+}
+
+/// Captures a consistent MVCC snapshot across families `0x01..0x05` (excluding internal Raft log/hard state)
+/// along with `database_epoch`, `security_version`, and `MembershipStore` entries.
+pub fn captureSnapshot(
+    allocator: Allocator,
+    pe: *PartitionEngine,
+    membership_store: ?*const MembershipStore,
+    snapshot_index: u64,
+    snapshot_term: u64,
+) anyerror!RaftSnapshot {
+    const snap = try pe.openSnapshot();
+    defer pe.releaseSnapshot(snap);
+
+    const start_key = [_]u8{@intFromEnum(storage_codec.KeyFamily.record)};
+    const end_key = [_]u8{0x06};
+
+    var it = try pe.lsm.iterator(&start_key, &end_key, snap.seq);
+    defer it.deinit();
+
+    var kvs: std.ArrayList(SnapshotKv) = .empty;
+    errdefer {
+        for (kvs.items) |kv| kv.deinit(allocator);
+        kvs.deinit(allocator);
+    }
+
+    while (try it.next()) |kv| {
+        if (try isRaftInternalKey(allocator, kv.key)) continue;
+        const k = try allocator.dupe(u8, kv.key);
+        errdefer allocator.free(k);
+        const v = try allocator.dupe(u8, kv.value);
+        try kvs.append(allocator, .{ .key = k, .value = v });
+    }
+
+    var members: std.ArrayList(SnapshotMember) = .empty;
+    errdefer {
+        for (members.items) |m| m.deinit(allocator);
+        members.deinit(allocator);
+    }
+
+    if (membership_store) |ms| {
+        var mit = ms.entries.valueIterator();
+        while (mit.next()) |entry| {
+            const org = try allocator.dupe(u8, entry.key.org_id);
+            errdefer allocator.free(org);
+            const uid = try allocator.dupe(u8, entry.key.uid);
+            errdefer allocator.free(uid);
+            const role = try allocator.dupe(u8, entry.role);
+            try members.append(allocator, .{
+                .org_id = org,
+                .uid = uid,
+                .role = role,
+            });
+        }
+        // Sort deterministically by (org_id, uid) for byte-identical snapshot parity across replicas
+        std.mem.sort(SnapshotMember, members.items, {}, struct {
+            fn lessThan(_: void, a: SnapshotMember, b: SnapshotMember) bool {
+                const ord = std.mem.order(u8, a.org_id, b.org_id);
+                if (ord != .eq) return ord == .lt;
+                return std.mem.order(u8, a.uid, b.uid) == .lt;
+            }
+        }.lessThan);
+    }
+
+    var policies: std.ArrayList(SnapshotPolicy) = .empty;
+    errdefer {
+        for (policies.items) |p| p.deinit(allocator);
+        policies.deinit(allocator);
+    }
+    for (pe.rls.policies.items) |cp| {
+        try policies.append(allocator, try compiledPolicyToSnapshotPolicy(allocator, cp));
+    }
+    std.mem.sort(SnapshotPolicy, policies.items, {}, struct {
+        fn lessThan(_: void, a: SnapshotPolicy, b: SnapshotPolicy) bool {
+            return std.mem.order(u8, a.pattern, b.pattern) == .lt;
+        }
+    }.lessThan);
+
+    const raw_indexes = try pe.index_mgr.listIndexesAlloc(allocator);
+    defer allocator.free(raw_indexes);
+    var indexes: std.ArrayList(SnapshotIndex) = .empty;
+    errdefer {
+        for (indexes.items) |idx| idx.deinit(allocator);
+        indexes.deinit(allocator);
+    }
+    for (raw_indexes) |def| {
+        try indexes.append(allocator, try SnapshotIndex.fromDef(allocator, def));
+    }
+    std.mem.sort(SnapshotIndex, indexes.items, {}, struct {
+        fn lessThan(_: void, a: SnapshotIndex, b: SnapshotIndex) bool {
+            return a.id < b.id;
+        }
+    }.lessThan);
+
+    return .{
+        .snapshot_index = snapshot_index,
+        .snapshot_term = snapshot_term,
+        .database_epoch = pe.databaseEpoch(),
+        .security_version = pe.currentSecurityVersion(),
+        .kvs = try kvs.toOwnedSlice(allocator),
+        .members = try members.toOwnedSlice(allocator),
+        .policies = try policies.toOwnedSlice(allocator),
+        .indexes = try indexes.toOwnedSlice(allocator),
+    };
+}
+
+/// Atomically installs a `RaftSnapshot` into `PartitionEngine` (`LsmEngine` families `0x01..0x05`,
+/// `database_epoch`, `SecurityVersionTracker`, `MembershipStore`, `IndexManager`, and optionally `RlsEngine`),
+/// preserving Raft's own `raft_hard_state`, `raft_applied_index`, and `raft_log:*` keys.
+pub fn installSnapshot(
+    allocator: Allocator,
+    pe: *PartitionEngine,
+    membership_store: ?*MembershipStore,
+    security_tracker: ?*SecurityVersionTracker,
+    snap: *const RaftSnapshot,
+    sync_wal: bool,
+) anyerror!void {
+    return installSnapshotWithRls(allocator, pe, null, membership_store, security_tracker, snap, sync_wal);
+}
+
+pub fn installSnapshotWithRls(
+    allocator: Allocator,
+    pe: *PartitionEngine,
+    rls_engine: ?*RlsEngine,
+    membership_store: ?*MembershipStore,
+    security_tracker: ?*SecurityVersionTracker,
+    snap: *const RaftSnapshot,
+    sync_wal: bool,
+) anyerror!void {
+    // Build lookup set of keys present in snapshot so obsolete keys in 0x01..0x05 are deleted cleanly
+    var incoming_keys: std.StringHashMapUnmanaged(void) = .empty;
+    defer incoming_keys.deinit(allocator);
+    for (snap.kvs) |kv| {
+        try incoming_keys.put(allocator, kv.key, {});
+    }
+
+    var wb = WriteBatch.init(allocator);
+    defer wb.deinit();
+
+    // 1. Delete any existing database keys in [0x01, 0x06) not present in the snapshot
+    //    (skipping internal Raft log/hard-state keys in 0x05).
+    const start_key = [_]u8{@intFromEnum(storage_codec.KeyFamily.record)};
+    const end_key = [_]u8{0x06};
+    var it = try pe.lsm.iterator(&start_key, &end_key, null);
+    defer it.deinit();
+
+    while (try it.next()) |existing| {
+        if (try isRaftInternalKey(allocator, existing.key)) continue;
+        if (!incoming_keys.contains(existing.key)) {
+            try wb.delete(existing.key);
+        }
+    }
+
+    // 2. Write all snapshot KV pairs across 0x01..0x05
+    for (snap.kvs) |kv| {
+        try wb.put(kv.key, kv.value);
+    }
+
+    _ = try pe.lsm.applyWriteBatch(&wb, sync_wal);
+
+    // 3. Synchronize manifest database_epoch
+    if (pe.lsm.manifest.database_epoch != snap.database_epoch) {
+        pe.lsm.manifest.database_epoch = snap.database_epoch;
+        try pe.lsm.manifest.save();
+    }
+
+    // 4. Restore MembershipStore & SecurityVersionTracker
+    if (membership_store) |ms| {
+        var mit = ms.entries.valueIterator();
+        while (mit.next()) |entry| {
+            ms.allocator.free(entry.key.org_id);
+            ms.allocator.free(entry.key.uid);
+            ms.allocator.free(entry.role);
+        }
+        ms.entries.clearRetainingCapacity();
+
+        for (snap.members) |m| {
+            _ = try ms.grantMembership(m.org_id, m.uid, m.role);
+        }
+        const drained = try ms.drainEvents(allocator);
+        for (drained) |ev| ev.deinit(allocator);
+        allocator.free(drained);
+    }
+
+    if (security_tracker) |st| {
+        st.setVersion(snap.security_version);
+    }
+
+    // 5. Restore RLS policies if RlsEngine is provided
+    if (rls_engine) |rls| {
+        for (rls.policies.items) |p| p.deinit(rls.allocator);
+        rls.policies.clearRetainingCapacity();
+        for (snap.policies) |sp| {
+            try rls.registerPolicy(sp.asRawPolicy());
+        }
+    }
+
+    // 6. Restore IndexManager definitions & refresh persisted index states
+    while (pe.index_mgr.indexes.items.len > 0) {
+        _ = pe.index_mgr.removeIndex(pe.index_mgr.indexes.items[0].id);
+    }
+    for (snap.indexes) |si| {
+        try pe.index_mgr.addIndex(si.asIndexDef());
+    }
+
+    var reloaded_pids: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var rit = reloaded_pids.keyIterator();
+        while (rit.next()) |k| allocator.free(k.*);
+        reloaded_pids.deinit(allocator);
+    }
+    for (snap.kvs) |kv| {
+        if (kv.key.len == 0 or kv.key[0] != @intFromEnum(storage_codec.KeyFamily.meta)) continue;
+        var pos: usize = 1;
+        const pid = storage_codec.decodeBytes(kv.key, &pos, allocator) catch continue;
+        if (!reloaded_pids.contains(pid)) {
+            try reloaded_pids.put(allocator, pid, {});
+            try pe.index_mgr.loadIndexStates(pe.lsm, pid, null);
+        } else {
+            allocator.free(pid);
+        }
+    }
+}
+
+test "RaftSnapshot captures and installs 0x01..0x05 preserving ChangeJournal, Receipts, gc_floor, security_version" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+
+    var rng = io_mod.Rng.init(42);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+
+    // Node 1 (Leader)
+    var sim1 = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim1.deinit();
+    var lsm1 = try LsmEngine.open(testing.allocator, sim1.storageIO(), clock.clock(), "n1", .{});
+    defer lsm1.close();
+    var b1 = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b1.deinit();
+    var s1 = model.SchemaRegistry.init(testing.allocator);
+    defer s1.deinit();
+    var t1 = SecurityVersionTracker.init(1);
+    var ms1 = MembershipStore.init(testing.allocator, &t1);
+    defer ms1.deinit();
+    _ = try ms1.grantMembership("acme", "alice", "editor");
+    var rls1 = security.RlsEngine.init(testing.allocator);
+    defer rls1.deinit();
+    try rls1.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "isMember($orgId) && record.public == true",
+        .can_list = "isMember($orgId)",
+        .can_create = "isMember($orgId, ['admin', 'editor'])",
+    });
+    var pe1 = try PartitionEngine.init(testing.allocator, &lsm1, &b1, &s1, &rls1, ms1.lookup(), &t1, .{}, clock.clock());
+    defer pe1.deinit();
+    try pe1.index_mgr.addIndex(.{
+        .id = 1,
+        .name = "posts_likes",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "likes", .direction = .asc }},
+        .state = .ready,
+    });
+
+    const doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "likes", .value = .{ .int64 = 77 } },
+        .{ .key = "public", .value = .{ .boolean = true } },
+    });
+    defer doc.deinit(testing.allocator);
+
+    (try pe1.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "m1",
+        .op = .set,
+        .path = try model.Path.parse("/orgs/acme/posts/p1"),
+        .payload = doc,
+    }, null)).deinit(testing.allocator);
+    try pe1.advanceGcFloor("acme", 1);
+
+    const snap = try captureSnapshot(testing.allocator, &pe1, &ms1, 10, 2);
+    defer snap.deinit(testing.allocator);
+    const encoded = try snap.encode(testing.allocator);
+    defer testing.allocator.free(encoded);
+
+    // Node 2 (Lagging follower with stale record that must be replaced)
+    var sim2 = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim2.deinit();
+    var lsm2 = try LsmEngine.open(testing.allocator, sim2.storageIO(), clock.clock(), "n2", .{});
+    defer lsm2.close();
+    var b2 = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b2.deinit();
+    var s2 = model.SchemaRegistry.init(testing.allocator);
+    defer s2.deinit();
+    var t2 = SecurityVersionTracker.init(1);
+    var ms2 = MembershipStore.init(testing.allocator, &t2);
+    defer ms2.deinit();
+    var rls2 = security.RlsEngine.init(testing.allocator);
+    defer rls2.deinit();
+    var pe2 = try PartitionEngine.init(testing.allocator, &lsm2, &b2, &s2, &rls2, ms2.lookup(), &t2, .{}, clock.clock());
+    defer pe2.deinit();
+
+    // Write Raft internal state on Node 2 and verify installSnapshot preserves it!
+    var log2 = try raft_log.RaftLog.open(testing.allocator, &lsm2, "__raft__", true);
+    defer log2.deinit();
+    try log2.setHardState(5, 2);
+
+    // Stale record on Node 2
+    (try pe2.mutate(.{
+        .client_id = "stale",
+        .mutation_id = "m-stale",
+        .op = .set,
+        .path = try model.Path.parse("/orgs/acme/posts/stale"),
+        .payload = doc,
+    }, null)).deinit(testing.allocator);
+
+    const decoded = try RaftSnapshot.decode(testing.allocator, encoded);
+    defer decoded.deinit(testing.allocator);
+    try installSnapshotWithRls(testing.allocator, &pe2, &rls2, &ms2, &t2, &decoded, true);
+
+    // Verify stale record gone, p1 present, receipt idempotency preserved, ChangeJournal preserved, security_version restored
+    try testing.expectEqual(model.Value.absent, try pe2.get(try model.Path.parse("/orgs/acme/posts/stale"), null, null));
+    const p1_likes = try pe2.get(try model.Path.parse("/orgs/acme/posts/p1/likes"), null, null);
+    defer p1_likes.deinit(testing.allocator);
+    try testing.expectEqual(@as(i64, 77), p1_likes.int64);
+    try testing.expectEqual(@as(u64, 2), t2.currentVersion());
+    try testing.expect(ms2.hasMembership("acme", "alice"));
+    try testing.expectEqual(@as(u64, 1), try pe2.gcFloorRevision("acme", null));
+    // Verify RLS policy and IndexDef were transferred
+    try testing.expect(rls2.findPolicyForPath(try model.Path.parse("/orgs/acme/posts/p1")) != null);
+    try testing.expect(pe2.index_mgr.getIndex(1) != null);
+    try testing.expectEqualStrings("posts_likes", pe2.index_mgr.getIndex(1).?.name);
+
+    // Idempotency receipt m1 still hits without re-executing
+    const dup = try pe2.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "m1",
+        .op = .set,
+        .path = try model.Path.parse("/orgs/acme/posts/p1"),
+        .payload = doc,
+    }, null);
+    defer dup.deinit(testing.allocator);
+    try testing.expect(dup == .ok);
+    try testing.expectEqual(@as(u64, 1), dup.ok.revision);
+
+    // Node 2's Raft HardState was NOT clobbered
+    try log2.reload();
+    try testing.expectEqual(@as(u64, 5), log2.currentTerm());
+    try testing.expectEqual(@as(?u32, 2), log2.votedFor());
+}

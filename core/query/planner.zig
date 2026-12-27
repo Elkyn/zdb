@@ -1,0 +1,1219 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const model = @import("../model/mod.zig");
+const codec = @import("../codec/mod.zig");
+const partition = @import("../partition/mod.zig");
+const security = @import("../security/mod.zig");
+const ast_mod = @import("ast.zig");
+const budgets_mod = @import("budgets.zig");
+const explain_mod = @import("explain.zig");
+
+const Path = model.Path;
+const Value = model.Value;
+const ErrorCode = model.ErrorCode;
+const BoundaryRegistry = model.BoundaryRegistry;
+const IndexDef = model.IndexDef;
+const IndexField = model.IndexField;
+const IndexKind = model.IndexKind;
+const SortDirection = model.SortDirection;
+const storage_codec = codec.storage_codec;
+const IndexManager = partition.IndexManager;
+const AuthContext = security.AuthContext;
+const RlsEngine = security.RlsEngine;
+const MembershipLookup = security.MembershipLookup;
+const PredicateOp = security.PredicateOp;
+
+pub const QueryAst = ast_mod.QueryAst;
+pub const FilterNode = ast_mod.FilterNode;
+pub const FilterOp = ast_mod.FilterOp;
+pub const QueryFilter = ast_mod.QueryFilter;
+pub const QueryOrderBy = ast_mod.QueryOrderBy;
+pub const PageCursor = ast_mod.PageCursor;
+pub const CostBudget = budgets_mod.CostBudget;
+pub const SuggestedIndex = budgets_mod.SuggestedIndex;
+pub const PlanKind = explain_mod.PlanKind;
+
+pub const ScanRange = struct {
+    start_key: []u8,
+    end_key: []u8,
+    index_def: ?OwnedIndexMeta = null,
+    branch_filters: []QueryFilter,
+
+    pub fn deinit(self: ScanRange, allocator: Allocator) void {
+        allocator.free(self.start_key);
+        allocator.free(self.end_key);
+        if (self.index_def) |id| id.deinit(allocator);
+        for (self.branch_filters) |f| {
+            allocator.free(f.field);
+            f.value.deinit(allocator);
+        }
+        allocator.free(self.branch_filters);
+    }
+};
+
+pub const OwnedIndexMeta = struct {
+    id: u32,
+    name: []u8,
+    collection_pattern: []u8,
+    kind: IndexKind,
+    fields: []IndexField,
+
+    pub fn fromDef(allocator: Allocator, def: IndexDef) Allocator.Error!OwnedIndexMeta {
+        const name = try allocator.dupe(u8, def.name);
+        errdefer allocator.free(name);
+        const pat = try allocator.dupe(u8, def.collection_pattern);
+        errdefer allocator.free(pat);
+        const fields = try allocator.alloc(IndexField, def.fields.len);
+        var init_count: usize = 0;
+        errdefer {
+            for (fields[0..init_count]) |f| allocator.free(f.name);
+            allocator.free(fields);
+        }
+        for (def.fields, 0..) |f, i| {
+            fields[i] = .{
+                .name = try allocator.dupe(u8, f.name),
+                .direction = f.direction,
+            };
+            init_count += 1;
+        }
+        return .{
+            .id = def.id,
+            .name = name,
+            .collection_pattern = pat,
+            .kind = def.kind,
+            .fields = fields,
+        };
+    }
+
+    pub fn deinit(self: OwnedIndexMeta, allocator: Allocator) void {
+        allocator.free(self.name);
+        allocator.free(self.collection_pattern);
+        for (self.fields) |f| allocator.free(f.name);
+        allocator.free(self.fields);
+    }
+
+    pub fn asDef(self: *const OwnedIndexMeta) IndexDef {
+        return .{
+            .id = self.id,
+            .name = self.name,
+            .collection_pattern = self.collection_pattern,
+            .kind = self.kind,
+            .fields = self.fields,
+            .state = .ready,
+        };
+    }
+};
+
+pub const PhysicalPlan = struct {
+    partition_id: []u8,
+    collection_path: Path,
+    query_hash: u64,
+    plan_kind: PlanKind,
+    primary_index_id: ?u32 = null,
+    primary_index_name: ?[]u8 = null,
+    scan_ranges: []ScanRange,
+    order_by: []QueryOrderBy,
+    needs_in_memory_sort: bool,
+    limit: ?u32,
+    shallow: bool,
+    depth: ?u16,
+    projection: [][]u8,
+    count_only: bool,
+    include_refs: [][]u8,
+    apply_rls_residual: bool,
+    estimated_cost: usize,
+
+    pub fn deinit(self: PhysicalPlan, allocator: Allocator) void {
+        allocator.free(self.partition_id);
+        self.collection_path.deinit(allocator);
+        if (self.primary_index_name) |n| allocator.free(n);
+        for (self.scan_ranges) |sr| sr.deinit(allocator);
+        allocator.free(self.scan_ranges);
+        for (self.order_by) |ob| allocator.free(ob.field);
+        allocator.free(self.order_by);
+        for (self.projection) |p| allocator.free(p);
+        allocator.free(self.projection);
+        for (self.include_refs) |r| allocator.free(r);
+        allocator.free(self.include_refs);
+    }
+};
+
+pub const PlanFailure = struct {
+    code: ErrorCode,
+    suggested_index: ?SuggestedIndex = null,
+    message: []const u8 = "",
+
+    pub fn deinit(self: PlanFailure, allocator: Allocator) void {
+        if (self.suggested_index) |si| si.deinit(allocator);
+        if (self.message.len > 0) allocator.free(self.message);
+    }
+};
+
+pub const PlanOutcome = union(enum) {
+    ok: PhysicalPlan,
+    err: PlanFailure,
+
+    pub fn deinit(self: PlanOutcome, allocator: Allocator) void {
+        switch (self) {
+            .ok => |p| p.deinit(allocator),
+            .err => |f| f.deinit(allocator),
+        }
+    }
+};
+
+/// Deterministic Rule-Based Query Planner.
+/// 1. Normalizes AST (`AND` flatten, `OR`/`IN` expansion capped at `max_or_branches = 32`)
+/// 2. Injects mandatory RLS predicates via `RlsEngine.extractListPredicates` BEFORE `LIMIT`/pagination/count
+/// 3. Selects compatible `READY` index ONLY (never `BUILDING` or `DROPPING`)
+/// 4. Returns `INDEX_REQUIRED` with ready-to-apply `SuggestedIndex` if no compatible `READY` index exists
+/// 5. Computes exact `(start_key, end_key)` bounds (`0x01` or `0x02`) + deterministic `path ASC` tie-breaker
+pub const Planner = struct {
+    pub fn plan(
+        allocator: Allocator,
+        ast: QueryAst,
+        boundaries: *const BoundaryRegistry,
+        index_mgr: *const IndexManager,
+        rls: *const RlsEngine,
+        auth: ?AuthContext,
+        membership: ?MembershipLookup,
+        budget: CostBudget,
+    ) anyerror!PlanOutcome {
+        if (budget.max_partitions == 0) {
+            return .{ .err = .{
+                .code = .too_many_partitions,
+                .message = try allocator.dupe(u8, "max_partitions budget is 0"),
+            } };
+        }
+
+        // Check if collection_path spans a bucketed multi-partition boundary rule
+        if (spansMultiplePartitions(boundaries, ast.collection_path, budget.max_partitions)) {
+            return .{ .err = .{
+                .code = .too_many_partitions,
+                .message = try allocator.dupe(u8, "collection query spans multiple partitions"),
+            } };
+        }
+
+        const partition_id = resolveCollectionPartition(allocator, boundaries, ast.collection_path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NoMatchingBoundary => {
+                if (ast.collection_path.isRoot() and budget.max_partitions <= 1) {
+                    return .{ .err = .{
+                        .code = .too_many_partitions,
+                        .message = try allocator.dupe(u8, "root collection spans multiple partitions"),
+                    } };
+                }
+                return .{ .err = .{
+                    .code = .invalid_path,
+                    .message = try allocator.dupe(u8, "no matching boundary for collection path"),
+                } };
+            },
+            else => return .{ .err = .{
+                .code = .invalid_path,
+                .message = try allocator.dupe(u8, "invalid collection path"),
+            } },
+        };
+        defer allocator.free(partition_id);
+
+        // 1. Normalize AST (flatten AND, expand OR capped at max_or_branches)
+        var branches: std.ArrayList(std.ArrayList(QueryFilter)) = .empty;
+        defer deinitBranches(allocator, &branches);
+
+        {
+            const empty_branch: std.ArrayList(QueryFilter) = .empty;
+            try branches.append(allocator, empty_branch);
+        }
+
+        for (ast.filters) |f| {
+            if (!try appendFilterToAllBranches(allocator, &branches, f, budget.max_or_branches)) {
+                return .{ .err = .{
+                    .code = .query_too_expensive,
+                    .message = try allocator.dupe(u8, "IN/OR branch expansion exceeded max_or_branches"),
+                } };
+            }
+        }
+        if (ast.filter_tree) |tree| {
+            if (!try expandNodeIntoBranches(allocator, &branches, tree, budget.max_or_branches)) {
+                return .{ .err = .{
+                    .code = .query_too_expensive,
+                    .message = try allocator.dupe(u8, "OR/IN expansion exceeded max_or_branches"),
+                } };
+            }
+        }
+
+        // 2. Mandatory RLS injection BEFORE LIMIT, pagination, and count
+        var apply_rls_residual = false;
+        if (auth) |ctx| {
+            const constraint = try rls.extractListPredicates(allocator, ast.collection_path, ctx, membership);
+            defer constraint.deinit(allocator);
+
+            if (!constraint.allowed) {
+                return .{ .ok = try buildShortCircuitPlan(allocator, partition_id, ast) };
+            }
+
+            apply_rls_residual = true;
+            for (constraint.predicates) |pred| {
+                const qf = predicateToQueryFilter(pred);
+                if (!try appendFilterToAllBranches(allocator, &branches, qf, budget.max_or_branches)) {
+                    return .{ .err = .{
+                        .code = .query_too_expensive,
+                        .message = try allocator.dupe(u8, "RLS IN expansion exceeded max_or_branches"),
+                    } };
+                }
+            }
+        }
+
+        // 3. Build scan ranges per normalized branch using READY indexes only
+        var plan_transferred = false;
+        var scan_ranges: std.ArrayList(ScanRange) = .empty;
+        defer if (!plan_transferred) {
+            for (scan_ranges.items) |sr| sr.deinit(allocator);
+            scan_ranges.deinit(allocator);
+        };
+
+        var chosen_plan_kind: PlanKind = .primary_scan;
+        var primary_idx_id: ?u32 = null;
+        var primary_idx_name: ?[]u8 = null;
+        defer if (!plan_transferred) {
+            if (primary_idx_name) |n| allocator.free(n);
+        };
+        var needs_sort = false;
+
+        for (branches.items) |branch| {
+            const needs_secondary = requiresSecondaryIndex(branch.items, ast.order_by);
+            if (!needs_secondary) {
+                const range = try storage_codec.encodeRecordPrefixRange(allocator, partition_id, ast.collection_path);
+                errdefer range.deinit(allocator);
+                const cloned_filters = try cloneFilters(allocator, branch.items);
+                try scan_ranges.append(allocator, .{
+                    .start_key = range.start,
+                    .end_key = range.end,
+                    .index_def = null,
+                    .branch_filters = cloned_filters,
+                });
+                continue;
+            }
+
+            const candidate = selectBestReadyIndex(index_mgr, ast.collection_path, branch.items, ast.order_by);
+            if (candidate == null) {
+                if (budget.unindexed_scan_threshold > 0) {
+                    const range = try storage_codec.encodeRecordPrefixRange(allocator, partition_id, ast.collection_path);
+                    errdefer range.deinit(allocator);
+                    const cloned_filters = try cloneFilters(allocator, branch.items);
+                    try scan_ranges.append(allocator, .{
+                        .start_key = range.start,
+                        .end_key = range.end,
+                        .index_def = null,
+                        .branch_filters = cloned_filters,
+                    });
+                    if (ast.order_by.len > 0) needs_sort = true;
+                    continue;
+                }
+
+                // Fail fast with INDEX_REQUIRED + SuggestedIndex
+                const suggested = try buildSuggestedIndex(allocator, boundaries, ast.collection_path, branch.items, ast.order_by);
+                return .{ .err = .{
+                    .code = .index_required,
+                    .suggested_index = suggested,
+                    .message = try allocator.dupe(u8, "no compatible READY index found for query"),
+                } };
+            }
+
+            const sel = candidate.?;
+            const idx_def = sel.def;
+
+            if (primary_idx_id == null) {
+                primary_idx_id = idx_def.id;
+                primary_idx_name = try allocator.dupe(u8, idx_def.name);
+            }
+
+            if (idx_def.kind == .array_contains) {
+                chosen_plan_kind = if (branches.items.len > 1) .multi_range_index_scan else .array_index_scan;
+                if (ast.order_by.len > 0) needs_sort = true;
+                const target_val = findArrayContainsValue(branch.items, idx_def.fields[0].name).?;
+                const bounds = try buildSinglePrefixBounds(
+                    allocator,
+                    partition_id,
+                    idx_def.id,
+                    &.{.{ .value = target_val, .direction = idx_def.fields[0].direction }},
+                );
+                errdefer bounds.deinit(allocator);
+                const meta = try OwnedIndexMeta.fromDef(allocator, idx_def);
+                errdefer meta.deinit(allocator);
+                const cloned_filters = try cloneFilters(allocator, branch.items);
+                try scan_ranges.append(allocator, .{
+                    .start_key = bounds.start,
+                    .end_key = bounds.end,
+                    .index_def = meta,
+                    .branch_filters = cloned_filters,
+                });
+                continue;
+            }
+
+            // Scalar / composite index: expand any IN filter in equality prefix (up to max_or_branches)
+            const added = try appendScalarIndexRanges(
+                allocator,
+                &scan_ranges,
+                partition_id,
+                idx_def,
+                sel.eq_len,
+                sel.in_field_idx,
+                branch.items,
+                budget.max_or_branches,
+            );
+            if (!added) {
+                return .{ .err = .{
+                    .code = .query_too_expensive,
+                    .message = try allocator.dupe(u8, "index IN expansion exceeded max_or_branches"),
+                } };
+            }
+
+            if (scan_ranges.items.len > budget.max_or_branches) {
+                return .{ .err = .{
+                    .code = .query_too_expensive,
+                    .message = try allocator.dupe(u8, "total index scan ranges exceeded max_or_branches"),
+                } };
+            }
+
+            if (scan_ranges.items.len > 1) {
+                chosen_plan_kind = .multi_range_index_scan;
+                needs_sort = true;
+            } else {
+                chosen_plan_kind = .index_scan;
+                if (!sel.preserves_order) needs_sort = true;
+            }
+        }
+
+        if (scan_ranges.items.len > 1) {
+            needs_sort = true;
+        }
+
+        const qhash = ast_mod.queryHash(ast);
+        const est_cost: usize = if (ast.limit) |lim|
+            @min(@as(usize, lim) * @max(@as(usize, 1), scan_ranges.items.len), budget.max_scan_records)
+        else
+            budget.max_scan_records;
+
+        const owned_ranges = try scan_ranges.toOwnedSlice(allocator);
+        errdefer {
+            for (owned_ranges) |sr| sr.deinit(allocator);
+            allocator.free(owned_ranges);
+        }
+        const owned_ob = try cloneOrderBy(allocator, ast.order_by);
+        errdefer {
+            for (owned_ob) |ob| allocator.free(ob.field);
+            allocator.free(owned_ob);
+        }
+        const owned_proj = try cloneStrings(allocator, ast.projection);
+        errdefer {
+            for (owned_proj) |p| allocator.free(p);
+            allocator.free(owned_proj);
+        }
+        const owned_refs = try cloneStrings(allocator, ast.include_refs);
+        errdefer {
+            for (owned_refs) |r| allocator.free(r);
+            allocator.free(owned_refs);
+        }
+        const pid_dup = try allocator.dupe(u8, partition_id);
+        errdefer allocator.free(pid_dup);
+        const path_dup = try ast.collection_path.clone(allocator);
+
+        plan_transferred = true;
+        return .{ .ok = .{
+            .partition_id = pid_dup,
+            .collection_path = path_dup,
+            .query_hash = qhash,
+            .plan_kind = chosen_plan_kind,
+            .primary_index_id = primary_idx_id,
+            .primary_index_name = primary_idx_name,
+            .scan_ranges = owned_ranges,
+            .order_by = owned_ob,
+            .needs_in_memory_sort = needs_sort,
+            .limit = ast.limit,
+            .shallow = ast.shallow,
+            .depth = ast.depth,
+            .projection = owned_proj,
+            .count_only = ast.count_only,
+            .include_refs = owned_refs,
+            .apply_rls_residual = apply_rls_residual,
+            .estimated_cost = est_cost,
+        } };
+    }
+};
+
+fn buildShortCircuitPlan(allocator: Allocator, partition_id: []const u8, ast: QueryAst) Allocator.Error!PhysicalPlan {
+    return .{
+        .partition_id = try allocator.dupe(u8, partition_id),
+        .collection_path = try ast.collection_path.clone(allocator),
+        .query_hash = ast_mod.queryHash(ast),
+        .plan_kind = .short_circuit_denied,
+        .primary_index_id = null,
+        .primary_index_name = null,
+        .scan_ranges = try allocator.alloc(ScanRange, 0),
+        .order_by = try cloneOrderBy(allocator, ast.order_by),
+        .needs_in_memory_sort = false,
+        .limit = ast.limit,
+        .shallow = ast.shallow,
+        .depth = ast.depth,
+        .projection = try cloneStrings(allocator, ast.projection),
+        .count_only = ast.count_only,
+        .include_refs = try cloneStrings(allocator, ast.include_refs),
+        .apply_rls_residual = false,
+        .estimated_cost = 0,
+    };
+}
+
+fn spansMultiplePartitions(boundaries: *const BoundaryRegistry, collection_path: Path, max_partitions: usize) bool {
+    for (boundaries.rules.items) |rule| {
+        if (rule.bucket_var == null or rule.bucket_count <= 1) continue;
+        if (matchCollectionPrefix(rule.pattern, collection_path)) {
+            if (rule.bucket_count > max_partitions) return true;
+        }
+    }
+    return false;
+}
+
+fn resolveCollectionPartition(
+    allocator: Allocator,
+    boundaries: *const BoundaryRegistry,
+    collection_path: Path,
+) ![]u8 {
+    if (boundaries.resolve(allocator, collection_path)) |res| {
+        defer res.deinit(allocator);
+        return allocator.dupe(u8, res.partition_id);
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoMatchingBoundary => {
+            // Fallback: match a boundary rule whose collection prefix matches `collection_path`
+            var segs: [model.path.max_depth][]const u8 = undefined;
+            var seg_len: usize = 0;
+            var it = collection_path.segments();
+            while (it.next()) |s| {
+                segs[seg_len] = s;
+                seg_len += 1;
+            }
+            for (boundaries.rules.items) |rule| {
+                if (!matchCollectionPrefix(rule.pattern, collection_path)) continue;
+                if (rule.partition_is_literal) {
+                    return allocator.dupe(u8, rule.partition_source);
+                }
+                for (rule.segments, 0..) |rseg, i| {
+                    if (i >= seg_len) break;
+                    switch (rseg) {
+                        .param => |pname| {
+                            if (std.mem.eql(u8, pname, rule.partition_source)) {
+                                return allocator.dupe(u8, segs[i]);
+                            }
+                        },
+                        .literal => {},
+                    }
+                }
+            }
+            return error.NoMatchingBoundary;
+        },
+        else => return err,
+    }
+}
+
+pub fn matchCollectionPrefix(pattern: []const u8, collection_path: Path) bool {
+    if (pattern.len < 2 or pattern[0] != '/') return false;
+    var pat_segs: [model.path.max_depth][]const u8 = undefined;
+    var pat_len: usize = 0;
+    var pat_it = std.mem.splitScalar(u8, pattern[1..], '/');
+    while (pat_it.next()) |s| {
+        if (pat_len >= model.path.max_depth) return false;
+        pat_segs[pat_len] = s;
+        pat_len += 1;
+    }
+    if (pat_len < 2) return false;
+    const last_seg = pat_segs[pat_len - 1];
+    if (last_seg.len == 0 or last_seg[0] != '$') return false;
+
+    var col_segs: [model.path.max_depth][]const u8 = undefined;
+    var col_len: usize = 0;
+    var col_it = collection_path.segments();
+    while (col_it.next()) |s| {
+        if (col_len >= model.path.max_depth) return false;
+        col_segs[col_len] = s;
+        col_len += 1;
+    }
+    if (col_len != pat_len - 1) return false;
+
+    for (0..col_len) |i| {
+        const ps = pat_segs[i];
+        if (ps.len > 0 and ps[0] == '$') continue;
+        if (std.mem.eql(u8, ps, "*")) continue;
+        if (!std.mem.eql(u8, ps, col_segs[i])) return false;
+    }
+    return true;
+}
+
+fn requiresSecondaryIndex(filters: []const QueryFilter, order_by: []const QueryOrderBy) bool {
+    for (filters) |f| {
+        if (!std.mem.eql(u8, f.field, "__path__")) return true;
+    }
+    for (order_by) |ob| {
+        if (!std.mem.eql(u8, ob.field, "__path__") or ob.direction != .asc) return true;
+    }
+    return false;
+}
+
+const IndexCandidate = struct {
+    def: IndexDef,
+    eq_len: usize,
+    in_field_idx: ?usize,
+    preserves_order: bool,
+    score: usize,
+};
+
+fn selectBestReadyIndex(
+    index_mgr: *const IndexManager,
+    collection_path: Path,
+    filters: []const QueryFilter,
+    order_by: []const QueryOrderBy,
+) ?IndexCandidate {
+    var best: ?IndexCandidate = null;
+
+    for (index_mgr.indexes.items) |*owned| {
+        // STRICT invariant: ONLY READY indexes may ever be selected!
+        if (owned.state != .ready) continue;
+        if (owned.kind == .fulltext) continue;
+
+        const def = owned.asView();
+        if (!matchCollectionPrefix(def.collection_pattern, collection_path) and
+            !BoundaryRegistry.matchPatternExact(def.collection_pattern, collection_path))
+        {
+            continue;
+        }
+
+        const cand = evaluateIndexCompatibility(def, filters, order_by) orelse continue;
+        if (best) |b| {
+            if (cand.score > b.score or (cand.score == b.score and cand.def.id < b.def.id)) {
+                best = cand;
+            }
+        } else {
+            best = cand;
+        }
+    }
+    return best;
+}
+
+fn evaluateIndexCompatibility(
+    def: IndexDef,
+    filters: []const QueryFilter,
+    order_by: []const QueryOrderBy,
+) ?IndexCandidate {
+    if (def.kind == .array_contains) {
+        if (def.fields.len == 0) return null;
+        if (findArrayContainsValue(filters, def.fields[0].name) == null) return null;
+        return .{
+            .def = def,
+            .eq_len = 0,
+            .in_field_idx = null,
+            .preserves_order = order_by.len == 0,
+            .score = 150,
+        };
+    }
+
+    // Scalar or composite index
+    var eq_len: usize = 0;
+    var in_field_idx: ?usize = null;
+    var exact_eq_fields: usize = 0;
+
+    for (def.fields, 0..) |idx_f, i| {
+        if (hasFilterOp(filters, idx_f.name, .eq)) {
+            eq_len += 1;
+            exact_eq_fields += 1;
+        } else if (in_field_idx == null and hasValidInFilter(filters, idx_f.name)) {
+            eq_len += 1;
+            in_field_idx = i;
+        } else {
+            break;
+        }
+    }
+
+    // Check if the field at `eq_len` matches range (<, <=, >, >=) or !=
+    var range_matched: usize = 0;
+    var ne_matched: usize = 0;
+    if (eq_len < def.fields.len) {
+        const rf = def.fields[eq_len].name;
+        if (hasRangeFilter(filters, rf)) {
+            range_matched = 1;
+        } else if (hasFilterOp(filters, rf, .ne)) {
+            ne_matched = 1;
+        }
+    }
+
+    // Check order_by compatibility: remaining non-constant order_by items must match idx.fields[eq_len..]
+    var ob_idx: usize = 0;
+    var idx_pos: usize = eq_len;
+    while (ob_idx < order_by.len) : (ob_idx += 1) {
+        const ob = order_by[ob_idx];
+        if (std.mem.eql(u8, ob.field, "__path__") and ob.direction == .asc) {
+            // path ASC is always the implicit tie-breaker at the end
+            break;
+        }
+        // If this order_by field is fixed to a single constant value by ==, it's a no-op for ordering
+        if (isExactEqBound(def.fields[0..eq_len], filters, ob.field)) {
+            continue;
+        }
+        if (idx_pos >= def.fields.len) return null;
+        if (!std.mem.eql(u8, def.fields[idx_pos].name, ob.field)) return null;
+        if (def.fields[idx_pos].direction != ob.direction) return null;
+        idx_pos += 1;
+    }
+
+    // Require the index to actually serve at least one filter or order_by
+    if (eq_len == 0 and range_matched == 0 and ne_matched == 0 and order_by.len == 0) {
+        return null;
+    }
+    if (order_by.len == 0 and eq_len == 0 and range_matched == 0 and ne_matched == 0) {
+        return null;
+    }
+
+    const preserves_order = (in_field_idx == null) and (idx_pos == def.fields.len);
+
+    // Score: prefer more equality matches, then range match, then order_by match, then order-preserving, then fewer unused fields
+    const order_bonus: usize = if (order_by.len > 0) 50 else 0;
+    const preserve_bonus: usize = if (preserves_order) 25 else 0;
+    const score = (exact_eq_fields * 100) + (if (in_field_idx != null) @as(usize, 60) else 0) +
+        (range_matched * 40) + (ne_matched * 20) + order_bonus + preserve_bonus + (16 -| def.fields.len);
+
+    return .{
+        .def = def,
+        .eq_len = eq_len,
+        .in_field_idx = in_field_idx,
+        .preserves_order = preserves_order,
+        .score = score,
+    };
+}
+
+fn isExactEqBound(eq_fields: []const IndexField, filters: []const QueryFilter, field_name: []const u8) bool {
+    for (eq_fields) |f| {
+        if (std.mem.eql(u8, f.name, field_name) and hasFilterOp(filters, field_name, .eq)) return true;
+    }
+    return false;
+}
+
+fn hasFilterOp(filters: []const QueryFilter, field: []const u8, op: FilterOp) bool {
+    for (filters) |f| {
+        if (f.op == op and std.mem.eql(u8, f.field, field)) return true;
+    }
+    return false;
+}
+
+fn hasValidInFilter(filters: []const QueryFilter, field: []const u8) bool {
+    for (filters) |f| {
+        if (f.op == .in and std.mem.eql(u8, f.field, field) and f.value == .array) return true;
+    }
+    return false;
+}
+
+fn hasRangeFilter(filters: []const QueryFilter, field: []const u8) bool {
+    for (filters) |f| {
+        if (std.mem.eql(u8, f.field, field)) {
+            switch (f.op) {
+                .lt, .le, .gt, .ge => return true,
+                else => {},
+            }
+        }
+    }
+    return false;
+}
+
+fn findArrayContainsValue(filters: []const QueryFilter, field: []const u8) ?Value {
+    for (filters) |f| {
+        if (f.op == .array_contains and std.mem.eql(u8, f.field, field)) return f.value;
+    }
+    return null;
+}
+
+fn findFilterValue(filters: []const QueryFilter, field: []const u8, op: FilterOp) ?Value {
+    for (filters) |f| {
+        if (f.op == op and std.mem.eql(u8, f.field, field)) return f.value;
+    }
+    return null;
+}
+
+fn appendScalarIndexRanges(
+    allocator: Allocator,
+    scan_ranges: *std.ArrayList(ScanRange),
+    partition_id: []const u8,
+    idx_def: IndexDef,
+    eq_len: usize,
+    in_field_idx: ?usize,
+    filters: []const QueryFilter,
+    max_or_branches: usize,
+) anyerror!bool {
+    const in_values: []const Value = if (in_field_idx) |ifi| blk: {
+        const fv = findFilterValue(filters, idx_def.fields[ifi].name, .in) orelse return false;
+        if (fv != .array) return false;
+        if (fv.array.len > max_or_branches) return false;
+        break :blk fv.array;
+    } else &.{.absent};
+
+    if (in_field_idx != null and in_values.len == 0) {
+        // `IN []` matches nothing -> 0 scan ranges
+        return true;
+    }
+
+    for (in_values) |in_val| {
+        // Build equality prefix components
+        var comps = try allocator.alloc(storage_codec.IndexKeyComponent, eq_len);
+        defer allocator.free(comps);
+
+        for (0..eq_len) |i| {
+            const fname = idx_def.fields[i].name;
+            const dir = idx_def.fields[i].direction;
+            if (in_field_idx != null and in_field_idx.? == i) {
+                comps[i] = .{ .value = in_val, .direction = dir };
+            } else {
+                const v = findFilterValue(filters, fname, .eq) orelse return false;
+                comps[i] = .{ .value = v, .direction = dir };
+            }
+        }
+
+        // Check range bound at `eq_len`
+        const bounds = if (eq_len < idx_def.fields.len)
+            try buildPrefixWithRangeBounds(allocator, partition_id, idx_def.id, comps, idx_def.fields[eq_len], filters)
+        else
+            try buildSinglePrefixBounds(allocator, partition_id, idx_def.id, comps);
+        errdefer bounds.deinit(allocator);
+
+        const meta = try OwnedIndexMeta.fromDef(allocator, idx_def);
+        errdefer meta.deinit(allocator);
+        const cloned_filters = try cloneFilters(allocator, filters);
+
+        try scan_ranges.append(allocator, .{
+            .start_key = bounds.start,
+            .end_key = bounds.end,
+            .index_def = meta,
+            .branch_filters = cloned_filters,
+        });
+    }
+
+    return true;
+}
+
+const KeyBounds = struct {
+    start: []u8,
+    end: []u8,
+
+    fn deinit(self: KeyBounds, allocator: Allocator) void {
+        allocator.free(self.start);
+        allocator.free(self.end);
+    }
+};
+
+fn buildPrefixHeader(
+    buf: *std.ArrayList(u8),
+    allocator: Allocator,
+    partition_id: []const u8,
+    index_id: u32,
+    comps: []const storage_codec.IndexKeyComponent,
+) anyerror!void {
+    try buf.append(allocator, @intFromEnum(storage_codec.KeyFamily.index));
+    try storage_codec.encodeBytes(buf, allocator, partition_id);
+    try storage_codec.encodeU32Be(buf, allocator, index_id);
+    for (comps) |c| {
+        try storage_codec.encodeKeyValueDirected(buf, allocator, c.value, c.direction);
+    }
+}
+
+fn buildSinglePrefixBounds(
+    allocator: Allocator,
+    partition_id: []const u8,
+    index_id: u32,
+    comps: []const storage_codec.IndexKeyComponent,
+) anyerror!KeyBounds {
+    var start: std.ArrayList(u8) = .empty;
+    errdefer start.deinit(allocator);
+    try buildPrefixHeader(&start, allocator, partition_id, index_id, comps);
+
+    var end: std.ArrayList(u8) = .empty;
+    errdefer end.deinit(allocator);
+    try end.appendSlice(allocator, start.items);
+    try end.append(allocator, 0xFF);
+
+    return .{
+        .start = try start.toOwnedSlice(allocator),
+        .end = try end.toOwnedSlice(allocator),
+    };
+}
+
+fn buildPrefixWithRangeBounds(
+    allocator: Allocator,
+    partition_id: []const u8,
+    index_id: u32,
+    eq_comps: []const storage_codec.IndexKeyComponent,
+    range_field: IndexField,
+    filters: []const QueryFilter,
+) anyerror!KeyBounds {
+    var prefix: std.ArrayList(u8) = .empty;
+    defer prefix.deinit(allocator);
+    try buildPrefixHeader(&prefix, allocator, partition_id, index_id, eq_comps);
+
+    var lower_val: ?Value = null;
+    var lower_inc: bool = false;
+    var upper_val: ?Value = null;
+    var upper_inc: bool = false;
+
+    for (filters) |f| {
+        if (!std.mem.eql(u8, f.field, range_field.name)) continue;
+        switch (f.op) {
+            .gt => {
+                if (lower_val == null or Value.compare(f.value, lower_val.?) == .gt or
+                    (Value.compare(f.value, lower_val.?) == .eq and lower_inc))
+                {
+                    lower_val = f.value;
+                    lower_inc = false;
+                }
+            },
+            .ge => {
+                if (lower_val == null or Value.compare(f.value, lower_val.?) == .gt) {
+                    lower_val = f.value;
+                    lower_inc = true;
+                }
+            },
+            .lt => {
+                if (upper_val == null or Value.compare(f.value, upper_val.?) == .lt or
+                    (Value.compare(f.value, upper_val.?) == .eq and upper_inc))
+                {
+                    upper_val = f.value;
+                    upper_inc = false;
+                }
+            },
+            .le => {
+                if (upper_val == null or Value.compare(f.value, upper_val.?) == .lt) {
+                    upper_val = f.value;
+                    upper_inc = true;
+                }
+            },
+            else => {},
+        }
+    }
+
+    var start: std.ArrayList(u8) = .empty;
+    errdefer start.deinit(allocator);
+    try start.appendSlice(allocator, prefix.items);
+
+    var end: std.ArrayList(u8) = .empty;
+    errdefer end.deinit(allocator);
+    try end.appendSlice(allocator, prefix.items);
+
+    if (range_field.direction == .asc) {
+        if (lower_val) |lv| {
+            try storage_codec.encodeKeyValueDirected(&start, allocator, lv, .asc);
+            if (!lower_inc) try start.append(allocator, 0xFF);
+        }
+        if (upper_val) |uv| {
+            try storage_codec.encodeKeyValueDirected(&end, allocator, uv, .asc);
+            if (upper_inc) try end.append(allocator, 0xFF);
+        } else {
+            try end.append(allocator, 0xFF);
+        }
+    } else {
+        // DESC reverses byte order: logical upper bound -> byte start, logical lower bound -> byte end
+        if (upper_val) |uv| {
+            try storage_codec.encodeKeyValueDirected(&start, allocator, uv, .desc);
+            if (!upper_inc) try start.append(allocator, 0xFF);
+        }
+        if (lower_val) |lv| {
+            try storage_codec.encodeKeyValueDirected(&end, allocator, lv, .desc);
+            if (lower_inc) try end.append(allocator, 0xFF);
+        } else {
+            try end.append(allocator, 0xFF);
+        }
+    }
+
+    return .{
+        .start = try start.toOwnedSlice(allocator),
+        .end = try end.toOwnedSlice(allocator),
+    };
+}
+
+fn buildSuggestedIndex(
+    allocator: Allocator,
+    boundaries: *const BoundaryRegistry,
+    collection_path: Path,
+    filters: []const QueryFilter,
+    order_by: []const QueryOrderBy,
+) Allocator.Error!SuggestedIndex {
+    // Derive collection pattern
+    var col_pat: ?[]const u8 = null;
+    for (boundaries.rules.items) |rule| {
+        if (matchCollectionPrefix(rule.pattern, collection_path) or
+            BoundaryRegistry.matchPatternExact(rule.pattern, collection_path))
+        {
+            col_pat = rule.pattern;
+            break;
+        }
+    }
+    const pattern = if (col_pat) |p|
+        try allocator.dupe(u8, p)
+    else
+        try std.fmt.allocPrint(allocator, "{s}/$docId", .{collection_path.bytes});
+    errdefer allocator.free(pattern);
+
+    // Check if an array_contains filter is present without conflicting order_by
+    for (filters) |f| {
+        if (f.op == .array_contains) {
+            const fname = try allocator.dupe(u8, f.field);
+            errdefer allocator.free(fname);
+            const fields = try allocator.alloc(IndexField, 1);
+            fields[0] = .{ .name = fname, .direction = .asc };
+            const name = try std.fmt.allocPrint(allocator, "idx_{s}_arr", .{f.field});
+            return .{
+                .name = name,
+                .collection_pattern = pattern,
+                .kind = .array_contains,
+                .fields = fields,
+            };
+        }
+    }
+
+    var fields: std.ArrayList(IndexField) = .empty;
+    errdefer {
+        for (fields.items) |f| allocator.free(f.name);
+        fields.deinit(allocator);
+    }
+
+    // 1. Equality / IN fields first (ASC)
+    for (filters) |f| {
+        if (std.mem.eql(u8, f.field, "__path__")) continue;
+        if (f.op == .eq or f.op == .in) {
+            if (!hasSuggestedField(fields.items, f.field)) {
+                try fields.append(allocator, .{
+                    .name = try allocator.dupe(u8, f.field),
+                    .direction = .asc,
+                });
+            }
+        }
+    }
+    // 2. Range / ne field
+    for (filters) |f| {
+        if (std.mem.eql(u8, f.field, "__path__")) continue;
+        switch (f.op) {
+            .lt, .le, .gt, .ge, .ne => {
+                if (!hasSuggestedField(fields.items, f.field)) {
+                    // Use direction from order_by if same field appears first in order_by
+                    var dir: SortDirection = .asc;
+                    for (order_by) |ob| {
+                        if (std.mem.eql(u8, ob.field, f.field)) {
+                            dir = ob.direction;
+                            break;
+                        }
+                    }
+                    try fields.append(allocator, .{
+                        .name = try allocator.dupe(u8, f.field),
+                        .direction = dir,
+                    });
+                    break;
+                }
+            },
+            else => {},
+        }
+    }
+    // 3. Remaining order_by fields
+    for (order_by) |ob| {
+        if (std.mem.eql(u8, ob.field, "__path__")) continue;
+        if (!hasSuggestedField(fields.items, ob.field)) {
+            try fields.append(allocator, .{
+                .name = try allocator.dupe(u8, ob.field),
+                .direction = ob.direction,
+            });
+        }
+    }
+
+    const kind: IndexKind = if (fields.items.len <= 1) .scalar else .composite;
+    var name_buf: std.ArrayList(u8) = .empty;
+    errdefer name_buf.deinit(allocator);
+    try name_buf.appendSlice(allocator, "idx");
+    for (fields.items) |f| {
+        try name_buf.append(allocator, '_');
+        try name_buf.appendSlice(allocator, f.name);
+        try name_buf.appendSlice(allocator, if (f.direction == .asc) "_asc" else "_desc");
+    }
+
+    return .{
+        .name = try name_buf.toOwnedSlice(allocator),
+        .collection_pattern = pattern,
+        .kind = kind,
+        .fields = try fields.toOwnedSlice(allocator),
+    };
+}
+
+fn hasSuggestedField(fields: []const IndexField, name: []const u8) bool {
+    for (fields) |f| {
+        if (std.mem.eql(u8, f.name, name)) return true;
+    }
+    return false;
+}
+
+fn predicateToQueryFilter(pred: security.IndexablePredicate) QueryFilter {
+    const op: FilterOp = switch (pred.op) {
+        .eq => .eq,
+        .neq => .ne,
+        .lt => .lt,
+        .lte => .le,
+        .gt => .gt,
+        .gte => .ge,
+        .in_list => .in,
+        .array_contains => .array_contains,
+    };
+    return .{
+        .field = pred.field_name,
+        .op = op,
+        .value = pred.value,
+    };
+}
+
+fn appendFilterToAllBranches(
+    allocator: Allocator,
+    branches: *std.ArrayList(std.ArrayList(QueryFilter)),
+    f: QueryFilter,
+    max_or_branches: usize,
+) Allocator.Error!bool {
+    if (f.op == .in) {
+        if (f.value == .array and f.value.array.len > max_or_branches) {
+            return false;
+        }
+    }
+    for (branches.items) |*b| {
+        try b.append(allocator, try cloneFilter(allocator, f));
+    }
+    return true;
+}
+
+fn expandNodeIntoBranches(
+    allocator: Allocator,
+    branches: *std.ArrayList(std.ArrayList(QueryFilter)),
+    node: FilterNode,
+    max_or_branches: usize,
+) Allocator.Error!bool {
+    switch (node) {
+        .predicate => |f| return appendFilterToAllBranches(allocator, branches, f, max_or_branches),
+        .and_nodes => |children| {
+            for (children) |child| {
+                if (!try expandNodeIntoBranches(allocator, branches, child, max_or_branches)) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        .or_nodes => |children| {
+            if (children.len == 0) return true;
+            if (children.len > max_or_branches) return false;
+            if (branches.items.len * children.len > max_or_branches) return false;
+
+            var next_branches: std.ArrayList(std.ArrayList(QueryFilter)) = .empty;
+            errdefer deinitBranches(allocator, &next_branches);
+
+            for (children) |child| {
+                var sub_branches: std.ArrayList(std.ArrayList(QueryFilter)) = .empty;
+                defer deinitBranches(allocator, &sub_branches);
+                for (branches.items) |b| {
+                    try sub_branches.append(allocator, try cloneBranch(allocator, b.items));
+                }
+                if (!try expandNodeIntoBranches(allocator, &sub_branches, child, max_or_branches)) {
+                    return false;
+                }
+                if (next_branches.items.len + sub_branches.items.len > max_or_branches) {
+                    return false;
+                }
+                for (sub_branches.items) |sb| {
+                    try next_branches.append(allocator, sb);
+                }
+                sub_branches.clearRetainingCapacity();
+            }
+
+            deinitBranches(allocator, branches);
+            branches.* = next_branches;
+            return true;
+        },
+    }
+}
+
+fn cloneFilter(allocator: Allocator, f: QueryFilter) Allocator.Error!QueryFilter {
+    const field = try allocator.dupe(u8, f.field);
+    errdefer allocator.free(field);
+    const val = try f.value.clone(allocator);
+    return .{
+        .field = field,
+        .op = f.op,
+        .value = val,
+    };
+}
+
+fn cloneFilters(allocator: Allocator, filters: []const QueryFilter) Allocator.Error![]QueryFilter {
+    const out = try allocator.alloc(QueryFilter, filters.len);
+    var init_count: usize = 0;
+    errdefer {
+        for (out[0..init_count]) |f| {
+            allocator.free(f.field);
+            f.value.deinit(allocator);
+        }
+        allocator.free(out);
+    }
+    for (filters, 0..) |f, i| {
+        out[i] = try cloneFilter(allocator, f);
+        init_count += 1;
+    }
+    return out;
+}
+
+fn cloneBranch(allocator: Allocator, branch: []const QueryFilter) Allocator.Error!std.ArrayList(QueryFilter) {
+    var list: std.ArrayList(QueryFilter) = .empty;
+    errdefer {
+        for (list.items) |f| {
+            allocator.free(f.field);
+            f.value.deinit(allocator);
+        }
+        list.deinit(allocator);
+    }
+    for (branch) |f| {
+        try list.append(allocator, try cloneFilter(allocator, f));
+    }
+    return list;
+}
+
+fn deinitBranches(allocator: Allocator, branches: *std.ArrayList(std.ArrayList(QueryFilter))) void {
+    for (branches.items) |*b| {
+        for (b.items) |f| {
+            allocator.free(f.field);
+            f.value.deinit(allocator);
+        }
+        b.deinit(allocator);
+    }
+    branches.deinit(allocator);
+}
+
+fn cloneOrderBy(allocator: Allocator, ob: []const QueryOrderBy) Allocator.Error![]QueryOrderBy {
+    const out = try allocator.alloc(QueryOrderBy, ob.len);
+    var init_count: usize = 0;
+    errdefer {
+        for (out[0..init_count]) |item| allocator.free(item.field);
+        allocator.free(out);
+    }
+    for (ob, 0..) |item, i| {
+        out[i] = .{
+            .field = try allocator.dupe(u8, item.field),
+            .direction = item.direction,
+        };
+        init_count += 1;
+    }
+    return out;
+}
+
+fn cloneStrings(allocator: Allocator, items: []const []const u8) Allocator.Error![][]u8 {
+    const out = try allocator.alloc([]u8, items.len);
+    var init_count: usize = 0;
+    errdefer {
+        for (out[0..init_count]) |s| allocator.free(s);
+        allocator.free(out);
+    }
+    for (items, 0..) |s, i| {
+        out[i] = try allocator.dupe(u8, s);
+        init_count += 1;
+    }
+    return out;
+}

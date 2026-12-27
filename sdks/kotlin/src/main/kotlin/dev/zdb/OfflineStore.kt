@@ -1,0 +1,925 @@
+package dev.zdb
+
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+
+sealed class BoundarySegment {
+    data class Literal(val value: String) : BoundarySegment()
+    data class Param(val name: String) : BoundarySegment()
+}
+
+data class BoundaryRule(
+    val pattern: String,
+    val segments: List<BoundarySegment>,
+    val partitionSource: String,
+    val partitionIsLiteral: Boolean = false,
+    val bucketVar: String? = null,
+    val bucketCount: Int = 0,
+    val literalCount: Int = 0
+) {
+    companion object {
+        fun parse(
+            pattern: String,
+            partitionSource: String,
+            partitionIsLiteral: Boolean = false,
+            bucketVar: String? = null,
+            bucketCount: Int = 0
+        ): BoundaryRule {
+            if (pattern.length < 2 || !pattern.startsWith("/") || pattern.endsWith("/")) {
+                throw ZdbException(ZdbStatus.INVALID_PATH, "Invalid boundary pattern: $pattern")
+            }
+            val parsed = ArrayList<BoundarySegment>()
+            var litCount = 0
+            for (seg in pattern.substring(1).split("/")) {
+                if (seg.isEmpty() || seg.toByteArray(StandardCharsets.UTF_8).size > ZdbPath.MAX_SEGMENT_BYTES) {
+                    throw ZdbException(ZdbStatus.INVALID_PATH, "Invalid segment in boundary pattern: $pattern")
+                }
+                if (seg.startsWith("$")) {
+                    val name = seg.substring(1)
+                    if (name.isEmpty()) throw ZdbException(ZdbStatus.INVALID_PATH, "Empty parameter in pattern: $pattern")
+                    parsed.add(BoundarySegment.Param(name))
+                } else {
+                    litCount++
+                    parsed.add(BoundarySegment.Literal(seg))
+                }
+            }
+            if (parsed.isEmpty() || parsed.size > ZdbPath.MAX_DEPTH) {
+                throw ZdbException(ZdbStatus.INVALID_PATH, "Invalid segment count in boundary pattern: $pattern")
+            }
+            return BoundaryRule(pattern, parsed, partitionSource, partitionIsLiteral, bucketVar, bucketCount, litCount)
+        }
+    }
+}
+
+data class ResolvedBoundary(
+    val partitionId: String,
+    val boundaryPath: String,
+    val subpath: String,
+    val rulePattern: String
+)
+
+class BoundaryRegistry {
+    private val lock = Any()
+    private val rules = ArrayList<BoundaryRule>()
+
+    fun addRule(
+        pattern: String,
+        partitionSource: String,
+        partitionIsLiteral: Boolean = false,
+        bucketVar: String? = null,
+        bucketCount: Int = 0
+    ) {
+        val rule = BoundaryRule.parse(pattern, partitionSource, partitionIsLiteral, bucketVar, bucketCount)
+        synchronized(lock) {
+            rules.add(rule)
+        }
+    }
+
+    fun resolve(path: String): ResolvedBoundary? {
+        if (!ZdbPath.isValid(path) || path == "/") return null
+        val pathSegs = path.substring(1).split("/")
+        val currentRules = synchronized(lock) { rules.toList() }
+
+        var best: BoundaryRule? = null
+        for (rule in currentRules) {
+            if (pathSegs.size < rule.segments.size) continue
+            var matched = true
+            for ((idx, rseg) in rule.segments.withIndex()) {
+                if (rseg is BoundarySegment.Literal && pathSegs[idx] != rseg.value) {
+                    matched = false
+                    break
+                }
+            }
+            if (!matched) continue
+            val existingBest = best
+            if (existingBest == null ||
+                rule.segments.size > existingBest.segments.size ||
+                (rule.segments.size == existingBest.segments.size && rule.literalCount > existingBest.literalCount)
+            ) {
+                best = rule
+            }
+        }
+
+        val rule = best ?: return null
+        var basePartition: String? = if (rule.partitionIsLiteral) rule.partitionSource else null
+        var bucketVal: String? = null
+
+        for ((idx, rseg) in rule.segments.withIndex()) {
+            if (rseg is BoundarySegment.Param) {
+                if (!rule.partitionIsLiteral && rseg.name == rule.partitionSource) {
+                    basePartition = pathSegs[idx]
+                }
+                if (rule.bucketVar != null && rseg.name == rule.bucketVar) {
+                    bucketVal = pathSegs[idx]
+                }
+            }
+        }
+
+        val partBase = basePartition ?: return null
+        val partitionId = if (rule.bucketVar != null && rule.bucketCount > 1 && bucketVal != null) {
+            "$partBase#b${ZdbValue.bucketFnv1a(bucketVal, rule.bucketCount)}"
+        } else {
+            partBase
+        }
+
+        val boundaryPath = "/" + pathSegs.subList(0, rule.segments.size).joinToString("/")
+        val subpath = if (pathSegs.size > rule.segments.size) {
+            pathSegs.subList(rule.segments.size, pathSegs.size).joinToString("/")
+        } else {
+            ""
+        }
+        return ResolvedBoundary(partitionId, boundaryPath, subpath, rule.pattern)
+    }
+
+    companion object {
+        fun defaultRegistry(messageBuckets: Int = 8): BoundaryRegistry {
+            val reg = BoundaryRegistry()
+            reg.addRule("/orgs/\$orgId", "orgId")
+            reg.addRule("/orgs/\$orgId/users/\$userId", "orgId")
+            reg.addRule("/orgs/\$orgId/posts/\$postId", "orgId")
+            reg.addRule("/orgs/\$orgId/messages/\$messageId", "orgId", bucketVar = "messageId", bucketCount = messageBuckets)
+            return reg
+        }
+    }
+}
+
+data class PendingMutation(
+    val clientId: String,
+    val mutationId: String,
+    val baseRevision: Long = 0L,
+    val recordGeneration: Long? = null,
+    val op: MutationOp,
+    val path: String,
+    val payload: ZdbValue = ZdbValue.Absent,
+    val casExpectedRevision: Long = 0L,
+    val casExpectedGeneration: Long = 0L,
+    val createdAtMs: Long = System.currentTimeMillis()
+) {
+    fun toEnvelope(): MutationEnvelope = MutationEnvelope(
+        clientId = clientId,
+        mutationId = mutationId,
+        baseRevision = baseRevision,
+        recordGeneration = recordGeneration,
+        op = op,
+        path = path,
+        payload = payload,
+        casExpectedRevision = casExpectedRevision,
+        casExpectedGeneration = casExpectedGeneration
+    )
+}
+
+data class RejectedMutation(val mutation: PendingMutation, val error: ZdbException)
+
+data class OfflineSyncMetadata(
+    var databaseEpoch: Long = 0L,
+    var securityVersion: Long = 0L,
+    val partitionRevisions: MutableMap<String, Long> = LinkedHashMap()
+)
+
+class OfflineStore(
+    private val storageDir: File? = null,
+    val boundaries: BoundaryRegistry = BoundaryRegistry.defaultRegistry()
+) {
+    private val lock = Any()
+    private val stateFile: File?
+    private val records = LinkedHashMap<String, RecordEnvelope>()
+    private val outbox = ArrayList<PendingMutation>()
+    private val meta = OfflineSyncMetadata()
+
+    init {
+        if (storageDir != null) {
+            if (!storageDir.exists()) storageDir.mkdirs()
+            val f = File(storageDir, "zdb_offline_state.bin")
+            stateFile = f
+            if (f.exists() && f.length() > 0) {
+                loadLocked(f)
+            }
+        } else {
+            stateFile = null
+        }
+    }
+
+    private fun saveLocked() {
+        val f = stateFile ?: return
+        val tmp = File(f.parentFile, f.name + ".tmp")
+        DataOutputStream(tmp.outputStream().buffered()).use { dos ->
+            dos.writeInt(0x5A444F46) // "ZDOF"
+            dos.writeInt(1) // version
+            dos.writeLong(meta.databaseEpoch)
+            dos.writeLong(meta.securityVersion)
+            dos.writeInt(meta.partitionRevisions.size)
+            for ((k, v) in meta.partitionRevisions) {
+                writeUtf8(dos, k)
+                dos.writeLong(v)
+            }
+            dos.writeInt(records.size)
+            for (rec in records.values) {
+                writeUtf8(dos, rec.partitionId)
+                writeUtf8(dos, rec.path)
+                dos.writeLong(rec.revision)
+                dos.writeLong(rec.generation)
+                dos.writeBoolean(rec.deleted)
+                val enc = WireCodec.encodeValue(rec.payload)
+                dos.writeInt(enc.size)
+                dos.write(enc)
+            }
+            dos.writeInt(outbox.size)
+            for (m in outbox) {
+                writeUtf8(dos, m.clientId)
+                writeUtf8(dos, m.mutationId)
+                dos.writeLong(m.baseRevision)
+                dos.writeBoolean(m.recordGeneration != null)
+                if (m.recordGeneration != null) dos.writeLong(m.recordGeneration)
+                dos.writeByte(m.op.code)
+                writeUtf8(dos, m.path)
+                val enc = WireCodec.encodeValue(m.payload, preserveObjectAbsent = m.op == MutationOp.PATCH)
+                dos.writeInt(enc.size)
+                dos.write(enc)
+                dos.writeLong(m.casExpectedRevision)
+                dos.writeLong(m.casExpectedGeneration)
+                dos.writeLong(m.createdAtMs)
+            }
+        }
+        Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+    }
+
+    private fun loadLocked(f: File) {
+        DataInputStream(f.inputStream().buffered()).use { dis ->
+            val magic = dis.readInt()
+            if (magic != 0x5A444F46) throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid OfflineStore magic")
+            val ver = dis.readInt()
+            if (ver != 1) throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Unsupported OfflineStore version $ver")
+            meta.databaseEpoch = dis.readLong()
+            meta.securityVersion = dis.readLong()
+            meta.partitionRevisions.clear()
+            val prCount = dis.readInt()
+            for (i in 0 until prCount) {
+                val k = readUtf8(dis)
+                meta.partitionRevisions[k] = dis.readLong()
+            }
+            records.clear()
+            val recCount = dis.readInt()
+            for (i in 0 until recCount) {
+                val pid = readUtf8(dis)
+                val path = readUtf8(dis)
+                val rev = dis.readLong()
+                val gen = dis.readLong()
+                val deleted = dis.readBoolean()
+                val len = dis.readInt()
+                val enc = ByteArray(len)
+                dis.readFully(enc)
+                records[path] = RecordEnvelope(pid, path, rev, gen, deleted, WireCodec.decodeValue(enc))
+            }
+            outbox.clear()
+            val obCount = dis.readInt()
+            for (i in 0 until obCount) {
+                val cid = readUtf8(dis)
+                val mid = readUtf8(dis)
+                val baseRev = dis.readLong()
+                val hasGen = dis.readBoolean()
+                val recGen = if (hasGen) dis.readLong() else null
+                val op = MutationOp.fromCode(dis.readUnsignedByte())
+                val path = readUtf8(dis)
+                val len = dis.readInt()
+                val enc = ByteArray(len)
+                dis.readFully(enc)
+                val payload = WireCodec.decodeValue(enc)
+                val casRev = dis.readLong()
+                val casGen = dis.readLong()
+                val created = dis.readLong()
+                outbox.add(PendingMutation(cid, mid, baseRev, recGen, op, path, payload, casRev, casGen, created))
+            }
+        }
+    }
+
+    fun metadata(): OfflineSyncMetadata = synchronized(lock) {
+        OfflineSyncMetadata(
+            databaseEpoch = meta.databaseEpoch,
+            securityVersion = meta.securityVersion,
+            partitionRevisions = LinkedHashMap(meta.partitionRevisions)
+        )
+    }
+
+    fun checkAndResetOnEpochChange(serverEpoch: Long): Boolean = synchronized(lock) {
+        if (meta.databaseEpoch != 0L && serverEpoch != 0L && meta.databaseEpoch != serverEpoch) {
+            records.clear()
+            meta.partitionRevisions.clear()
+            meta.databaseEpoch = serverEpoch
+            saveLocked()
+            return true
+        }
+        if (meta.databaseEpoch == 0L && serverEpoch != 0L) {
+            meta.databaseEpoch = serverEpoch
+            saveLocked()
+        }
+        false
+    }
+
+    fun resetCache(newEpoch: Long? = null) = synchronized(lock) {
+        records.clear()
+        meta.partitionRevisions.clear()
+        if (newEpoch != null) meta.databaseEpoch = newEpoch
+        saveLocked()
+    }
+
+    fun resetPartitionCache(partitionId: String): List<String> = synchronized(lock) {
+        val cleared = records.values.filter { it.partitionId == partitionId }.map { it.path }.sorted()
+        for (p in cleared) records.remove(p)
+        meta.partitionRevisions.remove(partitionId)
+        saveLocked()
+        cleared
+    }
+
+    fun setPartitionRevision(partitionId: String, revision: Long, databaseEpoch: Long? = null) = synchronized(lock) {
+        if (databaseEpoch != null && databaseEpoch != 0L) meta.databaseEpoch = databaseEpoch
+        val prev = meta.partitionRevisions[partitionId] ?: 0L
+        if (revision > prev) meta.partitionRevisions[partitionId] = revision
+        saveLocked()
+    }
+
+    fun resolvePartitionId(path: String): String? {
+        boundaries.resolve(path)?.let { return it.partitionId }
+        return synchronized(lock) {
+            val p = findParentRecordPath(path, records) ?: return@synchronized null
+            records[p]?.partitionId?.takeIf { it.isNotEmpty() }
+        }
+    }
+
+    fun enqueueMutation(mutation: PendingMutation) = synchronized(lock) {
+        if (outbox.none { it.clientId == mutation.clientId && it.mutationId == mutation.mutationId }) {
+            outbox.add(mutation)
+            saveLocked()
+        }
+    }
+
+    fun pendingOutbox(): List<PendingMutation> = synchronized(lock) { outbox.toList() }
+
+    fun pendingCount(): Int = synchronized(lock) { outbox.size }
+
+    fun removeOutboxMutation(clientId: String, mutationId: String) = synchronized(lock) {
+        val removed = outbox.removeAll { it.clientId == clientId && it.mutationId == mutationId }
+        if (removed) saveLocked()
+    }
+
+    fun hasPendingWrites(path: String): Boolean = synchronized(lock) { hasPendingWritesLocked(path) }
+
+    private fun hasPendingWritesLocked(path: String): Boolean {
+        val targetBoundary = boundaries.resolve(path)?.boundaryPath ?: path
+        return outbox.any { mut ->
+            val mutBoundary = boundaries.resolve(mut.path)?.boundaryPath ?: mut.path
+            mut.path == path || mutBoundary == targetBoundary || isPrefix(mut.path, path) || isPrefix(path, mut.path)
+        }
+    }
+
+    fun putRecord(envelope: RecordEnvelope, databaseEpoch: Long? = null) = synchronized(lock) {
+        updateEpochLocked(databaseEpoch)
+        putEnvelopeLocked(envelope)
+        saveLocked()
+    }
+
+    fun putRecords(envelopes: List<RecordEnvelope>, databaseEpoch: Long? = null) = synchronized(lock) {
+        updateEpochLocked(databaseEpoch)
+        for (env in envelopes) putEnvelopeLocked(env)
+        saveLocked()
+    }
+
+    fun markAbsentFromServer(path: String, revision: Long, databaseEpoch: Long? = null) = synchronized(lock) {
+        updateEpochLocked(databaseEpoch)
+        val res = boundaries.resolve(path)
+        if (res != null) {
+            if (res.subpath.isEmpty()) {
+                val existing = records[res.boundaryPath]
+                if (existing != null) {
+                    records[res.boundaryPath] = RecordEnvelope(
+                        partitionId = existing.partitionId.ifEmpty { res.partitionId },
+                        path = res.boundaryPath,
+                        revision = maxOf(existing.revision, revision),
+                        generation = maxOf(existing.generation, 1L),
+                        deleted = true,
+                        payload = ZdbValue.Absent
+                    )
+                }
+            } else {
+                val existing = records[res.boundaryPath]
+                if (existing != null && !existing.deleted) {
+                    val updated = applySubpathOpChecked(
+                        existing.payload,
+                        res.subpath.split("/"),
+                        MutationOp.DELETE,
+                        ZdbValue.Absent
+                    ) ?: existing.payload
+                    records[res.boundaryPath] = existing.copy(
+                        revision = maxOf(existing.revision, revision),
+                        payload = updated
+                    )
+                }
+            }
+        } else {
+            val existing = records[path]
+            if (existing != null) {
+                records[path] = RecordEnvelope(
+                    partitionId = existing.partitionId,
+                    path = path,
+                    revision = maxOf(existing.revision, revision),
+                    generation = maxOf(existing.generation, 1L),
+                    deleted = true,
+                    payload = ZdbValue.Absent
+                )
+            }
+        }
+        saveLocked()
+    }
+
+    private fun updateEpochLocked(databaseEpoch: Long?) {
+        if (databaseEpoch != null && meta.databaseEpoch != 0L && databaseEpoch != 0L && databaseEpoch != meta.databaseEpoch) {
+            records.clear()
+            meta.partitionRevisions.clear()
+            meta.databaseEpoch = databaseEpoch
+        } else if (databaseEpoch != null && databaseEpoch != 0L) {
+            meta.databaseEpoch = databaseEpoch
+        }
+    }
+
+    private fun putEnvelopeLocked(envelope: RecordEnvelope) {
+        if (envelope.deleted) {
+            val prevGen = records[envelope.path]?.generation ?: 0L
+            val gen = maxOf(envelope.generation, maxOf(prevGen, 1L))
+            records[envelope.path] = RecordEnvelope(
+                envelope.partitionId,
+                envelope.path,
+                envelope.revision,
+                gen,
+                true,
+                ZdbValue.Absent
+            )
+        } else {
+            records[envelope.path] = envelope
+        }
+        if (envelope.partitionId.isNotEmpty()) {
+            val prevRev = meta.partitionRevisions[envelope.partitionId] ?: 0L
+            if (envelope.revision > prevRev) meta.partitionRevisions[envelope.partitionId] = envelope.revision
+        }
+    }
+
+    fun applySyncPull(resp: SyncPullResp, partitionId: String) = synchronized(lock) {
+        if (meta.databaseEpoch != 0L && resp.databaseEpoch != 0L && meta.databaseEpoch != resp.databaseEpoch) {
+            records.clear()
+            meta.partitionRevisions.clear()
+        }
+        if (resp.databaseEpoch != 0L) meta.databaseEpoch = resp.databaseEpoch
+        if (resp.securityVersion != 0L) meta.securityVersion = resp.securityVersion
+        for (ev in resp.events) applyChangeEventLocked(ev)
+        val prev = meta.partitionRevisions[partitionId] ?: 0L
+        if (resp.currentRevision > prev) meta.partitionRevisions[partitionId] = resp.currentRevision
+        saveLocked()
+    }
+
+    fun applyChangeEvents(events: List<ChangeEvent>, databaseEpoch: Long? = null, securityVersion: Long? = null) =
+        synchronized(lock) {
+            updateEpochLocked(databaseEpoch)
+            if (securityVersion != null && securityVersion != 0L) meta.securityVersion = securityVersion
+            for (ev in events) applyChangeEventLocked(ev)
+            saveLocked()
+        }
+
+    fun cachedRecord(path: String): RecordEnvelope? = synchronized(lock) {
+        records[path]?.takeIf { !it.deleted }
+    }
+
+    fun cachedEnvelopeIncludingTombstone(path: String): RecordEnvelope? = synchronized(lock) { records[path] }
+
+    fun readWithOverlay(path: String, includeRefs: List<String> = emptyList()): ResultEnvelope<ZdbValue> =
+        synchronized(lock) {
+            val overlaid = buildOverlaidRecordsLocked(records)
+            val resolvedEnv = resolveBoundaryEnvelopeLocked(path, overlaid)
+            val valAt = resolvePathValueLocked(path, overlaid)
+            val pending = hasPendingWritesLocked(path)
+            val rev = resolvedEnv?.revision ?: maxRevisionLocked()
+            val refs = if (valAt !is ZdbValue.Absent && includeRefs.isNotEmpty()) {
+                resolveIncludedRefsLocked(
+                    listOf(
+                        RecordEnvelope(
+                            resolvedEnv?.partitionId ?: "",
+                            resolvedEnv?.path ?: path,
+                            rev,
+                            resolvedEnv?.generation ?: 1L,
+                            false,
+                            valAt
+                        )
+                    ),
+                    includeRefs,
+                    overlaid
+                )
+            } else {
+                emptyList()
+            }
+            ResultEnvelope(
+                data = valAt,
+                source = ResultSource.CACHE,
+                complete = !pending && includeRefs.isEmpty(),
+                pendingWrites = pending,
+                revision = rev,
+                databaseEpoch = meta.databaseEpoch,
+                includedRefs = refs
+            )
+        }
+
+    fun queryWithOverlay(req: QueryRequest): ResultEnvelope<List<RecordEnvelope>> = synchronized(lock) {
+        val overlaid = buildOverlaidRecordsLocked(records)
+        val matches = filterSortLimitRecords(overlaid.values, req)
+        val pending = hasPendingWritesLocked(req.path)
+        val refs = if (req.includeRefs.isEmpty()) emptyList() else resolveIncludedRefsLocked(matches, req.includeRefs, overlaid)
+        ResultEnvelope(
+            data = matches,
+            source = ResultSource.CACHE,
+            complete = false,
+            pendingWrites = pending,
+            revision = maxRevisionLocked(),
+            databaseEpoch = meta.databaseEpoch,
+            includedRefs = refs
+        )
+    }
+
+    fun overlayServerList(serverItems: List<RecordEnvelope>, req: QueryRequest): List<RecordEnvelope> = synchronized(lock) {
+        val base = LinkedHashMap(records)
+        for (item in serverItems) base[item.path] = item
+        val overlaid = buildOverlaidRecordsLocked(base)
+        filterSortLimitRecords(overlaid.values, req)
+    }
+
+    private fun filterSortLimitRecords(items: Collection<RecordEnvelope>, req: QueryRequest): List<RecordEnvelope> {
+        val matches = items
+            .filter { !it.deleted && matchesCollectionScope(it.path, req.path, req.shallow, req.depth) && matchesFilters(it, req.filters) }
+            .sortedWith { a, b ->
+                for (ob in req.orderBy) {
+                    val va = extractField(a.payload, ob.field)
+                    val vb = extractField(b.payload, ob.field)
+                    val cmp = ZdbValue.compare(va, vb)
+                    if (cmp != 0) return@sortedWith if (ob.direction == SortDirection.ASC) cmp else -cmp
+                }
+                a.path.compareTo(b.path)
+            }
+        return if (req.limit != null && matches.size > req.limit) matches.subList(0, req.limit) else matches
+    }
+
+    private fun resolveIncludedRefsLocked(
+        items: List<RecordEnvelope>,
+        includeRefs: List<String>,
+        recordsMap: Map<String, RecordEnvelope>
+    ): List<RefResult> {
+        val seen = LinkedHashSet<String>()
+        for (item in items) {
+            if (item.deleted) continue
+            for (rf in includeRefs) {
+                val v = extractField(item.payload, rf)
+                if (v is ZdbValue.Reference) seen.add(v.path)
+            }
+        }
+        return seen.sorted().map { targetPath ->
+            val res = boundaries.resolve(targetPath)
+            if (res != null) {
+                val env = recordsMap[res.boundaryPath]
+                if (env != null && !env.deleted) {
+                    if (res.subpath.isEmpty()) {
+                        return@map RefResult(targetPath, RefStatus.OK, env)
+                    }
+                    val projected = extractField(env.payload, res.subpath.replace('/', '.'))
+                    if (projected !is ZdbValue.Absent) {
+                        return@map RefResult(
+                            targetPath,
+                            RefStatus.OK,
+                            RecordEnvelope(env.partitionId, targetPath, env.revision, env.generation, false, projected)
+                        )
+                    }
+                }
+            } else {
+                val env = recordsMap[targetPath]
+                if (env != null && !env.deleted) {
+                    return@map RefResult(targetPath, RefStatus.OK, env)
+                }
+            }
+            RefResult(targetPath, RefStatus.NOT_FOUND, null)
+        }
+    }
+
+    private fun applyChangeEventLocked(ev: ChangeEvent) {
+        val existing = records[ev.recordPath]
+        when (ev.op) {
+            ChangeOp.DELETE -> {
+                val keptGen = maxOf(existing?.generation ?: 1L, 1L)
+                records[ev.recordPath] = RecordEnvelope(
+                    ev.partitionId,
+                    ev.recordPath,
+                    ev.revision,
+                    keptGen,
+                    true,
+                    ZdbValue.Absent
+                )
+            }
+            ChangeOp.INSERT, ChangeOp.UPDATE -> {
+                val gen = if (ev.op == ChangeOp.INSERT && existing?.deleted == true) {
+                    existing.generation + 1L
+                } else {
+                    maxOf(existing?.generation ?: 1L, 1L)
+                }
+                // PartitionEngine emits the full post-mutation payload in `afterOrDelta`.
+                records[ev.recordPath] = RecordEnvelope(
+                    ev.partitionId,
+                    ev.recordPath,
+                    ev.revision,
+                    gen,
+                    false,
+                    ev.afterOrDelta
+                )
+            }
+        }
+        if (ev.partitionId.isNotEmpty()) {
+            val prevRev = meta.partitionRevisions[ev.partitionId] ?: 0L
+            if (ev.revision > prevRev) meta.partitionRevisions[ev.partitionId] = ev.revision
+        }
+    }
+
+    private fun maxRevisionLocked(): Long = meta.partitionRevisions.values.maxOrNull() ?: 0L
+
+    private fun buildOverlaidRecordsLocked(base: Map<String, RecordEnvelope>): LinkedHashMap<String, RecordEnvelope> {
+        val overlaid = LinkedHashMap(base)
+        for (mut in outbox) applyMutationToOverlay(mut, overlaid)
+        return overlaid
+    }
+
+    private fun applyMutationToOverlay(mut: PendingMutation, recordsMap: MutableMap<String, RecordEnvelope>) {
+        val res = boundaries.resolve(mut.path)
+        val boundaryPath: String
+        val subpathSegs: List<String>
+        val partitionId: String
+
+        if (res != null) {
+            boundaryPath = res.boundaryPath
+            subpathSegs = if (res.subpath.isEmpty()) emptyList() else res.subpath.split("/")
+            partitionId = res.partitionId
+        } else {
+            val parentPath = findParentRecordPath(mut.path, recordsMap)
+            if (parentPath != null && parentPath != mut.path) {
+                boundaryPath = parentPath
+                subpathSegs = mut.path.substring(parentPath.length + 1).split("/")
+                partitionId = recordsMap[parentPath]?.partitionId ?: ""
+            } else {
+                boundaryPath = mut.path
+                subpathSegs = emptyList()
+                partitionId = ""
+            }
+        }
+
+        val isBoundary = subpathSegs.isEmpty()
+        val existing = recordsMap[boundaryPath]
+        val prevLive = existing != null && !existing.deleted
+        val prevPayload: ZdbValue = if (prevLive) existing!!.payload else ZdbValue.ObjectVal(emptyMap())
+
+        if (mut.op != MutationOp.COMPARE_AND_SET && mut.recordGeneration != null) {
+            val expectedGen = mut.recordGeneration
+            if (expectedGen == 0L) {
+                if (prevLive) return
+            } else {
+                if (existing == null || existing.deleted || existing.generation != expectedGen) return
+            }
+        }
+
+        if (mut.op == MutationOp.COMPARE_AND_SET) {
+            if (existing?.deleted == true) return
+            val curRev = existing?.revision ?: 0L
+            val curGen = existing?.generation ?: 0L
+            if (curRev != mut.casExpectedRevision || curGen != mut.casExpectedGeneration) return
+        }
+
+        when (mut.op) {
+            MutationOp.SET, MutationOp.COMPARE_AND_SET -> {
+                val nextGen = if (existing != null) (if (existing.deleted) existing.generation + 1L else existing.generation) else 1L
+                val newPayload = if (isBoundary) {
+                    val obj = mut.payload as? ZdbValue.ObjectVal ?: return
+                    ZdbValue.ObjectVal(obj.fields.filterValues { it !is ZdbValue.Absent })
+                } else {
+                    applySubpathOpChecked(prevPayload, subpathSegs, MutationOp.SET, mut.payload) ?: return
+                }
+                recordsMap[boundaryPath] = RecordEnvelope(
+                    existing?.partitionId?.takeIf { it.isNotEmpty() } ?: partitionId,
+                    boundaryPath,
+                    existing?.revision ?: mut.baseRevision,
+                    nextGen,
+                    false,
+                    newPayload
+                )
+            }
+            MutationOp.PATCH -> {
+                if (!prevLive) return
+                val updated = applySubpathOpChecked(prevPayload, subpathSegs, MutationOp.PATCH, mut.payload) ?: return
+                recordsMap[boundaryPath] = RecordEnvelope(
+                    existing!!.partitionId.ifEmpty { partitionId },
+                    boundaryPath,
+                    existing.revision,
+                    existing.generation,
+                    false,
+                    updated
+                )
+            }
+            MutationOp.INCREMENT -> {
+                if (isBoundary) return
+                val updated = applySubpathOpChecked(prevPayload, subpathSegs, MutationOp.INCREMENT, mut.payload) ?: return
+                val nextGen = if (existing != null) (if (existing.deleted) existing.generation + 1L else existing.generation) else 1L
+                recordsMap[boundaryPath] = RecordEnvelope(
+                    existing?.partitionId?.takeIf { it.isNotEmpty() } ?: partitionId,
+                    boundaryPath,
+                    existing?.revision ?: mut.baseRevision,
+                    nextGen,
+                    false,
+                    updated
+                )
+            }
+            MutationOp.DELETE -> {
+                if (isBoundary) {
+                    val keptGen = existing?.generation ?: 1L
+                    recordsMap[boundaryPath] = RecordEnvelope(
+                        existing?.partitionId?.takeIf { it.isNotEmpty() } ?: partitionId,
+                        boundaryPath,
+                        existing?.revision ?: mut.baseRevision,
+                        keptGen,
+                        true,
+                        ZdbValue.Absent
+                    )
+                } else {
+                    if (!prevLive) return
+                    val updated = applySubpathOpChecked(prevPayload, subpathSegs, MutationOp.DELETE, ZdbValue.Absent) ?: return
+                    recordsMap[boundaryPath] = RecordEnvelope(
+                        existing!!.partitionId.ifEmpty { partitionId },
+                        boundaryPath,
+                        existing.revision,
+                        existing.generation,
+                        false,
+                        updated
+                    )
+                }
+            }
+            MutationOp.TX -> {}
+        }
+    }
+
+    private fun resolveBoundaryEnvelopeLocked(path: String, recordsMap: Map<String, RecordEnvelope>): RecordEnvelope? {
+        boundaries.resolve(path)?.let { return recordsMap[it.boundaryPath] }
+        recordsMap[path]?.let { return it }
+        val p = findParentRecordPath(path, recordsMap) ?: return null
+        return recordsMap[p]
+    }
+
+    private fun resolvePathValueLocked(path: String, recordsMap: Map<String, RecordEnvelope>): ZdbValue {
+        val res = boundaries.resolve(path)
+        if (res != null) {
+            val env = recordsMap[res.boundaryPath] ?: return ZdbValue.Absent
+            if (env.deleted) return ZdbValue.Absent
+            if (res.subpath.isEmpty()) return env.payload
+            return extractField(env.payload, res.subpath.replace('/', '.'))
+        }
+        val exact = recordsMap[path]
+        if (exact != null) return if (exact.deleted) ZdbValue.Absent else exact.payload
+        val parentPath = findParentRecordPath(path, recordsMap) ?: return ZdbValue.Absent
+        val parentEnv = recordsMap[parentPath] ?: return ZdbValue.Absent
+        if (parentEnv.deleted) return ZdbValue.Absent
+        return extractField(parentEnv.payload, path.substring(parentPath.length + 1).replace('/', '.'))
+    }
+
+    companion object {
+        private fun writeUtf8(dos: DataOutputStream, s: String) {
+            val b = s.toByteArray(StandardCharsets.UTF_8)
+            dos.writeInt(b.size)
+            dos.write(b)
+        }
+
+        private fun readUtf8(dis: DataInputStream): String {
+            val len = dis.readInt()
+            val b = ByteArray(len)
+            dis.readFully(b)
+            return String(b, StandardCharsets.UTF_8)
+        }
+
+        private fun applySubpathOpChecked(root: ZdbValue, segs: List<String>, op: MutationOp, payload: ZdbValue): ZdbValue? {
+            if (segs.isEmpty()) {
+                return when (op) {
+                    MutationOp.SET, MutationOp.COMPARE_AND_SET -> payload
+                    MutationOp.PATCH -> {
+                        val rootObj = (root as? ZdbValue.ObjectVal) ?: return null
+                        val patchObj = (payload as? ZdbValue.ObjectVal) ?: return null
+                        val map = LinkedHashMap(rootObj.fields)
+                        for ((k, v) in patchObj.fields) {
+                            if (v is ZdbValue.Absent) map.remove(k) else map[k] = v
+                        }
+                        ZdbValue.ObjectVal(map)
+                    }
+                    MutationOp.INCREMENT -> addNumericChecked(root, payload)
+                    MutationOp.DELETE -> ZdbValue.Absent
+                    MutationOp.TX -> root
+                }
+            }
+            val first = segs[0]
+            val rootObj = (root as? ZdbValue.ObjectVal) ?: return null
+            val map = LinkedHashMap(rootObj.fields)
+            if (segs.size == 1 && op == MutationOp.DELETE) {
+                map.remove(first)
+                return ZdbValue.ObjectVal(map)
+            }
+            val nextRoot: ZdbValue = if (segs.size == 1) {
+                map[first] ?: ZdbValue.Absent
+            } else {
+                val cur = map[first]
+                if (cur == null || cur is ZdbValue.Absent) ZdbValue.ObjectVal(emptyMap()) else cur
+            }
+            val updated = applySubpathOpChecked(nextRoot, segs.subList(1, segs.size), op, payload) ?: return null
+            if (updated is ZdbValue.Absent) map.remove(first) else map[first] = updated
+            return ZdbValue.ObjectVal(map)
+        }
+
+        private fun addNumericChecked(current: ZdbValue, delta: ZdbValue): ZdbValue? {
+            val base = if (current is ZdbValue.Absent) ZdbValue.Int64(0L) else current
+            return when {
+                base is ZdbValue.Int64 && delta is ZdbValue.Int64 -> {
+                    try {
+                        ZdbValue.Int64(Math.addExact(base.value, delta.value))
+                    } catch (_: ArithmeticException) {
+                        null
+                    }
+                }
+                base is ZdbValue.Int64 && delta is ZdbValue.Float64 -> ZdbValue.Float64(base.value.toDouble() + delta.value)
+                base is ZdbValue.Float64 && delta is ZdbValue.Int64 -> ZdbValue.Float64(base.value + delta.value.toDouble())
+                base is ZdbValue.Float64 && delta is ZdbValue.Float64 -> ZdbValue.Float64(base.value + delta.value)
+                else -> null
+            }
+        }
+
+        private fun findParentRecordPath(path: String, recordsMap: Map<String, RecordEnvelope>): String? {
+            if (recordsMap.containsKey(path)) return path
+            var cur = path
+            while (true) {
+                val idx = cur.lastIndexOf('/')
+                if (idx <= 0) return null
+                cur = cur.substring(0, idx)
+                if (recordsMap.containsKey(cur)) return cur
+            }
+        }
+
+        private fun extractField(valItem: ZdbValue, fieldPath: String): ZdbValue {
+            var cur = valItem
+            for (seg in fieldPath.split('.')) {
+                val obj = cur as? ZdbValue.ObjectVal ?: return ZdbValue.Absent
+                cur = obj.fields[seg] ?: return ZdbValue.Absent
+            }
+            return cur
+        }
+
+        private fun matchesCollectionScope(recordPath: String, queryPath: String, shallow: Boolean, depth: Int?): Boolean {
+            if (queryPath == "/") {
+                if (recordPath == "/") return false
+                val segs = recordPath.substring(1).split("/")
+                if (shallow) return segs.size == 1
+                if (depth != null) return segs.size <= depth
+                return true
+            }
+            if (!isPrefix(queryPath, recordPath) || recordPath == queryPath) return false
+            val relSegs = recordPath.substring(queryPath.length + 1).split("/")
+            if (shallow) return relSegs.size == 1
+            if (depth != null) return relSegs.size <= depth
+            return true
+        }
+
+        private fun matchesFilters(env: RecordEnvelope, filters: List<QueryFilter>): Boolean {
+            for (f in filters) {
+                val fv = extractField(env.payload, f.field)
+                if (fv is ZdbValue.Absent) return false
+                val cmp = ZdbValue.compare(fv, f.value)
+                when (f.op) {
+                    FilterOp.EQ -> if (cmp != 0) return false
+                    FilterOp.NE -> if (cmp == 0) return false
+                    FilterOp.LT -> if (cmp >= 0) return false
+                    FilterOp.LE -> if (cmp > 0) return false
+                    FilterOp.GT -> if (cmp <= 0) return false
+                    FilterOp.GE -> if (cmp < 0) return false
+                    FilterOp.IN -> {
+                        val arr = (f.value as? ZdbValue.ArrayVal)?.items ?: return false
+                        if (arr.none { ZdbValue.compare(fv, it) == 0 }) return false
+                    }
+                    FilterOp.ARRAY_CONTAINS -> {
+                        val arr = (fv as? ZdbValue.ArrayVal)?.items ?: return false
+                        if (arr.none { ZdbValue.compare(it, f.value) == 0 }) return false
+                    }
+                }
+            }
+            return true
+        }
+
+        private fun isPrefix(prefix: String, path: String): Boolean {
+            if (prefix == "/") return true
+            if (path == prefix) return true
+            return path.startsWith("$prefix/")
+        }
+    }
+}

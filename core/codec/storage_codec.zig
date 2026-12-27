@@ -1,0 +1,952 @@
+const std = @import("std");
+const math = std.math;
+const Allocator = std.mem.Allocator;
+const model = @import("../model/mod.zig");
+const Path = model.Path;
+const Value = model.Value;
+const ValueTag = model.ValueTag;
+const Field = model.Field;
+const RecordEnvelope = model.RecordEnvelope;
+const MutationReceipt = model.MutationReceipt;
+const ChangeEvent = model.ChangeEvent;
+const ChangeOp = model.ChangeOp;
+const ErrorCode = model.ErrorCode;
+const SortDirection = model.SortDirection;
+
+pub const KeyFamily = enum(u8) {
+    record = 0x01,
+    index = 0x02,
+    change_journal = 0x03,
+    receipt = 0x04,
+    meta = 0x05,
+};
+
+pub const StorageCodecError = error{
+    AbsentNotEncodable,
+    InvalidEncoding,
+    UnexpectedEof,
+    InvalidPath,
+    InvalidUtf8,
+    OutOfMemory,
+};
+
+/// Escapes `0x00` as `0x00, 0xFF` without appending a terminator (for prefix bounds).
+pub fn encodeBytesNoTerm(buf: *std.ArrayList(u8), allocator: Allocator, bytes: []const u8) Allocator.Error!void {
+    for (bytes) |b| {
+        if (b == 0x00) {
+            try buf.appendSlice(allocator, &.{ 0x00, 0xFF });
+        } else {
+            try buf.append(allocator, b);
+        }
+    }
+}
+
+/// Escapes `0x00` as `0x00, 0xFF` and appends `0x00, 0x00` terminator.
+pub fn encodeBytes(buf: *std.ArrayList(u8), allocator: Allocator, bytes: []const u8) Allocator.Error!void {
+    try encodeBytesNoTerm(buf, allocator, bytes);
+    try buf.appendSlice(allocator, &.{ 0x00, 0x00 });
+}
+
+pub fn decodeBytes(input: []const u8, pos: *usize, allocator: Allocator) StorageCodecError![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    while (pos.* < input.len) {
+        const b = input[pos.*];
+        pos.* += 1;
+        if (b == 0x00) {
+            if (pos.* >= input.len) return error.UnexpectedEof;
+            const next = input[pos.*];
+            pos.* += 1;
+            if (next == 0x00) {
+                return out.toOwnedSlice(allocator);
+            } else if (next == 0xFF) {
+                try out.append(allocator, 0x00);
+            } else {
+                return error.InvalidEncoding;
+            }
+        } else {
+            try out.append(allocator, b);
+        }
+    }
+    return error.UnexpectedEof;
+}
+
+pub fn encodeU16Be(buf: *std.ArrayList(u8), allocator: Allocator, v: u16) Allocator.Error!void {
+    var tmp: [2]u8 = undefined;
+    std.mem.writeInt(u16, &tmp, v, .big);
+    try buf.appendSlice(allocator, &tmp);
+}
+
+pub fn encodeU32Be(buf: *std.ArrayList(u8), allocator: Allocator, v: u32) Allocator.Error!void {
+    var tmp: [4]u8 = undefined;
+    std.mem.writeInt(u32, &tmp, v, .big);
+    try buf.appendSlice(allocator, &tmp);
+}
+
+pub fn encodeU64Be(buf: *std.ArrayList(u8), allocator: Allocator, v: u64) Allocator.Error!void {
+    var tmp: [8]u8 = undefined;
+    std.mem.writeInt(u64, &tmp, v, .big);
+    try buf.appendSlice(allocator, &tmp);
+}
+
+fn readU16Be(input: []const u8, pos: *usize) StorageCodecError!u16 {
+    if (pos.* + 2 > input.len) return error.UnexpectedEof;
+    const v = std.mem.readInt(u16, input[pos.*..][0..2], .big);
+    pos.* += 2;
+    return v;
+}
+
+fn readU32Be(input: []const u8, pos: *usize) StorageCodecError!u32 {
+    if (pos.* + 4 > input.len) return error.UnexpectedEof;
+    const v = std.mem.readInt(u32, input[pos.*..][0..4], .big);
+    pos.* += 4;
+    return v;
+}
+
+fn readU64Be(input: []const u8, pos: *usize) StorageCodecError!u64 {
+    if (pos.* + 8 > input.len) return error.UnexpectedEof;
+    const v = std.mem.readInt(u64, input[pos.*..][0..8], .big);
+    pos.* += 8;
+    return v;
+}
+
+// --- Key Builders ---
+
+pub fn encodeRecordKey(allocator: Allocator, partition_id: []const u8, path: Path) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.append(allocator, @intFromEnum(KeyFamily.record));
+    try encodeBytes(&buf, allocator, partition_id);
+    try encodeBytes(&buf, allocator, path.bytes);
+    return buf.toOwnedSlice(allocator);
+}
+
+pub const KeyRange = struct {
+    start: []u8,
+    end: []u8,
+
+    pub fn deinit(self: KeyRange, allocator: Allocator) void {
+        allocator.free(self.start);
+        allocator.free(self.end);
+    }
+};
+
+pub const max_decode_elements: u32 = 16_777_216;
+
+fn checkDecodeCount(input: []const u8, pos: usize, count: u32, min_bytes_per_elem: usize) StorageCodecError!void {
+    if (count > max_decode_elements) return error.InvalidEncoding;
+    const remaining = input.len - pos;
+    const needed = @as(u64, count) * @as(u64, min_bytes_per_elem);
+    if (needed > remaining) return error.UnexpectedEof;
+}
+
+/// Builds `[0x01 | enc_bytes(partition_id) | enc_bytes_no_term(prefix ++ "/"), ... ++ "\xFF"]`
+/// for scanning records strictly under `prefix` (excluding `prefix` itself, including when `prefix` is `/`).
+pub fn encodeRecordPrefixRange(allocator: Allocator, partition_id: []const u8, prefix: Path) Allocator.Error!KeyRange {
+    var start: std.ArrayList(u8) = .empty;
+    errdefer start.deinit(allocator);
+    try start.append(allocator, @intFromEnum(KeyFamily.record));
+    try encodeBytes(&start, allocator, partition_id);
+    try encodeBytesNoTerm(&start, allocator, prefix.bytes);
+    if (!prefix.isRoot()) {
+        try start.append(allocator, '/');
+    }
+
+    var end: std.ArrayList(u8) = .empty;
+    errdefer end.deinit(allocator);
+    try end.appendSlice(allocator, start.items);
+    try end.append(allocator, 0xFF);
+
+    if (prefix.isRoot()) {
+        // Key for "/" ends with 0x00, 0x00; starting at 0x00, 0x01 excludes "/" while matching all children "/..."
+        try start.appendSlice(allocator, &.{ 0x00, 0x01 });
+    }
+
+    return .{
+        .start = try start.toOwnedSlice(allocator),
+        .end = try end.toOwnedSlice(allocator),
+    };
+}
+
+pub const IndexKeyComponent = struct {
+    value: Value,
+    direction: SortDirection = .asc,
+};
+
+pub fn encodeIndexKey(
+    allocator: Allocator,
+    partition_id: []const u8,
+    index_id: u32,
+    components: []const IndexKeyComponent,
+    path: Path,
+) StorageCodecError![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.append(allocator, @intFromEnum(KeyFamily.index));
+    try encodeBytes(&buf, allocator, partition_id);
+    try encodeU32Be(&buf, allocator, index_id);
+    for (components) |comp| {
+        try encodeKeyValueDirected(&buf, allocator, comp.value, comp.direction);
+    }
+    try encodeBytes(&buf, allocator, path.bytes);
+    return buf.toOwnedSlice(allocator);
+}
+
+pub fn encodeChangeJournalKey(
+    allocator: Allocator,
+    partition_id: []const u8,
+    revision: u64,
+    ordinal: u32,
+) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.append(allocator, @intFromEnum(KeyFamily.change_journal));
+    try encodeBytes(&buf, allocator, partition_id);
+    try encodeU64Be(&buf, allocator, revision);
+    try encodeU32Be(&buf, allocator, ordinal);
+    return buf.toOwnedSlice(allocator);
+}
+
+pub fn encodeReceiptKey(
+    allocator: Allocator,
+    partition_id: []const u8,
+    client_id: []const u8,
+    mutation_id: []const u8,
+) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.append(allocator, @intFromEnum(KeyFamily.receipt));
+    try encodeBytes(&buf, allocator, partition_id);
+    try encodeBytes(&buf, allocator, client_id);
+    try encodeBytes(&buf, allocator, mutation_id);
+    return buf.toOwnedSlice(allocator);
+}
+
+pub fn encodeMetaKey(
+    allocator: Allocator,
+    partition_id: []const u8,
+    meta_key: []const u8,
+) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.append(allocator, @intFromEnum(KeyFamily.meta));
+    try encodeBytes(&buf, allocator, partition_id);
+    try encodeBytes(&buf, allocator, meta_key);
+    return buf.toOwnedSlice(allocator);
+}
+
+// --- Unified Order-Preserving Key Value Encoding ---
+
+pub const KeyValueTag = struct {
+    pub const @"null": u8 = 0x01;
+    pub const boolean: u8 = 0x02;
+    pub const number: u8 = 0x03;
+    pub const timestamp: u8 = 0x04;
+    pub const string: u8 = 0x05;
+    pub const bytes: u8 = 0x06;
+    pub const reference: u8 = 0x07;
+    pub const array: u8 = 0x08;
+    pub const object: u8 = 0x09;
+};
+
+const NumSubTag = struct {
+    pub const neg_inf: u8 = 0x00;
+    pub const neg_finite: u8 = 0x01;
+    pub const zero: u8 = 0x02;
+    pub const pos_finite: u8 = 0x03;
+    pub const pos_inf: u8 = 0x04;
+    pub const nan: u8 = 0x05;
+};
+
+const exp_bias: i32 = 32768;
+
+pub fn encodeKeyValueDirected(
+    buf: *std.ArrayList(u8),
+    allocator: Allocator,
+    val: Value,
+    direction: SortDirection,
+) StorageCodecError!void {
+    const start_len = buf.items.len;
+    try encodeKeyValue(buf, allocator, val);
+    if (direction == .desc) {
+        for (buf.items[start_len..]) |*b| {
+            b.* ^= 0xFF;
+        }
+    }
+}
+
+pub fn encodeKeyValueAlloc(allocator: Allocator, val: Value, direction: SortDirection) StorageCodecError![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try encodeKeyValueDirected(&buf, allocator, val, direction);
+    return buf.toOwnedSlice(allocator);
+}
+
+/// Encodes `val` into big-endian lexicographical order-preserving bytes.
+/// Guarantees: `std.mem.order(u8, enc(a), enc(b)) == Value.compare(a, b)` for all non-absent Values.
+pub fn encodeKeyValue(buf: *std.ArrayList(u8), allocator: Allocator, val: Value) StorageCodecError!void {
+    switch (val) {
+        .absent => return error.AbsentNotEncodable,
+        .null => try buf.append(allocator, KeyValueTag.null),
+        .boolean => |b| try buf.appendSlice(allocator, &.{ KeyValueTag.boolean, @intFromBool(b) }),
+        .int64 => |i| try encodeNumberInt64(buf, allocator, i),
+        .float64 => |f| try encodeNumberFloat64(buf, allocator, f),
+        .timestamp => |ts| {
+            try buf.append(allocator, KeyValueTag.timestamp);
+            const ordered: u64 = @as(u64, @bitCast(ts)) ^ (@as(u64, 1) << 63);
+            try encodeU64Be(buf, allocator, ordered);
+        },
+        .string => |s| {
+            try buf.append(allocator, KeyValueTag.string);
+            try encodeBytes(buf, allocator, s);
+        },
+        .bytes => |b| {
+            try buf.append(allocator, KeyValueTag.bytes);
+            try encodeBytes(buf, allocator, b);
+        },
+        .reference => |p| {
+            try buf.append(allocator, KeyValueTag.reference);
+            try encodeBytes(buf, allocator, p.bytes);
+        },
+        .array => |items| {
+            try buf.append(allocator, KeyValueTag.array);
+            for (items) |item| {
+                try buf.append(allocator, 0x01);
+                try encodeKeyValue(buf, allocator, item);
+            }
+            try buf.append(allocator, 0x00);
+        },
+        .object => |fields| {
+            try buf.append(allocator, KeyValueTag.object);
+            for (fields) |f| {
+                try buf.append(allocator, 0x01);
+                try encodeBytes(buf, allocator, f.key);
+                try encodeKeyValue(buf, allocator, f.value);
+            }
+            try buf.append(allocator, 0x00);
+        },
+    }
+}
+
+fn encodeNumberInt64(buf: *std.ArrayList(u8), allocator: Allocator, i: i64) Allocator.Error!void {
+    try buf.append(allocator, KeyValueTag.number);
+    if (i == 0) {
+        try buf.append(allocator, NumSubTag.zero);
+        return;
+    }
+    const is_neg = i < 0;
+    const mag: u64 = if (is_neg) @as(u64, @bitCast(-%i)) else @as(u64, @intCast(i));
+    const lz: u6 = @intCast(@clz(mag));
+    const unbiased_exp: i32 = 63 - @as(i32, lz);
+    const biased: u16 = @intCast(exp_bias + unbiased_exp);
+    const mantissa_norm: u64 = mag << lz;
+    try encodeNormalizedNumber(buf, allocator, is_neg, biased, mantissa_norm);
+}
+
+fn encodeNumberFloat64(buf: *std.ArrayList(u8), allocator: Allocator, f: f64) Allocator.Error!void {
+    try buf.append(allocator, KeyValueTag.number);
+    if (math.isNan(f)) {
+        try buf.append(allocator, NumSubTag.nan);
+        return;
+    }
+    if (math.isInf(f)) {
+        try buf.append(allocator, if (f < 0) NumSubTag.neg_inf else NumSubTag.pos_inf);
+        return;
+    }
+    if (f == 0.0) {
+        try buf.append(allocator, NumSubTag.zero);
+        return;
+    }
+
+    const bits: u64 = @bitCast(f);
+    const is_neg = (bits >> 63) != 0;
+    const raw_exp: i32 = @intCast((bits >> 52) & 0x7FF);
+    const raw_frac: u64 = bits & ((@as(u64, 1) << 52) - 1);
+
+    if (raw_exp == 0) {
+        // Subnormal: (-1)^s * 2^(-1074) * raw_frac (raw_frac != 0)
+        const lz: u6 = @intCast(@clz(raw_frac));
+        const unbiased_exp: i32 = -1074 + (63 - @as(i32, lz));
+        const biased: u16 = @intCast(exp_bias + unbiased_exp);
+        const mantissa_norm: u64 = raw_frac << lz;
+        try encodeNormalizedNumber(buf, allocator, is_neg, biased, mantissa_norm);
+    } else {
+        // Normal: (-1)^s * 2^(raw_exp - 1023) * (1 + raw_frac / 2^52)
+        const unbiased_exp: i32 = raw_exp - 1023;
+        const biased: u16 = @intCast(exp_bias + unbiased_exp);
+        const mantissa_norm: u64 = (@as(u64, 1) << 63) | (raw_frac << 11);
+        try encodeNormalizedNumber(buf, allocator, is_neg, biased, mantissa_norm);
+    }
+}
+
+fn encodeNormalizedNumber(
+    buf: *std.ArrayList(u8),
+    allocator: Allocator,
+    is_neg: bool,
+    biased: u16,
+    mantissa_norm: u64,
+) Allocator.Error!void {
+    if (is_neg) {
+        try buf.append(allocator, NumSubTag.neg_finite);
+        try encodeU16Be(buf, allocator, ~biased);
+        try encodeU64Be(buf, allocator, ~mantissa_norm);
+    } else {
+        try buf.append(allocator, NumSubTag.pos_finite);
+        try encodeU16Be(buf, allocator, biased);
+        try encodeU64Be(buf, allocator, mantissa_norm);
+    }
+}
+
+pub fn decodeKeyValue(input: []const u8, pos: *usize, allocator: Allocator) StorageCodecError!Value {
+    if (pos.* >= input.len) return error.UnexpectedEof;
+    const tag = input[pos.*];
+    pos.* += 1;
+
+    switch (tag) {
+        KeyValueTag.null => return .null,
+        KeyValueTag.boolean => {
+            if (pos.* >= input.len) return error.UnexpectedEof;
+            const b = input[pos.*];
+            pos.* += 1;
+            return switch (b) {
+                0x00 => .{ .boolean = false },
+                0x01 => .{ .boolean = true },
+                else => error.InvalidEncoding,
+            };
+        },
+        KeyValueTag.number => return decodeNumber(input, pos),
+        KeyValueTag.timestamp => {
+            const ordered = try readU64Be(input, pos);
+            const raw: i64 = @bitCast(ordered ^ (@as(u64, 1) << 63));
+            return .{ .timestamp = raw };
+        },
+        KeyValueTag.string => {
+            const s = try decodeBytes(input, pos, allocator);
+            errdefer allocator.free(s);
+            if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
+            return .{ .string = s };
+        },
+        KeyValueTag.bytes => {
+            const b = try decodeBytes(input, pos, allocator);
+            return .{ .bytes = b };
+        },
+        KeyValueTag.reference => {
+            const raw = try decodeBytes(input, pos, allocator);
+            errdefer allocator.free(raw);
+            const p = Path.parse(raw) catch return error.InvalidPath;
+            return .{ .reference = p };
+        },
+        KeyValueTag.array => {
+            var list: std.ArrayList(Value) = .empty;
+            errdefer {
+                for (list.items) |it| it.deinit(allocator);
+                list.deinit(allocator);
+            }
+            while (true) {
+                if (pos.* >= input.len) return error.UnexpectedEof;
+                const marker = input[pos.*];
+                pos.* += 1;
+                if (marker == 0x00) break;
+                if (marker != 0x01) return error.InvalidEncoding;
+                const elem = try decodeKeyValue(input, pos, allocator);
+                errdefer elem.deinit(allocator);
+                try list.append(allocator, elem);
+            }
+            return .{ .array = try list.toOwnedSlice(allocator) };
+        },
+        KeyValueTag.object => {
+            var list: std.ArrayList(Field) = .empty;
+            errdefer {
+                for (list.items) |f| {
+                    allocator.free(f.key);
+                    f.value.deinit(allocator);
+                }
+                list.deinit(allocator);
+            }
+            while (true) {
+                if (pos.* >= input.len) return error.UnexpectedEof;
+                const marker = input[pos.*];
+                pos.* += 1;
+                if (marker == 0x00) break;
+                if (marker != 0x01) return error.InvalidEncoding;
+                const k = try decodeBytes(input, pos, allocator);
+                errdefer allocator.free(k);
+                if (!std.unicode.utf8ValidateSlice(k)) return error.InvalidUtf8;
+                const v = try decodeKeyValue(input, pos, allocator);
+                errdefer v.deinit(allocator);
+                try list.append(allocator, .{ .key = k, .value = v });
+            }
+            return .{ .object = try list.toOwnedSlice(allocator) };
+        },
+        else => return error.InvalidEncoding,
+    }
+}
+
+fn decodeNumber(input: []const u8, pos: *usize) StorageCodecError!Value {
+    if (pos.* >= input.len) return error.UnexpectedEof;
+    const sub = input[pos.*];
+    pos.* += 1;
+
+    switch (sub) {
+        NumSubTag.neg_inf => return .{ .float64 = -math.inf(f64) },
+        NumSubTag.zero => return .{ .int64 = 0 },
+        NumSubTag.pos_inf => return .{ .float64 = math.inf(f64) },
+        NumSubTag.nan => return .{ .float64 = math.nan(f64) },
+        NumSubTag.neg_finite, NumSubTag.pos_finite => {
+            const is_neg = sub == NumSubTag.neg_finite;
+            const raw_exp = try readU16Be(input, pos);
+            const raw_mant = try readU64Be(input, pos);
+            const biased: u16 = if (is_neg) ~raw_exp else raw_exp;
+            const mantissa_norm: u64 = if (is_neg) ~raw_mant else raw_mant;
+            if ((mantissa_norm >> 63) == 0) return error.InvalidEncoding;
+
+            const unbiased_exp: i32 = @as(i32, biased) - exp_bias;
+
+            // Check if exact i64
+            if (unbiased_exp == 63 and is_neg and mantissa_norm == (@as(u64, 1) << 63)) {
+                return .{ .int64 = math.minInt(i64) };
+            }
+            if (unbiased_exp >= 0 and unbiased_exp <= 62) {
+                const shift: u6 = @intCast(63 - unbiased_exp);
+                const low_mask: u64 = (@as(u64, 1) << shift) - 1;
+                if ((mantissa_norm & low_mask) == 0) {
+                    const mag: i64 = @intCast(mantissa_norm >> shift);
+                    return .{ .int64 = if (is_neg) -mag else mag };
+                }
+            }
+
+            // Reconstruct f64
+            const sign_bit: u64 = if (is_neg) (@as(u64, 1) << 63) else 0;
+            if (unbiased_exp >= -1022 and unbiased_exp <= 1023) {
+                const f_exp: u64 = @intCast(unbiased_exp + 1023);
+                const f_frac: u64 = (mantissa_norm >> 11) & ((@as(u64, 1) << 52) - 1);
+                const bits = sign_bit | (f_exp << 52) | f_frac;
+                return .{ .float64 = @bitCast(bits) };
+            }
+            if (unbiased_exp >= -1074 and unbiased_exp < -1022) {
+                const shift: u6 = @intCast(63 - (unbiased_exp + 1074));
+                const f_frac: u64 = mantissa_norm >> shift;
+                const bits = sign_bit | f_frac;
+                return .{ .float64 = @bitCast(bits) };
+            }
+            return error.InvalidEncoding;
+        },
+        else => return error.InvalidEncoding,
+    }
+}
+
+// --- Exact Tag-Preserving Payload Encoding (for 0x01 RecordEnvelope, 0x03 ChangeEvent, 0x04 Receipt) ---
+
+pub fn encodePayloadValue(buf: *std.ArrayList(u8), allocator: Allocator, val: Value) Allocator.Error!void {
+    try buf.append(allocator, @intFromEnum(std.meta.activeTag(val)));
+    switch (val) {
+        .absent, .null => {},
+        .boolean => |b| try buf.append(allocator, @intFromBool(b)),
+        .int64 => |i| try encodeU64Be(buf, allocator, @bitCast(i)),
+        .float64 => |f| try encodeU64Be(buf, allocator, @bitCast(f)),
+        .timestamp => |ts| try encodeU64Be(buf, allocator, @bitCast(ts)),
+        .string => |s| {
+            try encodeU32Be(buf, allocator, @intCast(s.len));
+            try buf.appendSlice(allocator, s);
+        },
+        .bytes => |b| {
+            try encodeU32Be(buf, allocator, @intCast(b.len));
+            try buf.appendSlice(allocator, b);
+        },
+        .reference => |p| {
+            try encodeU32Be(buf, allocator, @intCast(p.bytes.len));
+            try buf.appendSlice(allocator, p.bytes);
+        },
+        .array => |items| {
+            try encodeU32Be(buf, allocator, @intCast(items.len));
+            for (items) |item| {
+                try encodePayloadValue(buf, allocator, item);
+            }
+        },
+        .object => |fields| {
+            try encodeU32Be(buf, allocator, @intCast(fields.len));
+            for (fields) |f| {
+                try encodeU32Be(buf, allocator, @intCast(f.key.len));
+                try buf.appendSlice(allocator, f.key);
+                try encodePayloadValue(buf, allocator, f.value);
+            }
+        },
+    }
+}
+
+pub fn decodePayloadValue(input: []const u8, pos: *usize, allocator: Allocator) StorageCodecError!Value {
+    if (pos.* >= input.len) return error.UnexpectedEof;
+    const raw_tag = input[pos.*];
+    pos.* += 1;
+    const tag = std.enums.fromInt(ValueTag, raw_tag) orelse return error.InvalidEncoding;
+
+    switch (tag) {
+        .absent => return .absent,
+        .null => return .null,
+        .boolean => {
+            if (pos.* >= input.len) return error.UnexpectedEof;
+            const b = input[pos.*];
+            pos.* += 1;
+            return switch (b) {
+                0 => .{ .boolean = false },
+                1 => .{ .boolean = true },
+                else => error.InvalidEncoding,
+            };
+        },
+        .int64 => return .{ .int64 = @bitCast(try readU64Be(input, pos)) },
+        .float64 => return .{ .float64 = @bitCast(try readU64Be(input, pos)) },
+        .timestamp => return .{ .timestamp = @bitCast(try readU64Be(input, pos)) },
+        .string => {
+            const len = try readU32Be(input, pos);
+            if (len > input.len - pos.*) return error.UnexpectedEof;
+            const slice = input[pos.* .. pos.* + len];
+            pos.* += len;
+            if (!std.unicode.utf8ValidateSlice(slice)) return error.InvalidUtf8;
+            return .{ .string = try allocator.dupe(u8, slice) };
+        },
+        .bytes => {
+            const len = try readU32Be(input, pos);
+            if (len > input.len - pos.*) return error.UnexpectedEof;
+            const slice = input[pos.* .. pos.* + len];
+            pos.* += len;
+            return .{ .bytes = try allocator.dupe(u8, slice) };
+        },
+        .reference => {
+            const len = try readU32Be(input, pos);
+            if (len > input.len - pos.*) return error.UnexpectedEof;
+            const slice = input[pos.* .. pos.* + len];
+            pos.* += len;
+            const dup = try allocator.dupe(u8, slice);
+            errdefer allocator.free(dup);
+            const p = Path.parse(dup) catch return error.InvalidPath;
+            return .{ .reference = p };
+        },
+        .array => {
+            const count = try readU32Be(input, pos);
+            try checkDecodeCount(input, pos.*, count, 1);
+            const out = try allocator.alloc(Value, count);
+            var init_count: usize = 0;
+            errdefer {
+                for (out[0..init_count]) |it| it.deinit(allocator);
+                allocator.free(out);
+            }
+            for (0..count) |i| {
+                out[i] = try decodePayloadValue(input, pos, allocator);
+                init_count += 1;
+            }
+            return .{ .array = out };
+        },
+        .object => {
+            const count = try readU32Be(input, pos);
+            try checkDecodeCount(input, pos.*, count, 5);
+            const out = try allocator.alloc(Field, count);
+            var init_count: usize = 0;
+            errdefer {
+                for (out[0..init_count]) |f| {
+                    allocator.free(f.key);
+                    f.value.deinit(allocator);
+                }
+                allocator.free(out);
+            }
+            for (0..count) |i| {
+                const klen = try readU32Be(input, pos);
+                if (klen > input.len - pos.*) return error.UnexpectedEof;
+                const kslice = input[pos.* .. pos.* + klen];
+                pos.* += klen;
+                if (!std.unicode.utf8ValidateSlice(kslice)) return error.InvalidUtf8;
+                const kdup = try allocator.dupe(u8, kslice);
+                errdefer allocator.free(kdup);
+                const val = try decodePayloadValue(input, pos, allocator);
+                out[i] = .{ .key = kdup, .value = val };
+                init_count += 1;
+            }
+            return .{ .object = out };
+        },
+    }
+}
+
+pub fn encodeRecordValue(allocator: Allocator, rec: RecordEnvelope) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try encodeU64Be(&buf, allocator, rec.revision);
+    try encodeU64Be(&buf, allocator, rec.generation);
+    try buf.append(allocator, @intFromBool(rec.deleted));
+    try encodePayloadValue(&buf, allocator, rec.payload);
+    return buf.toOwnedSlice(allocator);
+}
+
+pub fn decodeRecordValue(
+    allocator: Allocator,
+    partition_id: []const u8,
+    path: Path,
+    encoded: []const u8,
+) StorageCodecError!RecordEnvelope {
+    var pos: usize = 0;
+    const rev = try readU64Be(encoded, &pos);
+    const gen = try readU64Be(encoded, &pos);
+    if (pos >= encoded.len) return error.UnexpectedEof;
+    const del_byte = encoded[pos];
+    pos += 1;
+    const deleted = switch (del_byte) {
+        0 => false,
+        1 => true,
+        else => return error.InvalidEncoding,
+    };
+    const payload = try decodePayloadValue(encoded, &pos, allocator);
+    errdefer payload.deinit(allocator);
+    const pid_dup = try allocator.dupe(u8, partition_id);
+    errdefer allocator.free(pid_dup);
+    const path_dup = try path.clone(allocator);
+    return .{
+        .partition_id = pid_dup,
+        .path = path_dup,
+        .revision = rev,
+        .generation = gen,
+        .deleted = deleted,
+        .payload = payload,
+    };
+}
+
+pub fn encodeReceiptValue(allocator: Allocator, receipt: MutationReceipt) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try encodeU64Be(&buf, allocator, receipt.revision);
+    try encodeU64Be(&buf, allocator, receipt.generation);
+    try encodeU16Be(&buf, allocator, @intFromEnum(receipt.status));
+    try encodePayloadValue(&buf, allocator, receipt.result);
+    return buf.toOwnedSlice(allocator);
+}
+
+pub fn decodeReceiptValue(allocator: Allocator, encoded: []const u8) StorageCodecError!MutationReceipt {
+    var pos: usize = 0;
+    const rev = try readU64Be(encoded, &pos);
+    const gen = try readU64Be(encoded, &pos);
+    const raw_status = try readU16Be(encoded, &pos);
+    const status = std.enums.fromInt(ErrorCode, raw_status) orelse return error.InvalidEncoding;
+    const res = try decodePayloadValue(encoded, &pos, allocator);
+    return .{
+        .revision = rev,
+        .generation = gen,
+        .status = status,
+        .result = res,
+    };
+}
+
+pub fn encodeChangeEventValue(allocator: Allocator, ev: ChangeEvent) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try encodeU64Be(&buf, allocator, ev.tx_id);
+    try encodeU32Be(&buf, allocator, @intCast(ev.mutation_id.len));
+    try buf.appendSlice(allocator, ev.mutation_id);
+    try encodeU32Be(&buf, allocator, @intCast(ev.record_path.bytes.len));
+    try buf.appendSlice(allocator, ev.record_path.bytes);
+    try buf.append(allocator, @intFromEnum(ev.op));
+    try encodeU32Be(&buf, allocator, @intCast(ev.changed_fields.len));
+    for (ev.changed_fields) |cf| {
+        try encodeU32Be(&buf, allocator, @intCast(cf.len));
+        try buf.appendSlice(allocator, cf);
+    }
+    try encodePayloadValue(&buf, allocator, ev.before_indexed_fields);
+    try encodePayloadValue(&buf, allocator, ev.after_or_delta);
+    return buf.toOwnedSlice(allocator);
+}
+
+pub fn decodeChangeEventValue(
+    allocator: Allocator,
+    partition_id: []const u8,
+    revision: u64,
+    ordinal: u32,
+    encoded: []const u8,
+) StorageCodecError!ChangeEvent {
+    var pos: usize = 0;
+    const tx_id = try readU64Be(encoded, &pos);
+
+    const mid_len = try readU32Be(encoded, &pos);
+    if (mid_len > encoded.len - pos) return error.UnexpectedEof;
+    const mid = try allocator.dupe(u8, encoded[pos .. pos + mid_len]);
+    pos += mid_len;
+    errdefer allocator.free(mid);
+
+    const path_len = try readU32Be(encoded, &pos);
+    if (path_len > encoded.len - pos) return error.UnexpectedEof;
+    const path_dup = try allocator.dupe(u8, encoded[pos .. pos + path_len]);
+    pos += path_len;
+    errdefer allocator.free(path_dup);
+    const rpath = Path.parse(path_dup) catch return error.InvalidPath;
+
+    if (pos >= encoded.len) return error.UnexpectedEof;
+    const op = std.enums.fromInt(ChangeOp, encoded[pos]) orelse return error.InvalidEncoding;
+    pos += 1;
+
+    const cf_count = try readU32Be(encoded, &pos);
+    try checkDecodeCount(encoded, pos, cf_count, 4);
+    const cf = try allocator.alloc([]const u8, cf_count);
+    var cf_init: usize = 0;
+    errdefer {
+        for (cf[0..cf_init]) |s| allocator.free(s);
+        allocator.free(cf);
+    }
+    for (0..cf_count) |i| {
+        const flen = try readU32Be(encoded, &pos);
+        if (flen > encoded.len - pos) return error.UnexpectedEof;
+        cf[i] = try allocator.dupe(u8, encoded[pos .. pos + flen]);
+        pos += flen;
+        cf_init += 1;
+    }
+
+    const before = try decodePayloadValue(encoded, &pos, allocator);
+    errdefer before.deinit(allocator);
+    const after = try decodePayloadValue(encoded, &pos, allocator);
+    errdefer after.deinit(allocator);
+
+    const pid_dup = try allocator.dupe(u8, partition_id);
+    return .{
+        .partition_id = pid_dup,
+        .revision = revision,
+        .ordinal = ordinal,
+        .tx_id = tx_id,
+        .mutation_id = mid,
+        .record_path = rpath,
+        .op = op,
+        .changed_fields = cf,
+        .before_indexed_fields = before,
+        .after_or_delta = after,
+    };
+}
+
+test "StorageCodec unified number & total order preservation" {
+    const testing = std.testing;
+    const samples = [_]Value{
+        .null,
+        .{ .boolean = false },
+        .{ .boolean = true },
+        .{ .float64 = -math.inf(f64) },
+        .{ .float64 = -1e300 },
+        .{ .int64 = math.minInt(i64) },
+        .{ .float64 = -9223372036854775808.0 },
+        .{ .int64 = -9007199254740993 },
+        .{ .int64 = -9007199254740992 },
+        .{ .float64 = -9007199254740992.0 },
+        .{ .float64 = -1.5 },
+        .{ .int64 = -1 },
+        .{ .float64 = -1e-310 },
+        .{ .float64 = -5e-324 },
+        .{ .float64 = -0.0 },
+        .{ .int64 = 0 },
+        .{ .float64 = 0.0 },
+        .{ .float64 = 5e-324 },
+        .{ .float64 = 1e-310 },
+        .{ .float64 = 0.5 },
+        .{ .int64 = 5 },
+        .{ .float64 = 5.0 },
+        .{ .int64 = 9007199254740992 },
+        .{ .float64 = 9007199254740992.0 },
+        .{ .int64 = 9007199254740993 },
+        .{ .int64 = math.maxInt(i64) },
+        .{ .float64 = 9223372036854775808.0 },
+        .{ .float64 = 1e300 },
+        .{ .float64 = math.inf(f64) },
+        .{ .float64 = math.nan(f64) },
+        .{ .timestamp = math.minInt(i64) },
+        .{ .timestamp = 0 },
+        .{ .timestamp = math.maxInt(i64) },
+        .{ .string = "" },
+        .{ .string = "a" },
+        .{ .string = "a\x00b" },
+        .{ .string = "b" },
+        .{ .bytes = &.{ 0x00 } },
+        .{ .bytes = &.{ 0x00, 0x00 } },
+        .{ .bytes = &.{ 0x00, 0xFF } },
+        .{ .bytes = &.{ 0xFF } },
+        .{ .reference = Path.root },
+        .{ .reference = try Path.parse("/orgs/acme") },
+        .{ .array = &.{} },
+        .{ .array = &.{.{ .int64 = 1 }} },
+        .{ .array = &.{ .{ .int64 = 1 }, .{ .string = "x" } } },
+        .{ .object = &.{} },
+        .{ .object = &.{.{ .key = "a", .value = .{ .int64 = 1 } }} },
+        .{ .object = &.{ .{ .key = "a", .value = .{ .int64 = 1 } }, .{ .key = "b", .value = .null } } },
+    };
+
+    for (samples) |a| {
+        const enc_a = try encodeKeyValueAlloc(testing.allocator, a, .asc);
+        defer testing.allocator.free(enc_a);
+        const desc_a = try encodeKeyValueAlloc(testing.allocator, a, .desc);
+        defer testing.allocator.free(desc_a);
+
+        // Decode roundtrip preserves Value.compare == .eq
+        var pos: usize = 0;
+        const dec_a = try decodeKeyValue(enc_a, &pos, testing.allocator);
+        defer dec_a.deinit(testing.allocator);
+        try testing.expectEqual(enc_a.len, pos);
+        try testing.expectEqual(math.Order.eq, Value.compare(a, dec_a));
+
+        for (samples) |b| {
+            const enc_b = try encodeKeyValueAlloc(testing.allocator, b, .asc);
+            defer testing.allocator.free(enc_b);
+            const desc_b = try encodeKeyValueAlloc(testing.allocator, b, .desc);
+            defer testing.allocator.free(desc_b);
+
+            const expected = Value.compare(a, b);
+            try testing.expectEqual(expected, std.mem.order(u8, enc_a, enc_b));
+            const expected_desc: math.Order = switch (expected) {
+                .lt => .gt,
+                .gt => .lt,
+                .eq => .eq,
+            };
+            try testing.expectEqual(expected_desc, std.mem.order(u8, desc_a, desc_b));
+        }
+    }
+}
+
+test "StorageCodec record prefix range and envelope roundtrips" {
+    const testing = std.testing;
+    const range = try encodeRecordPrefixRange(testing.allocator, "acme", try Path.parse("/orgs/acme/posts"));
+    defer range.deinit(testing.allocator);
+
+    const k_child = try encodeRecordKey(testing.allocator, "acme", try Path.parse("/orgs/acme/posts/p1"));
+    defer testing.allocator.free(k_child);
+    const k_sibling = try encodeRecordKey(testing.allocator, "acme", try Path.parse("/orgs/acme/posts2/p1"));
+    defer testing.allocator.free(k_sibling);
+    const k_self = try encodeRecordKey(testing.allocator, "acme", try Path.parse("/orgs/acme/posts"));
+    defer testing.allocator.free(k_self);
+
+    try testing.expect(std.mem.order(u8, k_child, range.start) != .lt);
+    try testing.expect(std.mem.order(u8, k_child, range.end) == .lt);
+    try testing.expect(std.mem.order(u8, k_sibling, range.end) != .lt);
+    try testing.expect(std.mem.order(u8, k_self, range.start) == .lt);
+
+    // Root prefix range excludes "/" itself and includes all children under "/"
+    const root_range = try encodeRecordPrefixRange(testing.allocator, "acme", Path.root);
+    defer root_range.deinit(testing.allocator);
+    const k_root = try encodeRecordKey(testing.allocator, "acme", Path.root);
+    defer testing.allocator.free(k_root);
+    const k_top = try encodeRecordKey(testing.allocator, "acme", try Path.parse("/orgs"));
+    defer testing.allocator.free(k_top);
+    try testing.expect(std.mem.order(u8, k_root, root_range.start) == .lt);
+    try testing.expect(std.mem.order(u8, k_top, root_range.start) != .lt);
+    try testing.expect(std.mem.order(u8, k_top, root_range.end) == .lt);
+}
+
+test "StorageCodec rejects truncated untrusted u32 counts before allocating" {
+    const testing = std.testing;
+    const bad_arr = [_]u8{ @intFromEnum(ValueTag.array), 0xFF, 0xFF, 0xFF, 0xFF };
+    var pos: usize = 0;
+    try testing.expectError(error.InvalidEncoding, decodePayloadValue(&bad_arr, &pos, testing.allocator));
+
+    const trunc_obj = [_]u8{ @intFromEnum(ValueTag.object), 0x00, 0x00, 0x03, 0xE8 };
+    pos = 0;
+    try testing.expectError(error.UnexpectedEof, decodePayloadValue(&trunc_obj, &pos, testing.allocator));
+
+    // ChangeEvent with valid path "/" and cf_count = 0xFFFFFFFF
+    var bad_ev: [8 + 4 + 4 + 1 + 1 + 4]u8 = @splat(0);
+    // path_len = 1 (BE) at offset 12..16, path = '/' at 16, op = 0 at 17, cf_count = 0xFFFFFFFF at 18..22
+    bad_ev[15] = 1;
+    bad_ev[16] = '/';
+    @memset(bad_ev[18..22], 0xFF);
+    try testing.expectError(
+        error.InvalidEncoding,
+        decodeChangeEventValue(testing.allocator, "acme", 1, 0, &bad_ev),
+    );
+}

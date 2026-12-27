@@ -1,0 +1,812 @@
+import {
+  ABSENT,
+  ChangeOp,
+  FilterOp,
+  SortDirection,
+  type ChangeEvent,
+  type QueryFilter,
+  type QueryOrderBy,
+  type QueryRequest,
+  type QueryResponse,
+  type RecordEnvelope,
+  type ZdbValue,
+} from "../types.ts";
+import { bucketFnv1a, compareValues } from "../wire.ts";
+import {
+  decodeJsonBytes,
+  encodeJsonBytes,
+  type IntegrityReport,
+  type StorageBackend,
+} from "./idb_opfs_adapter.ts";
+
+export interface BoundaryRuleDef {
+  pattern: string;
+  partitionSource: string;
+  partitionIsLiteral: boolean;
+  bucketVar: string | null;
+  bucketCount: number;
+}
+
+export interface ResolvedBoundary {
+  partitionId: string;
+  boundaryPath: string;
+  subpath: string;
+  rulePattern: string;
+}
+
+interface ParsedRule {
+  def: BoundaryRuleDef;
+  segments: Array<{ kind: "literal" | "param"; value: string }>;
+  literalCount: number;
+}
+
+export class BoundaryRegistryTs {
+  private readonly rules: ParsedRule[] = [];
+
+  static createDefault(messageBuckets = 8): BoundaryRegistryTs {
+    const reg = new BoundaryRegistryTs();
+    reg.addRule({
+      pattern: "/orgs/$orgId",
+      partitionSource: "orgId",
+      partitionIsLiteral: false,
+      bucketVar: null,
+      bucketCount: 0,
+    });
+    reg.addRule({
+      pattern: "/orgs/$orgId/users/$userId",
+      partitionSource: "orgId",
+      partitionIsLiteral: false,
+      bucketVar: null,
+      bucketCount: 0,
+    });
+    reg.addRule({
+      pattern: "/orgs/$orgId/posts/$postId",
+      partitionSource: "orgId",
+      partitionIsLiteral: false,
+      bucketVar: null,
+      bucketCount: 0,
+    });
+    reg.addRule({
+      pattern: "/orgs/$orgId/messages/$messageId",
+      partitionSource: "orgId",
+      partitionIsLiteral: false,
+      bucketVar: "messageId",
+      bucketCount: messageBuckets,
+    });
+    return reg;
+  }
+
+  addRule(def: BoundaryRuleDef): void {
+    if (def.pattern.length < 2 || !def.pattern.startsWith("/") || def.pattern.endsWith("/")) {
+      throw new Error(`Invalid boundary pattern: ${def.pattern}`);
+    }
+    const rawSegs = def.pattern.slice(1).split("/");
+    let literalCount = 0;
+    const segments = rawSegs.map((s) => {
+      if (s.startsWith("$")) {
+        return { kind: "param" as const, value: s.slice(1) };
+      }
+      literalCount += 1;
+      return { kind: "literal" as const, value: s };
+    });
+    this.rules.push({ def, segments, literalCount });
+  }
+
+  listDefs(): BoundaryRuleDef[] {
+    return this.rules.map((r) => r.def);
+  }
+
+  resolve(rawPath: string): ResolvedBoundary | null {
+    if (!isValidPath(rawPath)) return null;
+    const pathSegs = rawPath === "/" ? [] : rawPath.slice(1).split("/");
+
+    let best: ParsedRule | null = null;
+    for (const rule of this.rules) {
+      if (pathSegs.length < rule.segments.length) continue;
+      let matched = true;
+      for (let i = 0; i < rule.segments.length; i++) {
+        const rs = rule.segments[i];
+        if (rs.kind === "literal" && pathSegs[i] !== rs.value) {
+          matched = false;
+          break;
+        }
+      }
+      if (!matched) continue;
+      if (!best) {
+        best = rule;
+      } else if (
+        rule.segments.length > best.segments.length ||
+        (rule.segments.length === best.segments.length && rule.literalCount > best.literalCount)
+      ) {
+        best = rule;
+      }
+    }
+
+    if (!best) return null;
+
+    let partBase: string | null = best.def.partitionIsLiteral ? best.def.partitionSource : null;
+    let bucketVal: string | null = null;
+
+    for (let i = 0; i < best.segments.length; i++) {
+      const rs = best.segments[i];
+      if (rs.kind !== "param") continue;
+      if (!best.def.partitionIsLiteral && rs.value === best.def.partitionSource) {
+        partBase = pathSegs[i];
+      }
+      if (best.def.bucketVar && rs.value === best.def.bucketVar) {
+        bucketVal = pathSegs[i];
+      }
+    }
+
+    if (partBase === null) return null;
+    let partitionId = partBase;
+    if (best.def.bucketVar && best.def.bucketCount > 1) {
+      if (bucketVal === null) return null;
+      const b = bucketFnv1a(bucketVal, best.def.bucketCount);
+      partitionId = `${partBase}#b${b}`;
+    }
+
+    const boundaryPath = "/" + pathSegs.slice(0, best.segments.length).join("/");
+    const subpath = pathSegs.slice(best.segments.length).join("/");
+    return {
+      partitionId,
+      boundaryPath,
+      subpath,
+      rulePattern: best.def.pattern,
+    };
+  }
+}
+
+export function isValidPath(raw: string): boolean {
+  if (!raw || !raw.startsWith("/")) return false;
+  if (raw === "/") return true;
+  if (raw.endsWith("/")) return false;
+  if (raw.includes("\0")) return false;
+  const segs = raw.slice(1).split("/");
+  if (segs.length > 32) return false;
+  const encoder = new TextEncoder();
+  for (const seg of segs) {
+    if (seg.length === 0 || seg === "." || seg === "..") return false;
+    if (encoder.encode(seg).length > 512) return false;
+  }
+  return true;
+}
+
+export function pathDepth(p: string): number {
+  if (p === "/") return 0;
+  return p.slice(1).split("/").length;
+}
+
+export function pathHasPrefix(path: string, prefix: string): boolean {
+  if (prefix === "/") return true;
+  if (path.length < prefix.length) return false;
+  if (!path.startsWith(prefix)) return false;
+  return path.length === prefix.length || path[prefix.length] === "/";
+}
+
+export function getFieldByPath(payload: ZdbValue, fieldPath: string): ZdbValue {
+  if (payload === ABSENT || payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+    return ABSENT;
+  }
+  if (fieldPath === "") return payload;
+  const segs = fieldPath.split("/");
+  let cur: ZdbValue = payload;
+  for (const seg of segs) {
+    if (
+      cur === ABSENT ||
+      cur === null ||
+      typeof cur !== "object" ||
+      Array.isArray(cur) ||
+      cur instanceof Uint8Array ||
+      "__zdbType" in cur
+    ) {
+      return ABSENT;
+    }
+    const obj = cur as Record<string, ZdbValue>;
+    if (!(seg in obj)) return ABSENT;
+    cur = obj[seg];
+    if (cur === ABSENT || cur === undefined) return ABSENT;
+  }
+  return cur;
+}
+
+export function matchesFilter(payload: ZdbValue, recordPath: string, filter: QueryFilter): boolean {
+  const actual = filter.field === "__path__" ? recordPath : getFieldByPath(payload, filter.field);
+  if (actual === ABSENT || actual === undefined) {
+    return false;
+  }
+  switch (filter.op) {
+    case FilterOp.EQ:
+      return compareValues(actual, filter.value) === 0;
+    case FilterOp.NE:
+      return compareValues(actual, filter.value) !== 0;
+    case FilterOp.LT:
+      return compareValues(actual, filter.value) < 0;
+    case FilterOp.LE:
+      return compareValues(actual, filter.value) <= 0;
+    case FilterOp.GT:
+      return compareValues(actual, filter.value) > 0;
+    case FilterOp.GE:
+      return compareValues(actual, filter.value) >= 0;
+    case FilterOp.IN: {
+      if (!Array.isArray(filter.value)) return false;
+      for (const item of filter.value) {
+        if (compareValues(actual, item) === 0) return true;
+      }
+      return false;
+    }
+    case FilterOp.ARRAY_CONTAINS: {
+      if (!Array.isArray(actual)) return false;
+      for (const item of actual) {
+        if (compareValues(item, filter.value) === 0) return true;
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+export function matchesAllFilters(payload: ZdbValue, recordPath: string, filters: QueryFilter[]): boolean {
+  for (const f of filters) {
+    if (!matchesFilter(payload, recordPath, f)) return false;
+  }
+  return true;
+}
+
+function compareUtf8Strings(a: string, b: string): number {
+  if (a === b) return 0;
+  const enc = new TextEncoder();
+  const ba = enc.encode(a);
+  const bb = enc.encode(b);
+  const n = Math.min(ba.length, bb.length);
+  for (let i = 0; i < n; i++) {
+    if (ba[i] < bb[i]) return -1;
+    if (ba[i] > bb[i]) return 1;
+  }
+  return ba.length < bb.length ? -1 : 1;
+}
+
+export function compareRecords(a: RecordEnvelope, b: RecordEnvelope, orderBy: QueryOrderBy[]): number {
+  for (const item of orderBy) {
+    if (item.field === "__path__") {
+      const pOrd = compareUtf8Strings(a.path, b.path);
+      if (pOrd !== 0) {
+        return item.direction === SortDirection.ASC ? pOrd : -pOrd;
+      }
+      continue;
+    }
+    const va = getFieldByPath(a.payload, item.field);
+    const vb = getFieldByPath(b.payload, item.field);
+    const ord = compareValues(va, vb);
+    if (ord !== 0) {
+      return item.direction === SortDirection.ASC ? ord : -ord;
+    }
+  }
+  return compareUtf8Strings(a.path, b.path);
+}
+
+export function projectPayload(payload: ZdbValue, fields: string[]): ZdbValue {
+  if (
+    fields.length === 0 ||
+    payload === ABSENT ||
+    payload === null ||
+    typeof payload !== "object" ||
+    Array.isArray(payload) ||
+    payload instanceof Uint8Array ||
+    "__zdbType" in payload
+  ) {
+    return payload;
+  }
+  const obj = payload as Record<string, ZdbValue>;
+  const out: Record<string, ZdbValue> = {};
+  for (const f of fields) {
+    if (f in obj && obj[f] !== ABSENT && obj[f] !== undefined) {
+      out[f] = obj[f];
+    }
+  }
+  return out;
+}
+
+export function evalQueryRecords(
+  records: Iterable<RecordEnvelope>,
+  req: QueryRequest,
+): { count: number; items: RecordEnvelope[] } {
+  const baseDepth = pathDepth(req.path);
+  const filters = req.filters ?? [];
+  const orderBy = req.orderBy ?? [];
+  const projection = req.projection ?? [];
+  const matched: RecordEnvelope[] = [];
+
+  for (const rec of records) {
+    if (rec.deleted) continue;
+    if (!pathHasPrefix(rec.path, req.path) || rec.path === req.path) continue;
+    if (req.shallow) {
+      if (pathDepth(rec.path) !== baseDepth + 1) continue;
+    } else if (req.depth !== undefined) {
+      const d = pathDepth(rec.path);
+      if (d < baseDepth || d - baseDepth > req.depth) continue;
+    }
+    if (!matchesAllFilters(rec.payload, rec.path, filters)) continue;
+    matched.push(rec);
+  }
+
+  const totalCount = matched.length;
+  if (req.countOnly) {
+    return { count: totalCount, items: [] };
+  }
+
+  matched.sort((a, b) => compareRecords(a, b, orderBy));
+  const sliced = req.limit !== undefined && matched.length > req.limit ? matched.slice(0, req.limit) : matched;
+
+  if (projection.length > 0) {
+    return {
+      count: totalCount,
+      items: sliced.map((r) => ({
+        ...r,
+        payload: projectPayload(r.payload, projection),
+      })),
+    };
+  }
+  return { count: totalCount, items: sliced };
+}
+
+export function cloneValue(val: ZdbValue): ZdbValue {
+  if (
+    val === ABSENT ||
+    val === undefined ||
+    val === null ||
+    typeof val === "boolean" ||
+    typeof val === "bigint" ||
+    typeof val === "number" ||
+    typeof val === "string"
+  ) {
+    return val;
+  }
+  if (val instanceof Uint8Array) {
+    return val.slice();
+  }
+  if ("__zdbType" in val) {
+    return { ...val };
+  }
+  if (Array.isArray(val)) {
+    return val.map((item) => cloneValue(item));
+  }
+  const out: Record<string, ZdbValue> = {};
+  for (const [k, v] of Object.entries(val)) {
+    if (v === ABSENT || v === undefined) continue;
+    out[k] = cloneValue(v);
+  }
+  return out;
+}
+
+export function cloneRecordEnvelope(rec: RecordEnvelope): RecordEnvelope {
+  return {
+    partitionId: rec.partitionId,
+    path: rec.path,
+    revision: rec.revision,
+    generation: rec.generation,
+    deleted: rec.deleted,
+    payload: cloneValue(rec.payload),
+  };
+}
+
+export interface QueryCoverageEntry {
+  queryKey: string;
+  path: string;
+  partitionId: string;
+  revision: bigint;
+  databaseEpoch: bigint;
+  securityVersion: bigint;
+  complete: boolean;
+  exactGet: boolean;
+  recordPaths: string[];
+  updatedAtMs: number;
+}
+
+export interface CacheMetaState {
+  databaseEpoch: bigint;
+  securityVersion: bigint;
+  partitionRevisions: Record<string, bigint>;
+}
+
+const META_STATE_KEY = "cache_meta_v1";
+
+export function canonicalQueryKey(req: QueryRequest): string {
+  const keyObj = {
+    path: req.path,
+    exactGet: Boolean(req.exactGet),
+    shallow: Boolean(req.shallow),
+    depth: req.depth ?? null,
+    filters: (req.filters ?? []).map((f) => ({
+      field: f.field,
+      op: f.op,
+      value: new TextDecoder().decode(encodeJsonBytes(f.value)),
+    })),
+    orderBy: req.orderBy ?? [],
+    limit: req.limit ?? null,
+    countOnly: Boolean(req.countOnly),
+  };
+  return JSON.stringify(keyObj);
+}
+
+export class NormalizedRecordCache {
+  private readonly storage: StorageBackend;
+  private readonly boundaries: BoundaryRegistryTs;
+  private readonly records = new Map<string, RecordEnvelope>();
+  private readonly coverage = new Map<string, QueryCoverageEntry>();
+  private readonly partitionRevisions = new Map<string, bigint>();
+  private databaseEpoch = 0n;
+  private securityVersion = 0n;
+
+  constructor(storage: StorageBackend, boundaries = BoundaryRegistryTs.createDefault()) {
+    this.storage = storage;
+    this.boundaries = boundaries;
+  }
+
+  getDatabaseEpoch(): bigint {
+    return this.databaseEpoch;
+  }
+
+  getSecurityVersion(): bigint {
+    return this.securityVersion;
+  }
+
+  getPartitionRevision(partitionId: string): bigint {
+    return this.partitionRevisions.get(partitionId) ?? 0n;
+  }
+
+  listPartitionRevisions(): Map<string, bigint> {
+    return new Map(this.partitionRevisions);
+  }
+
+  setSecurityVersion(version: bigint): void {
+    this.securityVersion = version;
+  }
+
+  async load(): Promise<{ evicted: boolean; report: IntegrityReport }> {
+    const report = await this.storage.checkIntegrityOrReset();
+    this.records.clear();
+    this.coverage.clear();
+    this.partitionRevisions.clear();
+    this.databaseEpoch = 0n;
+    this.securityVersion = 0n;
+
+    if (!report.intact) {
+      await this.persistMeta();
+      return { evicted: true, report };
+    }
+
+    try {
+      const metaRaw = await this.storage.get("meta", META_STATE_KEY);
+      if (metaRaw) {
+        const meta = decodeJsonBytes<CacheMetaState>(metaRaw);
+        if (
+          !meta ||
+          typeof meta !== "object" ||
+          typeof meta.databaseEpoch !== "bigint" ||
+          typeof meta.securityVersion !== "bigint" ||
+          !meta.partitionRevisions ||
+          typeof meta.partitionRevisions !== "object"
+        ) {
+          throw new Error("corrupt_cache_meta");
+        }
+        this.databaseEpoch = meta.databaseEpoch;
+        this.securityVersion = meta.securityVersion;
+        for (const [pid, rev] of Object.entries(meta.partitionRevisions)) {
+          this.partitionRevisions.set(pid, typeof rev === "bigint" ? rev : BigInt(rev));
+        }
+      }
+
+      const recEntries = await this.storage.entries("records");
+      for (const e of recEntries) {
+        const rec = decodeJsonBytes<RecordEnvelope>(e.value);
+        if (!rec || typeof rec !== "object" || typeof rec.path !== "string" || typeof rec.partitionId !== "string") {
+          throw new Error("corrupt_cache_record");
+        }
+        this.records.set(rec.path, rec);
+      }
+
+      const covEntries = await this.storage.entries("queryCoverage");
+      for (const e of covEntries) {
+        const cov = decodeJsonBytes<QueryCoverageEntry>(e.value);
+        if (!cov || typeof cov !== "object" || typeof cov.queryKey !== "string" || typeof cov.path !== "string") {
+          throw new Error("corrupt_cache_coverage");
+        }
+        this.coverage.set(cov.queryKey, cov);
+      }
+
+      return { evicted: false, report };
+    } catch (err) {
+      // Corrupt cache JSON/UTF-8 bytes in storage -> recoverable cache reset, preserve outbox!
+      this.records.clear();
+      this.coverage.clear();
+      this.partitionRevisions.clear();
+      this.databaseEpoch = 0n;
+      this.securityVersion = 0n;
+      await this.storage.clearNamespace("records");
+      await this.storage.clearNamespace("queryCoverage");
+      await this.persistMeta();
+      const reason = `corrupt_cache_data:${err instanceof Error ? err.message : String(err)}`;
+      return {
+        evicted: true,
+        report: {
+          intact: false,
+          resetPerformed: true,
+          reason,
+        },
+      };
+    }
+  }
+
+  private async persistMeta(): Promise<void> {
+    const partObj: Record<string, bigint> = {};
+    for (const [pid, rev] of this.partitionRevisions.entries()) {
+      partObj[pid] = rev;
+    }
+    const state: CacheMetaState = {
+      databaseEpoch: this.databaseEpoch,
+      securityVersion: this.securityVersion,
+      partitionRevisions: partObj,
+    };
+    await this.storage.set("meta", META_STATE_KEY, encodeJsonBytes(state));
+  }
+
+  getRecord(boundaryPath: string): RecordEnvelope | undefined {
+    const rec = this.records.get(boundaryPath);
+    return rec ? cloneRecordEnvelope(rec) : undefined;
+  }
+
+  getAllRecords(): RecordEnvelope[] {
+    const out: RecordEnvelope[] = [];
+    for (const rec of this.records.values()) {
+      out.push(cloneRecordEnvelope(rec));
+    }
+    return out;
+  }
+
+  getRecordsMap(): Map<string, RecordEnvelope> {
+    const out = new Map<string, RecordEnvelope>();
+    for (const [k, v] of this.records.entries()) {
+      out.set(k, cloneRecordEnvelope(v));
+    }
+    return out;
+  }
+
+  async putRecord(rec: RecordEnvelope): Promise<void> {
+    const cloned = cloneRecordEnvelope(rec);
+    this.records.set(cloned.path, cloned);
+    const prevRev = this.partitionRevisions.get(cloned.partitionId) ?? 0n;
+    if (cloned.revision > prevRev) {
+      this.partitionRevisions.set(cloned.partitionId, cloned.revision);
+      await this.persistMeta();
+    }
+    await this.storage.set("records", cloned.path, encodeJsonBytes(cloned));
+  }
+
+  async putRecords(recs: RecordEnvelope[]): Promise<void> {
+    let metaDirty = false;
+    for (const rec of recs) {
+      const cloned = cloneRecordEnvelope(rec);
+      this.records.set(cloned.path, cloned);
+      const prevRev = this.partitionRevisions.get(cloned.partitionId) ?? 0n;
+      if (cloned.revision > prevRev) {
+        this.partitionRevisions.set(cloned.partitionId, cloned.revision);
+        metaDirty = true;
+      }
+      await this.storage.set("records", cloned.path, encodeJsonBytes(cloned));
+    }
+    if (metaDirty) {
+      await this.persistMeta();
+    }
+  }
+
+  async applyQueryResponse(req: QueryRequest, resp: QueryResponse): Promise<boolean> {
+    let epochReset = false;
+    if (this.databaseEpoch !== 0n && resp.databaseEpoch !== this.databaseEpoch) {
+      await this.resetForEpochChange(resp.databaseEpoch);
+      epochReset = true;
+    } else if (this.databaseEpoch === 0n && resp.databaseEpoch !== 0n) {
+      this.databaseEpoch = resp.databaseEpoch;
+    }
+
+    const resolved = this.boundaries.resolve(req.path);
+    const pid = resolved?.partitionId ?? (resp.items[0]?.partitionId ?? "");
+    if (pid) {
+      const prevRev = this.partitionRevisions.get(pid) ?? 0n;
+      if (resp.snapshotRevision > prevRev) {
+        this.partitionRevisions.set(pid, resp.snapshotRevision);
+      }
+    }
+
+    // Store normalized primary items
+    for (const item of resp.items) {
+      const cloned = cloneRecordEnvelope(item);
+      this.records.set(cloned.path, cloned);
+      await this.storage.set("records", cloned.path, encodeJsonBytes(cloned));
+      const itemRev = this.partitionRevisions.get(cloned.partitionId) ?? 0n;
+      if (cloned.revision > itemRev) {
+        this.partitionRevisions.set(cloned.partitionId, cloned.revision);
+      }
+    }
+
+    // Store normalized includedRefs records
+    for (const ref of resp.includedRefs) {
+      if (ref.record) {
+        const cloned = cloneRecordEnvelope(ref.record);
+        this.records.set(cloned.path, cloned);
+        await this.storage.set("records", cloned.path, encodeJsonBytes(cloned));
+      }
+    }
+
+    // If exactGet returned no items and target is a boundary path, record tombstone/absence at snapshotRevision
+    if (req.exactGet && resp.items.length === 0 && resolved && resolved.subpath === "") {
+      const existing = this.records.get(resolved.boundaryPath);
+      const tomb: RecordEnvelope = {
+        partitionId: resolved.partitionId,
+        path: resolved.boundaryPath,
+        revision: resp.snapshotRevision,
+        generation: existing?.generation ?? 0n,
+        deleted: true,
+        payload: {},
+      };
+      this.records.set(tomb.path, tomb);
+      await this.storage.set("records", tomb.path, encodeJsonBytes(tomb));
+    }
+
+    if (!req.pageCursor) {
+      const qKey = canonicalQueryKey(req);
+      const cov: QueryCoverageEntry = {
+        queryKey: qKey,
+        path: req.path,
+        partitionId: pid,
+        revision: resp.snapshotRevision,
+        databaseEpoch: resp.databaseEpoch,
+        securityVersion: this.securityVersion,
+        complete: resp.nextPageCursor === null,
+        exactGet: Boolean(req.exactGet),
+        recordPaths: resp.items.map((it) => it.path),
+        updatedAtMs: Date.now(),
+      };
+      this.coverage.set(qKey, cov);
+      await this.storage.set("queryCoverage", qKey, encodeJsonBytes(cov));
+    }
+
+    await this.persistMeta();
+    return epochReset;
+  }
+
+  async applyChangeEvent(ev: ChangeEvent, newSecurityVersion?: bigint): Promise<void> {
+    if (newSecurityVersion !== undefined) {
+      this.securityVersion = newSecurityVersion;
+    }
+    const prevRev = this.partitionRevisions.get(ev.partitionId) ?? 0n;
+    if (ev.revision > prevRev) {
+      this.partitionRevisions.set(ev.partitionId, ev.revision);
+    }
+
+    const existing = this.records.get(ev.recordPath);
+    if (ev.op === ChangeOp.DELETE) {
+      const tomb: RecordEnvelope = {
+        partitionId: ev.partitionId,
+        path: ev.recordPath,
+        revision: ev.revision,
+        generation: existing?.generation ?? 1n,
+        deleted: true,
+        payload: {},
+      };
+      this.records.set(tomb.path, tomb);
+      await this.storage.set("records", tomb.path, encodeJsonBytes(tomb));
+    } else {
+      const nextGen =
+        ev.op === ChangeOp.INSERT
+          ? existing
+            ? existing.deleted
+              ? existing.generation + 1n
+              : existing.generation
+            : 1n
+          : existing?.generation ?? 1n;
+      const updated: RecordEnvelope = {
+        partitionId: ev.partitionId,
+        path: ev.recordPath,
+        revision: ev.revision,
+        generation: nextGen,
+        deleted: false,
+        payload: cloneValue(ev.afterOrDelta === ABSENT ? {} : ev.afterOrDelta),
+      };
+      this.records.set(updated.path, updated);
+      await this.storage.set("records", updated.path, encodeJsonBytes(updated));
+    }
+
+    // Update revision on matching query coverage entries in this partition
+    for (const [k, cov] of this.coverage.entries()) {
+      if (cov.partitionId === ev.partitionId && ev.revision > cov.revision) {
+        const updatedCov: QueryCoverageEntry = {
+          ...cov,
+          revision: ev.revision,
+          securityVersion: this.securityVersion,
+          updatedAtMs: Date.now(),
+        };
+        this.coverage.set(k, updatedCov);
+        await this.storage.set("queryCoverage", k, encodeJsonBytes(updatedCov));
+      }
+    }
+
+    await this.persistMeta();
+  }
+
+  async updatePartitionCursor(
+    partitionId: string,
+    revision: bigint,
+    databaseEpoch: bigint,
+    securityVersion: bigint,
+  ): Promise<boolean> {
+    let reset = false;
+    if (this.databaseEpoch !== 0n && databaseEpoch !== this.databaseEpoch) {
+      await this.resetForEpochChange(databaseEpoch);
+      reset = true;
+    } else {
+      this.databaseEpoch = databaseEpoch;
+    }
+    this.securityVersion = securityVersion;
+    const prev = this.partitionRevisions.get(partitionId) ?? 0n;
+    if (revision > prev) {
+      this.partitionRevisions.set(partitionId, revision);
+    }
+    await this.persistMeta();
+    return reset;
+  }
+
+  checkQueryCoverage(req: QueryRequest): { covered: boolean; complete: boolean; revision: bigint } {
+    const qKey = canonicalQueryKey(req);
+    const cov = this.coverage.get(qKey);
+    if (cov) {
+      return {
+        covered: true,
+        complete: cov.complete,
+        revision: cov.revision,
+      };
+    }
+
+    // For exactGet, check if the boundary record itself is cached (even if loaded from another query)
+    if (req.exactGet) {
+      const resolved = this.boundaries.resolve(req.path);
+      if (resolved) {
+        const rec = this.records.get(resolved.boundaryPath);
+        if (rec) {
+          return {
+            covered: true,
+            complete: true,
+            revision: rec.revision,
+          };
+        }
+      }
+    }
+
+    const resolved = this.boundaries.resolve(req.path);
+    const partRev = resolved ? this.getPartitionRevision(resolved.partitionId) : 0n;
+    return {
+      covered: false,
+      complete: false,
+      revision: partRev,
+    };
+  }
+
+  listCoveredQueries(): QueryCoverageEntry[] {
+    return Array.from(this.coverage.values());
+  }
+
+  async resetForEpochChange(newEpoch: bigint): Promise<void> {
+    this.records.clear();
+    this.coverage.clear();
+    this.partitionRevisions.clear();
+    this.databaseEpoch = newEpoch;
+    await this.storage.clearNamespace("records");
+    await this.storage.clearNamespace("queryCoverage");
+    await this.persistMeta();
+  }
+
+  async evictAndReset(): Promise<void> {
+    await this.resetForEpochChange(0n);
+  }
+}

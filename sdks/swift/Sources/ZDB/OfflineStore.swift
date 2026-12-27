@@ -1,0 +1,1083 @@
+import Foundation
+
+public struct BoundaryRule: Sendable, Equatable {
+    public enum Segment: Sendable, Equatable {
+        case literal(String)
+        case param(String)
+    }
+
+    public let pattern: String
+    public let segments: [Segment]
+    public let partitionSource: String
+    public let partitionIsLiteral: Bool
+    public let bucketVar: String?
+    public let bucketCount: UInt32
+    public let literalCount: Int
+
+    public init(
+        pattern: String,
+        partitionSource: String,
+        partitionIsLiteral: Bool = false,
+        bucketVar: String? = nil,
+        bucketCount: UInt32 = 0
+    ) throws {
+        let bytes = Array(pattern.utf8)
+        guard bytes.count >= 2, bytes.first == UInt8(ascii: "/"), bytes.last != UInt8(ascii: "/") else {
+            throw ZdbError(code: .invalidPath, message: "Invalid boundary pattern: \(pattern)")
+        }
+        var parsed: [Segment] = []
+        var litCount = 0
+        for rawSeg in pattern.dropFirst().split(separator: "/", omittingEmptySubsequences: false) {
+            let seg = String(rawSeg)
+            guard !seg.isEmpty, seg.utf8.count <= ZdbPath.maxSegmentBytes else {
+                throw ZdbError(code: .invalidPath, message: "Invalid segment in boundary pattern: \(pattern)")
+            }
+            if seg.hasPrefix("$") {
+                let name = String(seg.dropFirst())
+                guard !name.isEmpty else {
+                    throw ZdbError(code: .invalidPath, message: "Empty parameter name in pattern: \(pattern)")
+                }
+                parsed.append(.param(name))
+            } else {
+                litCount += 1
+                parsed.append(.literal(seg))
+            }
+        }
+        guard !parsed.isEmpty, parsed.count <= ZdbPath.maxDepth else {
+            throw ZdbError(code: .invalidPath, message: "Invalid segment count in boundary pattern: \(pattern)")
+        }
+        self.pattern = pattern
+        self.segments = parsed
+        self.partitionSource = partitionSource
+        self.partitionIsLiteral = partitionIsLiteral
+        self.bucketVar = bucketVar
+        self.bucketCount = bucketCount
+        self.literalCount = litCount
+    }
+}
+
+public struct ResolvedBoundary: Sendable, Equatable {
+    public let partitionId: String
+    public let boundaryPath: String
+    public let subpath: String
+    public let rulePattern: String
+}
+
+public final class BoundaryRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var rules: [BoundaryRule] = []
+
+    public init() {}
+
+    public static func defaultRegistry(messageBuckets: UInt32 = 8) -> BoundaryRegistry {
+        let reg = BoundaryRegistry()
+        try? reg.addRule(pattern: "/orgs/$orgId", partitionSource: "orgId")
+        try? reg.addRule(pattern: "/orgs/$orgId/users/$userId", partitionSource: "orgId")
+        try? reg.addRule(pattern: "/orgs/$orgId/posts/$postId", partitionSource: "orgId")
+        try? reg.addRule(
+            pattern: "/orgs/$orgId/messages/$messageId",
+            partitionSource: "orgId",
+            bucketVar: "messageId",
+            bucketCount: messageBuckets
+        )
+        return reg
+    }
+
+    public func addRule(
+        pattern: String,
+        partitionSource: String,
+        partitionIsLiteral: Bool = false,
+        bucketVar: String? = nil,
+        bucketCount: UInt32 = 0
+    ) throws {
+        let rule = try BoundaryRule(
+            pattern: pattern,
+            partitionSource: partitionSource,
+            partitionIsLiteral: partitionIsLiteral,
+            bucketVar: bucketVar,
+            bucketCount: bucketCount
+        )
+        lock.lock()
+        rules.append(rule)
+        lock.unlock()
+    }
+
+    public func resolve(_ path: String) -> ResolvedBoundary? {
+        guard ZdbPath.isValid(path), path != "/" else { return nil }
+        let pathSegs = path.dropFirst().split(separator: "/").map(String.init)
+
+        lock.lock()
+        let currentRules = rules
+        lock.unlock()
+
+        var best: BoundaryRule?
+        for rule in currentRules {
+            if pathSegs.count < rule.segments.count { continue }
+            var matched = true
+            for (idx, rseg) in rule.segments.enumerated() {
+                if case .literal(let lit) = rseg, pathSegs[idx] != lit {
+                    matched = false
+                    break
+                }
+            }
+            if !matched { continue }
+            if let existingBest = best {
+                if rule.segments.count > existingBest.segments.count ||
+                    (rule.segments.count == existingBest.segments.count && rule.literalCount > existingBest.literalCount) {
+                    best = rule
+                }
+            } else {
+                best = rule
+            }
+        }
+
+        guard let rule = best else { return nil }
+
+        var basePartition: String? = rule.partitionIsLiteral ? rule.partitionSource : nil
+        var bucketVal: String? = nil
+        for (idx, rseg) in rule.segments.enumerated() {
+            if case .param(let pname) = rseg {
+                if !rule.partitionIsLiteral && pname == rule.partitionSource {
+                    basePartition = pathSegs[idx]
+                }
+                if let bv = rule.bucketVar, pname == bv {
+                    bucketVal = pathSegs[idx]
+                }
+            }
+        }
+
+        guard let partBase = basePartition else { return nil }
+        let partitionId: String
+        if rule.bucketVar != nil && rule.bucketCount > 1, let bval = bucketVal {
+            partitionId = "\(partBase)#b\(ZdbValue.bucket(bval, n: rule.bucketCount))"
+        } else {
+            partitionId = partBase
+        }
+
+        let boundaryPath = "/" + pathSegs.prefix(rule.segments.count).joined(separator: "/")
+        let subpath = pathSegs.dropFirst(rule.segments.count).joined(separator: "/")
+        return ResolvedBoundary(
+            partitionId: partitionId,
+            boundaryPath: boundaryPath,
+            subpath: subpath,
+            rulePattern: rule.pattern
+        )
+    }
+}
+
+public struct PendingMutation: Sendable, Equatable, Codable {
+    public let clientId: String
+    public let mutationId: String
+    public let baseRevision: UInt64
+    public let recordGeneration: UInt64?
+    public let op: MutationOp
+    public let path: String
+    public let payload: ZdbValue
+    public let casExpectedRevision: UInt64
+    public let casExpectedGeneration: UInt64
+    public let createdAtMs: Int64
+
+    public init(
+        clientId: String,
+        mutationId: String,
+        baseRevision: UInt64 = 0,
+        recordGeneration: UInt64? = nil,
+        op: MutationOp,
+        path: String,
+        payload: ZdbValue = .absent,
+        casExpectedRevision: UInt64 = 0,
+        casExpectedGeneration: UInt64 = 0,
+        createdAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        self.clientId = clientId
+        self.mutationId = mutationId
+        self.baseRevision = baseRevision
+        self.recordGeneration = recordGeneration
+        self.op = op
+        self.path = path
+        self.payload = payload
+        self.casExpectedRevision = casExpectedRevision
+        self.casExpectedGeneration = casExpectedGeneration
+        self.createdAtMs = createdAtMs
+    }
+
+    public func toEnvelope() -> MutationEnvelope {
+        MutationEnvelope(
+            clientId: clientId,
+            mutationId: mutationId,
+            baseRevision: baseRevision,
+            recordGeneration: recordGeneration,
+            op: op,
+            path: path,
+            payload: payload,
+            casExpectedRevision: casExpectedRevision,
+            casExpectedGeneration: casExpectedGeneration
+        )
+    }
+}
+
+public struct RejectedMutation: Sendable, Equatable {
+    public let mutation: PendingMutation
+    public let error: ZdbError
+
+    public init(mutation: PendingMutation, error: ZdbError) {
+        self.mutation = mutation
+        self.error = error
+    }
+}
+
+public struct OfflineSyncMetadata: Sendable, Equatable, Codable {
+    public var databaseEpoch: UInt64
+    public var securityVersion: UInt64
+    public var partitionRevisions: [String: UInt64]
+
+    public init(
+        databaseEpoch: UInt64 = 0,
+        securityVersion: UInt64 = 0,
+        partitionRevisions: [String: UInt64] = [:]
+    ) {
+        self.databaseEpoch = databaseEpoch
+        self.securityVersion = securityVersion
+        self.partitionRevisions = partitionRevisions
+    }
+}
+
+private struct PersistedSnapshot: Codable {
+    var records: [String: RecordEnvelope]
+    var outbox: [PendingMutation]
+    var meta: OfflineSyncMetadata
+}
+
+public final class OfflineStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private let storageDir: URL?
+    private let stateFileURL: URL?
+    public let boundaries: BoundaryRegistry
+
+    private var records: [String: RecordEnvelope] = [:]
+    private var outbox: [PendingMutation] = []
+    private var meta = OfflineSyncMetadata()
+
+    public init(storageDir: URL? = nil, boundaries: BoundaryRegistry = .defaultRegistry()) throws {
+        self.storageDir = storageDir
+        self.boundaries = boundaries
+        if let dir = storageDir {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let file = dir.appendingPathComponent("zdb_offline_state.json")
+            self.stateFileURL = file
+            if FileManager.default.fileExists(atPath: file.path) {
+                let data = try Data(contentsOf: file)
+                let decoded = try JSONDecoder().decode(PersistedSnapshot.self, from: data)
+                self.records = decoded.records
+                self.outbox = decoded.outbox
+                self.meta = decoded.meta
+            }
+        } else {
+            self.stateFileURL = nil
+        }
+    }
+
+    private func persistLocked() throws {
+        guard let file = stateFileURL else { return }
+        let snap = PersistedSnapshot(records: records, outbox: outbox, meta: meta)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(snap)
+        try data.write(to: file, options: [.atomic])
+    }
+
+    // MARK: - Metadata & Epoch Reset
+
+    public func metadata() -> OfflineSyncMetadata {
+        lock.lock()
+        defer { lock.unlock() }
+        return meta
+    }
+
+    /// Returns true if an epoch change was detected and the cache was reset.
+    @discardableResult
+    public func checkAndResetOnEpochChange(_ serverEpoch: UInt64) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if meta.databaseEpoch != 0 && serverEpoch != 0 && meta.databaseEpoch != serverEpoch {
+            records.removeAll()
+            meta.partitionRevisions.removeAll()
+            meta.databaseEpoch = serverEpoch
+            try persistLocked()
+            return true
+        }
+        if meta.databaseEpoch == 0 && serverEpoch != 0 {
+            meta.databaseEpoch = serverEpoch
+            try persistLocked()
+        }
+        return false
+    }
+
+    public func resetCache(newEpoch: UInt64? = nil) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        records.removeAll()
+        meta.partitionRevisions.removeAll()
+        if let e = newEpoch {
+            meta.databaseEpoch = e
+        }
+        try persistLocked()
+    }
+
+    /// Clears cached records for `partitionId`, resets its revision cursor, and returns the previously cached paths.
+    @discardableResult
+    public func resetPartitionCache(_ partitionId: String) throws -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        var clearedPaths: [String] = []
+        for (path, env) in records where env.partitionId == partitionId {
+            clearedPaths.append(path)
+        }
+        for path in clearedPaths {
+            records.removeValue(forKey: path)
+        }
+        meta.partitionRevisions.removeValue(forKey: partitionId)
+        try persistLocked()
+        return clearedPaths.sorted()
+    }
+
+    public func setPartitionRevision(_ partitionId: String, revision: UInt64, databaseEpoch: UInt64? = nil) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if let e = databaseEpoch, e != 0 {
+            meta.databaseEpoch = e
+        }
+        let prev = meta.partitionRevisions[partitionId] ?? 0
+        if revision > prev {
+            meta.partitionRevisions[partitionId] = revision
+        }
+        try persistLocked()
+    }
+
+    public func resolvePartitionId(for path: String) -> String? {
+        if let res = boundaries.resolve(path) {
+            return res.partitionId
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        if let p = findParentRecordPathLocked(path: path, records: records) {
+            let pid = records[p]?.partitionId
+            return (pid?.isEmpty == false) ? pid : nil
+        }
+        return nil
+    }
+
+    // MARK: - Outbox Operations
+
+    public func enqueueMutation(_ mutation: PendingMutation) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if !outbox.contains(where: { $0.clientId == mutation.clientId && $0.mutationId == mutation.mutationId }) {
+            outbox.append(mutation)
+            try persistLocked()
+        }
+    }
+
+    public func pendingOutbox() -> [PendingMutation] {
+        lock.lock()
+        defer { lock.unlock() }
+        return outbox
+    }
+
+    public func pendingCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return outbox.count
+    }
+
+    public func removeOutboxMutation(clientId: String, mutationId: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let before = outbox.count
+        outbox.removeAll { $0.clientId == clientId && $0.mutationId == mutationId }
+        if outbox.count != before {
+            try persistLocked()
+        }
+    }
+
+    public func hasPendingWrites(at path: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let targetBoundary = boundaries.resolve(path)?.boundaryPath ?? path
+        return outbox.contains { mut in
+            let mutBoundary = boundaries.resolve(mut.path)?.boundaryPath ?? mut.path
+            return mut.path == path
+                || mutBoundary == targetBoundary
+                || Self.isPrefix(mut.path, of: path)
+                || Self.isPrefix(path, of: mut.path)
+        }
+    }
+
+    // MARK: - Cache Operations
+
+    public func putRecord(_ envelope: RecordEnvelope, databaseEpoch: UInt64? = nil) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try updateEpochLocked(databaseEpoch)
+        putEnvelopeLocked(envelope)
+        try persistLocked()
+    }
+
+    public func putRecords(_ envelopes: [RecordEnvelope], databaseEpoch: UInt64? = nil) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try updateEpochLocked(databaseEpoch)
+        for envelope in envelopes {
+            putEnvelopeLocked(envelope)
+        }
+        try persistLocked()
+    }
+
+    /// Evicts or tombstones a cached record/subpath when the server reports `.absent`.
+    public func markAbsentFromServer(path: String, revision: UInt64, databaseEpoch: UInt64? = nil) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try updateEpochLocked(databaseEpoch)
+        if let resolved = boundaries.resolve(path) {
+            if resolved.subpath.isEmpty {
+                if let existing = records[resolved.boundaryPath] {
+                    records[resolved.boundaryPath] = RecordEnvelope(
+                        partitionId: existing.partitionId.isEmpty ? resolved.partitionId : existing.partitionId,
+                        path: resolved.boundaryPath,
+                        revision: max(existing.revision, revision),
+                        generation: max(existing.generation, 1),
+                        deleted: true,
+                        payload: .absent
+                    )
+                }
+            } else if let existing = records[resolved.boundaryPath], !existing.deleted {
+                let updated = Self.applySubpathOp(
+                    root: existing.payload,
+                    segments: resolved.subpath.split(separator: "/").map(String.init),
+                    op: .delete,
+                    payload: .absent
+                )
+                records[resolved.boundaryPath] = RecordEnvelope(
+                    partitionId: existing.partitionId,
+                    path: existing.path,
+                    revision: max(existing.revision, revision),
+                    generation: existing.generation,
+                    deleted: false,
+                    payload: updated
+                )
+            }
+        } else if let existing = records[path] {
+            records[path] = RecordEnvelope(
+                partitionId: existing.partitionId,
+                path: path,
+                revision: max(existing.revision, revision),
+                generation: max(existing.generation, 1),
+                deleted: true,
+                payload: .absent
+            )
+        }
+        try persistLocked()
+    }
+
+    private func updateEpochLocked(_ databaseEpoch: UInt64?) throws {
+        if let e = databaseEpoch, meta.databaseEpoch != 0 && e != 0 && e != meta.databaseEpoch {
+            records.removeAll()
+            meta.partitionRevisions.removeAll()
+            meta.databaseEpoch = e
+        } else if let e = databaseEpoch, e != 0 {
+            meta.databaseEpoch = e
+        }
+    }
+
+    private func putEnvelopeLocked(_ envelope: RecordEnvelope) {
+        if envelope.deleted {
+            let prevGen = records[envelope.path]?.generation ?? 0
+            let gen = max(envelope.generation, max(prevGen, 1))
+            records[envelope.path] = RecordEnvelope(
+                partitionId: envelope.partitionId,
+                path: envelope.path,
+                revision: envelope.revision,
+                generation: gen,
+                deleted: true,
+                payload: .absent
+            )
+        } else {
+            records[envelope.path] = envelope
+        }
+        if !envelope.partitionId.isEmpty {
+            let prevRev = meta.partitionRevisions[envelope.partitionId] ?? 0
+            if envelope.revision > prevRev {
+                meta.partitionRevisions[envelope.partitionId] = envelope.revision
+            }
+        }
+    }
+
+    public func applySyncPull(_ resp: SyncPullResp, partitionId: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if meta.databaseEpoch != 0 && resp.databaseEpoch != 0 && meta.databaseEpoch != resp.databaseEpoch {
+            records.removeAll()
+            meta.partitionRevisions.removeAll()
+        }
+        if resp.databaseEpoch != 0 {
+            meta.databaseEpoch = resp.databaseEpoch
+        }
+        if resp.securityVersion != 0 {
+            meta.securityVersion = resp.securityVersion
+        }
+        for ev in resp.events {
+            applyChangeEventLocked(ev)
+        }
+        let prev = meta.partitionRevisions[partitionId] ?? 0
+        if resp.currentRevision > prev {
+            meta.partitionRevisions[partitionId] = resp.currentRevision
+        }
+        try persistLocked()
+    }
+
+    public func applyChangeEvents(_ events: [ChangeEvent], databaseEpoch: UInt64? = nil, securityVersion: UInt64? = nil) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if let e = databaseEpoch, meta.databaseEpoch != 0 && e != 0 && e != meta.databaseEpoch {
+            records.removeAll()
+            meta.partitionRevisions.removeAll()
+        }
+        if let e = databaseEpoch, e != 0 {
+            meta.databaseEpoch = e
+        }
+        if let sv = securityVersion, sv != 0 {
+            meta.securityVersion = sv
+        }
+        for ev in events {
+            applyChangeEventLocked(ev)
+        }
+        try persistLocked()
+    }
+
+    private func applyChangeEventLocked(_ ev: ChangeEvent) {
+        let existing = records[ev.recordPath]
+        switch ev.op {
+        case .delete:
+            let keptGen = max(existing?.generation ?? 1, 1)
+            records[ev.recordPath] = RecordEnvelope(
+                partitionId: ev.partitionId,
+                path: ev.recordPath,
+                revision: ev.revision,
+                generation: keptGen,
+                deleted: true,
+                payload: .absent
+            )
+        case .insert, .update:
+            let newGen: UInt64
+            if ev.op == .insert {
+                if let ex = existing, ex.deleted {
+                    newGen = ex.generation + 1
+                } else {
+                    newGen = max(existing?.generation ?? 1, 1)
+                }
+            } else {
+                newGen = max(existing?.generation ?? 1, 1)
+            }
+            // PartitionEngine emits the full post-mutation record payload in `afterOrDelta`.
+            records[ev.recordPath] = RecordEnvelope(
+                partitionId: ev.partitionId,
+                path: ev.recordPath,
+                revision: ev.revision,
+                generation: newGen,
+                deleted: false,
+                payload: ev.afterOrDelta
+            )
+        }
+        if !ev.partitionId.isEmpty {
+            let prevRev = meta.partitionRevisions[ev.partitionId] ?? 0
+            if ev.revision > prevRev {
+                meta.partitionRevisions[ev.partitionId] = ev.revision
+            }
+        }
+    }
+
+    public func cachedRecord(at path: String) -> RecordEnvelope? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let rec = records[path], !rec.deleted else { return nil }
+        return rec
+    }
+
+    public func cachedEnvelopeIncludingTombstone(at path: String) -> RecordEnvelope? {
+        lock.lock()
+        defer { lock.unlock() }
+        return records[path]
+    }
+
+    // MARK: - Optimistic Overlay Read & Query
+
+    public func readWithOverlay(at path: String, includeRefs: [String] = []) -> ResultEnvelope<ZdbValue> {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let overlaidRecords = buildOverlaidRecordsLocked(startingFrom: records)
+        let resolvedEnv = resolveBoundaryEnvelopeLocked(path: path, records: overlaidRecords)
+        let val = resolvePathValueLocked(path: path, records: overlaidRecords)
+        let pending = hasPendingWritesLocked(at: path)
+        let rev = resolvedEnv?.revision ?? maxRevisionLocked()
+        let refs = (!val.isAbsent && !includeRefs.isEmpty)
+            ? resolveIncludedRefsLocked(items: [RecordEnvelope(
+                partitionId: resolvedEnv?.partitionId ?? "",
+                path: resolvedEnv?.path ?? path,
+                revision: rev,
+                generation: resolvedEnv?.generation ?? 1,
+                deleted: false,
+                payload: val
+            )], includeRefs: includeRefs, records: overlaidRecords)
+            : []
+
+        return ResultEnvelope(
+            data: val,
+            source: .cache,
+            complete: !pending && includeRefs.isEmpty,
+            pendingWrites: pending,
+            revision: rev,
+            databaseEpoch: meta.databaseEpoch,
+            includedRefs: refs
+        )
+    }
+
+    public func queryWithOverlay(_ req: QueryRequest) -> ResultEnvelope<[RecordEnvelope]> {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let overlaidRecords = buildOverlaidRecordsLocked(startingFrom: records)
+        let matches = filterSortLimitRecords(overlaidRecords.values, req: req)
+        let pending = hasPendingWritesLocked(at: req.path)
+        let refs = req.includeRefs.isEmpty
+            ? []
+            : resolveIncludedRefsLocked(items: matches, includeRefs: req.includeRefs, records: overlaidRecords)
+
+        return ResultEnvelope(
+            data: matches,
+            source: .cache,
+            complete: false,
+            pendingWrites: pending,
+            revision: maxRevisionLocked(),
+            databaseEpoch: meta.databaseEpoch,
+            includedRefs: refs
+        )
+    }
+
+    /// Overlays pending outbox mutations on top of server-returned query results.
+    public func overlayServerList(_ serverItems: [RecordEnvelope], req: QueryRequest) -> [RecordEnvelope] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        var base = records
+        for item in serverItems {
+            base[item.path] = item
+        }
+        let overlaid = buildOverlaidRecordsLocked(startingFrom: base)
+        return filterSortLimitRecords(overlaid.values, req: req)
+    }
+
+    private func filterSortLimitRecords<S: Sequence>(_ items: S, req: QueryRequest) -> [RecordEnvelope]
+    where S.Element == RecordEnvelope {
+        let prefix = req.path
+        var matches: [RecordEnvelope] = []
+        for env in items where !env.deleted {
+            if Self.matchesCollectionScope(recordPath: env.path, queryPath: prefix, shallow: req.shallow, depth: req.depth) {
+                if Self.matchesFilters(env: env, filters: req.filters) {
+                    matches.append(env)
+                }
+            }
+        }
+
+        matches.sort { a, b in
+            for ob in req.orderBy {
+                let va = Self.extractField(from: a.payload, fieldPath: ob.field)
+                let vb = Self.extractField(from: b.payload, fieldPath: ob.field)
+                let ord = ZdbValue.compare(va, vb)
+                if ord != .orderedSame {
+                    return ob.direction == .asc ? (ord == .orderedAscending) : (ord == .orderedDescending)
+                }
+            }
+            return a.path < b.path
+        }
+
+        if let limit = req.limit, matches.count > Int(limit) {
+            matches = Array(matches.prefix(Int(limit)))
+        }
+        return matches
+    }
+
+    private func resolveIncludedRefsLocked(
+        items: [RecordEnvelope],
+        includeRefs: [String],
+        records: [String: RecordEnvelope]
+    ) -> [RefResult] {
+        var seen = Set<String>()
+        var targetPaths: [String] = []
+        for item in items where !item.deleted {
+            for refField in includeRefs {
+                let v = Self.extractField(from: item.payload, fieldPath: refField)
+                if case .reference(let targetPath) = v {
+                    if seen.insert(targetPath).inserted {
+                        targetPaths.append(targetPath)
+                    }
+                }
+            }
+        }
+        targetPaths.sort()
+
+        return targetPaths.map { targetPath in
+            if let resolved = boundaries.resolve(targetPath),
+               let env = records[resolved.boundaryPath],
+               !env.deleted {
+                if resolved.subpath.isEmpty {
+                    return RefResult(path: targetPath, status: .ok, record: env)
+                }
+                let projected = Self.extractField(
+                    from: env.payload,
+                    fieldPath: resolved.subpath.replacingOccurrences(of: "/", with: ".")
+                )
+                if !projected.isAbsent {
+                    return RefResult(
+                        path: targetPath,
+                        status: .ok,
+                        record: RecordEnvelope(
+                            partitionId: env.partitionId,
+                            path: targetPath,
+                            revision: env.revision,
+                            generation: env.generation,
+                            deleted: false,
+                            payload: projected
+                        )
+                    )
+                }
+            } else if let env = records[targetPath], !env.deleted {
+                return RefResult(path: targetPath, status: .ok, record: env)
+            }
+            return RefResult(path: targetPath, status: .notFound, record: nil)
+        }
+    }
+
+    private func hasPendingWritesLocked(at path: String) -> Bool {
+        let targetBoundary = boundaries.resolve(path)?.boundaryPath ?? path
+        return outbox.contains { mut in
+            let mutBoundary = boundaries.resolve(mut.path)?.boundaryPath ?? mut.path
+            return mut.path == path
+                || mutBoundary == targetBoundary
+                || Self.isPrefix(mut.path, of: path)
+                || Self.isPrefix(path, of: mut.path)
+        }
+    }
+
+    private func maxRevisionLocked() -> UInt64 {
+        meta.partitionRevisions.values.max() ?? 0
+    }
+
+    private func buildOverlaidRecordsLocked(startingFrom base: [String: RecordEnvelope]) -> [String: RecordEnvelope] {
+        var overlaid = base
+        for mut in outbox {
+            applyMutationToOverlayLocked(mut, records: &overlaid)
+        }
+        return overlaid
+    }
+
+    private func applyMutationToOverlayLocked(_ mut: PendingMutation, records: inout [String: RecordEnvelope]) {
+        let resolved = boundaries.resolve(mut.path)
+        let boundaryPath: String
+        let subpathSegs: [String]
+        let partitionId: String
+
+        if let res = resolved {
+            boundaryPath = res.boundaryPath
+            subpathSegs = res.subpath.isEmpty ? [] : res.subpath.split(separator: "/").map(String.init)
+            partitionId = res.partitionId
+        } else if let parentPath = findParentRecordPathLocked(path: mut.path, records: records), parentPath != mut.path {
+            boundaryPath = parentPath
+            let rel = String(mut.path.dropFirst(parentPath.count + 1))
+            subpathSegs = rel.split(separator: "/").map(String.init)
+            partitionId = records[parentPath]?.partitionId ?? ""
+        } else {
+            boundaryPath = mut.path
+            subpathSegs = []
+            partitionId = ""
+        }
+
+        let isBoundary = subpathSegs.isEmpty
+        let existing = records[boundaryPath]
+        let prevLive = (existing != nil && !existing!.deleted)
+        let prevPayload = prevLive ? existing!.payload : .object([:])
+
+        // Enforce generation preconditions (matching PartitionEngine)
+        if mut.op != .compareAndSet, let expectedGen = mut.recordGeneration {
+            if expectedGen == 0 {
+                if prevLive { return }
+            } else {
+                guard let ex = existing, !ex.deleted, ex.generation == expectedGen else {
+                    return
+                }
+            }
+        }
+
+        // Enforce CAS preconditions
+        if mut.op == .compareAndSet {
+            if existing?.deleted == true {
+                return
+            }
+            let curRev = existing?.revision ?? 0
+            let curGen = existing?.generation ?? 0
+            if curRev != mut.casExpectedRevision || curGen != mut.casExpectedGeneration {
+                return
+            }
+        }
+
+        switch mut.op {
+        case .set, .compareAndSet:
+            let nextGen = existing != nil ? (existing!.deleted ? existing!.generation + 1 : existing!.generation) : 1
+            let newPayload: ZdbValue
+            if isBoundary {
+                guard case .object(let fields) = mut.payload else { return }
+                var canonical: [String: ZdbValue] = [:]
+                for (k, v) in fields where !v.isAbsent {
+                    canonical[k] = v
+                }
+                newPayload = .object(canonical)
+            } else {
+                guard let updated = Self.applySubpathOpChecked(root: prevPayload, segments: subpathSegs, op: .set, payload: mut.payload) else {
+                    return
+                }
+                newPayload = updated
+            }
+            records[boundaryPath] = RecordEnvelope(
+                partitionId: existing?.partitionId.isEmpty == false ? existing!.partitionId : partitionId,
+                path: boundaryPath,
+                revision: existing?.revision ?? mut.baseRevision,
+                generation: nextGen,
+                deleted: false,
+                payload: newPayload
+            )
+
+        case .patch:
+            guard prevLive else { return }
+            guard let updated = Self.applySubpathOpChecked(root: prevPayload, segments: subpathSegs, op: .patch, payload: mut.payload) else {
+                return
+            }
+            records[boundaryPath] = RecordEnvelope(
+                partitionId: existing!.partitionId.isEmpty ? partitionId : existing!.partitionId,
+                path: boundaryPath,
+                revision: existing!.revision,
+                generation: existing!.generation,
+                deleted: false,
+                payload: updated
+            )
+
+        case .increment:
+            guard !isBoundary else { return }
+            guard let updated = Self.applySubpathOpChecked(root: prevPayload, segments: subpathSegs, op: .increment, payload: mut.payload) else {
+                return
+            }
+            let nextGen = existing != nil ? (existing!.deleted ? existing!.generation + 1 : existing!.generation) : 1
+            records[boundaryPath] = RecordEnvelope(
+                partitionId: existing?.partitionId.isEmpty == false ? existing!.partitionId : partitionId,
+                path: boundaryPath,
+                revision: existing?.revision ?? mut.baseRevision,
+                generation: nextGen,
+                deleted: false,
+                payload: updated
+            )
+
+        case .delete:
+            if isBoundary {
+                let keptGen = existing?.generation ?? 1
+                records[boundaryPath] = RecordEnvelope(
+                    partitionId: existing?.partitionId.isEmpty == false ? existing!.partitionId : partitionId,
+                    path: boundaryPath,
+                    revision: existing?.revision ?? mut.baseRevision,
+                    generation: keptGen,
+                    deleted: true,
+                    payload: .absent
+                )
+            } else {
+                guard prevLive else { return }
+                let updated = Self.applySubpathOp(root: prevPayload, segments: subpathSegs, op: .delete, payload: .absent)
+                records[boundaryPath] = RecordEnvelope(
+                    partitionId: existing!.partitionId.isEmpty ? partitionId : existing!.partitionId,
+                    path: boundaryPath,
+                    revision: existing!.revision,
+                    generation: existing!.generation,
+                    deleted: false,
+                    payload: updated
+                )
+            }
+
+        case .tx:
+            break
+        }
+    }
+
+    private static func applySubpathOpChecked(root: ZdbValue, segments: [String], op: MutationOp, payload: ZdbValue) -> ZdbValue? {
+        guard let first = segments.first else {
+            switch op {
+            case .set, .compareAndSet:
+                return payload
+            case .patch:
+                guard case .object(var obj) = root, case .object(let fields) = payload else { return nil }
+                for (k, v) in fields {
+                    if v.isAbsent { obj.removeValue(forKey: k) } else { obj[k] = v }
+                }
+                return .object(obj)
+            case .increment:
+                return addNumericChecked(root, delta: payload)
+            case .delete:
+                return .absent
+            case .tx:
+                return root
+            }
+        }
+        guard case .object(var map) = root else { return nil }
+        if segments.count == 1 && op == .delete {
+            map.removeValue(forKey: first)
+            return .object(map)
+        }
+        let child = map[first] ?? .object([:])
+        let nextRoot: ZdbValue
+        if segments.count == 1 {
+            nextRoot = map[first] ?? .absent
+        } else {
+            if case .absent = (map[first] ?? .absent) {
+                nextRoot = .object([:])
+            } else {
+                nextRoot = child
+            }
+        }
+        guard let updatedChild = applySubpathOpChecked(root: nextRoot, segments: Array(segments.dropFirst()), op: op, payload: payload) else {
+            return nil
+        }
+        if updatedChild.isAbsent {
+            map.removeValue(forKey: first)
+        } else {
+            map[first] = updatedChild
+        }
+        return .object(map)
+    }
+
+    private static func applySubpathOp(root: ZdbValue, segments: [String], op: MutationOp, payload: ZdbValue) -> ZdbValue {
+        applySubpathOpChecked(root: root, segments: segments, op: op, payload: payload) ?? root
+    }
+
+    private static func addNumericChecked(_ current: ZdbValue, delta: ZdbValue) -> ZdbValue? {
+        let base: ZdbValue = current.isAbsent ? .int64(0) : current
+        switch (base, delta) {
+        case (.int64(let a), .int64(let b)):
+            let (res, overflow) = a.addingReportingOverflow(b)
+            return overflow ? nil : .int64(res)
+        case (.int64(let a), .float64(let b)):
+            return .float64(Double(a) + b)
+        case (.float64(let a), .int64(let b)):
+            return .float64(a + Double(b))
+        case (.float64(let a), .float64(let b)):
+            return .float64(a + b)
+        default:
+            return nil
+        }
+    }
+
+    private func findParentRecordPathLocked(path: String, records: [String: RecordEnvelope]) -> String? {
+        if records[path] != nil { return path }
+        var cur = path
+        while let slash = cur.lastIndex(of: "/"), slash != cur.startIndex {
+            cur = String(cur[..<slash])
+            if records[cur] != nil {
+                return cur
+            }
+        }
+        return nil
+    }
+
+    private func resolveBoundaryEnvelopeLocked(path: String, records: [String: RecordEnvelope]) -> RecordEnvelope? {
+        if let res = boundaries.resolve(path) {
+            return records[res.boundaryPath]
+        }
+        if let exact = records[path] {
+            return exact
+        }
+        guard let p = findParentRecordPathLocked(path: path, records: records) else { return nil }
+        return records[p]
+    }
+
+    private func resolvePathValueLocked(path: String, records: [String: RecordEnvelope]) -> ZdbValue {
+        if let res = boundaries.resolve(path) {
+            guard let env = records[res.boundaryPath], !env.deleted else {
+                return .absent
+            }
+            if res.subpath.isEmpty {
+                return env.payload
+            }
+            return Self.extractField(from: env.payload, fieldPath: res.subpath.replacingOccurrences(of: "/", with: "."))
+        }
+        if let exact = records[path] {
+            return exact.deleted ? .absent : exact.payload
+        }
+        guard let parentPath = findParentRecordPathLocked(path: path, records: records),
+              let parentEnv = records[parentPath], !parentEnv.deleted else {
+            return .absent
+        }
+        let rel = String(path.dropFirst(parentPath.count + 1))
+        return Self.extractField(from: parentEnv.payload, fieldPath: rel.replacingOccurrences(of: "/", with: "."))
+    }
+
+    private static func extractField(from val: ZdbValue, fieldPath: String) -> ZdbValue {
+        var cur = val
+        for seg in fieldPath.split(separator: ".") {
+            guard case .object(let map) = cur, let next = map[String(seg)] else {
+                return .absent
+            }
+            cur = next
+        }
+        return cur
+    }
+
+    private static func matchesCollectionScope(recordPath: String, queryPath: String, shallow: Bool, depth: UInt16?) -> Bool {
+        if queryPath == "/" {
+            if recordPath == "/" { return false }
+            let segs = recordPath.dropFirst().split(separator: "/")
+            if shallow { return segs.count == 1 }
+            if let d = depth { return segs.count <= Int(d) }
+            return true
+        }
+        guard isPrefix(queryPath, of: recordPath), recordPath != queryPath else { return false }
+        let rel = recordPath.dropFirst(queryPath.count + 1)
+        let relSegs = rel.split(separator: "/")
+        if shallow { return relSegs.count == 1 }
+        if let d = depth { return relSegs.count <= Int(d) }
+        return true
+    }
+
+    private static func matchesFilters(env: RecordEnvelope, filters: [QueryFilter]) -> Bool {
+        for f in filters {
+            let fieldVal = extractField(from: env.payload, fieldPath: f.field)
+            if fieldVal.isAbsent { return false }
+            let cmp = ZdbValue.compare(fieldVal, f.value)
+            switch f.op {
+            case .eq: if cmp != .orderedSame { return false }
+            case .ne: if cmp == .orderedSame { return false }
+            case .lt: if cmp != .orderedAscending { return false }
+            case .le: if cmp == .orderedDescending { return false }
+            case .gt: if cmp != .orderedDescending { return false }
+            case .ge: if cmp == .orderedAscending { return false }
+            case .in:
+                guard case .array(let items) = f.value else { return false }
+                if !items.contains(where: { ZdbValue.compare(fieldVal, $0) == .orderedSame }) { return false }
+            case .arrayContains:
+                guard case .array(let items) = fieldVal else { return false }
+                if !items.contains(where: { ZdbValue.compare($0, f.value) == .orderedSame }) { return false }
+            }
+        }
+        return true
+    }
+
+    private static func isPrefix(_ prefix: String, of path: String) -> Bool {
+        if prefix == "/" { return true }
+        if path == prefix { return true }
+        return path.hasPrefix(prefix + "/")
+    }
+}

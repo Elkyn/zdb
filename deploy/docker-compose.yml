@@ -1,0 +1,286 @@
+# ZDB Local Containerized Topologies (R5: Local-only verification, zero cloud provisioning)
+#
+# Default profile (Core + Stateless Gateway + Local S3/GCS Archive Emulator):
+#   docker compose -f deploy/docker-compose.yml up --build
+#
+# Optional 3-node Single-Group Raft HA profile:
+#   docker compose -f deploy/docker-compose.yml --profile raft up --build
+#
+# Optional Unified Single-Node profile:
+#   docker compose -f deploy/docker-compose.yml --profile single-node up --build
+
+services:
+  # Local S3/GCS-compatible archive endpoint (strictly local emulator, never live cloud)
+  archive-emulator:
+    image: minio/minio:RELEASE.2025-02-18T16-25-55Z
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: zdbadmin
+      MINIO_ROOT_PASSWORD: zdbadminsecret
+      MINIO_DEFAULT_BUCKETS: zdb-backups
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - zdb-archive-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - zdb-net
+
+  # Stateful Core node (LSM-Tree + WAL + Query/RLS + ChangeJournal + Archive client)
+  zdb-core:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.core
+    command:
+      - "--mode=core"
+      - "--data-dir=/var/lib/zdb"
+      - "--listen=0.0.0.0:8080"
+      - "--core-rpc-listen=0.0.0.0:9090"
+    environment:
+      PORT: "8080"
+      ZDB_MODE: core
+      ZDB_DATA_DIR: /var/lib/zdb
+      ZDB_CORE_RPC_ADDR: 0.0.0.0:9090
+      ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
+      ZDB_ARCHIVE_BUCKET: zdb-backups
+      ZDB_ARCHIVE_ACCESS_KEY: zdbadmin
+      ZDB_ARCHIVE_SECRET_KEY: zdbadminsecret
+      ZDB_ARCHIVE_PATH_STYLE: "true"
+      ZDB_METRICS_PATH: /metrics
+    ports:
+      - "8081:8080"
+      - "9090:9090"
+    volumes:
+      - zdb-core-data:/var/lib/zdb
+    depends_on:
+      archive-emulator:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - zdb-net
+
+  # Stateless HTTP/WebSocket Gateway pointing to zdb-core
+  zdb-gateway:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.gateway
+    command: ["--mode=gateway"]
+    environment:
+      PORT: "8080"
+      ZDB_MODE: gateway
+      ZDB_CORE_ENDPOINTS: zdb-core:9090
+      ZDB_HEALTH_PATH: /healthz
+      ZDB_METRICS_PATH: /metrics
+      ZDB_WS_IDLE_TIMEOUT_SEC: "3600"
+      ZDB_WS_MAX_PENDING_BYTES: "1048576"
+      ZDB_WS_MAX_SUBS_PER_CONN: "256"
+      ZDB_JWT_ISSUER: https://auth.zdb.local/
+      ZDB_JWT_AUDIENCE: zdb-api
+      ZDB_JWKS_URL: http://zdb-gateway:8080/.well-known/jwks.json
+    ports:
+      - "8080:8080"
+    depends_on:
+      zdb-core:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - zdb-net
+
+  # --- Optional Unified Single-Node Profile (--profile single-node) ---
+  zdb-single-node:
+    profiles: ["single-node"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.core
+    command:
+      - "--mode=single-node"
+      - "--data-dir=/var/lib/zdb"
+      - "--listen=0.0.0.0:8080"
+    environment:
+      PORT: "8080"
+      ZDB_MODE: single-node
+      ZDB_DATA_DIR: /var/lib/zdb
+      ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
+      ZDB_ARCHIVE_BUCKET: zdb-backups
+      ZDB_ARCHIVE_ACCESS_KEY: zdbadmin
+      ZDB_ARCHIVE_SECRET_KEY: zdbadminsecret
+      ZDB_ARCHIVE_PATH_STYLE: "true"
+      ZDB_JWT_ISSUER: https://auth.zdb.local/
+      ZDB_JWT_AUDIENCE: zdb-api
+    ports:
+      - "8082:8080"
+    volumes:
+      - zdb-single-data:/var/lib/zdb
+    depends_on:
+      archive-emulator:
+        condition: service_healthy
+    networks:
+      - zdb-net
+
+  # --- Optional 3-Node Local Single-Group Raft HA Profile (--profile raft) ---
+  zdb-core-1:
+    profiles: ["raft"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.core
+    command:
+      - "--mode=core"
+      - "--data-dir=/var/lib/zdb"
+      - "--listen=0.0.0.0:8080"
+      - "--core-rpc-listen=0.0.0.0:9090"
+      - "--raft-listen=0.0.0.0:9100"
+    environment:
+      PORT: "8080"
+      ZDB_MODE: core
+      ZDB_DATA_DIR: /var/lib/zdb
+      ZDB_RAFT_ENABLED: "true"
+      ZDB_RAFT_NODE_ID: "1"
+      ZDB_RAFT_PEERS: "1=zdb-core-1:9100,2=zdb-core-2:9100,3=zdb-core-3:9100"
+      ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
+      ZDB_ARCHIVE_BUCKET: zdb-backups
+      ZDB_ARCHIVE_ACCESS_KEY: zdbadmin
+      ZDB_ARCHIVE_SECRET_KEY: zdbadminsecret
+      ZDB_ARCHIVE_PATH_STYLE: "true"
+    ports:
+      - "18081:8080"
+    volumes:
+      - zdb-raft-1:/var/lib/zdb
+    depends_on:
+      archive-emulator:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - zdb-net
+
+  zdb-core-2:
+    profiles: ["raft"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.core
+    command:
+      - "--mode=core"
+      - "--data-dir=/var/lib/zdb"
+      - "--listen=0.0.0.0:8080"
+      - "--core-rpc-listen=0.0.0.0:9090"
+      - "--raft-listen=0.0.0.0:9100"
+    environment:
+      PORT: "8080"
+      ZDB_MODE: core
+      ZDB_DATA_DIR: /var/lib/zdb
+      ZDB_RAFT_ENABLED: "true"
+      ZDB_RAFT_NODE_ID: "2"
+      ZDB_RAFT_PEERS: "1=zdb-core-1:9100,2=zdb-core-2:9100,3=zdb-core-3:9100"
+      ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
+      ZDB_ARCHIVE_BUCKET: zdb-backups
+      ZDB_ARCHIVE_ACCESS_KEY: zdbadmin
+      ZDB_ARCHIVE_SECRET_KEY: zdbadminsecret
+      ZDB_ARCHIVE_PATH_STYLE: "true"
+    ports:
+      - "18082:8080"
+    volumes:
+      - zdb-raft-2:/var/lib/zdb
+    depends_on:
+      archive-emulator:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - zdb-net
+
+  zdb-core-3:
+    profiles: ["raft"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.core
+    command:
+      - "--mode=core"
+      - "--data-dir=/var/lib/zdb"
+      - "--listen=0.0.0.0:8080"
+      - "--core-rpc-listen=0.0.0.0:9090"
+      - "--raft-listen=0.0.0.0:9100"
+    environment:
+      PORT: "8080"
+      ZDB_MODE: core
+      ZDB_DATA_DIR: /var/lib/zdb
+      ZDB_RAFT_ENABLED: "true"
+      ZDB_RAFT_NODE_ID: "3"
+      ZDB_RAFT_PEERS: "1=zdb-core-1:9100,2=zdb-core-2:9100,3=zdb-core-3:9100"
+      ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
+      ZDB_ARCHIVE_BUCKET: zdb-backups
+      ZDB_ARCHIVE_ACCESS_KEY: zdbadmin
+      ZDB_ARCHIVE_SECRET_KEY: zdbadminsecret
+      ZDB_ARCHIVE_PATH_STYLE: "true"
+    ports:
+      - "18083:8080"
+    volumes:
+      - zdb-raft-3:/var/lib/zdb
+    depends_on:
+      archive-emulator:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - zdb-net
+
+  zdb-gateway-raft:
+    profiles: ["raft"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.gateway
+    command: ["--mode=gateway"]
+    environment:
+      PORT: "8080"
+      ZDB_MODE: gateway
+      ZDB_CORE_ENDPOINTS: zdb-core-1:9090,zdb-core-2:9090,zdb-core-3:9090
+      ZDB_HEALTH_PATH: /healthz
+      ZDB_METRICS_PATH: /metrics
+      ZDB_WS_IDLE_TIMEOUT_SEC: "3600"
+      ZDB_JWT_ISSUER: https://auth.zdb.local/
+      ZDB_JWT_AUDIENCE: zdb-api
+      ZDB_JWKS_URL: http://zdb-gateway-raft:8080/.well-known/jwks.json
+    ports:
+      - "8088:8080"
+    depends_on:
+      zdb-core-1:
+        condition: service_healthy
+      zdb-core-2:
+        condition: service_healthy
+      zdb-core-3:
+        condition: service_healthy
+    networks:
+      - zdb-net
+
+volumes:
+  zdb-archive-data:
+  zdb-core-data:
+  zdb-single-data:
+  zdb-raft-1:
+  zdb-raft-2:
+  zdb-raft-3:
+
+networks:
+  zdb-net:
+    driver: bridge
