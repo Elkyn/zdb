@@ -214,6 +214,7 @@ pub const GatewayServer = struct {
 
     clients_mutex: std.Io.Mutex = .init,
     core_clients: std.ArrayList(*CoreRpcClient) = .empty,
+    rpc_pool: std.ArrayList(*CoreRpcClient) = .empty,
     endpoint_retry_after_ns: std.AutoHashMapUnmanaged(usize, i64) = .empty,
     preferred_leader_ep: ?[]u8 = null,
     route_leaders: std.AutoHashMapUnmanaged(u64, []u8) = .empty,
@@ -439,6 +440,95 @@ pub const GatewayServer = struct {
         return chosen;
     }
 
+    const max_rpc_pool_per_endpoint: usize = 16;
+
+    /// Acquires a pooled data-plane/admin `*CoreRpcClient` for the resolved target endpoint.
+    /// Subscriptions continue to use the primary `core_clients` (1 per endpoint with `delta_cb` /
+    /// `disconnect_cb`), while concurrent RPCs lazily scale up to `max_rpc_pool_per_endpoint` (16)
+    /// parallel TCP+AEAD CoreRPC connections per Core node so `CoreNode` handles concurrent writes
+    /// in parallel and feeds `CoreRaftEngine`'s Leader-Follower Proposal Batcher at full speed.
+    fn acquireRpcClientForRoute(
+        self: *GatewayServer,
+        prefer_leader: bool,
+        route_hash: ?u64,
+        skip_eps: []const []const u8,
+    ) !*CoreRpcClient {
+        const primary = try self.acquireClientForRoute(prefer_leader, route_hash, skip_eps);
+        // Fast path: if the primary connection is completely idle (single-client workload), use it directly
+        // without opening any extra sockets.
+        if (primary.inFlightCount() == 0) {
+            return primary;
+        }
+
+        const target_ep = self.allocator.dupe(u8, primary.endpoint) catch return primary;
+        defer self.allocator.free(target_ep);
+
+        var dead_to_release: std.ArrayList(*CoreRpcClient) = .empty;
+        defer {
+            for (dead_to_release.items) |dc| dc.release();
+            dead_to_release.deinit(self.allocator);
+        }
+
+        var best: *CoreRpcClient = primary;
+        var best_inflight: usize = primary.inFlightCount();
+        var ep_pool_count: usize = 0;
+
+        self.clients_mutex.lockUncancelable(self.io);
+        var pi: usize = 0;
+        while (pi < self.rpc_pool.items.len) {
+            const c = self.rpc_pool.items[pi];
+            if (!c.isAlive()) {
+                _ = self.rpc_pool.swapRemove(pi);
+                dead_to_release.append(self.allocator, c) catch c.release();
+                continue;
+            }
+            if (std.mem.eql(u8, c.endpoint, target_ep)) {
+                ep_pool_count += 1;
+                const inf = c.inFlightCount();
+                if (inf < best_inflight) {
+                    best = c;
+                    best_inflight = inf;
+                }
+            }
+            pi += 1;
+        }
+        if (best != primary) {
+            best.retain();
+        }
+        self.clients_mutex.unlock(self.io);
+
+        if (best_inflight == 0 or ep_pool_count >= max_rpc_pool_per_endpoint) {
+            if (best != primary) primary.release();
+            return best;
+        }
+
+        // All existing sockets to `target_ep` are currently busy and pool is below cap:
+        // open a fresh stateless CoreRPC socket OUTSIDE `clients_mutex` (no delta/disconnect callbacks).
+        if (best != primary) best.release();
+        const fresh = CoreRpcClient.connectSecure(
+            self.allocator,
+            self.io,
+            target_ep,
+            self.config.effectiveGatewaySecret(),
+            null,
+            null,
+        ) catch return primary;
+
+        self.clients_mutex.lockUncancelable(self.io);
+        var cur_ep_count: usize = 0;
+        for (self.rpc_pool.items) |c| {
+            if (std.mem.eql(u8, c.endpoint, target_ep) and c.isAlive()) cur_ep_count += 1;
+        }
+        if (cur_ep_count < max_rpc_pool_per_endpoint) {
+            if (self.rpc_pool.append(self.allocator, fresh)) |_| {
+                fresh.retain(); // Caller gets a retained handle; pool holds the initial ref
+            } else |_| {}
+        }
+        self.clients_mutex.unlock(self.io);
+        primary.release();
+        return fresh;
+    }
+
     fn setRouteLeader(self: *GatewayServer, route_hash: ?u64, ep: []const u8) void {
         if (route_hash) |rh| {
             self.clients_mutex.lockUncancelable(self.io);
@@ -512,6 +602,14 @@ pub const GatewayServer = struct {
             if (c == dead) {
                 removed = self.core_clients.swapRemove(i);
                 break;
+            }
+        }
+        if (removed == null) {
+            for (self.rpc_pool.items, 0..) |c, i| {
+                if (c == dead) {
+                    removed = self.rpc_pool.swapRemove(i);
+                    break;
+                }
             }
         }
         self.clients_mutex.unlock(self.io);
@@ -697,6 +795,8 @@ pub const GatewayServer = struct {
         self.clients_mutex.lockUncancelable(self.io);
         for (self.core_clients.items) |c| c.release();
         self.core_clients.deinit(self.allocator);
+        for (self.rpc_pool.items) |c| c.release();
+        self.rpc_pool.deinit(self.allocator);
         self.endpoint_retry_after_ns.deinit(self.allocator);
         if (self.preferred_leader_ep) |pref| self.allocator.free(pref);
         var rlit = self.route_leaders.valueIterator();
@@ -1767,7 +1867,10 @@ pub const GatewayServer = struct {
             var saw_not_leader_this_round = false;
             var attempts_this_round: usize = 0;
             while (attempts_this_round < ep_count + 1) : (attempts_this_round += 1) {
-                const client = self.acquireClientForRoute(prefer_leader, route_hash, tried_not_leader.items) catch |err| switch (err) {
+                const client = (if (hdr.msg_type == .subscribe_req)
+                    self.acquireClientForRoute(prefer_leader, route_hash, tried_not_leader.items)
+                else
+                    self.acquireRpcClientForRoute(prefer_leader, route_hash, tried_not_leader.items)) catch |err| switch (err) {
                     error.AllEndpointsTried => break,
                     else => break,
                 };
@@ -1861,6 +1964,7 @@ pub const GatewayServer = struct {
     ) !http_ws.AdminHttpResult {
         const ep_count = @max(self.configuredEndpoints().len, 1);
         const max_rounds: usize = if (ep_count > 1) 40 else 2;
+        const route_hash = extractJsonAdminRouteHash(action, json_body);
 
         var last_not_leader: ?http_ws.AdminHttpResult = null;
         defer if (last_not_leader) |nl| allocator.free(nl.body);
@@ -1879,10 +1983,10 @@ pub const GatewayServer = struct {
             var saw_not_leader = false;
             var attempts: usize = 0;
             while (attempts < ep_count + 1) : (attempts += 1) {
-                const client = self.acquireClientFiltered(true, tried_not_leader.items) catch break;
+                const client = self.acquireRpcClientForRoute(true, route_hash, tried_not_leader.items) catch break;
                 if (client.callAdminSecurityWithJwt(allocator, auth, raw_jwt, action, json_body)) |res| {
                     if (res.status_code == 503 and std.mem.find(u8, res.body, "not_leader") != null) {
-                        self.clearPreferredLeaderIf(client.endpoint);
+                        self.clearRouteLeaderIf(route_hash, client.endpoint);
                         if (allocator.dupe(u8, client.endpoint)) |ep_dup| {
                             tried_not_leader.append(allocator, ep_dup) catch allocator.free(ep_dup);
                         } else |_| {}
@@ -1892,7 +1996,7 @@ pub const GatewayServer = struct {
                         saw_not_leader = true;
                         continue;
                     }
-                    self.setPreferredLeader(client.endpoint);
+                    self.setRouteLeader(route_hash, client.endpoint);
                     client.release();
                     return res;
                 } else |_| {
@@ -2092,6 +2196,48 @@ fn extractWireRouteHash(msg_type: wire.MsgType, payload: []const u8) ?u64 {
         }
     }
     return model.fnv1a64(raw_key[0..cut]);
+}
+
+/// Extracts a zero-allocation partition locality hash from JSON `/admin/mutate` (`"path"`)
+/// or `/admin/query` (`"collection"`) bodies so Multi-Raft Gateway routes stick straight
+/// to the exact shard leader on hop 1 (and pool across up to 16 parallel CoreRPC sockets).
+fn extractJsonAdminRouteHash(action_raw: u8, json_body: []const u8) ?u64 {
+    const act = std.enums.fromInt(http_ws.AdminSecurityAction, action_raw) orelse return null;
+    const key_needle: []const u8 = switch (act) {
+        .json_mutate => "\"path\"",
+        .json_query => "\"collection\"",
+        else => return null,
+    };
+    const is_doc_path = (act == .json_mutate);
+    const kpos = std.mem.find(u8, json_body, key_needle) orelse return null;
+    var p = kpos + key_needle.len;
+    while (p < json_body.len and (json_body[p] == ' ' or json_body[p] == '\t' or json_body[p] == ':')) : (p += 1) {}
+    if (p >= json_body.len or json_body[p] != '"') return null;
+    p += 1;
+    const start = p;
+    while (p < json_body.len and json_body[p] != '"') : (p += 1) {
+        if (json_body[p] == '\\') return null;
+    }
+    if (p >= json_body.len or p == start) return null;
+    const raw = json_body[start..p];
+    if (raw[0] != '/') return model.fnv1a64(raw);
+
+    // Count segments: 2-segment doc "/col/id" -> "/col"; 3+-segment "/orgs/acme/..." -> "/orgs/acme"
+    var slash_positions: [4]usize = undefined;
+    var n_slashes: usize = 0;
+    for (raw, 0..) |ch, idx| {
+        if (ch == '/' and n_slashes < slash_positions.len) {
+            slash_positions[n_slashes] = idx;
+            n_slashes += 1;
+        }
+    }
+    const cut: usize = if (n_slashes >= 3)
+        slash_positions[2]
+    else if (is_doc_path and n_slashes == 2)
+        slash_positions[1]
+    else
+        raw.len;
+    return model.fnv1a64(raw[0..cut]);
 }
 
 fn sliceContainsEndpoint(list: []const []const u8, ep: []const u8) bool {

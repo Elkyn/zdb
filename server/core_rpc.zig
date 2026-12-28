@@ -1360,6 +1360,7 @@ pub const CoreRpcClient = struct {
     stop_requested: std.atomic.Value(bool) = .init(false),
     disconnected: std.atomic.Value(bool) = .init(false),
     ref_count: std.atomic.Value(usize) = .init(1),
+    in_flight: std.atomic.Value(usize) = .init(0),
     delta_cb: ?DeltaCallback = null,
     disconnect_cb: ?DisconnectCallback = null,
     reader_thread: ?std.Thread = null,
@@ -1435,6 +1436,10 @@ pub const CoreRpcClient = struct {
 
     pub fn isAlive(self: *const CoreRpcClient) bool {
         return !self.disconnected.load(.acquire) and !self.stop_requested.load(.acquire);
+    }
+
+    pub fn inFlightCount(self: *const CoreRpcClient) usize {
+        return self.in_flight.load(.monotonic);
     }
 
     pub fn markDisconnected(self: *CoreRpcClient) void {
@@ -1588,6 +1593,9 @@ pub const CoreRpcClient = struct {
         auth_bytes: []const u8,
         payload: []const u8,
     ) ![]u8 {
+        _ = self.in_flight.fetchAdd(1, .monotonic);
+        defer _ = self.in_flight.fetchSub(1, .monotonic);
+
         const rpc_id = self.next_rpc_id.fetchAdd(1, .monotonic);
         var call = PendingCall{};
 
