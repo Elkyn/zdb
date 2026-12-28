@@ -1,24 +1,62 @@
-name: Deploy ZDB Docs to GitHub Pages
+name: Verify & Deploy ZDB Docs to GitHub Pages
 
 on:
   push:
     branches: ["main"]
     paths:
       - "docs/**"
+      - "README.md"
+      - "sdks/**"
+      - "cli/**"
+      - "server/**"
+      - "scripts/build_docs.mjs"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    paths:
+      - "docs/**"
+      - "README.md"
+      - "sdks/**"
+      - "cli/**"
+      - "server/**"
+      - "scripts/build_docs.mjs"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: "pages"
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('pages-verify-{0}', github.ref) || 'pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Syntax-check docs scripts
+        run: |
+          node --check docs/assets/app.js
+          node --check scripts/build_docs.mjs
+      - name: Verify generated spec pages, links, anchors, and stale API guard
+        run: node scripts/build_docs.mjs --check
+      - name: Run documented SDK & RLS snippet verification suite
+        run: node --test docs/snippets/verify_docs.test.ts
+
   deploy:
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -26,6 +64,14 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build & verify spec pages
+        run: |
+          node scripts/build_docs.mjs
+          node scripts/build_docs.mjs --check
       - name: Setup Pages
         uses: actions/configure-pages@v5
       - name: Upload artifact

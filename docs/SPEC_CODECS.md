@@ -21,8 +21,12 @@ All keys are big-endian and strictly lexicographically order-preserving (`std.me
 ### 1.2 Byte Escaping & Prefix Bounds
 - `enc_bytes_no_term(b)`: replaces every `0x00` byte with `0x00 0xFF`.
 - `enc_bytes(b)`: `enc_bytes_no_term(b) || 0x00 0x00`.
-- Child prefix scan for path `P`:
-  `[0x01 | enc_bytes(partition_id) | enc_bytes_no_term(P ++ "/"), 0x01 | enc_bytes(partition_id) | enc_bytes_no_term(P ++ "/") | 0xFF)`.
+- Child prefix scan (`encodeRecordPrefixRange` in `core/codec/storage_codec.zig`) strictly enumerates descendants under path `P` while excluding `P` itself:
+  - **Non-root `P` (`P != "/"`)**:
+    `[0x01 | enc_bytes(partition_id) | enc_bytes_no_term(P ++ "/"), 0x01 | enc_bytes(partition_id) | enc_bytes_no_term(P ++ "/") | 0xFF)`.
+  - **Root `P == "/"` edge case**:
+    Do **not** append a second `'/'`. Because the exact record key for `"/"` ends with the `0x00 0x00` byte-string terminator (`0x01 | enc_bytes(partition_id) | "/" | 0x00 0x00`), the lower bound appends `0x00 0x01` to exclude `"/"` itself while matching every child path `"/..."`:
+    `[0x01 | enc_bytes(partition_id) | "/" | 0x00 0x01, 0x01 | enc_bytes(partition_id) | "/" | 0xFF)`.
 
 ### 1.3 Unified Order-Preserving Index Key Value Encoding
 | Tag | Type | Encoding |

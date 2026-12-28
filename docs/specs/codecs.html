@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Binary &amp; Storage Codecs — ZDB Specs</title>
+  <meta name="description" content="Canonical ZDB binary wire framing, order-preserving storage key encoding, and FFI ABI codecs." />
+  <script>
+    (() => {
+      try {
+        const t = localStorage.getItem("zdb-theme");
+        if (t === "light" || t === "dark") {
+          document.documentElement.setAttribute("data-theme", t);
+        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+          document.documentElement.setAttribute("data-theme", "light");
+        }
+      } catch {}
+    })();
+  </script>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <div style="display:flex;align-items:center;gap:10px">
+        <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-label="Toggle specs navigation" aria-expanded="false" aria-controls="docs-sidebar">☰ Menu</button>
+        <a class="brand" href="../index.html">
+          <span class="brand-mark">Z</span>
+          <span>ZDB</span>
+          <span class="brand-badge">Spec</span>
+        </a>
+      </div>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../index.html">Home</a>
+        <a href="../docs.html">Documentation</a>
+        <a href="../docs.html#specs" class="active">Specs</a>
+      </nav>
+      <div class="nav-actions">
+        <button id="theme-toggle" class="icon-btn" type="button">☀ Light</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-layout">
+    <aside id="docs-sidebar" class="docs-sidebar" aria-label="Specifications Navigation">
+      <div class="sidebar-group">
+        <div class="sidebar-title">Navigation</div>
+        <ul class="sidebar-nav">
+          <li><a href="../docs.html">← Back to Documentation</a></li>
+          <li><a href="../index.html">Overview Home</a></li>
+        </ul>
+      </div>
+
+      <div class="sidebar-group">
+        <div class="sidebar-title">Technical Specs</div>
+        <ul class="sidebar-nav">
+          <li><a href="architecture.html">Architecture Plan (FR)</a></li>
+          <li><a href="codecs.html" class="active">Binary &amp; Storage Codecs</a></li>
+          <li><a href="semantic-contract.html">Semantic Contract</a></li>
+          <li><a href="deploy-topologies.html">Deploy Topologies</a></li>
+          <li><a href="benchmarks.html">Benchmarks &amp; Methodology</a></li>
+        </ul>
+      </div>
+    </aside>
+
+    <main class="docs-main">
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px;font-size:0.88rem">
+        <a href="../docs.html">← Back to Documentation</a>
+        <span class="brand-badge">Spec</span>
+      </div>
+
+<h1 id="zdb-binary-codecs-specification-spec-codecs-md">ZDB Binary Codecs Specification (<code>SPEC_CODECS.md</code>)</h1>
+
+<p><strong>Status</strong>: Canonical (Jalon 0) <strong>Modules</strong>: <code>core/codec/storage_codec.zig</code>, <code>core/codec/wire_codec.zig</code>, <code>core/codec/ffi_codec.zig</code></p>
+
+<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+
+<section id="1-storage-codec-storage-codec-zig">
+<h2>1. Storage Codec (<code>storage_codec.zig</code>)</h2>
+
+<p>All keys are big-endian and strictly lexicographically order-preserving (<code>std.mem.order(u8, encode(a), encode(b)) == Value.compare(a, b)</code>).</p>
+
+<h3 id="1-1-key-families">1.1 Key Families</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th style="text-align:center">Prefix</th><th style="text-align:left">Key Layout</th><th style="text-align:left">Value</th></tr></thead>
+<tbody>
+<tr><td style="text-align:center"><code>0x01</code></td><td style="text-align:left"><code>0x01 | enc_bytes(partition_id) | enc_bytes(path)</code></td><td style="text-align:left"><code>RecordEnvelope(rev: u64 BE, gen: u64 BE, deleted: u8, payload)</code></td></tr>
+<tr><td style="text-align:center"><code>0x02</code></td><td style="text-align:left"><code>0x02 | enc_bytes(partition_id) | index_id (u32 BE) | enc_tuple(...) | enc_bytes(path)</code></td><td style="text-align:left"><code>∅</code> (0 bytes)</td></tr>
+<tr><td style="text-align:center"><code>0x03</code></td><td style="text-align:left"><code>0x03 | enc_bytes(partition_id) | revision (u64 BE) | ordinal (u32 BE)</code></td><td style="text-align:left"><code>ChangeEvent</code></td></tr>
+<tr><td style="text-align:center"><code>0x04</code></td><td style="text-align:left"><code>0x04 | enc_bytes(partition_id) | enc_bytes(client_id) | enc_bytes(mutation_id)</code></td><td style="text-align:left"><code>MutationReceipt</code></td></tr>
+<tr><td style="text-align:center"><code>0x05</code></td><td style="text-align:left"><code>0x05 | enc_bytes(partition_id) | enc_bytes(meta_key)</code></td><td style="text-align:left">Metadata value (<code>database_epoch</code>, <code>security_version</code>, <code>next_revision</code>, <code>gc_floor_revision</code>, <code>index_state</code>, <code>raft_applied_index</code>)</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="1-2-byte-escaping-prefix-bounds">1.2 Byte Escaping &amp; Prefix Bounds</h3>
+
+<ul>
+<li><code>enc_bytes_no_term(b)</code>: replaces every <code>0x00</code> byte with <code>0x00 0xFF</code>.
+</li>
+<li><code>enc_bytes(b)</code>: <code>enc_bytes_no_term(b) || 0x00 0x00</code>.
+</li>
+<li>Child prefix scan (<code>encodeRecordPrefixRange</code> in <code>core/codec/storage_codec.zig</code>) strictly enumerates descendants under path <code>P</code> while excluding <code>P</code> itself:
+<ul>
+<li><strong>Non-root <code>P</code> (<code>P != &quot;/&quot;</code>)</strong>:
+<br /><code>[0x01 | enc_bytes(partition_id) | enc_bytes_no_term(P ++ &quot;/&quot;), 0x01 | enc_bytes(partition_id) | enc_bytes_no_term(P ++ &quot;/&quot;) | 0xFF)</code>.
+</li>
+<li><strong>Root <code>P == &quot;/&quot;</code> edge case</strong>:
+<br />Do <strong>not</strong> append a second <code>&#39;/&#39;</code>. Because the exact record key for <code>&quot;/&quot;</code> ends with the <code>0x00 0x00</code> byte-string terminator (<code>0x01 | enc_bytes(partition_id) | &quot;/&quot; | 0x00 0x00</code>), the lower bound appends <code>0x00 0x01</code> to exclude <code>&quot;/&quot;</code> itself while matching every child path <code>&quot;/...&quot;</code>:
+<br /><code>[0x01 | enc_bytes(partition_id) | &quot;/&quot; | 0x00 0x01, 0x01 | enc_bytes(partition_id) | &quot;/&quot; | 0xFF)</code>.
+</li>
+</ul>
+</li>
+</ul>
+
+<h3 id="1-3-unified-order-preserving-index-key-value-encoding">1.3 Unified Order-Preserving Index Key Value Encoding</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th style="text-align:center">Tag</th><th style="text-align:left">Type</th><th style="text-align:left">Encoding</th></tr></thead>
+<tbody>
+<tr><td style="text-align:center"><code>0x01</code></td><td style="text-align:left"><code>null</code></td><td style="text-align:left"><code>0x01</code></td></tr>
+<tr><td style="text-align:center"><code>0x02</code></td><td style="text-align:left"><code>boolean</code></td><td style="text-align:left"><code>0x02 | (0x00 if false else 0x01)</code></td></tr>
+<tr><td style="text-align:center"><code>0x03</code></td><td style="text-align:left"><code>number</code> (<code>int64</code> / <code>float64</code>)</td><td style="text-align:left">See Section 1.4</td></tr>
+<tr><td style="text-align:center"><code>0x04</code></td><td style="text-align:left"><code>timestamp</code></td><td style="text-align:left"><code>0x04 | u64_be(@bitCast(ts) ^ (1 &lt;&lt; 63))</code></td></tr>
+<tr><td style="text-align:center"><code>0x05</code></td><td style="text-align:left"><code>string</code></td><td style="text-align:left"><code>0x05 | enc_bytes(s)</code></td></tr>
+<tr><td style="text-align:center"><code>0x06</code></td><td style="text-align:left"><code>bytes</code></td><td style="text-align:left"><code>0x06 | enc_bytes(b)</code></td></tr>
+<tr><td style="text-align:center"><code>0x07</code></td><td style="text-align:left"><code>reference</code></td><td style="text-align:left"><code>0x07 | enc_bytes(path.bytes)</code></td></tr>
+<tr><td style="text-align:center"><code>0x08</code></td><td style="text-align:left"><code>array</code></td><td style="text-align:left"><code>0x08 | (0x01 | enc(elem_i))* | 0x00</code></td></tr>
+<tr><td style="text-align:center"><code>0x09</code></td><td style="text-align:left"><code>object</code></td><td style="text-align:left"><code>0x09 | (0x01 | enc_bytes(key_i) | enc(val_i))* | 0x00</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p><strong><code>DESC</code> Direction</strong>: Every byte of the <code>ASC</code> key value encoding is XORed with <code>0xFF</code>. Because all encodings are strictly prefix-free, bitwise inversion strictly reverses lexicographical order.</p>
+
+<h3 id="1-4-unified-numeric-encoding-0x03">1.4 Unified Numeric Encoding (<code>0x03</code>)</h3>
+
+<p>Both <code>int64</code> and <code>float64</code> encode with tag <code>0x03</code> using exponent bias <strong><code>32768</code></strong> (<code>biased: u16 = unbiased_exp + 32768</code>) and 64-bit normalized mantissa <code>mantissa_norm</code> (leading <code>1</code> bit aligned at bit 63):</p>
+
+<ul>
+<li><code>0x03 0x00</code>: <code>-Inf</code>
+</li>
+<li><code>0x03 0x01 | ~u16_be(biased) | ~u64_be(mantissa_norm)</code>: negative finite (<code>&lt; 0</code>)
+</li>
+<li><code>0x03 0x02</code>: <code>0</code>, <code>-0.0</code>, <code>+0.0</code>
+</li>
+<li><code>0x03 0x03 | u16_be(biased) | u64_be(mantissa_norm)</code>: positive finite (<code>&gt; 0</code>)
+</li>
+<li><code>0x03 0x04</code>: <code>+Inf</code>
+</li>
+<li><code>0x03 0x05</code>: <code>NaN</code>
+</li>
+</ul>
+
+<p>This ensures <code>encode(int64(5)) == encode(float64(5.0))</code>, lossless <code>2^53 &lt; 2^53 + 1</code> byte ordering, and exact subnormal <code>f64</code> coverage (<code>-1074 + 32768 = 31694</code>).</p>
+
+<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+
+</section>
+
+<section id="2-wire-codec-wire-codec-zig">
+<h2>2. Wire Codec (<code>wire_codec.zig</code>)</h2>
+
+<h3 id="2-1-16-byte-little-endian-frame-header">2.1 16-Byte Little-Endian Frame Header</h3>
+
+<div class="code-wrap">
+  <div class="code-head"><span>text</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>Offset  Size  Field
+0       2     magic       (u16 LE = 0x5A44)
+2       1     version     (u8 = 1)
+3       1     msg_type    (MsgType u8)
+4       2     flags       (u16 LE)
+6       2     reserved    (u16 LE)
+8       4     request_id  (u32 LE)
+12      4     payload_len (u32 LE)</code></pre>
+</div>
+
+<h3 id="2-2-message-types">2.2 Message Types</h3>
+
+<p><code>auth_req (1)</code>, <code>auth_resp (2)</code>, <code>query_req (3)</code>, <code>query_resp (4)</code>, <code>mutate_req (5)</code>, <code>mutate_resp (6)</code>, <code>tx_req (7)</code>, <code>tx_resp (8)</code>, <code>subscribe_req (9)</code>, <code>subscribe_ack (10)</code>, <code>subscribe_delta (11)</code>, <code>subscribe_resync (12)</code>, <code>unsubscribe_req (13)</code>, <code>sync_pull_req (14)</code>, <code>sync_pull_resp (15)</code>, <code>explain_req (16)</code>, <code>explain_resp (17)</code>, <code>admin_index_req (18)</code>, <code>admin_index_resp (19)</code>, <code>admin_backup_req (20)</code>, <code>admin_backup_resp (21)</code>, <code>ping (22)</code>, <code>pong (23)</code>, <code>error_resp (255)</code>.</p>
+
+<h3 id="2-3-split-cursors">2.3 Split Cursors</h3>
+
+<ul>
+<li><strong><code>Cursor</code> (Sync / Subscription)</strong>:
+<br /><code>{ database_epoch: u64, partition_id: bytes, revision: u64, query_hash: u64, security_version: u64, partition_cursors: []PartitionRevision }</code>.
+</li>
+<li><strong><code>PageCursor</code> (Query Pagination)</strong>:
+<br /><code>{ database_epoch: u64, query_hash: u64, security_version: u64, snapshot_revision: u64, last_sort_tuple: []Value, last_path: Path }</code>.
+</li>
+</ul>
+
+<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+
+</section>
+
+<section id="3-ffi-abi-codec-ffi-codec-zig">
+<h2>3. FFI ABI Codec (<code>ffi_codec.zig</code>)</h2>
+
+<ul>
+<li><strong>Native C-ABI / N-API Buffer</strong>:
+<br /><code>ZdbBuffer { uint8_t* ptr; size_t len; size_t cap; void* arena_handle; }</code>
+</li>
+<li><strong><code>wasm32</code> Packed Result</strong>:
+<br /><code>u64 = (@as(u64, out_ptr) &lt;&lt; 32) | @as(u64, out_len)</code> pointing to <code>[u32_le status_code | canonical_payload]</code>.
+</li>
+<li>Canonical Value and <code>RecordEnvelope</code> batch framing reuses little-endian Wire value encoding for zero ambiguity across Zig, WASM, Node N-API, Swift, and Kotlin.
+</li>
+</ul>
+</section>
+    </main>
+
+    <aside class="docs-toc" aria-label="On this page">
+      <div class="docs-toc-title">On this page</div>
+      <a href="#1-storage-codec-storage-codec-zig" class="active">1. Storage Codec (storage_codec.zig)</a>
+      <a href="#1-1-key-families" style="padding-left:20px;font-size:0.78rem">1.1 Key Families</a>
+      <a href="#1-2-byte-escaping-prefix-bounds" style="padding-left:20px;font-size:0.78rem">1.2 Byte Escaping &amp; Prefix Bounds</a>
+      <a href="#1-3-unified-order-preserving-index-key-value-encoding" style="padding-left:20px;font-size:0.78rem">1.3 Unified Order-Preserving Index Key Value Encoding</a>
+      <a href="#1-4-unified-numeric-encoding-0x03" style="padding-left:20px;font-size:0.78rem">1.4 Unified Numeric Encoding (0x03)</a>
+      <a href="#2-wire-codec-wire-codec-zig">2. Wire Codec (wire_codec.zig)</a>
+      <a href="#2-1-16-byte-little-endian-frame-header" style="padding-left:20px;font-size:0.78rem">2.1 16-Byte Little-Endian Frame Header</a>
+      <a href="#2-2-message-types" style="padding-left:20px;font-size:0.78rem">2.2 Message Types</a>
+      <a href="#2-3-split-cursors" style="padding-left:20px;font-size:0.78rem">2.3 Split Cursors</a>
+      <a href="#3-ffi-abi-codec-ffi-codec-zig">3. FFI ABI Codec (ffi_codec.zig)</a>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div><strong>ZDB</strong> — Pure Zig Local-First Real-Time Database</div>
+      <div class="footer-links">
+        <a href="../index.html">Home</a>
+        <a href="../docs.html">Documentation</a>
+        <a href="architecture.html">Architecture</a>
+        <a href="codecs.html">Codecs</a>
+        <a href="semantic-contract.html">Semantics</a>
+        <a href="deploy-topologies.html">Deploy</a>
+        <a href="benchmarks.html">Benchmarks</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../assets/app.js"></script>
+</body>
+</html>

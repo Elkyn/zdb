@@ -1,0 +1,858 @@
+#!/usr/bin/env node
+/**
+ * ZDB Docs Static Generator & Integrity Verifier (Zero Dependencies, Pure Node.js ESM).
+ *
+ * Usage:
+ *   node scripts/build_docs.mjs          # Generate themed HTML pages under docs/specs/
+ *   node scripts/build_docs.mjs --check  # Verify specs are up-to-date, links/anchors resolve,
+ *                                        # and zero stale/broken API strings exist in docs/README
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, "..");
+const DOCS_DIR = path.join(REPO_ROOT, "docs");
+const SPECS_DIR = path.join(DOCS_DIR, "specs");
+
+const SPECS = [
+  {
+    src: "ARCHITECTURE_PLAN.md",
+    out: "architecture.html",
+    title: "Architecture Plan (FR) — ZDB Specs",
+    shortTitle: "Architecture Plan (FR)",
+    badge: "Spec · FR",
+    lang: "fr",
+    description:
+      "Full ZDB system architecture, Multi-Raft partitioning, storage tiers, codecs, and implementation plan (FR).",
+  },
+  {
+    src: "SPEC_CODECS.md",
+    out: "codecs.html",
+    title: "Binary & Storage Codecs — ZDB Specs",
+    shortTitle: "Binary & Storage Codecs",
+    badge: "Spec",
+    lang: "en",
+    description:
+      "Canonical ZDB binary wire framing, order-preserving storage key encoding, and FFI ABI codecs.",
+  },
+  {
+    src: "SPEC_SEMANTIC_CONTRACT.md",
+    out: "semantic-contract.html",
+    title: "Semantic Contract — ZDB Specs",
+    shortTitle: "Semantic Contract",
+    badge: "Spec",
+    lang: "en",
+    description:
+      "Canonical ZDB Value type system, strict total ordering, absent vs null semantics, boundaries, mutations, and OCC.",
+  },
+  {
+    src: "DEPLOY_TOPOLOGIES.md",
+    out: "deploy-topologies.html",
+    title: "Deploy Topologies — ZDB Specs",
+    shortTitle: "Deploy Topologies",
+    badge: "Ops",
+    lang: "en",
+    description:
+      "All five ZDB deployment topologies: Embedded, Single-Node, HA Single-Raft + Gateways, Multi-Raft, and Backup/Restore.",
+  },
+  {
+    src: "BENCHMARKS.md",
+    out: "benchmarks.html",
+    title: "Benchmarks & Methodology — ZDB Specs",
+    shortTitle: "Benchmarks & Methodology",
+    badge: "Bench",
+    lang: "en",
+    description:
+      "ZDB equivalent-durability benchmark methodology, 12 embedded workloads, 15 observability metrics, and live-server E2E suite.",
+  },
+];
+
+const MD_LINK_MAP = new Map(SPECS.map((s) => [s.src.toLowerCase(), s.out]));
+
+const FORBIDDEN_PATTERNS = [
+  { regex: /\.getResult\(/g, reason: "Removed/invalid SDK method .getResult() (use .list() or .get())" },
+  { regex: /\.includeRef\(/g, reason: "Invalid SDK method .includeRef() (use .include())" },
+  { regex: /\.startAfter\(/g, reason: "Invalid SDK method .startAfter() (use .cursor(nextPageCursor))" },
+  { regex: /\bZDB_LISTEN\b/g, reason: "Invalid env var ZDB_LISTEN (use --listen / PORT)" },
+  { regex: /\bclient\.path\(/g, reason: "Invalid SDK method client.path() (use client.at() / client.doc() / client.collection())" },
+  { regex: /\brequest\.auth\.sub\b/g, reason: "Invalid Firestore-style RLS syntax request.auth.sub (use auth.uid)" },
+  { regex: /\bexisting\.authorId\b/g, reason: "Invalid RLS root existing.* (use record.*)" },
+  { regex: /\.contains\(['"]admin['"]\)/g, reason: "Invalid RLS method call .contains('admin') (use isMember($orgId, ['admin']) or 'admin' in ...)" },
+  { regex: /\bctx\.localPayload\b/g, reason: "Invalid conflict context property ctx.localPayload (use ctx.localValue)" },
+  { regex: /action:\s*["']retryWith["']/g, reason: "Invalid conflict resolution action 'retryWith' (call ctx.retryWith(...) or action: 'retry')" },
+  { regex: /\bZDB_ARCHIVE_PATH_STYLE\b/g, reason: "Unsupported/stale env var ZDB_ARCHIVE_PATH_STYLE" },
+];
+
+const FORBIDDEN_CHECK_FILES = [
+  path.join(DOCS_DIR, "index.html"),
+  path.join(DOCS_DIR, "docs.html"),
+  path.join(REPO_ROOT, "README.md"),
+];
+
+// ---------------------------------------------------------------------------
+// HTML & Markdown Utilities
+// ---------------------------------------------------------------------------
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function stripInlineMarkdown(text) {
+  return String(text)
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/\*([^*]+)\*/g, "$1")
+    .replace(/(^|[^\w])_([^_]+)_(?=[^\w]|$)/g, "$1$2")
+    .replace(/~~([^~]+)~~/g, "$1")
+    .trim();
+}
+
+function makeSlugger() {
+  const seen = new Map();
+  return (headingText) => {
+    const plain = stripInlineMarkdown(headingText)
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    const base = plain || "section";
+    const count = seen.get(base) ?? 0;
+    seen.set(base, count + 1);
+    return count === 0 ? base : `${base}-${count + 1}`;
+  };
+}
+
+function rewriteMarkdownUrl(rawUrl) {
+  const trimmed = rawUrl.trim();
+  if (/^(https?:|mailto:|tel:|data:|#)/i.test(trimmed)) {
+    return trimmed;
+  }
+  const hashIdx = trimmed.indexOf("#");
+  const urlPath = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const fragment = hashIdx >= 0 ? trimmed.slice(hashIdx) : "";
+  const cleanedPath = urlPath.replace(/^(\.\.\/)?(docs\/)?(\.\/)?/, "");
+  const mapped = MD_LINK_MAP.get(path.basename(cleanedPath).toLowerCase());
+  if (mapped) {
+    return `${mapped}${fragment}`;
+  }
+  return trimmed;
+}
+
+function renderInline(raw) {
+  const codePlaceholders = [];
+  let text = String(raw).replace(/`([^`]+)`/g, (_m, code) => {
+    const idx = codePlaceholders.length;
+    codePlaceholders.push(`<code>${escapeHtml(code)}</code>`);
+    return `\u0000CODE${idx}\u0000`;
+  });
+
+  // Escape raw HTML outside of code spans
+  text = escapeHtml(text);
+
+  // Links: [label](url)
+  text = text.replace(/\[([^\]]+)\]\(([^)\s]+(?:\s+&quot;[^&]*&quot;)?)\)/g, (_m, label, target) => {
+    const rawHref = target.split(/\s+/)[0].replace(/&amp;/g, "&");
+    const rewritten = rewriteMarkdownUrl(rawHref);
+    const isExternal = /^https?:\/\//i.test(rewritten);
+    const extra = isExternal ? ' target="_blank" rel="noopener"' : "";
+    return `<a href="${escapeHtml(rewritten)}"${extra}>${label}</a>`;
+  });
+
+  // Bold (**text** and __text__)
+  text = text.replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>");
+  text = text.replace(/(^|[^\w])__([^_\n]+?)__(?=[^\w]|$)/g, "$1<strong>$2</strong>");
+
+  // Strikethrough (~~text~~)
+  text = text.replace(/~~([^~\n]+?)~~/g, "<del>$1</del>");
+
+  // Italic (*text* and word-bounded _text_)
+  text = text.replace(/\*([^*\n]+?)\*/g, "<em>$1</em>");
+  text = text.replace(/(^|[^\w])_([^_\n]+?)_(?=[^\w]|$)/g, "$1<em>$2</em>");
+
+  // Restore inline code spans
+  text = text.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx) => codePlaceholders[Number(idx)]);
+
+  return text;
+}
+
+function splitTableRow(line) {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) {
+    trimmed = trimmed.slice(0, -1);
+  }
+  const cells = [];
+  let cur = "";
+  let inCode = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === "\\" && i + 1 < trimmed.length && trimmed[i + 1] === "|") {
+      cur += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      cells.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function isTableSeparator(line) {
+  const trimmed = line.trim();
+  if (!trimmed.includes("-")) return false;
+  const cells = splitTableRow(trimmed);
+  if (cells.length === 0) return false;
+  return cells.every((c) => /^:?-{3,}:?$/.test(c));
+}
+
+function parseTableAlignments(line) {
+  return splitTableRow(line).map((c) => {
+    const left = c.startsWith(":");
+    const right = c.endsWith(":");
+    if (left && right) return "center";
+    if (right) return "right";
+    if (left) return "left";
+    return null;
+  });
+}
+
+function isHeadingLine(line) {
+  return /^#{1,4}\s+/.test(line);
+}
+
+function isFenceLine(line) {
+  return /^`{3,}/.test(line.trim());
+}
+
+function isHrLine(line) {
+  return /^\s*(?:-\s*-\s*-+|_\s*_\s*_|\*\s*\*\s*\*+)[ \t-*_]*$/.test(line) && !/^\s*[-*+]\s+\S/.test(line);
+}
+
+function isBlockquoteLine(line) {
+  return /^\s*>/.test(line);
+}
+
+function matchListItem(line) {
+  const m = /^(\s*)([-*+]|\d+\.)\s+(.*)$/.exec(line);
+  if (!m) return null;
+  const indent = m[1].replace(/\t/g, "  ").length;
+  const tag = /^\d+\.$/.test(m[2]) ? "ol" : "ul";
+  return { indent, tag, content: m[3] };
+}
+
+function parseMarkdownBlocks(lines, ctx) {
+  const out = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Skip blank lines
+    if (line.trim() === "") {
+      i++;
+      continue;
+    }
+
+    // Fenced code block
+    const fenceMatch = /^(`{3,})([^\s`]*)\s*$/.exec(line.trim());
+    if (fenceMatch) {
+      const fenceTicks = fenceMatch[1];
+      const lang = fenceMatch[2] || "text";
+      const codeLines = [];
+      i++;
+      while (i < lines.length) {
+        if (lines[i].trim().startsWith(fenceTicks) && /^`+\s*$/.test(lines[i].trim())) {
+          i++;
+          break;
+        }
+        codeLines.push(lines[i]);
+        i++;
+      }
+      const codeText = codeLines.join("\n");
+      out.push(
+        `<div class="code-wrap">\n` +
+          `  <div class="code-head"><span>${escapeHtml(lang)}</span><button class="copy-btn" type="button">Copy</button></div>\n` +
+          `  <pre><code>${escapeHtml(codeText)}</code></pre>\n` +
+          `</div>`,
+      );
+      continue;
+    }
+
+    // Headings (h1..h4)
+    const headingMatch = /^(#{1,4})\s+(.+?)\s*#*\s*$/.exec(line);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      const rawText = headingMatch[2].trim();
+      const slug = ctx.slugger(rawText);
+      const plainText = stripInlineMarkdown(rawText);
+      const inlineHtml = renderInline(rawText);
+      if (ctx.topLevel) {
+        ctx.headings.push({ level, id: slug, text: plainText });
+      }
+      if (level === 2 && ctx.topLevel) {
+        if (ctx.sectionOpen) {
+          out.push("</section>");
+        }
+        out.push(`<section id="${slug}">\n<h2>${inlineHtml}</h2>`);
+        ctx.sectionOpen = true;
+      } else {
+        out.push(`<h${level} id="${slug}">${inlineHtml}</h${level}>`);
+      }
+      i++;
+      continue;
+    }
+
+    // Horizontal rule
+    if (isHrLine(line)) {
+      out.push('<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />');
+      i++;
+      continue;
+    }
+
+    // GFM Table
+    if (line.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      const headers = splitTableRow(line);
+      const aligns = parseTableAlignments(lines[i + 1]);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() !== "" && lines[i].includes("|")) {
+        rows.push(splitTableRow(lines[i]));
+        i++;
+      }
+      const alignAttr = (idx) => (aligns[idx] ? ` style="text-align:${aligns[idx]}"` : "");
+      const thead =
+        "<thead><tr>" +
+        headers.map((h, idx) => `<th${alignAttr(idx)}>${renderInline(h)}</th>`).join("") +
+        "</tr></thead>";
+      const tbody =
+        "<tbody>\n" +
+        rows
+          .map(
+            (r) =>
+              "<tr>" +
+              headers
+                .map((_, idx) => `<td${alignAttr(idx)}>${renderInline(r[idx] ?? "")}</td>`)
+                .join("") +
+              "</tr>",
+          )
+          .join("\n") +
+        "\n</tbody>";
+      out.push(`<div class="table-wrap">\n<table>\n${thead}\n${tbody}\n</table>\n</div>`);
+      continue;
+    }
+
+    // Blockquote & GitHub Alerts ([!NOTE], [!IMPORTANT], [!WARNING], [!TIP], [!CAUTION])
+    if (isBlockquoteLine(line)) {
+      const bqLines = [];
+      while (i < lines.length && isBlockquoteLine(lines[i])) {
+        bqLines.push(lines[i].replace(/^\s*>\s?/, ""));
+        i++;
+      }
+      const firstLine = (bqLines[0] || "").trim();
+      const alertMatch = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i.exec(firstLine);
+      if (alertMatch) {
+        const kind = alertMatch[1].toUpperCase();
+        const variantClass =
+          kind === "NOTE" || kind === "TIP"
+            ? "callout cyan"
+            : kind === "IMPORTANT"
+              ? "callout emerald"
+              : "callout";
+        const label = kind.charAt(0) + kind.slice(1).toLowerCase();
+        const innerHtml = parseMarkdownBlocks(bqLines.slice(1), {
+          slugger: ctx.slugger,
+          headings: ctx.headings,
+          topLevel: false,
+          sectionOpen: false,
+        });
+        out.push(
+          `<div class="${variantClass}" role="note">\n` +
+            `  <p style="margin:0 0 6px"><strong>${label}</strong></p>\n` +
+            `  ${innerHtml}\n` +
+            `</div>`,
+        );
+      } else {
+        const innerHtml = parseMarkdownBlocks(bqLines, {
+          slugger: ctx.slugger,
+          headings: ctx.headings,
+          topLevel: false,
+          sectionOpen: false,
+        });
+        out.push(`<blockquote class="callout">\n${innerHtml}\n</blockquote>`);
+      }
+      continue;
+    }
+
+    // Lists (ordered & unordered, with nesting)
+    if (matchListItem(line)) {
+      const stack = [];
+      const chunks = [];
+
+      const closeOne = () => {
+        const top = stack.pop();
+        if (top.liOpen) chunks.push("</li>");
+        chunks.push(`</${top.tag}>`);
+      };
+
+      while (i < lines.length) {
+        const cur = lines[i];
+        if (cur.trim() === "") {
+          // Check if next non-blank line continues a list
+          let j = i + 1;
+          while (j < lines.length && lines[j].trim() === "") j++;
+          if (j < lines.length && matchListItem(lines[j])) {
+            i = j;
+            continue;
+          }
+          break;
+        }
+        const item = matchListItem(cur);
+        if (item) {
+          if (stack.length === 0) {
+            chunks.push(`<${item.tag}>`);
+            stack.push({ tag: item.tag, indent: item.indent, liOpen: false });
+          } else {
+            let top = stack[stack.length - 1];
+            if (item.indent > top.indent) {
+              chunks.push(`<${item.tag}>`);
+              stack.push({ tag: item.tag, indent: item.indent, liOpen: false });
+            } else {
+              while (stack.length > 1 && item.indent < stack[stack.length - 1].indent) {
+                closeOne();
+              }
+              top = stack[stack.length - 1];
+              if (top.tag !== item.tag && item.indent === top.indent) {
+                closeOne();
+                chunks.push(`<${item.tag}>`);
+                stack.push({ tag: item.tag, indent: item.indent, liOpen: false });
+              } else if (top.liOpen) {
+                chunks.push("</li>");
+                top.liOpen = false;
+              }
+            }
+          }
+          const active = stack[stack.length - 1];
+          chunks.push(`<li>${renderInline(item.content)}`);
+          active.liOpen = true;
+          i++;
+          continue;
+        }
+
+        // Indented continuation line for current list item
+        if (/^\s+\S/.test(cur) && !isFenceLine(cur) && !isHeadingLine(cur) && !isBlockquoteLine(cur)) {
+          chunks.push(`<br />${renderInline(cur.trim())}`);
+          i++;
+          continue;
+        }
+
+        break;
+      }
+
+      while (stack.length > 0) {
+        closeOne();
+      }
+      out.push(chunks.join("\n"));
+      continue;
+    }
+
+    // Paragraph
+    const paraLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() !== "" &&
+      !isFenceLine(lines[i]) &&
+      !isHeadingLine(lines[i]) &&
+      !isHrLine(lines[i]) &&
+      !isBlockquoteLine(lines[i]) &&
+      !matchListItem(lines[i]) &&
+      !(lines[i].includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
+    ) {
+      paraLines.push(lines[i]);
+      i++;
+    }
+    const paraHtml = paraLines
+      .map((l, idx) => {
+        const hardBreak = /  $/.test(l);
+        const rendered = renderInline(l.trim());
+        if (idx < paraLines.length - 1) {
+          return hardBreak ? `${rendered}<br />` : `${rendered} `;
+        }
+        return rendered;
+      })
+      .join("");
+    out.push(`<p>${paraHtml}</p>`);
+  }
+
+  return out.join("\n\n");
+}
+
+function renderMarkdown(mdSource) {
+  const lines = mdSource.replace(/\r\n/g, "\n").split("\n");
+  const ctx = {
+    slugger: makeSlugger(),
+    headings: [],
+    topLevel: true,
+    sectionOpen: false,
+  };
+  let html = parseMarkdownBlocks(lines, ctx);
+  if (ctx.sectionOpen) {
+    html += "\n</section>";
+  }
+  return { html, headings: ctx.headings };
+}
+
+function buildSpecHtml(spec, mdSource) {
+  const { html, headings } = renderMarkdown(mdSource);
+  const tocItems = headings.filter((h) => h.level === 2 || h.level === 3);
+
+  const sidebarItems = SPECS.map((s) => {
+    const active = s.out === spec.out ? ' class="active"' : "";
+    return `          <li><a href="${s.out}"${active}>${escapeHtml(s.shortTitle)}</a></li>`;
+  }).join("\n");
+
+  const tocHtml = tocItems
+    .map((h, idx) => {
+      const active = idx === 0 && h.level === 2 ? ' class="active"' : "";
+      const style = h.level === 3 ? ' style="padding-left:20px;font-size:0.78rem"' : "";
+      return `      <a href="#${h.id}"${active}${style}>${escapeHtml(h.text)}</a>`;
+    })
+    .join("\n");
+
+  return `<!DOCTYPE html>
+<html lang="${spec.lang}" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(spec.title)}</title>
+  <meta name="description" content="${escapeHtml(spec.description)}" />
+  <script>
+    (() => {
+      try {
+        const t = localStorage.getItem("zdb-theme");
+        if (t === "light" || t === "dark") {
+          document.documentElement.setAttribute("data-theme", t);
+        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+          document.documentElement.setAttribute("data-theme", "light");
+        }
+      } catch {}
+    })();
+  </script>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <div style="display:flex;align-items:center;gap:10px">
+        <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-label="Toggle specs navigation" aria-expanded="false" aria-controls="docs-sidebar">☰ Menu</button>
+        <a class="brand" href="../index.html">
+          <span class="brand-mark">Z</span>
+          <span>ZDB</span>
+          <span class="brand-badge">${escapeHtml(spec.badge)}</span>
+        </a>
+      </div>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../index.html">Home</a>
+        <a href="../docs.html">Documentation</a>
+        <a href="../docs.html#specs" class="active">Specs</a>
+      </nav>
+      <div class="nav-actions">
+        <button id="theme-toggle" class="icon-btn" type="button">☀ Light</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-layout">
+    <aside id="docs-sidebar" class="docs-sidebar" aria-label="Specifications Navigation">
+      <div class="sidebar-group">
+        <div class="sidebar-title">Navigation</div>
+        <ul class="sidebar-nav">
+          <li><a href="../docs.html">← Back to Documentation</a></li>
+          <li><a href="../index.html">Overview Home</a></li>
+        </ul>
+      </div>
+
+      <div class="sidebar-group">
+        <div class="sidebar-title">Technical Specs</div>
+        <ul class="sidebar-nav">
+${sidebarItems}
+        </ul>
+      </div>
+    </aside>
+
+    <main class="docs-main">
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px;font-size:0.88rem">
+        <a href="../docs.html">← Back to Documentation</a>
+        <span class="brand-badge">${escapeHtml(spec.badge)}</span>
+      </div>
+
+${html}
+    </main>
+
+    <aside class="docs-toc" aria-label="On this page">
+      <div class="docs-toc-title">On this page</div>
+${tocHtml}
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div><strong>ZDB</strong> — Pure Zig Local-First Real-Time Database</div>
+      <div class="footer-links">
+        <a href="../index.html">Home</a>
+        <a href="../docs.html">Documentation</a>
+        <a href="architecture.html">Architecture</a>
+        <a href="codecs.html">Codecs</a>
+        <a href="semantic-contract.html">Semantics</a>
+        <a href="deploy-topologies.html">Deploy</a>
+        <a href="benchmarks.html">Benchmarks</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../assets/app.js"></script>
+</body>
+</html>
+`;
+}
+
+// ---------------------------------------------------------------------------
+// Build & Check Modes
+// ---------------------------------------------------------------------------
+
+function generateSpecs({ write }) {
+  const results = [];
+  if (write) {
+    fs.mkdirSync(SPECS_DIR, { recursive: true });
+  }
+  for (const spec of SPECS) {
+    const srcPath = path.join(DOCS_DIR, spec.src);
+    const outPath = path.join(SPECS_DIR, spec.out);
+    if (!fs.existsSync(srcPath)) {
+      throw new Error(`Missing source Markdown file: ${path.relative(REPO_ROOT, srcPath)}`);
+    }
+    const md = fs.readFileSync(srcPath, "utf8");
+    const expected = buildSpecHtml(spec, md);
+    const current = fs.existsSync(outPath) ? fs.readFileSync(outPath, "utf8") : null;
+    const upToDate = current === expected;
+    if (write && !upToDate) {
+      fs.writeFileSync(outPath, expected, "utf8");
+    }
+    results.push({ spec, srcPath, outPath, upToDate, written: write && !upToDate });
+  }
+  return results;
+}
+
+function collectHtmlFiles() {
+  const files = [];
+  for (const entry of fs.readdirSync(DOCS_DIR, { withFileTypes: true })) {
+    if (entry.isFile() && entry.name.endsWith(".html")) {
+      files.push(path.join(DOCS_DIR, entry.name));
+    }
+  }
+  if (fs.existsSync(SPECS_DIR)) {
+    for (const entry of fs.readdirSync(SPECS_DIR, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith(".html")) {
+        files.push(path.join(SPECS_DIR, entry.name));
+      }
+    }
+  }
+  return files.sort();
+}
+
+function stripHtmlNoiseForScan(html) {
+  // Remove HTML comments
+  let cleaned = html.replace(/<!--[\s\S]*?-->/g, "");
+  // Keep <script ...> opening tag attributes (like src="...") while removing inline script body
+  cleaned = cleaned.replace(/(<script\b[^>]*>)[\s\S]*?(<\/script>)/gi, "$1$2");
+  // Remove inline <style> bodies
+  cleaned = cleaned.replace(/(<style\b[^>]*>)[\s\S]*?(<\/style>)/gi, "$1$2");
+  return cleaned;
+}
+
+function extractIdsFromHtml(html) {
+  const cleaned = stripHtmlNoiseForScan(html);
+  const ids = new Set();
+  const tagRe = /<[a-zA-Z][a-zA-Z0-9-]*\b([^>]*)>/g;
+  let m;
+  while ((m = tagRe.exec(cleaned)) !== null) {
+    const attrs = m[1];
+    const idRe = /\bid\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+    let im;
+    while ((im = idRe.exec(attrs)) !== null) {
+      ids.add(im[1] ?? im[2]);
+    }
+  }
+  return ids;
+}
+
+function extractLinksFromHtml(html) {
+  const cleaned = stripHtmlNoiseForScan(html);
+  const refs = [];
+  const tagRe = /<([a-zA-Z][a-zA-Z0-9-]*)\b([^>]*)>/g;
+  let m;
+  while ((m = tagRe.exec(cleaned)) !== null) {
+    const tag = m[1].toLowerCase();
+    const attrs = m[2];
+    const attrRe = /\b(href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+    let am;
+    while ((am = attrRe.exec(attrs)) !== null) {
+      refs.push({
+        tag,
+        attr: am[1].toLowerCase(),
+        url: am[2] ?? am[3] ?? "",
+      });
+    }
+  }
+  return refs;
+}
+
+function runChecks() {
+  const errors = [];
+
+  // 1. Verify generated docs/specs/*.html are up-to-date
+  const specResults = generateSpecs({ write: false });
+  for (const r of specResults) {
+    if (!r.upToDate) {
+      const rel = path.relative(REPO_ROOT, r.outPath);
+      errors.push(`STALE SPEC: ${rel} is missing or out-of-date with docs/${r.spec.src} — run 'node scripts/build_docs.mjs'`);
+    }
+  }
+
+  // 2. Scan all docs/*.html and docs/specs/*.html for broken local href/src and #anchors
+  const htmlFiles = collectHtmlFiles();
+  const idCache = new Map();
+  const getIds = (filePath) => {
+    const resolved = path.resolve(filePath);
+    if (!idCache.has(resolved)) {
+      idCache.set(resolved, extractIdsFromHtml(fs.readFileSync(resolved, "utf8")));
+    }
+    return idCache.get(resolved);
+  };
+
+  for (const filePath of htmlFiles) {
+    const html = fs.readFileSync(filePath, "utf8");
+    // Prime cache
+    idCache.set(path.resolve(filePath), extractIdsFromHtml(html));
+  }
+
+  for (const filePath of htmlFiles) {
+    const relSource = path.relative(REPO_ROOT, filePath);
+    const html = fs.readFileSync(filePath, "utf8");
+    const refs = extractLinksFromHtml(html);
+
+    for (const ref of refs) {
+      const raw = ref.url.trim();
+      if (!raw || /^(https?:|mailto:|tel:|data:|javascript:)/i.test(raw)) {
+        continue;
+      }
+
+      const hashIdx = raw.indexOf("#");
+      const rawPathPart = (hashIdx >= 0 ? raw.slice(0, hashIdx) : raw).split("?")[0];
+      const rawFragment = hashIdx >= 0 ? raw.slice(hashIdx + 1) : "";
+
+      let targetFile;
+      if (rawPathPart === "") {
+        targetFile = filePath;
+      } else if (rawPathPart.startsWith("/")) {
+        targetFile = path.join(DOCS_DIR, rawPathPart.slice(1));
+      } else {
+        targetFile = path.resolve(path.dirname(filePath), rawPathPart);
+      }
+
+      if (fs.existsSync(targetFile) && fs.statSync(targetFile).isDirectory()) {
+        targetFile = path.join(targetFile, "index.html");
+      }
+
+      if (!fs.existsSync(targetFile)) {
+        errors.push(`BROKEN LINK: ${relSource} has ${ref.attr}="${raw}" -> target does not exist (${path.relative(REPO_ROOT, targetFile)})`);
+        continue;
+      }
+
+      if (rawFragment && targetFile.endsWith(".html")) {
+        let decodedFragment = rawFragment;
+        try {
+          decodedFragment = decodeURIComponent(rawFragment);
+        } catch {
+          // keep rawFragment if malformed percent-encoding
+        }
+        const targetIds = getIds(targetFile);
+        if (!targetIds.has(decodedFragment)) {
+          errors.push(
+            `BROKEN ANCHOR: ${relSource} has ${ref.attr}="${raw}" -> id="${decodedFragment}" not found in ${path.relative(REPO_ROOT, targetFile)}`,
+          );
+        }
+      }
+    }
+  }
+
+  // 3. Forbidden stale/broken API regression guard
+  for (const filePath of FORBIDDEN_CHECK_FILES) {
+    if (!fs.existsSync(filePath)) continue;
+    const rel = path.relative(REPO_ROOT, filePath);
+    const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+    for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+      const line = lines[lineIdx];
+      for (const rule of FORBIDDEN_PATTERNS) {
+        rule.regex.lastIndex = 0;
+        const m = rule.regex.exec(line);
+        if (m) {
+          errors.push(
+            `FORBIDDEN API STRING: ${rel}:${lineIdx + 1} matched "${m[0]}" — ${rule.reason}`,
+          );
+        }
+      }
+    }
+  }
+
+  return { errors, checkedHtmlCount: htmlFiles.length, checkedSpecCount: specResults.length };
+}
+
+function main() {
+  const args = new Set(process.argv.slice(2));
+  const checkOnly = args.has("--check");
+
+  if (checkOnly) {
+    const { errors, checkedHtmlCount, checkedSpecCount } = runChecks();
+    if (errors.length > 0) {
+      console.error(`Docs verification FAILED (${errors.length} issue${errors.length === 1 ? "" : "s"}):`);
+      for (const err of errors) {
+        console.error(`  ✗ ${err}`);
+      }
+      process.exit(1);
+    }
+    console.log(
+      `Docs verification PASSED: ${checkedSpecCount} spec pages up-to-date, ${checkedHtmlCount} HTML files verified (links + anchors), 0 forbidden stale API strings.`,
+    );
+    return;
+  }
+
+  const results = generateSpecs({ write: true });
+  for (const r of results) {
+    const status = r.written ? "GENERATED" : "UNCHANGED";
+    console.log(`  [${status}] ${path.relative(REPO_ROOT, r.outPath)} <- docs/${r.spec.src}`);
+  }
+}
+
+main();

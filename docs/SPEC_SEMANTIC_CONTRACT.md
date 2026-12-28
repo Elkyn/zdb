@@ -14,7 +14,7 @@ Every value in ZDB (storage, wire, WASM, N-API, C-ABI, and SDKs) conforms to the
 | `0` | `absent` | `void` | Missing field or `deleteField` sentinel in `patch`; never persisted inside `object`. |
 | `1` | `null` | `void` | Explicit JSON/ZDB `null`. |
 | `2` | `boolean` | `bool` | `false < true`. |
-| `3` | `int64` | `i64` | Exact 64-bit signed integer (`BigInt` in JS/TS). |
+| `3` | `int64` | `i64` | Exact 64-bit signed integer. In the TypeScript SDK (`sdks/typescript/src/wire.ts`), decodes as JS `number` when within `Number.MIN_SAFE_INTEGER..Number.MAX_SAFE_INTEGER` (`-(2^53 - 1)`..`2^53 - 1`), otherwise as `bigint`. |
 | `4` | `float64` | `f64` | IEEE-754 binary64. |
 | `5` | `timestamp` | `i64` | UTC microseconds since Unix epoch (`1970-01-01T00:00:00Z`). |
 | `6` | `string` | `[]const u8` | Valid UTF-8, binary collation. |
@@ -113,3 +113,32 @@ Every write submits `MutationEnvelope { client_id, mutation_id, base_revision, r
 - Explicit indexes (`scalar`, `composite`, `array_contains`, `fulltext`).
 - Bounded `array_contains` indexes extract deduplicated scalar elements capped at `max_array_index_elements` (default `64`; exceeded -> `ARRAY_INDEX_LIMIT_EXCEEDED`).
 - Only `READY` indexes may be selected by query planners (`BUILDING` and `DROPPING` are excluded).
+
+---
+
+## 7. Compiled V1 RLS Evaluation Contract
+
+Row-Level Security policies (`core/security/rls_parser.zig`, `core/security/rls_compiler.zig`) attach boolean expressions to path patterns (e.g., `/orgs/$orgId/posts/$postId`) across five operations: `can_get`, `can_list`, `can_create`, `can_update`, and `can_delete`.
+
+- **Allowed Expression Roots & Values**:
+  - `auth`: `auth.uid` (JWT `sub` when authenticated, else `absent`), `auth.authenticated` (`bool`), and `auth.claims.<path...>` (nested JWT claim lookup; `absent` when unauthenticated).
+  - `record` / `record.<field...>`: existing persisted document payload.
+  - `newRecord` / `newRecord.<field...>`: incoming post-mutation document payload.
+  - `$var`: bound path segment variable extracted from the matching policy pattern (e.g., `$orgId`, `$postId`).
+  - Literals: strings (`'...'` or `"..."`), `int64`, `float64`, `true`, `false`, `null`, and list literals `[...]`.
+- **Supported Operators & Built-Ins**:
+  - Comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=` (using canonical `Value.compare` total order; any comparison against `absent` evaluates to `false`).
+  - Set/array membership: `<lhs> in [...]` or `<lhs> in <array_field>`.
+  - Organization membership helper: `isMember(org_expr)` (any role), `isMember(org_expr, 'role')`, or `isMember(org_expr, ['role1', 'role2'])`, where `org_expr` is a single-step value (`$var`, literal, `auth.claims.*`, `record.*`, or `newRecord.*`).
+  - Logical operators: `&&`, `||`, `!`, and grouping parentheses `(...)`.
+- **Explicitly Rejected Constructs (Compile-Time Error)**:
+  - Arbitrary roots (`request`, `resource`, `existing`, unbound identifiers), method calls (`.contains(...)`, `.matches(...)`, `.exists(...)`), dynamic bracket indexing (`record[k]`), cross-record arrow dereference (`->`), user functions, and expressions exceeding `max_ast_depth = 32` or `max_ast_nodes = 256`.
+- **Fail-Closed Default**:
+  - For authenticated non-admin requests, any path without a matching policy or any policy omitting the rule for the requested operation (`can_* == null`) evaluates to **`false`** (deny).
+- **Pre-`LIMIT` Query Enforcement**:
+  - `can_list` constraints are extracted and evaluated **before** `LIMIT`, `PageCursor` pagination, and aggregations so denied records never leak via result-count oracles. `PreparedListPolicy` resolves a collection-level policy once per query while falling back to per-row `canList` if a more-specific literal child policy exists.
+- **Record Bindings by Operation**:
+  - `can_get` / `can_list`: `record = stored`, `newRecord = null` (`absent`).
+  - `can_create`: `record = null` (`absent`), `newRecord = incoming` (rules referencing `record.*` evaluate against `absent`, so creation checks must inspect `newRecord.*`).
+  - `can_update`: `record = existing`, `newRecord = incoming`.
+  - `can_delete`: `record = existing`, `newRecord = null` (`absent`).

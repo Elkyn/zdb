@@ -2,6 +2,8 @@
 
 **Local-first, real-time, single-binary database engine written in Zig 0.17.1** — with MVCC LSM storage, compiled Row-Level Security (RLS), reactive subscriptions, multi-node Raft/Multi-Raft replication, stateless edge Gateways, and native offline SDKs.
 
+> **Interactive Documentation**: Open [`docs/index.html`](docs/index.html) for the project overview and [`docs/docs.html`](docs/docs.html) for the full interactive guide (including the [dev HS256 JWT & RLS onboarding guide](docs/docs.html#security)).
+
 ---
 
 ## Why ZDB?
@@ -9,7 +11,7 @@
 - **Single-Binary Core (Zero External Dependencies)**: Pure Zig storage engine (CRC32C WAL + MemTable + SSTables + Bloom filters + leveled compaction), query planner, RLS evaluator, real-time fan-out engine, HTTP/WebSocket server, and Raft consensus in one binary.
 - **Real-Time by Construction**: Binary WebSocket subscriptions (`exact_path`, `direct_collection`, `ORDER BY ... LIMIT K` live views) with cursor-based resume, automatic delta catch-up, and bounded backpressure (`FORCE_RESYNC` before OOM).
 - **Explicit, Predictable Performance**: Explicit secondary indexes (`scalar`, `composite`, `array_contains`, `fulltext`), compiled V1 RLS predicates injected **before `LIMIT`**, and deterministic simulation testing (DST) across storage, concurrency, and consensus.
-- **Local-First Offline SDKs**: Shared canonical engine compiled to WebAssembly (`wasm32-freestanding`), C-ABI (`libzdb`), and Node-API (`zdb_napi.node`) powering TypeScript, React, Swift, and Kotlin clients with optimistic mutations and idempotent outbox replay.
+- **Local-First Offline SDKs**: Shared canonical engine compiled to WebAssembly (`wasm32-freestanding`), C-ABI (`libzdb`), and Node-API (`zdb_napi.node`) powering TypeScript, React, Swift, and Kotlin clients with optimistic mutations, idempotent outbox replay, and pluggable offline persistence (`Memory`, `IndexedDB`, `OPFS`, `Hybrid`, plus Node `N-API` `libzdb` — no SQLite dependency).
 - **Production Operations Built-In**: Split Core + stateless Cloud Run Gateway topology, role-separated X25519 + ChaCha20-Poly1305 AEAD inter-node transport, HTTPS OIDC JWKS with TTL caching, SHA-256 verified backups with optional HMAC-SHA256 signing (`ZDB_ARCHIVE_SIGNING_KEY`), archived-WAL PITR (`--target-time` / `--target-seq`) with `database_epoch` bumping, structured JSON logs, and built-in Studio UI.
 
 ---
@@ -17,8 +19,9 @@
 ## 30-Second Quickstart
 
 ### Prerequisites
-- [Zig 0.17.1](https://ziglang.org/)
-- Node.js 18+ (for `cli/zdb.mjs` and TypeScript/React SDKs)
+- [Zig 0.17.1](https://ziglang.org/) (server, embedded engine, benchmarks, and FFI targets)
+- Node.js 18+ for the CLI (`cli/zdb.mjs`)
+- Node.js 22+ (with native TypeScript type-stripping or a TS-capable bundler) for the TypeScript (`sdks/typescript`) and React (`sdks/react`, React 18+) SDKs
 
 ### Build & Start in `--dev` Mode
 
@@ -33,7 +36,7 @@ zig build server
 node cli/zdb.mjs dev
 ```
 
-> **Loopback-only `--dev` safety**: `--dev` / `--allow-anonymous-dev` is strictly for local loopback (`127.0.0.1`) development. Never run `--dev` or anonymous mode on non-loopback production interfaces; production deployments must configure JWT/JWKS verification (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET`).
+> **Loopback-only `--dev` safety**: In single-node and Core modes, `zdb-server` refuses to start with `--dev` / `--allow-anonymous-dev` on a non-loopback address unless `--unsafe-dev-bind` (`ZDB_UNSAFE_DEV_BIND=true`) is explicitly passed. Never run anonymous dev mode on non-loopback production interfaces; production deployments must configure JWT/JWKS verification (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET` — see the [Security & dev JWT guide](docs/docs.html#security)).
 
 Open **ZDB Studio** in your browser at:
 
@@ -58,32 +61,52 @@ node cli/zdb.mjs index list
 ```ts
 import { ZdbClient } from "./sdks/typescript/src/client.ts";
 
+interface Post {
+  title: string;
+  status: string;
+  score: number;
+}
+
 const client = new ZdbClient({
   url: "ws://127.0.0.1:7654/ws",
   token: process.env.ZDB_TOKEN,
+  // Opt-in automatic WebSocket reconnect (disabled by default; handle `resync` events in watchers)
+  autoReconnect: true,
 });
 await client.connect();
 
-// Write a document with idempotent mutation receipt
-await client.path("/orgs/acme/posts/p1").set({
+// Write a document with an idempotent mutation receipt
+await client.doc<Post>("/orgs/acme/posts/p1").set({
   title: "Hello ZDB",
   status: "open",
   score: 42,
 });
 
-// Indexed query with fluent builder
-const res = await client
-  .path("/orgs/acme/posts")
+// Create a fresh ZdbCollectionRef per query/watch (ZdbCollectionRef is a mutable builder)
+const posts = await client
+  .collection<Post>("/orgs/acme/posts")
   .where("status", "==", "open")
   .orderBy("score", "desc")
   .limit(20)
   .get();
+console.log("Matched posts:", posts.length);
 
-// Live real-time subscription with cursor resume
-const sub = await client.path("/orgs/acme/posts").watch((event) => {
-  console.log(event.type, event.deltas ?? event.snapshot);
-});
+// Live real-time subscription on a fresh collection ref (handle `resync` when cursor/epoch resets)
+const unsubscribe = await client
+  .collection<Post>("/orgs/acme/posts")
+  .watch((event) => {
+    if (event.type === "resync") {
+      console.warn("Resync requested:", event.resync?.reason);
+      return;
+    }
+    console.log(event.type, event.deltas ?? event.snapshot);
+  });
+
+await unsubscribe();
+await client.close();
 ```
+
+> **SDK notes**: `autoReconnect` is `false` by default on `ZdbClient` (`autoReconnect: true` enables socket reconnection, while applications handle `event.type === "resync"` or use `OfflineZdbClient` for managed cache/outbox reconciliation). Browser offline storage supports `Memory`, `IndexedDB`, `OPFS`, and `Hybrid` adapters (plus Node `N-API` `libzdb` on server/CLI runtimes — no SQLite).
 
 ### React (`sdks/react`)
 
@@ -200,7 +223,7 @@ For full design specifications, see:
 | `node cli/zdb.mjs index list [--json]` | List all registered secondary indexes |
 | `node cli/zdb.mjs index drop <id>` | Drop a secondary index by ID |
 | `node cli/zdb.mjs query <collection> [--order field:desc] [--limit 50]` | Run an ad-hoc JSON query |
-| `node cli/zdb.mjs schema` | Inspect active boundaries, indexes, and RLS policies |
+| `node cli/zdb.mjs schema` | Inspect active boundaries, discovered collections, secondary indexes, schema rules, index build jobs, and `security_version` (does not return RLS policy expressions) |
 | `node cli/zdb.mjs health` | Query `/healthz` and `/readyz` |
 | `node cli/zdb.mjs compact` | Trigger Raft log compaction |
 | `node cli/zdb.mjs restore <backup-id-or-path> --data-dir <dir>` | Restore a verified backup and atomically bump `database_epoch` |
@@ -258,13 +281,17 @@ zig build server && zig build bench -- --e2e --smoke
 zig build bench -Doptimize=ReleaseFast -- --json
 ```
 
-All 15 mandatory observability metrics (HDR commit & query latency percentiles, write amplification, index entries per write, records scanned per result, subscription fan-out, changefeed lag, pending socket bytes, backup success/failure counters) are exposed at `GET /metrics` (Prometheus) and `GET /metrics?format=json` (authenticated monitoring/admin JWT required outside `--dev`).
+All 15 mandatory observability metrics (HDR commit & query latency percentiles, write amplification, index entries per write, records scanned per result, subscription fan-out, changefeed lag, pending socket bytes, backup success/failure counters) are exposed at `GET /metrics` (Prometheus) and `GET /metrics?format=json`.
+
+> **`/metrics` access control by mode**:
+> - **Single-Node & Core modes**: `GET /metrics` and `GET /metrics?format=json` are served **without** an application-level JWT check; restrict access at the network layer (`NetworkPolicy`, loopback/VPC binding, or an authenticated reverse proxy).
+> - **Gateway mode**: enforces an authenticated monitoring (`role: "metrics"`) or admin bearer JWT whenever a JWT verifier (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET`) is configured and anonymous dev access is disabled.
 
 ---
 
 ## Security Highlights
 
-- **Loopback-Only `--dev` Mode**: `--dev` / `--allow-anonymous-dev` binds to `127.0.0.1` by default and is intended strictly for local development. Production deployments on non-loopback addresses must run without `--dev` and configure JWT verification (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET`).
+- **Loopback-Only `--dev` Mode (Single-Node / Core)**: `--dev` / `--allow-anonymous-dev` binds to `127.0.0.1` by default, and the single-node/Core HTTP server refuses to start on non-loopback interfaces unless `--unsafe-dev-bind` (`ZDB_UNSAFE_DEV_BIND=true`) is explicitly provided. Production deployments on non-loopback addresses must run without `--dev` and configure JWT verification (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET`; see [`docs/docs.html#security`](docs/docs.html#security) for a local HS256 JWT minting recipe).
 - **Strict RFC 8725 JWT Verification**: `HS256`, `RS256`, `ES256`, `EdDSA` with `iss`/`aud`/`exp` checks, fractional `exp` enforcement, and `JwksFetcher` supporting `https://` OIDC endpoints with 256 KiB cap, timeouts, 5-min TTL caching, and 10s anti-DoS refresh cooldown on unknown `kid`.
 - **Compiled V1 Row-Level Security (RLS)**: Evaluated before `LIMIT` to prevent hidden-record count oracles; non-admin `/explain` diagnostics are redacted.
 - **Raft Cluster Auth & Role-Separated AEAD Transport (`ZDB-ENC2`)**: X25519 ephemeral key exchange + HKDF-SHA256 + ChaCha20-Poly1305 with distinct `ZDB_GATEWAY_SECRET` (Gateway↔Core RPC) and `ZDB_RAFT_SECRET` (Core↔Core Raft consensus) trust domains and zero-downtime key rotation (`*_PREV`). Core nodes verify forwarded client JWTs independently (`ZDB_JWKS_URL` / `ZDB_JWT_ISSUER` / `ZDB_JWT_AUDIENCE`), while stateless Gateways receive only `ZDB_GATEWAY_SECRET` (never `ZDB_RAFT_SECRET`).

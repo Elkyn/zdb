@@ -5,16 +5,30 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ZDB — Blazing-Fast, Local-First, Real-Time Database in Pure Zig</title>
   <meta name="description" content="ZDB is a single-binary, local-first, real-time database written in pure Zig with expressive indexed queries, compiled RLS, offline SDKs, and Multi-Raft HA." />
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("zdb-theme");
+        if (t !== "light" && t !== "dark") {
+          t = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+        }
+        document.documentElement.setAttribute("data-theme", t);
+      } catch (e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="assets/style.css" />
 </head>
 <body>
   <header class="site-header">
     <div class="header-inner">
-      <a class="brand" href="index.html">
-        <span class="brand-mark">Z</span>
-        <span>ZDB</span>
-        <span class="brand-badge">Zig 0.17 · 0 @cImport</span>
-      </a>
+      <div style="display:flex;align-items:center;gap:10px">
+        <button id="index-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-expanded="false" aria-controls="index-mobile-nav" aria-label="Toggle navigation">☰ Menu</button>
+        <a class="brand" href="index.html">
+          <span class="brand-mark">Z</span>
+          <span>ZDB</span>
+          <span class="brand-badge">Zig 0.17.1 · 0 @cImport</span>
+        </a>
+      </div>
       <nav class="nav-links" aria-label="Primary">
         <a href="#features">Features</a>
         <a href="#dx">Developer UX</a>
@@ -29,26 +43,36 @@
     </div>
   </header>
 
+  <nav id="index-mobile-nav" class="index-mobile-nav" aria-label="Mobile navigation" hidden>
+    <a href="#features">Features</a>
+    <a href="#dx">Developer UX</a>
+    <a href="#benchmarks">Benchmarks</a>
+    <a href="#deploy">Deploy</a>
+    <a href="docs.html">Documentation</a>
+    <a href="docs.html#quickstart">30-Second Quickstart →</a>
+  </nav>
+
   <main>
     <!-- Hero -->
     <section class="hero">
       <div class="container">
         <div class="hero-grid">
           <div>
-            <div class="hero-pill">● Pure Zig Core · 19 MB RAM · 8.93/10 Cross-Audited</div>
+            <div class="hero-pill">● Pure Zig 0.17.1 · 0 @cImport · Single Binary</div>
             <h1>
               Firebase's tree model.<br />
               <span class="hl">Systems-grade speed.</span><br />
               Deploy anywhere.
             </h1>
             <p class="hero-sub">
-              ZDB is a local-first, real-time database compiled into a single 29 MB Zig binary.
+              ZDB is a local-first, real-time database compiled into a single Zig binary
+              (<code>~13 MB</code> macOS arm64 · <code>~29 MB</code> Linux x86_64).
               Run it embedded like SQLite, as a single node, on Cloud Run with stateless Gateways,
               or as a Multi-Raft HA cluster with S3/GCS point-in-time recovery.
             </p>
             <div class="hero-cta">
               <a class="btn btn-primary" href="docs.html#quickstart">30-Second Quickstart →</a>
-              <a class="btn btn-secondary" href="#benchmarks">See Fair GCP Benchmarks</a>
+              <a class="btn btn-secondary" href="#benchmarks">See Comparative GCP Benchmarks</a>
               <a class="btn btn-secondary" href="docs.html">Read the Docs</a>
             </div>
             <div class="cmd-bar">
@@ -61,39 +85,25 @@
             <div class="term-bar">
               <div class="term-dots"><span></span><span></span><span></span></div>
               <span>app.ts — @zdb/sdk</span>
-              <button class="copy-btn" type="button" data-copy='const posts = client.collection<Post>("/orgs/acme/posts");
-
-// Expressive composite query + OR + fulltext + RLS before LIMIT
-const top = await posts
-  .where("status", "==", "open")
-  .where("score", ">=", 100)
-  .orderBy("score", "desc")
-  .limit(20)
-  .get();
-
-// Live binary WebSocket view with automatic cursor resume
-const unsub = await posts
-  .where("status", "==", "open")
-  .orderBy("score", "desc")
-  .limit(20)
-  .watch((ev) => render(ev.snapshot, ev.deltas));'>Copy</button>
+              <button class="copy-btn" type="button">Copy</button>
             </div>
-            <pre><code><span class="kw">const</span> posts = client.<span class="fn">collection</span>&lt;<span class="ty">Post</span>&gt;(<span class="str">"/orgs/acme/posts"</span>);
+            <pre><code><span class="cm">// Fresh mutable builder handle per independent query</span>
+<span class="kw">const</span> posts = () =&gt; client.<span class="fn">collection</span>&lt;<span class="ty">Post</span>&gt;(<span class="str">"/orgs/acme/posts"</span>);
 
 <span class="cm">// Expressive composite query + RLS enforced before LIMIT</span>
-<span class="kw">const</span> top = <span class="kw">await</span> posts
+<span class="kw">const</span> top = <span class="kw">await</span> <span class="fn">posts</span>()
   .<span class="fn">where</span>(<span class="str">"status"</span>, <span class="str">"=="</span>, <span class="str">"open"</span>)
   .<span class="fn">where</span>(<span class="str">"score"</span>, <span class="str">"&gt;="</span>, <span class="num">100</span>)
   .<span class="fn">orderBy</span>(<span class="str">"score"</span>, <span class="str">"desc"</span>)
   .<span class="fn">limit</span>(<span class="num">20</span>)
   .<span class="fn">get</span>();
 
-<span class="cm">// Live binary WebSocket view with cursor resume</span>
-<span class="kw">const</span> unsub = <span class="kw">await</span> posts
+<span class="cm">// Live binary WebSocket view (snapshot, delta &amp; resync events)</span>
+<span class="kw">const</span> unsub = <span class="kw">await</span> <span class="fn">posts</span>()
   .<span class="fn">where</span>(<span class="str">"status"</span>, <span class="str">"=="</span>, <span class="str">"open"</span>)
   .<span class="fn">orderBy</span>(<span class="str">"score"</span>, <span class="str">"desc"</span>)
   .<span class="fn">limit</span>(<span class="num">20</span>)
-  .<span class="fn">watch</span>((ev) =&gt; <span class="fn">render</span>(ev.snapshot, ev.deltas));</code></pre>
+  .<span class="fn">watch</span>((ev) =&gt; <span class="fn">render</span>(ev));</code></pre>
           </div>
         </div>
 
@@ -152,17 +162,17 @@ const unsub = await posts
             <h3>Expressive Queries on a Tree</h3>
             <p>
               Composite <code>ORDER BY</code>, range + equality filters, <code>OR</code> clauses, full-text search,
-              <code>array_contains</code>, <code>include_refs</code>, <code>countOnly</code>, and physical
-              <code>PageCursor</code> deep pagination — all zero-config schema-less.
+              <code>array-contains</code>, <code>include()</code> refs, <code>count()</code>, and physical
+              <code>PageCursor</code> deep pagination — driven by a deterministic rule-based planner with index scoring.
             </p>
           </article>
 
           <article class="card">
             <span class="card-tag emerald">Realtime &amp; Offline</span>
-            <h3>Binary WS + 0 ms Local Mirror</h3>
+            <h3>Binary WS + Sync Local Mirror</h3>
             <p>
               Live filtered subscriptions (<code>exact_path</code>, <code>direct_collection</code>, top-K live views)
-              with cursor resume, bounded backpressure, and offline SDKs sharing the exact same Zig core via WASM, N-API, and C-ABI.
+              with bounded backpressure, synchronous local reads (no network round-trip), and offline SDKs sharing the same Zig core via WASM, N-API, and C-ABI.
             </p>
           </article>
 
@@ -171,7 +181,7 @@ const unsub = await posts
             <h3>Compiled RLS Before LIMIT</h3>
             <p>
               Row-Level Security policies compile into fast predicates evaluated <strong>before <code>LIMIT</code></strong>
-              (zero hidden-record count oracles), with <code>PreparedListPolicy</code> fast-paths, RFC 8725 JWT/OIDC JWKS, and AEAD cluster transport.
+              so hidden records never alter page sizes or count results, with <code>PreparedListPolicy</code> fast-paths, RFC 8725 JWT/OIDC JWKS, and AEAD cluster transport.
             </p>
           </article>
 
@@ -206,100 +216,121 @@ const unsub = await posts
           and built-in Studio UI at <code>/studio</code>.
         </p>
 
-        <div class="tabs" role="tablist">
-          <button class="tab-btn active" type="button" data-tab="ts" role="tab" aria-selected="true">TypeScript</button>
-          <button class="tab-btn" type="button" data-tab="react" role="tab" aria-selected="false">React Hooks</button>
-          <button class="tab-btn" type="button" data-tab="offline" role="tab" aria-selected="false">Offline-First</button>
-          <button class="tab-btn" type="button" data-tab="swift" role="tab" aria-selected="false">Swift (iOS)</button>
-          <button class="tab-btn" type="button" data-tab="kotlin" role="tab" aria-selected="false">Kotlin (Android)</button>
+        <div class="tabs" role="tablist" aria-label="SDK examples">
+          <button id="dx-tab-ts" class="tab-btn active" type="button" data-tab="ts" role="tab" aria-selected="true" aria-controls="dx-panel-ts">TypeScript</button>
+          <button id="dx-tab-react" class="tab-btn" type="button" data-tab="react" role="tab" aria-selected="false" aria-controls="dx-panel-react">React Hooks</button>
+          <button id="dx-tab-offline" class="tab-btn" type="button" data-tab="offline" role="tab" aria-selected="false" aria-controls="dx-panel-offline">Offline-First</button>
+          <button id="dx-tab-swift" class="tab-btn" type="button" data-tab="swift" role="tab" aria-selected="false" aria-controls="dx-panel-swift">Swift (iOS)</button>
+          <button id="dx-tab-kotlin" class="tab-btn" type="button" data-tab="kotlin" role="tab" aria-selected="false" aria-controls="dx-panel-kotlin">Kotlin (Android)</button>
         </div>
 
-        <div class="tab-panel active" data-panel="ts">
+        <div id="dx-panel-ts" class="tab-panel active" data-panel="ts" role="tabpanel" aria-labelledby="dx-tab-ts">
           <div class="code-wrap">
             <div class="code-head">
-              <span>sdks/typescript — Native Node.js RFC 6455 &amp; Browser Binary WS</span>
+              <span>sdks/typescript — Native Node.js RFC 6455 &amp; Browser Binary WS (Node 22+)</span>
               <button class="copy-btn" type="button">Copy</button>
             </div>
             <pre><code><span class="kw">import</span> { ZdbClient } <span class="kw">from</span> <span class="str">"./sdks/typescript/src/client.ts"</span>;
 
 <span class="kw">interface</span> <span class="ty">Task</span> { title: <span class="ty">string</span>; status: <span class="str">"open"</span> | <span class="str">"done"</span>; score: <span class="ty">number</span>; }
 
-<span class="kw">const</span> client = <span class="kw">new</span> <span class="fn">ZdbClient</span>({ url: <span class="str">"ws://127.0.0.1:7654/ws"</span>, token: process.env.ZDB_TOKEN });
+<span class="kw">const</span> client = <span class="kw">new</span> <span class="fn">ZdbClient</span>({
+  url: <span class="str">"ws://127.0.0.1:7654/ws"</span>,
+  token: process.env.ZDB_TOKEN,
+  autoReconnect: <span class="kw">true</span>, <span class="cm">// opt-in (default: false)</span>
+});
 <span class="kw">await</span> client.<span class="fn">connect</span>();
 
-<span class="kw">const</span> tasks = client.<span class="fn">collection</span>&lt;<span class="ty">Task</span>&gt;(<span class="str">"/orgs/acme/tasks"</span>);
+<span class="cm">// "/tasks" uses zero-config auto-boundary (/tasks/$id); fresh handle per query</span>
+<span class="kw">const</span> tasks = () =&gt; client.<span class="fn">collection</span>&lt;<span class="ty">Task</span>&gt;(<span class="str">"/tasks"</span>);
 
 <span class="cm">// Idempotent set, patch, or optimistic CAS update</span>
-<span class="kw">await</span> tasks.<span class="fn">doc</span>(<span class="str">"t1"</span>).<span class="fn">set</span>({ title: <span class="str">"Ship ZDB v1"</span>, status: <span class="str">"open"</span>, score: <span class="num">99</span> });
+<span class="kw">await</span> <span class="fn">tasks</span>().<span class="fn">doc</span>(<span class="str">"t1"</span>).<span class="fn">set</span>({ title: <span class="str">"Ship ZDB v1"</span>, status: <span class="str">"open"</span>, score: <span class="num">99</span> });
 
-<span class="cm">// Expressive query: composite range + fulltext + OR + cursor pagination</span>
-<span class="kw">const</span> page = <span class="kw">await</span> tasks
+<span class="cm">// Expressive query returning ResultEnvelope&lt;RecordEnvelope&lt;Task&gt;[]&gt;</span>
+<span class="kw">const</span> page = <span class="kw">await</span> <span class="fn">tasks</span>()
   .<span class="fn">where</span>(<span class="str">"status"</span>, <span class="str">"=="</span>, <span class="str">"open"</span>)
   .<span class="fn">where</span>(<span class="str">"score"</span>, <span class="str">"&gt;="</span>, <span class="num">50</span>)
   .<span class="fn">orderBy</span>(<span class="str">"score"</span>, <span class="str">"desc"</span>)
   .<span class="fn">limit</span>(<span class="num">20</span>)
-  .<span class="fn">getResult</span>();
+  .<span class="fn">list</span>();
 
-console.<span class="fn">log</span>(page.items, page.hasMore, page.nextCursor);</code></pre>
+console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre>
           </div>
         </div>
 
-        <div class="tab-panel" data-panel="react">
+        <div id="dx-panel-react" class="tab-panel" data-panel="react" role="tabpanel" aria-labelledby="dx-tab-react">
           <div class="code-wrap">
             <div class="code-head">
-              <span>sdks/react — Reactive Queries &amp; Mutations</span>
+              <span>sdks/react — Reactive Queries &amp; Mutations (React 18+)</span>
               <button class="copy-btn" type="button">Copy</button>
             </div>
             <pre><code><span class="kw">import</span> { ZdbProvider, useZdbQuery, useZdbMutation } <span class="kw">from</span> <span class="str">"./sdks/react/src/index.ts"</span>;
+<span class="kw">import type</span> { ZdbClient } <span class="kw">from</span> <span class="str">"./sdks/typescript/src/client.ts"</span>;
 
-<span class="kw">export function</span> <span class="fn">TaskBoard</span>() {
-  <span class="kw">const</span> { items, loading } = <span class="fn">useZdbQuery</span>(<span class="str">"/orgs/acme/tasks"</span>, {
+<span class="kw">function</span> <span class="fn">TaskBoard</span>() {
+  <span class="kw">const</span> { items, loading } = <span class="fn">useZdbQuery</span>(<span class="str">"/tasks"</span>, {
     where: [{ field: <span class="str">"status"</span>, op: <span class="str">"=="</span>, value: <span class="str">"open"</span> }],
     orderBy: [{ field: <span class="str">"score"</span>, direction: <span class="str">"desc"</span> }],
     limit: <span class="num">20</span>,
     realtime: <span class="kw">true</span>,
   });
-  <span class="kw">const</span> { set, patch, remove } = <span class="fn">useZdbMutation</span>();
+  <span class="kw">const</span> { set } = <span class="fn">useZdbMutation</span>();
 
   <span class="kw">if</span> (loading) <span class="kw">return</span> &lt;p&gt;Loading…&lt;/p&gt;;
   <span class="kw">return</span> (
-    &lt;button onClick={() =&gt; <span class="fn">set</span>(<span class="str">"/orgs/acme/tasks/t2"</span>, { title: <span class="str">"Fast!"</span>, status: <span class="str">"open"</span>, score: <span class="num">100</span> })}&gt;
+    &lt;button onClick={() =&gt; <span class="fn">set</span>(<span class="str">"/tasks/t2"</span>, { title: <span class="str">"Fast!"</span>, status: <span class="str">"open"</span>, score: <span class="num">100</span> })}&gt;
       Add Task ({items.length})
     &lt;/button&gt;
+  );
+}
+
+<span class="kw">export function</span> <span class="fn">App</span>({ client }: { client: <span class="ty">ZdbClient</span> }) {
+  <span class="kw">return</span> (
+    &lt;<span class="ty">ZdbProvider</span> client={client}&gt;
+      &lt;<span class="ty">TaskBoard</span> /&gt;
+    &lt;/<span class="ty">ZdbProvider</span>&gt;
   );
 }</code></pre>
           </div>
         </div>
 
-        <div class="tab-panel" data-panel="offline">
+        <div id="dx-panel-offline" class="tab-panel" data-panel="offline" role="tabpanel" aria-labelledby="dx-tab-offline">
           <div class="code-wrap">
             <div class="code-head">
-              <span>OfflineZdbClient — 0 ms RAM Mirror + Durable Outbox + Auto Resync</span>
+              <span>OfflineZdbClient — Synchronous Local Mirror + Durable Outbox + Auto Resync</span>
               <button class="copy-btn" type="button">Copy</button>
             </div>
             <pre><code><span class="kw">import</span> { OfflineZdbClient } <span class="kw">from</span> <span class="str">"./sdks/typescript/src/offline/sync.ts"</span>;
 
 <span class="kw">const</span> offline = <span class="kw">new</span> <span class="fn">OfflineZdbClient</span>({
-  client,
-  onConflict: <span class="kw">async</span> (ctx) =&gt; ({ action: <span class="str">"retryWith"</span>, payload: <span class="fn">merge</span>(ctx.serverRecord, ctx.localPayload) }),
+  transport: client,
+  onConflict: (ctx) =&gt; ctx.<span class="fn">retryWith</span>(<span class="fn">merge</span>(ctx.serverValue, ctx.localValue)),
 });
 <span class="kw">await</span> offline.<span class="fn">init</span>();
+<span class="kw">await</span> offline.<span class="fn">connect</span>(); <span class="cm">// or call offline.reconnect() after airplane mode</span>
 
-<span class="kw">const</span> tasks = offline.<span class="fn">collection</span>&lt;<span class="ty">Task</span>&gt;(<span class="str">"/orgs/acme/tasks"</span>);
+<span class="cm">// Optimistic local RAM overlay + outbox replay on reconnect</span>
+<span class="kw">await</span> offline.<span class="fn">collection</span>&lt;<span class="ty">Task</span>&gt;(<span class="str">"/tasks"</span>).<span class="fn">doc</span>(<span class="str">"t3"</span>).<span class="fn">set</span>({
+  title: <span class="str">"Created offline"</span>,
+  status: <span class="str">"open"</span>,
+  score: <span class="num">88</span>,
+});
 
-<span class="cm">// Works identically in airplane mode: optimistic 0 ms RAM overlay + durable outbox replay!</span>
-<span class="kw">await</span> tasks.<span class="fn">doc</span>(<span class="str">"t3"</span>).<span class="fn">set</span>({ title: <span class="str">"Created offline"</span>, status: <span class="str">"open"</span>, score: <span class="num">88</span> });
-<span class="kw">const</span> snap = tasks.<span class="fn">doc</span>(<span class="str">"t3"</span>).<span class="fn">getSync</span>(); <span class="cm">// 0 ms synchronous read</span></code></pre>
+<span class="cm">// Synchronous local read (no network round-trip)</span>
+<span class="kw">const</span> snap = offline.<span class="fn">collection</span>&lt;<span class="ty">Task</span>&gt;(<span class="str">"/tasks"</span>).<span class="fn">doc</span>(<span class="str">"t3"</span>).<span class="fn">getSync</span>();
+<span class="cm">// ResultEnvelope: snap.data, snap.pendingWrites, snap.source</span></code></pre>
           </div>
         </div>
 
-        <div class="tab-panel" data-panel="swift">
+        <div id="dx-panel-swift" class="tab-panel" data-panel="swift" role="tabpanel" aria-labelledby="dx-tab-swift">
           <div class="code-wrap">
             <div class="code-head">
               <span>sdks/swift — Embedded C-ABI libzdb (Same Zig Core)</span>
               <button class="copy-btn" type="button">Copy</button>
             </div>
-            <pre><code><span class="kw">import</span> ZDB
+            <pre><code><span class="cm">// Prerequisite: zig build c-abi (produces zig-out/lib/libzdb.*)</span>
+<span class="kw">import</span> ZDB
 
 <span class="kw">let</span> db = <span class="kw">try</span> <span class="ty">ZdbEmbeddedEngine</span>.<span class="fn">open</span>(
     dataDir: <span class="str">"/path/to/local_db"</span>,
@@ -307,17 +338,19 @@ console.<span class="fn">log</span>(page.items, page.hasMore, page.nextCursor);<
 )
 <span class="kw">defer</span> { db.<span class="fn">close</span>() }
 
-<span class="cm">// Shares exact canonical codecs, query evaluator, and MVCC LSM with server</span></code></pre>
+<span class="cm">// Shares exact canonical codecs, query evaluator, and MVCC LSM with server</span>
+<span class="cm">// Remote WebSocket client also included: ZdbRemoteClient</span></code></pre>
           </div>
         </div>
 
-        <div class="tab-panel" data-panel="kotlin">
+        <div id="dx-panel-kotlin" class="tab-panel" data-panel="kotlin" role="tabpanel" aria-labelledby="dx-tab-kotlin">
           <div class="code-wrap">
             <div class="code-head">
               <span>sdks/kotlin — Embedded JNI + libzdb</span>
               <button class="copy-btn" type="button">Copy</button>
             </div>
-            <pre><code><span class="kw">import</span> dev.zdb.ZdbEmbeddedEngine
+            <pre><code><span class="cm">// Prerequisite: zig build c-abi &amp;&amp; (cd sdks/kotlin &amp;&amp; ./gradlew compileZdbJni)</span>
+<span class="kw">import</span> dev.zdb.ZdbEmbeddedEngine
 <span class="kw">import</span> dev.zdb.EmbeddedOpenOptions
 
 <span class="ty">ZdbEmbeddedEngine</span>.<span class="fn">open</span>(
@@ -325,30 +358,32 @@ console.<span class="fn">log</span>(page.items, page.hasMore, page.nextCursor);<
     options = <span class="ty">EmbeddedOpenOptions</span>(allowAnonymous = <span class="kw">true</span>, syncWal = <span class="kw">true</span>)
 ).<span class="fn">use</span> { db -&gt;
     <span class="fn">println</span>(<span class="str">"ZDB embedded engine ABI v${ZdbEmbeddedEngine.abiVersion()} ready"</span>)
-}</code></pre>
+}
+<span class="cm">// Remote WebSocket client also included: dev.zdb.ZdbRemoteClient</span></code></pre>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- Fair Head-to-Head GCP Benchmarks -->
+    <!-- Comparative Head-to-Head GCP Benchmarks -->
     <section id="benchmarks" class="band">
       <div class="container" data-tab-group>
-        <div class="section-eyebrow">100% Fair GCP Benchmarks</div>
+        <div class="section-eyebrow">Comparative GCP Benchmarks</div>
         <h2 class="section-title">No tricks. Same VM, same disk, official clients, strict durability.</h2>
         <p class="section-lead">
           Measured on GCP <code>n2-standard-4</code> (4 vCPU, 16 GB RAM, 50 GB <code>pd-ssd</code>, Debian 12) across three
           independent tracks — including where legacy C engines still lead.
+          <a href="specs/benchmarks.html">Read full methodology, hardware &amp; caveats →</a>
         </p>
 
-        <div class="tabs" role="tablist">
-          <button class="tab-btn active" type="button" data-tab="track-b" role="tab" aria-selected="true">Track B · Node.js 22 Official SDKs</button>
-          <button class="tab-btn" type="button" data-tab="track-a" role="tab" aria-selected="false">Track A · Native Compiled (C / Zig)</button>
-          <button class="tab-btn" type="button" data-tab="track-c" role="tab" aria-selected="false">Track C · Cold-Disk &gt; 32 MB Cache</button>
+        <div class="tabs" role="tablist" aria-label="Benchmark tracks">
+          <button id="bench-tab-b" class="tab-btn active" type="button" data-tab="track-b" role="tab" aria-selected="true" aria-controls="bench-panel-b">Track B · Node.js 22 Official SDKs</button>
+          <button id="bench-tab-a" class="tab-btn" type="button" data-tab="track-a" role="tab" aria-selected="false" aria-controls="bench-panel-a">Track A · Native Compiled (C / Zig)</button>
+          <button id="bench-tab-c" class="tab-btn" type="button" data-tab="track-c" role="tab" aria-selected="false" aria-controls="bench-panel-c">Track C · Cold-Disk &gt; 32 MB Cache</button>
         </div>
 
         <!-- Track B: Node.js 22 Official SDKs -->
-        <div class="tab-panel active" data-panel="track-b">
+        <div id="bench-panel-b" class="tab-panel active" data-panel="track-b" role="tabpanel" aria-labelledby="bench-tab-b">
           <div class="bench-grid">
             <div class="bench-card">
               <h3>Point-Get (16 concurrent clients)</h3>
@@ -453,11 +488,11 @@ console.<span class="fn">log</span>(page.items, page.hasMore, page.nextCursor);<
         </div>
 
         <!-- Track A: Native Compiled C / Zig -->
-        <div class="tab-panel" data-panel="track-a">
+        <div id="bench-panel-a" class="tab-panel" data-panel="track-a" role="tabpanel" aria-labelledby="bench-tab-a">
           <div class="bench-grid">
             <div class="bench-card">
               <h3>Embedded Local Point-Get (0 network, 1 thread)</h3>
-              <div class="bench-meta">Native Zig ReleaseFast vs Pure C -O3 libsqlite3 prepared stmt</div>
+              <div class="bench-meta">Disk-backed engines: Zig ReleaseFast LSM vs Pure C -O3 libsqlite3 prepared stmt</div>
               <div class="bar-row is-zdb">
                 <div class="bar-head"><span class="bar-name">ZDB Local LSM (Zig ReleaseFast)</span><span class="bar-val">647,106 ops/s · 1.41 µs</span></div>
                 <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
@@ -466,9 +501,9 @@ console.<span class="fn">log</span>(page.items, page.hasMore, page.nextCursor);<
                 <div class="bar-head"><span class="bar-name">SQLite 3.40.1 Pure C -O3 (WAL FULL)</span><span class="bar-val">427,106 ops/s · 2.18 µs</span></div>
                 <div class="bar-track"><div class="bar-fill" style="width:66%"></div></div>
               </div>
-              <div class="bar-row">
-                <div class="bar-head"><span class="bar-name">ZDB RAM Mirror (sync client cache)</span><span class="bar-val">3,933,814 ops/s · 0.07 µs</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:100%; background: var(--emerald)"></div></div>
+              <div class="bench-submetric">
+                <span><strong>In-Memory Client Mirror (separate tier):</strong> ZDB RAM Mirror sync cache</span>
+                <span class="submetric-val">3,933,814 ops/s · 0.07 µs</span>
               </div>
             </div>
 
@@ -534,7 +569,7 @@ console.<span class="fn">log</span>(page.items, page.hasMore, page.nextCursor);<
         </div>
 
         <!-- Track C: Cold-Disk > 32 MB Cache -->
-        <div class="tab-panel" data-panel="track-c">
+        <div id="bench-panel-c" class="tab-panel" data-panel="track-c" role="tabpanel" aria-labelledby="bench-tab-c">
           <div class="bench-grid">
             <div class="bench-card">
               <h3>Cold-Disk Point-Get (100k × ~2 KB incompressible)</h3>
@@ -573,7 +608,7 @@ console.<span class="fn">log</span>(page.items, page.hasMore, page.nextCursor);<
         </div>
 
         <div class="bench-note">
-          <strong>Honest benchmark note:</strong> PostgreSQL 15 still leads on 16c concurrent durable writes (<code>19.6k</code> native / <code>12.3k</code> Node vs ZDB <code>9.5k</code> / <code>9.2k</code>) and cold-disk larger-than-cache scans, SQLite Pure C <code>-O3</code> still leads on single-thread embedded range scans (<code>107.7k</code> vs <code>22k</code>), and Redis leads on volatile/no-RLS KV lookups. On the exact same Node.js 22 runtime with real RLS + composite indexes + strict <code>fdatasync</code>, ZDB beats <strong>PostgreSQL <code>pg</code></strong> in both Point-Get and Range+Sort, beats <strong>Redis AOF</strong> in 1c &amp; 16c durable writes, and outperforms <strong>PocketBase &amp; SurrealDB by 3.7×–9.7×</strong> with <strong>5.6×–9.8× less RAM</strong>.
+          <strong>Methodology &amp; caveats:</strong> PostgreSQL 15 still leads on 16c concurrent durable writes (<code>19.6k</code> native / <code>12.3k</code> Node vs ZDB <code>9.5k</code> / <code>9.2k</code>) and cold-disk larger-than-cache scans, SQLite Pure C <code>-O3</code> still leads on single-thread embedded range scans (<code>107.7k</code> vs <code>22k</code>), and Redis leads on volatile/no-RLS KV lookups. On the exact same Node.js 22 runtime with real RLS + composite indexes + strict <code>fdatasync</code>, ZDB beats <strong>PostgreSQL <code>pg</code></strong> in both Point-Get and Range+Sort, beats <strong>Redis AOF</strong> in 1c &amp; 16c durable writes, and outperforms <strong>PocketBase &amp; SurrealDB by 3.7×–9.7×</strong> with <strong>5.6×–9.8× less RAM</strong>. See <a href="specs/benchmarks.html">Benchmark Methodology</a> for exact commands, commits, and hardware details.
         </div>
       </div>
     </section>
@@ -594,14 +629,14 @@ console.<span class="fn">log</span>(page.items, page.hasMore, page.nextCursor);<
             <p>Link <code>libzdb</code> (Swift/Kotlin/Node-API) or <code>wasm32-freestanding</code> directly inside client apps.</p>
             <ul>
               <li>0 network hops (1.41 µs LSM)</li>
-              <li>0 ms reactive RAM mirror</li>
+              <li>Synchronous local RAM mirror</li>
               <li>Offline outbox sync</li>
             </ul>
           </div>
           <div class="card">
             <span class="card-tag">Mode 2</span>
             <h3>Single-Node Binary</h3>
-            <p>Drop one 29 MB binary on a VPS, Fly.io, or Docker volume with built-in Studio UI.</p>
+            <p>Drop one binary (<code>~13 MB</code> macOS arm64 · <code>~29 MB</code> Linux x86_64) on a VPS, Fly.io, or Docker volume.</p>
             <ul>
               <li><code>--mode=single-node</code></li>
               <li>19 MB idle/10k RAM</li>
@@ -655,9 +690,9 @@ console.<span class="fn">log</span>(page.items, page.hasMore, page.nextCursor);<
       <div class="footer-links">
         <a href="docs.html">Docs</a>
         <a href="docs.html#quickstart">Quickstart</a>
-        <a href="#benchmarks">Benchmarks</a>
-        <a href="ARCHITECTURE_PLAN.md">Architecture Spec</a>
-        <a href="DEPLOY_TOPOLOGIES.md">Deploy Topologies</a>
+        <a href="specs/benchmarks.html">Benchmarks</a>
+        <a href="specs/architecture.html">Architecture Spec (FR)</a>
+        <a href="specs/deploy-topologies.html">Deploy Topologies</a>
       </div>
     </div>
   </footer>

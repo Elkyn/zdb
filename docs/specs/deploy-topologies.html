@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Deploy Topologies — ZDB Specs</title>
+  <meta name="description" content="All five ZDB deployment topologies: Embedded, Single-Node, HA Single-Raft + Gateways, Multi-Raft, and Backup/Restore." />
+  <script>
+    (() => {
+      try {
+        const t = localStorage.getItem("zdb-theme");
+        if (t === "light" || t === "dark") {
+          document.documentElement.setAttribute("data-theme", t);
+        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+          document.documentElement.setAttribute("data-theme", "light");
+        }
+      } catch {}
+    })();
+  </script>
+  <link rel="stylesheet" href="../assets/style.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <div style="display:flex;align-items:center;gap:10px">
+        <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-label="Toggle specs navigation" aria-expanded="false" aria-controls="docs-sidebar">☰ Menu</button>
+        <a class="brand" href="../index.html">
+          <span class="brand-mark">Z</span>
+          <span>ZDB</span>
+          <span class="brand-badge">Ops</span>
+        </a>
+      </div>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="../index.html">Home</a>
+        <a href="../docs.html">Documentation</a>
+        <a href="../docs.html#specs" class="active">Specs</a>
+      </nav>
+      <div class="nav-actions">
+        <button id="theme-toggle" class="icon-btn" type="button">☀ Light</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-layout">
+    <aside id="docs-sidebar" class="docs-sidebar" aria-label="Specifications Navigation">
+      <div class="sidebar-group">
+        <div class="sidebar-title">Navigation</div>
+        <ul class="sidebar-nav">
+          <li><a href="../docs.html">← Back to Documentation</a></li>
+          <li><a href="../index.html">Overview Home</a></li>
+        </ul>
+      </div>
+
+      <div class="sidebar-group">
+        <div class="sidebar-title">Technical Specs</div>
+        <ul class="sidebar-nav">
+          <li><a href="architecture.html">Architecture Plan (FR)</a></li>
+          <li><a href="codecs.html">Binary &amp; Storage Codecs</a></li>
+          <li><a href="semantic-contract.html">Semantic Contract</a></li>
+          <li><a href="deploy-topologies.html" class="active">Deploy Topologies</a></li>
+          <li><a href="benchmarks.html">Benchmarks &amp; Methodology</a></li>
+        </ul>
+      </div>
+    </aside>
+
+    <main class="docs-main">
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px;font-size:0.88rem">
+        <a href="../docs.html">← Back to Documentation</a>
+        <span class="brand-badge">Ops</span>
+      </div>
+
+<h1 id="zdb-deployment-topologies-local-verification-guide-deploy-topologies-md">ZDB Deployment Topologies &amp; Local Verification Guide (<code>DEPLOY_TOPOLOGIES.md</code>)</h1>
+
+<p><strong>Status</strong>: Canonical (Jalon 3–5)<br /><strong>Scope</strong>: All five ZDB deployment topologies from <a href="architecture.html"><code>ARCHITECTURE_PLAN.md</code></a> Section 9, stateless Gateway/Core separation, S3/GCS-compatible backup/restore (<code>database_epoch</code>), declarative manifests under <code>deploy/</code>, and <strong>local-only</strong> verification procedures.</p>
+
+<blockquote class="callout">
+<p><strong>Local-Only Declarative Manifests</strong>: All container images, Docker Compose profiles, Kubernetes StatefulSet manifests, and Knative/Cloud Run service manifests in <code>deploy/</code> are declarative reference configurations. Every verification procedure in this guide runs strictly locally via Zig test suites, multi-process localhost topologies, deterministic simulation testing (DST), or local container/filesystem archive endpoints (<code>ZDB_ARCHIVE_ENDPOINT</code>) — without provisioning live cloud infrastructure.</p>
+</blockquote>
+
+<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+
+<section id="1-deployment-modes-overview-architecture-plan-md-9">
+<h2>1. Deployment Modes Overview (<a href="architecture.html"><code>ARCHITECTURE_PLAN.md</code></a> §9)</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th style="text-align:left">Mode</th><th style="text-align:left">Topology</th><th style="text-align:left">Primary Durability</th><th style="text-align:left">Use Case</th><th style="text-align:left">Declarative Artifacts</th></tr></thead>
+<tbody>
+<tr><td style="text-align:left"><strong>1. Embedded (SQLite-like)</strong></td><td style="text-align:left">In-process library (<code>core/</code>, <code>libzdb</code>, <code>zdb_napi.node</code>, <code>zdb_wasm.wasm</code>)</td><td style="text-align:left">Local directory WAL + LSM (or OPFS/IDB cache in browser)</td><td style="text-align:left">Local dev, desktop/mobile apps, CLI tools, embedded services</td><td style="text-align:left"><code>build.zig</code> (<code>c-abi</code>, <code>napi</code>, <code>wasm</code>), <code>sdks/{typescript,swift,kotlin}</code></td></tr>
+<tr><td style="text-align:left"><strong>2. Single-Node Server</strong></td><td style="text-align:left">Unified <code>zdb-server --mode=single-node</code> (Gateway + Core + LSM)</td><td style="text-align:left">Local NVMe / Persistent Volume WAL + LSM</td><td style="text-align:left">90% of production workloads (tens of thousands of ops/sec)</td><td style="text-align:left"><code>deploy/Dockerfile.core</code>, <code>deploy/docker-compose.yml</code> (<code>--profile single-node</code>)</td></tr>
+<tr><td style="text-align:left"><strong>3. HA Single-Raft + Stateless Gateway</strong></td><td style="text-align:left">3–5 <code>zdb-core</code> Raft replicas + N stateless <code>zdb-gateway</code> instances</td><td style="text-align:left">Single-Group Raft quorum + WAL/LSM</td><td style="text-align:left">Zone fault tolerance, automatic leader failover, massive WS fan-out</td><td style="text-align:left"><code>deploy/Dockerfile.core</code>, <code>deploy/Dockerfile.gateway</code>, <code>deploy/docker-compose.yml</code> (<code>--profile raft</code>), <code>deploy/k8s-core-statefulset.yaml</code>, <code>deploy/cloudrun-gateway.yaml</code></td></tr>
+<tr><td style="text-align:left"><strong>4. Scale-Out (Multi-Raft)</strong></td><td style="text-align:left">Multiple per-partition Raft groups + dynamic Gateway routing</td><td style="text-align:left">Per-partition Raft quorums + WAL/LSM</td><td style="text-align:left">Sustained high write throughput, multi-TB datasets, hotspot bucketing</td><td style="text-align:left"><code>core/consensus/{multi_raft,partition_router,partition_migrator}.zig</code>, <code>server/cluster_multi_raft.zig</code></td></tr>
+<tr><td style="text-align:left"><strong>5. Backup/Restore &amp; <code>SegmentStore</code> Extension</strong></td><td style="text-align:left">Consistent MVCC snapshots + WAL/Journal archive to S3/GCS-compatible endpoint; optional primary <code>SegmentStore</code> profile</td><td style="text-align:left">Local/Raft primary + async S3/GCS archive (<code>database_epoch</code> safety)</td><td style="text-align:left">Point-in-time recovery, disaster recovery, future SlateDB-style serverless storage</td><td style="text-align:left"><code>server/archive/{backup_restore,local_object_store}.zig</code>, <code>deploy/docker-compose.yml</code> (<code>archive-emulator</code>)</td></tr>
+</tbody>
+</table>
+</div>
+
+<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+
+</section>
+
+<section id="2-mode-by-mode-architecture-contracts">
+<h2>2. Mode-by-Mode Architecture &amp; Contracts</h2>
+
+<h3 id="mode-1-embedded-sqlite-like-zero-external-dependencies">Mode 1: Embedded (SQLite-like, Zero External Dependencies)</h3>
+
+<p>The entire storage engine (<code>core/storage/</code>), query planner/RLS (<code>core/query/</code>, <code>core/security/</code>), and change journal (<code>core/partition/</code>) compile with zero external dependencies into the application process:</p>
+
+<ul>
+<li><strong>Zig / C-ABI (<code>libzdb</code> + <code>ffi/include/zdb.h</code>)</strong>: Used natively by Zig services, Swift (<code>sdks/swift</code>), and Kotlin (<code>sdks/kotlin</code> via <code>zdb_jni.c</code>).
+</li>
+<li><strong>Node.js / Bun (<code>zdb_napi.node</code>)</strong>: Zero-copy <code>Buffer</code> exchange via pure-Zig N-API <code>extern</code> declarations.
+</li>
+<li><strong>Browser Web Worker (<code>zdb_wasm.wasm</code>)</strong>: <code>wasm32-freestanding</code> linear-memory engine invoked via <code>Transferable ArrayBuffer</code> with IndexedDB/OPFS persistence and an in-RAM JS reactive mirror (<code>0</code> FFI calls on hot UI reads).
+</li>
+</ul>
+
+<div class="code-wrap">
+  <div class="code-head"><span>text</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>[ Application Process (TS / Swift / Kotlin / Zig) ]
+   ├── UI / Hot Reads (in-RAM reactive mirror)
+   ├── Coarse-grained FFI (C-ABI / N-API / WASM Worker)
+   └── ZDB Embedded Core (Planner + RLS + LSM + WAL) ──▶ Local Directory</code></pre>
+</div>
+
+<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+
+<h3 id="mode-2-single-node-server">Mode 2: Single-Node Server</h3>
+
+<p>A single <code>zdb-server --mode=single-node</code> process embeds the HTTP/WebSocket edge, JWT/OIDC verification, query/RLS engine, real-time subscription engine, and LSM/WAL storage engine.</p>
+
+<ul>
+<li><strong>Image</strong>: <code>deploy/Dockerfile.core</code> overridden with <code>--mode=single-node</code> (or <code>docker compose -f deploy/docker-compose.yml --profile single-node</code>).
+</li>
+<li><strong>Persistent Volume</strong>: <code>/var/lib/zdb</code> stores the WAL segments, <code>Manifest</code>, SSTables, and local archive staging.
+</li>
+<li><strong>Optional Continuous Archive</strong>: Point <code>ZDB_ARCHIVE_ENDPOINT</code> at a local S3/GCS-compatible endpoint to ship MVCC checkpoints and WAL/Journal segments asynchronously without blocking foreground writes.
+</li>
+</ul>
+
+<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+
+<h3 id="mode-3-ha-single-raft-stateless-gateways">Mode 3: HA Single-Raft + Stateless Gateways</h3>
+
+<p>Separates <strong>stateless connection/auth edge</strong> (<code>zdb-gateway</code>) from <strong>stateful durability/consensus</strong> (<code>zdb-core</code>):</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>text</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>[ Web / iOS / Android / Node Clients ]
+        │  Binary WebSocket / HTTP (TLS, JWT)
+        ▼
+[ Stateless Gateways (--mode=gateway) ]  (Cloud Run / autoscaled replicas, 60m WS timeout)
+        │  Internal Binary Core RPC (:9090)
+        ▼
+[ Stateful Core Cluster (--mode=core) ]  (3–5 replicas, GKE StatefulSet / Docker Raft profile)
+   ├── Node 1 (Leader)   ◀── Raft (:9100) ──▶ Node 2 (Follower)
+   │                                      └──▶ Node 3 (Follower)
+   └── /var/lib/zdb (Persistent Disk) ──▶ Archive Store / Emulator (:9000)</code></pre>
+</div>
+
+<p>Key architectural invariants:</p>
+
+<ol>
+<li><strong>Deterministic State Machine</strong>: <code>revision</code>, <code>generation</code>, <code>ChangeEvent</code> (<code>0x03</code>), <code>MutationReceipt</code> (<code>0x04</code>), and <code>security_version</code> are assigned <strong>inside Raft <code>apply()</code></strong> so leader and followers produce bit-identical state.
+</li>
+<li><strong>Gap-Free Snapshot Transfer</strong>: <code>InstallSnapshot</code> transfers all five key families (<code>0x01..0x05</code>, including retained <code>ChangeJournal</code>, <code>MutationReceipts</code>, <code>gc_floor_revision</code>, and <code>security_version</code>) so leader failover preserves idempotency and subscription replay.
+</li>
+<li><strong>Linearizable vs. Follower Reads</strong>: <code>ReadIndex</code> provides linearizable reads; <code>follower_reads</code> enforce both bounded replication staleness and the cluster <code>security_version</code> watermark, automatically falling back to leader <code>ReadIndex</code> after any ACL revocation.
+</li>
+<li><strong>Stateless Gateway Lifecycle (<code>deploy/cloudrun-gateway.yaml</code>)</strong>:
+<ul>
+<li>Configured with <code>timeoutSeconds: 3600</code> (Cloud Run 60-minute WebSocket ceiling) and <code>containerConcurrency: 1000</code>.
+</li>
+<li>Clients reconnect transparently using <code>Cursor { database_epoch, partition_id, revision, query_hash, security_version }</code> (<code>sdks/</code> resumable reconnection sequence: refresh JWT -&gt; flush idempotent outbox -&gt; reconcile ACKs -&gt; pull deltas from <code>Cursor</code>).
+</li>
+<li>Gateways enforce per-connection/per-tenant quotas (<code>ZDB_WS_MAX_PENDING_BYTES</code>, <code>ZDB_WS_MAX_SUBS_PER_CONN</code>) and emit <code>FORCE_RESYNC</code> cleanly for slow consumers without OOM.
+</li>
+</ul>
+</li>
+</ol>
+
+<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+
+<h3 id="mode-4-scale-out-multi-raft">Mode 4: Scale-Out (Multi-Raft)</h3>
+
+<p>Scales write throughput and storage horizontally beyond a single Raft group:</p>
+
+<ol>
+<li><strong>Deterministic Partition-to-Group Mapping</strong>: <code>CoreRaftEngine</code> (<code>server/raft_net.zig</code>) multiplexes <code>ZDB_RAFT_GROUPS</code> (<code>1..N</code>) Raft groups over the Raft listener and maps each <code>partition_id</code> deterministically via <code>fnv1a64(partition_id) % groups.len</code> (multiple partitions may share a single Raft group; reserved internal partitions prefixed with <code>__</code> always map to group <code>0</code>).
+</li>
+<li><strong>Hotspot Bucketing</strong>: High-volume collections (e.g., <code>/orgs/$orgId/messages/$messageId</code>) distribute across <code>N</code> sub-partitions deterministically via FNV-1a 64-bit <code>bucket(id, N)</code> (<code>{orgId}#b{bucket}</code>).
+</li>
+<li><strong>Dynamic Gateway Routing</strong>: Gateways cache <code>partition_id -&gt; leader_endpoint</code> (<code>core/consensus/partition_router.zig</code>) and immediately refresh on <code>NOT_LEADER</code>, <code>PARTITION_MOVED</code>, or <code>PARTITION_SPLIT</code> responses.
+</li>
+<li><strong>Live Partition Split &amp; Migration</strong>: <code>core/consensus/partition_migrator.zig</code> splits hot partitions and transfers ownership cleanly, returning <code>PARTITION_MOVED</code> / <code>PARTITION_SPLIT</code> resync signals to clients holding multi-partition <code>Cursor</code> maps.
+</li>
+<li><strong>Bounded Cross-Partition Queries</strong>: Wildcards and cross-partition queries execute bounded scatter-gather with K-way merge-sort (<code>core/query/scatter_gather.zig</code>) and async global secondary indexes/aggregations (<code>core/partition/global_index.zig</code>), while single-partition OCC transactions enforce <code>CROSS_PARTITION_TX_NOT_SUPPORTED</code> across partitions.
+</li>
+</ol>
+
+<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+
+<h3 id="mode-5-backup-restore-database-epoch-segmentstore-extension">Mode 5: Backup/Restore (<code>database_epoch</code>) &amp; <code>SegmentStore</code> Extension</h3>
+
+<p>Per <a href="architecture.html"><code>ARCHITECTURE_PLAN.md</code></a> and <a href="codecs.html"><code>SPEC_CODECS.md</code></a>, <strong>primary durability is always local WAL/LSM or Raft quorum</strong>, never remote object storage ahead of local/Raft commit. Archive storage (<code>ZDB_ARCHIVE_ENDPOINT</code>) is used strictly for consistent backups, MVCC snapshots, and WAL/ChangeJournal archiving:</p>
+
+<ol>
+<li><strong>Consistent Checkpoint Export</strong>: <code>server/archive/backup_restore.zig</code> pins an MVCC snapshot at <code>revision</code> <code>R</code>, reads immutable SSTables and <code>Manifest</code> via <code>SegmentStore</code>, and writes SHA-256 verified segments + metadata to a local directory path (<code>--archive-endpoint ./archive</code>) or HTTP archive endpoint (<code>server/archive/local_object_store.zig</code> with optional <code>ZDB_ARCHIVE_BEARER_TOKEN</code> header).
+</li>
+<li><strong>Restore &amp; <code>database_epoch</code> Bump</strong>: Restoring from backup atomically increments <code>database_epoch</code> in metadata family <code>0x05</code>.
+</li>
+<li><strong>Client Resync Safety</strong>: Any offline or reconnecting client presenting a <code>Cursor</code> with an older <code>database_epoch</code> (e.g., after a backup restore rolls back <code>revision</code>) is immediately rejected with a resync signal so the client discards stale cached state and reloads a clean snapshot.
+</li>
+<li><strong>Optional Future Extensions</strong>: The split <code>Manifest</code> / <code>SegmentStore</code> boundary cleanly enables an optional future SlateDB-style primary object-storage profile and optional cross-partition 2PC without altering the canonical <a href="semantic-contract.html"><code>SPEC_SEMANTIC_CONTRACT.md</code></a> <code>Value</code> or <a href="codecs.html"><code>SPEC_CODECS.md</code></a> <code>storage_codec</code> contracts.
+</li>
+</ol>
+
+<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+
+</section>
+
+<section id="3-ports-environment-variables-endpoints">
+<h2>3. Ports, Environment Variables &amp; Endpoints</h2>
+
+<h3 id="standard-ports-binary-defaults-vs-deployment-manifests">Standard Ports (Binary Defaults vs. Deployment Manifests)</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th style="text-align:left">Channel</th><th style="text-align:left">Binary Default (<code>server/config.zig</code>)</th><th style="text-align:left">Manifest Value (<code>deploy/*.yaml</code>)</th><th style="text-align:left">Modes</th><th style="text-align:left">Purpose</th></tr></thead>
+<tbody>
+<tr><td style="text-align:left">HTTP / WebSocket</td><td style="text-align:left"><code>127.0.0.1:7654</code></td><td style="text-align:left"><code>0.0.0.0:8080</code> (<code>PORT=8080</code>)</td><td style="text-align:left"><code>single-node</code>, <code>gateway</code>, <code>core</code></td><td style="text-align:left">Client HTTP+WS (<code>single-node</code>, <code>gateway</code>); Admin <code>/healthz</code>, <code>/readyz</code>, <code>/metrics</code> (<code>core</code>)</td></tr>
+<tr><td style="text-align:left">Binary Core RPC</td><td style="text-align:left"><code>127.0.0.1:7655</code></td><td style="text-align:left"><code>0.0.0.0:9090</code></td><td style="text-align:left"><code>core</code></td><td style="text-align:left">Internal stateless Gateway &lt;-&gt; stateful Core framing (<code>server/core_rpc.zig</code>)</td></tr>
+<tr><td style="text-align:left">Binary Raft RPC</td><td style="text-align:left"><code>127.0.0.1:7656</code></td><td style="text-align:left"><code>0.0.0.0:9100</code></td><td style="text-align:left"><code>core</code> (Raft)</td><td style="text-align:left">Peer <code>AppendEntries</code> / <code>RequestVote</code> / <code>InstallSnapshot</code> transport (<code>server/raft_net.zig</code>)</td></tr>
+<tr><td style="text-align:left">Archive Emulator</td><td style="text-align:left"><em>(none / local dir)</em></td><td style="text-align:left"><code>127.0.0.1:9000</code> (MinIO)</td><td style="text-align:left"><code>archive-emulator</code></td><td style="text-align:left">Local S3-compatible container in Compose (<code>ZDB_ARCHIVE_ENDPOINT</code>)</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="key-environment-variables">Key Environment Variables</h3>
+
+<p><code>zdb-server</code> defaults (<code>server/config.zig</code>) are safe for local single-node execution, while container/K8s/Cloud Run manifests (<code>deploy/*.yaml</code>) explicitly override ports, paths, and cluster modes:</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th style="text-align:left">Variable</th><th style="text-align:left">Binary Default (<code>server/config.zig</code>)</th><th style="text-align:left">Deployment Manifest Value (<code>deploy/*.yaml</code>)</th><th style="text-align:left">Mode</th><th style="text-align:left">Description</th></tr></thead>
+<tbody>
+<tr><td style="text-align:left"><code>ZDB_MODE</code></td><td style="text-align:left"><code>single-node</code></td><td style="text-align:left"><code>core</code>, <code>gateway</code>, or <code>single-node</code></td><td style="text-align:left">All</td><td style="text-align:left">Operating mode: <code>single-node</code>, <code>core</code>, or <code>gateway</code></td></tr>
+<tr><td style="text-align:left"><code>ZDB_HTTP_ADDR</code> / <code>PORT</code></td><td style="text-align:left"><code>127.0.0.1:7654</code> <em>(if <code>PORT</code> set without <code>--listen</code>: <code>0.0.0.0:&lt;PORT&gt;</code>, or <code>127.0.0.1:&lt;PORT&gt;</code> in <code>--dev</code>)</em></td><td style="text-align:left"><code>PORT=8080</code> (<code>--listen=0.0.0.0:8080</code>)</td><td style="text-align:left">All</td><td style="text-align:left">HTTP/WS bind address or port (<code>PORT</code> is injected automatically by Cloud Run)</td></tr>
+<tr><td style="text-align:left"><code>ZDB_DATA_DIR</code></td><td style="text-align:left"><code>./zdb_data</code></td><td style="text-align:left"><code>/var/lib/zdb</code></td><td style="text-align:left"><code>core</code>, <code>single-node</code></td><td style="text-align:left">Persistent WAL/LSM/Manifest directory</td></tr>
+<tr><td style="text-align:left"><code>ZDB_CORE_RPC_ADDR</code></td><td style="text-align:left"><code>127.0.0.1:7655</code></td><td style="text-align:left"><code>0.0.0.0:9090</code></td><td style="text-align:left"><code>core</code></td><td style="text-align:left">Internal Core binary RPC listen address</td></tr>
+<tr><td style="text-align:left"><code>ZDB_CORE_ENDPOINTS</code></td><td style="text-align:left"><code>&quot;&quot;</code></td><td style="text-align:left"><code>zdb-core:9090</code> / headless K8s <code>:9090</code> list</td><td style="text-align:left"><code>gateway</code></td><td style="text-align:left">Comma-separated Core RPC endpoints</td></tr>
+<tr><td style="text-align:left"><code>ZDB_RAFT_ADDR</code></td><td style="text-align:left"><code>127.0.0.1:7656</code></td><td style="text-align:left"><code>0.0.0.0:9100</code></td><td style="text-align:left"><code>core</code></td><td style="text-align:left">Internal Core-to-Core Raft TCP listen address</td></tr>
+<tr><td style="text-align:left"><code>ZDB_RAFT_ENABLED</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left"><code>&quot;true&quot;</code> <em>(Raft profiles &amp; K8s)</em></td><td style="text-align:left"><code>core</code></td><td style="text-align:left">Enable Single/Multi-Raft consensus</td></tr>
+<tr><td style="text-align:left"><code>ZDB_NODE_ID</code> <em>(fallback: <code>ZDB_RAFT_NODE_ID</code>, <code>POD_NAME</code>)</em></td><td style="text-align:left"><code>node-1</code> <em>(1-based)</em></td><td style="text-align:left"><code>&quot;1&quot;..&quot;3&quot;</code> (Compose) / <code>metadata.name</code> (K8s -&gt; 1-based peer ID)</td><td style="text-align:left"><code>core</code>, <code>gateway</code></td><td style="text-align:left">Unique node identifier (1-based Raft peer ID; StatefulSet <code>zdb-core-0</code> resolves to peer <code>1</code>)</td></tr>
+<tr><td style="text-align:left"><code>ZDB_RAFT_PEERS</code> <em>(alias: <code>ZDB_PEERS</code>)</em></td><td style="text-align:left"><code>&quot;&quot;</code></td><td style="text-align:left"><code>1=host1:9100,2=host2:9100,3=host3:9100</code></td><td style="text-align:left"><code>core</code></td><td style="text-align:left">1-based peer map (<code>id=host:port,...</code> or <code>id@host:port,...</code>)</td></tr>
+<tr><td style="text-align:left"><code>ZDB_RAFT_GROUPS</code></td><td style="text-align:left"><code>1</code></td><td style="text-align:left"><em>(inherits <code>1</code> unless set)</em></td><td style="text-align:left"><code>core</code></td><td style="text-align:left">Number of Multi-Raft consensus groups (<code>fnv1a64(partition_id) % N</code>)</td></tr>
+<tr><td style="text-align:left"><code>ZDB_BLOCK_CACHE_MB</code></td><td style="text-align:left"><code>32</code></td><td style="text-align:left"><em>(inherits <code>32</code> unless set)</em></td><td style="text-align:left"><code>core</code>, <code>single-node</code></td><td style="text-align:left">Shared SLRU SSTable block cache size in MiB</td></tr>
+<tr><td style="text-align:left"><code>ZDB_ARCHIVE_ENDPOINT</code></td><td style="text-align:left"><code>&quot;&quot;</code></td><td style="text-align:left"><code>http://archive-emulator:9000</code></td><td style="text-align:left"><code>core</code>, <code>single-node</code></td><td style="text-align:left">Backup archive target: local directory path (e.g., <code>./archive</code>) or HTTP endpoint</td></tr>
+<tr><td style="text-align:left"><code>ZDB_ARCHIVE_BUCKET</code></td><td style="text-align:left"><code>&quot;&quot;</code></td><td style="text-align:left"><code>zdb-backups</code></td><td style="text-align:left"><code>core</code>, <code>single-node</code></td><td style="text-align:left">Target bucket/prefix name on the archive endpoint</td></tr>
+<tr><td style="text-align:left"><code>ZDB_BACKUP_INTERVAL_SEC</code></td><td style="text-align:left"><code>0</code> <em>(disabled)</em></td><td style="text-align:left"><code>&quot;3600&quot;</code> <em>(K8s StatefulSet)</em></td><td style="text-align:left"><code>core</code>, <code>single-node</code></td><td style="text-align:left">Periodic automated full backup interval in seconds (<code>0</code> disables)</td></tr>
+<tr><td style="text-align:left"><code>ZDB_GC_INTERVAL_SEC</code></td><td style="text-align:left"><code>0</code> <em>(disabled)</em></td><td style="text-align:left"><code>&quot;60&quot;</code></td><td style="text-align:left"><code>core</code>, <code>single-node</code></td><td style="text-align:left">Background MVCC/tombstone GC sweep interval in seconds (<code>0</code> disables)</td></tr>
+<tr><td style="text-align:left"><code>ZDB_GC_RETENTION_SEC</code></td><td style="text-align:left"><code>86400</code></td><td style="text-align:left"><code>&quot;86400&quot;</code></td><td style="text-align:left"><code>core</code>, <code>single-node</code></td><td style="text-align:left">ChangeJournal / receipt / tombstone retention window in seconds</td></tr>
+<tr><td style="text-align:left"><code>ZDB_UNINDEXED_SCAN_THRESHOLD</code></td><td style="text-align:left"><code>0</code> <em>(strict prod; <code>1000</code> in <code>--dev</code>)</em></td><td style="text-align:left"><em>(inherits <code>0</code> strict)</em></td><td style="text-align:left"><code>core</code>, <code>single-node</code></td><td style="text-align:left">Max records scanned without a secondary index before returning <code>INDEX_REQUIRED</code></td></tr>
+<tr><td style="text-align:left"><code>ZDB_JWT_ISSUER</code></td><td style="text-align:left"><code>&quot;&quot;</code></td><td style="text-align:left"><code>https://auth.example.com/</code></td><td style="text-align:left">All</td><td style="text-align:left">Expected JWT <code>iss</code> claim (RFC 8725)</td></tr>
+<tr><td style="text-align:left"><code>ZDB_JWT_AUDIENCE</code></td><td style="text-align:left"><code>&quot;&quot;</code></td><td style="text-align:left"><code>zdb-api</code></td><td style="text-align:left">All</td><td style="text-align:left">Expected JWT <code>aud</code> claim</td></tr>
+<tr><td style="text-align:left"><code>ZDB_JWKS_URL</code></td><td style="text-align:left"><code>&quot;&quot;</code></td><td style="text-align:left"><code>https://auth.example.com/.well-known/jwks.json</code></td><td style="text-align:left">All</td><td style="text-align:left">HTTPS OIDC JWKS endpoint for key rotation (5-min TTL cache + 10s cooldown)</td></tr>
+<tr><td style="text-align:left"><code>ZDB_WS_IDLE_TIMEOUT_SEC</code></td><td style="text-align:left"><code>3600</code></td><td style="text-align:left"><code>&quot;3600&quot;</code></td><td style="text-align:left"><code>gateway</code>, <code>single-node</code></td><td style="text-align:left">Max WebSocket idle/connection lifetime in seconds</td></tr>
+<tr><td style="text-align:left"><code>ZDB_WS_MAX_PENDING_BYTES</code></td><td style="text-align:left"><code>1048576</code></td><td style="text-align:left"><code>&quot;1048576&quot;</code></td><td style="text-align:left"><code>gateway</code>, <code>single-node</code></td><td style="text-align:left">Per-connection outbound queue cap before <code>FORCE_RESYNC</code></td></tr>
+<tr><td style="text-align:left"><code>ZDB_WS_MAX_SUBS_PER_CONN</code></td><td style="text-align:left"><code>256</code></td><td style="text-align:left"><code>&quot;256&quot;</code></td><td style="text-align:left"><code>gateway</code>, <code>single-node</code></td><td style="text-align:left">Per-connection active subscription cap</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="health-prometheus-observability-endpoints">Health &amp; Prometheus Observability Endpoints</h3>
+
+<ul>
+<li><strong><code>GET /healthz</code></strong>: Liveness probe (<code>200 OK</code> when the event loop and HTTP server are responsive).
+</li>
+<li><strong><code>GET /readyz</code></strong>:
+<ul>
+<li><strong>Single-Node &amp; Core modes</strong>: Lock-free readiness probe (<code>server/http_ws.zig</code>) reporting cached runtime readiness (<code>ready_atomic</code>), LSM poison status (<code>!lsm.isPoisoned()</code>), and cached per-group Raft health (<code>consecutive_step_errors &lt; 3</code> across all groups, refreshed asynchronously). It does <strong>not</strong> perform a synchronous quorum round-trip or unconditionally prove a reachable leader on every probe.
+</li>
+<li><strong>Gateway mode</strong>: Pings a configured Core RPC endpoint and returns <code>200 OK</code> (<code>{&quot;ready&quot;:true}</code>) when reachable (<code>503</code> otherwise); <code>database_epoch</code> and <code>current_seq</code> details are included only when monitoring/admin JWT credentials are presented.
+</li>
+</ul>
+</li>
+<li><strong><code>GET /metrics</code></strong> (and <code>GET /metrics?format=json</code>): Exports the 15 required engine metrics (documented in <a href="benchmarks.html"><code>BENCHMARKS.md</code></a> §4):
+<br /><code>commit_latency_p50</code>, <code>commit_latency_p95</code>, <code>commit_latency_p99</code>, <code>commit_latency_p999</code>, <code>write_amplification</code>, <code>index_entries_per_write</code>, <code>records_scanned_per_result</code>, <code>subscription_candidates_per_write</code>, <code>subscription_fanout</code>, <code>changefeed_lag</code>, <code>pending_socket_bytes</code>, <code>offline_replay_latency</code>, <code>transaction_conflict_rate</code>, <code>cache_hit_ratio</code>, <code>storage_bytes_per_record</code>.
+<ul>
+<li><strong>Access control</strong>: Single-Node and Core serve <code>/metrics</code> without an application-level JWT check (protect via <code>NetworkPolicy</code> or an authenticated reverse proxy); Gateway mode requires a monitoring (<code>role: &quot;metrics&quot;</code>) or admin bearer JWT whenever JWT verification is configured and anonymous dev mode is disabled.
+</li>
+</ul>
+</li>
+</ul>
+
+<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+
+</section>
+
+<section id="4-local-only-verification-instructions-no-live-cloud">
+<h2>4. Local-Only Verification Instructions (No Live Cloud)</h2>
+
+<h3 id="4-1-native-zig-verification-always-available-on-host">4.1 Native Zig Verification (Always Available on Host)</h3>
+
+<p>Verify Zig toolchain (<code>0.17.1</code>) and run the server build plus local Gateway/Core, archive <code>database_epoch</code>, and Raft cluster tests:</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>zig version
+zig build server
+
+# Jalon 3: Online indexing, GC, full-text, local S3/GCS backup/restore (database_epoch bump),
+#          and end-to-end two-process localhost Gateway &lt;-&gt; Core integration
+zig build test-jalon3
+
+# Jalon 4: Single-Group Raft DST partitions/failover + local cluster_single_raft smoke test
+zig build test-jalon4
+
+# Jalon 5: Multi-Raft dynamic routing, partition splits, bucketing, scatter-gather + cluster_multi_raft smoke test
+zig build test-jalon5
+
+# Cross-platform FFI targets &amp; 12-workload smoke benchmark
+zig build c-abi
+zig build napi
+zig build wasm
+zig build bench -- --smoke</code></pre>
+</div>
+
+<h3 id="4-2-local-two-process-gateway-core-archive-test-without-docker">4.2 Local Two-Process Gateway &lt;-&gt; Core + Archive Test (Without Docker)</h3>
+
+<p>You can run the stateless Gateway and stateful Core directly as two local processes against a local filesystem/HTTP object store emulator:</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code># Terminal 1: Start Stateful Core on localhost:9090 (Admin/Metrics on localhost:8081)
+./zig-out/bin/zdb-server \
+  --mode=core \
+  --data-dir=/tmp/zdb-local-core \
+  --listen=127.0.0.1:8081 \
+  --core-rpc-listen=127.0.0.1:9090
+
+# Terminal 2: Start Stateless Gateway on localhost:8080 pointing to localhost Core
+PORT=8080 ZDB_CORE_ENDPOINTS=127.0.0.1:9090 \
+  ./zig-out/bin/zdb-server --mode=gateway
+
+# Terminal 3: Verify health and metrics locally
+curl -fsS http://127.0.0.1:8081/healthz
+curl -fsS http://127.0.0.1:8080/healthz
+curl -fsS http://127.0.0.1:8081/metrics</code></pre>
+</div>
+
+<h3 id="4-3-local-containerized-verification-when-docker-engine-is-installed-locally">4.3 Local Containerized Verification (When Docker Engine Is Installed Locally)</h3>
+
+<p><code>deploy/docker-compose.yml</code> requires <code>MINIO_ROOT_USER</code> and <code>MINIO_ROOT_PASSWORD</code> to be exported before interpolation (<code>config</code> or <code>up</code>). Exposed host ports by profile:</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th style="text-align:left">Service / Profile</th><th style="text-align:left">Host Port</th><th style="text-align:left">Target</th></tr></thead>
+<tbody>
+<tr><td style="text-align:left"><code>zdb-gateway</code> (default)</td><td style="text-align:left"><code>:8080</code></td><td style="text-align:left">Stateless HTTP/WS Gateway (<code>http://127.0.0.1:8080</code>)</td></tr>
+<tr><td style="text-align:left"><code>zdb-core</code> (default)</td><td style="text-align:left"><code>:8081</code></td><td style="text-align:left">Stateful Core admin/health/metrics (<code>http://127.0.0.1:8081</code>)</td></tr>
+<tr><td style="text-align:left"><code>zdb-single-node</code> (<code>--profile single-node</code>)</td><td style="text-align:left"><code>:8082</code></td><td style="text-align:left">Unified Single-Node server (<code>http://127.0.0.1:8082</code>)</td></tr>
+<tr><td style="text-align:left"><code>zdb-gateway-raft</code> (<code>--profile raft</code>)</td><td style="text-align:left"><code>:8088</code></td><td style="text-align:left">Stateless Gateway in front of 3-node Raft Core (<code>:18081</code>, <code>:18082</code>, <code>:18083</code>)</td></tr>
+<tr><td style="text-align:left"><code>archive-emulator</code> (MinIO)</td><td style="text-align:left"><code>127.0.0.1:9000</code> / <code>:9001</code></td><td style="text-align:left">Local S3-compatible emulator API &amp; web console</td></tr>
+</tbody>
+</table>
+</div>
+
+<blockquote class="callout">
+<p><strong>Archive emulator note</strong>: MinIO in Docker Compose is a local S3-compatible emulator container, whereas ZDB&#39;s HTTP archive client authenticates via bearer/auth headers (<code>ZDB_ARCHIVE_BEARER_TOKEN</code>) rather than AWS SigV4 signing. For out-of-the-box local backup and PITR testing without an authenticated HTTP proxy, pass a local filesystem path directly via <code>--archive-endpoint ./archive</code>.</p>
+</blockquote>
+
+<p>Run <strong>only</strong> against a local Docker daemon — never push to or provision live cloud clusters:</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code># Export mandatory archive-emulator credentials before running Compose
+export MINIO_ROOT_USER=zdbadmin
+export MINIO_ROOT_PASSWORD=zdbsecret
+
+# Validate Compose syntax without starting containers
+docker compose -f deploy/docker-compose.yml config
+
+# Build &amp; run default Core (:8081) + Gateway (:8080) + local MinIO emulator (:9000)
+docker compose -f deploy/docker-compose.yml up --build -d
+curl -fsS http://127.0.0.1:8081/healthz
+curl -fsS http://127.0.0.1:8080/healthz
+docker compose -f deploy/docker-compose.yml down
+
+# Optional: unified single-node profile (:8082)
+docker compose -f deploy/docker-compose.yml --profile single-node up --build -d
+curl -fsS http://127.0.0.1:8082/healthz
+docker compose -f deploy/docker-compose.yml --profile single-node down
+
+# Optional: 3-node local Raft HA profile (Gateway on :8088, Core nodes on :18081-:18083)
+docker compose -f deploy/docker-compose.yml --profile raft up --build -d
+curl -fsS http://127.0.0.1:8088/healthz
+docker compose -f deploy/docker-compose.yml --profile raft down</code></pre>
+</div>
+
+<blockquote class="callout">
+<p><strong>Warning (destructive volume removal)</strong>: Adding <code>-v</code> (<code>docker compose down -v</code>) permanently deletes all named Docker volumes (<code>zdb-core-data</code>, <code>zdb-single-data</code>, <code>zdb-raft-1..3</code>, <code>zdb-archive-data</code>). Only pass <code>-v</code> when you explicitly want to wipe all local persisted state.</p>
+</blockquote>
+
+<h3 id="4-4-declarative-manifest-validation-offline-dry-run-only">4.4 Declarative Manifest Validation (Offline / Dry-Run Only)</h3>
+
+<p>Validate Kubernetes and Cloud Run YAML manifests strictly offline (no cluster connection):</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code># With kubectl installed (offline client-side validation only):
+kubectl apply --dry-run=client --validate=false -f deploy/k8s-core-statefulset.yaml
+kubectl apply --dry-run=client --validate=false -f deploy/cloudrun-gateway.yaml
+
+# Pure Python structural check (works on minimal hosts without Docker/kubectl):
+python3 -c &#39;
+import pathlib
+for p in sorted(pathlib.Path(&quot;deploy&quot;).glob(&quot;*.y*ml&quot;)):
+    txt = p.read_text()
+    assert &quot;\t&quot; not in txt, f&quot;tab found in {p}&quot;
+    print(f&quot;OK (no tabs, {len(txt.splitlines())} lines): {p}&quot;)
+&#39;</code></pre>
+</div>
+</section>
+    </main>
+
+    <aside class="docs-toc" aria-label="On this page">
+      <div class="docs-toc-title">On this page</div>
+      <a href="#1-deployment-modes-overview-architecture-plan-md-9" class="active">1. Deployment Modes Overview (ARCHITECTURE_PLAN.md §9)</a>
+      <a href="#2-mode-by-mode-architecture-contracts">2. Mode-by-Mode Architecture &amp; Contracts</a>
+      <a href="#mode-1-embedded-sqlite-like-zero-external-dependencies" style="padding-left:20px;font-size:0.78rem">Mode 1: Embedded (SQLite-like, Zero External Dependencies)</a>
+      <a href="#mode-2-single-node-server" style="padding-left:20px;font-size:0.78rem">Mode 2: Single-Node Server</a>
+      <a href="#mode-3-ha-single-raft-stateless-gateways" style="padding-left:20px;font-size:0.78rem">Mode 3: HA Single-Raft + Stateless Gateways</a>
+      <a href="#mode-4-scale-out-multi-raft" style="padding-left:20px;font-size:0.78rem">Mode 4: Scale-Out (Multi-Raft)</a>
+      <a href="#mode-5-backup-restore-database-epoch-segmentstore-extension" style="padding-left:20px;font-size:0.78rem">Mode 5: Backup/Restore (database_epoch) &amp; SegmentStore Extension</a>
+      <a href="#3-ports-environment-variables-endpoints">3. Ports, Environment Variables &amp; Endpoints</a>
+      <a href="#standard-ports-binary-defaults-vs-deployment-manifests" style="padding-left:20px;font-size:0.78rem">Standard Ports (Binary Defaults vs. Deployment Manifests)</a>
+      <a href="#key-environment-variables" style="padding-left:20px;font-size:0.78rem">Key Environment Variables</a>
+      <a href="#health-prometheus-observability-endpoints" style="padding-left:20px;font-size:0.78rem">Health &amp; Prometheus Observability Endpoints</a>
+      <a href="#4-local-only-verification-instructions-no-live-cloud">4. Local-Only Verification Instructions (No Live Cloud)</a>
+      <a href="#4-1-native-zig-verification-always-available-on-host" style="padding-left:20px;font-size:0.78rem">4.1 Native Zig Verification (Always Available on Host)</a>
+      <a href="#4-2-local-two-process-gateway-core-archive-test-without-docker" style="padding-left:20px;font-size:0.78rem">4.2 Local Two-Process Gateway &lt;-&gt; Core + Archive Test (Without Docker)</a>
+      <a href="#4-3-local-containerized-verification-when-docker-engine-is-installed-locally" style="padding-left:20px;font-size:0.78rem">4.3 Local Containerized Verification (When Docker Engine Is Installed Locally)</a>
+      <a href="#4-4-declarative-manifest-validation-offline-dry-run-only" style="padding-left:20px;font-size:0.78rem">4.4 Declarative Manifest Validation (Offline / Dry-Run Only)</a>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div><strong>ZDB</strong> — Pure Zig Local-First Real-Time Database</div>
+      <div class="footer-links">
+        <a href="../index.html">Home</a>
+        <a href="../docs.html">Documentation</a>
+        <a href="architecture.html">Architecture</a>
+        <a href="codecs.html">Codecs</a>
+        <a href="semantic-contract.html">Semantics</a>
+        <a href="deploy-topologies.html">Deploy</a>
+        <a href="benchmarks.html">Benchmarks</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../assets/app.js"></script>
+</body>
+</html>

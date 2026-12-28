@@ -1,0 +1,35 @@
+{
+  "boundaries": [
+    {
+      "pattern": "/orgs/$orgId/posts/$postId",
+      "partition_source": "orgId",
+      "partition_is_literal": false
+    }
+  ],
+  "indexes": [
+    {
+      "id": 201,
+      "name": "posts_status_score",
+      "collection_pattern": "/orgs/$orgId/posts",
+      "kind": "composite",
+      "state": "building",
+      "fields": [
+        { "name": "status", "direction": "asc" },
+        { "name": "score", "direction": "desc" }
+      ]
+    }
+  ],
+  "rls": [
+    {
+      "pattern": "/orgs/$orgId/posts/$postId",
+      "can_get": "isMember($orgId) || record.visibility == 'public'",
+      "can_list": "isMember($orgId) || record.visibility == 'public'",
+      "can_create": "isMember($orgId) && newRecord.authorId == auth.uid",
+      "can_update": "(record.authorId == auth.uid && newRecord.authorId == record.authorId) || isMember($orgId, ['admin']) || auth.claims.role == 'admin'",
+      "can_delete": "isMember($orgId, ['admin']) || auth.claims.role == 'admin'"
+    }
+  ],
+  "memberships": [
+    { "org_id": "acme", "uid": "alice", "role": "member" }
+  ]
+}

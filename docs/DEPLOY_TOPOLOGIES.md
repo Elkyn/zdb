@@ -1,13 +1,13 @@
 # ZDB Deployment Topologies & Local Verification Guide (`DEPLOY_TOPOLOGIES.md`)
 
 **Status**: Canonical (Jalon 3–5)  
-**Scope**: All five ZDB deployment topologies from `architecture_plan.md` Section 9, stateless Gateway/Core separation, S3/GCS-compatible backup/restore (`database_epoch`), declarative manifests under `deploy/`, and **local-only** verification procedures.
+**Scope**: All five ZDB deployment topologies from [`ARCHITECTURE_PLAN.md`](ARCHITECTURE_PLAN.md) Section 9, stateless Gateway/Core separation, S3/GCS-compatible backup/restore (`database_epoch`), declarative manifests under `deploy/`, and **local-only** verification procedures.
 
-> **R5 Constraint (Zero Live Cloud Provisioning)**: All container images, Docker Compose profiles, Kubernetes StatefulSet manifests, and Knative/Cloud Run service manifests in `deploy/` are **declarative definitions only**. All runtime verification executes locally via Zig test suites, multi-process localhost topologies, deterministic simulation testing (DST), or local container/emulator endpoints (`ZDB_ARCHIVE_ENDPOINT`). Never provision live GCP, AWS, or external cloud resources.
+> **Local-Only Declarative Manifests**: All container images, Docker Compose profiles, Kubernetes StatefulSet manifests, and Knative/Cloud Run service manifests in `deploy/` are declarative reference configurations. Every verification procedure in this guide runs strictly locally via Zig test suites, multi-process localhost topologies, deterministic simulation testing (DST), or local container/filesystem archive endpoints (`ZDB_ARCHIVE_ENDPOINT`) — without provisioning live cloud infrastructure.
 
 ---
 
-## 1. Deployment Modes Overview (`architecture_plan.md` §9)
+## 1. Deployment Modes Overview ([`ARCHITECTURE_PLAN.md`](ARCHITECTURE_PLAN.md) §9)
 
 | Mode | Topology | Primary Durability | Use Case | Declarative Artifacts |
 | :--- | :--- | :--- | :--- | :--- |
@@ -60,9 +60,9 @@ Separates **stateless connection/auth edge** (`zdb-gateway`) from **stateful dur
         │  Internal Binary Core RPC (:9090)
         ▼
 [ Stateful Core Cluster (--mode=core) ]  (3–5 replicas, GKE StatefulSet / Docker Raft profile)
-   ├── Node 0 (Leader)   ◀── Raft (:9100) ──▶ Node 1 (Follower)
-   │                                      └──▶ Node 2 (Follower)
-   └── /var/lib/zdb (Persistent Disk) ──▶ Archive Emulator (:9000)
+   ├── Node 1 (Leader)   ◀── Raft (:9100) ──▶ Node 2 (Follower)
+   │                                      └──▶ Node 3 (Follower)
+   └── /var/lib/zdb (Persistent Disk) ──▶ Archive Store / Emulator (:9000)
 ```
 
 Key architectural invariants:
@@ -80,64 +80,75 @@ Key architectural invariants:
 
 Scales write throughput and storage horizontally beyond a single Raft group:
 
-1. **Per-Partition Raft Groups**: Each `partition_id` is owned by an independent Raft group (`core/consensus/multi_raft.zig`).
+1. **Deterministic Partition-to-Group Mapping**: `CoreRaftEngine` (`server/raft_net.zig`) multiplexes `ZDB_RAFT_GROUPS` (`1..N`) Raft groups over the Raft listener and maps each `partition_id` deterministically via `fnv1a64(partition_id) % groups.len` (multiple partitions may share a single Raft group; reserved internal partitions prefixed with `__` always map to group `0`).
 2. **Hotspot Bucketing**: High-volume collections (e.g., `/orgs/$orgId/messages/$messageId`) distribute across `N` sub-partitions deterministically via FNV-1a 64-bit `bucket(id, N)` (`{orgId}#b{bucket}`).
-3. **Dynamic Gateway Routing**: Gateways cache `partition_id -> leader_endpoint` (`partition_router.zig`) and immediately refresh on `NOT_LEADER`, `PARTITION_MOVED`, or `PARTITION_SPLIT` responses.
-4. **Live Partition Split & Migration**: `partition_migrator.zig` splits hot partitions and transfers ownership cleanly, returning `PARTITION_MOVED` / `PARTITION_SPLIT` resync signals to clients holding multi-partition `Cursor` maps.
+3. **Dynamic Gateway Routing**: Gateways cache `partition_id -> leader_endpoint` (`core/consensus/partition_router.zig`) and immediately refresh on `NOT_LEADER`, `PARTITION_MOVED`, or `PARTITION_SPLIT` responses.
+4. **Live Partition Split & Migration**: `core/consensus/partition_migrator.zig` splits hot partitions and transfers ownership cleanly, returning `PARTITION_MOVED` / `PARTITION_SPLIT` resync signals to clients holding multi-partition `Cursor` maps.
 5. **Bounded Cross-Partition Queries**: Wildcards and cross-partition queries execute bounded scatter-gather with K-way merge-sort (`core/query/scatter_gather.zig`) and async global secondary indexes/aggregations (`core/partition/global_index.zig`), while single-partition OCC transactions enforce `CROSS_PARTITION_TX_NOT_SUPPORTED` across partitions.
 
 ---
 
 ### Mode 5: Backup/Restore (`database_epoch`) & `SegmentStore` Extension
 
-Per `SPEC.md` §1.2 Rule 7, **primary durability is always local WAL/LSM or Raft quorum**, never S3/GCS ahead of local/Raft commit. Object storage (`ZDB_ARCHIVE_ENDPOINT`) is used strictly for consistent backups, MVCC snapshots, and WAL/ChangeJournal archiving:
+Per [`ARCHITECTURE_PLAN.md`](ARCHITECTURE_PLAN.md) and [`SPEC_CODECS.md`](SPEC_CODECS.md), **primary durability is always local WAL/LSM or Raft quorum**, never remote object storage ahead of local/Raft commit. Archive storage (`ZDB_ARCHIVE_ENDPOINT`) is used strictly for consistent backups, MVCC snapshots, and WAL/ChangeJournal archiving:
 
-1. **Consistent Checkpoint Export**: `server/archive/backup_restore.zig` pins an MVCC snapshot at `revision` `R`, reads immutable SSTables and `Manifest` via `SegmentStore`, and uploads segments + metadata to the S3/GCS-compatible endpoint (`server/archive/local_object_store.zig` or local MinIO container).
+1. **Consistent Checkpoint Export**: `server/archive/backup_restore.zig` pins an MVCC snapshot at `revision` `R`, reads immutable SSTables and `Manifest` via `SegmentStore`, and writes SHA-256 verified segments + metadata to a local directory path (`--archive-endpoint ./archive`) or HTTP archive endpoint (`server/archive/local_object_store.zig` with optional `ZDB_ARCHIVE_BEARER_TOKEN` header).
 2. **Restore & `database_epoch` Bump**: Restoring from backup atomically increments `database_epoch` in metadata family `0x05`.
 3. **Client Resync Safety**: Any offline or reconnecting client presenting a `Cursor` with an older `database_epoch` (e.g., after a backup restore rolls back `revision`) is immediately rejected with a resync signal so the client discards stale cached state and reloads a clean snapshot.
-4. **Optional Future Extensions**: The split `Manifest` / `SegmentStore` boundary cleanly enables an optional future SlateDB-style primary object-storage profile and optional cross-partition 2PC without altering the canonical `Value` or `storage_codec` contracts.
+4. **Optional Future Extensions**: The split `Manifest` / `SegmentStore` boundary cleanly enables an optional future SlateDB-style primary object-storage profile and optional cross-partition 2PC without altering the canonical [`SPEC_SEMANTIC_CONTRACT.md`](SPEC_SEMANTIC_CONTRACT.md) `Value` or [`SPEC_CODECS.md`](SPEC_CODECS.md) `storage_codec` contracts.
 
 ---
 
 ## 3. Ports, Environment Variables & Endpoints
 
-### Standard Ports
+### Standard Ports (Binary Defaults vs. Deployment Manifests)
 
-| Port | Protocol | Modes | Purpose |
-| :--- | :--- | :--- | :--- |
-| `8080` | HTTP / WebSocket | `single-node`, `gateway`, `core` | Client HTTP+WS (`single-node`, `gateway`); Admin `/healthz`, `/readyz`, `/metrics` (`core`) |
-| `9090` | Binary Core RPC | `core` | Internal stateless Gateway <-> stateful Core framing (`server/core_rpc.zig`) |
-| `9100` | Binary Raft RPC | `core` (Raft) | Peer `AppendEntries` / `RequestVote` / `InstallSnapshot` transport |
-| `9000` | HTTP (S3/GCS) | `archive-emulator` | Local S3/GCS-compatible backup/archive emulator (`ZDB_ARCHIVE_ENDPOINT`) |
+| Channel | Binary Default (`server/config.zig`) | Manifest Value (`deploy/*.yaml`) | Modes | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| HTTP / WebSocket | `127.0.0.1:7654` | `0.0.0.0:8080` (`PORT=8080`) | `single-node`, `gateway`, `core` | Client HTTP+WS (`single-node`, `gateway`); Admin `/healthz`, `/readyz`, `/metrics` (`core`) |
+| Binary Core RPC | `127.0.0.1:7655` | `0.0.0.0:9090` | `core` | Internal stateless Gateway <-> stateful Core framing (`server/core_rpc.zig`) |
+| Binary Raft RPC | `127.0.0.1:7656` | `0.0.0.0:9100` | `core` (Raft) | Peer `AppendEntries` / `RequestVote` / `InstallSnapshot` transport (`server/raft_net.zig`) |
+| Archive Emulator | *(none / local dir)* | `127.0.0.1:9000` (MinIO) | `archive-emulator` | Local S3-compatible container in Compose (`ZDB_ARCHIVE_ENDPOINT`) |
 
 ### Key Environment Variables
 
-| Variable | Default | Mode | Description |
-| :--- | :--- | :--- | :--- |
-| `PORT` | `8080` | All | HTTP/WS bind port (injected automatically by Cloud Run) |
-| `ZDB_MODE` | `core` | All | Operating mode: `single-node`, `core`, or `gateway` |
-| `ZDB_DATA_DIR` | `/var/lib/zdb` | `core`, `single-node` | Persistent WAL/LSM/Manifest directory |
-| `ZDB_CORE_RPC_ADDR` | `0.0.0.0:9090` | `core` | Internal Core binary RPC listen address |
-| `ZDB_CORE_ENDPOINTS` | `zdb-core:9090` | `gateway` | Comma-separated Core RPC endpoints |
-| `ZDB_RAFT_ENABLED` | `false` | `core` | Enable Single/Multi-Raft consensus |
-| `ZDB_RAFT_NODE_ID` | `0` | `core` | Unique Raft node ID |
-| `ZDB_RAFT_PEERS` | `""` | `core` | Peer map (`id=host:9100,...`) |
-| `ZDB_ARCHIVE_ENDPOINT` | `""` | `core`, `single-node` | Local S3/GCS emulator URL (e.g., `http://archive-emulator:9000`) |
-| `ZDB_ARCHIVE_BUCKET` | `zdb-backups` | `core`, `single-node` | Target bucket name on the archive endpoint |
-| `ZDB_ARCHIVE_PATH_STYLE` | `true` | `core`, `single-node` | Force path-style S3 requests for local emulators |
-| `ZDB_JWT_ISSUER` | `""` | `gateway`, `single-node` | Expected JWT `iss` claim (RFC 8725) |
-| `ZDB_JWT_AUDIENCE` | `""` | `gateway`, `single-node` | Expected JWT `aud` claim |
-| `ZDB_JWKS_URL` | `""` | `gateway`, `single-node` | OIDC JWKS endpoint for key rotation (`kid` cache) |
-| `ZDB_WS_IDLE_TIMEOUT_SEC` | `3600` | `gateway`, `single-node` | Max WebSocket idle/connection lifetime |
-| `ZDB_WS_MAX_PENDING_BYTES` | `1048576` | `gateway`, `single-node` | Per-connection outbound queue cap before `FORCE_RESYNC` |
-| `ZDB_WS_MAX_SUBS_PER_CONN` | `256` | `gateway`, `single-node` | Per-connection active subscription cap |
+`zdb-server` defaults (`server/config.zig`) are safe for local single-node execution, while container/K8s/Cloud Run manifests (`deploy/*.yaml`) explicitly override ports, paths, and cluster modes:
+
+| Variable | Binary Default (`server/config.zig`) | Deployment Manifest Value (`deploy/*.yaml`) | Mode | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `ZDB_MODE` | `single-node` | `core`, `gateway`, or `single-node` | All | Operating mode: `single-node`, `core`, or `gateway` |
+| `ZDB_HTTP_ADDR` / `PORT` | `127.0.0.1:7654` *(if `PORT` set without `--listen`: `0.0.0.0:<PORT>`, or `127.0.0.1:<PORT>` in `--dev`)* | `PORT=8080` (`--listen=0.0.0.0:8080`) | All | HTTP/WS bind address or port (`PORT` is injected automatically by Cloud Run) |
+| `ZDB_DATA_DIR` | `./zdb_data` | `/var/lib/zdb` | `core`, `single-node` | Persistent WAL/LSM/Manifest directory |
+| `ZDB_CORE_RPC_ADDR` | `127.0.0.1:7655` | `0.0.0.0:9090` | `core` | Internal Core binary RPC listen address |
+| `ZDB_CORE_ENDPOINTS` | `""` | `zdb-core:9090` / headless K8s `:9090` list | `gateway` | Comma-separated Core RPC endpoints |
+| `ZDB_RAFT_ADDR` | `127.0.0.1:7656` | `0.0.0.0:9100` | `core` | Internal Core-to-Core Raft TCP listen address |
+| `ZDB_RAFT_ENABLED` | `false` | `"true"` *(Raft profiles & K8s)* | `core` | Enable Single/Multi-Raft consensus |
+| `ZDB_NODE_ID` *(fallback: `ZDB_RAFT_NODE_ID`, `POD_NAME`)* | `node-1` *(1-based)* | `"1".."3"` (Compose) / `metadata.name` (K8s -> 1-based peer ID) | `core`, `gateway` | Unique node identifier (1-based Raft peer ID; StatefulSet `zdb-core-0` resolves to peer `1`) |
+| `ZDB_RAFT_PEERS` *(alias: `ZDB_PEERS`)* | `""` | `1=host1:9100,2=host2:9100,3=host3:9100` | `core` | 1-based peer map (`id=host:port,...` or `id@host:port,...`) |
+| `ZDB_RAFT_GROUPS` | `1` | *(inherits `1` unless set)* | `core` | Number of Multi-Raft consensus groups (`fnv1a64(partition_id) % N`) |
+| `ZDB_BLOCK_CACHE_MB` | `32` | *(inherits `32` unless set)* | `core`, `single-node` | Shared SLRU SSTable block cache size in MiB |
+| `ZDB_ARCHIVE_ENDPOINT` | `""` | `http://archive-emulator:9000` | `core`, `single-node` | Backup archive target: local directory path (e.g., `./archive`) or HTTP endpoint |
+| `ZDB_ARCHIVE_BUCKET` | `""` | `zdb-backups` | `core`, `single-node` | Target bucket/prefix name on the archive endpoint |
+| `ZDB_BACKUP_INTERVAL_SEC` | `0` *(disabled)* | `"3600"` *(K8s StatefulSet)* | `core`, `single-node` | Periodic automated full backup interval in seconds (`0` disables) |
+| `ZDB_GC_INTERVAL_SEC` | `0` *(disabled)* | `"60"` | `core`, `single-node` | Background MVCC/tombstone GC sweep interval in seconds (`0` disables) |
+| `ZDB_GC_RETENTION_SEC` | `86400` | `"86400"` | `core`, `single-node` | ChangeJournal / receipt / tombstone retention window in seconds |
+| `ZDB_UNINDEXED_SCAN_THRESHOLD` | `0` *(strict prod; `1000` in `--dev`)* | *(inherits `0` strict)* | `core`, `single-node` | Max records scanned without a secondary index before returning `INDEX_REQUIRED` |
+| `ZDB_JWT_ISSUER` | `""` | `https://auth.example.com/` | All | Expected JWT `iss` claim (RFC 8725) |
+| `ZDB_JWT_AUDIENCE` | `""` | `zdb-api` | All | Expected JWT `aud` claim |
+| `ZDB_JWKS_URL` | `""` | `https://auth.example.com/.well-known/jwks.json` | All | HTTPS OIDC JWKS endpoint for key rotation (5-min TTL cache + 10s cooldown) |
+| `ZDB_WS_IDLE_TIMEOUT_SEC` | `3600` | `"3600"` | `gateway`, `single-node` | Max WebSocket idle/connection lifetime in seconds |
+| `ZDB_WS_MAX_PENDING_BYTES` | `1048576` | `"1048576"` | `gateway`, `single-node` | Per-connection outbound queue cap before `FORCE_RESYNC` |
+| `ZDB_WS_MAX_SUBS_PER_CONN` | `256` | `"256"` | `gateway`, `single-node` | Per-connection active subscription cap |
 
 ### Health & Prometheus Observability Endpoints
 
-- `GET /healthz`: Liveness probe (`200 OK` when event loop and HTTP server are responsive).
-- `GET /readyz`: Readiness probe (`200 OK` when LSM/WAL recovery is complete and Raft leader/quorum is reachable).
-- `GET /metrics`: Prometheus text exposition exporting the 15 required engine metrics (`SPEC.md` §4.2):
+- **`GET /healthz`**: Liveness probe (`200 OK` when the event loop and HTTP server are responsive).
+- **`GET /readyz`**:
+  - **Single-Node & Core modes**: Lock-free readiness probe (`server/http_ws.zig`) reporting cached runtime readiness (`ready_atomic`), LSM poison status (`!lsm.isPoisoned()`), and cached per-group Raft health (`consecutive_step_errors < 3` across all groups, refreshed asynchronously). It does **not** perform a synchronous quorum round-trip or unconditionally prove a reachable leader on every probe.
+  - **Gateway mode**: Pings a configured Core RPC endpoint and returns `200 OK` (`{"ready":true}`) when reachable (`503` otherwise); `database_epoch` and `current_seq` details are included only when monitoring/admin JWT credentials are presented.
+- **`GET /metrics`** (and `GET /metrics?format=json`): Exports the 15 required engine metrics (documented in [`BENCHMARKS.md`](BENCHMARKS.md) §4):
   `commit_latency_p50`, `commit_latency_p95`, `commit_latency_p99`, `commit_latency_p999`, `write_amplification`, `index_entries_per_write`, `records_scanned_per_result`, `subscription_candidates_per_write`, `subscription_fanout`, `changefeed_lag`, `pending_socket_bytes`, `offline_replay_latency`, `transaction_conflict_rate`, `cache_hit_ratio`, `storage_bytes_per_record`.
+  - **Access control**: Single-Node and Core serve `/metrics` without an application-level JWT check (protect via `NetworkPolicy` or an authenticated reverse proxy); Gateway mode requires a monitoring (`role: "metrics"`) or admin bearer JWT whenever JWT verification is configured and anonymous dev mode is disabled.
 
 ---
 
@@ -192,23 +203,46 @@ curl -fsS http://127.0.0.1:8081/metrics
 
 ### 4.3 Local Containerized Verification (When Docker Engine Is Installed Locally)
 
-Run **only** against local Docker daemon — never push to or provision live cloud clusters:
+`deploy/docker-compose.yml` requires `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` to be exported before interpolation (`config` or `up`). Exposed host ports by profile:
+
+| Service / Profile | Host Port | Target |
+| :--- | :--- | :--- |
+| `zdb-gateway` (default) | `:8080` | Stateless HTTP/WS Gateway (`http://127.0.0.1:8080`) |
+| `zdb-core` (default) | `:8081` | Stateful Core admin/health/metrics (`http://127.0.0.1:8081`) |
+| `zdb-single-node` (`--profile single-node`) | `:8082` | Unified Single-Node server (`http://127.0.0.1:8082`) |
+| `zdb-gateway-raft` (`--profile raft`) | `:8088` | Stateless Gateway in front of 3-node Raft Core (`:18081`, `:18082`, `:18083`) |
+| `archive-emulator` (MinIO) | `127.0.0.1:9000` / `:9001` | Local S3-compatible emulator API & web console |
+
+> **Archive emulator note**: MinIO in Docker Compose is a local S3-compatible emulator container, whereas ZDB's HTTP archive client authenticates via bearer/auth headers (`ZDB_ARCHIVE_BEARER_TOKEN`) rather than AWS SigV4 signing. For out-of-the-box local backup and PITR testing without an authenticated HTTP proxy, pass a local filesystem path directly via `--archive-endpoint ./archive`.
+
+Run **only** against a local Docker daemon — never push to or provision live cloud clusters:
 
 ```bash
+# Export mandatory archive-emulator credentials before running Compose
+export MINIO_ROOT_USER=zdbadmin
+export MINIO_ROOT_PASSWORD=zdbsecret
+
 # Validate Compose syntax without starting containers
 docker compose -f deploy/docker-compose.yml config
 
-# Build & run default Core + Gateway + local MinIO S3 emulator
+# Build & run default Core (:8081) + Gateway (:8080) + local MinIO emulator (:9000)
 docker compose -f deploy/docker-compose.yml up --build -d
 curl -fsS http://127.0.0.1:8081/healthz
 curl -fsS http://127.0.0.1:8080/healthz
-docker compose -f deploy/docker-compose.yml down -v
+docker compose -f deploy/docker-compose.yml down
 
-# Optional: 3-node local Raft HA profile
+# Optional: unified single-node profile (:8082)
+docker compose -f deploy/docker-compose.yml --profile single-node up --build -d
+curl -fsS http://127.0.0.1:8082/healthz
+docker compose -f deploy/docker-compose.yml --profile single-node down
+
+# Optional: 3-node local Raft HA profile (Gateway on :8088, Core nodes on :18081-:18083)
 docker compose -f deploy/docker-compose.yml --profile raft up --build -d
 curl -fsS http://127.0.0.1:8088/healthz
-docker compose -f deploy/docker-compose.yml --profile raft down -v
+docker compose -f deploy/docker-compose.yml --profile raft down
 ```
+
+> **Warning (destructive volume removal)**: Adding `-v` (`docker compose down -v`) permanently deletes all named Docker volumes (`zdb-core-data`, `zdb-single-data`, `zdb-raft-1..3`, `zdb-archive-data`). Only pass `-v` when you explicitly want to wipe all local persisted state.
 
 ### 4.4 Declarative Manifest Validation (Offline / Dry-Run Only)
 
