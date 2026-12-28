@@ -35,7 +35,8 @@
         <a href="#dx">Developer UX</a>
         <a href="#benchmarks">Benchmarks</a>
         <a href="#deploy">Deploy</a>
-        <a href="docs.html">Documentation</a>
+        <a href="docs.html">Docs</a>
+        <a href="https://github.com/ludoviclafole/zdb" target="_blank" rel="noopener">GitHub</a>
       </nav>
       <div class="nav-actions">
         <button id="theme-toggle" class="icon-btn" type="button">☀ Light</button>
@@ -50,6 +51,7 @@
     <a href="#benchmarks">Benchmarks</a>
     <a href="#deploy">Deploy</a>
     <a href="docs.html">Documentation</a>
+    <a href="https://github.com/ludoviclafole/zdb" target="_blank" rel="noopener">GitHub ↗</a>
     <a href="docs.html#quickstart">30-Second Quickstart →</a>
   </nav>
 
@@ -59,7 +61,7 @@
       <div class="container">
         <div class="hero-grid">
           <div>
-            <div class="hero-pill">● Pure Zig 0.17.1 · 0 @cImport · Single Binary</div>
+            <div class="hero-pill">● v0.1.0 · Pure Zig 0.17.1 · Single Binary</div>
             <h1>
               Firebase's tree model.<br />
               <span class="hl">Systems-grade speed.</span><br />
@@ -67,18 +69,18 @@
             </h1>
             <p class="hero-sub">
               ZDB is a local-first, real-time database compiled into a single Zig binary
-              (<code>~13 MB</code> macOS arm64 · <code>~28 MB</code> Linux x86_64).
+              (<code>~13&nbsp;MB</code> macOS arm64 · <code>~28&nbsp;MB</code> Linux x86_64).
               Run it embedded like SQLite, as a single node, on Cloud Run with stateless Gateways,
               or as a Multi-Raft HA cluster with S3/GCS point-in-time recovery.
             </p>
             <div class="hero-cta">
               <a class="btn btn-primary" href="docs.html#quickstart">30-Second Quickstart →</a>
-              <a class="btn btn-secondary" href="#benchmarks">See Comparative GCP Benchmarks</a>
+              <a class="btn btn-secondary" href="#benchmarks">Benchmarks</a>
               <a class="btn btn-secondary" href="docs.html">Read the Docs</a>
             </div>
             <div class="cmd-bar">
-              <code><span class="prompt">$</span>zig build server &amp;&amp; ./zig-out/bin/zdb-server --dev</code>
-              <button class="copy-btn" type="button" data-copy="zig build server && ./zig-out/bin/zdb-server --dev">Copy</button>
+              <code><span class="prompt">$</span>curl -fsSL https://raw.githubusercontent.com/ludoviclafole/zdb/main/scripts/install.sh | sh</code>
+              <button class="copy-btn" type="button" data-copy="curl -fsSL https://raw.githubusercontent.com/ludoviclafole/zdb/main/scripts/install.sh | sh">Copy</button>
             </div>
           </div>
 
@@ -88,19 +90,19 @@
               <span>app.ts — @zdb/sdk</span>
               <button class="copy-btn" type="button">Copy</button>
             </div>
-            <pre><code><span class="cm">// Fresh mutable builder handle per independent query</span>
-<span class="kw">const</span> posts = () =&gt; client.<span class="fn">collection</span>&lt;<span class="ty">Post</span>&gt;(<span class="str">"/orgs/acme/posts"</span>);
+            <pre><code><span class="cm">// Immutable collection handle (safe to reuse)</span>
+<span class="kw">const</span> posts = client.<span class="fn">collection</span>&lt;<span class="ty">Post</span>&gt;(<span class="str">"/orgs/acme/posts"</span>);
 
-<span class="cm">// Expressive composite query + RLS enforced before LIMIT</span>
-<span class="kw">const</span> top = <span class="kw">await</span> <span class="fn">posts</span>()
+<span class="cm">// Indexed query + RLS enforced before LIMIT</span>
+<span class="kw">const</span> top = <span class="kw">await</span> posts
   .<span class="fn">where</span>(<span class="str">"status"</span>, <span class="str">"=="</span>, <span class="str">"open"</span>)
   .<span class="fn">where</span>(<span class="str">"score"</span>, <span class="str">"&gt;="</span>, <span class="num">100</span>)
   .<span class="fn">orderBy</span>(<span class="str">"score"</span>, <span class="str">"desc"</span>)
   .<span class="fn">limit</span>(<span class="num">20</span>)
   .<span class="fn">get</span>();
 
-<span class="cm">// Live binary WebSocket view (snapshot, delta &amp; resync events)</span>
-<span class="kw">const</span> unsub = <span class="kw">await</span> <span class="fn">posts</span>()
+<span class="cm">// Live binary WebSocket view (delta + resync)</span>
+<span class="kw">const</span> unsub = <span class="kw">await</span> posts
   .<span class="fn">where</span>(<span class="str">"status"</span>, <span class="str">"=="</span>, <span class="str">"open"</span>)
   .<span class="fn">orderBy</span>(<span class="str">"score"</span>, <span class="str">"desc"</span>)
   .<span class="fn">limit</span>(<span class="num">20</span>)

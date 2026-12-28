@@ -45,7 +45,7 @@
   <div class="docs-layout">
     <!-- Left Sidebar -->
     <aside id="docs-sidebar" class="docs-sidebar" aria-label="Documentation Navigation">
-      <input id="docs-search" class="docs-search" type="search" placeholder="Search docs (flags, APIs, RLS)…" aria-label="Search documentation sections" />
+      <input id="docs-search" class="docs-search" type="search" placeholder="Search docs…" aria-label="Search documentation sections" />
       <div id="docs-search-status" class="docs-search-status" aria-live="polite"></div>
       <div id="docs-search-empty" class="docs-search-empty" hidden>No matching sections</div>
 
@@ -96,15 +96,13 @@
         </p>
 
         <div class="code-wrap">
-          <div class="code-head"><span>Build &amp; run local dev server</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="cm"># Build the single-binary server (pure Zig, zero C dependencies in core/)</span>
-zig build server
+          <div class="code-head"><span>Install prebuilt binary (Linux / macOS) or build from source</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code><span class="cm"># Option 1: Install prebuilt release binary (no Zig required)</span>
+curl -fsSL https://raw.githubusercontent.com/ludoviclafole/zdb/main/scripts/install.sh | sh
+zdb-server --dev
 
-<span class="cm"># Start local dev mode on loopback 127.0.0.1:7654 (pretty logs + Studio UI)</span>
-./zig-out/bin/zdb-server --dev
-
-<span class="cm"># Or launch via the CLI wrapper</span>
-node cli/zdb.mjs dev</code></pre>
+<span class="cm"># Option 2: Build from source (Zig 0.17.1)</span>
+zig build server &amp;&amp; ./zig-out/bin/zdb-server --dev</code></pre>
         </div>
 
         <div class="callout">
