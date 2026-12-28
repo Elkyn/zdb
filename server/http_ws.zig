@@ -921,11 +921,12 @@ pub const ServerRuntime = struct {
                         self.lockEngineShared();
                         const cur_floor = self.partition_engine.gcFloorRevision(pid, null) catch 0;
                         const safe_floor = self.gc_manager.computeSafeTargetFloor(pid, null) catch cur_floor;
+                        const sweep_pending = zdb_core.consensus.raft.hasReceiptSweepPending(self.allocator, &self.lsm, pid) catch false;
                         self.unlockEngineShared();
-                        if (safe_floor > cur_floor) {
+                        if (safe_floor > cur_floor or sweep_pending) {
                             _ = re.proposeAndAwaitCommandOnGroup(gid, .{ .advance_gc_floor = .{
                                 .partition_id = pid,
-                                .new_gc_floor = safe_floor,
+                                .new_gc_floor = @max(safe_floor, cur_floor),
                             } }, 5000) catch |perr| {
                                 logger.warn(self.io, "gc", "failed to replicate advance_gc_floor via Raft", &.{
                                     logger.Field.str("partition_id", pid),
@@ -4952,14 +4953,15 @@ pub const ServerRuntime = struct {
                         self.unlockEngineExclusive();
                         return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"gc_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
                     };
+                    const sweep_pending = zdb_core.consensus.raft.hasReceiptSweepPending(allocator, &self.lsm, pid) catch false;
                     self.gc_manager.config.retain_revisions = saved_retain;
                     self.gc_manager.config.retention_ns = saved_ret_ns;
                     self.unlockEngineExclusive();
 
-                    if (safe_floor > cur_floor) {
+                    if (safe_floor > cur_floor or sweep_pending) {
                         const prop = re.proposeAndAwaitCommandOnGroup(gid, .{ .advance_gc_floor = .{
                             .partition_id = pid,
-                            .new_gc_floor = safe_floor,
+                            .new_gc_floor = @max(safe_floor, cur_floor),
                         } }, 5000) catch |err| {
                             return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"gc_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
                         };

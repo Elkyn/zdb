@@ -585,12 +585,15 @@ pub fn main(init: std.process.Init) !void {
             });
             srv.serve();
             // Graceful WAL fsync before exit (respects write_mutex & fail-stop handling)
+            var shutdown_sync_err: ?anyerror = null;
             runtime.lsm.syncWal(0) catch |err| {
+                shutdown_sync_err = err;
                 logger.err(io, "server", "graceful WAL sync on shutdown failed", &.{
                     logger.Field.str("mode", cfg.mode.toString()),
                     logger.Field.str("error", @errorName(err)),
                 });
             };
+            if (shutdown_sync_err) |err| return err;
             logger.info(io, "server", "shutdown complete", &.{
                 logger.Field.str("mode", cfg.mode.toString()),
             });
@@ -644,12 +647,15 @@ pub fn main(init: std.process.Init) !void {
             });
             core_node.serve();
             // Graceful WAL fsync before exit (respects write_mutex & fail-stop handling)
+            var shutdown_sync_err: ?anyerror = null;
             runtime.lsm.syncWal(0) catch |err| {
+                shutdown_sync_err = err;
                 logger.err(io, "core", "graceful WAL sync on shutdown failed", &.{
                     logger.Field.str("node_id", cfg.node_id),
                     logger.Field.str("error", @errorName(err)),
                 });
             };
+            if (shutdown_sync_err) |err| return err;
             logger.info(io, "core", "shutdown complete", &.{
                 logger.Field.str("node_id", cfg.node_id),
             });

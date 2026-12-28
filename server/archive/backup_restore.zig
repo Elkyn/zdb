@@ -996,6 +996,22 @@ fn validatePitrManifest(
     }
 }
 
+fn validatePitrTargetTimeHorizon(
+    manifest: wal_archiver_mod.WalArchiveManifest,
+    sorted_segs: []const wal_archiver_mod.WalSegmentMeta,
+    target_time_ns: ?i64,
+) !void {
+    if (target_time_ns) |tts| {
+        var archive_max_ts_ns: i64 = manifest.max_ts_ns;
+        for (sorted_segs) |seg| {
+            if (seg.max_ts_ns > archive_max_ts_ns) archive_max_ts_ns = seg.max_ts_ns;
+        }
+        if (sorted_segs.len == 0 or archive_max_ts_ns < tts) {
+            return error.TargetTimeNotReached;
+        }
+    }
+}
+
 fn walSegmentMetaLessThan(_: void, a: wal_archiver_mod.WalSegmentMeta, b: wal_archiver_mod.WalSegmentMeta) bool {
     return a.segment_id < b.segment_id;
 }
@@ -1037,15 +1053,7 @@ fn replayArchivedWalForPitr(
     std.mem.sort(wal_archiver_mod.WalSegmentMeta, sorted_segs, {}, walSegmentMetaLessThan);
 
     // Fail closed if `target_time_ns` exceeds the WAL archive's observed time horizon!
-    if (target_time_ns) |tts| {
-        var archive_max_ts_ns: i64 = manifest.max_ts_ns;
-        for (sorted_segs) |seg| {
-            if (seg.max_ts_ns > archive_max_ts_ns) archive_max_ts_ns = seg.max_ts_ns;
-        }
-        if (sorted_segs.len == 0 or archive_max_ts_ns < tts) {
-            return error.TargetTimeNotReached;
-        }
-    }
+    try validatePitrTargetTimeHorizon(manifest, sorted_segs, target_time_ns);
 
     var stop_replay = false;
     var manifest_reloaded = false;
@@ -1106,6 +1114,9 @@ fn replayArchivedWalForPitr(
                 errdefer allocator.free(new_sorted);
                 @memcpy(new_sorted, new_manifest.segments);
                 std.mem.sort(wal_archiver_mod.WalSegmentMeta, new_sorted, {}, walSegmentMetaLessThan);
+
+                // Re-validate `target_time_ns` horizon on the refreshed manifest BEFORE accepting it!
+                try validatePitrTargetTimeHorizon(new_manifest, new_sorted, target_time_ns);
 
                 var found_idx: ?usize = null;
                 for (new_sorted, 0..) |cand, ci| {
@@ -3396,6 +3407,284 @@ test "I3-pitr: replayArchivedWalForPitr reloads manifest ONCE on segment NotFoun
                 .archive_endpoint = endpoint,
                 .archive_bucket = bucket,
                 .replay_wal = true,
+            }),
+        );
+        try testing.expectEqual(@as(usize, 2), mock.manifest_gets.load(.acquire));
+    }
+}
+
+test "J3-pitr: replayArchivedWalForPitr re-validates target_time_ns horizon on refreshed manifest" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const arch_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/j3_pitr_arch", .{&tmp.sub_path});
+    defer testing.allocator.free(arch_dir);
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/j3_pitr_src", .{&tmp.sub_path});
+    defer testing.allocator.free(src_dir);
+    const dst_err_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/j3_pitr_dst_err", .{&tmp.sub_path});
+    defer testing.allocator.free(dst_err_dir);
+
+    const bucket = "zdb-j3-pitr";
+    var local_client = try ObjectStoreClient.initLocalDir(testing.allocator, testing.io, arch_dir, bucket);
+    defer local_client.deinit();
+
+    try std.Io.Dir.cwd().createDirPath(testing.io, src_dir);
+    var sim_clock = io_mod.SimClock.init(1_796_000_000_000_000_000);
+    const lsm_cfg = storage.LsmConfig{
+        .wal_segment_bytes = 64 * 1024,
+        .max_memtable_bytes = 64 * 1024,
+        .auto_compact_on_flush = false,
+    };
+
+    var base_epoch: u64 = 0;
+    const node_id = "node-j3-horizon";
+    var t1_ns: i64 = 0;
+    var t2_ns: i64 = 0;
+    var first_man_json: []u8 = &.{};
+    defer if (first_man_json.len > 0) testing.allocator.free(first_man_json);
+    var regressed_man_json: []u8 = &.{};
+    defer if (regressed_man_json.len > 0) testing.allocator.free(regressed_man_json);
+    var empty_seg_man_json: []u8 = &.{};
+    defer if (empty_seg_man_json.len > 0) testing.allocator.free(empty_seg_man_json);
+
+    {
+        var sh = try std.Io.Dir.cwd().openDir(testing.io, src_dir, .{ .iterate = true });
+        defer sh.close(testing.io);
+        var posix = io_mod.PosixStorageIO.init(testing.allocator, testing.io, sh);
+        defer posix.deinit();
+        var lsm = try LsmEngine.open(testing.allocator, posix.storageIO(), sim_clock.clock(), ".", lsm_cfg);
+        defer lsm.close();
+        base_epoch = lsm.manifest.database_epoch;
+
+        var arch = try wal_archiver_mod.WalArchiver.initWithOptions(testing.allocator, testing.io, src_dir, &local_client, base_epoch, .{
+            .node_id = node_id,
+            .clock_override = sim_clock.clock(),
+            .superseded_grace_ns = 0,
+        });
+        defer arch.deinit();
+
+        _ = try lsm.applyBatch(&.{.{ .key = "k0", .value = "base" }}, &.{}, true);
+        const bsum = try BackupManager.backupToStoreWithOptions(testing.allocator, &lsm, &local_client, "j3-snap", .{
+            .node_id = node_id,
+        });
+        defer bsum.deinit(testing.allocator);
+
+        // Archive v1 of segment 1 at t1
+        sim_clock.advanceNs(5 * std.time.ns_per_s);
+        t1_ns = sim_clock.current_ns;
+        _ = try lsm.applyBatch(&.{.{ .key = "k1", .value = "v1" }}, &.{}, true);
+        _ = try arch.archiveOnce();
+
+        const man_key = try wal_archiver_mod.manifestObjectKeyForNodeAlloc(testing.allocator, base_epoch, node_id);
+        defer testing.allocator.free(man_key);
+        const v1_raw = try local_client.getObject(testing.allocator, man_key);
+        defer testing.allocator.free(v1_raw);
+        const man1 = try wal_archiver_mod.WalArchiveManifest.decodeJson(testing.allocator, v1_raw);
+        defer man1.deinit(testing.allocator);
+
+        // Archive v2 of segment 1 at t2 -> deletes v1_key so initial manifest triggers NotFound reload!
+        sim_clock.advanceNs(10 * std.time.ns_per_s);
+        t2_ns = sim_clock.current_ns;
+        _ = try lsm.applyBatch(&.{.{ .key = "k2", .value = "v2" }}, &.{}, true);
+        _ = try arch.archiveOnce();
+        try testing.expect((try local_client.headObject(man1.segments[0].object_key)) == null);
+
+        const v2_raw = try local_client.getObject(testing.allocator, man_key);
+        defer testing.allocator.free(v2_raw);
+        const man2 = try wal_archiver_mod.WalArchiveManifest.decodeJson(testing.allocator, v2_raw);
+        defer man2.deinit(testing.allocator);
+
+        // First manifest: points to deleted v1_key (forces reload), claims horizon >= t2_ns so initial check passes.
+        var first_segs = try testing.allocator.dupe(wal_archiver_mod.WalSegmentMeta, man1.segments);
+        defer testing.allocator.free(first_segs);
+        first_segs[0].max_ts_ns = t2_ns;
+        const first_man = wal_archiver_mod.WalArchiveManifest{
+            .database_epoch = man1.database_epoch,
+            .node_id = man1.node_id,
+            .lineage_id = man1.lineage_id,
+            .max_ts_ns = t2_ns,
+            .segments = first_segs,
+        };
+        first_man_json = try first_man.encodeJsonAlloc(testing.allocator);
+
+        // Refreshed manifest #1: points to existing v2_key, but its horizon regressed below target_time_ns (t1_ns < t2_ns).
+        var regressed_segs = try testing.allocator.dupe(wal_archiver_mod.WalSegmentMeta, man2.segments);
+        defer testing.allocator.free(regressed_segs);
+        regressed_segs[0].max_ts_ns = t1_ns;
+        const regressed_man = wal_archiver_mod.WalArchiveManifest{
+            .database_epoch = man2.database_epoch,
+            .node_id = man2.node_id,
+            .lineage_id = man2.lineage_id,
+            .max_ts_ns = t1_ns,
+            .segments = regressed_segs,
+        };
+        regressed_man_json = try regressed_man.encodeJsonAlloc(testing.allocator);
+
+        // Refreshed manifest #2: empty segment list (even with max_ts_ns >= t2_ns) MUST fail closed with TargetTimeNotReached!
+        const empty_man = wal_archiver_mod.WalArchiveManifest{
+            .database_epoch = man2.database_epoch,
+            .node_id = man2.node_id,
+            .lineage_id = man2.lineage_id,
+            .max_ts_ns = t2_ns,
+            .segments = &.{},
+        };
+        empty_seg_man_json = try empty_man.encodeJsonAlloc(testing.allocator);
+    }
+
+    const man_rel = try wal_archiver_mod.manifestObjectKeyForNodeAlloc(testing.allocator, base_epoch, node_id);
+    defer testing.allocator.free(man_rel);
+
+    const MockServer = struct {
+        io: std.Io,
+        allocator: Allocator,
+        local_client: *const ObjectStoreClient,
+        bucket_prefix: []const u8,
+        man_key: []const u8,
+        first_manifest: []const u8,
+        second_manifest: []const u8,
+        manifest_gets: std.atomic.Value(usize) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+        net_server: std.Io.net.Server,
+
+        fn serve(self: *@This()) void {
+            var fds = [_]std.posix.pollfd{.{
+                .fd = self.net_server.socket.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            while (!self.stop.load(.acquire)) {
+                const ready = std.posix.poll(&fds, 20) catch break;
+                if (ready == 0) continue;
+                if ((fds[0].revents & std.posix.POLL.IN) == 0) continue;
+                const stream = self.net_server.accept(self.io) catch continue;
+                defer stream.close(self.io);
+
+                var req_buf: [4096]u8 = undefined;
+                var total: usize = 0;
+                while (total < req_buf.len) {
+                    var iov = [_][]u8{req_buf[total..]};
+                    const n = stream.read(self.io, &iov) catch break;
+                    if (n == 0) break;
+                    total += n;
+                    if (std.mem.find(u8, req_buf[0..total], "\r\n\r\n") != null) break;
+                }
+                const line_end = std.mem.find(u8, req_buf[0..total], "\r\n") orelse continue;
+                var toks = std.mem.splitScalar(u8, req_buf[0..line_end], ' ');
+                _ = toks.next() orelse continue;
+                const path = toks.next() orelse continue;
+                if (!std.mem.startsWith(u8, path, self.bucket_prefix)) {
+                    writeSimpleResp(self.io, stream, 404, "NotFound");
+                    continue;
+                }
+                const key = path[self.bucket_prefix.len..];
+                if (std.mem.eql(u8, key, self.man_key)) {
+                    const count = self.manifest_gets.fetchAdd(1, .acq_rel);
+                    const body = if (count == 0) self.first_manifest else self.second_manifest;
+                    writeSimpleResp(self.io, stream, 200, body);
+                    continue;
+                }
+                if (self.local_client.getObject(self.allocator, key)) |data| {
+                    defer self.allocator.free(data);
+                    writeSimpleResp(self.io, stream, 200, data);
+                } else |_| {
+                    writeSimpleResp(self.io, stream, 404, "NotFound");
+                }
+            }
+        }
+
+        fn writeSimpleResp(io_ctx: std.Io, stream: std.Io.net.Stream, status: u16, body: []const u8) void {
+            var hdr_buf: [256]u8 = undefined;
+            const reason = if (status == 200) "OK" else "Not Found";
+            const hdr = std.fmt.bufPrint(
+                &hdr_buf,
+                "HTTP/1.1 {d} {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                .{ status, reason, body.len },
+            ) catch return;
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(io_ctx, &wbuf);
+            w.interface.writeAll(hdr) catch return;
+            if (body.len > 0) {
+                w.interface.writeAll(body) catch return;
+            }
+            w.interface.flush() catch return;
+        }
+    };
+
+    const bucket_prefix = try std.fmt.allocPrint(testing.allocator, "/{s}/", .{bucket});
+    defer testing.allocator.free(bucket_prefix);
+
+    // Case 1: Refreshed manifest has max_ts_ns < target_time_ns -> MUST fail closed with TargetTimeNotReached!
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+        const net_srv = try addr.listen(testing.io, .{ .reuse_address = true });
+        const port = net_srv.socket.address.getPort();
+        var mock = MockServer{
+            .io = testing.io,
+            .allocator = testing.allocator,
+            .local_client = &local_client,
+            .bucket_prefix = bucket_prefix,
+            .man_key = man_rel,
+            .first_manifest = first_man_json,
+            .second_manifest = regressed_man_json,
+            .net_server = net_srv,
+        };
+        defer mock.net_server.deinit(testing.io);
+        const srv_thread = try std.Thread.spawn(.{}, MockServer.serve, .{&mock});
+        defer {
+            mock.stop.store(true, .release);
+            srv_thread.join();
+        }
+
+        const endpoint = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}", .{port});
+        defer testing.allocator.free(endpoint);
+
+        try testing.expectError(
+            error.TargetTimeNotReached,
+            BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+                .backup_id_or_path = "j3-snap",
+                .target_data_dir = dst_err_dir,
+                .archive_endpoint = endpoint,
+                .archive_bucket = bucket,
+                .target_time_ns = t2_ns,
+            }),
+        );
+        try testing.expectEqual(@as(usize, 2), mock.manifest_gets.load(.acquire));
+    }
+
+    // Case 2: Refreshed manifest has empty segments -> MUST fail closed with TargetTimeNotReached!
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
+        const net_srv = try addr.listen(testing.io, .{ .reuse_address = true });
+        const port = net_srv.socket.address.getPort();
+        var mock = MockServer{
+            .io = testing.io,
+            .allocator = testing.allocator,
+            .local_client = &local_client,
+            .bucket_prefix = bucket_prefix,
+            .man_key = man_rel,
+            .first_manifest = first_man_json,
+            .second_manifest = empty_seg_man_json,
+            .net_server = net_srv,
+        };
+        defer mock.net_server.deinit(testing.io);
+        const srv_thread = try std.Thread.spawn(.{}, MockServer.serve, .{&mock});
+        defer {
+            mock.stop.store(true, .release);
+            srv_thread.join();
+        }
+
+        const endpoint = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}", .{port});
+        defer testing.allocator.free(endpoint);
+
+        try testing.expectError(
+            error.TargetTimeNotReached,
+            BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
+                .backup_id_or_path = "j3-snap",
+                .target_data_dir = dst_err_dir,
+                .archive_endpoint = endpoint,
+                .archive_bucket = bucket,
+                .target_time_ns = t2_ns,
             }),
         );
         try testing.expectEqual(@as(usize, 2), mock.manifest_gets.load(.acquire));

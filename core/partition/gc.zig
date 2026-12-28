@@ -275,10 +275,10 @@ pub const GcManager = struct {
 
     /// Runs a single bounded physical reclamation sweep strictly bounded by the already-replicated
     /// `gc_floor_revision` in `0x05` (used by Raft replicas after `RaftCommand.advance_gc_floor`).
-    /// Never advances `gc_floor_revision` locally. Note: in Raft mode, `0x04` receipts with
-    /// `revision <= gc_floor` are already swept atomically inside `RaftNode.applyDecodedCommand(.advance_gc_floor)`
-    /// so all replicas have identical receipt state at the same log index; this sweep reclaims
-    /// journal entries, tombstones, dropped indexes, and any remaining standalone receipts.
+    /// Never advances `gc_floor_revision` locally and NEVER deletes `0x04` physical receipts
+    /// (`skip_receipts = true`): in Raft mode, receipts are reclaimed exclusively and
+    /// deterministically through the Raft log inside `RaftNode.applyDecodedCommand(.advance_gc_floor)`
+    /// so asymmetric local GC timing across replicas can never diverge `base_revision == 0` retries.
     pub fn sweepUpToReplicatedFloor(
         self: *GcManager,
         partition_id: []const u8,
@@ -292,7 +292,7 @@ pub const GcManager = struct {
                 safe_sweep_floor = snap_rev;
             }
         }
-        return self.sweepPhysicalStep(partition_id, replicated_floor, safe_sweep_floor, false, snapshots_expired);
+        return self.sweepPhysicalStep(partition_id, replicated_floor, safe_sweep_floor, false, snapshots_expired, true);
     }
 
     /// Runs a single bounded retention sweep step for `partition_id`.
@@ -307,7 +307,7 @@ pub const GcManager = struct {
         const snapshots_expired = self.sweepExpiredSnapshots();
         const prev_floor = try self.pe.gcFloorRevision(partition_id, null);
         const target_floor = @max(prev_floor, try self.computeSafeTargetFloor(partition_id, explicit_target_floor));
-        return self.sweepPhysicalStep(partition_id, prev_floor, target_floor, true, snapshots_expired);
+        return self.sweepPhysicalStep(partition_id, prev_floor, target_floor, true, snapshots_expired, false);
     }
 
     fn sweepPhysicalStep(
@@ -317,6 +317,7 @@ pub const GcManager = struct {
         target_floor: u64,
         persist_new_floor: bool,
         snapshots_expired: usize,
+        skip_receipts: bool,
     ) anyerror!GcSweepStats {
         var stats = GcSweepStats{
             .partition_id = partition_id,
@@ -348,7 +349,7 @@ pub const GcManager = struct {
                 if (j_res.has_more) {
                     has_more = true;
                 } else {
-                    cursor.phase = .receipts;
+                    cursor.phase = if (skip_receipts) .tombstones else .receipts;
                 }
             } else {
                 has_more = true;
@@ -356,8 +357,11 @@ pub const GcManager = struct {
         }
 
         // 2. Sweep MutationReceipts (0x04) with receipt.revision <= target_floor
+        // (Skipped when `skip_receipts == true` in Raft mode so replicas never delete 0x04 locally!)
         if (cursor.phase == .receipts) {
-            if (remaining > 0) {
+            if (skip_receipts) {
+                cursor.phase = .tombstones;
+            } else if (remaining > 0) {
                 const r_res = try self.sweepReceipts(partition_id, target_floor, remaining, cursor, &wb);
                 stats.receipts_deleted = r_res.deleted;
                 stats.keys_inspected += r_res.inspected;
@@ -1193,11 +1197,17 @@ test "Wave 4A C2: time-based retention_ns protects young revisions and sweepUpTo
     try testing.expectEqual(@as(u64, 4), try gc.computeTimeBasedFloor("acme"));
     try testing.expectEqual(@as(u64, 3), try gc.computeSafeTargetFloor("acme", null));
 
-    // sweepUpToReplicatedFloor sweeps only up to persisted gc_floor (3) without modifying floor
+    // sweepUpToReplicatedFloor sweeps journal & tombstones up to persisted gc_floor (3)
+    // without modifying floor and NEVER deletes 0x04 receipts locally (J1).
     try pe.advanceGcFloor("acme", 3);
     const rep_stats = try gc.sweepUpToReplicatedFloor("acme");
     try testing.expectEqual(@as(u64, 3), rep_stats.new_gc_floor);
     try testing.expectEqual(@as(u64, 3), try pe.gcFloorRevision("acme", null));
+    try testing.expectEqual(@as(usize, 0), rep_stats.receipts_deleted);
+    const receipts_mod = @import("receipts.zig");
+    const retained_m3 = (try receipts_mod.Receipts.lookup(testing.allocator, &lsm, "acme", "c1", "m3", null)).?;
+    defer retained_m3.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 3), retained_m3.revision);
 }
 
 test "Wave 8 I1: GcManager.sweepReceipts propagates error.CorruptReceipt on corrupt receipt payload" {

@@ -1811,3 +1811,578 @@ test("I3-ts: CURSOR_EXPIRED resync surfaces incomplete/failedPaths when descenda
 
   await client.close();
 });
+
+test("J3-ts: Simulated crash/restart mid-resync reloads durable pendingResyncPaths and recovers descendant cleanly on reconnect", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "zdb-j3-crash-resync-"));
+  const persistFile = path.join(tmpDir, "j3_resync_state.json");
+  const descendantPath = "/orgs/acme/posts/p1/comments/c1";
+  const postPath = "/orgs/acme/posts/p1";
+
+  try {
+    let postRev = 5n;
+    let commentRev = 5n;
+    let commentBody = "comment-v1";
+    let expireCursor = false;
+    let crashMidResync = false;
+    let crashedMidResync!: () => void;
+    const midResyncReached = new Promise<void>((resolve) => {
+      crashedMidResync = resolve;
+    });
+    let releaseHungQuery!: () => void;
+    const hungQueryPromise = new Promise<void>((resolve) => {
+      releaseHungQuery = resolve;
+    });
+
+    const makeTransport = (): OfflineTransport => ({
+      defaultClientId: "j3-crash-client",
+      nextMutationId: () => "m-j3-crash",
+      async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+        if (req.exactGet && req.path === descendantPath) {
+          if (crashMidResync) {
+            crashMidResync = false;
+            crashedMidResync();
+            // Simulate abrupt tab/process crash before exactGet finishes or end-of-resync persist runs
+            await hungQueryPromise;
+            throw new Error("aborted crashed client");
+          }
+          return {
+            snapshotRevision: commentRev,
+            databaseEpoch: 2n,
+            count: 1n,
+            items: [
+              {
+                partitionId: "acme",
+                path: descendantPath,
+                revision: commentRev,
+                generation: 1n,
+                deleted: false,
+                payload: { body: commentBody },
+              },
+            ],
+            nextPageCursor: null,
+            includedRefs: [],
+          };
+        }
+        if (req.exactGet && req.path === postPath) {
+          return {
+            snapshotRevision: postRev,
+            databaseEpoch: 2n,
+            count: 1n,
+            items: [
+              {
+                partitionId: "acme",
+                path: postPath,
+                revision: postRev,
+                generation: 1n,
+                deleted: false,
+                payload: { title: `Post-${postRev}` },
+              },
+            ],
+            nextPageCursor: null,
+            includedRefs: [],
+          };
+        }
+        if (!req.exactGet && req.path === "/orgs/acme/posts") {
+          return {
+            snapshotRevision: postRev,
+            databaseEpoch: postRev === 5n ? 1n : 2n,
+            count: 1n,
+            items: [
+              {
+                partitionId: "acme",
+                path: postPath,
+                revision: postRev,
+                generation: 1n,
+                deleted: false,
+                payload: { title: `Post-${postRev}` },
+              },
+            ],
+            nextPageCursor: null,
+            includedRefs: [],
+          };
+        }
+        return {
+          snapshotRevision: postRev,
+          databaseEpoch: 2n,
+          count: 0n,
+          items: [],
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      },
+      async executeExplain() {
+        throw new Error("unused");
+      },
+      async executeMutate() {
+        throw new Error("unused");
+      },
+      async executeTx() {
+        throw new Error("unused");
+      },
+      async pullChanges(): Promise<SyncPullResp> {
+        if (expireCursor) {
+          expireCursor = false;
+          throw new ZdbError(ErrorCode.CURSOR_EXPIRED, "journal cursor expired");
+        }
+        return {
+          databaseEpoch: 2n,
+          currentRevision: postRev,
+          gcFloorRevision: 0n,
+          securityVersion: 1n,
+          events: [],
+          hasMore: false,
+          lastOrdinal: 0xffffffff,
+        };
+      },
+    });
+
+    const boundaryRules = [
+      {
+        pattern: "/orgs/$orgId/posts/$postId/comments/$commentId",
+        partitionSource: "orgId",
+        partitionIsLiteral: false,
+        bucketVar: null,
+        bucketCount: 0,
+      },
+    ];
+
+    // Session 1: seed shallow parent + nested descendant, then crash mid-resync after resetForEpochChange!
+    const storage1 = new MemoryPersistenceAdapter({ filePath: persistFile });
+    const client1 = new OfflineZdbClient({
+      clientId: "j3-crash-client",
+      transport: makeTransport(),
+      storage: storage1,
+      online: true,
+      boundaryRules,
+    });
+    await client1.init();
+    await client1.at("/orgs/acme/posts").shallow().list();
+    await client1.getCache().putRecord({
+      partitionId: "acme",
+      path: descendantPath,
+      revision: 5n,
+      generation: 1n,
+      deleted: false,
+      payload: { body: "comment-v1" },
+    });
+
+    await client1.simulateOffline();
+    postRev = 55n;
+    commentRev = 55n;
+    commentBody = "comment-v2-after-crash";
+    expireCursor = true;
+    crashMidResync = true;
+
+    const client1Reconnect = client1.reconnect().catch(() => {});
+    await midResyncReached;
+
+    // Immediately instantiate a fresh OfflineZdbClient over the same persisted file BEFORE client1 finishes!
+    const storage2 = new MemoryPersistenceAdapter({ filePath: persistFile });
+    const client2 = new OfflineZdbClient({
+      clientId: "j3-crash-client",
+      transport: makeTransport(),
+      storage: storage2,
+      online: true,
+      boundaryRules,
+    });
+    await client2.init();
+
+    // Durable retry intent persisted BEFORE resetForEpochChange MUST survive the mid-resync crash!
+    assert.ok(
+      client2.getPendingResyncPaths().includes(descendantPath),
+      `expected persisted pendingResyncPaths to contain ${descendantPath}, got ${JSON.stringify(client2.getPendingResyncPaths())}`,
+    );
+    assert.equal(
+      client2.getCache().getRecord(descendantPath),
+      undefined,
+      "descendant should not be in cache yet after crash mid-resync",
+    );
+
+    // Reconnect on fresh instance recovers the descendant cleanly and clears pendingResyncPaths
+    const report2 = await client2.reconnect();
+    assert.equal(report2.incomplete, false);
+    assert.deepEqual(report2.failedPaths, []);
+    assert.deepEqual(client2.getPendingResyncPaths(), []);
+
+    await client2.simulateOffline();
+    const recoveredComment = await client2.at(descendantPath).get();
+    assert.deepEqual(recoveredComment.data, { body: "comment-v2-after-crash" });
+    const recoveredPost = await client2.at(postPath).get();
+    assert.deepEqual(recoveredPost.data, { title: "Post-55" });
+
+    // Clean up hung client1
+    await client1.close();
+    releaseHungQuery();
+    await client1Reconnect;
+    await client2.close();
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("J3-ts: Permanent PERMISSION_DENIED/RECORD_DELETED drops path from pendingResyncPaths and evicts from cache instead of retrying forever", async () => {
+  const deniedPath = "/orgs/acme/posts/p1/comments/secret-c1";
+  const deletedPath = "/orgs/acme/posts/p1/comments/deleted-c2";
+  const allowedPath = "/orgs/acme/posts/p1/comments/ok-c3";
+  let expireCursor = false;
+  let deniedAttempts = 0;
+  let deletedAttempts = 0;
+  let allowedAttempts = 0;
+
+  const transport: OfflineTransport = {
+    defaultClientId: "j3-perm-client",
+    nextMutationId: () => "m-j3-perm",
+    async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+      if (req.exactGet && req.path === deniedPath) {
+        deniedAttempts += 1;
+        throw new ZdbError(ErrorCode.PERMISSION_DENIED, "access revoked");
+      }
+      if (req.exactGet && req.path === deletedPath) {
+        deletedAttempts += 1;
+        throw new ZdbError(ErrorCode.RECORD_DELETED, "record permanently deleted");
+      }
+      if (req.exactGet && req.path === allowedPath) {
+        allowedAttempts += 1;
+        return {
+          snapshotRevision: 20n,
+          databaseEpoch: 1n,
+          count: 1n,
+          items: [
+            {
+              partitionId: "acme",
+              path: allowedPath,
+              revision: 20n,
+              generation: 1n,
+              deleted: false,
+              payload: { body: "still-allowed" },
+            },
+          ],
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      }
+      if (!req.exactGet && req.path === "/orgs/acme/posts") {
+        return {
+          snapshotRevision: 20n,
+          databaseEpoch: 1n,
+          count: 1n,
+          items: [
+            {
+              partitionId: "acme",
+              path: "/orgs/acme/posts/p1",
+              revision: 20n,
+              generation: 1n,
+              deleted: false,
+              payload: { title: "Post-20" },
+            },
+          ],
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      }
+      return {
+        snapshotRevision: 20n,
+        databaseEpoch: 1n,
+        count: 0n,
+        items: [],
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate() {
+      throw new Error("unused");
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+    async pullChanges(): Promise<SyncPullResp> {
+      if (expireCursor) {
+        expireCursor = false;
+        throw new ZdbError(ErrorCode.CURSOR_EXPIRED, "cursor expired");
+      }
+      return {
+        databaseEpoch: 1n,
+        currentRevision: 20n,
+        gcFloorRevision: 0n,
+        securityVersion: 1n,
+        events: [],
+        hasMore: false,
+        lastOrdinal: 0xffffffff,
+      };
+    },
+  };
+
+  const storage = new MemoryStorage();
+  const client = new OfflineZdbClient({
+    clientId: "j3-perm-client",
+    transport,
+    storage,
+    online: true,
+    boundaryRules: [
+      {
+        pattern: "/orgs/$orgId/posts/$postId/comments/$commentId",
+        partitionSource: "orgId",
+        partitionIsLiteral: false,
+        bucketVar: null,
+        bucketCount: 0,
+      },
+    ],
+  });
+  await client.init();
+
+  await client.at("/orgs/acme/posts").shallow().list();
+  for (const [p, body] of [
+    [deniedPath, "top-secret"],
+    [deletedPath, "will-be-deleted"],
+    [allowedPath, "ok-v1"],
+  ] as const) {
+    await client.getCache().putRecord({
+      partitionId: "acme",
+      path: p,
+      revision: 5n,
+      generation: 1n,
+      deleted: false,
+      payload: { body },
+    });
+  }
+
+  // Reconnect #1: CURSOR_EXPIRED triggers resync; secret-c1 -> PERMISSION_DENIED, deleted-c2 -> RECORD_DELETED
+  await client.simulateOffline();
+  expireCursor = true;
+  const report1 = await client.reconnect();
+  assert.equal(report1.resynced, true);
+  assert.equal(report1.incomplete, false);
+  assert.deepEqual(report1.failedPaths, []);
+  assert.equal(deniedAttempts, 1, "permanent PERMISSION_DENIED must not be retried");
+  assert.equal(deletedAttempts, 1, "permanent RECORD_DELETED must not be retried");
+  assert.equal(allowedAttempts, 1);
+  assert.deepEqual(
+    client.getPendingResyncPaths(),
+    [],
+    "permanently denied/deleted paths must be dropped from pendingResyncPaths",
+  );
+
+  // Verify evicted from local cache (both RAM & offline read) while allowedPath was recovered
+  await client.simulateOffline();
+  assert.equal((await client.at(deniedPath).get()).data, ABSENT);
+  assert.equal((await client.at(deletedPath).get()).data, ABSENT);
+  assert.deepEqual((await client.at(allowedPath).get()).data, { body: "still-allowed" });
+
+  // Reconnect #2: MUST NOT retry deniedPath or deletedPath forever!
+  deniedAttempts = 0;
+  deletedAttempts = 0;
+  allowedAttempts = 0;
+  const report2 = await client.reconnect();
+  assert.equal(report2.incomplete, false);
+  assert.equal(deniedAttempts, 0, "next reconnect must NOT retry permanently denied path");
+  assert.equal(deletedAttempts, 0, "next reconnect must NOT retry permanently deleted path");
+  assert.equal(allowedAttempts, 0);
+
+  await client.close();
+});
+
+test("J3-ts: Failed or pagination-exhausted collection resync surfaces incomplete: true with collection path in failedPaths", async () => {
+  // Case A: Collection query throws during CURSOR_EXPIRED resync
+  {
+    let expireCursor = false;
+    let failCollection = false;
+    const resyncEvents: OfflineResyncEvent[] = [];
+
+    const transport: OfflineTransport = {
+      defaultClientId: "j3-col-fail",
+      nextMutationId: () => "m-j3-col-fail",
+      async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+        if (!req.exactGet && req.path === "/orgs/acme/posts") {
+          if (failCollection) {
+            throw new Error("ECONNRESET: collection resync failed");
+          }
+          return {
+            snapshotRevision: 5n,
+            databaseEpoch: 1n,
+            count: 1n,
+            items: [
+              {
+                partitionId: "acme",
+                path: "/orgs/acme/posts/p1",
+                revision: 5n,
+                generation: 1n,
+                deleted: false,
+                payload: { title: "Post-5" },
+              },
+            ],
+            nextPageCursor: null,
+            includedRefs: [],
+          };
+        }
+        return {
+          snapshotRevision: 10n,
+          databaseEpoch: 1n,
+          count: 1n,
+          items: [
+            {
+              partitionId: "acme",
+              path: req.path,
+              revision: 10n,
+              generation: 1n,
+              deleted: false,
+              payload: { title: "Post-10" },
+            },
+          ],
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      },
+      async executeExplain() {
+        throw new Error("unused");
+      },
+      async executeMutate() {
+        throw new Error("unused");
+      },
+      async executeTx() {
+        throw new Error("unused");
+      },
+      async pullChanges(): Promise<SyncPullResp> {
+        if (expireCursor) {
+          expireCursor = false;
+          throw new ZdbError(ErrorCode.CURSOR_EXPIRED, "cursor expired");
+        }
+        return {
+          databaseEpoch: 1n,
+          currentRevision: 10n,
+          gcFloorRevision: 0n,
+          securityVersion: 1n,
+          events: [],
+          hasMore: false,
+          lastOrdinal: 0xffffffff,
+        };
+      },
+    };
+
+    const client = new OfflineZdbClient({
+      clientId: "j3-col-fail",
+      transport,
+      storage: new MemoryStorage(),
+      online: true,
+      onResync: (ev) => resyncEvents.push(ev),
+    });
+    await client.init();
+    await client.at("/orgs/acme/posts").list();
+
+    await client.simulateOffline();
+    expireCursor = true;
+    failCollection = true;
+
+    const report = await client.reconnect();
+    assert.equal(report.resynced, true);
+    assert.equal(report.incomplete, true, "failed collection resync MUST report incomplete: true");
+    assert.ok(
+      report.failedPaths?.includes("/orgs/acme/posts"),
+      `expected failedPaths to include /orgs/acme/posts, got ${JSON.stringify(report.failedPaths)}`,
+    );
+    assert.equal(resyncEvents.length, 1);
+    assert.equal(resyncEvents[0].incomplete, true);
+    assert.ok(resyncEvents[0].failedPaths?.includes("/orgs/acme/posts"));
+    await client.close();
+  }
+
+  // Case B: Collection query exhausts maxSyncPullPages (!res.completed)
+  {
+    let expireCursor = false;
+    let infinitePages = false;
+    const resyncEvents: OfflineResyncEvent[] = [];
+
+    const transport: OfflineTransport = {
+      defaultClientId: "j3-col-budget",
+      nextMutationId: () => "m-j3-col-budget",
+      async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+        if (!req.exactGet && req.path === "/orgs/acme/posts") {
+          return {
+            snapshotRevision: 10n,
+            databaseEpoch: 1n,
+            count: 1n,
+            items: [
+              {
+                partitionId: "acme",
+                path: "/orgs/acme/posts/p1",
+                revision: 10n,
+                generation: 1n,
+                deleted: false,
+                payload: { title: "Post-10" },
+              },
+            ],
+            nextPageCursor: infinitePages
+              ? { lastPath: "/orgs/acme/posts/p1", lastSortValues: [] }
+              : null,
+            includedRefs: [],
+          };
+        }
+        return {
+          snapshotRevision: 10n,
+          databaseEpoch: 1n,
+          count: 0n,
+          items: [],
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      },
+      async executeExplain() {
+        throw new Error("unused");
+      },
+      async executeMutate() {
+        throw new Error("unused");
+      },
+      async executeTx() {
+        throw new Error("unused");
+      },
+      async pullChanges(): Promise<SyncPullResp> {
+        if (expireCursor) {
+          expireCursor = false;
+          throw new ZdbError(ErrorCode.CURSOR_EXPIRED, "cursor expired");
+        }
+        return {
+          databaseEpoch: 1n,
+          currentRevision: 10n,
+          gcFloorRevision: 0n,
+          securityVersion: 1n,
+          events: [],
+          hasMore: false,
+          lastOrdinal: 0xffffffff,
+        };
+      },
+    };
+
+    const client = new OfflineZdbClient({
+      clientId: "j3-col-budget",
+      transport,
+      storage: new MemoryStorage(),
+      online: true,
+      maxSyncPullPages: 2,
+      onResync: (ev) => resyncEvents.push(ev),
+    });
+    await client.init();
+    await client.at("/orgs/acme/posts").list();
+
+    await client.simulateOffline();
+    expireCursor = true;
+    infinitePages = true;
+
+    const report = await client.reconnect();
+    assert.equal(report.resynced, true);
+    assert.equal(
+      report.incomplete,
+      true,
+      "pagination-budget-exhausted collection resync MUST report incomplete: true",
+    );
+    assert.ok(
+      report.failedPaths?.includes("/orgs/acme/posts"),
+      `expected failedPaths to include /orgs/acme/posts, got ${JSON.stringify(report.failedPaths)}`,
+    );
+    assert.equal(resyncEvents.length, 1);
+    assert.equal(resyncEvents[0].incomplete, true);
+    assert.ok(resyncEvents[0].failedPaths?.includes("/orgs/acme/posts"));
+    await client.close();
+  }
+});
