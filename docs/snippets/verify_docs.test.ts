@@ -1042,7 +1042,7 @@ function validateRlsV1Expression(src: string): void {
 }
 
 async function waitForReady(port: number): Promise<void> {
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 120; i++) {
     try {
       const r = await fetch(`http://127.0.0.1:${port}/readyz`);
       if (r.ok) return;

@@ -44,7 +44,7 @@ fn spawnSignalWatchdog(comptime T: type, target: *T, stop_watchdog: *std.atomic.
                     t.requestStop();
                     return;
                 }
-                _ = std.posix.poll(&.{}, 50) catch {};
+                { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 50) catch {}; }
             }
         }
     }.run, .{ target, stop_watchdog }) catch null;
@@ -2424,7 +2424,7 @@ test "3-node TCP Raft Core cluster + Gateway transparent leader failover with ze
             }
         }
         if (initial_leader_idx != null) break;
-        _ = std.posix.poll(&.{}, 20) catch {};
+        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 20) catch {}; }
     }
     try testing.expect(initial_leader_idx != null);
 
@@ -2601,7 +2601,7 @@ test "3-node TCP Raft Core cluster + Gateway transparent leader failover with ze
             }
         }
         if (all_caught_up) break;
-        _ = std.posix.poll(&.{}, 20) catch {};
+        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 20) catch {}; }
     }
 
     for (0..3) |i| {
@@ -2725,7 +2725,7 @@ test "Encrypted 3-node TCP Raft cluster (--cluster-secret) + dynamic Admin RLS/M
             }
         }
         if (leader_idx != null) break;
-        _ = std.posix.poll(&.{}, 20) catch {};
+        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 20) catch {}; }
     }
     try testing.expect(leader_idx != null);
 
@@ -2985,7 +2985,7 @@ test "Hot Raft log compaction + InstallSnapshot over encrypted TCP with zero-dow
             }
         }
         if (leader_idx != null) break;
-        _ = std.posix.poll(&.{}, 20) catch {};
+        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 20) catch {}; }
     }
     try testing.expect(leader_idx != null);
 
@@ -3031,7 +3031,7 @@ test "Hot Raft log compaction + InstallSnapshot over encrypted TCP with zero-dow
             caught_up = true;
             break;
         }
-        _ = std.posix.poll(&.{}, 20) catch {};
+        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 20) catch {}; }
     }
     try testing.expect(caught_up);
 
@@ -3156,7 +3156,7 @@ test "Live Multi-Raft 3-node Core cluster (--raft-groups=4) + Gateway per-partit
             }
         }
         if (elected == 4) break;
-        _ = std.posix.poll(&.{}, 20) catch {};
+        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 20) catch {}; }
     }
     for (0..4) |g| try testing.expect(group_leaders[g] != null);
 

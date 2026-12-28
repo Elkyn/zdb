@@ -1031,7 +1031,7 @@ pub const ServerRuntime = struct {
         const interval_ms: u64 = self.config.gc_interval_sec * 1000;
         var elapsed_ms: u64 = 0;
         while (!self.backup_stop.load(.acquire)) {
-            _ = std.posix.poll(&.{}, 100) catch {};
+            { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 100) catch {}; }
             elapsed_ms += 100;
             if (elapsed_ms < interval_ms) continue;
             elapsed_ms = 0;
@@ -1206,7 +1206,7 @@ pub const ServerRuntime = struct {
 
     fn raftStatusRefreshLoop(self: *ServerRuntime) void {
         while (!self.backup_stop.load(.acquire)) {
-            _ = std.posix.poll(&.{}, 50) catch {};
+            { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 50) catch {}; }
             if (self.backup_stop.load(.acquire)) break;
             self.refreshRaftStatusSnapshot();
         }
@@ -1214,7 +1214,7 @@ pub const ServerRuntime = struct {
 
     fn realtimeTickLoop(self: *ServerRuntime) void {
         while (!self.backup_stop.load(.acquire)) {
-            _ = std.posix.poll(&.{}, 25) catch {};
+            { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 25) catch {}; }
             if (self.backup_stop.load(.acquire)) break;
             if (self.active_ws_conns.load(.acquire) == 0) continue;
             if (self.lsm.isWalPipelineActive()) continue;
@@ -1232,7 +1232,7 @@ pub const ServerRuntime = struct {
         var elapsed_ms: u64 = 0;
         var backup_seq: u64 = 1;
         while (!self.backup_stop.load(.acquire)) {
-            _ = std.posix.poll(&.{}, 50) catch {};
+            { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 50) catch {}; }
             elapsed_ms += 50;
             if (elapsed_ms < interval_ms) continue;
             elapsed_ms = 0;
@@ -8862,7 +8862,7 @@ test "Wave 17 K1: lockEngineExclusiveDrained prevents GC sweep from deleting a f
         }});
 
         // Give GC thread time to block on waitForWalPipelineDrain()
-        _ = std.posix.poll(&.{}, 15) catch {};
+        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 15) catch {}; }
         try testing.expect(!gc_entered.load(.acquire));
 
         // Now complete Phase 2 -> GC thread unblocks and sees durable_seq == applied_seq!

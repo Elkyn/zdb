@@ -2125,7 +2125,7 @@ test "Security #1, #2, #5, #19: Role-bound SecureChannel, Core JWT verification,
             var closed_by_server = false;
             var pbuf: [64]u8 = undefined;
             for (0..10) |_| {
-                _ = std.posix.poll(&.{}, 40) catch {};
+                { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 40) catch {}; }
                 const ping_frame = [_]u8{ 0x89, 0x80, 0, 0, 0, 0 }; // masked empty Ping
                 w.interface.writeAll(&ping_frame) catch {
                     closed_by_server = true;
@@ -2753,7 +2753,7 @@ test "Pass 2 #4 & #8: Gateway blocks HTTP unsubscribe_req cross-user DoS and bou
                 released = true;
                 break;
             }
-            _ = std.posix.poll(&.{}, 25) catch {};
+            { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 25) catch {}; }
         }
         try testing.expect(released);
     }
@@ -2922,7 +2922,7 @@ test "Pass 2 #1: Raft follower fails closed on sync_pull_req and subscribe_req (
             }
         }
         if (leader_idx != null) break;
-        _ = std.posix.poll(&.{}, 20) catch {};
+        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 20) catch {}; }
     }
     const li = leader_idx orelse return error.NoLeaderElected;
     const fi: usize = (li + 1) % 3;
@@ -3023,7 +3023,7 @@ test "Pass 3 #1: Split HTTP POST with large body growth does not trigger header-
 
     // Send headers FIRST, pause briefly so server parses headers into small `raw_buf`, then stream body!
     try sendAllTcp(s, testing.io, headers);
-    _ = std.posix.poll(&.{}, 30) catch {};
+    { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 30) catch {}; }
     var off: usize = 0;
     while (off < ping_frame.len) {
         const end = @min(ping_frame.len, off + 8192);

@@ -603,7 +603,7 @@ test "Wave 5 F7: Online .fulltext index scheduling & concurrent multi-threaded f
             }
         }
         if (promoted) break;
-        _ = std.posix.poll(&.{}, 25) catch {};
+        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 25) catch {}; }
     }
     try testing.expect(promoted);
 

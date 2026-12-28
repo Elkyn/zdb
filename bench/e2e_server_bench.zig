@@ -706,7 +706,7 @@ fn runE2ePointGetConcurrent(
     // Wait for all clients to finish TCP+WS handshake before starting timer
     while (ready_count.load(.acquire) < n_clients) {
         if (failed_flag.load(.acquire)) break;
-        _ = std.posix.poll(&.{}, 1) catch {};
+        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 1) catch {}; }
     }
 
     const start_ns = wall.nowNs();
@@ -938,7 +938,7 @@ fn runE2eWritesConcurrent(
 
     while (ready_count.load(.acquire) < n_clients) {
         if (failed_flag.load(.acquire)) break;
-        _ = std.posix.poll(&.{}, 1) catch {};
+        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 1) catch {}; }
     }
 
     const start_ns = wall.nowNs();
@@ -1232,7 +1232,7 @@ fn runE2eRealtimeFanout(
             }
             return error.SubscribeFailed;
         }
-        _ = std.posix.poll(&.{}, 1) catch {};
+        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 1) catch {}; }
     }
 
     var writer = try WsClient.connect(allocator, io, target.host, target.port, target.ws_path);
@@ -1663,7 +1663,7 @@ fn runE2eAuthJwtRls(
 
     while (ready_count.load(.acquire) < n_clients) {
         if (failed_flag.load(.acquire)) break;
-        _ = std.posix.poll(&.{}, 1) catch {};
+        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 1) catch {}; }
     }
 
     const start_ns = wall.nowNs();
@@ -2005,7 +2005,7 @@ fn waitForHealthz(allocator: Allocator, io: std.Io, host: []const u8, port: u16,
         if (addr.connect(io, .{ .mode = .stream, .protocol = .tcp })) |stream| {
             defer stream.close(io);
             writeStreamAll(stream, io, "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") catch {
-                _ = std.posix.poll(&.{}, 20) catch {};
+                { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 20) catch {}; }
                 continue;
             };
             var resp: std.ArrayList(u8) = .empty;
@@ -2020,7 +2020,7 @@ fn waitForHealthz(allocator: Allocator, io: std.Io, host: []const u8, port: u16,
             }
             if (std.mem.find(u8, resp.items, "200 OK") != null) return;
         } else |_| {}
-        _ = std.posix.poll(&.{}, 20) catch {};
+        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 20) catch {}; }
     }
     return error.ServerHealthzTimeout;
 }

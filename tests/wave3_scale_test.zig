@@ -857,7 +857,7 @@ test "Wave 3 #4: OnlineIndexBuilder async .building -> .ready background build +
             became_ready = true;
             break;
         }
-        _ = std.posix.poll(&.{}, 20) catch {};
+        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 20) catch {}; }
     }
     try testing.expect(saw_index_job);
     try testing.expect(became_ready);

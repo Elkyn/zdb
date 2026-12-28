@@ -4599,14 +4599,14 @@ test "Wave 16: Pipelined 2-Phase Group Commit — durable visibility barrier, fa
         try testing.expect(db.stats().imm_memtable_count >= 1);
 
         // Give background worker plenty of time to wake; it MUST NOT flush the un-synced imm_mem to L0!
-        _ = std.posix.poll(&.{}, 10) catch {};
+        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 10) catch {}; }
         try testing.expectEqual(@as(usize, 0), db.stats().l0_count);
 
         // Now complete Phase 2 fsync -> background worker unblocks and flushes cleanly!
         try db.syncDetachedWal(&ticket);
         var waits: usize = 0;
         while (db.stats().l0_count == 0 and waits < 500) : (waits += 1) {
-            _ = std.posix.poll(&.{}, 2) catch {};
+            { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 2) catch {}; }
         }
         try testing.expect(db.stats().l0_count >= 1);
     }
@@ -4934,7 +4934,7 @@ test "Wave 17 K5: explicit future snapshot_seq clamped during Phase 2, post-pois
 
         // Poison early; waitForWalPipelineQuiesce MUST stay blocked while sync_th is still in flight!
         db.setPoisoned();
-        _ = std.posix.poll(&.{}, 10) catch {};
+        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 10) catch {}; }
         try testing.expect(!quiesced.load(.acquire));
 
         // Release blocked fsync (which fails with InputOutput) -> sync_th exits, quiesce_th unblocks!
@@ -4949,7 +4949,7 @@ test "Wave 17 K5: explicit future snapshot_seq clamped during Phase 2, post-pois
         try testing.expectEqual(error.InputOutput, sync_err.?);
 
         // Give background worker time; it MUST NOT publish any L0 SSTable from the poisoned un-synced imm_mem!
-        _ = std.posix.poll(&.{}, 15) catch {};
+        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 15) catch {}; }
         try testing.expectEqual(@as(usize, 0), db.stats().l0_count);
     }
 
@@ -5069,7 +5069,7 @@ test "Wave 18 L3+L4: Phase 1 under L0 stall never deadlocks bgWorkerMain, flush 
                 cleared = true;
                 break;
             }
-            _ = std.posix.poll(&.{}, 5) catch {};
+            { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 5) catch {}; }
         }
         try testing.expect(cleared);
 

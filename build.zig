@@ -349,6 +349,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("ffi/napi.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
             .imports = &.{.{ .name = "core", .module = core_mod }},
         }),
     });

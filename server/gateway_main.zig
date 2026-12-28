@@ -1912,7 +1912,7 @@ pub const GatewayServer = struct {
             if (ep_count == 1) break;
             if (saw_not_leader_this_round or round < 2) {
                 // Brief election window backoff (~25ms per round, up to ~1s)
-                _ = std.posix.poll(&.{}, 25) catch {};
+                { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 25) catch {}; }
             } else {
                 break;
             }
@@ -2016,7 +2016,7 @@ pub const GatewayServer = struct {
             }
             if (ep_count == 1) break;
             if (saw_not_leader or round < 2) {
-                _ = std.posix.poll(&.{}, 25) catch {};
+                { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 25) catch {}; }
             } else {
                 break;
             }
