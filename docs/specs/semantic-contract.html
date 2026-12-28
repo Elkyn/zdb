@@ -20,6 +20,7 @@
   <link rel="stylesheet" href="../assets/style.css" />
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
   <header class="site-header">
     <div class="header-inner">
       <div style="display:flex;align-items:center;gap:10px">
@@ -56,14 +57,14 @@
         <ul class="sidebar-nav">
           <li><a href="architecture.html">Architecture Plan (FR)</a></li>
           <li><a href="codecs.html">Binary &amp; Storage Codecs</a></li>
-          <li><a href="semantic-contract.html" class="active">Semantic Contract</a></li>
+          <li><a href="semantic-contract.html" class="active" aria-current="page">Semantic Contract</a></li>
           <li><a href="deploy-topologies.html">Deploy Topologies</a></li>
           <li><a href="benchmarks.html">Benchmarks &amp; Methodology</a></li>
         </ul>
       </div>
     </aside>
 
-    <main class="docs-main">
+    <main id="main-content" class="docs-main">
       <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px;font-size:0.88rem">
         <a href="../docs.html">← Back to Documentation</a>
         <span class="brand-badge">Spec</span>
@@ -334,7 +335,13 @@
 </li>
 <li><strong>Supported Operators &amp; Built-Ins</strong>:
 <ul>
-<li>Comparisons: <code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code> (using canonical <code>Value.compare</code> total order; any comparison against <code>absent</code> evaluates to <code>false</code>).
+<li>Comparisons (<code>core/security/rls_compiler.zig:932-965</code>):
+<ul>
+<li>Equality (<code>==</code>, <code>!=</code>): uses canonical <code>Value.compare</code> (so <code>int64(5) == float64(5.0)</code> is <code>true</code>). Any comparison involving <code>absent</code> evaluates to <code>false</code> (except explicit root nullity checks on <code>auth</code>, <code>auth.uid</code>, <code>record</code>, and <code>newRecord</code>).
+</li>
+<li>Ordering (<code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>): <strong>not</strong> unrestricted canonical total ordering — comparing values with incompatible type ranks (note <code>int64</code> and <code>float64</code> share type rank <code>3</code> and remain mutually comparable) or comparing <code>null</code>, <code>boolean</code>, <code>array</code>, or <code>object</code> values always returns <strong><code>false</code></strong>.
+</li>
+</ul>
 </li>
 <li>Set/array membership: <code>&lt;lhs&gt; in [...]</code> or <code>&lt;lhs&gt; in &lt;array_field&gt;</code>.
 </li>
@@ -344,9 +351,11 @@
 </li>
 </ul>
 </li>
-<li><strong>Explicitly Rejected Constructs (Compile-Time Error)</strong>:
+<li><strong>Explicitly Rejected Constructs &amp; Reserved Keywords (Compile-Time Error)</strong>:
 <ul>
 <li>Arbitrary roots (<code>request</code>, <code>resource</code>, <code>existing</code>, unbound identifiers), method calls (<code>.contains(...)</code>, <code>.matches(...)</code>, <code>.exists(...)</code>), dynamic bracket indexing (<code>record[k]</code>), cross-record arrow dereference (<code>-&gt;</code>), user functions, and expressions exceeding <code>max_ast_depth = 32</code> or <code>max_ast_nodes = 256</code>.
+</li>
+<li>Reserved keywords rejected by <code>core/security/rls_parser.zig:384-409,662</code> <strong>even as field/member names</strong> (e.g., <code>record.get</code>, <code>record.ref</code>, <code>record.all</code> fail to compile): <code>get</code>, <code>getAfter</code>, <code>ref</code>, <code>deref</code>, <code>map</code>, <code>filter</code>, <code>all</code>, <code>exists</code>, <code>existsAfter</code>, <code>for</code>, <code>while</code>, <code>loop</code>, <code>fn</code>, <code>function</code>, <code>return</code>, <code>let</code>, <code>var</code>, <code>const</code>.
 </li>
 </ul>
 </li>
@@ -364,13 +373,13 @@
 </li>
 <li><strong>Record Bindings by Operation</strong>:
 <ul>
-<li><code>can_get</code> / <code>can_list</code>: <code>record = stored</code>, <code>newRecord = null</code> (<code>absent</code>).
+<li><code>can_get</code> / <code>can_list</code>: <code>record = stored</code>, <code>newRecord = absent</code>.
 </li>
-<li><code>can_create</code>: <code>record = null</code> (<code>absent</code>), <code>newRecord = incoming</code> (rules referencing <code>record.*</code> evaluate against <code>absent</code>, so creation checks must inspect <code>newRecord.*</code>).
+<li><code>can_create</code>: <code>record</code> evaluates to <strong><code>absent</code></strong> (NOT <code>null</code>), <code>newRecord = incoming</code>. Because every comparison against <code>absent</code> evaluates to <code>false</code>, field checks like <code>record.x == null</code> evaluate to <strong><code>false</code></strong> — check <code>newRecord.*</code> only in <code>can_create</code>.
 </li>
 <li><code>can_update</code>: <code>record = existing</code>, <code>newRecord = incoming</code>.
 </li>
-<li><code>can_delete</code>: <code>record = existing</code>, <code>newRecord = null</code> (<code>absent</code>).
+<li><code>can_delete</code>: <code>record = existing</code>, <code>newRecord = absent</code>.
 </li>
 </ul>
 </li>

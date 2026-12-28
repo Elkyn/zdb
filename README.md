@@ -2,7 +2,7 @@
 
 **Local-first, real-time, single-binary database engine written in Zig 0.17.1** — with MVCC LSM storage, compiled Row-Level Security (RLS), reactive subscriptions, multi-node Raft/Multi-Raft replication, stateless edge Gateways, and native offline SDKs.
 
-> **Interactive Documentation**: Open [`docs/index.html`](docs/index.html) for the project overview and [`docs/docs.html`](docs/docs.html) for the full interactive guide (including the [dev HS256 JWT & RLS onboarding guide](docs/docs.html#security)).
+> **Interactive Documentation**: [`docs/index.html`](docs/index.html) (project overview) and [`docs/docs.html`](docs/docs.html) (full interactive guide, including the [dev HS256 JWT & RLS onboarding guide](docs/docs.html#security)) are the GitHub Pages site sources — preview them locally via `python3 -m http.server 8000 -d docs` or deploy via GitHub Pages.
 
 ---
 
@@ -36,7 +36,7 @@ zig build server
 node cli/zdb.mjs dev
 ```
 
-> **Loopback-only `--dev` safety**: In single-node and Core modes, `zdb-server` refuses to start with `--dev` / `--allow-anonymous-dev` on a non-loopback address unless `--unsafe-dev-bind` (`ZDB_UNSAFE_DEV_BIND=true`) is explicitly passed. Never run anonymous dev mode on non-loopback production interfaces; production deployments must configure JWT/JWKS verification (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET` — see the [Security & dev JWT guide](docs/docs.html#security)).
+> **Loopback-only `--dev` safety**: In single-node and Core modes, `zdb-server` unconditionally refuses to start with `--dev` / `--allow-anonymous-dev` on a non-loopback address unless `--unsafe-dev-bind` (`ZDB_UNSAFE_DEV_BIND=true`) is explicitly passed (configuring JWT does not bypass this guard). **Warning**: `GatewayServer` (`--mode=gateway`) has **no** anonymous-bind guard — never pass `--dev` or `--allow-anonymous-dev` to a Gateway. Production deployments must configure JWT/JWKS verification (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET` — see the [Security & dev JWT guide](docs/docs.html#security)).
 
 Open **ZDB Studio** in your browser at:
 
@@ -102,6 +102,7 @@ const unsubscribe = await client
     console.log(event.type, event.deltas ?? event.snapshot);
   });
 
+// Later, on app shutdown:
 await unsubscribe();
 await client.close();
 ```
@@ -235,14 +236,26 @@ Authentication supports `ZDB_TOKEN=<jwt>`, `--token-file <path>`, or `--token-st
 ```bash
 zdb-server --help
 zdb-server --dev
-# Restore a SHA-256 verified full backup (bumps database_epoch automatically):
-zdb-server restore auto-1-1735300000-1 --data-dir ./zdb_data --archive-endpoint http://127.0.0.1:9000
-# Point-in-Time Recovery (PITR) replaying archived WAL up to a UTC timestamp or WAL sequence:
-zdb-server restore auto-1-1735300000-1 --data-dir ./zdb_data --target-time 2026-12-27T18:00:00Z
-zdb-server restore auto-1-1735300000-1 --data-dir ./zdb_data --target-seq 4200
-# Verify optional HMAC-SHA256 backup descriptor signature (when backups were signed with the same key):
-zdb-server restore auto-1-1735300000-1 --data-dir ./zdb_data --signing-key "$ZDB_ARCHIVE_SIGNING_KEY"
+
+# 1. Stop any running zdb-server before restoring and capture an actual backup ID
+#    (returned by POST /admin/backup or listed in your archive dir, e.g. ./archive/zdb-backups/backups/)
+BACKUP_ID="$(ls -1 ./archive/zdb-backups/backups | sort | tail -n 1)"
+
+# 2. Restore a SHA-256 verified full backup into an isolated --data-dir (bumps database_epoch automatically):
+#    (Local filesystem --archive-endpoint ./archive works out-of-the-box; HTTP endpoints also supported)
+zdb-server restore "$BACKUP_ID" --data-dir ./zdb_restored --archive-endpoint ./archive
+
+# 3. Point-in-Time Recovery (PITR) replaying archived WAL up to a UTC timestamp or WAL sequence:
+zdb-server restore "$BACKUP_ID" --data-dir ./zdb_restored --archive-endpoint ./archive --target-time 2026-12-27T18:00:00Z
+zdb-server restore "$BACKUP_ID" --data-dir ./zdb_restored --archive-endpoint ./archive --target-seq 4200
+
+# 4. Verify optional HMAC-SHA256 backup descriptor signature:
+#    Server signs backups with --archive-signing-key (or ZDB_ARCHIVE_SIGNING_KEY);
+#    restore verifies signatures with --signing-key (or ZDB_ARCHIVE_SIGNING_KEY):
+zdb-server restore "$BACKUP_ID" --data-dir ./zdb_restored --archive-endpoint ./archive --signing-key "$ZDB_ARCHIVE_SIGNING_KEY"
 ```
+
+> **Restore safety**: Always stop the running server before replacing its live data directory, or restore into an isolated directory (`--data-dir ./zdb_restored`) first and swap after verification. When signing backups, pass `--archive-signing-key` on `zdb-server` (backup creation) and `--signing-key` on `zdb-server restore` (backup verification); both also read `ZDB_ARCHIVE_SIGNING_KEY`.
 
 ---
 
@@ -255,10 +268,11 @@ zdb-server restore auto-1-1735300000-1 --data-dir ./zdb_data --signing-key "$ZDB
    MINIO_ROOT_USER=zdbadmin MINIO_ROOT_PASSWORD=zdbsecret \
      docker compose -f deploy/docker-compose.yml up --build
 
-   # 3-Node Raft HA cluster + isolated Gateway
+   # 3-Node Raft HA cluster + isolated Gateway (adds profiled services alongside default services)
    MINIO_ROOT_USER=zdbadmin MINIO_ROOT_PASSWORD=zdbsecret \
      docker compose -f deploy/docker-compose.yml --profile raft up --build
    ```
+   > **Local-testing warning & archive note**: `deploy/docker-compose.yml` uses a known local dev HS256 secret (`ZDB_JWT_HS256_SECRET` / `ZDB_GATEWAY_SECRET`) and host-exposed ports — it is intended for disposable local testing only (never expose on a non-local network without replacing/removing the dev secrets and restricting published ports). Note that Docker Compose `--profile` starts the profiled services **alongside** unprofiled services (`zdb-core`, `zdb-gateway`, `archive-emulator`). For out-of-the-box local PITR testing without an authenticated HTTP proxy, use a local file-backed `--archive-endpoint ./archive`; MinIO (`archive-emulator`) is a local S3-compatible emulator, while ZDB's HTTP archive client authenticates via bearer/auth headers (`ZDB_ARCHIVE_BEARER_TOKEN`) rather than AWS SigV4.
 3. **Kubernetes 3-Node Raft StatefulSet** (`deploy/k8s-core-statefulset.yaml`):
    - Headless service (`zdb-core-headless`), Downward API per-pod identity (`ZDB_NODE_ID` / `POD_NAME`), 1-based `ZDB_RAFT_PEERS`, role-separated `ZDB_GATEWAY_SECRET` and `ZDB_RAFT_SECRET`, independent Core-side JWT verification (`ZDB_JWKS_URL`, `ZDB_JWT_ISSUER`, `ZDB_JWT_AUDIENCE`, optional `ZDB_JWT_HS256_SECRET`), scheduled backup/GC env vars (`ZDB_BACKUP_INTERVAL_SEC`, `ZDB_GC_RETENTION_SEC`), `/healthz` + `/readyz` probes, and `NetworkPolicy`.
 4. **Cloud Run Stateless Edge Gateway** (`deploy/cloudrun-gateway.yaml`):
@@ -281,7 +295,7 @@ zig build server && zig build bench -- --e2e --smoke
 zig build bench -Doptimize=ReleaseFast -- --json
 ```
 
-All 15 mandatory observability metrics (HDR commit & query latency percentiles, write amplification, index entries per write, records scanned per result, subscription fan-out, changefeed lag, pending socket bytes, backup success/failure counters) are exposed at `GET /metrics` (Prometheus) and `GET /metrics?format=json`.
+All 15 core metrics plus backup success/failure counters (HDR commit & query latency percentiles, write amplification, index entries per write, records scanned per result, subscription fan-out, changefeed lag, pending socket bytes, backup success/failure counters) are exposed at `GET /metrics` (Prometheus) and `GET /metrics?format=json`.
 
 > **`/metrics` access control by mode**:
 > - **Single-Node & Core modes**: `GET /metrics` and `GET /metrics?format=json` are served **without** an application-level JWT check; restrict access at the network layer (`NetworkPolicy`, loopback/VPC binding, or an authenticated reverse proxy).
@@ -291,11 +305,11 @@ All 15 mandatory observability metrics (HDR commit & query latency percentiles, 
 
 ## Security Highlights
 
-- **Loopback-Only `--dev` Mode (Single-Node / Core)**: `--dev` / `--allow-anonymous-dev` binds to `127.0.0.1` by default, and the single-node/Core HTTP server refuses to start on non-loopback interfaces unless `--unsafe-dev-bind` (`ZDB_UNSAFE_DEV_BIND=true`) is explicitly provided. Production deployments on non-loopback addresses must run without `--dev` and configure JWT verification (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET`; see [`docs/docs.html#security`](docs/docs.html#security) for a local HS256 JWT minting recipe).
-- **Strict RFC 8725 JWT Verification**: `HS256`, `RS256`, `ES256`, `EdDSA` with `iss`/`aud`/`exp` checks, fractional `exp` enforcement, and `JwksFetcher` supporting `https://` OIDC endpoints with 256 KiB cap, timeouts, 5-min TTL caching, and 10s anti-DoS refresh cooldown on unknown `kid`.
-- **Compiled V1 Row-Level Security (RLS)**: Evaluated before `LIMIT` to prevent hidden-record count oracles; non-admin `/explain` diagnostics are redacted.
+- **Loopback-Only `--dev` Mode (Single-Node / Core)**: `--dev` / `--allow-anonymous-dev` binds to `127.0.0.1` by default, and the single-node/Core HTTP server unconditionally refuses to start on non-loopback interfaces unless `--unsafe-dev-bind` (`ZDB_UNSAFE_DEV_BIND=true`) is explicitly provided. **Warning**: `GatewayServer` (`--mode=gateway`) has **no** anonymous-bind guard — never pass `--dev` to a Gateway. Production deployments on non-loopback addresses must run without `--dev` and configure JWT verification (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET`; see [`docs/docs.html#security`](docs/docs.html#security) for a local HS256 JWT minting recipe).
+- **Strict RFC 8725 JWT Verification**: `HS256`, `RS256`, `ES256`, `EdDSA` with `exp` checks (including fractional `exp` enforcement), `iss`/`aud` verification enforced whenever `ZDB_JWT_ISSUER` / `ZDB_JWT_AUDIENCE` are configured, and `JwksFetcher` supporting `https://` OIDC endpoints with 256 KiB cap, timeouts, 5-min TTL caching, and 10s anti-DoS refresh cooldown on unknown `kid`.
+- **Compiled V1 Row-Level Security (RLS)**: Evaluated before `LIMIT` to prevent hidden-record count oracles; non-admin query explain diagnostics (wire `EXPLAIN_REQ` / `.explain()`) are redacted.
 - **Raft Cluster Auth & Role-Separated AEAD Transport (`ZDB-ENC2`)**: X25519 ephemeral key exchange + HKDF-SHA256 + ChaCha20-Poly1305 with distinct `ZDB_GATEWAY_SECRET` (Gateway↔Core RPC) and `ZDB_RAFT_SECRET` (Core↔Core Raft consensus) trust domains and zero-downtime key rotation (`*_PREV`). Core nodes verify forwarded client JWTs independently (`ZDB_JWKS_URL` / `ZDB_JWT_ISSUER` / `ZDB_JWT_AUDIENCE`), while stateless Gateways receive only `ZDB_GATEWAY_SECRET` (never `ZDB_RAFT_SECRET`).
-- **SHA-256 Verified Backups, PITR & Restores**: Immutable `auto-{epoch}-{timestamp}-{seq}` backup IDs with per-file SHA-256 verification on restore, isolated staging-directory swap (zero post-backup WAL resurrection), Point-in-Time Recovery (PITR) via archived WAL replay (`--target-time` or `--target-seq`), and automatic `database_epoch` increment. Optional HMAC-SHA256 backup descriptor signing/verification is enabled only when a signing key is explicitly provided (`--signing-key` / `ZDB_ARCHIVE_SIGNING_KEY`); unconfigured backups rely on per-file SHA-256 checksums rather than HMAC signatures.
+- **SHA-256 Verified Backups, PITR & Restores**: Collision-resistant immutable `auto-{epoch}-{timestamp_ms}-{caller_seq}-{global_seq}-{rand_hex}` backup IDs (millisecond timestamp + caller/global sequence + cryptographic random hex suffix) with per-file SHA-256 verification on restore, isolated staging-directory swap (zero post-backup WAL resurrection), Point-in-Time Recovery (PITR) via archived WAL replay (`--target-time` or `--target-seq`), and automatic `database_epoch` increment. Optional HMAC-SHA256 backup descriptor signing/verification is enabled only when a signing key is explicitly provided (`--archive-signing-key` on the server for backup signing, `--signing-key` on `zdb-server restore` for verification, or `ZDB_ARCHIVE_SIGNING_KEY` for both); unconfigured backups rely on per-file SHA-256 checksums rather than HMAC signatures.
 
 ---
 

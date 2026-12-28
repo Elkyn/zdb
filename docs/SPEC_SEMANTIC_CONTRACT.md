@@ -127,18 +127,21 @@ Row-Level Security policies (`core/security/rls_parser.zig`, `core/security/rls_
   - `$var`: bound path segment variable extracted from the matching policy pattern (e.g., `$orgId`, `$postId`).
   - Literals: strings (`'...'` or `"..."`), `int64`, `float64`, `true`, `false`, `null`, and list literals `[...]`.
 - **Supported Operators & Built-Ins**:
-  - Comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=` (using canonical `Value.compare` total order; any comparison against `absent` evaluates to `false`).
+  - Comparisons (`core/security/rls_compiler.zig:932-965`):
+    - Equality (`==`, `!=`): uses canonical `Value.compare` (so `int64(5) == float64(5.0)` is `true`). Any comparison involving `absent` evaluates to `false` (except explicit root nullity checks on `auth`, `auth.uid`, `record`, and `newRecord`).
+    - Ordering (`<`, `<=`, `>`, `>=`): **not** unrestricted canonical total ordering — comparing values with incompatible type ranks (note `int64` and `float64` share type rank `3` and remain mutually comparable) or comparing `null`, `boolean`, `array`, or `object` values always returns **`false`**.
   - Set/array membership: `<lhs> in [...]` or `<lhs> in <array_field>`.
   - Organization membership helper: `isMember(org_expr)` (any role), `isMember(org_expr, 'role')`, or `isMember(org_expr, ['role1', 'role2'])`, where `org_expr` is a single-step value (`$var`, literal, `auth.claims.*`, `record.*`, or `newRecord.*`).
   - Logical operators: `&&`, `||`, `!`, and grouping parentheses `(...)`.
-- **Explicitly Rejected Constructs (Compile-Time Error)**:
+- **Explicitly Rejected Constructs & Reserved Keywords (Compile-Time Error)**:
   - Arbitrary roots (`request`, `resource`, `existing`, unbound identifiers), method calls (`.contains(...)`, `.matches(...)`, `.exists(...)`), dynamic bracket indexing (`record[k]`), cross-record arrow dereference (`->`), user functions, and expressions exceeding `max_ast_depth = 32` or `max_ast_nodes = 256`.
+  - Reserved keywords rejected by `core/security/rls_parser.zig:384-409,662` **even as field/member names** (e.g., `record.get`, `record.ref`, `record.all` fail to compile): `get`, `getAfter`, `ref`, `deref`, `map`, `filter`, `all`, `exists`, `existsAfter`, `for`, `while`, `loop`, `fn`, `function`, `return`, `let`, `var`, `const`.
 - **Fail-Closed Default**:
   - For authenticated non-admin requests, any path without a matching policy or any policy omitting the rule for the requested operation (`can_* == null`) evaluates to **`false`** (deny).
 - **Pre-`LIMIT` Query Enforcement**:
   - `can_list` constraints are extracted and evaluated **before** `LIMIT`, `PageCursor` pagination, and aggregations so denied records never leak via result-count oracles. `PreparedListPolicy` resolves a collection-level policy once per query while falling back to per-row `canList` if a more-specific literal child policy exists.
 - **Record Bindings by Operation**:
-  - `can_get` / `can_list`: `record = stored`, `newRecord = null` (`absent`).
-  - `can_create`: `record = null` (`absent`), `newRecord = incoming` (rules referencing `record.*` evaluate against `absent`, so creation checks must inspect `newRecord.*`).
+  - `can_get` / `can_list`: `record = stored`, `newRecord = absent`.
+  - `can_create`: `record` evaluates to **`absent`** (NOT `null`), `newRecord = incoming`. Because every comparison against `absent` evaluates to `false`, field checks like `record.x == null` evaluate to **`false`** — check `newRecord.*` only in `can_create`.
   - `can_update`: `record = existing`, `newRecord = incoming`.
-  - `can_delete`: `record = existing`, `newRecord = null` (`absent`).
+  - `can_delete`: `record = existing`, `newRecord = absent`.

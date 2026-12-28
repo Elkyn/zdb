@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import * as nodeModule from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 import {
   ZdbClient,
@@ -691,12 +694,57 @@ const FORBIDDEN_RLS_KEYWORDS = new Set([
   "existing",
 ]);
 
+type RlsTokenKind =
+  | "ident"
+  | "path_var"
+  | "string"
+  | "number"
+  | "lit"
+  | "kw_in"
+  | "."
+  | ","
+  | "("
+  | ")"
+  | "["
+  | "]"
+  | "!"
+  | "=="
+  | "!="
+  | "<"
+  | "<="
+  | ">"
+  | ">="
+  | "&&"
+  | "||"
+  | "eof";
+
+interface RlsToken {
+  kind: RlsTokenKind;
+  text: string;
+}
+
+type RlsExprKind =
+  | "literal"
+  | "auth_obj"
+  | "auth_uid"
+  | "auth_authenticated"
+  | "auth_claim"
+  | "path_var"
+  | "record_self"
+  | "record_field"
+  | "new_record_self"
+  | "new_record_field"
+  | "list"
+  | "is_member"
+  | "not"
+  | "binary";
+
 /**
- * Mirrors `core/security/rls_parser.zig` V1 strict grammar validation in pure JS
- * so CI validates RLS expressions even when `zdb-server` is not compiled.
+ * Mirrors `core/security/rls_parser.zig` V1 strict recursive-descent grammar in pure TS/JS
+ * so malformed or unsupported expressions are rejected even without a compiled binary.
  */
 function validateRlsV1Expression(src: string): void {
-  const tokens: Array<{ kind: string; text: string }> = [];
+  const tokens: RlsToken[] = [];
   let i = 0;
   while (i < src.length) {
     const ch = src[i];
@@ -704,14 +752,29 @@ function validateRlsV1Expression(src: string): void {
       i++;
       continue;
     }
+    if (ch === "/" && src[i + 1] === "/") {
+      i += 2;
+      while (i < src.length && src[i] !== "\n") i++;
+      continue;
+    }
     const two = src.slice(i, i + 2);
     if (two === "->") throw new Error(`Unsupported multi-hop arrow '->' in RLS: ${src}`);
-    if (["==", "!=", "<=", ">=", "&&", "||"].includes(two)) {
-      tokens.push({ kind: "op", text: two });
+    if (two === "==" || two === "!=" || two === "<=" || two === ">=" || two === "&&" || two === "||") {
+      tokens.push({ kind: two, text: two });
       i += 2;
       continue;
     }
-    if (".,()[]!<>".includes(ch)) {
+    if (
+      ch === "." ||
+      ch === "," ||
+      ch === "(" ||
+      ch === ")" ||
+      ch === "[" ||
+      ch === "]" ||
+      ch === "!" ||
+      ch === "<" ||
+      ch === ">"
+    ) {
       tokens.push({ kind: ch, text: ch });
       i++;
       continue;
@@ -721,7 +784,13 @@ function validateRlsV1Expression(src: string): void {
       i++;
       let s = "";
       while (i < src.length && src[i] !== q) {
-        if (src[i] === "\\") i++;
+        if (src[i] === "\\") {
+          i++;
+          if (i >= src.length) throw new Error(`Unterminated string escape in RLS: ${src}`);
+          if (!["n", "r", "t", "\\", '"', "'"].includes(src[i])) {
+            throw new Error(`Unsupported escape '\\${src[i]}' in RLS: ${src}`);
+          }
+        }
         s += src[i++];
       }
       if (i >= src.length) throw new Error(`Unterminated string in RLS: ${src}`);
@@ -736,7 +805,7 @@ function validateRlsV1Expression(src: string): void {
       i += m[0].length;
       continue;
     }
-    const numMatch = /^-?\d+(?:\.\d+)?/.exec(src.slice(i));
+    const numMatch = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(src.slice(i));
     if (numMatch) {
       tokens.push({ kind: "number", text: numMatch[0] });
       i += numMatch[0].length;
@@ -751,7 +820,7 @@ function validateRlsV1Expression(src: string): void {
       if (w === "true" || w === "false" || w === "null") {
         tokens.push({ kind: "lit", text: w });
       } else if (w === "in") {
-        tokens.push({ kind: "op", text: "in" });
+        tokens.push({ kind: "kw_in", text: w });
       } else {
         tokens.push({ kind: "ident", text: w });
       }
@@ -760,36 +829,218 @@ function validateRlsV1Expression(src: string): void {
     }
     throw new Error(`Unsupported character '${ch}' in RLS: ${src}`);
   }
+  tokens.push({ kind: "eof", text: "" });
 
-  // Validate roots & disallow method calls or bracket indexing on identifiers
-  for (let idx = 0; idx < tokens.length; idx++) {
-    const tok = tokens[idx];
-    if (tok.kind === "ident") {
-      const prev = tokens[idx - 1];
-      const next = tokens[idx + 1];
-      if (prev?.kind === ".") {
-        if (next?.kind === "(") {
-          throw new Error(`Method call '.${tok.text}(...)' is forbidden in V1 RLS: ${src}`);
+  const MAX_AST_DEPTH = 32;
+  const MAX_AST_NODES = 256;
+  let pos = 0;
+  let nodeCount = 0;
+
+  const peek = (): RlsToken => tokens[pos];
+  const advance = (): RlsToken => tokens[pos++];
+  const bump = (depth: number): void => {
+    if (depth > MAX_AST_DEPTH || ++nodeCount > MAX_AST_NODES) {
+      throw new Error(`RLS expression exceeds V1 complexity bounds: ${src}`);
+    }
+  };
+
+  function parseOr(depth: number): RlsExprKind {
+    bump(depth);
+    let lhs = parseAnd(depth + 1);
+    while (peek().kind === "||") {
+      advance();
+      bump(depth);
+      parseAnd(depth + 1);
+      lhs = "binary";
+    }
+    return lhs;
+  }
+
+  function parseAnd(depth: number): RlsExprKind {
+    bump(depth);
+    let lhs = parseComparison(depth + 1);
+    while (peek().kind === "&&") {
+      advance();
+      bump(depth);
+      parseComparison(depth + 1);
+      lhs = "binary";
+    }
+    return lhs;
+  }
+
+  function parseComparison(depth: number): RlsExprKind {
+    bump(depth);
+    let lhs = parseUnary(depth + 1);
+    const k = peek().kind;
+    if (k === "==" || k === "!=" || k === "<" || k === "<=" || k === ">" || k === ">=" || k === "kw_in") {
+      advance();
+      bump(depth);
+      parseUnary(depth + 1);
+      lhs = "binary";
+    }
+    return lhs;
+  }
+
+  function parseUnary(depth: number): RlsExprKind {
+    bump(depth);
+    if (peek().kind === "!") {
+      advance();
+      parseUnary(depth + 1);
+      return "not";
+    }
+    return parsePrimary(depth + 1);
+  }
+
+  function parseIsMember(depth: number): RlsExprKind {
+    if (peek().kind !== "(") {
+      throw new Error(`Expected '(' after isMember in: ${src}`);
+    }
+    advance();
+
+    const orgKind = parseUnary(depth + 1);
+    if (
+      orgKind !== "path_var" &&
+      orgKind !== "literal" &&
+      orgKind !== "auth_claim" &&
+      orgKind !== "record_field" &&
+      orgKind !== "new_record_field"
+    ) {
+      throw new Error(`Unsupported isMember org argument (${orgKind}) in: ${src}`);
+    }
+
+    if (peek().kind === ",") {
+      advance();
+      if (peek().kind === "string") {
+        advance();
+      } else if (peek().kind === "[") {
+        advance();
+        if (peek().kind !== "]") {
+          while (true) {
+            if (peek().kind !== "string") {
+              throw new Error(`isMember role list entries must be string literals in: ${src}`);
+            }
+            advance();
+            if (peek().kind === ",") {
+              advance();
+              continue;
+            }
+            break;
+          }
         }
-        continue;
-      }
-      if (tok.text === "isMember") {
-        if (next?.kind !== "(") throw new Error(`isMember must be called with '(' in: ${src}`);
-        continue;
-      }
-      if (next?.kind === "(") {
-        throw new Error(`Unsupported function call '${tok.text}(...)' in V1 RLS: ${src}`);
-      }
-      if (!["auth", "record", "newRecord"].includes(tok.text)) {
-        throw new Error(`Unsupported root identifier '${tok.text}' in V1 RLS: ${src}`);
-      }
-      if (tok.text === "auth" && next?.kind === ".") {
-        const field = tokens[idx + 2]?.text;
-        if (!["uid", "authenticated", "claims"].includes(field ?? "")) {
-          throw new Error(`Unsupported auth property 'auth.${field}' in V1 RLS: ${src}`);
+        if (peek().kind !== "]") {
+          throw new Error(`Unterminated role list in isMember call: ${src}`);
         }
+        advance();
+      } else {
+        throw new Error(`isMember second argument must be a string literal or string literal array in: ${src}`);
       }
     }
+
+    if (peek().kind !== ")") {
+      throw new Error(`Expected ')' to close isMember call in: ${src}`);
+    }
+    advance();
+    return "is_member";
+  }
+
+  function parseMemberAccess(root: string): RlsExprKind {
+    const segs: string[] = [];
+    while (peek().kind === ".") {
+      advance();
+      if (peek().kind !== "ident") {
+        throw new Error(`Expected field identifier after '.' in: ${src}`);
+      }
+      const seg = advance();
+      if (peek().kind === "(") {
+        throw new Error(`Method call '.${seg.text}(...)' is forbidden in V1 RLS: ${src}`);
+      }
+      if (FORBIDDEN_RLS_KEYWORDS.has(seg.text)) {
+        throw new Error(`Forbidden RLS V1 keyword '${seg.text}' used as field name in: ${src}`);
+      }
+      segs.push(seg.text);
+    }
+
+    if (peek().kind === "[") {
+      throw new Error(`Dynamic bracket indexing is forbidden in V1 RLS: ${src}`);
+    }
+
+    if (root === "auth") {
+      if (segs.length === 0) return "auth_obj";
+      if (segs.length === 1 && segs[0] === "uid") return "auth_uid";
+      if (segs.length === 1 && segs[0] === "authenticated") return "auth_authenticated";
+      if (segs[0] === "claims" && segs.length >= 2) return "auth_claim";
+      throw new Error(`Unsupported auth member access 'auth.${segs.join(".")}' in V1 RLS: ${src}`);
+    }
+    if (root === "record") {
+      return segs.length === 0 ? "record_self" : "record_field";
+    }
+    if (root === "newRecord") {
+      return segs.length === 0 ? "new_record_self" : "new_record_field";
+    }
+    throw new Error(`Unsupported root identifier '${root}' in V1 RLS: ${src}`);
+  }
+
+  function parsePrimary(depth: number): RlsExprKind {
+    bump(depth);
+    const tok = peek();
+    switch (tok.kind) {
+      case "(": {
+        advance();
+        const inner = parseOr(depth + 1);
+        if (peek().kind !== ")") {
+          throw new Error(`Unbalanced parentheses in RLS: ${src}`);
+        }
+        advance();
+        return inner;
+      }
+      case "[": {
+        advance();
+        if (peek().kind !== "]") {
+          while (true) {
+            parseUnary(depth + 1);
+            if (peek().kind === ",") {
+              advance();
+              continue;
+            }
+            break;
+          }
+        }
+        if (peek().kind !== "]") {
+          throw new Error(`Unbalanced list literal brackets in RLS: ${src}`);
+        }
+        advance();
+        return "list";
+      }
+      case "lit":
+      case "number":
+      case "string":
+        advance();
+        return "literal";
+      case "path_var": {
+        advance();
+        if (peek().kind === "(" || peek().kind === "." || peek().kind === "[") {
+          throw new Error(`Unsupported postfix operation on path variable '$${tok.text}' in: ${src}`);
+        }
+        return "path_var";
+      }
+      case "ident": {
+        advance();
+        if (tok.text === "isMember") {
+          return parseIsMember(depth + 1);
+        }
+        if (peek().kind === "(") {
+          throw new Error(`Unsupported function call '${tok.text}(...)' in V1 RLS: ${src}`);
+        }
+        return parseMemberAccess(tok.text);
+      }
+      default:
+        throw new Error(`Unexpected token '${tok.text || tok.kind}' in RLS: ${src}`);
+    }
+  }
+
+  parseOr(0);
+  if (peek().kind !== "eof") {
+    throw new Error(`Unexpected trailing token '${peek().text}' in RLS: ${src}`);
   }
 }
 
@@ -805,6 +1056,38 @@ async function waitForReady(port: number): Promise<void> {
   }
   throw new Error("zdb-server did not become ready in time");
 }
+
+test("Docs RLS Validator: rejects invalid/malformed V1 RLS expressions", () => {
+  const invalidExprs = [
+    "auth.uid ==",
+    "&&",
+    "||",
+    "isMember(",
+    "(((",
+    "record[k]",
+    "record['authorId'] == auth.uid",
+    "auth.claims == null",
+    "isMember($orgId, record.role)",
+    "isMember($orgId, [record.role])",
+    "isMember(isMember($orgId))",
+    "request.auth.sub == 'x'",
+    "existing.authorId == auth.uid",
+    "record.tags.contains('admin')",
+    "record.get == 'x'",
+    "record.ref == 'x'",
+    "record.map == 'x'",
+    "record.filter == 'x'",
+    "record.all == 'x'",
+    "record.exists == 'x'",
+  ];
+
+  for (const expr of invalidExprs) {
+    assert.throws(
+      () => validateRlsV1Expression(expr),
+      `Expected validateRlsV1Expression() to reject invalid expression: ${expr}`,
+    );
+  }
+});
 
 test("Docs RLS Example: valid 4-section zdb.json schema + V1 compiler-valid RLS expressions", async () => {
   const cfg = JSON.parse(fs.readFileSync(RLS_EXAMPLE_PATH, "utf8")) as {
@@ -860,52 +1143,100 @@ test("Docs RLS Example: valid 4-section zdb.json schema + V1 compiler-valid RLS 
     );
   }
 
-  // If zdb-server binary is present locally, apply the real config to verify against Zig's RLS compiler
+  // Verify live zdb-server binary; NEVER silently skip in CI!
   const serverBin = path.join(REPO_ROOT, "zig-out", "bin", "zdb-server");
-  if (fs.existsSync(serverBin)) {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zdb-docs-rls-"));
-    const port = 18400 + Math.floor(Math.random() * 800);
-    const proc = spawn(serverBin, [
-      "--mode=single-node",
-      `--listen=127.0.0.1:${port}`,
-      `--data-dir=${tmpDir}`,
-      "--allow-anonymous-dev",
-    ]);
-
-    try {
-      await waitForReady(port);
-      const base = `http://127.0.0.1:${port}`;
-
-      for (const b of cfg.boundaries) {
-        const r = await fetch(`${base}/admin/boundaries`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(b),
-        });
-        assert.equal(r.status, 200, `Boundary rejected: ${await r.text()}`);
-      }
-
-      for (const pol of cfg.rls) {
-        const r = await fetch(`${base}/admin/rls`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(pol),
-        });
-        assert.equal(r.status, 200, `Zig RLS compiler rejected policy: ${await r.text()}`);
-      }
-
-      for (const m of cfg.memberships) {
-        const r = await fetch(`${base}/admin/memberships`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(m),
-        });
-        assert.equal(r.status, 200, `Membership rejected: ${await r.text()}`);
-      }
-    } finally {
-      proc.kill("SIGTERM");
-      await new Promise((r) => setTimeout(r, 150));
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+  if (!fs.existsSync(serverBin)) {
+    if (process.env.CI === "true") {
+      assert.fail(
+        `zdb-server binary missing at ${serverBin} in CI — build it with 'zig build server' before running verify_docs.test.ts`,
+      );
     }
+    return;
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zdb-docs-rls-"));
+  const port = 18400 + Math.floor(Math.random() * 800);
+  const proc = spawn(serverBin, [
+    "--mode=single-node",
+    `--listen=127.0.0.1:${port}`,
+    `--data-dir=${tmpDir}`,
+    "--allow-anonymous-dev",
+  ]);
+
+  try {
+    await waitForReady(port);
+    const base = `http://127.0.0.1:${port}`;
+    const cliPath = path.join(REPO_ROOT, "cli", "zdb.mjs");
+
+    // End-to-end declarative apply via CLI: boundaries + binary /v1/rpc indexes + Zig RLS compiler + memberships
+    const applyRes = await execFileAsync(process.execPath, [
+      cliPath,
+      "apply",
+      "-f",
+      RLS_EXAMPLE_PATH,
+      "--url",
+      base,
+    ]);
+    assert.match(applyRes.stdout, /\[boundary\]/);
+    assert.match(applyRes.stdout, /\[index\]/);
+    assert.match(applyRes.stdout, /\[rls\]/);
+    assert.match(applyRes.stdout, /\[membership\]/);
+
+    // Verify registered secondary indexes via binary /v1/rpc listing
+    const listRes = await execFileAsync(process.execPath, [
+      cliPath,
+      "index",
+      "list",
+      "--json",
+      "--url",
+      base,
+    ]);
+    const listedIndexes = JSON.parse(listRes.stdout) as Array<{ id: number; name: string }>;
+    assert.ok(
+      listedIndexes.some((idx) => idx.id === cfg.indexes[0].id && idx.name === cfg.indexes[0].name),
+      `Expected index ${cfg.indexes[0].name} (#${cfg.indexes[0].id}) in index list: ${listRes.stdout}`,
+    );
+
+    // Also verify direct HTTP admin endpoints accept valid payloads and reject invalid RLS syntax
+    for (const b of cfg.boundaries) {
+      const r = await fetch(`${base}/admin/boundaries`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(b),
+      });
+      assert.equal(r.status, 200, `Boundary rejected: ${await r.text()}`);
+    }
+
+    for (const pol of cfg.rls) {
+      const r = await fetch(`${base}/admin/rls`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(pol),
+      });
+      assert.equal(r.status, 200, `Zig RLS compiler rejected policy: ${await r.text()}`);
+    }
+
+    const badRls = await fetch(`${base}/admin/rls`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pattern: "/orgs/$orgId/bad/$id",
+        can_get: "record[k] == auth.uid",
+      }),
+    });
+    assert.equal(badRls.status, 400, `Expected Zig RLS compiler to reject record[k], got ${badRls.status}`);
+
+    for (const m of cfg.memberships) {
+      const r = await fetch(`${base}/admin/memberships`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(m),
+      });
+      assert.equal(r.status, 200, `Membership rejected: ${await r.text()}`);
+    }
+  } finally {
+    proc.kill("SIGTERM");
+    await new Promise((r) => setTimeout(r, 150));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

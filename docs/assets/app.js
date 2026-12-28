@@ -141,6 +141,9 @@
   const indexMenuBtn = document.getElementById("index-menu-toggle");
   const indexMobileNav = document.getElementById("index-mobile-nav");
   if (indexMenuBtn && indexMobileNav) {
+    const indexMobileMq =
+      typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 780px)") : null;
+
     const setIndexNavOpen = (open, restoreFocus = false) => {
       indexMobileNav.classList.toggle("open", open);
       indexMobileNav.hidden = !open;
@@ -171,6 +174,11 @@
         setIndexNavOpen(false);
       }
     });
+    indexMobileMq?.addEventListener("change", (e) => {
+      if (!e.matches) {
+        setIndexNavOpen(false);
+      }
+    });
   }
 
   // Mobile sidebar drawer on docs.html
@@ -196,7 +204,12 @@
       backdrop.classList.toggle("open", effectiveOpen);
       menuBtn.setAttribute("aria-expanded", String(effectiveOpen));
       sidebar.inert = isMobile && !effectiveOpen;
-      if (!effectiveOpen && restoreFocus && isMobile) {
+      if (effectiveOpen) {
+        const focusTarget =
+          sidebar.querySelector("#docs-search") ||
+          sidebar.querySelector('a[href], button:not([disabled]), input:not([disabled])');
+        focusTarget?.focus();
+      } else if (restoreFocus && isMobile) {
         menuBtn.focus();
       }
     };
@@ -290,11 +303,12 @@
     searchInput.addEventListener("input", runSearch);
   }
 
-  // Scrollspy for docs.html sidebar & right TOC (observes sections + h3[id] such as #studio)
+  // Scrollspy for docs.html & specs/*.html sidebar & right TOC (observes sections + h3[id] such as #studio)
   const targets = Array.from(document.querySelectorAll(".docs-main section[id], .docs-main h3[id]"));
   if (targets.length > 0) {
-    const sidebarLinks = Array.from(document.querySelectorAll(".sidebar-nav a"));
+    const sidebarLinks = Array.from(document.querySelectorAll('.sidebar-nav a[href^="#"]'));
     const tocLinks = Array.from(document.querySelectorAll(".docs-toc a"));
+    const visibleIds = new Set();
 
     const setActive = (id) => {
       const targetEl = document.getElementById(id);
@@ -322,11 +336,22 @@
 
     const observer = new IntersectionObserver(
       (entries) => {
-        const visible = entries
-          .filter((e) => e.isIntersecting)
-          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
-        if (visible.length > 0) {
-          setActive(visible[0].target.id);
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) visibleIds.add(entry.target.id);
+          else visibleIds.delete(entry.target.id);
+        });
+        const visibleTargets = targets.filter((el) => visibleIds.has(el.id));
+        if (visibleTargets.length > 0) {
+          let activeTarget = visibleTargets[0];
+          for (let i = 1; i < visibleTargets.length; i += 1) {
+            const candidate = visibleTargets[i];
+            if (activeTarget.contains(candidate)) {
+              activeTarget = candidate;
+            } else {
+              break;
+            }
+          }
+          setActive(activeTarget.id);
         }
       },
       { rootMargin: "-76px 0px -65% 0px", threshold: 0.01 },

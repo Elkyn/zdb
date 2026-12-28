@@ -20,6 +20,7 @@
   <link rel="stylesheet" href="../assets/style.css" />
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
   <header class="site-header">
     <div class="header-inner">
       <div style="display:flex;align-items:center;gap:10px">
@@ -57,13 +58,13 @@
           <li><a href="architecture.html">Architecture Plan (FR)</a></li>
           <li><a href="codecs.html">Binary &amp; Storage Codecs</a></li>
           <li><a href="semantic-contract.html">Semantic Contract</a></li>
-          <li><a href="deploy-topologies.html" class="active">Deploy Topologies</a></li>
+          <li><a href="deploy-topologies.html" class="active" aria-current="page">Deploy Topologies</a></li>
           <li><a href="benchmarks.html">Benchmarks &amp; Methodology</a></li>
         </ul>
       </div>
     </aside>
 
-    <main class="docs-main">
+    <main id="main-content" class="docs-main">
       <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px;font-size:0.88rem">
         <a href="../docs.html">← Back to Documentation</a>
         <span class="brand-badge">Ops</span>
@@ -171,7 +172,7 @@
 <ul>
 <li>Configured with <code>timeoutSeconds: 3600</code> (Cloud Run 60-minute WebSocket ceiling) and <code>containerConcurrency: 1000</code>.
 </li>
-<li>Clients reconnect transparently using <code>Cursor { database_epoch, partition_id, revision, query_hash, security_version }</code> (<code>sdks/</code> resumable reconnection sequence: refresh JWT -&gt; flush idempotent outbox -&gt; reconcile ACKs -&gt; pull deltas from <code>Cursor</code>).
+<li>Clients reconnect using <code>Cursor { database_epoch, partition_id, revision, query_hash, security_version }</code>: <code>ZdbClient</code> with <code>autoReconnect: true</code> handles WebSocket transport reconnection while applications manage resubscription and <code>resync</code> events; <code>OfflineZdbClient</code> builds on top of this with managed offline cache/outbox reconciliation (refresh JWT -&gt; flush idempotent outbox -&gt; reconcile ACKs -&gt; pull deltas from <code>Cursor</code>).
 </li>
 <li>Gateways enforce per-connection/per-tenant quotas (<code>ZDB_WS_MAX_PENDING_BYTES</code>, <code>ZDB_WS_MAX_SUBS_PER_CONN</code>) and emit <code>FORCE_RESYNC</code> cleanly for slow consumers without OOM.
 </li>
@@ -251,12 +252,12 @@
 <tr><td style="text-align:left"><code>ZDB_CORE_ENDPOINTS</code></td><td style="text-align:left"><code>&quot;&quot;</code></td><td style="text-align:left"><code>zdb-core:9090</code> / headless K8s <code>:9090</code> list</td><td style="text-align:left"><code>gateway</code></td><td style="text-align:left">Comma-separated Core RPC endpoints</td></tr>
 <tr><td style="text-align:left"><code>ZDB_RAFT_ADDR</code></td><td style="text-align:left"><code>127.0.0.1:7656</code></td><td style="text-align:left"><code>0.0.0.0:9100</code></td><td style="text-align:left"><code>core</code></td><td style="text-align:left">Internal Core-to-Core Raft TCP listen address</td></tr>
 <tr><td style="text-align:left"><code>ZDB_RAFT_ENABLED</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left"><code>&quot;true&quot;</code> <em>(Raft profiles &amp; K8s)</em></td><td style="text-align:left"><code>core</code></td><td style="text-align:left">Enable Single/Multi-Raft consensus</td></tr>
-<tr><td style="text-align:left"><code>ZDB_NODE_ID</code> <em>(fallback: <code>ZDB_RAFT_NODE_ID</code>, <code>POD_NAME</code>)</em></td><td style="text-align:left"><code>node-1</code> <em>(1-based)</em></td><td style="text-align:left"><code>&quot;1&quot;..&quot;3&quot;</code> (Compose) / <code>metadata.name</code> (K8s -&gt; 1-based peer ID)</td><td style="text-align:left"><code>core</code>, <code>gateway</code></td><td style="text-align:left">Unique node identifier (1-based Raft peer ID; StatefulSet <code>zdb-core-0</code> resolves to peer <code>1</code>)</td></tr>
+<tr><td style="text-align:left"><code>ZDB_NODE_ID</code> <em>(fallback: <code>ZDB_RAFT_NODE_ID</code>, <code>POD_NAME</code>)</em></td><td style="text-align:left"><code>node-1</code></td><td style="text-align:left"><code>&quot;1&quot;..&quot;3&quot;</code> (Compose) / <code>metadata.name</code> (K8s -&gt; 1-based peer ID)</td><td style="text-align:left"><code>core</code>, <code>gateway</code></td><td style="text-align:left">Unique string node identifier (literal default <code>node-1</code>; in Raft clusters, maps to a 1-based Raft peer ID — e.g., StatefulSet <code>zdb-core-0</code> resolves to peer <code>1</code>)</td></tr>
 <tr><td style="text-align:left"><code>ZDB_RAFT_PEERS</code> <em>(alias: <code>ZDB_PEERS</code>)</em></td><td style="text-align:left"><code>&quot;&quot;</code></td><td style="text-align:left"><code>1=host1:9100,2=host2:9100,3=host3:9100</code></td><td style="text-align:left"><code>core</code></td><td style="text-align:left">1-based peer map (<code>id=host:port,...</code> or <code>id@host:port,...</code>)</td></tr>
 <tr><td style="text-align:left"><code>ZDB_RAFT_GROUPS</code></td><td style="text-align:left"><code>1</code></td><td style="text-align:left"><em>(inherits <code>1</code> unless set)</em></td><td style="text-align:left"><code>core</code></td><td style="text-align:left">Number of Multi-Raft consensus groups (<code>fnv1a64(partition_id) % N</code>)</td></tr>
 <tr><td style="text-align:left"><code>ZDB_BLOCK_CACHE_MB</code></td><td style="text-align:left"><code>32</code></td><td style="text-align:left"><em>(inherits <code>32</code> unless set)</em></td><td style="text-align:left"><code>core</code>, <code>single-node</code></td><td style="text-align:left">Shared SLRU SSTable block cache size in MiB</td></tr>
 <tr><td style="text-align:left"><code>ZDB_ARCHIVE_ENDPOINT</code></td><td style="text-align:left"><code>&quot;&quot;</code></td><td style="text-align:left"><code>http://archive-emulator:9000</code></td><td style="text-align:left"><code>core</code>, <code>single-node</code></td><td style="text-align:left">Backup archive target: local directory path (e.g., <code>./archive</code>) or HTTP endpoint</td></tr>
-<tr><td style="text-align:left"><code>ZDB_ARCHIVE_BUCKET</code></td><td style="text-align:left"><code>&quot;&quot;</code></td><td style="text-align:left"><code>zdb-backups</code></td><td style="text-align:left"><code>core</code>, <code>single-node</code></td><td style="text-align:left">Target bucket/prefix name on the archive endpoint</td></tr>
+<tr><td style="text-align:left"><code>ZDB_ARCHIVE_BUCKET</code></td><td style="text-align:left"><code>zdb-backups</code> <em>(effective default when empty)</em></td><td style="text-align:left"><code>zdb-backups</code></td><td style="text-align:left"><code>core</code>, <code>single-node</code></td><td style="text-align:left">Target bucket/prefix name on the archive endpoint</td></tr>
 <tr><td style="text-align:left"><code>ZDB_BACKUP_INTERVAL_SEC</code></td><td style="text-align:left"><code>0</code> <em>(disabled)</em></td><td style="text-align:left"><code>&quot;3600&quot;</code> <em>(K8s StatefulSet)</em></td><td style="text-align:left"><code>core</code>, <code>single-node</code></td><td style="text-align:left">Periodic automated full backup interval in seconds (<code>0</code> disables)</td></tr>
 <tr><td style="text-align:left"><code>ZDB_GC_INTERVAL_SEC</code></td><td style="text-align:left"><code>0</code> <em>(disabled)</em></td><td style="text-align:left"><code>&quot;60&quot;</code></td><td style="text-align:left"><code>core</code>, <code>single-node</code></td><td style="text-align:left">Background MVCC/tombstone GC sweep interval in seconds (<code>0</code> disables)</td></tr>
 <tr><td style="text-align:left"><code>ZDB_GC_RETENTION_SEC</code></td><td style="text-align:left"><code>86400</code></td><td style="text-align:left"><code>&quot;86400&quot;</code></td><td style="text-align:left"><code>core</code>, <code>single-node</code></td><td style="text-align:left">ChangeJournal / receipt / tombstone retention window in seconds</td></tr>
@@ -280,13 +281,15 @@
 <ul>
 <li><strong>Single-Node &amp; Core modes</strong>: Lock-free readiness probe (<code>server/http_ws.zig</code>) reporting cached runtime readiness (<code>ready_atomic</code>), LSM poison status (<code>!lsm.isPoisoned()</code>), and cached per-group Raft health (<code>consecutive_step_errors &lt; 3</code> across all groups, refreshed asynchronously). It does <strong>not</strong> perform a synchronous quorum round-trip or unconditionally prove a reachable leader on every probe.
 </li>
-<li><strong>Gateway mode</strong>: Pings a configured Core RPC endpoint and returns <code>200 OK</code> (<code>{&quot;ready&quot;:true}</code>) when reachable (<code>503</code> otherwise); <code>database_epoch</code> and <code>current_seq</code> details are included only when monitoring/admin JWT credentials are presented.
+<li><strong>Gateway mode</strong>: Pings a configured Core RPC endpoint and returns <code>200 OK</code> (<code>{&quot;ready&quot;:true}</code>) when reachable (<code>503</code> otherwise); detailed backend status (<code>mode</code>, <code>database_epoch</code>, <code>current_seq</code>) is included when authenticated with monitoring (<code>role: &quot;metrics&quot;</code>) or admin JWT credentials, <strong>or</strong> when no JWT verifier (<code>ZDB_JWKS_URL</code> / <code>ZDB_JWT_HS256_SECRET</code>) is configured or anonymous dev mode is enabled.
 </li>
 </ul>
 </li>
 <li><strong><code>GET /metrics</code></strong> (and <code>GET /metrics?format=json</code>): Exports the 15 required engine metrics (documented in <a href="benchmarks.html"><code>BENCHMARKS.md</code></a> §4):
 <br /><code>commit_latency_p50</code>, <code>commit_latency_p95</code>, <code>commit_latency_p99</code>, <code>commit_latency_p999</code>, <code>write_amplification</code>, <code>index_entries_per_write</code>, <code>records_scanned_per_result</code>, <code>subscription_candidates_per_write</code>, <code>subscription_fanout</code>, <code>changefeed_lag</code>, <code>pending_socket_bytes</code>, <code>offline_replay_latency</code>, <code>transaction_conflict_rate</code>, <code>cache_hit_ratio</code>, <code>storage_bytes_per_record</code>.
 <ul>
+<li><strong>Live metric semantics</strong>: On a live server, <code>cache_hit_ratio</code> reflects LSM SSTable block-cache hits (<code>block_cache_hits</code> / <code>block_cache_misses</code>) and <code>storage_bytes_per_record</code> approximates bytes per commit (<code>storage_bytes / max(1, commit_count)</code>).
+</li>
 <li><strong>Access control</strong>: Single-Node and Core serve <code>/metrics</code> without an application-level JWT check (protect via <code>NetworkPolicy</code> or an authenticated reverse proxy); Gateway mode requires a monitoring (<code>role: &quot;metrics&quot;</code>) or admin bearer JWT whenever JWT verification is configured and anonymous dev mode is disabled.
 </li>
 </ul>
@@ -339,8 +342,9 @@ zig build bench -- --smoke</code></pre>
   --listen=127.0.0.1:8081 \
   --core-rpc-listen=127.0.0.1:9090
 
-# Terminal 2: Start Stateless Gateway on localhost:8080 pointing to localhost Core
-PORT=8080 ZDB_CORE_ENDPOINTS=127.0.0.1:9090 \
+# Terminal 2: Start Stateless Gateway bound to loopback localhost:8080 pointing to localhost Core
+# (Use ZDB_HTTP_ADDR=127.0.0.1:8080 rather than bare PORT=8080, which binds 0.0.0.0)
+ZDB_HTTP_ADDR=127.0.0.1:8080 ZDB_CORE_ENDPOINTS=127.0.0.1:9090 \
   ./zig-out/bin/zdb-server --mode=gateway
 
 # Terminal 3: Verify health and metrics locally
@@ -348,6 +352,10 @@ curl -fsS http://127.0.0.1:8081/healthz
 curl -fsS http://127.0.0.1:8080/healthz
 curl -fsS http://127.0.0.1:8081/metrics</code></pre>
 </div>
+
+<blockquote class="callout">
+<p><strong>Core RPC encryption note</strong>: Omitting <code>ZDB_GATEWAY_SECRET</code> allows plaintext Core RPC on local loopback in development only. For any non-loopback or production deployment, set a strong <code>ZDB_GATEWAY_SECRET</code> (≥ 32 bytes) on both Core and Gateway to enforce <code>ZDB-ENC2</code> X25519 + ChaCha20-Poly1305 AEAD encryption.</p>
+</blockquote>
 
 <h3 id="4-3-local-containerized-verification-when-docker-engine-is-installed-locally">4.3 Local Containerized Verification (When Docker Engine Is Installed Locally)</h3>
 
@@ -367,7 +375,16 @@ curl -fsS http://127.0.0.1:8081/metrics</code></pre>
 </div>
 
 <blockquote class="callout">
-<p><strong>Archive emulator note</strong>: MinIO in Docker Compose is a local S3-compatible emulator container, whereas ZDB&#39;s HTTP archive client authenticates via bearer/auth headers (<code>ZDB_ARCHIVE_BEARER_TOKEN</code>) rather than AWS SigV4 signing. For out-of-the-box local backup and PITR testing without an authenticated HTTP proxy, pass a local filesystem path directly via <code>--archive-endpoint ./archive</code>.</p>
+<p><strong>Archive emulator, profile &amp; dev-secret notes</strong>:</p>
+
+<ul>
+<li><strong>Profiles</strong>: Passing <code>--profile single-node</code> or <code>--profile raft</code> to <code>docker compose</code> <strong>adds</strong> those profiled services alongside the unprofiled default services (<code>zdb-core</code>, <code>zdb-gateway</code>, <code>archive-emulator</code>).
+</li>
+<li><strong>Dev secret warning</strong>: <code>deploy/docker-compose.yml</code> includes a known local dev HS256 JWT secret (<code>ZDB_JWT_HS256_SECRET</code>) and dev <code>ZDB_GATEWAY_SECRET</code> with host-exposed ports for disposable local testing only — replace or remove the dev secrets and restrict published ports before any non-local exposure.
+</li>
+<li><strong>Archive emulator</strong>: MinIO in Docker Compose is a local S3-compatible emulator container, whereas ZDB&#39;s HTTP archive client authenticates via bearer/auth headers (<code>ZDB_ARCHIVE_BEARER_TOKEN</code>) rather than AWS SigV4 signing. For out-of-the-box local backup and PITR testing without an authenticated HTTP proxy, pass a local filesystem path directly via <code>--archive-endpoint ./archive</code>.
+</li>
+</ul>
 </blockquote>
 
 <p>Run <strong>only</strong> against a local Docker daemon — never push to or provision live cloud clusters:</p>

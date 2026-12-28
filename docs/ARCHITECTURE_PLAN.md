@@ -1,5 +1,10 @@
 # Architecture & Plan d'implémentation — Base de données temps réel local-first (Zig)
 
+> [!NOTE]
+> **Document de conception historique / Original Architectural Design Blueprint**  
+> Ce document est le **plan d'architecture originel** de ZDB : les extraits SDK en ligne (`db.ref(...)`, `snap.data`, etc.) sont du **pseudocode de conception historique**. Pour l'API TypeScript SDK réellement livrée (`ZdbClient`, `client.doc(...)`, `client.collection(...)`), consultez la [Documentation](docs.html) ou le [README](../README.md).  
+> *(English: `ARCHITECTURE_PLAN.md` is the original architectural design blueprint; inline `db.ref(...)` / `snap.data` snippets are historical design pseudocode — for the current shipped TypeScript SDK API, refer to [Documentation](docs.html) / [README](../README.md).)*
+
 > **Vision** : Une alternative à Firebase **blazing fast en lecture et écriture**, orientée **Web + Natif (offline-first)**, déployable partout (d'un mode embarqué sans dépendance jusqu'au cluster Multi-Raft et GCP), combinant la simplicité d'une **API en arbre**, des **requêtes expressives indexées**, une **sécurité RLS intégrée au moteur** et la rigueur d'un cœur **Zig testé par simulation déterministe (DST)**.
 
 ---

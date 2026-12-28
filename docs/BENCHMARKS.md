@@ -5,7 +5,7 @@
 The ZDB benchmark suite (`bench/` / `zig build bench`) exercises both:
 
 1. **Embedded Core Suite (default)**: exercises the real `zdb_core` storage (`LsmEngine`), partition/OCC (`PartitionEngine`, `GcManager`), query (`Planner`, `Executor`), security (`RlsEngine`), and real-time (`RealtimeEngine`, `SubscriptionIndex`, `ViewMaintainer`, `BackpressureManager`) engines across **12 application workloads** and **15 mandatory observability metrics**.
-2. **Live-Server E2E Suite (`--e2e` / `--all`)**: connects over real TCP + RFC 6455 Binary WebSocket + ZDB v1 wire frames (`0x5A44`) to a live `zdb-server` (either auto-spawned on an ephemeral loopback port or external via `--server-url`) to measure true end-to-end client→server→WAL/LSM→network latencies (`p50`, `p95`, `p99`, `max`) and concurrent throughput.
+2. **Live-Server E2E Suite (`--e2e` / `--all`)**: connects over real TCP + RFC 6455 Binary WebSocket + ZDB v1 wire frames (`0x5A44`) to a live `zdb-server` — running **E1–E7** against an auto-spawned `--dev` server (or an external server via `--server-url`), plus **E8** against its own dedicated local authenticated JWT+RLS server (`bench/e2e_server_bench.zig:1339-1372`) — to measure true end-to-end client→server→WAL/LSM→network latencies (`p50`, `p95`, `p99`, `max`) and concurrent throughput.
 
 ---
 
@@ -54,6 +54,7 @@ zig build -Doptimize=ReleaseFast bench -- --e2e
 zig build bench -- --e2e --smoke --json
 
 # Live-server E2E benchmark against an already-running zdb-server instance
+# (targets external server for E1-E7; E8 always spawns its own dedicated authenticated server)
 zig build -Doptimize=ReleaseFast bench -- --e2e --server-url=ws://127.0.0.1:7654/ws
 
 # Run BOTH the 12 embedded workloads AND the live-server E2E suite in one pass
@@ -67,7 +68,7 @@ zig build -Doptimize=ReleaseFast bench -- --all --json
 | `--smoke` | `false` | `true` | Fast deterministic CI mode running all 12 workloads (and scaled E2E workloads) in seconds. |
 | `--e2e` | `false` | `false` | Run the real live-server TCP + WebSocket E2E benchmark suite (`bench/e2e_server_bench.zig`) instead of the embedded suite. |
 | `--all` | `false` | `false` | Run both the 12 embedded workloads and the live-server E2E benchmark suite. |
-| `--server-url=<ws://...>` | *(auto-spawn)* | *(auto-spawn)* | Target an existing live `zdb-server` WebSocket endpoint (e.g. `ws://127.0.0.1:7654/ws`); when omitted, `--e2e` auto-spawns `./zig-out/bin/zdb-server --dev` on an ephemeral loopback port with a temporary data directory. |
+| `--server-url=<ws://...>` | *(auto-spawn)* | *(auto-spawn)* | Target an existing live `zdb-server` WebSocket endpoint (e.g. `ws://127.0.0.1:7654/ws`) for **E1–E7**; when omitted, `--e2e` auto-spawns `./zig-out/bin/zdb-server --dev` on an ephemeral loopback port with a temporary data directory. **E8 always spawns its own dedicated local authenticated server** (no `--dev`, with HS256 JWT + RLS; `bench/e2e_server_bench.zig:1339-1372`). |
 | `--server-bin=<path>` | `./zig-out/bin/zdb-server` | `./zig-out/bin/zdb-server` | Path to the `zdb-server` binary used when `--e2e` auto-spawns a server. |
 | `--e2e-clients=<N>` | `8` (read) / `16` (write) | `8` | Concurrent WebSocket client count for E2E point-get and concurrent write benchmarks. |
 | `--e2e-subscribers=<N>` | `16` | `8` | Active WebSocket subscriber count for the E2E realtime fan-out benchmark. |
@@ -132,18 +133,20 @@ These 15 metrics are emitted both by the live server (`/metrics` in Prometheus &
 | `records_scanned_per_result` | ratio (`scanned / returned`) | `~1.0` for selective composite index scans; increases proportionally when selective residual RLS filters out records before `LIMIT`. High values indicate a need for an RLS-aligned composite index. |
 | `subscription_candidates_per_write` | subs/write | Average candidate subscriptions touched per write via `SubscriptionIndex`. Measures routing selectivity (should stay far below total active subscriptions when predicates/paths differ). |
 | `subscription_fanout` | deliveries/write | Average outbound events/deltas actually delivered after RLS and view-delta checks. |
-| `changefeed_lag` | revisions | Pending revision lag between latest committed partition revision and changefeed/resync/async-fulltext consumer watermark (`0` when caught up). |
+| `changefeed_lag` | revisions | Pending revision lag between latest committed partition revision and changefeed/resync/async-fulltext consumer watermark (`0` when caught up). *(Live server engine gauge currently reports `0` for synchronous in-process dispatch.)* |
 | `pending_socket_bytes` | bytes | Total queued outbound bytes across all active connections in `BackpressureManager`. Strictly bounded by `max_pending_bytes` / `max_tenant_pending_bytes` (`FORCE_RESYNC` triggers before OOM). |
 | `offline_replay_latency` | `us` | 95th-percentile latency per replayed offline outbox mutation (including idempotency check and OCC validation). |
 | `transaction_conflict_rate` | ratio (`conflicts / tx_total`) | Fraction of OCC transactions (`op = .tx`) aborted with `TX_CONFLICT` due to point or range phantom contention. |
-| `cache_hit_ratio` | ratio (`hits / total`) | Fraction of reads served directly from the local RAM/client cache mirror without hitting `LsmEngine`. |
-| `storage_bytes_per_record` | bytes/record | Physical SSTable storage footprint divided by live record count; tracks payload overhead, secondary index bloat, and tombstone/GC reclamation efficiency. |
+| `cache_hit_ratio` | ratio (`hits / total`) | In benchmark Workload 1, measures local client RAM-mirror hits vs LSM fallbacks; on the live server (`/metrics`), reflects **LSM SSTable block-cache counters** (`block_cache_hits` / `block_cache_misses`). |
+| `storage_bytes_per_record` | bytes/record | In benchmarks, physical SSTable storage footprint divided by live record count; on the live server (`/metrics`), approximates bytes per commit using **commit count** (`max(1, commit_count)`) as the denominator. |
+
+> **Live telemetry vs. benchmark metrics**: On a live `zdb-server`, `/metrics` populates `cache_hit_ratio` from LSM block-cache hits/misses, computes `storage_bytes_per_record` as `storage_bytes / max(1, commit_count)`, and reports `changefeed_lag = 0` from the live engine gauge.
 
 ---
 
 ## 5. Live-Server End-to-End (E2E) Benchmark Suite (`--e2e`)
 
-Implemented in `bench/e2e_server_bench.zig`, the `--e2e` suite measures full-stack production latency and throughput over real loopback TCP sockets (`TCP_NODELAY`), RFC 6455 binary WebSocket frames, and ZDB v1 wire protocol framing (`0x5A44`).
+Implemented in `bench/e2e_server_bench.zig`, the `--e2e` suite measures full-stack production latency and throughput over real loopback TCP sockets (`TCP_NODELAY`), RFC 6455 binary WebSocket frames, and ZDB v1 wire protocol framing (`0x5A44`). By default, `zig build bench -- --e2e` runs **E1–E7** against an auto-spawned `--dev` server (or against `--server-url` when supplied) and **always spawns a dedicated local authenticated JWT+RLS server for E8** (`bench/e2e_server_bench.zig:1339-1372`).
 
 | ID | E2E Benchmark | Protocol / Concurrency | What It Measures |
 | :--- | :--- | :--- | :--- |
@@ -152,16 +155,19 @@ Implemented in `bench/e2e_server_bench.zig`, the `--e2e` suite measures full-sta
 | **E3** | **E2E Writes (`mutate_req`, 1 client)** | 1 WS client, `mutate_req` (`.set`) | End-to-end single-client durable commit latency (wire decode + WAL + LSM + receipt encode). |
 | **E4** | **E2E Writes (`mutate_req`, concurrent)** | 16 concurrent WS clients (`8` in `--smoke`) | Concurrent durable write throughput stressing server mutex/group-commit batching (`GroupCommitQueue` + WAL). |
 | **E5** | **E2E Indexed Query (top-20)** | 1 WS client, `query_req` | Filtered (`status == "open"`) + sorted (`score DESC`) top-20 query over 5,000 seeded documents using a `.ready` composite index. |
-| **E6** | **E2E Deep Cursor Pagination (`PageCursor`)** | 1 WS client, sequential `query_req` + `PageCursor` | Walks every page (`LIMIT 50`, 50 pages) across 2,500 matching documents via physical `PageCursor` seek, comparing page 1 vs final page latency to confirm O(1) seek stability. |
+| **E6** | **E2E Deep Cursor Pagination (`PageCursor`)** | 1 WS client, sequential `query_req` + `PageCursor` | Walks every page (`LIMIT 50`, 50 pages) across 2,500 matching documents via physical `PageCursor` seek (`O(log N + page_size)` on single-range index scans without in-memory sorting), comparing page 1 vs final page latency to confirm deep-page stability without offset-scan degradation. |
 | **E7** | **E2E Realtime WS Fan-Out (`commit→delta`)** | 1 writer + 16 active WS subscribers (`8` in `--smoke`) | End-to-end commit→`subscribe_delta` delivery latency (`p50/p95/p99/max` µs) and aggregate fan-out deliveries/sec across live WebSocket subscribers. |
-| **E8** | **E2E Authenticated HS256 JWT + RLS** | Dedicated authenticated `zdb-server` (no `--dev`), concurrent WS clients (`4` in `--smoke`) | Spawns an authenticated server with `--jwt-hs256-secret`/`--jwt-issuer`/`--jwt-audience`, mints real HS256 JWTs for `admin`, `alice` (`org alpha`), and `bob` (`org beta`), registers compiled RLS policies (`/admin/rls`), org memberships (`/admin/memberships`), and a composite index `(status ASC, score DESC)`, verifies negative cross-org RLS isolation (alice denied writing to `beta`), and measures concurrent `auth_req` + RLS-checked `mutate_req` + RLS-checked indexed `query_req` throughput and latency (`bench/e2e_server_bench.zig`). |
+| **E8** | **E2E Authenticated HS256 JWT + RLS** | Always spawns its own dedicated local authenticated `zdb-server` (no `--dev`, ignores `--server-url`), concurrent WS clients (`4` in `--smoke`) | Spawns a dedicated local server (`bench/e2e_server_bench.zig:1339-1372`) with `--jwt-hs256-secret`/`--jwt-issuer`/`--jwt-audience`, mints real HS256 JWTs for `admin`, `alice` (`org alpha`), and `bob` (`org beta`), registers compiled RLS policies (`/admin/rls`), org memberships (`/admin/memberships`), and a composite index `(status ASC, score DESC)`, verifies negative cross-org RLS isolation (alice denied writing to `beta`), and measures concurrent `auth_req` + RLS-checked `mutate_req` + RLS-checked indexed `query_req` throughput and latency. |
 
 > [!NOTE]
 > All Wave 3–16.1 engine optimizations — pre-zeroed 16 MiB WAL segments with `fdatasync`, 2-phase pipelined WAL Group Commit (`fdatasync` outside `engine_rwlock` + direct `WriteBatch` → `coalesce_buf`), SSTable v2 (`ZDBSST02`) with 16-entry restart points and zero-copy `PinnedBlock` decoding, lock-free `PosixStorageIO`, `PreparedListPolicy` RLS, and O(matching) `dirty_subs` realtime dispatch — are active by default in `zdb-server`.
 
 ---
 
-## 6. Comparative GCP Benchmark Campaign (Wave 16.1, Commit `1eebb19`)
+## 6. Recorded Historical Campaign Results — Comparative GCP Benchmarks (Wave 16.1, Commit `1eebb19`)
+
+> [!NOTE]
+> **Recorded Historical Campaign Results (Commit `1eebb19`)**: The Track A, B, and C tables below record a dedicated GCP comparative campaign run at commit `1eebb19` (with **Wave 14 Fair baseline** figures explicitly noted for `155,788 ops/s` native WS point-get and `3.93M ops/s` RAM mirror). By contrast, the built-in `zig build bench -- --e2e` command runs **E1–E7 in `--dev` mode** (auto-spawned locally unless `--server-url` is provided) plus **E8** on a dedicated authenticated HS256 JWT+RLS server.
 
 To evaluate ZDB against mature database engines without methodology bias (same VM, clean data directory per engine, explicit durability/security tiers, compiled native clients, same Node.js 22 SDK runtime, and cold-disk larger-than-cache reads), a 3-track comparative campaign was executed on GCP.
 
@@ -245,7 +251,7 @@ Key architectural changes driving the jump from Wave 3 to Wave 16.1 (with zero d
 **Key E2E Highlights (Before vs. After Wave 3 Server Group Commit)**:
 - **E4 Concurrent Durable Writes (16 WS clients)**: jumped from **`307.9 ops/s` (`p99 = 940 ms`)** before server-level Leader-Follower Group Commit to **`2,395.9 ops/s` (`p99 = 8.88 ms`, `max = 8.99 ms`)** — a **7.8× throughput increase** and **106× p99 tail-latency reduction** while preserving strict linearizability and full WAL `fsync` durability before every client ACK.
 - **E2 Concurrent Point-Gets (8 WS clients)**: **69,467 – 74,129 ops/s** (`p50 = 96–104 µs`, `p99 = 195–218 µs`) via shared-read `engine_rwlock` + 32 MiB SLRU SSTable `BlockCache`.
-- **E6 Deep Pagination Stability**: Page 1 = **`201.0 µs`** vs. Page 50 (final page of 2,500 docs) = **`183.0 µs`**, confirming O(1) physical `PageCursor` seek with zero offset-scan degradation.
+- **E6 Deep Pagination Stability**: Page 1 = **`201.0 µs`** vs. Page 50 (final page of 2,500 docs) = **`183.0 µs`**, confirming `O(log N + page_size)` physical `PageCursor` seek stability (for single-range index scans without in-memory sorting) with zero offset-scan degradation.
 - **E7 Live Realtime Fan-Out**: **4,041.2 end-to-end WS deliveries/sec** (`p50 = 3.92 ms`, `p99 = 4.23 ms`, including durable WAL `fsync` + O(matching) `dirty_subs` dispatch + RFC 6455 binary push to 16 subscribers).
 
 ### 7.2 Historical Embedded 12-Workload Suite (Wave 3, `zig build -Doptimize=ReleaseFast bench`)

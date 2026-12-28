@@ -19,6 +19,7 @@
   <link rel="stylesheet" href="assets/style.css" />
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
   <header class="site-header">
     <div class="header-inner">
       <div style="display:flex;align-items:center;gap:10px">
@@ -52,7 +53,7 @@
     <a href="docs.html#quickstart">30-Second Quickstart →</a>
   </nav>
 
-  <main>
+  <main id="main-content">
     <!-- Hero -->
     <section class="hero">
       <div class="container">
@@ -66,7 +67,7 @@
             </h1>
             <p class="hero-sub">
               ZDB is a local-first, real-time database compiled into a single Zig binary
-              (<code>~13 MB</code> macOS arm64 · <code>~29 MB</code> Linux x86_64).
+              (<code>~13 MB</code> macOS arm64 · <code>~28 MB</code> Linux x86_64).
               Run it embedded like SQLite, as a single node, on Cloud Run with stateless Gateways,
               or as a Multi-Raft HA cluster with S3/GCS point-in-time recovery.
             </p>
@@ -301,8 +302,17 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
               <span>OfflineZdbClient — Synchronous Local Mirror + Durable Outbox + Auto Resync</span>
               <button class="copy-btn" type="button">Copy</button>
             </div>
-            <pre><code><span class="kw">import</span> { OfflineZdbClient } <span class="kw">from</span> <span class="str">"./sdks/typescript/src/offline/sync.ts"</span>;
+            <pre><code><span class="kw">import</span> { ZdbClient } <span class="kw">from</span> <span class="str">"./sdks/typescript/src/client.ts"</span>;
+<span class="kw">import</span> { OfflineZdbClient } <span class="kw">from</span> <span class="str">"./sdks/typescript/src/offline/sync.ts"</span>;
 
+<span class="kw">interface</span> <span class="ty">Task</span> { title: <span class="ty">string</span>; status: <span class="str">"open"</span> | <span class="str">"done"</span>; score: <span class="ty">number</span>; }
+<span class="kw">const</span> merge = (server: <span class="ty">unknown</span>, local: <span class="ty">unknown</span>) =&gt; ({
+  ...(server <span class="kw">as</span> <span class="ty">Partial</span>&lt;<span class="ty">Task</span>&gt;),
+  ...(local <span class="kw">as</span> <span class="ty">Partial</span>&lt;<span class="ty">Task</span>&gt;),
+});
+
+<span class="cm">// Browser persists via IndexedDB/OPFS; Node.js falls back to volatile memory unless a custom storage adapter is supplied</span>
+<span class="kw">const</span> client = <span class="kw">new</span> <span class="fn">ZdbClient</span>({ url: <span class="str">"ws://127.0.0.1:7654/ws"</span>, token: process.env.ZDB_TOKEN });
 <span class="kw">const</span> offline = <span class="kw">new</span> <span class="fn">OfflineZdbClient</span>({
   transport: client,
   onConflict: (ctx) =&gt; ctx.<span class="fn">retryWith</span>(<span class="fn">merge</span>(ctx.serverValue, ctx.localValue)),
@@ -349,7 +359,7 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
               <span>sdks/kotlin — Embedded JNI + libzdb</span>
               <button class="copy-btn" type="button">Copy</button>
             </div>
-            <pre><code><span class="cm">// Prerequisite: zig build c-abi &amp;&amp; (cd sdks/kotlin &amp;&amp; ./gradlew compileZdbJni)</span>
+            <pre><code><span class="cm">// Prerequisite: zig build c-abi &amp;&amp; (cd sdks/kotlin &amp;&amp; gradle compileZdbJni)</span>
 <span class="kw">import</span> dev.zdb.ZdbEmbeddedEngine
 <span class="kw">import</span> dev.zdb.EmbeddedOpenOptions
 
@@ -608,7 +618,9 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
         </div>
 
         <div class="bench-note">
-          <strong>Methodology &amp; caveats:</strong> PostgreSQL 15 still leads on 16c concurrent durable writes (<code>19.6k</code> native / <code>12.3k</code> Node vs ZDB <code>9.5k</code> / <code>9.2k</code>) and cold-disk larger-than-cache scans, SQLite Pure C <code>-O3</code> still leads on single-thread embedded range scans (<code>107.7k</code> vs <code>22k</code>), and Redis leads on volatile/no-RLS KV lookups. On the exact same Node.js 22 runtime with real RLS + composite indexes + strict <code>fdatasync</code>, ZDB beats <strong>PostgreSQL <code>pg</code></strong> in both Point-Get and Range+Sort, beats <strong>Redis AOF</strong> in 1c &amp; 16c durable writes, and outperforms <strong>PocketBase &amp; SurrealDB by 3.7×–9.7×</strong> with <strong>5.6×–9.8× less RAM</strong>. See <a href="specs/benchmarks.html">Benchmark Methodology</a> for exact commands, commits, and hardware details.
+          <strong>Methodology &amp; caveats:</strong> PostgreSQL 15 still leads on 16c concurrent durable writes (<code>19.6k</code> native / <code>12.3k</code> Node vs ZDB <code>9.5k</code> / <code>9.2k</code>) and cold-disk larger-than-cache scans, SQLite Pure C <code>-O3</code> still leads on single-thread embedded range scans (<code>107.7k</code> vs <code>22k</code>), and Redis leads on volatile/no-RLS KV lookups. On the exact same Node.js 22 runtime with real RLS + composite indexes + strict <code>fdatasync</code>, ZDB beats <strong>PostgreSQL <code>pg</code></strong> in both Point-Get and Range+Sort, beats <strong>Redis AOF</strong> in 1c &amp; 16c durable writes, and outperforms <strong>PocketBase &amp; SurrealDB by 1.9×–9.7× (3.7×–9.7× at 16 clients)</strong> with <strong>5.6×–9.8× less RAM</strong>.
+          <br />
+          <strong>Track A / B baseline note:</strong> The <code>155,788 ops/s</code> native WS point-get and <code>3.93M ops/s</code> RAM mirror figures are Wave 14 Fair baseline measurements (re-checked architecture, not re-benchmarked at <code>1eebb19</code>). See <a href="specs/benchmarks.html">Benchmark Methodology</a> for exact commands, commits, and hardware details.
         </div>
       </div>
     </section>
@@ -636,10 +648,10 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
           <div class="card">
             <span class="card-tag">Mode 2</span>
             <h3>Single-Node Binary</h3>
-            <p>Drop one binary (<code>~13 MB</code> macOS arm64 · <code>~29 MB</code> Linux x86_64) on a VPS, Fly.io, or Docker volume.</p>
+            <p>Drop one binary (<code>~13 MB</code> macOS arm64 · <code>~28 MB</code> Linux x86_64) on a VPS, Fly.io, or Docker volume.</p>
             <ul>
               <li><code>--mode=single-node</code></li>
-              <li>19 MB idle/10k RAM</li>
+              <li>5.5 MB idle · 19 MB @ 10k docs</li>
               <li>S3/GCS WAL archival &amp; PITR</li>
             </ul>
           </div>

@@ -20,6 +20,7 @@
   <link rel="stylesheet" href="../assets/style.css" />
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
   <header class="site-header">
     <div class="header-inner">
       <div style="display:flex;align-items:center;gap:10px">
@@ -58,12 +59,12 @@
           <li><a href="codecs.html">Binary &amp; Storage Codecs</a></li>
           <li><a href="semantic-contract.html">Semantic Contract</a></li>
           <li><a href="deploy-topologies.html">Deploy Topologies</a></li>
-          <li><a href="benchmarks.html" class="active">Benchmarks &amp; Methodology</a></li>
+          <li><a href="benchmarks.html" class="active" aria-current="page">Benchmarks &amp; Methodology</a></li>
         </ul>
       </div>
     </aside>
 
-    <main class="docs-main">
+    <main id="main-content" class="docs-main">
       <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px;font-size:0.88rem">
         <a href="../docs.html">← Back to Documentation</a>
         <span class="brand-badge">Bench</span>
@@ -80,7 +81,7 @@
 <ol>
 <li><strong>Embedded Core Suite (default)</strong>: exercises the real <code>zdb_core</code> storage (<code>LsmEngine</code>), partition/OCC (<code>PartitionEngine</code>, <code>GcManager</code>), query (<code>Planner</code>, <code>Executor</code>), security (<code>RlsEngine</code>), and real-time (<code>RealtimeEngine</code>, <code>SubscriptionIndex</code>, <code>ViewMaintainer</code>, <code>BackpressureManager</code>) engines across <strong>12 application workloads</strong> and <strong>15 mandatory observability metrics</strong>.
 </li>
-<li><strong>Live-Server E2E Suite (<code>--e2e</code> / <code>--all</code>)</strong>: connects over real TCP + RFC 6455 Binary WebSocket + ZDB v1 wire frames (<code>0x5A44</code>) to a live <code>zdb-server</code> (either auto-spawned on an ephemeral loopback port or external via <code>--server-url</code>) to measure true end-to-end client→server→WAL/LSM→network latencies (<code>p50</code>, <code>p95</code>, <code>p99</code>, <code>max</code>) and concurrent throughput.
+<li><strong>Live-Server E2E Suite (<code>--e2e</code> / <code>--all</code>)</strong>: connects over real TCP + RFC 6455 Binary WebSocket + ZDB v1 wire frames (<code>0x5A44</code>) to a live <code>zdb-server</code> — running <strong>E1–E7</strong> against an auto-spawned <code>--dev</code> server (or an external server via <code>--server-url</code>), plus <strong>E8</strong> against its own dedicated local authenticated JWT+RLS server (<code>bench/e2e_server_bench.zig:1339-1372</code>) — to measure true end-to-end client→server→WAL/LSM→network latencies (<code>p50</code>, <code>p95</code>, <code>p99</code>, <code>max</code>) and concurrent throughput.
 </li>
 </ol>
 
@@ -141,6 +142,7 @@ zig build -Doptimize=ReleaseFast bench -- --e2e
 zig build bench -- --e2e --smoke --json
 
 # Live-server E2E benchmark against an already-running zdb-server instance
+# (targets external server for E1-E7; E8 always spawns its own dedicated authenticated server)
 zig build -Doptimize=ReleaseFast bench -- --e2e --server-url=ws://127.0.0.1:7654/ws
 
 # Run BOTH the 12 embedded workloads AND the live-server E2E suite in one pass
@@ -156,7 +158,7 @@ zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
 <tr><td style="text-align:left"><code>--smoke</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left"><code>true</code></td><td style="text-align:left">Fast deterministic CI mode running all 12 workloads (and scaled E2E workloads) in seconds.</td></tr>
 <tr><td style="text-align:left"><code>--e2e</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left">Run the real live-server TCP + WebSocket E2E benchmark suite (<code>bench/e2e_server_bench.zig</code>) instead of the embedded suite.</td></tr>
 <tr><td style="text-align:left"><code>--all</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left">Run both the 12 embedded workloads and the live-server E2E benchmark suite.</td></tr>
-<tr><td style="text-align:left"><code>--server-url=&lt;ws://...&gt;</code></td><td style="text-align:left"><em>(auto-spawn)</em></td><td style="text-align:left"><em>(auto-spawn)</em></td><td style="text-align:left">Target an existing live <code>zdb-server</code> WebSocket endpoint (e.g. <code>ws://127.0.0.1:7654/ws</code>); when omitted, <code>--e2e</code> auto-spawns <code>./zig-out/bin/zdb-server --dev</code> on an ephemeral loopback port with a temporary data directory.</td></tr>
+<tr><td style="text-align:left"><code>--server-url=&lt;ws://...&gt;</code></td><td style="text-align:left"><em>(auto-spawn)</em></td><td style="text-align:left"><em>(auto-spawn)</em></td><td style="text-align:left">Target an existing live <code>zdb-server</code> WebSocket endpoint (e.g. <code>ws://127.0.0.1:7654/ws</code>) for <strong>E1–E7</strong>; when omitted, <code>--e2e</code> auto-spawns <code>./zig-out/bin/zdb-server --dev</code> on an ephemeral loopback port with a temporary data directory. <strong>E8 always spawns its own dedicated local authenticated server</strong> (no <code>--dev</code>, with HS256 JWT + RLS; <code>bench/e2e_server_bench.zig:1339-1372</code>).</td></tr>
 <tr><td style="text-align:left"><code>--server-bin=&lt;path&gt;</code></td><td style="text-align:left"><code>./zig-out/bin/zdb-server</code></td><td style="text-align:left"><code>./zig-out/bin/zdb-server</code></td><td style="text-align:left">Path to the <code>zdb-server</code> binary used when <code>--e2e</code> auto-spawns a server.</td></tr>
 <tr><td style="text-align:left"><code>--e2e-clients=&lt;N&gt;</code></td><td style="text-align:left"><code>8</code> (read) / <code>16</code> (write)</td><td style="text-align:left"><code>8</code></td><td style="text-align:left">Concurrent WebSocket client count for E2E point-get and concurrent write benchmarks.</td></tr>
 <tr><td style="text-align:left"><code>--e2e-subscribers=&lt;N&gt;</code></td><td style="text-align:left"><code>16</code></td><td style="text-align:left"><code>8</code></td><td style="text-align:left">Active WebSocket subscriber count for the E2E realtime fan-out benchmark.</td></tr>
@@ -287,15 +289,19 @@ zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
 <tr><td style="text-align:left"><code>records_scanned_per_result</code></td><td style="text-align:left">ratio (<code>scanned / returned</code>)</td><td style="text-align:left"><code>~1.0</code> for selective composite index scans; increases proportionally when selective residual RLS filters out records before <code>LIMIT</code>. High values indicate a need for an RLS-aligned composite index.</td></tr>
 <tr><td style="text-align:left"><code>subscription_candidates_per_write</code></td><td style="text-align:left">subs/write</td><td style="text-align:left">Average candidate subscriptions touched per write via <code>SubscriptionIndex</code>. Measures routing selectivity (should stay far below total active subscriptions when predicates/paths differ).</td></tr>
 <tr><td style="text-align:left"><code>subscription_fanout</code></td><td style="text-align:left">deliveries/write</td><td style="text-align:left">Average outbound events/deltas actually delivered after RLS and view-delta checks.</td></tr>
-<tr><td style="text-align:left"><code>changefeed_lag</code></td><td style="text-align:left">revisions</td><td style="text-align:left">Pending revision lag between latest committed partition revision and changefeed/resync/async-fulltext consumer watermark (<code>0</code> when caught up).</td></tr>
+<tr><td style="text-align:left"><code>changefeed_lag</code></td><td style="text-align:left">revisions</td><td style="text-align:left">Pending revision lag between latest committed partition revision and changefeed/resync/async-fulltext consumer watermark (<code>0</code> when caught up). <em>(Live server engine gauge currently reports <code>0</code> for synchronous in-process dispatch.)</em></td></tr>
 <tr><td style="text-align:left"><code>pending_socket_bytes</code></td><td style="text-align:left">bytes</td><td style="text-align:left">Total queued outbound bytes across all active connections in <code>BackpressureManager</code>. Strictly bounded by <code>max_pending_bytes</code> / <code>max_tenant_pending_bytes</code> (<code>FORCE_RESYNC</code> triggers before OOM).</td></tr>
 <tr><td style="text-align:left"><code>offline_replay_latency</code></td><td style="text-align:left"><code>us</code></td><td style="text-align:left">95th-percentile latency per replayed offline outbox mutation (including idempotency check and OCC validation).</td></tr>
 <tr><td style="text-align:left"><code>transaction_conflict_rate</code></td><td style="text-align:left">ratio (<code>conflicts / tx_total</code>)</td><td style="text-align:left">Fraction of OCC transactions (<code>op = .tx</code>) aborted with <code>TX_CONFLICT</code> due to point or range phantom contention.</td></tr>
-<tr><td style="text-align:left"><code>cache_hit_ratio</code></td><td style="text-align:left">ratio (<code>hits / total</code>)</td><td style="text-align:left">Fraction of reads served directly from the local RAM/client cache mirror without hitting <code>LsmEngine</code>.</td></tr>
-<tr><td style="text-align:left"><code>storage_bytes_per_record</code></td><td style="text-align:left">bytes/record</td><td style="text-align:left">Physical SSTable storage footprint divided by live record count; tracks payload overhead, secondary index bloat, and tombstone/GC reclamation efficiency.</td></tr>
+<tr><td style="text-align:left"><code>cache_hit_ratio</code></td><td style="text-align:left">ratio (<code>hits / total</code>)</td><td style="text-align:left">In benchmark Workload 1, measures local client RAM-mirror hits vs LSM fallbacks; on the live server (<code>/metrics</code>), reflects <strong>LSM SSTable block-cache counters</strong> (<code>block_cache_hits</code> / <code>block_cache_misses</code>).</td></tr>
+<tr><td style="text-align:left"><code>storage_bytes_per_record</code></td><td style="text-align:left">bytes/record</td><td style="text-align:left">In benchmarks, physical SSTable storage footprint divided by live record count; on the live server (<code>/metrics</code>), approximates bytes per commit using <strong>commit count</strong> (<code>max(1, commit_count)</code>) as the denominator.</td></tr>
 </tbody>
 </table>
 </div>
+
+<blockquote class="callout">
+<p><strong>Live telemetry vs. benchmark metrics</strong>: On a live <code>zdb-server</code>, <code>/metrics</code> populates <code>cache_hit_ratio</code> from LSM block-cache hits/misses, computes <code>storage_bytes_per_record</code> as <code>storage_bytes / max(1, commit_count)</code>, and reports <code>changefeed_lag = 0</code> from the live engine gauge.</p>
+</blockquote>
 
 <hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
 
@@ -304,7 +310,7 @@ zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
 <section id="5-live-server-end-to-end-e2e-benchmark-suite-e2e">
 <h2>5. Live-Server End-to-End (E2E) Benchmark Suite (<code>--e2e</code>)</h2>
 
-<p>Implemented in <code>bench/e2e_server_bench.zig</code>, the <code>--e2e</code> suite measures full-stack production latency and throughput over real loopback TCP sockets (<code>TCP_NODELAY</code>), RFC 6455 binary WebSocket frames, and ZDB v1 wire protocol framing (<code>0x5A44</code>).</p>
+<p>Implemented in <code>bench/e2e_server_bench.zig</code>, the <code>--e2e</code> suite measures full-stack production latency and throughput over real loopback TCP sockets (<code>TCP_NODELAY</code>), RFC 6455 binary WebSocket frames, and ZDB v1 wire protocol framing (<code>0x5A44</code>). By default, <code>zig build bench -- --e2e</code> runs <strong>E1–E7</strong> against an auto-spawned <code>--dev</code> server (or against <code>--server-url</code> when supplied) and <strong>always spawns a dedicated local authenticated JWT+RLS server for E8</strong> (<code>bench/e2e_server_bench.zig:1339-1372</code>).</p>
 
 <div class="table-wrap">
 <table>
@@ -315,9 +321,9 @@ zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
 <tr><td style="text-align:left"><strong>E3</strong></td><td style="text-align:left"><strong>E2E Writes (<code>mutate_req</code>, 1 client)</strong></td><td style="text-align:left">1 WS client, <code>mutate_req</code> (<code>.set</code>)</td><td style="text-align:left">End-to-end single-client durable commit latency (wire decode + WAL + LSM + receipt encode).</td></tr>
 <tr><td style="text-align:left"><strong>E4</strong></td><td style="text-align:left"><strong>E2E Writes (<code>mutate_req</code>, concurrent)</strong></td><td style="text-align:left">16 concurrent WS clients (<code>8</code> in <code>--smoke</code>)</td><td style="text-align:left">Concurrent durable write throughput stressing server mutex/group-commit batching (<code>GroupCommitQueue</code> + WAL).</td></tr>
 <tr><td style="text-align:left"><strong>E5</strong></td><td style="text-align:left"><strong>E2E Indexed Query (top-20)</strong></td><td style="text-align:left">1 WS client, <code>query_req</code></td><td style="text-align:left">Filtered (<code>status == &quot;open&quot;</code>) + sorted (<code>score DESC</code>) top-20 query over 5,000 seeded documents using a <code>.ready</code> composite index.</td></tr>
-<tr><td style="text-align:left"><strong>E6</strong></td><td style="text-align:left"><strong>E2E Deep Cursor Pagination (<code>PageCursor</code>)</strong></td><td style="text-align:left">1 WS client, sequential <code>query_req</code> + <code>PageCursor</code></td><td style="text-align:left">Walks every page (<code>LIMIT 50</code>, 50 pages) across 2,500 matching documents via physical <code>PageCursor</code> seek, comparing page 1 vs final page latency to confirm O(1) seek stability.</td></tr>
+<tr><td style="text-align:left"><strong>E6</strong></td><td style="text-align:left"><strong>E2E Deep Cursor Pagination (<code>PageCursor</code>)</strong></td><td style="text-align:left">1 WS client, sequential <code>query_req</code> + <code>PageCursor</code></td><td style="text-align:left">Walks every page (<code>LIMIT 50</code>, 50 pages) across 2,500 matching documents via physical <code>PageCursor</code> seek (<code>O(log N + page_size)</code> on single-range index scans without in-memory sorting), comparing page 1 vs final page latency to confirm deep-page stability without offset-scan degradation.</td></tr>
 <tr><td style="text-align:left"><strong>E7</strong></td><td style="text-align:left"><strong>E2E Realtime WS Fan-Out (<code>commit→delta</code>)</strong></td><td style="text-align:left">1 writer + 16 active WS subscribers (<code>8</code> in <code>--smoke</code>)</td><td style="text-align:left">End-to-end commit→<code>subscribe_delta</code> delivery latency (<code>p50/p95/p99/max</code> µs) and aggregate fan-out deliveries/sec across live WebSocket subscribers.</td></tr>
-<tr><td style="text-align:left"><strong>E8</strong></td><td style="text-align:left"><strong>E2E Authenticated HS256 JWT + RLS</strong></td><td style="text-align:left">Dedicated authenticated <code>zdb-server</code> (no <code>--dev</code>), concurrent WS clients (<code>4</code> in <code>--smoke</code>)</td><td style="text-align:left">Spawns an authenticated server with <code>--jwt-hs256-secret</code>/<code>--jwt-issuer</code>/<code>--jwt-audience</code>, mints real HS256 JWTs for <code>admin</code>, <code>alice</code> (<code>org alpha</code>), and <code>bob</code> (<code>org beta</code>), registers compiled RLS policies (<code>/admin/rls</code>), org memberships (<code>/admin/memberships</code>), and a composite index <code>(status ASC, score DESC)</code>, verifies negative cross-org RLS isolation (alice denied writing to <code>beta</code>), and measures concurrent <code>auth_req</code> + RLS-checked <code>mutate_req</code> + RLS-checked indexed <code>query_req</code> throughput and latency (<code>bench/e2e_server_bench.zig</code>).</td></tr>
+<tr><td style="text-align:left"><strong>E8</strong></td><td style="text-align:left"><strong>E2E Authenticated HS256 JWT + RLS</strong></td><td style="text-align:left">Always spawns its own dedicated local authenticated <code>zdb-server</code> (no <code>--dev</code>, ignores <code>--server-url</code>), concurrent WS clients (<code>4</code> in <code>--smoke</code>)</td><td style="text-align:left">Spawns a dedicated local server (<code>bench/e2e_server_bench.zig:1339-1372</code>) with <code>--jwt-hs256-secret</code>/<code>--jwt-issuer</code>/<code>--jwt-audience</code>, mints real HS256 JWTs for <code>admin</code>, <code>alice</code> (<code>org alpha</code>), and <code>bob</code> (<code>org beta</code>), registers compiled RLS policies (<code>/admin/rls</code>), org memberships (<code>/admin/memberships</code>), and a composite index <code>(status ASC, score DESC)</code>, verifies negative cross-org RLS isolation (alice denied writing to <code>beta</code>), and measures concurrent <code>auth_req</code> + RLS-checked <code>mutate_req</code> + RLS-checked indexed <code>query_req</code> throughput and latency.</td></tr>
 </tbody>
 </table>
 </div>
@@ -331,8 +337,13 @@ zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
 
 </section>
 
-<section id="6-comparative-gcp-benchmark-campaign-wave-16-1-commit-1eebb19">
-<h2>6. Comparative GCP Benchmark Campaign (Wave 16.1, Commit <code>1eebb19</code>)</h2>
+<section id="6-recorded-historical-campaign-results-comparative-gcp-benchmarks-wave-16-1-commit-1eebb19">
+<h2>6. Recorded Historical Campaign Results — Comparative GCP Benchmarks (Wave 16.1, Commit <code>1eebb19</code>)</h2>
+
+<div class="callout cyan" role="note">
+  <p style="margin:0 0 6px"><strong>Note</strong></p>
+  <p><strong>Recorded Historical Campaign Results (Commit <code>1eebb19</code>)</strong>: The Track A, B, and C tables below record a dedicated GCP comparative campaign run at commit <code>1eebb19</code> (with <strong>Wave 14 Fair baseline</strong> figures explicitly noted for <code>155,788 ops/s</code> native WS point-get and <code>3.93M ops/s</code> RAM mirror). By contrast, the built-in <code>zig build bench -- --e2e</code> command runs <strong>E1–E7 in <code>--dev</code> mode</strong> (auto-spawned locally unless <code>--server-url</code> is provided) plus <strong>E8</strong> on a dedicated authenticated HS256 JWT+RLS server.</p>
+</div>
 
 <p>To evaluate ZDB against mature database engines without methodology bias (same VM, clean data directory per engine, explicit durability/security tiers, compiled native clients, same Node.js 22 SDK runtime, and cold-disk larger-than-cache reads), a 3-track comparative campaign was executed on GCP.</p>
 
@@ -468,7 +479,7 @@ zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
 </li>
 <li><strong>E2 Concurrent Point-Gets (8 WS clients)</strong>: <strong>69,467 – 74,129 ops/s</strong> (<code>p50 = 96–104 µs</code>, <code>p99 = 195–218 µs</code>) via shared-read <code>engine_rwlock</code> + 32 MiB SLRU SSTable <code>BlockCache</code>.
 </li>
-<li><strong>E6 Deep Pagination Stability</strong>: Page 1 = <strong><code>201.0 µs</code></strong> vs. Page 50 (final page of 2,500 docs) = <strong><code>183.0 µs</code></strong>, confirming O(1) physical <code>PageCursor</code> seek with zero offset-scan degradation.
+<li><strong>E6 Deep Pagination Stability</strong>: Page 1 = <strong><code>201.0 µs</code></strong> vs. Page 50 (final page of 2,500 docs) = <strong><code>183.0 µs</code></strong>, confirming <code>O(log N + page_size)</code> physical <code>PageCursor</code> seek stability (for single-range index scans without in-memory sorting) with zero offset-scan degradation.
 </li>
 <li><strong>E7 Live Realtime Fan-Out</strong>: <strong>4,041.2 end-to-end WS deliveries/sec</strong> (<code>p50 = 3.92 ms</code>, <code>p99 = 4.23 ms</code>, including durable WAL <code>fsync</code> + O(matching) <code>dirty_subs</code> dispatch + RFC 6455 binary push to 16 subscribers).
 </li>
@@ -519,7 +530,7 @@ zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
       <a href="#3-the-12-application-workloads">3. The 12 Application Workloads</a>
       <a href="#4-interpreting-the-15-mandatory-observability-metrics-architecture-plan-md-10-2">4. Interpreting the 15 Mandatory Observability Metrics (ARCHITECTURE_PLAN.md §10.2)</a>
       <a href="#5-live-server-end-to-end-e2e-benchmark-suite-e2e">5. Live-Server End-to-End (E2E) Benchmark Suite (--e2e)</a>
-      <a href="#6-comparative-gcp-benchmark-campaign-wave-16-1-commit-1eebb19">6. Comparative GCP Benchmark Campaign (Wave 16.1, Commit 1eebb19)</a>
+      <a href="#6-recorded-historical-campaign-results-comparative-gcp-benchmarks-wave-16-1-commit-1eebb19">6. Recorded Historical Campaign Results — Comparative GCP Benchmarks (Wave 16.1, Commit 1eebb19)</a>
       <a href="#6-1-hardware-build-methodology" style="padding-left:20px;font-size:0.78rem">6.1 Hardware, Build &amp; Methodology</a>
       <a href="#6-2-track-a-native-compiled-clients-embedded-local-engine-10k-docs-pd-ssd" style="padding-left:20px;font-size:0.78rem">6.2 Track A — Native Compiled Clients &amp; Embedded Local Engine (10k docs, pd-ssd)</a>
       <a href="#6-3-track-b-same-node-js-22-14-0-runtime-official-sdks-16c-10k-docs-0-errors" style="padding-left:20px;font-size:0.78rem">6.3 Track B — Same Node.js 22.14.0 Runtime &amp; Official SDKs (16c, 10k docs, 0 errors)</a>

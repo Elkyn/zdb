@@ -19,6 +19,7 @@
   <link rel="stylesheet" href="assets/style.css" />
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
   <header class="site-header">
     <div class="header-inner">
       <div style="display:flex;align-items:center;gap:10px">
@@ -78,7 +79,7 @@
     </aside>
 
     <!-- Main Documentation Content -->
-    <main class="docs-main">
+    <main id="main-content" class="docs-main">
       <div class="section-eyebrow">ZDB Developer Guide</div>
       <h1>Documentation</h1>
       <p style="font-size:1.05rem">
@@ -107,9 +108,8 @@ node cli/zdb.mjs dev</code></pre>
         </div>
 
         <div class="callout">
-          <strong>Loopback-Only Safety:</strong> <code>--dev</code> and <code>--allow-anonymous-dev</code> bind strictly to <code>127.0.0.1</code>.
-          The server refuses to start anonymously on non-loopback interfaces (<code>0.0.0.0</code>) without explicit JWT/OIDC configuration
-          (<code>ZDB_JWKS_URL</code> or <code>ZDB_JWT_HS256_SECRET</code>) unless explicitly overridden via <code>--unsafe-dev-bind</code> / <code>ZDB_UNSAFE_DEV_BIND=true</code> (for isolated test harnesses only).
+          <strong>Loopback-Only Safety:</strong> In <code>single-node</code> and <code>core</code> modes, <code>--dev</code> and <code>--allow-anonymous-dev</code> bind to <code>127.0.0.1</code> by default and <strong>unconditionally refuse</strong> to start on non-loopback interfaces (<code>0.0.0.0</code>, etc.) regardless of JWT/OIDC configuration, unless explicitly overridden via <code>--unsafe-dev-bind</code> / <code>ZDB_UNSAFE_DEV_BIND=true</code> (isolated test harnesses only).
+          <strong>Gateway warning:</strong> Gateway mode (<code>--mode=gateway</code>) has no anonymous-bind guard — never run <code>--dev</code> or <code>--allow-anonymous-dev</code> on a Gateway.
         </div>
 
         <h3 id="studio">ZDB Studio &amp; Declarative Config</h3>
@@ -163,6 +163,8 @@ node cli/zdb.mjs schema</code></pre>
   status: <span class="str">"open"</span> | <span class="str">"pending"</span> | <span class="str">"closed"</span>;
   score: <span class="ty">number</span>;
   tags: <span class="ty">string</span>[];
+  authorId: <span class="ty">string</span>;
+  visibility: <span class="str">"public"</span> | <span class="str">"private"</span>;
   authorRef?: <span class="ty">ZdbRef</span>;
 }
 
@@ -178,6 +180,8 @@ node cli/zdb.mjs schema</code></pre>
   status: <span class="str">"open"</span>,
   score: <span class="num">42</span>,
   tags: [<span class="str">"zig"</span>, <span class="str">"db"</span>],
+  authorId: <span class="str">"alice"</span>,
+  visibility: <span class="str">"private"</span>,
   authorRef: <span class="fn">zdbRef</span>(<span class="str">"/orgs/acme/users/alice"</span>),
 });
 <span class="kw">await</span> <span class="fn">posts</span>().<span class="fn">doc</span>(<span class="str">"p1"</span>).<span class="fn">patch</span>({ score: <span class="num">55</span> });
@@ -194,8 +198,8 @@ node cli/zdb.mjs schema</code></pre>
 
 console.<span class="fn">log</span>(res.data, res.includedRefs);
 
-<span class="cm">// Physical O(log N + page_size) next page via PageCursor</span>
-<span class="cm">// Must repeat the exact same filter/sort/include/limit shape (validated by PageCursor.queryHash)</span>
+<span class="cm">// Direct physical index seek O(log N + page_size) on single-range index scans without in-memory sorting</span>
+<span class="cm">// Must repeat the exact same filters, orderBy, select projection, and include refs (validated by PageCursor.queryHash; limit is not hashed)</span>
 <span class="kw">if</span> (res.nextPageCursor) {
   <span class="kw">const</span> page2 = <span class="kw">await</span> <span class="fn">posts</span>()
     .<span class="fn">where</span>(<span class="str">"status"</span>, <span class="str">"=="</span>, <span class="str">"open"</span>)
@@ -220,7 +224,7 @@ console.<span class="fn">log</span>(res.data, res.includedRefs);
             <thead><tr><th>Capability</th><th>Supported Operations</th></tr></thead>
             <tbody>
               <tr><td><strong>Filter Operators</strong></td><td><code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>in</code>, <code>array-contains</code>, <code>.or(...)</code>, <code>.fulltext(field, query)</code></td></tr>
-              <tr><td><strong>Sorting, Refs &amp; Pagination</strong></td><td>Multi-field <code>orderBy(field, "asc" | "desc")</code>, <code>limit(N)</code>, <code>.include("refField")</code>, physical <code>PageCursor</code> via <code>.cursor(res.nextPageCursor)</code>, <code>.count()</code> on collections (<code>countOnly()</code> on <code>client.at()</code>)</td></tr>
+              <tr><td><strong>Sorting, Refs &amp; Pagination</strong></td><td>Multi-field <code>orderBy(field, "asc" | "desc")</code>, <code>limit(N)</code>, <code>.include("refField")</code>, <code>PageCursor</code> via <code>.cursor(res.nextPageCursor)</code> (direct <code>O(log N + page_size)</code> index seek on single-range index scans without in-memory sorting), <code>.count()</code> on collections (<code>countOnly()</code> on <code>client.at()</code>)</td></tr>
               <tr><td><strong>Mutations &amp; Transactions</strong></td><td><code>set</code>, <code>patch</code>, <code>delete</code>, numeric subpath <code>client.at("/.../field").increment(delta)</code>, <code>compareAndSet</code>, multi-op OCC <code>client.at(path).transaction(partitionId, ...)</code> / <code>client.executeTx(req)</code> with idempotent mutation receipts</td></tr>
               <tr><td><strong>Data Safety Invariants</strong></td><td>Safe JS integers (<code>±(2^53 - 1)</code>) round-trip as <code>number</code>, larger <code>i64</code> values as <code>bigint</code>, symmetric <code>max_value_depth = 64</code> across write/encode/decode</td></tr>
             </tbody>
@@ -238,19 +242,20 @@ console.<span class="fn">log</span>(res.data, res.includedRefs);
         </p>
 
         <div class="code-wrap">
-          <div class="code-head"><span>CLI — Create composite, array_contains, and fulltext indexes online (CLI defaults to state: "building")</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="cm"># Composite index (non-blocking background build; --wait blocks until READY)</span>
-node cli/zdb.mjs index create /orgs/acme/posts status:asc score:desc --kind composite --wait
+          <div class="code-head"><span>CLI — Create composite, array_contains, and fulltext indexes online (index create defaults to "building"; apply defaults to "ready" if state is omitted)</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code><span class="cm"># Single-quote collection patterns so bash does not expand $orgId (matches SDK &amp; zdb.json)</span>
+<span class="cm"># Composite index (non-blocking background build; --wait blocks until READY)</span>
+node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/posts'</span> status:asc score:desc --kind composite --wait
 
 <span class="cm"># Array-contains and fulltext indexes</span>
-node cli/zdb.mjs index create /orgs/acme/posts tags --kind array_contains --wait
-node cli/zdb.mjs index create /orgs/acme/posts title --kind fulltext --wait</code></pre>
+node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/posts'</span> tags --kind array_contains --wait
+node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/posts'</span> title --kind fulltext --wait</code></pre>
         </div>
 
         <div class="code-wrap">
           <div class="code-head"><span>TypeScript SDK — Programmatic idempotent ensureIndex()</span><button class="copy-btn" type="button">Copy</button></div>
           <pre><code><span class="cm">// Pass explicit `name` (required) and `state: "building"` for non-blocking online backfill.</span>
-<span class="cm">// Note: omitting `state` in the SDK defaults to synchronous `READY` (unlike the CLI, which defaults to `building`).</span>
+<span class="cm">// Note: omitting `state` in the SDK or `cli/zdb.mjs apply` defaults to `ready` (unlike `cli/zdb.mjs index create`, which defaults to `building`).</span>
 <span class="kw">await</span> client.<span class="fn">ensureIndex</span>({
   name: <span class="str">"posts_status_score"</span>,
   collectionPattern: <span class="str">"/orgs/$orgId/posts"</span>,
@@ -314,8 +319,10 @@ node cli/zdb.mjs index create /orgs/acme/posts title --kind fulltext --wait</cod
     <span class="kw">if</span> (event.type === <span class="str">"resync"</span>) <span class="fn">handleResync</span>(event.resync);
   });
 
-<span class="cm">// Cleanly cancel subscription</span>
-<span class="kw">await</span> <span class="fn">unsubscribe</span>();</code></pre>
+<span class="cm">// Later, during component unmount or shutdown:</span>
+<span class="kw">async function</span> <span class="fn">cleanup</span>() {
+  <span class="kw">await</span> <span class="fn">unsubscribe</span>();
+}</code></pre>
         </div>
       </section>
 
@@ -325,7 +332,7 @@ node cli/zdb.mjs index create /orgs/acme/posts title --kind fulltext --wait</cod
         <p>
           ZDB enforces RFC 8725 JWT verification (<code>HS256</code>, <code>RS256</code>, <code>ES256</code>, <code>EdDSA</code>,
           <code>iss</code>/<code>aud</code>/<code>exp</code>, and HTTPS OIDC JWKS with 5-minute TTL caching &amp; 10-second anti-DoS refresh cooldown).
-          The JWT <code>sub</code> claim maps directly to <code>auth.uid</code>, while admin APIs (<code>/admin/*</code>, <code>ensureIndex</code>) require either <code>role: "admin"</code> or <code>admin: true</code> in JWT claims.
+          The JWT <code>sub</code> claim maps directly to <code>auth.uid</code>, while privileged admin APIs (schema mutations, indexes, RLS, memberships, boundaries, GC, backup/restore, and <code>ensureIndex</code>) require <code>role: "admin"</code>, <code>admin: true</code>, or <code>roles: ["admin"]</code> in JWT claims.
         </p>
         <p>
           RLS rules compile into a deterministic AST evaluator and are <strong>evaluated before <code>LIMIT</code></strong> so hidden
@@ -339,7 +346,7 @@ node cli/zdb.mjs index create /orgs/acme/posts title --kind fulltext --wait</cod
         </p>
 
         <div class="code-wrap">
-          <div class="code-head"><span>dev-token.mjs — Mint HS256 dev JWTs (sub → auth.uid, role: "admin" or admin: true for admin APIs)</span><button class="copy-btn" type="button">Copy</button></div>
+          <div class="code-head"><span>dev-token.mjs — Mint HS256 dev JWTs (sub → auth.uid; role: "admin", admin: true, or roles: ["admin"] for admin APIs)</span><button class="copy-btn" type="button">Copy</button></div>
           <pre><code><span class="kw">import</span> crypto <span class="kw">from</span> <span class="str">"node:crypto"</span>;
 
 <span class="kw">const</span> secret = process.env.ZDB_JWT_HS256_SECRET || <span class="str">"zdb-local-dev-jwt-secret-change-in-prod-32b"</span>;
@@ -348,7 +355,7 @@ node cli/zdb.mjs index create /orgs/acme/posts title --kind fulltext --wait</cod
 <span class="kw">const</span> header = { alg: <span class="str">"HS256"</span>, typ: <span class="str">"JWT"</span> };
 <span class="kw">const</span> payload = {
   sub: process.argv[<span class="num">2</span>] || <span class="str">"alice"</span>,          <span class="cm">// maps to auth.uid in RLS</span>
-  role: process.argv[<span class="num">3</span>] || <span class="str">"admin"</span>,         <span class="cm">// role: "admin" (or admin: true) grants admin API access</span>
+  role: process.argv[<span class="num">3</span>] || <span class="str">"admin"</span>,         <span class="cm">// role: "admin", admin: true, or roles: ["admin"] grants privileged admin API access</span>
   iss: <span class="str">"https://auth.zdb.local/"</span>,
   aud: <span class="str">"zdb-api"</span>,
   exp: Math.<span class="fn">floor</span>(Date.<span class="fn">now</span>() / <span class="num">1000</span>) + <span class="num">3600</span>,
@@ -409,10 +416,10 @@ console.<span class="fn">log</span>(<span class="str">`${body}.${sig}`</span>);<
           <table>
             <thead><tr><th>Category</th><th>Allowed / Rejected Syntax</th></tr></thead>
             <tbody>
-              <tr><td><strong>Roots &amp; Variables</strong></td><td><code>auth.uid</code>, <code>auth.authenticated</code>, <code>auth.claims.&lt;key&gt;</code>, <code>record.&lt;field&gt;</code> (existing record; <code>null</code> in <code>can_create</code>), <code>newRecord.&lt;field&gt;</code> (incoming record in <code>can_create</code>/<code>can_update</code>), <code>$pathVar</code></td></tr>
-              <tr><td><strong>Operators</strong></td><td><code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>in</code>, <code>&amp;&amp;</code>, <code>||</code>, <code>!</code>, parentheses <code>(...)</code>, list literals <code>['a', 'b']</code></td></tr>
+              <tr><td><strong>Roots &amp; Variables</strong></td><td><code>auth.uid</code>, <code>auth.authenticated</code>, <code>auth.claims.&lt;key&gt;</code>, <code>record.&lt;field&gt;</code> (existing record; absent in <code>can_create</code> — <code>record == null</code> evaluates to <code>false</code>; check <code>newRecord.*</code> only), <code>newRecord.&lt;field&gt;</code> (incoming record in <code>can_create</code>/<code>can_update</code>), <code>$pathVar</code></td></tr>
+              <tr><td><strong>Operators &amp; Ordering</strong></td><td><code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>in</code>, <code>&amp;&amp;</code>, <code>||</code>, <code>!</code>, parentheses <code>(...)</code>, list literals <code>['a', 'b']</code>. Ordering (<code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>) across incompatible value ranks or on <code>null</code>, booleans, arrays, or objects returns <code>false</code>.</td></tr>
               <tr><td><strong>Built-in Function</strong></td><td><code>isMember(org[, role | [roles]])</code> — e.g. <code>isMember($orgId)</code>, <code>isMember($orgId, 'admin')</code>, <code>isMember($orgId, ['admin', 'editor'])</code></td></tr>
-              <tr><td><strong>Forbidden Constructs</strong></td><td>Method calls (<code>.contains()</code>, <code>.matches()</code>), <code>get()</code>, loops/macros, dynamic bracket indexing (<code>record[k]</code>), and non-ZDB roots (<code>request.*</code>, <code>existing.*</code>, <code>resource.*</code>) — rejected at compile time with HTTP <code>400</code></td></tr>
+              <tr><td><strong>Forbidden Constructs &amp; Reserved Words</strong></td><td>Method calls (<code>.contains()</code>, <code>.matches()</code>), <code>get()</code>, loops/macros, dynamic bracket indexing (<code>record[k]</code>), non-ZDB roots (<code>request.*</code>, <code>existing.*</code>, <code>resource.*</code>), and reserved identifiers rejected even as field names (<code>get</code>, <code>ref</code>, <code>map</code>, <code>filter</code>, <code>all</code>, <code>exists</code>) — rejected at compile time with HTTP <code>400</code></td></tr>
             </tbody>
           </table>
         </div>
@@ -446,7 +453,7 @@ console.<span class="fn">log</span>(<span class="str">`${body}.${sig}`</span>);<
           <li><strong>Pre-Zeroed 16 MiB WAL + Atomic Staging:</strong> Eliminates ext4/XFS <code>i_size</code> metadata journal barriers on <code>fdatasync</code> (cutting single-client durable commit latency from <code>1.26 ms</code> → <code>0.55 ms</code>), staged atomically via <code>wal_init.tmp</code> + <code>seg_id</code> verification.</li>
           <li><strong>2-Phase Group Commit &amp; <code>durable_seq</code> Fence:</strong> Exclusive engine lock is released before <code>fdatasync</code> so readers never stall on disk sync, while all public reads, GC, CoreRPC deltas, and background MemTable flushes strictly honor <code>durable_seq</code> and fail-stop poison invariants.</li>
           <li><strong>SSTable v2 (<code>ZDBSST02</code>) &amp; Zero-Copy <code>BlockCache</code>:</strong> 16-entry restart arrays for intra-block binary search (100% backwards-compatible with v1), adaptive 4 KiB blocks for large docs, zero-copy <code>Mode.raw</code> cache pinning, 14-bit Bloom + prefix Bloom filters, and lock-free refcounted <code>PosixStorageIO</code> handles.</li>
-          <li><strong>Multi-Raft Partition Routing:</strong> When <code>--raft-groups=N</code> is enabled, partitions map deterministically to consensus groups via <code>fnv1a64(partition_id) % N</code>.</li>
+          <li><strong>Multi-Raft Partition Routing:</strong> When <code>--raft-groups=N</code> is enabled, user partitions map deterministically to consensus groups via <code>fnv1a64(partition_id) % N</code>, while reserved <code>__*</code> internal partitions always map to group <code>0</code>.</li>
         </ul>
       </section>
 
@@ -473,32 +480,43 @@ MINIO_ROOT_USER=zdbadmin MINIO_ROOT_PASSWORD=zdbsecret \
         </div>
 
         <div class="callout">
-          <strong>Docker Compose Host Ports &amp; Dev JWT Secret:</strong>
-          Gateway listens on <code>:8080</code>, Core on <code>:8081</code>, <code>single-node</code> profile on <code>:8082</code>, and <code>raft</code> Gateway on <code>:8088</code>.
-          Compose sets a local-dev HS256 JWT secret by default (<code>zdb-local-dev-jwt-secret-change-in-prod-32b</code>, issuer <code>https://auth.zdb.local/</code>, audience <code>zdb-api</code>) — override <code>ZDB_JWT_HS256_SECRET</code> or configure <code>ZDB_JWKS_URL</code> before deploying anywhere outside localhost.
+          <strong>Local Development Only — Docker Compose Security &amp; Profiles:</strong>
+          <code>deploy/docker-compose.yml</code> is strictly for local development: it sets a default HS256 dev secret (<code>zdb-local-dev-jwt-secret-change-in-prod-32b</code>, issuer <code>https://auth.zdb.local/</code>, audience <code>zdb-api</code>) and exposes service ports on the host (<code>:8080</code> Gateway, <code>:8081</code> Core, <code>:8082</code> single-node, <code>:8088</code> Raft Gateway). Replace or remove the dev HS256 secret (use <code>ZDB_JWKS_URL</code> or a strong secret) and bind ports to loopback (<code>127.0.0.1:&lt;port&gt;:8080</code>) before any non-local exposure.
+          Note that <code>--profile single-node</code> and <code>--profile raft</code> start their profiled services <strong>alongside</strong> the unprofiled default services (<code>zdb-core</code>, <code>zdb-gateway</code>, <code>archive-emulator</code>). MinIO (<code>archive-emulator</code>) is only a local S3-compatible emulator — local file-backed archival via <code>--archive-endpoint ./archive</code> works out-of-the-box without MinIO.
         </div>
 
         <div class="code-wrap">
           <div class="code-head"><span>Point-in-Time Recovery (PITR) &amp; Verified Backup Restore</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="cm"># 1. Run server with continuous archive &amp; periodic backups (local dir or S3/GCS URL)</span>
+          <pre><code><span class="cm"># 1. Run server with local file-backed archive (works out-of-the-box) &amp; signed backups</span>
+<span class="cm">#    Server signs backups with --archive-signing-key; restore verifies with --signing-key</span>
 zdb-server --data-dir ./zdb_data \
   --archive-endpoint ./archive \
   --archive-bucket zdb-backups \
-  --backup-interval-sec 3600
+  --backup-interval-sec 3600 \
+  --archive-signing-key <span class="str">"$ZDB_ARCHIVE_SIGNING_KEY"</span> &amp;
+ZDB_PID=$!
 
-<span class="cm"># 2. Restore a SHA-256 verified backup (atomically bumps database_epoch)</span>
-zdb-server restore auto-1-1735300000-1 \
-  --data-dir ./zdb_data \
+<span class="cm"># 2. Trigger an on-demand backup and capture its real $BACKUP_ID</span>
+BACKUP_ID=$(curl -fsS -X POST http://127.0.0.1:7654/admin/backup \
+  -H <span class="str">"Authorization: Bearer $ADMIN_TOKEN"</span> | node -e <span class="str">'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).backup_id)'</span>)
+
+<span class="cm"># 3. Stop the running server cleanly before restoring (kill or Ctrl+C)</span>
+kill <span class="str">"$ZDB_PID"</span> &amp;&amp; wait <span class="str">"$ZDB_PID"</span>
+
+<span class="cm"># 4. Restore a SHA-256 / HMAC-verified backup into an ISOLATED directory (atomically bumps database_epoch)</span>
+zdb-server restore <span class="str">"$BACKUP_ID"</span> \
+  --data-dir ./zdb_restored \
   --archive-endpoint ./archive \
-  --archive-bucket zdb-backups
+  --archive-bucket zdb-backups \
+  --signing-key <span class="str">"$ZDB_ARCHIVE_SIGNING_KEY"</span>
 
-<span class="cm"># 3. Replay archived WAL to an exact UTC timestamp or WAL sequence (--target-seq)</span>
-zdb-server restore auto-1-1735300000-1 \
-  --data-dir ./zdb_data \
+<span class="cm"># 5. Or replay archived WAL to an exact UTC timestamp or WAL sequence (--target-seq) into an isolated dir</span>
+zdb-server restore <span class="str">"$BACKUP_ID"</span> \
+  --data-dir ./zdb_restored_pitr \
   --archive-endpoint ./archive \
   --archive-bucket zdb-backups \
   --target-time 2026-12-28T18:00:00Z \
-  --signing-key "$ZDB_ARCHIVE_SIGNING_KEY"</code></pre>
+  --signing-key <span class="str">"$ZDB_ARCHIVE_SIGNING_KEY"</span></code></pre>
         </div>
       </section>
 
@@ -516,7 +534,7 @@ zdb-server restore auto-1-1735300000-1 \
               <tr><td><code>--jwks-url</code> / <code>ZDB_JWKS_URL</code></td><td>—</td><td>HTTPS OIDC JWKS endpoint for production JWT auth</td></tr>
               <tr><td><code>--jwt-hs256-secret</code> / <code>ZDB_JWT_HS256_SECRET</code></td><td>—</td><td>HMAC-SHA256 JWT secret</td></tr>
               <tr><td><code>--raft-groups</code> / <code>ZDB_RAFT_GROUPS</code></td><td><code>1</code></td><td>Number of Multi-Raft consensus groups</td></tr>
-              <tr><td><code>--archive-endpoint</code> / <code>--archive-bucket</code></td><td>—</td><td>S3 / GCS / local directory archive store for backups &amp; WAL archival</td></tr>
+              <tr><td><code>--archive-endpoint</code> / <code>--archive-bucket</code></td><td>— / <code>zdb-backups</code></td><td>S3 / GCS / local directory archive store for backups &amp; WAL archival (effective bucket default: <code>zdb-backups</code>)</td></tr>
               <tr><td><code>--backup-interval-sec</code> / <code>--gc-interval-sec</code></td><td><code>0</code> (disabled)</td><td>Scheduled periodic backup &amp; tombstone/receipt GC intervals in seconds</td></tr>
               <tr><td><code>--gc-retention-sec</code> / <code>ZDB_GC_RETENTION_SEC</code></td><td><code>86400</code></td><td>Tombstone &amp; idempotency receipt retention window in seconds (24h)</td></tr>
               <tr><td><code>--unindexed-scan-threshold</code> / <code>ZDB_UNINDEXED_SCAN_THRESHOLD</code></td><td><code>0</code> (<code>1000</code> in <code>--dev</code>)</td><td>Max scanned records before rejecting unindexed queries (<code>0</code> = strict production mode)</td></tr>
@@ -530,12 +548,13 @@ zdb-server restore auto-1-1735300000-1 \
           <table>
             <thead><tr><th>HTTP Endpoint</th><th>Purpose &amp; Auth Notes</th></tr></thead>
             <tbody>
-              <tr><td><code>GET /ws</code> · <code>GET /v1/ws</code></td><td>Binary WebSocket RPC &amp; realtime subscriptions</td></tr>
+              <tr><td><code>GET /ws</code> · <code>GET /v1/ws</code></td><td>Binary WebSocket RPC &amp; realtime subscriptions (<code>/v1/ws</code> is <em>single-node / Core</em>; Gateway serves <code>/ws</code>)</td></tr>
               <tr><td><code>POST /v1/rpc</code></td><td>Binary wire-frame RPC over HTTP (<code>Content-Type: application/octet-stream</code>)</td></tr>
               <tr><td><code>GET /studio</code></td><td>Built-in ZDB Studio web UI</td></tr>
-              <tr><td><code>GET /healthz</code> · <code>GET /readyz</code></td><td>Liveness &amp; lock-free readiness probes (reports cached <code>database_epoch</code>, <code>current_seq</code>, LSM poison state, and Raft group health where <code>consecutive_step_errors &lt; 3</code>)</td></tr>
+              <tr><td><code>GET /healthz</code> · <code>GET /readyz</code></td><td>Liveness &amp; lock-free readiness probes (reports cached <code>database_epoch</code>, <code>current_seq</code>, LSM poison state, and Raft group health where <code>consecutive_step_errors &lt; 3</code>). On Gateway, <code>/readyz</code> returns detailed status when authenticated <em>or</em> when no JWT verifier is configured / anonymous dev is enabled.</td></tr>
               <tr><td><code>GET /metrics</code> · <code>/metrics?format=json</code></td><td>Prometheus &amp; JSON telemetry (HDR latency percentiles, write amp, cache hit ratio). <strong>Security note:</strong> <code>single-node</code> and <code>core</code> serve <code>/metrics</code> without app-level JWT — protect via private network or reverse proxy; <code>gateway</code> enforces a monitoring/admin JWT when JWT auth is configured and non-dev.</td></tr>
-              <tr><td><code>/admin/*</code></td><td>Authenticated Admin HTTP APIs (requires admin JWT claim <code>role: "admin"</code> or <code>admin: true</code> outside <code>--dev</code>): <code>POST /admin/mutate</code> (Group Commit), <code>POST /admin/query</code>, <code>POST|DELETE /admin/index</code>, <code>POST /admin/rls</code>, <code>POST|DELETE /admin/memberships</code>, <code>POST /admin/boundaries</code>, <code>GET /admin/schema</code>, <code>POST|DELETE /admin/schema/rules</code>, <code>POST /admin/gc</code>, <code>POST /admin/backup</code>, <code>POST /admin/restore</code>, <code>POST /admin/raft/compact</code></td></tr>
+              <tr><td><code>/admin/*</code> (Data &amp; Introspection)</td><td><strong>Authenticated user routes</strong> (<code>requires_admin = false</code>; enforces auth &amp; RLS when non-dev): <code>GET /admin/schema</code>, <code>POST /admin/query</code>, <code>POST /admin/mutate</code> (Group Commit)</td></tr>
+              <tr><td><code>/admin/*</code> (Privileged Admin)</td><td><strong>Requires admin JWT claim</strong> (<code>role: "admin"</code>, <code>admin: true</code>, or <code>roles: ["admin"]</code> outside <code>--dev</code>): <code>POST /admin/boundaries</code>, <code>POST|DELETE /admin/index</code>, <code>POST /admin/rls</code>, <code>POST|DELETE /admin/memberships</code>, <code>POST|DELETE /admin/schema/rules</code>, <code>POST /admin/gc</code>, <code>POST /admin/backup</code> — plus <em>single-node / Core-only</em>: <code>POST /admin/restore</code>, <code>POST /admin/raft/compact</code></td></tr>
             </tbody>
           </table>
         </div>

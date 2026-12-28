@@ -10,6 +10,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -90,6 +91,11 @@ const FORBIDDEN_CHECK_FILES = [
   path.join(DOCS_DIR, "index.html"),
   path.join(DOCS_DIR, "docs.html"),
   path.join(REPO_ROOT, "README.md"),
+  path.join(SPECS_DIR, "architecture.html"),
+  path.join(SPECS_DIR, "codecs.html"),
+  path.join(SPECS_DIR, "semantic-contract.html"),
+  path.join(SPECS_DIR, "deploy-topologies.html"),
+  path.join(SPECS_DIR, "benchmarks.html"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -105,12 +111,31 @@ function escapeHtml(str) {
     .replace(/'/g, "&#39;");
 }
 
+function decodeBasicHtmlEntities(str) {
+  return String(str)
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+function htmlToDecodedTextPreservingLines(html) {
+  const keepNewlines = (s) => s.replace(/[^\n]/g, "");
+  let text = String(html)
+    .replace(/<!--[\s\S]*?-->/g, keepNewlines)
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, keepNewlines)
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, keepNewlines);
+  text = text.replace(/<[^>]+>/g, keepNewlines);
+  return decodeBasicHtmlEntities(text);
+}
+
 function stripInlineMarkdown(text) {
   return String(text)
     .replace(/`([^`]+)`/g, "$1")
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/\*\*((?:[^*\n]|\*(?!\*))+?)\*\*/g, "$1")
     .replace(/__([^_]+)__/g, "$1")
     .replace(/\*([^*]+)\*/g, "$1")
     .replace(/(^|[^\w])_([^_]+)_(?=[^\w]|$)/g, "$1$2")
@@ -143,9 +168,16 @@ function rewriteMarkdownUrl(rawUrl) {
   const urlPath = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
   const fragment = hashIdx >= 0 ? trimmed.slice(hashIdx) : "";
   const cleanedPath = urlPath.replace(/^(\.\.\/)?(docs\/)?(\.\/)?/, "");
-  const mapped = MD_LINK_MAP.get(path.basename(cleanedPath).toLowerCase());
+  const baseName = path.basename(cleanedPath).toLowerCase();
+  const mapped = MD_LINK_MAP.get(baseName);
   if (mapped) {
     return `${mapped}${fragment}`;
+  }
+  if (baseName === "docs.html" || baseName === "index.html") {
+    return `../${baseName}${fragment}`;
+  }
+  if (baseName === "readme.md") {
+    return `../index.html${fragment}`;
   }
   return trimmed;
 }
@@ -171,7 +203,7 @@ function renderInline(raw) {
   });
 
   // Bold (**text** and __text__)
-  text = text.replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>");
+  text = text.replace(/\*\*((?:[^*\n]|\*(?!\*))+?)\*\*/g, "<strong>$1</strong>");
   text = text.replace(/(^|[^\w])__([^_\n]+?)__(?=[^\w]|$)/g, "$1<strong>$2</strong>");
 
   // Strikethrough (~~text~~)
@@ -528,7 +560,7 @@ function buildSpecHtml(spec, mdSource) {
   const tocItems = headings.filter((h) => h.level === 2 || h.level === 3);
 
   const sidebarItems = SPECS.map((s) => {
-    const active = s.out === spec.out ? ' class="active"' : "";
+    const active = s.out === spec.out ? ' class="active" aria-current="page"' : "";
     return `          <li><a href="${s.out}"${active}>${escapeHtml(s.shortTitle)}</a></li>`;
   }).join("\n");
 
@@ -562,6 +594,7 @@ function buildSpecHtml(spec, mdSource) {
   <link rel="stylesheet" href="../assets/style.css" />
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
   <header class="site-header">
     <div class="header-inner">
       <div style="display:flex;align-items:center;gap:10px">
@@ -601,7 +634,7 @@ ${sidebarItems}
       </div>
     </aside>
 
-    <main class="docs-main">
+    <main id="main-content" class="docs-main">
       <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px;font-size:0.88rem">
         <a href="../docs.html">← Back to Documentation</a>
         <span class="brand-badge">${escapeHtml(spec.badge)}</span>
@@ -807,11 +840,13 @@ function runChecks() {
     }
   }
 
-  // 3. Forbidden stale/broken API regression guard
+  // 3. Forbidden stale/broken API regression guard (strip HTML tags + decode entities first)
   for (const filePath of FORBIDDEN_CHECK_FILES) {
     if (!fs.existsSync(filePath)) continue;
     const rel = path.relative(REPO_ROOT, filePath);
-    const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+    const raw = fs.readFileSync(filePath, "utf8");
+    const scannable = filePath.endsWith(".html") ? htmlToDecodedTextPreservingLines(raw) : raw;
+    const lines = scannable.split(/\r?\n/);
     for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
       const line = lines[lineIdx];
       for (const rule of FORBIDDEN_PATTERNS) {
@@ -826,7 +861,142 @@ function runChecks() {
     }
   }
 
+  // 4. Verify embedded zdb.json in docs/docs.html deep-matches docs/snippets/rls_example.json
+  verifyDocsZdbJsonMatchesSnippet(errors);
+
+  // 5. Verify zero duplicate YAML keys in deploy/docker-compose.yml
+  verifyNoDuplicateYamlKeys(path.join(REPO_ROOT, "deploy", "docker-compose.yml"), errors);
+
   return { errors, checkedHtmlCount: htmlFiles.length, checkedSpecCount: specResults.length };
+}
+
+function verifyDocsZdbJsonMatchesSnippet(errors) {
+  const docsHtmlPath = path.join(DOCS_DIR, "docs.html");
+  const snippetPath = path.join(DOCS_DIR, "snippets", "rls_example.json");
+  if (!fs.existsSync(docsHtmlPath)) {
+    errors.push("MISSING FILE: docs/docs.html not found for zdb.json drift check");
+    return;
+  }
+  if (!fs.existsSync(snippetPath)) {
+    errors.push("MISSING FILE: docs/snippets/rls_example.json not found for zdb.json drift check");
+    return;
+  }
+
+  const docsHtml = fs.readFileSync(docsHtmlPath, "utf8");
+  const blockRe =
+    /<div class="code-wrap">\s*<div class="code-head"><span>[^<]*\bzdb\.json\b[^<]*<\/span>[\s\S]*?<\/div>\s*<pre><code[^>]*>([\s\S]*?)<\/code><\/pre>/i;
+  const match = blockRe.exec(docsHtml);
+  if (!match) {
+    errors.push("ZDB.JSON DRIFT: Could not locate the zdb.json <pre><code> block in docs/docs.html");
+    return;
+  }
+
+  const rawJsonText = decodeBasicHtmlEntities(match[1].replace(/<[^>]+>/g, "")).trim();
+  let docsJson;
+  try {
+    docsJson = JSON.parse(rawJsonText);
+  } catch (err) {
+    errors.push(`ZDB.JSON DRIFT: Embedded zdb.json in docs/docs.html is invalid JSON: ${err.message}`);
+    return;
+  }
+
+  let snippetJson;
+  try {
+    snippetJson = JSON.parse(fs.readFileSync(snippetPath, "utf8"));
+  } catch (err) {
+    errors.push(`ZDB.JSON DRIFT: docs/snippets/rls_example.json is invalid JSON: ${err.message}`);
+    return;
+  }
+
+  if (!isDeepStrictEqual(docsJson, snippetJson)) {
+    errors.push(
+      "ZDB.JSON DRIFT: Embedded zdb.json block in docs/docs.html diverges from docs/snippets/rls_example.json",
+    );
+  }
+}
+
+function verifyNoDuplicateYamlKeys(yamlPath, errors) {
+  if (!fs.existsSync(yamlPath)) return;
+  const rel = path.relative(REPO_ROOT, yamlPath);
+  const lines = fs.readFileSync(yamlPath, "utf8").split(/\r?\n/);
+
+  // Indentation-aware mapping stack: [{ indent, path, keys: Map<string, number>, lastKey }]
+  const stack = [];
+  // Track list-style `KEY=VAL` entries under `environment:` blocks too
+  let envListFrame = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const lineNo = i + 1;
+    const raw = lines[i];
+    // Skip blank lines and full-line comments
+    if (/^\s*(?:#.*)?$/.test(raw)) continue;
+
+    const indentMatch = /^(\s*)/.exec(raw);
+    const indent = indentMatch ? indentMatch[1].replace(/\t/g, "  ").length : 0;
+    const trimmed = raw.slice(indentMatch ? indentMatch[0].length : 0);
+
+    // Close active environment list tracker when indentation dedents
+    if (envListFrame && indent <= envListFrame.parentIndent) {
+      envListFrame = null;
+    }
+
+    // Sequence item line (`- ...`)
+    if (/^-\s+/.test(trimmed) || trimmed === "-") {
+      while (stack.length > 0 && stack[stack.length - 1].indent >= indent) {
+        stack.pop();
+      }
+      if (envListFrame && indent > envListFrame.parentIndent) {
+        const envItem = /^-\s+["']?([A-Za-z_][A-Za-z0-9_]*)=/.exec(trimmed);
+        if (envItem) {
+          const envKey = envItem[1];
+          const firstLine = envListFrame.keys.get(envKey);
+          if (firstLine !== undefined) {
+            errors.push(
+              `DUPLICATE YAML KEY: ${rel}:${lineNo} duplicates "${envListFrame.path}.${envKey}" (first defined at line ${firstLine})`,
+            );
+          } else {
+            envListFrame.keys.set(envKey, lineNo);
+          }
+        }
+      }
+      continue;
+    }
+
+    // Mapping key line (`key:` or `key: value`)
+    const keyMatch = /^([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')\s*:(?:\s|$)/.exec(trimmed);
+    if (!keyMatch) continue;
+
+    const key = keyMatch[1].replace(/^['"]|['"]$/g, "");
+    while (stack.length > 0 && stack[stack.length - 1].indent > indent) {
+      stack.pop();
+    }
+
+    if (stack.length === 0 || stack[stack.length - 1].indent < indent) {
+      const parent = stack.length > 0 ? stack[stack.length - 1] : null;
+      const parentPath = parent
+        ? parent.path
+          ? `${parent.path}.${parent.lastKey}`
+          : parent.lastKey
+        : "";
+      stack.push({ indent, path: parentPath, keys: new Map(), lastKey: "" });
+    }
+
+    const frame = stack[stack.length - 1];
+    const fullKey = frame.path ? `${frame.path}.${key}` : key;
+    const firstLine = frame.keys.get(key);
+    if (firstLine !== undefined) {
+      errors.push(
+        `DUPLICATE YAML KEY: ${rel}:${lineNo} duplicates key "${fullKey}" (first defined at line ${firstLine})`,
+      );
+    } else {
+      frame.keys.set(key, lineNo);
+    }
+    frame.lastKey = key;
+
+    if (key === "environment") {
+      envListFrame = { parentIndent: indent, path: fullKey, keys: new Map() };
+    }
+  }
 }
 
 function main() {
@@ -843,7 +1013,7 @@ function main() {
       process.exit(1);
     }
     console.log(
-      `Docs verification PASSED: ${checkedSpecCount} spec pages up-to-date, ${checkedHtmlCount} HTML files verified (links + anchors), 0 forbidden stale API strings.`,
+      `Docs verification PASSED: ${checkedSpecCount} spec pages up-to-date, ${checkedHtmlCount} HTML files verified (links + anchors + decoded stale-API scan), zdb.json matches rls_example.json, 0 duplicate docker-compose YAML keys.`,
     );
     return;
   }

@@ -20,6 +20,7 @@
   <link rel="stylesheet" href="../assets/style.css" />
 </head>
 <body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
   <header class="site-header">
     <div class="header-inner">
       <div style="display:flex;align-items:center;gap:10px">
@@ -54,7 +55,7 @@
       <div class="sidebar-group">
         <div class="sidebar-title">Technical Specs</div>
         <ul class="sidebar-nav">
-          <li><a href="architecture.html" class="active">Architecture Plan (FR)</a></li>
+          <li><a href="architecture.html" class="active" aria-current="page">Architecture Plan (FR)</a></li>
           <li><a href="codecs.html">Binary &amp; Storage Codecs</a></li>
           <li><a href="semantic-contract.html">Semantic Contract</a></li>
           <li><a href="deploy-topologies.html">Deploy Topologies</a></li>
@@ -63,13 +64,18 @@
       </div>
     </aside>
 
-    <main class="docs-main">
+    <main id="main-content" class="docs-main">
       <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px;font-size:0.88rem">
         <a href="../docs.html">← Back to Documentation</a>
         <span class="brand-badge">Spec · FR</span>
       </div>
 
 <h1 id="architecture-plan-d-implementation-base-de-donnees-temps-reel-local-first-zig">Architecture &amp; Plan d&#39;implémentation — Base de données temps réel local-first (Zig)</h1>
+
+<div class="callout cyan" role="note">
+  <p style="margin:0 0 6px"><strong>Note</strong></p>
+  <p><strong>Document de conception historique / Original Architectural Design Blueprint</strong><br />Ce document est le <strong>plan d&#39;architecture originel</strong> de ZDB : les extraits SDK en ligne (<code>db.ref(...)</code>, <code>snap.data</code>, etc.) sont du <strong>pseudocode de conception historique</strong>. Pour l&#39;API TypeScript SDK réellement livrée (<code>ZdbClient</code>, <code>client.doc(...)</code>, <code>client.collection(...)</code>), consultez la <a href="../docs.html">Documentation</a> ou le <a href="../index.html">README</a>.<br /><em>(English: <code>ARCHITECTURE_PLAN.md</code> is the original architectural design blueprint; inline <code>db.ref(...)</code> / <code>snap.data</code> snippets are historical design pseudocode — for the current shipped TypeScript SDK API, refer to <a href="../docs.html">Documentation</a> / <a href="../index.html">README</a>.)</em></p>
+</div>
 
 <blockquote class="callout">
 <p><strong>Vision</strong> : Une alternative à Firebase <strong>blazing fast en lecture et écriture</strong>, orientée <strong>Web + Natif (offline-first)</strong>, déployable partout (d&#39;un mode embarqué sans dépendance jusqu&#39;au cluster Multi-Raft et GCP), combinant la simplicité d&#39;une <strong>API en arbre</strong>, des <strong>requêtes expressives indexées</strong>, une <strong>sécurité RLS intégrée au moteur</strong> et la rigueur d&#39;un cœur <strong>Zig testé par simulation déterministe (DST)</strong>.</p>
@@ -87,7 +93,7 @@
 </li>
 <li><strong>Blazing fast R/W mesuré et prévisible</strong> : un vrai moteur <strong>LSM-Tree + WAL en Zig</strong>, sans auto-indexation aveugle (zéro explosion d&#39;écriture surprise), avec budgets de scan et backpressure natifs.
 </li>
-<li>*<em>Sécurité de première classe (fin du </em>« rules are not filters »<em>)<strong> : les règles RLS sont compilées directement dans le Query Planner et le moteur d&#39;abonnements, avec gestion de la </strong>révocation temps réel</em>*.
+<li><strong>Sécurité de première classe (fin du <em>« rules are not filters »</em>)</strong> : les règles RLS sont compilées directement dans le Query Planner et le moteur d&#39;abonnements, avec gestion de la <strong>révocation temps réel</strong>.
 </li>
 <li><strong>Local-first honnête &amp; multi-plateforme</strong> : cœur canonique compilé en <strong>Zig</strong> (serveur natif, <code>wasm32</code> Web, <code>N-API</code> Node/Bun, <code>C-ABI</code> Swift/Kotlin) pour une sémantique 100 % identique partout.
 </li>

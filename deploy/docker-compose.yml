@@ -88,8 +88,6 @@ services:
       ZDB_WS_IDLE_TIMEOUT_SEC: "3600"
       ZDB_WS_MAX_PENDING_BYTES: "1048576"
       ZDB_WS_MAX_SUBS_PER_CONN: "256"
-      ZDB_WS_MAX_PENDING_BYTES: "1048576"
-      ZDB_WS_MAX_SUBS_PER_CONN: "256"
       ZDB_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
       ZDB_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
       ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:-zdb-local-dev-jwt-secret-change-in-prod-32b}

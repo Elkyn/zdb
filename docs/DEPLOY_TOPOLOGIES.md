@@ -71,7 +71,7 @@ Key architectural invariants:
 3. **Linearizable vs. Follower Reads**: `ReadIndex` provides linearizable reads; `follower_reads` enforce both bounded replication staleness and the cluster `security_version` watermark, automatically falling back to leader `ReadIndex` after any ACL revocation.
 4. **Stateless Gateway Lifecycle (`deploy/cloudrun-gateway.yaml`)**:
    - Configured with `timeoutSeconds: 3600` (Cloud Run 60-minute WebSocket ceiling) and `containerConcurrency: 1000`.
-   - Clients reconnect transparently using `Cursor { database_epoch, partition_id, revision, query_hash, security_version }` (`sdks/` resumable reconnection sequence: refresh JWT -> flush idempotent outbox -> reconcile ACKs -> pull deltas from `Cursor`).
+   - Clients reconnect using `Cursor { database_epoch, partition_id, revision, query_hash, security_version }`: `ZdbClient` with `autoReconnect: true` handles WebSocket transport reconnection while applications manage resubscription and `resync` events; `OfflineZdbClient` builds on top of this with managed offline cache/outbox reconciliation (refresh JWT -> flush idempotent outbox -> reconcile ACKs -> pull deltas from `Cursor`).
    - Gateways enforce per-connection/per-tenant quotas (`ZDB_WS_MAX_PENDING_BYTES`, `ZDB_WS_MAX_SUBS_PER_CONN`) and emit `FORCE_RESYNC` cleanly for slow consumers without OOM.
 
 ---
@@ -123,12 +123,12 @@ Per [`ARCHITECTURE_PLAN.md`](ARCHITECTURE_PLAN.md) and [`SPEC_CODECS.md`](SPEC_C
 | `ZDB_CORE_ENDPOINTS` | `""` | `zdb-core:9090` / headless K8s `:9090` list | `gateway` | Comma-separated Core RPC endpoints |
 | `ZDB_RAFT_ADDR` | `127.0.0.1:7656` | `0.0.0.0:9100` | `core` | Internal Core-to-Core Raft TCP listen address |
 | `ZDB_RAFT_ENABLED` | `false` | `"true"` *(Raft profiles & K8s)* | `core` | Enable Single/Multi-Raft consensus |
-| `ZDB_NODE_ID` *(fallback: `ZDB_RAFT_NODE_ID`, `POD_NAME`)* | `node-1` *(1-based)* | `"1".."3"` (Compose) / `metadata.name` (K8s -> 1-based peer ID) | `core`, `gateway` | Unique node identifier (1-based Raft peer ID; StatefulSet `zdb-core-0` resolves to peer `1`) |
+| `ZDB_NODE_ID` *(fallback: `ZDB_RAFT_NODE_ID`, `POD_NAME`)* | `node-1` | `"1".."3"` (Compose) / `metadata.name` (K8s -> 1-based peer ID) | `core`, `gateway` | Unique string node identifier (literal default `node-1`; in Raft clusters, maps to a 1-based Raft peer ID — e.g., StatefulSet `zdb-core-0` resolves to peer `1`) |
 | `ZDB_RAFT_PEERS` *(alias: `ZDB_PEERS`)* | `""` | `1=host1:9100,2=host2:9100,3=host3:9100` | `core` | 1-based peer map (`id=host:port,...` or `id@host:port,...`) |
 | `ZDB_RAFT_GROUPS` | `1` | *(inherits `1` unless set)* | `core` | Number of Multi-Raft consensus groups (`fnv1a64(partition_id) % N`) |
 | `ZDB_BLOCK_CACHE_MB` | `32` | *(inherits `32` unless set)* | `core`, `single-node` | Shared SLRU SSTable block cache size in MiB |
 | `ZDB_ARCHIVE_ENDPOINT` | `""` | `http://archive-emulator:9000` | `core`, `single-node` | Backup archive target: local directory path (e.g., `./archive`) or HTTP endpoint |
-| `ZDB_ARCHIVE_BUCKET` | `""` | `zdb-backups` | `core`, `single-node` | Target bucket/prefix name on the archive endpoint |
+| `ZDB_ARCHIVE_BUCKET` | `zdb-backups` *(effective default when empty)* | `zdb-backups` | `core`, `single-node` | Target bucket/prefix name on the archive endpoint |
 | `ZDB_BACKUP_INTERVAL_SEC` | `0` *(disabled)* | `"3600"` *(K8s StatefulSet)* | `core`, `single-node` | Periodic automated full backup interval in seconds (`0` disables) |
 | `ZDB_GC_INTERVAL_SEC` | `0` *(disabled)* | `"60"` | `core`, `single-node` | Background MVCC/tombstone GC sweep interval in seconds (`0` disables) |
 | `ZDB_GC_RETENTION_SEC` | `86400` | `"86400"` | `core`, `single-node` | ChangeJournal / receipt / tombstone retention window in seconds |
@@ -145,9 +145,10 @@ Per [`ARCHITECTURE_PLAN.md`](ARCHITECTURE_PLAN.md) and [`SPEC_CODECS.md`](SPEC_C
 - **`GET /healthz`**: Liveness probe (`200 OK` when the event loop and HTTP server are responsive).
 - **`GET /readyz`**:
   - **Single-Node & Core modes**: Lock-free readiness probe (`server/http_ws.zig`) reporting cached runtime readiness (`ready_atomic`), LSM poison status (`!lsm.isPoisoned()`), and cached per-group Raft health (`consecutive_step_errors < 3` across all groups, refreshed asynchronously). It does **not** perform a synchronous quorum round-trip or unconditionally prove a reachable leader on every probe.
-  - **Gateway mode**: Pings a configured Core RPC endpoint and returns `200 OK` (`{"ready":true}`) when reachable (`503` otherwise); `database_epoch` and `current_seq` details are included only when monitoring/admin JWT credentials are presented.
+  - **Gateway mode**: Pings a configured Core RPC endpoint and returns `200 OK` (`{"ready":true}`) when reachable (`503` otherwise); detailed backend status (`mode`, `database_epoch`, `current_seq`) is included when authenticated with monitoring (`role: "metrics"`) or admin JWT credentials, **or** when no JWT verifier (`ZDB_JWKS_URL` / `ZDB_JWT_HS256_SECRET`) is configured or anonymous dev mode is enabled.
 - **`GET /metrics`** (and `GET /metrics?format=json`): Exports the 15 required engine metrics (documented in [`BENCHMARKS.md`](BENCHMARKS.md) §4):
   `commit_latency_p50`, `commit_latency_p95`, `commit_latency_p99`, `commit_latency_p999`, `write_amplification`, `index_entries_per_write`, `records_scanned_per_result`, `subscription_candidates_per_write`, `subscription_fanout`, `changefeed_lag`, `pending_socket_bytes`, `offline_replay_latency`, `transaction_conflict_rate`, `cache_hit_ratio`, `storage_bytes_per_record`.
+  - **Live metric semantics**: On a live server, `cache_hit_ratio` reflects LSM SSTable block-cache hits (`block_cache_hits` / `block_cache_misses`) and `storage_bytes_per_record` approximates bytes per commit (`storage_bytes / max(1, commit_count)`).
   - **Access control**: Single-Node and Core serve `/metrics` without an application-level JWT check (protect via `NetworkPolicy` or an authenticated reverse proxy); Gateway mode requires a monitoring (`role: "metrics"`) or admin bearer JWT whenever JWT verification is configured and anonymous dev mode is disabled.
 
 ---
@@ -191,8 +192,9 @@ You can run the stateless Gateway and stateful Core directly as two local proces
   --listen=127.0.0.1:8081 \
   --core-rpc-listen=127.0.0.1:9090
 
-# Terminal 2: Start Stateless Gateway on localhost:8080 pointing to localhost Core
-PORT=8080 ZDB_CORE_ENDPOINTS=127.0.0.1:9090 \
+# Terminal 2: Start Stateless Gateway bound to loopback localhost:8080 pointing to localhost Core
+# (Use ZDB_HTTP_ADDR=127.0.0.1:8080 rather than bare PORT=8080, which binds 0.0.0.0)
+ZDB_HTTP_ADDR=127.0.0.1:8080 ZDB_CORE_ENDPOINTS=127.0.0.1:9090 \
   ./zig-out/bin/zdb-server --mode=gateway
 
 # Terminal 3: Verify health and metrics locally
@@ -200,6 +202,8 @@ curl -fsS http://127.0.0.1:8081/healthz
 curl -fsS http://127.0.0.1:8080/healthz
 curl -fsS http://127.0.0.1:8081/metrics
 ```
+
+> **Core RPC encryption note**: Omitting `ZDB_GATEWAY_SECRET` allows plaintext Core RPC on local loopback in development only. For any non-loopback or production deployment, set a strong `ZDB_GATEWAY_SECRET` (≥ 32 bytes) on both Core and Gateway to enforce `ZDB-ENC2` X25519 + ChaCha20-Poly1305 AEAD encryption.
 
 ### 4.3 Local Containerized Verification (When Docker Engine Is Installed Locally)
 
@@ -213,7 +217,10 @@ curl -fsS http://127.0.0.1:8081/metrics
 | `zdb-gateway-raft` (`--profile raft`) | `:8088` | Stateless Gateway in front of 3-node Raft Core (`:18081`, `:18082`, `:18083`) |
 | `archive-emulator` (MinIO) | `127.0.0.1:9000` / `:9001` | Local S3-compatible emulator API & web console |
 
-> **Archive emulator note**: MinIO in Docker Compose is a local S3-compatible emulator container, whereas ZDB's HTTP archive client authenticates via bearer/auth headers (`ZDB_ARCHIVE_BEARER_TOKEN`) rather than AWS SigV4 signing. For out-of-the-box local backup and PITR testing without an authenticated HTTP proxy, pass a local filesystem path directly via `--archive-endpoint ./archive`.
+> **Archive emulator, profile & dev-secret notes**:
+> - **Profiles**: Passing `--profile single-node` or `--profile raft` to `docker compose` **adds** those profiled services alongside the unprofiled default services (`zdb-core`, `zdb-gateway`, `archive-emulator`).
+> - **Dev secret warning**: `deploy/docker-compose.yml` includes a known local dev HS256 JWT secret (`ZDB_JWT_HS256_SECRET`) and dev `ZDB_GATEWAY_SECRET` with host-exposed ports for disposable local testing only — replace or remove the dev secrets and restrict published ports before any non-local exposure.
+> - **Archive emulator**: MinIO in Docker Compose is a local S3-compatible emulator container, whereas ZDB's HTTP archive client authenticates via bearer/auth headers (`ZDB_ARCHIVE_BEARER_TOKEN`) rather than AWS SigV4 signing. For out-of-the-box local backup and PITR testing without an authenticated HTTP proxy, pass a local filesystem path directly via `--archive-endpoint ./archive`.
 
 Run **only** against a local Docker daemon — never push to or provision live cloud clusters:
 
