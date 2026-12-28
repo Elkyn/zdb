@@ -5490,6 +5490,7 @@ pub const HttpWsServer = struct {
             if ((fds[0].revents & std.posix.POLL.IN) == 0) continue;
 
             const stream = self.net_server.accept(self.io) catch continue;
+            enableTcpNoDelay(stream.socket.handle);
             self.threads_mutex.lockUncancelable(self.io);
             const active_http = self.conn_threads.items.len;
             self.threads_mutex.unlock(self.io);
@@ -6714,10 +6715,97 @@ pub fn writeWsFrameBounded(
         std.mem.writeInt(u64, hdr[2..10], payload.len, .big);
         hlen = 10;
     }
-    try writeAllBounded(stream.socket.handle, hdr[0..hlen], clock, deadline_ns);
-    if (payload.len > 0) {
-        try writeAllBounded(stream.socket.handle, payload, clock, deadline_ns);
+    if (hlen + payload.len <= 4096) {
+        var combined: [4096]u8 = undefined;
+        @memcpy(combined[0..hlen], hdr[0..hlen]);
+        if (payload.len > 0) {
+            @memcpy(combined[hlen .. hlen + payload.len], payload);
+        }
+        try writeAllBounded(stream.socket.handle, combined[0 .. hlen + payload.len], clock, deadline_ns);
+    } else {
+        try writeAllBounded(stream.socket.handle, hdr[0..hlen], clock, deadline_ns);
+        if (payload.len > 0) {
+            try writeAllBounded(stream.socket.handle, payload, clock, deadline_ns);
+        }
     }
+}
+
+pub fn enableTcpNoDelay(fd: std.posix.fd_t) void {
+    const one: c_int = 1;
+    std.posix.setsockopt(fd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
+}
+
+/// Non-blocking TCP connect with a bounded wall-clock timeout (`timeout_ms`).
+/// Avoids Zig 0.17.1 `std.Io.Threaded` unimplemented `.timeout` panic AND Linux's ~127s
+/// default SYN retransmission stall when connecting to blackholed (`iptables DROP`) peers.
+pub fn connectTcpWithTimeout(addr: std.Io.net.IpAddress, timeout_ms: i32) error{ ConnectFailed, ConnectTimeout }!std.Io.net.Stream {
+    const posix = std.posix;
+    var sa_in: posix.sockaddr.in = undefined;
+    var sa_in6: posix.sockaddr.in6 = undefined;
+    var family: u32 = undefined;
+    var sa_ptr: *const posix.sockaddr = undefined;
+    var sa_len: posix.socklen_t = undefined;
+
+    switch (addr) {
+        .ip4 => |v4| {
+            family = posix.AF.INET;
+            sa_in = .{
+                .family = posix.AF.INET,
+                .port = std.mem.nativeToBig(u16, v4.port),
+                .addr = @bitCast(v4.bytes),
+                .zero = @splat(0),
+            };
+            sa_ptr = @ptrCast(&sa_in);
+            sa_len = @sizeOf(posix.sockaddr.in);
+        },
+        .ip6 => |v6| {
+            family = posix.AF.INET6;
+            sa_in6 = .{
+                .family = posix.AF.INET6,
+                .port = std.mem.nativeToBig(u16, v6.port),
+                .flowinfo = v6.flow,
+                .addr = v6.bytes,
+                .scope_id = v6.interface.index,
+            };
+            sa_ptr = @ptrCast(&sa_in6);
+            sa_len = @sizeOf(posix.sockaddr.in6);
+        },
+    }
+
+    const sock_rc = posix.system.socket(family, posix.SOCK.STREAM, posix.IPPROTO.TCP);
+    if (posix.errno(sock_rc) != .SUCCESS) return error.ConnectFailed;
+    const fd: posix.socket_t = @intCast(sock_rc);
+    errdefer _ = posix.system.close(fd);
+
+    // Enable O_NONBLOCK for bounded connect()
+    const orig_flags_rc = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
+    if (posix.errno(orig_flags_rc) != .SUCCESS) return error.ConnectFailed;
+    const orig_flags: u32 = @bitCast(@as(i32, @intCast(orig_flags_rc)));
+    const nonblock_bit: u32 = @bitCast(posix.O{ .NONBLOCK = true });
+    _ = posix.system.fcntl(fd, posix.F.SETFL, @as(usize, orig_flags | nonblock_bit));
+
+    const conn_rc = posix.system.connect(fd, sa_ptr, sa_len);
+    switch (posix.errno(conn_rc)) {
+        .SUCCESS => {},
+        .INPROGRESS, .AGAIN => {
+            var pfd = [_]posix.pollfd{.{
+                .fd = fd,
+                .events = posix.POLL.OUT,
+                .revents = 0,
+            }};
+            const ready = posix.poll(&pfd, timeout_ms) catch return error.ConnectFailed;
+            if (ready == 0) return error.ConnectTimeout;
+            var so_err: c_int = 0;
+            var so_len: posix.socklen_t = @sizeOf(c_int);
+            const gso_rc = posix.system.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, @ptrCast(&so_err), &so_len);
+            if (posix.errno(gso_rc) != .SUCCESS or so_err != 0) return error.ConnectFailed;
+        },
+        else => return error.ConnectFailed,
+    }
+
+    // Restore blocking mode so subsequent Stream reads/writes honor SO_SNDTIMEO/SO_RCVTIMEO
+    _ = posix.system.fcntl(fd, posix.F.SETFL, @as(usize, orig_flags & ~nonblock_bit));
+    return .{ .socket = .{ .handle = fd, .address = addr } };
 }
 
 pub fn writeWsFrame(stream: std.Io.net.Stream, io: std.Io, opcode: u4, payload: []const u8) !void {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const zdb_core = @import("core");
 const http_ws = @import("http_ws.zig");
@@ -613,6 +614,7 @@ pub const CoreRpcServer = struct {
             if ((fds[0].revents & std.posix.POLL.IN) == 0) continue;
 
             const stream = self.net_server.accept(self.io) catch continue;
+            http_ws.enableTcpNoDelay(stream.socket.handle);
             self.threads_mutex.lockUncancelable(self.io);
             const active_conns = self.conn_threads.items.len;
             self.threads_mutex.unlock(self.io);
@@ -1390,8 +1392,16 @@ pub const CoreRpcClient = struct {
         disconnect_cb: ?DisconnectCallback,
     ) !*CoreRpcClient {
         const addr = try archive.local_object_store.resolveConnectAddress(io, endpoint);
-        const stream = try addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
+        const stream = try http_ws.connectTcpWithTimeout(addr, 1500);
         errdefer stream.close(io);
+        http_ws.enableTcpNoDelay(stream.socket.handle);
+        const tv = std.posix.timeval{ .sec = 2, .usec = 0 };
+        std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+        if (builtin.os.tag == .linux) {
+            const TCP_USER_TIMEOUT: u32 = 18;
+            const user_timeout_ms: c_uint = 2500;
+            std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, TCP_USER_TIMEOUT, std.mem.asBytes(&user_timeout_ms)) catch {};
+        }
 
         const channel = try SecureChannel.handshakeInitiatorForRole(stream, io, cluster_secret, .gateway_rpc, 0);
 

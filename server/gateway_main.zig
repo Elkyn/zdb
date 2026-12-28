@@ -654,6 +654,7 @@ pub const GatewayServer = struct {
             if ((fds[0].revents & std.posix.POLL.IN) == 0) continue;
 
             const stream = self.net_server.accept(self.io) catch continue;
+            http_ws.enableTcpNoDelay(stream.socket.handle);
             self.threads_mutex.lockUncancelable(self.io);
             const active_threads = self.conn_threads.items.len;
             self.threads_mutex.unlock(self.io);
@@ -1106,6 +1107,24 @@ pub const GatewayServer = struct {
         if (std.mem.eql(u8, req.method, "GET") and (std.mem.eql(u8, req.path_no_query, "/studio") or std.mem.eql(u8, req.path_no_query, "/studio/"))) {
             writeHttpResp(stream, self.io, 200, "text/html; charset=utf-8", http_ws.studio_html) catch {};
             return;
+        }
+
+        const is_admin_path = std.mem.startsWith(u8, req.path_no_query, "/admin/") or std.mem.eql(u8, req.path_no_query, "/admin");
+        if (is_admin_path) {
+            if (req.origin) |origin| {
+                if (!http_ws.isAllowedAdminOrigin(origin, req.host, self.config.listen, self.bound_port)) {
+                    writeHttpResp(stream, self.io, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin admin request rejected\"}") catch {};
+                    return;
+                }
+            }
+            if (std.mem.eql(u8, req.method, "POST") or std.mem.eql(u8, req.method, "PUT") or std.mem.eql(u8, req.method, "DELETE")) {
+                const ct = req.content_type orelse "";
+                const media = std.mem.trim(u8, if (std.mem.findScalar(u8, ct, ';')) |semi| ct[0..semi] else ct, " \t");
+                if (!std.ascii.eqlIgnoreCase(media, "application/json")) {
+                    writeHttpResp(stream, self.io, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"mutating /admin/* requests require Content-Type: application/json\"}") catch {};
+                    return;
+                }
+            }
         }
 
         const admin_sec_action: ?http_ws.AdminSecurityAction = if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/rls"))
@@ -2092,6 +2111,9 @@ const ParsedHttpHead = struct {
     sec_websocket_key: ?[]const u8,
     accept: ?[]const u8,
     bearer_token: ?[]const u8,
+    host: ?[]const u8 = null,
+    origin: ?[]const u8 = null,
+    content_type: ?[]const u8 = null,
 };
 
 fn isValidHttpHeaderName(name: []const u8) bool {
@@ -2157,6 +2179,9 @@ pub fn parseHttpHead(head: []const u8) !ParsedHttpHead {
     var content_length: usize = 0;
     var seen_content_length = false;
     var seen_host = false;
+    var host_hdr: ?[]const u8 = null;
+    var origin_hdr: ?[]const u8 = null;
+    var content_type_hdr: ?[]const u8 = null;
     var has_upgrade_ws = false;
     var sec_key: ?[]const u8 = null;
     var accept: ?[]const u8 = null;
@@ -2188,6 +2213,11 @@ pub fn parseHttpHead(head: []const u8) !ParsedHttpHead {
         } else if (std.ascii.eqlIgnoreCase(name, "host")) {
             if (seen_host or val.len == 0) return error.InvalidHttp;
             seen_host = true;
+            host_hdr = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "origin")) {
+            origin_hdr = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "content-type")) {
+            content_type_hdr = val;
         } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
             if (std.ascii.eqlIgnoreCase(val, "websocket")) has_upgrade_ws = true;
         } else if (std.ascii.eqlIgnoreCase(name, "sec-websocket-key")) {
@@ -2213,6 +2243,9 @@ pub fn parseHttpHead(head: []const u8) !ParsedHttpHead {
         .sec_websocket_key = sec_key,
         .accept = accept,
         .bearer_token = bearer_token,
+        .host = host_hdr,
+        .origin = origin_hdr,
+        .content_type = content_type_hdr,
     };
 }
 

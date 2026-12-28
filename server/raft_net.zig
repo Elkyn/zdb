@@ -1,7 +1,9 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const zdb_core = @import("core");
 const archive = @import("archive/mod.zig");
+const http_ws = @import("http_ws.zig");
 const cluster_crypto = @import("cluster_crypto.zig");
 const logger = @import("logger.zig");
 
@@ -113,11 +115,25 @@ const OutboundFrame = struct {
     payload: []u8,
 };
 
-const max_outbound_queue_frames: usize = 4096;
+const max_peer_outbound_frames: usize = 1024;
+
+const PeerSender = struct {
+    net: *PeerTcpRaftNetwork,
+    peer_id: NodeId,
+    endpoint: []const u8,
+    queue_mutex: std.Io.Mutex = .init,
+    queue_cond: std.Io.Condition = .init,
+    queue: std.ArrayList(OutboundFrame) = .empty,
+    conn_mutex: std.Io.Mutex = .init,
+    conn: ?OutPeerConn = null,
+    retry_after_ns: i64 = 0,
+    thread: ?std.Thread = null,
+};
 
 /// Real multi-machine TCP `NetworkIO` transport for `zdb-server --mode=core`.
 /// Supports multiplexing 1..N Multi-Raft groups over a single TCP listener (`--raft-listen`)
-/// and shared peer connections, with optional `ZDB-ENC1` AEAD encryption & zero-downtime key rotation.
+/// and isolated per-peer outbound sender threads (so a blackholed peer can never stall
+/// healthy quorum peers), with optional `ZDB-ENC1` AEAD encryption & zero-downtime key rotation.
 /// Wire frame: `[group_id: u32 LE][from_node: u32 LE][payload_len: u32 LE][payload]`.
 pub const PeerTcpRaftNetwork = struct {
     allocator: Allocator,
@@ -141,14 +157,7 @@ pub const PeerTcpRaftNetwork = struct {
     on_inbound_wake_ptr: ?*anyopaque = null,
     on_inbound_wake_fn: ?*const fn (ptr: *anyopaque) void = null,
 
-    out_queue_mutex: std.Io.Mutex = .init,
-    out_queue_cond: std.Io.Condition = .init,
-    out_queue: std.ArrayList(OutboundFrame) = .empty,
-    sender_thread: ?std.Thread = null,
-
-    out_mutex: std.Io.Mutex = .init,
-    out_streams: std.AutoHashMapUnmanaged(NodeId, OutPeerConn) = .empty,
-    peer_retry_after_ns: std.AutoHashMapUnmanaged(NodeId, i64) = .empty,
+    peer_senders: std.AutoHashMapUnmanaged(NodeId, *PeerSender) = .empty,
 
     accept_thread: ?std.Thread = null,
     threads_mutex: std.Io.Mutex = .init,
@@ -206,42 +215,58 @@ pub const PeerTcpRaftNetwork = struct {
         }
         self.allowed_peer_ids = try allow_list.toOwnedSlice(allocator);
 
+        var ep_it = self.peer_endpoints.iterator();
+        while (ep_it.next()) |entry| {
+            const ps = try allocator.create(PeerSender);
+            errdefer allocator.destroy(ps);
+            ps.* = .{
+                .net = self,
+                .peer_id = entry.key_ptr.*,
+                .endpoint = entry.value_ptr.*,
+            };
+            try self.peer_senders.put(allocator, entry.key_ptr.*, ps);
+            ps.thread = try std.Thread.spawn(.{}, peerSenderLoop, .{ps});
+        }
+
         self.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
-        self.sender_thread = try std.Thread.spawn(.{}, senderLoop, .{self});
         return self;
     }
 
     pub fn destroy(self: *PeerTcpRaftNetwork) void {
         self.stop_requested.store(true, .release);
 
-        self.out_queue_mutex.lockUncancelable(self.io);
-        self.out_queue_cond.broadcast(self.io);
-        self.out_queue_mutex.unlock(self.io);
+        var ps_it1 = self.peer_senders.valueIterator();
+        while (ps_it1.next()) |ps_ptr| {
+            const ps = ps_ptr.*;
+            ps.queue_mutex.lockUncancelable(self.io);
+            ps.queue_cond.broadcast(self.io);
+            ps.queue_mutex.unlock(self.io);
 
-        self.out_mutex.lockUncancelable(self.io);
-        var sit = self.out_streams.valueIterator();
-        while (sit.next()) |oc| {
-            oc.stream.shutdown(self.io, .both) catch {};
+            ps.conn_mutex.lockUncancelable(self.io);
+            if (ps.conn) |*oc| {
+                oc.stream.shutdown(self.io, .both) catch {};
+            }
+            ps.conn_mutex.unlock(self.io);
         }
-        self.out_mutex.unlock(self.io);
 
-        if (self.sender_thread) |t| t.join();
+        var ps_it2 = self.peer_senders.valueIterator();
+        while (ps_it2.next()) |ps_ptr| {
+            const ps = ps_ptr.*;
+            if (ps.thread) |t| t.join();
+            ps.queue_mutex.lockUncancelable(self.io);
+            for (ps.queue.items) |f| self.allocator.free(f.payload);
+            ps.queue.deinit(self.allocator);
+            ps.queue_mutex.unlock(self.io);
+            if (ps.conn) |*oc| {
+                oc.channel.deinit();
+                oc.stream.close(self.io);
+                ps.conn = null;
+            }
+            self.allocator.destroy(ps);
+        }
+        self.peer_senders.deinit(self.allocator);
+
         if (self.accept_thread) |t| t.join();
-
-        self.out_queue_mutex.lockUncancelable(self.io);
-        for (self.out_queue.items) |f| self.allocator.free(f.payload);
-        self.out_queue.deinit(self.allocator);
-        self.out_queue_mutex.unlock(self.io);
-
-        self.out_mutex.lockUncancelable(self.io);
-        var sit2 = self.out_streams.valueIterator();
-        while (sit2.next()) |oc| {
-            oc.channel.deinit();
-            oc.stream.close(self.io);
-        }
-        self.out_streams.deinit(self.allocator);
-        self.peer_retry_after_ns.deinit(self.allocator);
-        self.out_mutex.unlock(self.io);
 
         self.threads_mutex.lockUncancelable(self.io);
         const slots = self.conn_threads.toOwnedSlice(self.allocator) catch &.{};
@@ -365,6 +390,18 @@ pub const PeerTcpRaftNetwork = struct {
         }
     }
 
+    fn enableRaftTcpNoDelay(fd: std.posix.fd_t) void {
+        const one: c_int = 1;
+        std.posix.setsockopt(fd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
+        if (builtin.os.tag == .linux) {
+            // Abort blackholed TCP connections (e.g. iptables DROP / VPC partition) in 1.5s
+            // instead of Linux's default ~15 minute TCP retransmission timeout.
+            const TCP_USER_TIMEOUT: u32 = 18;
+            const user_timeout_ms: c_uint = 1500;
+            std.posix.setsockopt(fd, std.posix.IPPROTO.TCP, TCP_USER_TIMEOUT, std.mem.asBytes(&user_timeout_ms)) catch {};
+        }
+    }
+
     fn acceptLoop(self: *PeerTcpRaftNetwork) void {
         var fds = [_]std.posix.pollfd{.{
             .fd = self.server.socket.handle,
@@ -378,6 +415,7 @@ pub const PeerTcpRaftNetwork = struct {
             if ((fds[0].revents & std.posix.POLL.IN) == 0) continue;
 
             const stream = self.server.accept(self.io) catch continue;
+            enableRaftTcpNoDelay(stream.socket.handle);
             self.threads_mutex.lockUncancelable(self.io);
             const active_raft_conns = self.conn_threads.items.len;
             self.threads_mutex.unlock(self.io);
@@ -451,33 +489,34 @@ pub const PeerTcpRaftNetwork = struct {
         }
     }
 
-    /// Non-blocking outbound enqueue so `RaftNode.step()` never performs blocking TCP I/O
-    /// while `engine_mutex` is held. A dedicated `senderLoop` thread drains frames to peers.
+    /// Non-blocking per-peer outbound enqueue so `RaftNode.step()` never performs blocking TCP I/O
+    /// while `engine_mutex` is held, and a blackholed peer can NEVER stall healthy peers.
     fn sendForGroup(self: *PeerTcpRaftNetwork, group_id: u32, from: NodeId, to: NodeId, payload: []const u8) NetworkError!void {
         if (self.stop_requested.load(.acquire)) return;
-        if (!self.peer_endpoints.contains(to)) return error.InvalidNode;
+        const ps = self.peer_senders.get(to) orelse return error.InvalidNode;
 
         const dup = self.allocator.dupe(u8, payload) catch return error.OutOfMemory;
-        self.out_queue_mutex.lockUncancelable(self.io);
-        if (self.out_queue.items.len >= max_outbound_queue_frames) {
-            const oldest = self.out_queue.orderedRemove(0);
+        ps.queue_mutex.lockUncancelable(self.io);
+        if (ps.queue.items.len >= max_peer_outbound_frames) {
+            const oldest = ps.queue.orderedRemove(0);
             self.allocator.free(oldest.payload);
         }
-        self.out_queue.append(self.allocator, .{
+        ps.queue.append(self.allocator, .{
             .group_id = group_id,
             .from = from,
             .to = to,
             .payload = dup,
         }) catch {
-            self.out_queue_mutex.unlock(self.io);
+            ps.queue_mutex.unlock(self.io);
             self.allocator.free(dup);
             return error.OutOfMemory;
         };
-        self.out_queue_cond.signal(self.io);
-        self.out_queue_mutex.unlock(self.io);
+        ps.queue_cond.signal(self.io);
+        ps.queue_mutex.unlock(self.io);
     }
 
-    fn senderLoop(self: *PeerTcpRaftNetwork) void {
+    fn peerSenderLoop(ps: *PeerSender) void {
+        const self = ps.net;
         var batch: std.ArrayList(OutboundFrame) = .empty;
         defer {
             for (batch.items) |f| self.allocator.free(f.payload);
@@ -485,20 +524,20 @@ pub const PeerTcpRaftNetwork = struct {
         }
 
         while (true) {
-            self.out_queue_mutex.lockUncancelable(self.io);
-            while (self.out_queue.items.len == 0 and !self.stop_requested.load(.acquire)) {
-                self.out_queue_cond.waitUncancelable(self.io, &self.out_queue_mutex);
+            ps.queue_mutex.lockUncancelable(self.io);
+            while (ps.queue.items.len == 0 and !self.stop_requested.load(.acquire)) {
+                ps.queue_cond.waitUncancelable(self.io, &ps.queue_mutex);
             }
             if (self.stop_requested.load(.acquire)) {
-                self.out_queue_mutex.unlock(self.io);
+                ps.queue_mutex.unlock(self.io);
                 return;
             }
-            std.mem.swap(std.ArrayList(OutboundFrame), &batch, &self.out_queue);
-            self.out_queue_mutex.unlock(self.io);
+            std.mem.swap(std.ArrayList(OutboundFrame), &batch, &ps.queue);
+            ps.queue_mutex.unlock(self.io);
 
             for (batch.items) |f| {
                 if (!self.stop_requested.load(.acquire)) {
-                    self.sendFrameBlocking(f.group_id, f.from, f.to, f.payload);
+                    sendFrameToPeer(ps, f.group_id, f.from, f.payload);
                 }
                 self.allocator.free(f.payload);
             }
@@ -506,54 +545,58 @@ pub const PeerTcpRaftNetwork = struct {
         }
     }
 
-    fn sendFrameBlocking(self: *PeerTcpRaftNetwork, group_id: u32, from: NodeId, to: NodeId, payload: []const u8) void {
+    fn closePeerConn(ps: *PeerSender) void {
+        const self = ps.net;
+        ps.conn_mutex.lockUncancelable(self.io);
+        const old = ps.conn;
+        ps.conn = null;
+        ps.conn_mutex.unlock(self.io);
+        if (old) |oc_val| {
+            var oc = oc_val;
+            oc.channel.deinit();
+            oc.stream.close(self.io);
+        }
+    }
+
+    fn sendFrameToPeer(ps: *PeerSender, group_id: u32, from: NodeId, payload: []const u8) void {
+        const self = ps.net;
         if (self.stop_requested.load(.acquire)) return;
-        const ep = self.peer_endpoints.get(to) orelse return;
 
         var hdr: [tcp_raft_hdr_len]u8 = undefined;
         std.mem.writeInt(u32, hdr[0..4], group_id, .little);
         std.mem.writeInt(u32, hdr[4..8], from, .little);
         std.mem.writeInt(u32, hdr[8..12], @intCast(payload.len), .little);
 
-        self.out_mutex.lockUncancelable(self.io);
-        defer self.out_mutex.unlock(self.io);
-
         const now_ns = self.clock.nowNs();
         const backoff_ns: i64 = 200 * std.time.ns_per_ms;
 
         for (0..2) |_| {
-            const conn_ptr = self.out_streams.getPtr(to) orelse blk: {
-                if (self.peer_retry_after_ns.get(to)) |retry_after| {
-                    if (now_ns < retry_after) return;
-                }
-                const addr = archive.local_object_store.resolveConnectAddress(self.io, ep) catch {
-                    self.peer_retry_after_ns.put(self.allocator, to, now_ns + backoff_ns) catch {};
+            if (ps.conn == null) {
+                if (now_ns < ps.retry_after_ns) return;
+                const addr = archive.local_object_store.resolveConnectAddress(self.io, ps.endpoint) catch {
+                    ps.retry_after_ns = self.clock.nowNs() + backoff_ns;
                     return;
                 };
-                const s = addr.connect(self.io, .{ .mode = .stream, .protocol = .tcp }) catch {
-                    self.peer_retry_after_ns.put(self.allocator, to, now_ns + backoff_ns) catch {};
+                const s = http_ws.connectTcpWithTimeout(addr, 400) catch {
+                    ps.retry_after_ns = self.clock.nowNs() + backoff_ns;
                     return;
                 };
-                // Bound blocking TCP send/handshake I/O so a single blackhole peer cannot wedge
-                // `senderLoop` and starve heartbeats to healthy peers or block `destroy()`.
-                const tv = std.posix.timeval{ .sec = 2, .usec = 0 };
+                enableRaftTcpNoDelay(s.socket.handle);
+                const tv = std.posix.timeval{ .sec = 1, .usec = 0 };
                 std.posix.setsockopt(s.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
                 std.posix.setsockopt(s.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
                 const ch = SecureChannel.handshakeInitiatorForRole(s, self.io, self.cluster_secret, .raft_peer, self.self_id) catch {
                     s.close(self.io);
-                    self.peer_retry_after_ns.put(self.allocator, to, now_ns + backoff_ns) catch {};
+                    ps.retry_after_ns = self.clock.nowNs() + backoff_ns;
                     return;
                 };
-                _ = self.peer_retry_after_ns.remove(to);
-                self.out_streams.put(self.allocator, to, .{ .stream = s, .channel = ch }) catch {
-                    var ch_mut = ch;
-                    ch_mut.deinit();
-                    s.close(self.io);
-                    return;
-                };
-                break :blk self.out_streams.getPtr(to).?;
-            };
+                ps.retry_after_ns = 0;
+                ps.conn_mutex.lockUncancelable(self.io);
+                ps.conn = .{ .stream = s, .channel = ch };
+                ps.conn_mutex.unlock(self.io);
+            }
 
+            const conn_ptr = &(ps.conn.?);
             const send_ok = blk_send: {
                 if (conn_ptr.channel.enabled) {
                     const plain = self.allocator.alloc(u8, tcp_raft_hdr_len + payload.len) catch return;
@@ -570,13 +613,9 @@ pub const PeerTcpRaftNetwork = struct {
                 }
             };
             if (send_ok) return;
-            if (self.out_streams.fetchRemove(to)) |kv| {
-                var oc = kv.value;
-                oc.channel.deinit();
-                oc.stream.close(self.io);
-            }
+            closePeerConn(ps);
         }
-        self.peer_retry_after_ns.put(self.allocator, to, now_ns + backoff_ns) catch {};
+        ps.retry_after_ns = self.clock.nowNs() + backoff_ns;
     }
 
     fn writeFrame(w: anytype, hdr: []const u8, payload: []const u8) !void {
@@ -592,19 +631,23 @@ pub const PeerTcpRaftNetwork = struct {
             frames.clearRetainingCapacity();
             return;
         }
-        self.out_queue_mutex.lockUncancelable(self.io);
         for (frames.items) |f| {
-            if (self.out_queue.items.len >= max_outbound_queue_frames) {
-                const oldest = self.out_queue.orderedRemove(0);
+            const ps = self.peer_senders.get(f.to) orelse {
+                self.allocator.free(f.payload);
+                continue;
+            };
+            ps.queue_mutex.lockUncancelable(self.io);
+            if (ps.queue.items.len >= max_peer_outbound_frames) {
+                const oldest = ps.queue.orderedRemove(0);
                 self.allocator.free(oldest.payload);
             }
-            self.out_queue.append(self.allocator, f) catch {
+            ps.queue.append(self.allocator, f) catch {
                 self.allocator.free(f.payload);
             };
+            ps.queue_cond.signal(self.io);
+            ps.queue_mutex.unlock(self.io);
         }
         frames.clearRetainingCapacity();
-        self.out_queue_cond.signal(self.io);
-        self.out_queue_mutex.unlock(self.io);
     }
 
     fn drainInboundForGroup(self: *PeerTcpRaftNetwork, group_id: u32, dst: *std.ArrayList(NetMessage)) void {

@@ -1412,11 +1412,11 @@ fn replaceDirInPlace(
 
     // 4. Fsync target directory and subdirectories BEFORE removing `.restore_prev`!
     fsyncDirHandle(target_dir);
-    if (target_dir.openDir(io, "sst", .{})) |d| {
+    if (target_dir.openDir(io, "sst", .{ .iterate = true })) |d| {
         defer d.close(io);
         fsyncDirHandle(d);
     } else |_| {}
-    if (target_dir.openDir(io, "wal", .{})) |d| {
+    if (target_dir.openDir(io, "wal", .{ .iterate = true })) |d| {
         defer d.close(io);
         fsyncDirHandle(d);
     } else |_| {}
@@ -1544,7 +1544,7 @@ fn fsyncDirHandle(dir: std.Io.Dir) void {
 fn fsyncParentDirPath(io: std.Io, path: []const u8) void {
     const parent = std.fs.path.dirname(path) orelse ".";
     const open_path = if (parent.len == 0) "." else parent;
-    var dir = std.Io.Dir.cwd().openDir(io, open_path, .{}) catch return;
+    var dir = std.Io.Dir.cwd().openDir(io, open_path, .{ .iterate = true }) catch return;
     defer dir.close(io);
     fsyncDirHandle(dir);
 }

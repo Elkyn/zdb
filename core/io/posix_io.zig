@@ -183,10 +183,10 @@ pub const PosixStorageIO = struct {
     }
 
     fn syncDirUnlocked(self: *PosixStorageIO, path: []const u8) StorageError!void {
-        if (path.len == 0 or std.mem.eql(u8, path, ".")) {
-            return fsyncFd(self.base_dir.handle);
-        }
-        var dir = self.base_dir.openDir(self.io, path, .{}) catch |err| return mapError(err);
+        // On Linux, `openDir(..., .{})` opens with `O_PATH` and `fsync(fd)` fails with `EBADF`.
+        // Opening with `.iterate = true` uses `O_RDONLY | O_DIRECTORY`, which `fsync()` accepts on Linux & macOS.
+        const target = if (path.len == 0) "." else path;
+        var dir = self.base_dir.openDir(self.io, target, .{ .iterate = true }) catch |err| return mapError(err);
         defer dir.close(self.io);
         return fsyncFd(dir.handle);
     }

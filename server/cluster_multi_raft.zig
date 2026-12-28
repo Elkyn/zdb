@@ -221,10 +221,10 @@ const ConcurrentPosixStorageIO = struct {
 
     fn syncDirImpl(ptr: *anyopaque, path: []const u8) StorageError!void {
         const self: *ConcurrentPosixStorageIO = @ptrCast(@alignCast(ptr));
-        if (path.len == 0 or std.mem.eql(u8, path, ".")) {
-            return fsyncFd(self.base_dir.handle);
-        }
-        var dir = self.base_dir.openDir(self.io, path, .{}) catch |err| return mapError(err);
+        // On Linux, `openDir(..., .{})` uses `O_PATH` which fails `fsync(fd)` with `EBADF`.
+        // Opening with `.iterate = true` uses `O_RDONLY | O_DIRECTORY` so `fsync` succeeds on Linux & macOS.
+        const target = if (path.len == 0) "." else path;
+        var dir = self.base_dir.openDir(self.io, target, .{ .iterate = true }) catch |err| return mapError(err);
         defer dir.close(self.io);
         return fsyncFd(dir.handle);
     }

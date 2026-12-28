@@ -400,6 +400,8 @@ pub fn build(b: *std.Build) void {
     const run_bench = b.addRunArtifact(bench_exe);
     run_bench.step.dependOn(&install_bench.step);
     run_bench.addPassthruArgs();
+    const bench_build_step = b.step("bench-build", "Build ZDB benchmark binary without running it");
+    bench_build_step.dependOn(&install_bench.step);
     const bench_step = b.step("bench", "Build and run ZDB benchmark suite");
     bench_step.dependOn(&run_bench.step);
 
