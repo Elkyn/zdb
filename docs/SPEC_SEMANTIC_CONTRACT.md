@@ -142,6 +142,6 @@ Row-Level Security policies (`core/security/rls_parser.zig`, `core/security/rls_
   - `can_list` constraints are extracted and evaluated **before** `LIMIT`, `PageCursor` pagination, and aggregations so denied records never leak via result-count oracles. `PreparedListPolicy` resolves a collection-level policy once per query while falling back to per-row `canList` if a more-specific literal child policy exists.
 - **Record Bindings by Operation**:
   - `can_get` / `can_list`: `record = stored`, `newRecord = absent`.
-  - `can_create`: `record` evaluates to **`absent`** (NOT `null`), `newRecord = incoming`. Because every comparison against `absent` evaluates to `false`, field checks like `record.x == null` evaluate to **`false`** — check `newRecord.*` only in `can_create`.
+  - `can_create`: `old_record` is `null` (`record == null` evaluates to **`true`** via explicit root nullity check; `record != null` is `false`), while any field access `record.<field>` evaluates to **`absent`** so field checks like `record.x == null` evaluate to **`false`** — check `newRecord.*` for incoming fields. `newRecord = incoming`.
   - `can_update`: `record = existing`, `newRecord = incoming`.
   - `can_delete`: `record = existing`, `newRecord = absent`.

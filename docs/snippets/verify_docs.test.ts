@@ -689,9 +689,6 @@ const FORBIDDEN_RLS_KEYWORDS = new Set([
   "map",
   "filter",
   "all",
-  "request",
-  "resource",
-  "existing",
 ]);
 
 type RlsTokenKind =

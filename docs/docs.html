@@ -332,7 +332,7 @@ node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/posts'</span> titl
         <p>
           ZDB enforces RFC 8725 JWT verification (<code>HS256</code>, <code>RS256</code>, <code>ES256</code>, <code>EdDSA</code>,
           <code>iss</code>/<code>aud</code>/<code>exp</code>, and HTTPS OIDC JWKS with 5-minute TTL caching &amp; 10-second anti-DoS refresh cooldown).
-          The JWT <code>sub</code> claim maps directly to <code>auth.uid</code>, while privileged admin APIs (schema mutations, indexes, RLS, memberships, boundaries, GC, backup/restore, and <code>ensureIndex</code>) require <code>role: "admin"</code>, <code>admin: true</code>, or <code>roles: ["admin"]</code> in JWT claims.
+          The JWT <code>sub</code> claim maps directly to <code>auth.uid</code>, while privileged admin APIs (schema mutations, indexes, RLS, memberships, boundaries, GC, backup/restore, and <code>ensureIndex</code>) require <code>role: "admin"</code> or <code>admin: true</code> in JWT claims.
         </p>
         <p>
           RLS rules compile into a deterministic AST evaluator and are <strong>evaluated before <code>LIMIT</code></strong> so hidden
@@ -346,7 +346,7 @@ node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/posts'</span> titl
         </p>
 
         <div class="code-wrap">
-          <div class="code-head"><span>dev-token.mjs — Mint HS256 dev JWTs (sub → auth.uid; role: "admin", admin: true, or roles: ["admin"] for admin APIs)</span><button class="copy-btn" type="button">Copy</button></div>
+          <div class="code-head"><span>dev-token.mjs — Mint HS256 dev JWTs (sub → auth.uid; role: "admin" or admin: true for privileged admin APIs)</span><button class="copy-btn" type="button">Copy</button></div>
           <pre><code><span class="kw">import</span> crypto <span class="kw">from</span> <span class="str">"node:crypto"</span>;
 
 <span class="kw">const</span> secret = process.env.ZDB_JWT_HS256_SECRET || <span class="str">"zdb-local-dev-jwt-secret-change-in-prod-32b"</span>;
@@ -355,7 +355,7 @@ node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/posts'</span> titl
 <span class="kw">const</span> header = { alg: <span class="str">"HS256"</span>, typ: <span class="str">"JWT"</span> };
 <span class="kw">const</span> payload = {
   sub: process.argv[<span class="num">2</span>] || <span class="str">"alice"</span>,          <span class="cm">// maps to auth.uid in RLS</span>
-  role: process.argv[<span class="num">3</span>] || <span class="str">"admin"</span>,         <span class="cm">// role: "admin", admin: true, or roles: ["admin"] grants privileged admin API access</span>
+  role: process.argv[<span class="num">3</span>] || <span class="str">"admin"</span>,         <span class="cm">// role: "admin" or admin: true grants privileged admin API access</span>
   iss: <span class="str">"https://auth.zdb.local/"</span>,
   aud: <span class="str">"zdb-api"</span>,
   exp: Math.<span class="fn">floor</span>(Date.<span class="fn">now</span>() / <span class="num">1000</span>) + <span class="num">3600</span>,
@@ -416,10 +416,10 @@ console.<span class="fn">log</span>(<span class="str">`${body}.${sig}`</span>);<
           <table>
             <thead><tr><th>Category</th><th>Allowed / Rejected Syntax</th></tr></thead>
             <tbody>
-              <tr><td><strong>Roots &amp; Variables</strong></td><td><code>auth.uid</code>, <code>auth.authenticated</code>, <code>auth.claims.&lt;key&gt;</code>, <code>record.&lt;field&gt;</code> (existing record; absent in <code>can_create</code> — <code>record == null</code> evaluates to <code>false</code>; check <code>newRecord.*</code> only), <code>newRecord.&lt;field&gt;</code> (incoming record in <code>can_create</code>/<code>can_update</code>), <code>$pathVar</code></td></tr>
+              <tr><td><strong>Roots &amp; Variables</strong></td><td><code>auth.uid</code>, <code>auth.authenticated</code>, <code>auth.claims.&lt;key&gt;</code>, <code>record</code> / <code>record.&lt;field&gt;</code> (existing record; in <code>can_create</code>, root <code>record == null</code> is <code>true</code> while field access <code>record.&lt;field&gt; == null</code> evaluates to <code>false</code> because fields are <code>absent</code> — check <code>newRecord.*</code>), <code>newRecord</code> / <code>newRecord.&lt;field&gt;</code> (incoming record in <code>can_create</code>/<code>can_update</code>), <code>$pathVar</code></td></tr>
               <tr><td><strong>Operators &amp; Ordering</strong></td><td><code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>in</code>, <code>&amp;&amp;</code>, <code>||</code>, <code>!</code>, parentheses <code>(...)</code>, list literals <code>['a', 'b']</code>. Ordering (<code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>) across incompatible value ranks or on <code>null</code>, booleans, arrays, or objects returns <code>false</code>.</td></tr>
               <tr><td><strong>Built-in Function</strong></td><td><code>isMember(org[, role | [roles]])</code> — e.g. <code>isMember($orgId)</code>, <code>isMember($orgId, 'admin')</code>, <code>isMember($orgId, ['admin', 'editor'])</code></td></tr>
-              <tr><td><strong>Forbidden Constructs &amp; Reserved Words</strong></td><td>Method calls (<code>.contains()</code>, <code>.matches()</code>), <code>get()</code>, loops/macros, dynamic bracket indexing (<code>record[k]</code>), non-ZDB roots (<code>request.*</code>, <code>existing.*</code>, <code>resource.*</code>), and reserved identifiers rejected even as field names (<code>get</code>, <code>ref</code>, <code>map</code>, <code>filter</code>, <code>all</code>, <code>exists</code>) — rejected at compile time with HTTP <code>400</code></td></tr>
+              <tr><td><strong>Forbidden Constructs &amp; Reserved Words</strong></td><td>Method calls (<code>.contains()</code>, <code>.matches()</code>), <code>get()</code>, loops/macros, dynamic bracket indexing (<code>record[k]</code>), non-ZDB roots (<code>request.*</code>, <code>existing.*</code>, <code>resource.*</code>), and reserved identifiers rejected even as field names (e.g., <code>get</code>, <code>ref</code>, <code>map</code>, <code>filter</code>, <code>all</code>, <code>exists</code> — full 18-word list in <a href="specs/semantic-contract.html#7-compiled-v1-rls-evaluation-contract">Semantic Contract §7</a>) — rejected at compile time with HTTP <code>400</code></td></tr>
             </tbody>
           </table>
         </div>
@@ -487,14 +487,21 @@ MINIO_ROOT_USER=zdbadmin MINIO_ROOT_PASSWORD=zdbsecret \
 
         <div class="code-wrap">
           <div class="code-head"><span>Point-in-Time Recovery (PITR) &amp; Verified Backup Restore</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="cm"># 1. Run server with local file-backed archive (works out-of-the-box) &amp; signed backups</span>
+          <pre><code><span class="cm"># 0. Set local dev secrets and mint an admin JWT (using dev-token.mjs from §5)</span>
+export ZDB_JWT_HS256_SECRET=<span class="str">"$(openssl rand -hex 32)"</span>
+export ZDB_ARCHIVE_SIGNING_KEY=<span class="str">"$(openssl rand -hex 32)"</span>
+ADMIN_TOKEN=$(node dev-token.mjs alice admin)
+
+<span class="cm"># 1. Run server with JWT auth, local file-backed archive &amp; signed backups</span>
 <span class="cm">#    Server signs backups with --archive-signing-key; restore verifies with --signing-key</span>
 zdb-server --data-dir ./zdb_data \
+  --jwt-hs256-secret <span class="str">"$ZDB_JWT_HS256_SECRET"</span> \
   --archive-endpoint ./archive \
   --archive-bucket zdb-backups \
   --backup-interval-sec 3600 \
   --archive-signing-key <span class="str">"$ZDB_ARCHIVE_SIGNING_KEY"</span> &amp;
 ZDB_PID=$!
+until curl -sf http://127.0.0.1:7654/readyz &gt;/dev/null; do sleep 0.2; done
 
 <span class="cm"># 2. Trigger an on-demand backup and capture its real $BACKUP_ID</span>
 BACKUP_ID=$(curl -fsS -X POST http://127.0.0.1:7654/admin/backup \
@@ -503,19 +510,20 @@ BACKUP_ID=$(curl -fsS -X POST http://127.0.0.1:7654/admin/backup \
 <span class="cm"># 3. Stop the running server cleanly before restoring (kill or Ctrl+C)</span>
 kill <span class="str">"$ZDB_PID"</span> &amp;&amp; wait <span class="str">"$ZDB_PID"</span>
 
-<span class="cm"># 4. Restore a SHA-256 / HMAC-verified backup into an ISOLATED directory (atomically bumps database_epoch)</span>
+<span class="cm"># 4. Restore the SHA-256 / HMAC-verified backup into an ISOLATED directory (atomically bumps database_epoch)</span>
 zdb-server restore <span class="str">"$BACKUP_ID"</span> \
   --data-dir ./zdb_restored \
   --archive-endpoint ./archive \
   --archive-bucket zdb-backups \
   --signing-key <span class="str">"$ZDB_ARCHIVE_SIGNING_KEY"</span>
 
-<span class="cm"># 5. Or replay archived WAL to an exact UTC timestamp or WAL sequence (--target-seq) into an isolated dir</span>
+<span class="cm"># 5. Alternative: PITR replay to a UTC timestamp (or --target-seq) within the archived WAL horizon</span>
+<span class="cm">#    Replace $TARGET_UTC with a timestamp between $BACKUP_ID creation and the last archived WAL segment</span>
 zdb-server restore <span class="str">"$BACKUP_ID"</span> \
   --data-dir ./zdb_restored_pitr \
   --archive-endpoint ./archive \
   --archive-bucket zdb-backups \
-  --target-time 2026-12-28T18:00:00Z \
+  --target-time <span class="str">"$TARGET_UTC"</span> \
   --signing-key <span class="str">"$ZDB_ARCHIVE_SIGNING_KEY"</span></code></pre>
         </div>
       </section>
@@ -551,10 +559,10 @@ zdb-server restore <span class="str">"$BACKUP_ID"</span> \
               <tr><td><code>GET /ws</code> · <code>GET /v1/ws</code></td><td>Binary WebSocket RPC &amp; realtime subscriptions (<code>/v1/ws</code> is <em>single-node / Core</em>; Gateway serves <code>/ws</code>)</td></tr>
               <tr><td><code>POST /v1/rpc</code></td><td>Binary wire-frame RPC over HTTP (<code>Content-Type: application/octet-stream</code>)</td></tr>
               <tr><td><code>GET /studio</code></td><td>Built-in ZDB Studio web UI</td></tr>
-              <tr><td><code>GET /healthz</code> · <code>GET /readyz</code></td><td>Liveness &amp; lock-free readiness probes (reports cached <code>database_epoch</code>, <code>current_seq</code>, LSM poison state, and Raft group health where <code>consecutive_step_errors &lt; 3</code>). On Gateway, <code>/readyz</code> returns detailed status when authenticated <em>or</em> when no JWT verifier is configured / anonymous dev is enabled.</td></tr>
+              <tr><td><code>GET /healthz</code> · <code>GET /readyz</code></td><td>Liveness &amp; lock-free readiness probes (reports cached <code>database_epoch</code>, <code>current_seq</code>, LSM poison state, and Raft group health where <code>consecutive_step_errors &lt; 3</code>). On Gateway, <code>/readyz</code> returns detailed status only with a monitoring (<code>role: "metrics"</code>) or admin JWT, <em>or</em> when no JWT verifier is configured / anonymous dev is enabled.</td></tr>
               <tr><td><code>GET /metrics</code> · <code>/metrics?format=json</code></td><td>Prometheus &amp; JSON telemetry (HDR latency percentiles, write amp, cache hit ratio). <strong>Security note:</strong> <code>single-node</code> and <code>core</code> serve <code>/metrics</code> without app-level JWT — protect via private network or reverse proxy; <code>gateway</code> enforces a monitoring/admin JWT when JWT auth is configured and non-dev.</td></tr>
               <tr><td><code>/admin/*</code> (Data &amp; Introspection)</td><td><strong>Authenticated user routes</strong> (<code>requires_admin = false</code>; enforces auth &amp; RLS when non-dev): <code>GET /admin/schema</code>, <code>POST /admin/query</code>, <code>POST /admin/mutate</code> (Group Commit)</td></tr>
-              <tr><td><code>/admin/*</code> (Privileged Admin)</td><td><strong>Requires admin JWT claim</strong> (<code>role: "admin"</code>, <code>admin: true</code>, or <code>roles: ["admin"]</code> outside <code>--dev</code>): <code>POST /admin/boundaries</code>, <code>POST|DELETE /admin/index</code>, <code>POST /admin/rls</code>, <code>POST|DELETE /admin/memberships</code>, <code>POST|DELETE /admin/schema/rules</code>, <code>POST /admin/gc</code>, <code>POST /admin/backup</code> — plus <em>single-node / Core-only</em>: <code>POST /admin/restore</code>, <code>POST /admin/raft/compact</code></td></tr>
+              <tr><td><code>/admin/*</code> (Privileged Admin)</td><td><strong>Requires admin JWT claim</strong> (<code>role: "admin"</code> or <code>admin: true</code> outside <code>--dev</code>): <code>POST /admin/boundaries</code>, <code>POST|DELETE /admin/index</code>, <code>POST /admin/rls</code>, <code>POST|DELETE /admin/memberships</code>, <code>POST|DELETE /admin/schema/rules</code>, <code>POST /admin/gc</code>, <code>POST /admin/backup</code> — plus <em>single-node / Core-only</em>: <code>POST /admin/restore</code>, <code>POST /admin/raft/compact</code></td></tr>
             </tbody>
           </table>
         </div>

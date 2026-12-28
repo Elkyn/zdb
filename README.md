@@ -238,21 +238,23 @@ zdb-server --help
 zdb-server --dev
 
 # 1. Stop any running zdb-server before restoring and capture an actual backup ID
-#    (returned by POST /admin/backup or listed in your archive dir, e.g. ./archive/zdb-backups/backups/)
-BACKUP_ID="$(ls -1 ./archive/zdb-backups/backups | sort | tail -n 1)"
+#    (returned by POST /admin/backup as JSON .backup_id, or pick the newest directory in ./archive/zdb-backups/backups/)
+BACKUP_ID="$(ls -1 ./archive/zdb-backups/backups | sort -V | tail -n 1)"
 
-# 2. Restore a SHA-256 verified full backup into an isolated --data-dir (bumps database_epoch automatically):
+# 2. Option A — Restore a SHA-256 verified full backup into an isolated --data-dir (bumps database_epoch automatically):
 #    (Local filesystem --archive-endpoint ./archive works out-of-the-box; HTTP endpoints also supported)
 zdb-server restore "$BACKUP_ID" --data-dir ./zdb_restored --archive-endpoint ./archive
 
-# 3. Point-in-Time Recovery (PITR) replaying archived WAL up to a UTC timestamp or WAL sequence:
-zdb-server restore "$BACKUP_ID" --data-dir ./zdb_restored --archive-endpoint ./archive --target-time 2026-12-27T18:00:00Z
-zdb-server restore "$BACKUP_ID" --data-dir ./zdb_restored --archive-endpoint ./archive --target-seq 4200
+# 3. Option B — Point-in-Time Recovery (PITR) into a separate isolated --data-dir
+#    (target timestamp or WAL seq must lie within the archived WAL horizon after $BACKUP_ID):
+zdb-server restore "$BACKUP_ID" --data-dir ./zdb_restored_pitr --archive-endpoint ./archive --target-time "$TARGET_UTC"
+# Or by exact WAL sequence:
+zdb-server restore "$BACKUP_ID" --data-dir ./zdb_restored_seq --archive-endpoint ./archive --target-seq "$TARGET_SEQ"
 
-# 4. Verify optional HMAC-SHA256 backup descriptor signature:
+# 4. Option C — Verify optional HMAC-SHA256 backup descriptor signature:
 #    Server signs backups with --archive-signing-key (or ZDB_ARCHIVE_SIGNING_KEY);
 #    restore verifies signatures with --signing-key (or ZDB_ARCHIVE_SIGNING_KEY):
-zdb-server restore "$BACKUP_ID" --data-dir ./zdb_restored --archive-endpoint ./archive --signing-key "$ZDB_ARCHIVE_SIGNING_KEY"
+zdb-server restore "$BACKUP_ID" --data-dir ./zdb_restored_signed --archive-endpoint ./archive --signing-key "$ZDB_ARCHIVE_SIGNING_KEY"
 ```
 
 > **Restore safety**: Always stop the running server before replacing its live data directory, or restore into an isolated directory (`--data-dir ./zdb_restored`) first and swap after verification. When signing backups, pass `--archive-signing-key` on `zdb-server` (backup creation) and `--signing-key` on `zdb-server restore` (backup verification); both also read `ZDB_ARCHIVE_SIGNING_KEY`.

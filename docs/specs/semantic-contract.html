@@ -375,7 +375,7 @@
 <ul>
 <li><code>can_get</code> / <code>can_list</code>: <code>record = stored</code>, <code>newRecord = absent</code>.
 </li>
-<li><code>can_create</code>: <code>record</code> evaluates to <strong><code>absent</code></strong> (NOT <code>null</code>), <code>newRecord = incoming</code>. Because every comparison against <code>absent</code> evaluates to <code>false</code>, field checks like <code>record.x == null</code> evaluate to <strong><code>false</code></strong> — check <code>newRecord.*</code> only in <code>can_create</code>.
+<li><code>can_create</code>: <code>old_record</code> is <code>null</code> (<code>record == null</code> evaluates to <strong><code>true</code></strong> via explicit root nullity check; <code>record != null</code> is <code>false</code>), while any field access <code>record.&lt;field&gt;</code> evaluates to <strong><code>absent</code></strong> so field checks like <code>record.x == null</code> evaluate to <strong><code>false</code></strong> — check <code>newRecord.*</code> for incoming fields. <code>newRecord = incoming</code>.
 </li>
 <li><code>can_update</code>: <code>record = existing</code>, <code>newRecord = incoming</code>.
 </li>
