@@ -5,10 +5,10 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/zdb/zdb.git",
+    "url": "https://github.com/ludoviclafole/zdb.git",
     "directory": "sdks/typescript"
   },
-  "homepage": "https://github.com/zdb/zdb#readme",
+  "homepage": "https://github.com/ludoviclafole/zdb#readme",
   "keywords": [
     "zdb",
     "database",
