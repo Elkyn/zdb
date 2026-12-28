@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Documentation — ZDB</title>
+  <meta name="description" content="Complete developer documentation for ZDB: quickstart, tree data model, expressive queries, indexes, realtime subscriptions, offline SDKs, compiled RLS, storage internals, and deployment." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <div style="display:flex;align-items:center;gap:10px">
+        <button id="mobile-menu-toggle" class="icon-btn mobile-menu-btn" type="button" aria-label="Toggle docs navigation">☰ Menu</button>
+        <a class="brand" href="index.html">
+          <span class="brand-mark">Z</span>
+          <span>ZDB</span>
+          <span class="brand-badge">Docs</span>
+        </a>
+      </div>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="index.html">Home</a>
+        <a href="index.html#benchmarks">Benchmarks</a>
+        <a href="docs.html" class="active">Documentation</a>
+        <a href="#cli">CLI Reference</a>
+      </nav>
+      <div class="nav-actions">
+        <button id="theme-toggle" class="icon-btn" type="button">☀ Light</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-layout">
+    <!-- Left Sidebar -->
+    <aside id="docs-sidebar" class="docs-sidebar" aria-label="Documentation Navigation">
+      <input id="docs-search" class="docs-search" type="search" placeholder="Filter sections…" aria-label="Filter documentation sections" />
+
+      <div class="sidebar-group">
+        <div class="sidebar-title">Getting Started</div>
+        <ul class="sidebar-nav">
+          <li><a href="#quickstart" class="active">30-Second Quickstart</a></li>
+          <li><a href="#studio">ZDB Studio &amp; Config</a></li>
+        </ul>
+      </div>
+
+      <div class="sidebar-group">
+        <div class="sidebar-title">Core Concepts</div>
+        <ul class="sidebar-nav">
+          <li><a href="#data-model">Tree Data Model &amp; Queries</a></li>
+          <li><a href="#indexes">Secondary Indexes</a></li>
+          <li><a href="#realtime">Realtime &amp; Offline SDKs</a></li>
+          <li><a href="#security">Auth &amp; Compiled RLS</a></li>
+        </ul>
+      </div>
+
+      <div class="sidebar-group">
+        <div class="sidebar-title">Architecture &amp; Ops</div>
+        <ul class="sidebar-nav">
+          <li><a href="#internals">Storage &amp; Engine Internals</a></li>
+          <li><a href="#deploy">Deploy Topologies &amp; PITR</a></li>
+          <li><a href="#cli">CLI, Flags &amp; HTTP API</a></li>
+          <li><a href="#specs">Deep Technical Specs</a></li>
+        </ul>
+      </div>
+    </aside>
+
+    <!-- Main Documentation Content -->
+    <main class="docs-main">
+      <div class="section-eyebrow">ZDB Developer Guide</div>
+      <h1>Documentation</h1>
+      <p style="font-size:1.05rem">
+        Everything you need to run ZDB locally in 30 seconds, build real-time local-first apps,
+        configure Row-Level Security, and operate single-node or Multi-Raft clusters in production.
+      </p>
+
+      <!-- 1. Quickstart -->
+      <section id="quickstart">
+        <h2>1. 30-Second Quickstart</h2>
+        <p><strong>Prerequisites:</strong> Zig <code>0.17.1</code> and Node.js <code>18+</code> (Node 22+ recommended for native TypeScript stripping and fast <code>@zdb/sdk</code>).</p>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>Build &amp; run local dev server</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code><span class="cm"># Build the single-binary server (pure Zig, zero C dependencies in core/)</span>
+zig build server
+
+<span class="cm"># Start local dev mode on loopback 127.0.0.1:7654 (pretty logs + Studio UI)</span>
+./zig-out/bin/zdb-server --dev
+
+<span class="cm"># Or launch via the CLI wrapper</span>
+node cli/zdb.mjs dev</code></pre>
+        </div>
+
+        <div class="callout">
+          <strong>Loopback-Only Safety:</strong> <code>--dev</code> and <code>--allow-anonymous-dev</code> bind strictly to <code>127.0.0.1</code>.
+          The server refuses to start anonymously on non-loopback interfaces (<code>0.0.0.0</code>) without explicit JWT/OIDC configuration
+          (<code>ZDB_JWKS_URL</code> or <code>ZDB_JWT_HS256_SECRET</code>).
+        </div>
+
+        <h3 id="studio">ZDB Studio &amp; Declarative Config</h3>
+        <p>Open <strong>ZDB Studio</strong> directly in your browser at <code>http://127.0.0.1:7654/studio</code> to inspect trees, run queries with <code>EXPLAIN</code>, manage indexes, and test RLS rules.</p>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>Check health &amp; apply declarative schema/index/RLS config</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>node cli/zdb.mjs health
+node cli/zdb.mjs apply -f examples/kanban-realtime/zdb.json
+node cli/zdb.mjs index list
+node cli/zdb.mjs schema</code></pre>
+        </div>
+      </section>
+
+      <!-- 2. Data Model & Queries -->
+      <section id="data-model">
+        <h2>2. Tree Data Model &amp; Expressive Queries</h2>
+        <p>
+          ZDB keeps Firebase's intuitive hierarchical path model (<code>/orgs/acme/posts/p1</code>) with
+          <strong>zero-config schema-less documents</strong> and automatic partition boundaries — while adding a full
+          cost-based query planner and expressive filtering/sorting engine.
+        </p>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>Typed collections, documents, filters, OR, fulltext &amp; cursor pagination</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code><span class="kw">import</span> { ZdbClient } <span class="kw">from</span> <span class="str">"./sdks/typescript/src/client.ts"</span>;
+
+<span class="kw">interface</span> <span class="ty">Post</span> {
+  title: <span class="ty">string</span>;
+  status: <span class="str">"open"</span> | <span class="str">"pending"</span> | <span class="str">"closed"</span>;
+  score: <span class="ty">number</span>;
+  tags: <span class="ty">string</span>[];
+  authorRef?: <span class="ty">string</span>;
+}
+
+<span class="kw">const</span> client = <span class="kw">new</span> <span class="fn">ZdbClient</span>({ url: <span class="str">"ws://127.0.0.1:7654/ws"</span>, token });
+<span class="kw">await</span> client.<span class="fn">connect</span>();
+
+<span class="kw">const</span> posts = client.<span class="fn">collection</span>&lt;<span class="ty">Post</span>&gt;(<span class="str">"/orgs/acme/posts"</span>);
+
+<span class="cm">// Point write, partial patch, atomic increment, optimistic CAS</span>
+<span class="kw">await</span> posts.<span class="fn">doc</span>(<span class="str">"p1"</span>).<span class="fn">set</span>({ title: <span class="str">"Hello ZDB"</span>, status: <span class="str">"open"</span>, score: <span class="num">42</span>, tags: [<span class="str">"zig"</span>, <span class="str">"db"</span>] });
+<span class="kw">await</span> posts.<span class="fn">doc</span>(<span class="str">"p1"</span>).<span class="fn">patch</span>({ score: <span class="num">55</span> });
+
+<span class="cm">// Expressive query with OR, composite sort, includeRefs, and PageCursor</span>
+<span class="kw">const</span> res = <span class="kw">await</span> posts
+  .<span class="fn">where</span>(<span class="str">"status"</span>, <span class="str">"=="</span>, <span class="str">"open"</span>)
+  .<span class="fn">where</span>(<span class="str">"score"</span>, <span class="str">"&gt;="</span>, <span class="num">10</span>)
+  .<span class="fn">orderBy</span>(<span class="str">"score"</span>, <span class="str">"desc"</span>)
+  .<span class="fn">includeRef</span>(<span class="str">"authorRef"</span>)
+  .<span class="fn">limit</span>(<span class="num">20</span>)
+  .<span class="fn">getResult</span>();
+
+<span class="cm">// Physical O(log N + page_size) next page via PageCursor</span>
+<span class="kw">if</span> (res.hasMore &amp;&amp; res.nextCursor) {
+  <span class="kw">const</span> page2 = <span class="kw">await</span> posts
+    .<span class="fn">where</span>(<span class="str">"status"</span>, <span class="str">"=="</span>, <span class="str">"open"</span>)
+    .<span class="fn">orderBy</span>(<span class="str">"score"</span>, <span class="str">"desc"</span>)
+    .<span class="fn">limit</span>(<span class="num">20</span>)
+    .<span class="fn">startAfter</span>(res.nextCursor)
+    .<span class="fn">getResult</span>();
+}
+
+<span class="cm">// Full-text search &amp; disjunctions</span>
+<span class="kw">const</span> hits = <span class="kw">await</span> posts.<span class="fn">fulltext</span>(<span class="str">"title"</span>, <span class="str">"zig realtime"</span>).<span class="fn">limit</span>(<span class="num">10</span>).<span class="fn">get</span>();
+<span class="kw">const</span> either = <span class="kw">await</span> posts
+  .<span class="fn">or</span>((q) =&gt; q.<span class="fn">where</span>(<span class="str">"status"</span>, <span class="str">"=="</span>, <span class="str">"open"</span>), (q) =&gt; q.<span class="fn">where</span>(<span class="str">"score"</span>, <span class="str">"&gt;="</span>, <span class="num">90</span>))
+  .<span class="fn">get</span>();</code></pre>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Capability</th><th>Supported Operations</th></tr></thead>
+            <tbody>
+              <tr><td><strong>Filter Operators</strong></td><td><code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>in</code>, <code>array-contains</code>, <code>.or(...)</code>, <code>.fulltext(field, query)</code></td></tr>
+              <tr><td><strong>Sorting &amp; Pagination</strong></td><td>Multi-field <code>orderBy(field, "asc" | "desc")</code>, <code>limit(N)</code>, physical <code>PageCursor</code> (<code>startAfter</code>), <code>countOnly()</code></td></tr>
+              <tr><td><strong>Mutations &amp; Transactions</strong></td><td><code>set</code>, <code>patch</code>, <code>delete</code>, <code>increment</code>, <code>compareAndSet</code>, multi-op OCC <code>tx()</code> with idempotent mutation receipts</td></tr>
+              <tr><td><strong>Data Safety Invariants</strong></td><td>Safe JS integers round-trip as <code>number</code>, <code>&gt;2^53</code> as <code>bigint</code>, symmetric <code>max_value_depth = 64</code> across write/encode/decode</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 3. Indexes -->
+      <section id="indexes">
+        <h2>3. Secondary Indexes &amp; Online Index Builds</h2>
+        <p>
+          ZDB guarantees predictable latency by requiring explicit indexes for large scans (configurable via
+          <code>--unindexed-scan-threshold</code>). When a query exceeds the threshold, ZDB returns a structured
+          <code>ZdbError</code> containing a ready-to-apply <code>suggestedIndex</code>!
+        </p>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>Create composite, array_contains, and fulltext indexes online</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code><span class="cm"># Composite index (non-blocking background build; --wait blocks until READY)</span>
+node cli/zdb.mjs index create /orgs/acme/posts status:asc score:desc --kind composite --wait
+
+<span class="cm"># Array-contains and fulltext indexes</span>
+node cli/zdb.mjs index create /orgs/acme/posts tags --kind array_contains --wait
+node cli/zdb.mjs index create /orgs/acme/posts title --kind fulltext --wait
+
+<span class="cm"># Programmatic idempotent index creation from SDK</span>
+<span class="kw">await</span> client.<span class="fn">ensureIndex</span>({
+  collectionPattern: <span class="str">"/orgs/$orgId/posts"</span>,
+  fields: [{ name: <span class="str">"status"</span>, direction: <span class="str">"asc"</span> }, { name: <span class="str">"score"</span>, direction: <span class="str">"desc"</span> }],
+  kind: <span class="str">"composite"</span>,
+});</code></pre>
+        </div>
+      </section>
+
+      <!-- 4. Realtime & Offline SDKs -->
+      <section id="realtime">
+        <h2>4. Realtime Subscriptions &amp; Offline-First SDKs</h2>
+        <p>
+          Every subscription runs over ZDB's binary WebSocket wire protocol (on Node.js, <code>@zdb/sdk</code> automatically uses a
+          zero-dependency RFC 6455 transport on <code>node:net</code>/<code>node:tls</code>, while browsers/Deno/Workers use standard <code>WebSocket</code>).
+        </p>
+        <ul>
+          <li><strong>Class A / B / C Subscriptions:</strong> Exact-path watches, direct collection streams, and filtered/sorted top-K live views (<code>ORDER BY ... LIMIT K</code>) emitting <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>, <code>VIEW_EXIT</code>, and <code>VIEW_INVALIDATE</code>.</li>
+          <li><strong>Cursor Resume &amp; Backpressure:</strong> Reconnecting clients resume from their last <code>(revision, ordinal)</code> cursor. Slow sockets are capped by <code>--ws-max-pending-bytes</code> and receive a clean <code>FORCE_RESYNC</code> before OOM.</li>
+          <li><strong>Offline-First (<code>OfflineZdbClient</code>):</strong> Keeps a local normalized cache (Memory, IndexedDB, OPFS, or native SQLite/LSM via <code>libzdb</code>) with <strong>0 ms synchronous reads</strong>, optimistic mutations, durable outbox replay, conflict resolution (<code>retryWith</code> / <code>discard</code>), and automatic <code>database_epoch</code> reset after backups/restores.</li>
+        </ul>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>Filtered live watch + offline optimistic client</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code><span class="cm">// Live filtered view: server pushes only matching deltas + VIEW_EXIT when a doc leaves top-20</span>
+<span class="kw">const</span> unsubscribe = <span class="kw">await</span> client
+  .<span class="fn">collection</span>&lt;<span class="ty">Post</span>&gt;(<span class="str">"/orgs/acme/posts"</span>)
+  .<span class="fn">where</span>(<span class="str">"status"</span>, <span class="str">"=="</span>, <span class="str">"open"</span>)
+  .<span class="fn">orderBy</span>(<span class="str">"score"</span>, <span class="str">"desc"</span>)
+  .<span class="fn">limit</span>(<span class="num">20</span>)
+  .<span class="fn">watch</span>((event) =&gt; {
+    <span class="kw">if</span> (event.type === <span class="str">"snapshot"</span>) <span class="fn">renderAll</span>(event.snapshot);
+    <span class="kw">if</span> (event.type === <span class="str">"delta"</span>) <span class="fn">applyDeltas</span>(event.deltas);
+  });
+
+<span class="cm">// Cleanly cancel subscription</span>
+<span class="kw">await</span> <span class="fn">unsubscribe</span>();</code></pre>
+        </div>
+      </section>
+
+      <!-- 5. Security & Compiled RLS -->
+      <section id="security">
+        <h2>5. Authentication &amp; Compiled Row-Level Security (RLS)</h2>
+        <p>
+          ZDB enforces RFC 8725 JWT verification (<code>HS256</code>, <code>RS256</code>, <code>ES256</code>, <code>EdDSA</code>,
+          <code>iss</code>/<code>aud</code>/<code>exp</code>, and HTTPS OIDC JWKS with 5-minute TTL caching &amp; anti-DoS refresh cooldown).
+        </p>
+        <p>
+          RLS rules are compiled into a fast bytecode/AST evaluator and <strong>injected before <code>LIMIT</code></strong> so unauthorized
+          records never leak through pagination counts or timing oracles. At query time, <code>PreparedListPolicy</code> resolves collection policies
+          once per query for near-zero per-row overhead.
+        </p>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>zdb.json — Declarative RLS policies, roles, and memberships</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>{
+  <span class="str">"rls"</span>: [
+    {
+      <span class="str">"pattern"</span>: <span class="str">"/orgs/$orgId/posts/$postId"</span>,
+      <span class="str">"can_get"</span>: <span class="str">"isMember($orgId) || record.visibility == 'public'"</span>,
+      <span class="str">"can_list"</span>: <span class="str">"isMember($orgId) || record.visibility == 'public'"</span>,
+      <span class="str">"can_create"</span>: <span class="str">"isMember($orgId) &amp;&amp; request.auth.sub == record.authorId"</span>,
+      <span class="str">"can_update"</span>: <span class="str">"request.auth.sub == existing.authorId || request.auth.roles.contains('admin')"</span>,
+      <span class="str">"can_delete"</span>: <span class="str">"request.auth.roles.contains('admin')"</span>
+    }
+  ]
+}</code></pre>
+        </div>
+      </section>
+
+      <!-- 6. Storage & Architecture Internals -->
+      <section id="internals">
+        <h2>6. Storage Engine &amp; Architecture Internals</h2>
+        <div class="code-wrap">
+          <div class="code-head"><span>System Topology</span></div>
+          <pre><code>          SDKs (TS / React / Swift / Kotlin · Binary WS + RAM Mirror + Outbox)
+                                          │
+                                          ▼
+            Stateless Edge Gateway (--mode=gateway · OIDC JWKS · Backpressure)
+                                          │  X25519 + ChaCha20-Poly1305 AEAD
+                                          ▼
+        ┌───────────────────────────────────────────────────────────────────┐
+        │  Stateful Core (--mode=single-node | --mode=core · Raft/MultiRaft)│
+        │   Query Planner &amp; PreparedListPolicy RLS · Realtime Class A/B/C   │
+        │   PartitionEngine (MVCC · OCC · Idempotency Receipts · GC)        │
+        │   LsmEngine (Pre-Zeroed CRC32C WAL · 2-Phase Group Commit ·       │
+        │              SSTable v2 Restart Points · Zero-Copy BlockCache)    │
+        └─────────────────────────────────┬─────────────────────────────────┘
+                                          │  SHA-256 / HMAC-SHA256 Verified
+                                          ▼
+                           S3 / GCS / Local Archive Store (PITR)</code></pre>
+        </div>
+
+        <ul>
+          <li><strong>Zero <code>@cImport</code> in <code>core/</code>:</strong> Pure Zig core compiling identically to Linux, macOS, C-ABI, Node-API, and <code>wasm32-freestanding</code>.</li>
+          <li><strong>Pre-Zeroed 16 MiB WAL + Atomic Staging:</strong> Eliminates ext4/XFS <code>i_size</code> metadata journal barriers on <code>fdatasync</code> (cutting single-client durable commit latency from <code>1.26 ms</code> → <code>0.55 ms</code>), staged atomically via <code>wal_init.tmp</code> + <code>seg_id</code> verification.</li>
+          <li><strong>2-Phase Group Commit &amp; <code>durable_seq</code> Fence:</strong> Exclusive engine lock is released before <code>fdatasync</code> so readers never stall on disk sync, while all public reads, GC, CoreRPC deltas, and background MemTable flushes strictly honor <code>durable_seq</code> and fail-stop poison invariants.</li>
+          <li><strong>SSTable v2 (<code>ZDBSST02</code>) &amp; Zero-Copy <code>BlockCache</code>:</strong> 16-entry restart arrays for intra-block binary search (100% backwards-compatible with v1), adaptive 4 KiB blocks for large docs, zero-copy <code>Mode.raw</code> cache pinning, 14-bit Bloom + prefix Bloom filters, and lock-free refcounted <code>PosixStorageIO</code> handles.</li>
+        </ul>
+      </section>
+
+      <!-- 7. Deploy Topologies & PITR -->
+      <section id="deploy">
+        <h2>7. Deployment Topologies, Backups &amp; PITR</h2>
+        <div class="callout emerald">
+          <strong>GCP / Cloud Run Ready:</strong> Ship the stateless Gateway on Cloud Run (scales 1–100, 60-min WS timeout, Direct VPC Egress) backed by a 3-node Kubernetes Raft StatefulSet (<code>deploy/k8s-core-statefulset.yaml</code>) or a single VPS binary.
+        </div>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>Docker Compose (Core + Gateway + MinIO / 3-Node Raft HA)</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code><span class="cm"># Core + Stateless Gateway + S3/MinIO archive store</span>
+MINIO_ROOT_USER=zdbadmin MINIO_ROOT_PASSWORD=zdbsecret \
+  docker compose -f deploy/docker-compose.yml up --build
+
+<span class="cm"># Full 3-Node Raft HA cluster + isolated Gateway</span>
+MINIO_ROOT_USER=zdbadmin MINIO_ROOT_PASSWORD=zdbsecret \
+  docker compose -f deploy/docker-compose.yml --profile raft up --build</code></pre>
+        </div>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>Point-in-Time Recovery (PITR) &amp; Verified Backup Restore</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code><span class="cm"># Restore a SHA-256 verified backup (atomically bumps database_epoch)</span>
+zdb-server restore auto-1-1735300000-1 \
+  --data-dir ./zdb_data \
+  --archive-endpoint https://storage.googleapis.com \
+  --archive-bucket my-zdb-backups \
+  --archive-bearer-token "$GCS_TOKEN"
+
+<span class="cm"># Replay archived WAL to an exact UTC timestamp or WAL sequence</span>
+zdb-server restore auto-1-1735300000-1 \
+  --data-dir ./zdb_data \
+  --target-time 2026-12-28T18:00:00Z \
+  --signing-key "$ZDB_ARCHIVE_SIGNING_KEY"</code></pre>
+        </div>
+      </section>
+
+      <!-- 8. CLI & Config Reference -->
+      <section id="cli">
+        <h2>8. CLI, Flags &amp; HTTP Reference</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Flag / Env Var</th><th>Default</th><th>Description</th></tr></thead>
+            <tbody>
+              <tr><td><code>--mode</code> / <code>ZDB_MODE</code></td><td><code>single-node</code></td><td><code>single-node</code>, <code>core</code>, or <code>gateway</code></td></tr>
+              <tr><td><code>--listen</code> / <code>ZDB_LISTEN</code></td><td><code>127.0.0.1:7654</code></td><td>HTTP/WebSocket bind address</td></tr>
+              <tr><td><code>--data-dir</code> / <code>ZDB_DATA_DIR</code></td><td><code>./zdb_data</code></td><td>Persistent storage directory (WAL, SSTables, MANIFEST)</td></tr>
+              <tr><td><code>--block-cache-mb</code> / <code>ZDB_BLOCK_CACHE_MB</code></td><td><code>32</code></td><td>Shared SLRU SSTable BlockCache budget in MiB (<code>1..65536</code>)</td></tr>
+              <tr><td><code>--jwks-url</code> / <code>ZDB_JWKS_URL</code></td><td>—</td><td>HTTPS OIDC JWKS endpoint for production JWT auth</td></tr>
+              <tr><td><code>--jwt-hs256-secret</code> / <code>ZDB_JWT_HS256_SECRET</code></td><td>—</td><td>HMAC-SHA256 JWT secret</td></tr>
+              <tr><td><code>--raft-groups</code> / <code>ZDB_RAFT_GROUPS</code></td><td><code>1</code></td><td>Number of Multi-Raft consensus groups</td></tr>
+              <tr><td><code>--archive-endpoint</code> / <code>--archive-bucket</code></td><td>—</td><td>S3 / GCS compatible object store for backups &amp; WAL archival</td></tr>
+              <tr><td><code>--backup-interval-sec</code> / <code>--gc-interval-sec</code></td><td><code>0</code></td><td>Scheduled periodic backup &amp; tombstone/receipt GC intervals</td></tr>
+              <tr><td><code>--unindexed-scan-threshold</code></td><td><code>0</code></td><td>Max scanned rows before enforcing an explicit secondary index</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>HTTP Endpoint</th><th>Purpose</th></tr></thead>
+            <tbody>
+              <tr><td><code>GET /ws</code></td><td>Binary WebSocket RPC &amp; realtime subscriptions</td></tr>
+              <tr><td><code>GET /studio</code></td><td>Built-in ZDB Studio web UI</td></tr>
+              <tr><td><code>GET /healthz</code> · <code>GET /readyz</code></td><td>Liveness &amp; readiness probes (reflects Raft &amp; fail-stop poison state)</td></tr>
+              <tr><td><code>GET /metrics</code> · <code>/metrics?format=json</code></td><td>Prometheus &amp; JSON telemetry (HDR latency percentiles, write amp, cache hit ratio)</td></tr>
+              <tr><td><code>POST /admin/mutate</code> · <code>/admin/index</code> · <code>/admin/rls</code></td><td>Authenticated Admin HTTP APIs (mutations route through Group Commit)</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 9. Deep Technical Specs -->
+      <section id="specs">
+        <h2>9. Deep Technical Specifications</h2>
+        <div class="grid-2">
+          <a class="card" href="ARCHITECTURE_PLAN.md">
+            <span class="card-tag">Spec</span>
+            <h3>Architecture Plan</h3>
+            <p>Full system architecture, Multi-Raft partitioning, storage tiers, and execution model.</p>
+          </a>
+          <a class="card" href="SPEC_CODECS.md">
+            <span class="card-tag cyan">Spec</span>
+            <h3>Wire &amp; Storage Codecs</h3>
+            <p>Canonical binary wire framing, order-preserving key encoding, and SSTable layouts.</p>
+          </a>
+          <a class="card" href="SPEC_SEMANTIC_CONTRACT.md">
+            <span class="card-tag emerald">Spec</span>
+            <h3>Semantic Contract</h3>
+            <p>Exact MVCC, OCC, idempotency receipt, tombstone generation, and RLS guarantees.</p>
+          </a>
+          <a class="card" href="DEPLOY_TOPOLOGIES.md">
+            <span class="card-tag">Ops</span>
+            <h3>Deploy Topologies</h3>
+            <p>Kubernetes StatefulSets, Cloud Run Gateways, Docker Compose, and PITR runbooks.</p>
+          </a>
+          <a class="card" href="BENCHMARKS.md">
+            <span class="card-tag cyan">Bench</span>
+            <h3>Benchmark Methodology</h3>
+            <p>12-workload embedded &amp; live-server E2E suite, observability metrics, and fair GCP protocol.</p>
+          </a>
+        </div>
+      </section>
+    </main>
+
+    <!-- Right On-Page TOC -->
+    <aside class="docs-toc" aria-label="On this page">
+      <div class="docs-toc-title">On this page</div>
+      <a href="#quickstart" class="active">Quickstart</a>
+      <a href="#data-model">Data Model &amp; Queries</a>
+      <a href="#indexes">Secondary Indexes</a>
+      <a href="#realtime">Realtime &amp; Offline</a>
+      <a href="#security">Auth &amp; RLS</a>
+      <a href="#internals">Storage Internals</a>
+      <a href="#deploy">Deploy &amp; PITR</a>
+      <a href="#cli">CLI &amp; HTTP API</a>
+      <a href="#specs">Deep Specs</a>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div><strong>ZDB</strong> — Pure Zig Local-First Real-Time Database</div>
+      <div class="footer-links">
+        <a href="index.html">Home</a>
+        <a href="index.html#benchmarks">Benchmarks</a>
+        <a href="ARCHITECTURE_PLAN.md">Architecture</a>
+        <a href="DEPLOY_TOPOLOGIES.md">Deploy</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>
