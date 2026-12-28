@@ -10,36 +10,44 @@ pub const HdrHistogram = struct {
     // Sub-bucket scheme: 24 powers of 2 * 4 sub-buckets = 96 buckets + 1 zero bucket + 1 overflow bucket = 98 buckets.
     pub const num_buckets: usize = 128;
 
-    counts: [num_buckets]u64 = @splat(0),
-    total_count: u64 = 0,
-    total_sum_us: u64 = 0,
-    min_us: u64 = std.math.maxInt(u64),
-    max_us: u64 = 0,
+    counts: [num_buckets]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0)),
+    total_count: std.atomic.Value(u64) = .init(0),
+    total_sum_us: std.atomic.Value(u64) = .init(0),
+    min_us: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+    max_us: std.atomic.Value(u64) = .init(0),
 
     pub fn record(self: *HdrHistogram, value_us: u64) void {
         const idx = bucketIndex(value_us);
-        self.counts[idx] += 1;
-        self.total_count += 1;
-        self.total_sum_us +|= value_us;
-        if (value_us < self.min_us) self.min_us = value_us;
-        if (value_us > self.max_us) self.max_us = value_us;
+        _ = self.counts[idx].fetchAdd(1, .monotonic);
+        _ = self.total_count.fetchAdd(1, .monotonic);
+        _ = self.total_sum_us.fetchAdd(value_us, .monotonic);
+        _ = self.min_us.fetchMin(value_us, .monotonic);
+        _ = self.max_us.fetchMax(value_us, .monotonic);
     }
 
     pub fn percentile(self: *const HdrHistogram, permille: u64) u64 {
-        if (self.total_count == 0) return 0;
-        const target = ((self.total_count * permille) + 999) / 1000;
-        const clamped_target = @max(@as(u64, 1), @min(target, self.total_count));
+        var snap_counts: [num_buckets]u64 = undefined;
+        var total: u64 = 0;
+        for (0..num_buckets) |i| {
+            const c = self.counts[i].load(.monotonic);
+            snap_counts[i] = c;
+            total += c;
+        }
+        if (total == 0) return 0;
+        const max_v = self.max_us.load(.monotonic);
+        const target = ((total * permille) + 999) / 1000;
+        const clamped_target = @max(@as(u64, 1), @min(target, total));
 
         var cumulative: u64 = 0;
-        for (self.counts, 0..) |c, idx| {
+        for (snap_counts, 0..) |c, idx| {
             if (c == 0) continue;
             cumulative += c;
             if (cumulative >= clamped_target) {
                 const upper = bucketUpperBound(idx);
-                return @min(upper, self.max_us);
+                return @min(upper, max_v);
             }
         }
-        return self.max_us;
+        return max_v;
     }
 
     fn bucketIndex(value_us: u64) usize {
@@ -99,15 +107,15 @@ pub const MetricsRegistry = struct {
     query_hist: HdrHistogram = .{},
     offline_replay_hist: HdrHistogram = .{},
 
-    commits_total: u64 = 0,
-    queries_total: u64 = 0,
-    backup_success_total: u64 = 0,
-    backup_failures_total: u64 = 0,
-    total_records_scanned: u64 = 0,
-    total_query_results: u64 = 0,
-    total_sub_candidates: u64 = 0,
-    total_sub_fanout_deliveries: u64 = 0,
-    total_sub_writes: u64 = 0,
+    commits_total: std.atomic.Value(u64) = .init(0),
+    queries_total: std.atomic.Value(u64) = .init(0),
+    backup_success_total: std.atomic.Value(u64) = .init(0),
+    backup_failures_total: std.atomic.Value(u64) = .init(0),
+    total_records_scanned: std.atomic.Value(u64) = .init(0),
+    total_query_results: std.atomic.Value(u64) = .init(0),
+    total_sub_candidates: std.atomic.Value(u64) = .init(0),
+    total_sub_fanout_deliveries: std.atomic.Value(u64) = .init(0),
+    total_sub_writes: std.atomic.Value(u64) = .init(0),
 
     write_amplification: f64 = 1.0,
     index_entries_per_write: f64 = 0.0,
@@ -122,18 +130,16 @@ pub const MetricsRegistry = struct {
     active_subscriptions: u64 = 0,
 
     pub fn recordCommit(self: *MetricsRegistry, io: std.Io, latency_us: u64) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        _ = io;
         self.commit_hist.record(latency_us);
-        self.commits_total += 1;
+        _ = self.commits_total.fetchAdd(1, .monotonic);
     }
 
     pub fn recordQuery(self: *MetricsRegistry, io: std.Io, records_scanned: u64, results_returned: u64) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.queries_total += 1;
-        self.total_records_scanned +|= records_scanned;
-        self.total_query_results +|= results_returned;
+        _ = io;
+        _ = self.queries_total.fetchAdd(1, .monotonic);
+        _ = self.total_records_scanned.fetchAdd(records_scanned, .monotonic);
+        _ = self.total_query_results.fetchAdd(results_returned, .monotonic);
     }
 
     pub fn recordQueryWithLatency(
@@ -143,37 +149,32 @@ pub const MetricsRegistry = struct {
         records_scanned: u64,
         results_returned: u64,
     ) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        _ = io;
         self.query_hist.record(latency_us);
-        self.queries_total += 1;
-        self.total_records_scanned +|= records_scanned;
-        self.total_query_results +|= results_returned;
+        _ = self.queries_total.fetchAdd(1, .monotonic);
+        _ = self.total_records_scanned.fetchAdd(records_scanned, .monotonic);
+        _ = self.total_query_results.fetchAdd(results_returned, .monotonic);
     }
 
     pub fn recordBackupSuccess(self: *MetricsRegistry, io: std.Io) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.backup_success_total += 1;
+        _ = io;
+        _ = self.backup_success_total.fetchAdd(1, .monotonic);
     }
 
     pub fn recordBackupFailure(self: *MetricsRegistry, io: std.Io) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.backup_failures_total += 1;
+        _ = io;
+        _ = self.backup_failures_total.fetchAdd(1, .monotonic);
     }
 
     pub fn recordSubscriptionDispatch(self: *MetricsRegistry, io: std.Io, candidates: u64, fanout_delivered: u64) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.total_sub_writes += 1;
-        self.total_sub_candidates +|= candidates;
-        self.total_sub_fanout_deliveries +|= fanout_delivered;
+        _ = io;
+        _ = self.total_sub_writes.fetchAdd(1, .monotonic);
+        _ = self.total_sub_candidates.fetchAdd(candidates, .monotonic);
+        _ = self.total_sub_fanout_deliveries.fetchAdd(fanout_delivered, .monotonic);
     }
 
     pub fn recordOfflineReplay(self: *MetricsRegistry, io: std.Io, latency_us: u64) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        _ = io;
         self.offline_replay_hist.record(latency_us);
     }
 
@@ -229,20 +230,26 @@ pub const MetricsRegistry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        const scanned_per_res: f64 = if (self.total_query_results == 0)
-            @floatFromInt(self.total_records_scanned)
-        else
-            @as(f64, @floatFromInt(self.total_records_scanned)) / @as(f64, @floatFromInt(self.total_query_results));
+        const total_scanned = self.total_records_scanned.load(.monotonic);
+        const total_results = self.total_query_results.load(.monotonic);
+        const total_sub_w = self.total_sub_writes.load(.monotonic);
+        const total_sub_c = self.total_sub_candidates.load(.monotonic);
+        const total_sub_f = self.total_sub_fanout_deliveries.load(.monotonic);
 
-        const sub_cands: f64 = if (self.total_sub_writes == 0)
+        const scanned_per_res: f64 = if (total_results == 0)
+            @floatFromInt(total_scanned)
+        else
+            @as(f64, @floatFromInt(total_scanned)) / @as(f64, @floatFromInt(total_results));
+
+        const sub_cands: f64 = if (total_sub_w == 0)
             0.0
         else
-            @as(f64, @floatFromInt(self.total_sub_candidates)) / @as(f64, @floatFromInt(self.total_sub_writes));
+            @as(f64, @floatFromInt(total_sub_c)) / @as(f64, @floatFromInt(total_sub_w));
 
-        const sub_fanout: f64 = if (self.total_sub_writes == 0)
+        const sub_fanout: f64 = if (total_sub_w == 0)
             0.0
         else
-            @as(f64, @floatFromInt(self.total_sub_fanout_deliveries)) / @as(f64, @floatFromInt(self.total_sub_writes));
+            @as(f64, @floatFromInt(total_sub_f)) / @as(f64, @floatFromInt(total_sub_w));
 
         const total_cache = self.cache_hits + self.cache_misses;
         const cache_ratio: f64 = if (total_cache == 0)
@@ -271,15 +278,15 @@ pub const MetricsRegistry = struct {
             .transaction_conflict_rate = self.transaction_conflict_rate,
             .cache_hit_ratio = cache_ratio,
             .storage_bytes_per_record = bytes_per_rec,
-            .commits_total = self.commits_total,
-            .queries_total = self.queries_total,
+            .commits_total = self.commits_total.load(.monotonic),
+            .queries_total = self.queries_total.load(.monotonic),
             .active_ws_connections = self.active_ws_connections,
             .active_subscriptions = self.active_subscriptions,
             .query_latency_p50 = self.query_hist.percentile(500),
             .query_latency_p95 = self.query_hist.percentile(950),
             .query_latency_p99 = self.query_hist.percentile(990),
-            .backup_success_total = self.backup_success_total,
-            .backup_failures_total = self.backup_failures_total,
+            .backup_success_total = self.backup_success_total.load(.monotonic),
+            .backup_failures_total = self.backup_failures_total.load(.monotonic),
         };
     }
 

@@ -27,6 +27,9 @@ pub const wal_durable_version: u32 = 2;
 pub const wal_durable_slot_bytes: usize = 24; // [magic(4) | generation(4) | durable_seq(8) | crc32c(4) | version_flags(4)]
 pub const wal_durable_meta_bytes: usize = wal_durable_slot_bytes * 2; // 48 bytes (2 alternating 24-byte slots)
 pub const wal_durable_meta_filename: []const u8 = "wal_durable.meta";
+pub const wal_recycle_filename: []const u8 = "wal_recycle.tmp";
+const preallocate_min_segment_bytes: u64 = 64 * 1024;
+const zero_chunk: [65536]u8 = @splat(0);
 
 pub const WalConfig = struct {
     max_segment_bytes: u64 = default_max_segment_bytes,
@@ -36,6 +39,10 @@ pub const WalConfig = struct {
     /// after every commit. When false (production single-fdatasync mode, parity with Postgres/Redis/RocksDB),
     /// relies on in-stream CRC32C + `frame_flag_synced` + single `fdatasync()` per coalesced batch.
     sync_durable_meta_per_commit: bool = true,
+    /// When true (and `max_segment_bytes >= 64 KiB`), pre-zeroes newly created WAL segments to
+    /// `max_segment_bytes` so steady-state `fdatasync()` avoids ext4 `i_size` + unwritten-extent
+    /// metadata journal commits.
+    preallocate_segments: bool = true,
 };
 
 pub const BatchEntry = struct {
@@ -379,7 +386,7 @@ pub const Wal = struct {
                 errdefer io.close(h);
                 const sz = try io.fileSize(h);
                 self.active_handle = h;
-                self.active_offset = sz;
+                self.active_offset = try self.findActiveSegmentEnd(h, sz);
                 @atomicStore(u64, &self.active_segment_id, last.id, .release);
             }
         }
@@ -645,11 +652,115 @@ pub const Wal = struct {
         return std.fmt.parseInt(u64, inner, 10) catch null;
     }
 
+    fn shouldPreallocate(self: *const Wal) bool {
+        return self.config.preallocate_segments and self.config.max_segment_bytes >= preallocate_min_segment_bytes;
+    }
+
+    fn recyclePath(self: *const Wal, allocator: Allocator) Allocator.Error![]u8 {
+        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.dir, wal_recycle_filename });
+    }
+
+    fn zeroFillRange(self: *Wal, h: FileHandle, start_offset: u64, end_offset: u64) WalError!void {
+        var off = start_offset;
+        while (off < end_offset) {
+            const chunk_len: usize = @intCast(@min(end_offset - off, @as(u64, zero_chunk.len)));
+            try self.io.pwriteAll(h, zero_chunk[0..chunk_len], off);
+            off += chunk_len;
+        }
+    }
+
+    /// Zero-overwrites only chunks containing non-zero bytes in `[start_offset..end_offset)`,
+    /// preserving pre-allocated segment size while erasing torn tail bytes cleanly.
+    fn zeroDirtyTailRange(self: *Wal, h: FileHandle, start_offset: u64, end_offset: u64) WalError!void {
+        if (start_offset >= end_offset) return;
+        const probe_buf = try self.allocator.alloc(u8, @intCast(@min(end_offset - start_offset, @as(u64, zero_chunk.len))));
+        defer self.allocator.free(probe_buf);
+
+        var off = start_offset;
+        while (off < end_offset) {
+            const chunk_len: usize = @intCast(@min(end_offset - off, @as(u64, probe_buf.len)));
+            const nr = try self.io.preadAll(h, probe_buf[0..chunk_len], off);
+            if (nr == 0) break;
+            if (std.mem.indexOfNone(u8, probe_buf[0..nr], &.{0}) != null) {
+                try self.io.pwriteAll(h, zero_chunk[0..nr], off);
+            }
+            off += nr;
+        }
+    }
+
+    fn rollbackUncommittedWrite(self: *Wal, h: FileHandle, prev_offset: u64, write_len: usize) void {
+        if (self.shouldPreallocate()) {
+            const cur_size = self.io.fileSize(h) catch 0;
+            if (cur_size >= self.config.max_segment_bytes and cur_size > prev_offset) {
+                const clear_len: u64 = @min(
+                    @max(@as(u64, write_len), @as(u64, frame_header_bytes)),
+                    cur_size - prev_offset,
+                );
+                self.zeroFillRange(h, prev_offset, prev_offset + clear_len) catch {
+                    self.io.truncate(h, prev_offset) catch {};
+                };
+                return;
+            }
+        }
+        self.io.truncate(h, prev_offset) catch {};
+    }
+
+    /// Scans frame headers on an opened active segment to locate the valid write cursor before
+    /// any pre-allocated zero tail (without mutating or shrinking the file).
+    fn findActiveSegmentEnd(self: *Wal, h: FileHandle, file_size: u64) WalError!u64 {
+        if (file_size < wal_header_bytes) return file_size;
+        var hdr: [wal_header_bytes]u8 = undefined;
+        if (try self.io.preadAll(h, &hdr, 0) != wal_header_bytes or !std.mem.eql(u8, hdr[0..8], &wal_magic)) {
+            return file_size;
+        }
+        var offset: u64 = wal_header_bytes;
+        while (offset + frame_header_bytes <= file_size) {
+            var fhdr: [frame_header_bytes]u8 = undefined;
+            const nr = try self.io.preadAll(h, &fhdr, offset);
+            if (nr != frame_header_bytes) break;
+
+            const raw_len = std.mem.readInt(u32, fhdr[0..4], .little);
+            const expected_crc = std.mem.readInt(u32, fhdr[4..8], .little);
+            const seq = std.mem.readInt(u64, fhdr[8..16], .little);
+            if (raw_len == 0 and expected_crc == 0 and seq == 0) {
+                return offset;
+            }
+            const payload_len = raw_len & ~frame_flag_synced;
+            if (payload_len > self.config.max_frame_bytes or offset + frame_header_bytes + payload_len > file_size) {
+                return offset;
+            }
+            offset += frame_header_bytes + payload_len;
+        }
+        return offset;
+    }
+
     fn createSegment(self: *Wal, seg_id: u64) WalError!void {
         const path = try self.segmentPath(self.allocator, seg_id);
         defer self.allocator.free(path);
 
-        const h = try self.io.open(path, .{ .read = true, .write = true, .create = true, .truncate = true });
+        var reused_recycle = false;
+        if (self.shouldPreallocate()) {
+            const recycle_path = try self.recyclePath(self.allocator);
+            defer self.allocator.free(recycle_path);
+            if (self.io.open(recycle_path, .{ .read = true })) |rh| {
+                const rsz = self.io.fileSize(rh) catch 0;
+                self.io.close(rh);
+                if (rsz == self.config.max_segment_bytes) {
+                    if (self.io.rename(recycle_path, path)) |_| {
+                        reused_recycle = true;
+                    } else |_| {
+                        self.io.remove(recycle_path) catch {};
+                    }
+                } else {
+                    self.io.remove(recycle_path) catch {};
+                }
+            } else |_| {}
+        }
+
+        const h = if (reused_recycle)
+            try self.io.open(path, .{ .read = true, .write = true, .create = false, .truncate = false })
+        else
+            try self.io.open(path, .{ .read = true, .write = true, .create = true, .truncate = true });
         errdefer {
             self.io.close(h);
             self.io.remove(path) catch {};
@@ -659,6 +770,17 @@ pub const Wal = struct {
         @memcpy(hdr[0..8], &wal_magic);
         std.mem.writeInt(u64, hdr[8..16], seg_id, .little);
         try self.io.pwriteAll(h, &hdr, 0);
+
+        if (self.shouldPreallocate()) {
+            self.zeroFillRange(h, wal_header_bytes, self.config.max_segment_bytes) catch |err| switch (err) {
+                error.NoSpaceLeft => {
+                    // Degrade gracefully when disk quota is smaller than a full pre-allocated segment
+                    self.io.truncate(h, wal_header_bytes) catch {};
+                },
+                else => return err,
+            };
+        }
+
         try self.io.fsync(h);
         try self.io.syncDir(self.dir);
         _ = @atomicRmw(u64, &self.bytes_written, .Add, wal_header_bytes, .monotonic);
@@ -674,6 +796,13 @@ pub const Wal = struct {
     pub fn rotateSegment(self: *Wal) WalError!void {
         if (self.active_handle) |h| {
             try self.io.fsync(h);
+            if (self.shouldPreallocate()) {
+                const cur_size = try self.io.fileSize(h);
+                if (cur_size > self.active_offset) {
+                    try self.io.truncate(h, self.active_offset);
+                    try self.io.fsync(h);
+                }
+            }
         }
         const next_id = self.active_segment_id + 1;
         try self.createSegment(next_id);
@@ -775,12 +904,12 @@ pub const Wal = struct {
         const h = self.active_handle orelse return error.InvalidHandle;
         const prev_offset = self.active_offset;
         self.io.pwriteAll(h, buf, prev_offset) catch |err| {
-            self.io.truncate(h, prev_offset) catch {};
+            self.rollbackUncommittedWrite(h, prev_offset, buf.len);
             return err;
         };
         if (fsync_now) {
             self.io.fsync(h) catch |err| {
-                self.io.truncate(h, prev_offset) catch {};
+                self.rollbackUncommittedWrite(h, prev_offset, buf.len);
                 return err;
             };
         }
@@ -807,11 +936,11 @@ pub const Wal = struct {
             const h = self.active_handle orelse return error.InvalidHandle;
             const prev_offset = self.active_offset;
             self.io.pwriteAll(h, pending, prev_offset) catch |err| {
-                self.io.truncate(h, prev_offset) catch {};
+                self.rollbackUncommittedWrite(h, prev_offset, pending.len);
                 return err;
             };
             self.io.fsync(h) catch |err| {
-                self.io.truncate(h, prev_offset) catch {};
+                self.rollbackUncommittedWrite(h, prev_offset, pending.len);
                 return err;
             };
             self.active_offset = prev_offset + pending.len;
@@ -929,6 +1058,22 @@ pub const Wal = struct {
                 const expected_crc = std.mem.readInt(u32, fhdr[4..8], .little);
                 const seq = std.mem.readInt(u64, fhdr[8..16], .little);
 
+                // Pre-allocated zero-filled tail on the active segment:
+                // A valid WAL frame can never have (raw_len == 0, crc == 0, seq == 0).
+                // Stop cleanly at `offset` (without shrinking a pre-allocated file) as long as
+                // we have reached `durable_watermark` and no valid synced frame follows.
+                if (is_active and raw_len == 0 and expected_crc == 0 and seq == 0) {
+                    if (last_valid_seq < durable_watermark or
+                        self.hasValidFollowingSyncedFrameScanning(h, offset + frame_header_bytes, file_size, last_valid_seq))
+                    {
+                        return error.CorruptWal;
+                    }
+                    if (!(self.shouldPreallocate() and file_size >= self.config.max_segment_bytes)) {
+                        truncated = true;
+                    }
+                    break;
+                }
+
                 if (payload_len > self.config.max_frame_bytes or offset + frame_header_bytes + payload_len > file_size) {
                     // Corrupted `len` field or truncated frame:
                     // NEVER silently truncate acknowledged frames behind a corrupted `len`!
@@ -1003,8 +1148,13 @@ pub const Wal = struct {
                     // committed data corruption — never silently truncate and skip past it.
                     return error.CorruptWal;
                 }
-                try self.io.truncate(h, offset);
-                try self.io.fsync(h);
+                if (self.shouldPreallocate() and file_size >= self.config.max_segment_bytes) {
+                    try self.zeroDirtyTailRange(h, offset, file_size);
+                    try self.io.fsync(h);
+                } else {
+                    try self.io.truncate(h, offset);
+                    try self.io.fsync(h);
+                }
             }
             if (is_active) {
                 self.active_offset = offset;
@@ -1042,6 +1192,12 @@ pub const Wal = struct {
 
         var pos: usize = 0;
         while (pos + frame_header_bytes <= nr) : (pos += 1) {
+            // Fast-skip all-zero regions (common on pre-allocated WAL segments)
+            if (scan_buf[pos + 3] == 0) {
+                const nz_rel = std.mem.indexOfNone(u8, scan_buf[pos + 3 .. nr], &.{0}) orelse break;
+                pos += nz_rel;
+                if (pos + frame_header_bytes > nr) break;
+            }
             const nraw = std.mem.readInt(u32, scan_buf[pos..][0..4], .little);
             if ((nraw & frame_flag_synced) == 0) continue;
             const n_len: u64 = nraw & ~frame_flag_synced;
@@ -1103,14 +1259,41 @@ pub const Wal = struct {
     }
 
     /// Removes obsolete WAL segments strictly older than `min_keep_segment_id`.
+    /// When preallocation is enabled, keeps at most one full-size recycled segment (`wal_recycle.tmp`)
+    /// so subsequent segment creation can reuse existing filesystem extents cleanly.
     pub fn deleteSegmentsBefore(self: *Wal, min_keep_segment_id: u64) StorageError!void {
         const segs = try self.listSegments(self.allocator);
         defer freeSegments(self.allocator, segs);
         const cur_active = self.activeSegmentId();
+
+        var has_recycle = !self.shouldPreallocate();
+        var recycle_path_opt: ?[]u8 = null;
+        defer if (recycle_path_opt) |rp| self.allocator.free(rp);
+        if (!has_recycle) {
+            const rp = try self.recyclePath(self.allocator);
+            recycle_path_opt = rp;
+            if (self.io.open(rp, .{ .read = true })) |rh| {
+                self.io.close(rh);
+                has_recycle = true;
+            } else |_| {}
+        }
+
         for (segs) |seg| {
             if (seg.id < min_keep_segment_id and seg.id != cur_active) {
                 const path = try self.segmentPath(self.allocator, seg.id);
                 defer self.allocator.free(path);
+                if (!has_recycle) {
+                    if (self.io.open(path, .{ .read = true })) |sh| {
+                        const ssz = self.io.fileSize(sh) catch 0;
+                        self.io.close(sh);
+                        if (ssz == self.config.max_segment_bytes) {
+                            if (self.io.rename(path, recycle_path_opt.?)) |_| {
+                                has_recycle = true;
+                                continue;
+                            } else |_| {}
+                        }
+                    } else |_| {}
+                }
                 self.io.remove(path) catch |err| switch (err) {
                     error.FileNotFound => {},
                     else => return err,
@@ -1578,7 +1761,7 @@ test "G3: Dual-slot wal_durable.meta survives torn newer slot, upgrades legacy v
 
         // The already-fsynced WAL frame 2 MUST remain intact on disk and NOT be truncated!
         try testing.expect(wal.active_offset > offset_after_1);
-        try testing.expectEqual(wal.active_offset, try sio.fileSize(wal.active_handle.?));
+        try testing.expect((try sio.fileSize(wal.active_handle.?)) >= wal.active_offset);
     }
     {
         var wal_reopen = try Wal.open(testing.allocator, sio, "g3_notrunc/wal", .{});
@@ -1648,5 +1831,199 @@ test "G3: Missing intermediate unflushed WAL segment fails closed with CorruptWa
                 c.* += 1;
             }
         }.onFrame));
+    }
+}
+
+test "Wave 15 (P1): Pre-zeroed WAL segments — clean reopen, torn tail before zero tail, mid-log corruption fail-closed, and rotation truncation" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(1501);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    const seg_size: u64 = 64 * 1024;
+    const cfg = WalConfig{
+        .max_segment_bytes = seg_size,
+        .preallocate_segments = true,
+    };
+
+    // 1. Clean create, write, reopen, and recovery preserve pre-allocated 64 KiB file size
+    var expected_off_after_2: u64 = 0;
+    {
+        var wal = try Wal.open(testing.allocator, sio, "p1_clean/wal", cfg);
+        defer wal.close();
+        try testing.expectEqual(seg_size, try sio.fileSize(wal.active_handle.?));
+        try testing.expectEqual(wal_header_bytes, wal.active_offset);
+
+        const p1 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k1", .value = "val1" }}, &.{});
+        defer testing.allocator.free(p1);
+        const p2 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k2", .value = "val2" }}, &.{});
+        defer testing.allocator.free(p2);
+
+        try wal.appendFrame(1, p1, true);
+        try wal.appendFrame(2, p2, true);
+        expected_off_after_2 = wal.active_offset;
+        try testing.expect(expected_off_after_2 > wal_header_bytes and expected_off_after_2 < seg_size);
+        try testing.expectEqual(seg_size, try sio.fileSize(wal.active_handle.?));
+    }
+
+    // Reopen MUST find exact active_offset from header scan and NOT shrink the 64 KiB active segment
+    {
+        var wal2 = try Wal.open(testing.allocator, sio, "p1_clean/wal", cfg);
+        defer wal2.close();
+        try testing.expectEqual(expected_off_after_2, wal2.active_offset);
+        try testing.expectEqual(seg_size, try sio.fileSize(wal2.active_handle.?));
+
+        var replayed: std.ArrayList(u64) = .empty;
+        defer replayed.deinit(testing.allocator);
+        const max_seq = try wal2.recoverAndReplay(1, &replayed, struct {
+            fn onFrame(list: *std.ArrayList(u64), seq: u64, _: []const u8) !void {
+                try list.append(std.testing.allocator, seq);
+            }
+        }.onFrame);
+        try testing.expectEqual(@as(u64, 2), max_seq);
+        try testing.expectEqualSlices(u64, &.{ 1, 2 }, replayed.items);
+        try testing.expectEqual(expected_off_after_2, wal2.active_offset);
+        try testing.expectEqual(seg_size, try sio.fileSize(wal2.active_handle.?));
+
+        // Append seq 3 cleanly into the pre-allocated segment after recovery
+        const p3 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k3", .value = "val3" }}, &.{});
+        defer testing.allocator.free(p3);
+        try wal2.appendFrame(3, p3, true);
+        try testing.expect(wal2.active_offset > expected_off_after_2);
+        try testing.expectEqual(seg_size, try sio.fileSize(wal2.active_handle.?));
+    }
+
+    // 2. Torn unacknowledged frame written right before the zero tail recovers cleanly and wipes torn bytes
+    {
+        var valid_end: u64 = 0;
+        {
+            var wal = try Wal.open(testing.allocator, sio, "p1_torn/wal", cfg);
+            defer wal.close();
+            const p1 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "t1", .value = "ok1" }}, &.{});
+            defer testing.allocator.free(p1);
+            try wal.appendFrame(1, p1, true);
+            valid_end = wal.active_offset;
+
+            // Write torn garbage at valid_end inside the pre-allocated zero tail
+            const torn = [_]u8{ 0x20, 0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 'b', 'a', 'd' };
+            try sio.pwriteAll(wal.active_handle.?, &torn, valid_end);
+            try sio.fsync(wal.active_handle.?);
+        }
+
+        var wal2 = try Wal.open(testing.allocator, sio, "p1_torn/wal", cfg);
+        defer wal2.close();
+        var replayed: std.ArrayList(u64) = .empty;
+        defer replayed.deinit(testing.allocator);
+        const max_seq = try wal2.recoverAndReplay(1, &replayed, struct {
+            fn onFrame(list: *std.ArrayList(u64), seq: u64, _: []const u8) !void {
+                try list.append(std.testing.allocator, seq);
+            }
+        }.onFrame);
+        try testing.expectEqual(@as(u64, 1), max_seq);
+        try testing.expectEqualSlices(u64, &.{1}, replayed.items);
+        try testing.expectEqual(valid_end, wal2.active_offset);
+        try testing.expectEqual(seg_size, try sio.fileSize(wal2.active_handle.?));
+
+        // Torn bytes at valid_end were zeroed out
+        var check: [16]u8 = undefined;
+        _ = try sio.preadAll(wal2.active_handle.?, &check, valid_end);
+        try testing.expect(std.mem.indexOfNone(u8, &check, &.{0}) == null);
+
+        // Subsequent write succeeds cleanly
+        const p2 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "t2", .value = "ok2" }}, &.{});
+        defer testing.allocator.free(p2);
+        try wal2.appendFrame(2, p2, true);
+    }
+
+    // 3. Mid-log corruption (zeroed frame header before valid synced frame 3) MUST fail closed
+    //    both WITH wal_durable.meta AND WITHOUT wal_durable.meta (single-fdatasync mode)
+    {
+        var frame2_off: u64 = 0;
+        {
+            var wal = try Wal.open(testing.allocator, sio, "p1_midzero/wal", cfg);
+            defer wal.close();
+            const p = try encodeBatchPayload(testing.allocator, &.{.{ .key = "m", .value = "payload" }}, &.{});
+            defer testing.allocator.free(p);
+            try wal.appendFrame(1, p, true);
+            frame2_off = wal.active_offset;
+            try wal.appendFrame(2, p, true);
+            try wal.appendFrame(3, p, true);
+        }
+        // Zero out frame 2's 16-byte header while frame 3 remains intact after it
+        {
+            const h = try sio.open("p1_midzero/wal/wal_00000001.log", .{ .read = true, .write = true });
+            defer sio.close(h);
+            const zeros: [frame_header_bytes]u8 = @splat(0);
+            try sio.pwriteAll(h, &zeros, frame2_off);
+            try sio.fsync(h);
+        }
+        // With wal_durable.meta
+        {
+            var wal2 = try Wal.open(testing.allocator, sio, "p1_midzero/wal", cfg);
+            defer wal2.close();
+            var c: usize = 0;
+            try testing.expectError(error.CorruptWal, wal2.recoverAndReplay(1, &c, struct {
+                fn onFrame(cnt: *usize, _: u64, _: []const u8) !void {
+                    cnt.* += 1;
+                }
+            }.onFrame));
+        }
+        // Without wal_durable.meta (single-fdatasync mode) -> hasValidFollowingSyncedFrameScanning catches frame 3!
+        try sio.remove("p1_midzero/wal/wal_durable.meta");
+        {
+            var wal3 = try Wal.open(testing.allocator, sio, "p1_midzero/wal", .{
+                .max_segment_bytes = seg_size,
+                .preallocate_segments = true,
+                .sync_durable_meta_per_commit = false,
+            });
+            defer wal3.close();
+            var c: usize = 0;
+            try testing.expectError(error.CorruptWal, wal3.recoverAndReplay(1, &c, struct {
+                fn onFrame(cnt: *usize, _: u64, _: []const u8) !void {
+                    cnt.* += 1;
+                }
+            }.onFrame));
+        }
+    }
+
+    // 4. Segment rotation truncates old segment to exact active_offset and pre-allocates new segment to 64 KiB
+    {
+        var seg1_exact_end: u64 = 0;
+        {
+            var wal = try Wal.open(testing.allocator, sio, "p1_rot/wal", cfg);
+            defer wal.close();
+            const p1 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "r1", .value = "seg1" }}, &.{});
+            defer testing.allocator.free(p1);
+            try wal.appendFrame(1, p1, true);
+            seg1_exact_end = wal.active_offset;
+            try testing.expectEqual(seg_size, try sio.fileSize(wal.active_handle.?));
+
+            try wal.rotateSegment();
+            try testing.expectEqual(@as(u64, 2), wal.activeSegmentId());
+            try testing.expectEqual(seg_size, try sio.fileSize(wal.active_handle.?));
+
+            // Old rotated segment 1 MUST be truncated to exact EOF (`seg1_exact_end`)
+            const old_h = try sio.open("p1_rot/wal/wal_00000001.log", .{ .read = true });
+            defer sio.close(old_h);
+            try testing.expectEqual(seg1_exact_end, try sio.fileSize(old_h));
+
+            const p2 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "r2", .value = "seg2" }}, &.{});
+            defer testing.allocator.free(p2);
+            try wal.appendFrame(2, p2, true);
+        }
+
+        // Reopen and replay across both rotated segment 1 and pre-allocated active segment 2
+        var wal2 = try Wal.open(testing.allocator, sio, "p1_rot/wal", cfg);
+        defer wal2.close();
+        var replayed: std.ArrayList(u64) = .empty;
+        defer replayed.deinit(testing.allocator);
+        const max_seq = try wal2.recoverAndReplay(1, &replayed, struct {
+            fn onFrame(list: *std.ArrayList(u64), seq: u64, _: []const u8) !void {
+                try list.append(std.testing.allocator, seq);
+            }
+        }.onFrame);
+        try testing.expectEqual(@as(u64, 2), max_seq);
+        try testing.expectEqualSlices(u64, &.{ 1, 2 }, replayed.items);
     }
 }

@@ -6,7 +6,7 @@ pub const BloomError = error{
     OutOfMemory,
 };
 
-pub const default_bits_per_key: u8 = 10;
+pub const default_bits_per_key: u8 = 14;
 
 /// Space-efficient Bloom filter using Kirsch-Mitzenmacher double hashing with Wyhash.
 pub const BloomFilter = struct {

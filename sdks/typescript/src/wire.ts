@@ -95,17 +95,160 @@ export interface DecodedFrame {
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
-const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
-const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const hasNodeBuffer = typeof Buffer !== "undefined" && typeof Buffer.isBuffer === "function";
+const EMPTY_BYTES = new Uint8Array(0);
+const REUSABLE_WRITER_MAX_RETAIN = 64 * 1024;
+const REUSABLE_WRITER_RESET_CAP = 4096;
 
-class ByteWriter {
+function decodeUtf8Fast(buf: Uint8Array, start: number, len: number): string {
+  if (len === 0) return "";
+  if (len <= 48) {
+    const end = start + len;
+    let acc = 0;
+    for (let i = start; i < end; i++) {
+      acc |= buf[i];
+    }
+    if ((acc & 0x80) === 0) {
+      if (hasNodeBuffer && Buffer.isBuffer(buf)) {
+        return buf.toString("latin1", start, end);
+      }
+      let out = "";
+      let i = start;
+      while (i + 4 <= end) {
+        out += String.fromCharCode(buf[i], buf[i + 1], buf[i + 2], buf[i + 3]);
+        i += 4;
+      }
+      while (i < end) {
+        out += String.fromCharCode(buf[i++]);
+      }
+      return out;
+    }
+  }
+  return textDecoder.decode(buf.subarray(start, start + len));
+}
+
+function isAsciiString(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) >= 0x80) return false;
+  }
+  return true;
+}
+
+// --- Response-Local String Interning Cache (bounded 64 entries, zero alloc on hit) ---
+
+const INTERN_SLOTS = 128; // power-of-2 table, max 64 entries (<= 50% load factor)
+const INTERN_MASK = INTERN_SLOTS - 1;
+const INTERN_MAX_ENTRIES = 64;
+const INTERN_MAX_STR_LEN = 64;
+
+class ResponseStringInterner {
+  private readonly offsets = new Int32Array(INTERN_SLOTS); // offset + 1; 0 = empty
+  private readonly lens = new Int32Array(INTERN_SLOTS);
+  private readonly hashes = new Uint32Array(INTERN_SLOTS);
+  private readonly strings: Array<string | undefined> = new Array(INTERN_SLOTS);
+  private readonly usedSlots = new Uint8Array(INTERN_MAX_ENTRIES);
+  private count = 0;
+  private buf: Uint8Array = EMPTY_BYTES;
+
+  bind(buf: Uint8Array): void {
+    this.buf = buf;
+  }
+
+  reset(): void {
+    const count = this.count;
+    const used = this.usedSlots;
+    const offsets = this.offsets;
+    const strings = this.strings;
+    for (let i = 0; i < count; i++) {
+      const slot = used[i];
+      offsets[slot] = 0;
+      strings[slot] = undefined;
+    }
+    this.count = 0;
+    this.buf = EMPTY_BYTES;
+  }
+
+  getOrDecode(start: number, len: number): string {
+    if (len === 0) return "";
+    const buf = this.buf;
+    if (len > INTERN_MAX_STR_LEN) {
+      return decodeUtf8Fast(buf, start, len);
+    }
+
+    // FNV-1a 32-bit over raw UTF-8 bytes
+    let h = 2166136261;
+    const end = start + len;
+    for (let i = start; i < end; i++) {
+      h ^= buf[i];
+      h = Math.imul(h, 16777619);
+    }
+    h >>>= 0;
+
+    let slot = h & INTERN_MASK;
+    const offsets = this.offsets;
+    const lens = this.lens;
+    const hashes = this.hashes;
+    const strings = this.strings;
+
+    while (true) {
+      const storedOffPlus1 = offsets[slot];
+      if (storedOffPlus1 === 0) {
+        const decoded = decodeUtf8Fast(buf, start, len);
+        if (this.count < INTERN_MAX_ENTRIES) {
+          offsets[slot] = start + 1;
+          lens[slot] = len;
+          hashes[slot] = h;
+          strings[slot] = decoded;
+          this.usedSlots[this.count++] = slot;
+        }
+        return decoded;
+      }
+      if (hashes[slot] === h && lens[slot] === len) {
+        const cachedStart = storedOffPlus1 - 1;
+        let match = true;
+        for (let i = 0; i < len; i++) {
+          if (buf[cachedStart + i] !== buf[start + i]) {
+            match = false;
+            break;
+          }
+        }
+        if (match) {
+          return strings[slot]!;
+        }
+      }
+      slot = (slot + 1) & INTERN_MASK;
+    }
+  }
+}
+
+const sharedInterner = new ResponseStringInterner();
+let sharedInternerInUse = false;
+
+function acquireInterner(buf: Uint8Array): ResponseStringInterner {
+  if (!sharedInternerInUse) {
+    sharedInternerInUse = true;
+    sharedInterner.bind(buf);
+    return sharedInterner;
+  }
+  const fresh = new ResponseStringInterner();
+  fresh.bind(buf);
+  return fresh;
+}
+
+function releaseInterner(interner: ResponseStringInterner): void {
+  interner.reset();
+  if (interner === sharedInterner) {
+    sharedInternerInUse = false;
+  }
+}
+
+export class ByteWriter {
   private buf: Uint8Array;
-  private view: DataView;
+  private view: DataView | null = null;
   private pos = 0;
 
   constructor(initialCap = 256) {
-    this.buf = new Uint8Array(initialCap);
-    this.view = new DataView(this.buf.buffer);
+    this.buf = new Uint8Array(Math.max(32, initialCap));
   }
 
   private ensure(extra: number): void {
@@ -116,7 +259,46 @@ class ByteWriter {
     const next = new Uint8Array(nextCap);
     next.set(this.buf.subarray(0, this.pos));
     this.buf = next;
-    this.view = new DataView(this.buf.buffer);
+    this.view = null;
+  }
+
+  private getView(): DataView {
+    let v = this.view;
+    if (v === null) {
+      v = new DataView(this.buf.buffer, this.buf.byteOffset, this.buf.byteLength);
+      this.view = v;
+    }
+    return v;
+  }
+
+  beginFrame(): void {
+    if (this.buf.length > REUSABLE_WRITER_MAX_RETAIN) {
+      this.buf = new Uint8Array(REUSABLE_WRITER_RESET_CAP);
+      this.view = null;
+    }
+    this.pos = HEADER_SIZE;
+  }
+
+  finishFrame(msgType: MsgType, requestId: number, flags = 0): Uint8Array {
+    const payloadLen = this.pos - HEADER_SIZE;
+    const b = this.buf;
+    b[0] = MAGIC_BYTES & 0xff;
+    b[1] = (MAGIC_BYTES >>> 8) & 0xff;
+    b[2] = PROTOCOL_VERSION;
+    b[3] = msgType;
+    b[4] = flags & 0xff;
+    b[5] = (flags >>> 8) & 0xff;
+    b[6] = 0;
+    b[7] = 0;
+    b[8] = requestId & 0xff;
+    b[9] = (requestId >>> 8) & 0xff;
+    b[10] = (requestId >>> 16) & 0xff;
+    b[11] = (requestId >>> 24) & 0xff;
+    b[12] = payloadLen & 0xff;
+    b[13] = (payloadLen >>> 8) & 0xff;
+    b[14] = (payloadLen >>> 16) & 0xff;
+    b[15] = (payloadLen >>> 24) & 0xff;
+    return b.subarray(0, this.pos);
   }
 
   writeU8(v: number): void {
@@ -126,31 +308,67 @@ class ByteWriter {
 
   writeU16Le(v: number): void {
     this.ensure(2);
-    this.view.setUint16(this.pos, v, true);
-    this.pos += 2;
+    const p = this.pos;
+    const b = this.buf;
+    b[p] = v & 0xff;
+    b[p + 1] = (v >>> 8) & 0xff;
+    this.pos = p + 2;
   }
 
   writeU32Le(v: number): void {
     this.ensure(4);
-    this.view.setUint32(this.pos, v >>> 0, true);
-    this.pos += 4;
+    const p = this.pos;
+    const b = this.buf;
+    b[p] = v & 0xff;
+    b[p + 1] = (v >>> 8) & 0xff;
+    b[p + 2] = (v >>> 16) & 0xff;
+    b[p + 3] = (v >>> 24) & 0xff;
+    this.pos = p + 4;
   }
 
   writeU64Le(v: bigint): void {
     this.ensure(8);
-    this.view.setBigUint64(this.pos, BigInt.asUintN(64, v), true);
-    this.pos += 8;
+    const u = BigInt.asUintN(64, v);
+    const lo = Number(u & 0xffffffffn);
+    const hi = Number(u >> 32n);
+    const p = this.pos;
+    const b = this.buf;
+    b[p] = lo & 0xff;
+    b[p + 1] = (lo >>> 8) & 0xff;
+    b[p + 2] = (lo >>> 16) & 0xff;
+    b[p + 3] = (lo >>> 24) & 0xff;
+    b[p + 4] = hi & 0xff;
+    b[p + 5] = (hi >>> 8) & 0xff;
+    b[p + 6] = (hi >>> 16) & 0xff;
+    b[p + 7] = (hi >>> 24) & 0xff;
+    this.pos = p + 8;
   }
 
   writeI64Le(v: bigint): void {
+    this.writeU64Le(v);
+  }
+
+  writeSafeInt64Le(v: number): void {
     this.ensure(8);
-    this.view.setBigInt64(this.pos, BigInt.asIntN(64, v), true);
-    this.pos += 8;
+    const hi = Math.floor(v / 0x100000000);
+    const lo = (v - hi * 0x100000000) >>> 0;
+    const hiU = hi >>> 0;
+    const p = this.pos;
+    const b = this.buf;
+    b[p] = lo & 0xff;
+    b[p + 1] = (lo >>> 8) & 0xff;
+    b[p + 2] = (lo >>> 16) & 0xff;
+    b[p + 3] = (lo >>> 24) & 0xff;
+    b[p + 4] = hiU & 0xff;
+    b[p + 5] = (hiU >>> 8) & 0xff;
+    b[p + 6] = (hiU >>> 16) & 0xff;
+    b[p + 7] = (hiU >>> 24) & 0xff;
+    this.pos = p + 8;
   }
 
   writeF64Le(v: number): void {
     this.ensure(8);
-    this.view.setFloat64(this.pos, v, true);
+    this.getView().setFloat64(this.pos, v, true);
     this.pos += 8;
   }
 
@@ -166,8 +384,34 @@ class ByteWriter {
   }
 
   writeString(str: string): void {
-    const encoded = textEncoder.encode(str);
-    this.writeBytes(encoded);
+    const strLen = str.length;
+    this.ensure(4 + strLen);
+    const lenPos = this.pos;
+    let outPos = lenPos + 4;
+    const buf = this.buf;
+    for (let i = 0; i < strLen; i++) {
+      const c = str.charCodeAt(i);
+      if (c >= 0x80) {
+        const rem = str.slice(i);
+        this.pos = outPos;
+        this.ensure(rem.length * 3);
+        const { written } = textEncoder.encodeInto(rem, this.buf.subarray(outPos));
+        const totalByteLen = i + written;
+        this.pos = outPos + written;
+        const b = this.buf;
+        b[lenPos] = totalByteLen & 0xff;
+        b[lenPos + 1] = (totalByteLen >>> 8) & 0xff;
+        b[lenPos + 2] = (totalByteLen >>> 16) & 0xff;
+        b[lenPos + 3] = (totalByteLen >>> 24) & 0xff;
+        return;
+      }
+      buf[outPos++] = c;
+    }
+    buf[lenPos] = strLen & 0xff;
+    buf[lenPos + 1] = (strLen >>> 8) & 0xff;
+    buf[lenPos + 2] = (strLen >>> 16) & 0xff;
+    buf[lenPos + 3] = (strLen >>> 24) & 0xff;
+    this.pos = outPos;
   }
 
   finish(): Uint8Array {
@@ -177,12 +421,13 @@ class ByteWriter {
 
 class ByteReader {
   private buf: Uint8Array;
-  private view: DataView;
+  private view: DataView | null = null;
+  private interner: ResponseStringInterner | null;
   pos = 0;
   private nodes = 0;
   private decodedBytes = 0;
 
-  constructor(buf: Uint8Array) {
+  constructor(buf: Uint8Array, interner: ResponseStringInterner | null = null) {
     if (buf.length > MAX_FRAME_BYTES) {
       throw new ZdbError(
         ErrorCode.INVALID_ARGUMENT,
@@ -190,7 +435,16 @@ class ByteReader {
       );
     }
     this.buf = buf;
-    this.view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    this.interner = interner;
+  }
+
+  private getView(): DataView {
+    let v = this.view;
+    if (v === null) {
+      v = new DataView(this.buf.buffer, this.buf.byteOffset, this.buf.byteLength);
+      this.view = v;
+    }
+    return v;
   }
 
   get remaining(): number {
@@ -251,6 +505,18 @@ class ByteReader {
     }
   }
 
+  skip(n: number): void {
+    this.need(n);
+    this.pos += n;
+  }
+
+  skipString(): void {
+    const len = this.readU32Le();
+    this.need(len);
+    this.chargeBytes(len * 2 + 16);
+    this.pos += len;
+  }
+
   readU8(): number {
     this.need(1);
     return this.buf[this.pos++];
@@ -258,35 +524,66 @@ class ByteReader {
 
   readU16Le(): number {
     this.need(2);
-    const v = this.view.getUint16(this.pos, true);
-    this.pos += 2;
-    return v;
+    const p = this.pos;
+    const b = this.buf;
+    this.pos = p + 2;
+    return b[p] | (b[p + 1] << 8);
   }
 
   readU32Le(): number {
     this.need(4);
-    const v = this.view.getUint32(this.pos, true);
-    this.pos += 4;
-    return v;
+    const p = this.pos;
+    const b = this.buf;
+    this.pos = p + 4;
+    return (b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24)) >>> 0;
+  }
+
+  readI32Le(): number {
+    this.need(4);
+    const p = this.pos;
+    const b = this.buf;
+    this.pos = p + 4;
+    return b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24);
   }
 
   readU64Le(): bigint {
     this.need(8);
-    const v = this.view.getBigUint64(this.pos, true);
-    this.pos += 8;
-    return v;
+    const p = this.pos;
+    const b = this.buf;
+    this.pos = p + 8;
+    const lo = (b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24)) >>> 0;
+    const hi = (b[p + 4] | (b[p + 5] << 8) | (b[p + 6] << 16) | (b[p + 7] << 24)) >>> 0;
+    if (hi === 0) return BigInt(lo);
+    return (BigInt(hi) << 32n) | BigInt(lo);
   }
 
   readI64Le(): bigint {
     this.need(8);
-    const v = this.view.getBigInt64(this.pos, true);
-    this.pos += 8;
-    return v;
+    const p = this.pos;
+    const b = this.buf;
+    this.pos = p + 8;
+    const lo = (b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24)) >>> 0;
+    const hi = b[p + 4] | (b[p + 5] << 8) | (b[p + 6] << 16) | (b[p + 7] << 24);
+    if (hi === 0) return BigInt(lo);
+    return (BigInt(hi) << 32n) | BigInt(lo);
+  }
+
+  readInt64Value(): number | bigint {
+    this.need(8);
+    const p = this.pos;
+    const b = this.buf;
+    this.pos = p + 8;
+    const lo = (b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24)) >>> 0;
+    const hi = b[p + 4] | (b[p + 5] << 8) | (b[p + 6] << 16) | (b[p + 7] << 24);
+    if ((hi > -0x200000 && hi < 0x200000) || (hi === -0x200000 && lo !== 0)) {
+      return hi * 0x100000000 + lo;
+    }
+    return (BigInt(hi) << 32n) | BigInt(lo);
   }
 
   readF64Le(): number {
     this.need(8);
-    const v = this.view.getFloat64(this.pos, true);
+    const v = this.getView().getFloat64(this.pos, true);
     this.pos += 8;
     return v;
   }
@@ -295,7 +592,10 @@ class ByteReader {
     const len = this.readU32Le();
     this.need(len);
     this.chargeBytes(len + 16);
-    const out = this.buf.slice(this.pos, this.pos + len);
+    const out = new Uint8Array(len);
+    if (len > 0) {
+      out.set(this.buf.subarray(this.pos, this.pos + len));
+    }
     this.pos += len;
     return out;
   }
@@ -304,9 +604,21 @@ class ByteReader {
     const len = this.readU32Le();
     this.need(len);
     this.chargeBytes(len * 2 + 16);
-    const slice = this.buf.subarray(this.pos, this.pos + len);
-    this.pos += len;
-    return textDecoder.decode(slice);
+    const start = this.pos;
+    this.pos = start + len;
+    return decodeUtf8Fast(this.buf, start, len);
+  }
+
+  readInternedString(): string {
+    const len = this.readU32Le();
+    this.need(len);
+    this.chargeBytes(len * 2 + 16);
+    const start = this.pos;
+    this.pos = start + len;
+    if (this.interner !== null) {
+      return this.interner.getOrDecode(start, len);
+    }
+    return decodeUtf8Fast(this.buf, start, len);
   }
 }
 
@@ -315,22 +627,45 @@ class ByteReader {
 export function encodeFrame(
   msgType: MsgType,
   requestId: number,
-  payload: Uint8Array = new Uint8Array(0),
+  payload: Uint8Array = EMPTY_BYTES,
   flags = 0,
 ): Uint8Array {
-  const out = new Uint8Array(HEADER_SIZE + payload.length);
-  const view = new DataView(out.buffer);
-  view.setUint16(0, MAGIC_BYTES, true);
+  const payloadLen = payload.length;
+  const out = new Uint8Array(HEADER_SIZE + payloadLen);
+  out[0] = MAGIC_BYTES & 0xff;
+  out[1] = (MAGIC_BYTES >>> 8) & 0xff;
   out[2] = PROTOCOL_VERSION;
   out[3] = msgType;
-  view.setUint16(4, flags, true);
-  view.setUint16(6, 0, true);
-  view.setUint32(8, requestId >>> 0, true);
-  view.setUint32(12, payload.length >>> 0, true);
-  if (payload.length > 0) {
+  out[4] = flags & 0xff;
+  out[5] = (flags >>> 8) & 0xff;
+  out[6] = 0;
+  out[7] = 0;
+  out[8] = requestId & 0xff;
+  out[9] = (requestId >>> 8) & 0xff;
+  out[10] = (requestId >>> 16) & 0xff;
+  out[11] = (requestId >>> 24) & 0xff;
+  out[12] = payloadLen & 0xff;
+  out[13] = (payloadLen >>> 8) & 0xff;
+  out[14] = (payloadLen >>> 16) & 0xff;
+  out[15] = (payloadLen >>> 24) & 0xff;
+  if (payloadLen > 0) {
     out.set(payload, HEADER_SIZE);
   }
   return out;
+}
+
+export function encodeFrameInto(
+  w: ByteWriter,
+  msgType: MsgType,
+  requestId: number,
+  payload: Uint8Array = EMPTY_BYTES,
+  flags = 0,
+): Uint8Array {
+  w.beginFrame();
+  if (payload.length > 0) {
+    w.writeRaw(payload);
+  }
+  return w.finishFrame(msgType, requestId, flags);
 }
 
 export function decodeFrameHeader(buf: Uint8Array): FrameHeader {
@@ -343,8 +678,7 @@ export function decodeFrameHeader(buf: Uint8Array): FrameHeader {
       `Frame exceeds MAX_FRAME_BYTES (${buf.length - HEADER_SIZE} > ${MAX_FRAME_BYTES})`,
     );
   }
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const magic = view.getUint16(0, true);
+  const magic = buf[0] | (buf[1] << 8);
   if (magic !== MAGIC_BYTES) {
     throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Invalid ZDB frame magic: 0x${magic.toString(16)}`);
   }
@@ -352,7 +686,7 @@ export function decodeFrameHeader(buf: Uint8Array): FrameHeader {
   if (version !== PROTOCOL_VERSION) {
     throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Unsupported ZDB protocol version: ${version}`);
   }
-  const payloadLen = view.getUint32(12, true);
+  const payloadLen = (buf[12] | (buf[13] << 8) | (buf[14] << 16) | (buf[15] << 24)) >>> 0;
   if (payloadLen > MAX_FRAME_BYTES) {
     throw new ZdbError(
       ErrorCode.INVALID_ARGUMENT,
@@ -363,9 +697,9 @@ export function decodeFrameHeader(buf: Uint8Array): FrameHeader {
     magic,
     version,
     msgType: buf[3] as MsgType,
-    flags: view.getUint16(4, true),
-    reserved: view.getUint16(6, true),
-    requestId: view.getUint32(8, true),
+    flags: buf[4] | (buf[5] << 8),
+    reserved: buf[6] | (buf[7] << 8),
+    requestId: (buf[8] | (buf[9] << 8) | (buf[10] << 16) | (buf[11] << 24)) >>> 0,
     payloadLen,
   };
 }
@@ -396,77 +730,122 @@ function writeValue(w: ByteWriter, val: ZdbValue, preserveTopLevelAbsent = false
     w.writeU8(ValueTag.NULL);
     return;
   }
-  if (typeof val === "boolean") {
+  const t = typeof val;
+  if (t === "string") {
+    w.writeU8(ValueTag.STRING);
+    w.writeString(val as string);
+    return;
+  }
+  if (t === "number") {
+    const n = val as number;
+    if (Number.isInteger(n) && Number.isSafeInteger(n) && !Object.is(n, -0)) {
+      w.writeU8(ValueTag.INT64);
+      w.writeSafeInt64Le(n);
+      return;
+    }
+    w.writeU8(ValueTag.FLOAT64);
+    w.writeF64Le(n);
+    return;
+  }
+  if (t === "boolean") {
     w.writeU8(ValueTag.BOOLEAN);
     w.writeU8(val ? 1 : 0);
     return;
   }
-  if (isZdbInt64(val)) {
+  if (t === "bigint") {
     w.writeU8(ValueTag.INT64);
-    w.writeI64Le(val.value);
+    w.writeI64Le(val as bigint);
     return;
   }
-  if (isZdbFloat64(val)) {
-    w.writeU8(ValueTag.FLOAT64);
-    w.writeF64Le(val.value);
-    return;
-  }
-  if (typeof val === "bigint") {
-    w.writeU8(ValueTag.INT64);
-    w.writeI64Le(val);
-    return;
-  }
-  if (typeof val === "number") {
-    if (Number.isInteger(val) && Number.isSafeInteger(val) && !Object.is(val, -0)) {
-      w.writeU8(ValueTag.INT64);
-      w.writeI64Le(BigInt(val));
+  if (t === "object") {
+    if (Array.isArray(val)) {
+      w.writeU8(ValueTag.ARRAY);
+      w.writeU32Le(val.length);
+      for (let i = 0; i < val.length; i++) {
+        writeValue(w, val[i]);
+      }
       return;
     }
-    w.writeU8(ValueTag.FLOAT64);
-    w.writeF64Le(val);
-    return;
-  }
-  if (isZdbTimestamp(val)) {
-    w.writeU8(ValueTag.TIMESTAMP);
-    w.writeI64Le(val.micros);
-    return;
-  }
-  if (typeof val === "string") {
-    w.writeU8(ValueTag.STRING);
-    w.writeString(val);
-    return;
-  }
-  if (val instanceof Uint8Array) {
-    w.writeU8(ValueTag.BYTES);
-    w.writeBytes(val);
-    return;
-  }
-  if (isZdbRef(val)) {
-    w.writeU8(ValueTag.REFERENCE);
-    w.writeString(val.path);
-    return;
-  }
-  if (Array.isArray(val)) {
-    w.writeU8(ValueTag.ARRAY);
-    w.writeU32Le(val.length);
-    for (const item of val) {
-      writeValue(w, item);
+    if (val instanceof Uint8Array) {
+      w.writeU8(ValueTag.BYTES);
+      w.writeBytes(val);
+      return;
     }
-    return;
-  }
-  if (typeof val === "object") {
-    const entries: Array<{ key: string; keyBytes: Uint8Array; value: ZdbValue }> = [];
-    for (const [k, v] of Object.entries(val)) {
+    if (isZdbInt64(val)) {
+      w.writeU8(ValueTag.INT64);
+      w.writeI64Le(val.value);
+      return;
+    }
+    if (isZdbFloat64(val)) {
+      w.writeU8(ValueTag.FLOAT64);
+      w.writeF64Le(val.value);
+      return;
+    }
+    if (isZdbTimestamp(val)) {
+      w.writeU8(ValueTag.TIMESTAMP);
+      w.writeI64Le(val.micros);
+      return;
+    }
+    if (isZdbRef(val)) {
+      w.writeU8(ValueTag.REFERENCE);
+      w.writeString(val.path);
+      return;
+    }
+    const obj = val as Record<string, ZdbValue>;
+    const rawKeys = Object.keys(obj);
+    let allAscii = true;
+    let count = 0;
+    for (let i = 0; i < rawKeys.length; i++) {
+      const k = rawKeys[i];
+      const v = obj[k];
       if (v === undefined) continue;
       if (v === ABSENT && !preserveTopLevelAbsent) continue;
-      entries.push({ key: k, keyBytes: textEncoder.encode(k), value: v as ZdbValue });
+      if (allAscii && !isAsciiString(k)) allAscii = false;
+      count++;
     }
-    entries.sort((a, b) => compareUint8Arrays(a.keyBytes, b.keyBytes));
     w.writeU8(ValueTag.OBJECT);
-    w.writeU32Le(entries.length);
-    for (const e of entries) {
-      w.writeBytes(e.keyBytes);
-      writeValue(w, e.value, false);
+    w.writeU32Le(count);
+    if (count === 0) return;
+    if (allAscii) {
+      let keys: string[];
+      if (count === rawKeys.length) {
+        keys = rawKeys;
+      } else {
+        keys = new Array(count);
+        let j = 0;
+        for (let i = 0; i < rawKeys.length; i++) {
+          const k = rawKeys[i];
+          const v = obj[k];
+          if (v === undefined) continue;
+          if (v === ABSENT && !preserveTopLevelAbsent) continue;
+          keys[j++] = k;
+        }
+      }
+      if (count > 1) {
+        keys.sort();
+      }
+      for (let i = 0; i < count; i++) {
+        const k = keys[i];
+        w.writeString(k);
+        writeValue(w, obj[k], false);
+      }
+      return;
+    }
+    const entries: Array<{ keyBytes: Uint8Array; value: ZdbValue }> = new Array(count);
+    let j = 0;
+    for (let i = 0; i < rawKeys.length; i++) {
+      const k = rawKeys[i];
+      const v = obj[k];
+      if (v === undefined) continue;
+      if (v === ABSENT && !preserveTopLevelAbsent) continue;
+      entries[j++] = { keyBytes: textEncoder.encode(k), value: v };
+    }
+    if (count > 1) {
+      entries.sort((a, b) => compareUint8Arrays(a.keyBytes, b.keyBytes));
+    }
+    for (let i = 0; i < count; i++) {
+      w.writeBytes(entries[i].keyBytes);
+      writeValue(w, entries[i].value, false);
     }
     return;
   }
@@ -493,13 +872,8 @@ function readValue(r: ByteReader, depth = 0): ZdbValue {
       if (b !== 0 && b !== 1) throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Invalid boolean byte: ${b}`);
       return b === 1;
     }
-    case ValueTag.INT64: {
-      const v = r.readI64Le();
-      if (v >= MIN_SAFE_BIGINT && v <= MAX_SAFE_BIGINT) {
-        return Number(v);
-      }
-      return v;
-    }
+    case ValueTag.INT64:
+      return r.readInt64Value();
     case ValueTag.FLOAT64:
       return r.readF64Le();
     case ValueTag.TIMESTAMP:
@@ -524,8 +898,13 @@ function readValue(r: ByteReader, depth = 0): ZdbValue {
       r.validateCount(count, 5, 32);
       const obj: Record<string, ZdbValue> = {};
       for (let i = 0; i < count; i++) {
-        const k = r.readString();
-        defineOwnField(obj, k, readValue(r, depth + 1));
+        const k = r.readInternedString();
+        const v = readValue(r, depth + 1);
+        if (k === "__proto__") {
+          defineOwnField(obj, k, v);
+        } else {
+          obj[k] = v;
+        }
       }
       return obj;
     }
@@ -713,19 +1092,19 @@ function writeCursor(w: ByteWriter, c: Cursor): void {
 
 function readCursor(r: ByteReader): Cursor {
   const databaseEpoch = r.readU64Le();
-  const partitionId = r.readString();
+  const partitionId = r.readInternedString();
   const revision = r.readU64Le();
   const queryHash = r.readU64Le();
   const securityVersion = r.readU64Le();
   const len = r.readU32Le();
   r.validateCount(len, 12, 32);
-  const partitionCursors: PartitionRevision[] = [];
+  const partitionCursors: PartitionRevision[] = new Array(len);
   for (let i = 0; i < len; i++) {
     r.chargeNodes(1);
-    partitionCursors.push({
-      partitionId: r.readString(),
+    partitionCursors[i] = {
+      partitionId: r.readInternedString(),
       revision: r.readU64Le(),
-    });
+    };
   }
   return { databaseEpoch, partitionId, revision, queryHash, securityVersion, partitionCursors };
 }
@@ -749,9 +1128,9 @@ function readPageCursor(r: ByteReader): PageCursor {
   const snapshotRevision = r.readU64Le();
   const len = r.readU32Le();
   r.validateCount(len, 1, 16);
-  const lastSortTuple: ZdbValue[] = [];
+  const lastSortTuple: ZdbValue[] = new Array(len);
   for (let i = 0; i < len; i++) {
-    lastSortTuple.push(readValue(r, 0));
+    lastSortTuple[i] = readValue(r, 0);
   }
   const lastPath = r.readString();
   return { databaseEpoch, queryHash, securityVersion, snapshotRevision, lastSortTuple, lastPath };
@@ -760,7 +1139,7 @@ function readPageCursor(r: ByteReader): PageCursor {
 function readRecordEnvelope(r: ByteReader): RecordEnvelope {
   r.chargeNodes(1);
   r.chargeBytes(48);
-  const partitionId = r.readString();
+  const partitionId = r.readInternedString();
   const path = r.readString();
   const revision = r.readU64Le();
   const generation = r.readU64Le();
@@ -772,7 +1151,7 @@ function readRecordEnvelope(r: ByteReader): RecordEnvelope {
 function readChangeEvent(r: ByteReader): ChangeEvent {
   r.chargeNodes(1);
   r.chargeBytes(64);
-  const partitionId = r.readString();
+  const partitionId = r.readInternedString();
   const revision = r.readU64Le();
   const ordinal = r.readU32Le();
   const txId = r.readU64Le();
@@ -785,10 +1164,10 @@ function readChangeEvent(r: ByteReader): ChangeEvent {
   const op = rawOp as ChangeOp;
   const cfCount = r.readU32Le();
   r.validateCount(cfCount, 4, 24);
-  const changedFields: string[] = [];
+  const changedFields: string[] = new Array(cfCount);
   for (let i = 0; i < cfCount; i++) {
     r.chargeNodes(1);
-    changedFields.push(r.readString());
+    changedFields[i] = r.readInternedString();
   }
   const beforeIndexedFields = readValue(r, 0);
   const afterOrDelta = readValue(r, 0);
@@ -814,10 +1193,14 @@ export function decodeErrorResp(payload: Uint8Array): ZdbError {
   return new ZdbError(code, message, detail);
 }
 
-export function encodeAuthReq(requestId: number, token: string): Uint8Array {
-  const w = new ByteWriter(128);
+export function encodeAuthReqInto(w: ByteWriter, requestId: number, token: string): Uint8Array {
+  w.beginFrame();
   w.writeString(token);
-  return encodeFrame(MsgType.AUTH_REQ, requestId, w.finish());
+  return w.finishFrame(MsgType.AUTH_REQ, requestId);
+}
+
+export function encodeAuthReq(requestId: number, token: string): Uint8Array {
+  return encodeAuthReqInto(new ByteWriter(128), requestId, token);
 }
 
 export function decodeAuthResp(payload: Uint8Array): AuthResp {
@@ -829,11 +1212,10 @@ export function decodeAuthResp(payload: Uint8Array): AuthResp {
   };
 }
 
-function encodeQueryPayload(req: QueryRequest): Uint8Array {
-  const w = new ByteWriter(256);
+function writeQueryPayload(w: ByteWriter, req: QueryRequest): void {
   w.writeString(req.path);
-  const orGroups = req.orGroups ?? [];
-  const hasOrGroups = orGroups.length > 0;
+  const orGroups = req.orGroups;
+  const hasOrGroups = orGroups !== undefined && orGroups.length > 0;
   const hasFulltext = req.fulltext !== undefined;
   let flags = 0;
   if (req.shallow) flags |= 0x01;
@@ -847,38 +1229,58 @@ function encodeQueryPayload(req: QueryRequest): Uint8Array {
   w.writeU8(flags);
   if (req.depth !== undefined) w.writeU16Le(req.depth);
 
-  const filters = req.filters ?? [];
-  w.writeU32Le(filters.length);
-  for (const f of filters) {
-    w.writeString(f.field);
-    w.writeU8(f.op);
-    writeValue(w, f.value);
+  const filters = req.filters;
+  if (filters !== undefined && filters.length > 0) {
+    w.writeU32Le(filters.length);
+    for (let i = 0; i < filters.length; i++) {
+      const f = filters[i];
+      w.writeString(f.field);
+      w.writeU8(f.op);
+      writeValue(w, f.value);
+    }
+  } else {
+    w.writeU32Le(0);
   }
 
-  const orderBy = req.orderBy ?? [];
-  w.writeU32Le(orderBy.length);
-  for (const ob of orderBy) {
-    w.writeString(ob.field);
-    w.writeU8(ob.direction);
+  const orderBy = req.orderBy;
+  if (orderBy !== undefined && orderBy.length > 0) {
+    w.writeU32Le(orderBy.length);
+    for (let i = 0; i < orderBy.length; i++) {
+      const ob = orderBy[i];
+      w.writeString(ob.field);
+      w.writeU8(ob.direction);
+    }
+  } else {
+    w.writeU32Le(0);
   }
 
   if (req.limit !== undefined) w.writeU32Le(req.limit);
   if (req.pageCursor !== undefined) writePageCursor(w, req.pageCursor);
 
-  const proj = req.projection ?? [];
-  w.writeU32Le(proj.length);
-  for (const p of proj) w.writeString(p);
+  const proj = req.projection;
+  if (proj !== undefined && proj.length > 0) {
+    w.writeU32Le(proj.length);
+    for (let i = 0; i < proj.length; i++) w.writeString(proj[i]);
+  } else {
+    w.writeU32Le(0);
+  }
 
-  const refs = req.includeRefs ?? [];
-  w.writeU32Le(refs.length);
-  for (const rf of refs) w.writeString(rf);
+  const refs = req.includeRefs;
+  if (refs !== undefined && refs.length > 0) {
+    w.writeU32Le(refs.length);
+    for (let i = 0; i < refs.length; i++) w.writeString(refs[i]);
+  } else {
+    w.writeU32Le(0);
+  }
 
   // Backwards-compatible trailing extensions for OR groups & fulltext search
   if (hasOrGroups) {
     w.writeU32Le(orGroups.length);
-    for (const group of orGroups) {
+    for (let i = 0; i < orGroups.length; i++) {
+      const group = orGroups[i];
       w.writeU32Le(group.length);
-      for (const f of group) {
+      for (let j = 0; j < group.length; j++) {
+        const f = group[j];
         w.writeString(f.field);
         w.writeU8(f.op);
         writeValue(w, f.value);
@@ -889,43 +1291,88 @@ function encodeQueryPayload(req: QueryRequest): Uint8Array {
     w.writeString(req.fulltext.field);
     w.writeString(req.fulltext.query);
   }
+}
 
-  return w.finish();
+export function encodeQueryReqInto(w: ByteWriter, requestId: number, req: QueryRequest): Uint8Array {
+  w.beginFrame();
+  writeQueryPayload(w, req);
+  return w.finishFrame(MsgType.QUERY_REQ, requestId);
+}
+
+export function encodeExactGetReqInto(w: ByteWriter, requestId: number, path: string): Uint8Array {
+  w.beginFrame();
+  w.writeString(path);
+  w.writeU8(0x20); // exactGet flag
+  w.writeU32Le(0); // filters
+  w.writeU32Le(0); // orderBy
+  w.writeU32Le(0); // projection
+  w.writeU32Le(0); // includeRefs
+  return w.finishFrame(MsgType.QUERY_REQ, requestId);
 }
 
 export function encodeQueryReq(requestId: number, req: QueryRequest): Uint8Array {
-  return encodeFrame(MsgType.QUERY_REQ, requestId, encodeQueryPayload(req));
+  return encodeQueryReqInto(new ByteWriter(256), requestId, req);
+}
+
+export function encodeExplainReqInto(w: ByteWriter, requestId: number, req: QueryRequest): Uint8Array {
+  w.beginFrame();
+  writeQueryPayload(w, req);
+  return w.finishFrame(MsgType.EXPLAIN_REQ, requestId);
 }
 
 export function encodeExplainReq(requestId: number, req: QueryRequest): Uint8Array {
-  return encodeFrame(MsgType.EXPLAIN_REQ, requestId, encodeQueryPayload(req));
+  return encodeExplainReqInto(new ByteWriter(256), requestId, req);
+}
+
+export function decodeExactGetPayload(payload: Uint8Array): ZdbValue {
+  const interner = acquireInterner(payload);
+  try {
+    const r = new ByteReader(payload, interner);
+    r.skip(24); // snapshotRevision (8) + databaseEpoch (8) + count (8)
+    const itemCount = r.readU32Le();
+    r.validateCount(itemCount, 26, 64);
+    if (itemCount === 0) return ABSENT;
+    r.chargeNodes(1);
+    r.chargeBytes(48);
+    r.skipString(); // partitionId
+    r.skipString(); // path
+    r.skip(17); // revision (8) + generation (8) + deleted (1)
+    return readValue(r, 0);
+  } finally {
+    releaseInterner(interner);
+  }
 }
 
 export function decodeQueryResp(payload: Uint8Array): QueryResponse {
-  const r = new ByteReader(payload);
-  const snapshotRevision = r.readU64Le();
-  const databaseEpoch = r.readU64Le();
-  const count = r.readU64Le();
-  const itemCount = r.readU32Le();
-  r.validateCount(itemCount, 26, 64);
-  const items: RecordEnvelope[] = [];
-  for (let i = 0; i < itemCount; i++) {
-    items.push(readRecordEnvelope(r));
+  const interner = acquireInterner(payload);
+  try {
+    const r = new ByteReader(payload, interner);
+    const snapshotRevision = r.readU64Le();
+    const databaseEpoch = r.readU64Le();
+    const count = r.readU64Le();
+    const itemCount = r.readU32Le();
+    r.validateCount(itemCount, 26, 64);
+    const items: RecordEnvelope[] = new Array(itemCount);
+    for (let i = 0; i < itemCount; i++) {
+      items[i] = readRecordEnvelope(r);
+    }
+    const hasPc = r.readU8() !== 0;
+    const nextPageCursor = hasPc ? readPageCursor(r) : null;
+    const refCount = r.readU32Le();
+    r.validateCount(refCount, 6, 32);
+    const includedRefs: RefResult[] = new Array(refCount);
+    for (let i = 0; i < refCount; i++) {
+      r.chargeNodes(1);
+      const path = r.readString();
+      const status = r.readU8() as RefStatus;
+      const hasRec = r.readU8() !== 0;
+      const record = hasRec ? readRecordEnvelope(r) : null;
+      includedRefs[i] = { path, status, record };
+    }
+    return { snapshotRevision, databaseEpoch, count, items, nextPageCursor, includedRefs };
+  } finally {
+    releaseInterner(interner);
   }
-  const hasPc = r.readU8() !== 0;
-  const nextPageCursor = hasPc ? readPageCursor(r) : null;
-  const refCount = r.readU32Le();
-  r.validateCount(refCount, 6, 32);
-  const includedRefs: RefResult[] = [];
-  for (let i = 0; i < refCount; i++) {
-    r.chargeNodes(1);
-    const path = r.readString();
-    const status = r.readU8() as RefStatus;
-    const hasRec = r.readU8() !== 0;
-    const record = hasRec ? readRecordEnvelope(r) : null;
-    includedRefs.push({ path, status, record });
-  }
-  return { snapshotRevision, databaseEpoch, count, items, nextPageCursor, includedRefs };
 }
 
 export function decodeExplainResp(payload: Uint8Array): ExplainReport {
@@ -942,8 +1389,8 @@ export function decodeExplainResp(payload: Uint8Array): ExplainReport {
   return { planKind, indexId, indexName, recordsScanned, resultsReturned, rlsFiltered, elapsedUs, estimatedCost };
 }
 
-export function encodeMutateReq(requestId: number, env: MutationEnvelope): Uint8Array {
-  const w = new ByteWriter(256);
+export function encodeMutateReqInto(w: ByteWriter, requestId: number, env: MutationEnvelope): Uint8Array {
+  w.beginFrame();
   w.writeString(env.clientId);
   w.writeString(env.mutationId);
   w.writeU64Le(env.baseRevision ?? 0n);
@@ -958,7 +1405,11 @@ export function encodeMutateReq(requestId: number, env: MutationEnvelope): Uint8
   writeValue(w, env.payload ?? ABSENT, env.op === MutationOp.PATCH);
   w.writeU64Le(env.casExpectedRevision ?? 0n);
   w.writeU64Le(env.casExpectedGeneration ?? 0n);
-  return encodeFrame(MsgType.MUTATE_REQ, requestId, w.finish());
+  return w.finishFrame(MsgType.MUTATE_REQ, requestId);
+}
+
+export function encodeMutateReq(requestId: number, env: MutationEnvelope): Uint8Array {
+  return encodeMutateReqInto(new ByteWriter(256), requestId, env);
 }
 
 export function decodeMutationReceipt(payload: Uint8Array): MutationReceipt {
@@ -971,8 +1422,8 @@ export function decodeMutationReceipt(payload: Uint8Array): MutationReceipt {
   };
 }
 
-export function encodeTxReq(requestId: number, tx: TxRequest): Uint8Array {
-  const w = new ByteWriter(512);
+export function encodeTxReqInto(w: ByteWriter, requestId: number, tx: TxRequest): Uint8Array {
+  w.beginFrame();
   w.writeString(tx.clientId);
   w.writeString(tx.mutationId);
   w.writeU64Le(tx.baseRevision ?? 0n);
@@ -980,7 +1431,8 @@ export function encodeTxReq(requestId: number, tx: TxRequest): Uint8Array {
 
   const rs = tx.readSet ?? [];
   w.writeU32Le(rs.length);
-  for (const entry of rs) {
+  for (let i = 0; i < rs.length; i++) {
+    const entry = rs[i];
     w.writeString(entry.path);
     w.writeU64Le(entry.expectedRevision);
     w.writeU64Le(entry.expectedGeneration);
@@ -988,7 +1440,8 @@ export function encodeTxReq(requestId: number, tx: TxRequest): Uint8Array {
 
   const rr = tx.rangeReads ?? [];
   w.writeU32Le(rr.length);
-  for (const entry of rr) {
+  for (let i = 0; i < rr.length; i++) {
+    const entry = rr[i];
     w.writeU32Le(entry.indexId);
     w.writeBytes(entry.startKey);
     w.writeBytes(entry.endKey);
@@ -996,7 +1449,8 @@ export function encodeTxReq(requestId: number, tx: TxRequest): Uint8Array {
   }
 
   w.writeU32Le(tx.ops.length);
-  for (const op of tx.ops) {
+  for (let i = 0; i < tx.ops.length; i++) {
+    const op = tx.ops[i];
     w.writeU8(op.op);
     w.writeString(op.path);
     if (op.recordGeneration !== undefined && op.recordGeneration !== null) {
@@ -1010,7 +1464,11 @@ export function encodeTxReq(requestId: number, tx: TxRequest): Uint8Array {
     w.writeU64Le(op.casExpectedGeneration ?? 0n);
   }
 
-  return encodeFrame(MsgType.TX_REQ, requestId, w.finish());
+  return w.finishFrame(MsgType.TX_REQ, requestId);
+}
+
+export function encodeTxReq(requestId: number, tx: TxRequest): Uint8Array {
+  return encodeTxReqInto(new ByteWriter(512), requestId, tx);
 }
 
 export function hasSubscribeQuerySpec(spec?: SubscribeQuerySpec): boolean {
@@ -1025,14 +1483,15 @@ export function hasSubscribeQuerySpec(spec?: SubscribeQuerySpec): boolean {
   );
 }
 
-export function encodeSubscribeReq(
+export function encodeSubscribeReqInto(
+  w: ByteWriter,
   requestId: number,
   path: string,
   kind: SubscriptionKind,
   cursor?: Cursor,
   querySpec?: SubscribeQuerySpec,
 ): Uint8Array {
-  const w = new ByteWriter(128);
+  w.beginFrame();
   w.writeString(path);
   w.writeU8(kind);
   if (cursor) {
@@ -1085,40 +1544,60 @@ export function encodeSubscribeReq(
       w.writeU8(1);
     }
   }
-  return encodeFrame(MsgType.SUBSCRIBE_REQ, requestId, w.finish());
+  return w.finishFrame(MsgType.SUBSCRIBE_REQ, requestId);
+}
+
+export function encodeSubscribeReq(
+  requestId: number,
+  path: string,
+  kind: SubscriptionKind,
+  cursor?: Cursor,
+  querySpec?: SubscribeQuerySpec,
+): Uint8Array {
+  return encodeSubscribeReqInto(new ByteWriter(128), requestId, path, kind, cursor, querySpec);
 }
 
 export function decodeSubscribeAck(payload: Uint8Array): SubscribeAck {
-  const r = new ByteReader(payload);
-  const subscriptionId = r.readU64Le();
-  const cursor = readCursor(r);
-  const snapCount = r.readU32Le();
-  r.validateCount(snapCount, 26, 64);
-  const snapshot: RecordEnvelope[] = [];
-  for (let i = 0; i < snapCount; i++) {
-    snapshot.push(readRecordEnvelope(r));
+  const interner = acquireInterner(payload);
+  try {
+    const r = new ByteReader(payload, interner);
+    const subscriptionId = r.readU64Le();
+    const cursor = readCursor(r);
+    const snapCount = r.readU32Le();
+    r.validateCount(snapCount, 26, 64);
+    const snapshot: RecordEnvelope[] = new Array(snapCount);
+    for (let i = 0; i < snapCount; i++) {
+      snapshot[i] = readRecordEnvelope(r);
+    }
+    const deltaCount = r.readU32Le();
+    r.validateCount(deltaCount, 39, 64);
+    const deltas: ChangeEvent[] = new Array(deltaCount);
+    for (let i = 0; i < deltaCount; i++) {
+      deltas[i] = readChangeEvent(r);
+    }
+    return { subscriptionId, cursor, snapshot, deltas };
+  } finally {
+    releaseInterner(interner);
   }
-  const deltaCount = r.readU32Le();
-  r.validateCount(deltaCount, 39, 64);
-  const deltas: ChangeEvent[] = [];
-  for (let i = 0; i < deltaCount; i++) {
-    deltas.push(readChangeEvent(r));
-  }
-  return { subscriptionId, cursor, snapshot, deltas };
 }
 
 export function decodeSubscribeDelta(payload: Uint8Array): SubscribeDelta {
-  const r = new ByteReader(payload);
-  const subscriptionId = r.readU64Le();
-  const databaseEpoch = r.readU64Le();
-  const securityVersion = r.readU64Le();
-  const count = r.readU32Le();
-  r.validateCount(count, 39, 64);
-  const deltas: ChangeEvent[] = [];
-  for (let i = 0; i < count; i++) {
-    deltas.push(readChangeEvent(r));
+  const interner = acquireInterner(payload);
+  try {
+    const r = new ByteReader(payload, interner);
+    const subscriptionId = r.readU64Le();
+    const databaseEpoch = r.readU64Le();
+    const securityVersion = r.readU64Le();
+    const count = r.readU32Le();
+    r.validateCount(count, 39, 64);
+    const deltas: ChangeEvent[] = new Array(count);
+    for (let i = 0; i < count; i++) {
+      deltas[i] = readChangeEvent(r);
+    }
+    return { subscriptionId, databaseEpoch, securityVersion, deltas };
+  } finally {
+    releaseInterner(interner);
   }
-  return { subscriptionId, databaseEpoch, securityVersion, deltas };
 }
 
 export function decodeSubscribeResync(payload: Uint8Array): SubscribeResync {
@@ -1131,20 +1610,25 @@ export function decodeSubscribeResync(payload: Uint8Array): SubscribeResync {
   };
 }
 
-export function encodeUnsubscribeReq(requestId: number, subscriptionId: bigint): Uint8Array {
-  const w = new ByteWriter(8);
+export function encodeUnsubscribeReqInto(w: ByteWriter, requestId: number, subscriptionId: bigint): Uint8Array {
+  w.beginFrame();
   w.writeU64Le(subscriptionId);
-  return encodeFrame(MsgType.UNSUBSCRIBE_REQ, requestId, w.finish());
+  return w.finishFrame(MsgType.UNSUBSCRIBE_REQ, requestId);
 }
 
-export function encodeSyncPullReq(
+export function encodeUnsubscribeReq(requestId: number, subscriptionId: bigint): Uint8Array {
+  return encodeUnsubscribeReqInto(new ByteWriter(32), requestId, subscriptionId);
+}
+
+export function encodeSyncPullReqInto(
+  w: ByteWriter,
   requestId: number,
   partitionId: string,
   afterRevision: bigint,
   expectedEpoch?: bigint,
   afterOrdinal?: number,
 ): Uint8Array {
-  const w = new ByteWriter(64);
+  w.beginFrame();
   w.writeString(partitionId);
   w.writeU64Le(afterRevision);
   if (expectedEpoch !== undefined) {
@@ -1158,28 +1642,43 @@ export function encodeSyncPullReq(
     w.writeU8(1);
     w.writeU32Le(afterOrdinal);
   }
-  return encodeFrame(MsgType.SYNC_PULL_REQ, requestId, w.finish());
+  return w.finishFrame(MsgType.SYNC_PULL_REQ, requestId);
+}
+
+export function encodeSyncPullReq(
+  requestId: number,
+  partitionId: string,
+  afterRevision: bigint,
+  expectedEpoch?: bigint,
+  afterOrdinal?: number,
+): Uint8Array {
+  return encodeSyncPullReqInto(new ByteWriter(80), requestId, partitionId, afterRevision, expectedEpoch, afterOrdinal);
 }
 
 export function decodeSyncPullResp(payload: Uint8Array): SyncPullResp {
-  const r = new ByteReader(payload);
-  const databaseEpoch = r.readU64Le();
-  const currentRevision = r.readU64Le();
-  const gcFloorRevision = r.readU64Le();
-  const securityVersion = r.readU64Le();
-  const count = r.readU32Le();
-  r.validateCount(count, 39, 64);
-  const events: ChangeEvent[] = [];
-  for (let i = 0; i < count; i++) {
-    events.push(readChangeEvent(r));
+  const interner = acquireInterner(payload);
+  try {
+    const r = new ByteReader(payload, interner);
+    const databaseEpoch = r.readU64Le();
+    const currentRevision = r.readU64Le();
+    const gcFloorRevision = r.readU64Le();
+    const securityVersion = r.readU64Le();
+    const count = r.readU32Le();
+    r.validateCount(count, 39, 64);
+    const events: ChangeEvent[] = new Array(count);
+    for (let i = 0; i < count; i++) {
+      events[i] = readChangeEvent(r);
+    }
+    let hasMore = false;
+    let lastOrdinal = 0xffffffff;
+    if (r.remaining >= 5) {
+      hasMore = r.readU8() !== 0;
+      lastOrdinal = r.readU32Le();
+    }
+    return { databaseEpoch, currentRevision, gcFloorRevision, securityVersion, events, hasMore, lastOrdinal };
+  } finally {
+    releaseInterner(interner);
   }
-  let hasMore = false;
-  let lastOrdinal = 0xffffffff;
-  if (r.remaining >= 5) {
-    hasMore = r.readU8() !== 0;
-    lastOrdinal = r.readU32Le();
-  }
-  return { databaseEpoch, currentRevision, gcFloorRevision, securityVersion, events, hasMore, lastOrdinal };
 }
 
 function resolveIndexKind(kind: IndexDef["kind"]): IndexKind {
@@ -1197,12 +1696,13 @@ function resolveIndexState(state: IndexDef["state"]): IndexState {
   return state;
 }
 
-export function encodeAdminIndexReq(
+export function encodeAdminIndexReqInto(
+  w: ByteWriter,
   requestId: number,
   action: 0 | 1 | 2 | 3,
   def: Partial<IndexDef> & { id: number },
 ): Uint8Array {
-  const w = new ByteWriter(128);
+  w.beginFrame();
   w.writeU8(action);
   w.writeU32Le(def.id);
   w.writeString(def.name ?? "");
@@ -1217,7 +1717,15 @@ export function encodeAdminIndexReq(
     const dir = f.direction === "desc" || f.direction === SortDirection.DESC ? SortDirection.DESC : SortDirection.ASC;
     w.writeU8(dir);
   }
-  return encodeFrame(MsgType.ADMIN_INDEX_REQ, requestId, w.finish());
+  return w.finishFrame(MsgType.ADMIN_INDEX_REQ, requestId);
+}
+
+export function encodeAdminIndexReq(
+  requestId: number,
+  action: 0 | 1 | 2 | 3,
+  def: Partial<IndexDef> & { id: number },
+): Uint8Array {
+  return encodeAdminIndexReqInto(new ByteWriter(160), requestId, action, def);
 }
 
 export function decodeAdminIndexResp(payload: Uint8Array): IndexDef[] {
@@ -1225,7 +1733,7 @@ export function decodeAdminIndexResp(payload: Uint8Array): IndexDef[] {
   r.readU8(); // ok byte
   const count = r.readU32Le();
   r.validateCount(count, 18, 48);
-  const out: IndexDef[] = [];
+  const out: IndexDef[] = new Array(count);
   for (let i = 0; i < count; i++) {
     r.chargeNodes(1);
     const id = r.readU32Le();
@@ -1235,12 +1743,12 @@ export function decodeAdminIndexResp(payload: Uint8Array): IndexDef[] {
     const state = r.readU8() as IndexState;
     const fcount = r.readU32Le();
     r.validateCount(fcount, 5, 24);
-    const fields: Array<{ name: string; direction: SortDirection }> = [];
+    const fields: Array<{ name: string; direction: SortDirection }> = new Array(fcount);
     for (let j = 0; j < fcount; j++) {
       r.chargeNodes(1);
-      fields.push({ name: r.readString(), direction: r.readU8() as SortDirection });
+      fields[j] = { name: r.readString(), direction: r.readU8() as SortDirection };
     }
-    out.push({ id, name, collectionPattern, kind, state, fields });
+    out[i] = { id, name, collectionPattern, kind, state, fields };
   }
   return out;
 }

@@ -7,6 +7,7 @@ const StorageIO = storage_io.StorageIO;
 const StorageError = storage_io.StorageError;
 const FileHandle = storage_io.FileHandle;
 const OpenFlags = storage_io.OpenFlags;
+const FileAdvice = storage_io.FileAdvice;
 const NetworkIO = network_io.NetworkIO;
 const NetworkError = network_io.NetworkError;
 const NodeId = network_io.NodeId;
@@ -57,6 +58,7 @@ pub const PosixStorageIO = struct {
                 .listDir = listDirImpl,
                 .mkdirAll = mkdirAllImpl,
                 .syncDir = syncDirImpl,
+                .advise = adviseImpl,
             },
         };
     }
@@ -72,11 +74,23 @@ pub const PosixStorageIO = struct {
         };
     }
 
+    fn applyAdvice(fd: std.posix.fd_t, offset: u64, len: u64, advice: FileAdvice) void {
+        if (comptime builtin.os.tag == .linux) {
+            const posix_advice: usize = switch (advice) {
+                .random => std.os.linux.POSIX_FADV.RANDOM,
+                .sequential => std.os.linux.POSIX_FADV.SEQUENTIAL,
+                .willneed => std.os.linux.POSIX_FADV.WILLNEED,
+            };
+            const off_i64: i64 = @intCast(@min(offset, @as(u64, std.math.maxInt(i64))));
+            const len_i64: i64 = @intCast(@min(len, @as(u64, std.math.maxInt(i64))));
+            _ = std.os.linux.fadvise(fd, off_i64, len_i64, posix_advice);
+        }
+    }
+
     fn openImpl(ptr: *anyopaque, path: []const u8, flags: OpenFlags) StorageError!FileHandle {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
-        self.rwlock.lockUncancelable(self.io);
-        defer self.rwlock.unlock(self.io);
 
+        // Perform blocking open/create/truncate/fadvise syscalls OUTSIDE `rwlock`.
         const file = if (flags.create)
             self.base_dir.createFile(self.io, path, .{
                 .read = flags.read,
@@ -103,9 +117,19 @@ pub const PosixStorageIO = struct {
             break :blk f;
         };
 
+        if (flags.random_access) {
+            applyAdvice(file.handle, 0, 0, .random);
+        } else if (flags.sequential) {
+            applyAdvice(file.handle, 0, 0, .sequential);
+        }
+
+        self.rwlock.lockUncancelable(self.io);
         const h = self.next_handle;
         self.next_handle += 1;
-        self.files.put(self.allocator, h, file) catch {
+        const put_res = self.files.put(self.allocator, h, file);
+        self.rwlock.unlock(self.io);
+
+        put_res catch {
             file.close(self.io);
             return error.OutOfMemory;
         };
@@ -115,25 +139,29 @@ pub const PosixStorageIO = struct {
     fn closeImpl(ptr: *anyopaque, handle: FileHandle) void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
         self.rwlock.lockUncancelable(self.io);
-        defer self.rwlock.unlock(self.io);
-        if (self.files.fetchRemove(handle)) |kv| {
+        const removed = self.files.fetchRemove(handle);
+        self.rwlock.unlock(self.io);
+        if (removed) |kv| {
             kv.value.close(self.io);
         }
     }
 
+    fn lookupFile(self: *PosixStorageIO, handle: FileHandle) StorageError!std.Io.File {
+        self.rwlock.lockSharedUncancelable(self.io);
+        const file = self.files.get(handle);
+        self.rwlock.unlockShared(self.io);
+        return file orelse error.InvalidHandle;
+    }
+
     fn preadImpl(ptr: *anyopaque, handle: FileHandle, buf: []u8, offset: u64) StorageError!usize {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
-        self.rwlock.lockSharedUncancelable(self.io);
-        defer self.rwlock.unlockShared(self.io);
-        const file = self.files.get(handle) orelse return error.InvalidHandle;
+        const file = try self.lookupFile(handle);
         return file.readPositional(self.io, &.{buf}, offset) catch |err| mapError(err);
     }
 
     fn pwriteImpl(ptr: *anyopaque, handle: FileHandle, data: []const u8, offset: u64) StorageError!usize {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
-        self.rwlock.lockSharedUncancelable(self.io);
-        defer self.rwlock.unlockShared(self.io);
-        const file = self.files.get(handle) orelse return error.InvalidHandle;
+        const file = try self.lookupFile(handle);
         return file.writePositional(self.io, &.{data}, offset) catch |err| mapError(err);
     }
 
@@ -174,26 +202,26 @@ pub const PosixStorageIO = struct {
 
     fn fsyncImpl(ptr: *anyopaque, handle: FileHandle) StorageError!void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
-        self.rwlock.lockSharedUncancelable(self.io);
-        defer self.rwlock.unlockShared(self.io);
-        const file = self.files.get(handle) orelse return error.InvalidHandle;
+        const file = try self.lookupFile(handle);
         try fdatasyncFd(file.handle);
     }
 
     fn truncateImpl(ptr: *anyopaque, handle: FileHandle, new_len: u64) StorageError!void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
-        self.rwlock.lockSharedUncancelable(self.io);
-        defer self.rwlock.unlockShared(self.io);
-        const file = self.files.get(handle) orelse return error.InvalidHandle;
+        const file = try self.lookupFile(handle);
         file.setLength(self.io, new_len) catch |err| return mapError(err);
     }
 
     fn fileSizeImpl(ptr: *anyopaque, handle: FileHandle) StorageError!u64 {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
-        self.rwlock.lockSharedUncancelable(self.io);
-        defer self.rwlock.unlockShared(self.io);
-        const file = self.files.get(handle) orelse return error.InvalidHandle;
+        const file = try self.lookupFile(handle);
         return file.length(self.io) catch |err| return mapError(err);
+    }
+
+    fn adviseImpl(ptr: *anyopaque, handle: FileHandle, offset: u64, len: u64, advice: FileAdvice) void {
+        const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
+        const file = self.lookupFile(handle) catch return;
+        applyAdvice(file.handle, offset, len, advice);
     }
 
     fn syncDirUnlocked(self: *PosixStorageIO, path: []const u8) StorageError!void {
@@ -207,8 +235,6 @@ pub const PosixStorageIO = struct {
 
     fn syncDirImpl(ptr: *anyopaque, path: []const u8) StorageError!void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
-        self.rwlock.lockUncancelable(self.io);
-        defer self.rwlock.unlock(self.io);
         return self.syncDirUnlocked(path);
     }
 
@@ -219,8 +245,6 @@ pub const PosixStorageIO = struct {
 
     fn renameImpl(ptr: *anyopaque, old_path: []const u8, new_path: []const u8) StorageError!void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
-        self.rwlock.lockUncancelable(self.io);
-        defer self.rwlock.unlock(self.io);
         self.base_dir.rename(old_path, self.base_dir, new_path, self.io) catch |err| return mapError(err);
         // fsync parent directory so atomic renames (e.g. MANIFEST.tmp -> MANIFEST) survive power loss
         try self.syncParentDirUnlocked(new_path);
@@ -228,15 +252,11 @@ pub const PosixStorageIO = struct {
 
     fn removeImpl(ptr: *anyopaque, path: []const u8) StorageError!void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
-        self.rwlock.lockUncancelable(self.io);
-        defer self.rwlock.unlock(self.io);
         self.base_dir.deleteFile(self.io, path) catch |err| return mapError(err);
     }
 
     fn listDirImpl(ptr: *anyopaque, path: []const u8, allocator: Allocator) StorageError![][]u8 {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
-        self.rwlock.lockUncancelable(self.io);
-        defer self.rwlock.unlock(self.io);
 
         var dir = if (path.len == 0 or std.mem.eql(u8, path, "."))
             self.base_dir
@@ -260,8 +280,6 @@ pub const PosixStorageIO = struct {
 
     fn mkdirAllImpl(ptr: *anyopaque, path: []const u8) StorageError!void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
-        self.rwlock.lockUncancelable(self.io);
-        defer self.rwlock.unlock(self.io);
         if (path.len == 0 or std.mem.eql(u8, path, ".")) return;
         self.base_dir.createDirPath(self.io, path) catch |err| return mapError(err);
     }

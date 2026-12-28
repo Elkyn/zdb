@@ -7,7 +7,9 @@ import {
   type WatchCallback,
   type ZdbTransport,
 } from "./builder.ts";
+import type { WebSocketCloseEvent, WebSocketLike, WebSocketMessageEvent } from "./node_ws.ts";
 import {
+  ABSENT,
   ErrorCode,
   IndexKind,
   IndexState,
@@ -33,10 +35,12 @@ import {
   type ZdbValue,
 } from "./types.ts";
 import {
+  ByteWriter,
   MsgType,
   decodeAdminIndexResp,
   decodeAuthResp,
   decodeErrorResp,
+  decodeExactGetPayload,
   decodeExplainResp,
   decodeFrame,
   decodeMutationReceipt,
@@ -45,17 +49,23 @@ import {
   decodeSubscribeDelta,
   decodeSubscribeResync,
   decodeSyncPullResp,
-  encodeAdminIndexReq,
-  encodeAuthReq,
-  encodeExplainReq,
-  encodeFrame,
-  encodeMutateReq,
-  encodeQueryReq,
-  encodeSubscribeReq,
-  encodeSyncPullReq,
-  encodeTxReq,
-  encodeUnsubscribeReq,
+  encodeAdminIndexReqInto,
+  encodeAuthReqInto,
+  encodeExactGetReqInto,
+  encodeExplainReqInto,
+  encodeFrameInto,
+  encodeMutateReqInto,
+  encodeQueryReqInto,
+  encodeSubscribeReqInto,
+  encodeSyncPullReqInto,
+  encodeTxReqInto,
+  encodeUnsubscribeReqInto,
 } from "./wire.ts";
+
+export type { WebSocketCloseEvent, WebSocketLike, WebSocketMessageEvent };
+
+export type ZdbTransportMode = "auto" | "node" | "websocket";
+export type WebSocketConstructor = new (url: string) => WebSocketLike;
 
 export interface ZdbClientOptions {
   url: string;
@@ -64,6 +74,48 @@ export interface ZdbClientOptions {
   requestTimeoutMs?: number;
   onError?: (err: Error) => void;
   autoReconnect?: boolean | ReconnectOptions;
+  /** Transport selection: "auto" (default: native node:net/tls on Node.js, WebSocket elsewhere), "node", or "websocket". */
+  transport?: ZdbTransportMode;
+  /** Optional custom WebSocket constructor (overrides automatic transport selection). */
+  WebSocket?: WebSocketConstructor;
+}
+
+const WS_CONNECTING = 0;
+const WS_OPEN = 1;
+const WS_CLOSED = 3;
+const EMPTY_PAYLOAD = new Uint8Array(0);
+
+function isNativeNodeRuntime(): boolean {
+  const g = globalThis as Record<string, unknown>;
+  if (typeof g.Deno !== "undefined" || typeof g.Bun !== "undefined" || typeof g.WebSocketPair !== "undefined") {
+    return false;
+  }
+  return (
+    typeof process !== "undefined" &&
+    typeof process.versions === "object" &&
+    process.versions !== null &&
+    typeof process.versions.node === "string"
+  );
+}
+
+let cachedNodeWsCtor: Promise<WebSocketConstructor> | null = null;
+function loadNodeWsCtor(): Promise<WebSocketConstructor> {
+  if (cachedNodeWsCtor === null) {
+    cachedNodeWsCtor = import("./node_ws.ts").then((m) => m.NodeWebSocket as unknown as WebSocketConstructor);
+  }
+  return cachedNodeWsCtor;
+}
+
+function copyPayloadAsUint8Array(payload: Uint8Array): Uint8Array {
+  const out = new Uint8Array(payload.length);
+  if (payload.length > 0) {
+    out.set(payload);
+  }
+  return out;
+}
+
+function noopDecoder(): void {
+  return undefined;
 }
 
 export function computeReconnectDelayMs(
@@ -143,9 +195,12 @@ function indexMatchesDef(existing: IndexDef, target: IndexDef): boolean {
 }
 
 interface PendingRpc {
-  resolve: (frame: { msgType: MsgType; payload: Uint8Array }) => void;
+  expectedMsgType: MsgType | 0;
+  decode: (payload: Uint8Array) => unknown;
+  resolve: (value: any) => void;
   reject: (err: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+  deadlineMs: number;
+  allowResync: boolean;
 }
 
 function generateUniqueToken(): string {
@@ -163,12 +218,17 @@ export class ZdbClient implements ZdbTransport {
   private initialToken?: string;
   private readonly onError?: (err: Error) => void;
   private readonly reconnectOpts: ReconnectOptions;
+  private readonly transportMode: ZdbTransportMode;
+  private readonly customWebSocket?: WebSocketConstructor;
   private lastAuthResp: AuthResp | null = null;
 
-  private ws: WebSocket | null = null;
+  private ws: WebSocketLike | null = null;
   private nextReqId = 1;
-  private nextMutSeq = 1;
+  private readonly mutPrefix: string;
+  private mutSeq = 0;
+  private readonly frameWriter = new ByteWriter(512);
   private readonly pending = new Map<number, PendingRpc>();
+  private timeoutSweepTimer: ReturnType<typeof setInterval> | null = null;
   private readonly watchers = new Map<bigint, WatchCallback<ZdbValue>>();
   private authGeneration = 0;
   private readonly authListeners = new Set<AuthChangeListener>();
@@ -181,9 +241,12 @@ export class ZdbClient implements ZdbTransport {
   constructor(opts: ZdbClientOptions) {
     this.url = opts.url;
     this.defaultClientId = opts.clientId ?? `ts-${generateUniqueToken().slice(0, 12)}`;
+    this.mutPrefix = `${this.defaultClientId}-${generateUniqueToken().slice(0, 12)}`;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 15_000;
     this.initialToken = opts.token;
     this.onError = opts.onError;
+    this.transportMode = opts.transport ?? "auto";
+    this.customWebSocket = opts.WebSocket;
     if (typeof opts.autoReconnect === "boolean") {
       this.reconnectOpts = { enabled: opts.autoReconnect };
     } else if (opts.autoReconnect) {
@@ -224,6 +287,40 @@ export class ZdbClient implements ZdbTransport {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+  }
+
+  private ensureTimeoutSweep(): void {
+    if (this.timeoutSweepTimer !== null) return;
+    const intervalMs = Math.max(10, Math.min(250, Math.floor(this.requestTimeoutMs / 4)));
+    const timer = setInterval(() => {
+      this.sweepTimeouts();
+    }, intervalMs);
+    (timer as { unref?: () => void }).unref?.();
+    this.timeoutSweepTimer = timer;
+  }
+
+  private stopTimeoutSweep(): void {
+    if (this.timeoutSweepTimer !== null) {
+      clearInterval(this.timeoutSweepTimer);
+      this.timeoutSweepTimer = null;
+    }
+  }
+
+  private sweepTimeouts(): void {
+    if (this.pending.size === 0) {
+      this.stopTimeoutSweep();
+      return;
+    }
+    const now = Date.now();
+    for (const [reqId, entry] of this.pending) {
+      if (now >= entry.deadlineMs) {
+        this.pending.delete(reqId);
+        entry.reject(new ZdbError(ErrorCode.INTERNAL_ERROR, `RPC timeout for request ${reqId}`));
+      }
+    }
+    if (this.pending.size === 0) {
+      this.stopTimeoutSweep();
     }
   }
 
@@ -283,7 +380,29 @@ export class ZdbClient implements ZdbTransport {
   }
 
   nextMutationId(): string {
-    return `${this.defaultClientId}-m${this.nextMutSeq++}-${generateUniqueToken()}`;
+    return `${this.mutPrefix}-${++this.mutSeq}`;
+  }
+
+  private shouldUseNativeNodeWs(): boolean {
+    if (this.customWebSocket !== undefined) return false;
+    if (this.transportMode === "websocket") return false;
+    if (this.transportMode === "node") return true;
+    return isNativeNodeRuntime();
+  }
+
+  private async createSocket(): Promise<WebSocketLike> {
+    if (this.shouldUseNativeNodeWs()) {
+      const NodeWs = await loadNodeWsCtor();
+      return new NodeWs(this.url);
+    }
+    const WsCtor =
+      this.customWebSocket ?? (globalThis.WebSocket as unknown as WebSocketConstructor | undefined);
+    if (!WsCtor) {
+      throw new Error("No WebSocket implementation available in this runtime");
+    }
+    const ws = new WsCtor(this.url);
+    ws.binaryType = "arraybuffer";
+    return ws;
   }
 
   async connect(): Promise<void> {
@@ -293,7 +412,7 @@ export class ZdbClient implements ZdbTransport {
   }
 
   private async connectInternal(isReconnect: boolean): Promise<void> {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.ws && this.ws.readyState === WS_OPEN) {
       this.setConnectionState("connected");
       return;
     }
@@ -301,27 +420,34 @@ export class ZdbClient implements ZdbTransport {
     this.setConnectionState(isReconnect ? "reconnecting" : "connecting");
 
     try {
+      const ws = await this.createSocket();
       await new Promise<void>((resolve, reject) => {
-        const ws = new WebSocket(this.url);
-        ws.binaryType = "arraybuffer";
-
+        let settled = false;
         const onOpen = () => {
-          cleanup();
+          if (settled) return;
+          settled = true;
+          ws.onopen = null;
+          ws.onerror = null;
+          ws.onclose = null;
           this.ws = ws;
           this.attachHandlers(ws);
           resolve();
         };
-        const onError = () => {
-          cleanup();
+        const onFail = () => {
+          if (settled) return;
+          settled = true;
+          ws.onopen = null;
+          ws.onerror = null;
+          ws.onclose = null;
           reject(new Error(`Failed to connect WebSocket to ${this.url}`));
         };
-        const cleanup = () => {
-          ws.removeEventListener("open", onOpen);
-          ws.removeEventListener("error", onError);
-        };
 
-        ws.addEventListener("open", onOpen);
-        ws.addEventListener("error", onError);
+        ws.onopen = onOpen;
+        ws.onerror = onFail;
+        ws.onclose = onFail;
+        if (ws.readyState === WS_OPEN) {
+          onOpen();
+        }
       });
 
       if (this.initialToken) {
@@ -337,8 +463,8 @@ export class ZdbClient implements ZdbTransport {
     }
   }
 
-  private attachHandlers(ws: WebSocket): void {
-    ws.addEventListener("message", (event) => {
+  private attachHandlers(ws: WebSocketLike): void {
+    ws.onmessage = (event) => {
       try {
         const bytes = toUint8Array(event.data);
         if (!bytes) return;
@@ -346,11 +472,11 @@ export class ZdbClient implements ZdbTransport {
       } catch (err) {
         this.handleProtocolError(ws, err);
       }
-    });
+    };
 
-    ws.addEventListener("close", () => {
+    ws.onclose = () => {
+      this.stopTimeoutSweep();
       for (const [, p] of this.pending) {
-        clearTimeout(p.timer);
         p.reject(new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket connection closed"));
       }
       this.pending.clear();
@@ -363,10 +489,10 @@ export class ZdbClient implements ZdbTransport {
       } else if (wasCurrent) {
         this.scheduleAutoReconnect();
       }
-    });
+    };
   }
 
-  private handleProtocolError(ws: WebSocket, err: unknown): void {
+  private handleProtocolError(ws: WebSocketLike, err: unknown): void {
     const zdbErr =
       err instanceof ZdbError
         ? err
@@ -375,8 +501,8 @@ export class ZdbClient implements ZdbTransport {
             err instanceof Error ? `Malformed wire frame: ${err.message}` : `Malformed wire frame: ${String(err)}`,
           );
 
+    this.stopTimeoutSweep();
     for (const [, p] of this.pending) {
-      clearTimeout(p.timer);
       p.reject(zdbErr);
     }
     this.pending.clear();
@@ -393,7 +519,7 @@ export class ZdbClient implements ZdbTransport {
     }
 
     try {
-      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+      if (ws.readyState === WS_OPEN || ws.readyState === WS_CONNECTING) {
         ws.close(1002, "Protocol error");
       }
     } catch {
@@ -403,8 +529,9 @@ export class ZdbClient implements ZdbTransport {
 
   private handleIncomingFrame(bytes: Uint8Array): void {
     const { header, payload } = decodeFrame(bytes);
+    const msgType = header.msgType;
 
-    if (header.msgType === MsgType.SUBSCRIBE_DELTA) {
+    if (msgType === MsgType.SUBSCRIBE_DELTA) {
       const delta = decodeSubscribeDelta(payload);
       const cb = this.watchers.get(delta.subscriptionId);
       if (cb) {
@@ -417,34 +544,59 @@ export class ZdbClient implements ZdbTransport {
       return;
     }
 
-    if (header.msgType === MsgType.SUBSCRIBE_RESYNC && !this.pending.has(header.requestId)) {
-      const resync = decodeSubscribeResync(payload);
-      const cb = this.watchers.get(resync.subscriptionId);
-      if (cb) {
-        cb({
-          type: "resync",
-          subscriptionId: resync.subscriptionId,
-          resync,
-        });
+    const entry = this.pending.get(header.requestId);
+    if (!entry) {
+      if (msgType === MsgType.SUBSCRIBE_RESYNC) {
+        const resync = decodeSubscribeResync(payload);
+        const cb = this.watchers.get(resync.subscriptionId);
+        if (cb) {
+          cb({
+            type: "resync",
+            subscriptionId: resync.subscriptionId,
+            resync,
+          });
+        }
       }
       return;
     }
 
-    const entry = this.pending.get(header.requestId);
-    if (!entry) return;
     this.pending.delete(header.requestId);
-    clearTimeout(entry.timer);
+    if (this.pending.size === 0) {
+      this.stopTimeoutSweep();
+    }
 
-    if (header.msgType === MsgType.ERROR_RESP) {
+    if (msgType === MsgType.ERROR_RESP) {
       entry.reject(decodeErrorResp(payload));
       return;
     }
-    entry.resolve({ msgType: header.msgType, payload });
+
+    if (entry.allowResync && msgType === MsgType.SUBSCRIBE_RESYNC) {
+      const resync = decodeSubscribeResync(payload);
+      entry.reject(new ZdbError(resync.code, resync.message));
+      return;
+    }
+
+    if (entry.expectedMsgType !== 0 && msgType !== entry.expectedMsgType) {
+      entry.reject(
+        new ZdbError(
+          ErrorCode.INTERNAL_ERROR,
+          `Unexpected msgType ${msgType} (expected ${entry.expectedMsgType})`,
+        ),
+      );
+      return;
+    }
+
+    try {
+      entry.resolve(entry.decode(payload));
+    } catch (err) {
+      entry.reject(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   async close(): Promise<void> {
     this.intentionallyClosed = true;
     this.clearReconnectTimer();
+    this.stopTimeoutSweep();
     const ws = this.ws;
     if (!ws) {
       this.setConnectionState("disconnected");
@@ -452,30 +604,48 @@ export class ZdbClient implements ZdbTransport {
     }
     this.ws = null;
     await new Promise<void>((resolve) => {
-      if (ws.readyState === WebSocket.CLOSED) {
+      if (ws.readyState === WS_CLOSED) {
         resolve();
         return;
       }
-      ws.addEventListener("close", () => resolve(), { once: true });
+      const prevClose = ws.onclose;
+      ws.onclose = (ev) => {
+        ws.onclose = null;
+        prevClose?.(ev);
+        resolve();
+      };
       ws.close();
     });
     this.setConnectionState("disconnected");
   }
 
-  private sendRpc(requestId: number, frame: Uint8Array): Promise<{ msgType: MsgType; payload: Uint8Array }> {
+  private sendTypedRpc<T>(
+    requestId: number,
+    frame: Uint8Array,
+    expectedMsgType: MsgType | 0,
+    decode: (payload: Uint8Array) => T,
+    allowResync = false,
+  ): Promise<T> {
     const ws = this.ws;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
+    if (!ws || ws.readyState !== WS_OPEN) {
       return Promise.reject(new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket is not connected"));
     }
 
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(requestId);
-        reject(new ZdbError(ErrorCode.INTERNAL_ERROR, `RPC timeout for request ${requestId}`));
-      }, this.requestTimeoutMs);
-
-      this.pending.set(requestId, { resolve, reject, timer });
-      ws.send(frame);
+    const wireFrame = this.customWebSocket !== undefined ? frame.slice() : frame;
+    return new Promise<T>((resolve, reject) => {
+      const deadlineMs = Date.now() + this.requestTimeoutMs;
+      this.pending.set(requestId, {
+        expectedMsgType,
+        decode,
+        resolve,
+        reject,
+        deadlineMs,
+        allowResync,
+      });
+      if (this.pending.size === 1) {
+        this.ensureTimeoutSweep();
+      }
+      ws.send(wireFrame);
     });
   }
 
@@ -490,23 +660,17 @@ export class ZdbClient implements ZdbTransport {
       this.emitAuthChange("pending");
     }
     const reqId = this.nextReqId++;
-    const resp = await this.sendRpc(reqId, encodeAuthReq(reqId, token));
-    if (resp.msgType !== MsgType.AUTH_RESP) {
-      throw new ZdbError(ErrorCode.INTERNAL_ERROR, `Unexpected msgType ${resp.msgType} for AuthReq`);
-    }
-    const auth = decodeAuthResp(resp.payload);
+    const frame = encodeAuthReqInto(this.frameWriter, reqId, token);
+    const auth = await this.sendTypedRpc(reqId, frame, MsgType.AUTH_RESP, decodeAuthResp);
     this.lastAuthResp = auth;
     this.emitAuthChange("ready");
     return auth;
   }
 
-  async ping(payload = new Uint8Array(0)): Promise<Uint8Array> {
+  ping(payload = EMPTY_PAYLOAD): Promise<Uint8Array> {
     const reqId = this.nextReqId++;
-    const resp = await this.sendRpc(reqId, encodeFrame(MsgType.PING, reqId, payload));
-    if (resp.msgType !== MsgType.PONG) {
-      throw new ZdbError(ErrorCode.INTERNAL_ERROR, `Unexpected msgType ${resp.msgType} for Ping`);
-    }
-    return resp.payload;
+    const frame = encodeFrameInto(this.frameWriter, MsgType.PING, reqId, payload);
+    return this.sendTypedRpc(reqId, frame, MsgType.PONG, copyPayloadAsUint8Array);
   }
 
   at<T = ZdbValue>(path: string): ZdbBuilder<T> {
@@ -521,40 +685,39 @@ export class ZdbClient implements ZdbTransport {
     return new ZdbDocRef<T>(this, path);
   }
 
-  async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+  executeQuery(req: QueryRequest): Promise<QueryResponse> {
     const reqId = this.nextReqId++;
-    const resp = await this.sendRpc(reqId, encodeQueryReq(reqId, req));
-    if (resp.msgType !== MsgType.QUERY_RESP) {
-      throw new ZdbError(ErrorCode.INTERNAL_ERROR, `Unexpected msgType ${resp.msgType} for QueryReq`);
-    }
-    return decodeQueryResp(resp.payload);
+    const frame = encodeQueryReqInto(this.frameWriter, reqId, req);
+    return this.sendTypedRpc(reqId, frame, MsgType.QUERY_RESP, decodeQueryResp);
   }
 
-  async executeExplain(req: QueryRequest): Promise<ExplainReport> {
+  executeExactGet<T = ZdbValue>(path: string): Promise<T | typeof ABSENT> {
     const reqId = this.nextReqId++;
-    const resp = await this.sendRpc(reqId, encodeExplainReq(reqId, req));
-    if (resp.msgType !== MsgType.EXPLAIN_RESP) {
-      throw new ZdbError(ErrorCode.INTERNAL_ERROR, `Unexpected msgType ${resp.msgType} for ExplainReq`);
-    }
-    return decodeExplainResp(resp.payload);
+    const frame = encodeExactGetReqInto(this.frameWriter, reqId, path);
+    return this.sendTypedRpc(
+      reqId,
+      frame,
+      MsgType.QUERY_RESP,
+      decodeExactGetPayload as (payload: Uint8Array) => T | typeof ABSENT,
+    );
   }
 
-  async executeMutate(env: MutationEnvelope): Promise<MutationReceipt> {
+  executeExplain(req: QueryRequest): Promise<ExplainReport> {
     const reqId = this.nextReqId++;
-    const resp = await this.sendRpc(reqId, encodeMutateReq(reqId, env));
-    if (resp.msgType !== MsgType.MUTATE_RESP) {
-      throw new ZdbError(ErrorCode.INTERNAL_ERROR, `Unexpected msgType ${resp.msgType} for MutateReq`);
-    }
-    return decodeMutationReceipt(resp.payload);
+    const frame = encodeExplainReqInto(this.frameWriter, reqId, req);
+    return this.sendTypedRpc(reqId, frame, MsgType.EXPLAIN_RESP, decodeExplainResp);
   }
 
-  async executeTx(tx: TxRequest): Promise<MutationReceipt> {
+  executeMutate(env: MutationEnvelope): Promise<MutationReceipt> {
     const reqId = this.nextReqId++;
-    const resp = await this.sendRpc(reqId, encodeTxReq(reqId, tx));
-    if (resp.msgType !== MsgType.TX_RESP) {
-      throw new ZdbError(ErrorCode.INTERNAL_ERROR, `Unexpected msgType ${resp.msgType} for TxReq`);
-    }
-    return decodeMutationReceipt(resp.payload);
+    const frame = encodeMutateReqInto(this.frameWriter, reqId, env);
+    return this.sendTypedRpc(reqId, frame, MsgType.MUTATE_RESP, decodeMutationReceipt);
+  }
+
+  executeTx(tx: TxRequest): Promise<MutationReceipt> {
+    const reqId = this.nextReqId++;
+    const frame = encodeTxReqInto(this.frameWriter, reqId, tx);
+    return this.sendTypedRpc(reqId, frame, MsgType.TX_RESP, decodeMutationReceipt);
   }
 
   async subscribe(
@@ -565,28 +728,22 @@ export class ZdbClient implements ZdbTransport {
     querySpec?: SubscribeQuerySpec,
   ): Promise<{ ack: SubscribeAck; unsubscribe: () => Promise<void> }> {
     const reqId = this.nextReqId++;
-    const resp = await this.sendRpc(reqId, encodeSubscribeReq(reqId, path, kind, cursor, querySpec));
-    if (resp.msgType === MsgType.SUBSCRIBE_RESYNC) {
-      const resync = decodeSubscribeResync(resp.payload);
-      throw new ZdbError(resync.code, resync.message);
-    }
-    if (resp.msgType !== MsgType.SUBSCRIBE_ACK) {
-      throw new ZdbError(ErrorCode.INTERNAL_ERROR, `Unexpected msgType ${resp.msgType} for SubscribeReq`);
-    }
-    const ack = decodeSubscribeAck(resp.payload);
+    const frame = encodeSubscribeReqInto(this.frameWriter, reqId, path, kind, cursor, querySpec);
+    const ack = await this.sendTypedRpc(reqId, frame, MsgType.SUBSCRIBE_ACK, decodeSubscribeAck, true);
     this.watchers.set(ack.subscriptionId, cb);
 
     const unsubscribe = async (): Promise<void> => {
       this.watchers.delete(ack.subscriptionId);
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      if (!this.ws || this.ws.readyState !== WS_OPEN) return;
       const uReqId = this.nextReqId++;
-      await this.sendRpc(uReqId, encodeUnsubscribeReq(uReqId, ack.subscriptionId));
+      const uFrame = encodeUnsubscribeReqInto(this.frameWriter, uReqId, ack.subscriptionId);
+      await this.sendTypedRpc(uReqId, uFrame, 0, noopDecoder);
     };
 
     return { ack, unsubscribe };
   }
 
-  async pullChanges(
+  pullChanges(
     partitionId: string,
     afterRevision: bigint | number,
     expectedEpoch?: bigint | number,
@@ -600,20 +757,14 @@ export class ZdbClient implements ZdbTransport {
         : typeof expectedEpoch === "bigint"
           ? expectedEpoch
           : BigInt(expectedEpoch);
-    const resp = await this.sendRpc(reqId, encodeSyncPullReq(reqId, partitionId, after, epoch, afterOrdinal));
-    if (resp.msgType !== MsgType.SYNC_PULL_RESP) {
-      throw new ZdbError(ErrorCode.INTERNAL_ERROR, `Unexpected msgType ${resp.msgType} for SyncPullReq`);
-    }
-    return decodeSyncPullResp(resp.payload);
+    const frame = encodeSyncPullReqInto(this.frameWriter, reqId, partitionId, after, epoch, afterOrdinal);
+    return this.sendTypedRpc(reqId, frame, MsgType.SYNC_PULL_RESP, decodeSyncPullResp);
   }
 
-  async registerIndex(def: IndexDef): Promise<IndexDef[]> {
+  registerIndex(def: IndexDef): Promise<IndexDef[]> {
     const reqId = this.nextReqId++;
-    const resp = await this.sendRpc(reqId, encodeAdminIndexReq(reqId, 0, def));
-    if (resp.msgType !== MsgType.ADMIN_INDEX_RESP) {
-      throw new ZdbError(ErrorCode.INTERNAL_ERROR, `Unexpected msgType ${resp.msgType} for AdminIndexReq`);
-    }
-    return decodeAdminIndexResp(resp.payload);
+    const frame = encodeAdminIndexReqInto(this.frameWriter, reqId, 0, def);
+    return this.sendTypedRpc(reqId, frame, MsgType.ADMIN_INDEX_RESP, decodeAdminIndexResp);
   }
 
   /**
@@ -648,17 +799,15 @@ export class ZdbClient implements ZdbTransport {
     }
   }
 
-  async listIndexes(): Promise<IndexDef[]> {
+  listIndexes(): Promise<IndexDef[]> {
     const reqId = this.nextReqId++;
-    const resp = await this.sendRpc(reqId, encodeAdminIndexReq(reqId, 3, { id: 0 }));
-    if (resp.msgType !== MsgType.ADMIN_INDEX_RESP) {
-      throw new ZdbError(ErrorCode.INTERNAL_ERROR, `Unexpected msgType ${resp.msgType} for AdminIndexReq`);
-    }
-    return decodeAdminIndexResp(resp.payload);
+    const frame = encodeAdminIndexReqInto(this.frameWriter, reqId, 3, { id: 0 });
+    return this.sendTypedRpc(reqId, frame, MsgType.ADMIN_INDEX_RESP, decodeAdminIndexResp);
   }
 }
 
 function toUint8Array(data: unknown): Uint8Array | null {
+  if (data instanceof Uint8Array) return data;
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
   if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   return null;

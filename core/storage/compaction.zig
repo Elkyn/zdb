@@ -306,7 +306,7 @@ pub fn runCompactionStepWithContext(
     var bytes_read: u64 = 0;
     for (retained_inputs.items, 0..) |reader, rank| {
         bytes_read += reader.file_size;
-        var it = reader.iterator();
+        var it = reader.iteratorWithOptions(allocator, .{ .fill_cache = false });
         errdefer it.deinit();
         try it.seekToFirst();
         const first = try it.next();
@@ -664,10 +664,25 @@ pub fn runCompactionStepWithContext(
         }.lessThan);
     }
 
-    // 7. Invalidate compacted SST blocks in BlockCache and mark obsolete readers for deletion
+    // 7. Invalidate compacted SST blocks in BlockCache in a single pass and mark obsolete readers for deletion
     if (block_cache) |bc| {
-        for (src_ids.items) |id| bc.invalidateFile(id);
-        for (dst_ids.items) |id| bc.invalidateFile(id);
+        const total_obsolete = src_ids.items.len + dst_ids.items.len;
+        if (total_obsolete > 0) {
+            var stack_ids: [32]u64 = undefined;
+            if (total_obsolete <= stack_ids.len) {
+                @memcpy(stack_ids[0..src_ids.items.len], src_ids.items);
+                @memcpy(stack_ids[src_ids.items.len..total_obsolete], dst_ids.items);
+                bc.invalidateFiles(stack_ids[0..total_obsolete]);
+            } else if (allocator.alloc(u64, total_obsolete)) |obsolete_ids| {
+                defer allocator.free(obsolete_ids);
+                @memcpy(obsolete_ids[0..src_ids.items.len], src_ids.items);
+                @memcpy(obsolete_ids[src_ids.items.len..total_obsolete], dst_ids.items);
+                bc.invalidateFiles(obsolete_ids);
+            } else |_| {
+                bc.invalidateFiles(src_ids.items);
+                bc.invalidateFiles(dst_ids.items);
+            }
+        }
     }
     for (old_readers.items) |r| {
         r.markForDeletion();

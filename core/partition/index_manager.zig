@@ -577,42 +577,164 @@ pub const IndexManager = struct {
         return staged_count;
     }
 
+    /// Allocation-free skip over an order-preserving `encodeBytes` sequence (`0x00 0x00` terminated,
+    /// `0x00 0xFF` escaped), supporting both ASC (`invert = false`) and DESC (`invert = true`, XOR `0xFF`).
+    pub fn skipEncodedBytesDirected(
+        input: []const u8,
+        pos: *usize,
+        invert: bool,
+    ) storage_codec.StorageCodecError!void {
+        const mask: u8 = if (invert) 0xFF else 0x00;
+        var i = pos.*;
+        while (i < input.len) {
+            const rel = std.mem.findScalar(u8, input[i..], mask) orelse return error.UnexpectedEof;
+            const found = i + rel;
+            if (found + 1 >= input.len) return error.UnexpectedEof;
+            const next = input[found + 1] ^ mask;
+            if (next == 0x00) {
+                pos.* = found + 2;
+                return;
+            } else if (next == 0xFF) {
+                i = found + 2;
+            } else {
+                return error.InvalidEncoding;
+            }
+        }
+        return error.UnexpectedEof;
+    }
+
+    /// Allocation-free skip over a single `storage_codec.encodeKeyValueDirected` component
+    /// (supporting all `KeyValueTag` types in both `.asc` and `.desc` directions without XOR copying).
+    pub fn skipKeyValueDirected(
+        input: []const u8,
+        pos: *usize,
+        dir: SortDirection,
+    ) storage_codec.StorageCodecError!void {
+        const invert = dir == .desc;
+        const mask: u8 = if (invert) 0xFF else 0x00;
+        if (pos.* >= input.len) return error.UnexpectedEof;
+        const tag = input[pos.*] ^ mask;
+        pos.* += 1;
+
+        switch (tag) {
+            storage_codec.KeyValueTag.null => {},
+            storage_codec.KeyValueTag.boolean => {
+                if (pos.* >= input.len) return error.UnexpectedEof;
+                const b = input[pos.*] ^ mask;
+                pos.* += 1;
+                if (b != 0x00 and b != 0x01) return error.InvalidEncoding;
+            },
+            storage_codec.KeyValueTag.number => {
+                if (pos.* >= input.len) return error.UnexpectedEof;
+                const sub = input[pos.*] ^ mask;
+                pos.* += 1;
+                switch (sub) {
+                    0x00, 0x02, 0x04, 0x05 => {}, // neg_inf, zero, pos_inf, nan
+                    0x01, 0x03 => { // neg_finite, pos_finite: u16 exp + u64 mantissa
+                        if (pos.* + 10 > input.len) return error.UnexpectedEof;
+                        pos.* += 10;
+                    },
+                    else => return error.InvalidEncoding,
+                }
+            },
+            storage_codec.KeyValueTag.timestamp => {
+                if (pos.* + 8 > input.len) return error.UnexpectedEof;
+                pos.* += 8;
+            },
+            storage_codec.KeyValueTag.string,
+            storage_codec.KeyValueTag.bytes,
+            storage_codec.KeyValueTag.reference,
+            => {
+                try skipEncodedBytesDirected(input, pos, invert);
+            },
+            storage_codec.KeyValueTag.array => {
+                while (true) {
+                    if (pos.* >= input.len) return error.UnexpectedEof;
+                    const marker = input[pos.*] ^ mask;
+                    pos.* += 1;
+                    if (marker == 0x00) break;
+                    if (marker != 0x01) return error.InvalidEncoding;
+                    try skipKeyValueDirected(input, pos, dir);
+                }
+            },
+            storage_codec.KeyValueTag.object => {
+                while (true) {
+                    if (pos.* >= input.len) return error.UnexpectedEof;
+                    const marker = input[pos.*] ^ mask;
+                    pos.* += 1;
+                    if (marker == 0x00) break;
+                    if (marker != 0x01) return error.InvalidEncoding;
+                    try skipEncodedBytesDirected(input, pos, invert);
+                    try skipKeyValueDirected(input, pos, dir);
+                }
+            },
+            else => return error.InvalidEncoding,
+        }
+    }
+
+    /// Zero-allocation extraction of the trailing `record_path` from an encoded `0x02` index key:
+    /// `0x02 | enc_bytes(partition_id) | index_id(u32 BE) | ... | enc_bytes(path)`
+    /// Returns a borrowed view directly into `key` (`owned = false`) whenever the encoded path
+    /// contains no `0x00 0xFF` escape sequence, falling back to `fallback_alloc` (`owned = true`)
+    /// only if an escape byte is present.
+    pub fn extractIndexKeyPathView(
+        key: []const u8,
+        index_def: *const IndexDef,
+        fallback_alloc: Allocator,
+    ) anyerror!struct { path: []const u8, owned: bool } {
+        if (key.len == 0 or key[0] != @backingInt(storage_codec.KeyFamily.index)) {
+            return error.InvalidEncoding;
+        }
+        var pos: usize = 1;
+        try skipEncodedBytesDirected(key, &pos, false);
+
+        if (pos + 4 > key.len) return error.UnexpectedEof;
+        pos += 4; // skip index_id
+
+        const comp_count: usize = switch (index_def.kind) {
+            .array_contains => 1,
+            .scalar, .composite => index_def.fields.len,
+            .fulltext => return error.InvalidEncoding,
+        };
+        if (comp_count > index_def.fields.len) return error.InvalidEncoding;
+
+        for (0..comp_count) |i| {
+            try skipKeyValueDirected(key, &pos, index_def.fields[i].direction);
+        }
+
+        // Trailing enc_bytes(path) is always ascending: scan for first 0x00.
+        const path_start = pos;
+        const rel = std.mem.findScalar(u8, key[path_start..], 0x00) orelse return error.UnexpectedEof;
+        const zero_pos = path_start + rel;
+        if (zero_pos + 1 >= key.len) return error.UnexpectedEof;
+        const next = key[zero_pos + 1];
+        if (next == 0x00) {
+            const raw_path = key[path_start..zero_pos];
+            _ = Path.parse(raw_path) catch return error.InvalidPath;
+            return .{ .path = raw_path, .owned = false };
+        } else if (next == 0xFF) {
+            const decoded = try storage_codec.decodeBytes(key, &pos, fallback_alloc);
+            errdefer fallback_alloc.free(decoded);
+            _ = Path.parse(decoded) catch return error.InvalidPath;
+            return .{ .path = decoded, .owned = true };
+        } else {
+            return error.InvalidEncoding;
+        }
+    }
+
     /// Extracts the `record_path` suffix from an encoded `0x02` index key:
     /// `0x02 | enc_bytes(partition_id) | index_id(u32 BE) | ... | enc_bytes(path)`
-    /// Since every path starts with `/` and is terminated by `0x00 0x00`, and `encodeBytes`
-    /// escapes `0x00` as `0x00 0xFF`, the final `encodeBytes(path)` starts immediately after
-    /// the second-to-last `0x00 0x00`? Wait: `Value` encodings (`DESC` strings, etc.) might
-    /// contain arbitrary bytes! Let's decode using the known `IndexDef` component count!
     pub fn decodeIndexKeyPath(
         allocator: Allocator,
         key: []const u8,
         def: IndexDef,
     ) anyerror!Path {
-        if (key.len == 0 or key[0] != @backingInt(storage_codec.KeyFamily.index)) {
-            return error.InvalidEncoding;
+        const view = try extractIndexKeyPathView(key, &def, allocator);
+        if (view.owned) {
+            return Path{ .bytes = view.path };
         }
-        var pos: usize = 1;
-        const pid = try storage_codec.decodeBytes(key, &pos, allocator);
-        allocator.free(pid);
-
-        if (pos + 4 > key.len) return error.UnexpectedEof;
-        pos += 4; // skip index_id
-
-        const comp_count: usize = switch (def.kind) {
-            .array_contains => 1,
-            .scalar, .composite => def.fields.len,
-            .fulltext => return error.InvalidEncoding,
-        };
-
-        for (0..comp_count) |i| {
-            const dir = def.fields[i].direction;
-            const val = try decodeDirectedComponent(key, &pos, dir, allocator);
-            val.deinit(allocator);
-        }
-
-        const raw_path = try storage_codec.decodeBytes(key, &pos, allocator);
-        errdefer allocator.free(raw_path);
-        return Path.parse(raw_path) catch return error.InvalidPath;
+        const dup = try allocator.dupe(u8, view.path);
+        return Path{ .bytes = dup };
     }
 
     /// Decodes all tuple values + trailing `Path` from an encoded `0x02` index key.
@@ -625,8 +747,7 @@ pub const IndexManager = struct {
             return error.InvalidEncoding;
         }
         var pos: usize = 1;
-        const pid = try storage_codec.decodeBytes(key, &pos, allocator);
-        allocator.free(pid);
+        try skipEncodedBytesDirected(key, &pos, false);
 
         if (pos + 4 > key.len) return error.UnexpectedEof;
         pos += 4; // skip index_id
@@ -758,5 +879,118 @@ test "IndexManager persists, updates, deletes, and reloads dynamic index catalog
         try testing.expectEqual(@as(usize, 32), loaded.max_array_index_elements);
         try testing.expectEqual(@as(usize, 1), loaded.fields.len);
         try testing.expectEqualStrings("tags", loaded.fields[0].name);
+    }
+}
+
+test "Wave 15 P4: extractIndexKeyPathView zero-alloc differential test across all Value types ASC and DESC" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const target_path = try Path.parse("/orgs/acme/posts/p_0042");
+    const ref_path = try Path.parse("/orgs/acme/users/u_99");
+
+    const arr_elems = [_]Value{ .{ .int64 = -7 }, .{ .string = "nested" }, .null };
+    const obj_fields = [_]model.Field{
+        .{ .key = "a", .value = .{ .boolean = true } },
+        .{ .key = "b", .value = .{ .float64 = 3.14159 } },
+    };
+
+    const test_values = [_]Value{
+        .null,
+        .{ .boolean = false },
+        .{ .boolean = true },
+        .{ .int64 = 0 },
+        .{ .int64 = 42 },
+        .{ .int64 = -42 },
+        .{ .int64 = std.math.minInt(i64) },
+        .{ .int64 = std.math.maxInt(i64) },
+        .{ .float64 = 0.0 },
+        .{ .float64 = -123.456 },
+        .{ .float64 = 1e-310 }, // subnormal
+        .{ .float64 = std.math.inf(f64) },
+        .{ .float64 = -std.math.inf(f64) },
+        .{ .float64 = std.math.nan(f64) },
+        .{ .timestamp = 0 },
+        .{ .timestamp = -1_700_000_000_000_000_000 },
+        .{ .timestamp = 1_700_000_000_000_000_000 },
+        .{ .string = "" },
+        .{ .string = "hello-world" },
+        .{ .string = "with\x00null\x00bytes" },
+        .{ .bytes = &.{ 0x00, 0x01, 0xFF, 0x00, 0xFF } },
+        .{ .reference = ref_path },
+        .{ .array = &arr_elems },
+        .{ .object = &obj_fields },
+    };
+
+    const dirs = [_]SortDirection{ .asc, .desc };
+
+    // 1. Single-component scalar index differential check for every Value x SortDirection
+    for (test_values) |v| {
+        for (dirs) |dir| {
+            const fields = [_]IndexField{.{ .name = "f", .direction = dir }};
+            const def = IndexDef{
+                .id = 7,
+                .name = "test_idx",
+                .collection_pattern = "/orgs/$orgId/posts/$postId",
+                .kind = .scalar,
+                .fields = &fields,
+                .state = .ready,
+            };
+            const comps = [_]storage_codec.IndexKeyComponent{.{ .value = v, .direction = dir }};
+            const encoded = try storage_codec.encodeIndexKey(alloc, "acme", def.id, &comps, target_path);
+            defer alloc.free(encoded);
+
+            // Prove ZERO allocations by passing failing_allocator!
+            const view = try IndexManager.extractIndexKeyPathView(encoded, &def, testing.failing_allocator);
+            try testing.expect(!view.owned);
+            try testing.expectEqualStrings(target_path.bytes, view.path);
+
+            // Differential comparison against full decodeIndexKeyComponents
+            const dec = try IndexManager.decodeIndexKeyComponents(alloc, encoded, def);
+            defer {
+                for (dec.values) |dv| dv.deinit(alloc);
+                alloc.free(dec.values);
+                dec.path.deinit(alloc);
+            }
+            try testing.expectEqualStrings(dec.path.bytes, view.path);
+        }
+    }
+
+    // 2. Multi-field composite index mixing ASC + DESC across diverse types
+    {
+        const fields = [_]IndexField{
+            .{ .name = "status", .direction = .asc },
+            .{ .name = "score", .direction = .desc },
+            .{ .name = "created_at", .direction = .desc },
+            .{ .name = "active", .direction = .asc },
+            .{ .name = "author", .direction = .desc },
+            .{ .name = "note", .direction = .asc },
+        };
+        const def = IndexDef{
+            .id = 42,
+            .name = "comp_mixed",
+            .collection_pattern = "/orgs/$orgId/posts/$postId",
+            .kind = .composite,
+            .fields = &fields,
+            .state = .ready,
+        };
+        const comps = [_]storage_codec.IndexKeyComponent{
+            .{ .value = .{ .string = "published" }, .direction = .asc },
+            .{ .value = .{ .float64 = -99.5 }, .direction = .desc },
+            .{ .value = .{ .timestamp = 1_750_000_000_123_456 }, .direction = .desc },
+            .{ .value = .{ .boolean = true }, .direction = .asc },
+            .{ .value = .{ .reference = ref_path }, .direction = .desc },
+            .{ .value = .null, .direction = .asc },
+        };
+        const encoded = try storage_codec.encodeIndexKey(alloc, "org\x00escaped", def.id, &comps, target_path);
+        defer alloc.free(encoded);
+
+        const view = try IndexManager.extractIndexKeyPathView(encoded, &def, testing.failing_allocator);
+        try testing.expect(!view.owned);
+        try testing.expectEqualStrings(target_path.bytes, view.path);
+
+        const dup_path = try IndexManager.decodeIndexKeyPath(alloc, encoded, def);
+        defer dup_path.deinit(alloc);
+        try testing.expectEqualStrings(target_path.bytes, dup_path.bytes);
     }
 }

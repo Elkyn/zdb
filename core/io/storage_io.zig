@@ -9,6 +9,14 @@ pub const OpenFlags = struct {
     create: bool = false,
     truncate: bool = false,
     exclusive: bool = false,
+    random_access: bool = false,
+    sequential: bool = false,
+};
+
+pub const FileAdvice = enum {
+    random,
+    sequential,
+    willneed,
 };
 
 pub const StorageError = error{
@@ -40,6 +48,7 @@ pub const StorageIO = struct {
         listDir: *const fn (ptr: *anyopaque, path: []const u8, allocator: Allocator) StorageError![][]u8,
         mkdirAll: *const fn (ptr: *anyopaque, path: []const u8) StorageError!void,
         syncDir: *const fn (ptr: *anyopaque, path: []const u8) StorageError!void,
+        advise: ?*const fn (ptr: *anyopaque, handle: FileHandle, offset: u64, len: u64, advice: FileAdvice) void = null,
     };
 
     pub fn open(self: StorageIO, path: []const u8, flags: OpenFlags) StorageError!FileHandle {
@@ -107,6 +116,10 @@ pub const StorageIO = struct {
 
     pub fn syncDir(self: StorageIO, path: []const u8) StorageError!void {
         return self.vtable.syncDir(self.ptr, path);
+    }
+
+    pub fn advise(self: StorageIO, handle: FileHandle, offset: u64, len: u64, advice: FileAdvice) void {
+        if (self.vtable.advise) |f| f(self.ptr, handle, offset, len, advice);
     }
 
     pub fn freeListDir(allocator: Allocator, entries: [][]u8) void {

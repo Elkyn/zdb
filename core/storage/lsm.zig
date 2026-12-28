@@ -226,7 +226,7 @@ const LsmSync = struct {
     }
 
     /// Thread-safe `StorageIO` adapter serializing file-table mutations (`open`/`close`/`rename`/`remove`/dir ops)
-    /// while permitting parallel `pread`, `pwrite`, `fsync`, `truncate`, and `fileSize` calls.
+    /// while permitting parallel lock-free `pread`/`advise` and shared-lock `pwrite`/`fsync`/`truncate`/`fileSize`.
     fn storageIO(self: *LsmSync) StorageIO {
         return .{
             .ptr = self,
@@ -243,6 +243,7 @@ const LsmSync = struct {
                 .listDir = ioListDir,
                 .mkdirAll = ioMkdirAll,
                 .syncDir = ioSyncDir,
+                .advise = ioAdvise,
             },
         };
     }
@@ -263,9 +264,12 @@ const LsmSync = struct {
 
     fn ioPread(ptr: *anyopaque, handle: FileHandle, buf: []u8, offset: u64) StorageError!usize {
         const self: *LsmSync = @ptrCast(@alignCast(ptr));
-        self.io_rwlock.lockShared();
-        defer self.io_rwlock.unlockShared();
         return self.raw_io.pread(handle, buf, offset);
+    }
+
+    fn ioAdvise(ptr: *anyopaque, handle: FileHandle, offset: u64, len: u64, advice: io_mod.storage_io.FileAdvice) void {
+        const self: *LsmSync = @ptrCast(@alignCast(ptr));
+        self.raw_io.advise(handle, offset, len, advice);
     }
 
     fn ioPwrite(ptr: *anyopaque, handle: FileHandle, data: []const u8, offset: u64) StorageError!usize {
@@ -333,24 +337,21 @@ const LsmSync = struct {
 };
 
 /// RAII pin attached as a zero-block sentinel to `SnapshotIterator` so open iterators
-/// safely own their active-memtable range snapshot and per-memtable retained immutable memtables
-/// without holding `rwlock` or blocking reclamation of unrelated retired memtables.
+/// safely own their per-memtable retained immutable memtables without holding `rwlock`
+/// or blocking reclamation of unrelated retired memtables.
 const IterPin = struct {
     allocator: Allocator,
-    snap_mem: ?*MemTable = null,
     pinned_mems: []*MemTable = &.{},
     refcount: std.atomic.Value(u32) = .init(1),
     sentinel_reader: SstableReader = undefined,
 
     fn create(
         allocator: Allocator,
-        snap_mem: ?*MemTable,
         pinned_mems: []*MemTable,
     ) Allocator.Error!*IterPin {
         const pin = try allocator.create(IterPin);
         pin.* = .{
             .allocator = allocator,
-            .snap_mem = snap_mem,
             .pinned_mems = pinned_mems,
         };
         pin.sentinel_reader = SstableReader.initIterPinSentinel(.{
@@ -368,7 +369,6 @@ const IterPin = struct {
     fn release(self: *IterPin) void {
         const prev = self.refcount.fetchSub(1, .acq_rel);
         if (prev == 1) {
-            if (self.snap_mem) |m| m.release();
             for (self.pinned_mems) |m| m.release();
             if (self.pinned_mems.len > 0) self.allocator.free(self.pinned_mems);
             self.allocator.destroy(self);
@@ -1104,7 +1104,7 @@ pub const LsmEngine = struct {
     ) anyerror!u64 {
         if (self.isPoisoned()) return error.EnginePoisoned;
 
-        if (self.config.enable_group_commit and can_use_threads) {
+        if (self.config.enable_group_commit and can_use_threads and fsync_now) {
             return self.applyBatchGroupCommit(entries, range_deletes, durable_flag, fsync_now);
         }
 
@@ -1355,12 +1355,12 @@ pub const LsmEngine = struct {
             else => return err,
         };
 
-        // Record group commit metrics
-        _ = self.sync.group_commit_batches.fetchAdd(@intCast(valid_count), .monotonic);
+        // Record group commit metrics only for fsynced batches; deferred server batches are counted once in syncWal().
         if (any_fsync) {
+            _ = self.sync.group_commit_batches.fetchAdd(@intCast(valid_count), .monotonic);
             _ = self.sync.group_commit_fsyncs.fetchAdd(1, .monotonic);
+            self.sync.recordMaxGroupSize(@intCast(valid_count));
         }
-        self.sync.recordMaxGroupSize(@intCast(valid_count));
 
         // Publish all committed batches to `active_mem` in exact sequence order under `rwlock` exclusive
         {
@@ -1540,9 +1540,13 @@ pub const LsmEngine = struct {
                 }
             }
 
-            // Collect & retain overlapping L1..Ln SSTables
+            // Collect & retain overlapping L1..Ln SSTables via binary search on sorted level
             for (self.manifest.levels[1..]) |lvl| {
-                for (lvl.items) |meta| {
+                const items = lvl.items;
+                var idx = lowerBoundLevel(items, key);
+                while (idx < items.len) : (idx += 1) {
+                    const meta = items[idx];
+                    if (meta.min_key.len > 0 and std.mem.order(u8, meta.min_key, key) == .gt) break;
                     if (!meta.overlapsRange(key, key, false)) continue;
                     const reader = self.readers.get(meta.id) orelse return error.CorruptSstable;
                     if (inline_len < inline_candidates.len) {
@@ -1579,9 +1583,129 @@ pub const LsmEngine = struct {
         return null;
     }
 
+    /// Hints the OS page cache (`fadvise(WILLNEED)`) to prefetch cold SSTable data blocks for `keys`
+    /// concurrently. Performs zero syscalls when keys are resolved in MemTables or hot in BlockCache.
+    pub fn prefetchKeys(self: *const LsmEngine, keys: []const []const u8, snap_seq: u64) void {
+        if (keys.len == 0 or self.isPoisoned()) return;
+
+        const PrefetchReq = struct {
+            reader: *SstableReader,
+            handle: FileHandle,
+            offset: u64,
+            size: u32,
+        };
+
+        var reqs: [64]PrefetchReq = undefined;
+        var req_len: usize = 0;
+
+        {
+            self.sync.rwlock.lockShared();
+            defer self.sync.rwlock.unlockShared();
+
+            if (self.isPoisoned()) return;
+            const latest_seq = self.next_seq - 1;
+            const effective_snap = if (snap_seq == 0) latest_seq else @min(snap_seq, latest_seq);
+            if (effective_snap == 0) return;
+
+            const bc = self.sync.block_cache;
+
+            outer: for (keys) |key| {
+                if (req_len >= reqs.len) break;
+
+                // Skip keys already resolved in active or immutable memtables
+                if (self.active_mem.mem.get(key, effective_snap) != .not_found) continue;
+
+                var mi: usize = self.imm_mems.items.len;
+                while (mi > 0) {
+                    mi -= 1;
+                    if (self.imm_mems.items[mi].mem.get(key, effective_snap) != .not_found) {
+                        continue :outer;
+                    }
+                }
+
+                // Check L0 newest to oldest
+                const l0 = self.manifest.levels[0].items;
+                var l0_i: usize = l0.len;
+                while (l0_i > 0) {
+                    l0_i -= 1;
+                    const meta = l0[l0_i];
+                    if (!meta.overlapsRange(key, key, false)) continue;
+                    const reader = self.readers.get(meta.id) orelse continue;
+                    if (reader.findBlockHandleForKey(key)) |blk| {
+                        if (!bc.hasBlock(reader.cacheFileId(), blk.offset)) {
+                            const fh = reader.fileHandle();
+                            var dup = false;
+                            for (reqs[0..req_len]) |existing| {
+                                if (existing.handle == fh and existing.offset == blk.offset) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (!dup) {
+                                reader.retain();
+                                reqs[req_len] = .{
+                                    .reader = reader,
+                                    .handle = fh,
+                                    .offset = blk.offset,
+                                    .size = blk.size,
+                                };
+                                req_len += 1;
+                                if (req_len >= reqs.len) break :outer;
+                            }
+                        }
+                    }
+                }
+
+                // Check L1..Ln via binary search
+                for (self.manifest.levels[1..]) |lvl| {
+                    const items = lvl.items;
+                    var idx = lowerBoundLevel(items, key);
+                    while (idx < items.len) : (idx += 1) {
+                        const meta = items[idx];
+                        if (meta.min_key.len > 0 and std.mem.order(u8, meta.min_key, key) == .gt) break;
+                        if (!meta.overlapsRange(key, key, false)) continue;
+                        const reader = self.readers.get(meta.id) orelse continue;
+                        if (reader.findBlockHandleForKey(key)) |blk| {
+                            if (!bc.hasBlock(reader.cacheFileId(), blk.offset)) {
+                                const fh = reader.fileHandle();
+                                var dup = false;
+                                for (reqs[0..req_len]) |existing| {
+                                    if (existing.handle == fh and existing.offset == blk.offset) {
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (!dup) {
+                                    reader.retain();
+                                    reqs[req_len] = .{
+                                        .reader = reader,
+                                        .handle = fh,
+                                        .offset = blk.offset,
+                                        .size = blk.size,
+                                    };
+                                    req_len += 1;
+                                    if (req_len >= reqs.len) break :outer;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        defer {
+            for (reqs[0..req_len]) |req| req.reader.release();
+        }
+        for (reqs[0..req_len]) |req| {
+            self.io.advise(req.handle, req.offset, req.size, .willneed);
+        }
+    }
+
     /// Opens a streaming MVCC iterator over `[start_key, end_key)` at `snapshot_seq`.
-    /// Does NOT hold `rwlock` across user iteration: snapshots active memtable entries in-range,
-    /// pins immutable memtables via RAII sentinel, and retains refcounts on overlapping SSTables.
+    /// Acquires `rwlock.lockShared()` only to retain MemTable and SSTable references (zero disk I/O
+    /// and zero full-range MemTable copies under lock), then constructs & seeks `SnapshotIterator`
+    /// completely outside `rwlock` with lazy chunked active-memtable reads, prefix Bloom pruning,
+    /// and lazy `LevelConcatSource` for L1..Ln.
     pub fn iterator(
         self: *const LsmEngine,
         start_key: []const u8,
@@ -1590,102 +1714,199 @@ pub const LsmEngine = struct {
     ) LsmError!SnapshotIterator {
         if (self.isPoisoned()) return error.EnginePoisoned;
 
-        self.sync.rwlock.lockShared();
-        defer self.sync.rwlock.unlockShared();
+        // Extract canonical prefix when `[start_key, end_key)` is strictly confined to a single prefix
+        const scan_prefix: ?[]const u8 = blk: {
+            if (end_key.len == 0) break :blk null;
+            const sp = bloom_mod.extractKeyPrefix(start_key) orelse break :blk null;
+            const ep = bloom_mod.extractKeyPrefix(end_key) orelse break :blk null;
+            if (std.mem.eql(u8, sp, ep)) break :blk sp;
+            break :blk null;
+        };
 
-        if (self.isPoisoned()) return error.EnginePoisoned;
-        const snap = snapshot_seq orelse (self.next_seq - 1);
+        var snap: u64 = 0;
 
-        // Snapshot active memtable entries strictly in [start_key, end_key) with seq <= snap so live writes never race
-        var snap_mem: ?*MemTable = null;
-        errdefer if (snap_mem) |m| m.release();
+        var live_mem_ptr: ?*MemTable = null;
+        defer if (live_mem_ptr) |m| m.release();
+        var live_mem_rts: std.ArrayList(mem_mod.RangeTombstone) = .empty;
+        defer live_mem_rts.deinit(self.allocator);
 
-        if (snap > 0 and !self.active_mem.mem.isEmpty()) {
-            var ait = if (start_key.len > 0) self.active_mem.mem.seekIterator(start_key) else self.active_mem.mem.iterator();
-            while (ait.next()) |entry| {
-                if (end_key.len > 0 and std.mem.order(u8, entry.key, end_key) != .lt) break;
-                if (entry.seq > snap) continue;
-                if (snap_mem == null) {
-                    snap_mem = try MemTable.create(self.allocator, std.math.maxInt(usize), 1);
-                }
-                try snap_mem.?.put(entry.key, entry.seq, entry.kind, entry.value);
-            }
-            for (self.active_mem.mem.range_tombstones.items) |rt| {
-                if (rt.seq > snap) continue;
-                if (rt.end_key.len > 0 and start_key.len > 0 and std.mem.order(u8, start_key, rt.end_key) != .lt) continue;
-                if (end_key.len > 0 and std.mem.order(u8, rt.start_key, end_key) != .lt) continue;
-                if (snap_mem == null) {
-                    snap_mem = try MemTable.create(self.allocator, std.math.maxInt(usize), 1);
-                }
-                try snap_mem.?.addRangeTombstone(rt.start_key, rt.end_key, rt.seq);
-            }
-            if (snap_mem) |m| m.freeze();
-        }
-
-        // Retain per-memtable atomic refcounts ONLY on the immutable memtables referenced by this iterator.
         var pinned_list: std.ArrayList(*MemTable) = .empty;
-        errdefer {
+        defer {
             for (pinned_list.items) |m| m.release();
             pinned_list.deinit(self.allocator);
         }
-        if (self.imm_mems.items.len > 0) {
-            try pinned_list.ensureTotalCapacity(self.allocator, self.imm_mems.items.len);
-            var mi: usize = self.imm_mems.items.len;
-            while (mi > 0) {
-                mi -= 1;
-                const m = self.imm_mems.items[mi].mem;
-                m.retain();
-                pinned_list.appendAssumeCapacity(m);
+
+        var direct_ssts: std.ArrayList(*const SstableReader) = .empty;
+        defer {
+            for (direct_ssts.items) |r| r.release();
+            direct_ssts.deinit(self.allocator);
+        }
+
+        var level_ssts: [man_mod.max_levels - 1]std.ArrayList(*const SstableReader) = @splat(.empty);
+        defer {
+            for (&level_ssts) |*lvl| {
+                for (lvl.items) |r| r.release();
+                lvl.deinit(self.allocator);
             }
         }
-        var pinned_mems_owned = try pinned_list.toOwnedSlice(self.allocator);
-        errdefer {
-            for (pinned_mems_owned) |m| m.release();
-            if (pinned_mems_owned.len > 0) self.allocator.free(pinned_mems_owned);
-        }
 
-        const pin = try IterPin.create(self.allocator, snap_mem, pinned_mems_owned);
-        snap_mem = null; // Ownership transferred to `pin`
-        pinned_mems_owned = &.{}; // Ownership transferred to `pin`
-        defer pin.release();
+        // 1. Brief shared lock: capture snapshot watermark, active range tombstones, and retain refs only!
+        {
+            self.sync.rwlock.lockShared();
+            defer self.sync.rwlock.unlockShared();
 
-        var mems: std.ArrayList(*const MemTable) = .empty;
-        defer mems.deinit(self.allocator);
-        if (pin.snap_mem) |sm| {
-            try mems.append(self.allocator, sm);
-        }
-        for (pin.pinned_mems) |pm| {
-            try mems.append(self.allocator, pm);
-        }
+            if (self.isPoisoned()) return error.EnginePoisoned;
+            const latest_seq = self.next_seq - 1;
+            snap = if (snapshot_seq) |s| @min(s, latest_seq) else latest_seq;
 
-        var ssts: std.ArrayList(*const SstableReader) = .empty;
-        defer ssts.deinit(self.allocator);
+            if (snap > 0) {
+                if (!self.active_mem.mem.isEmpty()) {
+                    self.active_mem.mem.retain();
+                    live_mem_ptr = self.active_mem.mem;
+                    for (self.active_mem.mem.range_tombstones.items) |rt| {
+                        if (rt.seq > snap) continue;
+                        if (rt.end_key.len > 0 and start_key.len > 0 and std.mem.order(u8, start_key, rt.end_key) != .lt) continue;
+                        if (end_key.len > 0 and std.mem.order(u8, rt.start_key, end_key) != .lt) continue;
+                        try live_mem_rts.append(self.allocator, rt);
+                    }
+                }
 
-        // Attach RAII lifetime pin sentinel first so SnapshotIterator.deinit always releases `pin`
-        try ssts.append(self.allocator, &pin.sentinel_reader);
+                // Retain per-memtable atomic refcounts on immutable memtables (newest to oldest)
+                if (self.imm_mems.items.len > 0) {
+                    try pinned_list.ensureTotalCapacity(self.allocator, self.imm_mems.items.len);
+                    var mi: usize = self.imm_mems.items.len;
+                    while (mi > 0) {
+                        mi -= 1;
+                        const m = self.imm_mems.items[mi].mem;
+                        m.retain();
+                        pinned_list.appendAssumeCapacity(m);
+                    }
+                }
 
-        // L0 newest to oldest
-        const l0 = self.manifest.levels[0].items;
-        var l0_i: usize = l0.len;
-        while (l0_i > 0) {
-            l0_i -= 1;
-            const meta = l0[l0_i];
-            if (overlapsScan(meta, start_key, end_key)) {
-                const r = self.readers.get(meta.id) orelse return error.CorruptSstable;
-                try ssts.append(self.allocator, r);
-            }
-        }
-        // L1..Ln
-        for (self.manifest.levels[1..]) |lvl| {
-            for (lvl.items) |meta| {
-                if (overlapsScan(meta, start_key, end_key)) {
+                // Retain overlapping L0 SSTables (newest to oldest) with prefix Bloom pruning
+                const l0 = self.manifest.levels[0].items;
+                var l0_i: usize = l0.len;
+                while (l0_i > 0) {
+                    l0_i -= 1;
+                    const meta = l0[l0_i];
+                    if (!overlapsScan(meta, start_key, end_key)) continue;
                     const r = self.readers.get(meta.id) orelse return error.CorruptSstable;
-                    try ssts.append(self.allocator, r);
+                    if (scan_prefix) |pfx| {
+                        if (r.range_tombstones.len == 0 and !r.mayContainPrefix(pfx)) continue;
+                    }
+                    try direct_ssts.ensureUnusedCapacity(self.allocator, 1);
+                    r.retain();
+                    direct_ssts.appendAssumeCapacity(r);
+                }
+
+                // Retain overlapping L1..Ln SSTables via binary search + prefix Bloom pruning
+                for (self.manifest.levels[1..], 0..) |lvl, li| {
+                    const items = lvl.items;
+                    var idx = lowerBoundLevel(items, start_key);
+                    while (idx < items.len) : (idx += 1) {
+                        const meta = items[idx];
+                        if (end_key.len > 0 and meta.min_key.len > 0 and std.mem.order(u8, meta.min_key, end_key) == .gt) {
+                            break;
+                        }
+                        if (!overlapsScan(meta, start_key, end_key)) continue;
+                        const r = self.readers.get(meta.id) orelse return error.CorruptSstable;
+                        if (scan_prefix) |pfx| {
+                            if (r.range_tombstones.len == 0 and !r.mayContainPrefix(pfx)) continue;
+                        }
+                        if (r.blocks.len == 0) {
+                            try direct_ssts.ensureUnusedCapacity(self.allocator, 1);
+                            r.retain();
+                            direct_ssts.appendAssumeCapacity(r);
+                        } else {
+                            try level_ssts[li].ensureUnusedCapacity(self.allocator, 1);
+                            r.retain();
+                            level_ssts[li].appendAssumeCapacity(r);
+                        }
+                    }
                 }
             }
         }
 
-        return SnapshotIterator.init(self.allocator, snap, start_key, end_key, mems.items, ssts.items);
+        // 2. Construct & seek SnapshotIterator COMPLETELY OUTSIDE `rwlock` (zero disk I/O under lock!)
+        var pin: ?*IterPin = null;
+        defer if (pin) |p| p.release();
+
+        var mems: std.ArrayList(*const MemTable) = .empty;
+        defer mems.deinit(self.allocator);
+
+        if (pinned_list.items.len > 0) {
+            var pinned_mems_owned = try pinned_list.toOwnedSlice(self.allocator);
+            errdefer {
+                for (pinned_mems_owned) |m| m.release();
+                if (pinned_mems_owned.len > 0) self.allocator.free(pinned_mems_owned);
+            }
+            const created_pin = try IterPin.create(self.allocator, pinned_mems_owned);
+            pinned_mems_owned = &.{};
+            pin = created_pin;
+            try mems.ensureTotalCapacity(self.allocator, created_pin.pinned_mems.len);
+            for (created_pin.pinned_mems) |pm| {
+                mems.appendAssumeCapacity(pm);
+            }
+        }
+
+        var ssts_arg: std.ArrayList(*const SstableReader) = .empty;
+        defer ssts_arg.deinit(self.allocator);
+        if (pin) |p| {
+            try ssts_arg.append(self.allocator, &p.sentinel_reader);
+        }
+        try ssts_arg.appendSlice(self.allocator, direct_ssts.items);
+
+        var level_slices: [man_mod.max_levels - 1][]const *const SstableReader = undefined;
+        var level_slice_count: usize = 0;
+        for (level_ssts) |lvl| {
+            if (lvl.items.len == 1) {
+                try ssts_arg.append(self.allocator, lvl.items[0]);
+            } else if (lvl.items.len > 1) {
+                level_slices[level_slice_count] = lvl.items;
+                level_slice_count += 1;
+            }
+        }
+
+        const live_mem_cfg: ?mvcc_mod.LiveMemConfig = if (live_mem_ptr) |lm| .{
+            .mem = lm,
+            .rwlock = &self.sync.rwlock,
+            .snapshot_seq = snap,
+            .range_tombstones = live_mem_rts.items,
+        } else null;
+
+        return SnapshotIterator.initExtended(
+            self.allocator,
+            snap,
+            start_key,
+            end_key,
+            live_mem_cfg,
+            mems.items,
+            ssts_arg.items,
+            level_slices[0..level_slice_count],
+        );
+    }
+
+    fn metaMaxLessThan(meta: SstableMeta, key: []const u8) bool {
+        if (meta.has_unbounded_range_del) return false;
+        if (meta.max_key.len == 0) return true;
+        return std.mem.order(u8, meta.max_key, key) == .lt;
+    }
+
+    /// Binary-searches a sorted, non-overlapping L1..Ln level for the first SSTable
+    /// whose effective upper bound (`max_key`, or `+inf` if `has_unbounded_range_del`) is `>= target_key`.
+    fn lowerBoundLevel(items: []const SstableMeta, target_key: []const u8) usize {
+        if (target_key.len == 0) return 0;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (metaMaxLessThan(items[mid], target_key)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
     }
 
     fn overlapsScan(meta: SstableMeta, start_key: []const u8, end_key: []const u8) bool {
@@ -3019,4 +3240,208 @@ test "Wave 7 H1: DurableMetaFailed after WAL fsync advances next_seq, poisons LS
         try testing.expectEqualStrings("val1", v1);
         try testing.expect((try db2.get("d2", null)) == null);
     }
+}
+
+test "Wave 15: Deferred-sync bypasses nested group commit without double-counting group_commit_batches" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(1501);
+    var clock = io_mod.SimClock.init(1_000_000_000);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var db = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "w15_deferred_gc", .{
+        .enable_group_commit = true,
+        .background_compaction = false,
+    });
+    defer db.close();
+
+    for (0..3) |i| {
+        var wb = WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        var kbuf: [16]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kbuf, "dk-{d}", .{i});
+        try wb.put(k, "val");
+        _ = try db.applyWriteBatchDeferredSync(&wb);
+    }
+
+    // Before syncWal, deferred batches MUST NOT have entered LSM group commit or incremented group_commit_batches!
+    const pre = db.stats();
+    try testing.expectEqual(@as(u64, 0), pre.group_commit_batches);
+    try testing.expectEqual(@as(u64, 0), pre.group_commit_fsyncs);
+
+    try db.syncWal(3);
+    const post = db.stats();
+    try testing.expectEqual(@as(u64, 3), post.group_commit_batches);
+    try testing.expectEqual(@as(u64, 1), post.group_commit_fsyncs);
+}
+
+test "Wave 15: Binary search L1+, prefix Bloom pruning, lazy LevelConcatIterator, and prefetchKeys" {
+    const testing = std.testing;
+    const codec = @import("../codec/mod.zig").storage_codec;
+    const Path = @import("../model/mod.zig").Path;
+
+    var rng = io_mod.Rng.init(1502);
+    var clock = io_mod.SimClock.init(1_000_000_000);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    // Counting StorageIO wrapper to observe `advise(.willneed)` calls from `prefetchKeys`
+    const AdviseSpy = struct {
+        inner: StorageIO,
+        willneed_calls: usize = 0,
+
+        fn storageIO(self: *@This()) StorageIO {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .open = openFn,
+                    .close = closeFn,
+                    .pread = preadFn,
+                    .pwrite = pwriteFn,
+                    .fsync = fsyncFn,
+                    .truncate = truncateFn,
+                    .fileSize = fileSizeFn,
+                    .rename = renameFn,
+                    .remove = removeFn,
+                    .listDir = listDirFn,
+                    .mkdirAll = mkdirAllFn,
+                    .syncDir = syncDirFn,
+                    .advise = adviseFn,
+                },
+            };
+        }
+
+        fn openFn(ptr: *anyopaque, path: []const u8, flags: OpenFlags) StorageError!FileHandle {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.open(path, flags);
+        }
+        fn closeFn(ptr: *anyopaque, h: FileHandle) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.inner.close(h);
+        }
+        fn preadFn(ptr: *anyopaque, h: FileHandle, buf: []u8, off: u64) StorageError!usize {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.pread(h, buf, off);
+        }
+        fn pwriteFn(ptr: *anyopaque, h: FileHandle, data: []const u8, off: u64) StorageError!usize {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.pwrite(h, data, off);
+        }
+        fn fsyncFn(ptr: *anyopaque, h: FileHandle) StorageError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.fsync(h);
+        }
+        fn truncateFn(ptr: *anyopaque, h: FileHandle, nl: u64) StorageError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.truncate(h, nl);
+        }
+        fn fileSizeFn(ptr: *anyopaque, h: FileHandle) StorageError!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.fileSize(h);
+        }
+        fn renameFn(ptr: *anyopaque, o: []const u8, n: []const u8) StorageError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.rename(o, n);
+        }
+        fn removeFn(ptr: *anyopaque, p: []const u8) StorageError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.remove(p);
+        }
+        fn listDirFn(ptr: *anyopaque, p: []const u8, alloc: Allocator) StorageError![][]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.listDir(p, alloc);
+        }
+        fn mkdirAllFn(ptr: *anyopaque, p: []const u8) StorageError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.mkdirAll(p);
+        }
+        fn syncDirFn(ptr: *anyopaque, p: []const u8) StorageError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.syncDir(p);
+        }
+        fn adviseFn(ptr: *anyopaque, _: FileHandle, _: u64, _: u64, advice: io_mod.storage_io.FileAdvice) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (advice == .willneed) self.willneed_calls += 1;
+        }
+    };
+
+    var spy = AdviseSpy{ .inner = sim.storageIO() };
+
+    var db = try LsmEngine.open(testing.allocator, spy.storageIO(), clock.clock(), "w15_l1_opt", .{
+        .max_memtable_bytes = 64 * 1024,
+        .sstable_block_bytes = 256,
+        .sstable_target_file_bytes = 512,
+        .l0_compaction_trigger = 2,
+        .auto_compact_on_flush = false,
+        .block_cache_bytes = 256 * 1024,
+    });
+    defer db.close();
+
+    // Write records across 2 partitions ("acme" and "beta") into multiple L0 SSTs, then compact into multiple L1 SSTs
+    var acme_keys: std.ArrayList([]u8) = .empty;
+    defer {
+        for (acme_keys.items) |k| testing.allocator.free(k);
+        acme_keys.deinit(testing.allocator);
+    }
+
+    for (0..30) |i| {
+        var pbuf: [48]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d:0>3}", .{i});
+        const rk = try codec.encodeRecordKey(testing.allocator, "acme", try Path.parse(pstr));
+        try acme_keys.append(testing.allocator, rk);
+        var vbuf: [96]u8 = undefined;
+        const val = try std.fmt.bufPrint(&vbuf, "acme-payload-record-{d:0>3}-padding-0123456789abcdef", .{i});
+        _ = try db.applyBatch(&.{.{ .key = rk, .value = val }}, &.{}, true);
+        if (i == 14) try db.flush();
+    }
+    for (0..5) |i| {
+        var pbuf: [48]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/beta/posts/b{d:0>3}", .{i});
+        const rk = try codec.encodeRecordKey(testing.allocator, "beta", try Path.parse(pstr));
+        defer testing.allocator.free(rk);
+        _ = try db.applyBatch(&.{.{ .key = rk, .value = "beta-payload-0123456789abcdef" }}, &.{}, true);
+    }
+    try db.flush();
+
+    // Compact L0 -> L1 producing multiple sorted non-overlapping L1 SSTables
+    const cres = try db.compactStep();
+    try testing.expectEqual(CompactionStepStatus.compacted, cres.status);
+    try testing.expectEqual(@as(usize, 0), db.manifest.levels[0].items.len);
+    try testing.expect(db.manifest.levels[1].items.len >= 3);
+
+    // 1. Cold prefetchKeys issues `.willneed` advice for cold L1 blocks!
+    const probe_keys: []const []const u8 = &.{ acme_keys.items[0], acme_keys.items[15], acme_keys.items[29] };
+    spy.willneed_calls = 0;
+    db.prefetchKeys(probe_keys, 0);
+    try testing.expect(spy.willneed_calls >= 1);
+
+    // 2. Point lookups via binary-searched L1 succeed and warm the BlockCache
+    for (acme_keys.items, 0..) |rk, i| {
+        var vbuf: [96]u8 = undefined;
+        const exp = try std.fmt.bufPrint(&vbuf, "acme-payload-record-{d:0>3}-padding-0123456789abcdef", .{i});
+        const got = (try db.get(rk, null)).?;
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(exp, got);
+    }
+
+    // 3. Hot prefetchKeys issues ZERO `.willneed` syscalls once blocks are cached!
+    spy.willneed_calls = 0;
+    db.prefetchKeys(probe_keys, 0);
+    try testing.expectEqual(@as(usize, 0), spy.willneed_calls);
+
+    // 4. Prefix-scoped scan over "beta" returns exact 5 records via prefix Bloom + LevelConcatSource
+    const beta_range = try codec.encodeRecordPrefixRange(testing.allocator, "beta", try Path.parse("/orgs/beta/posts"));
+    defer beta_range.deinit(testing.allocator);
+    const beta_rows = try db.scan(beta_range.start, beta_range.end, null, testing.allocator);
+    defer freeScanResults(testing.allocator, beta_rows);
+    try testing.expectEqual(@as(usize, 5), beta_rows.len);
+
+    // 5. Prefix-scoped scan over absent partition "gamma" skips all L1 SSTables via prefix Bloom (0 extra misses!)
+    const misses_before = db.stats().block_cache_misses;
+    const gamma_range = try codec.encodeRecordPrefixRange(testing.allocator, "gamma", try Path.parse("/orgs/gamma/posts"));
+    defer gamma_range.deinit(testing.allocator);
+    const gamma_rows = try db.scan(gamma_range.start, gamma_range.end, null, testing.allocator);
+    defer freeScanResults(testing.allocator, gamma_rows);
+    try testing.expectEqual(@as(usize, 0), gamma_rows.len);
+    try testing.expectEqual(misses_before, db.stats().block_cache_misses);
 }

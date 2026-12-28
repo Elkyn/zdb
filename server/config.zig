@@ -115,6 +115,7 @@ pub const ServerConfig = struct {
     ws_max_subs_per_conn: usize = 256,
     ws_idle_timeout_sec: u64 = 3600,
     ws_auth_deadline_ms: u32 = 5_000,
+    block_cache_mb: u32 = 32,
 
     pub fn effectiveGatewaySecret(self: *const ServerConfig) []const u8 {
         return if (self.gateway_secret.len > 0) self.gateway_secret else self.cluster_secret;
@@ -530,6 +531,12 @@ pub const ServerConfig = struct {
                 return error.InvalidNumber;
             };
         }
+        if (env.get("ZDB_BLOCK_CACHE_MB")) |v| {
+            cfg.block_cache_mb = std.fmt.parseInt(u32, v, 10) catch {
+                recordDiag(diag, .env, "ZDB_BLOCK_CACHE_MB", v, "expected unsigned 32-bit integer");
+                return error.InvalidNumber;
+            };
+        }
     }
 
     fn applyArgs(
@@ -699,6 +706,11 @@ pub const ServerConfig = struct {
                     recordDiag(diag, .flag, "--ws-idle-timeout-sec", val, "expected unsigned 64-bit integer");
                     return error.InvalidNumber;
                 };
+            } else if (std.mem.eql(u8, key, "block-cache-mb")) {
+                cfg.block_cache_mb = std.fmt.parseInt(u32, val, 10) catch {
+                    recordDiag(diag, .flag, "--block-cache-mb", val, "expected unsigned 32-bit integer");
+                    return error.InvalidNumber;
+                };
             } else {
                 recordDiag(diag, .flag, arg, "", "unknown CLI flag (run --help for supported flags)");
                 return error.InvalidFlag;
@@ -781,6 +793,7 @@ fn isKnownValueFlag(key: []const u8) bool {
         "ws-max-pending-bytes",
         "ws-max-subs-per-conn",
         "ws-idle-timeout-sec",
+        "block-cache-mb",
     };
     for (known) |k| {
         if (std.mem.eql(u8, key, k)) return true;

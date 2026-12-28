@@ -272,7 +272,55 @@ const MutateWaiter = struct {
     start_ns: i64,
     result: ?(anyerror!partition.MutateOutcome) = null,
     done: bool = false,
+    cond: std.Io.Condition = .init,
 };
+
+fn resolveBlockCacheBytes(cfg: ServerConfig) usize {
+    if (comptime @hasField(ServerConfig, "block_cache_mb")) {
+        const mb: usize = @intCast(@max(cfg.block_cache_mb, 1));
+        return mb * 1024 * 1024;
+    }
+    if (comptime @import("builtin").link_libc) {
+        if (std.c.getenv("ZDB_BLOCK_CACHE_MB")) |raw_ptr| {
+            const raw = std.mem.sliceTo(raw_ptr, 0);
+            if (std.fmt.parseInt(usize, raw, 10)) |mb| {
+                if (mb > 0) return mb * 1024 * 1024;
+            } else |_| {}
+        }
+    }
+    return 32 * 1024 * 1024;
+}
+
+fn finishWireFrameInPlace(
+    out: *std.ArrayList(u8),
+    allocator: Allocator,
+    msg_type: wire.MsgType,
+    flags: u16,
+    request_id: u32,
+) Allocator.Error![]u8 {
+    const payload_len: u32 = @intCast(out.items.len - wire.header_size);
+    const hdr = (wire.FrameHeader{
+        .msg_type = msg_type,
+        .flags = flags,
+        .request_id = request_id,
+        .payload_len = payload_len,
+    }).encode();
+    @memcpy(out.items[0..wire.header_size], &hdr);
+    return out.toOwnedSlice(allocator);
+}
+
+fn unmaskWsPayloadInPlace(buf: []u8, mask_key: [4]u8) void {
+    const m32: u32 = std.mem.readInt(u32, &mask_key, .little);
+    const m64: u64 = @as(u64, m32) | (@as(u64, m32) << 32);
+    var i: usize = 0;
+    while (i + 8 <= buf.len) : (i += 8) {
+        const word = std.mem.readInt(u64, buf[i..][0..8], .little) ^ m64;
+        std.mem.writeInt(u64, buf[i..][0..8], word, .little);
+    }
+    while (i < buf.len) : (i += 1) {
+        buf[i] ^= mask_key[i & 3];
+    }
+}
 
 pub const ServerRuntime = struct {
     allocator: Allocator,
@@ -330,6 +378,10 @@ pub const ServerRuntime = struct {
     gc_mutex: std.Io.Mutex = .init,
     gc_cond: std.Io.Condition = .init,
     gc_leader_active: bool = false,
+    gc_leader_waiting_coalesce: bool = false,
+    gc_prev_batch_len: usize = 0,
+    gc_batch_count: u64 = 0,
+    gc_last_health_refresh_ns: i64 = 0,
     gc_queue: std.ArrayList(*MutateWaiter) = .empty,
     ws_mutex: std.Io.Mutex = .init,
     ws_conns: std.ArrayList(*WsConnection) = .empty,
@@ -388,7 +440,9 @@ pub const ServerRuntime = struct {
         self.lsm = try LsmEngine.open(allocator, self.storage_io.storageIO(), self.clock.clock(), ".", .{
             .enable_group_commit = true,
             .background_compaction = true,
-            .block_cache_bytes = 32 * 1024 * 1024,
+            .block_cache_bytes = resolveBlockCacheBytes(cfg),
+            .l1_max_bytes = 64 * 1024 * 1024,
+            .max_memtable_bytes = 16 * 1024 * 1024,
             .wal_sync_durable_meta_per_commit = false,
         });
         errdefer self.lsm.close();
@@ -1933,9 +1987,10 @@ pub const ServerRuntime = struct {
             self.metrics.recordQueryWithLatency(self.io, lat_us, 1, items_len);
 
             var out: std.ArrayList(u8) = .empty;
-            defer out.deinit(allocator);
+            errdefer out.deinit(allocator);
+            try out.resize(allocator, wire.header_size);
             try encodeQueryRespPayload(&out, allocator, snap_rev, epoch, items_len, items_buf[0..items_len], null, refs);
-            return wire.encodeFrame(allocator, .query_resp, 0, request_id, out.items);
+            return finishWireFrameInPlace(&out, allocator, .query_resp, 0, request_id);
         }
 
         const outcome = try Executor.execute(allocator, &self.partition_engine, dec.ast, auth, query_budget);
@@ -1950,7 +2005,8 @@ pub const ServerRuntime = struct {
             .ok => |res| {
                 self.metrics.recordQueryWithLatency(self.io, res.explain.elapsed_us, res.explain.records_scanned, res.explain.results_returned);
                 var out: std.ArrayList(u8) = .empty;
-                defer out.deinit(allocator);
+                errdefer out.deinit(allocator);
+                try out.resize(allocator, wire.header_size);
                 try encodeQueryRespPayload(
                     &out,
                     allocator,
@@ -1961,7 +2017,7 @@ pub const ServerRuntime = struct {
                     res.next_page_cursor,
                     res.included_refs,
                 );
-                return wire.encodeFrame(allocator, .query_resp, 0, request_id, out.items);
+                return finishWireFrameInPlace(&out, allocator, .query_resp, 0, request_id);
             },
         }
     }
@@ -2061,18 +2117,34 @@ pub const ServerRuntime = struct {
             self.gc_mutex.unlock(self.io);
             return err;
         };
+        if (self.gc_leader_waiting_coalesce and self.gc_queue.items.len >= 2) {
+            self.gc_cond.signal(self.io);
+        }
 
         while (!waiter.done) {
             if (!self.gc_leader_active and self.gc_queue.items.len > 0 and self.gc_queue.items[0] == &waiter) {
                 self.gc_leader_active = true;
                 break;
             }
-            self.gc_cond.waitUncancelable(self.io, &self.gc_mutex);
+            waiter.cond.waitUncancelable(self.io, &self.gc_mutex);
         }
 
         if (waiter.done) {
             self.gc_mutex.unlock(self.io);
             return waiter.result.?;
+        }
+
+        // Adaptive 0-ns-at-1c coalescing: only wait briefly when the prior batch saw >1 concurrent
+        // writers and the queue currently holds only ourselves, breaking early if another writer arrives.
+        if (self.gc_queue.items.len == 1 and self.gc_prev_batch_len > 1) {
+            self.gc_leader_waiting_coalesce = true;
+            self.gc_cond.waitTimeout(self.io, &self.gc_mutex, .{
+                .duration = .{
+                    .raw = std.Io.Duration.fromNanoseconds(80_000),
+                    .clock = .awake,
+                },
+            }) catch {};
+            self.gc_leader_waiting_coalesce = false;
         }
 
         // We are the elected group-commit leader: drain up to 64 queued waiters (always including `&waiter`).
@@ -2084,6 +2156,7 @@ pub const ServerRuntime = struct {
             std.mem.copyForwards(*MutateWaiter, self.gc_queue.items[0..remaining], self.gc_queue.items[batch_len..]);
         }
         self.gc_queue.items.len = remaining;
+        self.gc_prev_batch_len = batch_len;
         self.gc_mutex.unlock(self.io);
 
         const batch = batch_buf[0..batch_len];
@@ -2104,7 +2177,7 @@ pub const ServerRuntime = struct {
             defer if (prev_sync) self.lsm.wal.abortCoalescedBatch();
 
             for (batch) |w| {
-                if (w.env.op != .delete) {
+                if (w.env.op != .delete and w.env.op != .tx) {
                     self.checkWarnSchemasLocked(w.env.path, w.env.payload);
                 }
                 const prev_commits = self.partition_engine.commit_count;
@@ -2135,41 +2208,62 @@ pub const ServerRuntime = struct {
                 self.realtime_engine.flushCoalesced() catch {};
                 has_dirty_subs = self.realtime_engine.dirtySubsCount() > 0;
             }
-            self.refreshAtomicHealthSnapshotLocked();
+            self.gc_batch_count +%= 1;
+            const now_health_ns = self.clock.clock().nowNs();
+            if (sync_failed or (self.gc_batch_count & 15) == 0 or (now_health_ns - self.gc_last_health_refresh_ns) >= 10 * std.time.ns_per_ms) {
+                self.refreshAtomicHealthSnapshotLocked();
+                self.gc_last_health_refresh_ns = now_health_ns;
+            }
         }
         self.unlockEngineExclusive();
 
-        // Record commit metrics for all succeeded writers in the batch while waiters are still blocked.
-        const end_ns = self.clock.clock().nowNs();
-        var any_ok = false;
+        // Snapshot per-waiter metric inputs into stack arrays BEFORE waking followers (prevents UAF).
+        var ok_starts: [64]i64 = undefined;
+        var ok_offline: [64]bool = undefined;
+        var ok_count: usize = 0;
         for (batch) |w| {
             if (w.result) |res| {
                 if (res) |outcome| {
                     if (outcome == .ok) {
-                        any_ok = true;
-                        const lat_us: u64 = if (end_ns > w.start_ns) @intCast(@divTrunc(end_ns - w.start_ns, 1000)) else 0;
-                        self.metrics.recordCommit(self.io, lat_us);
-                        if (w.env.base_revision > 0) {
-                            self.metrics.recordOfflineReplay(self.io, lat_us);
-                        }
+                        ok_starts[ok_count] = w.start_ns;
+                        ok_offline[ok_count] = w.env.base_revision > 0;
+                        ok_count += 1;
                     }
                 } else |_| {}
             }
         }
 
-        // Broadcast pending realtime deltas ONCE for the batch when matching subscriptions are dirty.
-        if (any_ok and has_dirty_subs and !sync_failed) {
-            self.broadcastPendingDeltas();
-        }
-
-        // Mark batch done, release leadership, and wake followers (plus the next queued leader if any).
+        // Immediately mark completed waiters done, signal each follower individually (no thundering herd),
+        // release leadership, and wake the next queued leader BEFORE recording metrics or broadcasting deltas.
         self.gc_mutex.lockUncancelable(self.io);
         for (batch) |w| {
             w.done = true;
+            if (w != &waiter) {
+                w.cond.signal(self.io);
+            }
         }
         self.gc_leader_active = false;
-        self.gc_cond.broadcast(self.io);
+        if (self.gc_queue.items.len > 0) {
+            self.gc_queue.items[0].cond.signal(self.io);
+        }
         self.gc_mutex.unlock(self.io);
+
+        // Record lock-free commit metrics after releasing waiters & next leader.
+        if (ok_count > 0) {
+            const end_ns = self.clock.clock().nowNs();
+            for (0..ok_count) |i| {
+                const lat_us: u64 = if (end_ns > ok_starts[i]) @intCast(@divTrunc(end_ns - ok_starts[i], 1000)) else 0;
+                self.metrics.recordCommit(self.io, lat_us);
+                if (ok_offline[i]) {
+                    self.metrics.recordOfflineReplay(self.io, lat_us);
+                }
+            }
+        }
+
+        // Broadcast pending realtime deltas ONCE for the batch when matching subscriptions are dirty.
+        if (ok_count > 0 and has_dirty_subs and !sync_failed) {
+            self.broadcastPendingDeltas();
+        }
 
         return waiter.result.?;
     }
@@ -2239,9 +2333,10 @@ pub const ServerRuntime = struct {
                 }
 
                 var out: std.ArrayList(u8) = .empty;
-                defer out.deinit(allocator);
+                errdefer out.deinit(allocator);
+                try out.resize(allocator, wire.header_size);
                 try wire.encodeMutationReceipt(&out, allocator, receipt);
-                return wire.encodeFrame(allocator, .mutate_resp, 0, request_id, out.items);
+                return finishWireFrameInPlace(&out, allocator, .mutate_resp, 0, request_id);
             },
         }
     }
@@ -2265,6 +2360,7 @@ pub const ServerRuntime = struct {
         defer dec.deinit(allocator);
 
         const start_ns = self.clock.clock().nowNs();
+        const is_raft = self.raft_engine != null;
         const outcome: partition.MutateOutcome = if (self.raft_engine) |re| blk: {
             const gid: u32 = if (re.groupCount() > 1 and dec.env.tx != null)
                 re.groupForPartition(dec.env.tx.?.partition_id)
@@ -2289,32 +2385,26 @@ pub const ServerRuntime = struct {
                 },
                 .timeout => return encodeErrorFrame(allocator, request_id, .internal_error, "raft proposal timeout", ""),
             }
-        } else blk: {
-            self.lockEngineExclusive();
-            const o = self.partition_engine.mutate(dec.env, auth) catch |err| {
-                self.unlockEngineExclusive();
-                return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
-            };
-            self.realtime_engine.flushCoalesced() catch {};
-            self.refreshAtomicHealthSnapshotLocked();
-            self.unlockEngineExclusive();
-            break :blk o;
+        } else self.executeMutateSingleNode(dec.env, auth, start_ns) catch |err| {
+            return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
         };
         defer outcome.deinit(self.allocator);
-
-        const end_ns = self.clock.clock().nowNs();
-        const lat_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
 
         switch (outcome) {
             .err => |code| return encodeErrorFrame(allocator, request_id, code, code.name(), ""),
             .ok => |receipt| {
-                self.metrics.recordCommit(self.io, lat_us);
-                self.broadcastPendingDeltas();
+                if (is_raft) {
+                    const end_ns = self.clock.clock().nowNs();
+                    const lat_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
+                    self.metrics.recordCommit(self.io, lat_us);
+                    self.broadcastPendingDeltas();
+                }
 
                 var out: std.ArrayList(u8) = .empty;
-                defer out.deinit(allocator);
+                errdefer out.deinit(allocator);
+                try out.resize(allocator, wire.header_size);
                 try wire.encodeMutationReceipt(&out, allocator, receipt);
-                return wire.encodeFrame(allocator, .tx_resp, 0, request_id, out.items);
+                return finishWireFrameInPlace(&out, allocator, .tx_resp, 0, request_id);
             },
         }
     }
@@ -6112,18 +6202,12 @@ pub const HttpWsServer = struct {
                     return;
                 }
 
-                const payload_slice = parsed.payload;
-                var unmasked_owned: ?[]u8 = null;
-                defer if (unmasked_owned) |u| allocator.free(u);
-
-                const msg_payload: []const u8 = if (parsed.masked) blk: {
-                    const u = allocator.alloc(u8, payload_slice.len) catch return;
-                    for (payload_slice, 0..) |b, i| {
-                        u[i] = b ^ parsed.mask_key[i & 3];
-                    }
-                    unmasked_owned = u;
-                    break :blk u;
-                } else payload_slice;
+                const payload_offset = @intFromPtr(parsed.payload.ptr) - @intFromPtr(rx_buf.items.ptr);
+                const mutable_payload = rx_buf.items[payload_offset .. payload_offset + parsed.payload.len];
+                if (parsed.masked and mutable_payload.len > 0) {
+                    unmaskWsPayloadInPlace(mutable_payload, parsed.mask_key);
+                }
+                const msg_payload: []const u8 = mutable_payload;
 
                 switch (parsed.opcode) {
                     0x8 => { // Close
@@ -6663,40 +6747,50 @@ pub fn parseWsFrame(buf: []const u8) error{ NeedMoreData, FrameTooLarge, Invalid
     };
 }
 
-pub fn writeAllBounded(
+fn writeIovecsBounded(
     fd: std.posix.fd_t,
-    data: []const u8,
+    iovs_in: []const std.posix.iovec_const,
     clock: io_mod.Clock,
     deadline_ns: i64,
 ) error{ WriteTimeout, ConnectionClosed }!void {
-    var sent: usize = 0;
-    while (sent < data.len) {
-        const now_ns = clock.nowNs();
-        if (now_ns >= deadline_ns) return error.WriteTimeout;
-        const rem_ns = deadline_ns - now_ns;
-        const rem_ms: i32 = @intCast(@min(@max(@divFloor(rem_ns, std.time.ns_per_ms), 1), 100));
-        var fds = [_]std.posix.pollfd{.{
-            .fd = fd,
-            .events = std.posix.POLL.OUT,
-            .revents = 0,
-        }};
-        const ready = std.posix.poll(&fds, rem_ms) catch return error.ConnectionClosed;
-        if (ready == 0) continue;
-        if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0 and
-            (fds[0].revents & std.posix.POLL.OUT) == 0)
-        {
-            return error.ConnectionClosed;
+    var iovs: [2]std.posix.iovec_const = undefined;
+    var count: usize = 0;
+    for (iovs_in) |v| {
+        if (v.len > 0) {
+            iovs[count] = v;
+            count += 1;
         }
-        const chunk = data[sent..];
-        var iovecs = [_]std.posix.iovec_const{.{
-            .base = chunk.ptr,
-            .len = chunk.len,
-        }};
+    }
+    if (count == 0) return;
+
+    var idx: usize = 0;
+    var need_poll = false;
+    while (idx < count) {
+        if (need_poll) {
+            const now_ns = clock.nowNs();
+            if (now_ns >= deadline_ns) return error.WriteTimeout;
+            const rem_ns = deadline_ns - now_ns;
+            const rem_ms: i32 = @intCast(@min(@max(@divFloor(rem_ns, std.time.ns_per_ms), 1), 100));
+            var fds = [_]std.posix.pollfd{.{
+                .fd = fd,
+                .events = std.posix.POLL.OUT,
+                .revents = 0,
+            }};
+            const ready = std.posix.poll(&fds, rem_ms) catch return error.ConnectionClosed;
+            if (ready == 0) continue;
+            if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0 and
+                (fds[0].revents & std.posix.POLL.OUT) == 0)
+            {
+                return error.ConnectionClosed;
+            }
+            need_poll = false;
+        }
+
         const msg: std.posix.msghdr_const = .{
             .name = null,
             .namelen = 0,
-            .iov = &iovecs,
-            .iovlen = 1,
+            .iov = @ptrCast(&iovs[idx]),
+            .iovlen = @intCast(count - idx),
             .control = null,
             .controllen = 0,
             .flags = 0,
@@ -6705,14 +6799,43 @@ pub fn writeAllBounded(
         const rc = std.posix.system.sendmsg(fd, &msg, flags);
         switch (std.posix.errno(rc)) {
             .SUCCESS => {
-                const n: usize = @intCast(rc);
+                var n: usize = @intCast(rc);
                 if (n == 0) return error.ConnectionClosed;
-                sent += n;
+                while (idx < count and n > 0) {
+                    if (n >= iovs[idx].len) {
+                        n -= iovs[idx].len;
+                        idx += 1;
+                    } else {
+                        iovs[idx].base += n;
+                        iovs[idx].len -= n;
+                        n = 0;
+                    }
+                }
+                if (idx < count) {
+                    need_poll = true;
+                }
             },
-            .AGAIN, .INTR => continue,
+            .AGAIN => {
+                need_poll = true;
+            },
+            .INTR => continue,
             else => return error.ConnectionClosed,
         }
     }
+}
+
+pub fn writeAllBounded(
+    fd: std.posix.fd_t,
+    data: []const u8,
+    clock: io_mod.Clock,
+    deadline_ns: i64,
+) error{ WriteTimeout, ConnectionClosed }!void {
+    if (data.len == 0) return;
+    const iovs = [_]std.posix.iovec_const{.{
+        .base = data.ptr,
+        .len = data.len,
+    }};
+    return writeIovecsBounded(fd, &iovs, clock, deadline_ns);
 }
 
 pub fn writeWsFrameBounded(
@@ -6736,18 +6859,17 @@ pub fn writeWsFrameBounded(
         std.mem.writeInt(u64, hdr[2..10], payload.len, .big);
         hlen = 10;
     }
-    if (hlen + payload.len <= 4096) {
-        var combined: [4096]u8 = undefined;
-        @memcpy(combined[0..hlen], hdr[0..hlen]);
-        if (payload.len > 0) {
-            @memcpy(combined[hlen .. hlen + payload.len], payload);
-        }
-        try writeAllBounded(stream.socket.handle, combined[0 .. hlen + payload.len], clock, deadline_ns);
+    if (payload.len > 0) {
+        const iovs = [_]std.posix.iovec_const{
+            .{ .base = &hdr, .len = hlen },
+            .{ .base = payload.ptr, .len = payload.len },
+        };
+        try writeIovecsBounded(stream.socket.handle, &iovs, clock, deadline_ns);
     } else {
-        try writeAllBounded(stream.socket.handle, hdr[0..hlen], clock, deadline_ns);
-        if (payload.len > 0) {
-            try writeAllBounded(stream.socket.handle, payload, clock, deadline_ns);
-        }
+        const iovs = [_]std.posix.iovec_const{
+            .{ .base = &hdr, .len = hlen },
+        };
+        try writeIovecsBounded(stream.socket.handle, &iovs, clock, deadline_ns);
     }
 }
 
@@ -7737,4 +7859,38 @@ test "http_ws admin_index_req auth/admin check, fcount=0xFFFFFFFF DoS protection
     try testing.expectEqual(@as(u16, 9090), a3.getPort());
     const a4 = try resolveJwksConnectAddress(testing.io, "[::1]:8443");
     try testing.expectEqual(@as(u16, 8443), a4.getPort());
+}
+
+test "Wave 15 P5: unmaskWsPayloadInPlace 64-bit XOR and finishWireFrameInPlace parity" {
+    const testing = std.testing;
+
+    // 1. Differential test for unmaskWsPayloadInPlace across lengths 0..64
+    const mask = [4]u8{ 0x37, 0xFA, 0x21, 0x9C };
+    var raw: [64]u8 = undefined;
+    var expected: [64]u8 = undefined;
+    for (0..raw.len) |i| {
+        raw[i] = @truncate(i * 31 +% 7);
+    }
+    for (0..raw.len + 1) |len| {
+        var buf: [64]u8 = undefined;
+        @memcpy(buf[0..len], raw[0..len]);
+        for (0..len) |i| {
+            expected[i] = raw[i] ^ mask[i & 3];
+        }
+        unmaskWsPayloadInPlace(buf[0..len], mask);
+        try testing.expectEqualSlices(u8, expected[0..len], buf[0..len]);
+    }
+
+    // 2. Exact byte-for-byte parity of finishWireFrameInPlace vs wire.encodeFrame
+    const payload = "hello-zero-copy-wire-frame-payload";
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(testing.allocator);
+    try out.resize(testing.allocator, wire.header_size);
+    try out.appendSlice(testing.allocator, payload);
+    const fast_frame = try finishWireFrameInPlace(&out, testing.allocator, .query_resp, 0, 12345);
+    defer testing.allocator.free(fast_frame);
+
+    const ref_frame = try wire.encodeFrame(testing.allocator, .query_resp, 0, 12345, payload);
+    defer testing.allocator.free(ref_frame);
+    try testing.expectEqualSlices(u8, ref_frame, fast_frame);
 }

@@ -139,6 +139,7 @@ export interface ZdbTransport {
   getConnectionState?(): ConnectionState;
   onConnectionStateChange?(listener: ConnectionStateListener): () => void;
   executeQuery(req: QueryRequest): Promise<QueryResponse>;
+  executeExactGet?<T = ZdbValue>(path: string): Promise<T | typeof ABSENT>;
   executeExplain(req: QueryRequest): Promise<ExplainReport>;
   executeMutate(env: MutationEnvelope): Promise<MutationReceipt>;
   executeTx(tx: TxRequest): Promise<MutationReceipt>;
@@ -575,16 +576,16 @@ function createFilteredWatchHandler<T>(
 export class ZdbBuilder<T = ZdbValue> {
   private readonly transport: ZdbTransport;
   private readonly path: string;
-  private readonly filters: QueryFilter[] = [];
-  private readonly orGroupsList: QueryFilter[][] = [];
+  private filters: QueryFilter[] | undefined;
+  private orGroupsList: QueryFilter[][] | undefined;
   private fulltextVal: FulltextQuery | undefined;
-  private readonly orderByList: QueryOrderBy[] = [];
+  private orderByList: QueryOrderBy[] | undefined;
   private limitVal: number | undefined;
   private shallowVal = false;
   private depthVal: number | undefined;
-  private projectionList: string[] = [];
+  private projectionList: string[] | undefined;
   private countOnlyVal = false;
-  private includeRefsList: string[] = [];
+  private includeRefsList: string[] | undefined;
   private pageCursorVal: PageCursor | undefined;
   private hasQueryModifiers = false;
 
@@ -595,7 +596,8 @@ export class ZdbBuilder<T = ZdbValue> {
 
   where(field: string, op: FilterOpInput, value: ZdbValue): this {
     this.hasQueryModifiers = true;
-    this.filters.push({
+    const list = this.filters ?? (this.filters = []);
+    list.push({
       field,
       op: normalizeFilterOp(op),
       value,
@@ -607,7 +609,8 @@ export class ZdbBuilder<T = ZdbValue> {
     const normalized = normalizeOrBranches(branches);
     if (normalized.length > 0) {
       this.hasQueryModifiers = true;
-      this.orGroupsList.push(...normalized);
+      const list = this.orGroupsList ?? (this.orGroupsList = []);
+      list.push(...normalized);
     }
     return this;
   }
@@ -620,7 +623,8 @@ export class ZdbBuilder<T = ZdbValue> {
 
   orderBy(field: string, direction: SortDirectionInput = "asc"): this {
     this.hasQueryModifiers = true;
-    this.orderByList.push({
+    const list = this.orderByList ?? (this.orderByList = []);
+    list.push({
       field,
       direction: normalizeSortDirection(direction),
     });
@@ -647,7 +651,8 @@ export class ZdbBuilder<T = ZdbValue> {
 
   select(...fields: string[]): this {
     this.hasQueryModifiers = true;
-    this.projectionList.push(...fields);
+    const list = this.projectionList ?? (this.projectionList = []);
+    list.push(...fields);
     return this;
   }
 
@@ -658,7 +663,8 @@ export class ZdbBuilder<T = ZdbValue> {
   }
 
   include(...refFields: string[]): this {
-    this.includeRefsList.push(...refFields);
+    const list = this.includeRefsList ?? (this.includeRefsList = []);
+    list.push(...refFields);
     return this;
   }
 
@@ -669,12 +675,18 @@ export class ZdbBuilder<T = ZdbValue> {
   }
 
   private buildRequest(exactGet: boolean): QueryRequest {
+    if (!this.hasQueryModifiers && this.includeRefsList === undefined) {
+      return {
+        path: this.path,
+        exactGet,
+      };
+    }
     return {
       path: this.path,
       shallow: this.shallowVal,
       depth: this.depthVal,
       filters: this.filters,
-      orGroups: this.orGroupsList.length > 0 ? this.orGroupsList : undefined,
+      orGroups: this.orGroupsList && this.orGroupsList.length > 0 ? this.orGroupsList : undefined,
       fulltext: this.fulltextVal,
       orderBy: this.orderByList,
       limit: this.limitVal,
@@ -688,9 +700,9 @@ export class ZdbBuilder<T = ZdbValue> {
 
   private buildSubscribeQuerySpec(): SubscribeQuerySpec | undefined {
     const spec: SubscribeQuerySpec = {
-      filters: this.filters.length > 0 ? [...this.filters] : undefined,
-      orGroups: this.orGroupsList.length > 0 ? this.orGroupsList.map((g) => [...g]) : undefined,
-      orderBy: this.orderByList.length > 0 ? [...this.orderByList] : undefined,
+      filters: this.filters && this.filters.length > 0 ? [...this.filters] : undefined,
+      orGroups: this.orGroupsList && this.orGroupsList.length > 0 ? this.orGroupsList.map((g) => [...g]) : undefined,
+      orderBy: this.orderByList && this.orderByList.length > 0 ? [...this.orderByList] : undefined,
       limit: this.limitVal,
       fulltext: this.fulltextVal ? { ...this.fulltextVal } : undefined,
       countOnly: this.countOnlyVal ? true : undefined,
@@ -896,58 +908,122 @@ export class ZdbBuilder<T = ZdbValue> {
  */
 export class ZdbDocRef<T = Record<string, ZdbValue>> {
   readonly path: string;
-  private readonly builder: ZdbBuilder<T>;
+  private readonly transport: ZdbTransport;
+  private includeRefsList: string[] | undefined;
+  private _builder: ZdbBuilder<T> | null = null;
 
   constructor(transport: ZdbTransport, path: string) {
+    this.transport = transport;
     this.path = path;
-    this.builder = new ZdbBuilder<T>(transport, path);
+  }
+
+  private getBuilder(): ZdbBuilder<T> {
+    let b = this._builder;
+    if (b === null) {
+      b = new ZdbBuilder<T>(this.transport, this.path);
+      if (this.includeRefsList !== undefined) {
+        b.include(...this.includeRefsList);
+      }
+      this._builder = b;
+    }
+    return b;
   }
 
   include(...refFields: string[]): this {
-    this.builder.include(...refFields);
+    if (this._builder !== null) {
+      this._builder.include(...refFields);
+    } else {
+      const list = this.includeRefsList ?? (this.includeRefsList = []);
+      list.push(...refFields);
+    }
     return this;
   }
 
-  async get(): Promise<T | typeof ABSENT> {
-    const env = await this.builder.get();
-    return env.data as T | typeof ABSENT;
+  get(): Promise<T | typeof ABSENT> {
+    if (this.includeRefsList === undefined && this._builder === null && this.transport.executeExactGet) {
+      return this.transport.executeExactGet<T>(this.path);
+    }
+    return this.getBuilder()
+      .get()
+      .then((env) => env.data as T | typeof ABSENT);
   }
 
   async getEnvelope(): Promise<ResultEnvelope<T | typeof ABSENT>> {
-    return (await this.builder.get()) as ResultEnvelope<T | typeof ABSENT>;
+    return (await this.getBuilder().get()) as ResultEnvelope<T | typeof ABSENT>;
   }
 
-  async set(value: T, opts: MutationOptions = {}): Promise<MutationReceipt> {
-    return this.builder.set(value, opts);
+  set(value: T, opts: MutationOptions = {}): Promise<MutationReceipt> {
+    return this.transport.executeMutate({
+      clientId: opts.clientId ?? this.transport.defaultClientId,
+      mutationId: opts.mutationId ?? this.transport.nextMutationId(),
+      baseRevision: toBigIntOpt(opts.baseRevision),
+      recordGeneration: toNullableBigInt(opts.recordGeneration),
+      op: MutationOp.SET,
+      path: this.path,
+      payload: value as unknown as ZdbValue,
+    });
   }
 
-  async update(patch: Partial<T>, opts: MutationOptions = {}): Promise<MutationReceipt> {
-    return this.builder.update(patch, opts);
+  update(patch: Partial<T>, opts: MutationOptions = {}): Promise<MutationReceipt> {
+    return this.patch(patch, opts);
   }
 
-  async patch(fields: Partial<T> | Record<string, ZdbValue>, opts: MutationOptions = {}): Promise<MutationReceipt> {
-    return this.builder.patch(fields, opts);
+  patch(fields: Partial<T> | Record<string, ZdbValue>, opts: MutationOptions = {}): Promise<MutationReceipt> {
+    return this.transport.executeMutate({
+      clientId: opts.clientId ?? this.transport.defaultClientId,
+      mutationId: opts.mutationId ?? this.transport.nextMutationId(),
+      baseRevision: toBigIntOpt(opts.baseRevision),
+      recordGeneration: toNullableBigInt(opts.recordGeneration),
+      op: MutationOp.PATCH,
+      path: this.path,
+      payload: fields as unknown as ZdbValue,
+    });
   }
 
-  async increment(delta: bigint | number, opts: MutationOptions = {}): Promise<MutationReceipt> {
-    return this.builder.increment(delta, opts);
+  increment(delta: bigint | number, opts: MutationOptions = {}): Promise<MutationReceipt> {
+    return this.transport.executeMutate({
+      clientId: opts.clientId ?? this.transport.defaultClientId,
+      mutationId: opts.mutationId ?? this.transport.nextMutationId(),
+      baseRevision: toBigIntOpt(opts.baseRevision),
+      recordGeneration: toNullableBigInt(opts.recordGeneration),
+      op: MutationOp.INCREMENT,
+      path: this.path,
+      payload: delta,
+    });
   }
 
-  async compareAndSet(
+  compareAndSet(
     expectedRevision: bigint | number,
     expectedGeneration: bigint | number,
     value: T,
     opts: MutationOptions = {},
   ): Promise<MutationReceipt> {
-    return this.builder.compareAndSet(expectedRevision, expectedGeneration, value, opts);
+    return this.transport.executeMutate({
+      clientId: opts.clientId ?? this.transport.defaultClientId,
+      mutationId: opts.mutationId ?? this.transport.nextMutationId(),
+      baseRevision: toBigIntOpt(opts.baseRevision),
+      op: MutationOp.COMPARE_AND_SET,
+      path: this.path,
+      payload: value as unknown as ZdbValue,
+      casExpectedRevision: BigInt(expectedRevision),
+      casExpectedGeneration: BigInt(expectedGeneration),
+    });
   }
 
-  async delete(opts: MutationOptions = {}): Promise<MutationReceipt> {
-    return this.builder.delete(opts);
+  delete(opts: MutationOptions = {}): Promise<MutationReceipt> {
+    return this.transport.executeMutate({
+      clientId: opts.clientId ?? this.transport.defaultClientId,
+      mutationId: opts.mutationId ?? this.transport.nextMutationId(),
+      baseRevision: toBigIntOpt(opts.baseRevision),
+      recordGeneration: toNullableBigInt(opts.recordGeneration),
+      op: MutationOp.DELETE,
+      path: this.path,
+      payload: ABSENT,
+    });
   }
 
   async watch(cb: WatchCallback<T>, opts: WatchOptions = {}): Promise<() => Promise<void>> {
-    return this.builder.watch(cb, { ...opts, kind: opts.kind ?? SubscriptionKind.EXACT_PATH });
+    return this.getBuilder().watch(cb, { ...opts, kind: opts.kind ?? SubscriptionKind.EXACT_PATH });
   }
 }
 

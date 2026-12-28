@@ -168,6 +168,16 @@ pub const SstableBuilder = struct {
 
         // Encode entry into raw_block: key_len(4) | seq(8) | kind(1) | val_len(4) | key | val
         const val_slice = if (entry.kind == .put) entry.value else &.{};
+        const entry_size: usize = 17 + entry.key.len + val_slice.len;
+        const effective_block_target: usize = if (entry_size > 1024)
+            @min(self.config.block_bytes, 4096)
+        else
+            self.config.block_bytes;
+
+        if (self.raw_block.items.len > 0 and self.raw_block.items.len + entry_size > effective_block_target) {
+            try self.flushDataBlock();
+        }
+
         var hdr: [17]u8 = undefined;
         std.mem.writeInt(u32, hdr[0..4], @intCast(entry.key.len), .little);
         std.mem.writeInt(u64, hdr[4..12], entry.seq, .little);
@@ -183,7 +193,7 @@ pub const SstableBuilder = struct {
         if (self.last_block_key.len > 0) self.allocator.free(self.last_block_key);
         self.last_block_key = try self.allocator.dupe(u8, entry.key);
 
-        if (self.raw_block.items.len >= self.config.block_bytes) {
+        if (self.raw_block.items.len >= effective_block_target) {
             try self.flushDataBlock();
         }
     }
@@ -384,18 +394,28 @@ pub const SstableReader = struct {
         }
     };
 
+    pub const IteratorOptions = struct {
+        fill_cache: bool = true,
+    };
+
     const BlockSlice = struct {
         bytes: []const u8,
-        owned: bool = false,
+        owned_alloc: ?[]u8 = null,
         pinned: ?block_cache_mod.PinnedBlock = null,
 
         fn release(self: BlockSlice, allocator: Allocator) void {
             if (self.pinned) |p| {
                 p.release();
-            } else if (self.owned) {
-                allocator.free(self.bytes);
+            } else if (self.owned_alloc) |buf| {
+                allocator.free(buf);
             }
         }
+    };
+
+    const DecodedBlock = struct {
+        buf: []u8,
+        slice_start: usize,
+        slice_end: usize,
     };
 
     allocator: Allocator,
@@ -446,7 +466,7 @@ pub const SstableReader = struct {
         file_id: u64,
         shared_cache: ?*GlobalBlockCache,
     ) SstableError!*SstableReader {
-        const h = try io.open(path, .{ .read = true, .write = false, .create = false });
+        const h = try io.open(path, .{ .read = true, .write = false, .create = false, .random_access = true });
         errdefer io.close(h);
 
         const path_dup = try allocator.dupe(u8, path);
@@ -677,12 +697,29 @@ pub const SstableReader = struct {
         return out;
     }
 
+    pub fn fileHandle(self: *const SstableReader) io_mod.FileHandle {
+        return self.handle;
+    }
+
+    pub fn cacheFileId(self: *const SstableReader) u64 {
+        return self.file_id;
+    }
+
     pub fn mayContain(self: *const SstableReader, user_key: []const u8) bool {
         return self.bloom.mayContain(user_key);
     }
 
     pub fn mayContainPrefix(self: *const SstableReader, prefix: []const u8) bool {
         return self.prefix_bloom.mayContain(prefix);
+    }
+
+    /// Zero-I/O RAM lookup: checks the Bloom filter and in-memory block index to return
+    /// the candidate data block handle for `key`, or `null` if definitely absent.
+    pub fn findBlockHandleForKey(self: *const SstableReader, key: []const u8) ?BlockHandle {
+        if (self.blocks.len == 0 or !self.mayContain(key)) return null;
+        const idx = self.findBlockIndex(key);
+        if (idx >= self.blocks.len) return null;
+        return self.blocks[idx];
     }
 
     pub fn maxCoveringRangeTombstone(self: *const SstableReader, user_key: []const u8, snapshot_seq: u64) ?u64 {
@@ -695,30 +732,65 @@ pub const SstableReader = struct {
         return best;
     }
 
-    fn readDataBlockUncached(self: *const SstableReader, blk: BlockHandle) SstableError![]u8 {
+    fn readDataBlockDecoded(self: *const SstableReader, blk: BlockHandle) SstableError!DecodedBlock {
         if (blk.size < 4 or blk.offset + blk.size > self.file_size) return error.CorruptSstable;
         const raw = try self.allocator.alloc(u8, blk.size);
-        defer self.allocator.free(raw);
+        errdefer self.allocator.free(raw);
         if (try self.io.preadAll(self.handle, raw, blk.offset) != blk.size) return error.CorruptSstable;
 
-        const data_len = blk.size - 4;
+        const data_len: usize = blk.size - 4;
         const expected_crc = std.mem.readInt(u32, raw[data_len..][0..4], .little);
         if (Crc32c.hash(raw[0..data_len]) != expected_crc) return error.CorruptSstable;
 
-        return compress.decompress(self.allocator, raw[0..data_len], max_uncompressed_block_bytes);
+        if (data_len < 5) return error.CorruptInput;
+        const mode_raw = raw[0];
+        const uncomp_len: usize = std.mem.readInt(u32, raw[1..5], .little);
+        if (uncomp_len > max_uncompressed_block_bytes) return error.OutputTooLarge;
+
+        // Mode.raw == 0x00: zero-copy slice directly into `raw`, avoiding a 2nd 8 KiB alloc + memcpy!
+        if (mode_raw == 0x00) {
+            if (data_len - 5 != uncomp_len) return error.CorruptInput;
+            return .{
+                .buf = raw,
+                .slice_start = 5,
+                .slice_end = 5 + uncomp_len,
+            };
+        }
+
+        const decomp = try compress.decompress(self.allocator, raw[0..data_len], max_uncompressed_block_bytes);
+        self.allocator.free(raw);
+        return .{
+            .buf = decomp,
+            .slice_start = 0,
+            .slice_end = decomp.len,
+        };
     }
 
     fn getDataBlock(self: *const SstableReader, bidx: usize) SstableError!BlockSlice {
+        return self.getDataBlockWithOptions(bidx, true);
+    }
+
+    fn getDataBlockWithOptions(self: *const SstableReader, bidx: usize, fill_cache: bool) SstableError!BlockSlice {
         const blk = self.blocks[bidx];
         if (self.shared_block_cache) |cache| {
             if (cache.getPinned(self.file_id, blk.offset)) |pinned| {
                 return .{ .bytes = pinned.bytes(), .pinned = pinned };
             }
-            const decomp = try self.readDataBlockUncached(blk);
-            if (cache.putOwnedAndPin(self.file_id, blk.offset, decomp)) |pinned| {
-                return .{ .bytes = pinned.bytes(), .pinned = pinned };
+            const decoded = try self.readDataBlockDecoded(blk);
+            if (!fill_cache) {
+                return .{
+                    .bytes = decoded.buf[decoded.slice_start..decoded.slice_end],
+                    .owned_alloc = decoded.buf,
+                };
             }
-            return .{ .bytes = decomp, .owned = true };
+            if (cache.putOwnedSliceAndPin(self.file_id, blk.offset, decoded.buf, decoded.slice_start, decoded.slice_end)) |pinned| {
+                return .{ .bytes = pinned.bytes(), .pinned = pinned };
+            } else |_| {
+                return .{
+                    .bytes = decoded.buf[decoded.slice_start..decoded.slice_end],
+                    .owned_alloc = decoded.buf,
+                };
+            }
         }
         if (self.local_block_cache) |lcache| {
             lcache.mutex.lock();
@@ -728,23 +800,29 @@ pub const SstableReader = struct {
                     return error.OutOfMemory;
                 };
                 lcache.mutex.unlock();
-                return .{ .bytes = copy, .owned = true };
+                return .{ .bytes = copy, .owned_alloc = copy };
             }
             lcache.mutex.unlock();
 
-            const decomp = try self.readDataBlockUncached(blk);
-            lcache.mutex.lock();
-            defer lcache.mutex.unlock();
-            if (lcache.entries[bidx] == null and lcache.cached_bytes + decomp.len <= lcache.max_bytes) {
-                if (self.allocator.dupe(u8, decomp)) |stored| {
-                    lcache.entries[bidx] = stored;
-                    lcache.cached_bytes += stored.len;
-                } else |_| {}
+            const decoded = try self.readDataBlockDecoded(blk);
+            const payload = decoded.buf[decoded.slice_start..decoded.slice_end];
+            if (fill_cache) {
+                lcache.mutex.lock();
+                defer lcache.mutex.unlock();
+                if (lcache.entries[bidx] == null and lcache.cached_bytes + payload.len <= lcache.max_bytes) {
+                    if (self.allocator.dupe(u8, payload)) |stored| {
+                        lcache.entries[bidx] = stored;
+                        lcache.cached_bytes += stored.len;
+                    } else |_| {}
+                }
             }
-            return .{ .bytes = decomp, .owned = true };
+            return .{ .bytes = payload, .owned_alloc = decoded.buf };
         }
-        const decomp = try self.readDataBlockUncached(blk);
-        return .{ .bytes = decomp, .owned = true };
+        const decoded = try self.readDataBlockDecoded(blk);
+        return .{
+            .bytes = decoded.buf[decoded.slice_start..decoded.slice_end],
+            .owned_alloc = decoded.buf,
+        };
     }
 
     fn findBlockIndex(self: *const SstableReader, target_key: []const u8) usize {
@@ -805,15 +883,20 @@ pub const SstableReader = struct {
 
     pub const Iterator = struct {
         reader: *const SstableReader,
+        fill_cache: bool = true,
         block_idx: usize = 0,
         block_buf: []const u8 = &.{},
-        block_owned: bool = false,
+        block_owned_alloc: ?[]u8 = null,
         block_pinned: ?block_cache_mod.PinnedBlock = null,
         pos: usize = 0,
 
         pub fn init(reader: *const SstableReader) Iterator {
+            return initWithOptions(reader, .{});
+        }
+
+        pub fn initWithOptions(reader: *const SstableReader, opts: IteratorOptions) Iterator {
             reader.retain();
-            return .{ .reader = reader };
+            return .{ .reader = reader, .fill_cache = opts.fill_cache };
         }
 
         pub fn deinit(self: *Iterator) void {
@@ -826,9 +909,9 @@ pub const SstableReader = struct {
             self.block_idx = 0;
             self.pos = 0;
             if (self.reader.blocks.len > 0) {
-                const bs = try self.reader.getDataBlock(0);
+                const bs = try self.reader.getDataBlockWithOptions(0, self.fill_cache);
                 self.block_buf = bs.bytes;
-                self.block_owned = bs.owned;
+                self.block_owned_alloc = bs.owned_alloc;
                 self.block_pinned = bs.pinned;
             }
         }
@@ -843,9 +926,9 @@ pub const SstableReader = struct {
             const bidx = self.reader.findBlockIndex(target_key);
             self.block_idx = bidx;
             if (bidx >= self.reader.blocks.len) return;
-            const bs = try self.reader.getDataBlock(bidx);
+            const bs = try self.reader.getDataBlockWithOptions(bidx, self.fill_cache);
             self.block_buf = bs.bytes;
-            self.block_owned = bs.owned;
+            self.block_owned_alloc = bs.owned_alloc;
             self.block_pinned = bs.pinned;
 
             // Advance pos to first entry with key >= target_key
@@ -865,11 +948,11 @@ pub const SstableReader = struct {
             if (self.block_pinned) |p| {
                 p.release();
                 self.block_pinned = null;
-            } else if (self.block_owned and self.block_buf.len > 0) {
-                self.reader.allocator.free(self.block_buf);
+            } else if (self.block_owned_alloc) |buf| {
+                self.reader.allocator.free(buf);
+                self.block_owned_alloc = null;
             }
             self.block_buf = &.{};
-            self.block_owned = false;
         }
 
         fn advanceBlock(self: *Iterator) SstableError!void {
@@ -877,9 +960,9 @@ pub const SstableReader = struct {
             self.pos = 0;
             self.block_idx += 1;
             if (self.block_idx < self.reader.blocks.len) {
-                const bs = try self.reader.getDataBlock(self.block_idx);
+                const bs = try self.reader.getDataBlockWithOptions(self.block_idx, self.fill_cache);
                 self.block_buf = bs.bytes;
-                self.block_owned = bs.owned;
+                self.block_owned_alloc = bs.owned_alloc;
                 self.block_pinned = bs.pinned;
             }
         }
@@ -898,6 +981,11 @@ pub const SstableReader = struct {
 
     pub fn iterator(self: *const SstableReader) Iterator {
         return Iterator.init(self);
+    }
+
+    pub fn iteratorWithOptions(self: *const SstableReader, allocator: Allocator, opts: IteratorOptions) Iterator {
+        _ = allocator;
+        return Iterator.initWithOptions(self, opts);
     }
 };
 
@@ -992,4 +1080,75 @@ test "SstableBuilder and SstableReader compression, bloom, prefix bloom, MVCC, r
     const e3 = (try it.next()).?;
     try testing.expectEqualSlices(u8, k3, e3.key);
     try testing.expect((try it.next()) == null);
+}
+
+test "Wave 15: SstableReader adaptive block target, Mode.raw zero-copy slice cache, findBlockHandleForKey, and fill_cache=false" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(1502);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    // Generate incompressible random 2 KB values (triggers Mode.raw + adaptive 4 KB block target!)
+    var prng = std.Random.DefaultPrng.init(0x5EED15);
+    const rand = prng.random();
+    var vals: [6][2000]u8 = undefined;
+    for (&vals) |*v| rand.bytes(v);
+
+    {
+        var b = try SstableBuilder.init(testing.allocator, sio, "sst/wave15.sst", .{ .block_bytes = 8192 });
+        defer b.deinit();
+        var kbuf: [16]u8 = undefined;
+        for (0..6) |i| {
+            const k = try std.fmt.bufPrint(&kbuf, "doc-{d:0>4}", .{i});
+            try b.addEntry(.{ .key = k, .seq = i + 1, .kind = .put, .value = &vals[i] });
+        }
+        const stats = try b.finish();
+        defer stats.deinit(testing.allocator);
+        try testing.expectEqual(@as(u64, 6), stats.entry_count);
+    }
+
+    var cache = GlobalBlockCache.init(testing.allocator, 1024 * 1024);
+    defer cache.deinit();
+
+    const r = try SstableReader.openWithCache(testing.allocator, sio, "sst/wave15.sst", 42, &cache);
+    defer r.close();
+
+    // Adaptive 4 KB target with 2026-byte entries produces <= 4096 B uncompressed blocks (3 blocks for 6 docs)
+    try testing.expect(r.blocks.len >= 3);
+    for (r.blocks) |blk| {
+        try testing.expect(blk.size <= 4200);
+    }
+
+    try testing.expectEqual(@as(u64, 42), r.cacheFileId());
+    try testing.expect(r.fileHandle() != 0);
+
+    // Zero-I/O RAM lookup for present & absent keys
+    const h0 = r.findBlockHandleForKey("doc-0000").?;
+    try testing.expectEqual(r.blocks[0].offset, h0.offset);
+    try testing.expect(r.findBlockHandleForKey("definitely-missing-key") == null);
+
+    // Compaction scan with fill_cache = false MUST NOT populate BlockCache
+    {
+        var it = r.iteratorWithOptions(testing.allocator, .{ .fill_cache = false });
+        defer it.deinit();
+        try it.seekToFirst();
+        var count: usize = 0;
+        while (try it.next()) |e| {
+            try testing.expectEqualSlices(u8, &vals[count], e.value);
+            count += 1;
+        }
+        try testing.expectEqual(@as(usize, 6), count);
+        try testing.expectEqual(@as(usize, 0), cache.stats().current_bytes);
+    }
+
+    // Foreground get populates BlockCache (via zero-copy Mode.raw putOwnedSliceAndPin)
+    {
+        const res = try r.get("doc-0003", 10, testing.allocator);
+        defer res.deinit(testing.allocator);
+        try testing.expectEqualSlices(u8, &vals[3], res.found.value);
+        try testing.expect(cache.stats().current_bytes > 0);
+        const h3 = r.findBlockHandleForKey("doc-0003").?;
+        try testing.expect(cache.hasBlock(42, h3.offset));
+    }
 }

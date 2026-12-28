@@ -39,6 +39,155 @@ const ChangeJournal = journal_mod.ChangeJournal;
 const Receipts = receipts_mod.Receipts;
 const TxExecutor = tx_mod.TxExecutor;
 
+const SyncRwLock = storage.block_cache.SyncRwLock;
+const ResolvedBoundary = model.path.ResolvedBoundary;
+
+const PartitionMetaEntry = struct {
+    next_rev: ?u64 = null,
+    next_tx_id: ?u64 = null,
+    gc_floor: ?u64 = null,
+    has_tombstone_watermarks: ?bool = null,
+};
+
+const PartitionMetaCache = struct {
+    allocator: Allocator,
+    rwlock: SyncRwLock = .init,
+    initialized: bool = false,
+    valid_seq: u64 = 0,
+    valid_epoch: u64 = 0,
+    entries: std.StringHashMapUnmanaged(PartitionMetaEntry) = .empty,
+
+    fn create(allocator: Allocator) Allocator.Error!*PartitionMetaCache {
+        const ptr = try allocator.create(PartitionMetaCache);
+        ptr.* = .{ .allocator = allocator };
+        return ptr;
+    }
+
+    fn destroy(self: *PartitionMetaCache) void {
+        self.clearLocked();
+        self.entries.deinit(self.allocator);
+        self.allocator.destroy(self);
+    }
+
+    fn clearLocked(self: *PartitionMetaCache) void {
+        var kit = self.entries.keyIterator();
+        while (kit.next()) |k| self.allocator.free(k.*);
+        self.entries.clearRetainingCapacity();
+        self.initialized = false;
+    }
+
+    fn invalidate(self: *PartitionMetaCache) void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+        self.clearLocked();
+    }
+
+    fn getEntryIfFresh(self: *PartitionMetaCache, seq: u64, epoch: u64, partition_id: []const u8) ?PartitionMetaEntry {
+        self.rwlock.lockShared();
+        defer self.rwlock.unlockShared();
+        if (!self.initialized or self.valid_seq != seq or self.valid_epoch != epoch) return null;
+        return self.entries.get(partition_id);
+    }
+
+    fn putFieldAt(
+        self: *PartitionMetaCache,
+        seq: u64,
+        epoch: u64,
+        partition_id: []const u8,
+        update: PartitionMetaEntry,
+    ) void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+        if (!self.initialized or self.valid_seq != seq or self.valid_epoch != epoch) {
+            self.clearLocked();
+            self.initialized = true;
+            self.valid_seq = seq;
+            self.valid_epoch = epoch;
+        }
+        if (self.entries.getPtr(partition_id)) |slot| {
+            if (update.next_rev) |v| slot.next_rev = v;
+            if (update.next_tx_id) |v| slot.next_tx_id = v;
+            if (update.gc_floor) |v| slot.gc_floor = v;
+            if (update.has_tombstone_watermarks) |v| slot.has_tombstone_watermarks = v;
+        } else {
+            const kdup = self.allocator.dupe(u8, partition_id) catch return;
+            self.entries.put(self.allocator, kdup, update) catch {
+                self.allocator.free(kdup);
+            };
+        }
+    }
+
+    fn onWriteCommit(
+        self: *PartitionMetaCache,
+        pre_seq: u64,
+        pre_epoch: u64,
+        post_seq: u64,
+        post_epoch: u64,
+        partition_id: []const u8,
+        next_rev: u64,
+        next_tx_id: u64,
+    ) void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+        if (self.initialized and self.valid_seq == pre_seq and self.valid_epoch == pre_epoch and post_epoch == pre_epoch) {
+            self.valid_seq = post_seq;
+        } else {
+            self.clearLocked();
+            self.initialized = true;
+            self.valid_seq = post_seq;
+            self.valid_epoch = post_epoch;
+        }
+        if (self.entries.getPtr(partition_id)) |slot| {
+            slot.next_rev = next_rev;
+            slot.next_tx_id = next_tx_id;
+        } else {
+            const kdup = self.allocator.dupe(u8, partition_id) catch return;
+            self.entries.put(self.allocator, kdup, .{
+                .next_rev = next_rev,
+                .next_tx_id = next_tx_id,
+            }) catch {
+                self.allocator.free(kdup);
+            };
+        }
+    }
+
+    fn onGcFloorAdvance(
+        self: *PartitionMetaCache,
+        pre_seq: u64,
+        pre_epoch: u64,
+        post_seq: u64,
+        post_epoch: u64,
+        partition_id: []const u8,
+        new_floor: u64,
+    ) void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+        if (self.initialized and self.valid_seq == pre_seq and self.valid_epoch == pre_epoch and post_epoch == pre_epoch) {
+            self.valid_seq = post_seq;
+        } else {
+            self.clearLocked();
+            self.initialized = true;
+            self.valid_seq = post_seq;
+            self.valid_epoch = post_epoch;
+        }
+        if (self.entries.getPtr(partition_id)) |slot| {
+            slot.gc_floor = new_floor;
+        } else {
+            const kdup = self.allocator.dupe(u8, partition_id) catch return;
+            self.entries.put(self.allocator, kdup, .{
+                .gc_floor = new_floor,
+            }) catch {
+                self.allocator.free(kdup);
+            };
+        }
+    }
+};
+
+const PreRecordEntry = struct {
+    record: ?RecordEnvelope = null,
+    tombstone_gen: ?u64 = null,
+};
+
 pub const MutateOutcome = union(enum) {
     ok: MutationReceipt,
     err: ErrorCode,
@@ -114,6 +263,7 @@ pub const PartitionEngine = struct {
     owned_fulltext: ?*fulltext_mod.FulltextIndex = null,
     auto_fulltext_enabled: bool = true,
     backfill_index_calls: u64 = 0,
+    meta_cache: *PartitionMetaCache,
 
     listeners: std.ArrayList(EventListener) = .empty,
 
@@ -157,6 +307,9 @@ pub const PartitionEngine = struct {
             pruneSchemaHistoryToLimit(allocator, &schema_history);
         }
 
+        const meta_cache = try PartitionMetaCache.create(allocator);
+        errdefer meta_cache.destroy();
+
         var pe = PartitionEngine{
             .allocator = allocator,
             .lsm = lsm,
@@ -171,6 +324,7 @@ pub const PartitionEngine = struct {
             .security_tracker = security_tracker,
             .record_config = record_config,
             .clock = clock,
+            .meta_cache = meta_cache,
         };
         errdefer pe.deinit();
         if (pe.auto_fulltext_enabled and pe.fulltext_index == null and pe.hasActiveFulltextDef()) {
@@ -186,6 +340,7 @@ pub const PartitionEngine = struct {
             self.owned_fulltext = null;
         }
         self.listeners.deinit(self.allocator);
+        self.meta_cache.destroy();
         clearSchemaHistoryMap(self.allocator, &self.schema_history);
         self.owned_schemas.deinit();
         self.index_mgr.deinit();
@@ -795,8 +950,59 @@ pub const PartitionEngine = struct {
         try batch.put(key, &buf);
     }
 
+    pub fn invalidateMetaCache(self: *PartitionEngine) void {
+        self.meta_cache.invalidate();
+    }
+
+    fn lsmSeqAndEpoch(self: *const PartitionEngine) struct { seq: u64, epoch: u64 } {
+        if (comptime @hasDecl(LsmEngine, "latestSeq")) {
+            return .{
+                .seq = self.lsm.latestSeq(),
+                .epoch = self.lsm.manifest.database_epoch,
+            };
+        }
+        self.lsm.sync.rwlock.lockShared();
+        defer self.lsm.sync.rwlock.unlockShared();
+        return .{
+            .seq = if (self.lsm.next_seq > 0) self.lsm.next_seq - 1 else 0,
+            .epoch = self.lsm.manifest.database_epoch,
+        };
+    }
+
     pub fn nextRevision(self: *const PartitionEngine, partition_id: []const u8, snapshot_seq: ?u64) anyerror!u64 {
+        if (self.lsm.isPoisoned()) return error.EnginePoisoned;
+        const se = self.lsmSeqAndEpoch();
+        const is_latest = (snapshot_seq == null) or (snapshot_seq.? == se.seq);
+        if (is_latest) {
+            if (self.meta_cache.getEntryIfFresh(se.seq, se.epoch, partition_id)) |entry| {
+                if (entry.next_rev) |v| return v;
+            }
+            const val = try self.readMetaU64(partition_id, journal_mod.next_revision_meta_key, 1, se.seq);
+            const after = self.lsmSeqAndEpoch();
+            if (after.seq == se.seq and after.epoch == se.epoch) {
+                self.meta_cache.putFieldAt(se.seq, se.epoch, partition_id, .{ .next_rev = val });
+            }
+            return val;
+        }
         return self.readMetaU64(partition_id, journal_mod.next_revision_meta_key, 1, snapshot_seq);
+    }
+
+    pub fn nextTxId(self: *const PartitionEngine, partition_id: []const u8, snapshot_seq: ?u64) anyerror!u64 {
+        if (self.lsm.isPoisoned()) return error.EnginePoisoned;
+        const se = self.lsmSeqAndEpoch();
+        const is_latest = (snapshot_seq == null) or (snapshot_seq.? == se.seq);
+        if (is_latest) {
+            if (self.meta_cache.getEntryIfFresh(se.seq, se.epoch, partition_id)) |entry| {
+                if (entry.next_tx_id) |v| return v;
+            }
+            const val = try self.readMetaU64(partition_id, journal_mod.next_tx_id_meta_key, 1, se.seq);
+            const after = self.lsmSeqAndEpoch();
+            if (after.seq == se.seq and after.epoch == se.epoch) {
+                self.meta_cache.putFieldAt(se.seq, se.epoch, partition_id, .{ .next_tx_id = val });
+            }
+            return val;
+        }
+        return self.readMetaU64(partition_id, journal_mod.next_tx_id_meta_key, 1, snapshot_seq);
     }
 
     pub fn currentRevision(self: *const PartitionEngine, partition_id: []const u8, snapshot_seq: ?u64) anyerror!u64 {
@@ -805,7 +1011,43 @@ pub const PartitionEngine = struct {
     }
 
     pub fn gcFloorRevision(self: *const PartitionEngine, partition_id: []const u8, snapshot_seq: ?u64) anyerror!u64 {
+        if (self.lsm.isPoisoned()) return error.EnginePoisoned;
+        const se = self.lsmSeqAndEpoch();
+        const is_latest = (snapshot_seq == null) or (snapshot_seq.? == se.seq);
+        if (is_latest) {
+            if (self.meta_cache.getEntryIfFresh(se.seq, se.epoch, partition_id)) |entry| {
+                if (entry.gc_floor) |v| return v;
+            }
+            const val = try ChangeJournal.readGcFloor(self.allocator, self.lsm, partition_id, se.seq);
+            const after = self.lsmSeqAndEpoch();
+            if (after.seq == se.seq and after.epoch == se.epoch) {
+                self.meta_cache.putFieldAt(se.seq, se.epoch, partition_id, .{ .gc_floor = val });
+            }
+            return val;
+        }
         return ChangeJournal.readGcFloor(self.allocator, self.lsm, partition_id, snapshot_seq);
+    }
+
+    fn hasTombstoneWatermarks(self: *const PartitionEngine, partition_id: []const u8) anyerror!bool {
+        if (self.lsm.isPoisoned()) return error.EnginePoisoned;
+        const se = self.lsmSeqAndEpoch();
+        if (self.meta_cache.getEntryIfFresh(se.seq, se.epoch, partition_id)) |entry| {
+            if (entry.has_tombstone_watermarks) |has_wm| return has_wm;
+        }
+        const start_k = try encodePartitionMetaPrefixBound(self.allocator, partition_id, "tomb_gen:");
+        defer self.allocator.free(start_k);
+        const end_k = try encodePartitionMetaPrefixBound(self.allocator, partition_id, "tomb_gen;");
+        defer self.allocator.free(end_k);
+
+        var it = try self.lsm.iterator(start_k, end_k, se.seq);
+        defer it.deinit();
+        const has_wm = (try it.next()) != null;
+
+        const after = self.lsmSeqAndEpoch();
+        if (after.seq == se.seq and after.epoch == se.epoch) {
+            self.meta_cache.putFieldAt(se.seq, se.epoch, partition_id, .{ .has_tombstone_watermarks = has_wm });
+        }
+        return has_wm;
     }
 
     pub fn advanceGcFloor(self: *PartitionEngine, partition_id: []const u8, new_floor: u64) anyerror!void {
@@ -814,7 +1056,9 @@ pub const PartitionEngine = struct {
         var wb = WriteBatch.init(self.allocator);
         defer wb.deinit();
         try ChangeJournal.writeGcFloorToBatch(self.allocator, &wb, partition_id, new_floor);
-        _ = try self.lsm.applyWriteBatch(&wb, self.sync_wal);
+        const pre = self.lsmSeqAndEpoch();
+        const post_seq = try self.lsm.applyWriteBatch(&wb, self.sync_wal);
+        self.meta_cache.onGcFloorAdvance(pre.seq, pre.epoch, post_seq, self.lsm.manifest.database_epoch, partition_id, new_floor);
     }
 
     /// Reads a path (boundary record or subpath projection) at `snapshot_seq` (or latest).
@@ -1143,7 +1387,7 @@ pub const PartitionEngine = struct {
         }
 
         const new_rev = try self.nextRevision(part_id, null);
-        const tx_id = try self.readMetaU64(part_id, journal_mod.next_tx_id_meta_key, 1, null);
+        const tx_id = try self.nextTxId(part_id, null);
 
         var wb = WriteBatch.init(self.allocator);
         defer wb.deinit();
@@ -1213,7 +1457,9 @@ pub const PartitionEngine = struct {
         try writeMetaU64ToBatch(self.allocator, &wb, part_id, journal_mod.next_tx_id_meta_key, tx_id + 1);
         try writeRevTsToBatch(self.allocator, &wb, part_id, new_rev, self.clock.nowNs());
 
-        _ = try self.applyWriteBatch(&wb);
+        const pre = self.lsmSeqAndEpoch();
+        const post_seq = try self.applyWriteBatch(&wb);
+        self.meta_cache.onWriteCommit(pre.seq, pre.epoch, post_seq, self.lsm.manifest.database_epoch, part_id, new_rev + 1, tx_id + 1);
         if (self.auto_fulltext_enabled and self.fulltext_index == null and self.hasActiveFulltextDef()) {
             self.catchUpBuiltInFulltext(part_id) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -1484,8 +1730,8 @@ pub const PartitionEngine = struct {
             );
             if (occ_status == .permission_denied) return false;
 
-            var pre_records: std.StringHashMapUnmanaged(?RecordEnvelope) = .empty;
-            defer deinitOptionalRecordMap(self.allocator, &pre_records);
+            var pre_records: std.StringHashMapUnmanaged(PreRecordEntry) = .empty;
+            defer deinitPreRecordMap(self.allocator, &pre_records);
             var staged_records: std.StringHashMapUnmanaged(RecordEnvelope) = .empty;
             defer deinitRecordMap(self.allocator, &staged_records);
             var staged_events: std.ArrayList(ChangeEvent) = .empty;
@@ -1498,6 +1744,8 @@ pub const PartitionEngine = struct {
             for (tx.ops, 0..) |sub, idx| {
                 const step = try self.applySingleOp(
                     part_id,
+                    null,
+                    false,
                     &pre_records,
                     &staged_records,
                     &staged_events,
@@ -1627,15 +1875,15 @@ pub const PartitionEngine = struct {
 
         const start_ns = self.clock.nowNs();
         const new_rev = try self.nextRevision(part_id, null);
-        const tx_id = try self.readMetaU64(part_id, journal_mod.next_tx_id_meta_key, 1, null);
+        const tx_id = try self.nextTxId(part_id, null);
 
-        var pre_records: std.StringHashMapUnmanaged(?RecordEnvelope) = .empty;
-        defer deinitOptionalRecordMap(self.allocator, &pre_records);
+        var pre_records: std.StringHashMapUnmanaged(PreRecordEntry) = .empty;
+        defer deinitPreRecordMap(self.allocator, &pre_records);
         var staged_records: std.StringHashMapUnmanaged(RecordEnvelope) = .empty;
         defer deinitRecordMap(self.allocator, &staged_records);
         var staged_events: std.ArrayList(ChangeEvent) = .empty;
         defer {
-            for (staged_events.items) |ev| ev.deinit(self.allocator);
+            for (staged_events.items) |ev| deinitBorrowedPayloadEvent(self.allocator, ev);
             staged_events.deinit(self.allocator);
         }
 
@@ -1651,6 +1899,8 @@ pub const PartitionEngine = struct {
         var staged_bytes: usize = 0;
         const step = try self.applySingleOp(
             part_id,
+            resolved,
+            true,
             &pre_records,
             &staged_records,
             &staged_events,
@@ -1750,10 +2000,10 @@ pub const PartitionEngine = struct {
             return .{ .err = occ_status };
         }
 
-        const tx_id = try self.readMetaU64(part_id, journal_mod.next_tx_id_meta_key, 1, null);
+        const tx_id = try self.nextTxId(part_id, null);
 
-        var pre_records: std.StringHashMapUnmanaged(?RecordEnvelope) = .empty;
-        defer deinitOptionalRecordMap(self.allocator, &pre_records);
+        var pre_records: std.StringHashMapUnmanaged(PreRecordEntry) = .empty;
+        defer deinitPreRecordMap(self.allocator, &pre_records);
         var staged_records: std.StringHashMapUnmanaged(RecordEnvelope) = .empty;
         defer deinitRecordMap(self.allocator, &staged_records);
         var staged_events: std.ArrayList(ChangeEvent) = .empty;
@@ -1767,6 +2017,8 @@ pub const PartitionEngine = struct {
         for (tx.ops, 0..) |sub, idx| {
             const step = try self.applySingleOp(
                 part_id,
+                null,
+                false,
                 &pre_records,
                 &staged_records,
                 &staged_events,
@@ -1821,7 +2073,9 @@ pub const PartitionEngine = struct {
     fn applySingleOp(
         self: *PartitionEngine,
         partition_id: []const u8,
-        pre_records: *std.StringHashMapUnmanaged(?RecordEnvelope),
+        pre_resolved: ?ResolvedBoundary,
+        borrow_event_payloads: bool,
+        pre_records: *std.StringHashMapUnmanaged(PreRecordEntry),
         staged_records: *std.StringHashMapUnmanaged(RecordEnvelope),
         staged_events: *std.ArrayList(ChangeEvent),
         staged_bytes: *usize,
@@ -1833,28 +2087,37 @@ pub const PartitionEngine = struct {
         auth: ?AuthContext,
         exact_schema_version: ?u64,
     ) anyerror!StepResult {
-        const resolved = self.boundaries.resolve(self.allocator, sub.path) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return .{ .err = .invalid_path },
+        var resolved_owned: ?ResolvedBoundary = null;
+        defer if (resolved_owned) |r| r.deinit(self.allocator);
+        const resolved: ResolvedBoundary = pre_resolved orelse blk: {
+            const r = self.boundaries.resolve(self.allocator, sub.path) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .{ .err = .invalid_path },
+            };
+            resolved_owned = r;
+            break :blk r;
         };
-        defer resolved.deinit(self.allocator);
 
-        // Ensure pre_records caches the pre-mutation disk state once per boundary path
+        // Ensure pre_records caches the pre-mutation disk state (and any GC tombstone watermark) once per boundary path
         if (!pre_records.contains(resolved.boundary_path.bytes)) {
             const disk_rec = try self.getEnvelopeDirect(partition_id, resolved.boundary_path, null);
             errdefer if (disk_rec) |r| r.deinit(self.allocator);
+            const tomb_gen: ?u64 = if (disk_rec == null and try self.hasTombstoneWatermarks(partition_id))
+                try self.readTombstoneWatermark(partition_id, resolved.boundary_path, null)
+            else
+                null;
             const pkey = try self.allocator.dupe(u8, resolved.boundary_path.bytes);
             errdefer self.allocator.free(pkey);
-            try pre_records.put(self.allocator, pkey, disk_rec);
+            try pre_records.put(self.allocator, pkey, .{
+                .record = disk_rec,
+                .tombstone_gen = tomb_gen,
+            });
         }
 
-        const existing_opt: ?RecordEnvelope = staged_records.get(resolved.boundary_path.bytes) orelse
-            (pre_records.get(resolved.boundary_path.bytes) orelse null);
+        const pre_entry = pre_records.get(resolved.boundary_path.bytes) orelse PreRecordEntry{};
+        const existing_opt: ?RecordEnvelope = staged_records.get(resolved.boundary_path.bytes) orelse pre_entry.record;
 
-        const tomb_gen_opt: ?u64 = if (existing_opt == null)
-            try self.readTombstoneWatermark(partition_id, resolved.boundary_path, null)
-        else
-            null;
+        const tomb_gen_opt: ?u64 = if (existing_opt == null) pre_entry.tombstone_gen else null;
         const effective_existing: ?RecordEnvelope = existing_opt orelse if (tomb_gen_opt) |tg| RecordEnvelope{
             .partition_id = partition_id,
             .path = resolved.boundary_path,
@@ -2149,10 +2412,10 @@ pub const PartitionEngine = struct {
         errdefer self.allocator.free(ev_mid);
         const ev_path = try resolved.boundary_path.clone(self.allocator);
         errdefer ev_path.deinit(self.allocator);
-        const ev_before = if (prev_live) try prev_payload.clone(self.allocator) else Value.absent;
-        errdefer ev_before.deinit(self.allocator);
-        const ev_after = if (new_deleted) Value.absent else try new_payload.clone(self.allocator);
-        errdefer ev_after.deinit(self.allocator);
+        const ev_before = if (prev_live) (if (borrow_event_payloads) prev_payload else try prev_payload.clone(self.allocator)) else Value.absent;
+        errdefer if (!borrow_event_payloads) ev_before.deinit(self.allocator);
+        const ev_after = if (new_deleted) Value.absent else (if (borrow_event_payloads) new_payload else try new_payload.clone(self.allocator));
+        errdefer if (!borrow_event_payloads) ev_after.deinit(self.allocator);
 
         cf_owned = false;
         var ev_owned = true;
@@ -2168,7 +2431,13 @@ pub const PartitionEngine = struct {
             .before_indexed_fields = ev_before,
             .after_or_delta = ev_after,
         };
-        errdefer if (ev_owned) ev.deinit(self.allocator);
+        errdefer if (ev_owned) {
+            if (borrow_event_payloads) {
+                deinitBorrowedPayloadEvent(self.allocator, ev);
+            } else {
+                ev.deinit(self.allocator);
+            }
+        };
 
         const rec_pid = try self.allocator.dupe(u8, partition_id);
         errdefer self.allocator.free(rec_pid);
@@ -2212,7 +2481,7 @@ pub const PartitionEngine = struct {
         mutation_id: []const u8,
         new_rev: u64,
         tx_id: u64,
-        pre_records: *const std.StringHashMapUnmanaged(?RecordEnvelope),
+        pre_records: *const std.StringHashMapUnmanaged(PreRecordEntry),
         staged_records: *const std.StringHashMapUnmanaged(RecordEnvelope),
         events: []const ChangeEvent,
         receipt: MutationReceipt,
@@ -2230,7 +2499,8 @@ pub const PartitionEngine = struct {
             defer self.allocator.free(rv);
             try wb.put(rk, rv);
 
-            const pre_opt = pre_records.get(e.key_ptr.*) orelse null;
+            const pre_entry = pre_records.get(e.key_ptr.*) orelse PreRecordEntry{};
+            const pre_opt = pre_entry.record;
             const old_doc: ?Value = if (pre_opt) |pr| (if (pr.deleted) null else pr.payload) else null;
             const new_doc: ?Value = if (new_rec.deleted) null else new_rec.payload;
 
@@ -2243,15 +2513,14 @@ pub const PartitionEngine = struct {
                 new_doc,
             );
 
-            // Clear any GC tombstone generation watermark now that 0x01 holds the authoritative generation.
-            if (pre_opt == null) {
-                if (try self.readTombstoneWatermark(partition_id, new_rec.path, null) != null) {
-                    const meta_name = try std.fmt.allocPrint(self.allocator, "tomb_gen:{s}", .{new_rec.path.bytes});
-                    defer self.allocator.free(meta_name);
-                    const tomb_key = try storage_codec.encodeMetaKey(self.allocator, partition_id, meta_name);
-                    defer self.allocator.free(tomb_key);
-                    try wb.delete(tomb_key);
-                }
+            // Clear any GC tombstone generation watermark now that 0x01 holds the authoritative generation
+            // (reusing the cached watermark read in `applySingleOp` with zero extra LSM lookup).
+            if (pre_opt == null and pre_entry.tombstone_gen != null) {
+                const meta_name = try std.fmt.allocPrint(self.allocator, "tomb_gen:{s}", .{new_rec.path.bytes});
+                defer self.allocator.free(meta_name);
+                const tomb_key = try storage_codec.encodeMetaKey(self.allocator, partition_id, meta_name);
+                defer self.allocator.free(tomb_key);
+                try wb.delete(tomb_key);
             }
         }
 
@@ -2268,7 +2537,9 @@ pub const PartitionEngine = struct {
         try writeMetaU64ToBatch(self.allocator, &wb, partition_id, journal_mod.next_tx_id_meta_key, tx_id + 1);
         try writeRevTsToBatch(self.allocator, &wb, partition_id, new_rev, self.clock.nowNs());
 
-        _ = try self.applyWriteBatch(&wb);
+        const pre = self.lsmSeqAndEpoch();
+        const post_seq = try self.applyWriteBatch(&wb);
+        self.meta_cache.onWriteCommit(pre.seq, pre.epoch, post_seq, self.lsm.manifest.database_epoch, partition_id, new_rev + 1, tx_id + 1);
     }
 
     fn readTombstoneWatermark(
@@ -2367,11 +2638,28 @@ fn deinitRecordMap(allocator: Allocator, map: *std.StringHashMapUnmanaged(Record
     map.deinit(allocator);
 }
 
-fn deinitOptionalRecordMap(allocator: Allocator, map: *std.StringHashMapUnmanaged(?RecordEnvelope)) void {
+fn encodePartitionMetaPrefixBound(allocator: Allocator, partition_id: []const u8, meta_prefix: []const u8) Allocator.Error![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.append(allocator, @backingInt(storage_codec.KeyFamily.meta));
+    try storage_codec.encodeBytes(&buf, allocator, partition_id);
+    try storage_codec.encodeBytesNoTerm(&buf, allocator, meta_prefix);
+    return buf.toOwnedSlice(allocator);
+}
+
+fn deinitBorrowedPayloadEvent(allocator: Allocator, ev: ChangeEvent) void {
+    allocator.free(ev.partition_id);
+    allocator.free(ev.mutation_id);
+    ev.record_path.deinit(allocator);
+    for (ev.changed_fields) |s| allocator.free(s);
+    allocator.free(ev.changed_fields);
+}
+
+fn deinitPreRecordMap(allocator: Allocator, map: *std.StringHashMapUnmanaged(PreRecordEntry)) void {
     var it = map.iterator();
     while (it.next()) |e| {
         allocator.free(e.key_ptr.*);
-        if (e.value_ptr.*) |r| r.deinit(allocator);
+        if (e.value_ptr.record) |r| r.deinit(allocator);
     }
     map.deinit(allocator);
 }
@@ -2971,4 +3259,93 @@ test "Wave 5 F3: concurrent multi-threaded FulltextIndex search and writes have 
     const final_hits = try ft.search("acme", "zig racefree", testing.allocator);
     defer fulltext_mod.FulltextIndex.freeSearchResults(testing.allocator, final_hits);
     try testing.expectEqual(@as(usize, 60), final_hits.len);
+}
+
+test "Wave 15 S2: PartitionMetaCache write-through, historical snapshot isolation, and external LSM auto-invalidation" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(1502);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "meta_cache_db", .{});
+    defer lsm.close();
+
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    try testing.expectEqual(@as(u64, 0), try pe.currentRevision("acme", null));
+    try testing.expectEqual(@as(u64, 0), try pe.gcFloorRevision("acme", null));
+
+    // Commit rev 1
+    const doc1 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "v", .value = .{ .int64 = 1 } },
+    });
+    defer doc1.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "m1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p1"),
+        .payload = doc1,
+    }, null)).deinit(testing.allocator);
+
+    const snap1 = try pe.openSnapshot();
+    defer pe.releaseSnapshot(snap1);
+    try testing.expectEqual(@as(u64, 1), try pe.currentRevision("acme", snap1.seq));
+
+    // Commit rev 2 -> write-through updates cache; snap1 still sees rev 1!
+    const doc2 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "v", .value = .{ .int64 = 2 } },
+    });
+    defer doc2.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "m2",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p2"),
+        .payload = doc2,
+    }, null)).deinit(testing.allocator);
+
+    try testing.expectEqual(@as(u64, 2), try pe.currentRevision("acme", null));
+    try testing.expectEqual(@as(u64, 1), try pe.currentRevision("acme", snap1.seq));
+
+    // advanceGcFloor updates cache
+    try pe.advanceGcFloor("acme", 1);
+    try testing.expectEqual(@as(u64, 1), try pe.gcFloorRevision("acme", null));
+    try testing.expectEqual(@as(u64, 0), try pe.gcFloorRevision("acme", snap1.seq));
+
+    // External direct LSM write (simulating Raft advance_gc_floor or GC tombstone watermark) auto-invalidates cache!
+    {
+        var wb = WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        try ChangeJournal.writeGcFloorToBatch(testing.allocator, &wb, "acme", 2);
+        const tomb_key = try storage_codec.encodeMetaKey(testing.allocator, "acme", "tomb_gen:/orgs/acme/posts/p_reborn");
+        defer testing.allocator.free(tomb_key);
+        var gbuf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &gbuf, 5, .big);
+        try wb.put(tomb_key, &gbuf);
+        _ = try lsm.applyWriteBatch(&wb, true);
+    }
+
+    try testing.expectEqual(@as(u64, 2), try pe.gcFloorRevision("acme", null));
+
+    // Recreating /orgs/acme/posts/p_reborn MUST observe the external tomb_gen watermark (5 -> gen 6) and clear it!
+    const res = try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "m3",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p_reborn"),
+        .payload = doc2,
+    }, null);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    try testing.expectEqual(@as(u64, 6), res.ok.generation);
 }
