@@ -859,6 +859,16 @@ pub const ApplyNotifyCallback = struct {
     onApply: *const fn (ptr: *anyopaque) void,
 };
 
+const max_raft_propose_batch: usize = 64;
+
+const ProposeWaiter = struct {
+    cmd: RaftCommand,
+    done: bool = false,
+    result: consensus.BatchProposalOutcome = .{ .not_leader = .{ .leader_hint = null } },
+    cond: std.Io.Condition = .init,
+    next: ?*ProposeWaiter = null,
+};
+
 const RaftGroupSlot = struct {
     group_id: u32,
     group_name: []u8,
@@ -867,6 +877,10 @@ const RaftGroupSlot = struct {
     raft: RaftNode,
     mutex: std.Io.Mutex = .init,
     commit_cond: std.Io.Condition = .init,
+    batch_mutex: std.Io.Mutex = .init,
+    batch_head: ?*ProposeWaiter = null,
+    batch_tail: ?*ProposeWaiter = null,
+    batch_leader_active: bool = false,
     last_applied: u64 = 0,
     consecutive_step_errors: u32 = 0,
     last_step_err: ?[]const u8 = null,
@@ -1244,6 +1258,20 @@ pub const CoreRaftEngine = struct {
         const gcount = self.groupCount();
         for (0..gcount) |gi| {
             const gs = self.getGroupSlot(@intCast(gi));
+            gs.batch_mutex.lockUncancelable(self.io);
+            var cur = gs.batch_head;
+            while (cur) |w| {
+                const nxt = w.next;
+                w.next = null;
+                w.result = .{ .not_leader = .{ .leader_hint = null } };
+                w.done = true;
+                w.cond.signal(self.io);
+                cur = nxt;
+            }
+            gs.batch_head = null;
+            gs.batch_tail = null;
+            gs.batch_mutex.unlock(self.io);
+
             gs.mutex.lockUncancelable(self.io);
             gs.commit_cond.broadcast(self.io);
             gs.mutex.unlock(self.io);
@@ -1480,6 +1508,159 @@ pub const CoreRaftEngine = struct {
         return self.proposeAndAwaitCommandOnGroup(0, cmd, timeout_ms);
     }
 
+    /// Leader-Follower Proposal Batcher for `gs`: coalesces concurrent client writes on the
+    /// same Raft group into ONE `RaftNode.proposeCommandBatch` (`1 fsync` + `1 AppendEntries`
+    /// RPC for up to 64 concurrent proposals) and pipelines subsequent batches while earlier
+    /// batches await quorum replication over the VPC.
+    fn submitCommandBatched(self: *CoreRaftEngine, gs: *RaftGroupSlot, cmd: RaftCommand) consensus.BatchProposalOutcome {
+        var waiter = ProposeWaiter{ .cmd = cmd };
+
+        gs.batch_mutex.lockUncancelable(self.io);
+        if (self.stop_requested.load(.acquire)) {
+            gs.batch_mutex.unlock(self.io);
+            return .{ .not_leader = .{ .leader_hint = null } };
+        }
+        if (gs.batch_tail) |tail| {
+            tail.next = &waiter;
+            gs.batch_tail = &waiter;
+        } else {
+            gs.batch_head = &waiter;
+            gs.batch_tail = &waiter;
+        }
+
+        while (!waiter.done and gs.batch_leader_active) {
+            waiter.cond.waitUncancelable(self.io, &gs.batch_mutex);
+        }
+        if (waiter.done) {
+            const res = waiter.result;
+            gs.batch_mutex.unlock(self.io);
+            return res;
+        }
+
+        // Become batch leader and drain up to `max_raft_propose_batch` queued proposals.
+        gs.batch_leader_active = true;
+        var batch_waiters: [max_raft_propose_batch]*ProposeWaiter = undefined;
+        var batch_cmds: [max_raft_propose_batch]RaftCommand = undefined;
+        var batch_out: [max_raft_propose_batch]consensus.BatchProposalOutcome = undefined;
+        var count: usize = 0;
+        while (count < max_raft_propose_batch) {
+            const head = gs.batch_head orelse break;
+            gs.batch_head = head.next;
+            if (gs.batch_head == null) gs.batch_tail = null;
+            head.next = null;
+            batch_waiters[count] = head;
+            batch_cmds[count] = head.cmd;
+            count += 1;
+        }
+        gs.batch_mutex.unlock(self.io);
+
+        // Execute batched Raft log append + outbound AppendEntries OUTSIDE `batch_mutex`
+        // so arriving clients can queue immediately into the next pipelined batch!
+        var batch_err: ?anyerror = null;
+        if (count > 0) {
+            gs.mutex.lockUncancelable(self.io);
+            if (gs.raft.role != .leader) {
+                const hint = gs.raft.leader_id;
+                gs.mutex.unlock(self.io);
+                for (0..count) |i| batch_out[i] = .{ .not_leader = .{ .leader_hint = hint } };
+            } else {
+                gs.adapter.defer_outbound = true;
+                self.engine_mutex.lockUncancelable(self.io);
+                gs.raft.proposeCommandBatch(batch_cmds[0..count], batch_out[0..count]) catch |err| {
+                    batch_err = err;
+                };
+                self.engine_mutex.unlock(self.io);
+                gs.adapter.defer_outbound = false;
+                gs.adapter.flushOutbound();
+                gs.mutex.unlock(self.io);
+            }
+        }
+
+        gs.batch_mutex.lockUncancelable(self.io);
+        for (0..count) |i| {
+            const w = batch_waiters[i];
+            w.result = if (batch_err) |e| .{ .err = e } else batch_out[i];
+            w.done = true;
+            if (w != &waiter) {
+                w.cond.signal(self.io);
+            }
+        }
+        gs.batch_leader_active = false;
+        if (gs.batch_head) |next_head| {
+            next_head.cond.signal(self.io);
+        }
+        // Handle rare edge case where `&waiter` wasn't inside the first 64 popped items
+        while (!waiter.done) {
+            if (!gs.batch_leader_active) {
+                // Re-enter leadership if nobody else took over
+                gs.batch_mutex.unlock(self.io);
+                return self.submitCommandBatchedWaitRemaining(gs, &waiter);
+            }
+            waiter.cond.waitUncancelable(self.io, &gs.batch_mutex);
+        }
+        const my_res = waiter.result;
+        gs.batch_mutex.unlock(self.io);
+        return my_res;
+    }
+
+    fn submitCommandBatchedWaitRemaining(self: *CoreRaftEngine, gs: *RaftGroupSlot, waiter: *ProposeWaiter) consensus.BatchProposalOutcome {
+        gs.batch_mutex.lockUncancelable(self.io);
+        while (!waiter.done) {
+            if (!gs.batch_leader_active) {
+                gs.batch_leader_active = true;
+                var batch_waiters: [max_raft_propose_batch]*ProposeWaiter = undefined;
+                var batch_cmds: [max_raft_propose_batch]RaftCommand = undefined;
+                var batch_out: [max_raft_propose_batch]consensus.BatchProposalOutcome = undefined;
+                var count: usize = 0;
+                while (count < max_raft_propose_batch) {
+                    const head = gs.batch_head orelse break;
+                    gs.batch_head = head.next;
+                    if (gs.batch_head == null) gs.batch_tail = null;
+                    head.next = null;
+                    batch_waiters[count] = head;
+                    batch_cmds[count] = head.cmd;
+                    count += 1;
+                }
+                gs.batch_mutex.unlock(self.io);
+
+                var batch_err: ?anyerror = null;
+                if (count > 0) {
+                    gs.mutex.lockUncancelable(self.io);
+                    if (gs.raft.role != .leader) {
+                        const hint = gs.raft.leader_id;
+                        gs.mutex.unlock(self.io);
+                        for (0..count) |i| batch_out[i] = .{ .not_leader = .{ .leader_hint = hint } };
+                    } else {
+                        gs.adapter.defer_outbound = true;
+                        self.engine_mutex.lockUncancelable(self.io);
+                        gs.raft.proposeCommandBatch(batch_cmds[0..count], batch_out[0..count]) catch |err| {
+                            batch_err = err;
+                        };
+                        self.engine_mutex.unlock(self.io);
+                        gs.adapter.defer_outbound = false;
+                        gs.adapter.flushOutbound();
+                        gs.mutex.unlock(self.io);
+                    }
+                }
+
+                gs.batch_mutex.lockUncancelable(self.io);
+                for (0..count) |i| {
+                    const w = batch_waiters[i];
+                    w.result = if (batch_err) |e| .{ .err = e } else batch_out[i];
+                    w.done = true;
+                    if (w != waiter) w.cond.signal(self.io);
+                }
+                gs.batch_leader_active = false;
+                if (gs.batch_head) |nh| nh.cond.signal(self.io);
+                continue;
+            }
+            waiter.cond.waitUncancelable(self.io, &gs.batch_mutex);
+        }
+        const res = waiter.result;
+        gs.batch_mutex.unlock(self.io);
+        return res;
+    }
+
     pub fn proposeAndAwaitCommandOnGroup(
         self: *CoreRaftEngine,
         group_id: u32,
@@ -1491,36 +1672,26 @@ pub const CoreRaftEngine = struct {
         var applied_locally = false;
         defer if (applied_locally) self.fireApplyCallbacks();
 
-        gs.mutex.lockUncancelable(self.io);
-        defer gs.mutex.unlock(self.io);
-
-        if (gs.raft.role != .leader) return .{ .not_leader = gs.raft.leader_id };
-
-        // Acquire shared `engine_mutex` briefly around `proposeCommand` (protects multi-group RLS precheck
-        // and LSM log append), then flush outbound AppendEntries over TCP outside `engine_mutex`.
-        gs.adapter.defer_outbound = true;
-        self.engine_mutex.lockUncancelable(self.io);
-        const submit_res = gs.raft.proposeCommand(cmd);
-        self.engine_mutex.unlock(self.io);
-        gs.adapter.defer_outbound = false;
-        gs.adapter.flushOutbound();
-
-        const submit = submit_res catch |err| {
-            if (err == error.PermissionDenied) {
-                return .{ .committed = .{ .err = .permission_denied } };
-            }
-            if (err == error.NotFound) {
-                return .{ .committed = .{ .err = .not_found } };
-            }
-            if (err == error.RecordTooLarge) {
-                return .{ .committed = .{ .err = .record_too_large } };
-            }
-            return err;
-        };
+        const submit = self.submitCommandBatched(gs, cmd);
         const prop = switch (submit) {
             .not_leader => |nl| return .{ .not_leader = nl.leader_hint },
+            .err => |err| {
+                if (err == error.PermissionDenied) {
+                    return .{ .committed = .{ .err = .permission_denied } };
+                }
+                if (err == error.NotFound) {
+                    return .{ .committed = .{ .err = .not_found } };
+                }
+                if (err == error.RecordTooLarge) {
+                    return .{ .committed = .{ .err = .record_too_large } };
+                }
+                return err;
+            },
             .proposed => |p| p,
         };
+
+        gs.mutex.lockUncancelable(self.io);
+        defer gs.mutex.unlock(self.io);
 
         if (gs.raft.peers.len == 0 or gs.raft.commit_index > gs.raft.applied_index or self.hasInboundLocked(gs)) {
             if (self.stepGroupLocked(gs)) applied_locally = true;

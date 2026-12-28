@@ -1141,6 +1141,18 @@ pub const GatewayServer = struct {
             .json_query
         else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/mutate"))
             .json_mutate
+        else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/index"))
+            .create_index
+        else if (std.mem.eql(u8, req.method, "DELETE") and std.mem.eql(u8, req.path_no_query, "/admin/index"))
+            .drop_index
+        else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/schema/rules"))
+            .upsert_schema_rule
+        else if (std.mem.eql(u8, req.method, "DELETE") and std.mem.eql(u8, req.path_no_query, "/admin/schema/rules"))
+            .delete_schema_rule
+        else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/gc"))
+            .run_gc
+        else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/backup"))
+            .trigger_backup
         else
             null;
 
@@ -1154,7 +1166,17 @@ pub const GatewayServer = struct {
                 };
             }
             const requires_admin = switch (act) {
-                .register_policy, .grant_membership, .revoke_membership, .register_boundary => true,
+                .register_policy,
+                .grant_membership,
+                .revoke_membership,
+                .register_boundary,
+                .create_index,
+                .drop_index,
+                .upsert_schema_rule,
+                .delete_schema_rule,
+                .run_gc,
+                .trigger_backup,
+                => true,
                 .get_schema, .json_query, .json_mutate => false,
             };
             if (requires_admin and !core_rpc.isAdminAuth(http_auth, self.config.allow_anonymous_dev)) {
@@ -1165,7 +1187,34 @@ pub const GatewayServer = struct {
                 writeHttpResp(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"authentication required\"}") catch {};
                 return;
             }
-            const res = self.handleGatewayAdminSecurity(allocator, http_auth, req.bearer_token, @backingInt(act), body) catch {
+            var synth_body: ?[]u8 = null;
+            defer if (synth_body) |sb| allocator.free(sb);
+            const eff_body: []const u8 = blk_sb: {
+                if (body.len > 0 or req.query.len == 0) break :blk_sb body;
+                if (act == .drop_index) {
+                    if (extractQueryParamGateway(req.query, "id")) |id_s| {
+                        if (std.fmt.parseInt(u32, id_s, 10)) |id_val| {
+                            synth_body = std.fmt.allocPrint(allocator, "{{\"id\":{d}}}", .{id_val}) catch null;
+                            if (synth_body) |sb| break :blk_sb sb;
+                        } else |_| {}
+                    }
+                } else if (act == .delete_schema_rule) {
+                    if (extractQueryParamGateway(req.query, "collection")) |col_s| {
+                        var jbuf: std.ArrayList(u8) = .empty;
+                        defer jbuf.deinit(allocator);
+                        jbuf.appendSlice(allocator, "{\"collection\":\"") catch break :blk_sb body;
+                        for (col_s) |c| {
+                            if (c == '"' or c == '\\' or c < 0x20) break :blk_sb body;
+                            jbuf.append(allocator, c) catch break :blk_sb body;
+                        }
+                        jbuf.appendSlice(allocator, "\"}") catch break :blk_sb body;
+                        synth_body = jbuf.toOwnedSlice(allocator) catch null;
+                        if (synth_body) |sb| break :blk_sb sb;
+                    }
+                }
+                break :blk_sb body;
+            };
+            const res = self.handleGatewayAdminSecurity(allocator, http_auth, req.bearer_token, @backingInt(act), eff_body) catch {
                 writeHttpResp(stream, self.io, 503, "application/json", "{\"error\":\"core_rpc_failed\"}") catch {};
                 return;
             };
@@ -2247,6 +2296,18 @@ pub fn parseHttpHead(head: []const u8) !ParsedHttpHead {
         .origin = origin_hdr,
         .content_type = content_type_hdr,
     };
+}
+
+fn extractQueryParamGateway(query_str: []const u8, key: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, query_str, '&');
+    while (it.next()) |pair| {
+        if (pair.len == 0) continue;
+        const eq = std.mem.findScalar(u8, pair, '=') orelse continue;
+        if (std.mem.eql(u8, pair[0..eq], key)) {
+            return pair[eq + 1 ..];
+        }
+    }
+    return null;
 }
 
 fn consumePrefix(list: *std.ArrayList(u8), n: usize) void {

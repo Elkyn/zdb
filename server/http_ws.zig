@@ -218,6 +218,12 @@ pub const AdminSecurityAction = enum(u8) {
     get_schema = 5,
     json_query = 6,
     json_mutate = 7,
+    create_index = 8,
+    drop_index = 9,
+    upsert_schema_rule = 10,
+    delete_schema_rule = 11,
+    run_gc = 12,
+    trigger_backup = 13,
 };
 
 pub const SchemaValidationMode = enum(u8) {
@@ -2943,7 +2949,17 @@ pub const ServerRuntime = struct {
         };
 
         const requires_admin = switch (action) {
-            .register_policy, .grant_membership, .revoke_membership, .register_boundary => true,
+            .register_policy,
+            .grant_membership,
+            .revoke_membership,
+            .register_boundary,
+            .create_index,
+            .drop_index,
+            .upsert_schema_rule,
+            .delete_schema_rule,
+            .run_gc,
+            .trigger_backup,
+            => true,
             .get_schema, .json_query, .json_mutate => false,
         };
 
@@ -2968,8 +2984,15 @@ pub const ServerRuntime = struct {
             };
         }
 
-        if (action == .get_schema) {
-            return self.handleGetSchemaJson(allocator);
+        switch (action) {
+            .get_schema => return self.handleGetSchemaJson(allocator),
+            .create_index => return self.handleAdminIndexHttp(allocator, auth_opt, "POST", "", json_body),
+            .drop_index => return self.handleAdminIndexHttp(allocator, auth_opt, "DELETE", "", json_body),
+            .upsert_schema_rule => return self.handleAdminSchemaRulesHttp(allocator, auth_opt, "POST", "", json_body),
+            .delete_schema_rule => return self.handleAdminSchemaRulesHttp(allocator, auth_opt, "DELETE", "", json_body),
+            .run_gc => return self.handleAdminGcHttp(allocator, auth_opt, json_body),
+            .trigger_backup => return self.handleAdminBackupHttp(allocator, auth_opt, json_body),
+            else => {},
         }
 
         var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_body, .{}) catch {
@@ -2988,7 +3011,7 @@ pub const ServerRuntime = struct {
         const obj = parsed.value.object;
 
         switch (action) {
-            .get_schema => unreachable,
+            .get_schema, .create_index, .drop_index, .upsert_schema_rule, .delete_schema_rule, .run_gc, .trigger_backup => unreachable,
             .register_boundary => {
                 const pat = getJsonOptStr(obj, "pattern") orelse {
                     return .{

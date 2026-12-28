@@ -23,6 +23,7 @@ pub const RaftConfig = raft.RaftConfig;
 pub const RaftCommand = raft.RaftCommand;
 pub const Role = raft.Role;
 pub const ProposalSubmitResult = raft.ProposalSubmitResult;
+pub const BatchProposalOutcome = raft.BatchProposalOutcome;
 pub const ProposalPollResult = raft.ProposalPollResult;
 pub const ReadIndexStartResult = raft.ReadIndexStartResult;
 pub const ReadIndexPollResult = raft.ReadIndexPollResult;

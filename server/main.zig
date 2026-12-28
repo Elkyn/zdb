@@ -3362,5 +3362,57 @@ test "Dynamic boundaries persist across restart + /studio + /admin/schema + /adm
             try testing.expect(std.mem.find(u8, q2, "200 OK") != null);
             try testing.expect(std.mem.find(u8, q2, "nested zero-config card") != null);
         }
+
+        // Wave 11: Gateway full admin parity (/admin/index create+drop, /admin/schema/rules, /admin/gc)
+        {
+            const idx_create = try sendGatewayAdminHttp(
+                testing.allocator,
+                testing.io,
+                addr,
+                "POST",
+                "/admin/index",
+                null,
+                "{\"collection_pattern\":\"/notes\",\"fields\":[{\"name\":\"text\",\"direction\":\"asc\"}],\"kind\":\"scalar\"}",
+            );
+            defer testing.allocator.free(idx_create);
+            try testing.expect(std.mem.find(u8, idx_create, "200 OK") != null);
+            try testing.expect(std.mem.find(u8, idx_create, "\"ok\":true") != null);
+
+            const sch_rule = try sendGatewayAdminHttp(
+                testing.allocator,
+                testing.io,
+                addr,
+                "POST",
+                "/admin/schema/rules",
+                null,
+                "{\"collection_pattern\":\"/notes\",\"mode\":\"strict\",\"fields\":[{\"name\":\"text\",\"type\":\"string\",\"required\":true}]}",
+            );
+            defer testing.allocator.free(sch_rule);
+            try testing.expect(std.mem.find(u8, sch_rule, "200 OK") != null);
+
+            const gc_resp = try sendGatewayAdminHttp(
+                testing.allocator,
+                testing.io,
+                addr,
+                "POST",
+                "/admin/gc",
+                null,
+                "{\"retain_revisions\":5}",
+            );
+            defer testing.allocator.free(gc_resp);
+            try testing.expect(std.mem.find(u8, gc_resp, "200 OK") != null);
+
+            const idx_drop = try sendGatewayAdminHttp(
+                testing.allocator,
+                testing.io,
+                addr,
+                "DELETE",
+                "/admin/index?id=1",
+                null,
+                "",
+            );
+            defer testing.allocator.free(idx_drop);
+            try testing.expect(std.mem.find(u8, idx_drop, "200 OK") != null);
+        }
     }
 }

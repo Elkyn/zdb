@@ -61,7 +61,7 @@ pub const RaftConfig = struct {
     election_timeout_min_ns: i64 = 150 * std.time.ns_per_ms,
     election_timeout_max_ns: i64 = 300 * std.time.ns_per_ms,
     heartbeat_interval_ns: i64 = 40 * std.time.ns_per_ms,
-    max_entries_per_append: usize = 64,
+    max_entries_per_append: usize = 128,
     snapshot_chunk_bytes: usize = raft_snapshot.default_snapshot_chunk_bytes,
     /// Cap for inbound snapshots (default 512 MiB; set `0` for unlimited).
     max_inbound_snapshot_bytes: usize = 512 * 1024 * 1024,
@@ -508,6 +508,17 @@ pub const ProposalSubmitResult = union(enum) {
     not_leader: struct {
         leader_hint: ?NodeId,
     },
+};
+
+pub const BatchProposalOutcome = union(enum) {
+    proposed: struct {
+        index: u64,
+        term: u64,
+    },
+    not_leader: struct {
+        leader_hint: ?NodeId,
+    },
+    err: anyerror,
 };
 
 pub const ProposalPollResult = union(enum) {
@@ -971,6 +982,125 @@ pub const RaftNode = struct {
             .index = entry.index,
             .term = entry.term,
         } };
+    }
+
+    /// Leader-side batched proposal: validates, fail-fast RLS-prechecks, and appends up to
+    /// `cmds.len` commands into the Raft log in ONE atomic WAL batch (`1 fsync`, splitting only
+    /// if encoded payload approaches `max_frame_bytes`), then broadcasts ONE batched
+    /// `AppendEntries` RPC to followers. Individual semantic/auth errors are recorded per-item
+    /// in `out_results` without aborting sibling commands in the batch.
+    pub fn proposeCommandBatch(
+        self: *RaftNode,
+        cmds: []const RaftCommand,
+        out_results: []BatchProposalOutcome,
+    ) anyerror!void {
+        std.debug.assert(cmds.len == out_results.len);
+        if (cmds.len == 0) return;
+
+        if (self.role != .leader) {
+            for (out_results) |*r| r.* = .{ .not_leader = .{ .leader_hint = self.leader_id } };
+            return;
+        }
+
+        const cur_term = self.log.currentTerm();
+        const max_wal_frame: usize = @intCast(self.pe.lsm.wal.config.max_frame_bytes);
+        const safe_command_limit: usize = if (max_wal_frame > 4096) max_wal_frame - 4096 else max_wal_frame / 2;
+        const safe_batch_bytes: usize = if (safe_command_limit > 8192) safe_command_limit - 4096 else safe_command_limit;
+
+        var pending_entries: std.ArrayList(LogEntry) = .empty;
+        defer {
+            for (pending_entries.items) |e| self.allocator.free(e.data);
+            pending_entries.deinit(self.allocator);
+        }
+        var pending_bytes: usize = 0;
+        var next_idx: u64 = self.log.lastIndex() + 1;
+        var total_appended: usize = 0;
+
+        for (cmds, 0..) |cmd, i| {
+            self.validateCommand(cmd) catch |err| {
+                out_results[i] = .{ .err = err };
+                continue;
+            };
+
+            var eff_cmd = cmd;
+            if (self.config.shard_group_count > 1) {
+                switch (eff_cmd) {
+                    .mutate => |*m| {
+                        if (!m.has_exact_schema_version) {
+                            if (m.min_schema_version == 0) {
+                                m.min_schema_version = self.pe.currentSchemaVersion();
+                            }
+                            m.has_exact_schema_version = true;
+                        }
+                        if (m.auth) |auth_ctx| {
+                            const allowed = self.pe.checkMutationRls(m.env, auth_ctx) catch |err| {
+                                out_results[i] = .{ .err = err };
+                                continue;
+                            };
+                            if (!allowed) {
+                                out_results[i] = .{ .err = error.PermissionDenied };
+                                continue;
+                            }
+                        }
+                    },
+                    else => {},
+                }
+            }
+
+            const encoded = encodeCommand(self.allocator, eff_cmd) catch |err| {
+                out_results[i] = .{ .err = err };
+                continue;
+            };
+            if (encoded.len > safe_command_limit) {
+                self.allocator.free(encoded);
+                out_results[i] = .{ .err = error.FrameTooLarge };
+                continue;
+            }
+
+            // Flush accumulated chunk if adding this entry would approach WAL frame size cap.
+            const entry_overhead: usize = encoded.len + 128;
+            if (pending_entries.items.len > 0 and pending_bytes + entry_overhead > safe_batch_bytes) {
+                try self.log.appendEntries(pending_entries.items);
+                total_appended += pending_entries.items.len;
+                for (pending_entries.items) |e| self.allocator.free(e.data);
+                pending_entries.clearRetainingCapacity();
+                pending_bytes = 0;
+            }
+
+            const kind: EntryKind = switch (eff_cmd) {
+                .grant_membership, .revoke_membership, .register_policy => .security_mutation,
+                .add_index, .set_index_state, .register_boundary, .drop_index, .put_schema, .delete_schema, .advance_gc_floor => .index_admin,
+                .mutate, .delete_subtree => .command,
+            };
+
+            const assigned_idx = next_idx;
+            next_idx += 1;
+            pending_entries.append(self.allocator, .{
+                .index = assigned_idx,
+                .term = cur_term,
+                .kind = kind,
+                .data = encoded,
+            }) catch |err| {
+                self.allocator.free(encoded);
+                return err;
+            };
+            pending_bytes += entry_overhead;
+            out_results[i] = .{ .proposed = .{
+                .index = assigned_idx,
+                .term = cur_term,
+            } };
+        }
+
+        if (pending_entries.items.len > 0) {
+            try self.log.appendEntries(pending_entries.items);
+            total_appended += pending_entries.items.len;
+        }
+
+        if (total_appended > 0) {
+            try self.sendAppendEntriesToAll();
+            self.last_heartbeat_sent_ns = self.clock.nowNs();
+            self.advanceLeaderCommitIndex();
+        }
     }
 
     /// Checks whether proposal `(index, term)` has been committed & applied, or lost leadership.
@@ -2346,8 +2476,27 @@ pub const RaftNode = struct {
     /// Deterministic State Machine `apply()`:
     /// Executes committed log entries strictly in log order, computing `revision`, `generation`,
     /// `ChangeEvent` (`0x03`), `MutationReceipt` (`0x04`), and `security_version` inside `apply()`.
+    /// Coalesces WAL `fsync()` across the entire committed batch (`applied_index + 1 .. commit_index`)
+    /// so applying K committed entries performs ONE durable `fsync()` before any waiter is woken
+    /// (every entry is already durably fsynced in the quorum Raft log before apply).
     fn applyCommitted(self: *RaftNode) anyerror!void {
         if (self.applied_index >= self.commit_index) return;
+
+        const start_applied = self.applied_index;
+        const orig_pe_sync = self.pe.sync_wal;
+        const orig_log_sync = self.log.sync_writes;
+        self.pe.sync_wal = false;
+        self.log.sync_writes = false;
+        var synced_end = false;
+        defer {
+            self.pe.sync_wal = orig_pe_sync;
+            self.log.sync_writes = orig_log_sync;
+            if (!synced_end and self.applied_index > start_applied and (orig_pe_sync or orig_log_sync)) {
+                const count: usize = @intCast(self.applied_index - start_applied);
+                if (orig_pe_sync) self.pe.lsm.syncWal(count) catch {};
+                if (orig_log_sync and self.log.lsm != self.pe.lsm) self.log.lsm.syncWal(count) catch {};
+            }
+        }
 
         while (self.applied_index < self.commit_index) {
             const next_idx = self.applied_index + 1;
@@ -2418,6 +2567,21 @@ pub const RaftNode = struct {
                 },
             }
         }
+
+        self.pe.sync_wal = orig_pe_sync;
+        self.log.sync_writes = orig_log_sync;
+        if (self.applied_index > start_applied and (orig_pe_sync or orig_log_sync)) {
+            const count: usize = @intCast(self.applied_index - start_applied);
+            if (orig_pe_sync) {
+                try self.pe.lsm.syncWal(count);
+            } else if (orig_log_sync) {
+                try self.log.lsm.syncWal(count);
+            }
+            if (orig_pe_sync and orig_log_sync and self.log.lsm != self.pe.lsm) {
+                try self.log.lsm.syncWal(count);
+            }
+        }
+        synced_end = true;
 
         if (self.role == .leader) {
             self.updatePendingReads();
@@ -6652,4 +6816,133 @@ test "Wave 9 J2: Stale InstallSnapshotResp does not clear eviction, AppendEntrie
     try testing.expectEqual(decode_errs_before + 2, nodes[li].raft.rpc_decode_errors);
     try testing.expect(nodes[li].raft.last_heartbeat_sent_ns > hb_before);
     try testing.expectEqual(target_hb_seq, nodes[li].raft.peer_hb_ack_seq.get(healthy_id).?);
+}
+
+test "Wave 11: proposeCommandBatch + batch-coalesced single-fsync applyCommitted replicates atomically" {
+    const testing = std.testing;
+    var rng = Rng.init(1101);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_net = io_mod.SimNetworkIO.init(testing.allocator, &clock, &rng, .{
+        .min_latency_ns = 1_000_000,
+        .max_latency_ns = 3_000_000,
+    });
+    defer sim_net.deinit();
+
+    const NodeIds = [_]NodeId{ 1, 2, 3 };
+    const NodeCtx = struct {
+        sim_io: io_mod.SimStorageIO,
+        lsm: storage.LsmEngine,
+        boundaries: model.BoundaryRegistry,
+        schemas: model.SchemaRegistry,
+        rls: RlsEngine,
+        pe: PartitionEngine,
+        raft: RaftNode,
+        node_rng: Rng,
+
+        fn initNode(alloc: Allocator, nid: NodeId, clk: Clock, net: io_mod.NetworkIO) !*@This() {
+            const self = try alloc.create(@This());
+            errdefer alloc.destroy(self);
+            self.node_rng = Rng.init(1100 + nid);
+            self.sim_io = io_mod.SimStorageIO.init(alloc, &self.node_rng, .{});
+            errdefer self.sim_io.deinit();
+            self.lsm = try storage.LsmEngine.open(alloc, self.sim_io.storageIO(), clk, "w11_node", .{});
+            errdefer self.lsm.close();
+            self.boundaries = try model.BoundaryRegistry.initDefault(alloc, 8);
+            errdefer self.boundaries.deinit();
+            self.schemas = model.SchemaRegistry.init(alloc);
+            errdefer self.schemas.deinit();
+            self.rls = RlsEngine.init(alloc);
+            errdefer self.rls.deinit();
+            self.pe = try PartitionEngine.init(alloc, &self.lsm, &self.boundaries, &self.schemas, &self.rls, null, null, .{}, clk);
+            errdefer self.pe.deinit();
+            self.raft = try RaftNode.init(alloc, nid, &NodeIds, .{ .auto_compact_threshold = 0 }, clk, &self.node_rng, net, &self.pe, &self.rls, null, null, null);
+            return self;
+        }
+
+        fn deinitNode(self: *@This(), alloc: Allocator) void {
+            self.raft.deinit();
+            self.pe.deinit();
+            self.rls.deinit();
+            self.schemas.deinit();
+            self.boundaries.deinit();
+            self.lsm.close();
+            self.sim_io.deinit();
+            alloc.destroy(self);
+        }
+    };
+
+    var n1 = try NodeCtx.initNode(testing.allocator, 1, clock.clock(), sim_net.networkIO());
+    defer n1.deinitNode(testing.allocator);
+    var n2 = try NodeCtx.initNode(testing.allocator, 2, clock.clock(), sim_net.networkIO());
+    defer n2.deinitNode(testing.allocator);
+    var n3 = try NodeCtx.initNode(testing.allocator, 3, clock.clock(), sim_net.networkIO());
+    defer n3.deinitNode(testing.allocator);
+    const nodes = [_]*NodeCtx{ n1, n2, n3 };
+
+    var leader_idx: ?usize = null;
+    for (0..150) |_| {
+        clock.advanceMs(5);
+        for (nodes, 0..) |n, idx| {
+            try n.raft.step();
+            if (n.raft.isLeader()) leader_idx = idx;
+        }
+        if (leader_idx != null) break;
+    }
+    const li = leader_idx.?;
+
+    var docs: [8]Value = undefined;
+    var cmds: [8]RaftCommand = undefined;
+    var mid_bufs: [8][16]u8 = undefined;
+    var path_bufs: [8][32]u8 = undefined;
+    for (0..8) |i| {
+        docs[i] = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "v", .value = .{ .int64 = @intCast(i * 10) } },
+        });
+        const mid = try std.fmt.bufPrint(&mid_bufs[i], "batch-{d}", .{i});
+        const pstr = try std.fmt.bufPrint(&path_bufs[i], "/orgs/b/items/i{d}", .{i});
+        cmds[i] = .{ .mutate = .{
+            .env = .{
+                .client_id = "c-batch",
+                .mutation_id = mid,
+                .op = .set,
+                .path = try Path.parse(pstr),
+                .payload = docs[i],
+                .base_revision = 0,
+            },
+            .auth = null,
+        } };
+    }
+    defer for (0..8) |i| docs[i].deinit(testing.allocator);
+
+    const seq_before = nodes[li].lsm.durableSeq();
+    var results: [8]BatchProposalOutcome = undefined;
+    try nodes[li].raft.proposeCommandBatch(&cmds, &results);
+    const seq_after_propose = nodes[li].lsm.durableSeq();
+
+    // All 8 commands proposed in ONE atomic RaftLog WAL batch (exactly +1 durable seq / 1 fsync, not 8!)
+    try testing.expectEqual(seq_before + 1, seq_after_propose);
+    for (0..8) |i| {
+        try testing.expect(results[i] == .proposed);
+        if (i > 0) {
+            try testing.expectEqual(results[i - 1].proposed.index + 1, results[i].proposed.index);
+        }
+    }
+
+    // Replicate & batch-apply across all 3 nodes
+    for (0..40) |_| {
+        clock.advanceMs(5);
+        for (nodes) |n| try n.raft.step();
+    }
+
+    const expected_applied = results[7].proposed.index;
+    for (nodes) |n| {
+        try testing.expectEqual(expected_applied, n.raft.applied_index);
+        for (0..8) |i| {
+            const pstr = try std.fmt.bufPrint(&path_bufs[i], "/orgs/b/items/i{d}", .{i});
+            const rec = try n.pe.get(try Path.parse(pstr), null, null);
+            defer rec.deinit(testing.allocator);
+            try testing.expect(rec == .object);
+            try testing.expectEqual(@as(i64, @intCast(i * 10)), rec.getField("v").int64);
+        }
+    }
 }
