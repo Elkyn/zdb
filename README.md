@@ -109,11 +109,12 @@ Measured on GCP (`n2-standard-4`, Debian 12, `pd-ssd`, durable `fdatasync` enabl
 
 | Workload | ZDB (`v0.1.0`) | Comparison |
 | :--- | :---: | :--- |
-| **Embedded Point-Get** (local LSM) | **647,106 ops/s** (`1.41 µs` p50) | **1.52×** SQLite C (`427k`) |
-| **Durable Writes, 16 clients** (binary WS, `fdatasync`) | **9,506 ops/s** (`1.64 ms` p50) | **1.66×** Redis C AOF (`5,721`) |
-| **Node.js Indexed Range+Sort `LIMIT 20`** (`@zdb/sdk`, 16c) | **8,334 ops/s** | **1.27×** PostgreSQL `pg` (`6,568`) |
-| **Realtime Fan-Out** (1 writer → 16 subscribers) | **21,700 deltas/s** (`0.63 ms`) | Built-in binary WS |
-| **Server Memory** (10k docs + composite index) | **19 MB RSS** (`5.5 MB` idle) | **5.6×** lighter than PocketBase (`106 MB`) |
+| **Embedded Point-Get** (local LSM) | **629,547 ops/s** (`1.46 µs` p50) | **1.47×** SQLite C (`427k`) |
+| **Durable Writes, 16 clients** (binary WS, `fdatasync`) | **12,692 ops/s** (`1.20 ms` p50) | **2.22×** Redis C AOF (`5,721`) |
+| **Node.js Point-Get** (`@zdb/sdk`, 16c, RLS) | **25,741 ops/s** (`0.54 ms` p50) | **1.55×** PostgreSQL `pg` (`16,557`) |
+| **Node.js Indexed Range+Sort `LIMIT 20`** (`@zdb/sdk`, 16c, RLS) | **8,709 ops/s** (`1.62 ms` p50) | **1.33×** PostgreSQL `pg` (`6,568`) |
+| **Realtime Fan-Out** (1 writer → 16 subscribers, `fdatasync`) | **22,082 deltas/s** (`0.55 ms` p50) | Built-in binary WS |
+| **Server Memory** (10k docs + composite index) | **19.6 MB RSS** (`3.6 MB` idle) | **5.4×** lighter than PocketBase (`106 MB`) |
 
 ---
 
@@ -126,7 +127,7 @@ Measured on GCP (`n2-standard-4`, Debian 12, `pd-ssd`, durable `fdatasync` enabl
 | **Swift SDK** | [`sdks/swift`](sdks/swift) | Embedded `libzdb` via C-ABI + `ZdbRemoteClient` (`zig build c-abi`) |
 | **Kotlin SDK** | [`sdks/kotlin`](sdks/kotlin) | Embedded `libzdb` via JNI + `ZdbRemoteClient` (`gradle compileZdbJni`) |
 | **CLI** (`@zdb/cli`) | [`cli/zdb.mjs`](cli/zdb.mjs) | `dev`, `dev-token`, `plan`, `apply`, `index`, `query`, `schema`, `health`, `restore` |
-| **Studio v2** | Built into `zdb-server` at `/studio` | Tree browser, live RLS Simulator (`/admin/rls/simulate`), Query Explain & Index Inspector, Metrics |
+| **ZDB Studio** | Built into `zdb-server` at `/studio` | Tree browser, live RLS Simulator (`/admin/rls/simulate`), Query Explain & Index Inspector, Metrics |
 
 <details>
 <summary>Quick CLI commands (dev tokens, declarative plan/apply, backups)</summary>

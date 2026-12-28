@@ -174,46 +174,48 @@ To evaluate ZDB against mature database engines without methodology bias (same V
 ### 6.1 Hardware, Build & Methodology
 
 - **VM**: GCP `n2-standard-4` (`europe-west1-b`, 4 vCPU Intel Cascade Lake, 16 GiB RAM, 50 GiB `pd-ssd`, Debian 12). Each engine ran solo on a clean directory.
-- **ZDB Build**: Zig `0.17.1`, `-Doptimize=ReleaseFast`, strict WAL `fdatasync` + Group Commit + compiled V1 RLS + composite index `(status ASC, score ASC)`.
+- **ZDB Build**: Zig `0.17.1`, `-Doptimize=ReleaseFast` (`v0.1.0`), strict WAL `fdatasync` + Group Commit + compiled V1 RLS + composite index `(status ASC, score DESC)`.
 - **Native Compiled Clients (`10,000` docs `~250 B` JSON, `pd-ssd`)**: Each engine driven by its fastest native compiled client — ZDB `zdb-bench` (Binary WS & Embedded LSM/RAM Mirror), PostgreSQL 15.20 (`pgbench -M prepared`, `synchronous_commit=on`, measured both with and without RLS), Redis 7.0.15 (`redis-benchmark`, AOF `appendfsync=always` and volatile RAM), and SQLite 3.40.1 Pure C `-O3` (`sqlite3_stmt` prepared, `synchronous=FULL` and `NORMAL`).
-- **Node.js `22.14.0` Official SDKs (`16` concurrent clients, `0` errors)**: `@zdb/sdk` (native `NodeWebSocket` over `node:net`/`node:tls`, Binary WS + RLS + `fdatasync`) vs `pg` (prepared statements + RLS) vs `ioredis` (AOF `always`, 0 RLS, manual ZSET) vs PocketBase 0.40.6 (`undici` Keep-Alive, SQLite WAL `synchronous=NORMAL`) vs SurrealDB 4.0.2 (`undici` Keep-Alive + JWT Bearer, SurrealKV).
-- **Cold-Disk > Cache (`100,000 × ~2 KiB` records, `32 MiB` engine cache, `drop_caches`)**: Dataset filled with high-entropy incompressible `os.urandom` → base64 payloads (`382 MB` on disk for ZDB vs `32 MB` `BlockCache`, `432 MB` for PostgreSQL, `200 MB` for SQLite) to prevent SSTable compression shortcuts; engine restarted and OS page cache cleared via `sync && echo 3 > /proc/sys/vm/drop_caches` before random reads.
+- **Node.js 22 Official SDKs (`16` concurrent clients, `0` errors)**: `@zdb/sdk` (Node.js `22.24.0`, native `NodeWebSocket` over `node:net`/`node:tls`, Binary WS + HS256 JWT + compiled V1 RLS + `fdatasync`) vs `pg` (prepared statements + RLS) vs `ioredis` (AOF `always`, 0 RLS, manual ZSET) vs PocketBase 0.40.6 (`undici` Keep-Alive, SQLite WAL `synchronous=NORMAL`) vs SurrealDB 4.0.2 (`undici` Keep-Alive + JWT Bearer, SurrealKV).
+- **Cold-Disk > Cache (`100,000 × ~2 KiB` records, `32 MiB` engine cache, `drop_caches`)**: Dataset filled with high-entropy incompressible random base64 payloads (`453 MiB` on disk for ZDB = `14.16×` its `32 MiB` `BlockCache`, `432 MB` for PostgreSQL, `200 MB` for SQLite) to prevent SSTable compression shortcuts; engine restarted and OS page cache cleared via `sync && echo 3 > /proc/sys/vm/drop_caches` before random reads.
 
 ### 6.2 Native Compiled Clients & Embedded Local Engine (`10k docs`, `pd-ssd`)
 
-| Benchmark (Native C / Zig) | **ZDB (`ReleaseFast`)** | Reference Competitors (Same VM) |
+| Benchmark (Native C / Zig) | **ZDB (`v0.1.0`, `ReleaseFast`)** | Reference Competitors (Same VM) |
 | :--- | ---: | :--- |
-| **Embedded Point-Get (`local_lsm`, 1t)** | **647,106 ops/s** (`p50 1.41 µs`, `p99 1.93 µs`) | SQLite Pure C `-O3` `FULL`: `427,106 ops/s` (`2.18 µs`) |
-| **Embedded RAM Mirror (1t, offline)** | **3,933,814 ops/s** (`0.07 µs`) | Local synchronous client cache mirror (`0` disk/network) |
-| **Embedded Durable Writes (1t, 0 idx)** | **1,273–1,408 ops/s** (`0.49–0.57 ms`) | SQLite Pure C `-O3` `FULL`: `1,112 ops/s` (`1.09 ms`) |
-| **Native WS Point-Get (16c, RLS)** | **155,788 ops/s** (`30 µs`) | Redis 7 C: `132,979 ops/s` · PG 15 C (`pgbench`): `80,077` (RLS) / `89,190` (no RLS) |
-| **Native WS Durable Writes (1c, `fdatasync`)** | **1,698–1,775 ops/s** (`0.55–0.58 ms`) | Redis 7 C AOF `always`: `824 ops/s` · PG 15 C: `1,892 ops/s` |
-| **Native WS Durable Writes (16c, `fdatasync`+RLS)** | **9,506 ops/s** (`p50 1.64 ms`, `p99 2.31 ms`) | Redis 7 C AOF `always`: `5,721 ops/s` · PG 15 C: `19,596 ops/s` |
-| **Native WS Range+Sort `LIMIT 20` (1c)** | **12,591 ops/s** (`68.3 µs`) | PG 15 C 16c: `707 ops/s` (RLS) / `22,358 ops/s` (superuser no RLS) |
-| **Native WS Realtime Fan-Out (17c)** | **17,809–21,721 deltas/s** (`0.63–0.78 ms`) | End-to-end `fdatasync` commit → pushed delta |
-| **Native WS Auth HS256 JWT + RLS (E8, 16c)** | **24,388 ops/s** | `PreparedListPolicy` + pre-zeroed WAL |
+| **Embedded Point-Get (`local_lsm`, 1t)** | **629,547 ops/s** (`p50 1.46 µs`, `p99 1.89 µs`) | SQLite Pure C `-O3` `FULL`: `427,106 ops/s` (`2.18 µs`) |
+| **Embedded RAM Mirror (1t, offline)** | **3,655,289 ops/s** (`p50 0.07 µs`) | Local synchronous client cache mirror (`0` disk/network) |
+| **Embedded Durable Writes (1t, 0 idx)** | **1,629 ops/s** (`p50 0.43 ms`) | SQLite Pure C `-O3` `FULL`: `1,112 ops/s` (`1.09 ms`) |
+| **Native WS Point-Get (16c)** | **124,461 ops/s** (`p50 32–39 µs`) | Redis 7 C: `132,979 ops/s` · PG 15 C (`pgbench`): `80,077` (RLS) / `89,190` (no RLS) |
+| **Native WS Durable Writes (1c, `fdatasync`)** | **2,321 ops/s** (`p50 0.41 ms`) | PG 15 C: `1,892 ops/s` · Redis 7 C AOF `always`: `824 ops/s` |
+| **Native WS Durable Writes (16c, `fdatasync`)** | **12,692 ops/s** (`p50 1.20 ms`, `p99 1.76–2.15 ms`) | PG 15 C: `19,596 ops/s` · Redis 7 C AOF `always`: `5,721 ops/s` |
+| **Native WS Range+Sort `LIMIT 20` (1c)** | **14,047 ops/s** (`p50 59.5 µs`) | PG 15 C 16c: `707 ops/s` (RLS) / `22,358 ops/s` (superuser no RLS) |
+| **Native WS Realtime Fan-Out (17c)** | **22,082 deltas/s** (`p50 0.55–0.61 ms`) | End-to-end `fdatasync` commit → pushed delta (`21.7k–24.3k`) |
+| **Native WS Auth HS256 JWT + RLS (E8, 16c)** | **25,938 ops/s** (`p50 234–243 µs`) | `PreparedListPolicy` + pre-zeroed WAL |
 
-### 6.3 Node.js `22.14.0` Runtime & Official SDKs (`16c`, `10k docs`, `0` errors)
+### 6.3 Node.js 22 Runtime & Official SDKs (`16c`, `10k docs`, `0` errors)
 
-| Engine & SDK (Node.js 22.14.0) | Durability & Security | Point-Get (16c) | Writes (1c) | Writes (16c) | Range+Sort `LIMIT 20` (16c) |
+| Engine & SDK (Node.js 22) | Durability & Security | Point-Get (16c) | Writes (1c) | Writes (16c) | Range+Sort `LIMIT 20` (16c) |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| **`@zdb/sdk` (Binary WS)** | WAL `fdatasync` + Group Commit + **RLS** | **22,902–24,866 ops/s** (`p99 1.81–2.18 ms`) | **1,404–1,714 ops/s** (`0.58–0.70 ms`) | **9,185 ops/s** (`p50 1.70 ms`, `p99 2.93 ms`) | **8,097–8,334 ops/s** (`1.62 ms`) |
-| **`pg` (PostgreSQL 15.20 Prepared)** | `synchronous_commit=on` + **RLS** + B-Tree | 16,557 ops/s (`p99 3.69 ms`) | **1,752 ops/s** (`0.55 ms`) | **12,340 ops/s** (`p99 3.65 ms`) | 6,568 ops/s (`1.82 ms`) |
+| **`@zdb/sdk` (Binary WS)** | WAL `fdatasync` + Group Commit + **RLS** | **25,741 ops/s** (`p50 0.54 ms`, `p99 1.44 ms`) | **1,799 ops/s** (`p50 0.55 ms`) | **11,265 ops/s** (`p50 1.40 ms`, `p99 2.06 ms`) | **8,709 ops/s** (`p50 1.62 ms`) |
+| **`pg` (PostgreSQL 15.20 Prepared)** | `synchronous_commit=on` + **RLS** + B-Tree | 16,557 ops/s (`p99 3.69 ms`) | 1,752 ops/s (`0.55 ms`) | **12,340 ops/s** (`p99 3.65 ms`) | 6,568 ops/s (`1.82 ms`) |
 | **`ioredis` (Redis 7.0.15 AOF)** | AOF `always` *(0 RLS, manual ZSET)* | **31,224 ops/s** (`p99 1.96 ms`) | 739 ops/s (`1.33 ms`) | 6,795 ops/s (`p99 9.62 ms`) | **16,072 ops/s** (`0.74 ms`) |
 | **PocketBase 0.40.6 (`undici` KA)** | SQLite WAL `synchronous=NORMAL` *(no fsync/tx)* | 3,314 ops/s (`p99 15.26 ms`) | 925 ops/s (`0.92 ms`) | 2,162 ops/s (`p99 22.11 ms`) | 2,253 ops/s (`5.52 ms`) |
 | **SurrealDB 4.0.2 (`undici` KA + JWT)** | SurrealKV disk + composite index | 2,574 ops/s (`p99 15.63 ms`) | 453 ops/s (`2.16 ms`) | 1,836 ops/s (`p99 18.89 ms`) | 1,653 ops/s (`8.77 ms`) |
 
-### 6.4 Cold-Disk > Cache (`100k × ~2 KiB` incompressible `os.urandom`, `32 MiB` cache, `drop_caches`)
+*Realtime Fan-Out in `@zdb/sdk` (Node.js 22, 16 subscribers + 1 writer, `fdatasync` + RLS): **16,620 deliveries/s** (`p50 0.82 ms`, `p99 1.81 ms`, `0` errors).*
+
+### 6.4 Cold-Disk > Cache (`100k × ~2 KiB` incompressible, `32 MiB` cache, `drop_caches`)
 
 | Engine (`32 MiB` cache cap, OS page cache dropped) | On-Disk Size | Cold Point-Get (5,000 reads) | Cold Range+Sort `LIMIT 20` (500 queries) |
 | :--- | ---: | ---: | ---: |
-| **ZDB (16c WS + RLS, `BlockCache=32 MiB`)** | `382 MB` *(12× cache)* | **12,161 ops/s** (`p99 3.42 ms`) | **1,099 ops/s** (`p50 8.17 ms`, `p95 38.6 ms`) |
+| **ZDB (16c WS, `BlockCache=32 MiB`)** | `453 MiB` *(14.2× cache)* | **10,940 ops/s** (`p50 1.21 ms`, `p99 4.02 ms`) | **803 ops/s** (`p50 13.5 ms`, `p95 49.5 ms`) |
 | **PostgreSQL 15.20 (`pgbench -M prepared`, 16c, no RLS)** | `432 MB` | **29,556 ops/s** (`avg 0.541 ms`) | **2,299 ops/s** (`avg 6.96 ms`) |
 | **SQLite 3.40.1 Pure C `-O3` (1t embedded, `FULL`)** | `200 MB` | 3,816 ops/s (`p50 0.224 ms`, `p99 0.785 ms`) | 249 ops/s (`p50 3.93 ms`, `p99 5.74 ms`) |
 
 ### 6.5 Server Resource Footprint (`10k docs` + composite index, Linux `x86_64`)
 
-- **ZDB Single-Node**: `19.04 MB` `VmRSS` (`5.53 MB` idle), `~27.9 MB` Linux `x86_64` binary (`~13 MB` macOS `arm64`), `12.04 MB` disk — vs PocketBase `106.45 MB` RSS (`32.0 MB` binary), PostgreSQL `35.25 MB` RSS, SurrealDB `185.72 MB` RSS (`287.8 MB` binary), and Redis `19.68 MB` RSS.
+- **ZDB Single-Node**: `19.6 MB` `VmRSS` (`3.6 MB` idle), `~27.9 MB` Linux `x86_64` binary (`~13 MB` macOS `arm64`), `16.0 MB` disk (including pre-zeroed 16 MiB WAL) — vs PocketBase `106.45 MB` RSS (`32.0 MB` binary), PostgreSQL `35.25 MB` RSS, SurrealDB `185.72 MB` RSS (`287.8 MB` binary), and Redis `19.68 MB` RSS.
 
 ### 6.6 Engine Architecture Highlights & Trade-Offs
 
@@ -223,7 +225,7 @@ Key design choices behind ZDB's latency and memory profile (with zero durability
 - **Network & SDK**: `iovec` single-`sendmsg` WebSocket framing + 64-bit in-place unmasking, lock-free atomic `MetricsRegistry`, and `@zdb/sdk` native RFC 6455 `NodeWebSocket` over `node:net`/`node:tls`.
 
 **Where mature C engines still hold an objective advantage**:
-- **High-concurrency durable writes (16c)**: PostgreSQL 15 (`19.6k ops/s` C / `12.3k` Node `pg`) remains ahead of ZDB (`9.5k` Zig / `9.2k` Node) due to its multi-buffered WAL ring buffer and mature `bgwriter`.
-- **Cold-disk random I/O larger than RAM (`drop_caches`)**: PostgreSQL 15 (`29.6k` cold get, `2.3k` cold range, tested without RLS) remains ahead of ZDB (`12.2k` cold get, `1.1k` cold range, with RLS) thanks to OS page-cache readahead over single-level B-Trees vs multi-SST LSM merges.
+- **High-concurrency durable writes (16c)**: PostgreSQL 15 (`19.6k ops/s` C / `12.3k` Node `pg`) remains ahead of ZDB (`12.7k` Zig / `11.3k` Node, though ZDB delivers lower 16c Node p99 at `2.06 ms` vs `3.65 ms`) due to its multi-buffered WAL ring buffer and mature `bgwriter`.
+- **Cold-disk random I/O larger than RAM (`drop_caches`)**: PostgreSQL 15 (`29.6k` cold get, `2.3k` cold range, tested without RLS) remains ahead of ZDB (`10.9k` cold get, `803` cold range) thanks to OS page-cache readahead over single-level B-Trees vs multi-SST LSM merges.
 - **Single-thread local embedded Range+Sort**: SQLite Pure C `-O3` (`107.7k ops/s`, `9 µs`) remains faster than ZDB Local LSM (`22.2k ops/s`, `42 µs`) on single-threaded local sorted scans.
 - **Unindexed / no-RLS RAM workloads**: Redis `ioredis` (`31.2k` point-get / `16.1k` manual ZSET range) outperforms `@zdb/sdk` when RLS, secondary index maintenance, and structured document decoding are not required.

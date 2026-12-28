@@ -1,6 +1,6 @@
 # ZDB Semantic Contract (`SPEC_SEMANTIC_CONTRACT.md`)
 
-**Status**: Canonical (Jalon 0)
+**Status**: Canonical (v0.1)
 **Scope**: Data model, total ordering, path/record boundaries, mutation primitives, idempotency, OCC transactions, schemas, and RLS evaluation rules.
 
 ---

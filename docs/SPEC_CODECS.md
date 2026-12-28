@@ -1,6 +1,6 @@
 # ZDB Binary Codecs Specification (`SPEC_CODECS.md`)
 
-**Status**: Canonical (Jalon 0)
+**Status**: Canonical (v0.1)
 **Modules**: `core/codec/storage_codec.zig`, `core/codec/wire_codec.zig`, `core/codec/ffi_codec.zig`
 
 ---

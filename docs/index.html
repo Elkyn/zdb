@@ -112,29 +112,29 @@
 
         <div class="stats-strip">
           <div class="stat-card">
-            <div class="stat-val">647k<span class="unit">ops/s</span></div>
+            <div class="stat-val">630k<span class="unit">ops/s</span></div>
             <div class="stat-label">Embedded Local LSM Get</div>
-            <div class="stat-sub">1.41 µs p50 · ×1.52 vs SQLite C</div>
+            <div class="stat-sub">1.46 µs p50 · ×1.47 vs SQLite C</div>
           </div>
           <div class="stat-card">
-            <div class="stat-val">156k<span class="unit">ops/s</span></div>
+            <div class="stat-val">124k<span class="unit">ops/s</span></div>
             <div class="stat-label">Network Point-Get (16c)</div>
-            <div class="stat-sub">30 µs p50 · w/ RLS active</div>
+            <div class="stat-sub">39 µs p50 · binary WebSocket</div>
           </div>
           <div class="stat-card">
-            <div class="stat-val">9.5k<span class="unit">ops/s</span></div>
+            <div class="stat-val">12.7k<span class="unit">ops/s</span></div>
             <div class="stat-label">Durable Writes (16c)</div>
-            <div class="stat-sub">fdatasync · ×1.66 vs Redis AOF</div>
+            <div class="stat-sub">fdatasync · ×2.22 vs Redis AOF</div>
           </div>
           <div class="stat-card">
-            <div class="stat-val">0.63<span class="unit">ms</span></div>
+            <div class="stat-val">0.55<span class="unit">ms</span></div>
             <div class="stat-label">Realtime Push Fan-Out</div>
-            <div class="stat-sub">21.7k deltas/s · post-fdatasync</div>
+            <div class="stat-sub">22.1k deltas/s · post-fdatasync</div>
           </div>
           <div class="stat-card">
-            <div class="stat-val">19<span class="unit">MB</span></div>
+            <div class="stat-val">19.6<span class="unit">MB</span></div>
             <div class="stat-label">Server RAM (10k docs)</div>
-            <div class="stat-sub">×5.6 less than PocketBase</div>
+            <div class="stat-sub">3.6 MB idle · ×5.4 vs PocketBase</div>
           </div>
         </div>
       </div>
@@ -399,14 +399,14 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
           <div class="bench-grid">
             <div class="bench-card">
               <h3>Point-Get (16 concurrent clients)</h3>
-              <div class="bench-meta">Exact same Node.js 22.14.0 process · 10k docs · 0 errors</div>
+              <div class="bench-meta">Same Node.js 22 runtime · 10k docs · 0 errors</div>
               <div class="bar-row">
                 <div class="bar-head"><span class="bar-name">ioredis (Redis 7 AOF, no RLS)</span><span class="bar-val">31,224 ops/s</span></div>
                 <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
               </div>
               <div class="bar-row is-zdb">
-                <div class="bar-head"><span class="bar-name">@zdb/sdk (ZDB Binary WS + RLS)</span><span class="bar-val">24,866 ops/s · 0.51 ms</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:79.6%"></div></div>
+                <div class="bar-head"><span class="bar-name">@zdb/sdk (ZDB Binary WS + RLS)</span><span class="bar-val">25,741 ops/s · 0.54 ms</span></div>
+                <div class="bar-track"><div class="bar-fill" style="width:82.4%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-head"><span class="bar-name">pg (PostgreSQL 15 Prepared + RLS)</span><span class="bar-val">16,557 ops/s · 0.81 ms</span></div>
@@ -424,14 +424,14 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
 
             <div class="bench-card">
               <h3>Composite Range + Sort LIMIT 20 (16c)</h3>
-              <div class="bench-meta">WHERE status='open' AND score BETWEEN ... ORDER BY score ASC LIMIT 20</div>
+              <div class="bench-meta">WHERE status='open' AND score BETWEEN ... ORDER BY score LIMIT 20</div>
               <div class="bar-row">
                 <div class="bar-head"><span class="bar-name">ioredis (manual ZSET + MGET, no RLS)</span><span class="bar-val">16,072 ops/s</span></div>
                 <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
               </div>
               <div class="bar-row is-zdb">
-                <div class="bar-head"><span class="bar-name">@zdb/sdk (ZDB Composite Idx + RLS)</span><span class="bar-val">8,334 ops/s · 1.62 ms</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:51.9%"></div></div>
+                <div class="bar-head"><span class="bar-name">@zdb/sdk (ZDB Composite Idx + RLS)</span><span class="bar-val">8,709 ops/s · 1.62 ms</span></div>
+                <div class="bar-track"><div class="bar-fill" style="width:54.2%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-head"><span class="bar-name">pg (PostgreSQL 15 Prepared + B-Tree + RLS)</span><span class="bar-val">6,568 ops/s · 1.82 ms</span></div>
@@ -455,8 +455,8 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
                 <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
               </div>
               <div class="bar-row is-zdb">
-                <div class="bar-head"><span class="bar-name">@zdb/sdk (ZDB fdatasync + RLS + Idx)</span><span class="bar-val">9,185 ops/s · p99 2.93 ms</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:74.4%"></div></div>
+                <div class="bar-head"><span class="bar-name">@zdb/sdk (ZDB fdatasync + RLS + Idx)</span><span class="bar-val">11,265 ops/s · p99 2.06 ms</span></div>
+                <div class="bar-track"><div class="bar-fill" style="width:91.3%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-head"><span class="bar-name">ioredis (Redis 7 AOF appendfsync=always)</span><span class="bar-val">6,795 ops/s · p99 9.62 ms</span></div>
@@ -475,25 +475,25 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
             <div class="bench-card">
               <h3>Durable Writes (1 client) &amp; Memory Footprint</h3>
               <div class="bench-meta">Sequential single-writer fdatasync · VmRSS after 10k docs</div>
-              <div class="bar-row">
-                <div class="bar-head"><span class="bar-name">pg (PostgreSQL 15 sync_commit=on)</span><span class="bar-val">1,752 ops/s · 35 MB RAM</span></div>
+              <div class="bar-row is-zdb">
+                <div class="bar-head"><span class="bar-name">@zdb/sdk (ZDB Pre-Zeroed WAL fdatasync)</span><span class="bar-val">1,799 ops/s · 19.6 MB RAM</span></div>
                 <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
               </div>
-              <div class="bar-row is-zdb">
-                <div class="bar-head"><span class="bar-name">@zdb/sdk (ZDB Pre-Zeroed WAL fdatasync)</span><span class="bar-val">1,714 ops/s · 19 MB RAM</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:97.8%"></div></div>
+              <div class="bar-row">
+                <div class="bar-head"><span class="bar-name">pg (PostgreSQL 15 sync_commit=on)</span><span class="bar-val">1,752 ops/s · 35 MB RAM</span></div>
+                <div class="bar-track"><div class="bar-fill" style="width:97.4%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-head"><span class="bar-name">PocketBase 0.40.6 (WAL NORMAL)</span><span class="bar-val">925 ops/s · 106 MB RAM</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:52.8%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:51.4%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-head"><span class="bar-name">ioredis (Redis 7 AOF always)</span><span class="bar-val">739 ops/s · 20 MB RAM</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:42.2%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:41.1%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-head"><span class="bar-name">SurrealDB 4.0.2 (SurrealKV)</span><span class="bar-val">453 ops/s · 186 MB RAM</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:25.9%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:25.2%"></div></div>
               </div>
             </div>
           </div>
@@ -506,37 +506,37 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
               <h3>Embedded Local Point-Get (0 network, 1 thread)</h3>
               <div class="bench-meta">Disk-backed engines: Zig ReleaseFast LSM vs Pure C -O3 libsqlite3 prepared stmt</div>
               <div class="bar-row is-zdb">
-                <div class="bar-head"><span class="bar-name">ZDB Local LSM (Zig ReleaseFast)</span><span class="bar-val">647,106 ops/s · 1.41 µs</span></div>
+                <div class="bar-head"><span class="bar-name">ZDB Local LSM (Zig ReleaseFast)</span><span class="bar-val">629,547 ops/s · 1.46 µs</span></div>
                 <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-head"><span class="bar-name">SQLite 3.40.1 Pure C -O3 (WAL FULL)</span><span class="bar-val">427,106 ops/s · 2.18 µs</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:66%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:67.8%"></div></div>
               </div>
               <div class="bench-submetric">
                 <span><strong>In-Memory Client Mirror (separate tier):</strong> ZDB RAM Mirror sync cache</span>
-                <span class="submetric-val">3,933,814 ops/s · 0.07 µs</span>
+                <span class="submetric-val">3,655,289 ops/s · 0.07 µs</span>
               </div>
             </div>
 
             <div class="bench-card">
               <h3>Network Point-Get (16c Native Compiled Clients)</h3>
               <div class="bench-meta">zdb-bench Zig vs redis-benchmark C vs pgbench -M prepared C</div>
-              <div class="bar-row is-zdb">
-                <div class="bar-head"><span class="bar-name">ZDB Binary WS (Zig + RLS)</span><span class="bar-val">155,788 ops/s · 30 µs</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
-              </div>
               <div class="bar-row">
                 <div class="bar-head"><span class="bar-name">Redis 7 C (redis-benchmark, no RLS)</span><span class="bar-val">132,979 ops/s</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:85.4%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
+              </div>
+              <div class="bar-row is-zdb">
+                <div class="bar-head"><span class="bar-name">ZDB Binary WS (Zig ReleaseFast)</span><span class="bar-val">124,461 ops/s · 39 µs</span></div>
+                <div class="bar-track"><div class="bar-fill" style="width:93.6%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-head"><span class="bar-name">PostgreSQL 15 pgbench C (no RLS)</span><span class="bar-val">89,190 ops/s · 179 µs</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:57.3%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:67.1%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-head"><span class="bar-name">PostgreSQL 15 pgbench C (with RLS)</span><span class="bar-val">80,077 ops/s · 200 µs</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:51.4%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:60.2%"></div></div>
               </div>
             </div>
 
@@ -548,8 +548,8 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
                 <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
               </div>
               <div class="bar-row is-zdb">
-                <div class="bar-head"><span class="bar-name">ZDB Binary WS (Zig + RLS + Composite Idx)</span><span class="bar-val">9,506 ops/s · 1.64 ms</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:48.5%"></div></div>
+                <div class="bar-head"><span class="bar-name">ZDB Binary WS (Zig + Group Commit)</span><span class="bar-val">12,692 ops/s · 1.20 ms</span></div>
+                <div class="bar-track"><div class="bar-fill" style="width:64.8%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-head"><span class="bar-name">Redis 7 C (AOF appendfsync=always)</span><span class="bar-val">5,721 ops/s</span></div>
@@ -560,21 +560,21 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
             <div class="bench-card">
               <h3>Durable Writes 1c &amp; Realtime / Auth Highlights</h3>
               <div class="bench-meta">Single-writer durability &amp; live E2E server metrics</div>
-              <div class="bar-row">
-                <div class="bar-head"><span class="bar-name">PostgreSQL 15 pgbench 1c</span><span class="bar-val">1,892 ops/s · 0.53 ms</span></div>
+              <div class="bar-row is-zdb">
+                <div class="bar-head"><span class="bar-name">ZDB WS 1c (Pre-Zeroed WAL fdatasync)</span><span class="bar-val">2,321 ops/s · 0.41 ms</span></div>
                 <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
               </div>
-              <div class="bar-row is-zdb">
-                <div class="bar-head"><span class="bar-name">ZDB WS 1c (Pre-Zeroed WAL fdatasync)</span><span class="bar-val">1,775 ops/s · 0.55 ms</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:93.8%"></div></div>
+              <div class="bar-row">
+                <div class="bar-head"><span class="bar-name">PostgreSQL 15 pgbench 1c</span><span class="bar-val">1,892 ops/s · 0.53 ms</span></div>
+                <div class="bar-track"><div class="bar-fill" style="width:81.5%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-head"><span class="bar-name">SQLite Pure C -O3 1c (FULL)</span><span class="bar-val">1,112 ops/s · 1.09 ms</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:58.8%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:47.9%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-head"><span class="bar-name">Redis 7 C 1c (AOF always)</span><span class="bar-val">824 ops/s</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:43.6%"></div></div>
+                <div class="bar-track"><div class="bar-fill" style="width:35.5%"></div></div>
               </div>
             </div>
           </div>
@@ -585,14 +585,14 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
           <div class="bench-grid">
             <div class="bench-card">
               <h3>Cold-Disk Point-Get (100k × ~2 KB incompressible)</h3>
-              <div class="bench-meta">382–432 MB on disk · 32 MB engine cache · Linux drop_caches before run</div>
+              <div class="bench-meta">432–453 MB on disk · 32 MB engine cache · Linux drop_caches before run</div>
               <div class="bar-row">
                 <div class="bar-head"><span class="bar-name">PostgreSQL 15 (pgbench C 16c, no RLS)</span><span class="bar-val">29,556 ops/s · 0.54 ms</span></div>
                 <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
               </div>
               <div class="bar-row is-zdb">
-                <div class="bar-head"><span class="bar-name">ZDB (16c WS + RLS · 382 MB on pd-ssd)</span><span class="bar-val">12,161 ops/s · p99 3.42 ms</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:41.1%"></div></div>
+                <div class="bar-head"><span class="bar-name">ZDB (16c WS · 453 MiB on pd-ssd)</span><span class="bar-val">10,940 ops/s · p99 4.02 ms</span></div>
+                <div class="bar-track"><div class="bar-fill" style="width:37.0%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-head"><span class="bar-name">SQLite Pure C -O3 (1t embedded · 200 MB)</span><span class="bar-val">3,816 ops/s · 0.22 ms</span></div>
@@ -608,8 +608,8 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
                 <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
               </div>
               <div class="bar-row is-zdb">
-                <div class="bar-head"><span class="bar-name">ZDB (16c WS + RLS · SSTable v2)</span><span class="bar-val">1,099 ops/s · 8.17 ms</span></div>
-                <div class="bar-track"><div class="bar-fill" style="width:47.8%"></div></div>
+                <div class="bar-head"><span class="bar-name">ZDB (16c WS · SSTable v2)</span><span class="bar-val">803 ops/s · 13.5 ms</span></div>
+                <div class="bar-track"><div class="bar-fill" style="width:34.9%"></div></div>
               </div>
               <div class="bar-row">
                 <div class="bar-head"><span class="bar-name">SQLite Pure C -O3 (1t embedded)</span><span class="bar-val">249 ops/s · 3.93 ms</span></div>
@@ -620,7 +620,7 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
         </div>
 
         <div class="bench-note">
-          <strong>Methodology &amp; trade-offs:</strong> PostgreSQL 15 leads on 16c concurrent durable writes (<code>19.6k</code> native / <code>12.3k</code> Node vs ZDB <code>9.5k</code> / <code>9.2k</code>) and cold-disk larger-than-cache scans, SQLite Pure C <code>-O3</code> leads on single-thread embedded range scans (<code>107.7k</code> vs <code>22k</code>), and Redis leads on volatile/no-RLS KV lookups. On the exact same Node.js 22 runtime with real RLS + composite indexes + strict <code>fdatasync</code>, ZDB beats <strong>PostgreSQL <code>pg</code></strong> in both Point-Get and Range+Sort, beats <strong>Redis AOF</strong> in 1c &amp; 16c durable writes, and outperforms <strong>PocketBase &amp; SurrealDB by 1.9×–9.7× (3.7×–9.7× at 16 clients)</strong> with <strong>5.6×–9.8× less RAM</strong>. See <a href="specs/benchmarks.html">Benchmark Methodology</a> for exact hardware specs, durability tiers, and reproducible commands.
+          <strong>Methodology &amp; trade-offs:</strong> PostgreSQL 15 leads on 16c concurrent durable writes (<code>19.6k</code> native / <code>12.3k</code> Node vs ZDB <code>12.7k</code> / <code>11.3k</code>) and cold-disk larger-than-cache scans, SQLite Pure C <code>-O3</code> leads on single-thread embedded range scans (<code>107.7k</code> vs <code>22k</code>), and Redis leads on volatile/no-RLS KV lookups. On Node.js 22 with real RLS + composite indexes + strict <code>fdatasync</code>, ZDB beats <strong>PostgreSQL <code>pg</code></strong> in Point-Get, 1c Durable Writes, and Range+Sort (with lower 16c write p99), beats <strong>Redis AOF</strong> in 1c &amp; 16c durable writes, and outperforms <strong>PocketBase &amp; SurrealDB by 1.9×–10× (3.9×–10× at 16 clients)</strong> with <strong>5.4×–9.5× less RAM</strong>. See <a href="specs/benchmarks.html">Benchmark Methodology</a> for exact hardware specs, durability tiers, and reproducible commands.
         </div>
       </div>
     </section>

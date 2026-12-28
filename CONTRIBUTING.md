@@ -34,12 +34,12 @@ zig build bench -- --smoke
 You can also run targeted subsystem test suites during development:
 
 ```bash
-zig build test-jalon0   # Canonical model, codecs, I/O, conformance, 1,024-seed DST
-zig build test-jalon1   # Storage, partition, query, RLS, realtime Class A, server
-zig build test-jalon2   # Realtime Class B/C, revocation, backpressure, DST
-zig build test-jalon3   # Online indexing, GC, fulltext, archive, Gateway/Core
-zig build test-jalon4   # Single-Group Raft DST and cluster tests
-zig build test-jalon5   # Multi-Raft routing, migration, scatter-gather, global index
+zig build test-core       # Canonical model, codecs, I/O, conformance, 1,024-seed DST
+zig build test-storage    # Storage, partition, query, RLS, realtime Class A, server
+zig build test-realtime   # Realtime Class B/C, revocation, backpressure, DST
+zig build test-ops        # Online indexing, GC, fulltext, archive, Gateway/Core
+zig build test-raft       # Single-Group Raft DST and cluster tests
+zig build test-multiraft  # Multi-Raft routing, migration, scatter-gather, global index
 ```
 
 ### TypeScript SDK, React SDK & CLI

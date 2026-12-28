@@ -160,6 +160,25 @@ pub fn build(b: *std.Build) void {
     test_jalon5.dependOn(&run_cluster_multi_raft_tests.step);
     test_jalon5.dependOn(&run_jalon5_blackbox_tests.step);
 
+    // Clean subsystem test step aliases
+    const test_core_step = b.step("test-core", "Run canonical model, codec, IO, conformance, and DST tests");
+    test_core_step.dependOn(test_jalon0);
+
+    const test_storage_step = b.step("test-storage", "Run storage, partition, query, RLS, realtime Class A, and server tests");
+    test_storage_step.dependOn(test_jalon1);
+
+    const test_realtime_step = b.step("test-realtime", "Run realtime Class B/C, revocation, backpressure, and DST tests");
+    test_realtime_step.dependOn(test_jalon2);
+
+    const test_ops_step = b.step("test-ops", "Run online indexing, GC, fulltext, archive, and Gateway/Core tests");
+    test_ops_step.dependOn(test_jalon3);
+
+    const test_raft_step = b.step("test-raft", "Run Single-Group Raft DST and cluster tests");
+    test_raft_step.dependOn(test_jalon4);
+
+    const test_multiraft_step = b.step("test-multiraft", "Run Multi-Raft routing, migration, scatter-gather, and global index tests");
+    test_multiraft_step.dependOn(test_jalon5);
+
     const challenger_core_tests = b.addTest(.{
         .name = "zdb-challenger-core-tests",
         .root_module = b.createModule(.{

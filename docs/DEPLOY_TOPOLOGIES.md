@@ -163,15 +163,15 @@ Verify Zig toolchain (`0.17.1`) and run the server build plus local Gateway/Core
 zig version
 zig build server
 
-# Jalon 3: Online indexing, GC, full-text, local S3/GCS backup/restore (database_epoch bump),
-#          and end-to-end two-process localhost Gateway <-> Core integration
-zig build test-jalon3
+# Online indexing, GC, full-text, local S3/GCS backup/restore (database_epoch bump),
+# and end-to-end two-process localhost Gateway <-> Core integration
+zig build test-ops
 
-# Jalon 4: Single-Group Raft DST partitions/failover + local cluster_single_raft smoke test
-zig build test-jalon4
+# Single-Group Raft DST partitions/failover + local cluster_single_raft smoke test
+zig build test-raft
 
-# Jalon 5: Multi-Raft dynamic routing, partition splits, bucketing, scatter-gather + cluster_multi_raft smoke test
-zig build test-jalon5
+# Multi-Raft dynamic routing, partition splits, bucketing, scatter-gather + cluster_multi_raft smoke test
+zig build test-multiraft
 
 # Cross-platform FFI targets & 12-workload smoke benchmark
 zig build c-abi
