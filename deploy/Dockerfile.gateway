@@ -1,14 +1,14 @@
 # ZDB Stateless Gateway Multi-Stage Dockerfile
 # Runs zdb-server in --mode=gateway (HTTP/WebSocket edge, JWT/OIDC auth, routing, fan-out).
 # Configured with Cloud Run / stateless container defaults (PORT=8080, /healthz, /metrics).
-# Local verification only (R5): never provisioned against live cloud infrastructure.
 
 ARG ZIG_VERSION=0.17.1
 ARG DEBIAN_BASE=debian:bookworm-slim
 
-FROM ${DEBIAN_BASE} AS builder
+FROM --platform=$BUILDPLATFORM ${DEBIAN_BASE} AS builder
 
 ARG ZIG_VERSION
+ARG BUILDARCH
 ARG TARGETARCH
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -18,10 +18,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN set -eu; \
-    case "${TARGETARCH:-amd64}" in \
+    case "${BUILDARCH:-amd64}" in \
       amd64) ZIG_ARCH="x86_64" ;; \
       arm64) ZIG_ARCH="aarch64" ;; \
-      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+      *) echo "Unsupported BUILDARCH: ${BUILDARCH}" >&2; exit 1 ;; \
     esac; \
     ZIG_TARBALL="zig-${ZIG_ARCH}-linux-${ZIG_VERSION}.tar.xz"; \
     curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/${ZIG_TARBALL}" -o "/tmp/${ZIG_TARBALL}"; \
