@@ -487,11 +487,16 @@ test("Wave 18 L7: throwing watch() snapshot callback cleans up subscription (unf
 
     const builder = new ZdbBuilder(mockTransport, "/items");
     let deltaCount = 0;
-    const unsub = await builder.watch((ev) => {
-      if (ev.type === "delta") deltaCount += 1;
-    });
-    assert.equal(deltaCount, 10_000, "earlyEvents buffer must be capped at MAX_EARLY_EVENTS (10_000)");
-    await unsub();
+    await assert.rejects(
+      () =>
+        builder.watch((ev) => {
+          if (ev.type === "delta") deltaCount += 1;
+        }),
+      (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.CURSOR_EXPIRED,
+      "earlyEvents overflow (>10_000) must reject with CURSOR_EXPIRED instead of silently dropping deltas",
+    );
+    assert.equal(deltaCount, 0);
+    await new Promise((r) => setTimeout(r, 15));
     assert.equal(unsubscribed, true);
   }
 });

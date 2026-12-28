@@ -533,6 +533,13 @@ pub const CoreRpcServer = struct {
 
             if (self.stop_requested.load(.acquire)) break;
 
+            // Fast non-blocking check under shared lock: avoid stalling readers with an exclusive
+            // drained lock every 25 ms when no Gateway subscriptions are active.
+            self.runtime.lockEngineShared();
+            const maybe_active = self.realtime_engine.activeCount() > 0;
+            self.runtime.unlockEngineShared();
+            if (!maybe_active) continue;
+
             // Guaranteed idle-time flush for throttled Class C invalidations and any coalesced deltas
             // when at least one Gateway subscription is active.
             self.runtime.lockEngineExclusiveDrained();

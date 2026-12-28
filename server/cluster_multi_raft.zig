@@ -232,8 +232,6 @@ const ConcurrentPosixStorageIO = struct {
     fn renameImpl(ptr: *anyopaque, old_path: []const u8, new_path: []const u8) StorageError!void {
         const self: *ConcurrentPosixStorageIO = @ptrCast(@alignCast(ptr));
         self.base_dir.rename(old_path, self.base_dir, new_path, self.io) catch |err| return mapError(err);
-        const parent = std.fs.path.dirname(new_path) orelse ".";
-        try syncDirImpl(ptr, parent);
     }
 
     fn removeImpl(ptr: *anyopaque, path: []const u8) StorageError!void {

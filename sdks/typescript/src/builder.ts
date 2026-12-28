@@ -1,10 +1,12 @@
 import {
   ABSENT,
   ChangeOp,
+  ErrorCode,
   FilterOp,
   MutationOp,
   SortDirection,
   SubscriptionKind,
+  ZdbError,
   hasOwn,
   isZdbTaggedValue,
   type ChangeEvent,
@@ -335,6 +337,7 @@ function createFilteredWatchHandler<T>(
   spec: SubscribeQuerySpec,
   cb: WatchCallback<T>,
   onInvalidate?: (subscriptionId: bigint) => Promise<RecordEnvelope[] | null>,
+  isActive?: () => boolean,
 ): {
   onAck: (ack: SubscribeAck) => void;
   onTransportEvent: WatchCallback<ZdbValue>;
@@ -482,7 +485,7 @@ function createFilteredWatchHandler<T>(
                 } catch {
                   // Prevent throwing user callback from becoming an unhandled Promise rejection
                 }
-              } else {
+              } else if (!isActive || isActive()) {
                 try {
                   cb(ev as WatchEvent<T>);
                 } catch {
@@ -784,6 +787,7 @@ export class ZdbBuilder<T = ZdbValue> {
 
     let snapshotEmitted = false;
     let aborted = false;
+    let earlyOverflow = false;
     let earlyEvents: WatchEvent<ZdbValue>[] | null = null;
 
     if (querySpec) {
@@ -797,12 +801,13 @@ export class ZdbBuilder<T = ZdbValue> {
         } catch {
           return null;
         }
-      });
+      }, () => active);
       const queuedHandler: WatchCallback<ZdbValue> = (ev) => {
         if (aborted) return;
         if (!snapshotEmitted) {
           if (earlyEvents === null) earlyEvents = [ev];
           else if (earlyEvents.length < MAX_EARLY_EVENTS) earlyEvents.push(ev);
+          else earlyOverflow = true;
           return;
         }
         onTransportEvent(ev);
@@ -815,6 +820,12 @@ export class ZdbBuilder<T = ZdbValue> {
         querySpec,
       );
       try {
+        if (earlyOverflow) {
+          throw new ZdbError(
+            ErrorCode.CURSOR_EXPIRED,
+            "Early watch delta buffer overflow (>10000 events); resynchronize subscription",
+          );
+        }
         onAck(ack);
         snapshotEmitted = true;
         if (earlyEvents !== null) {
@@ -845,6 +856,7 @@ export class ZdbBuilder<T = ZdbValue> {
       if (!snapshotEmitted) {
         if (earlyEvents === null) earlyEvents = [ev];
         else if (earlyEvents.length < MAX_EARLY_EVENTS) earlyEvents.push(ev);
+        else earlyOverflow = true;
         return;
       }
       rawCb(ev);
@@ -856,6 +868,12 @@ export class ZdbBuilder<T = ZdbValue> {
       opts.cursor,
     );
     try {
+      if (earlyOverflow) {
+        throw new ZdbError(
+          ErrorCode.CURSOR_EXPIRED,
+          "Early watch delta buffer overflow (>10000 events); resynchronize subscription",
+        );
+      }
       cb({
         type: "snapshot",
         subscriptionId: ack.subscriptionId,

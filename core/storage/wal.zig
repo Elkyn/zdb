@@ -499,6 +499,17 @@ pub const Wal = struct {
         errdefer self.close();
 
         try self.loadDurableWatermark();
+        // Wave 18.1: When opening in single-fdatasync mode (`sync_durable_meta_per_commit == false`),
+        // remove any leftover `wal_durable.meta` from an earlier strict-mode run so a later reverse
+        // flip back to strict mode can never treat a stale frozen watermark as authoritative.
+        if (!config.sync_durable_meta_per_commit and self.has_durable_meta) {
+            const meta_path = try self.durableMetaPath(allocator);
+            defer allocator.free(meta_path);
+            io.remove(meta_path) catch {};
+            io.syncDir(self.dir) catch {};
+            self.has_durable_meta = false;
+            @atomicStore(u64, &self.persisted_durable_seq, 0, .release);
+        }
 
         // K3: Best-effort cleanup of any orphaned crash-staged WAL segment temp file before listing.
         {
@@ -3207,7 +3218,8 @@ test "Wave 18 L5: Stale wal_durable.meta in single-fdatasync mode still detects 
             try testing.expectEqual(@as(u64, 1), wal_strict.persistedDurableSeq());
         }
 
-        // Reopen in single-fdatasync mode (`wal_durable.meta` remains on disk frozen at seq 1) and commit seqs 2, 3, 4
+        // Reopen in single-fdatasync mode: stale `wal_durable.meta` is purged on open so neither
+        // fast mode nor a subsequent reverse flip back to strict mode can trust a frozen watermark!
         {
             var wal_fast = try Wal.open(testing.allocator, sio, "w18_stale_meta/wal", .{
                 .max_segment_bytes = 64 * 1024,
@@ -3215,8 +3227,8 @@ test "Wave 18 L5: Stale wal_durable.meta in single-fdatasync mode still detects 
                 .sync_durable_meta_per_commit = false,
             });
             defer wal_fast.close();
-            try testing.expect(wal_fast.has_durable_meta);
-            try testing.expectEqual(@as(u64, 1), wal_fast.persistedDurableSeq());
+            try testing.expect(!wal_fast.has_durable_meta);
+            try testing.expectEqual(@as(u64, 0), wal_fast.persistedDurableSeq());
 
             const p2 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k2", .value = "fast-2" }}, &.{});
             defer testing.allocator.free(p2);
@@ -3229,8 +3241,7 @@ test "Wave 18 L5: Stale wal_durable.meta in single-fdatasync mode still detects 
             frame3_off = wal_fast.active_offset;
             try wal_fast.appendFrame(3, p3, true);
             try wal_fast.appendFrame(4, p4, true);
-            // Frozen meta still at 1!
-            try testing.expectEqual(@as(u64, 1), wal_fast.persistedDurableSeq());
+            try testing.expectEqual(@as(u64, 0), wal_fast.persistedDurableSeq());
         }
 
         // Corrupt frame 3 payload (above stale watermark 1, before committed synced frame 4!)
@@ -3244,19 +3255,22 @@ test "Wave 18 L5: Stale wal_durable.meta in single-fdatasync mode still detects 
             try sio.fsync(h);
         }
 
-        // Recovery in single-fdatasync mode MUST detect committed frame 4 after corrupt frame 3 -> CorruptWal!
-        var wal_check = try Wal.open(testing.allocator, sio, "w18_stale_meta/wal", .{
-            .max_segment_bytes = 64 * 1024,
-            .preallocate_segments = true,
-            .sync_durable_meta_per_commit = false,
-        });
-        defer wal_check.close();
-        var count: usize = 0;
-        try testing.expectError(error.CorruptWal, wal_check.recoverAndReplay(1, &count, struct {
-            fn onFrame(c: *usize, _: u64, _: []const u8) !void {
-                c.* += 1;
-            }
-        }.onFrame));
+        // Recovery in BOTH single-fdatasync mode AND reverse strict mode MUST detect committed
+        // frame 4 after corrupt frame 3 -> CorruptWal!
+        for ([_]bool{ false, true }) |strict_mode| {
+            var wal_check = try Wal.open(testing.allocator, sio, "w18_stale_meta/wal", .{
+                .max_segment_bytes = 64 * 1024,
+                .preallocate_segments = true,
+                .sync_durable_meta_per_commit = strict_mode,
+            });
+            defer wal_check.close();
+            var count: usize = 0;
+            try testing.expectError(error.CorruptWal, wal_check.recoverAndReplay(1, &count, struct {
+                fn onFrame(c: *usize, _: u64, _: []const u8) !void {
+                    c.* += 1;
+                }
+            }.onFrame));
+        }
     }
 
     // 2. Multi-frame coalesced batch (4 frames: seqs 2, 3, 4, 5) in single-fdatasync mode:

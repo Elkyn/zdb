@@ -898,7 +898,7 @@ export class NormalizedRecordCache {
       this.assertGeneration(gen);
       const cloned = cloneRecordEnvelope(rec);
       const existing = this.records.get(cloned.path);
-      if (existing && cloned.revision > 0n && existing.revision > cloned.revision) {
+      if (existing && existing.revision > cloned.revision) {
         continue;
       }
       this.records.set(cloned.path, cloned);
@@ -947,6 +947,10 @@ export class NormalizedRecordCache {
     for (const item of resp.items) {
       this.assertGeneration(gen);
       const cloned = cloneRecordEnvelope(item);
+      const existing = this.records.get(cloned.path);
+      if (existing && existing.revision > cloned.revision) {
+        continue;
+      }
       this.records.set(cloned.path, cloned);
       await this.storage.set("records", cloned.path, encodeJsonBytes(cloned));
       this.assertGeneration(gen);
@@ -966,6 +970,10 @@ export class NormalizedRecordCache {
       if (ref.record) {
         this.assertGeneration(gen);
         const cloned = cloneRecordEnvelope(ref.record);
+        const existing = this.records.get(cloned.path);
+        if (existing && existing.revision > cloned.revision) {
+          continue;
+        }
         this.records.set(cloned.path, cloned);
         await this.storage.set("records", cloned.path, encodeJsonBytes(cloned));
         this.assertGeneration(gen);
@@ -981,17 +989,19 @@ export class NormalizedRecordCache {
     if (req.exactGet && resp.items.length === 0 && resolved && resolved.subpath === "") {
       this.assertGeneration(gen);
       const existing = this.records.get(resolved.boundaryPath);
-      const tomb: RecordEnvelope = {
-        partitionId: resolved.partitionId,
-        path: resolved.boundaryPath,
-        revision: resp.snapshotRevision,
-        generation: existing?.generation ?? 0n,
-        deleted: true,
-        payload: {},
-      };
-      this.records.set(tomb.path, tomb);
-      await this.storage.set("records", tomb.path, encodeJsonBytes(tomb));
-      this.assertGeneration(gen);
+      if (!existing || resp.snapshotRevision >= existing.revision) {
+        const tomb: RecordEnvelope = {
+          partitionId: resolved.partitionId,
+          path: resolved.boundaryPath,
+          revision: resp.snapshotRevision,
+          generation: existing?.generation ?? 0n,
+          deleted: true,
+          payload: {},
+        };
+        this.records.set(tomb.path, tomb);
+        await this.storage.set("records", tomb.path, encodeJsonBytes(tomb));
+        this.assertGeneration(gen);
+      }
       this.clampBootstrappedCheckpointForPath(
         tomb.partitionId,
         tomb.path,
