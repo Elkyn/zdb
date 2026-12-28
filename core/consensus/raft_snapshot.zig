@@ -2365,10 +2365,7 @@ fn applyCatalogMetadataFromParts(
     indexes: []const SnapshotIndex,
     boundaries: []const SnapshotBoundary,
 ) anyerror!void {
-    if (pe.lsm.manifest.database_epoch != database_epoch) {
-        pe.lsm.manifest.database_epoch = database_epoch;
-        try pe.lsm.manifest.save();
-    }
+    try pe.lsm.setDatabaseEpoch(database_epoch);
 
     if (membership_store) |ms| {
         var mit = ms.entries.valueIterator();

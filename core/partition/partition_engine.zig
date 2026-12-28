@@ -2432,8 +2432,13 @@ pub const PartitionEngine = struct {
             }
         }
 
-        // Enforce payload size limit, schemas, and bounded array indexing
+        // Enforce payload depth limit, size limit, schemas, and bounded array indexing
         if (!new_deleted) {
+            validateValueDepth(new_payload, 0) catch {
+                new_payload.deinit(self.allocator);
+                payload_owned = false;
+                return .{ .err = .invalid_argument };
+            };
             model.enforcePayloadLimit(new_payload, self.record_config) catch {
                 new_payload.deinit(self.allocator);
                 payload_owned = false;
@@ -2756,6 +2761,23 @@ fn deinitPreRecordMap(allocator: Allocator, map: *std.StringHashMapUnmanaged(Pre
 }
 
 // --- Subpath & Object Mutation Helpers (identical semantics to ReferenceEngine) ---
+
+fn validateValueDepth(val: Value, depth: usize) error{MaxDepthExceeded}!void {
+    if (depth > storage_codec.max_value_depth) return error.MaxDepthExceeded;
+    switch (val) {
+        .array => |items| {
+            for (items) |item| {
+                try validateValueDepth(item, depth + 1);
+            }
+        },
+        .object => |fields| {
+            for (fields) |f| {
+                try validateValueDepth(f.value, depth + 1);
+            }
+        },
+        else => {},
+    }
+}
 
 fn setSubpath(allocator: Allocator, root: Value, subpath: []const u8, new_val: Value) error{ TypeMismatch, OutOfMemory }!Value {
     if (subpath.len == 0) {
@@ -3530,4 +3552,139 @@ test "Wave 17 K5/P2-16: PartitionMetaCache rejects stale seq regression and inva
         try testing.expectEqual(@as(usize, 1), post_hits.len);
         try testing.expectEqualStrings("/orgs/acme/posts/p1", post_hits[0].bytes);
     }
+}
+
+test "Wave 18 L6: PartitionEngine rejects merged subpath payloads exceeding storage_codec.max_value_depth at write time" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var rng = io_mod.Rng.init(1806);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(alloc, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(alloc, sim_io.storageIO(), clock.clock(), "w18_l6_depth_db", .{});
+    defer lsm.close();
+
+    var boundaries = try BoundaryRegistry.initDefault(alloc, 8);
+    defer boundaries.deinit();
+    var schemas = SchemaRegistry.init(alloc);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(alloc);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(alloc, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    const buildNestedArray = struct {
+        fn build(a: Allocator, levels: usize) !Value {
+            var cur: Value = .{ .int64 = 7 };
+            errdefer cur.deinit(a);
+            for (0..levels) |_| {
+                const elem = try a.alloc(Value, 1);
+                elem[0] = cur;
+                cur = .{ .array = elem };
+            }
+            return cur;
+        }
+    }.build;
+
+    // 1. Submitting a 62-deep value under a 4-segment subpath `/a/b/c/d` (total depth = 4 + 62 = 66 > 64)
+    //    MUST be cleanly rejected at write time with `.invalid_argument` and NEVER persisted!
+    const deep_62 = try buildNestedArray(alloc, 62);
+    defer deep_62.deinit(alloc);
+    try deep_62.validate(); // Standalone value is <= 64, only merged depth exceeds 64!
+
+    const rej_set = try pe.mutate(.{
+        .client_id = "l6-client",
+        .mutation_id = "m-too-deep-set",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p_deep/a/b/c/d"),
+        .payload = deep_62,
+    }, null);
+    defer rej_set.deinit(alloc);
+    try testing.expect(rej_set == .err);
+    try testing.expectEqual(ErrorCode.invalid_argument, rej_set.err);
+
+    // Verify record was NOT persisted as an unreadable entry!
+    const after_rej = try pe.getWithMetadata(alloc, try Path.parse("/orgs/acme/posts/p_deep"), null, null);
+    defer after_rej.deinit(alloc);
+    try testing.expect(!after_rej.found);
+
+    // 2. Also verify `.tx` rejects the same over-deep subpath write atomically!
+    const tx_ops = [_]TxSubOp{
+        .{
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p_deep/a/b/c/d"),
+            .payload = deep_62,
+        },
+    };
+    const rej_tx = try pe.mutate(.{
+        .client_id = "l6-client",
+        .mutation_id = "m-too-deep-tx",
+        .op = .tx,
+        .path = try Path.parse("/orgs/acme/posts/p_deep"),
+        .tx = .{
+            .partition_id = "acme",
+            .ops = &tx_ops,
+        },
+    }, null);
+    defer rej_tx.deinit(alloc);
+    try testing.expect(rej_tx == .err);
+    try testing.expectEqual(ErrorCode.invalid_argument, rej_tx.err);
+
+    // 3. A valid value whose merged depth is exactly 64 (4-segment subpath + 60-deep value = 64)
+    //    MUST write AND read back cleanly!
+    const ok_60 = try buildNestedArray(alloc, 60);
+    defer ok_60.deinit(alloc);
+
+    const ok_set = try pe.mutate(.{
+        .client_id = "l6-client",
+        .mutation_id = "m-exact-64",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p_ok/a/b/c/d"),
+        .payload = ok_60,
+    }, null);
+    defer ok_set.deinit(alloc);
+    try testing.expect(ok_set == .ok);
+
+    const got_ok = try pe.getWithMetadata(alloc, try Path.parse("/orgs/acme/posts/p_ok"), null, null);
+    defer got_ok.deinit(alloc);
+    try testing.expect(got_ok.found);
+
+    // 4. Patching under the 4-segment subpath with a 60-deep field (merged depth = 4 + 1 + 60 = 65 > 64)
+    //    MUST also be rejected cleanly!
+    const seed_obj = try model.buildCanonicalObject(alloc, &.{
+        .{ .key = "k", .value = .{ .int64 = 1 } },
+    });
+    defer seed_obj.deinit(alloc);
+    const seed_res = try pe.mutate(.{
+        .client_id = "l6-client",
+        .mutation_id = "m-patch-seed",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p_patch/a/b/c/d"),
+        .payload = seed_obj,
+    }, null);
+    defer seed_res.deinit(alloc);
+    try testing.expect(seed_res == .ok);
+
+    const patch_payload = try model.buildCanonicalObject(alloc, &.{
+        .{ .key = "nested", .value = ok_60 },
+    });
+    defer patch_payload.deinit(alloc);
+    const rej_patch = try pe.mutate(.{
+        .client_id = "l6-client",
+        .mutation_id = "m-too-deep-patch",
+        .op = .patch,
+        .path = try Path.parse("/orgs/acme/posts/p_patch/a/b/c/d"),
+        .payload = patch_payload,
+    }, null);
+    defer rej_patch.deinit(alloc);
+    try testing.expect(rej_patch == .err);
+    try testing.expectEqual(ErrorCode.invalid_argument, rej_patch.err);
+
+    // Existing record remains cleanly readable!
+    const got_patch = try pe.getWithMetadata(alloc, try Path.parse("/orgs/acme/posts/p_patch"), null, null);
+    defer got_patch.deinit(alloc);
+    try testing.expect(got_patch.found);
 }

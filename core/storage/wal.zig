@@ -471,6 +471,7 @@ pub const Wal = struct {
     coalesce_active: bool = false,
     coalesce_buf: std.ArrayList(u8) = .empty,
     coalesce_max_seq: u64 = 0,
+    coalesce_last_durable_offset: ?usize = null,
     pipeline_batch_open: std.atomic.Value(bool) = .init(false),
 
     // Pipelined 2-phase flush ordering, atomic durable archive fence & buffer recycling state.
@@ -775,14 +776,37 @@ pub const Wal = struct {
         }
         self.coalesce_buf.clearRetainingCapacity();
         self.coalesce_max_seq = 0;
+        self.coalesce_last_durable_offset = null;
         self.coalesce_active = true;
     }
 
     pub fn abortCoalescedBatch(self: *Wal) void {
         self.coalesce_buf.clearRetainingCapacity();
         self.coalesce_max_seq = 0;
+        self.coalesce_last_durable_offset = null;
         self.coalesce_active = false;
         self.pipeline_batch_open.store(false, .release);
+    }
+
+    /// In single-fdatasync mode (`!sync_durable_meta_per_commit`), only the final durable frame
+    /// of a coalesced batch carries `frame_flag_synced` so a multi-frame batch torn mid-write
+    /// (e.g. frame #1 torn while frames #2..#(N-1) survived) recovers cleanly instead of
+    /// masquerading as mid-log corruption (L5 / Opus F3).
+    fn stampLastCoalescedDurableFrame(self: *Wal) void {
+        const off = self.coalesce_last_durable_offset orelse return;
+        self.coalesce_last_durable_offset = null;
+        if (self.config.sync_durable_meta_per_commit) return;
+        if (off + frame_header_bytes > self.coalesce_buf.items.len) return;
+        const raw_len = std.mem.readInt(u32, self.coalesce_buf.items[off..][0..4], .little);
+        const payload_len: usize = @intCast(raw_len & ~frame_flag_synced);
+        if (off + frame_header_bytes + payload_len > self.coalesce_buf.items.len) return;
+        const seq = std.mem.readInt(u64, self.coalesce_buf.items[off + 8 ..][0..8], .little);
+        finalizeFrameHeaderInPlace(
+            self.coalesce_buf.items[off .. off + frame_header_bytes + payload_len],
+            seq,
+            payload_len,
+            true,
+        );
     }
 
     fn recycleBufferLocked(self: *Wal, buf: *std.ArrayList(u8)) void {
@@ -851,6 +875,7 @@ pub const Wal = struct {
     /// Caller MUST hold write serialization (`LsmEngine.sync.write_mutex`) and MUST pass the
     /// returned ticket to `flushDetachedOrdered` (even if `ticket_id == 0`).
     pub fn detachCoalescedLocked(self: *Wal, committed_count: u64) WalError!WalFlushTicket {
+        self.stampLastCoalescedDurableFrame();
         const max_seq = self.coalesce_max_seq;
         self.coalesce_max_seq = 0;
         self.coalesce_active = false;
@@ -955,6 +980,7 @@ pub const Wal = struct {
 
     pub fn close(self: *Wal) void {
         self.coalesce_buf.deinit(self.allocator);
+        self.coalesce_last_durable_offset = null;
         self.coalesce_active = false;
         self.pipeline_batch_open.store(false, .release);
         for (0..self.recycled_buf_count) |i| {
@@ -1157,8 +1183,10 @@ pub const Wal = struct {
         if (self.shouldPreallocate()) {
             self.zeroFillRange(tmp_h, wal_header_bytes, self.config.max_segment_bytes) catch |err| switch (err) {
                 error.NoSpaceLeft => {
-                    // Degrade gracefully when disk quota is smaller than a full pre-allocated segment
-                    self.io.truncate(tmp_h, wal_header_bytes) catch {};
+                    // Degrade gracefully when disk quota is smaller than a full pre-allocated segment,
+                    // but NEVER publish a segment if shrinking back to header size fails (especially
+                    // for a recycled segment whose tail could still hold stale committed frames!).
+                    try self.io.truncate(tmp_h, wal_header_bytes);
                 },
                 else => return err,
             };
@@ -1310,7 +1338,9 @@ pub const Wal = struct {
             const frame_buf = self.coalesce_buf.items[start_len .. start_len + total_bytes];
             const written = encodeWriteBatchInto(frame_buf[frame_header_bytes..], batch);
             std.debug.assert(written == payload_len);
-            finalizeFrameHeaderInPlace(frame_buf, seq, payload_len, durable_flag);
+            const defer_sync_flag = !self.config.sync_durable_meta_per_commit;
+            finalizeFrameHeaderInPlace(frame_buf, seq, payload_len, if (defer_sync_flag) false else durable_flag);
+            if (defer_sync_flag and durable_flag) self.coalesce_last_durable_offset = start_len;
             if (seq > self.coalesce_max_seq) self.coalesce_max_seq = seq;
             return;
         }
@@ -1356,7 +1386,9 @@ pub const Wal = struct {
             const frame_buf = self.coalesce_buf.items[start_len .. start_len + total_bytes];
             const written = encodeBatchPayloadInto(frame_buf[frame_header_bytes..], entries, range_deletes);
             std.debug.assert(written == payload_len);
-            finalizeFrameHeaderInPlace(frame_buf, seq, payload_len, durable_flag);
+            const defer_sync_flag = !self.config.sync_durable_meta_per_commit;
+            finalizeFrameHeaderInPlace(frame_buf, seq, payload_len, if (defer_sync_flag) false else durable_flag);
+            if (defer_sync_flag and durable_flag) self.coalesce_last_durable_offset = start_len;
             if (seq > self.coalesce_max_seq) self.coalesce_max_seq = seq;
             return;
         }
@@ -1429,10 +1461,12 @@ pub const Wal = struct {
             const start_len = self.coalesce_buf.items.len;
             try self.coalesce_buf.resize(self.allocator, start_len + total_bytes);
             var cpos: usize = start_len;
+            const defer_sync_flag = !self.config.sync_durable_meta_per_commit;
             for (frames) |f| {
                 const frame_buf = self.coalesce_buf.items[cpos .. cpos + frame_header_bytes + f.payload.len];
                 @memcpy(frame_buf[frame_header_bytes..], f.payload);
-                finalizeFrameHeaderInPlace(frame_buf, f.seq, f.payload.len, durable_flag);
+                finalizeFrameHeaderInPlace(frame_buf, f.seq, f.payload.len, if (defer_sync_flag) false else durable_flag);
+                if (defer_sync_flag and durable_flag) self.coalesce_last_durable_offset = cpos;
                 cpos += frame_header_bytes + f.payload.len;
             }
             if (batch_max_seq > self.coalesce_max_seq) self.coalesce_max_seq = batch_max_seq;
@@ -1447,11 +1481,13 @@ pub const Wal = struct {
         defer if (heap_buf) |hb| self.allocator.free(hb);
         const buf = if (heap_buf) |hb| hb else stack_buf[0..total_bytes];
 
+        const single_fdatasync_mode = !self.config.sync_durable_meta_per_commit;
         var pos: usize = 0;
-        for (frames) |f| {
+        for (frames, 0..) |f, i| {
             const frame_buf = buf[pos .. pos + frame_header_bytes + f.payload.len];
             @memcpy(frame_buf[frame_header_bytes..], f.payload);
-            finalizeFrameHeaderInPlace(frame_buf, f.seq, f.payload.len, durable_flag);
+            const stamp_synced = durable_flag and (!single_fdatasync_mode or i + 1 == frames.len);
+            finalizeFrameHeaderInPlace(frame_buf, f.seq, f.payload.len, stamp_synced);
             pos += frame_header_bytes + f.payload.len;
         }
 
@@ -1480,6 +1516,7 @@ pub const Wal = struct {
         }
 
         if (self.coalesce_buf.items.len > 0) {
+            self.stampLastCoalescedDurableFrame();
             const pending = self.coalesce_buf.items;
             const max_seq = self.coalesce_max_seq;
             self.writeAndSyncRawLocked(pending, max_seq, true) catch |err| {
@@ -1488,8 +1525,10 @@ pub const Wal = struct {
             };
             self.coalesce_buf.clearRetainingCapacity();
             self.coalesce_max_seq = 0;
+            self.coalesce_last_durable_offset = null;
             self.coalesce_active = false;
         } else {
+            self.coalesce_last_durable_offset = null;
             self.coalesce_active = false;
             self.writeAndSyncRawLocked(&.{}, 0, true) catch |err| {
                 poison_err = err;
@@ -1528,6 +1567,10 @@ pub const Wal = struct {
         defer freeSegments(self.allocator, segs);
 
         const durable_watermark = @atomicLoad(u64, &self.persisted_durable_seq, .acquire);
+        // L5 / Astra F06 == Opus F5: `wal_durable.meta` is authoritative ONLY when actively maintained
+        // on every commit (`sync_durable_meta_per_commit == true`). A frozen leftover `wal_durable.meta`
+        // from an earlier strict-mode run must NEVER disable mid-log corruption scanning in single-fdatasync mode!
+        const meta_authoritative = self.has_durable_meta and self.config.sync_durable_meta_per_commit;
         var max_seq: u64 = 0;
         var last_valid_seq: u64 = flushed_seq;
 
@@ -1623,7 +1666,7 @@ pub const Wal = struct {
                     // without `wal_durable.meta`, scan the entire remaining segment for synced frames.
                     if (!is_active or
                         last_valid_seq < durable_watermark or
-                        (!self.has_durable_meta and try self.hasValidFollowingSyncedFrameScanning(h, offset + 1, file_size, last_valid_seq)))
+                        (!meta_authoritative and try self.hasValidFollowingSyncedFrameScanning(h, offset + 1, file_size, last_valid_seq)))
                     {
                         return error.CorruptWal;
                     }
@@ -1668,7 +1711,7 @@ pub const Wal = struct {
                     //   * Preserve fail-closed behavior on any synced frame (`is_synced_frame`) or following synced frame.
                     const frame_end = offset + frame_header_bytes + payload_len;
                     const within_durable_watermark = last_valid_seq < durable_watermark;
-                    const legacy_corruption = if (!self.has_durable_meta and is_active) blk: {
+                    const legacy_corruption = if (!meta_authoritative and is_active) blk: {
                         if (self.config.sync_durable_meta_per_commit) {
                             if (is_synced_frame) break :blk true;
                             if (frame_end < file_size and try self.hasValidFollowingSyncedFrame(h, frame_end, file_size)) {
@@ -3136,4 +3179,167 @@ test "Wave 17 K6-wal: durableArchiveFence advances strictly after fdatasync and 
     try testing.expect(wal.flush_poisoned);
     // Even after a valid handle could exist, poisoned WAL refuses all subsequent writes!
     try testing.expectError(error.InvalidHandle, wal.syncActive());
+}
+
+test "Wave 18 L5: Stale wal_durable.meta in single-fdatasync mode still detects mid-log corruption, and torn multi-frame coalesced batch recovers cleanly" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(1805);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    // 1. Stale `wal_durable.meta` from an earlier strict-mode run (frozen at seq 1) MUST NOT disable
+    //    mid-log corruption detection when later running in single-fdatasync mode (`sync_durable_meta_per_commit = false`)!
+    {
+        var frame3_off: u64 = 0;
+        {
+            // Strict mode creates `wal_durable.meta` at seq 1
+            var wal_strict = try Wal.open(testing.allocator, sio, "w18_stale_meta/wal", .{
+                .max_segment_bytes = 64 * 1024,
+                .preallocate_segments = true,
+                .sync_durable_meta_per_commit = true,
+            });
+            defer wal_strict.close();
+            const p1 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k1", .value = "strict-1" }}, &.{});
+            defer testing.allocator.free(p1);
+            try wal_strict.appendFrame(1, p1, true);
+            try testing.expect(wal_strict.has_durable_meta);
+            try testing.expectEqual(@as(u64, 1), wal_strict.persistedDurableSeq());
+        }
+
+        // Reopen in single-fdatasync mode (`wal_durable.meta` remains on disk frozen at seq 1) and commit seqs 2, 3, 4
+        {
+            var wal_fast = try Wal.open(testing.allocator, sio, "w18_stale_meta/wal", .{
+                .max_segment_bytes = 64 * 1024,
+                .preallocate_segments = true,
+                .sync_durable_meta_per_commit = false,
+            });
+            defer wal_fast.close();
+            try testing.expect(wal_fast.has_durable_meta);
+            try testing.expectEqual(@as(u64, 1), wal_fast.persistedDurableSeq());
+
+            const p2 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k2", .value = "fast-2" }}, &.{});
+            defer testing.allocator.free(p2);
+            const p3 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k3", .value = "fast-3" }}, &.{});
+            defer testing.allocator.free(p3);
+            const p4 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k4", .value = "fast-4" }}, &.{});
+            defer testing.allocator.free(p4);
+
+            try wal_fast.appendFrame(2, p2, true);
+            frame3_off = wal_fast.active_offset;
+            try wal_fast.appendFrame(3, p3, true);
+            try wal_fast.appendFrame(4, p4, true);
+            // Frozen meta still at 1!
+            try testing.expectEqual(@as(u64, 1), wal_fast.persistedDurableSeq());
+        }
+
+        // Corrupt frame 3 payload (above stale watermark 1, before committed synced frame 4!)
+        {
+            const h = try sio.open("w18_stale_meta/wal/wal_00000001.log", .{ .read = true, .write = true });
+            defer sio.close(h);
+            var b: [1]u8 = undefined;
+            _ = try sio.preadAll(h, &b, frame3_off + frame_header_bytes);
+            b[0] ^= 0xFF;
+            try sio.pwriteAll(h, &b, frame3_off + frame_header_bytes);
+            try sio.fsync(h);
+        }
+
+        // Recovery in single-fdatasync mode MUST detect committed frame 4 after corrupt frame 3 -> CorruptWal!
+        var wal_check = try Wal.open(testing.allocator, sio, "w18_stale_meta/wal", .{
+            .max_segment_bytes = 64 * 1024,
+            .preallocate_segments = true,
+            .sync_durable_meta_per_commit = false,
+        });
+        defer wal_check.close();
+        var count: usize = 0;
+        try testing.expectError(error.CorruptWal, wal_check.recoverAndReplay(1, &count, struct {
+            fn onFrame(c: *usize, _: u64, _: []const u8) !void {
+                c.* += 1;
+            }
+        }.onFrame));
+    }
+
+    // 2. Multi-frame coalesced batch (4 frames: seqs 2, 3, 4, 5) in single-fdatasync mode:
+    //    only the LAST frame (#5) carries `frame_flag_synced`. If power loss tears frame #2 (first of batch)
+    //    AND frame #5 never landed (or was torn) while frames #3 and #4 survived intact, recovery MUST
+    //    truncate cleanly back to seq 1 instead of returning CorruptWal!
+    {
+        const cfg = WalConfig{
+            .max_segment_bytes = 64 * 1024,
+            .preallocate_segments = true,
+            .sync_durable_meta_per_commit = false,
+        };
+        var batch2_start_off: u64 = 0;
+        var batch2_end_off: u64 = 0;
+        var frame5_off: u64 = 0;
+        {
+            var wal = try Wal.open(testing.allocator, sio, "w18_multiframe_tear/wal", cfg);
+            defer wal.close();
+
+            // Committed batch 1: seq 1
+            var wb1 = WriteBatch.init(testing.allocator);
+            defer wb1.deinit();
+            try wb1.put("k1", "committed-batch-1");
+            wal.beginCoalescedBatch();
+            try wal.appendBatchDirect(1, &wb1, true, false);
+            var t1 = try wal.detachCoalescedLocked(1);
+            try wal.flushDetachedOrdered(&t1);
+            batch2_start_off = wal.active_offset;
+
+            // Coalesced batch 2: 4 frames (seqs 2, 3, 4, 5)
+            wal.beginCoalescedBatch();
+            for (2..6) |s| {
+                var wb = WriteBatch.init(testing.allocator);
+                defer wb.deinit();
+                var kbuf: [16]u8 = undefined;
+                const k = try std.fmt.bufPrint(&kbuf, "k{d}", .{s});
+                try wb.put(k, "coalesced-frame-payload");
+                if (s == 5) {
+                    frame5_off = batch2_start_off + wal.coalesce_buf.items.len;
+                }
+                try wal.appendBatchDirect(s, &wb, true, false);
+            }
+            var t2 = try wal.detachCoalescedLocked(4);
+            try wal.flushDetachedOrdered(&t2);
+            batch2_end_off = wal.active_offset;
+        }
+
+        // Simulate unacked power-loss tear on batch 2:
+        // - Frame 2 (first frame of batch 2) has a torn/corrupted payload byte
+        // - Frames 3 & 4 survived completely intact on disk
+        // - Frame 5 (final frame carrying `frame_flag_synced`) never finished writing (zeroed/torn)!
+        {
+            const h = try sio.open("w18_multiframe_tear/wal/wal_00000001.log", .{ .read = true, .write = true });
+            defer sio.close(h);
+
+            // Corrupt frame 2 payload
+            var b: [1]u8 = undefined;
+            _ = try sio.preadAll(h, &b, batch2_start_off + frame_header_bytes);
+            b[0] ^= 0xFF;
+            try sio.pwriteAll(h, &b, batch2_start_off + frame_header_bytes);
+
+            // Zero out frame 5 (last frame did not land before power loss)
+            const frame5_len: usize = @intCast(batch2_end_off - frame5_off);
+            const zeros = try testing.allocator.alloc(u8, frame5_len);
+            defer testing.allocator.free(zeros);
+            @memset(zeros, 0);
+            try sio.pwriteAll(h, zeros, frame5_off);
+            try sio.fsync(h);
+        }
+
+        // Reopen & recover: frames 3 & 4 do NOT carry `frame_flag_synced`, so recovery MUST cleanly
+        // truncate/scrub the torn batch 2 and recover committed batch 1 (seq 1)!
+        var wal2 = try Wal.open(testing.allocator, sio, "w18_multiframe_tear/wal", cfg);
+        defer wal2.close();
+        var replayed: std.ArrayList(u64) = .empty;
+        defer replayed.deinit(testing.allocator);
+        const max_seq = try wal2.recoverAndReplay(1, &replayed, struct {
+            fn onFrame(list: *std.ArrayList(u64), seq: u64, _: []const u8) !void {
+                try list.append(std.testing.allocator, seq);
+            }
+        }.onFrame);
+        try testing.expectEqual(@as(u64, 1), max_seq);
+        try testing.expectEqualSlices(u64, &.{1}, replayed.items);
+        try testing.expectEqual(batch2_start_off, wal2.active_offset);
+    }
 }

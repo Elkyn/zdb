@@ -59,8 +59,9 @@ pub const SegmentStore = struct {
         defer self.allocator.free(tmp);
 
         const h = try self.io.open(tmp, .{ .read = true, .write = true, .create = true, .truncate = true });
+        var handle_open = true;
         errdefer {
-            self.io.close(h);
+            if (handle_open) self.io.close(h);
             self.io.remove(tmp) catch {};
         }
         if (data.len > 0) {
@@ -68,7 +69,9 @@ pub const SegmentStore = struct {
         }
         try self.io.fsync(h);
         self.io.close(h);
+        handle_open = false;
         try self.io.rename(tmp, full);
+        try self.io.syncDir(std.fs.path.dirname(full) orelse ".");
     }
 
     pub fn removeSst(self: *const SegmentStore, sst_id: u64) StorageError!void {

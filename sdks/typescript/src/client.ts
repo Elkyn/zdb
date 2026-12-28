@@ -406,6 +406,14 @@ export class ZdbClient implements ZdbTransport {
   }
 
   private allocReqId(): number {
+    const maxAttempts = this.pending.size + 2;
+    let attempts = 0;
+    while (this.nextReqId === 0 || this.pending.has(this.nextReqId)) {
+      this.nextReqId = (this.nextReqId + 1) >>> 0;
+      if (++attempts > maxAttempts) {
+        throw new ZdbError(ErrorCode.INTERNAL_ERROR, "No free request IDs available");
+      }
+    }
     const id = this.nextReqId;
     this.nextReqId = (this.nextReqId + 1) >>> 0;
     if (this.nextReqId === 0) this.nextReqId = 1;
@@ -607,16 +615,18 @@ export class ZdbClient implements ZdbTransport {
 
   private attachHandlers(ws: WebSocketLike, socketGen: number): void {
     ws.onmessage = (event) => {
+      if (socketGen !== this.connGen || this.ws !== ws) return;
       try {
         const bytes = toUint8Array(event.data);
         if (!bytes) return;
-        this.handleIncomingFrame(bytes);
+        this.handleIncomingFrame(bytes, socketGen);
       } catch (err) {
         this.handleProtocolError(ws, socketGen, err);
       }
     };
 
     ws.onerror = (event) => {
+      if (socketGen !== this.connGen || this.ws !== ws) return;
       const err =
         event instanceof Error
           ? event
@@ -695,7 +705,7 @@ export class ZdbClient implements ZdbTransport {
     }
   }
 
-  private handleIncomingFrame(bytes: Uint8Array): void {
+  private handleIncomingFrame(bytes: Uint8Array, socketGen = this.connGen): void {
     const { header, payload } = decodeFrame(bytes);
     const msgType = header.msgType;
 
@@ -717,8 +727,8 @@ export class ZdbClient implements ZdbTransport {
     }
 
     const entry = this.pending.get(header.requestId);
-    if (!entry) {
-      if (msgType === MsgType.SUBSCRIBE_RESYNC) {
+    if (!entry || entry.connGen !== socketGen) {
+      if (!entry && msgType === MsgType.SUBSCRIBE_RESYNC) {
         const resync = decodeSubscribeResync(payload);
         const cb = this.watchers.get(resync.subscriptionId);
         if (cb) {
@@ -741,28 +751,28 @@ export class ZdbClient implements ZdbTransport {
       this.stopTimeoutSweep();
     }
 
-    if (msgType === MsgType.ERROR_RESP) {
-      entry.reject(decodeErrorResp(payload));
-      return;
-    }
-
-    if (entry.allowResync && msgType === MsgType.SUBSCRIBE_RESYNC) {
-      const resync = decodeSubscribeResync(payload);
-      entry.reject(new ZdbError(resync.code, resync.message));
-      return;
-    }
-
-    if (entry.expectedMsgType !== 0 && msgType !== entry.expectedMsgType) {
-      entry.reject(
-        new ZdbError(
-          ErrorCode.INTERNAL_ERROR,
-          `Unexpected msgType ${msgType} (expected ${entry.expectedMsgType})`,
-        ),
-      );
-      return;
-    }
-
     try {
+      if (msgType === MsgType.ERROR_RESP) {
+        entry.reject(decodeErrorResp(payload));
+        return;
+      }
+
+      if (entry.allowResync && msgType === MsgType.SUBSCRIBE_RESYNC) {
+        const resync = decodeSubscribeResync(payload);
+        entry.reject(new ZdbError(resync.code, resync.message));
+        return;
+      }
+
+      if (entry.expectedMsgType !== 0 && msgType !== entry.expectedMsgType) {
+        entry.reject(
+          new ZdbError(
+            ErrorCode.INTERNAL_ERROR,
+            `Unexpected msgType ${msgType} (expected ${entry.expectedMsgType})`,
+          ),
+        );
+        return;
+      }
+
       const decoded = entry.decode(payload);
       entry.onDecoded?.(decoded);
       entry.resolve(decoded);

@@ -280,29 +280,25 @@ pub const SimStorageIO = struct {
 
     fn preadImpl(ptr: *anyopaque, handle: FileHandle, buf: []u8, offset: u64) StorageError!usize {
         const self: *SimStorageIO = @ptrCast(@alignCast(ptr));
-        const needs_rng = self.faults.bit_flip_prob_ppm > 0;
-        if (needs_rng) {
-            self.rwlock.lock();
-        } else {
-            self.rwlock.lockShared();
-        }
-        defer {
-            if (needs_rng) {
-                self.rwlock.unlock();
-            } else {
-                self.rwlock.unlockShared();
-            }
-        }
-        const h = self.handles.get(handle) orelse return error.InvalidHandle;
-        if (!h.read) return error.AccessDenied;
-        const f = self.files.get(h.path) orelse return error.FileNotFound;
-        const off: usize = @intCast(offset);
-        if (off >= f.working.items.len or buf.len == 0) return 0;
-        const avail = f.working.items.len - off;
-        const n = @min(avail, buf.len);
-        @memcpy(buf[0..n], f.working.items[off .. off + n]);
+        self.rwlock.lockShared();
+        const n = blk: {
+            defer self.rwlock.unlockShared();
+            const h = self.handles.get(handle) orelse return error.InvalidHandle;
+            if (!h.read) return error.AccessDenied;
+            const f = self.files.get(h.path) orelse return error.FileNotFound;
+            const off: usize = @intCast(offset);
+            if (off >= f.working.items.len or buf.len == 0) return 0;
+            const avail = f.working.items.len - off;
+            const read_n = @min(avail, buf.len);
+            @memcpy(buf[0..read_n], f.working.items[off .. off + read_n]);
+            if (read_n == 0 or self.faults.bit_flip_prob_ppm == 0) return read_n;
+            break :blk read_n;
+        };
 
-        if (n > 0 and self.faults.bit_flip_prob_ppm > 0 and self.rng.chancePpm(self.faults.bit_flip_prob_ppm)) {
+        // Re-acquire exclusive lock only when bit-flip fault injection is active (mutates `self.rng`).
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+        if (self.faults.bit_flip_prob_ppm > 0 and self.rng.chancePpm(self.faults.bit_flip_prob_ppm)) {
             const byte_idx = self.rng.uintLessThan(usize, n);
             const bit_idx: u3 = @intCast(self.rng.uintLessThan(u32, 8));
             buf[byte_idx] ^= (@as(u8, 1) << bit_idx);
@@ -383,6 +379,27 @@ pub const SimStorageIO = struct {
         if (!self.files.contains(old_path)) return error.FileNotFound;
         if (std.mem.eql(u8, old_path, new_path)) return;
 
+        // Pre-allocate replacement path strings for any open handles referencing `old_path`
+        // BEFORE mutating `self.files` so `renameImpl` NEVER returns an error after publishing!
+        const HandleUpdate = struct {
+            handle: *OpenHandle,
+            new_path: []u8,
+        };
+        var handle_updates: std.ArrayList(HandleUpdate) = .empty;
+        defer handle_updates.deinit(self.allocator);
+        var updates_committed = false;
+        errdefer if (!updates_committed) {
+            for (handle_updates.items) |u| self.allocator.free(u.new_path);
+        };
+        var hit = self.handles.valueIterator();
+        while (hit.next()) |h| {
+            if (std.mem.eql(u8, h.path, old_path)) {
+                const updated = try self.allocator.dupe(u8, new_path);
+                errdefer self.allocator.free(updated);
+                try handle_updates.append(self.allocator, .{ .handle = h, .new_path = updated });
+            }
+        }
+
         try self.files.ensureUnusedCapacity(self.allocator, 1);
         const new_k = try self.allocator.dupe(u8, new_path);
         var new_k_owned = true;
@@ -390,11 +407,6 @@ pub const SimStorageIO = struct {
 
         const kv = self.files.fetchRemove(old_path) orelse return error.FileNotFound;
         const f = kv.value;
-        var f_owned = true;
-        errdefer if (f_owned) {
-            f.deinit(self.allocator);
-            self.allocator.destroy(f);
-        };
         self.allocator.free(kv.key);
 
         if (self.files.fetchRemove(new_path)) |old_dest| {
@@ -404,16 +416,12 @@ pub const SimStorageIO = struct {
         }
         self.files.putAssumeCapacity(new_k, f);
         new_k_owned = false;
-        f_owned = false;
 
-        // Update any open handles referencing old_path
-        var hit = self.handles.valueIterator();
-        while (hit.next()) |h| {
-            if (std.mem.eql(u8, h.path, old_path)) {
-                const updated = try self.allocator.dupe(u8, new_path);
-                self.allocator.free(h.path);
-                h.path = updated;
-            }
+        // Apply pre-allocated handle path updates infallibly
+        updates_committed = true;
+        for (handle_updates.items) |u| {
+            self.allocator.free(u.handle.path);
+            u.handle.path = u.new_path;
         }
     }
 

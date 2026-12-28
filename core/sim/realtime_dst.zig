@@ -33,7 +33,9 @@ pub fn runRealtimeSeed(allocator: Allocator, seed: u64) !void {
     var sim_io = SimStorageIO.init(allocator, &rng, .{});
     defer sim_io.deinit();
 
-    var lsm = try LsmEngine.open(allocator, sim_io.storageIO(), clock.clock(), "rt_dst", .{});
+    var lsm = try LsmEngine.open(allocator, sim_io.storageIO(), clock.clock(), "rt_dst", .{
+        .wal_segment_bytes = 32 * 1024,
+    });
     defer lsm.close();
 
     var boundaries = try model.BoundaryRegistry.initDefault(allocator, 8);

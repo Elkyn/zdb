@@ -482,11 +482,11 @@ pub const CoreRpcServer = struct {
             },
         });
         errdefer {
-            runtime.lockEngineExclusive();
+            runtime.lockEngineExclusiveDrained();
             rt.deinit();
             runtime.unlockEngineExclusive();
         }
-        runtime.lockEngineExclusive();
+        runtime.lockEngineExclusiveDrained();
         rt.attachListener() catch |err| {
             runtime.unlockEngineExclusive();
             return err;
@@ -535,7 +535,11 @@ pub const CoreRpcServer = struct {
 
             // Guaranteed idle-time flush for throttled Class C invalidations and any coalesced deltas
             // when at least one Gateway subscription is active.
-            self.runtime.lockEngineExclusive();
+            self.runtime.lockEngineExclusiveDrained();
+            if (self.runtime.lsm.isPoisoned()) {
+                self.runtime.unlockEngineExclusive();
+                continue;
+            }
             const has_active = self.realtime_engine.activeCount() > 0;
             if (has_active) {
                 self.realtime_engine.tick() catch {};
@@ -564,7 +568,7 @@ pub const CoreRpcServer = struct {
         self.peers.deinit(self.runtime.allocator);
         self.peers_by_id.deinit(self.runtime.allocator);
 
-        self.runtime.lockEngineExclusive();
+        self.runtime.lockEngineExclusiveDrained();
         self.realtime_engine.deinit();
         self.runtime.unlockEngineExclusive();
         self.runtime.allocator.destroy(self.realtime_engine);
@@ -685,7 +689,7 @@ pub const CoreRpcServer = struct {
             stream.shutdown(self.io, .both) catch {};
 
             // Unsubscribe all Class A/B/C subscriptions owned by this Gateway peer
-            self.runtime.lockEngineExclusive();
+            self.runtime.lockEngineExclusiveDrained();
             self.realtime_engine.unsubscribeConnection(peer.conn_id);
             self.runtime.unlockEngineExclusive();
 
@@ -757,7 +761,7 @@ pub const CoreRpcServer = struct {
                         if (std.enums.fromInt(http_ws.AdminSecurityAction, action)) |sec_act| {
                             switch (sec_act) {
                                 .register_policy, .grant_membership, .revoke_membership => {
-                                    self.runtime.lockEngineExclusive();
+                                    self.runtime.lockEngineExclusiveDrained();
                                     self.realtime_engine.onRevocation(null) catch {};
                                     self.runtime.unlockEngineExclusive();
                                 },
@@ -786,7 +790,7 @@ pub const CoreRpcServer = struct {
                         var pos: usize = 0;
                         if (wire.readU64Le(pkt.payload, &pos)) |sub_id| {
                             if (peer.ownsSubIdForOwner(sub_id, a.uid)) {
-                                self.runtime.lockEngineExclusive();
+                                self.runtime.lockEngineExclusiveDrained();
                                 const rebound = self.realtime_engine.rebindSubscriptionAuth(sub_id, a) catch false;
                                 self.runtime.unlockEngineExclusive();
                                 if (rebound) ok_byte = 1;
@@ -933,7 +937,7 @@ pub const CoreRpcServer = struct {
             }
         }
 
-        self.runtime.lockEngineExclusive();
+        self.runtime.lockEngineExclusiveDrained();
         if (self.realtime_engine.backpressure.connections.get(peer.conn_id) == null) {
             self.realtime_engine.registerConnection(peer.conn_id, "gateway") catch |err| {
                 self.runtime.unlockEngineExclusive();
@@ -1023,7 +1027,7 @@ pub const CoreRpcServer = struct {
         const caller_uid: ?[]const u8 = if (auth) |a| a.uid else null;
         switch (peer.removeSubIdForOwner(self.runtime.allocator, sub_id, caller_uid)) {
             .removed => {
-                self.runtime.lockEngineExclusive();
+                self.runtime.lockEngineExclusiveDrained();
                 _ = self.realtime_engine.unsubscribe(sub_id);
                 self.runtime.unlockEngineExclusive();
                 self.runtime.refreshEngineMetrics();
@@ -1155,7 +1159,15 @@ pub const CoreRpcServer = struct {
         }
 
         self.peers_mutex.lockUncancelable(self.io);
-        self.runtime.lockEngineExclusive();
+        // Ensure all in-flight pipelined WAL flushes are durable before emitting ANY realtime event!
+        // Safe & deadlock-free: Phase 2 never acquires `engine_rwlock` or `peers_mutex`, and holding
+        // `engine_rwlock` exclusively prevents new Phase 1 batches from starting until drain completes.
+        self.runtime.lockEngineExclusiveDrained();
+        if (self.runtime.lsm.isPoisoned()) {
+            self.runtime.unlockEngineExclusive();
+            self.peers_mutex.unlock(self.io);
+            return;
+        }
 
         const epoch = self.runtime.partition_engine.databaseEpoch();
         const sec_ver = self.runtime.partition_engine.currentSecurityVersion();
@@ -2101,10 +2113,180 @@ test "Wave 5A F10: CoreRpcServer background flush delivers throttled Class C vie
     );
     defer alloc.free(rev_res.body);
     try testing.expectEqual(@as(u16, 200), rev_res.status_code);
-    rt.lockEngineExclusive();
+    rt.lockEngineExclusiveDrained();
     const cur_sec = rt.partition_engine.currentSecurityVersion();
     const rt_seen_sec = rpc_srv.realtime_engine.last_seen_security_version;
     rt.unlockEngineExclusive();
     try testing.expect(cur_sec >= 2);
     try testing.expectEqual(cur_sec, rt_seen_sec);
+}
+
+test "Wave 18 L2: CoreRpcServer broadcastCoreDeltas and flushLoop drain Phase 2 and never push uncommitted deltas when poisoned" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const data_dir = dir_buf[0..dir_len];
+
+    var cfg = try http_ws.ServerConfig.parseSlice(alloc, &.{
+        "--mode=core",
+        "--listen=127.0.0.1:0",
+        "--core-rpc-listen=127.0.0.1:0",
+        "--data-dir",
+        data_dir,
+        "--dev",
+    }, null);
+    defer cfg.deinit();
+    const rt = try ServerRuntime.create(alloc, io, cfg);
+    defer rt.destroy();
+
+    var rpc_srv = try CoreRpcServer.bind(rt);
+    defer rpc_srv.deinit();
+    const srv_thread = try std.Thread.spawn(.{}, CoreRpcServer.serve, .{&rpc_srv});
+    defer {
+        rpc_srv.requestStop();
+        srv_thread.join();
+    }
+
+    const PoisonCollector = struct {
+        alloc: Allocator,
+        io: std.Io,
+        mutex: std.Io.Mutex = .init,
+        frames: std.ArrayList([]u8) = .empty,
+
+        fn onDelta(ptr: *anyopaque, _: []const u8, _: u64, frame_bytes: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const dup = self.alloc.dupe(u8, frame_bytes) catch return;
+            self.mutex.lockUncancelable(self.io);
+            self.frames.append(self.alloc, dup) catch {
+                self.alloc.free(dup);
+                self.mutex.unlock(self.io);
+                return;
+            };
+            self.mutex.unlock(self.io);
+        }
+
+        fn count(self: *@This()) usize {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            return self.frames.items.len;
+        }
+
+        fn deinit(self: *@This()) void {
+            for (self.frames.items) |f| self.alloc.free(f);
+            self.frames.deinit(self.alloc);
+        }
+    };
+
+    var collector = PoisonCollector{ .alloc = alloc, .io = io };
+    defer collector.deinit();
+
+    var ep_buf: [64]u8 = undefined;
+    const ep = try std.fmt.bufPrint(&ep_buf, "127.0.0.1:{d}", .{rpc_srv.bound_port});
+    const client = try CoreRpcClient.connect(alloc, io, ep, .{
+        .ptr = &collector,
+        .onDelta = PoisonCollector.onDelta,
+    });
+    defer client.release();
+
+    // 1. Subscribe Gateway peer to `/orgs/acme/posts` (Class A direct_collection)
+    {
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(alloc);
+        try wire.writeBytes(&p, alloc, "/orgs/acme/posts");
+        try p.append(alloc, @backingInt(SubscriptionKind.direct_collection));
+        try p.append(alloc, 0); // has_cursor = false
+        try p.append(alloc, 0); // has_spec = false
+        const frame = try wire.encodeFrame(alloc, .subscribe_req, 0, 200, p.items);
+        defer alloc.free(frame);
+        const resp = try client.callWireFrame(alloc, null, frame);
+        defer alloc.free(resp);
+        const rh = try wire.FrameHeader.decode(resp);
+        try testing.expectEqual(wire.MsgType.subscribe_ack, rh.msg_type);
+    }
+
+    // 2. Stage a Phase 1 mutation and detach its WAL ticket (holding Phase 2 in-flight!).
+    //    `rpc_srv.realtime_engine` receives the listener event and marks the peer subscription dirty.
+    const doc = try model.buildCanonicalObject(alloc, &.{
+        .{ .key = "status", .value = .{ .string = "uncommitted" } },
+    });
+    defer doc.deinit(alloc);
+
+    var ticket: zdb_core.storage.wal.WalFlushTicket = undefined;
+    rt.lockEngineExclusiveDrained();
+    {
+        const prev_defer = rt.partition_engine.defer_wal_sync;
+        defer rt.partition_engine.defer_wal_sync = prev_defer;
+        rt.partition_engine.defer_wal_sync = true;
+
+        const applied_guard = rt.lsm.beginAppliedVisibility();
+        defer applied_guard.deinit();
+
+        rt.lsm.beginWalPipelineBatch();
+        defer rt.lsm.abortWalPipelineBatch();
+
+        const out = try rt.partition_engine.mutate(.{
+            .client_id = "l2-client",
+            .mutation_id = "l2-m1",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p_uncommitted"),
+            .payload = doc,
+        }, null);
+        defer out.deinit(rt.allocator);
+        try testing.expect(out == .ok);
+
+        ticket = try rt.lsm.detachPendingWal(1);
+    }
+    rt.unlockEngineExclusive();
+
+    // 3. Call broadcastCoreDeltas() from a background thread while Phase 2 is in flight.
+    //    It MUST block in lockEngineExclusiveDrained() and NEVER push the uncommitted delta!
+    const BroadcastRunner = struct {
+        srv: *CoreRpcServer,
+        done: *std.atomic.Value(bool),
+
+        fn run(ctx: @This()) void {
+            ctx.srv.broadcastCoreDeltas();
+            ctx.done.store(true, .release);
+        }
+    };
+    var broadcast_done = std.atomic.Value(bool).init(false);
+    const bt = try std.Thread.spawn(.{}, BroadcastRunner.run, .{BroadcastRunner{
+        .srv = &rpc_srv,
+        .done = &broadcast_done,
+    }});
+
+    // Wait longer than flushLoop's 25ms interval: neither broadcastCoreDeltas nor flushLoop may emit!
+    io.sleep(std.Io.Duration.fromMilliseconds(45), .awake) catch {};
+    try testing.expect(!broadcast_done.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), collector.count());
+
+    // 4. Fail Phase 2 WAL flush -> engine becomes poisoned and inflight drops to 0.
+    rt.lsm.wal.io_queue_mutex.lock();
+    rt.lsm.wal.flush_poisoned = true;
+    rt.lsm.wal.flush_poison_err = error.InputOutput;
+    rt.lsm.wal.io_queue_mutex.unlock();
+
+    try testing.expectError(error.InputOutput, rt.lsm.syncDetachedWal(&ticket));
+    try testing.expect(rt.lsm.isPoisoned());
+
+    // broadcastCoreDeltas() unblocks, sees lsm.isPoisoned(), and returns WITHOUT draining or pushing!
+    bt.join();
+    try testing.expect(broadcast_done.load(.acquire));
+
+    // Additional direct broadcast + flushLoop idle cycles while poisoned MUST still push 0 frames!
+    rpc_srv.broadcastCoreDeltas();
+    io.sleep(std.Io.Duration.fromMilliseconds(45), .awake) catch {};
+    try testing.expectEqual(@as(usize, 0), collector.count());
+
+    // Confirm dirty subscription was NOT drained while poisoned
+    rt.lockEngineExclusiveDrained();
+    const dirty_remaining = rpc_srv.realtime_engine.dirtySubsCount();
+    rt.unlockEngineExclusive();
+    try testing.expect(dirty_remaining > 0);
 }

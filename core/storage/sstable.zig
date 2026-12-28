@@ -377,13 +377,17 @@ pub const SstableBuilder = struct {
         try self.io.syncDir(std.fs.path.dirname(self.path) orelse ".");
         self.finished = true;
 
+        const min_key_dup = try self.allocator.dupe(u8, self.min_key);
+        errdefer self.allocator.free(min_key_dup);
+        const max_key_dup = try self.allocator.dupe(u8, self.max_key);
+
         return .{
             .file_size = self.offset,
             .entry_count = self.entry_count,
             .min_seq = min_s,
             .max_seq = self.max_seq,
-            .min_key = try self.allocator.dupe(u8, self.min_key),
-            .max_key = try self.allocator.dupe(u8, self.max_key),
+            .min_key = min_key_dup,
+            .max_key = max_key_dup,
             .has_unbounded_range_del = self.has_unbounded_range_del,
         };
     }

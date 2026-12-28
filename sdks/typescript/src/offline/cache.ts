@@ -897,6 +897,10 @@ export class NormalizedRecordCache {
     for (const rec of recs) {
       this.assertGeneration(gen);
       const cloned = cloneRecordEnvelope(rec);
+      const existing = this.records.get(cloned.path);
+      if (existing && cloned.revision > 0n && existing.revision > cloned.revision) {
+        continue;
+      }
       this.records.set(cloned.path, cloned);
       if (this.clampBootstrappedCheckpointForPath(cloned.partitionId, cloned.path, cloned.revision)) {
         metaDirty = true;

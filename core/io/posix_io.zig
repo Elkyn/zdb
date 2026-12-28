@@ -52,12 +52,15 @@ pub const PosixStorageIO = struct {
 
     pub fn deinit(self: *PosixStorageIO) void {
         self.rwlock.lockUncancelable(self.io);
-        defer self.rwlock.unlock(self.io);
-        var it = self.files.valueIterator();
+        var drained = self.files;
+        self.files = .empty;
+        self.rwlock.unlock(self.io);
+
+        var it = drained.valueIterator();
         while (it.next()) |entry_ptr| {
             entry_ptr.*.release(self.allocator, self.io);
         }
-        self.files.deinit(self.allocator);
+        drained.deinit(self.allocator);
     }
 
     pub fn storageIO(self: *PosixStorageIO) StorageIO {
@@ -269,16 +272,12 @@ pub const PosixStorageIO = struct {
         return self.syncDirUnlocked(path);
     }
 
-    fn syncParentDirUnlocked(self: *PosixStorageIO, rel_path: []const u8) StorageError!void {
-        const parent = std.fs.path.dirname(rel_path) orelse ".";
-        return self.syncDirUnlocked(parent);
-    }
-
     fn renameImpl(ptr: *anyopaque, old_path: []const u8, new_path: []const u8) StorageError!void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
+        // L1 publication contract: `rename` returns `Ok` iff the OS namespace replacement
+        // succeeded. Durable callers explicitly call `syncDir(...)` afterward so `renamed_out`
+        // flags are always set BEFORE directory `fsync` runs (and no double dir fsync occurs).
         self.base_dir.rename(old_path, self.base_dir, new_path, self.io) catch |err| return mapError(err);
-        // fsync parent directory so atomic renames (e.g. MANIFEST.tmp -> MANIFEST) survive power loss
-        try self.syncParentDirUnlocked(new_path);
     }
 
     fn removeImpl(ptr: *anyopaque, path: []const u8) StorageError!void {

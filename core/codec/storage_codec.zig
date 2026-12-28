@@ -289,6 +289,11 @@ pub fn encodeKeyValueAlloc(allocator: Allocator, val: Value, direction: SortDire
 /// Encodes `val` into big-endian lexicographical order-preserving bytes.
 /// Guarantees: `std.mem.order(u8, enc(a), enc(b)) == Value.compare(a, b)` for all non-absent Values.
 pub fn encodeKeyValue(buf: *std.ArrayList(u8), allocator: Allocator, val: Value) StorageCodecError!void {
+    return encodeKeyValueDepth(buf, allocator, val, 0);
+}
+
+fn encodeKeyValueDepth(buf: *std.ArrayList(u8), allocator: Allocator, val: Value, depth: usize) StorageCodecError!void {
+    if (depth > max_value_depth) return error.MaxDepthExceeded;
     switch (val) {
         .absent => return error.AbsentNotEncodable,
         .null => try buf.append(allocator, KeyValueTag.null),
@@ -316,7 +321,7 @@ pub fn encodeKeyValue(buf: *std.ArrayList(u8), allocator: Allocator, val: Value)
             try buf.append(allocator, KeyValueTag.array);
             for (items) |item| {
                 try buf.append(allocator, 0x01);
-                try encodeKeyValue(buf, allocator, item);
+                try encodeKeyValueDepth(buf, allocator, item, depth + 1);
             }
             try buf.append(allocator, 0x00);
         },
@@ -325,7 +330,7 @@ pub fn encodeKeyValue(buf: *std.ArrayList(u8), allocator: Allocator, val: Value)
             for (fields) |f| {
                 try buf.append(allocator, 0x01);
                 try encodeBytes(buf, allocator, f.key);
-                try encodeKeyValue(buf, allocator, f.value);
+                try encodeKeyValueDepth(buf, allocator, f.value, depth + 1);
             }
             try buf.append(allocator, 0x00);
         },
@@ -546,7 +551,12 @@ fn decodeNumber(input: []const u8, pos: *usize) StorageCodecError!Value {
 
 // --- Exact Tag-Preserving Payload Encoding (for 0x01 RecordEnvelope, 0x03 ChangeEvent, 0x04 Receipt) ---
 
-pub fn encodePayloadValue(buf: *std.ArrayList(u8), allocator: Allocator, val: Value) Allocator.Error!void {
+pub fn encodePayloadValue(buf: *std.ArrayList(u8), allocator: Allocator, val: Value) StorageCodecError!void {
+    return encodePayloadValueDepth(buf, allocator, val, 0);
+}
+
+fn encodePayloadValueDepth(buf: *std.ArrayList(u8), allocator: Allocator, val: Value, depth: usize) StorageCodecError!void {
+    if (depth > max_value_depth) return error.MaxDepthExceeded;
     try buf.append(allocator, @intFromEnum(std.meta.activeTag(val)));
     switch (val) {
         .absent, .null => {},
@@ -569,7 +579,7 @@ pub fn encodePayloadValue(buf: *std.ArrayList(u8), allocator: Allocator, val: Va
         .array => |items| {
             try encodeU32Be(buf, allocator, @intCast(items.len));
             for (items) |item| {
-                try encodePayloadValue(buf, allocator, item);
+                try encodePayloadValueDepth(buf, allocator, item, depth + 1);
             }
         },
         .object => |fields| {
@@ -577,7 +587,7 @@ pub fn encodePayloadValue(buf: *std.ArrayList(u8), allocator: Allocator, val: Va
             for (fields) |f| {
                 try encodeU32Be(buf, allocator, @intCast(f.key.len));
                 try buf.appendSlice(allocator, f.key);
-                try encodePayloadValue(buf, allocator, f.value);
+                try encodePayloadValueDepth(buf, allocator, f.value, depth + 1);
             }
         },
     }
@@ -695,7 +705,7 @@ fn decodePayloadValueInternal(
     }
 }
 
-pub fn encodeRecordValue(allocator: Allocator, rec: RecordEnvelope) Allocator.Error![]u8 {
+pub fn encodeRecordValue(allocator: Allocator, rec: RecordEnvelope) StorageCodecError![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
     try encodeU64Be(&buf, allocator, rec.revision);
@@ -764,7 +774,14 @@ pub fn encodeReceiptValue(allocator: Allocator, receipt: MutationReceipt) Alloca
     try encodeU64Be(&buf, allocator, receipt.revision);
     try encodeU64Be(&buf, allocator, receipt.generation);
     try encodeU16Be(&buf, allocator, @intFromEnum(receipt.status));
-    try encodePayloadValue(&buf, allocator, receipt.result);
+    const result_start = buf.items.len;
+    encodePayloadValue(&buf, allocator, receipt.result) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            buf.shrinkRetainingCapacity(result_start);
+            try buf.append(allocator, @intFromEnum(ValueTag.absent));
+        },
+    };
     return buf.toOwnedSlice(allocator);
 }
 
@@ -783,7 +800,7 @@ pub fn decodeReceiptValue(allocator: Allocator, encoded: []const u8) StorageCode
     };
 }
 
-pub fn encodeChangeEventValue(allocator: Allocator, ev: ChangeEvent) Allocator.Error![]u8 {
+pub fn encodeChangeEventValue(allocator: Allocator, ev: ChangeEvent) StorageCodecError![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
     try encodeU64Be(&buf, allocator, ev.tx_id);
@@ -1108,4 +1125,95 @@ test "Wave 17 K9: StorageCodec enforces max_value_depth recursion limit without 
     const ok_val = try decodePayloadValue(exact_arr.items, &pos, alloc);
     defer ok_val.deinit(alloc);
     try testing.expectEqual(exact_arr.items.len, pos);
+}
+
+test "Wave 18 L6: StorageCodec encodePayloadValue and encodeKeyValue enforce max_value_depth symmetrically with decode" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const buildNestedArray = struct {
+        fn build(a: Allocator, levels: usize) !Value {
+            var cur: Value = .null;
+            errdefer cur.deinit(a);
+            for (0..levels) |_| {
+                const elem = try a.alloc(Value, 1);
+                elem[0] = cur;
+                cur = .{ .array = elem };
+            }
+            return cur;
+        }
+    }.build;
+
+    const buildNestedObject = struct {
+        fn build(a: Allocator, levels: usize) !Value {
+            var cur: Value = .null;
+            errdefer cur.deinit(a);
+            for (0..levels) |_| {
+                const fields = try a.alloc(Field, 1);
+                errdefer a.free(fields);
+                const k = try a.dupe(u8, "n");
+                fields[0] = .{ .key = k, .value = cur };
+                cur = .{ .object = fields };
+            }
+            return cur;
+        }
+    }.build;
+
+    // 1. Exactly max_value_depth (64) nested levels MUST encode AND decode cleanly
+    const arr_ok = try buildNestedArray(alloc, max_value_depth);
+    defer arr_ok.deinit(alloc);
+    {
+        var pbuf: std.ArrayList(u8) = .empty;
+        defer pbuf.deinit(alloc);
+        try encodePayloadValue(&pbuf, alloc, arr_ok);
+        var pos: usize = 0;
+        const dec = try decodePayloadValue(pbuf.items, &pos, alloc);
+        defer dec.deinit(alloc);
+        try testing.expectEqual(pbuf.items.len, pos);
+        try testing.expectEqual(math.Order.eq, Value.compare(arr_ok, dec));
+
+        var kbuf: std.ArrayList(u8) = .empty;
+        defer kbuf.deinit(alloc);
+        try encodeKeyValue(&kbuf, alloc, arr_ok);
+        pos = 0;
+        const kdec = try decodeKeyValue(kbuf.items, &pos, alloc);
+        defer kdec.deinit(alloc);
+        try testing.expectEqual(kbuf.items.len, pos);
+        try testing.expectEqual(math.Order.eq, Value.compare(arr_ok, kdec));
+    }
+
+    // 2. max_value_depth + 1 (65) nested levels MUST fail with error.MaxDepthExceeded on BOTH encodePayloadValue & encodeKeyValue
+    const arr_too_deep = try buildNestedArray(alloc, max_value_depth + 1);
+    defer arr_too_deep.deinit(alloc);
+    {
+        var pbuf: std.ArrayList(u8) = .empty;
+        defer pbuf.deinit(alloc);
+        try testing.expectError(error.MaxDepthExceeded, encodePayloadValue(&pbuf, alloc, arr_too_deep));
+
+        var kbuf: std.ArrayList(u8) = .empty;
+        defer kbuf.deinit(alloc);
+        try testing.expectError(error.MaxDepthExceeded, encodeKeyValue(&kbuf, alloc, arr_too_deep));
+    }
+
+    const obj_too_deep = try buildNestedObject(alloc, max_value_depth + 1);
+    defer obj_too_deep.deinit(alloc);
+    {
+        var pbuf: std.ArrayList(u8) = .empty;
+        defer pbuf.deinit(alloc);
+        try testing.expectError(error.MaxDepthExceeded, encodePayloadValue(&pbuf, alloc, obj_too_deep));
+
+        var kbuf: std.ArrayList(u8) = .empty;
+        defer kbuf.deinit(alloc);
+        try testing.expectError(error.MaxDepthExceeded, encodeKeyValue(&kbuf, alloc, obj_too_deep));
+
+        const env = RecordEnvelope{
+            .partition_id = "acme",
+            .path = try Path.parse("/orgs/acme/posts/deep"),
+            .revision = 1,
+            .generation = 1,
+            .deleted = false,
+            .payload = obj_too_deep,
+        };
+        try testing.expectError(error.MaxDepthExceeded, encodeRecordValue(alloc, env));
+    }
 }

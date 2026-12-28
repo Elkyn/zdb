@@ -459,28 +459,40 @@ function createFilteredWatchHandler<T>(
     if (ev.type === "delta" && ev.deltas) {
       if (ev.deltas.some((d) => d.op === ChangeOp.VIEW_INVALIDATE)) {
         if (onInvalidate) {
-          void onInvalidate(ev.subscriptionId).then((refreshed) => {
-            if (refreshed !== null) {
-              allRecords.clear();
-              for (const rec of refreshed) {
-                if (!rec.deleted) {
-                  allRecords.set(rec.path, rec);
-                  lastKnownGeneration.set(rec.path, rec.generation);
+          void onInvalidate(ev.subscriptionId)
+            .then((refreshed) => {
+              if (refreshed !== null) {
+                allRecords.clear();
+                for (const rec of refreshed) {
+                  if (!rec.deleted) {
+                    allRecords.set(rec.path, rec);
+                    lastKnownGeneration.set(rec.path, rec.generation);
+                  }
+                }
+                const view = computeView();
+                emittedMap = new Map(view.map((r) => [r.path, r]));
+                emittedPaths = view.map((r) => r.path);
+                try {
+                  cb({
+                    type: "snapshot",
+                    subscriptionId: ev.subscriptionId,
+                    snapshot: view as RecordEnvelope<T>[],
+                    deltas: [],
+                  });
+                } catch {
+                  // Prevent throwing user callback from becoming an unhandled Promise rejection
+                }
+              } else {
+                try {
+                  cb(ev as WatchEvent<T>);
+                } catch {
+                  // Prevent throwing user callback from becoming an unhandled Promise rejection
                 }
               }
-              const view = computeView();
-              emittedMap = new Map(view.map((r) => [r.path, r]));
-              emittedPaths = view.map((r) => r.path);
-              cb({
-                type: "snapshot",
-                subscriptionId: ev.subscriptionId,
-                snapshot: view as RecordEnvelope<T>[],
-                deltas: [],
-              });
-            } else {
-              cb(ev as WatchEvent<T>);
-            }
-          });
+            })
+            .catch(() => {
+              // Guard against rejected onInvalidate or callback errors crashing the runtime
+            });
         } else {
           cb(ev as WatchEvent<T>);
         }
@@ -572,6 +584,8 @@ function createFilteredWatchHandler<T>(
 
   return { onAck, onTransportEvent };
 }
+
+const MAX_EARLY_EVENTS = 10_000;
 
 export class ZdbBuilder<T = ZdbValue> {
   private readonly transport: ZdbTransport;
@@ -769,6 +783,7 @@ export class ZdbBuilder<T = ZdbValue> {
       opts.kind ?? (this.hasQueryModifiers ? SubscriptionKind.DIRECT_COLLECTION : SubscriptionKind.EXACT_PATH);
 
     let snapshotEmitted = false;
+    let aborted = false;
     let earlyEvents: WatchEvent<ZdbValue>[] | null = null;
 
     if (querySpec) {
@@ -784,9 +799,10 @@ export class ZdbBuilder<T = ZdbValue> {
         }
       });
       const queuedHandler: WatchCallback<ZdbValue> = (ev) => {
+        if (aborted) return;
         if (!snapshotEmitted) {
           if (earlyEvents === null) earlyEvents = [ev];
-          else earlyEvents.push(ev);
+          else if (earlyEvents.length < MAX_EARLY_EVENTS) earlyEvents.push(ev);
           return;
         }
         onTransportEvent(ev);
@@ -798,26 +814,37 @@ export class ZdbBuilder<T = ZdbValue> {
         opts.cursor,
         querySpec,
       );
-      onAck(ack);
-      snapshotEmitted = true;
-      if (earlyEvents !== null) {
-        const queued = earlyEvents;
-        earlyEvents = null;
-        for (let i = 0; i < queued.length; i++) {
-          onTransportEvent(queued[i]);
+      try {
+        onAck(ack);
+        snapshotEmitted = true;
+        if (earlyEvents !== null) {
+          const queued = earlyEvents;
+          earlyEvents = null;
+          for (let i = 0; i < queued.length; i++) {
+            onTransportEvent(queued[i]);
+          }
         }
+      } catch (err) {
+        active = false;
+        aborted = true;
+        snapshotEmitted = true;
+        earlyEvents = null;
+        void unsubscribe().catch(() => {});
+        throw err;
       }
       return async () => {
         active = false;
+        aborted = true;
         await unsubscribe();
       };
     }
 
     const rawCb = cb as WatchCallback<ZdbValue>;
     const queuedCb: WatchCallback<ZdbValue> = (ev) => {
+      if (aborted) return;
       if (!snapshotEmitted) {
         if (earlyEvents === null) earlyEvents = [ev];
-        else earlyEvents.push(ev);
+        else if (earlyEvents.length < MAX_EARLY_EVENTS) earlyEvents.push(ev);
         return;
       }
       rawCb(ev);
@@ -828,22 +855,33 @@ export class ZdbBuilder<T = ZdbValue> {
       queuedCb,
       opts.cursor,
     );
-    cb({
-      type: "snapshot",
-      subscriptionId: ack.subscriptionId,
-      cursor: ack.cursor,
-      snapshot: ack.snapshot as RecordEnvelope<T>[],
-      deltas: ack.deltas,
-    });
-    snapshotEmitted = true;
-    if (earlyEvents !== null) {
-      const queued = earlyEvents;
-      earlyEvents = null;
-      for (let i = 0; i < queued.length; i++) {
-        rawCb(queued[i]);
+    try {
+      cb({
+        type: "snapshot",
+        subscriptionId: ack.subscriptionId,
+        cursor: ack.cursor,
+        snapshot: ack.snapshot as RecordEnvelope<T>[],
+        deltas: ack.deltas,
+      });
+      snapshotEmitted = true;
+      if (earlyEvents !== null) {
+        const queued = earlyEvents;
+        earlyEvents = null;
+        for (let i = 0; i < queued.length; i++) {
+          rawCb(queued[i]);
+        }
       }
+    } catch (err) {
+      aborted = true;
+      snapshotEmitted = true;
+      earlyEvents = null;
+      void unsubscribe().catch(() => {});
+      throw err;
     }
-    return unsubscribe;
+    return async () => {
+      aborted = true;
+      await unsubscribe();
+    };
   }
 
   async watchCollection(cb: WatchCallback<T>, opts: Omit<WatchOptions, "kind"> = {}): Promise<() => Promise<void>> {
