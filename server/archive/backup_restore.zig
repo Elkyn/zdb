@@ -78,6 +78,7 @@ pub const RestoreFromArchiveOptions = struct {
     archive_endpoint: []const u8 = "",
     archive_bucket: []const u8 = "zdb-backups",
     signing_key: ?[]const u8 = null,
+    bearer_token: ?[]const u8 = null,
     max_total_bytes: u64 = default_max_total_backup_bytes,
     target_time_ns: ?i64 = null,
     target_seq: ?u64 = null,
@@ -946,6 +947,11 @@ pub const BackupManager = struct {
         if (opts.signing_key) |sk| {
             if (sk.len > 0) {
                 try client.setSigningKey(sk);
+            }
+        }
+        if (opts.bearer_token) |bt| {
+            if (bt.len > 0) {
+                try client.setBearerToken(bt);
             }
         }
 

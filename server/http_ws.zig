@@ -644,6 +644,9 @@ pub const ServerRuntime = struct {
         if (cfg.archive_signing_key.len > 0) {
             try client.setSigningKey(cfg.archive_signing_key);
         }
+        if (cfg.archive_bearer_token.len > 0) {
+            try client.setBearerToken(cfg.archive_bearer_token);
+        }
         return client;
     }
 
@@ -4871,6 +4874,7 @@ pub const ServerRuntime = struct {
             .archive_endpoint = effective_ep,
             .archive_bucket = archive_bucket,
             .signing_key = if (self.config.archive_signing_key.len > 0) self.config.archive_signing_key else null,
+            .bearer_token = if (self.config.archive_bearer_token.len > 0) self.config.archive_bearer_token else null,
             .node_id = self.config.node_id,
         }) catch |err| {
             logger.err(self.io, "backup", "admin restore failed", &.{

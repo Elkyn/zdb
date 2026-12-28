@@ -83,6 +83,7 @@ pub const ServerConfig = struct {
     archive_endpoint: []u8,
     archive_bucket: []u8,
     archive_signing_key: []u8,
+    archive_bearer_token: []u8,
     restore_root: []u8,
     jwks_url: []u8,
     jwt_issuer: []u8,
@@ -146,6 +147,8 @@ pub const ServerConfig = struct {
         errdefer allocator.free(archive_bucket);
         const archive_signing_key = try allocator.dupe(u8, "");
         errdefer allocator.free(archive_signing_key);
+        const archive_bearer_token = try allocator.dupe(u8, "");
+        errdefer allocator.free(archive_bearer_token);
         const restore_root = try allocator.dupe(u8, "");
         errdefer allocator.free(restore_root);
         const jwks_url = try allocator.dupe(u8, "");
@@ -180,6 +183,7 @@ pub const ServerConfig = struct {
             .archive_endpoint = archive_endpoint,
             .archive_bucket = archive_bucket,
             .archive_signing_key = archive_signing_key,
+            .archive_bearer_token = archive_bearer_token,
             .restore_root = restore_root,
             .jwks_url = jwks_url,
             .jwt_issuer = jwt_issuer,
@@ -205,6 +209,8 @@ pub const ServerConfig = struct {
         self.allocator.free(self.archive_endpoint);
         self.allocator.free(self.archive_bucket);
         self.allocator.free(self.archive_signing_key);
+        if (self.archive_bearer_token.len > 0) std.crypto.secureZero(u8, self.archive_bearer_token);
+        self.allocator.free(self.archive_bearer_token);
         self.allocator.free(self.restore_root);
         self.allocator.free(self.jwks_url);
         self.allocator.free(self.jwt_issuer);
@@ -415,6 +421,9 @@ pub const ServerConfig = struct {
         if (env.get("ZDB_ARCHIVE_SIGNING_KEY")) |v| {
             try replaceString(cfg.allocator, &cfg.archive_signing_key, v);
         }
+        if (env.get("ZDB_ARCHIVE_BEARER_TOKEN")) |v| {
+            try replaceString(cfg.allocator, &cfg.archive_bearer_token, v);
+        }
         if (env.get("ZDB_RESTORE_ROOT")) |v| {
             try replaceString(cfg.allocator, &cfg.restore_root, v);
         }
@@ -601,6 +610,8 @@ pub const ServerConfig = struct {
                 try replaceString(cfg.allocator, &cfg.archive_bucket, val);
             } else if (std.mem.eql(u8, key, "archive-signing-key")) {
                 try replaceString(cfg.allocator, &cfg.archive_signing_key, val);
+            } else if (std.mem.eql(u8, key, "archive-bearer-token")) {
+                try replaceString(cfg.allocator, &cfg.archive_bearer_token, val);
             } else if (std.mem.eql(u8, key, "restore-root")) {
                 try replaceString(cfg.allocator, &cfg.restore_root, val);
             } else if (std.mem.eql(u8, key, "jwks-url")) {
@@ -743,6 +754,7 @@ fn isKnownValueFlag(key: []const u8) bool {
         "archive-endpoint",
         "archive-bucket",
         "archive-signing-key",
+        "archive-bearer-token",
         "restore-root",
         "jwks-url",
         "jwt-issuer",

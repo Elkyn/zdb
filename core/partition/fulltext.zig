@@ -653,7 +653,7 @@ pub const FulltextIndex = struct {
         }
 
         for (self.defs.items) |def| {
-            if (!BoundaryRegistry.matchPatternExact(def.collection_pattern, record_path)) continue;
+            if (!BoundaryRegistry.matchCollectionOrRecordPattern(def.collection_pattern, record_path)) continue;
             if (def.fields.len == 0) {
                 // Index all string fields in object
                 try collectValueTokens(self.allocator, doc, &uniq, &list);

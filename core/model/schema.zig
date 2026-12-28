@@ -558,7 +558,7 @@ pub const SchemaRegistry = struct {
         // Enforce bounded array indexing limits on matching array_contains indexes
         for (self.indexes.items) |idx| {
             if (idx.kind != .array_contains or idx.state == .dropping) continue;
-            if (!BoundaryRegistry.matchPatternExact(idx.collection_pattern, record_path)) continue;
+            if (!BoundaryRegistry.matchCollectionOrRecordPattern(idx.collection_pattern, record_path)) continue;
             if (idx.fields.len == 0) continue;
             const field_val = getFieldByPath(payload, idx.fields[0].name);
             if (field_val == .absent or field_val == .null) continue;

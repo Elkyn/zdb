@@ -126,6 +126,7 @@ fn printRestoreUsage(io: std.Io) void {
         \\  --archive-endpoint <url|dir>  HTTP/HTTPS S3 endpoint or local archive dir (env: ZDB_ARCHIVE_ENDPOINT)
         \\  --archive-bucket <name>       Archive bucket name (default: zdb-backups, env: ZDB_ARCHIVE_BUCKET)
         \\  --signing-key <key>           Optional HMAC-SHA256 verification key (env: ZDB_ARCHIVE_SIGNING_KEY)
+        \\  --archive-bearer-token <tok>  Optional OAuth2/GCS bearer token (env: ZDB_ARCHIVE_BEARER_TOKEN)
         \\  --node-id <id>                Override WAL archive node ID (default: auto-derived from backup descriptor)
         \\  --target-time <ts>            PITR target UTC time: ISO-8601 (YYYY-MM-DDTHH:MM:SS[.fff]Z),
         \\                                Unix seconds, or Unix nanoseconds (>1e15); implies --replay-wal
@@ -246,6 +247,7 @@ const RestoreCliArgs = struct {
     archive_endpoint: []const u8 = "",
     archive_bucket: []const u8 = "zdb-backups",
     signing_key: ?[]const u8 = null,
+    bearer_token: ?[]const u8 = null,
     node_id: []const u8 = "",
     target_time_ns: ?i64 = null,
     target_seq: ?u64 = null,
@@ -262,6 +264,7 @@ fn parseRestoreCliArgs(
         .archive_endpoint = if (env_map) |em| (em.get("ZDB_ARCHIVE_ENDPOINT") orelse "") else "",
         .archive_bucket = if (env_map) |em| (em.get("ZDB_ARCHIVE_BUCKET") orelse "zdb-backups") else "zdb-backups",
         .signing_key = if (env_map) |em| em.get("ZDB_ARCHIVE_SIGNING_KEY") else null,
+        .bearer_token = if (env_map) |em| em.get("ZDB_ARCHIVE_BEARER_TOKEN") else null,
     };
 
     var i: usize = 0;
@@ -317,6 +320,8 @@ fn parseRestoreCliArgs(
                 parsed.archive_bucket = val;
             } else if (std.mem.eql(u8, key, "signing-key")) {
                 parsed.signing_key = val;
+            } else if (std.mem.eql(u8, key, "archive-bearer-token")) {
+                parsed.bearer_token = val;
             } else if (std.mem.eql(u8, key, "node-id")) {
                 parsed.node_id = val;
             } else if (std.mem.eql(u8, key, "target-time")) {
@@ -387,6 +392,7 @@ fn runRestoreSubcommand(
         .archive_endpoint = parsed.archive_endpoint,
         .archive_bucket = parsed.archive_bucket,
         .signing_key = parsed.signing_key,
+        .bearer_token = parsed.bearer_token,
         .node_id = parsed.node_id,
         .target_time_ns = parsed.target_time_ns,
         .target_seq = parsed.target_seq,

@@ -117,18 +117,6 @@ const CompactionInputIter = struct {
     }
 };
 
-const OwnedEntry = struct {
-    key: []u8,
-    seq: u64,
-    kind: mem_mod.ValueKind,
-    value: []u8,
-
-    fn deinit(self: OwnedEntry, allocator: Allocator) void {
-        allocator.free(self.key);
-        allocator.free(self.value);
-    }
-};
-
 const OwnedRt = struct {
     start_key: []u8,
     end_key: []u8,
@@ -332,80 +320,7 @@ pub fn runCompactionStepWithContext(
         }
     }
 
-    // 3. Merge & filter point entries respecting oldest_snapshot_seq & RangeTombstones
-
-    var merged: std.ArrayList(OwnedEntry) = .empty;
-    defer {
-        for (merged.items) |e| e.deinit(allocator);
-        merged.deinit(allocator);
-    }
-
-    var last_key: std.ArrayList(u8) = .empty;
-    defer last_key.deinit(allocator);
-    var has_last = false;
-    var emitted_le_snap_for_key = false;
-
-    while (pickSmallestInput(inputs.items)) |idx| {
-        const entry = inputs.items[idx].current.?;
-        const is_new_key = !has_last or !std.mem.eql(u8, entry.key, last_key.items);
-        if (is_new_key) {
-            last_key.clearRetainingCapacity();
-            try last_key.appendSlice(allocator, entry.key);
-            has_last = true;
-            emitted_le_snap_for_key = false;
-        }
-
-        // Check range tombstones covering entry.key with rt.seq <= oldest_snap
-        var max_rt_le_snap: ?u64 = null;
-        for (all_rts.items) |rt| {
-            if (rt.seq <= oldest_snap and rt.asRangeTombstone().covers(entry.key)) {
-                if (max_rt_le_snap == null or rt.seq > max_rt_le_snap.?) {
-                    max_rt_le_snap = rt.seq;
-                }
-            }
-        }
-
-        var keep = true;
-        if (entry.seq > oldest_snap) {
-            // Visible to a newer snapshot or live reader; preserve unless same (key, seq) already emitted
-            keep = true;
-        } else {
-            if (emitted_le_snap_for_key) {
-                keep = false;
-            } else {
-                emitted_le_snap_for_key = true;
-                if (max_rt_le_snap) |rseq| {
-                    if (rseq > entry.seq) {
-                        keep = false;
-                    }
-                }
-                if (keep and entry.kind == .tombstone and is_bottommost) {
-                    keep = false;
-                }
-            }
-        }
-
-        if (keep) {
-            const kd = try allocator.dupe(u8, entry.key);
-            errdefer allocator.free(kd);
-            const vd = if (entry.kind == .put) try allocator.dupe(u8, entry.value) else try allocator.dupe(u8, &.{});
-            errdefer allocator.free(vd);
-            try merged.append(allocator, .{
-                .key = kd,
-                .seq = entry.seq,
-                .kind = entry.kind,
-                .value = vd,
-            });
-        }
-
-        try inputs.items[idx].advance();
-    }
-
-    // Close input iterators early before output build & cleanup
-    for (inputs.items) |*inp| inp.deinit();
-    inputs.clearRetainingCapacity();
-
-    // Filter RangeTombstones that can be dropped at bottommost level
+    // Pre-filter RangeTombstones that survive compaction (dropped at bottommost level when <= oldest_snap)
     var surviving_rts: std.ArrayList(OwnedRt) = .empty;
     defer surviving_rts.deinit(allocator);
     for (all_rts.items) |rt| {
@@ -413,7 +328,9 @@ pub fn runCompactionStepWithContext(
         try surviving_rts.append(allocator, rt);
     }
 
-    // 4. Write output SSTables (splitting by target file size while keeping L1+ non-overlapping)
+    // 3 & 4. Stream-merge inputs directly into output SSTables (O(1) RAM w.r.t. dataset size),
+    // splitting output files by compressed on-disk footprint while keeping identical user keys
+    // in the same SSTable and L1+ key ranges strictly non-overlapping.
     const saved_next_sst_id: u64 = blk: {
         if (locks) |lk| lk.rwlock.lock();
         defer if (locks) |lk| lk.rwlock.unlock();
@@ -442,66 +359,68 @@ pub fn runCompactionStepWithContext(
 
     var bytes_written: u64 = 0;
 
-    if (merged.items.len > 0 or surviving_rts.items.len > 0) {
-        // Partition merged entries into chunks bounded by sstable_target_file_bytes,
-        // ensuring identical user_keys stay in the same output SSTable!
-        var chunks: std.ArrayList(struct { start: usize, end: usize }) = .empty;
-        defer chunks.deinit(allocator);
+    const StreamSstState = struct {
+        builder: ?SstableBuilder = null,
+        sst_id: u64 = 0,
+        sst_path: ?[]u8 = null,
+        first_key: std.ArrayList(u8) = .empty,
 
-        if (merged.items.len > 0) {
-            var chunk_start: usize = 0;
-            var chunk_bytes: u64 = 0;
-            var i: usize = 0;
-            while (i < merged.items.len) : (i += 1) {
-                const e = merged.items[i];
-                chunk_bytes += 17 + e.key.len + e.value.len;
-                const next_same_key = (i + 1 < merged.items.len) and std.mem.eql(u8, e.key, merged.items[i + 1].key);
-                if (!next_same_key and chunk_bytes >= config.sstable_target_file_bytes and i + 1 < merged.items.len) {
-                    try chunks.append(allocator, .{ .start = chunk_start, .end = i + 1 });
-                    chunk_start = i + 1;
-                    chunk_bytes = 0;
-                }
+        fn deinit(st: *@This(), alloc: Allocator) void {
+            if (st.builder) |*b| {
+                b.deinit();
+                st.builder = null;
             }
-            if (chunk_start < merged.items.len) {
-                try chunks.append(allocator, .{ .start = chunk_start, .end = merged.items.len });
+            if (st.sst_path) |p| {
+                alloc.free(p);
+                st.sst_path = null;
             }
-        } else {
-            // Only range tombstones survived (not bottommost) -> emit 1 SSTable
-            try chunks.append(allocator, .{ .start = 0, .end = 0 });
+            st.first_key.deinit(alloc);
         }
 
-        for (chunks.items, 0..) |ch, cidx| {
-            const sst_id: u64 = blk: {
-                if (locks) |lk| lk.rwlock.lock();
-                defer if (locks) |lk| lk.rwlock.unlock();
-                break :blk manifest.allocSstId();
+        fn openNext(
+            st: *@This(),
+            alloc: Allocator,
+            sio: StorageIO,
+            seg_store: *const SegmentStore,
+            man: *Manifest,
+            cfg: CompactionConfig,
+            lk_opt: ?CompactionLocks,
+        ) anyerror!void {
+            const sst_id: u64 = blk_id: {
+                if (lk_opt) |lk| lk.rwlock.lock();
+                defer if (lk_opt) |lk| lk.rwlock.unlock();
+                break :blk_id man.allocSstId();
             };
-            const sst_path = try store.sstPath(allocator, sst_id);
-            defer allocator.free(sst_path);
+            const sst_path = try seg_store.sstPath(alloc, sst_id);
+            errdefer alloc.free(sst_path);
 
-            var builder = try SstableBuilder.init(allocator, io, sst_path, .{
-                .block_bytes = config.sstable_block_bytes,
-                .bloom_bits_per_key = config.bloom_bits_per_key,
+            st.builder = try SstableBuilder.init(alloc, sio, sst_path, .{
+                .block_bytes = cfg.sstable_block_bytes,
+                .bloom_bits_per_key = cfg.bloom_bits_per_key,
             });
-            defer builder.deinit();
+            st.sst_id = sst_id;
+            st.sst_path = sst_path;
+            st.first_key.clearRetainingCapacity();
+        }
 
-            for (merged.items[ch.start..ch.end]) |e| {
-                try builder.addEntry(.{
-                    .key = e.key,
-                    .seq = e.seq,
-                    .kind = e.kind,
-                    .value = e.value,
-                });
-            }
+        fn finalizeCurrent(
+            st: *@This(),
+            alloc: Allocator,
+            sio: StorageIO,
+            dst_lvl: u8,
+            bc: ?*BlockCache,
+            rts: []const OwnedRt,
+            next_chunk_first_key: ?[]const u8,
+            metas: *std.ArrayList(SstableMeta),
+            out_readers: *std.ArrayList(*SstableReader),
+            total_bytes_written: *u64,
+        ) anyerror!void {
+            var b = &(st.builder orelse return);
+            const is_first_chunk = (metas.items.len == 0);
+            const cur_chunk_first_key: ?[]const u8 = if (st.first_key.items.len > 0) st.first_key.items else null;
 
-            // Split/attach surviving RangeTombstones strictly within chunk boundary
-            const is_first_chunk = (cidx == 0);
-            const is_last_chunk = (cidx + 1 == chunks.items.len);
-            const next_chunk_first_key: ?[]const u8 = if (!is_last_chunk) merged.items[chunks.items[cidx + 1].start].key else null;
-            const cur_chunk_first_key: ?[]const u8 = if (ch.start < ch.end) merged.items[ch.start].key else null;
-
-            for (surviving_rts.items) |rt| {
-                // Compute clamped [eff_start, eff_end) for this chunk so L1+ SSTables remain non-overlapping
+            for (rts) |rt| {
+                // Clamp [eff_start, eff_end) to this chunk's key bounds so L1+ SSTables remain non-overlapping
                 var eff_start: []const u8 = rt.start_key;
                 if (!is_first_chunk) {
                     if (cur_chunk_first_key) |cfk| {
@@ -518,35 +437,152 @@ pub fn runCompactionStepWithContext(
                 }
                 if (eff_end.len > 0 and std.mem.order(u8, eff_start, eff_end) != .lt) continue;
 
-                try builder.addRangeTombstone(.{
+                try b.addRangeTombstone(.{
                     .start_key = eff_start,
                     .end_key = eff_end,
                     .seq = rt.seq,
                 });
             }
 
-            const stats = try builder.finish();
-            defer stats.deinit(allocator);
-            bytes_written += stats.file_size;
+            const stats = try b.finish();
+            defer stats.deinit(alloc);
+            total_bytes_written.* += stats.file_size;
 
-            const reader = try SstableReader.openWithCache(allocator, io, sst_path, sst_id, block_cache);
+            const reader = try SstableReader.openWithCache(alloc, sio, st.sst_path.?, st.sst_id, bc);
             var reader_owned = false;
             errdefer if (!reader_owned) reader.close();
-            try new_readers.append(allocator, reader);
+            try out_readers.append(alloc, reader);
             reader_owned = true;
 
-            try new_metas.append(allocator, .{
-                .id = sst_id,
-                .level = dst_level,
+            try metas.append(alloc, .{
+                .id = st.sst_id,
+                .level = dst_lvl,
                 .file_size = stats.file_size,
                 .entry_count = stats.entry_count,
                 .min_seq = stats.min_seq,
                 .max_seq = stats.max_seq,
-                .min_key = try allocator.dupe(u8, stats.min_key),
-                .max_key = try allocator.dupe(u8, stats.max_key),
+                .min_key = try alloc.dupe(u8, stats.min_key),
+                .max_key = try alloc.dupe(u8, stats.max_key),
                 .has_unbounded_range_del = stats.has_unbounded_range_del,
             });
+
+            b.deinit();
+            st.builder = null;
+            alloc.free(st.sst_path.?);
+            st.sst_path = null;
+            st.first_key.clearRetainingCapacity();
         }
+    };
+
+    var out_state = StreamSstState{};
+    defer out_state.deinit(allocator);
+
+    var last_key: std.ArrayList(u8) = .empty;
+    defer last_key.deinit(allocator);
+    var has_last = false;
+    var emitted_le_snap_for_key = false;
+
+    while (pickSmallestInput(inputs.items)) |idx| {
+        const entry = inputs.items[idx].current.?;
+        const is_new_key = !has_last or !std.mem.eql(u8, entry.key, last_key.items);
+        if (is_new_key) {
+            last_key.clearRetainingCapacity();
+            try last_key.appendSlice(allocator, entry.key);
+            has_last = true;
+            emitted_le_snap_for_key = false;
+        }
+
+        // Check range tombstones covering entry.key with rt.seq <= oldest_snap
+        var max_rt_le_snap: ?u64 = null;
+        for (all_rts.items) |rt| {
+            if (rt.seq <= oldest_snap and rt.asRangeTombstone().covers(entry.key)) {
+                if (max_rt_le_snap == null or rt.seq > max_rt_le_snap.?) {
+                    max_rt_le_snap = rt.seq;
+                }
+            }
+        }
+
+        var keep = true;
+        if (entry.seq > oldest_snap) {
+            // Visible to a newer snapshot or live reader; preserve
+            keep = true;
+        } else {
+            if (emitted_le_snap_for_key) {
+                keep = false;
+            } else {
+                emitted_le_snap_for_key = true;
+                if (max_rt_le_snap) |rseq| {
+                    if (rseq > entry.seq) {
+                        keep = false;
+                    }
+                }
+                if (keep and entry.kind == .tombstone and is_bottommost) {
+                    keep = false;
+                }
+            }
+        }
+
+        if (keep) {
+            // Roll over to a fresh output SSTable only on a user-key boundary once the
+            // current SSTable's compressed on-disk size reaches `sstable_target_file_bytes`.
+            if (out_state.builder) |*cur_b| {
+                if (cur_b.entry_count > 0 and
+                    !std.mem.eql(u8, entry.key, cur_b.max_key) and
+                    cur_b.estimatedFileBytes() >= config.sstable_target_file_bytes)
+                {
+                    try out_state.finalizeCurrent(
+                        allocator,
+                        io,
+                        dst_level,
+                        block_cache,
+                        surviving_rts.items,
+                        entry.key,
+                        &new_metas,
+                        &new_readers,
+                        &bytes_written,
+                    );
+                }
+            }
+            if (out_state.builder == null) {
+                try out_state.openNext(allocator, io, store, manifest, config, locks);
+                try out_state.first_key.appendSlice(allocator, entry.key);
+            }
+            try out_state.builder.?.addEntry(entry);
+        }
+
+        try inputs.items[idx].advance();
+    }
+
+    // Close input iterators early before finalizing last SSTable & manifest
+    for (inputs.items) |*inp| inp.deinit();
+    inputs.clearRetainingCapacity();
+
+    if (out_state.builder != null) {
+        try out_state.finalizeCurrent(
+            allocator,
+            io,
+            dst_level,
+            block_cache,
+            surviving_rts.items,
+            null,
+            &new_metas,
+            &new_readers,
+            &bytes_written,
+        );
+    } else if (new_metas.items.len == 0 and surviving_rts.items.len > 0) {
+        // Only range tombstones survived (not bottommost) -> emit 1 SSTable
+        try out_state.openNext(allocator, io, store, manifest, config, locks);
+        try out_state.finalizeCurrent(
+            allocator,
+            io,
+            dst_level,
+            block_cache,
+            surviving_rts.items,
+            null,
+            &new_metas,
+            &new_readers,
+            &bytes_written,
+        );
     }
 
     const output_file_count = new_metas.items.len;

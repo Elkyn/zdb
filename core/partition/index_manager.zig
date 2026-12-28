@@ -546,7 +546,7 @@ pub const IndexManager = struct {
 
         for (self.indexes.items) |*idx| {
             if (idx.state == .dropping or idx.kind == .fulltext) continue;
-            if (!BoundaryRegistry.matchPatternExact(idx.collection_pattern, record_path)) continue;
+            if (!BoundaryRegistry.matchCollectionOrRecordPattern(idx.collection_pattern, record_path)) continue;
 
             const def = idx.asView();
             const old_keys = try buildRecordIndexKeys(allocator, partition_id, record_path, old_doc_opt, def);

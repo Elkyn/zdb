@@ -427,7 +427,7 @@ pub const OnlineIndexBuilder = struct {
                             parsed.path.deinit(self.allocator);
                         }
 
-                        if (!BoundaryRegistry.matchPatternExact(def.collection_pattern, parsed.path)) {
+                        if (!BoundaryRegistry.matchCollectionOrRecordPattern(def.collection_pattern, parsed.path)) {
                             if (last_path_seen) |prev| self.allocator.free(prev);
                             last_path_seen = try self.allocator.dupe(u8, parsed.path.bytes);
                             processed += 1;
@@ -581,7 +581,7 @@ pub const OnlineIndexBuilder = struct {
                         break;
                     }
 
-                    if (!BoundaryRegistry.matchPatternExact(def.collection_pattern, ev.record_path)) {
+                    if (!BoundaryRegistry.matchCollectionOrRecordPattern(def.collection_pattern, ev.record_path)) {
                         replayed_count += 1;
                         if (ev_idx + 1 >= events.len or events[ev_idx + 1].revision != ev.revision) {
                             completed_rev = ev.revision;
@@ -804,7 +804,7 @@ pub const OnlineIndexBuilder = struct {
                     self.allocator.free(parsed.partition_id);
                     parsed.path.deinit(self.allocator);
                 }
-                if (!BoundaryRegistry.matchPatternExact(def.collection_pattern, parsed.path)) continue;
+                if (!BoundaryRegistry.matchCollectionOrRecordPattern(def.collection_pattern, parsed.path)) continue;
                 const rec = try storage_codec.decodeRecordValue(self.allocator, parsed.partition_id, parsed.path, kv.value);
                 defer rec.deinit(self.allocator);
                 if (rec.deleted) continue;

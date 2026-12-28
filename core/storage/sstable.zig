@@ -249,6 +249,12 @@ pub const SstableBuilder = struct {
         return .{ .offset = off, .size = @intCast(data.len + 4) };
     }
 
+    /// Returns the estimated on-disk SSTable size so streaming compaction splits
+    /// output files by compressed disk footprint rather than uncompressed payload size.
+    pub fn estimatedFileBytes(self: *const SstableBuilder) u64 {
+        return self.offset + self.raw_block.items.len;
+    }
+
     pub fn finish(self: *SstableBuilder) SstableError!SstableBuildStats {
         try self.flushDataBlock();
 

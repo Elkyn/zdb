@@ -672,7 +672,7 @@ pub const GlobalIndexManager = struct {
         const after_opt: ?Value = if (ev.after_or_delta == .absent) null else ev.after_or_delta;
 
         for (self.indexes.items) |*idx| {
-            if (!BoundaryRegistry.matchPatternExact(idx.collection_pattern, ev.record_path)) continue;
+            if (!BoundaryRegistry.matchCollectionOrRecordPattern(idx.collection_pattern, ev.record_path)) continue;
             const changed = try idx.upsertRecord(self.allocator, route_pid, ev.record_path, after_opt);
             if (changed) {
                 self.emitInvalidation(.{
@@ -687,7 +687,7 @@ pub const GlobalIndexManager = struct {
         }
 
         for (self.aggs.items) |*agg| {
-            if (!BoundaryRegistry.matchPatternExact(agg.collection_pattern, ev.record_path)) continue;
+            if (!BoundaryRegistry.matchCollectionOrRecordPattern(agg.collection_pattern, ev.record_path)) continue;
             const changed = try agg.applyDelta(self.allocator, route_pid, ev.before_indexed_fields, ev.after_or_delta);
             if (changed) {
                 self.emitInvalidation(.{
@@ -723,12 +723,12 @@ pub const GlobalIndexManager = struct {
 
         var start_buf: std.ArrayList(u8) = .empty;
         defer start_buf.deinit(self.allocator);
-        try start_buf.append(self.allocator, @intFromEnum(storage_codec.KeyFamily.record));
+        try start_buf.append(self.allocator, @backingInt(storage_codec.KeyFamily.record));
         try storage_codec.encodeBytes(&start_buf, self.allocator, storage_pid);
 
         var end_buf: std.ArrayList(u8) = .empty;
         defer end_buf.deinit(self.allocator);
-        try end_buf.append(self.allocator, @intFromEnum(storage_codec.KeyFamily.record));
+        try end_buf.append(self.allocator, @backingInt(storage_codec.KeyFamily.record));
         try storage_codec.encodeBytesNoTerm(&end_buf, self.allocator, storage_pid);
         try end_buf.appendSlice(self.allocator, &.{ 0x00, 0x01 });
 
@@ -746,12 +746,12 @@ pub const GlobalIndexManager = struct {
             if (rec.deleted) continue;
 
             for (self.indexes.items) |*idx| {
-                if (BoundaryRegistry.matchPatternExact(idx.collection_pattern, rec.path)) {
+                if (BoundaryRegistry.matchCollectionOrRecordPattern(idx.collection_pattern, rec.path)) {
                     _ = try idx.upsertRecord(self.allocator, route_pid, rec.path, rec.payload);
                 }
             }
             for (self.aggs.items) |*agg| {
-                if (BoundaryRegistry.matchPatternExact(agg.collection_pattern, rec.path)) {
+                if (BoundaryRegistry.matchCollectionOrRecordPattern(agg.collection_pattern, rec.path)) {
                     _ = try agg.applyDelta(self.allocator, route_pid, .absent, rec.payload);
                 }
             }

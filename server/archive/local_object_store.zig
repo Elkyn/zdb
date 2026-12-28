@@ -529,7 +529,14 @@ pub const ObjectStoreClient = struct {
             .http => |h| {
                 const path = try std.fmt.allocPrint(self.allocator, "/{s}", .{h.bucket});
                 defer self.allocator.free(path);
+                // Real GCS/S3 buckets are typically pre-provisioned (and GCS rejects `PUT /<bucket>`
+                // without `x-goog-project-id` with 400). Probe with `HEAD /<bucket>` first so
+                // existing cloud buckets succeed without requiring bucket-create permissions.
+                if (self.executeHttp(.HEAD, path, null, &.{}, .discard, null)) |head_meta| {
+                    if (head_meta.status >= 200 and head_meta.status < 300) return;
+                } else |_| {}
                 const meta = try self.executeHttp(.PUT, path, null, &.{}, .discard, null);
+                if (meta.status == 409) return; // BucketAlreadyOwnedByYou
                 if (meta.status >= 400) return error.HttpError;
             },
             .local_dir => |ld| {

@@ -1229,7 +1229,7 @@ pub const PartitionEngine = struct {
             _ = scratch_arena.reset(.retain_capacity);
             const scratch = scratch_arena.allocator();
             const parsed = try decodeRecordKey(scratch, kv.key);
-            if (!BoundaryRegistry.matchPatternExact(def.collection_pattern, parsed.path)) continue;
+            if (!BoundaryRegistry.matchCollectionOrRecordPattern(def.collection_pattern, parsed.path)) continue;
             const rec = try storage_codec.decodeRecordValue(scratch, parsed.partition_id, parsed.path, kv.value);
             if (rec.deleted) continue;
 
@@ -1378,7 +1378,7 @@ pub const PartitionEngine = struct {
                     _ = scratch_arena.reset(.retain_capacity);
                     const scratch = scratch_arena.allocator();
                     const parsed = try decodeRecordKey(scratch, kv.key);
-                    if (!BoundaryRegistry.matchPatternExact(def.collection_pattern, parsed.path)) continue;
+                    if (!BoundaryRegistry.matchCollectionOrRecordPattern(def.collection_pattern, parsed.path)) continue;
                     const rec = try storage_codec.decodeRecordValue(scratch, parsed.partition_id, parsed.path, kv.value);
                     if (rec.deleted) continue;
 
@@ -2086,7 +2086,7 @@ pub const PartitionEngine = struct {
             // Also validate bounded arrays on any dynamically registered array_contains indexes in IndexManager
             for (self.index_mgr.indexes.items) |*idx| {
                 if (idx.kind != .array_contains or idx.state == .dropping) continue;
-                if (!BoundaryRegistry.matchPatternExact(idx.collection_pattern, resolved.boundary_path)) continue;
+                if (!BoundaryRegistry.matchCollectionOrRecordPattern(idx.collection_pattern, resolved.boundary_path)) continue;
                 if (idx.fields.len == 0) continue;
                 const fv = index_mod.getFieldByName(new_payload, idx.fields[0].name);
                 if (fv == .absent or fv == .null) continue;

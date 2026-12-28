@@ -242,7 +242,7 @@ pub const TxExecutor = struct {
         }
 
         const idx_def = index_mgr.getIndex(index_id) orelse return true;
-        if (!BoundaryRegistry.matchPatternExact(idx_def.collection_pattern, ev.record_path)) return false;
+        if (!BoundaryRegistry.matchCollectionOrRecordPattern(idx_def.collection_pattern, ev.record_path)) return false;
 
         const docs = [_]Value{ ev.before_indexed_fields, ev.after_or_delta };
         for (docs) |doc| {

@@ -540,6 +540,35 @@ pub const BoundaryRegistry = struct {
             if (!std.mem.eql(u8, ps, vs)) return false;
         }
     }
+
+    /// Matches an index `collection_pattern` against a concrete `record_path`.
+    /// Accepts BOTH full record patterns (even segments, e.g. `"/soak/$id"`, `"/orgs/$orgId/posts/$postId"`)
+    /// AND collection patterns (odd segments, e.g. `"/soak"`, `"/orgs/$orgId/posts"`), matching the
+    /// QueryPlanner's collection-prefix semantics so indexes created with collection paths always stay
+    /// populated on writes, backfills, online index builds, fulltext, and global indexes.
+    pub fn matchCollectionOrRecordPattern(pattern: []const u8, record_path: Path) bool {
+        if (pattern.len == 0 or pattern[0] != '/') return false;
+        if (pattern.len == 1) return record_path.isRoot();
+        var pat_it = std.mem.splitScalar(u8, pattern[1..], '/');
+        var path_it = record_path.segments();
+        var pat_segs: usize = 0;
+        while (true) {
+            const p_seg = pat_it.next();
+            const v_seg = path_it.next();
+            if (p_seg == null and v_seg == null) return true;
+            if (p_seg == null) {
+                // Collection pattern (odd segments) + exactly 1 trailing record ID segment
+                return (pat_segs % 2 == 1) and (v_seg != null) and (path_it.next() == null);
+            }
+            if (v_seg == null) return false;
+            pat_segs += 1;
+            const ps = p_seg.?;
+            const vs = v_seg.?;
+            if (ps.len > 0 and ps[0] == '$') continue;
+            if (std.mem.eql(u8, ps, "*")) continue;
+            if (!std.mem.eql(u8, ps, vs)) return false;
+        }
+    }
 };
 
 test "Path grammar and utilities" {
@@ -577,6 +606,15 @@ test "BoundaryRegistry longest match and FNV-1a bucketing" {
     try testing.expectEqualStrings("acme", r1.partition_id);
     try testing.expectEqualStrings("/orgs/acme/posts/p1", r1.boundary_path.bytes);
     try testing.expectEqualStrings("likes", r1.subpath);
+
+    // Collection-pattern vs record-pattern matching for secondary indexes
+    try testing.expect(BoundaryRegistry.matchCollectionOrRecordPattern("/soak", try Path.parse("/soak/d_0")));
+    try testing.expect(BoundaryRegistry.matchCollectionOrRecordPattern("/soak/$id", try Path.parse("/soak/d_0")));
+    try testing.expect(!BoundaryRegistry.matchCollectionOrRecordPattern("/soak", try Path.parse("/soak/d_0/sub/x")));
+    try testing.expect(BoundaryRegistry.matchCollectionOrRecordPattern("/orgs/$orgId/posts", try Path.parse("/orgs/acme/posts/p1")));
+    try testing.expect(BoundaryRegistry.matchCollectionOrRecordPattern("/orgs/$orgId/posts/$postId", try Path.parse("/orgs/acme/posts/p1")));
+    try testing.expect(!BoundaryRegistry.matchCollectionOrRecordPattern("/orgs/$orgId/posts", try Path.parse("/orgs/acme/posts/p1/comments/c1")));
+    try testing.expect(!BoundaryRegistry.matchCollectionOrRecordPattern("/soak/$id", try Path.parse("/soak/d_0/extra")));
 
     const r2 = try reg.resolve(testing.allocator, try Path.parse("/orgs/acme/messages/m42"));
     defer r2.deinit(testing.allocator);
