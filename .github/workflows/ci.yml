@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  zig-core-linux:
+    name: Zig Core & Benchmarks (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+          use-cache: true
+
+      - name: Enforce zero @cImport inside core/
+        run: |
+          if grep -rn '@cImport' core/; then
+            echo "ERROR: @cImport is forbidden in core/ (must remain 100% pure Zig)" >&2
+            exit 1
+          fi
+
+      - name: Run full Zig test suite
+        run: zig build test
+
+      - name: Build server, C-ABI, Node-API, WASM, and benchmark binaries
+        run: zig build server c-abi napi wasm bench-build
+
+      - name: Run smoke benchmark suite
+        run: zig build bench -- --smoke
+
+  zig-core-macos:
+    name: Zig Core & Jalon 1 (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+          use-cache: true
+
+      - name: Build server and C-ABI libraries
+        run: zig build server c-abi
+
+      - name: Run Jalon 1 test suite
+        run: zig build test-jalon1
+
+  sdks-and-cli:
+    name: TypeScript SDK, React SDK & CLI
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+          use-cache: true
+
+      - name: Build server, Node-API, and WASM artifacts for SDK tests
+        run: zig build server napi wasm
+
+      - name: Run TypeScript SDK tests
+        run: node --test sdks/typescript/test/*.test.ts
+
+      - name: Run React SDK tests
+        run: node --test sdks/react/test/*.test.ts
+
+      - name: Run CLI tests
+        run: node --test cli/zdb.test.mjs
+
+  deploy-validate:
+    name: Validate Compose & Installer
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate Docker Compose configuration
+        env:
+          MINIO_ROOT_USER: ci
+          MINIO_ROOT_PASSWORD: cisecret
+        run: docker compose -f deploy/docker-compose.yml config -q
+
+      - name: Validate installer script syntax
+        run: |
+          bash -n scripts/install.sh
+          sh -n scripts/install.sh

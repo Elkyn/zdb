@@ -611,6 +611,29 @@ export class ZdbBuilder<T = ZdbValue> {
     this.path = path;
   }
 
+  clone(): ZdbBuilder<T> {
+    const copy = new ZdbBuilder<T>(this.transport, this.path);
+    copy.filters = this.filters !== undefined ? this.filters.map((f) => ({ ...f })) : undefined;
+    copy.orGroupsList =
+      this.orGroupsList !== undefined
+        ? this.orGroupsList.map((group) => group.map((f) => ({ ...f })))
+        : undefined;
+    copy.fulltextVal = this.fulltextVal !== undefined ? { ...this.fulltextVal } : undefined;
+    copy.orderByList = this.orderByList !== undefined ? this.orderByList.map((o) => ({ ...o })) : undefined;
+    copy.limitVal = this.limitVal;
+    copy.shallowVal = this.shallowVal;
+    copy.depthVal = this.depthVal;
+    copy.projectionList = this.projectionList !== undefined ? [...this.projectionList] : undefined;
+    copy.countOnlyVal = this.countOnlyVal;
+    copy.includeRefsList = this.includeRefsList !== undefined ? [...this.includeRefsList] : undefined;
+    copy.pageCursorVal =
+      this.pageCursorVal !== undefined
+        ? { ...this.pageCursorVal, lastSortTuple: [...this.pageCursorVal.lastSortTuple] }
+        : undefined;
+    copy.hasQueryModifiers = this.hasQueryModifiers;
+    return copy;
+  }
+
   where(field: string, op: FilterOpInput, value: ZdbValue): this {
     this.hasQueryModifiers = true;
     const list = this.filters ?? (this.filters = []);
@@ -1144,17 +1167,24 @@ export class ZdbDocRef<T = Record<string, ZdbValue>> {
 }
 
 /**
- * Strongly-typed collection query handle returned by `client.collection<T>(path)`.
+ * Immutable, strongly-typed collection query handle returned by `client.collection<T>(path)`.
+ * Every chaining modifier returns a new `ZdbCollectionRef<T>` without mutating the original handle.
  */
 export class ZdbCollectionRef<T = Record<string, ZdbValue>> {
   readonly path: string;
   private readonly transport: ZdbTransport;
   private readonly builder: ZdbBuilder<T>;
 
-  constructor(transport: ZdbTransport, path: string) {
+  constructor(transport: ZdbTransport, path: string, builder?: ZdbBuilder<T>) {
     this.transport = transport;
     this.path = path;
-    this.builder = new ZdbBuilder<T>(transport, path);
+    this.builder = builder ?? new ZdbBuilder<T>(transport, path);
+  }
+
+  private derive(configure: (builder: ZdbBuilder<T>) => void): ZdbCollectionRef<T> {
+    const next = this.builder.clone();
+    configure(next);
+    return new ZdbCollectionRef<T>(this.transport, this.path, next);
   }
 
   doc(id: string): ZdbDocRef<T> {
@@ -1163,54 +1193,44 @@ export class ZdbCollectionRef<T = Record<string, ZdbValue>> {
     return new ZdbDocRef<T>(this.transport, `${base}/${cleanId}`);
   }
 
-  where(field: (keyof T & string) | (string & {}), op: FilterOpInput, value: ZdbValue): this {
-    this.builder.where(field, op, value);
-    return this;
+  where(field: (keyof T & string) | (string & {}), op: FilterOpInput, value: ZdbValue): ZdbCollectionRef<T> {
+    return this.derive((b) => b.where(field, op, value));
   }
 
-  or(...branches: OrBranchInput[]): this {
-    this.builder.or(...branches);
-    return this;
+  or(...branches: OrBranchInput[]): ZdbCollectionRef<T> {
+    return this.derive((b) => b.or(...branches));
   }
 
-  fulltext(field: (keyof T & string) | (string & {}), query: string): this {
-    this.builder.fulltext(field, query);
-    return this;
+  fulltext(field: (keyof T & string) | (string & {}), query: string): ZdbCollectionRef<T> {
+    return this.derive((b) => b.fulltext(field, query));
   }
 
-  orderBy(field: (keyof T & string) | (string & {}), direction: SortDirectionInput = "asc"): this {
-    this.builder.orderBy(field, direction);
-    return this;
+  orderBy(field: (keyof T & string) | (string & {}), direction: SortDirectionInput = "asc"): ZdbCollectionRef<T> {
+    return this.derive((b) => b.orderBy(field, direction));
   }
 
-  limit(n: number): this {
-    this.builder.limit(n);
-    return this;
+  limit(n: number): ZdbCollectionRef<T> {
+    return this.derive((b) => b.limit(n));
   }
 
-  shallow(enabled = true): this {
-    this.builder.shallow(enabled);
-    return this;
+  shallow(enabled = true): ZdbCollectionRef<T> {
+    return this.derive((b) => b.shallow(enabled));
   }
 
-  depth(n: number): this {
-    this.builder.depth(n);
-    return this;
+  depth(n: number): ZdbCollectionRef<T> {
+    return this.derive((b) => b.depth(n));
   }
 
-  select(...fields: Array<(keyof T & string) | (string & {})>): this {
-    this.builder.select(...fields);
-    return this;
+  select(...fields: Array<(keyof T & string) | (string & {})>): ZdbCollectionRef<T> {
+    return this.derive((b) => b.select(...fields));
   }
 
-  include(...refFields: string[]): this {
-    this.builder.include(...refFields);
-    return this;
+  include(...refFields: string[]): ZdbCollectionRef<T> {
+    return this.derive((b) => b.include(...refFields));
   }
 
-  cursor(pc: PageCursor): this {
-    this.builder.cursor(pc);
-    return this;
+  cursor(pc: PageCursor): ZdbCollectionRef<T> {
+    return this.derive((b) => b.cursor(pc));
   }
 
   async get(): Promise<RecordEnvelope<T>[]> {
@@ -1223,7 +1243,7 @@ export class ZdbCollectionRef<T = Record<string, ZdbValue>> {
   }
 
   async count(): Promise<ResultEnvelope<bigint>> {
-    return this.builder.count();
+    return this.builder.clone().count();
   }
 
   async explain(): Promise<ExplainReport> {

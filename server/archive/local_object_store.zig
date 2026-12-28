@@ -1,5 +1,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const sigv4 = @import("sigv4.zig");
+
+pub const SigV4Credentials = sigv4.Credentials;
 
 pub const ObjectStoreError = error{
     NotFound,
@@ -284,7 +287,9 @@ pub const LocalObjectStoreServer = struct {
                 return;
             }
             if (std.mem.eql(u8, req.method, "GET")) {
-                const prefix = extractQueryParam(req.query, "prefix") orelse "";
+                const raw_prefix = extractQueryParam(req.query, "prefix") orelse "";
+                const prefix = sigv4.percentDecodeAlloc(allocator, raw_prefix) catch return;
+                defer allocator.free(prefix);
                 self.dir_mutex.lockUncancelable(self.io);
                 const keys = listBucketObjects(allocator, self.io, self.base_dir, bucket, prefix) catch |err| {
                     self.dir_mutex.unlock(self.io);
@@ -392,6 +397,9 @@ pub const ObjectStoreClient = struct {
         authorization: ?[]const u8 = null,
         /// Optional bearer token formatted as `"Bearer <token>"` when `authorization` is null.
         bearer_token: ?[]const u8 = null,
+        /// Optional AWS Signature Version 4 credentials for S3-compatible endpoints.
+        /// Takes precedence over static `authorization` / `bearer_token` when configured.
+        sigv4: ?SigV4Credentials = null,
         /// Optional HMAC-SHA256 signing key for authenticating backup descriptors.
         signing_key: ?[]const u8 = null,
         /// Socket read/write timeout and overall request deadline in milliseconds (default 30s).
@@ -402,10 +410,72 @@ pub const ObjectStoreClient = struct {
         max_body_bytes: usize = default_max_response_body_bytes,
     };
 
+    const OwnedSigV4 = struct {
+        access_key_id: []u8,
+        secret_access_key: []u8,
+        region: []u8,
+        service: []u8,
+        session_token: []u8,
+
+        fn cloneFrom(allocator: Allocator, creds: SigV4Credentials) !OwnedSigV4 {
+            if (!isSafeHeaderValue(creds.access_key_id) or
+                !isSafeHeaderValue(creds.region) or
+                !isSafeHeaderValue(creds.service) or
+                !isSafeHeaderValue(creds.session_token))
+            {
+                return error.InvalidEndpoint;
+            }
+            const ak = try allocator.dupe(u8, creds.access_key_id);
+            errdefer {
+                std.crypto.secureZero(u8, ak);
+                allocator.free(ak);
+            }
+            const sk = try allocator.dupe(u8, creds.secret_access_key);
+            errdefer {
+                std.crypto.secureZero(u8, sk);
+                allocator.free(sk);
+            }
+            const reg = try allocator.dupe(u8, if (creds.region.len > 0) creds.region else "us-east-1");
+            errdefer allocator.free(reg);
+            const svc = try allocator.dupe(u8, if (creds.service.len > 0) creds.service else "s3");
+            errdefer allocator.free(svc);
+            const tok = try allocator.dupe(u8, creds.session_token);
+            return .{
+                .access_key_id = ak,
+                .secret_access_key = sk,
+                .region = reg,
+                .service = svc,
+                .session_token = tok,
+            };
+        }
+
+        fn deinit(self: OwnedSigV4, allocator: Allocator) void {
+            std.crypto.secureZero(u8, self.access_key_id);
+            allocator.free(self.access_key_id);
+            std.crypto.secureZero(u8, self.secret_access_key);
+            allocator.free(self.secret_access_key);
+            allocator.free(self.region);
+            allocator.free(self.service);
+            if (self.session_token.len > 0) std.crypto.secureZero(u8, self.session_token);
+            allocator.free(self.session_token);
+        }
+
+        fn asCredentials(self: *const OwnedSigV4) SigV4Credentials {
+            return .{
+                .access_key_id = self.access_key_id,
+                .secret_access_key = self.secret_access_key,
+                .region = self.region,
+                .service = self.service,
+                .session_token = self.session_token,
+            };
+        }
+    };
+
     allocator: Allocator,
     io: std.Io,
     mode: Mode,
     authorization: ?[]u8 = null,
+    sigv4_creds: ?OwnedSigV4 = null,
     signing_key: ?[]u8 = null,
     io_timeout_ms: u32 = default_io_timeout_ms,
     max_header_bytes: usize = default_max_response_header_bytes,
@@ -447,6 +517,14 @@ pub const ObjectStoreClient = struct {
             auth_dup = try std.fmt.allocPrint(allocator, "Bearer {s}", .{tok});
         }
 
+        var sigv4_owned: ?OwnedSigV4 = null;
+        errdefer if (sigv4_owned) |s| s.deinit(allocator);
+        if (cfg.sigv4) |creds| {
+            if (creds.isConfigured()) {
+                sigv4_owned = try OwnedSigV4.cloneFrom(allocator, creds);
+            }
+        }
+
         var key_dup: ?[]u8 = null;
         errdefer if (key_dup) |k| {
             std.crypto.secureZero(u8, k);
@@ -468,6 +546,7 @@ pub const ObjectStoreClient = struct {
                 .bucket = bucket_dup,
             } },
             .authorization = auth_dup,
+            .sigv4_creds = sigv4_owned,
             .signing_key = key_dup,
             .io_timeout_ms = if (cfg.io_timeout_ms == 0) default_io_timeout_ms else cfg.io_timeout_ms,
             .max_header_bytes = @max(@as(usize, 512), cfg.max_header_bytes),
@@ -523,11 +602,26 @@ pub const ObjectStoreClient = struct {
         self.signing_key = next;
     }
 
+    pub fn setSigV4Credentials(self: *ObjectStoreClient, creds: SigV4Credentials) !void {
+        const next: ?OwnedSigV4 = if (creds.isConfigured())
+            try OwnedSigV4.cloneFrom(self.allocator, creds)
+        else
+            null;
+        if (self.sigv4_creds) |old| {
+            old.deinit(self.allocator);
+        }
+        self.sigv4_creds = next;
+    }
+
     pub fn deinit(self: *ObjectStoreClient) void {
         if (self.authorization) |a| {
             std.crypto.secureZero(u8, a);
             self.allocator.free(a);
             self.authorization = null;
+        }
+        if (self.sigv4_creds) |s| {
+            s.deinit(self.allocator);
+            self.sigv4_creds = null;
         }
         if (self.signing_key) |k| {
             std.crypto.secureZero(u8, k);
@@ -771,7 +865,11 @@ pub const ObjectStoreClient = struct {
             .http => |h| {
                 const path = try std.fmt.allocPrint(self.allocator, "/{s}", .{h.bucket});
                 defer self.allocator.free(path);
-                const query = try std.fmt.allocPrint(self.allocator, "list-type=2&prefix={s}", .{prefix});
+                const query = if (self.sigv4_creds != null) blk_q: {
+                    const enc_prefix = try sigv4.uriEncodeAlloc(self.allocator, prefix, true);
+                    defer self.allocator.free(enc_prefix);
+                    break :blk_q try std.fmt.allocPrint(self.allocator, "list-type=2&prefix={s}", .{enc_prefix});
+                } else try std.fmt.allocPrint(self.allocator, "list-type=2&prefix={s}", .{prefix});
                 defer self.allocator.free(query);
                 var body: []u8 = &.{};
                 var allocated = false;
@@ -858,7 +956,35 @@ pub const ObjectStoreClient = struct {
         var headers: std.http.Client.Request.Headers = .{
             .accept_encoding = .omit,
         };
-        if (self.authorization) |auth| {
+        var signed_opt: ?sigv4.SignedHeaders = null;
+        defer if (signed_opt) |s| s.deinit(self.allocator);
+        var extra_hdr_buf: [3]std.http.Header = undefined;
+        var extra_hdr_len: usize = 0;
+
+        if (self.sigv4_creds) |*creds| {
+            const host_hdr = try sigv4.formatHostHeaderAlloc(self.allocator, h.host, h.port, h.scheme == .https);
+            defer self.allocator.free(host_hdr);
+            signed_opt = try sigv4.signRequest(
+                self.allocator,
+                self.io,
+                creds.asCredentials(),
+                @tagName(method),
+                host_hdr,
+                path,
+                query orelse "",
+                req_body,
+            );
+            const signed = &signed_opt.?;
+            headers.host = .{ .override = signed.host };
+            headers.authorization = .{ .override = signed.authorization };
+            extra_hdr_buf[0] = .{ .name = "x-amz-date", .value = &signed.amz_date };
+            extra_hdr_buf[1] = .{ .name = "x-amz-content-sha256", .value = &signed.content_sha256 };
+            extra_hdr_len = 2;
+            if (signed.security_token) |tok| {
+                extra_hdr_buf[2] = .{ .name = "x-amz-security-token", .value = tok };
+                extra_hdr_len = 3;
+            }
+        } else if (self.authorization) |auth| {
             headers.authorization = .{ .override = auth };
         }
 
@@ -869,6 +995,7 @@ pub const ObjectStoreClient = struct {
             .keep_alive = false,
             .redirect_behavior = .not_allowed,
             .headers = headers,
+            .extra_headers = extra_hdr_buf[0..extra_hdr_len],
         }) catch |err| {
             if (h.scheme == .https) {
                 return switch (err) {
@@ -1940,4 +2067,92 @@ test "Wave 17 F25: ensureBucket does NOT fall back to PUT on 401/403/500 and onl
         defer testing.allocator.free(got);
         try testing.expectEqualStrings("hello", got);
     }
+}
+
+test "ObjectStoreClient signs PUT/GET/HEAD/DELETE/LIST requests with AWS SigV4 (precedence over static bearer)" {
+    const testing = std.testing;
+    const addr = try parseListenAddress("127.0.0.1:0");
+    var listener = try addr.listen(testing.io, .{ .reuse_address = true, .kernel_backlog = 8 });
+    defer listener.deinit(testing.io);
+    const port = listener.socket.address.getPort();
+
+    const Capture = struct {
+        requests_seen: usize = 0,
+        all_have_sigv4: bool = true,
+        all_have_date: bool = true,
+        all_have_sha256: bool = true,
+        all_have_sec_token: bool = true,
+        saw_static_bearer: bool = false,
+        put_payload_hash_ok: bool = false,
+    };
+    var cap = Capture{};
+
+    const t = try std.Thread.spawn(.{}, struct {
+        fn run(io: std.Io, srv: *std.Io.net.Server, c: *Capture) void {
+            const expected_put_hash = sigv4.sha256Hex("hello-sigv4");
+            for (0..4) |_| {
+                const stream = srv.accept(io) catch return;
+                defer stream.close(io);
+                var buf: [4096]u8 = undefined;
+                var total: usize = 0;
+                while (total < buf.len) {
+                    var iov = [_][]u8{buf[total..]};
+                    const n = stream.read(io, &iov) catch break;
+                    if (n == 0) break;
+                    total += n;
+                    if (std.mem.find(u8, buf[0..total], "\r\n\r\n") != null) break;
+                }
+                const raw = buf[0..total];
+                c.requests_seen += 1;
+                const has_sigv4 = std.mem.find(u8, raw, "AWS4-HMAC-SHA256 Credential=AKIATEST/") != null and
+                    std.mem.find(u8, raw, "/eu-west-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=") != null;
+                if (!has_sigv4) c.all_have_sigv4 = false;
+                if (std.mem.find(u8, raw, "x-amz-date: ") == null) c.all_have_date = false;
+                if (std.mem.find(u8, raw, "x-amz-content-sha256: ") == null) c.all_have_sha256 = false;
+                if (std.mem.find(u8, raw, "x-amz-security-token: sts-tok-99\r\n") == null) c.all_have_sec_token = false;
+                if (std.mem.find(u8, raw, "Bearer should-not-be-used") != null) c.saw_static_bearer = true;
+
+                if (std.mem.startsWith(u8, raw, "PUT ")) {
+                    if (std.mem.find(u8, raw, &expected_put_hash) != null) c.put_payload_hash_ok = true;
+                    writeHttpResp(stream, io, 200, "application/octet-stream", "", null, false) catch {};
+                } else if (std.mem.startsWith(u8, raw, "HEAD ")) {
+                    writeHttpResp(stream, io, 200, "application/octet-stream", "hello-sigv4", null, true) catch {};
+                } else if (std.mem.startsWith(u8, raw, "GET ")) {
+                    writeHttpResp(stream, io, 200, "application/octet-stream", "hello-sigv4", null, false) catch {};
+                } else if (std.mem.startsWith(u8, raw, "DELETE ")) {
+                    writeHttpResp(stream, io, 204, "text/plain", "", null, false) catch {};
+                }
+            }
+        }
+    }.run, .{ testing.io, &listener, &cap });
+
+    const endpoint = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}", .{port});
+    defer testing.allocator.free(endpoint);
+
+    var client = try ObjectStoreClient.initHttpWithConfig(testing.allocator, testing.io, endpoint, "zdb-backups", .{
+        .bearer_token = "should-not-be-used",
+        .sigv4 = .{
+            .access_key_id = "AKIATEST",
+            .secret_access_key = "secret-key-test",
+            .region = "eu-west-1",
+            .session_token = "sts-tok-99",
+        },
+    });
+    defer client.deinit();
+
+    try client.putObject("backups/s1/MANIFEST", "hello-sigv4");
+    try testing.expectEqual(@as(?u64, 11), try client.headObject("backups/s1/MANIFEST"));
+    const body = try client.getObject(testing.allocator, "backups/s1/MANIFEST");
+    defer testing.allocator.free(body);
+    try testing.expectEqualStrings("hello-sigv4", body);
+    try client.deleteObject("backups/s1/MANIFEST");
+    t.join();
+
+    try testing.expectEqual(@as(usize, 4), cap.requests_seen);
+    try testing.expect(cap.all_have_sigv4);
+    try testing.expect(cap.all_have_date);
+    try testing.expect(cap.all_have_sha256);
+    try testing.expect(cap.all_have_sec_token);
+    try testing.expect(!cap.saw_static_bearer);
+    try testing.expect(cap.put_payload_hash_ok);
 }

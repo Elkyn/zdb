@@ -1,0 +1,66 @@
+# Security Policy
+
+## Supported Versions
+
+Security fixes and patches are actively maintained for the following ZDB release series:
+
+| Version | Supported |
+| :--- | :--- |
+| `0.1.x` | Yes |
+| `< 0.1.0` | No |
+
+---
+
+## Reporting a Vulnerability
+
+**Please do not report security vulnerabilities via public GitHub issues, pull requests, or public discussions.**
+
+Instead, report suspected vulnerabilities privately using **GitHub Security Advisories** (`Security` → `Advisories` → `Report a vulnerability` on this repository).
+
+When submitting a report, please include:
+
+- The affected ZDB version or commit SHA and server mode (`--mode=single-node`, `--mode=core`, or `--mode=gateway`).
+- A clear description of the vulnerability and its security impact (e.g., auth bypass, RLS leak, privilege escalation, denial of service, backup/WAL integrity bypass).
+- Minimal reproduction steps, configuration flags/environment variables, or a proof-of-concept test case.
+- Any suggested mitigations or patches, if available.
+
+### Disclosure & Response Targets
+
+- **Initial acknowledgement**: within 48 hours.
+- **Triage & severity assessment**: within 5 business days.
+- **Coordinated disclosure**: we will work with you to validate a fix, publish a security advisory, and credit your discovery (if desired) once a patched release is available.
+
+---
+
+## Security Model Summary
+
+ZDB is designed with defense-in-depth across client authentication, query execution, inter-node replication, backups, and operational endpoints:
+
+### 1. Strict RFC 8725 JWT & OIDC JWKS Verification
+- Supports `HS256`, `RS256`, `ES256`, and `EdDSA` tokens with strict RFC 8725 validation, including `exp` enforcement (supporting fractional `exp` timestamps) and `iss` / `aud` checks whenever `ZDB_JWT_ISSUER` or `ZDB_JWT_AUDIENCE` are configured.
+- `JwksFetcher` retrieves OIDC key sets over `https://` (`ZDB_JWKS_URL`) with a 256 KiB response size cap, network timeouts, a 5-minute TTL cache, and a 10-second anti-DoS cooldown on unknown `kid` refreshes.
+- In split Core + Gateway deployments, Core nodes independently verify forwarded client JWTs (defense-in-depth).
+
+### 2. Compiled Pre-`LIMIT` Row-Level Security (RLS)
+- Compiled V1 RLS predicates are injected and evaluated **before `LIMIT`** so unauthorized records are never counted toward pagination or result windows, preventing hidden-record count oracles.
+- Non-admin query explain diagnostics (`EXPLAIN_REQ` / `.explain()`) are redacted so internal index cardinality and filtered row counts are not leaked to untrusted callers.
+
+### 3. Role-Separated `ZDB-ENC2` AEAD Inter-Node Transport
+- Inter-node channels use the forward-secret `ZDB-ENC2` handshake: ephemeral X25519 key exchange + HKDF-SHA256 key derivation + ChaCha20-Poly1305 AEAD, bound to peer role and node identity.
+- Trust domains are strictly separated with distinct `>= 32`-byte secrets:
+  - `ZDB_GATEWAY_SECRET` for Gateway↔Core RPC (`ZDB_GATEWAY_SECRET_PREV` for zero-downtime key rotation).
+  - `ZDB_RAFT_SECRET` for Core↔Core Raft consensus (`ZDB_RAFT_SECRET_PREV` for zero-downtime key rotation).
+- Stateless Gateways only ever receive `ZDB_GATEWAY_SECRET` and must never be given `ZDB_RAFT_SECRET` or network access to Raft peer port `9100`.
+
+### 4. SHA-256 & Optional HMAC-SHA256 Verified Backups and PITR
+- Backups use collision-resistant immutable IDs (`auto-{epoch}-{timestamp_ms}-{caller_seq}-{global_seq}-{rand_hex}`) and undergo per-file SHA-256 verification during `zdb-server restore`.
+- Restores execute via an isolated staging directory swap (preventing post-backup WAL resurrection) and automatically increment `database_epoch` so stale offline clients are forced to resync.
+- Optional HMAC-SHA256 backup descriptor signing and verification is available via `--archive-signing-key` on `zdb-server` and `--signing-key` on `zdb-server restore` (both also honor `ZDB_ARCHIVE_SIGNING_KEY`).
+
+### 5. Non-Loopback `--dev` Guard
+- In `single-node` and `core` modes, `--dev` / `--allow-anonymous-dev` binds to `127.0.0.1:7654` by default and **unconditionally refuses to start** on any non-loopback address unless `--unsafe-dev-bind` (`ZDB_UNSAFE_DEV_BIND=true`) is explicitly provided.
+- **Important**: `GatewayServer` (`--mode=gateway`) does **not** have an anonymous-bind guard — never pass `--dev` or `--allow-anonymous-dev` to a Gateway instance. Always configure JWT/JWKS verification on production deployments.
+
+### 6. `/metrics` Network Isolation
+- In `single-node` and `core` modes, `GET /metrics` and `GET /metrics?format=json` are served without an application-level JWT check. Always restrict `/metrics` at the network boundary using loopback/VPC binding, Kubernetes `NetworkPolicy` (see `deploy/k8s-core-statefulset.yaml`), or an edge reverse proxy returning `403 Forbidden` to external clients (see `deploy/Caddyfile.example`).
+- In `gateway` mode, `GET /metrics` requires an authenticated monitoring (`role: "metrics"`) or admin bearer JWT whenever JWT verification is configured and anonymous dev access is disabled.

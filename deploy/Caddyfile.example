@@ -1,0 +1,89 @@
+# ZDB Production HTTPS / WSS Reverse Proxy Example (Caddy v2)
+#
+# Terminates automatic Let's Encrypt TLS for `zdb.example.com` and proxies to a
+# local ZDB instance listening on `127.0.0.1:7654` (default single-node address).
+#
+# IMPORTANT PRODUCTION REMINDERS:
+#   1. Run `zdb-server` WITHOUT `--dev` / `--allow-anonymous-dev` and configure
+#      JWT/OIDC verification (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET`,
+#      `ZDB_JWT_ISSUER`, and `ZDB_JWT_AUDIENCE`).
+#   2. `/metrics` is blocked externally below (`403 Forbidden`) because
+#      single-node and Core modes serve `/metrics` without an application-level
+#      JWT check. Scrape `http://127.0.0.1:7654/metrics` directly from a local
+#      or private-network Prometheus agent.
+#   3. Replace `zdb.example.com` with your real domain before running:
+#        caddy run --config /etc/caddy/Caddyfile
+
+zdb.example.com {
+	# Baseline security headers for HTTPS responses
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Block all external access to Prometheus / JSON metrics
+	@metrics {
+		path /metrics /metrics/*
+	}
+	respond @metrics "Forbidden" 403
+
+	# Real-time binary WebSocket endpoint (/ws and /v1/ws)
+	# Caddy v2 handles HTTP/1.1 WebSocket upgrades automatically; flush_interval -1
+	# ensures low-latency streaming of real-time subscription deltas.
+	@websocket {
+		path /ws /v1/ws
+	}
+	handle @websocket {
+		reverse_proxy 127.0.0.1:7654 {
+			flush_interval -1
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			transport http {
+				read_timeout 0
+				write_timeout 0
+			}
+		}
+	}
+
+	# HTTP RPC API
+	@rpc {
+		path /v1/rpc
+	}
+	handle @rpc {
+		reverse_proxy 127.0.0.1:7654 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	# Embedded ZDB Studio UI
+	# Optional: restrict `/studio` to VPN/office IPs or add Caddy `basic_auth`
+	# in internet-facing deployments.
+	@studio {
+		path /studio /studio/*
+	}
+	handle @studio {
+		reverse_proxy 127.0.0.1:7654 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	# Health and readiness probes
+	@probes {
+		path /healthz /readyz
+	}
+	handle @probes {
+		reverse_proxy 127.0.0.1:7654 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	# Deny any other unmapped routes by default
+	handle {
+		respond "Not Found" 404
+	}
+}

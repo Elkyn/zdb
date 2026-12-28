@@ -59,6 +59,16 @@ const SPECS = [
     description:
       "ZDB equivalent-durability benchmark methodology, 12 embedded workloads, 15 observability metrics, and live-server E2E suite.",
   },
+  {
+    src: "AUTH_PROVIDERS.md",
+    out: "auth-providers.html",
+    title: "OIDC Auth Providers — ZDB Specs",
+    shortTitle: "OIDC Auth Providers",
+    badge: "Auth",
+    lang: "en",
+    description:
+      "Production OIDC JWKS and RLS claim mapping guides for Clerk, Auth0, Supabase Auth, Firebase Auth, and BetterAuth.",
+  },
 ];
 
 const MD_LINK_MAP = new Map(SPECS.map((s) => [s.src.toLowerCase(), s.out]));
@@ -85,6 +95,7 @@ const FORBIDDEN_CHECK_FILES = [
   path.join(SPECS_DIR, "semantic-contract.html"),
   path.join(SPECS_DIR, "deploy-topologies.html"),
   path.join(SPECS_DIR, "benchmarks.html"),
+  path.join(SPECS_DIR, "auth-providers.html"),
 ];
 
 // ---------------------------------------------------------------------------

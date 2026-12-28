@@ -7,6 +7,7 @@ const http_ws = @import("http_ws.zig");
 const core_rpc = @import("core_rpc.zig");
 const archive = @import("archive/mod.zig");
 const jwks_fetcher_mod = @import("jwks_fetcher.zig");
+const logger = @import("logger.zig");
 
 const model = zdb_core.model;
 const codec = zdb_core.codec;
@@ -241,6 +242,13 @@ pub const GatewayServer = struct {
         cfg: ServerConfig,
         quotas: GatewayQuotaConfig,
     ) !*GatewayServer {
+        if (cfg.allow_anonymous_dev and !cfg.unsafe_dev_bind and !config_mod.isLoopbackListenAddr(cfg.listen)) {
+            logger.err(io, "security", "refusing to start gateway with allow_anonymous_dev on non-loopback address without --unsafe-dev-bind", &.{
+                logger.Field.str("listen", cfg.listen),
+            });
+            return error.UnsafeDevBind;
+        }
+
         const self = try allocator.create(GatewayServer);
         errdefer allocator.destroy(self);
 
@@ -1229,6 +1237,8 @@ pub const GatewayServer = struct {
 
         const admin_sec_action: ?http_ws.AdminSecurityAction = if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/rls"))
             .register_policy
+        else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/rls/simulate"))
+            .simulate_rls
         else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/memberships"))
             .grant_membership
         else if (std.mem.eql(u8, req.method, "DELETE") and std.mem.eql(u8, req.path_no_query, "/admin/memberships"))
@@ -1277,7 +1287,7 @@ pub const GatewayServer = struct {
                 .run_gc,
                 .trigger_backup,
                 => true,
-                .get_schema, .json_query, .json_mutate => false,
+                .get_schema, .json_query, .json_mutate, .simulate_rls => false,
             };
             if (requires_admin and !core_rpc.isAdminAuth(http_auth, self.config.allow_anonymous_dev)) {
                 writeHttpResp(stream, self.io, 403, "application/json", "{\"error\":\"permission_denied\",\"message\":\"admin privileges required\"}") catch {};
@@ -2596,4 +2606,46 @@ test "Wave 5A F9: Gateway parseHttpHead strictly rejects Transfer-Encoding, dupl
         error.InvalidHttp,
         parseHttpHead("GET /healthz HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"),
     );
+}
+
+test "GatewayServer.create refuses allow_anonymous_dev on non-loopback address without unsafe_dev_bind" {
+    const testing = std.testing;
+
+    // 1. Non-loopback + allow_anonymous_dev without unsafe_dev_bind MUST fail closed
+    {
+        var cfg = try ServerConfig.parseSlice(
+            testing.allocator,
+            &.{ "--mode=gateway", "--dev", "--listen=0.0.0.0:0" },
+            null,
+        );
+        defer cfg.deinit();
+        try testing.expectError(
+            error.UnsafeDevBind,
+            GatewayServer.create(testing.allocator, testing.io, cfg, .{}),
+        );
+    }
+
+    // 2. Loopback + allow_anonymous_dev succeeds
+    {
+        var cfg = try ServerConfig.parseSlice(
+            testing.allocator,
+            &.{ "--mode=gateway", "--dev", "--listen=127.0.0.1:0" },
+            null,
+        );
+        defer cfg.deinit();
+        const gw = try GatewayServer.create(testing.allocator, testing.io, cfg, .{});
+        gw.destroy();
+    }
+
+    // 3. Explicit --unsafe-dev-bind overrides the guard when intentionally requested
+    {
+        var cfg = try ServerConfig.parseSlice(
+            testing.allocator,
+            &.{ "--mode=gateway", "--dev", "--listen=0.0.0.0:0", "--unsafe-dev-bind" },
+            null,
+        );
+        defer cfg.deinit();
+        const gw = try GatewayServer.create(testing.allocator, testing.io, cfg, .{});
+        gw.destroy();
+    }
 }

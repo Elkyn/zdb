@@ -1,0 +1,191 @@
+{{- $name := default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
+{{- $fullName := .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- if .Values.fullnameOverride -}}
+  {{- $fullName = .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
+{{- else if not (contains $name .Release.Name) -}}
+  {{- $fullName = printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- $headless := printf "%s-headless" $fullName -}}
+{{- $raftPort := int .Values.service.ports.raft -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: core
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  serviceName: {{ $headless }}
+  replicas: {{ .Values.replicaCount }}
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: core
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ $name }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: core
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if .Values.podAntiAffinity.enabled }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: {{ $name }}
+                    app.kubernetes.io/instance: {{ .Release.Name }}
+                    app.kubernetes.io/component: core
+                topologyKey: {{ .Values.podAntiAffinity.topologyKey }}
+      {{- end }}
+      containers:
+        - name: zdb-core
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--mode={{ .Values.config.mode }}"
+            - "--data-dir={{ .Values.config.dataDir }}"
+            - "--listen=0.0.0.0:{{ .Values.service.ports.httpAdmin }}"
+            - "--core-rpc-listen=0.0.0.0:{{ .Values.service.ports.coreRpc }}"
+            - "--raft-listen=0.0.0.0:{{ .Values.service.ports.raft }}"
+          ports:
+            - name: http-admin
+              containerPort: {{ .Values.service.ports.httpAdmin }}
+              protocol: TCP
+            - name: core-rpc
+              containerPort: {{ .Values.service.ports.coreRpc }}
+              protocol: TCP
+            - name: raft
+              containerPort: {{ .Values.service.ports.raft }}
+              protocol: TCP
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: ZDB_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: PORT
+              value: {{ .Values.service.ports.httpAdmin | quote }}
+            - name: ZDB_MODE
+              value: {{ .Values.config.mode | quote }}
+            - name: ZDB_DATA_DIR
+              value: {{ .Values.config.dataDir | quote }}
+            - name: ZDB_RAFT_ENABLED
+              value: {{ .Values.config.raftEnabled | quote }}
+            - name: ZDB_RAFT_GROUPS
+              value: {{ .Values.config.raftGroups | quote }}
+            - name: ZDB_BLOCK_CACHE_MB
+              value: {{ .Values.config.blockCacheMb | quote }}
+            {{- if .Values.config.raftEnabled }}
+            - name: ZDB_RAFT_PEERS
+              value: "{{- range $i := until (int .Values.replicaCount) -}}{{- if gt $i 0 -}},{{- end -}}{{ add $i 1 }}={{ $fullName }}-{{ $i }}.{{ $headless }}.{{ $.Release.Namespace }}.svc.cluster.local:{{ $raftPort }}{{- end -}}"
+            {{- end }}
+            {{- if .Values.config.archiveEndpoint }}
+            - name: ZDB_ARCHIVE_ENDPOINT
+              value: {{ .Values.config.archiveEndpoint | quote }}
+            - name: ZDB_ARCHIVE_BUCKET
+              value: {{ .Values.config.archiveBucket | quote }}
+            {{- end }}
+            - name: ZDB_BACKUP_INTERVAL_SEC
+              value: {{ .Values.config.backupIntervalSec | quote }}
+            - name: ZDB_GC_INTERVAL_SEC
+              value: {{ .Values.config.gcIntervalSec | quote }}
+            - name: ZDB_GC_RETENTION_SEC
+              value: {{ .Values.config.gcRetentionSec | quote }}
+            - name: ZDB_LOG_FORMAT
+              value: {{ .Values.config.logFormat | quote }}
+            - name: ZDB_JWT_ISSUER
+              value: {{ .Values.config.jwtIssuer | quote }}
+            - name: ZDB_JWT_AUDIENCE
+              value: {{ .Values.config.jwtAudience | quote }}
+            - name: ZDB_JWKS_URL
+              value: {{ .Values.config.jwksUrl | quote }}
+            - name: ZDB_JWT_HS256_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret }}
+                  key: {{ .Values.secrets.jwtHs256SecretKey }}
+                  optional: true
+            - name: ZDB_GATEWAY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret }}
+                  key: {{ .Values.secrets.gatewaySecretKey }}
+            - name: ZDB_RAFT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret }}
+                  key: {{ .Values.secrets.raftSecretKey }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.probes.liveness.path }}
+              port: http-admin
+            initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.probes.readiness.path }}
+              port: http-admin
+            initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: zdb-data
+              mountPath: {{ .Values.config.dataDir }}
+      {{- if not .Values.persistence.enabled }}
+      volumes:
+        - name: zdb-data
+          emptyDir: {}
+      {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: zdb-data
+        labels:
+          app.kubernetes.io/name: {{ $name }}
+          app.kubernetes.io/instance: {{ .Release.Name }}
+          app.kubernetes.io/component: core
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- if .Values.persistence.storageClass }}
+        storageClassName: {{ .Values.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}

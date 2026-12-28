@@ -1,9 +1,11 @@
 pub const local_object_store = @import("local_object_store.zig");
 pub const backup_restore = @import("backup_restore.zig");
 pub const wal_archiver = @import("wal_archiver.zig");
+pub const sigv4 = @import("sigv4.zig");
 
 pub const LocalObjectStoreServer = local_object_store.LocalObjectStoreServer;
 pub const ObjectStoreClient = local_object_store.ObjectStoreClient;
+pub const SigV4Credentials = sigv4.Credentials;
 pub const BackupManager = backup_restore.BackupManager;
 pub const BackupSummary = backup_restore.BackupSummary;
 pub const RestoreSummary = backup_restore.RestoreSummary;
@@ -17,6 +19,7 @@ test {
     _ = local_object_store;
     _ = backup_restore;
     _ = wal_archiver;
+    _ = sigv4;
 }
 
 test "LocalObjectStoreServer HTTP PUT/GET/HEAD/LIST/DELETE and BackupManager restore database_epoch increment" {

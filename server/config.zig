@@ -84,6 +84,10 @@ pub const ServerConfig = struct {
     archive_bucket: []u8,
     archive_signing_key: []u8,
     archive_bearer_token: []u8,
+    archive_access_key_id: []u8,
+    archive_secret_access_key: []u8,
+    archive_region: []u8,
+    archive_session_token: []u8,
     restore_root: []u8,
     jwks_url: []u8,
     jwt_issuer: []u8,
@@ -107,6 +111,7 @@ pub const ServerConfig = struct {
     gc_retention_sec: u64 = 86400,
     allow_anonymous_dev: bool = false,
     unsafe_dev_bind: bool = false,
+    metrics_require_auth: bool = false,
     dev_mode: bool = false,
     unindexed_scan_threshold: u32 = 0,
     log_format: LogFormat = .json,
@@ -150,6 +155,14 @@ pub const ServerConfig = struct {
         errdefer allocator.free(archive_signing_key);
         const archive_bearer_token = try allocator.dupe(u8, "");
         errdefer allocator.free(archive_bearer_token);
+        const archive_access_key_id = try allocator.dupe(u8, "");
+        errdefer allocator.free(archive_access_key_id);
+        const archive_secret_access_key = try allocator.dupe(u8, "");
+        errdefer allocator.free(archive_secret_access_key);
+        const archive_region = try allocator.dupe(u8, "us-east-1");
+        errdefer allocator.free(archive_region);
+        const archive_session_token = try allocator.dupe(u8, "");
+        errdefer allocator.free(archive_session_token);
         const restore_root = try allocator.dupe(u8, "");
         errdefer allocator.free(restore_root);
         const jwks_url = try allocator.dupe(u8, "");
@@ -185,6 +198,10 @@ pub const ServerConfig = struct {
             .archive_bucket = archive_bucket,
             .archive_signing_key = archive_signing_key,
             .archive_bearer_token = archive_bearer_token,
+            .archive_access_key_id = archive_access_key_id,
+            .archive_secret_access_key = archive_secret_access_key,
+            .archive_region = archive_region,
+            .archive_session_token = archive_session_token,
             .restore_root = restore_root,
             .jwks_url = jwks_url,
             .jwt_issuer = jwt_issuer,
@@ -212,6 +229,13 @@ pub const ServerConfig = struct {
         self.allocator.free(self.archive_signing_key);
         if (self.archive_bearer_token.len > 0) std.crypto.secureZero(u8, self.archive_bearer_token);
         self.allocator.free(self.archive_bearer_token);
+        if (self.archive_access_key_id.len > 0) std.crypto.secureZero(u8, self.archive_access_key_id);
+        self.allocator.free(self.archive_access_key_id);
+        if (self.archive_secret_access_key.len > 0) std.crypto.secureZero(u8, self.archive_secret_access_key);
+        self.allocator.free(self.archive_secret_access_key);
+        self.allocator.free(self.archive_region);
+        if (self.archive_session_token.len > 0) std.crypto.secureZero(u8, self.archive_session_token);
+        self.allocator.free(self.archive_session_token);
         self.allocator.free(self.restore_root);
         self.allocator.free(self.jwks_url);
         self.allocator.free(self.jwt_issuer);
@@ -425,6 +449,18 @@ pub const ServerConfig = struct {
         if (env.get("ZDB_ARCHIVE_BEARER_TOKEN")) |v| {
             try replaceString(cfg.allocator, &cfg.archive_bearer_token, v);
         }
+        if (env.get("ZDB_ARCHIVE_ACCESS_KEY_ID") orelse env.get("AWS_ACCESS_KEY_ID")) |v| {
+            try replaceString(cfg.allocator, &cfg.archive_access_key_id, v);
+        }
+        if (env.get("ZDB_ARCHIVE_SECRET_ACCESS_KEY") orelse env.get("AWS_SECRET_ACCESS_KEY")) |v| {
+            try replaceString(cfg.allocator, &cfg.archive_secret_access_key, v);
+        }
+        if (env.get("ZDB_ARCHIVE_REGION") orelse env.get("AWS_REGION")) |v| {
+            if (v.len > 0) try replaceString(cfg.allocator, &cfg.archive_region, v);
+        }
+        if (env.get("ZDB_ARCHIVE_SESSION_TOKEN") orelse env.get("AWS_SESSION_TOKEN")) |v| {
+            try replaceString(cfg.allocator, &cfg.archive_session_token, v);
+        }
         if (env.get("ZDB_RESTORE_ROOT")) |v| {
             try replaceString(cfg.allocator, &cfg.restore_root, v);
         }
@@ -498,6 +534,15 @@ pub const ServerConfig = struct {
         }
         if (env.get("ZDB_UNSAFE_DEV_BIND")) |v| {
             cfg.unsafe_dev_bind = parseBoolLoose(v);
+        }
+        if (env.get("ZDB_METRICS_REQUIRE_AUTH")) |v| {
+            cfg.metrics_require_auth = parseBoolLoose(v);
+        }
+        if (env.get("ZDB_MESSAGE_BUCKETS")) |v| {
+            cfg.message_buckets = std.fmt.parseInt(u32, v, 10) catch {
+                recordDiag(diag, .env, "ZDB_MESSAGE_BUCKETS", v, "expected unsigned 32-bit integer");
+                return error.InvalidNumber;
+            };
         }
         if (env.get("ZDB_UNINDEXED_SCAN_THRESHOLD")) |v| {
             cfg.unindexed_scan_threshold = std.fmt.parseInt(u32, v, 10) catch {
@@ -573,6 +618,10 @@ pub const ServerConfig = struct {
                 cfg.unsafe_dev_bind = if (val_opt) |v| parseBoolLoose(v) else true;
                 continue;
             }
+            if (std.mem.eql(u8, key, "metrics-require-auth")) {
+                cfg.metrics_require_auth = if (val_opt) |v| parseBoolLoose(v) else true;
+                continue;
+            }
             if (std.mem.eql(u8, key, "dev")) {
                 cfg.dev_mode = if (val_opt) |v| parseBoolLoose(v) else true;
                 continue;
@@ -619,6 +668,14 @@ pub const ServerConfig = struct {
                 try replaceString(cfg.allocator, &cfg.archive_signing_key, val);
             } else if (std.mem.eql(u8, key, "archive-bearer-token")) {
                 try replaceString(cfg.allocator, &cfg.archive_bearer_token, val);
+            } else if (std.mem.eql(u8, key, "archive-access-key-id")) {
+                try replaceString(cfg.allocator, &cfg.archive_access_key_id, val);
+            } else if (std.mem.eql(u8, key, "archive-secret-access-key")) {
+                try replaceString(cfg.allocator, &cfg.archive_secret_access_key, val);
+            } else if (std.mem.eql(u8, key, "archive-region")) {
+                if (val.len > 0) try replaceString(cfg.allocator, &cfg.archive_region, val);
+            } else if (std.mem.eql(u8, key, "archive-session-token")) {
+                try replaceString(cfg.allocator, &cfg.archive_session_token, val);
             } else if (std.mem.eql(u8, key, "restore-root")) {
                 try replaceString(cfg.allocator, &cfg.restore_root, val);
             } else if (std.mem.eql(u8, key, "jwks-url")) {
@@ -767,6 +824,10 @@ fn isKnownValueFlag(key: []const u8) bool {
         "archive-bucket",
         "archive-signing-key",
         "archive-bearer-token",
+        "archive-access-key-id",
+        "archive-secret-access-key",
+        "archive-region",
+        "archive-session-token",
         "restore-root",
         "jwks-url",
         "jwt-issuer",
@@ -964,5 +1025,58 @@ test "ServerConfig parses cluster/Raft env vars, K8s StatefulSet node IDs, GC, a
         );
         try testing.expectEqualStrings("ZDB_GC_INTERVAL_SEC", diag.nameSlice());
         try testing.expectEqualStrings("not-a-number", diag.valueSlice());
+    }
+}
+
+test "ServerConfig parses S3 SigV4 credentials (ZDB_* with AWS_* fallback) and metrics_require_auth" {
+    const testing = std.testing;
+
+    // 1. AWS_* fallback env vars
+    {
+        var env = std.process.Environ.Map.init(testing.allocator);
+        defer env.deinit();
+        try env.put("AWS_ACCESS_KEY_ID", "AKIAFALLBACK");
+        try env.put("AWS_SECRET_ACCESS_KEY", "secret-fallback");
+        try env.put("AWS_REGION", "eu-central-1");
+        try env.put("AWS_SESSION_TOKEN", "sts-fallback");
+        try env.put("ZDB_METRICS_REQUIRE_AUTH", "true");
+
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{}, &env);
+        defer cfg.deinit();
+
+        try testing.expectEqualStrings("AKIAFALLBACK", cfg.archive_access_key_id);
+        try testing.expectEqualStrings("secret-fallback", cfg.archive_secret_access_key);
+        try testing.expectEqualStrings("eu-central-1", cfg.archive_region);
+        try testing.expectEqualStrings("sts-fallback", cfg.archive_session_token);
+        try testing.expect(cfg.metrics_require_auth);
+    }
+
+    // 2. ZDB_ARCHIVE_* overrides AWS_*, and CLI overrides env
+    {
+        var env = std.process.Environ.Map.init(testing.allocator);
+        defer env.deinit();
+        try env.put("AWS_ACCESS_KEY_ID", "AKIAFALLBACK");
+        try env.put("ZDB_ARCHIVE_ACCESS_KEY_ID", "AKIAZDB");
+        try env.put("AWS_SECRET_ACCESS_KEY", "secret-fallback");
+        try env.put("ZDB_ARCHIVE_SECRET_ACCESS_KEY", "secret-zdb");
+        try env.put("AWS_REGION", "eu-central-1");
+        try env.put("ZDB_ARCHIVE_REGION", "ap-northeast-1");
+
+        var cfg = try ServerConfig.parseSlice(
+            testing.allocator,
+            &.{
+                "--archive-region=us-west-2",
+                "--archive-session-token=cli-token",
+                "--metrics-require-auth",
+            },
+            &env,
+        );
+        defer cfg.deinit();
+
+        try testing.expectEqualStrings("AKIAZDB", cfg.archive_access_key_id);
+        try testing.expectEqualStrings("secret-zdb", cfg.archive_secret_access_key);
+        try testing.expectEqualStrings("us-west-2", cfg.archive_region);
+        try testing.expectEqualStrings("cli-token", cfg.archive_session_token);
+        try testing.expect(cfg.metrics_require_auth);
     }
 }

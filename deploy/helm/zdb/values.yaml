@@ -1,0 +1,90 @@
+# Default values for ZDB Core StatefulSet (3-Node Raft HA).
+# Mirrors deploy/k8s-core-statefulset.yaml.
+
+replicaCount: 3
+
+image:
+  repository: ghcr.io/zdb-io/zdb-core
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/port: "8080"
+  prometheus.io/path: "/metrics"
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+
+terminationGracePeriodSeconds: 30
+
+service:
+  type: ClusterIP
+  ports:
+    httpAdmin: 8080
+    coreRpc: 9090
+    raft: 9100
+
+config:
+  mode: core
+  dataDir: /var/lib/zdb
+  raftEnabled: true
+  raftGroups: 1
+  blockCacheMb: 256
+  logFormat: json
+  gcIntervalSec: 60
+  gcRetentionSec: 86400
+  backupIntervalSec: 3600
+  archiveEndpoint: ""
+  archiveBucket: zdb-backups
+  jwtIssuer: "https://auth.example.com/"
+  jwtAudience: "zdb-api"
+  jwksUrl: "https://auth.example.com/.well-known/jwks.json"
+
+# Existing Kubernetes Secret containing role-separated >=32-byte AEAD secrets
+# (and optional HS256 JWT secret if not using OIDC JWKS exclusively).
+secrets:
+  existingSecret: zdb-cluster-secret
+  gatewaySecretKey: gateway-secret
+  raftSecretKey: raft-secret
+  jwtHs256SecretKey: jwt-hs256-secret
+
+persistence:
+  enabled: true
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 100Gi
+
+probes:
+  liveness:
+    path: /healthz
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+  readiness:
+    path: /readyz
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+resources:
+  requests:
+    cpu: 1000m
+    memory: 2Gi
+  limits:
+    cpu: 4000m
+    memory: 8Gi
+
+podAntiAffinity:
+  enabled: true
+  topologyKey: topology.kubernetes.io/zone

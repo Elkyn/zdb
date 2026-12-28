@@ -108,8 +108,7 @@ node cli/zdb.mjs dev</code></pre>
         </div>
 
         <div class="callout">
-          <strong>Loopback-Only Safety:</strong> In <code>single-node</code> and <code>core</code> modes, <code>--dev</code> and <code>--allow-anonymous-dev</code> bind to <code>127.0.0.1</code> by default and <strong>unconditionally refuse</strong> to start on non-loopback interfaces (<code>0.0.0.0</code>, etc.) regardless of JWT/OIDC configuration, unless explicitly overridden via <code>--unsafe-dev-bind</code> / <code>ZDB_UNSAFE_DEV_BIND=true</code> (isolated test harnesses only).
-          <strong>Gateway warning:</strong> Gateway mode (<code>--mode=gateway</code>) has no anonymous-bind guard — never run <code>--dev</code> or <code>--allow-anonymous-dev</code> on a Gateway.
+          <strong>Loopback-Only Safety (All Modes):</strong> Across <code>single-node</code>, <code>core</code>, and <code>gateway</code> modes, <code>--dev</code> and <code>--allow-anonymous-dev</code> bind to <code>127.0.0.1</code> by default and <strong>unconditionally refuse</strong> to start on non-loopback interfaces (<code>0.0.0.0</code>, etc.) regardless of JWT/OIDC configuration, unless explicitly overridden via <code>--unsafe-dev-bind</code> / <code>ZDB_UNSAFE_DEV_BIND=true</code> (isolated test harnesses only).
         </div>
 
         <h3 id="studio">ZDB Studio &amp; Declarative Config</h3>
@@ -146,11 +145,12 @@ node cli/zdb.mjs schema</code></pre>
           <code>/orgs/$orgId</code> and becomes a nested field under <code>/orgs/acme</code> unless you declare an explicit boundary rule for <code>/orgs/$orgId/tasks/$taskId</code>.
         </div>
 
-        <div class="callout">
-          <strong>Mutable Query Builders:</strong> <code>client.collection()</code> and <code>client.at()</code> return mutable builders
-          (<code>ZdbCollectionRef</code> / <code>ZdbBuilder</code>). Calling <code>.where()</code>, <code>.orderBy()</code>, <code>.cursor()</code>,
-          <code>.fulltext()</code>, or <code>.or()</code> mutates the handle in place, so always start every independent query or <code>watch()</code>
-          from a fresh handle (e.g., a small helper <code>const posts = () =&gt; client.collection&lt;Post&gt;("/orgs/acme/posts")</code>).
+        <div class="callout emerald">
+          <strong>Immutable Collection Handles:</strong> <code>client.collection()</code> and <code>offline.collection()</code> return
+          <strong>immutable</strong> query handles (<code>ZdbCollectionRef</code> / <code>OfflineZdbCollectionRef</code>): every
+          <code>.where()</code>, <code>.orderBy()</code>, <code>.cursor()</code>, <code>.fulltext()</code>, or <code>.or()</code>
+          clones state and returns a fresh ref, so reusing a base collection ref across queries is safe. Lower-level
+          <code>client.at()</code> (<code>ZdbBuilder</code>) remains mutable — use fresh calls or <code>.clone()</code> for independent queries.
         </div>
 
         <div class="code-wrap">
@@ -342,7 +342,7 @@ node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/posts'</span> titl
 
         <h3>Dev JWT Minting Recipe (HS256)</h3>
         <p>
-          When running with <code>ZDB_JWT_HS256_SECRET</code> (or Docker Compose's local dev secret), mint short-lived tokens with zero dependencies using <code>node:crypto</code>:
+          When running with <code>ZDB_JWT_HS256_SECRET</code> (or Docker Compose's local dev secret), mint short-lived tokens in one line with <code>node cli/zdb.mjs dev-token --sub alice --role admin</code>, or copy the zero-dependency script below (for production Clerk, Auth0, Supabase, Firebase, and BetterAuth setups, see the <a href="specs/auth-providers.html">OIDC Auth Providers Guide</a>):
         </p>
 
         <div class="code-wrap">
@@ -560,8 +560,8 @@ zdb-server restore <span class="str">"$BACKUP_ID"</span> \
               <tr><td><code>POST /v1/rpc</code></td><td>Binary wire-frame RPC over HTTP (<code>Content-Type: application/octet-stream</code>)</td></tr>
               <tr><td><code>GET /studio</code></td><td>Built-in ZDB Studio web UI</td></tr>
               <tr><td><code>GET /healthz</code> · <code>GET /readyz</code></td><td>Liveness &amp; lock-free readiness probes (reports cached <code>database_epoch</code>, <code>current_seq</code>, LSM poison state, and Raft group health where <code>consecutive_step_errors &lt; 3</code>). On Gateway, <code>/readyz</code> returns detailed status only with a monitoring (<code>role: "metrics"</code>) or admin JWT, <em>or</em> when no JWT verifier is configured / anonymous dev is enabled.</td></tr>
-              <tr><td><code>GET /metrics</code> · <code>/metrics?format=json</code></td><td>Prometheus &amp; JSON telemetry (HDR latency percentiles, write amp, cache hit ratio). <strong>Security note:</strong> <code>single-node</code> and <code>core</code> serve <code>/metrics</code> without app-level JWT — protect via private network or reverse proxy; <code>gateway</code> enforces a monitoring/admin JWT when JWT auth is configured and non-dev.</td></tr>
-              <tr><td><code>/admin/*</code> (Data &amp; Introspection)</td><td><strong>Authenticated user routes</strong> (<code>requires_admin = false</code>; enforces auth &amp; RLS when non-dev): <code>GET /admin/schema</code>, <code>POST /admin/query</code>, <code>POST /admin/mutate</code> (Group Commit)</td></tr>
+              <tr><td><code>GET /metrics</code> · <code>/metrics?format=json</code></td><td>Prometheus &amp; JSON telemetry (HDR latency percentiles, write amp, cache hit ratio). <strong>Security note:</strong> <code>single-node</code> and <code>core</code> serve <code>/metrics</code> open by default — pass <code>--metrics-require-auth</code> (<code>ZDB_METRICS_REQUIRE_AUTH=true</code>) to enforce monitoring/admin JWT, or protect via private network / reverse proxy; <code>gateway</code> enforces a monitoring/admin JWT whenever JWT auth is configured and non-dev.</td></tr>
+              <tr><td><code>/admin/*</code> (Data &amp; Introspection)</td><td><strong>Authenticated user routes</strong> (<code>requires_admin = false</code>; enforces auth &amp; RLS when non-dev): <code>GET /admin/schema</code>, <code>POST /admin/query</code>, <code>POST /admin/mutate</code> (Group Commit), <code>POST /admin/rls/simulate</code> (read-only RLS policy tester)</td></tr>
               <tr><td><code>/admin/*</code> (Privileged Admin)</td><td><strong>Requires admin JWT claim</strong> (<code>role: "admin"</code> or <code>admin: true</code> outside <code>--dev</code>): <code>POST /admin/boundaries</code>, <code>POST|DELETE /admin/index</code>, <code>POST /admin/rls</code>, <code>POST|DELETE /admin/memberships</code>, <code>POST|DELETE /admin/schema/rules</code>, <code>POST /admin/gc</code>, <code>POST /admin/backup</code> — plus <em>single-node / Core-only</em>: <code>POST /admin/restore</code>, <code>POST /admin/raft/compact</code></td></tr>
             </tbody>
           </table>

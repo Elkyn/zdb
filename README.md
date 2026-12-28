@@ -36,7 +36,7 @@ zig build server
 node cli/zdb.mjs dev
 ```
 
-> **Loopback-only `--dev` safety**: In single-node and Core modes, `zdb-server` unconditionally refuses to start with `--dev` / `--allow-anonymous-dev` on a non-loopback address unless `--unsafe-dev-bind` (`ZDB_UNSAFE_DEV_BIND=true`) is explicitly passed (configuring JWT does not bypass this guard). **Warning**: `GatewayServer` (`--mode=gateway`) has **no** anonymous-bind guard — never pass `--dev` or `--allow-anonymous-dev` to a Gateway. Production deployments must configure JWT/JWKS verification (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET` — see the [Security & dev JWT guide](docs/docs.html#security)).
+> **Loopback-only `--dev` safety (all modes)**: Across single-node, Core, and Gateway modes, `zdb-server` unconditionally refuses to start with `--dev` / `--allow-anonymous-dev` on a non-loopback address unless `--unsafe-dev-bind` (`ZDB_UNSAFE_DEV_BIND=true`) is explicitly passed (configuring JWT does not bypass this guard). Production deployments must configure JWT/JWKS verification (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET` — see [`docs/AUTH_PROVIDERS.md`](docs/AUTH_PROVIDERS.md) and [`docs/docs.html#security`](docs/docs.html#security)).
 
 Open **ZDB Studio** in your browser at:
 
@@ -300,14 +300,14 @@ zig build bench -Doptimize=ReleaseFast -- --json
 All 15 core metrics plus backup success/failure counters (HDR commit & query latency percentiles, write amplification, index entries per write, records scanned per result, subscription fan-out, changefeed lag, pending socket bytes, backup success/failure counters) are exposed at `GET /metrics` (Prometheus) and `GET /metrics?format=json`.
 
 > **`/metrics` access control by mode**:
-> - **Single-Node & Core modes**: `GET /metrics` and `GET /metrics?format=json` are served **without** an application-level JWT check; restrict access at the network layer (`NetworkPolicy`, loopback/VPC binding, or an authenticated reverse proxy).
+> - **Single-Node & Core modes**: `GET /metrics` and `GET /metrics?format=json` are open by default for private-network scraping; enable `--metrics-require-auth` (`ZDB_METRICS_REQUIRE_AUTH=true`) to enforce monitoring (`role: "metrics"`) or admin JWT auth, or restrict access via network controls / reverse proxy (see [`deploy/Caddyfile.example`](deploy/Caddyfile.example)).
 > - **Gateway mode**: enforces an authenticated monitoring (`role: "metrics"`) or admin bearer JWT whenever a JWT verifier (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET`) is configured and anonymous dev access is disabled.
 
 ---
 
 ## Security Highlights
 
-- **Loopback-Only `--dev` Mode (Single-Node / Core)**: `--dev` / `--allow-anonymous-dev` binds to `127.0.0.1` by default, and the single-node/Core HTTP server unconditionally refuses to start on non-loopback interfaces unless `--unsafe-dev-bind` (`ZDB_UNSAFE_DEV_BIND=true`) is explicitly provided. **Warning**: `GatewayServer` (`--mode=gateway`) has **no** anonymous-bind guard — never pass `--dev` to a Gateway. Production deployments on non-loopback addresses must run without `--dev` and configure JWT verification (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET`; see [`docs/docs.html#security`](docs/docs.html#security) for a local HS256 JWT minting recipe).
+- **Loopback-Only `--dev` Mode (All Modes)**: `--dev` / `--allow-anonymous-dev` binds to `127.0.0.1` by default, and single-node, Core, and Gateway servers unconditionally refuse to start on non-loopback interfaces unless `--unsafe-dev-bind` (`ZDB_UNSAFE_DEV_BIND=true`) is explicitly provided. Production deployments on non-loopback addresses must run without `--dev` and configure JWT verification (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET`; use `node cli/zdb.mjs dev-token` for local dev tokens or see [`docs/AUTH_PROVIDERS.md`](docs/AUTH_PROVIDERS.md)).
 - **Strict RFC 8725 JWT Verification**: `HS256`, `RS256`, `ES256`, `EdDSA` with `exp` checks (including fractional `exp` enforcement), `iss`/`aud` verification enforced whenever `ZDB_JWT_ISSUER` / `ZDB_JWT_AUDIENCE` are configured, and `JwksFetcher` supporting `https://` OIDC endpoints with 256 KiB cap, timeouts, 5-min TTL caching, and 10s anti-DoS refresh cooldown on unknown `kid`.
 - **Compiled V1 Row-Level Security (RLS)**: Evaluated before `LIMIT` to prevent hidden-record count oracles; non-admin query explain diagnostics (wire `EXPLAIN_REQ` / `.explain()`) are redacted.
 - **Raft Cluster Auth & Role-Separated AEAD Transport (`ZDB-ENC2`)**: X25519 ephemeral key exchange + HKDF-SHA256 + ChaCha20-Poly1305 with distinct `ZDB_GATEWAY_SECRET` (Gateway↔Core RPC) and `ZDB_RAFT_SECRET` (Core↔Core Raft consensus) trust domains and zero-downtime key rotation (`*_PREV`). Core nodes verify forwarded client JWTs independently (`ZDB_JWKS_URL` / `ZDB_JWT_ISSUER` / `ZDB_JWT_AUDIENCE`), while stateless Gateways receive only `ZDB_GATEWAY_SECRET` (never `ZDB_RAFT_SECRET`).

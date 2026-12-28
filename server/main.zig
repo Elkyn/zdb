@@ -82,24 +82,38 @@ fn printUsage(io: std.Io) void {
         \\  --core-rpc-listen <host:port>       ZDB_CORE_RPC_ADDR            Internal Core RPC addr (default: 127.0.0.1:7655)
         \\  --raft-listen <host:port>           ZDB_RAFT_ADDR                Raft peer transport addr (default: 127.0.0.1:7656)
         \\  --raft-enabled                      ZDB_RAFT_ENABLED             Enable Raft consensus mode
-        \\  --node-id <id>                      ZDB_NODE_ID / POD_NAME       Cluster node ID (default: node-1)
+        \\  --node-id <id>                      ZDB_NODE_ID / POD_NAME       Cluster node ID (default: node-1; also ZDB_RAFT_NODE_ID)
         \\  --peers <csv> / --raft-peers <csv>  ZDB_PEERS / ZDB_RAFT_PEERS   Comma-separated Raft peers (id=host:port,...)
         \\  --raft-groups <N>                   ZDB_RAFT_GROUPS              Number of Multi-Raft groups (default: 1)
         \\  --core-endpoints <csv>              ZDB_CORE_ENDPOINTS           Gateway upstream Core RPC endpoints
+        \\  --message-buckets <N>               ZDB_MESSAGE_BUCKETS          Default message hash-bucket count (default: 8)
+        \\  --block-cache-mb <MB>               ZDB_BLOCK_CACHE_MB           LSM SSTable block cache size in MiB (default: 32)
         \\  --jwks-url <url|path>               ZDB_JWKS_URL                 OIDC JWKS URL (https://, http://, file://, or path)
         \\  --jwt-issuer <iss>                  ZDB_JWT_ISSUER               Expected JWT issuer claim
         \\  --jwt-audience <aud>                ZDB_JWT_AUDIENCE             Expected JWT audience claim
         \\  --jwt-hs256-secret <secret>         ZDB_JWT_HS256_SECRET         Static HS256 JWT secret
         \\  --gateway-secret <secret>           ZDB_GATEWAY_SECRET           Role-separated Gateway<->Core AEAD PSK (>=32B)
+        \\  --gateway-secret-prev <secret>      ZDB_GATEWAY_SECRET_PREV      Previous Gateway<->Core PSK for zero-downtime rotation
         \\  --raft-secret <secret>              ZDB_RAFT_SECRET              Role-separated Core<->Core Raft AEAD PSK (>=32B)
+        \\  --raft-secret-prev <secret>         ZDB_RAFT_SECRET_PREV         Previous Raft PSK for zero-downtime rotation
         \\  --cluster-secret <secret>           ZDB_CLUSTER_SECRET           Fallback shared cluster PSK (>=32B)
+        \\  --cluster-secret-prev <secret>      ZDB_CLUSTER_SECRET_PREV      Previous fallback cluster PSK for rotation
         \\  --archive-endpoint <url|dir>        ZDB_ARCHIVE_ENDPOINT         S3/GCS/local backup archive endpoint
         \\  --archive-bucket <name>             ZDB_ARCHIVE_BUCKET           Backup bucket name (default: zdb-backups)
+        \\  --archive-signing-key <key>         ZDB_ARCHIVE_SIGNING_KEY      HMAC-SHA256 signing key for backup descriptors
+        \\  --archive-bearer-token <token>      ZDB_ARCHIVE_BEARER_TOKEN     Static OAuth2/GCS bearer token for archive HTTP requests
+        \\  --archive-access-key-id <id>        ZDB_ARCHIVE_ACCESS_KEY_ID    AWS SigV4 access key ID (fallback: AWS_ACCESS_KEY_ID)
+        \\  --archive-secret-access-key <key>   ZDB_ARCHIVE_SECRET_ACCESS_KEY AWS SigV4 secret key (fallback: AWS_SECRET_ACCESS_KEY)
+        \\  --archive-region <region>           ZDB_ARCHIVE_REGION           AWS SigV4 region (default: us-east-1; fallback: AWS_REGION)
+        \\  --archive-session-token <token>     ZDB_ARCHIVE_SESSION_TOKEN    Optional AWS STS session token (fallback: AWS_SESSION_TOKEN)
+        \\  --restore-root <dir>                ZDB_RESTORE_ROOT             Allowed root directory for HTTP POST /admin/restore
         \\  --backup-interval-sec <sec>         ZDB_BACKUP_INTERVAL_SEC      Automated periodic backup interval (0=disabled)
         \\  --gc-interval-sec <sec>             ZDB_GC_INTERVAL_SEC          Automated GC sweep interval (0=disabled)
         \\  --gc-retention-sec <sec>            ZDB_GC_RETENTION_SEC         MVCC/journal retention window (default: 86400)
         \\  --unindexed-scan-threshold <N>      ZDB_UNINDEXED_SCAN_THRESHOLD Max rows for unindexed fallback (0=strict, 1000 in --dev)
         \\  --allow-anonymous-dev               ZDB_ALLOW_ANONYMOUS_DEV      Allow unauthenticated access (dev only)
+        \\  --unsafe-dev-bind                   ZDB_UNSAFE_DEV_BIND          Override loopback-only guard when anonymous dev is enabled
+        \\  --metrics-require-auth              ZDB_METRICS_REQUIRE_AUTH     Require role=metrics or admin JWT on GET /metrics
         \\  --log-format <json|pretty>          ZDB_LOG_FORMAT               Log output format (default: json; pretty in --dev)
         \\  --ws-max-pending-bytes <bytes>      ZDB_WS_MAX_PENDING_BYTES     Per-WS outbound backpressure cap (default: 1048576)
         \\  --ws-max-subs-per-conn <N>          ZDB_WS_MAX_SUBS_PER_CONN     Max subscriptions per WS (default: 256)
@@ -125,8 +139,12 @@ fn printRestoreUsage(io: std.Io) void {
         \\  --data-dir <dir>              Target database data directory (env: ZDB_DATA_DIR)
         \\  --archive-endpoint <url|dir>  HTTP/HTTPS S3 endpoint or local archive dir (env: ZDB_ARCHIVE_ENDPOINT)
         \\  --archive-bucket <name>       Archive bucket name (default: zdb-backups, env: ZDB_ARCHIVE_BUCKET)
-        \\  --signing-key <key>           Optional HMAC-SHA256 verification key (env: ZDB_ARCHIVE_SIGNING_KEY)
-        \\  --archive-bearer-token <tok>  Optional OAuth2/GCS bearer token (env: ZDB_ARCHIVE_BEARER_TOKEN)
+        \\  --signing-key <key>                Optional HMAC-SHA256 verification key (alias: --archive-signing-key, env: ZDB_ARCHIVE_SIGNING_KEY)
+        \\  --archive-bearer-token <tok>       Optional OAuth2/GCS bearer token (env: ZDB_ARCHIVE_BEARER_TOKEN)
+        \\  --archive-access-key-id <id>       Optional AWS SigV4 access key ID (env: ZDB_ARCHIVE_ACCESS_KEY_ID / AWS_ACCESS_KEY_ID)
+        \\  --archive-secret-access-key <key>  Optional AWS SigV4 secret key (env: ZDB_ARCHIVE_SECRET_ACCESS_KEY / AWS_SECRET_ACCESS_KEY)
+        \\  --archive-region <region>          AWS SigV4 region (default: us-east-1, env: ZDB_ARCHIVE_REGION / AWS_REGION)
+        \\  --archive-session-token <tok>      Optional AWS STS session token (env: ZDB_ARCHIVE_SESSION_TOKEN / AWS_SESSION_TOKEN)
         \\  --node-id <id>                Override WAL archive node ID (default: auto-derived from backup descriptor)
         \\  --target-time <ts>            PITR target UTC time: ISO-8601 (YYYY-MM-DDTHH:MM:SS[.fff]Z),
         \\                                Unix seconds, or Unix nanoseconds (>1e15); implies --replay-wal
@@ -248,6 +266,10 @@ const RestoreCliArgs = struct {
     archive_bucket: []const u8 = "zdb-backups",
     signing_key: ?[]const u8 = null,
     bearer_token: ?[]const u8 = null,
+    access_key_id: []const u8 = "",
+    secret_access_key: []const u8 = "",
+    region: []const u8 = "us-east-1",
+    session_token: []const u8 = "",
     node_id: []const u8 = "",
     target_time_ns: ?i64 = null,
     target_seq: ?u64 = null,
@@ -265,6 +287,10 @@ fn parseRestoreCliArgs(
         .archive_bucket = if (env_map) |em| (em.get("ZDB_ARCHIVE_BUCKET") orelse "zdb-backups") else "zdb-backups",
         .signing_key = if (env_map) |em| em.get("ZDB_ARCHIVE_SIGNING_KEY") else null,
         .bearer_token = if (env_map) |em| em.get("ZDB_ARCHIVE_BEARER_TOKEN") else null,
+        .access_key_id = if (env_map) |em| (em.get("ZDB_ARCHIVE_ACCESS_KEY_ID") orelse em.get("AWS_ACCESS_KEY_ID") orelse "") else "",
+        .secret_access_key = if (env_map) |em| (em.get("ZDB_ARCHIVE_SECRET_ACCESS_KEY") orelse em.get("AWS_SECRET_ACCESS_KEY") orelse "") else "",
+        .region = if (env_map) |em| (em.get("ZDB_ARCHIVE_REGION") orelse em.get("AWS_REGION") orelse "us-east-1") else "us-east-1",
+        .session_token = if (env_map) |em| (em.get("ZDB_ARCHIVE_SESSION_TOKEN") orelse em.get("AWS_SESSION_TOKEN") orelse "") else "",
     };
 
     var i: usize = 0;
@@ -318,10 +344,18 @@ fn parseRestoreCliArgs(
                 parsed.archive_endpoint = val;
             } else if (std.mem.eql(u8, key, "archive-bucket")) {
                 parsed.archive_bucket = val;
-            } else if (std.mem.eql(u8, key, "signing-key")) {
+            } else if (std.mem.eql(u8, key, "signing-key") or std.mem.eql(u8, key, "archive-signing-key")) {
                 parsed.signing_key = val;
             } else if (std.mem.eql(u8, key, "archive-bearer-token")) {
                 parsed.bearer_token = val;
+            } else if (std.mem.eql(u8, key, "archive-access-key-id")) {
+                parsed.access_key_id = val;
+            } else if (std.mem.eql(u8, key, "archive-secret-access-key")) {
+                parsed.secret_access_key = val;
+            } else if (std.mem.eql(u8, key, "archive-region")) {
+                if (val.len > 0) parsed.region = val;
+            } else if (std.mem.eql(u8, key, "archive-session-token")) {
+                parsed.session_token = val;
             } else if (std.mem.eql(u8, key, "node-id")) {
                 parsed.node_id = val;
             } else if (std.mem.eql(u8, key, "target-time")) {
@@ -386,7 +420,42 @@ fn runRestoreSubcommand(
         return error.MissingBackupId;
     };
 
-    const summary = archive.BackupManager.restoreFromArchive(allocator, io, .{
+    const use_sigv4 = parsed.access_key_id.len > 0 and
+        parsed.secret_access_key.len > 0 and
+        (std.mem.startsWith(u8, parsed.archive_endpoint, "http://") or
+            std.mem.startsWith(u8, parsed.archive_endpoint, "https://"));
+
+    const summary = (if (use_sigv4) blk_sv4: {
+        const bucket = if (parsed.archive_bucket.len > 0) parsed.archive_bucket else "zdb-backups";
+        var client = archive.ObjectStoreClient.initHttp(allocator, io, parsed.archive_endpoint, bucket) catch |err| {
+            break :blk_sv4 err;
+        };
+        defer client.deinit();
+        if (parsed.signing_key) |sk| {
+            if (sk.len > 0) client.setSigningKey(sk) catch |err| break :blk_sv4 err;
+        }
+        if (parsed.bearer_token) |bt| {
+            if (bt.len > 0) client.setBearerToken(bt) catch |err| break :blk_sv4 err;
+        }
+        client.setSigV4Credentials(.{
+            .access_key_id = parsed.access_key_id,
+            .secret_access_key = parsed.secret_access_key,
+            .region = if (parsed.region.len > 0) parsed.region else "us-east-1",
+            .session_token = parsed.session_token,
+        }) catch |err| break :blk_sv4 err;
+        break :blk_sv4 archive.BackupManager.restoreFromStorePitrForNode(
+            allocator,
+            io,
+            &client,
+            target_backup,
+            parsed.data_dir,
+            archive.backup_restore.default_max_total_backup_bytes,
+            parsed.target_time_ns,
+            parsed.target_seq,
+            parsed.replay_wal,
+            parsed.node_id,
+        );
+    } else archive.BackupManager.restoreFromArchive(allocator, io, .{
         .backup_id_or_path = target_backup,
         .target_data_dir = parsed.data_dir,
         .archive_endpoint = parsed.archive_endpoint,
@@ -397,7 +466,7 @@ fn runRestoreSubcommand(
         .target_time_ns = parsed.target_time_ns,
         .target_seq = parsed.target_seq,
         .replay_wal = parsed.replay_wal,
-    }) catch |err| {
+    })) catch |err| {
         logger.err(io, "restore", "backup restore failed", &.{
             logger.Field.str("backup", target_backup),
             logger.Field.str("data_dir", parsed.data_dir),
@@ -3431,4 +3500,38 @@ test "Dynamic boundaries persist across restart + /studio + /admin/schema + /adm
             try testing.expect(std.mem.find(u8, idx_drop, "200 OK") != null);
         }
     }
+}
+
+test "parseRestoreCliArgs parses AWS SigV4 flags and env var fallbacks" {
+    const testing = std.testing;
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+
+    try env.put("AWS_ACCESS_KEY_ID", "AKIARESTOREENV");
+    try env.put("AWS_SECRET_ACCESS_KEY", "secret-restore-env");
+    try env.put("AWS_REGION", "eu-west-1");
+    try env.put("AWS_SESSION_TOKEN", "sts-env");
+
+    const from_env = try parseRestoreCliArgs(null, &.{ "snap-01", "--data-dir", "./db" }, &env);
+    try testing.expectEqualStrings("AKIARESTOREENV", from_env.access_key_id);
+    try testing.expectEqualStrings("secret-restore-env", from_env.secret_access_key);
+    try testing.expectEqualStrings("eu-west-1", from_env.region);
+    try testing.expectEqualStrings("sts-env", from_env.session_token);
+
+    const from_cli = try parseRestoreCliArgs(null, &.{
+        "snap-01",
+        "--data-dir",
+        "./db",
+        "--archive-access-key-id=AKIACLI",
+        "--archive-secret-access-key",
+        "secret-cli",
+        "--archive-region=ap-southeast-1",
+        "--archive-session-token=sts-cli",
+        "--archive-signing-key=hmac-k",
+    }, &env);
+    try testing.expectEqualStrings("AKIACLI", from_cli.access_key_id);
+    try testing.expectEqualStrings("secret-cli", from_cli.secret_access_key);
+    try testing.expectEqualStrings("ap-southeast-1", from_cli.region);
+    try testing.expectEqualStrings("sts-cli", from_cli.session_token);
+    try testing.expectEqualStrings("hmac-k", from_cli.signing_key.?);
 }

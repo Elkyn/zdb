@@ -316,22 +316,7 @@ fn recvRpcPacket(
 
 pub fn isAdminAuth(auth_opt: ?AuthContext, allow_anonymous_dev: bool) bool {
     const auth = auth_opt orelse return allow_anonymous_dev;
-    if (!auth.authenticated) return false;
-    if (auth.claims != .object) return false;
-
-    const admin_flag = auth.claims.getField("admin");
-    if (admin_flag == .boolean and admin_flag.boolean) return true;
-
-    const role = auth.claims.getField("role");
-    if (role == .string and std.mem.eql(u8, role.string, "admin")) return true;
-
-    const roles = auth.claims.getField("roles");
-    if (roles == .array) {
-        for (roles.array) |r| {
-            if (r == .string and std.mem.eql(u8, r.string, "admin")) return true;
-        }
-    }
-    return false;
+    return http_ws.isAdminAuth(auth);
 }
 
 // --- Core Side: CoreRpcServer & CoreNode ---
@@ -1070,33 +1055,13 @@ pub const CoreRpcServer = struct {
             break :blk_id generated_name.?;
         };
 
-        var client = if (cfg.archive_endpoint.len > 0)
-            archive.ObjectStoreClient.initHttp(allocator, self.io, cfg.archive_endpoint, bucket) catch |err| {
-                logger.err(self.io, "backup", "rpc backup HTTP client init failed", &.{
-                    logger.Field.str("backup_id", eff_name),
-                    logger.Field.str("error", @errorName(err)),
-                });
-                self.runtime.metrics.recordBackupFailure(self.io);
-                return encodeBackupResp(allocator, false, 0, 0);
-            }
-        else blk: {
-            const local_arch = std.fmt.allocPrint(allocator, "{s}/archive", .{cfg.data_dir}) catch |err| {
-                logger.err(self.io, "backup", "rpc backup local archive path failed", &.{
-                    logger.Field.str("backup_id", eff_name),
-                    logger.Field.str("error", @errorName(err)),
-                });
-                self.runtime.metrics.recordBackupFailure(self.io);
-                return encodeBackupResp(allocator, false, 0, 0);
-            };
-            defer allocator.free(local_arch);
-            break :blk archive.ObjectStoreClient.initLocalDir(allocator, self.io, local_arch, bucket) catch |err| {
-                logger.err(self.io, "backup", "rpc backup local archive client init failed", &.{
-                    logger.Field.str("backup_id", eff_name),
-                    logger.Field.str("error", @errorName(err)),
-                });
-                self.runtime.metrics.recordBackupFailure(self.io);
-                return encodeBackupResp(allocator, false, 0, 0);
-            };
+        var client = ServerRuntime.openArchiveClient(allocator, self.io, cfg, bucket) catch |err| {
+            logger.err(self.io, "backup", "rpc backup archive client init failed", &.{
+                logger.Field.str("backup_id", eff_name),
+                logger.Field.str("error", @errorName(err)),
+            });
+            self.runtime.metrics.recordBackupFailure(self.io);
+            return encodeBackupResp(allocator, false, 0, 0);
         };
         defer client.deinit();
 

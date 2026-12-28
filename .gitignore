@@ -5,6 +5,8 @@ sdks/swift/.build/
 sdks/swift/.swiftpm/
 sdks/kotlin/.gradle/
 sdks/kotlin/build/
+sdks/typescript/dist/
+sdks/react/dist/
 .DS_Store
 
 examples/**/.zdb_*_data/

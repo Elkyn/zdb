@@ -2550,6 +2550,32 @@ export class OfflineZdbBuilder<T = ZdbValue> {
     this.path = path;
   }
 
+  clone(): OfflineZdbBuilder<T> {
+    const copy = new OfflineZdbBuilder<T>(this.client, this.path);
+    for (const f of this.filters) {
+      copy.filters.push({ ...f });
+    }
+    for (const group of this.orGroupsList) {
+      copy.orGroupsList.push(group.map((f) => ({ ...f })));
+    }
+    copy.fulltextVal = this.fulltextVal !== undefined ? { ...this.fulltextVal } : undefined;
+    for (const o of this.orderByList) {
+      copy.orderByList.push({ ...o });
+    }
+    copy.limitVal = this.limitVal;
+    copy.shallowVal = this.shallowVal;
+    copy.depthVal = this.depthVal;
+    copy.projectionList = [...this.projectionList];
+    copy.countOnlyVal = this.countOnlyVal;
+    copy.includeRefsList = [...this.includeRefsList];
+    copy.pageCursorVal =
+      this.pageCursorVal !== undefined
+        ? { ...this.pageCursorVal, lastSortTuple: [...this.pageCursorVal.lastSortTuple] }
+        : undefined;
+    copy.hasQueryModifiers = this.hasQueryModifiers;
+    return copy;
+  }
+
   where(field: string, op: FilterOpInput, value: ZdbValue): this {
     this.hasQueryModifiers = true;
     this.filters.push({
@@ -2860,19 +2886,25 @@ export class OfflineZdbDocRef<T = Record<string, ZdbValue>> {
 }
 
 /**
- * Offline-first strongly-typed collection handle returned by `offlineClient.collection<T>(path)`.
+ * Immutable, offline-first strongly-typed collection handle returned by `offlineClient.collection<T>(path)`.
  * Supports 0ms synchronous reads (`listSync`), honest offline/optimistic `ResultEnvelope`s,
- * fluent queries, and reactive offline+online `.watch()`.
+ * immutable fluent queries (every modifier returns a new handle), and reactive offline+online `.watch()`.
  */
 export class OfflineZdbCollectionRef<T = Record<string, ZdbValue>> {
   readonly path: string;
   private readonly client: OfflineZdbClient;
   private readonly builder: OfflineZdbBuilder<T>;
 
-  constructor(client: OfflineZdbClient, path: string) {
+  constructor(client: OfflineZdbClient, path: string, builder?: OfflineZdbBuilder<T>) {
     this.client = client;
     this.path = path;
-    this.builder = new OfflineZdbBuilder<T>(client, path);
+    this.builder = builder ?? new OfflineZdbBuilder<T>(client, path);
+  }
+
+  private derive(configure: (builder: OfflineZdbBuilder<T>) => void): OfflineZdbCollectionRef<T> {
+    const next = this.builder.clone();
+    configure(next);
+    return new OfflineZdbCollectionRef<T>(this.client, this.path, next);
   }
 
   doc(id: string): OfflineZdbDocRef<T> {
@@ -2881,54 +2913,47 @@ export class OfflineZdbCollectionRef<T = Record<string, ZdbValue>> {
     return new OfflineZdbDocRef<T>(this.client, `${base}/${cleanId}`);
   }
 
-  where(field: (keyof T & string) | (string & {}), op: FilterOpInput, value: ZdbValue): this {
-    this.builder.where(field, op, value);
-    return this;
+  where(field: (keyof T & string) | (string & {}), op: FilterOpInput, value: ZdbValue): OfflineZdbCollectionRef<T> {
+    return this.derive((b) => b.where(field, op, value));
   }
 
-  or(...branches: OrBranchInput[]): this {
-    this.builder.or(...branches);
-    return this;
+  or(...branches: OrBranchInput[]): OfflineZdbCollectionRef<T> {
+    return this.derive((b) => b.or(...branches));
   }
 
-  fulltext(field: (keyof T & string) | (string & {}), query: string): this {
-    this.builder.fulltext(field, query);
-    return this;
+  fulltext(field: (keyof T & string) | (string & {}), query: string): OfflineZdbCollectionRef<T> {
+    return this.derive((b) => b.fulltext(field, query));
   }
 
-  orderBy(field: (keyof T & string) | (string & {}), direction: SortDirectionInput = "asc"): this {
-    this.builder.orderBy(field, direction);
-    return this;
+  orderBy(
+    field: (keyof T & string) | (string & {}),
+    direction: SortDirectionInput = "asc",
+  ): OfflineZdbCollectionRef<T> {
+    return this.derive((b) => b.orderBy(field, direction));
   }
 
-  limit(n: number): this {
-    this.builder.limit(n);
-    return this;
+  limit(n: number): OfflineZdbCollectionRef<T> {
+    return this.derive((b) => b.limit(n));
   }
 
-  shallow(enabled = true): this {
-    this.builder.shallow(enabled);
-    return this;
+  shallow(enabled = true): OfflineZdbCollectionRef<T> {
+    return this.derive((b) => b.shallow(enabled));
   }
 
-  depth(n: number): this {
-    this.builder.depth(n);
-    return this;
+  depth(n: number): OfflineZdbCollectionRef<T> {
+    return this.derive((b) => b.depth(n));
   }
 
-  select(...fields: Array<(keyof T & string) | (string & {})>): this {
-    this.builder.select(...fields);
-    return this;
+  select(...fields: Array<(keyof T & string) | (string & {})>): OfflineZdbCollectionRef<T> {
+    return this.derive((b) => b.select(...fields));
   }
 
-  include(...refFields: string[]): this {
-    this.builder.include(...refFields);
-    return this;
+  include(...refFields: string[]): OfflineZdbCollectionRef<T> {
+    return this.derive((b) => b.include(...refFields));
   }
 
-  cursor(pc: PageCursor): this {
-    this.builder.cursor(pc);
-    return this;
+  cursor(pc: PageCursor): OfflineZdbCollectionRef<T> {
+    return this.derive((b) => b.cursor(pc));
   }
 
   /**
@@ -2948,7 +2973,7 @@ export class OfflineZdbCollectionRef<T = Record<string, ZdbValue>> {
   }
 
   async count(): Promise<ResultEnvelope<bigint>> {
-    return this.builder.count();
+    return this.builder.clone().count();
   }
 
   async explain(): Promise<ExplainReport> {

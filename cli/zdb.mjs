@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
- * ZDB Declarative CLI (`zdb dev`, `zdb apply`, `zdb index`, `zdb schema`, `zdb query`, `zdb health`, `zdb compact`, `zdb restore`).
- * Zero external dependencies — Node 18+ built-in `fetch`, `child_process`, and binary wire codec for AdminIndexReq.
+ * ZDB Declarative CLI (`zdb dev`, `zdb dev-token`, `zdb plan`, `zdb apply`, `zdb index`, `zdb schema`, `zdb query`, `zdb health`, `zdb compact`, `zdb restore`).
+ * Zero external dependencies — Node 18+ built-in `fetch`, `crypto`, `child_process`, and binary wire codec for AdminIndexReq.
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -272,6 +273,297 @@ function sanitizeIdentifier(str) {
     .replace(/[^a-zA-Z0-9]+/g, "_")
     .replace(/^_+|_+$/g, "")
     .toLowerCase();
+}
+
+function cmdDevToken() {
+  if (hasFlag("help") || hasFlag("h")) {
+    console.log(
+      "Usage: zdb dev-token [--sub <uid>] [--role <role>] [--admin] [--iss <issuer>] [--aud <audience>] [--ttl <sec>] [--secret <secret>] [--claims <json>] [--json]",
+    );
+    return;
+  }
+
+  const sub = getFlag("sub", "alice");
+  const role = getFlag("role", "admin");
+  const isAdmin = hasFlag("admin");
+  const iss = getFlag("iss", process.env.ZDB_JWT_ISSUER || "https://auth.zdb.local/");
+  const aud = getFlag("aud", process.env.ZDB_JWT_AUDIENCE || "zdb-api");
+  const ttlRaw = getFlag("ttl", "3600");
+  const ttl = parseInt(ttlRaw, 10);
+  if (!Number.isFinite(ttl) || ttl <= 0) {
+    throw new Error(`Invalid --ttl "${ttlRaw}"; expected a positive integer (seconds)`);
+  }
+  const secret = getFlag(
+    "secret",
+    process.env.ZDB_JWT_HS256_SECRET || "zdb-local-dev-jwt-secret-change-in-prod-32b",
+  );
+  if (!secret) {
+    throw new Error("JWT signing secret cannot be empty");
+  }
+
+  let extraClaims = {};
+  const claimsRaw = getFlag("claims", "");
+  if (claimsRaw) {
+    let parsed;
+    try {
+      parsed = JSON.parse(claimsRaw);
+    } catch (err) {
+      throw new Error(`Invalid --claims JSON: ${err.message}`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("--claims must be a JSON object");
+    }
+    extraClaims = parsed;
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const header = { alg: "HS256", typ: "JWT" };
+  const payload = {
+    sub,
+    ...(role ? { role } : {}),
+    ...(isAdmin ? { admin: true } : {}),
+    iss,
+    aud,
+    iat: now,
+    exp: now + ttl,
+    ...extraClaims,
+  };
+
+  const b64url = (obj) => Buffer.from(JSON.stringify(obj), "utf8").toString("base64url");
+  const signingInput = `${b64url(header)}.${b64url(payload)}`;
+  const signature = crypto.createHmac("sha256", secret).update(signingInput).digest("base64url");
+  const jwt = `${signingInput}.${signature}`;
+
+  if (hasFlag("json")) {
+    console.log(JSON.stringify({ token: jwt, header, payload }, null, 2));
+  } else {
+    console.log(jwt);
+  }
+}
+
+function normalizeIndexFields(fields) {
+  return (fields || []).map((f) => ({
+    name: String(f?.name || ""),
+    direction: String(f?.direction || "asc").toLowerCase() === "desc" ? "desc" : "asc",
+  }));
+}
+
+function formatIndexFields(fields) {
+  const norm = normalizeIndexFields(fields);
+  return norm.length > 0 ? norm.map((f) => `${f.name}:${f.direction}`).join(", ") : "(fulltext)";
+}
+
+function indexFieldsEqual(a, b) {
+  const na = normalizeIndexFields(a);
+  const nb = normalizeIndexFields(b);
+  if (na.length !== nb.length) return false;
+  for (let i = 0; i < na.length; i++) {
+    if (na[i].name !== nb[i].name || na[i].direction !== nb[i].direction) return false;
+  }
+  return true;
+}
+
+async function cmdPlan() {
+  if (hasFlag("help") || hasFlag("h")) {
+    console.log(
+      "Usage: zdb plan [-f zdb.json] [--url http://127.0.0.1:7654] [--token-file <path> | --token-stdin] [--json]",
+    );
+    return;
+  }
+
+  const filePath = getFlag("file", getFlag("f", "zdb.json"));
+  const resolved = path.resolve(filePath);
+  const cfg = JSON.parse(fs.readFileSync(resolved, "utf8"));
+
+  const r = await fetch(`${baseUrl}/admin/schema`, { headers: authHeaders(null) });
+  if (!r.ok) throw new Error(`GET /admin/schema failed (${r.status}): ${await r.text()}`);
+  const schema = await r.json();
+
+  const liveBoundaries = Array.isArray(schema.boundaries) ? schema.boundaries : [];
+  let liveIndexes = Array.isArray(schema.indexes) ? schema.indexes : null;
+  if (liveIndexes === null) {
+    try {
+      const idxRes = await sendAdminIndexReq(3, {}, 201);
+      liveIndexes = Array.isArray(idxRes.indexes) ? idxRes.indexes : [];
+    } catch {
+      liveIndexes = [];
+    }
+  }
+
+  // 1. Diff Boundaries
+  const boundaryDiffs = [];
+  for (const b of cfg.boundaries || []) {
+    const live = liveBoundaries.find((lb) => lb.pattern === b.pattern) || null;
+    if (!live) {
+      boundaryDiffs.push({
+        action: "create",
+        pattern: b.pattern,
+        desired: b,
+        live: null,
+        changes: [],
+      });
+      continue;
+    }
+    const changes = [];
+    if (b.partition_source !== undefined && (live.partition_source ?? "") !== b.partition_source) {
+      changes.push(`partition_source: "${live.partition_source ?? ""}" -> "${b.partition_source}"`);
+    }
+    if (
+      b.partition_is_literal !== undefined &&
+      Boolean(live.partition_is_literal) !== Boolean(b.partition_is_literal)
+    ) {
+      changes.push(
+        `partition_is_literal: ${Boolean(live.partition_is_literal)} -> ${Boolean(b.partition_is_literal)}`,
+      );
+    }
+    if (b.bucket_count !== undefined && Number(live.bucket_count ?? 0) !== Number(b.bucket_count)) {
+      changes.push(`bucket_count: ${Number(live.bucket_count ?? 0)} -> ${Number(b.bucket_count)}`);
+    }
+    boundaryDiffs.push({
+      action: changes.length === 0 ? "unchanged" : "update",
+      pattern: b.pattern,
+      desired: b,
+      live,
+      changes,
+    });
+  }
+
+  // 2. Diff Indexes
+  const indexDiffs = [];
+  for (const idx of cfg.indexes || []) {
+    const live =
+      liveIndexes.find((li) => idx.name && li.name === idx.name) ||
+      liveIndexes.find((li) => Number(idx.id) > 0 && Number(li.id) === Number(idx.id)) ||
+      null;
+    if (!live) {
+      indexDiffs.push({
+        action: "create",
+        id: idx.id ?? 0,
+        name: idx.name || "",
+        collection_pattern: idx.collection_pattern || "",
+        desired: idx,
+        live: null,
+        changes: [],
+      });
+      continue;
+    }
+    const changes = [];
+    if ((idx.collection_pattern || "") !== (live.collection_pattern || "")) {
+      changes.push(`collection_pattern: "${live.collection_pattern || ""}" -> "${idx.collection_pattern || ""}"`);
+    }
+    const desiredKind = idx.kind || (normalizeIndexFields(idx.fields).length > 1 ? "composite" : "scalar");
+    const liveKind = live.kind || "scalar";
+    if (desiredKind !== liveKind) {
+      changes.push(`kind: "${liveKind}" -> "${desiredKind}"`);
+    }
+    if (!indexFieldsEqual(idx.fields, live.fields)) {
+      changes.push(`fields: [${formatIndexFields(live.fields)}] -> [${formatIndexFields(idx.fields)}]`);
+    }
+    if (idx.name && live.name && idx.name !== live.name) {
+      changes.push(`name: "${live.name}" -> "${idx.name}"`);
+    }
+    indexDiffs.push({
+      action: changes.length === 0 ? "unchanged" : "update",
+      id: live.id ?? idx.id ?? 0,
+      name: idx.name || live.name || "",
+      collection_pattern: idx.collection_pattern || live.collection_pattern || "",
+      desired: idx,
+      live,
+      changes,
+    });
+  }
+
+  // 3. RLS Policies (upserted on apply)
+  const rlsOps = ["can_get", "can_list", "can_create", "can_update", "can_delete"];
+  const rlsPlan = (cfg.rls || []).map((pol) => ({
+    action: "upsert",
+    pattern: pol.pattern || "",
+    operations: rlsOps.filter((k) => pol[k] !== undefined && pol[k] !== ""),
+    desired: pol,
+  }));
+
+  // 4. Memberships (upserted on apply)
+  const membershipPlan = (cfg.memberships || []).map((m) => ({
+    action: "upsert",
+    org_id: m.org_id || "",
+    uid: m.uid || "",
+    role: m.role || "member",
+    desired: m,
+  }));
+
+  const countBy = (arr, act) => arr.filter((x) => x.action === act).length;
+  const createCount = countBy(boundaryDiffs, "create") + countBy(indexDiffs, "create");
+  const updateCount = countBy(boundaryDiffs, "update") + countBy(indexDiffs, "update");
+  const unchangedCount = countBy(boundaryDiffs, "unchanged") + countBy(indexDiffs, "unchanged");
+  const upsertCount = rlsPlan.length + membershipPlan.length;
+
+  const planResult = {
+    file: resolved,
+    url: baseUrl,
+    security_version: schema.security_version ?? null,
+    boundaries: boundaryDiffs,
+    indexes: indexDiffs,
+    rls: rlsPlan,
+    memberships: membershipPlan,
+    summary: {
+      create: createCount,
+      update: updateCount,
+      unchanged: unchangedCount,
+      upsert: upsertCount,
+      has_changes: createCount + updateCount + upsertCount > 0,
+    },
+  };
+
+  if (hasFlag("json")) {
+    console.log(JSON.stringify(planResult, null, 2));
+    return;
+  }
+
+  const symbol = (act) => (act === "create" ? "+ create   " : act === "update" ? "~ update   " : "= unchanged");
+
+  console.log(`ZDB Declarative Plan (dry-run, zero mutations): ${resolved} -> ${baseUrl}`);
+
+  if (boundaryDiffs.length > 0) {
+    console.log("\nBoundaries:");
+    for (const b of boundaryDiffs) {
+      const detail =
+        b.action === "update"
+          ? ` (${b.changes.join("; ")})`
+          : ` (partition: ${b.desired.partition_source ?? "default"})`;
+      console.log(`  ${symbol(b.action)}  ${b.pattern}${detail}`);
+    }
+  }
+
+  if (indexDiffs.length > 0) {
+    console.log("\nSecondary Indexes:");
+    for (const ix of indexDiffs) {
+      const label = ix.id ? `#${ix.id} ${ix.name}` : ix.name || "(unnamed)";
+      const kind = ix.desired.kind || (normalizeIndexFields(ix.desired.fields).length > 1 ? "composite" : "scalar");
+      const detail =
+        ix.action === "update"
+          ? ` (${ix.changes.join("; ")})`
+          : ` on ${ix.collection_pattern} [${kind}: ${formatIndexFields(ix.desired.fields)}]`;
+      console.log(`  ${symbol(ix.action)}  ${label}${detail}`);
+    }
+  }
+
+  if (rlsPlan.length > 0) {
+    console.log("\nRLS Policies (will upsert on apply):");
+    for (const pol of rlsPlan) {
+      console.log(`  ~ upsert     ${pol.pattern} (${pol.operations.join(", ") || "no ops"})`);
+    }
+  }
+
+  if (membershipPlan.length > 0) {
+    console.log("\nMemberships (will upsert on apply):");
+    for (const m of membershipPlan) {
+      console.log(`  ~ upsert     ${m.org_id}/${m.uid} (role: ${m.role})`);
+    }
+  }
+
+  console.log(
+    `\nPlan Summary: +${createCount} create, ~${updateCount} update, =${unchangedCount} unchanged, ~${upsertCount} upsert.`,
+  );
 }
 
 async function cmdApply() {
@@ -603,6 +895,9 @@ function printHelp() {
 
 Usage:
   zdb dev               [--listen 127.0.0.1:7654] [--data-dir ./zdb_data] [--server-bin <path>]
+  zdb dev-token         [--sub <uid>] [--role <role>] [--admin] [--iss <issuer>] [--aud <audience>]
+                        [--ttl <sec>] [--secret <secret>] [--claims <json>] [--json]
+  zdb plan -f zdb.json  [--url http://127.0.0.1:7654] [--token-file <path> | --token-stdin] [--json]
   zdb apply -f zdb.json [--url http://127.0.0.1:7654] [--token-file <path> | --token-stdin]
   zdb index create <collection> <fields...> [--kind scalar|composite|array_contains|fulltext] [--name <name>] [--id <num>] [--online|--sync] [--wait] [--state building|ready]
   zdb index list        [--json] [--url ...]
@@ -627,6 +922,8 @@ Authentication:
 
 Examples:
   zdb dev
+  export ZDB_TOKEN=$(zdb dev-token --sub alice --role admin --admin)
+  zdb plan -f docs/snippets/rls_example.json --url http://127.0.0.1:7654
   zdb index create /orgs/\$orgId/posts/\$postId status score:desc --kind composite --name posts_status_score
   zdb index list
   zdb restore auto-1-1735300000-1 --data-dir ./zdb_data --archive-endpoint http://127.0.0.1:9000
@@ -645,6 +942,11 @@ async function main() {
     return;
   }
 
+  if (cmd === "dev-token") {
+    cmdDevToken();
+    return;
+  }
+
   if (cmd === "restore") {
     cmdRestore();
     return;
@@ -653,6 +955,7 @@ async function main() {
   resolveToken();
 
   if (cmd === "apply") await cmdApply();
+  else if (cmd === "plan") await cmdPlan();
   else if (cmd === "index") await cmdIndex();
   else if (cmd === "schema") await cmdSchema();
   else if (cmd === "health") await cmdHealth();

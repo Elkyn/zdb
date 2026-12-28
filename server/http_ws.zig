@@ -224,7 +224,20 @@ pub const AdminSecurityAction = enum(u8) {
     delete_schema_rule = 11,
     run_gc = 12,
     trigger_backup = 13,
+    simulate_rls = 14,
 };
+
+/// Canonical admin JWT check shared across Single-Node, Core, CoreRPC, and Gateway:
+/// requires an authenticated JWT whose claims contain `role: "admin"` or `admin: true`.
+pub fn isAdminAuth(auth: AuthContext) bool {
+    if (!auth.authenticated) return false;
+    if (auth.claims != .object) return false;
+    const role = auth.claims.getField("role");
+    if (role == .string and std.mem.eql(u8, role.string, "admin")) return true;
+    const admin = auth.claims.getField("admin");
+    if (admin == .boolean and admin.boolean) return true;
+    return false;
+}
 
 pub const SchemaValidationMode = enum(u8) {
     off = 0,
@@ -717,7 +730,7 @@ pub const ServerRuntime = struct {
         return self;
     }
 
-    fn openArchiveClient(
+    pub fn openArchiveClient(
         allocator: Allocator,
         io: std.Io,
         cfg: ServerConfig,
@@ -755,6 +768,14 @@ pub const ServerRuntime = struct {
         }
         if (cfg.archive_bearer_token.len > 0) {
             try client.setBearerToken(cfg.archive_bearer_token);
+        }
+        if (cfg.archive_access_key_id.len > 0 and cfg.archive_secret_access_key.len > 0) {
+            try client.setSigV4Credentials(.{
+                .access_key_id = cfg.archive_access_key_id,
+                .secret_access_key = cfg.archive_secret_access_key,
+                .region = if (cfg.archive_region.len > 0) cfg.archive_region else "us-east-1",
+                .session_token = cfg.archive_session_token,
+            });
         }
         return client;
     }
@@ -1829,15 +1850,7 @@ pub const ServerRuntime = struct {
         return null;
     }
 
-    fn isAdminAuth(auth: AuthContext) bool {
-        if (!auth.authenticated) return false;
-        if (auth.claims != .object) return false;
-        const role = auth.claims.getField("role");
-        if (role == .string and std.mem.eql(u8, role.string, "admin")) return true;
-        const admin = auth.claims.getField("admin");
-        if (admin == .boolean and admin.boolean) return true;
-        return false;
-    }
+    // Canonical `isAdminAuth` is defined at module scope (`http_ws.isAdminAuth`).
 
     pub fn loadJwksFromUrl(self: *ServerRuntime, url: []const u8) void {
         self.jwks_fetcher.mutex.lockUncancelable(self.io);
@@ -3216,7 +3229,7 @@ pub const ServerRuntime = struct {
             .run_gc,
             .trigger_backup,
             => true,
-            .get_schema, .json_query, .json_mutate => false,
+            .get_schema, .json_query, .json_mutate, .simulate_rls => false,
         };
 
         if (requires_admin) {
@@ -3365,6 +3378,7 @@ pub const ServerRuntime = struct {
             },
             .json_query => return self.handleJsonQuery(allocator, auth_opt, obj),
             .json_mutate => return self.handleJsonMutate(allocator, auth_opt, obj),
+            .simulate_rls => return self.handleRlsSimulate(allocator, obj),
             .register_policy => {
                 const pat = getJsonOptStr(obj, "pattern") orelse {
                     return .{
@@ -3666,6 +3680,430 @@ pub const ServerRuntime = struct {
             try out.append(allocator, '}');
         }
         try out.append(allocator, ']');
+    }
+
+    fn parseRlsOperationStr(s: []const u8) error{InvalidArgument}!security.Operation {
+        if (std.ascii.eqlIgnoreCase(s, "get")) return .get;
+        if (std.ascii.eqlIgnoreCase(s, "list")) return .list;
+        if (std.ascii.eqlIgnoreCase(s, "create")) return .create;
+        if (std.ascii.eqlIgnoreCase(s, "update")) return .update;
+        if (std.ascii.eqlIgnoreCase(s, "delete")) return .delete;
+        return error.InvalidArgument;
+    }
+
+    fn formatRlsExprBuf(out: *std.ArrayList(u8), allocator: Allocator, expr: *const security.Expr, is_root: bool) Allocator.Error!void {
+        switch (expr.*) {
+            .literal => |v| switch (v) {
+                .absent, .null => try out.appendSlice(allocator, "null"),
+                .boolean => |b| try out.appendSlice(allocator, if (b) "true" else "false"),
+                .int64 => |i| try out.print(allocator, "{d}", .{i}),
+                .float64 => |f| try out.print(allocator, "{d}", .{f}),
+                .timestamp => |ts| try out.print(allocator, "{d}", .{ts}),
+                .string => |s| {
+                    try out.append(allocator, '\'');
+                    for (s) |c| {
+                        if (c == '\'' or c == '\\') try out.append(allocator, '\\');
+                        try out.append(allocator, c);
+                    }
+                    try out.append(allocator, '\'');
+                },
+                .reference => |p| {
+                    try out.append(allocator, '\'');
+                    try out.appendSlice(allocator, p.bytes);
+                    try out.append(allocator, '\'');
+                },
+                else => try out.appendSlice(allocator, "null"),
+            },
+            .auth_obj => try out.appendSlice(allocator, "auth"),
+            .auth_uid => try out.appendSlice(allocator, "auth.uid"),
+            .auth_authenticated => try out.appendSlice(allocator, "auth.authenticated"),
+            .auth_claim => |segs| {
+                try out.appendSlice(allocator, "auth.claims");
+                for (segs) |seg| {
+                    try out.append(allocator, '.');
+                    try out.appendSlice(allocator, seg);
+                }
+            },
+            .path_var => |name| {
+                try out.append(allocator, '$');
+                try out.appendSlice(allocator, name);
+            },
+            .record_self => try out.appendSlice(allocator, "record"),
+            .record_field => |segs| {
+                try out.appendSlice(allocator, "record");
+                for (segs) |seg| {
+                    try out.append(allocator, '.');
+                    try out.appendSlice(allocator, seg);
+                }
+            },
+            .new_record_self => try out.appendSlice(allocator, "newRecord"),
+            .new_record_field => |segs| {
+                try out.appendSlice(allocator, "newRecord");
+                for (segs) |seg| {
+                    try out.append(allocator, '.');
+                    try out.appendSlice(allocator, seg);
+                }
+            },
+            .list => |items| {
+                try out.append(allocator, '[');
+                for (items, 0..) |*item, i| {
+                    if (i > 0) try out.appendSlice(allocator, ", ");
+                    try formatRlsExprBuf(out, allocator, item, true);
+                }
+                try out.append(allocator, ']');
+            },
+            .is_member => |m| {
+                try out.appendSlice(allocator, "isMember(");
+                try formatRlsExprBuf(out, allocator, m.org_expr, true);
+                if (m.roles.len == 1) {
+                    try out.appendSlice(allocator, ", '");
+                    try out.appendSlice(allocator, m.roles[0]);
+                    try out.append(allocator, '\'');
+                } else if (m.roles.len > 1) {
+                    try out.appendSlice(allocator, ", [");
+                    for (m.roles, 0..) |r, ri| {
+                        if (ri > 0) try out.appendSlice(allocator, ", ");
+                        try out.append(allocator, '\'');
+                        try out.appendSlice(allocator, r);
+                        try out.append(allocator, '\'');
+                    }
+                    try out.append(allocator, ']');
+                }
+                try out.append(allocator, ')');
+            },
+            .not => |inner| {
+                try out.appendSlice(allocator, "!(");
+                try formatRlsExprBuf(out, allocator, inner, true);
+                try out.append(allocator, ')');
+            },
+            .binary => |b| {
+                const op_str: []const u8 = switch (b.op) {
+                    .eq => "==",
+                    .neq => "!=",
+                    .lt => "<",
+                    .lte => "<=",
+                    .gt => ">",
+                    .gte => ">=",
+                    .in_op => "in",
+                    .and_op => "&&",
+                    .or_op => "||",
+                };
+                if (!is_root) try out.append(allocator, '(');
+                try formatRlsExprBuf(out, allocator, b.lhs, false);
+                try out.append(allocator, ' ');
+                try out.appendSlice(allocator, op_str);
+                try out.append(allocator, ' ');
+                try formatRlsExprBuf(out, allocator, b.rhs, false);
+                if (!is_root) try out.append(allocator, ')');
+            },
+        }
+    }
+
+    fn formatRlsExprAlloc(allocator: Allocator, expr: *const security.Expr) Allocator.Error![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try formatRlsExprBuf(&out, allocator, expr, true);
+        return out.toOwnedSlice(allocator);
+    }
+
+    fn formatRlsSimulateResp(
+        allocator: Allocator,
+        allowed: bool,
+        matched_pattern: ?[]const u8,
+        expression: ?[]const u8,
+        err_msg: ?[]const u8,
+    ) Allocator.Error![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.print(allocator, "{{\"allowed\":{s},\"matched_pattern\":", .{if (allowed) "true" else "false"});
+        if (matched_pattern) |mp| {
+            try writeJsonString(&out, allocator, mp);
+        } else {
+            try out.appendSlice(allocator, "null");
+        }
+        try out.appendSlice(allocator, ",\"expression\":");
+        if (expression) |ex| {
+            try writeJsonString(&out, allocator, ex);
+        } else {
+            try out.appendSlice(allocator, "null");
+        }
+        try out.appendSlice(allocator, ",\"error\":");
+        if (err_msg) |em| {
+            try writeJsonString(&out, allocator, em);
+        } else {
+            try out.appendSlice(allocator, "null");
+        }
+        try out.append(allocator, '}');
+        return out.toOwnedSlice(allocator);
+    }
+
+    /// Read-only interactive RLS policy simulator (`POST /admin/rls/simulate`).
+    /// Runs the real `RlsEngine` / `rls_compiler` without mutating any storage or catalog state.
+    fn handleRlsSimulate(self: *ServerRuntime, allocator: Allocator, obj: std.json.ObjectMap) !AdminHttpResult {
+        const path_str = getJsonOptStr(obj, "path") orelse {
+            return .{
+                .status_code = 400,
+                .body = try formatRlsSimulateResp(allocator, false, null, null, "missing path"),
+            };
+        };
+        const path = Path.parse(path_str) catch {
+            return .{
+                .status_code = 400,
+                .body = try formatRlsSimulateResp(allocator, false, null, null, "invalid path"),
+            };
+        };
+
+        const op_str = getJsonOptStr(obj, "operation") orelse "get";
+        const op = parseRlsOperationStr(op_str) catch {
+            return .{
+                .status_code = 400,
+                .body = try formatRlsSimulateResp(allocator, false, null, null, "invalid operation (expected get, list, create, update, or delete)"),
+            };
+        };
+
+        // Parse simulated AuthContext (null or omitted => anonymous)
+        const sec_ver = self.security_tracker.currentVersion();
+        var sim_auth: AuthContext = AuthContext.anonymous(sec_ver);
+        var owns_sim_auth = false;
+        defer if (owns_sim_auth) sim_auth.deinit(allocator);
+
+        if (obj.get("auth")) |av| {
+            if (av != .null) {
+                if (av != .object) {
+                    return .{
+                        .status_code = 400,
+                        .body = try formatRlsSimulateResp(allocator, false, null, null, "auth must be an object or null"),
+                    };
+                }
+                const uid_str = getJsonOptStr(av.object, "uid") orelse "";
+                const authenticated = if (av.object.get("authenticated")) |auth_b|
+                    (auth_b == .bool and auth_b.bool)
+                else
+                    (uid_str.len > 0);
+
+                var claim_fields: std.ArrayList(Field) = .empty;
+                defer {
+                    for (claim_fields.items) |cf| {
+                        allocator.free(cf.key);
+                        cf.value.deinit(allocator);
+                    }
+                    claim_fields.deinit(allocator);
+                }
+
+                var has_role_claim = false;
+                var has_roles_claim = false;
+                if (av.object.get("claims")) |cv| {
+                    if (cv != .null) {
+                        if (cv != .object) {
+                            return .{
+                                .status_code = 400,
+                                .body = try formatRlsSimulateResp(allocator, false, null, null, "auth.claims must be an object"),
+                            };
+                        }
+                        var cit = cv.object.iterator();
+                        while (cit.next()) |ce| {
+                            if (std.mem.eql(u8, ce.key_ptr.*, "role")) has_role_claim = true;
+                            if (std.mem.eql(u8, ce.key_ptr.*, "roles")) has_roles_claim = true;
+                            const k = try allocator.dupe(u8, ce.key_ptr.*);
+                            errdefer allocator.free(k);
+                            const v = jsonValueToModelValue(allocator, ce.value_ptr.*) catch {
+                                allocator.free(k);
+                                return .{
+                                    .status_code = 400,
+                                    .body = try formatRlsSimulateResp(allocator, false, null, null, "invalid auth.claims value"),
+                                };
+                            };
+                            try claim_fields.append(allocator, .{ .key = k, .value = v });
+                        }
+                    }
+                }
+                if (!has_role_claim) {
+                    if (getJsonOptStr(av.object, "role")) |role_str| {
+                        const k = try allocator.dupe(u8, "role");
+                        errdefer allocator.free(k);
+                        const v = Value{ .string = try allocator.dupe(u8, role_str) };
+                        errdefer v.deinit(allocator);
+                        try claim_fields.append(allocator, .{ .key = k, .value = v });
+                    }
+                }
+                if (!has_roles_claim) {
+                    if (av.object.get("roles")) |rv| {
+                        if (rv == .array) {
+                            const k = try allocator.dupe(u8, "roles");
+                            errdefer allocator.free(k);
+                            const v = jsonValueToModelValue(allocator, rv) catch {
+                                allocator.free(k);
+                                return .{
+                                    .status_code = 400,
+                                    .body = try formatRlsSimulateResp(allocator, false, null, null, "invalid auth.roles value"),
+                                };
+                            };
+                            try claim_fields.append(allocator, .{ .key = k, .value = v });
+                        }
+                    }
+                }
+
+                const uid_dup = try allocator.dupe(u8, uid_str);
+                errdefer allocator.free(uid_dup);
+                const claims_val = try model.buildCanonicalObject(allocator, claim_fields.items);
+                sim_auth = .{
+                    .uid = uid_dup,
+                    .claims = claims_val,
+                    .security_version = sec_ver,
+                    .authenticated = authenticated,
+                };
+                owns_sim_auth = true;
+            }
+        }
+
+        // Parse optional `record` and `new_record`
+        var rec_opt: ?Value = null;
+        defer if (rec_opt) |v| v.deinit(allocator);
+        if (obj.get("record")) |rv| {
+            if (rv != .null) {
+                rec_opt = jsonValueToModelValue(allocator, rv) catch {
+                    return .{
+                        .status_code = 400,
+                        .body = try formatRlsSimulateResp(allocator, false, null, null, "invalid record JSON"),
+                    };
+                };
+            }
+        }
+
+        var new_rec_opt: ?Value = null;
+        defer if (new_rec_opt) |v| v.deinit(allocator);
+        if (obj.get("new_record")) |nrv| {
+            if (nrv != .null) {
+                new_rec_opt = jsonValueToModelValue(allocator, nrv) catch {
+                    return .{
+                        .status_code = 400,
+                        .body = try formatRlsSimulateResp(allocator, false, null, null, "invalid new_record JSON"),
+                    };
+                };
+            }
+        }
+
+        // Parse optional ephemeral `memberships` override (zero mutation to live store)
+        var temp_tracker = SecurityVersionTracker.init(1);
+        var temp_members = MembershipStore.init(allocator, &temp_tracker);
+        defer temp_members.deinit();
+        var use_override_memberships = false;
+
+        if (obj.get("memberships")) |mv| {
+            if (mv != .null) {
+                if (mv != .array) {
+                    return .{
+                        .status_code = 400,
+                        .body = try formatRlsSimulateResp(allocator, false, null, null, "memberships must be an array"),
+                    };
+                }
+                use_override_memberships = true;
+                for (mv.array.items) |item| {
+                    if (item != .object) {
+                        return .{
+                            .status_code = 400,
+                            .body = try formatRlsSimulateResp(allocator, false, null, null, "memberships entries must be objects"),
+                        };
+                    }
+                    const m_org = getJsonOptStr(item.object, "org_id") orelse {
+                        return .{
+                            .status_code = 400,
+                            .body = try formatRlsSimulateResp(allocator, false, null, null, "membership entry missing org_id"),
+                        };
+                    };
+                    const m_uid = getJsonOptStr(item.object, "uid") orelse {
+                        return .{
+                            .status_code = 400,
+                            .body = try formatRlsSimulateResp(allocator, false, null, null, "membership entry missing uid"),
+                        };
+                    };
+                    const m_role = getJsonOptStr(item.object, "role") orelse "member";
+                    _ = try temp_members.grantMembership(m_org, m_uid, m_role);
+                }
+            }
+        }
+
+        const old_for_op: ?Value = switch (op) {
+            .get, .list, .update, .delete => rec_opt,
+            .create => null,
+        };
+        const new_for_op: ?Value = switch (op) {
+            .create, .update => new_rec_opt,
+            .get, .list, .delete => null,
+        };
+
+        const inline_expr_opt = getJsonOptStr(obj, "expression");
+        const explicit_pattern_opt = getJsonOptStr(obj, "pattern");
+
+        self.lockEngineShared();
+        defer self.unlockEngineShared();
+
+        const mem_lookup: security.MembershipLookup = if (use_override_memberships)
+            temp_members.lookup()
+        else
+            self.membership_store.lookup();
+
+        // Mode A: Inline CEL expression compiled & evaluated on the fly
+        if (inline_expr_opt) |expr_str| {
+            if (expr_str.len > 0) {
+                var matched_pat_owned: ?[]u8 = null;
+                defer if (matched_pat_owned) |mp| allocator.free(mp);
+                const resolved_pat: ?[]const u8 = if (explicit_pattern_opt) |ep|
+                    (if (ep.len > 0) ep else null)
+                else if (if (op == .list) self.rls.findPolicyForList(path) else self.rls.findPolicyForPath(path)) |pol|
+                    pol.pattern
+                else blk_b: {
+                    if (self.boundaries.resolve(allocator, path)) |rb| {
+                        defer rb.deinit(allocator);
+                        matched_pat_owned = try allocator.dupe(u8, rb.rule_pattern);
+                        break :blk_b matched_pat_owned;
+                    } else |_| break :blk_b null;
+                };
+
+                const compiled = security.CompiledRule.compile(allocator, expr_str) catch |err| {
+                    return .{
+                        .status_code = 200,
+                        .body = try formatRlsSimulateResp(allocator, false, resolved_pat, expr_str, @errorName(err)),
+                    };
+                };
+                defer compiled.deinit(allocator);
+
+                const path_vars = if (resolved_pat) |pat|
+                    try security.extractPathVarsAlloc(allocator, pat, path)
+                else
+                    try allocator.alloc(security.PathVar, 0);
+                defer allocator.free(path_vars);
+
+                const allowed = compiled.evaluate(sim_auth, path_vars, old_for_op, new_for_op, mem_lookup);
+                return .{
+                    .status_code = 200,
+                    .body = try formatRlsSimulateResp(allocator, allowed, resolved_pat, expr_str, null),
+                };
+            }
+        }
+
+        // Mode B: Evaluate against the live compiled `RlsEngine` policy
+        const policy = (if (op == .list) self.rls.findPolicyForList(path) else self.rls.findPolicyForPath(path)) orelse {
+            return .{
+                .status_code = 200,
+                .body = try formatRlsSimulateResp(allocator, false, null, null, null),
+            };
+        };
+        const rule = policy.ruleFor(op) orelse {
+            return .{
+                .status_code = 200,
+                .body = try formatRlsSimulateResp(allocator, false, policy.pattern, null, null),
+            };
+        };
+
+        const rendered_expr = try formatRlsExprAlloc(allocator, &rule.root);
+        defer allocator.free(rendered_expr);
+
+        const allowed = self.rls.evaluate(op, path, sim_auth, old_for_op, new_for_op, mem_lookup);
+        return .{
+            .status_code = 200,
+            .body = try formatRlsSimulateResp(allocator, allowed, policy.pattern, rendered_expr, null),
+        };
     }
 
     fn handleGetSchemaJson(self: *ServerRuntime, allocator: Allocator) !AdminHttpResult {
@@ -5112,7 +5550,28 @@ pub const ServerRuntime = struct {
             try std.fmt.allocPrint(allocator, "{s}/archive", .{self.config.data_dir});
         defer allocator.free(effective_ep);
 
-        const rsum = archive.BackupManager.restoreFromArchive(allocator, self.io, .{
+        const use_sigv4 = self.config.archive_access_key_id.len > 0 and
+            self.config.archive_secret_access_key.len > 0 and
+            (std.mem.startsWith(u8, effective_ep, "http://") or std.mem.startsWith(u8, effective_ep, "https://"));
+
+        const rsum = (if (use_sigv4) blk_sv4: {
+            var client = openArchiveClient(allocator, self.io, self.config, archive_bucket) catch |err| {
+                break :blk_sv4 err;
+            };
+            defer client.deinit();
+            break :blk_sv4 archive.BackupManager.restoreFromStorePitrForNode(
+                allocator,
+                self.io,
+                &client,
+                backup_id,
+                canon_target,
+                archive.backup_restore.default_max_total_backup_bytes,
+                null,
+                null,
+                false,
+                self.config.node_id,
+            );
+        } else archive.BackupManager.restoreFromArchive(allocator, self.io, .{
             .backup_id_or_path = backup_id,
             .target_data_dir = canon_target,
             .archive_endpoint = effective_ep,
@@ -5120,7 +5579,7 @@ pub const ServerRuntime = struct {
             .signing_key = if (self.config.archive_signing_key.len > 0) self.config.archive_signing_key else null,
             .bearer_token = if (self.config.archive_bearer_token.len > 0) self.config.archive_bearer_token else null,
             .node_id = self.config.node_id,
-        }) catch |err| {
+        })) catch |err| {
             logger.err(self.io, "backup", "admin restore failed", &.{
                 logger.Field.str("backup_id", backup_id),
                 logger.Field.str("target_data_dir", target_dir),
@@ -6032,7 +6491,7 @@ pub const HttpWsServer = struct {
                     return true;
                 };
             }
-            const allowed = if (http_auth) |a| ServerRuntime.isAdminAuth(a) else self.runtime.config.allow_anonymous_dev;
+            const allowed = if (http_auth) |a| isAdminAuth(a) else self.runtime.config.allow_anonymous_dev;
             if (!allowed) {
                 writeHttpResponseWithKeepAlive(stream, self.io, 403, "application/json", "{\"error\":\"permission_denied\"}", keep_alive) catch return false;
                 return true;
@@ -6059,6 +6518,29 @@ pub const HttpWsServer = struct {
         }
 
         if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/metrics")) {
+            if (self.runtime.config.metrics_require_auth and !self.runtime.config.allow_anonymous_dev) {
+                const has_jwt_verifier = self.runtime.config.jwt_hs256_secret.len > 0 or self.runtime.config.jwks_url.len > 0;
+                if (has_jwt_verifier) {
+                    const tok = req.bearer_token orelse {
+                        writeHttpResponseWithKeepAlive(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"monitoring credentials required\"}", keep_alive) catch return false;
+                        return true;
+                    };
+                    const sec_ver = self.runtime.security_tracker.currentVersion();
+                    const auth = self.runtime.validateJwt(tok, sec_ver) catch {
+                        writeHttpResponseWithKeepAlive(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}", keep_alive) catch return false;
+                        return true;
+                    };
+                    defer auth.deinit(self.runtime.allocator);
+                    const is_metrics_role = auth.claims == .object and blk_m: {
+                        const role = auth.claims.getField("role");
+                        break :blk_m role == .string and std.mem.eql(u8, role.string, "metrics");
+                    };
+                    if (!isAdminAuth(auth) and !is_metrics_role) {
+                        writeHttpResponseWithKeepAlive(stream, self.io, 403, "application/json", "{\"error\":\"permission_denied\",\"message\":\"monitoring or admin role required\"}", keep_alive) catch return false;
+                        return true;
+                    }
+                }
+            }
             self.runtime.refreshEngineMetrics();
             const want_json = std.mem.find(u8, req.query, "format=json") != null or
                 (req.accept != null and std.mem.find(u8, req.accept.?, "application/json") != null);
@@ -6127,6 +6609,8 @@ pub const HttpWsServer = struct {
 
         const admin_sec_action: ?AdminSecurityAction = if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/rls"))
             .register_policy
+        else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/rls/simulate"))
+            .simulate_rls
         else if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path_no_query, "/admin/memberships"))
             .grant_membership
         else if (std.mem.eql(u8, req.method, "DELETE") and std.mem.eql(u8, req.path_no_query, "/admin/memberships"))
@@ -8563,4 +9047,271 @@ test "Wave 17 K5/K6/K9: deferred fulltext catchup after Phase 2, block cache cla
     defer zdb_core.partition.fulltext.FulltextIndex.freeSearchResults(testing.allocator, hits);
     try testing.expectEqual(@as(usize, 1), hits.len);
     try testing.expectEqualStrings("/notes/ft_doc_1", hits[0].bytes);
+}
+
+test "isAdminAuth parity, /metrics JWT auth enforcement, and POST /admin/rls/simulate" {
+    const testing = std.testing;
+    const core_rpc = @import("core_rpc.zig");
+
+    // 1. Admin auth parity between http_ws.isAdminAuth and core_rpc.isAdminAuth
+    {
+        const role_admin_claims = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "role", .value = .{ .string = "admin" } },
+        });
+        defer role_admin_claims.deinit(testing.allocator);
+        const role_admin = AuthContext{ .uid = "a1", .claims = role_admin_claims, .security_version = 1, .authenticated = true };
+        try testing.expect(isAdminAuth(role_admin));
+        try testing.expect(core_rpc.isAdminAuth(role_admin, false));
+
+        const flag_admin_claims = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "admin", .value = .{ .boolean = true } },
+        });
+        defer flag_admin_claims.deinit(testing.allocator);
+        const flag_admin = AuthContext{ .uid = "a2", .claims = flag_admin_claims, .security_version = 1, .authenticated = true };
+        try testing.expect(isAdminAuth(flag_admin));
+        try testing.expect(core_rpc.isAdminAuth(flag_admin, false));
+
+        const roles_elem = [_]Value{.{ .string = "admin" }};
+        const roles_arr_claims = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "roles", .value = .{ .array = &roles_elem } },
+        });
+        defer roles_arr_claims.deinit(testing.allocator);
+        const roles_only = AuthContext{ .uid = "u1", .claims = roles_arr_claims, .security_version = 1, .authenticated = true };
+        try testing.expect(!isAdminAuth(roles_only));
+        try testing.expect(!core_rpc.isAdminAuth(roles_only, false));
+
+        const unauth_admin = AuthContext{ .uid = "a3", .claims = role_admin_claims, .security_version = 1, .authenticated = false };
+        try testing.expect(!isAdminAuth(unauth_admin));
+        try testing.expect(!core_rpc.isAdminAuth(unauth_admin, false));
+    }
+
+    // 2. Start single-node server with HS256 JWT + metrics_require_auth=true
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/sec_sim_test", .{&tmp.sub_path});
+    defer testing.allocator.free(data_path);
+
+    const jwt_secret = "zdb-test-hs256-secret-32-bytes-ok";
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=single-node",
+        "--listen=127.0.0.1:0",
+        "--data-dir",
+        data_path,
+        "--jwt-hs256-secret",
+        jwt_secret,
+        "--metrics-require-auth",
+    }, null);
+    defer cfg.deinit();
+
+    const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+    defer rt.destroy();
+
+    // Seed live policy & membership directly on runtime
+    const exp_sec = @divFloor(rt.clock.clock().nowNs(), std.time.ns_per_s) + 600;
+    const admin_payload = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"root\",\"role\":\"admin\",\"exp\":{d}}}", .{exp_sec});
+    defer testing.allocator.free(admin_payload);
+    const admin_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"typ\":\"JWT\"}", admin_payload, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(admin_jwt);
+
+    const metrics_payload = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"prom\",\"role\":\"metrics\",\"exp\":{d}}}", .{exp_sec});
+    defer testing.allocator.free(metrics_payload);
+    const metrics_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"typ\":\"JWT\"}", metrics_payload, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(metrics_jwt);
+
+    const member_payload = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"alice\",\"role\":\"member\",\"exp\":{d}}}", .{exp_sec});
+    defer testing.allocator.free(member_payload);
+    const member_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"typ\":\"JWT\"}", member_payload, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(member_jwt);
+
+    var srv = try HttpWsServer.bind(rt);
+    defer srv.deinit();
+    const srv_thread = try std.Thread.spawn(.{}, HttpWsServer.serve, .{&srv});
+    defer {
+        srv.requestStop();
+        srv_thread.join();
+    }
+
+    const HttpHelper = struct {
+        fn send(
+            allocator: Allocator,
+            io: std.Io,
+            port: u16,
+            method: []const u8,
+            target: []const u8,
+            bearer: ?[]const u8,
+            body: []const u8,
+        ) !struct { status: u16, body: []u8 } {
+            const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
+            const stream = try addr.connect(io, .{ .mode = .stream });
+            defer stream.close(io);
+
+            var req_buf: std.ArrayList(u8) = .empty;
+            defer req_buf.deinit(allocator);
+            try req_buf.print(allocator, "{s} {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\n", .{ method, target, port });
+            if (bearer) |tok| {
+                try req_buf.print(allocator, "Authorization: Bearer {s}\r\n", .{tok});
+            }
+            if (body.len > 0) {
+                try req_buf.print(allocator, "Content-Type: application/json\r\nContent-Length: {d}\r\n", .{body.len});
+            }
+            try req_buf.appendSlice(allocator, "\r\n");
+            if (body.len > 0) try req_buf.appendSlice(allocator, body);
+            try writeStreamAll(stream, io, req_buf.items);
+
+            var resp: std.ArrayList(u8) = .empty;
+            defer resp.deinit(allocator);
+            var tmp_buf: [4096]u8 = undefined;
+            while (true) {
+                var iov = [_][]u8{&tmp_buf};
+                const n = stream.read(io, &iov) catch break;
+                if (n == 0) break;
+                try resp.appendSlice(allocator, tmp_buf[0..n]);
+            }
+            const sep = std.mem.find(u8, resp.items, "\r\n\r\n") orelse return error.InvalidHttp;
+            const first_line_end = std.mem.find(u8, resp.items, "\r\n") orelse sep;
+            var parts = std.mem.splitScalar(u8, resp.items[0..first_line_end], ' ');
+            _ = parts.next();
+            const code_str = parts.next() orelse return error.InvalidHttp;
+            const status = try std.fmt.parseInt(u16, code_str, 10);
+            return .{
+                .status = status,
+                .body = try allocator.dupe(u8, resp.items[sep + 4 ..]),
+            };
+        }
+    };
+
+    // 2a. GET /metrics auth checks (both Prometheus and ?format=json)
+    {
+        const r_unauth = try HttpHelper.send(testing.allocator, testing.io, srv.bound_port, "GET", "/metrics", null, "");
+        defer testing.allocator.free(r_unauth.body);
+        try testing.expectEqual(@as(u16, 401), r_unauth.status);
+
+        const r_unauth_json = try HttpHelper.send(testing.allocator, testing.io, srv.bound_port, "GET", "/metrics?format=json", null, "");
+        defer testing.allocator.free(r_unauth_json.body);
+        try testing.expectEqual(@as(u16, 401), r_unauth_json.status);
+
+        const r_member = try HttpHelper.send(testing.allocator, testing.io, srv.bound_port, "GET", "/metrics", member_jwt, "");
+        defer testing.allocator.free(r_member.body);
+        try testing.expectEqual(@as(u16, 403), r_member.status);
+
+        const r_metrics = try HttpHelper.send(testing.allocator, testing.io, srv.bound_port, "GET", "/metrics", metrics_jwt, "");
+        defer testing.allocator.free(r_metrics.body);
+        try testing.expectEqual(@as(u16, 200), r_metrics.status);
+        try testing.expect(std.mem.find(u8, r_metrics.body, "block_cache_hits") != null);
+
+        const r_admin_json = try HttpHelper.send(testing.allocator, testing.io, srv.bound_port, "GET", "/metrics?format=json", admin_jwt, "");
+        defer testing.allocator.free(r_admin_json.body);
+        try testing.expectEqual(@as(u16, 200), r_admin_json.status);
+        try testing.expect(std.mem.find(u8, r_admin_json.body, "\"block_cache_hits\"") != null);
+    }
+
+    // 2b. Register a live RLS policy and membership via admin API
+    {
+        const r_pol = try HttpHelper.send(
+            testing.allocator,
+            testing.io,
+            srv.bound_port,
+            "POST",
+            "/admin/rls",
+            admin_jwt,
+            "{\"pattern\":\"/orgs/$orgId/posts/$postId\",\"can_get\":\"isMember($orgId) && (record.public == true || record.ownerId == auth.uid)\",\"can_create\":\"isMember($orgId, ['admin','editor']) && newRecord.ownerId == auth.uid\"}",
+        );
+        defer testing.allocator.free(r_pol.body);
+        try testing.expectEqual(@as(u16, 200), r_pol.status);
+
+        const r_mem = try HttpHelper.send(
+            testing.allocator,
+            testing.io,
+            srv.bound_port,
+            "POST",
+            "/admin/memberships",
+            admin_jwt,
+            "{\"org_id\":\"acme\",\"uid\":\"alice\",\"role\":\"editor\"}",
+        );
+        defer testing.allocator.free(r_mem.body);
+        try testing.expectEqual(@as(u16, 200), r_mem.status);
+    }
+
+    const seq_before = rt.lsm.latestSeq();
+
+    // 2c. POST /admin/rls/simulate requires auth when not --dev
+    {
+        const r_noauth = try HttpHelper.send(
+            testing.allocator,
+            testing.io,
+            srv.bound_port,
+            "POST",
+            "/admin/rls/simulate",
+            null,
+            "{\"path\":\"/orgs/acme/posts/p1\",\"operation\":\"get\",\"auth\":{\"uid\":\"alice\"}}",
+        );
+        defer testing.allocator.free(r_noauth.body);
+        try testing.expectEqual(@as(u16, 401), r_noauth.status);
+    }
+
+    // 2d. Simulate live policy + live membership (alice allowed, bob denied)
+    {
+        const r_allow = try HttpHelper.send(
+            testing.allocator,
+            testing.io,
+            srv.bound_port,
+            "POST",
+            "/admin/rls/simulate",
+            member_jwt,
+            "{\"path\":\"/orgs/acme/posts/p1\",\"operation\":\"get\",\"auth\":{\"uid\":\"alice\",\"role\":\"member\",\"claims\":{}},\"record\":{\"ownerId\":\"alice\",\"public\":false},\"new_record\":null}",
+        );
+        defer testing.allocator.free(r_allow.body);
+        try testing.expectEqual(@as(u16, 200), r_allow.status);
+        try testing.expect(std.mem.find(u8, r_allow.body, "\"allowed\":true") != null);
+        try testing.expect(std.mem.find(u8, r_allow.body, "\"matched_pattern\":\"/orgs/$orgId/posts/$postId\"") != null);
+        try testing.expect(std.mem.find(u8, r_allow.body, "\"error\":null") != null);
+
+        const r_deny = try HttpHelper.send(
+            testing.allocator,
+            testing.io,
+            srv.bound_port,
+            "POST",
+            "/admin/rls/simulate",
+            member_jwt,
+            "{\"path\":\"/orgs/acme/posts/p1\",\"operation\":\"get\",\"auth\":{\"uid\":\"bob\",\"role\":\"member\",\"claims\":{}},\"record\":{\"ownerId\":\"bob\",\"public\":true},\"new_record\":null}",
+        );
+        defer testing.allocator.free(r_deny.body);
+        try testing.expectEqual(@as(u16, 200), r_deny.status);
+        try testing.expect(std.mem.find(u8, r_deny.body, "\"allowed\":false") != null);
+        try testing.expect(std.mem.find(u8, r_deny.body, "\"error\":null") != null);
+    }
+
+    // 2e. Simulate inline expression (valid + invalid compile error)
+    {
+        const r_inline = try HttpHelper.send(
+            testing.allocator,
+            testing.io,
+            srv.bound_port,
+            "POST",
+            "/admin/rls/simulate",
+            member_jwt,
+            "{\"path\":\"/orgs/acme/posts/p1\",\"operation\":\"create\",\"auth\":{\"uid\":\"alice\",\"claims\":{\"tier\":\"pro\"}},\"new_record\":{\"ownerId\":\"alice\"},\"expression\":\"auth.claims.tier == 'pro' && newRecord.ownerId == auth.uid\"}",
+        );
+        defer testing.allocator.free(r_inline.body);
+        try testing.expectEqual(@as(u16, 200), r_inline.status);
+        try testing.expect(std.mem.find(u8, r_inline.body, "\"allowed\":true") != null);
+        try testing.expect(std.mem.find(u8, r_inline.body, "\"error\":null") != null);
+
+        const r_bad_expr = try HttpHelper.send(
+            testing.allocator,
+            testing.io,
+            srv.bound_port,
+            "POST",
+            "/admin/rls/simulate",
+            member_jwt,
+            "{\"path\":\"/orgs/acme/posts/p1\",\"operation\":\"get\",\"auth\":{\"uid\":\"alice\"},\"expression\":\"get(/orgs/acme/users/u1).role == 'admin'\"}",
+        );
+        defer testing.allocator.free(r_bad_expr.body);
+        try testing.expectEqual(@as(u16, 200), r_bad_expr.status);
+        try testing.expect(std.mem.find(u8, r_bad_expr.body, "\"allowed\":false") != null);
+        try testing.expect(std.mem.find(u8, r_bad_expr.body, "\"error\":\"UnsupportedRlsConstruct\"") != null);
+    }
+
+    // Verify simulator mutated ZERO storage!
+    try testing.expectEqual(seq_before, rt.lsm.latestSeq());
 }

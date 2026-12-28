@@ -115,6 +115,86 @@
   .pill.purple { color: #e9d5ff; border-color: rgba(168,85,247,0.45); background: rgba(168,85,247,0.15); }
   .pill.cyan { color: #67e8f9; border-color: rgba(34,211,238,0.32); background: rgba(34,211,238,0.09); }
   .pill.warn { color: #fcd34d; border-color: rgba(245,158,11,0.4); background: rgba(245,158,11,0.12); }
+  .pill.rose { color: #fda4af; border-color: rgba(244,63,94,0.45); background: rgba(244,63,94,0.14); }
+  .pill.emerald { color: #6ee7b7; border-color: rgba(16,185,129,0.45); background: rgba(16,185,129,0.14); }
+
+  /* Studio v2 Panels: RLS Simulator, Explain Inspector, Health & Metrics */
+  .sim-verdict {
+    display: flex; flex-direction: column; gap: 10px; padding: 14px; border-radius: 10px;
+    border: 1px solid var(--border); background: var(--bg-elev); margin-top: 12px;
+  }
+  .sim-verdict.allow {
+    border-color: rgba(16,185,129,0.5);
+    background: linear-gradient(180deg, rgba(16,185,129,0.12), rgba(16,185,129,0.03));
+  }
+  .sim-verdict.deny {
+    border-color: rgba(244,63,94,0.52);
+    background: linear-gradient(180deg, rgba(244,63,94,0.13), rgba(244,63,94,0.03));
+  }
+  .sim-verdict.fallback {
+    border-color: rgba(245,158,11,0.48);
+    background: linear-gradient(180deg, rgba(245,158,11,0.12), rgba(245,158,11,0.03));
+    color: #fef3c7;
+  }
+  .verdict-badge {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px; border-radius: 999px;
+    font-family: var(--mono); font-weight: 800; font-size: 12.5px; letter-spacing: 0.06em;
+  }
+  .verdict-badge.allow {
+    background: rgba(16,185,129,0.22); color: #34d399; border: 1px solid rgba(16,185,129,0.6);
+    box-shadow: 0 0 14px rgba(16,185,129,0.22);
+  }
+  .verdict-badge.deny {
+    background: rgba(244,63,94,0.22); color: #fb7185; border: 1px solid rgba(244,63,94,0.6);
+    box-shadow: 0 0 14px rgba(244,63,94,0.22);
+  }
+  .sim-expr-pre {
+    margin: 0; padding: 9px 11px; border-radius: 7px; background: #070a11;
+    border: 1px solid var(--border); color: #dbeafe; font-size: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-word;
+  }
+
+  .explain-grid {
+    display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-bottom: 10px;
+  }
+  @media (max-width: 1080px) { .explain-grid { grid-template-columns: repeat(2, 1fr); } }
+  .explain-stat {
+    background: #070a11; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+    display: flex; flex-direction: column; gap: 3px; min-width: 0;
+  }
+  .explain-stat-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--dim); font-weight: 700; }
+  .explain-stat-val { font-size: 13px; font-weight: 700; font-family: var(--mono); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .explain-stat-sub { font-size: 10.5px; font-family: var(--mono); color: var(--muted); }
+  .explain-idx-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 7px 10px; border-radius: 7px; background: #070a11; border: 1px solid var(--border);
+  }
+  .explain-idx-row.used { border-color: rgba(16,185,129,0.5); background: rgba(16,185,129,0.07); }
+  .explain-suggest-box {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 10px 12px; border-radius: 8px; margin-bottom: 10px;
+    background: linear-gradient(90deg, rgba(245,158,11,0.14), rgba(245,158,11,0.05));
+    border: 1px solid rgba(245,158,11,0.45);
+  }
+
+  .meter-track {
+    height: 6px; width: 100%; border-radius: 999px; background: rgba(255,255,255,0.07);
+    overflow: hidden; margin-top: 4px;
+  }
+  .meter-fill { height: 100%; border-radius: 999px; transition: width .25s ease; background: linear-gradient(90deg, var(--brand), var(--cyan)); }
+  .meter-fill.ok { background: linear-gradient(90deg, #059669, #34d399); }
+  .meter-fill.warn { background: linear-gradient(90deg, #d97706, #fbbf24); }
+  .pct-bars { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; }
+  .pct-row { display: grid; grid-template-columns: 32px 1fr 64px; align-items: center; gap: 8px; font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .health-strip {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
+  }
+  @media (max-width: 900px) { .health-strip { grid-template-columns: 1fr; } }
+  .health-tile {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 11px 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .health-tile.healthy { border-color: rgba(16,185,129,0.38); }
+  .health-tile.degraded { border-color: rgba(244,63,94,0.45); }
 
   input, select, textarea {
     background: var(--bg-elev); color: var(--text); border: 1px solid var(--border);
@@ -420,6 +500,7 @@
           <input id="qFtField" placeholder="field (optional)" style="width:118px;font-family:var(--mono);padding:4px 8px;font-size:12px" />
           <input id="qFtText" placeholder="full-text search query…" style="width:170px;padding:4px 8px;font-size:12px" />
           <button id="rlsSimToggleBtn" class="btn btn-ghost btn-sm" onclick="toggleDrawer('rlsSimDrawer', 'rlsSimToggleBtn')">⛨ Test As (RLS)</button>
+          <button id="explainDrawerBtn" class="btn btn-ghost btn-sm" onclick="toggleDrawer('explainInspectorDrawer', 'explainDrawerBtn')">⊞ Explain &amp; Indexes</button>
           <button id="sdkDrawerBtn" class="btn btn-ghost btn-sm" onclick="toggleDrawer('sdkDrawer', 'sdkDrawerBtn')">&lt;/&gt; SDK Snippet</button>
           <button id="liveFeedBtn" class="btn btn-ghost btn-sm" onclick="toggleDrawer('liveFeedDrawer', 'liveFeedBtn')">⚡ Live Feed <span id="liveFeedBadge" style="font-family:var(--mono);opacity:.8">0</span></button>
         </div>
@@ -508,6 +589,23 @@
       <!-- EXPLAIN Strip -->
       <div id="explainStrip" class="explain-strip">
         <span class="pill">Ready — click Run Query or pick a collection on the left</span>
+      </div>
+
+      <!-- Query Explain & Index Inspector Drawer (v2) -->
+      <div id="explainInspectorDrawer" class="drawer">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong style="font-size:12px;color:var(--cyan)">⊞ Query Explain &amp; Index Inspector</strong>
+            <span id="explainInspectorStatus" class="pill">No query executed yet</span>
+          </div>
+          <div style="display:flex;gap:6px">
+            <button class="btn btn-ghost btn-xs" onclick="switchTab('schema')">Manage Indexes →</button>
+            <button class="btn btn-ghost btn-xs" onclick="toggleDrawer('explainInspectorDrawer', 'explainDrawerBtn')">Close</button>
+          </div>
+        </div>
+        <div id="explainInspectorBody">
+          <div style="font-size:12px;color:var(--dim)">Run a query to inspect live execution strategy, index selection, records scanned, RLS filtering, and index suggestions.</div>
+        </div>
       </div>
 
       <!-- Actionable INDEX_REQUIRED Banner -->
@@ -710,7 +808,10 @@
               <div><label class="field-label">can_update</label><input id="rlsUpdate" value="isMember($orgId)" style="width:100%;font-family:var(--mono)" /></div>
               <div style="grid-column:1 / -1"><label class="field-label">can_delete</label><input id="rlsDelete" value="isMember($orgId)" style="width:100%;font-family:var(--mono)" /></div>
             </div>
-            <button class="btn btn-primary" onclick="saveRls()">Apply RLS Policy</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn btn-primary" onclick="saveRls()">Apply RLS Policy</button>
+              <button class="btn btn-purple" onclick="prefillSimulatorFromEditor()">Test Policy in Simulator ↓</button>
+            </div>
           </div>
 
           <div class="card">
@@ -729,6 +830,81 @@
             </div>
           </div>
         </div>
+
+        <!-- RLS Simulator Card (Studio v2) -->
+        <div class="card" id="rlsSimulatorCard">
+          <div class="card-title">
+            <span>⛨ RLS Policy Simulator (<code>POST /admin/rls/simulate</code>)</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-ghost btn-xs" onclick="applySimPreset('ownerUpdate')">Preset: Owner Update</button>
+              <button class="btn btn-ghost btn-xs" onclick="applySimPreset('publicGet')">Preset: Public Get</button>
+              <button class="btn btn-ghost btn-xs" onclick="applySimPreset('deniedDelete')">Preset: Non-Admin Delete</button>
+            </div>
+          </div>
+          <p style="margin:0 0 12px;font-size:12px;color:var(--muted)">
+            Dry-run any single document operation against active server RLS policies or an optional inline expression without mutating data.
+          </p>
+          <div class="form-row">
+            <div style="flex:2;min-width:220px">
+              <label class="field-label">Target Document Path</label>
+              <input id="simPath" value="/orgs/acme/posts/post-1" placeholder="/orgs/acme/posts/post-1" style="width:100%;font-family:var(--mono)" />
+            </div>
+            <div style="width:140px">
+              <label class="field-label">Operation</label>
+              <select id="simOp" style="width:100%;font-family:var(--mono)">
+                <option value="get">get</option>
+                <option value="list">list</option>
+                <option value="create">create</option>
+                <option value="update" selected>update</option>
+                <option value="delete">delete</option>
+              </select>
+            </div>
+            <div style="flex:1;min-width:130px">
+              <label class="field-label">auth.uid</label>
+              <input id="simUid" value="alice" placeholder="alice (blank = anon)" style="width:100%;font-family:var(--mono)" />
+            </div>
+            <div style="flex:1;min-width:120px">
+              <label class="field-label">role</label>
+              <input id="simRole" value="member" placeholder="member | admin" style="width:100%;font-family:var(--mono)" />
+            </div>
+          </div>
+          <div class="form-row">
+            <div style="flex:1;min-width:240px">
+              <label class="field-label">Custom Claims JSON</label>
+              <input id="simClaims" value='{"org_id":"acme"}' placeholder='{"org_id":"acme","tier":"pro"}' style="width:100%;font-family:var(--mono)" />
+            </div>
+            <div style="flex:2;min-width:260px">
+              <label class="field-label">Inline Expression (optional — overrides stored policy when set)</label>
+              <input id="simExpr" value="" placeholder="e.g. isMember($orgId) || record.visibility == 'public'" style="width:100%;font-family:var(--mono)" />
+            </div>
+          </div>
+          <div class="grid-2" style="gap:12px;margin-bottom:12px">
+            <div>
+              <label class="field-label">Existing <code>record</code> JSON (optional)</label>
+              <textarea id="simRecord" rows="4" style="width:100%;font-size:12px;line-height:1.45;background:#070a11" spellcheck="false">{
+  "authorId": "alice",
+  "visibility": "private",
+  "title": "Draft"
+}</textarea>
+            </div>
+            <div>
+              <label class="field-label">Proposed <code>new_record</code> JSON (for create / update)</label>
+              <textarea id="simNewRecord" rows="4" style="width:100%;font-size:12px;line-height:1.45;background:#070a11" spellcheck="false">{
+  "authorId": "alice",
+  "visibility": "public",
+  "title": "Published"
+}</textarea>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <span style="font-size:11.5px;color:var(--dim)">Evaluates <code>auth.uid</code>, <code>auth.claims</code>, <code>record</code>, <code>newRecord</code>, and path params (e.g. <code>$orgId</code>).</span>
+            <div style="display:flex;gap:8px">
+              <button class="btn btn-ghost btn-sm" onclick="clearRlsSimulatorResult()">Clear Result</button>
+              <button id="simRunBtn" class="btn btn-primary" onclick="runRlsSimulate()">▶ Simulate RLS Decision</button>
+            </div>
+          </div>
+          <div id="simResultBox"></div>
+        </div>
       </div>
     </section>
 
@@ -737,10 +913,49 @@
       <div class="page">
         <div class="page-header">
           <div>
-            <h1 class="page-title">Cluster Consensus &amp; Realtime Telemetry</h1>
-            <p class="page-sub">Live status from <code>/readyz</code> and <code>/metrics?format=json</code>.</p>
+            <h1 class="page-title">Live Metrics &amp; Cluster Health Dashboard</h1>
+            <p class="page-sub">Auto-refreshing telemetry from <code>GET /metrics?format=json</code> and <code>GET /readyz</code>.</p>
           </div>
-          <button class="btn btn-ghost" onclick="compactRaft()">⚡ Compact Raft Logs</button>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <label style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:7px;background:var(--panel);border:1px solid var(--border);font-size:12px;cursor:pointer">
+              <input id="metricsAutoRefresh" type="checkbox" checked onchange="onMetricsAutoRefreshChange()" />
+              <span>Auto-refresh</span>
+            </label>
+            <select id="metricsIntervalSec" style="width:76px;padding:5px 8px;font-family:var(--mono);font-size:12px" onchange="onMetricsAutoRefreshChange()">
+              <option value="2">2s</option>
+              <option value="5" selected>5s</option>
+              <option value="10">10s</option>
+              <option value="30">30s</option>
+            </select>
+            <span id="metricsLastUpdated" class="pill">Updated —</span>
+            <button class="btn btn-ghost btn-sm" onclick="refreshAll(false)">↻ Refresh Now</button>
+            <button class="btn btn-ghost btn-sm" onclick="compactRaft()">⚡ Compact Raft Logs</button>
+          </div>
+        </div>
+
+        <!-- Storage & Raft Health Status Strip -->
+        <div id="healthStatusStrip" class="health-strip">
+          <div id="healthNodeTile" class="health-tile">
+            <div>
+              <div class="kpi-label">Node Readiness (<code>/readyz</code>)</div>
+              <div id="hNodeSub" class="kpi-sub" style="margin-top:2px">Checking…</div>
+            </div>
+            <span id="hNodeBadge" class="pill">CHECKING</span>
+          </div>
+          <div id="healthStorageTile" class="health-tile">
+            <div>
+              <div class="kpi-label">Storage Engine &amp; LSM Health</div>
+              <div id="hStorageSub" class="kpi-sub" style="margin-top:2px">bytes/rec - · lag -</div>
+            </div>
+            <span id="hStorageBadge" class="pill">CHECKING</span>
+          </div>
+          <div id="healthRaftTile" class="health-tile">
+            <div>
+              <div class="kpi-label">Raft Consensus Health</div>
+              <div id="hRaftSub" class="kpi-sub" style="margin-top:2px">Checking topology…</div>
+            </div>
+            <span id="hRaftBadge" class="pill">CHECKING</span>
+          </div>
         </div>
 
         <div class="grid-4">
@@ -750,32 +965,54 @@
             <div class="kpi-sub">PITR / restore guard</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">LSM Sequence</div>
+            <div class="kpi-label">Current Sequence (<code>current_seq</code>)</div>
             <div class="kpi-val" id="kSeq">-</div>
             <div class="kpi-sub">durable WAL seq</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">Commits / Queries</div>
-            <div class="kpi-val" id="kOps">-</div>
-            <div class="kpi-sub" id="kLat">commit p50 - µs · p99 - µs</div>
+            <div class="kpi-label">Cache Hit Ratio</div>
+            <div class="kpi-val" id="kCacheHit">-</div>
+            <div class="meter-track"><div id="kCacheBar" class="meter-fill ok" style="width:0%"></div></div>
+            <div class="kpi-sub" id="kCacheSub">SSTable block cache hit ratio</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">WebSockets / Subs</div>
-            <div class="kpi-val" id="kWs">-</div>
-            <div class="kpi-sub" id="kPending">pending 0 B</div>
+            <div class="kpi-label">Write Amplification</div>
+            <div class="kpi-val" id="kWriteAmp">-</div>
+            <div class="kpi-sub" id="kWriteAmpSub">index entries/write - · bytes/rec -</div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="kpi">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+              <div class="kpi-label">Commit Latency Percentiles (p50 / p95 / p99)</div>
+              <span class="pill brand" id="kCommitP999">p999 - µs</span>
+            </div>
+            <div class="kpi-val" id="kCommitLat" style="font-size:18px">- / - / - µs</div>
+            <div class="pct-bars" id="commitPctBars"></div>
+            <div class="kpi-sub" id="kCommitSub">conflict rate 0%</div>
+          </div>
+          <div class="kpi">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+              <div class="kpi-label">Query Latency Percentiles (p50 / p95 / p99)</div>
+              <span class="pill cyan" id="kQueryScanPill">scanned/res -</span>
+            </div>
+            <div class="kpi-val" id="kQueryLat" style="font-size:18px">- / - / - µs</div>
+            <div class="pct-bars" id="queryPctBars"></div>
+            <div class="kpi-sub" id="kQuerySub">cache hit - · scanned/res -</div>
           </div>
         </div>
 
         <div class="grid-3">
           <div class="kpi">
-            <div class="kpi-label">Commit Latency (p50 / p99)</div>
-            <div class="kpi-val" id="kCommitLat" style="font-size:18px">- µs / - µs</div>
-            <div class="kpi-sub" id="kCommitSub">p95 - µs · conflict rate 0%</div>
+            <div class="kpi-label">Commits / Queries</div>
+            <div class="kpi-val" id="kOps" style="font-size:18px">-</div>
+            <div class="kpi-sub" id="kLat">commit p50 - µs · p99 - µs</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">Query Latency (p50 / p99)</div>
-            <div class="kpi-val" id="kQueryLat" style="font-size:18px">- µs / - µs</div>
-            <div class="kpi-sub" id="kQuerySub">cache hit - · scanned/res -</div>
+            <div class="kpi-label">WebSockets / Subs</div>
+            <div class="kpi-val" id="kWs" style="font-size:18px">-</div>
+            <div class="kpi-sub" id="kPending">pending 0 B</div>
           </div>
           <div class="kpi">
             <div class="kpi-label">Backup Health (ok / fail)</div>
@@ -823,6 +1060,10 @@ const state = {
   nextCursor: null,
   pageNum: 1,
   suggestedIndex: null,
+  lastExplain: null,
+  lastQueryBody: null,
+  lastQueryError: null,
+  metricsRefreshTimer: null,
   latHistory: [],
   liveEvents: [],
 };
@@ -924,6 +1165,7 @@ function switchTab(tab) {
     renderSparkline();
     refreshAll(false);
   }
+  syncMetricsAutoRefresh();
 }
 
 function toggleDrawer(drawerId, btnId) {
@@ -1400,6 +1642,55 @@ async function copySnippet(kind) {
    Telemetry, Schema & Sidebar
    =========================== */
 
+function renderPercentileBars(containerId, p50, p95, p99) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  const maxVal = Math.max(Number(p50) || 0, Number(p95) || 0, Number(p99) || 0, 1);
+  const rows = [
+    { label: "p50", val: Number(p50) || 0, cls: "ok" },
+    { label: "p95", val: Number(p95) || 0, cls: "" },
+    { label: "p99", val: Number(p99) || 0, cls: "warn" },
+  ];
+  el.innerHTML = rows.map((r) => {
+    const pct = Math.max(r.val > 0 ? 4 : 0, Math.min(100, Math.round((r.val / maxVal) * 100)));
+    return `
+      <div class="pct-row">
+        <span>${r.label}</span>
+        <div class="meter-track" style="margin-top:0"><div class="meter-fill ${r.cls}" style="width:${pct}%"></div></div>
+        <span style="text-align:right;color:var(--text)">${escapeHtml(r.val)} µs</span>
+      </div>
+    `;
+  }).join("");
+}
+
+function stopMetricsAutoRefresh() {
+  if (state.metricsRefreshTimer) {
+    clearInterval(state.metricsRefreshTimer);
+    state.metricsRefreshTimer = null;
+  }
+}
+
+function syncMetricsAutoRefresh() {
+  stopMetricsAutoRefresh();
+  const cb = document.getElementById("metricsAutoRefresh");
+  const sel = document.getElementById("metricsIntervalSec");
+  if (!cb || !cb.checked || state.tab !== "cluster") return;
+  const sec = Math.max(2, parseInt((sel && sel.value) || "5", 10) || 5);
+  state.metricsRefreshTimer = setInterval(() => {
+    if (state.tab === "cluster" && document.visibilityState === "visible") {
+      refreshAll(false);
+    }
+  }, sec * 1000);
+}
+
+function onMetricsAutoRefreshChange() {
+  syncMetricsAutoRefresh();
+  const cb = document.getElementById("metricsAutoRefresh");
+  if (cb && cb.checked && state.tab === "cluster") {
+    refreshAll(false);
+  }
+}
+
 async function refreshAll(alsoQuery = false) {
   const [ready, metrics, schema] = await Promise.all([
     apiJson("/readyz"),
@@ -1407,8 +1698,13 @@ async function refreshAll(alsoQuery = false) {
     apiJson("/admin/schema", { headers: authHeaders("application/json") }),
   ]);
 
+  const nowClock = new Date().toTimeString().slice(0, 8);
+  const updEl = document.getElementById("metricsLastUpdated");
+  if (updEl) updEl.textContent = `Updated ${nowClock}`;
+
   const pill = document.getElementById("statusPill");
-  if (ready.ok && ready.data && ready.data.ready) {
+  const nodeReady = Boolean(ready.ok && ready.data && ready.data.ready);
+  if (nodeReady) {
     const label = ready.data.raft_role
       ? `RAFT ${String(ready.data.raft_role).toUpperCase()}`
       : (ready.data.mode ? String(ready.data.mode).toUpperCase() : "READY");
@@ -1426,6 +1722,19 @@ async function refreshAll(alsoQuery = false) {
   document.getElementById("kEpoch").textContent = epochVal;
   document.getElementById("kSeq").textContent = seqVal;
 
+  // Health strip: Node Readiness
+  const hNodeTile = document.getElementById("healthNodeTile");
+  const hNodeBadge = document.getElementById("hNodeBadge");
+  const hNodeSub = document.getElementById("hNodeSub");
+  if (hNodeTile && hNodeBadge && hNodeSub) {
+    hNodeTile.className = "health-tile " + (nodeReady ? "healthy" : "degraded");
+    hNodeBadge.className = "pill " + (nodeReady ? "emerald" : "rose");
+    hNodeBadge.textContent = nodeReady ? "READY" : "NOT READY";
+    hNodeSub.textContent = nodeReady
+      ? `epoch ${epochVal} · seq ${seqVal} · rtt ${ready.rttMs.toFixed(1)} ms`
+      : `HTTP ${ready.status} — /readyz reported unavailable`;
+  }
+
   if (metrics.ok && metrics.data) {
     const m = metrics.data;
     const ws = m.active_ws_connections ?? 0;
@@ -1433,16 +1742,22 @@ async function refreshAll(alsoQuery = false) {
     const commitP50 = m.commit_latency_p50 ?? m.commit_latency_p50_us ?? 0;
     const commitP95 = m.commit_latency_p95 ?? m.commit_latency_p95_us ?? 0;
     const commitP99 = m.commit_latency_p99 ?? m.commit_latency_p99_us ?? 0;
+    const commitP999 = m.commit_latency_p999 ?? m.commit_latency_p999_us ?? 0;
     const queryP50 = m.query_latency_p50 ?? m.query_latency_p50_us ?? 0;
+    const queryP95 = m.query_latency_p95 ?? m.query_latency_p95_us ?? 0;
     const queryP99 = m.query_latency_p99 ?? m.query_latency_p99_us ?? 0;
     const backupOk = m.backup_success_total ?? 0;
     const backupFail = m.backup_failures_total ?? 0;
     const conflictPct = typeof m.transaction_conflict_rate === "number"
       ? (m.transaction_conflict_rate * 100).toFixed(2) + "%"
       : "0%";
-    const cacheHit = typeof m.cache_hit_ratio === "number"
-      ? (m.cache_hit_ratio * 100).toFixed(1) + "%"
-      : "-";
+    const cacheRatioNum = typeof m.cache_hit_ratio === "number" ? m.cache_hit_ratio : null;
+    const cacheHit = cacheRatioNum !== null ? (cacheRatioNum * 100).toFixed(1) + "%" : "-";
+    const writeAmpNum = typeof m.write_amplification === "number" ? m.write_amplification : null;
+    const writeAmp = writeAmpNum !== null ? writeAmpNum.toFixed(2) + "x" : "-";
+    const idxPerWrite = typeof m.index_entries_per_write === "number" ? m.index_entries_per_write.toFixed(2) : "-";
+    const bytesPerRec = typeof m.storage_bytes_per_record === "number" ? m.storage_bytes_per_record.toFixed(1) + " B" : "-";
+    const changefeedLag = m.changefeed_lag ?? 0;
     const scannedPerRes = typeof m.records_scanned_per_result === "number"
       ? m.records_scanned_per_result.toFixed(2)
       : "-";
@@ -1453,40 +1768,111 @@ async function refreshAll(alsoQuery = false) {
     document.getElementById("kLat").textContent = `commit p50 ${commitP50} µs · p99 ${commitP99} µs`;
     document.getElementById("kPending").textContent = `pending ${m.pending_socket_bytes ?? 0} B`;
 
-    document.getElementById("kCommitLat").textContent = `${commitP50} µs / ${commitP99} µs`;
-    document.getElementById("kCommitSub").textContent = `p95 ${commitP95} µs · conflict ${conflictPct}`;
-    document.getElementById("kQueryLat").textContent = `${queryP50} µs / ${queryP99} µs`;
+    const kCacheHit = document.getElementById("kCacheHit");
+    const kCacheBar = document.getElementById("kCacheBar");
+    const kCacheSub = document.getElementById("kCacheSub");
+    if (kCacheHit) kCacheHit.textContent = cacheHit;
+    if (kCacheBar) {
+      const pct = cacheRatioNum !== null ? Math.max(0, Math.min(100, cacheRatioNum * 100)) : 0;
+      kCacheBar.style.width = pct.toFixed(1) + "%";
+      kCacheBar.className = "meter-fill " + (pct >= 70 ? "ok" : (pct >= 30 ? "" : "warn"));
+    }
+    if (kCacheSub) kCacheSub.textContent = `SSTable block cache hit ratio`;
+
+    const kWriteAmp = document.getElementById("kWriteAmp");
+    const kWriteAmpSub = document.getElementById("kWriteAmpSub");
+    if (kWriteAmp) kWriteAmp.textContent = writeAmp;
+    if (kWriteAmpSub) kWriteAmpSub.textContent = `idx/write ${idxPerWrite} · ${bytesPerRec}/rec`;
+
+    document.getElementById("kCommitLat").textContent = `${commitP50} / ${commitP95} / ${commitP99} µs`;
+    const kCommitP999 = document.getElementById("kCommitP999");
+    if (kCommitP999) kCommitP999.textContent = `p999 ${commitP999} µs`;
+    document.getElementById("kCommitSub").textContent = `p95 ${commitP95} µs · p999 ${commitP999} µs · conflict ${conflictPct}`;
+    renderPercentileBars("commitPctBars", commitP50, commitP95, commitP99);
+
+    document.getElementById("kQueryLat").textContent = `${queryP50} / ${queryP95} / ${queryP99} µs`;
+    const kQueryScanPill = document.getElementById("kQueryScanPill");
+    if (kQueryScanPill) kQueryScanPill.textContent = `scanned/res ${scannedPerRes}`;
     document.getElementById("kQuerySub").textContent = `cache hit ${cacheHit} · scanned/res ${scannedPerRes}`;
+    renderPercentileBars("queryPctBars", queryP50, queryP95, queryP99);
+
     document.getElementById("kBackups").textContent = `${backupOk} / ${backupFail}`;
     document.getElementById("kBackupsSub").textContent = backupFail > 0
       ? `⚠ ${backupFail} backup failure(s) recorded`
       : `backup_success_total: ${backupOk}`;
     document.getElementById("kBackups").style.color = backupFail > 0 ? "var(--err)" : "var(--ok)";
 
+    // Health strip: Storage Engine
+    const hStorageTile = document.getElementById("healthStorageTile");
+    const hStorageBadge = document.getElementById("hStorageBadge");
+    const hStorageSub = document.getElementById("hStorageSub");
+    if (hStorageTile && hStorageBadge && hStorageSub) {
+      const storageOk = nodeReady && backupFail === 0;
+      hStorageTile.className = "health-tile " + (nodeReady ? "healthy" : "degraded");
+      hStorageBadge.className = "pill " + (storageOk ? "emerald" : (nodeReady ? "warn" : "rose"));
+      hStorageBadge.textContent = !nodeReady ? "POISONED/OFFLINE" : (backupFail > 0 ? "BACKUP WARN" : "HEALTHY");
+      hStorageSub.textContent = `WA ${writeAmp} · ${bytesPerRec}/rec · lag ${changefeedLag}`;
+    }
+
     document.getElementById("rawMetrics").textContent = JSON.stringify(m, null, 2);
+  } else {
+    const hStorageTile = document.getElementById("healthStorageTile");
+    const hStorageBadge = document.getElementById("hStorageBadge");
+    const hStorageSub = document.getElementById("hStorageSub");
+    if (hStorageTile && hStorageBadge && hStorageSub) {
+      hStorageTile.className = "health-tile degraded";
+      hStorageBadge.className = "pill rose";
+      hStorageBadge.textContent = "UNAVAILABLE";
+      hStorageSub.textContent = `/metrics returned HTTP ${metrics.status}`;
+    }
   }
 
-  // Raft Topology
+  // Raft Topology & Consensus Health
   const raftGrid = document.getElementById("raftGrid");
   const raftPill = document.getElementById("raftSummaryPill");
+  const hRaftTile = document.getElementById("healthRaftTile");
+  const hRaftBadge = document.getElementById("hRaftBadge");
+  const hRaftSub = document.getElementById("hRaftSub");
   if (ready.data && Array.isArray(ready.data.raft_groups) && ready.data.raft_groups.length > 0) {
-    raftPill.textContent = `${ready.data.raft_groups.length} Raft Group(s)`;
-    raftPill.className = "pill ok";
-    raftGrid.innerHTML = ready.data.raft_groups.map((g) => `
+    const totalGroups = ready.data.raft_groups.length;
+    const healthyGroups = ready.data.raft_groups.filter((g) => g.healthy !== false).length;
+    const allHealthy = healthyGroups === totalGroups;
+    raftPill.textContent = `${healthyGroups}/${totalGroups} Healthy Raft Group(s)`;
+    raftPill.className = "pill " + (allHealthy ? "ok" : "warn");
+    if (hRaftTile && hRaftBadge && hRaftSub) {
+      hRaftTile.className = "health-tile " + (allHealthy ? "healthy" : "degraded");
+      hRaftBadge.className = "pill " + (allHealthy ? "emerald" : "rose");
+      hRaftBadge.textContent = allHealthy ? `${healthyGroups}/${totalGroups} HEALTHY` : `${healthyGroups}/${totalGroups} DEGRADED`;
+      hRaftSub.textContent = `role ${ready.data.raft_role || "-"} · term ${ready.data.raft_term ?? "-"} · leader #${ready.data.leader_id ?? "-"}`;
+    }
+    raftGrid.innerHTML = ready.data.raft_groups.map((g) => {
+      const gHealthy = g.healthy !== false;
+      return `
       <div class="raft-card ${g.role === "leader" ? "leader" : ""}">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:6px">
           <strong style="font-family:var(--mono)">Group #${escapeHtml(g.group_id)}</strong>
-          <span class="pill ${g.role === "leader" ? "ok" : ""}">${escapeHtml(String(g.role || "").toUpperCase())}</span>
+          <div style="display:flex;gap:5px">
+            <span class="pill ${gHealthy ? "emerald" : "rose"}">${gHealthy ? "HEALTHY" : "UNHEALTHY"}</span>
+            <span class="pill ${g.role === "leader" ? "ok" : ""}">${escapeHtml(String(g.role || "").toUpperCase())}</span>
+          </div>
         </div>
         <div style="font-family:var(--mono);font-size:11.5px;color:var(--muted);line-height:1.7">
           term: <strong style="color:var(--text)">${escapeHtml(g.term)}</strong> · leader: <strong style="color:var(--text)">#${escapeHtml(g.leader_id)}</strong><br/>
           applied: <strong style="color:var(--cyan)">${escapeHtml(g.applied_index)}</strong> · snap: ${escapeHtml(g.snapshot_index ?? 0)}
         </div>
       </div>
-    `).join("");
+    `;
+    }).join("");
   } else {
-    raftPill.textContent = ready.data && ready.data.mode === "gateway" ? "Stateless Gateway" : "Single-Node Mode";
+    const modeLabel = ready.data && ready.data.mode === "gateway" ? "Stateless Gateway" : "Single-Node Mode";
+    raftPill.textContent = modeLabel;
     raftPill.className = "pill";
+    if (hRaftTile && hRaftBadge && hRaftSub) {
+      hRaftTile.className = "health-tile " + (nodeReady ? "healthy" : "degraded");
+      hRaftBadge.className = "pill " + (nodeReady ? "brand" : "rose");
+      hRaftBadge.textContent = ready.data && ready.data.mode === "gateway" ? "GATEWAY" : "SINGLE-NODE";
+      hRaftSub.textContent = nodeReady ? "Local WAL durability active (no Raft peers)" : "Node not ready";
+    }
     raftGrid.innerHTML = `<div style="color:var(--muted);font-size:12.5px">Running without multi-node Raft peers. Launch with <code>--mode=core --peers=... --raft-groups=4</code> to inspect live Multi-Raft shards.</div>`;
   }
 
@@ -1505,6 +1891,7 @@ async function refreshAll(alsoQuery = false) {
     document.getElementById("sCountPill").textContent = `${state.schemas.length} rule${state.schemas.length === 1 ? "" : "s"}`;
     renderSidebarCollections();
     renderSchemaCards();
+    renderExplainInspector();
   }
 
   if (alsoQuery) await runQuery(false);
@@ -1603,11 +1990,216 @@ function showIndexRequiredBanner(message, si) {
   el.classList.add("open");
 }
 
+function collectionMatchesPattern(collectionPath, pattern) {
+  const colSegs = String(collectionPath || "").split("/").filter(Boolean);
+  let patSegs = String(pattern || "").split("/").filter(Boolean);
+  // Allow record-level patterns like /orgs/$orgId/posts/$postId as well as collection-level /orgs/$orgId/posts
+  if (patSegs.length === colSegs.length + 1 && patSegs[patSegs.length - 1].startsWith("$")) {
+    patSegs = patSegs.slice(0, colSegs.length);
+  }
+  if (colSegs.length !== patSegs.length) return false;
+  for (let i = 0; i < colSegs.length; i++) {
+    if (patSegs[i].startsWith("$")) continue;
+    if (patSegs[i] !== colSegs[i]) return false;
+  }
+  return true;
+}
+
+function inferCollectionPattern(collectionPath) {
+  for (const b of state.boundaries) {
+    if (collectionMatchesPattern(collectionPath, b.pattern)) {
+      const segs = String(b.pattern || "").split("/").filter(Boolean);
+      if (segs.length >= 2 && segs[segs.length - 1].startsWith("$")) {
+        return "/" + segs.slice(0, segs.length - 1).join("/");
+      }
+      return b.pattern;
+    }
+  }
+  return collectionPath;
+}
+
+function inferSuggestedIndexFromQuery(body) {
+  if (!body || !body.collection) return null;
+  const colPattern = inferCollectionPattern(body.collection);
+  if (body.fulltext && body.fulltext.text) {
+    const ftField = body.fulltext.field || "body";
+    return {
+      name: `idx_ft_${ftField}`,
+      collection_pattern: colPattern,
+      kind: "fulltext",
+      fields: [{ name: ftField, direction: "asc" }],
+    };
+  }
+  const filters = Array.isArray(body.filters) ? body.filters : [];
+  const orderBy = Array.isArray(body.order_by) ? body.order_by : [];
+  if (filters.length === 0 && orderBy.length === 0) return null;
+
+  const arrFilter = filters.find((f) => f.op === "array_contains");
+  if (arrFilter && filters.length === 1 && orderBy.length === 0) {
+    return {
+      name: `idx_${arrFilter.field}_arr`,
+      collection_pattern: colPattern,
+      kind: "array_contains",
+      fields: [{ name: arrFilter.field, direction: "asc" }],
+    };
+  }
+
+  const seen = new Set();
+  const fields = [];
+  // Equality filters first, then range filters, then order_by fields
+  const eqFilters = filters.filter((f) => f.op === "==" || f.op === "in");
+  const otherFilters = filters.filter((f) => f.op !== "==" && f.op !== "in");
+  for (const f of [...eqFilters, ...otherFilters]) {
+    if (!f.field || seen.has(f.field)) continue;
+    seen.add(f.field);
+    const ordMatch = orderBy.find((o) => o.field === f.field);
+    fields.push({ name: f.field, direction: ordMatch ? (ordMatch.direction || "asc") : "asc" });
+  }
+  for (const o of orderBy) {
+    if (!o.field || seen.has(o.field)) continue;
+    seen.add(o.field);
+    fields.push({ name: o.field, direction: o.direction || "asc" });
+  }
+  if (fields.length === 0) return null;
+  const cleanCol = colPattern.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_+|_+$/g, "").toLowerCase();
+  return {
+    name: `idx_${cleanCol}_${fields.map((f) => f.name).join("_")}`.slice(0, 64),
+    collection_pattern: colPattern,
+    kind: fields.length > 1 ? "composite" : "scalar",
+    fields,
+  };
+}
+
+function renderExplainInspector() {
+  const bodyEl = document.getElementById("explainInspectorBody");
+  const statusEl = document.getElementById("explainInspectorStatus");
+  if (!bodyEl || !statusEl) return;
+
+  const col = (state.lastQueryBody && state.lastQueryBody.collection) || document.getElementById("qCol").value.trim();
+  const matchingIndexes = state.indexes.filter((ix) => collectionMatchesPattern(col, ix.collection_pattern));
+  const ex = state.lastExplain;
+  const err = state.lastQueryError;
+  const si = state.suggestedIndex;
+
+  if (!ex && !err) {
+    statusEl.className = "pill";
+    statusEl.textContent = `${matchingIndexes.length} index(es) on ${col || "/"}`;
+    bodyEl.innerHTML = `<div style="font-size:12px;color:var(--dim)">Run a query to inspect live <code>plan_strategy</code>, <code>index_used</code>, <code>records_scanned</code>, <code>rls_filtered</code>, and index recommendations.</div>`;
+    return;
+  }
+
+  const planStrategy = err
+    ? String(err.code || "ERROR")
+    : String(ex.plan_strategy || ex.plan_kind || "primary_scan");
+  const indexUsed = err ? "none" : (ex.index_used || ex.index_name || "none");
+  const scanned = err ? 0 : (ex.records_scanned ?? 0);
+  const returned = err ? 0 : (ex.results_returned ?? state.items.length);
+  const rlsFiltered = err ? 0 : (ex.rls_filtered ?? 0);
+  const elapsedUs = err ? 0 : (ex.elapsed_us ?? 0);
+  const rttMs = err ? (err.rttMs || 0) : (ex.rttMs || 0);
+  const isIndexed = !err && indexUsed !== "none" && String(planStrategy).toLowerCase().includes("index");
+  const isUnindexedWarn = !err && Boolean(ex.unindexed_scan_warning);
+  const selectivity = scanned > 0 ? Math.min(100, Math.round((returned / scanned) * 100)) + "% hit" : "—";
+
+  if (err) {
+    statusEl.className = "pill rose";
+    statusEl.textContent = err.code || "QUERY ERROR";
+  } else if (isIndexed) {
+    statusEl.className = "pill emerald";
+    statusEl.textContent = `INDEXED · ${indexUsed}`;
+  } else if (isUnindexedWarn || si) {
+    statusEl.className = "pill warn";
+    statusEl.textContent = "UNINDEXED SCAN";
+  } else {
+    statusEl.className = "pill brand";
+    statusEl.textContent = planStrategy;
+  }
+
+  let suggestHtml = "";
+  if (si) {
+    const fields = Array.isArray(si.fields) ? si.fields : [];
+    const kind = si.kind || (fields.length > 1 ? "composite" : "scalar");
+    suggestHtml = `
+      <div class="explain-suggest-box">
+        <div style="display:flex;flex-direction:column;gap:5px;min-width:240px;flex:1">
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+            <span class="pill warn">${err ? "INDEX_REQUIRED" : "SUGGESTED_INDEX"}</span>
+            <strong style="font-size:12px;color:#fef3c7">${escapeHtml(err ? (err.message || "Create this index to execute query") : "Unindexed scan detected — create this index to accelerate query")}</strong>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            ${renderPatternTokens(si.collection_pattern || col)}
+            <span class="pill">${escapeHtml(kind)}</span>
+            ${fields.map((f) => `<span class="pill cyan">${escapeHtml(f.name)} ${escapeHtml(String(f.direction || "asc").toUpperCase())}</span>`).join("")}
+          </div>
+        </div>
+        <button id="explainCreateIdxBtn" class="btn btn-warn btn-sm" onclick="createSuggestedIndexAndRerun()">⚡ Create Suggested Index</button>
+      </div>
+    `;
+  }
+
+  const idxRowsHtml = matchingIndexes.length > 0
+    ? matchingIndexes.map((ix) => {
+        const used = !err && indexUsed && (ix.name === indexUsed || String(ix.id) === String(indexUsed));
+        return `
+          <div class="explain-idx-row ${used ? "used" : ""}">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              ${used ? '<span class="pill emerald">USED</span>' : ""}
+              <strong style="font-family:var(--mono);font-size:12px">#${escapeHtml(ix.id)} ${escapeHtml(ix.name || "unnamed")}</strong>
+              <span class="pill ${ix.state === "ready" ? "ok" : "warn"}">${escapeHtml(ix.state || "ready")}</span>
+              <span class="pill">${escapeHtml(ix.kind || "scalar")}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+              ${(ix.fields || []).map((f) => `<span class="pill cyan">${escapeHtml(f.name)} ${escapeHtml(String(f.direction || "asc").toUpperCase())}</span>`).join("")}
+            </div>
+          </div>
+        `;
+      }).join("")
+    : `<div style="font-size:11.5px;color:var(--dim);padding:4px 2px">No secondary indexes registered for <code>${escapeHtml(col)}</code>.</div>`;
+
+  bodyEl.innerHTML = `
+    <div class="explain-grid">
+      <div class="explain-stat">
+        <span class="explain-stat-label">plan_strategy</span>
+        <span class="explain-stat-val" style="color:${err ? "#fb7185" : (isIndexed ? "#34d399" : (isUnindexedWarn ? "#fbbf24" : "var(--brand-2)"))}">${escapeHtml(planStrategy)}</span>
+        <span class="explain-stat-sub">${isIndexed ? "secondary index" : (err ? "rejected by planner" : "collection scan")}</span>
+      </div>
+      <div class="explain-stat">
+        <span class="explain-stat-label">index_used</span>
+        <span class="explain-stat-val" style="color:${isIndexed ? "var(--cyan)" : "var(--muted)"}">${escapeHtml(indexUsed)}</span>
+        <span class="explain-stat-sub">${matchingIndexes.length} candidate(s)</span>
+      </div>
+      <div class="explain-stat">
+        <span class="explain-stat-label">records_scanned</span>
+        <span class="explain-stat-val">${escapeHtml(scanned)}</span>
+        <span class="explain-stat-sub">${escapeHtml(returned)} returned (${selectivity})</span>
+      </div>
+      <div class="explain-stat">
+        <span class="explain-stat-label">rls_filtered</span>
+        <span class="explain-stat-val" style="color:${rlsFiltered > 0 ? "#fbbf24" : "var(--text)"}">${escapeHtml(rlsFiltered)}</span>
+        <span class="explain-stat-sub">${rlsFiltered > 0 ? "hidden by RLS" : "no rows filtered"}</span>
+      </div>
+      <div class="explain-stat">
+        <span class="explain-stat-label">execution_time</span>
+        <span class="explain-stat-val" style="color:var(--cyan)">${escapeHtml(elapsedUs)} µs</span>
+        <span class="explain-stat-sub">rtt ${rttMs.toFixed(1)} ms</span>
+      </div>
+    </div>
+    ${suggestHtml}
+    <div style="display:flex;flex-direction:column;gap:5px">
+      <div style="font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--dim)">Indexes Matching <code>${escapeHtml(col)}</code> (${matchingIndexes.length})</div>
+      ${idxRowsHtml}
+    </div>
+  `;
+}
+
 async function createSuggestedIndexAndRerun() {
   const si = state.suggestedIndex;
   if (!si) return;
-  const btn = document.getElementById("createSuggestedIdxBtn");
-  if (btn) {
+  const btns = [
+    document.getElementById("createSuggestedIdxBtn"),
+    document.getElementById("explainCreateIdxBtn"),
+  ].filter(Boolean);
+  for (const btn of btns) {
     btn.disabled = true;
     btn.textContent = "Creating index…";
   }
@@ -1617,7 +2209,7 @@ async function createSuggestedIndexAndRerun() {
     action: "create",
     id: 0,
     name: si.name || "",
-    collection_pattern: si.collection_pattern,
+    collection_pattern: si.collection_pattern || document.getElementById("qCol").value.trim(),
     kind,
     fields: fields.map((f) => ({ name: f.name, direction: (f.direction || "asc").toLowerCase() })),
   };
@@ -1627,9 +2219,9 @@ async function createSuggestedIndexAndRerun() {
     body: JSON.stringify(body),
   });
   if (!r.ok) {
-    if (btn) {
+    for (const btn of btns) {
       btn.disabled = false;
-      btn.textContent = "⚡ Create Index & Re-run Query";
+      btn.textContent = "⚡ Create Suggested Index";
     }
     toast(`Index creation failed: ${r.data.message || r.data.error || r.status}`, "err");
     return;
@@ -1655,6 +2247,8 @@ async function runQuery(resetPage = true) {
     return;
   }
 
+  state.lastQueryBody = body;
+
   if (document.getElementById("sdkDrawer").classList.contains("open")) {
     updateSdkSnippets();
   }
@@ -1669,12 +2263,30 @@ async function runQuery(resetPage = true) {
   if (!r.ok) {
     const errCode = String((r.data && r.data.error) || ("HTTP " + r.status));
     const errMsg = (r.data && r.data.message) || "";
-    strip.innerHTML = `<span class="pill err">${escapeHtml(errCode)}</span><span style="color:#fca5a5;font-size:12px">${escapeHtml(errMsg)}</span>`;
-    if (errCode.toUpperCase() === "INDEX_REQUIRED" && r.data && r.data.suggested_index) {
-      showIndexRequiredBanner(errMsg, r.data.suggested_index);
+    state.lastExplain = null;
+    state.lastQueryError = { code: errCode, message: errMsg, rttMs: r.rttMs };
+    strip.innerHTML = `
+      <span class="pill err">${escapeHtml(errCode)}</span>
+      <span style="color:#fca5a5;font-size:12px">${escapeHtml(errMsg)}</span>
+      <button type="button" class="btn btn-ghost btn-xs" style="margin-left:auto" onclick="toggleDrawer('explainInspectorDrawer', 'explainDrawerBtn')">⊞ Inspect Plan</button>
+    `;
+    const serverSuggestion = r.data && r.data.suggested_index;
+    const isIdxRequired = errCode.toUpperCase() === "INDEX_REQUIRED";
+    if (isIdxRequired) {
+      const si = serverSuggestion || inferSuggestedIndexFromQuery(body);
+      if (si) {
+        showIndexRequiredBanner(errMsg, si);
+        const expDrawer = document.getElementById("explainInspectorDrawer");
+        if (expDrawer && !expDrawer.classList.contains("open")) {
+          toggleDrawer("explainInspectorDrawer", "explainDrawerBtn");
+        }
+      } else {
+        hideIndexRequiredBanner();
+      }
     } else {
       hideIndexRequiredBanner();
     }
+    renderExplainInspector();
     state.items = [];
     state.nextCursor = null;
     renderDocTable();
@@ -1683,35 +2295,61 @@ async function runQuery(resetPage = true) {
   }
 
   hideIndexRequiredBanner();
+  state.lastQueryError = null;
   state.items = Array.isArray(r.data.items) ? r.data.items : [];
   state.nextCursor = r.data.next_cursor || null;
   document.getElementById("navDocCount").textContent = state.items.length;
 
   const ex = r.data.explain || {};
   const us = ex.elapsed_us ?? 0;
+  const planStrategy = ex.plan_strategy || ex.plan_kind || "primary_scan";
+  const indexUsed = ex.index_used || ex.index_name || null;
+  const unindexedWarn = Boolean(r.data.unindexed_scan_warning);
+  state.lastExplain = {
+    ...ex,
+    plan_strategy: planStrategy,
+    index_used: indexUsed,
+    unindexed_scan_warning: unindexedWarn,
+    rttMs: r.rttMs,
+  };
+
+  // Surface suggested_index from server or synthesize one on unindexed scan
+  const querySuggested = r.data.suggested_index || ex.suggested_index || (
+    (unindexedWarn || (!indexUsed && ((body.filters && body.filters.length > 0) || (body.order_by && body.order_by.length > 0) || Boolean(body.fulltext))))
+      ? inferSuggestedIndexFromQuery(body)
+      : null
+  );
+  state.suggestedIndex = querySuggested;
+
   state.latHistory.push(us);
   if (state.latHistory.length > 40) state.latHistory.shift();
   renderSparkline();
 
-  const planCls = String(ex.plan_kind || "").includes("index") ? "ok" : "brand";
+  const planCls = String(planStrategy).includes("index") ? "ok" : (unindexedWarn ? "warn" : "brand");
   const rlsSimActive = document.getElementById("rlsSimEnabled").checked;
   const rlsFiltered = ex.rls_filtered ?? 0;
   const rlsPillHtml = (rlsFiltered > 0 || rlsSimActive)
     ? `<span class="pill ${rlsFiltered > 0 ? "warn" : "purple"}">rls_filtered: ${escapeHtml(rlsFiltered)}</span>`
     : "";
-  const unindexedWarnHtml = r.data.unindexed_scan_warning
+  const unindexedWarnHtml = unindexedWarn
     ? `<span class="pill warn" title="This query performed an unindexed collection scan allowed only in --dev mode. Create an index before production.">⚠ Unindexed scan (--dev)</span>`
+    : "";
+  const quickCreateHtml = (unindexedWarn && querySuggested)
+    ? `<button type="button" class="btn btn-warn btn-xs" onclick="createSuggestedIndexAndRerun()">⚡ Create Suggested Index</button>`
     : "";
 
   strip.innerHTML = `
-    <span class="pill ${planCls}">plan: ${escapeHtml(ex.plan_kind || "scan")}</span>
-    <span class="pill">index: ${escapeHtml(ex.index_name || "none")}</span>
+    <span class="pill ${planCls}">plan: ${escapeHtml(planStrategy)}</span>
+    <span class="pill">index: ${escapeHtml(indexUsed || "none")}</span>
     <span class="pill">scanned: ${escapeHtml(ex.records_scanned ?? 0)} → returned: ${escapeHtml(ex.results_returned ?? state.items.length)}</span>
     ${rlsPillHtml}
     ${unindexedWarnHtml}
+    ${quickCreateHtml}
     <span class="pill cyan" style="margin-left:auto">engine: ${escapeHtml(us)} µs · rtt: ${r.rttMs.toFixed(1)} ms</span>
+    <button type="button" class="btn btn-ghost btn-xs" onclick="toggleDrawer('explainInspectorDrawer', 'explainDrawerBtn')">⊞ Inspect</button>
   `;
 
+  renderExplainInspector();
   renderDocTable();
   renderPagination();
 
@@ -2193,6 +2831,218 @@ async function revokeMembership() {
   if (!r.ok) return toast(`Revoke failed: ${(r.data && r.data.error) || r.status}`, "err");
   toast(`Membership revoked immediately (sec_ver ${r.data.security_version})`, "ok");
   refreshAll(false);
+}
+
+/* ===========================
+   RLS Policy Simulator (POST /admin/rls/simulate)
+   =========================== */
+
+function applySimPreset(preset) {
+  if (preset === "ownerUpdate") {
+    document.getElementById("simPath").value = "/orgs/acme/posts/post-1";
+    document.getElementById("simOp").value = "update";
+    document.getElementById("simUid").value = "alice";
+    document.getElementById("simRole").value = "member";
+    document.getElementById("simClaims").value = '{"org_id":"acme"}';
+    document.getElementById("simExpr").value = "";
+    document.getElementById("simRecord").value = JSON.stringify({ authorId: "alice", visibility: "private", title: "Draft" }, null, 2);
+    document.getElementById("simNewRecord").value = JSON.stringify({ authorId: "alice", visibility: "public", title: "Published" }, null, 2);
+  } else if (preset === "publicGet") {
+    document.getElementById("simPath").value = "/orgs/acme/posts/post-1";
+    document.getElementById("simOp").value = "get";
+    document.getElementById("simUid").value = "";
+    document.getElementById("simRole").value = "";
+    document.getElementById("simClaims").value = "{}";
+    document.getElementById("simExpr").value = "record.visibility == 'public'";
+    document.getElementById("simRecord").value = JSON.stringify({ authorId: "alice", visibility: "public" }, null, 2);
+    document.getElementById("simNewRecord").value = "";
+  } else if (preset === "deniedDelete") {
+    document.getElementById("simPath").value = "/orgs/acme/posts/post-1";
+    document.getElementById("simOp").value = "delete";
+    document.getElementById("simUid").value = "bob";
+    document.getElementById("simRole").value = "member";
+    document.getElementById("simClaims").value = '{"org_id":"acme"}';
+    document.getElementById("simExpr").value = "auth.claims.role == 'admin'";
+    document.getElementById("simRecord").value = JSON.stringify({ authorId: "alice", visibility: "private" }, null, 2);
+    document.getElementById("simNewRecord").value = "";
+  }
+  toast("Loaded RLS simulator preset", "ok");
+}
+
+function prefillSimulatorFromEditor() {
+  const pat = document.getElementById("rlsPat").value.trim() || "/orgs/$orgId/posts/$postId";
+  const concretePath = "/" + pat.split("/").filter(Boolean).map((seg) => {
+    if (!seg.startsWith("$")) return seg;
+    const low = seg.toLowerCase();
+    if (low.includes("org")) return "acme";
+    if (low.includes("ws")) return "demo";
+    return "doc-1";
+  }).join("/");
+  const op = document.getElementById("simOp").value || "get";
+  const opMap = {
+    get: "rlsGet",
+    list: "rlsList",
+    create: "rlsCreate",
+    update: "rlsUpdate",
+    delete: "rlsDelete",
+  };
+  const exprVal = document.getElementById(opMap[op] || "rlsGet").value.trim();
+  document.getElementById("simPath").value = concretePath;
+  document.getElementById("simExpr").value = exprVal;
+  const card = document.getElementById("rlsSimulatorCard");
+  if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+  toast("Copied policy editor fields into RLS Simulator", "ok");
+}
+
+function clearRlsSimulatorResult() {
+  const box = document.getElementById("simResultBox");
+  if (box) box.innerHTML = "";
+}
+
+function parseOptionalJsonObj(rawText, fieldLabel) {
+  const trimmed = String(rawText || "").trim();
+  if (!trimmed) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (e) {
+    throw new Error(`Invalid ${fieldLabel} JSON: ${e.message}`);
+  }
+  if (parsed !== null && (typeof parsed !== "object" || Array.isArray(parsed))) {
+    throw new Error(`${fieldLabel} must be a JSON object or null`);
+  }
+  return parsed;
+}
+
+async function runRlsSimulate() {
+  const box = document.getElementById("simResultBox");
+  const btn = document.getElementById("simRunBtn");
+  const targetPath = document.getElementById("simPath").value.trim();
+  const operation = document.getElementById("simOp").value;
+  const uid = document.getElementById("simUid").value.trim();
+  const role = document.getElementById("simRole").value.trim();
+  const inlineExpr = document.getElementById("simExpr").value.trim();
+
+  if (!targetPath || !targetPath.startsWith("/")) {
+    toast("Target path must start with '/'", "err");
+    return;
+  }
+
+  let claimsObj = {};
+  let recordObj = null;
+  let newRecordObj = null;
+  try {
+    claimsObj = parseOptionalJsonObj(document.getElementById("simClaims").value, "claims") || {};
+    recordObj = parseOptionalJsonObj(document.getElementById("simRecord").value, "record");
+    newRecordObj = parseOptionalJsonObj(document.getElementById("simNewRecord").value, "new_record");
+  } catch (err) {
+    box.innerHTML = `
+      <div class="sim-verdict fallback">
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="pill warn">INPUT ERROR</span>
+          <strong>${escapeHtml(err.message)}</strong>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  const mergedClaims = { ...claimsObj };
+  if (role && mergedClaims.role === undefined) {
+    mergedClaims.role = role;
+  }
+
+  const reqPayload = {
+    path: targetPath,
+    operation,
+    auth: {
+      uid,
+      role: role || undefined,
+      authenticated: Boolean(uid),
+      claims: mergedClaims,
+    },
+  };
+  if (recordObj !== null) reqPayload.record = recordObj;
+  if (newRecordObj !== null) reqPayload.new_record = newRecordObj;
+  if (inlineExpr) reqPayload.expression = inlineExpr;
+
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Simulating…";
+  }
+
+  const r = await apiJson("/admin/rls/simulate", {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify(reqPayload),
+  });
+
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = "▶ Simulate RLS Decision";
+  }
+
+  if (!r.ok) {
+    const isUnsupported = r.status === 404 || r.status === 405 || r.status === 501 || r.status === 0;
+    const errTitle = isUnsupported
+      ? `RLS Simulator Endpoint Unavailable (HTTP ${r.status || "ERR"})`
+      : `Simulation Rejected (HTTP ${r.status})`;
+    const errDetail = (r.data && (r.data.message || r.data.error)) || (isUnsupported
+      ? "This zdb-server build does not expose POST /admin/rls/simulate yet."
+      : "Request failed.");
+    box.innerHTML = `
+      <div class="sim-verdict fallback">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:8px">
+            <span class="pill warn">${isUnsupported ? "FALLBACK" : "ERROR"}</span>
+            <strong>${escapeHtml(errTitle)}</strong>
+          </div>
+          <span class="pill">${r.rttMs.toFixed(1)} ms</span>
+        </div>
+        <div style="font-size:12px;line-height:1.5">${escapeHtml(errDetail)}</div>
+        ${isUnsupported ? `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11.5px;color:#fde68a">
+            <span>Upgrade <code>zdb-server</code> for dry-run policy simulation, or test live collection queries with <strong>Test As (RLS)</strong> in Data Explorer.</span>
+            <button type="button" class="btn btn-purple btn-xs" onclick="openRlsSimulatorInExplorer()">Open Explorer Test As →</button>
+          </div>
+        ` : ""}
+      </div>
+    `;
+    return;
+  }
+
+  const d = r.data || {};
+  const allowed = Boolean(d.allowed ?? d.allow ?? d.result);
+  const verdictCls = allowed ? "allow" : "deny";
+  const matchedPattern = d.matched_pattern ?? d.policy_pattern ?? d.pattern ?? (inlineExpr ? "(inline expression)" : "(no matching policy — default deny)");
+  const evaluatedExpr = d.evaluated_expression ?? d.expression ?? d.expr ?? inlineExpr ?? "(default deny)";
+  const reason = d.reason ?? d.message ?? "";
+  const elapsedLabel = d.elapsed_us !== undefined ? `${d.elapsed_us} µs · ` : "";
+
+  box.innerHTML = `
+    <div class="sim-verdict ${verdictCls}">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <span class="verdict-badge ${verdictCls}">${allowed ? "✓ ALLOW" : "✕ DENY"}</span>
+          <span class="pill">${escapeHtml(operation.toUpperCase())}</span>
+          <code style="font-size:12px">${escapeHtml(targetPath)}</code>
+          <span class="pill">${uid ? `uid=${escapeHtml(uid)}` : "anonymous"}${role ? ` · role=${escapeHtml(role)}` : ""}</span>
+        </div>
+        <span class="pill cyan">${escapeHtml(elapsedLabel)}${r.rttMs.toFixed(1)} ms</span>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 2fr;gap:12px;align-items:start">
+        <div>
+          <div class="field-label">Matched Policy Pattern</div>
+          <div>${String(matchedPattern).startsWith("/") ? renderPatternTokens(matchedPattern) : `<span class="pill">${escapeHtml(matchedPattern)}</span>`}</div>
+        </div>
+        <div>
+          <div class="field-label">Evaluated Expression</div>
+          <pre class="sim-expr-pre">${escapeHtml(evaluatedExpr)}</pre>
+        </div>
+      </div>
+      ${reason ? `<div style="font-size:11.5px;color:var(--muted)">Detail: ${escapeHtml(reason)}</div>` : ""}
+    </div>
+  `;
 }
 
 async function compactRaft() {
@@ -2783,8 +3633,9 @@ document.addEventListener("keydown", (e) => {
       runQuery(true);
     }
   } else if (e.key === "Escape") {
-    for (const [d, b] of [["rlsSimDrawer", "rlsSimToggleBtn"], ["sdkDrawer", "sdkDrawerBtn"], ["liveFeedDrawer", "liveFeedBtn"]]) {
-      document.getElementById(d).classList.remove("open");
+    for (const [d, b] of [["rlsSimDrawer", "rlsSimToggleBtn"], ["explainInspectorDrawer", "explainDrawerBtn"], ["sdkDrawer", "sdkDrawerBtn"], ["liveFeedDrawer", "liveFeedBtn"]]) {
+      const drawerEl = document.getElementById(d);
+      if (drawerEl) drawerEl.classList.remove("open");
       const btn = document.getElementById(b);
       if (btn) btn.classList.remove("active-toggle");
     }
@@ -2792,6 +3643,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 window.addEventListener("beforeunload", () => {
+  stopMetricsAutoRefresh();
   if (wsState.enabled) disconnectLiveWs();
 });
 

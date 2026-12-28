@@ -1,8 +1,31 @@
 {
   "name": "@zdb/sdk",
   "version": "0.1.0",
-  "description": "ZDB TypeScript SDK (Binary WebSocket + Node N-API Embedded Client)",
+  "description": "ZDB TypeScript SDK (Binary WebSocket + Offline Sync Engine + Node N-API Embedded Client)",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zdb/zdb.git",
+    "directory": "sdks/typescript"
+  },
+  "homepage": "https://github.com/zdb/zdb#readme",
+  "keywords": [
+    "zdb",
+    "database",
+    "realtime",
+    "local-first",
+    "offline-first",
+    "sync",
+    "websocket",
+    "wasm",
+    "typescript"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
+  "main": "./dist/client.js",
+  "types": "./dist/client.d.ts",
   "exports": {
     ".": "./src/client.ts",
     "./types": "./src/types.ts",
@@ -11,7 +34,14 @@
     "./node": "./src/node_napi.ts",
     "./offline": "./src/offline/index.ts"
   },
+  "files": [
+    "dist",
+    "src",
+    "scripts/build.mjs",
+    "tsconfig.build.json"
+  ],
   "scripts": {
+    "build": "node ./scripts/build.mjs",
     "test": "node --test"
   },
   "engines": {

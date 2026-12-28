@@ -1,0 +1,17 @@
+apiVersion: v2
+name: zdb
+description: Starter Helm chart for ZDB Core StatefulSet (MVCC LSM + Raft/Multi-Raft database engine in Zig)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - zdb
+  - database
+  - zig
+  - raft
+  - multi-raft
+  - realtime
+  - local-first
+home: https://github.com/zdb-io/zdb
+sources:
+  - https://github.com/zdb-io/zdb

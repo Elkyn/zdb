@@ -1,0 +1,37 @@
+{
+  "name": "@zdb/cli",
+  "version": "0.1.0",
+  "description": "ZDB Declarative CLI (dev, apply, index, schema, query, health, compact, restore)",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zdb/zdb.git",
+    "directory": "cli"
+  },
+  "homepage": "https://github.com/zdb/zdb#readme",
+  "keywords": [
+    "zdb",
+    "cli",
+    "database",
+    "realtime",
+    "local-first",
+    "migrations",
+    "schema"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "bin": {
+    "zdb": "./zdb.mjs"
+  },
+  "files": [
+    "zdb.mjs"
+  ],
+  "scripts": {
+    "test": "node ./zdb.mjs help"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
