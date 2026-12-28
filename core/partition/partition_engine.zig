@@ -928,8 +928,30 @@ pub const PartitionEngine = struct {
         default_val: u64,
         snapshot_seq: ?u64,
     ) anyerror!u64 {
-        const key = try storage_codec.encodeMetaKey(self.allocator, partition_id, meta_key);
-        defer self.allocator.free(key);
+        var key_stack_buf: [256]u8 = undefined;
+        var key_fba = std.heap.FixedBufferAllocator.init(&key_stack_buf);
+        var key_heap: ?[]u8 = null;
+        defer if (key_heap) |kh| self.allocator.free(kh);
+
+        const key: []const u8 = storage_codec.encodeMetaKey(key_fba.allocator(), partition_id, meta_key) catch blk: {
+            const kh = try storage_codec.encodeMetaKey(self.allocator, partition_id, meta_key);
+            key_heap = kh;
+            break :blk kh;
+        };
+
+        if (comptime @hasDecl(LsmEngine, "getPinnedWithCallback")) {
+            const MetaCtx = struct {
+                out: u64,
+                fn onBytes(ctx: *@This(), raw: []const u8) anyerror!void {
+                    if (raw.len >= 8) {
+                        ctx.out = std.mem.readInt(u64, raw[0..8], .big);
+                    }
+                }
+            };
+            var ctx = MetaCtx{ .out = default_val };
+            _ = try self.lsm.getPinnedWithCallback(key, snapshot_seq, &ctx, MetaCtx.onBytes);
+            return ctx.out;
+        }
         const raw = (try self.lsm.getWithAllocator(self.allocator, key, snapshot_seq)) orelse return default_val;
         defer self.allocator.free(raw);
         if (raw.len < 8) return default_val;
@@ -1177,7 +1199,8 @@ pub const PartitionEngine = struct {
             break :blk_proj try projected.clone(allocator);
         };
         errdefer val.deinit(allocator);
-        const pid = try allocator.dupe(u8, resolved.partition_id);
+        const pid = rec.partition_id;
+        rec.partition_id = &.{};
         return .{
             .value = val,
             .partition_id = pid,
@@ -1209,6 +1232,48 @@ pub const PartitionEngine = struct {
         return self.getEnvelopeDirectWithAllocator(self.allocator, partition_id, boundary_path, snapshot_seq);
     }
 
+    /// Zero-copy pinned-block record lookup from an already-encoded record key (`0x01 | pid | path`).
+    /// Decodes directly from the pinned MemTable or SSTable BlockCache slice via `decodeRecordValueTrusted`
+    /// without duplicating the serialized record bytes.
+    pub fn getEnvelopeByEncodedKeyWithAllocator(
+        self: *const PartitionEngine,
+        target_allocator: Allocator,
+        rec_key: []const u8,
+        partition_id: []const u8,
+        boundary_path: Path,
+        snapshot_seq: ?u64,
+    ) anyerror!?RecordEnvelope {
+        if (comptime @hasDecl(LsmEngine, "getPinnedWithCallback")) {
+            const DecodeCtx = struct {
+                allocator: Allocator,
+                partition_id: []const u8,
+                path: Path,
+                out: ?RecordEnvelope = null,
+
+                fn onBytes(ctx: *@This(), raw: []const u8) anyerror!void {
+                    ctx.out = try storage_codec.decodeRecordValueTrusted(
+                        ctx.allocator,
+                        ctx.partition_id,
+                        ctx.path,
+                        raw,
+                    );
+                }
+            };
+            var decode_ctx = DecodeCtx{
+                .allocator = target_allocator,
+                .partition_id = partition_id,
+                .path = boundary_path,
+            };
+            errdefer if (decode_ctx.out) |r| r.deinit(target_allocator);
+            const found = try self.lsm.getPinnedWithCallback(rec_key, snapshot_seq, &decode_ctx, DecodeCtx.onBytes);
+            if (!found) return null;
+            return decode_ctx.out;
+        }
+        const raw = (try self.lsm.getWithAllocator(target_allocator, rec_key, snapshot_seq)) orelse return null;
+        defer target_allocator.free(raw);
+        return try storage_codec.decodeRecordValueTrusted(target_allocator, partition_id, boundary_path, raw);
+    }
+
     pub fn getEnvelopeDirectWithAllocator(
         self: *const PartitionEngine,
         target_allocator: Allocator,
@@ -1216,11 +1281,23 @@ pub const PartitionEngine = struct {
         boundary_path: Path,
         snapshot_seq: ?u64,
     ) anyerror!?RecordEnvelope {
-        const rec_key = try storage_codec.encodeRecordKey(target_allocator, partition_id, boundary_path);
-        defer target_allocator.free(rec_key);
-        const raw = (try self.lsm.getWithAllocator(target_allocator, rec_key, snapshot_seq)) orelse return null;
-        defer target_allocator.free(raw);
-        return try storage_codec.decodeRecordValue(target_allocator, partition_id, boundary_path, raw);
+        var key_stack_buf: [256]u8 = undefined;
+        var key_fba = std.heap.FixedBufferAllocator.init(&key_stack_buf);
+        var key_heap: ?[]u8 = null;
+        defer if (key_heap) |kh| self.allocator.free(kh);
+
+        const rec_key: []const u8 = storage_codec.encodeRecordKey(key_fba.allocator(), partition_id, boundary_path) catch blk: {
+            const kh = try storage_codec.encodeRecordKey(self.allocator, partition_id, boundary_path);
+            key_heap = kh;
+            break :blk kh;
+        };
+        return self.getEnvelopeByEncodedKeyWithAllocator(
+            target_allocator,
+            rec_key,
+            partition_id,
+            boundary_path,
+            snapshot_seq,
+        );
     }
 
     /// Bounded `shallow`/`depth` subtree read (`max_scan_records`, default 1,000).

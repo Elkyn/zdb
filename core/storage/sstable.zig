@@ -22,10 +22,21 @@ pub const SstableError = StorageError || compress.CompressError || bloom_mod.Blo
     CorruptSstable,
 };
 
+pub const footer_magic: []const u8 = "ZDBSST01";
+pub const footer_magic_v2: []const u8 = "ZDBSST02";
 pub const sstable_magic: u64 = 0x5A44425353543031; // "ZDBSST01"
+pub const sstable_magic_v2: u64 = 0x5A44425353543032; // "ZDBSST02"
 pub const footer_bytes: usize = 84;
 pub const default_block_bytes: usize = 8192;
 pub const max_uncompressed_block_bytes: usize = 16 * 1024 * 1024;
+pub const restart_interval: usize = 16;
+
+pub const SstGetCallbackOutcome = SstableReader.SstGetCallbackOutcome;
+
+pub const RestartSearchBounds = struct {
+    start_pos: usize,
+    data_end: usize,
+};
 
 pub const SstableConfig = struct {
     block_bytes: usize = default_block_bytes,
@@ -79,6 +90,8 @@ pub const SstableBuilder = struct {
 
     offset: u64 = 0,
     raw_block: std.ArrayList(u8) = .empty,
+    block_restarts: std.ArrayList(u32) = .empty,
+    block_entry_count: usize = 0,
     last_block_key: []u8 = &.{},
     blocks: std.ArrayList(BlockHandle) = .empty,
     keys_for_bloom: std.ArrayList([]u8) = .empty,
@@ -116,6 +129,7 @@ pub const SstableBuilder = struct {
         }
         self.allocator.free(self.path);
         self.raw_block.deinit(self.allocator);
+        self.block_restarts.deinit(self.allocator);
         if (self.last_block_key.len > 0) self.allocator.free(self.last_block_key);
         for (self.blocks.items) |b| self.allocator.free(b.last_key);
         self.blocks.deinit(self.allocator);
@@ -174,9 +188,17 @@ pub const SstableBuilder = struct {
         else
             self.config.block_bytes;
 
-        if (self.raw_block.items.len > 0 and self.raw_block.items.len + entry_size > effective_block_target) {
+        const projected_restarts = self.block_restarts.items.len + @as(usize, if (self.block_entry_count % restart_interval == 0) 1 else 0);
+        const projected_trailer_bytes = (projected_restarts + 1) * 4;
+        if (self.raw_block.items.len > 0 and self.raw_block.items.len + entry_size + projected_trailer_bytes > effective_block_target) {
             try self.flushDataBlock();
         }
+
+        if (self.block_entry_count % restart_interval == 0) {
+            if (self.raw_block.items.len > std.math.maxInt(u32)) return error.CorruptSstable;
+            try self.block_restarts.append(self.allocator, @intCast(self.raw_block.items.len));
+        }
+        self.block_entry_count += 1;
 
         var hdr: [17]u8 = undefined;
         std.mem.writeInt(u32, hdr[0..4], @intCast(entry.key.len), .little);
@@ -193,7 +215,7 @@ pub const SstableBuilder = struct {
         if (self.last_block_key.len > 0) self.allocator.free(self.last_block_key);
         self.last_block_key = try self.allocator.dupe(u8, entry.key);
 
-        if (self.raw_block.items.len >= effective_block_target) {
+        if (self.raw_block.items.len + (self.block_restarts.items.len + 1) * 4 >= effective_block_target) {
             try self.flushDataBlock();
         }
     }
@@ -223,6 +245,18 @@ pub const SstableBuilder = struct {
     fn flushDataBlock(self: *SstableBuilder) SstableError!void {
         if (self.raw_block.items.len == 0) return;
 
+        // Append v2 restart array: [u32le] * restarts.len followed by u32le(restarts.len)
+        const trailer_bytes = (self.block_restarts.items.len + 1) * 4;
+        try self.raw_block.ensureUnusedCapacity(self.allocator, trailer_bytes);
+        for (self.block_restarts.items) |off| {
+            var ob: [4]u8 = undefined;
+            std.mem.writeInt(u32, &ob, off, .little);
+            self.raw_block.appendSliceAssumeCapacity(&ob);
+        }
+        var cnt_b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &cnt_b, @intCast(self.block_restarts.items.len), .little);
+        self.raw_block.appendSliceAssumeCapacity(&cnt_b);
+
         const comp = try compress.compress(self.allocator, self.raw_block.items);
         defer self.allocator.free(comp);
 
@@ -243,6 +277,8 @@ pub const SstableBuilder = struct {
         });
         self.last_block_key = &.{};
         self.raw_block.clearRetainingCapacity();
+        self.block_restarts.clearRetainingCapacity();
+        self.block_entry_count = 0;
     }
 
     fn writeMetaBlock(self: *SstableBuilder, data: []const u8) SstableError!struct { offset: u64, size: u32 } {
@@ -334,7 +370,7 @@ pub const SstableBuilder = struct {
         std.mem.writeInt(u64, ftr[64..72], self.entry_count, .little);
         const ftr_crc = Crc32c.hash(ftr[0..72]);
         std.mem.writeInt(u32, ftr[72..76], ftr_crc, .little);
-        std.mem.writeInt(u64, ftr[76..84], sstable_magic, .little);
+        std.mem.writeInt(u64, ftr[76..84], sstable_magic_v2, .little);
 
         try self.io.pwriteAll(self.handle, &ftr, self.offset);
         self.offset += footer_bytes;
@@ -358,6 +394,8 @@ pub const SstableBuilder = struct {
 /// Immutable SSTable reader with block CRC32C verification, Bloom filters, range tombstones,
 /// optional shared global SLRU BlockCache, and atomic refcounting for concurrent readers/compaction.
 pub const SstableReader = struct {
+    pub const SstGetCallbackOutcome = enum { not_found, tombstone, found };
+
     pub const IterPinCallbacks = struct {
         ctx: *anyopaque,
         on_retain: *const fn (*anyopaque) void,
@@ -435,6 +473,7 @@ pub const SstableReader = struct {
     min_seq: u64,
     max_seq: u64,
     entry_count: u64,
+    has_restarts: bool = false,
 
     /// Creates a lightweight zero-block sentinel reader whose `Iterator` invokes
     /// `cb.on_retain`/`cb.on_release` for RAII lifetime pinning inside `SnapshotIterator`.
@@ -480,7 +519,11 @@ pub const SstableReader = struct {
             return error.CorruptSstable;
         }
         const magic = std.mem.readInt(u64, ftr[76..84], .little);
-        if (magic != sstable_magic) return error.CorruptSstable;
+        const has_restarts = switch (magic) {
+            sstable_magic => false,
+            sstable_magic_v2 => true,
+            else => return error.CorruptSstable,
+        };
         const expected_crc = std.mem.readInt(u32, ftr[72..76], .little);
         if (Crc32c.hash(ftr[0..72]) != expected_crc) return error.CorruptSstable;
 
@@ -554,6 +597,7 @@ pub const SstableReader = struct {
             .min_seq = min_seq,
             .max_seq = max_seq,
             .entry_count = entry_count,
+            .has_restarts = has_restarts,
         };
         return self;
     }
@@ -853,9 +897,11 @@ pub const SstableReader = struct {
             defer blk_slice.release(self.allocator);
             const decomp = blk_slice.bytes;
 
-            var pos: usize = 0;
-            while (pos < decomp.len) {
-                const entry = try decodeEntry(decomp, &pos);
+            const bounds = try findRestartOffset(decomp, self.has_restarts, user_key);
+            const data = decomp[0..bounds.data_end];
+            var pos: usize = bounds.start_pos;
+            while (pos < data.len) {
+                const entry = try decodeEntry(data, &pos);
                 const ord = std.mem.order(u8, entry.key, user_key);
                 if (ord == .lt) continue;
                 if (ord == .gt) {
@@ -878,6 +924,57 @@ pub const SstableReader = struct {
         }
 
         if (rt_seq) |rseq| return .{ .deleted = rseq };
+        return .not_found;
+    }
+
+    /// Zero-copy point lookup: pins the target data block in BlockCache (or temporary decode buffer),
+    /// binary-searches v2 restart points when present, invokes `cb(ctx, entry.value)` directly on the
+    /// pinned slice with ZERO value copy, and releases the pinned block before returning.
+    pub fn getWithCallback(
+        self: *const SstableReader,
+        key: []const u8,
+        snap_seq: u64,
+        ctx: anytype,
+        comptime cb: fn (@TypeOf(ctx), []const u8) anyerror!void,
+    ) anyerror!SstableReader.SstGetCallbackOutcome {
+        const rt_seq = self.maxCoveringRangeTombstone(key, snap_seq);
+        if (!self.bloom.mayContain(key) or self.blocks.len == 0) {
+            if (rt_seq != null) return .tombstone;
+            return .not_found;
+        }
+
+        const start_blk = self.findBlockIndex(key);
+        var bidx = start_blk;
+        while (bidx < self.blocks.len) : (bidx += 1) {
+            const blk_slice = try self.getDataBlock(bidx);
+            defer blk_slice.release(self.allocator);
+            const decomp = blk_slice.bytes;
+
+            const bounds = try findRestartOffset(decomp, self.has_restarts, key);
+            const data = decomp[0..bounds.data_end];
+            var pos: usize = bounds.start_pos;
+            while (pos < data.len) {
+                const entry = try decodeEntry(data, &pos);
+                const ord = std.mem.order(u8, entry.key, key);
+                if (ord == .lt) continue;
+                if (ord == .gt) {
+                    if (rt_seq != null) return .tombstone;
+                    return .not_found;
+                }
+                if (entry.seq > snap_seq) continue;
+
+                if (rt_seq) |rseq| {
+                    if (rseq > entry.seq) return .tombstone;
+                }
+                if (entry.kind == .tombstone) {
+                    return .tombstone;
+                }
+                try cb(ctx, entry.value);
+                return .found;
+            }
+        }
+
+        if (rt_seq != null) return .tombstone;
         return .not_found;
     }
 
@@ -910,7 +1007,9 @@ pub const SstableReader = struct {
             self.pos = 0;
             if (self.reader.blocks.len > 0) {
                 const bs = try self.reader.getDataBlockWithOptions(0, self.fill_cache);
-                self.block_buf = bs.bytes;
+                errdefer bs.release(self.reader.allocator);
+                const data_end = try dataBlockPayloadEnd(bs.bytes, self.reader.has_restarts);
+                self.block_buf = bs.bytes[0..data_end];
                 self.block_owned_alloc = bs.owned_alloc;
                 self.block_pinned = bs.pinned;
             }
@@ -927,9 +1026,12 @@ pub const SstableReader = struct {
             self.block_idx = bidx;
             if (bidx >= self.reader.blocks.len) return;
             const bs = try self.reader.getDataBlockWithOptions(bidx, self.fill_cache);
-            self.block_buf = bs.bytes;
+            errdefer bs.release(self.reader.allocator);
+            const bounds = try findRestartOffset(bs.bytes, self.reader.has_restarts, target_key);
+            self.block_buf = bs.bytes[0..bounds.data_end];
             self.block_owned_alloc = bs.owned_alloc;
             self.block_pinned = bs.pinned;
+            self.pos = bounds.start_pos;
 
             // Advance pos to first entry with key >= target_key
             while (self.pos < self.block_buf.len) {
@@ -961,7 +1063,9 @@ pub const SstableReader = struct {
             self.block_idx += 1;
             if (self.block_idx < self.reader.blocks.len) {
                 const bs = try self.reader.getDataBlockWithOptions(self.block_idx, self.fill_cache);
-                self.block_buf = bs.bytes;
+                errdefer bs.release(self.reader.allocator);
+                const data_end = try dataBlockPayloadEnd(bs.bytes, self.reader.has_restarts);
+                self.block_buf = bs.bytes[0..data_end];
                 self.block_owned_alloc = bs.owned_alloc;
                 self.block_pinned = bs.pinned;
             }
@@ -988,6 +1092,63 @@ pub const SstableReader = struct {
         return Iterator.initWithOptions(self, opts);
     }
 };
+
+fn dataBlockPayloadEnd(block_bytes: []const u8, has_restarts: bool) SstableError!usize {
+    if (!has_restarts) return block_bytes.len;
+    if (block_bytes.len < 4) return error.CorruptSstable;
+    const num_restarts: usize = std.mem.readInt(u32, block_bytes[block_bytes.len - 4 ..][0..4], .little);
+    if (num_restarts == 0) return error.CorruptSstable;
+    const trailer_bytes: u64 = @as(u64, num_restarts) * 4 + 4;
+    if (trailer_bytes > block_bytes.len) return error.CorruptSstable;
+    return block_bytes.len - @as(usize, @intCast(trailer_bytes));
+}
+
+fn peekEntryKey(data: []const u8, off: usize) SstableError![]const u8 {
+    if (off + 17 > data.len) return error.CorruptSstable;
+    const klen: usize = std.mem.readInt(u32, data[off..][0..4], .little);
+    const vlen: usize = std.mem.readInt(u32, data[off + 13 ..][0..4], .little);
+    if (@as(u64, off) + 17 + klen + vlen > data.len) return error.CorruptSstable;
+    return data[off + 17 .. off + 17 + klen];
+}
+
+/// Binary-searches the v2 restart array (`[u32le] * num_restarts | u32le(num_restarts)`) to find
+/// the latest restart whose `user_key` is strictly `< target_key` (or restart 0 if none), so
+/// linear scanning never misses earlier higher-sequence MVCC versions of `target_key` that sit
+/// right before a restart boundary.
+pub fn findRestartOffset(
+    block_bytes: []const u8,
+    has_restarts: bool,
+    target_key: []const u8,
+) SstableError!RestartSearchBounds {
+    if (!has_restarts) {
+        return .{ .start_pos = 0, .data_end = block_bytes.len };
+    }
+    const data_end = try dataBlockPayloadEnd(block_bytes, true);
+    const num_restarts: usize = std.mem.readInt(u32, block_bytes[block_bytes.len - 4 ..][0..4], .little);
+    const restarts_base = data_end;
+
+    var lo: usize = 0;
+    var hi: usize = num_restarts;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const off_pos = restarts_base + mid * 4;
+        const entry_off: usize = std.mem.readInt(u32, block_bytes[off_pos..][0..4], .little);
+        if (entry_off >= data_end) return error.CorruptSstable;
+        const mid_key = try peekEntryKey(block_bytes[0..data_end], entry_off);
+        if (std.mem.order(u8, mid_key, target_key) == .lt) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    const start_idx: usize = if (lo > 0) lo - 1 else 0;
+    const start_off_pos = restarts_base + start_idx * 4;
+    const start_off: usize = std.mem.readInt(u32, block_bytes[start_off_pos..][0..4], .little);
+    if (start_off >= data_end) return error.CorruptSstable;
+    if (start_idx == 0 and start_off != 0) return error.CorruptSstable;
+    return .{ .start_pos = start_off, .data_end = data_end };
+}
 
 fn decodeEntry(buf: []const u8, pos: *usize) SstableError!InternalEntry {
     if (pos.* + 17 > buf.len) return error.CorruptSstable;
@@ -1150,5 +1311,341 @@ test "Wave 15: SstableReader adaptive block target, Mode.raw zero-copy slice cac
         try testing.expect(cache.stats().current_bytes > 0);
         const h3 = r.findBlockHandleForKey("doc-0003").?;
         try testing.expect(cache.hasBlock(42, h3.offset));
+    }
+}
+
+test "Wave 16: SSTable v2 restart points (150+ entries), MVCC across restart boundaries, getWithCallback, and Iterator" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(1601);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    // Use a large block size (64 KiB) so ALL 180+ entries land in ONE data block with 11+ restart points!
+    // Put 12 unique keys k000..k011 (indices 0..11), then 40 MVCC versions of k012 (indices 12..51,
+    // spanning restart points at entry 16, 32, and 48!), then 130 unique keys k013..k142 (indices 52..181),
+    // including a tombstone at k050!
+    {
+        var b = try SstableBuilder.init(testing.allocator, sio, "sst/v2_restarts.sst", .{ .block_bytes = 64 * 1024 });
+        defer b.deinit();
+
+        var kbuf: [16]u8 = undefined;
+        var vbuf: [32]u8 = undefined;
+
+        for (0..12) |i| {
+            const k = try std.fmt.bufPrint(&kbuf, "k{d:0>3}", .{i});
+            const v = try std.fmt.bufPrint(&vbuf, "val-{d:0>3}", .{i});
+            try b.addEntry(.{ .key = k, .seq = 100, .kind = .put, .value = v });
+        }
+
+        // 40 MVCC versions of "k012" (seq 200 down to 161) crossing restart boundaries 16, 32, 48!
+        for (0..40) |ver_idx| {
+            const seq: u64 = 200 - @as(u64, @intCast(ver_idx));
+            const v = try std.fmt.bufPrint(&vbuf, "k012-seq-{d}", .{seq});
+            try b.addEntry(.{ .key = "k012", .seq = seq, .kind = .put, .value = v });
+        }
+
+        for (13..143) |i| {
+            const k = try std.fmt.bufPrint(&kbuf, "k{d:0>3}", .{i});
+            if (i == 50) {
+                try b.addEntry(.{ .key = k, .seq = 300, .kind = .tombstone, .value = &.{} });
+                try b.addEntry(.{ .key = k, .seq = 100, .kind = .put, .value = "val-050-old" });
+            } else {
+                const v = try std.fmt.bufPrint(&vbuf, "val-{d:0>3}", .{i});
+                try b.addEntry(.{ .key = k, .seq = 100, .kind = .put, .value = v });
+            }
+        }
+
+        const stats = try b.finish();
+        defer stats.deinit(testing.allocator);
+        try testing.expectEqual(@as(u64, 12 + 40 + 131), stats.entry_count);
+    }
+
+    var cache = GlobalBlockCache.init(testing.allocator, 1024 * 1024);
+    defer cache.deinit();
+
+    const r = try SstableReader.openWithCache(testing.allocator, sio, "sst/v2_restarts.sst", 16, &cache);
+    defer r.close();
+    try testing.expect(r.has_restarts);
+    try testing.expectEqual(@as(usize, 1), r.blocks.len);
+
+    // 1. Verify EVERY MVCC version of "k012" across restart boundaries (newest, middle, oldest, and before-oldest)
+    const test_seqs = [_]u64{ 250, 200, 199, 196, 195, 185, 184, 180, 169, 168, 162, 161 };
+    for (test_seqs) |snap| {
+        const expected_seq = @min(snap, 200);
+        var exp_buf: [32]u8 = undefined;
+        const exp = try std.fmt.bufPrint(&exp_buf, "k012-seq-{d}", .{expected_seq});
+
+        // Reader.get
+        const res = try r.get("k012", snap, testing.allocator);
+        defer res.deinit(testing.allocator);
+        try testing.expectEqualStrings(exp, res.found.value);
+        try testing.expectEqual(expected_seq, res.found.seq);
+
+        // Reader.getWithCallback (zero-copy pinned block)
+        const CbCtx = struct {
+            expected: []const u8,
+            called: usize = 0,
+            fn onVal(ctx: *@This(), val: []const u8) anyerror!void {
+                ctx.called += 1;
+                try testing.expectEqualStrings(ctx.expected, val);
+            }
+        };
+        var ctx = CbCtx{ .expected = exp };
+        const outcome = try r.getWithCallback("k012", snap, &ctx, CbCtx.onVal);
+        try testing.expectEqual(SstGetCallbackOutcome.found, outcome);
+        try testing.expectEqual(@as(usize, 1), ctx.called);
+    }
+
+    // Snapshot strictly below oldest version of k012 -> not_found
+    {
+        const res = try r.get("k012", 160, testing.allocator);
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .not_found);
+
+        var called: usize = 0;
+        const out = try r.getWithCallback("k012", 160, &called, struct {
+            fn cb(c: *usize, _: []const u8) anyerror!void {
+                c.* += 1;
+            }
+        }.cb);
+        try testing.expectEqual(SstGetCallbackOutcome.not_found, out);
+        try testing.expectEqual(@as(usize, 0), called);
+    }
+
+    // 2. Verify all other unique keys + tombstone + missing keys via getWithCallback
+    var kbuf: [16]u8 = undefined;
+    var vbuf: [32]u8 = undefined;
+    for (0..143) |i| {
+        if (i == 12) continue;
+        const k = try std.fmt.bufPrint(&kbuf, "k{d:0>3}", .{i});
+        if (i == 50) {
+            var called: usize = 0;
+            const out_del = try r.getWithCallback(k, 300, &called, struct {
+                fn cb(c: *usize, _: []const u8) anyerror!void {
+                    c.* += 1;
+                }
+            }.cb);
+            try testing.expectEqual(SstGetCallbackOutcome.tombstone, out_del);
+            try testing.expectEqual(@as(usize, 0), called);
+
+            var old_ok = false;
+            const out_old = try r.getWithCallback(k, 150, &old_ok, struct {
+                fn cb(ok: *bool, val: []const u8) anyerror!void {
+                    ok.* = std.mem.eql(u8, val, "val-050-old");
+                }
+            }.cb);
+            try testing.expectEqual(SstGetCallbackOutcome.found, out_old);
+            try testing.expect(old_ok);
+        } else {
+            const expected_v = try std.fmt.bufPrint(&vbuf, "val-{d:0>3}", .{i});
+            const Ctx = struct {
+                exp: []const u8,
+                matched: bool = false,
+                fn cb(c: *@This(), val: []const u8) anyerror!void {
+                    c.matched = std.mem.eql(u8, c.exp, val);
+                }
+            };
+            var c = Ctx{ .exp = expected_v };
+            const out = try r.getWithCallback(k, 500, &c, Ctx.cb);
+            try testing.expectEqual(SstGetCallbackOutcome.found, out);
+            try testing.expect(c.matched);
+        }
+    }
+
+    // 3. Iterator full scan MUST stop cleanly at data_end (exact entry count, never reading restart trailer!)
+    {
+        var it = r.iterator();
+        defer it.deinit();
+        try it.seekToFirst();
+        var count: usize = 0;
+        while (try it.next()) |_| {
+            count += 1;
+        }
+        try testing.expectEqual(@as(usize, 12 + 40 + 131), count);
+    }
+
+    // 4. Iterator.seek on multi-version key "k012" MUST land on the VERY FIRST (highest seq = 200) entry!
+    {
+        var it = r.iterator();
+        defer it.deinit();
+        try it.seek("k012");
+        const first = (try it.next()).?;
+        try testing.expectEqualStrings("k012", first.key);
+        try testing.expectEqual(@as(u64, 200), first.seq);
+
+        try it.seek("k140");
+        const e140 = (try it.next()).?;
+        try testing.expectEqualStrings("k140", e140.key);
+        const e141 = (try it.next()).?;
+        try testing.expectEqualStrings("k141", e141.key);
+        const e142 = (try it.next()).?;
+        try testing.expectEqualStrings("k142", e142.key);
+        try testing.expect((try it.next()) == null);
+    }
+}
+
+test "Wave 16: SSTable backwards compatibility reading legacy ZDBSST01 format without restart array" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(1602);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    // Synthesize a genuine legacy ZDBSST01 file (no restart trailer in data block, sstable_magic in footer)
+    const path = "sst/legacy_v1.sst";
+    const h = try sio.open(path, .{ .read = true, .write = true, .create = true, .truncate = true });
+    var offset: u64 = 0;
+
+    var raw_block: std.ArrayList(u8) = .empty;
+    defer raw_block.deinit(testing.allocator);
+
+    const legacy_entries = [_]InternalEntry{
+        .{ .key = "alpha", .seq = 5, .kind = .put, .value = "v-alpha-5" },
+        .{ .key = "alpha", .seq = 2, .kind = .put, .value = "v-alpha-2" },
+        .{ .key = "beta", .seq = 4, .kind = .put, .value = "v-beta" },
+        .{ .key = "gamma", .seq = 6, .kind = .tombstone, .value = &.{} },
+    };
+    for (legacy_entries) |e| {
+        const val_slice = if (e.kind == .put) e.value else &.{};
+        var hdr: [17]u8 = undefined;
+        std.mem.writeInt(u32, hdr[0..4], @intCast(e.key.len), .little);
+        std.mem.writeInt(u64, hdr[4..12], e.seq, .little);
+        hdr[12] = @backingInt(e.kind);
+        std.mem.writeInt(u32, hdr[13..17], @intCast(val_slice.len), .little);
+        try raw_block.appendSlice(testing.allocator, &hdr);
+        try raw_block.appendSlice(testing.allocator, e.key);
+        try raw_block.appendSlice(testing.allocator, val_slice);
+    }
+
+    const comp = try compress.compress(testing.allocator, raw_block.items);
+    defer testing.allocator.free(comp);
+    var crc_b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &crc_b, Crc32c.hash(comp), .little);
+    const data_off = offset;
+    try sio.pwriteAll(h, comp, offset);
+    offset += comp.len;
+    try sio.pwriteAll(h, &crc_b, offset);
+    offset += 4;
+    const data_sz: u32 = @intCast(comp.len + 4);
+
+    // Index block
+    var idx_buf: std.ArrayList(u8) = .empty;
+    defer idx_buf.deinit(testing.allocator);
+    var u32_b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &u32_b, 1, .little);
+    try idx_buf.appendSlice(testing.allocator, &u32_b);
+    var meta: [16]u8 = undefined;
+    std.mem.writeInt(u32, meta[0..4], "gamma".len, .little);
+    std.mem.writeInt(u64, meta[4..12], data_off, .little);
+    std.mem.writeInt(u32, meta[12..16], data_sz, .little);
+    try idx_buf.appendSlice(testing.allocator, &meta);
+    try idx_buf.appendSlice(testing.allocator, "gamma");
+    const idx_off = offset;
+    try sio.pwriteAll(h, idx_buf.items, offset);
+    offset += idx_buf.items.len;
+    std.mem.writeInt(u32, &crc_b, Crc32c.hash(idx_buf.items), .little);
+    try sio.pwriteAll(h, &crc_b, offset);
+    offset += 4;
+    const idx_sz: u32 = @intCast(idx_buf.items.len + 4);
+
+    // Bloom filter
+    var bf = try BloomFilter.init(testing.allocator, 3, bloom_mod.default_bits_per_key);
+    defer bf.deinit(testing.allocator);
+    bf.add("alpha");
+    bf.add("beta");
+    bf.add("gamma");
+    var bf_buf: std.ArrayList(u8) = .empty;
+    defer bf_buf.deinit(testing.allocator);
+    try bf.serialize(&bf_buf, testing.allocator);
+    const bf_off = offset;
+    try sio.pwriteAll(h, bf_buf.items, offset);
+    offset += bf_buf.items.len;
+    std.mem.writeInt(u32, &crc_b, Crc32c.hash(bf_buf.items), .little);
+    try sio.pwriteAll(h, &crc_b, offset);
+    offset += 4;
+    const bf_sz: u32 = @intCast(bf_buf.items.len + 4);
+
+    // Prefix bloom (empty)
+    var pbf = try BloomFilter.init(testing.allocator, 0, bloom_mod.default_bits_per_key);
+    defer pbf.deinit(testing.allocator);
+    var pbf_buf: std.ArrayList(u8) = .empty;
+    defer pbf_buf.deinit(testing.allocator);
+    try pbf.serialize(&pbf_buf, testing.allocator);
+    const pbf_off = offset;
+    try sio.pwriteAll(h, pbf_buf.items, offset);
+    offset += pbf_buf.items.len;
+    std.mem.writeInt(u32, &crc_b, Crc32c.hash(pbf_buf.items), .little);
+    try sio.pwriteAll(h, &crc_b, offset);
+    offset += 4;
+    const pbf_sz: u32 = @intCast(pbf_buf.items.len + 4);
+
+    // Range tombstones (0)
+    var rt_raw = [_]u8{ 0, 0, 0, 0 };
+    const rt_off = offset;
+    try sio.pwriteAll(h, &rt_raw, offset);
+    offset += rt_raw.len;
+    std.mem.writeInt(u32, &crc_b, Crc32c.hash(&rt_raw), .little);
+    try sio.pwriteAll(h, &crc_b, offset);
+    offset += 4;
+    const rt_sz: u32 = @intCast(rt_raw.len + 4);
+
+    // Legacy ZDBSST01 footer
+    var ftr: [footer_bytes]u8 = undefined;
+    std.mem.writeInt(u64, ftr[0..8], idx_off, .little);
+    std.mem.writeInt(u32, ftr[8..12], idx_sz, .little);
+    std.mem.writeInt(u64, ftr[12..20], bf_off, .little);
+    std.mem.writeInt(u32, ftr[20..24], bf_sz, .little);
+    std.mem.writeInt(u64, ftr[24..32], pbf_off, .little);
+    std.mem.writeInt(u32, ftr[32..36], pbf_sz, .little);
+    std.mem.writeInt(u64, ftr[36..44], rt_off, .little);
+    std.mem.writeInt(u32, ftr[44..48], rt_sz, .little);
+    std.mem.writeInt(u64, ftr[48..56], 2, .little);
+    std.mem.writeInt(u64, ftr[56..64], 6, .little);
+    std.mem.writeInt(u64, ftr[64..72], 4, .little);
+    std.mem.writeInt(u32, ftr[72..76], Crc32c.hash(ftr[0..72]), .little);
+    std.mem.writeInt(u64, ftr[76..84], sstable_magic, .little);
+    try sio.pwriteAll(h, &ftr, offset);
+    sio.close(h);
+
+    const r = try SstableReader.open(testing.allocator, sio, path);
+    defer r.close();
+    try testing.expect(!r.has_restarts);
+
+    {
+        const res5 = try r.get("alpha", 5, testing.allocator);
+        defer res5.deinit(testing.allocator);
+        try testing.expectEqualStrings("v-alpha-5", res5.found.value);
+
+        const res2 = try r.get("alpha", 3, testing.allocator);
+        defer res2.deinit(testing.allocator);
+        try testing.expectEqualStrings("v-alpha-2", res2.found.value);
+    }
+
+    {
+        var got_beta = false;
+        const out_b = try r.getWithCallback("beta", 10, &got_beta, struct {
+            fn cb(ok: *bool, val: []const u8) anyerror!void {
+                ok.* = std.mem.eql(u8, val, "v-beta");
+            }
+        }.cb);
+        try testing.expectEqual(SstGetCallbackOutcome.found, out_b);
+        try testing.expect(got_beta);
+
+        const out_g = try r.getWithCallback("gamma", 10, &got_beta, struct {
+            fn cb(_: *bool, _: []const u8) anyerror!void {}
+        }.cb);
+        try testing.expectEqual(SstGetCallbackOutcome.tombstone, out_g);
+    }
+
+    {
+        var it = r.iterator();
+        defer it.deinit();
+        try it.seek("beta");
+        const eb = (try it.next()).?;
+        try testing.expectEqualStrings("beta", eb.key);
+        const eg = (try it.next()).?;
+        try testing.expectEqualStrings("gamma", eg.key);
+        try testing.expect((try it.next()) == null);
     }
 }

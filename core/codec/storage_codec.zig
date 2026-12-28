@@ -576,6 +576,21 @@ pub fn encodePayloadValue(buf: *std.ArrayList(u8), allocator: Allocator, val: Va
 }
 
 pub fn decodePayloadValue(input: []const u8, pos: *usize, allocator: Allocator) StorageCodecError!Value {
+    return decodePayloadValueInternal(true, input, pos, allocator);
+}
+
+/// Decodes an exact tag-preserving payload from CRC32C-verified internal storage bytes,
+/// preserving all bounds/tag/count checks while skipping redundant UTF-8 re-validation.
+pub fn decodePayloadValueTrusted(input: []const u8, pos: *usize, allocator: Allocator) StorageCodecError!Value {
+    return decodePayloadValueInternal(false, input, pos, allocator);
+}
+
+fn decodePayloadValueInternal(
+    comptime validate_utf8: bool,
+    input: []const u8,
+    pos: *usize,
+    allocator: Allocator,
+) StorageCodecError!Value {
     if (pos.* >= input.len) return error.UnexpectedEof;
     const raw_tag = input[pos.*];
     pos.* += 1;
@@ -602,7 +617,9 @@ pub fn decodePayloadValue(input: []const u8, pos: *usize, allocator: Allocator) 
             if (len > input.len - pos.*) return error.UnexpectedEof;
             const slice = input[pos.* .. pos.* + len];
             pos.* += len;
-            if (!std.unicode.utf8ValidateSlice(slice)) return error.InvalidUtf8;
+            if (comptime validate_utf8) {
+                if (!std.unicode.utf8ValidateSlice(slice)) return error.InvalidUtf8;
+            }
             return .{ .string = try allocator.dupe(u8, slice) };
         },
         .bytes => {
@@ -632,7 +649,7 @@ pub fn decodePayloadValue(input: []const u8, pos: *usize, allocator: Allocator) 
                 allocator.free(out);
             }
             for (0..count) |i| {
-                out[i] = try decodePayloadValue(input, pos, allocator);
+                out[i] = try decodePayloadValueInternal(validate_utf8, input, pos, allocator);
                 init_count += 1;
             }
             return .{ .array = out };
@@ -654,10 +671,12 @@ pub fn decodePayloadValue(input: []const u8, pos: *usize, allocator: Allocator) 
                 if (klen > input.len - pos.*) return error.UnexpectedEof;
                 const kslice = input[pos.* .. pos.* + klen];
                 pos.* += klen;
-                if (!std.unicode.utf8ValidateSlice(kslice)) return error.InvalidUtf8;
+                if (comptime validate_utf8) {
+                    if (!std.unicode.utf8ValidateSlice(kslice)) return error.InvalidUtf8;
+                }
                 const kdup = try allocator.dupe(u8, kslice);
                 errdefer allocator.free(kdup);
-                const val = try decodePayloadValue(input, pos, allocator);
+                const val = try decodePayloadValueInternal(validate_utf8, input, pos, allocator);
                 out[i] = .{ .key = kdup, .value = val };
                 init_count += 1;
             }
@@ -682,6 +701,27 @@ pub fn decodeRecordValue(
     path: Path,
     encoded: []const u8,
 ) StorageCodecError!RecordEnvelope {
+    return decodeRecordValueInternal(true, allocator, partition_id, path, encoded);
+}
+
+/// Decodes a `RecordEnvelope` from CRC32C-verified internal storage bytes, preserving all
+/// bounds/tag/count checks while skipping redundant UTF-8 re-validation on stored strings.
+pub fn decodeRecordValueTrusted(
+    allocator: Allocator,
+    partition_id: []const u8,
+    path: Path,
+    encoded: []const u8,
+) StorageCodecError!RecordEnvelope {
+    return decodeRecordValueInternal(false, allocator, partition_id, path, encoded);
+}
+
+fn decodeRecordValueInternal(
+    comptime validate_utf8: bool,
+    allocator: Allocator,
+    partition_id: []const u8,
+    path: Path,
+    encoded: []const u8,
+) StorageCodecError!RecordEnvelope {
     var pos: usize = 0;
     const rev = try readU64Be(encoded, &pos);
     const gen = try readU64Be(encoded, &pos);
@@ -693,7 +733,7 @@ pub fn decodeRecordValue(
         1 => true,
         else => return error.InvalidEncoding,
     };
-    const payload = try decodePayloadValue(encoded, &pos, allocator);
+    const payload = try decodePayloadValueInternal(validate_utf8, encoded, &pos, allocator);
     errdefer payload.deinit(allocator);
     const pid_dup = try allocator.dupe(u8, partition_id);
     errdefer allocator.free(pid_dup);
@@ -949,4 +989,51 @@ test "StorageCodec rejects truncated untrusted u32 counts before allocating" {
         error.InvalidEncoding,
         decodeChangeEventValue(testing.allocator, "acme", 1, 0, &bad_ev),
     );
+}
+
+test "Wave 16: decodeRecordValueTrusted matches decodeRecordValue and preserves bounds checks" {
+    const testing = std.testing;
+    const p = try Path.parse("/orgs/acme/posts/p1");
+    const payload = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "author", .value = .{ .string = "alice" } },
+        .{ .key = "score", .value = .{ .int64 = 42 } },
+        .{ .key = "tags", .value = .{ .array = &.{ .{ .string = "zig" }, .{ .string = "zdb" } } } },
+        .{ .key = "ref", .value = .{ .reference = try Path.parse("/orgs/acme/users/u1") } },
+    });
+    defer payload.deinit(testing.allocator);
+
+    const env = RecordEnvelope{
+        .partition_id = "acme",
+        .path = p,
+        .revision = 7,
+        .generation = 2,
+        .deleted = false,
+        .payload = payload,
+    };
+    const encoded = try encodeRecordValue(testing.allocator, env);
+    defer testing.allocator.free(encoded);
+
+    const dec_strict = try decodeRecordValue(testing.allocator, "acme", p, encoded);
+    defer dec_strict.deinit(testing.allocator);
+    const dec_trusted = try decodeRecordValueTrusted(testing.allocator, "acme", p, encoded);
+    defer dec_trusted.deinit(testing.allocator);
+
+    try testing.expectEqual(dec_strict.revision, dec_trusted.revision);
+    try testing.expectEqual(dec_strict.generation, dec_trusted.generation);
+    try testing.expectEqual(dec_strict.deleted, dec_trusted.deleted);
+    try testing.expectEqual(math.Order.eq, Value.compare(dec_strict.payload, dec_trusted.payload));
+
+    // Bounds checks remain active in decodeRecordValueTrusted
+    try testing.expectError(error.UnexpectedEof, decodeRecordValueTrusted(testing.allocator, "acme", p, encoded[0 .. encoded.len - 2]));
+
+    // Untrusted decodeRecordValue still rejects invalid UTF-8 in stored string payloads
+    const bad_utf8 = [_]u8{
+        0, 0, 0, 0, 0, 0, 0, 1, // rev
+        0, 0, 0, 0, 0, 0, 0, 1, // gen
+        0, // deleted = false
+        @intFromEnum(ValueTag.string),
+        0, 0, 0, 2, // len = 2
+        0xFF, 0xFE, // invalid UTF-8
+    };
+    try testing.expectError(error.InvalidUtf8, decodeRecordValue(testing.allocator, "acme", p, &bad_utf8));
 }

@@ -289,6 +289,14 @@ pub const Executor = struct {
         var rls_filtered: usize = 0;
         var streamed_count: usize = 0;
         var early_stop_has_more = false;
+        var arena_wasted_decodes: usize = 0;
+        const max_arena_wasted_decodes: usize = 8;
+
+        // Once-per-query RLS policy resolution (O(1) per-row fast path for direct children)
+        const prepared_rls: ?security.RlsEngine.PreparedListPolicy = if (plan.apply_rls_residual and auth != null)
+            engine.rls.prepareListPolicy(plan.collection_path, auth.?, engine.membership)
+        else
+            null;
 
         // Fast path: FulltextIndex inverted index lookup when a READY fulltext index is attached or built-in
         const active_ft = engine.activeFulltextIndex();
@@ -364,7 +372,11 @@ pub const Executor = struct {
 
                 // Mandatory residual RLS check BEFORE LIMIT, PageCursor, and count
                 if (plan.apply_rls_residual and auth != null) {
-                    if (!engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership)) {
+                    const allowed = if (prepared_rls) |*prep|
+                        engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
+                    else
+                        engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
+                    if (!allowed) {
                         rls_filtered += 1;
                         continue;
                     }
@@ -499,33 +511,57 @@ pub const Executor = struct {
                             if (ent.skip_fetch) continue;
                             if (needs_dedup and seen_paths.contains(ent.path)) continue;
 
-                            _ = scratch_arena.reset(.retain_capacity);
+                            const direct_to_result = (result_arena_ptr != null) and
+                                (candidates.items.len < eff_limit) and
+                                (arena_wasted_decodes < max_arena_wasted_decodes);
+                            if (!direct_to_result or plan.fulltext != null) {
+                                _ = scratch_arena.reset(.retain_capacity);
+                            }
                             const scratch = scratch_arena.allocator();
+                            const decode_alloc = if (direct_to_result) item_alloc else scratch;
 
-                            const raw = (try engine.lsm.getWithAllocator(scratch, ent.rec_key, snap.seq)) orelse continue;
-                            const rec = try storage_codec.decodeRecordValue(scratch, plan.partition_id, Path{ .bytes = ent.path }, raw);
-                            if (rec.deleted) continue;
+                            const rec = (try engine.getEnvelopeByEncodedKeyWithAllocator(
+                                decode_alloc,
+                                ent.rec_key,
+                                plan.partition_id,
+                                Path{ .bytes = ent.path },
+                                snap.seq,
+                            )) orelse continue;
+                            if (rec.deleted) {
+                                if (direct_to_result) arena_wasted_decodes += 1;
+                                continue;
+                            }
 
                             if (!matchesAllFilters(rec.payload, rec.path, sr.branch_filters)) {
+                                if (direct_to_result) arena_wasted_decodes += 1;
                                 continue;
                             }
 
                             if (plan.fulltext) |ftq| {
                                 if (!try matchesFulltext(scratch, rec.payload, ftq)) {
+                                    if (direct_to_result) arena_wasted_decodes += 1;
                                     continue;
                                 }
                             }
 
                             // Mandatory residual RLS check BEFORE deduplication, LIMIT, PageCursor, and count
                             if (plan.apply_rls_residual and auth != null) {
-                                if (!engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership)) {
+                                const allowed = if (prepared_rls) |*prep|
+                                    engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
+                                else
+                                    engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
+                                if (!allowed) {
+                                    if (direct_to_result) arena_wasted_decodes += 1;
                                     rls_filtered += 1;
                                     continue;
                                 }
                             }
 
                             if (needs_dedup) {
-                                if (seen_paths.contains(rec.path.bytes)) continue;
+                                if (seen_paths.contains(rec.path.bytes)) {
+                                    if (direct_to_result) arena_wasted_decodes += 1;
+                                    continue;
+                                }
                                 const path_key = try allocator.dupe(u8, rec.path.bytes);
                                 errdefer allocator.free(path_key);
                                 try seen_paths.put(allocator, path_key, {});
@@ -533,6 +569,7 @@ pub const Executor = struct {
 
                             if (page_cursor) |pc| {
                                 if (compareRecordToCursor(rec, eff_sort_fields, pc) != .gt) {
+                                    if (direct_to_result) arena_wasted_decodes += 1;
                                     continue;
                                 }
                             }
@@ -542,9 +579,13 @@ pub const Executor = struct {
                                 break;
                             }
 
-                            const owned_rec = try rec.clone(item_alloc);
-                            errdefer if (result_arena_ptr == null) owned_rec.deinit(item_alloc);
-                            try candidates.append(item_alloc, owned_rec);
+                            if (direct_to_result) {
+                                try candidates.append(item_alloc, rec);
+                            } else {
+                                const owned_rec = try rec.clone(item_alloc);
+                                errdefer if (result_arena_ptr == null) owned_rec.deinit(item_alloc);
+                                try candidates.append(item_alloc, owned_rec);
+                            }
                         }
                     }
                 } else {
@@ -568,6 +609,11 @@ pub const Executor = struct {
 
                         _ = scratch_arena.reset(.retain_capacity);
                         const scratch = scratch_arena.allocator();
+                        const direct_to_result = (result_arena_ptr != null) and
+                            !plan.count_only and
+                            (!can_early_stop or candidates.items.len < eff_limit) and
+                            (arena_wasted_decodes < max_arena_wasted_decodes);
+                        const decode_alloc = if (direct_to_result) item_alloc else scratch;
 
                         var rec: RecordEnvelope = undefined;
                         if (sr.index_def) |idx_meta| {
@@ -585,7 +631,7 @@ pub const Executor = struct {
                             }
                             if (needs_dedup and seen_paths.contains(path.bytes)) continue;
 
-                            const rec_opt = try engine.getEnvelopeDirectWithAllocator(scratch, plan.partition_id, path, snap.seq);
+                            const rec_opt = try engine.getEnvelopeDirectWithAllocator(decode_alloc, plan.partition_id, path, snap.seq);
                             rec = rec_opt orelse continue;
                         } else {
                             const parsed = try partition.partition_engine.decodeRecordKey(scratch, kv.key);
@@ -599,29 +645,39 @@ pub const Executor = struct {
                                 if (d < base_depth or (d - base_depth) > md) continue;
                             }
                             if (needs_dedup and seen_paths.contains(parsed.path.bytes)) continue;
-                            rec = try storage_codec.decodeRecordValue(
-                                scratch,
+                            rec = try storage_codec.decodeRecordValueTrusted(
+                                decode_alloc,
                                 parsed.partition_id,
                                 parsed.path,
                                 kv.value,
                             );
                         }
 
-                        if (rec.deleted) continue;
+                        if (rec.deleted) {
+                            if (direct_to_result) arena_wasted_decodes += 1;
+                            continue;
+                        }
 
                         if (!matchesAllFilters(rec.payload, rec.path, sr.branch_filters)) {
+                            if (direct_to_result) arena_wasted_decodes += 1;
                             continue;
                         }
 
                         if (plan.fulltext) |ftq| {
                             if (!try matchesFulltext(scratch, rec.payload, ftq)) {
+                                if (direct_to_result) arena_wasted_decodes += 1;
                                 continue;
                             }
                         }
 
                         // Mandatory residual RLS check BEFORE deduplication, LIMIT, PageCursor, and count
                         if (plan.apply_rls_residual and auth != null) {
-                            if (!engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership)) {
+                            const allowed = if (prepared_rls) |*prep|
+                                engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
+                            else
+                                engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
+                            if (!allowed) {
+                                if (direct_to_result) arena_wasted_decodes += 1;
                                 rls_filtered += 1;
                                 continue;
                             }
@@ -630,7 +686,10 @@ pub const Executor = struct {
                         // Record accepted path in `seen_paths` AFTER branch filters + fulltext + RLS pass
                         // so a record failing branch 1 can still match branch 2 of an OR query!
                         if (needs_dedup) {
-                            if (seen_paths.contains(rec.path.bytes)) continue;
+                            if (seen_paths.contains(rec.path.bytes)) {
+                                if (direct_to_result) arena_wasted_decodes += 1;
+                                continue;
+                            }
                             const path_key = try allocator.dupe(u8, rec.path.bytes);
                             errdefer allocator.free(path_key);
                             try seen_paths.put(allocator, path_key, {});
@@ -639,6 +698,7 @@ pub const Executor = struct {
                         if (!plan.needs_in_memory_sort) {
                             if (page_cursor) |pc| {
                                 if (compareRecordToCursor(rec, eff_sort_fields, pc) != .gt) {
+                                    if (direct_to_result) arena_wasted_decodes += 1;
                                     continue;
                                 }
                             }
@@ -659,9 +719,13 @@ pub const Executor = struct {
                             break;
                         }
 
-                        const owned_rec = try rec.clone(item_alloc);
-                        errdefer if (result_arena_ptr == null) owned_rec.deinit(item_alloc);
-                        try candidates.append(item_alloc, owned_rec);
+                        if (direct_to_result) {
+                            try candidates.append(item_alloc, rec);
+                        } else {
+                            const owned_rec = try rec.clone(item_alloc);
+                            errdefer if (result_arena_ptr == null) owned_rec.deinit(item_alloc);
+                            try candidates.append(item_alloc, owned_rec);
+                        }
                     }
                 }
 
@@ -1298,4 +1362,127 @@ test "Wave 15 P4/S3: ordered index scan micro-batching, arena QueryResult, and e
     try testing.expect(p3.ok.next_page_cursor == null);
     try testing.expectEqual(@as(i64, 40), p3.ok.items[0].payload.getField("score").int64);
     try testing.expectEqual(@as(i64, 0), p3.ok.items[4].payload.getField("score").int64);
+}
+
+test "Wave 16: flushed SSTable v2 Range+Sort query with zero-copy pinned-block decode, direct arena decode, and PreparedListPolicy RLS" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+
+    var rng = io_mod.Rng.init(1616);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "exec_w16_test", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_list = "record.owner == auth.uid || auth.claims.role == \"admin\"",
+        .can_get = "record.owner == auth.uid || auth.claims.role == \"admin\"",
+    });
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    try pe.index_mgr.addIndex(.{
+        .id = 20,
+        .name = "posts_score_desc_w16",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "score", .direction = .desc }},
+        .state = .ready,
+    });
+
+    // Write 80 docs (40 owned by alice, 40 owned by bob) and flush to SSTable v2!
+    for (0..80) |i| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d:0>3}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "w16-{d}", .{i});
+        const owner: []const u8 = if (i % 2 == 0) "alice" else "bob";
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "owner", .value = .{ .string = owner } },
+            .{ .key = "score", .value = .{ .int64 = @intCast(i * 5) } },
+            .{ .key = "title", .value = .{ .string = "Wave 16 Pinned Block Zero Copy" } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "c1",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, null)).deinit(testing.allocator);
+    }
+
+    // Flush active memtable to SSTable v2 on disk so reads exercise v2 restart points + pinned BlockCache!
+    try lsm.flush();
+
+    const admin_claims = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "role", .value = .{ .string = "admin" } },
+    });
+    defer admin_claims.deinit(testing.allocator);
+    const admin_auth = AuthContext{ .authenticated = true, .uid = "admin", .claims = admin_claims };
+
+    const alice_claims = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "role", .value = .{ .string = "member" } },
+    });
+    defer alice_claims.deinit(testing.allocator);
+    const alice_auth = AuthContext{ .authenticated = true, .uid = "alice", .claims = alice_claims };
+
+    // 1. Admin Range+Sort query (static_decision == true fast path + direct arena decode + pinned SSTable v2)
+    {
+        const res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .filters = &.{.{ .field = "score", .op = .ge, .value = .{ .int64 = 100 } }},
+            .order_by = &.{.{ .field = "score", .direction = .desc }},
+            .limit = 20,
+        }, admin_auth, .{});
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+        try testing.expectEqual(@as(usize, 20), res.ok.items.len);
+        try testing.expectEqual(@as(usize, 0), res.ok.explain.rls_filtered);
+        try testing.expect(res.ok.next_page_cursor != null);
+        try testing.expectEqual(@as(i64, 395), res.ok.items[0].payload.getField("score").int64);
+        try testing.expectEqual(@as(i64, 300), res.ok.items[19].payload.getField("score").int64);
+    }
+
+    // 2. Alice Range+Sort query (per-row PreparedListPolicy filters out Bob's docs cleanly!)
+    {
+        const res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .filters = &.{.{ .field = "score", .op = .ge, .value = .{ .int64 = 100 } }},
+            .order_by = &.{.{ .field = "score", .direction = .desc }},
+            .limit = 20,
+        }, alice_auth, .{});
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+        try testing.expectEqual(@as(usize, 20), res.ok.items.len);
+        try testing.expect(res.ok.explain.rls_filtered >= 20);
+        for (res.ok.items) |item| {
+            try testing.expectEqualStrings("alice", item.payload.getField("owner").string);
+        }
+        try testing.expectEqual(@as(i64, 390), res.ok.items[0].payload.getField("score").int64);
+    }
+
+    // 3. Point-get via getWithMetadata over flushed SSTable v2
+    {
+        const gm = try pe.getWithMetadata(testing.allocator, try Path.parse("/orgs/acme/posts/p042"), alice_auth, null);
+        defer gm.deinit(testing.allocator);
+        try testing.expect(gm.found);
+        try testing.expectEqualStrings("acme", gm.partition_id);
+        try testing.expectEqual(@as(i64, 210), gm.value.getField("score").int64);
+
+        const denied = try pe.getWithMetadata(testing.allocator, try Path.parse("/orgs/acme/posts/p043"), alice_auth, null);
+        defer denied.deinit(testing.allocator);
+        try testing.expect(!denied.found);
+    }
 }

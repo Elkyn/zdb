@@ -223,8 +223,23 @@ pub const CompiledPolicy = struct {
     }
 };
 
+pub const PreparedListPolicy = RlsEngine.PreparedListPolicy;
+
 /// Compiled RLS policy engine. Default-deny when no matching policy or operation rule exists.
 pub const RlsEngine = struct {
+    /// Pre-resolved `list` policy for all direct children of `collection_path`.
+    /// Eliminates per-row `findPolicyForList` linear policy scans and prefix path-var parsing,
+    /// and pre-evaluates record-independent / role-only / short-circuiting policies once per query.
+    pub const PreparedListPolicy = struct {
+        collection_path: Path,
+        policy: ?*const CompiledPolicy = null,
+        rule: ?*const CompiledRule = null,
+        prefix_vars: [model.path.max_depth]PathVar = undefined,
+        prefix_var_count: usize = 0,
+        last_var_name: ?[]const u8 = null,
+        static_decision: ?bool = null,
+    };
+
     allocator: Allocator,
     policies: std.ArrayList(CompiledPolicy),
 
@@ -310,6 +325,143 @@ pub const RlsEngine = struct {
 
     pub fn canList(self: *const RlsEngine, path: Path, auth: AuthContext, record: ?Value, membership: ?MembershipLookup) bool {
         return self.evaluate(.list, path, auth, record, null, membership);
+    }
+
+    /// Resolves a single deterministic `list` policy for all direct children of `collection_path`
+    /// once per query. Returns `null` if a more-specific literal child policy or nested collection
+    /// prefix policy could override a direct child (causing callers to use `canList`).
+    pub fn prepareListPolicy(
+        self: *const RlsEngine,
+        collection_path: Path,
+        auth: AuthContext,
+        membership: ?MembershipLookup,
+    ) ?RlsEngine.PreparedListPolicy {
+        var col_segs: [model.path.max_depth][]const u8 = undefined;
+        var col_len: usize = 0;
+        var col_it = collection_path.segments();
+        while (col_it.next()) |s| {
+            if (col_len >= model.path.max_depth) return null;
+            col_segs[col_len] = s;
+            col_len += 1;
+        }
+        if (col_len + 1 > model.path.max_depth) return null;
+
+        var best: ?*const CompiledPolicy = null;
+        var best_literals: usize = 0;
+        var best_last_seg: []const u8 = &.{};
+        var has_nested_collection_fallback = false;
+
+        for (self.policies.items) |*p| {
+            if (p.pattern.len < 2 or p.pattern[0] != '/') continue;
+            var pat_segs: [model.path.max_depth][]const u8 = undefined;
+            var pat_len: usize = 0;
+            var overflow = false;
+            var pat_it = std.mem.splitScalar(u8, p.pattern[1..], '/');
+            while (pat_it.next()) |s| {
+                if (pat_len >= model.path.max_depth) {
+                    overflow = true;
+                    break;
+                }
+                pat_segs[pat_len] = s;
+                pat_len += 1;
+            }
+            if (overflow) continue;
+
+            if (pat_len == col_len + 1) {
+                const last = pat_segs[col_len];
+                if (last.len == 0) continue; // Cannot match any valid non-empty Path segment
+                if (!prefixSegmentsMatch(pat_segs[0..col_len], col_segs[0..col_len])) continue;
+
+                const is_wildcard_last = (last[0] == '$') or std.mem.eql(u8, last, "*");
+                if (!is_wildcard_last) {
+                    // A more-specific literal child policy exists (e.g. `/orgs/acme/posts/secret`);
+                    // fall back to exact per-row `canList` so it is never bypassed.
+                    return null;
+                }
+
+                const lits = countPatternLiterals(p.pattern);
+                if (best == null or lits > best_literals) {
+                    best = p;
+                    best_literals = lits;
+                    best_last_seg = last;
+                }
+            } else if (pat_len == col_len + 2) {
+                const last2 = pat_segs[col_len + 1];
+                if (last2.len > 0 and last2[0] == '$' and prefixSegmentsMatch(pat_segs[0..col_len], col_segs[0..col_len])) {
+                    has_nested_collection_fallback = true;
+                }
+            }
+        }
+
+        if (best == null) {
+            if (has_nested_collection_fallback) return null;
+            return .{
+                .collection_path = collection_path,
+                .policy = null,
+                .rule = null,
+                .static_decision = false,
+            };
+        }
+
+        const policy = best.?;
+        const rule = policy.ruleFor(.list) orelse {
+            return .{
+                .collection_path = collection_path,
+                .policy = policy,
+                .rule = null,
+                .static_decision = false,
+            };
+        };
+
+        var prep = RlsEngine.PreparedListPolicy{
+            .collection_path = collection_path,
+            .policy = policy,
+            .rule = rule,
+        };
+        const extracted = extractPathVarsInto(policy.pattern, collection_path, &prep.prefix_vars);
+        prep.prefix_var_count = extracted.len;
+
+        const raw_last_var: ?[]const u8 = if (best_last_seg.len > 1 and best_last_seg[0] == '$')
+            best_last_seg[1..]
+        else
+            null;
+        const uses_last_var = if (raw_last_var) |vname| usesPathVar(&rule.root, vname) else false;
+        prep.last_var_name = if (uses_last_var) raw_last_var else null;
+
+        prep.static_decision = evalStaticDecision(
+            &rule.root,
+            auth,
+            prep.prefix_vars[0..prep.prefix_var_count],
+            prep.last_var_name,
+            membership,
+        );
+        return prep;
+    }
+
+    /// Evaluates a pre-resolved `PreparedListPolicy` for `record_path`.
+    /// Seamlessly falls back to `canList` if `record_path` is not a direct child of `prepared.collection_path`.
+    pub fn evalPreparedList(
+        self: *const RlsEngine,
+        prepared: *const RlsEngine.PreparedListPolicy,
+        auth: AuthContext,
+        record_path: Path,
+        record: ?Value,
+        membership: ?MembershipLookup,
+    ) bool {
+        if (!record_path.isDirectChildOf(prepared.collection_path)) {
+            return self.canList(record_path, auth, record, membership);
+        }
+        if (prepared.static_decision) |decision| {
+            return decision;
+        }
+        const rule = prepared.rule orelse return false;
+        if (prepared.last_var_name) |vname| {
+            var vars_buf: [model.path.max_depth]PathVar = undefined;
+            @memcpy(vars_buf[0..prepared.prefix_var_count], prepared.prefix_vars[0..prepared.prefix_var_count]);
+            vars_buf[prepared.prefix_var_count] = .{ .name = vname, .value = record_path.basename() };
+            return rule.evaluate(auth, vars_buf[0 .. prepared.prefix_var_count + 1], record, null, membership);
+        }
+        return rule.evaluate(auth, prepared.prefix_vars[0..prepared.prefix_var_count], record, null, membership);
     }
 
     pub fn canCreate(self: *const RlsEngine, path: Path, auth: AuthContext, new_record: ?Value, membership: ?MembershipLookup) bool {
@@ -404,6 +556,67 @@ fn matchCollectionPrefix(pattern: []const u8, collection_path: Path) bool {
         if (!std.mem.eql(u8, ps, col_segs[i])) return false;
     }
     return true;
+}
+
+fn prefixSegmentsMatch(pat_prefix: []const []const u8, col_segs: []const []const u8) bool {
+    if (pat_prefix.len != col_segs.len) return false;
+    for (pat_prefix, col_segs) |ps, cs| {
+        if (ps.len > 0 and ps[0] == '$') continue;
+        if (std.mem.eql(u8, ps, "*")) continue;
+        if (!std.mem.eql(u8, ps, cs)) return false;
+    }
+    return true;
+}
+
+fn usesPathVar(expr: *const Expr, name: []const u8) bool {
+    return switch (expr.*) {
+        .path_var => |n| std.mem.eql(u8, n, name),
+        .literal, .auth_obj, .auth_uid, .auth_authenticated, .auth_claim, .record_self, .record_field, .new_record_self, .new_record_field => false,
+        .list => |items| blk: {
+            for (items) |*item| {
+                if (usesPathVar(item, name)) break :blk true;
+            }
+            break :blk false;
+        },
+        .is_member => |m| usesPathVar(m.org_expr, name),
+        .not => |inner| usesPathVar(inner, name),
+        .binary => |b| usesPathVar(b.lhs, name) or usesPathVar(b.rhs, name),
+    };
+}
+
+fn evalStaticDecision(
+    expr: *const Expr,
+    auth: AuthContext,
+    prefix_vars: []const PathVar,
+    last_var_name: ?[]const u8,
+    membership: ?MembershipLookup,
+) ?bool {
+    if (!usesRecord(expr) and (last_var_name == null or !usesPathVar(expr, last_var_name.?))) {
+        return evalBool(expr, auth, prefix_vars, null, null, membership);
+    }
+    return switch (expr.*) {
+        .not => |inner| if (evalStaticDecision(inner, auth, prefix_vars, last_var_name, membership)) |v| !v else null,
+        .binary => |b| switch (b.op) {
+            .and_op => blk: {
+                const l = evalStaticDecision(b.lhs, auth, prefix_vars, last_var_name, membership);
+                if (l == false) break :blk false;
+                const r = evalStaticDecision(b.rhs, auth, prefix_vars, last_var_name, membership);
+                if (r == false) break :blk false;
+                if (l == true and r == true) break :blk true;
+                break :blk null;
+            },
+            .or_op => blk: {
+                const l = evalStaticDecision(b.lhs, auth, prefix_vars, last_var_name, membership);
+                if (l == true) break :blk true;
+                const r = evalStaticDecision(b.rhs, auth, prefix_vars, last_var_name, membership);
+                if (r == true) break :blk true;
+                if (l == false and r == false) break :blk false;
+                break :blk null;
+            },
+            else => null,
+        },
+        else => null,
+    };
 }
 
 fn countPatternLiterals(pattern: []const u8) usize {
@@ -842,4 +1055,172 @@ fn lookupNested(root: Value, segs: []const []const u8) Value {
         if (cur == .absent) return .absent;
     }
     return cur;
+}
+
+test "Wave 16: PreparedListPolicy 100% equivalence with canList across roles, path vars, wildcards, nested paths, and overrides" {
+    const testing = std.testing;
+
+    const MockMembership = struct {
+        fn isMember(_: *anyopaque, org_id: []const u8, uid: []const u8, required_role: ?[]const u8) bool {
+            if (!std.mem.eql(u8, org_id, "acme")) return false;
+            if (std.mem.eql(u8, uid, "admin1")) return true;
+            if (std.mem.eql(u8, uid, "member1")) {
+                return required_role == null or std.mem.eql(u8, required_role.?, "member");
+            }
+            return false;
+        }
+        fn lookup(self: *@This()) MembershipLookup {
+            return .{
+                .ptr = self,
+                .vtable = &.{ .isMember = isMember },
+            };
+        }
+    };
+    var mock = MockMembership{};
+    const mem = mock.lookup();
+
+    const admin_claims = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "role", .value = .{ .string = "admin" } },
+    });
+    defer admin_claims.deinit(testing.allocator);
+    const user_claims = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "role", .value = .{ .string = "member" } },
+    });
+    defer user_claims.deinit(testing.allocator);
+
+    const admin_auth = AuthContext{ .authenticated = true, .uid = "admin1", .claims = admin_claims };
+    const member_auth = AuthContext{ .authenticated = true, .uid = "member1", .claims = user_claims };
+    const guest_auth = AuthContext{ .authenticated = false, .uid = "", .claims = .{ .object = &.{} } };
+
+    const doc_alice = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "ownerId", .value = .{ .string = "member1" } },
+        .{ .key = "public", .value = .{ .boolean = false } },
+        .{ .key = "slug", .value = .{ .string = "p1" } },
+    });
+    defer doc_alice.deinit(testing.allocator);
+
+    const doc_bob = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "ownerId", .value = .{ .string = "bob" } },
+        .{ .key = "public", .value = .{ .boolean = true } },
+        .{ .key = "slug", .value = .{ .string = "p2" } },
+    });
+    defer doc_bob.deinit(testing.allocator);
+
+    const doc_priv = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "ownerId", .value = .{ .string = "bob" } },
+        .{ .key = "public", .value = .{ .boolean = false } },
+        .{ .key = "slug", .value = .{ .string = "p3" } },
+    });
+    defer doc_priv.deinit(testing.allocator);
+
+    // 1. Mixed record + admin role OR policy: admin gets O(1) static_decision == true, member evaluates per-row
+    {
+        var rls = RlsEngine.init(testing.allocator);
+        defer rls.deinit();
+        try rls.registerPolicy(.{
+            .pattern = "/orgs/$orgId/posts/$postId",
+            .can_list = "record.ownerId == auth.uid || record.public == true || isMember($orgId, [\"admin\"])",
+        });
+        // Nested grandchild policy with different rule!
+        try rls.registerPolicy(.{
+            .pattern = "/orgs/$orgId/posts/$postId/comments/$commentId",
+            .can_list = "auth.claims.role == \"admin\"",
+        });
+
+        const col = try Path.parse("/orgs/acme/posts");
+        const prep_admin = rls.prepareListPolicy(col, admin_auth, mem).?;
+        try testing.expectEqual(@as(?bool, true), prep_admin.static_decision);
+
+        const prep_member = rls.prepareListPolicy(col, member_auth, mem).?;
+        try testing.expectEqual(@as(?bool, null), prep_member.static_decision);
+
+        const prep_guest = rls.prepareListPolicy(col, guest_auth, mem).?;
+        try testing.expectEqual(@as(?bool, null), prep_guest.static_decision);
+
+        const paths = [_]Path{
+            try Path.parse("/orgs/acme/posts/p1"),
+            try Path.parse("/orgs/acme/posts/p2"),
+            try Path.parse("/orgs/acme/posts/p3"),
+            try Path.parse("/orgs/acme/posts/p1/comments/c1"), // grandchild -> MUST fallback to grandchild policy!
+        };
+        const docs = [_]Value{ doc_alice, doc_bob, doc_priv };
+        const auths = [_]AuthContext{ admin_auth, member_auth, guest_auth };
+        const preps = [_]PreparedListPolicy{ prep_admin, prep_member, prep_guest };
+
+        for (auths, preps) |auth, prep| {
+            for (paths) |p| {
+                for (docs) |d| {
+                    const expected = rls.canList(p, auth, d, mem);
+                    const actual = rls.evalPreparedList(&prep, auth, p, d, mem);
+                    try testing.expectEqual(expected, actual);
+                }
+            }
+        }
+        // Grandchild must deny member1 even though parent collection allowed member1 on doc_alice!
+        try testing.expect(!rls.evalPreparedList(&prep_member, member_auth, paths[3], doc_alice, mem));
+        try testing.expect(rls.evalPreparedList(&prep_admin, admin_auth, paths[3], doc_alice, mem));
+    }
+
+    // 2. Policy using final path variable `$postId` AND wildcard `*` pattern
+    {
+        var rls = RlsEngine.init(testing.allocator);
+        defer rls.deinit();
+        try rls.registerPolicy(.{
+            .pattern = "/orgs/$orgId/items/$itemId",
+            .can_list = "record.slug == $itemId",
+        });
+        try rls.registerPolicy(.{
+            .pattern = "/public/*",
+            .can_list = "true",
+        });
+
+        const col_items = try Path.parse("/orgs/acme/items");
+        const prep_items = rls.prepareListPolicy(col_items, member_auth, mem).?;
+        try testing.expectEqual(@as(?bool, null), prep_items.static_decision);
+        try testing.expectEqualStrings("itemId", prep_items.last_var_name.?);
+
+        const p1 = try Path.parse("/orgs/acme/items/p1");
+        const p2 = try Path.parse("/orgs/acme/items/p2");
+        try testing.expectEqual(rls.canList(p1, member_auth, doc_alice, mem), rls.evalPreparedList(&prep_items, member_auth, p1, doc_alice, mem));
+        try testing.expect(rls.evalPreparedList(&prep_items, member_auth, p1, doc_alice, mem));
+        try testing.expect(!rls.evalPreparedList(&prep_items, member_auth, p2, doc_alice, mem));
+
+        const col_pub = try Path.parse("/public");
+        const prep_pub = rls.prepareListPolicy(col_pub, guest_auth, mem).?;
+        try testing.expectEqual(@as(?bool, true), prep_pub.static_decision);
+        const pub_doc = try Path.parse("/public/hello");
+        try testing.expectEqual(rls.canList(pub_doc, guest_auth, doc_priv, mem), rls.evalPreparedList(&prep_pub, guest_auth, pub_doc, doc_priv, mem));
+    }
+
+    // 3. Literal child override MUST disable prepared fast-path (`prepareListPolicy == null`) so override is never bypassed!
+    {
+        var rls = RlsEngine.init(testing.allocator);
+        defer rls.deinit();
+        try rls.registerPolicy(.{
+            .pattern = "/orgs/$orgId/posts/$postId",
+            .can_list = "true",
+        });
+        try rls.registerPolicy(.{
+            .pattern = "/orgs/acme/posts/secret",
+            .can_list = "false",
+        });
+
+        const col = try Path.parse("/orgs/acme/posts");
+        try testing.expect(rls.prepareListPolicy(col, admin_auth, mem) == null);
+        // Unrelated org without override still gets O(1) prepared fast-path!
+        const col_beta = try Path.parse("/orgs/beta/posts");
+        const prep_beta = rls.prepareListPolicy(col_beta, admin_auth, mem).?;
+        try testing.expectEqual(@as(?bool, true), prep_beta.static_decision);
+    }
+
+    // 4. Default-deny when no matching policy exists
+    {
+        var rls = RlsEngine.init(testing.allocator);
+        defer rls.deinit();
+        const col = try Path.parse("/orgs/acme/unlisted");
+        const prep = rls.prepareListPolicy(col, admin_auth, mem).?;
+        try testing.expectEqual(@as(?bool, false), prep.static_decision);
+        const p = try Path.parse("/orgs/acme/unlisted/d1");
+        try testing.expectEqual(rls.canList(p, admin_auth, doc_alice, mem), rls.evalPreparedList(&prep, admin_auth, p, doc_alice, mem));
+    }
 }

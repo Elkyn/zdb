@@ -1,9 +1,12 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const io_mod = @import("../io/mod.zig");
+const block_cache_mod = @import("block_cache.zig");
 const StorageIO = io_mod.StorageIO;
 const StorageError = io_mod.StorageError;
 const FileHandle = io_mod.FileHandle;
+const SyncMutex = block_cache_mod.SyncMutex;
+const SyncCond = block_cache_mod.SyncCond;
 
 pub const Crc32c = std.hash.crc.@"CRC-32/ISCSI";
 
@@ -145,42 +148,127 @@ pub const WriteBatch = struct {
     }
 };
 
+pub fn encodedBatchSize(
+    entries: []const BatchEntry,
+    range_deletes: []const RangeDelete,
+) usize {
+    var total: usize = 8;
+    for (entries) |e| {
+        const vlen: usize = if (e.is_tombstone) 0 else e.value.len;
+        total += 9 + e.key.len + vlen;
+    }
+    for (range_deletes) |rd| {
+        total += 8 + rd.start_key.len + rd.end_key.len;
+    }
+    return total;
+}
+
+pub fn encodedWriteBatchSize(batch: *const WriteBatch) usize {
+    var total: usize = 8;
+    for (batch.entries.items) |e| {
+        const vlen: usize = if (e.is_tombstone) 0 else e.value.len;
+        total += 9 + e.key.len + vlen;
+    }
+    for (batch.range_deletes.items) |rd| {
+        total += 8 + rd.start_key.len + rd.end_key.len;
+    }
+    return total;
+}
+
+/// Serializes `entries` and `range_deletes` directly into `dest[0..encodedBatchSize(...)]`
+/// with zero allocations and exact byte-for-byte parity with `encodeBatchPayload`.
+pub fn encodeBatchPayloadInto(
+    dest: []u8,
+    entries: []const BatchEntry,
+    range_deletes: []const RangeDelete,
+) usize {
+    var pos: usize = 0;
+    std.mem.writeInt(u32, dest[pos..][0..4], @intCast(entries.len), .little);
+    std.mem.writeInt(u32, dest[pos + 4 ..][0..4], @intCast(range_deletes.len), .little);
+    pos += 8;
+
+    for (entries) |e| {
+        dest[pos] = @intFromBool(e.is_tombstone);
+        std.mem.writeInt(u32, dest[pos + 1 ..][0..4], @intCast(e.key.len), .little);
+        const vlen: usize = if (e.is_tombstone) 0 else e.value.len;
+        std.mem.writeInt(u32, dest[pos + 5 ..][0..4], @intCast(vlen), .little);
+        pos += 9;
+        if (e.key.len > 0) {
+            @memcpy(dest[pos .. pos + e.key.len], e.key);
+            pos += e.key.len;
+        }
+        if (vlen > 0) {
+            @memcpy(dest[pos .. pos + vlen], e.value);
+            pos += vlen;
+        }
+    }
+
+    for (range_deletes) |rd| {
+        std.mem.writeInt(u32, dest[pos..][0..4], @intCast(rd.start_key.len), .little);
+        std.mem.writeInt(u32, dest[pos + 4 ..][0..4], @intCast(rd.end_key.len), .little);
+        pos += 8;
+        if (rd.start_key.len > 0) {
+            @memcpy(dest[pos .. pos + rd.start_key.len], rd.start_key);
+            pos += rd.start_key.len;
+        }
+        if (rd.end_key.len > 0) {
+            @memcpy(dest[pos .. pos + rd.end_key.len], rd.end_key);
+            pos += rd.end_key.len;
+        }
+    }
+    return pos;
+}
+
+/// Serializes a `WriteBatch` directly into `dest[0..encodedWriteBatchSize(batch)]`
+/// with zero allocations and exact byte-for-byte parity with `encodeBatchPayload`.
+pub fn encodeWriteBatchInto(dest: []u8, batch: *const WriteBatch) usize {
+    var pos: usize = 0;
+    std.mem.writeInt(u32, dest[pos..][0..4], @intCast(batch.entries.items.len), .little);
+    std.mem.writeInt(u32, dest[pos + 4 ..][0..4], @intCast(batch.range_deletes.items.len), .little);
+    pos += 8;
+
+    for (batch.entries.items) |e| {
+        dest[pos] = @intFromBool(e.is_tombstone);
+        std.mem.writeInt(u32, dest[pos + 1 ..][0..4], @intCast(e.key.len), .little);
+        const vlen: usize = if (e.is_tombstone) 0 else e.value.len;
+        std.mem.writeInt(u32, dest[pos + 5 ..][0..4], @intCast(vlen), .little);
+        pos += 9;
+        if (e.key.len > 0) {
+            @memcpy(dest[pos .. pos + e.key.len], e.key);
+            pos += e.key.len;
+        }
+        if (vlen > 0) {
+            @memcpy(dest[pos .. pos + vlen], e.value);
+            pos += vlen;
+        }
+    }
+
+    for (batch.range_deletes.items) |rd| {
+        std.mem.writeInt(u32, dest[pos..][0..4], @intCast(rd.start_key.len), .little);
+        std.mem.writeInt(u32, dest[pos + 4 ..][0..4], @intCast(rd.end_key.len), .little);
+        pos += 8;
+        if (rd.start_key.len > 0) {
+            @memcpy(dest[pos .. pos + rd.start_key.len], rd.start_key);
+            pos += rd.start_key.len;
+        }
+        if (rd.end_key.len > 0) {
+            @memcpy(dest[pos .. pos + rd.end_key.len], rd.end_key);
+            pos += rd.end_key.len;
+        }
+    }
+    return pos;
+}
+
 pub fn encodeBatchPayload(
     allocator: Allocator,
     entries: []const BatchEntry,
     range_deletes: []const RangeDelete,
 ) Allocator.Error![]u8 {
-    var buf: std.ArrayList(u8) = .empty;
-    errdefer buf.deinit(allocator);
-
-    var hdr: [8]u8 = undefined;
-    std.mem.writeInt(u32, hdr[0..4], @intCast(entries.len), .little);
-    std.mem.writeInt(u32, hdr[4..8], @intCast(range_deletes.len), .little);
-    try buf.appendSlice(allocator, &hdr);
-
-    for (entries) |e| {
-        try buf.append(allocator, @intFromBool(e.is_tombstone));
-        var lens: [8]u8 = undefined;
-        std.mem.writeInt(u32, lens[0..4], @intCast(e.key.len), .little);
-        const vlen: usize = if (e.is_tombstone) 0 else e.value.len;
-        std.mem.writeInt(u32, lens[4..8], @intCast(vlen), .little);
-        try buf.appendSlice(allocator, &lens);
-        try buf.appendSlice(allocator, e.key);
-        if (!e.is_tombstone and e.value.len > 0) {
-            try buf.appendSlice(allocator, e.value);
-        }
-    }
-
-    for (range_deletes) |rd| {
-        var lens: [8]u8 = undefined;
-        std.mem.writeInt(u32, lens[0..4], @intCast(rd.start_key.len), .little);
-        std.mem.writeInt(u32, lens[4..8], @intCast(rd.end_key.len), .little);
-        try buf.appendSlice(allocator, &lens);
-        try buf.appendSlice(allocator, rd.start_key);
-        try buf.appendSlice(allocator, rd.end_key);
-    }
-
-    return buf.toOwnedSlice(allocator);
+    const total = encodedBatchSize(entries, range_deletes);
+    const buf = try allocator.alloc(u8, total);
+    const written = encodeBatchPayloadInto(buf, entries, range_deletes);
+    std.debug.assert(written == total);
+    return buf;
 }
 
 pub const DecodedBatch = struct {
@@ -333,6 +421,26 @@ pub const SegmentInfo = struct {
     filename: []u8,
 };
 
+/// Detached coalesced WAL flush ticket for Pipelined 2-Phase Group Commit.
+/// Assigned a strictly monotonic `ticket_id` under `io_queue_mutex` during Phase 1 (zero disk I/O),
+/// then flushed to disk in strict FIFO `ticket_id` order during Phase 2 (`flushDetachedOrdered`)
+/// completely outside `engine_rwlock` and `LsmEngine.sync.rwlock`.
+pub const WalFlushTicket = struct {
+    ticket_id: u64 = 0,
+    max_seq: u64 = 0,
+    committed_count: u64 = 0,
+    buf: std.ArrayList(u8) = .empty,
+
+    pub fn deinit(self: *WalFlushTicket, allocator: Allocator) void {
+        self.buf.deinit(allocator);
+        self.* = .{};
+    }
+};
+pub const DetachedWalFlush = WalFlushTicket;
+
+const max_recycled_buf_cap: usize = 1024 * 1024;
+const direct_stack_frame_bytes: usize = 4096;
+
 /// Segmented append-only Write-Ahead Log over `StorageIO`.
 /// Frame layout: `len: u32 LE | crc32c: u32 LE | seq: u64 LE | payload: [len]u8`.
 pub const Wal = struct {
@@ -353,6 +461,19 @@ pub const Wal = struct {
     coalesce_active: bool = false,
     coalesce_buf: std.ArrayList(u8) = .empty,
     coalesce_max_seq: u64 = 0,
+
+    // Pipelined 2-phase flush ordering & buffer recycling state.
+    // `io_queue_mutex` is a tiny leaf lock (NEVER held across disk I/O);
+    // `wal_io_mutex` serializes actual disk operations (`pwriteAll`/`fsync`/segment rotation).
+    io_queue_mutex: SyncMutex = .init,
+    io_queue_cond: SyncCond = .init,
+    wal_io_mutex: SyncMutex = .init,
+    next_flush_ticket_id: u64 = 1,
+    last_flushed_ticket_id: u64 = 0,
+    flush_poisoned: bool = false,
+    flush_poison_err: ?WalError = null,
+    recycled_bufs: [4]std.ArrayList(u8) = @splat(.empty),
+    recycled_buf_count: usize = 0,
 
     pub fn open(allocator: Allocator, io: StorageIO, dir: []const u8, config: WalConfig) WalError!Wal {
         try io.mkdirAll(dir);
@@ -585,6 +706,15 @@ pub const Wal = struct {
     }
 
     pub fn beginCoalescedBatch(self: *Wal) void {
+        if (self.coalesce_buf.capacity == 0) {
+            self.io_queue_mutex.lock();
+            if (self.recycled_buf_count > 0) {
+                self.recycled_buf_count -= 1;
+                self.coalesce_buf = self.recycled_bufs[self.recycled_buf_count];
+                self.recycled_bufs[self.recycled_buf_count] = .empty;
+            }
+            self.io_queue_mutex.unlock();
+        }
         self.coalesce_buf.clearRetainingCapacity();
         self.coalesce_max_seq = 0;
         self.coalesce_active = true;
@@ -596,9 +726,181 @@ pub const Wal = struct {
         self.coalesce_active = false;
     }
 
+    fn recycleBufferLocked(self: *Wal, buf: *std.ArrayList(u8)) void {
+        if (buf.capacity > 0 and buf.capacity <= max_recycled_buf_cap and self.recycled_buf_count < self.recycled_bufs.len) {
+            buf.clearRetainingCapacity();
+            self.recycled_bufs[self.recycled_buf_count] = buf.*;
+            self.recycled_buf_count += 1;
+            buf.* = .empty;
+        } else {
+            buf.deinit(self.allocator);
+            buf.* = .empty;
+        }
+    }
+
+    fn recycleBuffer(self: *Wal, buf: *std.ArrayList(u8)) void {
+        self.io_queue_mutex.lock();
+        self.recycleBufferLocked(buf);
+        self.io_queue_mutex.unlock();
+    }
+
+    /// Acquires the next FIFO ticket turn for direct (non-detached) disk operations
+    /// so they strictly serialize AFTER all earlier detached pipelined WAL tickets.
+    fn acquireOrderedIoTurn(self: *Wal) WalError!u64 {
+        self.io_queue_mutex.lock();
+        const my_ticket = self.next_flush_ticket_id;
+        self.next_flush_ticket_id += 1;
+        while (self.last_flushed_ticket_id + 1 < my_ticket) {
+            self.io_queue_cond.wait(&self.io_queue_mutex);
+        }
+        if (self.flush_poisoned) {
+            const err = self.flush_poison_err orelse error.InputOutput;
+            self.last_flushed_ticket_id = my_ticket;
+            self.io_queue_cond.broadcast();
+            self.io_queue_mutex.unlock();
+            return err;
+        }
+        self.io_queue_mutex.unlock();
+        return my_ticket;
+    }
+
+    fn releaseOrderedIoTurn(self: *Wal, my_ticket: u64, poison_err: ?WalError) void {
+        self.io_queue_mutex.lock();
+        if (poison_err) |e| {
+            self.flush_poisoned = true;
+            if (self.flush_poison_err == null) self.flush_poison_err = e;
+        }
+        self.last_flushed_ticket_id = my_ticket;
+        self.io_queue_cond.broadcast();
+        self.io_queue_mutex.unlock();
+    }
+
+    /// Blocks until all previously detached WAL flush tickets have finished writing & fsyncing to disk.
+    pub fn waitForPendingFlushes(self: *Wal) WalError!void {
+        self.io_queue_mutex.lock();
+        defer self.io_queue_mutex.unlock();
+        while (self.last_flushed_ticket_id + 1 < self.next_flush_ticket_id) {
+            self.io_queue_cond.wait(&self.io_queue_mutex);
+        }
+        if (self.flush_poisoned) {
+            return self.flush_poison_err orelse error.InputOutput;
+        }
+    }
+
+    /// Detaches `self.coalesce_buf` into an owned `WalFlushTicket` with a strictly monotonic
+    /// `ticket_id` WITHOUT calling `pwriteAll` or `fsync`!
+    /// Caller MUST hold write serialization (`LsmEngine.sync.write_mutex`) and MUST pass the
+    /// returned ticket to `flushDetachedOrdered` (even if `ticket_id == 0`).
+    pub fn detachCoalescedLocked(self: *Wal, committed_count: u64) WalError!WalFlushTicket {
+        const max_seq = self.coalesce_max_seq;
+        self.coalesce_max_seq = 0;
+        self.coalesce_active = false;
+
+        if (self.coalesce_buf.items.len == 0) {
+            self.io_queue_mutex.lock();
+            const poisoned = self.flush_poisoned;
+            const poison_err = self.flush_poison_err;
+            self.io_queue_mutex.unlock();
+            if (poisoned) return poison_err orelse error.InputOutput;
+            return .{
+                .ticket_id = 0,
+                .max_seq = max_seq,
+                .committed_count = committed_count,
+                .buf = .empty,
+            };
+        }
+
+        self.io_queue_mutex.lock();
+        if (self.flush_poisoned) {
+            const err = self.flush_poison_err orelse error.InputOutput;
+            self.io_queue_mutex.unlock();
+            self.coalesce_buf.clearRetainingCapacity();
+            return err;
+        }
+
+        const ticket_id = self.next_flush_ticket_id;
+        self.next_flush_ticket_id += 1;
+
+        const detached_buf = self.coalesce_buf;
+        if (self.recycled_buf_count > 0) {
+            self.recycled_buf_count -= 1;
+            self.coalesce_buf = self.recycled_bufs[self.recycled_buf_count];
+            self.recycled_bufs[self.recycled_buf_count] = .empty;
+        } else {
+            self.coalesce_buf = .empty;
+        }
+        self.io_queue_mutex.unlock();
+
+        return .{
+            .ticket_id = ticket_id,
+            .max_seq = max_seq,
+            .committed_count = committed_count,
+            .buf = detached_buf,
+        };
+    }
+
+    /// Flushes a detached WAL ticket to disk in strict FIFO `ticket_id` order (`pwriteAll` + `fsync`
+    /// + optional `wal_durable.meta`), completely outside `engine_rwlock` and `LsmEngine.sync.rwlock`.
+    /// If any earlier detached ticket failed, fails closed immediately without acknowledging!
+    pub fn flushDetachedOrdered(self: *Wal, ticket: *WalFlushTicket) WalError!void {
+        if (ticket.ticket_id == 0) {
+            self.recycleBuffer(&ticket.buf);
+            self.io_queue_mutex.lock();
+            const poisoned = self.flush_poisoned;
+            const poison_err = self.flush_poison_err;
+            self.io_queue_mutex.unlock();
+            if (poisoned) return poison_err orelse error.InputOutput;
+            return;
+        }
+
+        // 1. Wait for strict FIFO ticket turn (NEVER holds `wal_io_mutex` while waiting)
+        self.io_queue_mutex.lock();
+        while (self.last_flushed_ticket_id + 1 < ticket.ticket_id) {
+            self.io_queue_cond.wait(&self.io_queue_mutex);
+        }
+        if (self.flush_poisoned) {
+            const err = self.flush_poison_err orelse error.InputOutput;
+            self.recycleBufferLocked(&ticket.buf);
+            self.last_flushed_ticket_id = ticket.ticket_id;
+            self.io_queue_cond.broadcast();
+            self.io_queue_mutex.unlock();
+            return err;
+        }
+        self.io_queue_mutex.unlock();
+
+        // 2. Execute disk write + fsync under `wal_io_mutex`
+        var io_err: ?WalError = null;
+        {
+            self.wal_io_mutex.lock();
+            defer self.wal_io_mutex.unlock();
+
+            self.writeAndSyncRawLocked(ticket.buf.items, ticket.max_seq, true) catch |err| {
+                io_err = err;
+            };
+        }
+
+        // 3. Recycle buffer, poison subsequent pipelined flushes on error, advance ticket watermark, wake next!
+        self.io_queue_mutex.lock();
+        self.recycleBufferLocked(&ticket.buf);
+        if (io_err) |err| {
+            self.flush_poisoned = true;
+            if (self.flush_poison_err == null) self.flush_poison_err = err;
+        }
+        self.last_flushed_ticket_id = ticket.ticket_id;
+        self.io_queue_cond.broadcast();
+        self.io_queue_mutex.unlock();
+
+        if (io_err) |err| return err;
+    }
+
     pub fn close(self: *Wal) void {
         self.coalesce_buf.deinit(self.allocator);
         self.coalesce_active = false;
+        for (0..self.recycled_buf_count) |i| {
+            self.recycled_bufs[i].deinit(self.allocator);
+            self.recycled_bufs[i] = .empty;
+        }
+        self.recycled_buf_count = 0;
         if (self.active_handle) |h| {
             self.io.close(h);
             self.active_handle = null;
@@ -793,7 +1095,7 @@ pub const Wal = struct {
         self.active_offset = wal_header_bytes;
     }
 
-    pub fn rotateSegment(self: *Wal) WalError!void {
+    fn rotateSegmentUnlocked(self: *Wal) WalError!void {
         if (self.active_handle) |h| {
             try self.io.fsync(h);
             if (self.shouldPreallocate()) {
@@ -806,6 +1108,156 @@ pub const Wal = struct {
         }
         const next_id = self.active_segment_id + 1;
         try self.createSegment(next_id);
+    }
+
+    pub fn rotateSegment(self: *Wal) WalError!void {
+        const turn = try self.acquireOrderedIoTurn();
+        defer self.releaseOrderedIoTurn(turn, null);
+
+        self.wal_io_mutex.lock();
+        defer self.wal_io_mutex.unlock();
+
+        try self.rotateSegmentUnlocked();
+    }
+
+    /// Caller MUST hold `self.wal_io_mutex` and own the current FIFO IO turn.
+    fn writeAndSyncRawLocked(self: *Wal, data: []const u8, batch_max_seq: u64, fsync_now: bool) WalError!void {
+        if (data.len > 0) {
+            if (self.active_offset > wal_header_bytes and self.active_offset + data.len > self.config.max_segment_bytes) {
+                try self.rotateSegmentUnlocked();
+            }
+            const h = self.active_handle orelse return error.InvalidHandle;
+            const prev_offset = self.active_offset;
+            self.io.pwriteAll(h, data, prev_offset) catch |err| {
+                self.rollbackUncommittedWrite(h, prev_offset, data.len);
+                return err;
+            };
+            if (fsync_now) {
+                self.io.fsync(h) catch |err| {
+                    self.rollbackUncommittedWrite(h, prev_offset, data.len);
+                    return err;
+                };
+            }
+            self.active_offset = prev_offset + data.len;
+            if (batch_max_seq > self.highest_written_seq) self.highest_written_seq = batch_max_seq;
+            _ = @atomicRmw(u64, &self.bytes_written, .Add, data.len, .monotonic);
+        } else if (fsync_now) {
+            const h = self.active_handle orelse return;
+            try self.io.fsync(h);
+        }
+
+        if (fsync_now and self.config.sync_durable_meta_per_commit) {
+            // NEVER truncate already-fsynced WAL frames if persisting `wal_durable.meta` fails!
+            // Return `error.DurableMetaFailed` so LSM advances `next_seq` past the fsynced frame(s)
+            // and fail-stops (poisons) instead of ever reusing a sequence number.
+            const new_durable = self.highest_written_seq;
+            if (new_durable > @atomicLoad(u64, &self.persisted_durable_seq, .acquire)) {
+                self.persistDurableWatermark(new_durable) catch return error.DurableMetaFailed;
+            }
+        }
+    }
+
+    inline fn finalizeFrameHeaderInPlace(frame_buf: []u8, seq: u64, payload_len: usize, durable_flag: bool) void {
+        const raw_len: u32 = @as(u32, @intCast(payload_len)) | (if (durable_flag) frame_flag_synced else 0);
+        std.mem.writeInt(u32, frame_buf[0..4], raw_len, .little);
+        std.mem.writeInt(u64, frame_buf[8..16], seq, .little);
+
+        var hasher = Crc32c.init();
+        hasher.update(frame_buf[0..4]); // raw_len (len + durable_flag)
+        hasher.update(frame_buf[8 .. frame_header_bytes + payload_len]); // seq + payload
+        std.mem.writeInt(u32, frame_buf[4..8], hasher.final(), .little);
+    }
+
+    /// Serializes a `WriteBatch` DIRECTLY into `self.coalesce_buf` (when coalescing with `!fsync_now`)
+    /// or a stack/single frame buffer (when writing directly), computing CRC32C and patching the
+    /// 16-byte frame header in-place with ZERO temporary `payload: []u8` allocation or extra copy!
+    pub fn appendBatchDirect(
+        self: *Wal,
+        seq: u64,
+        batch: *const WriteBatch,
+        durable_flag: bool,
+        fsync_now: bool,
+    ) WalError!void {
+        const payload_len = encodedWriteBatchSize(batch);
+        if (payload_len > self.config.max_frame_bytes) return error.FrameTooLarge;
+        const total_bytes = frame_header_bytes + payload_len;
+
+        if (self.coalesce_active and !fsync_now) {
+            const start_len = self.coalesce_buf.items.len;
+            try self.coalesce_buf.resize(self.allocator, start_len + total_bytes);
+            const frame_buf = self.coalesce_buf.items[start_len .. start_len + total_bytes];
+            const written = encodeWriteBatchInto(frame_buf[frame_header_bytes..], batch);
+            std.debug.assert(written == payload_len);
+            finalizeFrameHeaderInPlace(frame_buf, seq, payload_len, durable_flag);
+            if (seq > self.coalesce_max_seq) self.coalesce_max_seq = seq;
+            return;
+        }
+
+        var stack_buf: [direct_stack_frame_bytes]u8 = undefined;
+        const heap_buf: ?[]u8 = if (total_bytes > stack_buf.len)
+            try self.allocator.alloc(u8, total_bytes)
+        else
+            null;
+        defer if (heap_buf) |hb| self.allocator.free(hb);
+        const frame_buf = if (heap_buf) |hb| hb else stack_buf[0..total_bytes];
+
+        const written = encodeWriteBatchInto(frame_buf[frame_header_bytes..], batch);
+        std.debug.assert(written == payload_len);
+        finalizeFrameHeaderInPlace(frame_buf, seq, payload_len, durable_flag);
+
+        const turn = try self.acquireOrderedIoTurn();
+        defer self.releaseOrderedIoTurn(turn, null);
+
+        self.wal_io_mutex.lock();
+        defer self.wal_io_mutex.unlock();
+
+        try self.writeAndSyncRawLocked(frame_buf, seq, fsync_now);
+    }
+
+    /// Serializes `(entries, range_deletes)` DIRECTLY into `self.coalesce_buf` (when coalescing with
+    /// `!fsync_now`) or a stack/single frame buffer with ZERO temporary `payload: []u8` allocation!
+    pub fn appendBatchEntriesDirect(
+        self: *Wal,
+        seq: u64,
+        entries: []const BatchEntry,
+        range_deletes: []const RangeDelete,
+        durable_flag: bool,
+        fsync_now: bool,
+    ) WalError!void {
+        const payload_len = encodedBatchSize(entries, range_deletes);
+        if (payload_len > self.config.max_frame_bytes) return error.FrameTooLarge;
+        const total_bytes = frame_header_bytes + payload_len;
+
+        if (self.coalesce_active and !fsync_now) {
+            const start_len = self.coalesce_buf.items.len;
+            try self.coalesce_buf.resize(self.allocator, start_len + total_bytes);
+            const frame_buf = self.coalesce_buf.items[start_len .. start_len + total_bytes];
+            const written = encodeBatchPayloadInto(frame_buf[frame_header_bytes..], entries, range_deletes);
+            std.debug.assert(written == payload_len);
+            finalizeFrameHeaderInPlace(frame_buf, seq, payload_len, durable_flag);
+            if (seq > self.coalesce_max_seq) self.coalesce_max_seq = seq;
+            return;
+        }
+
+        var stack_buf: [direct_stack_frame_bytes]u8 = undefined;
+        const heap_buf: ?[]u8 = if (total_bytes > stack_buf.len)
+            try self.allocator.alloc(u8, total_bytes)
+        else
+            null;
+        defer if (heap_buf) |hb| self.allocator.free(hb);
+        const frame_buf = if (heap_buf) |hb| hb else stack_buf[0..total_bytes];
+
+        const written = encodeBatchPayloadInto(frame_buf[frame_header_bytes..], entries, range_deletes);
+        std.debug.assert(written == payload_len);
+        finalizeFrameHeaderInPlace(frame_buf, seq, payload_len, durable_flag);
+
+        const turn = try self.acquireOrderedIoTurn();
+        defer self.releaseOrderedIoTurn(turn, null);
+
+        self.wal_io_mutex.lock();
+        defer self.wal_io_mutex.unlock();
+
+        try self.writeAndSyncRawLocked(frame_buf, seq, fsync_now);
     }
 
     pub fn appendFrame(self: *Wal, seq: u64, payload: []const u8, sync: bool) WalError!void {
@@ -856,111 +1308,57 @@ pub const Wal = struct {
             try self.coalesce_buf.resize(self.allocator, start_len + total_bytes);
             var cpos: usize = start_len;
             for (frames) |f| {
-                const payload_len: u32 = @intCast(f.payload.len);
-                const raw_len: u32 = payload_len | (if (durable_flag) frame_flag_synced else 0);
-                std.mem.writeInt(u32, self.coalesce_buf.items[cpos..][0..4], raw_len, .little);
-                std.mem.writeInt(u64, self.coalesce_buf.items[cpos + 8 ..][0..8], f.seq, .little);
-                @memcpy(
-                    self.coalesce_buf.items[cpos + frame_header_bytes .. cpos + frame_header_bytes + f.payload.len],
-                    f.payload,
-                );
-
-                var hasher = Crc32c.init();
-                hasher.update(self.coalesce_buf.items[cpos..][0..4]);
-                hasher.update(self.coalesce_buf.items[cpos + 8 .. cpos + frame_header_bytes + f.payload.len]);
-                std.mem.writeInt(u32, self.coalesce_buf.items[cpos + 4 ..][0..4], hasher.final(), .little);
-
+                const frame_buf = self.coalesce_buf.items[cpos .. cpos + frame_header_bytes + f.payload.len];
+                @memcpy(frame_buf[frame_header_bytes..], f.payload);
+                finalizeFrameHeaderInPlace(frame_buf, f.seq, f.payload.len, durable_flag);
                 cpos += frame_header_bytes + f.payload.len;
             }
             if (batch_max_seq > self.coalesce_max_seq) self.coalesce_max_seq = batch_max_seq;
-            if (batch_max_seq > self.highest_written_seq) self.highest_written_seq = batch_max_seq;
             return;
         }
 
-        if (self.active_offset > wal_header_bytes and self.active_offset + total_bytes > self.config.max_segment_bytes) {
-            try self.rotateSegment();
-        }
-
-        const buf = try self.allocator.alloc(u8, total_bytes);
-        defer self.allocator.free(buf);
+        var stack_buf: [direct_stack_frame_bytes]u8 = undefined;
+        const heap_buf: ?[]u8 = if (total_bytes > stack_buf.len)
+            try self.allocator.alloc(u8, total_bytes)
+        else
+            null;
+        defer if (heap_buf) |hb| self.allocator.free(hb);
+        const buf = if (heap_buf) |hb| hb else stack_buf[0..total_bytes];
 
         var pos: usize = 0;
         for (frames) |f| {
-            const payload_len: u32 = @intCast(f.payload.len);
-            const raw_len: u32 = payload_len | (if (durable_flag) frame_flag_synced else 0);
-            std.mem.writeInt(u32, buf[pos..][0..4], raw_len, .little);
-            std.mem.writeInt(u64, buf[pos + 8 ..][0..8], f.seq, .little);
-            @memcpy(buf[pos + frame_header_bytes .. pos + frame_header_bytes + f.payload.len], f.payload);
-
-            var hasher = Crc32c.init();
-            hasher.update(buf[pos..][0..4]); // raw_len (len + durable_flag)
-            hasher.update(buf[pos + 8 .. pos + frame_header_bytes + f.payload.len]); // seq + payload
-            const crc = hasher.final();
-            std.mem.writeInt(u32, buf[pos + 4 ..][0..4], crc, .little);
-
+            const frame_buf = buf[pos .. pos + frame_header_bytes + f.payload.len];
+            @memcpy(frame_buf[frame_header_bytes..], f.payload);
+            finalizeFrameHeaderInPlace(frame_buf, f.seq, f.payload.len, durable_flag);
             pos += frame_header_bytes + f.payload.len;
         }
 
-        const h = self.active_handle orelse return error.InvalidHandle;
-        const prev_offset = self.active_offset;
-        self.io.pwriteAll(h, buf, prev_offset) catch |err| {
-            self.rollbackUncommittedWrite(h, prev_offset, buf.len);
-            return err;
-        };
-        if (fsync_now) {
-            self.io.fsync(h) catch |err| {
-                self.rollbackUncommittedWrite(h, prev_offset, buf.len);
-                return err;
-            };
-        }
-        self.active_offset = prev_offset + buf.len;
-        if (batch_max_seq > self.highest_written_seq) self.highest_written_seq = batch_max_seq;
-        _ = @atomicRmw(u64, &self.bytes_written, .Add, buf.len, .monotonic);
-        if (fsync_now and self.config.sync_durable_meta_per_commit) {
-            // NEVER truncate already-fsynced WAL frames if persisting `wal_durable.meta` fails!
-            // Return `error.DurableMetaFailed` so LSM advances `next_seq` past the fsynced frame(s)
-            // and fail-stops (poisons) instead of ever reusing a sequence number.
-            const new_durable = self.highest_written_seq;
-            if (new_durable > @atomicLoad(u64, &self.persisted_durable_seq, .acquire)) {
-                self.persistDurableWatermark(new_durable) catch return error.DurableMetaFailed;
-            }
-        }
+        const turn = try self.acquireOrderedIoTurn();
+        defer self.releaseOrderedIoTurn(turn, null);
+
+        self.wal_io_mutex.lock();
+        defer self.wal_io_mutex.unlock();
+
+        try self.writeAndSyncRawLocked(buf, batch_max_seq, fsync_now);
     }
 
     pub fn syncActive(self: *Wal) WalError!void {
+        const turn = try self.acquireOrderedIoTurn();
+        defer self.releaseOrderedIoTurn(turn, null);
+
+        self.wal_io_mutex.lock();
+        defer self.wal_io_mutex.unlock();
+
         if (self.coalesce_buf.items.len > 0) {
             const pending = self.coalesce_buf.items;
-            if (self.active_offset > wal_header_bytes and self.active_offset + pending.len > self.config.max_segment_bytes) {
-                try self.rotateSegment();
-            }
-            const h = self.active_handle orelse return error.InvalidHandle;
-            const prev_offset = self.active_offset;
-            self.io.pwriteAll(h, pending, prev_offset) catch |err| {
-                self.rollbackUncommittedWrite(h, prev_offset, pending.len);
-                return err;
-            };
-            self.io.fsync(h) catch |err| {
-                self.rollbackUncommittedWrite(h, prev_offset, pending.len);
-                return err;
-            };
-            self.active_offset = prev_offset + pending.len;
-            _ = @atomicRmw(u64, &self.bytes_written, .Add, pending.len, .monotonic);
-            if (self.coalesce_max_seq > self.highest_written_seq) {
-                self.highest_written_seq = self.coalesce_max_seq;
-            }
+            const max_seq = self.coalesce_max_seq;
+            try self.writeAndSyncRawLocked(pending, max_seq, true);
             self.coalesce_buf.clearRetainingCapacity();
             self.coalesce_max_seq = 0;
             self.coalesce_active = false;
         } else {
             self.coalesce_active = false;
-            const h = self.active_handle orelse return;
-            try self.io.fsync(h);
-        }
-        if (self.config.sync_durable_meta_per_commit) {
-            const cur_durable = @atomicLoad(u64, &self.persisted_durable_seq, .acquire);
-            if (self.highest_written_seq > cur_durable) {
-                self.persistDurableWatermark(self.highest_written_seq) catch return error.DurableMetaFailed;
-            }
+            try self.writeAndSyncRawLocked(&.{}, 0, true);
         }
     }
 
@@ -2025,5 +2423,221 @@ test "Wave 15 (P1): Pre-zeroed WAL segments — clean reopen, torn tail before z
         }.onFrame);
         try testing.expectEqual(@as(u64, 2), max_seq);
         try testing.expectEqualSlices(u64, &.{ 1, 2 }, replayed.items);
+    }
+}
+
+test "Wave 16: Direct WAL serialization (appendBatchDirect & appendBatchEntriesDirect) matches encodeBatchPayload + appendFramesWithDurability byte-for-byte" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(1601);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    const cfg = WalConfig{
+        .max_segment_bytes = 256 * 1024,
+        .preallocate_segments = false,
+        .sync_durable_meta_per_commit = false,
+    };
+
+    var wal_ref = try Wal.open(testing.allocator, sio, "w16_ref/wal", cfg);
+    defer wal_ref.close();
+    var wal_dir = try Wal.open(testing.allocator, sio, "w16_direct/wal", cfg);
+    defer wal_dir.close();
+    var wal_ent = try Wal.open(testing.allocator, sio, "w16_entries/wal", cfg);
+    defer wal_ent.close();
+
+    // Build varied WriteBatch + matching BatchEntry/RangeDelete slices (puts, empty val, tombstone, range deletes)
+    var wb1 = WriteBatch.init(testing.allocator);
+    defer wb1.deinit();
+    try wb1.put("k1", "value-one");
+    try wb1.put("k-empty", "");
+    try wb1.delete("k-tomb");
+    try wb1.deleteRange("ra", "rz");
+    try wb1.deleteRange("s0", "");
+
+    const entries1 = [_]BatchEntry{
+        .{ .key = "k1", .value = "value-one", .is_tombstone = false },
+        .{ .key = "k-empty", .value = "", .is_tombstone = false },
+        .{ .key = "k-tomb", .value = "ignored-for-tombstone", .is_tombstone = true },
+    };
+    const rds1 = [_]RangeDelete{
+        .{ .start_key = "ra", .end_key = "rz" },
+        .{ .start_key = "s0", .end_key = "" },
+    };
+
+    // Large payload (> 4 KiB stack threshold) to exercise heap path as well
+    const big_val = try testing.allocator.alloc(u8, 6000);
+    defer testing.allocator.free(big_val);
+    for (big_val, 0..) |*b, i| b.* = @truncate(i * 17 +% 3);
+
+    var wb2 = WriteBatch.init(testing.allocator);
+    defer wb2.deinit();
+    try wb2.put("big-key", big_val);
+    const entries2 = [_]BatchEntry{.{ .key = "big-key", .value = big_val, .is_tombstone = false }};
+
+    // 1. Coalesced mode (`coalesce_active = true, fsync_now = false`)
+    wal_ref.beginCoalescedBatch();
+    wal_dir.beginCoalescedBatch();
+    wal_ent.beginCoalescedBatch();
+
+    const p1 = try encodeBatchPayload(testing.allocator, &entries1, &rds1);
+    defer testing.allocator.free(p1);
+    const p2 = try encodeBatchPayload(testing.allocator, &entries2, &.{});
+    defer testing.allocator.free(p2);
+
+    try testing.expectEqual(p1.len, encodedWriteBatchSize(&wb1));
+    try testing.expectEqual(p1.len, encodedBatchSize(&entries1, &rds1));
+    try testing.expectEqual(p2.len, encodedWriteBatchSize(&wb2));
+
+    try wal_ref.appendFramesWithDurability(&.{.{ .seq = 1, .payload = p1 }}, true, false);
+    try wal_ref.appendFramesWithDurability(&.{.{ .seq = 2, .payload = p2 }}, false, false);
+
+    try wal_dir.appendBatchDirect(1, &wb1, true, false);
+    try wal_dir.appendBatchDirect(2, &wb2, false, false);
+
+    try wal_ent.appendBatchEntriesDirect(1, &entries1, &rds1, true, false);
+    try wal_ent.appendBatchEntriesDirect(2, &entries2, &.{}, false, false);
+
+    // Exact byte-for-byte equality inside `coalesce_buf`!
+    try testing.expectEqualSlices(u8, wal_ref.coalesce_buf.items, wal_dir.coalesce_buf.items);
+    try testing.expectEqualSlices(u8, wal_ref.coalesce_buf.items, wal_ent.coalesce_buf.items);
+
+    try wal_ref.syncActive();
+    try wal_dir.syncActive();
+    try wal_ent.syncActive();
+
+    // 2. Direct immediate-sync mode (small + large frames)
+    try wal_ref.appendFramesWithDurability(&.{.{ .seq = 3, .payload = p1 }}, true, true);
+    try wal_ref.appendFramesWithDurability(&.{.{ .seq = 4, .payload = p2 }}, true, true);
+
+    try wal_dir.appendBatchDirect(3, &wb1, true, true);
+    try wal_dir.appendBatchDirect(4, &wb2, true, true);
+
+    try wal_ent.appendBatchEntriesDirect(3, &entries1, &rds1, true, true);
+    try wal_ent.appendBatchEntriesDirect(4, &entries2, &.{}, true, true);
+
+    // Compare entire segment files byte-for-byte!
+    const sz_ref = try sio.fileSize(wal_ref.active_handle.?);
+    const sz_dir = try sio.fileSize(wal_dir.active_handle.?);
+    const sz_ent = try sio.fileSize(wal_ent.active_handle.?);
+    try testing.expectEqual(sz_ref, sz_dir);
+    try testing.expectEqual(sz_ref, sz_ent);
+
+    const b_ref = try testing.allocator.alloc(u8, @intCast(sz_ref));
+    defer testing.allocator.free(b_ref);
+    const b_dir = try testing.allocator.alloc(u8, @intCast(sz_dir));
+    defer testing.allocator.free(b_dir);
+    const b_ent = try testing.allocator.alloc(u8, @intCast(sz_ent));
+    defer testing.allocator.free(b_ent);
+
+    _ = try sio.preadAll(wal_ref.active_handle.?, b_ref, 0);
+    _ = try sio.preadAll(wal_dir.active_handle.?, b_dir, 0);
+    _ = try sio.preadAll(wal_ent.active_handle.?, b_ent, 0);
+    try testing.expectEqualSlices(u8, b_ref, b_dir);
+    try testing.expectEqualSlices(u8, b_ref, b_ent);
+}
+
+test "Wave 16: Pipelined detachCoalescedLocked + flushDetachedOrdered enforces strict FIFO order, buffer reuse, and fail-closed poison propagation" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(1602);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    // Part 1: Strict FIFO order across concurrent detached tickets + buffer recycling
+    {
+        var wal = try Wal.open(testing.allocator, sio, "w16_fifo/wal", .{
+            .preallocate_segments = false,
+            .sync_durable_meta_per_commit = true,
+        });
+        defer wal.close();
+
+        var wb1 = WriteBatch.init(testing.allocator);
+        defer wb1.deinit();
+        try wb1.put("k1", "v1");
+        wal.beginCoalescedBatch();
+        try wal.appendBatchDirect(1, &wb1, true, false);
+        var t1 = try wal.detachCoalescedLocked(1);
+
+        var wb2 = WriteBatch.init(testing.allocator);
+        defer wb2.deinit();
+        try wb2.put("k2", "v2");
+        wal.beginCoalescedBatch();
+        try wal.appendBatchDirect(2, &wb2, true, false);
+        var t2 = try wal.detachCoalescedLocked(1);
+
+        try testing.expectEqual(@as(u64, 1), t1.ticket_id);
+        try testing.expectEqual(@as(u64, 2), t2.ticket_id);
+
+        if (comptime block_cache_mod.can_use_threads) {
+            // Launch ticket 2 FIRST on a worker thread; it MUST wait for ticket 1 before writing!
+            var t2_err: ?anyerror = null;
+            const Ctx = struct {
+                w: *Wal,
+                t: *WalFlushTicket,
+                err_out: *?anyerror,
+                fn run(c: @This()) void {
+                    c.w.flushDetachedOrdered(c.t) catch |e| {
+                        c.err_out.* = e;
+                    };
+                }
+            };
+            const th = try std.Thread.spawn(.{}, Ctx.run, .{Ctx{ .w = &wal, .t = &t2, .err_out = &t2_err }});
+            std.Thread.yield() catch {};
+            try wal.flushDetachedOrdered(&t1);
+            th.join();
+            try testing.expect(t2_err == null);
+        } else {
+            try wal.flushDetachedOrdered(&t1);
+            try wal.flushDetachedOrdered(&t2);
+        }
+
+        try testing.expectEqual(@as(u64, 2), wal.persistedDurableSeq());
+        try testing.expect(wal.recycled_buf_count >= 1);
+    }
+
+    // Reopen and verify seqs 1, 2 were persisted in exact order
+    {
+        var wal2 = try Wal.open(testing.allocator, sio, "w16_fifo/wal", .{ .preallocate_segments = false });
+        defer wal2.close();
+        var replayed: std.ArrayList(u64) = .empty;
+        defer replayed.deinit(testing.allocator);
+        const max_seq = try wal2.recoverAndReplay(1, &replayed, struct {
+            fn onFrame(list: *std.ArrayList(u64), seq: u64, _: []const u8) !void {
+                try list.append(std.testing.allocator, seq);
+            }
+        }.onFrame);
+        try testing.expectEqual(@as(u64, 2), max_seq);
+        try testing.expectEqualSlices(u64, &.{ 1, 2 }, replayed.items);
+    }
+
+    // Part 2: Ticket 1 failure poisons Ticket 2 so Ticket 2 NEVER returns Ok even after disk recovers!
+    {
+        var wal = try Wal.open(testing.allocator, sio, "w16_poison/wal", .{
+            .preallocate_segments = false,
+            .sync_durable_meta_per_commit = false,
+        });
+        defer wal.close();
+
+        var wb1 = WriteBatch.init(testing.allocator);
+        defer wb1.deinit();
+        try wb1.put("p1", "0123456789abcdef0123456789abcdef");
+        wal.beginCoalescedBatch();
+        try wal.appendBatchDirect(1, &wb1, true, false);
+        var t1 = try wal.detachCoalescedLocked(1);
+
+        var wb2 = WriteBatch.init(testing.allocator);
+        defer wb2.deinit();
+        try wb2.put("p2", "short");
+        wal.beginCoalescedBatch();
+        try wal.appendBatchDirect(2, &wb2, true, false);
+        var t2 = try wal.detachCoalescedLocked(1);
+
+        // Force ENOSPC for ticket 1
+        sim.faults.enospc_after_bytes = sim.totalBytesUsed() + 4;
+        try testing.expectError(error.NoSpaceLeft, wal.flushDetachedOrdered(&t1));
+        // Clear ENOSPC before ticket 2 flushes: ticket 2 MUST STILL fail closed!
+        sim.faults.enospc_after_bytes = null;
+        try testing.expectError(error.NoSpaceLeft, wal.flushDetachedOrdered(&t2));
     }
 }

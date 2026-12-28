@@ -1142,6 +1142,7 @@ pub const ServerRuntime = struct {
             _ = std.posix.poll(&.{}, 25) catch {};
             if (self.backup_stop.load(.acquire)) break;
             if (self.active_ws_conns.load(.acquire) == 0) continue;
+            if (self.lsm.isWalPipelineActive()) continue;
             self.lockEngineShared();
             const has_subs = self.realtime_engine.activeCount() > 0;
             self.unlockEngineShared();
@@ -1953,14 +1954,15 @@ pub const ServerRuntime = struct {
 
         if (dec.exact_get) {
             const start_ns = self.clock.clock().nowNs();
-            const got = self.partition_engine.getWithMetadata(allocator, dec.ast.collection_path, auth, null) catch |err| switch (err) {
+            const read_snap_seq = self.lsm.latestSeq();
+            const got = self.partition_engine.getWithMetadata(allocator, dec.ast.collection_path, auth, read_snap_seq) catch |err| switch (err) {
                 error.PermissionDenied => return encodeErrorFrame(allocator, request_id, .permission_denied, "permission denied", ""),
                 error.NoMatchingBoundary => return encodeErrorFrame(allocator, request_id, .invalid_path, "no matching boundary", ""),
                 else => return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), ""),
             };
             defer got.deinit(allocator);
 
-            const snap_rev = if (got.partition_id.len > 0) (self.partition_engine.currentRevision(got.partition_id, null) catch 0) else 0;
+            const snap_rev = if (got.partition_id.len > 0) (self.partition_engine.currentRevision(got.partition_id, read_snap_seq) catch 0) else 0;
 
             var items_buf: [1]RecordEnvelope = undefined;
             var items_len: usize = 0;
@@ -1977,7 +1979,7 @@ pub const ServerRuntime = struct {
             }
 
             const refs = if (items_len == 1 and dec.ast.include_refs.len > 0 and got.value == .object)
-                try query.RefResolver.resolveIncludedRefs(allocator, &self.partition_engine, items_buf[0..1], dec.ast.include_refs, auth, null)
+                try query.RefResolver.resolveIncludedRefs(allocator, &self.partition_engine, items_buf[0..1], dec.ast.include_refs, auth, read_snap_seq)
             else
                 try allocator.alloc(query.RefResult, 0);
             defer query.RefResolver.freeResults(allocator, refs);
@@ -2161,20 +2163,27 @@ pub const ServerRuntime = struct {
 
         const batch = batch_buf[0..batch_len];
 
-        // Execute the drained batch under a single exclusive engine lock + ONE WAL fsync.
+        // --- PHASE 1 (Apply under exclusive `engine_rwlock`, ZERO `fdatasync`!) ---
+        // Serializes in-memory mutations with applied visibility (preserving OCC, receipts, and
+        // causal revisions across pipelined batches) and detaches the coalesced WAL buffer.
         self.lockEngineExclusive();
         var committed_count: usize = 0;
-        var sync_failed = false;
-        var has_dirty_subs = false;
+        var detach_err: ?anyerror = null;
+        var wal_ticket: ?zdb_core.storage.wal.WalFlushTicket = null;
+        var has_active_subs = false;
         {
             const prev_sync = self.partition_engine.sync_wal;
             const prev_defer = self.partition_engine.defer_wal_sync;
             defer self.partition_engine.defer_wal_sync = prev_defer;
+
+            const applied_guard = self.lsm.beginAppliedVisibility();
+            defer applied_guard.deinit();
+
             if (prev_sync) {
                 self.partition_engine.defer_wal_sync = true;
-                self.lsm.wal.beginCoalescedBatch();
+                self.lsm.beginWalPipelineBatch();
             }
-            defer if (prev_sync) self.lsm.wal.abortCoalescedBatch();
+            defer if (prev_sync) self.lsm.abortWalPipelineBatch();
 
             for (batch) |w| {
                 if (w.env.op != .delete and w.env.op != .tx) {
@@ -2188,34 +2197,69 @@ pub const ServerRuntime = struct {
             }
 
             if (prev_sync and committed_count > 0) {
-                self.lsm.syncWal(committed_count) catch |sync_err| {
-                    sync_failed = true;
+                if (self.lsm.detachPendingWal(@intCast(committed_count))) |ticket| {
+                    wal_ticket = ticket;
+                } else |err| {
+                    detach_err = err;
                     self.lsm.setPoisoned();
-                    for (batch) |w| {
-                        if (w.result) |res| {
-                            if (res) |outcome| {
-                                if (outcome == .ok) {
-                                    outcome.deinit(self.allocator);
-                                    w.result = sync_err;
-                                }
-                            } else |_| {}
-                        }
-                    }
-                };
+                }
             }
 
-            if (!sync_failed) {
-                self.realtime_engine.flushCoalesced() catch {};
-                has_dirty_subs = self.realtime_engine.dirtySubsCount() > 0;
-            }
+            has_active_subs = self.realtime_engine.activeCount() > 0;
             self.gc_batch_count +%= 1;
-            const now_health_ns = self.clock.clock().nowNs();
-            if (sync_failed or (self.gc_batch_count & 15) == 0 or (now_health_ns - self.gc_last_health_refresh_ns) >= 10 * std.time.ns_per_ms) {
-                self.refreshAtomicHealthSnapshotLocked();
-                self.gc_last_health_refresh_ns = now_health_ns;
-            }
         }
         self.unlockEngineExclusive();
+
+        // Release Phase 1 leadership & wake next queued leader IMMEDIATELY BEFORE `fdatasync`
+        // so batch k+1 runs Phase 1 Apply in parallel with batch k's Phase 2 disk sync, while
+        // concurrent readers run freely at `durable_seq` without blocking on `fdatasync`!
+        self.gc_mutex.lockUncancelable(self.io);
+        self.gc_leader_active = false;
+        if (self.gc_queue.items.len > 0) {
+            self.gc_queue.items[0].cond.signal(self.io);
+        }
+        self.gc_mutex.unlock(self.io);
+
+        // --- PHASE 2 (Durable WAL `pwriteAll + fdatasync`, ZERO `engine_rwlock` held!) ---
+        var sync_failed = (detach_err != null);
+        if (detach_err) |derr| {
+            for (batch) |w| {
+                if (w.result) |res| {
+                    if (res) |outcome| {
+                        if (outcome == .ok) {
+                            outcome.deinit(self.allocator);
+                            w.result = derr;
+                        }
+                    } else |_| {}
+                }
+            }
+        } else if (wal_ticket) |*ticket| {
+            self.lsm.syncDetachedWal(ticket) catch |sync_err| {
+                sync_failed = true;
+                self.lsm.setPoisoned();
+                for (batch) |w| {
+                    if (w.result) |res| {
+                        if (res) |outcome| {
+                            if (outcome == .ok) {
+                                outcome.deinit(self.allocator);
+                                w.result = sync_err;
+                            }
+                        } else |_| {}
+                    }
+                }
+            };
+        }
+
+        // Lock-free atomic health snapshot update after Phase 2 completes
+        if (sync_failed) {
+            self.ready_atomic.store(false, .release);
+        } else if (committed_count > 0) {
+            const dseq = self.lsm.latestDurableSeq();
+            var cur_cached = self.cached_seq_atomic.load(.monotonic);
+            while (dseq > cur_cached) {
+                cur_cached = self.cached_seq_atomic.cmpxchgWeak(cur_cached, dseq, .release, .monotonic) orelse break;
+            }
+        }
 
         // Snapshot per-waiter metric inputs into stack arrays BEFORE waking followers (prevents UAF).
         var ok_starts: [64]i64 = undefined;
@@ -2233,22 +2277,22 @@ pub const ServerRuntime = struct {
             }
         }
 
-        // Immediately mark completed waiters done, signal each follower individually (no thundering herd),
-        // release leadership, and wake the next queued leader BEFORE recording metrics or broadcasting deltas.
-        self.gc_mutex.lockUncancelable(self.io);
-        for (batch) |w| {
-            w.done = true;
-            if (w != &waiter) {
-                w.cond.signal(self.io);
+        // Immediately mark completed waiters done & signal each follower individually
+        // (zero extra `gc_mutex` lock at 1c when `batch.len == 1`!).
+        if (batch.len > 1) {
+            self.gc_mutex.lockUncancelable(self.io);
+            for (batch) |w| {
+                w.done = true;
+                if (w != &waiter) {
+                    w.cond.signal(self.io);
+                }
             }
+            self.gc_mutex.unlock(self.io);
+        } else {
+            waiter.done = true;
         }
-        self.gc_leader_active = false;
-        if (self.gc_queue.items.len > 0) {
-            self.gc_queue.items[0].cond.signal(self.io);
-        }
-        self.gc_mutex.unlock(self.io);
 
-        // Record lock-free commit metrics after releasing waiters & next leader.
+        // Record lock-free commit metrics after waking followers.
         if (ok_count > 0) {
             const end_ns = self.clock.clock().nowNs();
             for (0..ok_count) |i| {
@@ -2260,8 +2304,8 @@ pub const ServerRuntime = struct {
             }
         }
 
-        // Broadcast pending realtime deltas ONCE for the batch when matching subscriptions are dirty.
-        if (ok_count > 0 and has_dirty_subs and !sync_failed) {
+        // Broadcast pending realtime deltas strictly AFTER Phase 2 fdatasync succeeds!
+        if (ok_count > 0 and has_active_subs and !sync_failed) {
             self.broadcastPendingDeltas();
         }
 
@@ -2483,6 +2527,9 @@ pub const ServerRuntime = struct {
         }
 
         self.lockEngineExclusive();
+        if (self.lsm.isWalPipelineActive()) {
+            self.lsm.waitForWalPipelineDrain();
+        }
         if (self.realtime_engine.backpressure.connections.get(conn.id) == null) {
             self.realtime_engine.registerConnection(conn.id, "default") catch |err| {
                 self.unlockEngineExclusive();
@@ -5328,6 +5375,18 @@ pub const ServerRuntime = struct {
         self.ws_mutex.lockUncancelable(self.io);
         self.lockEngineExclusive();
 
+        // Ensure all in-flight pipelined WAL flushes are durable before emitting ANY realtime event!
+        // Safe & deadlock-free: Phase 2 never acquires `engine_rwlock` or `ws_mutex`, and holding
+        // `engine_rwlock` exclusively prevents new Phase 1 batches from starting until drain completes.
+        if (self.lsm.isWalPipelineActive()) {
+            self.lsm.waitForWalPipelineDrain();
+        }
+        if (self.lsm.isPoisoned()) {
+            self.unlockEngineExclusive();
+            self.ws_mutex.unlock(self.io);
+            return;
+        }
+
         const epoch = self.partition_engine.databaseEpoch();
         const sec_ver = self.partition_engine.currentSecurityVersion();
 
@@ -7893,4 +7952,197 @@ test "Wave 15 P5: unmaskWsPayloadInPlace 64-bit XOR and finishWireFrameInPlace p
     const ref_frame = try wire.encodeFrame(testing.allocator, .query_resp, 0, 12345, payload);
     defer testing.allocator.free(ref_frame);
     try testing.expectEqualSlices(u8, ref_frame, fast_frame);
+}
+
+test "Wave 16: Pipelined 2-Phase executeMutateSingleNode serializes concurrent writers with linearizable concurrent readers and durable persistence" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/w16_pipe_srv", .{&tmp.sub_path});
+    defer testing.allocator.free(data_path);
+
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=single-node",
+        "--listen=127.0.0.1:0",
+        "--data-dir",
+        data_path,
+        "--allow-anonymous-dev",
+    }, null);
+    defer cfg.deinit();
+
+    const num_writers = 6;
+    const writes_per_writer = 20;
+    const total_writes = num_writers * writes_per_writer;
+
+    {
+        const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+        defer rt.destroy();
+
+        var stop_readers = std.atomic.Value(bool).init(false);
+        var failed = std.atomic.Value(bool).init(false);
+        var read_count = std.atomic.Value(usize).init(0);
+
+        const ReaderCtx = struct {
+            rt: *ServerRuntime,
+            stop: *std.atomic.Value(bool),
+            failed: *std.atomic.Value(bool),
+            reads: *std.atomic.Value(usize),
+
+            fn run(c: @This()) void {
+                const p = Path.parse("/notes/shared") catch {
+                    c.failed.store(true, .release);
+                    return;
+                };
+                var last_rev: u64 = 0;
+                while (!c.stop.load(.acquire)) {
+                    c.rt.lockEngineShared();
+                    const snap = c.rt.lsm.latestSeq();
+                    const got = c.rt.partition_engine.getWithMetadata(testing.allocator, p, null, snap) catch {
+                        c.rt.unlockEngineShared();
+                        c.failed.store(true, .release);
+                        return;
+                    };
+                    c.rt.unlockEngineShared();
+                    defer got.deinit(testing.allocator);
+
+                    // Observed revisions on `/notes/shared` must be strictly monotonic (never regress)
+                    if (got.found) {
+                        if (got.revision < last_rev) {
+                            c.failed.store(true, .release);
+                            return;
+                        }
+                        last_rev = got.revision;
+                    }
+                    _ = c.reads.fetchAdd(1, .monotonic);
+                }
+            }
+        };
+
+        const WriterCtx = struct {
+            rt: *ServerRuntime,
+            tid: usize,
+            failed: *std.atomic.Value(bool),
+
+            fn run(c: @This()) void {
+                for (0..writes_per_writer) |i| {
+                    var cid_buf: [24]u8 = undefined;
+                    const cid = std.fmt.bufPrint(&cid_buf, "w{d}", .{c.tid}) catch {
+                        c.failed.store(true, .release);
+                        return;
+                    };
+                    var pbuf: [32]u8 = undefined;
+                    const pstr = std.fmt.bufPrint(&pbuf, "/notes/w{d}_{d}", .{ c.tid, i }) catch {
+                        c.failed.store(true, .release);
+                        return;
+                    };
+                    const path = Path.parse(pstr) catch {
+                        c.failed.store(true, .release);
+                        return;
+                    };
+                    const payload = model.buildCanonicalObject(testing.allocator, &.{
+                        .{ .key = "tid", .value = .{ .int64 = @intCast(c.tid) } },
+                        .{ .key = "seq", .value = .{ .int64 = @intCast(i) } },
+                    }) catch {
+                        c.failed.store(true, .release);
+                        return;
+                    };
+                    defer payload.deinit(testing.allocator);
+
+                    var mid_buf: [24]u8 = undefined;
+                    const mid = std.fmt.bufPrint(&mid_buf, "m{d}_{d}", .{ c.tid, i + 1 }) catch {
+                        c.failed.store(true, .release);
+                        return;
+                    };
+                    const outcome = c.rt.executeMutateSingleNode(.{
+                        .client_id = cid,
+                        .mutation_id = mid,
+                        .op = .set,
+                        .path = path,
+                        .payload = payload,
+                    }, null, c.rt.clock.clock().nowNs()) catch {
+                        c.failed.store(true, .release);
+                        return;
+                    };
+                    defer outcome.deinit(c.rt.allocator);
+                    if (outcome != .ok) {
+                        c.failed.store(true, .release);
+                        return;
+                    }
+
+                    // Also serialize updates onto a shared key `/notes/shared`
+                    const shared_path = Path.parse("/notes/shared") catch {
+                        c.failed.store(true, .release);
+                        return;
+                    };
+                    var smid_buf: [24]u8 = undefined;
+                    const smid = std.fmt.bufPrint(&smid_buf, "sm{d}_{d}", .{ c.tid, i + 1 }) catch {
+                        c.failed.store(true, .release);
+                        return;
+                    };
+                    const shared_out = c.rt.executeMutateSingleNode(.{
+                        .client_id = cid,
+                        .mutation_id = smid,
+                        .op = .set,
+                        .path = shared_path,
+                        .payload = payload,
+                    }, null, c.rt.clock.clock().nowNs()) catch {
+                        c.failed.store(true, .release);
+                        return;
+                    };
+                    defer shared_out.deinit(c.rt.allocator);
+                    if (shared_out != .ok) {
+                        c.failed.store(true, .release);
+                        return;
+                    }
+                }
+            }
+        };
+
+        var readers: [2]std.Thread = undefined;
+        for (&readers) |*r| {
+            r.* = try std.Thread.spawn(.{}, ReaderCtx.run, .{ReaderCtx{
+                .rt = rt,
+                .stop = &stop_readers,
+                .failed = &failed,
+                .reads = &read_count,
+            }});
+        }
+
+        var writers: [num_writers]std.Thread = undefined;
+        for (&writers, 0..) |*w, tid| {
+            w.* = try std.Thread.spawn(.{}, WriterCtx.run, .{WriterCtx{
+                .rt = rt,
+                .tid = tid,
+                .failed = &failed,
+            }});
+        }
+        for (&writers) |*w| w.join();
+        stop_readers.store(true, .release);
+        for (&readers) |*r| r.join();
+
+        try testing.expect(!failed.load(.acquire));
+        try testing.expect(read_count.load(.acquire) > 0);
+        try testing.expectEqual(rt.lsm.latestAppliedSeq(), rt.lsm.latestDurableSeq());
+        try testing.expect(rt.lsm.stats().group_commit_batches >= total_writes * 2);
+    }
+
+    // Reopen ServerRuntime from disk and verify 100% of acknowledged writes persisted!
+    {
+        const rt2 = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+        defer rt2.destroy();
+
+        for (0..num_writers) |tid| {
+            for (0..writes_per_writer) |i| {
+                var pbuf: [32]u8 = undefined;
+                const pstr = try std.fmt.bufPrint(&pbuf, "/notes/w{d}_{d}", .{ tid, i });
+                const got = try rt2.partition_engine.getWithMetadata(testing.allocator, try Path.parse(pstr), null, null);
+                defer got.deinit(testing.allocator);
+                try testing.expect(got.found);
+            }
+        }
+        const shared = try rt2.partition_engine.getWithMetadata(testing.allocator, try Path.parse("/notes/shared"), null, null);
+        defer shared.deinit(testing.allocator);
+        try testing.expect(shared.found);
+    }
 }
