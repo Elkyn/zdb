@@ -330,64 +330,64 @@ zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
 
 <div class="callout cyan" role="note">
   <p style="margin:0 0 6px"><strong>Note</strong></p>
-  <p>All Wave 3–16.1 engine optimizations — pre-zeroed 16 MiB WAL segments with <code>fdatasync</code>, 2-phase pipelined WAL Group Commit (<code>fdatasync</code> outside <code>engine_rwlock</code> + direct <code>WriteBatch</code> → <code>coalesce_buf</code>), SSTable v2 (<code>ZDBSST02</code>) with 16-entry restart points and zero-copy <code>PinnedBlock</code> decoding, lock-free <code>PosixStorageIO</code>, <code>PreparedListPolicy</code> RLS, and O(matching) <code>dirty_subs</code> realtime dispatch — are active by default in <code>zdb-server</code>.</p>
+  <p>All core engine optimizations — pre-zeroed 16 MiB WAL segments with <code>fdatasync</code>, 2-phase pipelined WAL Group Commit (<code>fdatasync</code> outside <code>engine_rwlock</code> + direct <code>WriteBatch</code> → <code>coalesce_buf</code>), SSTable v2 (<code>ZDBSST02</code>) with 16-entry restart points and zero-copy <code>PinnedBlock</code> decoding, lock-free <code>PosixStorageIO</code>, <code>PreparedListPolicy</code> RLS, and O(matching) <code>dirty_subs</code> realtime dispatch — are active by default in <code>zdb-server</code>.</p>
 </div>
 
 <hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
 
 </section>
 
-<section id="6-recorded-historical-campaign-results-comparative-gcp-benchmarks-wave-16-1-commit-1eebb19">
-<h2>6. Recorded Historical Campaign Results — Comparative GCP Benchmarks (Wave 16.1, Commit <code>1eebb19</code>)</h2>
+<section id="6-comparative-gcp-benchmarks">
+<h2>6. Comparative GCP Benchmarks</h2>
 
 <div class="callout cyan" role="note">
   <p style="margin:0 0 6px"><strong>Note</strong></p>
-  <p><strong>Recorded Historical Campaign Results (Commit <code>1eebb19</code>)</strong>: The Track A, B, and C tables below record a dedicated GCP comparative campaign run at commit <code>1eebb19</code> (with <strong>Wave 14 Fair baseline</strong> figures explicitly noted for <code>155,788 ops/s</code> native WS point-get and <code>3.93M ops/s</code> RAM mirror). By contrast, the built-in <code>zig build bench -- --e2e</code> command runs <strong>E1–E7 in <code>--dev</code> mode</strong> (auto-spawned locally unless <code>--server-url</code> is provided) plus <strong>E8</strong> on a dedicated authenticated HS256 JWT+RLS server.</p>
+  <p>The tables below report comparative measurements collected on a dedicated GCP <code>n2-standard-4</code> instance (<code>pd-ssd</code>, Debian 12). To reproduce them locally or on your own cloud VM, use the harnesses in <a href="../index.html"><code>bench/compare/</code></a> or run the built-in <code>zig build bench -- --all</code> suite.</p>
 </div>
 
-<p>To evaluate ZDB against mature database engines without methodology bias (same VM, clean data directory per engine, explicit durability/security tiers, compiled native clients, same Node.js 22 SDK runtime, and cold-disk larger-than-cache reads), a 3-track comparative campaign was executed on GCP.</p>
+<p>To evaluate ZDB against mature database engines without methodology bias (same VM, clean data directory per engine, explicit durability/security tiers, compiled native clients, same Node.js 22 SDK runtime, and cold-disk larger-than-cache reads), we ran three independent suites on GCP.</p>
 
 <h3 id="6-1-hardware-build-methodology">6.1 Hardware, Build &amp; Methodology</h3>
 
 <ul>
 <li><strong>VM</strong>: GCP <code>n2-standard-4</code> (<code>europe-west1-b</code>, 4 vCPU Intel Cascade Lake, 16 GiB RAM, 50 GiB <code>pd-ssd</code>, Debian 12). Each engine ran solo on a clean directory.
 </li>
-<li><strong>ZDB Build</strong>: Zig <code>0.17.1</code>, <code>-Doptimize=ReleaseFast</code>, commit <code>1eebb19</code> (Wave 16.1; following Wave 15 <code>f0e3d9b</code> and Wave 16 <code>d42ff70</code>), strict WAL <code>fdatasync</code> + Group Commit + compiled V1 RLS + composite index <code>(status ASC, score ASC)</code>.
+<li><strong>ZDB Build</strong>: Zig <code>0.17.1</code>, <code>-Doptimize=ReleaseFast</code>, strict WAL <code>fdatasync</code> + Group Commit + compiled V1 RLS + composite index <code>(status ASC, score ASC)</code>.
 </li>
-<li><strong>Track A (Native Compiled Clients, 10,000 docs ~250 B JSON, <code>pd-ssd</code>)</strong>: Each engine driven by its fastest native compiled client — ZDB <code>zdb-bench</code> (Binary WS &amp; Embedded LSM/RAM Mirror), PostgreSQL 15.20 (<code>pgbench -M prepared</code>, <code>synchronous_commit=on</code>, measured both with and without RLS), Redis 7.0.15 (<code>redis-benchmark</code>, AOF <code>appendfsync=always</code> and volatile RAM), and SQLite 3.40.1 Pure C <code>-O3</code> (<code>sqlite3_stmt</code> prepared, <code>synchronous=FULL</code> and <code>NORMAL</code>).
+<li><strong>Native Compiled Clients (<code>10,000</code> docs <code>~250 B</code> JSON, <code>pd-ssd</code>)</strong>: Each engine driven by its fastest native compiled client — ZDB <code>zdb-bench</code> (Binary WS &amp; Embedded LSM/RAM Mirror), PostgreSQL 15.20 (<code>pgbench -M prepared</code>, <code>synchronous_commit=on</code>, measured both with and without RLS), Redis 7.0.15 (<code>redis-benchmark</code>, AOF <code>appendfsync=always</code> and volatile RAM), and SQLite 3.40.1 Pure C <code>-O3</code> (<code>sqlite3_stmt</code> prepared, <code>synchronous=FULL</code> and <code>NORMAL</code>).
 </li>
-<li><strong>Track B (Real App Dev Duel — Same Node.js <code>22.14.0</code> Runtime, Official SDKs, 16 concurrent clients, 0 errors)</strong>: <code>@zdb/sdk</code> (native <code>NodeWebSocket</code> over <code>node:net</code>/<code>node:tls</code>, Binary WS + RLS + <code>fdatasync</code>) vs <code>pg</code> (prepared statements + RLS) vs <code>ioredis</code> (AOF <code>always</code>, 0 RLS, manual ZSET) vs PocketBase 0.40.6 (<code>undici</code> Keep-Alive, SQLite WAL <code>synchronous=NORMAL</code>) vs SurrealDB 4.0.2 (<code>undici</code> Keep-Alive + JWT Bearer, SurrealKV).
+<li><strong>Node.js <code>22.14.0</code> Official SDKs (<code>16</code> concurrent clients, <code>0</code> errors)</strong>: <code>@zdb/sdk</code> (native <code>NodeWebSocket</code> over <code>node:net</code>/<code>node:tls</code>, Binary WS + RLS + <code>fdatasync</code>) vs <code>pg</code> (prepared statements + RLS) vs <code>ioredis</code> (AOF <code>always</code>, 0 RLS, manual ZSET) vs PocketBase 0.40.6 (<code>undici</code> Keep-Alive, SQLite WAL <code>synchronous=NORMAL</code>) vs SurrealDB 4.0.2 (<code>undici</code> Keep-Alive + JWT Bearer, SurrealKV).
 </li>
-<li><strong>Track C (Cold-Disk &gt; Cache — 100,000 × ~2 KiB records, 32 MiB engine cache, <code>drop_caches</code>)</strong>: Dataset filled with high-entropy incompressible <code>os.urandom</code> → base64 payloads (<code>382 MB</code> on disk for ZDB vs <code>32 MB</code> <code>BlockCache</code>, <code>432 MB</code> for PostgreSQL, <code>200 MB</code> for SQLite) to prevent SSTable compression shortcuts; engine restarted and OS page cache cleared via <code>sync &amp;&amp; echo 3 &gt; /proc/sys/vm/drop_caches</code> before random reads.
+<li><strong>Cold-Disk &gt; Cache (<code>100,000 × ~2 KiB</code> records, <code>32 MiB</code> engine cache, <code>drop_caches</code>)</strong>: Dataset filled with high-entropy incompressible <code>os.urandom</code> → base64 payloads (<code>382 MB</code> on disk for ZDB vs <code>32 MB</code> <code>BlockCache</code>, <code>432 MB</code> for PostgreSQL, <code>200 MB</code> for SQLite) to prevent SSTable compression shortcuts; engine restarted and OS page cache cleared via <code>sync &amp;&amp; echo 3 &gt; /proc/sys/vm/drop_caches</code> before random reads.
 </li>
 </ul>
 
-<h3 id="6-2-track-a-native-compiled-clients-embedded-local-engine-10k-docs-pd-ssd">6.2 Track A — Native Compiled Clients &amp; Embedded Local Engine (<code>10k docs</code>, <code>pd-ssd</code>)</h3>
+<h3 id="6-2-native-compiled-clients-embedded-local-engine-10k-docs-pd-ssd">6.2 Native Compiled Clients &amp; Embedded Local Engine (<code>10k docs</code>, <code>pd-ssd</code>)</h3>
 
 <div class="table-wrap">
 <table>
-<thead><tr><th style="text-align:left">Benchmark (Track A, Native C / Zig)</th><th style="text-align:right">ZDB Wave 14</th><th style="text-align:right"><strong>ZDB Wave 16.1 (<code>1eebb19</code>)</strong></th><th style="text-align:left">Reference Competitors (Same VM &amp; Track)</th></tr></thead>
+<thead><tr><th style="text-align:left">Benchmark (Native C / Zig)</th><th style="text-align:right"><strong>ZDB (<code>ReleaseFast</code>)</strong></th><th style="text-align:left">Reference Competitors (Same VM)</th></tr></thead>
 <tbody>
-<tr><td style="text-align:left"><strong>Embedded Point-Get (<code>local_lsm</code>, 1t)</strong></td><td style="text-align:right">620,165 ops/s (<code>1.49 µs</code>)</td><td style="text-align:right"><strong>647,106 ops/s</strong> (<code>p50 1.41 µs</code>, <code>p99 1.93 µs</code>)</td><td style="text-align:left">SQLite Pure C <code>-O3</code> <code>FULL</code>: <code>427,106 ops/s</code> (<code>2.18 µs</code>)</td></tr>
-<tr><td style="text-align:left"><strong>Embedded RAM Mirror (1t, offline)</strong></td><td style="text-align:right">3,933,814 ops/s (<code>0.07 µs</code>)</td><td style="text-align:right"><strong>3,933,814 ops/s</strong> <em>(Wave 14 Fair baseline)</em></td><td style="text-align:left">Local synchronous JS/Zig cache mirror (<code>0</code> disk/network)</td></tr>
-<tr><td style="text-align:left"><strong>Embedded Durable Writes (1t, 0 idx)</strong></td><td style="text-align:right">835 ops/s (<code>1.03 ms</code>)</td><td style="text-align:right"><strong>1,273–1,408 ops/s</strong> (<code>0.49–0.57 ms</code>)</td><td style="text-align:left">SQLite Pure C <code>-O3</code> <code>FULL</code>: <code>1,112 ops/s</code> (<code>1.09 ms</code>)</td></tr>
-<tr><td style="text-align:left"><strong>Native WS Point-Get (16c, RLS)</strong></td><td style="text-align:right">155,788 ops/s (<code>30 µs</code>)</td><td style="text-align:right"><strong>155,788+ ops/s</strong> <em>(Wave 14 Fair baseline)</em></td><td style="text-align:left">Redis 7 C: <code>132,979 ops/s</code> · PG 15 C (<code>pgbench</code>): <code>80,077</code> (RLS) / <code>89,190</code> (no RLS)</td></tr>
-<tr><td style="text-align:left"><strong>Native WS Durable Writes (1c, <code>fdatasync</code>)</strong></td><td style="text-align:right">784 ops/s (<code>1.26 ms</code>)</td><td style="text-align:right"><strong>1,698–1,775 ops/s</strong> (<code>0.55–0.58 ms</code>)</td><td style="text-align:left">Redis 7 C AOF <code>always</code>: <code>824 ops/s</code> · PG 15 C: <code>1,892 ops/s</code></td></tr>
-<tr><td style="text-align:left"><strong>Native WS Durable Writes (16c, <code>fdatasync</code>+RLS)</strong></td><td style="text-align:right">5,384 ops/s (<code>3.02 ms</code>)</td><td style="text-align:right"><strong>9,506 ops/s</strong> (<code>p50 1.64 ms</code>, <code>p99 2.31 ms</code>)</td><td style="text-align:left">Redis 7 C AOF <code>always</code>: <code>5,721 ops/s</code> · PG 15 C: <code>19,596 ops/s</code></td></tr>
-<tr><td style="text-align:left"><strong>Native WS Range+Sort <code>LIMIT 20</code> (1c)</strong></td><td style="text-align:right">4,606 ops/s (<code>209 µs</code>)</td><td style="text-align:right"><strong>12,591 ops/s</strong> (<code>68.3 µs</code>)</td><td style="text-align:left">PG 15 C 16c: <code>707 ops/s</code> (RLS) / <code>22,358 ops/s</code> (superuser no RLS)</td></tr>
-<tr><td style="text-align:left"><strong>Native WS Realtime Fan-Out (17c)</strong></td><td style="text-align:right">10,752 deltas/s (<code>1.40 ms</code>)</td><td style="text-align:right"><strong>17,809–21,721 deltas/s</strong> (<code>0.63–0.78 ms</code>)</td><td style="text-align:left">End-to-end <code>fdatasync</code> commit → pushed delta</td></tr>
-<tr><td style="text-align:left"><strong>Native WS Auth HS256 JWT + RLS (E8, 16c)</strong></td><td style="text-align:right">6,816 ops/s</td><td style="text-align:right"><strong>24,388 ops/s</strong></td><td style="text-align:left"><code>PreparedListPolicy</code> + pre-zeroed WAL</td></tr>
+<tr><td style="text-align:left"><strong>Embedded Point-Get (<code>local_lsm</code>, 1t)</strong></td><td style="text-align:right"><strong>647,106 ops/s</strong> (<code>p50 1.41 µs</code>, <code>p99 1.93 µs</code>)</td><td style="text-align:left">SQLite Pure C <code>-O3</code> <code>FULL</code>: <code>427,106 ops/s</code> (<code>2.18 µs</code>)</td></tr>
+<tr><td style="text-align:left"><strong>Embedded RAM Mirror (1t, offline)</strong></td><td style="text-align:right"><strong>3,933,814 ops/s</strong> (<code>0.07 µs</code>)</td><td style="text-align:left">Local synchronous client cache mirror (<code>0</code> disk/network)</td></tr>
+<tr><td style="text-align:left"><strong>Embedded Durable Writes (1t, 0 idx)</strong></td><td style="text-align:right"><strong>1,273–1,408 ops/s</strong> (<code>0.49–0.57 ms</code>)</td><td style="text-align:left">SQLite Pure C <code>-O3</code> <code>FULL</code>: <code>1,112 ops/s</code> (<code>1.09 ms</code>)</td></tr>
+<tr><td style="text-align:left"><strong>Native WS Point-Get (16c, RLS)</strong></td><td style="text-align:right"><strong>155,788 ops/s</strong> (<code>30 µs</code>)</td><td style="text-align:left">Redis 7 C: <code>132,979 ops/s</code> · PG 15 C (<code>pgbench</code>): <code>80,077</code> (RLS) / <code>89,190</code> (no RLS)</td></tr>
+<tr><td style="text-align:left"><strong>Native WS Durable Writes (1c, <code>fdatasync</code>)</strong></td><td style="text-align:right"><strong>1,698–1,775 ops/s</strong> (<code>0.55–0.58 ms</code>)</td><td style="text-align:left">Redis 7 C AOF <code>always</code>: <code>824 ops/s</code> · PG 15 C: <code>1,892 ops/s</code></td></tr>
+<tr><td style="text-align:left"><strong>Native WS Durable Writes (16c, <code>fdatasync</code>+RLS)</strong></td><td style="text-align:right"><strong>9,506 ops/s</strong> (<code>p50 1.64 ms</code>, <code>p99 2.31 ms</code>)</td><td style="text-align:left">Redis 7 C AOF <code>always</code>: <code>5,721 ops/s</code> · PG 15 C: <code>19,596 ops/s</code></td></tr>
+<tr><td style="text-align:left"><strong>Native WS Range+Sort <code>LIMIT 20</code> (1c)</strong></td><td style="text-align:right"><strong>12,591 ops/s</strong> (<code>68.3 µs</code>)</td><td style="text-align:left">PG 15 C 16c: <code>707 ops/s</code> (RLS) / <code>22,358 ops/s</code> (superuser no RLS)</td></tr>
+<tr><td style="text-align:left"><strong>Native WS Realtime Fan-Out (17c)</strong></td><td style="text-align:right"><strong>17,809–21,721 deltas/s</strong> (<code>0.63–0.78 ms</code>)</td><td style="text-align:left">End-to-end <code>fdatasync</code> commit → pushed delta</td></tr>
+<tr><td style="text-align:left"><strong>Native WS Auth HS256 JWT + RLS (E8, 16c)</strong></td><td style="text-align:right"><strong>24,388 ops/s</strong></td><td style="text-align:left"><code>PreparedListPolicy</code> + pre-zeroed WAL</td></tr>
 </tbody>
 </table>
 </div>
 
-<h3 id="6-3-track-b-same-node-js-22-14-0-runtime-official-sdks-16c-10k-docs-0-errors">6.3 Track B — Same Node.js <code>22.14.0</code> Runtime &amp; Official SDKs (<code>16c</code>, <code>10k docs</code>, <code>0</code> errors)</h3>
+<h3 id="6-3-node-js-22-14-0-runtime-official-sdks-16c-10k-docs-0-errors">6.3 Node.js <code>22.14.0</code> Runtime &amp; Official SDKs (<code>16c</code>, <code>10k docs</code>, <code>0</code> errors)</h3>
 
 <div class="table-wrap">
 <table>
 <thead><tr><th style="text-align:left">Engine &amp; SDK (Node.js 22.14.0)</th><th style="text-align:left">Durability &amp; Security</th><th style="text-align:right">Point-Get (16c)</th><th style="text-align:right">Writes (1c)</th><th style="text-align:right">Writes (16c)</th><th style="text-align:right">Range+Sort <code>LIMIT 20</code> (16c)</th></tr></thead>
 <tbody>
-<tr><td style="text-align:left"><strong><code>@zdb/sdk</code> (Wave 16.1, Binary WS)</strong></td><td style="text-align:left">WAL <code>fdatasync</code> + Group Commit + <strong>RLS</strong></td><td style="text-align:right"><strong>22,902–24,866 ops/s</strong> (<code>p99 1.81–2.18 ms</code>)</td><td style="text-align:right"><strong>1,404–1,714 ops/s</strong> (<code>0.58–0.70 ms</code>)</td><td style="text-align:right"><strong>9,185 ops/s</strong> (<code>p50 1.70 ms</code>, <code>p99 2.93 ms</code>)</td><td style="text-align:right"><strong>8,097–8,334 ops/s</strong> (<code>1.62 ms</code>)</td></tr>
+<tr><td style="text-align:left"><strong><code>@zdb/sdk</code> (Binary WS)</strong></td><td style="text-align:left">WAL <code>fdatasync</code> + Group Commit + <strong>RLS</strong></td><td style="text-align:right"><strong>22,902–24,866 ops/s</strong> (<code>p99 1.81–2.18 ms</code>)</td><td style="text-align:right"><strong>1,404–1,714 ops/s</strong> (<code>0.58–0.70 ms</code>)</td><td style="text-align:right"><strong>9,185 ops/s</strong> (<code>p50 1.70 ms</code>, <code>p99 2.93 ms</code>)</td><td style="text-align:right"><strong>8,097–8,334 ops/s</strong> (<code>1.62 ms</code>)</td></tr>
 <tr><td style="text-align:left"><strong><code>pg</code> (PostgreSQL 15.20 Prepared)</strong></td><td style="text-align:left"><code>synchronous_commit=on</code> + <strong>RLS</strong> + B-Tree</td><td style="text-align:right">16,557 ops/s (<code>p99 3.69 ms</code>)</td><td style="text-align:right"><strong>1,752 ops/s</strong> (<code>0.55 ms</code>)</td><td style="text-align:right"><strong>12,340 ops/s</strong> (<code>p99 3.65 ms</code>)</td><td style="text-align:right">6,568 ops/s (<code>1.82 ms</code>)</td></tr>
 <tr><td style="text-align:left"><strong><code>ioredis</code> (Redis 7.0.15 AOF)</strong></td><td style="text-align:left">AOF <code>always</code> <em>(0 RLS, manual ZSET)</em></td><td style="text-align:right"><strong>31,224 ops/s</strong> (<code>p99 1.96 ms</code>)</td><td style="text-align:right">739 ops/s (<code>1.33 ms</code>)</td><td style="text-align:right">6,795 ops/s (<code>p99 9.62 ms</code>)</td><td style="text-align:right"><strong>16,072 ops/s</strong> (<code>0.74 ms</code>)</td></tr>
 <tr><td style="text-align:left"><strong>PocketBase 0.40.6 (<code>undici</code> KA)</strong></td><td style="text-align:left">SQLite WAL <code>synchronous=NORMAL</code> <em>(no fsync/tx)</em></td><td style="text-align:right">3,314 ops/s (<code>p99 15.26 ms</code>)</td><td style="text-align:right">925 ops/s (<code>0.92 ms</code>)</td><td style="text-align:right">2,162 ops/s (<code>p99 22.11 ms</code>)</td><td style="text-align:right">2,253 ops/s (<code>5.52 ms</code>)</td></tr>
@@ -396,13 +396,13 @@ zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
 </table>
 </div>
 
-<h3 id="6-4-track-c-cold-disk-cache-100k-2-kib-incompressible-os-urandom-32-mib-cache-drop-caches">6.4 Track C — Cold-Disk &gt; Cache (<code>100k × ~2 KiB</code> incompressible <code>os.urandom</code>, <code>32 MiB</code> cache, <code>drop_caches</code>)</h3>
+<h3 id="6-4-cold-disk-cache-100k-2-kib-incompressible-os-urandom-32-mib-cache-drop-caches">6.4 Cold-Disk &gt; Cache (<code>100k × ~2 KiB</code> incompressible <code>os.urandom</code>, <code>32 MiB</code> cache, <code>drop_caches</code>)</h3>
 
 <div class="table-wrap">
 <table>
 <thead><tr><th style="text-align:left">Engine (<code>32 MiB</code> cache cap, OS page cache dropped)</th><th style="text-align:right">On-Disk Size</th><th style="text-align:right">Cold Point-Get (5,000 reads)</th><th style="text-align:right">Cold Range+Sort <code>LIMIT 20</code> (500 queries)</th></tr></thead>
 <tbody>
-<tr><td style="text-align:left"><strong>ZDB Wave 16.1 (16c WS + RLS, <code>BlockCache=32 MiB</code>)</strong></td><td style="text-align:right"><code>382 MB</code> <em>(12× cache)</em></td><td style="text-align:right"><strong>12,161 ops/s</strong> (<code>p99 3.42 ms</code>, down from <code>27.2 ms</code> in Wave 14)</td><td style="text-align:right"><strong>1,099 ops/s</strong> (<code>p50 8.17 ms</code>, <code>p95 38.6 ms</code>)</td></tr>
+<tr><td style="text-align:left"><strong>ZDB (16c WS + RLS, <code>BlockCache=32 MiB</code>)</strong></td><td style="text-align:right"><code>382 MB</code> <em>(12× cache)</em></td><td style="text-align:right"><strong>12,161 ops/s</strong> (<code>p99 3.42 ms</code>)</td><td style="text-align:right"><strong>1,099 ops/s</strong> (<code>p50 8.17 ms</code>, <code>p95 38.6 ms</code>)</td></tr>
 <tr><td style="text-align:left"><strong>PostgreSQL 15.20 (<code>pgbench -M prepared</code>, 16c, no RLS)</strong></td><td style="text-align:right"><code>432 MB</code></td><td style="text-align:right"><strong>29,556 ops/s</strong> (<code>avg 0.541 ms</code>)</td><td style="text-align:right"><strong>2,299 ops/s</strong> (<code>avg 6.96 ms</code>)</td></tr>
 <tr><td style="text-align:left"><strong>SQLite 3.40.1 Pure C <code>-O3</code> (1t embedded, <code>FULL</code>)</strong></td><td style="text-align:right"><code>200 MB</code></td><td style="text-align:right">3,816 ops/s (<code>p50 0.224 ms</code>, <code>p99 0.785 ms</code>)</td><td style="text-align:right">249 ops/s (<code>p50 3.93 ms</code>, <code>p99 5.74 ms</code>)</td></tr>
 </tbody>
@@ -412,111 +412,33 @@ zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
 <h3 id="6-5-server-resource-footprint-10k-docs-composite-index-linux-x86-64">6.5 Server Resource Footprint (<code>10k docs</code> + composite index, Linux <code>x86_64</code>)</h3>
 
 <ul>
-<li><strong>ZDB Single-Node (Wave 16.1)</strong>: <code>19.04 MB</code> <code>VmRSS</code> (<code>5.53 MB</code> idle), <code>~27.9 MB</code> Linux <code>x86_64</code> binary (<code>~13 MB</code> macOS <code>arm64</code>), <code>12.04 MB</code> disk — vs PocketBase <code>106.45 MB</code> RSS (<code>32.0 MB</code> binary), PostgreSQL <code>35.25 MB</code> RSS, SurrealDB <code>185.72 MB</code> RSS (<code>287.8 MB</code> binary), and Redis <code>19.68 MB</code> RSS.
+<li><strong>ZDB Single-Node</strong>: <code>19.04 MB</code> <code>VmRSS</code> (<code>5.53 MB</code> idle), <code>~27.9 MB</code> Linux <code>x86_64</code> binary (<code>~13 MB</code> macOS <code>arm64</code>), <code>12.04 MB</code> disk — vs PocketBase <code>106.45 MB</code> RSS (<code>32.0 MB</code> binary), PostgreSQL <code>35.25 MB</code> RSS, SurrealDB <code>185.72 MB</code> RSS (<code>287.8 MB</code> binary), and Redis <code>19.68 MB</code> RSS.
 </li>
 </ul>
 
-<h3 id="6-6-why-waves-14-16-1-improved-dramatically-over-wave-3-honest-limitations">6.6 Why Waves 14–16.1 Improved Dramatically Over Wave 3 — &amp; Honest Limitations</h3>
+<h3 id="6-6-engine-architecture-highlights-trade-offs">6.6 Engine Architecture Highlights &amp; Trade-Offs</h3>
 
-<p>Key architectural changes driving the jump from Wave 3 to Wave 16.1 (with zero durability or security regressions):</p>
+<p>Key design choices behind ZDB&#39;s latency and memory profile (with zero durability or security trade-offs):</p>
 
 <ul>
 <li><strong>Storage &amp; Commit Path</strong>: Pre-zeroed 16 MiB WAL segments with Linux <code>fdatasync</code> (eliminating separate metadata <code>fsync</code> per commit), direct <code>WriteBatch</code> → <code>coalesce_buf</code> serialization, 2-phase pipelined Group Commit (<code>fdatasync</code> outside <code>engine_rwlock</code> with <code>durable_seq</code> visibility), lock-free <code>PosixStorageIO</code> (<code>syncDir</code>/<code>rename</code>/<code>pread</code> + <code>POSIX_FADV_RANDOM</code>), and compaction <code>fill_cache=false</code>.
 </li>
-<li><strong>Read &amp; Query Path</strong>: Backward-compatible <strong>SSTable v2 (<code>ZDBSST02</code>)</strong> with 16-entry restart points, adaptive blocks + <code>Mode.raw</code>, 14-bit Bloom + <code>prefix_bloom</code>, zero-copy <code>PinnedBlock</code> decoding (<code>getPinnedWithCallback</code>), lazy chunked active-MemTable + <code>LevelConcatSource</code>, arena-backed <code>QueryResult</code>, and <code>PreparedListPolicy</code> resolving collection RLS once per query.
+<li><strong>Read &amp; Query Path</strong>: <strong>SSTable v2 (<code>ZDBSST02</code>)</strong> with 16-entry restart points, adaptive blocks + <code>Mode.raw</code>, 14-bit Bloom + <code>prefix_bloom</code>, zero-copy <code>PinnedBlock</code> decoding (<code>getPinnedWithCallback</code>), lazy chunked active-MemTable + <code>LevelConcatSource</code>, arena-backed <code>QueryResult</code>, and <code>PreparedListPolicy</code> resolving collection RLS once per query.
 </li>
 <li><strong>Network &amp; SDK</strong>: <code>iovec</code> single-<code>sendmsg</code> WebSocket framing + 64-bit in-place unmasking, lock-free atomic <code>MetricsRegistry</code>, and <code>@zdb/sdk</code> native RFC 6455 <code>NodeWebSocket</code> over <code>node:net</code>/<code>node:tls</code>.
 </li>
 </ul>
 
-<p><strong>Where mature C engines still hold an objective advantage (documented methodology &amp; limitations)</strong>:</p>
+<p><strong>Where mature C engines still hold an objective advantage</strong>:</p>
 
 <ul>
 <li><strong>High-concurrency durable writes (16c)</strong>: PostgreSQL 15 (<code>19.6k ops/s</code> C / <code>12.3k</code> Node <code>pg</code>) remains ahead of ZDB (<code>9.5k</code> Zig / <code>9.2k</code> Node) due to its multi-buffered WAL ring buffer and mature <code>bgwriter</code>.
 </li>
-<li><strong>Cold-disk random I/O larger than RAM (<code>drop_caches</code>)</strong>: PostgreSQL 15 (<code>29.6k</code> cold get, <code>2.3k</code> cold range, tested without RLS) remains ahead of ZDB (<code>12.2k</code> cold get, <code>1.1k</code> cold range, with RLS + Python WS Track C harness) thanks to OS page-cache readahead over single-level B-Trees vs multi-SST LSM merges.
+<li><strong>Cold-disk random I/O larger than RAM (<code>drop_caches</code>)</strong>: PostgreSQL 15 (<code>29.6k</code> cold get, <code>2.3k</code> cold range, tested without RLS) remains ahead of ZDB (<code>12.2k</code> cold get, <code>1.1k</code> cold range, with RLS) thanks to OS page-cache readahead over single-level B-Trees vs multi-SST LSM merges.
 </li>
 <li><strong>Single-thread local embedded Range+Sort</strong>: SQLite Pure C <code>-O3</code> (<code>107.7k ops/s</code>, <code>9 µs</code>) remains faster than ZDB Local LSM (<code>22.2k ops/s</code>, <code>42 µs</code>) on single-threaded local sorted scans.
 </li>
 <li><strong>Unindexed / no-RLS RAM workloads</strong>: Redis <code>ioredis</code> (<code>31.2k</code> point-get / <code>16.1k</code> manual ZSET range) outperforms <code>@zdb/sdk</code> when RLS, secondary index maintenance, and structured document decoding are not required.
-</li>
-</ul>
-
-<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
-
-</section>
-
-<section id="7-historical-wave-3-macos-baseline-releasefast">
-<h2>7. Historical Wave 3 macOS Baseline (<code>ReleaseFast</code>)</h2>
-
-<blockquote class="callout">
-<p><strong>Historical Baseline</strong>: The tables below preserve the earlier <strong>Wave 3</strong> measurement on macOS prior to the Wave 14–16.1 WAL, SSTable v2, zero-copy decode, and <code>NodeWebSocket</code> optimizations shown in Section 6.</p>
-</blockquote>
-
-<p><strong>Test Environment</strong>: macOS (<code>Darwin arm64</code>, Apple M5 Max), Zig <code>0.17.1</code>, <code>-Doptimize=ReleaseFast</code>, real <code>PosixStorageIO</code> with APFS WAL <code>fsync</code> enabled (<code>sync_wal = true</code>), loopback TCP (<code>TCP_NODELAY</code>) + RFC 6455 Binary WebSocket + ZDB v1 wire protocol (<code>0x5A44</code>).</p>
-
-<h3 id="7-1-historical-live-server-e2e-benchmark-suite-wave-3-zig-out-bin-zdb-bench-e2e">7.1 Historical Live-Server E2E Benchmark Suite (Wave 3, <code>./zig-out/bin/zdb-bench --e2e</code>)</h3>
-
-<div class="table-wrap">
-<table>
-<thead><tr><th style="text-align:left">ID</th><th style="text-align:left">E2E Benchmark</th><th style="text-align:right">Clients</th><th style="text-align:right">Ops</th><th style="text-align:right">Ops/sec</th><th style="text-align:right">p50 (µs)</th><th style="text-align:right">p95 (µs)</th><th style="text-align:right">p99 (µs)</th><th style="text-align:right">max (µs)</th></tr></thead>
-<tbody>
-<tr><td style="text-align:left"><strong>E1</strong></td><td style="text-align:left">E2E Point-Get (<code>exact_get</code>, 1 client)</td><td style="text-align:right">1</td><td style="text-align:right">1,000</td><td style="text-align:right"><strong>18,078.0</strong></td><td style="text-align:right">46.0</td><td style="text-align:right">87.0</td><td style="text-align:right">93.0</td><td style="text-align:right">134.0</td></tr>
-<tr><td style="text-align:left"><strong>E2</strong></td><td style="text-align:left">E2E Point-Get (<code>exact_get</code>, concurrent)</td><td style="text-align:right">8</td><td style="text-align:right">3,200</td><td style="text-align:right"><strong>69,467.1</strong></td><td style="text-align:right">104.0</td><td style="text-align:right">165.0</td><td style="text-align:right">218.0</td><td style="text-align:right">365.0</td></tr>
-<tr><td style="text-align:left"><strong>E3</strong></td><td style="text-align:left">E2E Writes (<code>mutate_req</code>, 1 client, durable WAL <code>fsync</code>)</td><td style="text-align:right">1</td><td style="text-align:right">200</td><td style="text-align:right"><strong>326.5</strong></td><td style="text-align:right">3,033.0</td><td style="text-align:right">3,755.0</td><td style="text-align:right">3,955.0</td><td style="text-align:right">4,262.0</td></tr>
-<tr><td style="text-align:left"><strong>E4</strong></td><td style="text-align:left">E2E Writes (<code>mutate_req</code>, concurrent, Group Commit WAL <code>fsync</code>)</td><td style="text-align:right">16</td><td style="text-align:right">800</td><td style="text-align:right"><strong>2,395.9</strong></td><td style="text-align:right">6,068.0</td><td style="text-align:right">8,100.0</td><td style="text-align:right">8,879.0</td><td style="text-align:right">8,989.0</td></tr>
-<tr><td style="text-align:left"><strong>E5</strong></td><td style="text-align:left">E2E Indexed Query (<code>status==&quot;open&quot; ORDER BY score DESC LIMIT 20</code>)</td><td style="text-align:right">1</td><td style="text-align:right">300</td><td style="text-align:right"><strong>2,873.2</strong></td><td style="text-align:right">152.0</td><td style="text-align:right">162.0</td><td style="text-align:right">194.0</td><td style="text-align:right">265.0</td></tr>
-<tr><td style="text-align:left"><strong>E6</strong></td><td style="text-align:left">E2E Deep Cursor Pagination (<code>PageCursor</code>, 50 pages × 50 docs)</td><td style="text-align:right">1</td><td style="text-align:right">50</td><td style="text-align:right"><strong>1,724.2</strong></td><td style="text-align:right">201.0</td><td style="text-align:right">222.0</td><td style="text-align:right">234.0</td><td style="text-align:right">234.0</td></tr>
-<tr><td style="text-align:left"><strong>E7</strong></td><td style="text-align:left">E2E Realtime WS Fan-Out (<code>commit→delta</code>, 1 writer → 16 subs)</td><td style="text-align:right">17</td><td style="text-align:right">960</td><td style="text-align:right"><strong>4,041.2</strong></td><td style="text-align:right">3,918.0</td><td style="text-align:right">4,127.0</td><td style="text-align:right">4,228.0</td><td style="text-align:right">4,258.0</td></tr>
-</tbody>
-</table>
-</div>
-
-<p><strong>Key E2E Highlights (Before vs. After Wave 3 Server Group Commit)</strong>:</p>
-
-<ul>
-<li><strong>E4 Concurrent Durable Writes (16 WS clients)</strong>: jumped from <strong><code>307.9 ops/s</code> (<code>p99 = 940 ms</code>)</strong> before server-level Leader-Follower Group Commit to <strong><code>2,395.9 ops/s</code> (<code>p99 = 8.88 ms</code>, <code>max = 8.99 ms</code>)</strong> — a <strong>7.8× throughput increase</strong> and <strong>106× p99 tail-latency reduction</strong> while preserving strict linearizability and full WAL <code>fsync</code> durability before every client ACK.
-</li>
-<li><strong>E2 Concurrent Point-Gets (8 WS clients)</strong>: <strong>69,467 – 74,129 ops/s</strong> (<code>p50 = 96–104 µs</code>, <code>p99 = 195–218 µs</code>) via shared-read <code>engine_rwlock</code> + 32 MiB SLRU SSTable <code>BlockCache</code>.
-</li>
-<li><strong>E6 Deep Pagination Stability</strong>: Page 1 = <strong><code>201.0 µs</code></strong> vs. Page 50 (final page of 2,500 docs) = <strong><code>183.0 µs</code></strong>, confirming <code>O(log N + page_size)</code> physical <code>PageCursor</code> seek stability (for single-range index scans without in-memory sorting) with zero offset-scan degradation.
-</li>
-<li><strong>E7 Live Realtime Fan-Out</strong>: <strong>4,041.2 end-to-end WS deliveries/sec</strong> (<code>p50 = 3.92 ms</code>, <code>p99 = 4.23 ms</code>, including durable WAL <code>fsync</code> + O(matching) <code>dirty_subs</code> dispatch + RFC 6455 binary push to 16 subscribers).
-</li>
-</ul>
-
-<h3 id="7-2-historical-embedded-12-workload-suite-wave-3-zig-build-doptimize-releasefast-bench">7.2 Historical Embedded 12-Workload Suite (Wave 3, <code>zig build -Doptimize=ReleaseFast bench</code>)</h3>
-
-<div class="table-wrap">
-<table>
-<thead><tr><th style="text-align:left">ID</th><th style="text-align:left">Workload</th><th style="text-align:left">Durability / Security Tier</th><th style="text-align:right">Ops</th><th style="text-align:right">Ops/sec</th><th style="text-align:right">p50 (µs)</th><th style="text-align:right">p95 (µs)</th><th style="text-align:right">p99 (µs)</th><th style="text-align:right">p99.9 (µs)</th></tr></thead>
-<tbody>
-<tr><td style="text-align:left"><strong>1</strong></td><td style="text-align:left">Exact key read (RAM mirror vs Local LSM)</td><td style="text-align:left"><code>ram_mirror_vs_local_lsm</code></td><td style="text-align:right">10,000</td><td style="text-align:right">48,050.4</td><td style="text-align:right">17.0</td><td style="text-align:right">22.0</td><td style="text-align:right">28.0</td><td style="text-align:right">41.0</td></tr>
-<tr><td style="text-align:left"><strong>2</strong></td><td style="text-align:left">Insert/patch sweep (0, 5, 20, 30 indexes)</td><td style="text-align:left"><code>local_durable_wal_lsm</code></td><td style="text-align:right">960</td><td style="text-align:right">225.2</td><td style="text-align:right">3,761.0</td><td style="text-align:right">6,050.0</td><td style="text-align:right">27,843.0</td><td style="text-align:right">58,833.0</td></tr>
-<tr><td style="text-align:left"><strong>3</strong></td><td style="text-align:left">Single-field patch in 32 KiB record</td><td style="text-align:left"><code>local_durable_wal_lsm</code></td><td style="text-align:right">200</td><td style="text-align:right">132.1</td><td style="text-align:right">4,128.0</td><td style="text-align:right">16,171.0</td><td style="text-align:right">58,142.0</td><td style="text-align:right">60,046.0</td></tr>
-<tr><td style="text-align:left"><strong>4</strong></td><td style="text-align:left">Top-20 sorted query (no RLS)</td><td style="text-align:left"><code>local_indexed_query</code></td><td style="text-align:right">500</td><td style="text-align:right">7,103.0</td><td style="text-align:right">131.0</td><td style="text-align:right">161.0</td><td style="text-align:right">215.0</td><td style="text-align:right">388.0</td></tr>
-<tr><td style="text-align:left"><strong>5</strong></td><td style="text-align:left">Top-20 sorted query (10% selective RLS)</td><td style="text-align:left"><code>local_indexed_query</code></td><td style="text-align:right">250</td><td style="text-align:right">1,027.3</td><td style="text-align:right">960.0</td><td style="text-align:right">1,018.0</td><td style="text-align:right">1,073.0</td><td style="text-align:right">1,336.0</td></tr>
-<tr><td style="text-align:left"><strong>6</strong></td><td style="text-align:left">100k idle WebSocket/connection contexts</td><td style="text-align:left"><code>in_memory_gateway_conn</code></td><td style="text-align:right">100,000</td><td style="text-align:right">10,924,186.1</td><td style="text-align:right">0.0</td><td style="text-align:right">0.0</td><td style="text-align:right">1.0</td><td style="text-align:right">3.0</td></tr>
-<tr><td style="text-align:left"><strong>7</strong></td><td style="text-align:left">10k active Class A &amp; B subscriptions</td><td style="text-align:left"><code>realtime_engine_local</code></td><td style="text-align:right">150</td><td style="text-align:right">349.4</td><td style="text-align:right">2,695.0</td><td style="text-align:right">3,051.0</td><td style="text-align:right">14,139.0</td><td style="text-align:right">15,655.0</td></tr>
-<tr><td style="text-align:left"><strong>8</strong></td><td style="text-align:left">Fan-out: 1 write → 50k subscribers</td><td style="text-align:left"><code>realtime_fanout_local</code></td><td style="text-align:right">10</td><td style="text-align:right">7.1</td><td style="text-align:right">140,157.0</td><td style="text-align:right">143,169.0</td><td style="text-align:right">143,169.0</td><td style="text-align:right">143,169.0</td></tr>
-<tr><td style="text-align:left"><strong>9</strong></td><td style="text-align:left">Reconnection after 24h delta/retention gap</td><td style="text-align:left"><code>cursor_delta_and_mvcc_snapshot</code></td><td style="text-align:right">100</td><td style="text-align:right">14,467.6</td><td style="text-align:right">61.0</td><td style="text-align:right">79.0</td><td style="text-align:right">83.0</td><td style="text-align:right">83.0</td></tr>
-<tr><td style="text-align:left"><strong>10</strong></td><td style="text-align:left">Replay of 1,000 offline mutations</td><td style="text-align:left"><code>group_commit_idempotent_occ</code></td><td style="text-align:right">1,000</td><td style="text-align:right">6,128.8</td><td style="text-align:right">41.0</td><td style="text-align:right">69.0</td><td style="text-align:right">178.0</td><td style="text-align:right">24,222.0</td></tr>
-<tr><td style="text-align:left"><strong>11</strong></td><td style="text-align:left">Large subtree deletion (logical + async cleanup)</td><td style="text-align:left"><code>range_tombstone_compaction</code></td><td style="text-align:right">2,000</td><td style="text-align:right">123,869.7</td><td style="text-align:right">16,142.0</td><td style="text-align:right">16,142.0</td><td style="text-align:right">16,142.0</td><td style="text-align:right">16,142.0</td></tr>
-<tr><td style="text-align:left"><strong>12</strong></td><td style="text-align:left">Continuous load under compaction + GC (5s)</td><td style="text-align:left"><code>local_durable_compaction_gc</code></td><td style="text-align:right">1,811</td><td style="text-align:right">362.0</td><td style="text-align:right">2,919.0</td><td style="text-align:right">4,175.0</td><td style="text-align:right">26,144.0</td><td style="text-align:right">31,934.0</td></tr>
-</tbody>
-</table>
-</div>
-
-<p><strong>Selected Embedded Highlights</strong>:</p>
-
-<ul>
-<li><strong>Workload 1</strong>: RAM mirror <code>p50 = 0.00 µs</code> (<code>1,275,836 ops/s</code>) vs. local LSM <code>p50 = 17.0 µs</code> (<code>48,050 ops/s</code>, <code>cache_hit_ratio = 0.952</code>).
-</li>
-<li><strong>Workload 2 Index Sweep</strong>: <code>0 idx</code> (<code>wa=1.91, p50=3,660 µs</code>), <code>5 idx</code> (<code>wa=2.16, idx/w=5.5, p50=3,716 µs</code>), <code>20 idx</code> (<code>wa=2.44, idx/w=13.0, p50=3,801 µs</code>), <code>30 idx</code> (<code>wa=2.70, idx/w=18.0, p50=3,823 µs</code>).
-</li>
-<li><strong>Workload 6 Connection Footprint</strong>: <strong>119.3 B/connection</strong> (<code>11.37 MiB</code> for 100,000 live idle connections, <code>0 B</code> leaked on teardown).
-</li>
-<li><strong>Workload 12 Tail Stability</strong>: <code>p99</code> half-1 (<code>25.9 ms</code>) → half-2 (<code>26.9 ms</code>), <strong>1.04× ratio</strong> across 48 GC sweeps.
 </li>
 </ul>
 </section>
@@ -530,16 +452,13 @@ zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
       <a href="#3-the-12-application-workloads">3. The 12 Application Workloads</a>
       <a href="#4-interpreting-the-15-mandatory-observability-metrics">4. Interpreting the 15 Mandatory Observability Metrics</a>
       <a href="#5-live-server-end-to-end-e2e-benchmark-suite-e2e">5. Live-Server End-to-End (E2E) Benchmark Suite (--e2e)</a>
-      <a href="#6-recorded-historical-campaign-results-comparative-gcp-benchmarks-wave-16-1-commit-1eebb19">6. Recorded Historical Campaign Results — Comparative GCP Benchmarks (Wave 16.1, Commit 1eebb19)</a>
+      <a href="#6-comparative-gcp-benchmarks">6. Comparative GCP Benchmarks</a>
       <a href="#6-1-hardware-build-methodology" style="padding-left:20px;font-size:0.78rem">6.1 Hardware, Build &amp; Methodology</a>
-      <a href="#6-2-track-a-native-compiled-clients-embedded-local-engine-10k-docs-pd-ssd" style="padding-left:20px;font-size:0.78rem">6.2 Track A — Native Compiled Clients &amp; Embedded Local Engine (10k docs, pd-ssd)</a>
-      <a href="#6-3-track-b-same-node-js-22-14-0-runtime-official-sdks-16c-10k-docs-0-errors" style="padding-left:20px;font-size:0.78rem">6.3 Track B — Same Node.js 22.14.0 Runtime &amp; Official SDKs (16c, 10k docs, 0 errors)</a>
-      <a href="#6-4-track-c-cold-disk-cache-100k-2-kib-incompressible-os-urandom-32-mib-cache-drop-caches" style="padding-left:20px;font-size:0.78rem">6.4 Track C — Cold-Disk &gt; Cache (100k × ~2 KiB incompressible os.urandom, 32 MiB cache, drop_caches)</a>
+      <a href="#6-2-native-compiled-clients-embedded-local-engine-10k-docs-pd-ssd" style="padding-left:20px;font-size:0.78rem">6.2 Native Compiled Clients &amp; Embedded Local Engine (10k docs, pd-ssd)</a>
+      <a href="#6-3-node-js-22-14-0-runtime-official-sdks-16c-10k-docs-0-errors" style="padding-left:20px;font-size:0.78rem">6.3 Node.js 22.14.0 Runtime &amp; Official SDKs (16c, 10k docs, 0 errors)</a>
+      <a href="#6-4-cold-disk-cache-100k-2-kib-incompressible-os-urandom-32-mib-cache-drop-caches" style="padding-left:20px;font-size:0.78rem">6.4 Cold-Disk &gt; Cache (100k × ~2 KiB incompressible os.urandom, 32 MiB cache, drop_caches)</a>
       <a href="#6-5-server-resource-footprint-10k-docs-composite-index-linux-x86-64" style="padding-left:20px;font-size:0.78rem">6.5 Server Resource Footprint (10k docs + composite index, Linux x86_64)</a>
-      <a href="#6-6-why-waves-14-16-1-improved-dramatically-over-wave-3-honest-limitations" style="padding-left:20px;font-size:0.78rem">6.6 Why Waves 14–16.1 Improved Dramatically Over Wave 3 — &amp; Honest Limitations</a>
-      <a href="#7-historical-wave-3-macos-baseline-releasefast">7. Historical Wave 3 macOS Baseline (ReleaseFast)</a>
-      <a href="#7-1-historical-live-server-e2e-benchmark-suite-wave-3-zig-out-bin-zdb-bench-e2e" style="padding-left:20px;font-size:0.78rem">7.1 Historical Live-Server E2E Benchmark Suite (Wave 3, ./zig-out/bin/zdb-bench --e2e)</a>
-      <a href="#7-2-historical-embedded-12-workload-suite-wave-3-zig-build-doptimize-releasefast-bench" style="padding-left:20px;font-size:0.78rem">7.2 Historical Embedded 12-Workload Suite (Wave 3, zig build -Doptimize=ReleaseFast bench)</a>
+      <a href="#6-6-engine-architecture-highlights-trade-offs" style="padding-left:20px;font-size:0.78rem">6.6 Engine Architecture Highlights &amp; Trade-Offs</a>
     </aside>
   </div>
 

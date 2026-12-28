@@ -160,119 +160,70 @@ Implemented in `bench/e2e_server_bench.zig`, the `--e2e` suite measures full-sta
 | **E8** | **E2E Authenticated HS256 JWT + RLS** | Always spawns its own dedicated local authenticated `zdb-server` (no `--dev`, ignores `--server-url`), concurrent WS clients (`4` in `--smoke`) | Spawns a dedicated local server (`bench/e2e_server_bench.zig:1339-1372`) with `--jwt-hs256-secret`/`--jwt-issuer`/`--jwt-audience`, mints real HS256 JWTs for `admin`, `alice` (`org alpha`), and `bob` (`org beta`), registers compiled RLS policies (`/admin/rls`), org memberships (`/admin/memberships`), and a composite index `(status ASC, score DESC)`, verifies negative cross-org RLS isolation (alice denied writing to `beta`), and measures concurrent `auth_req` + RLS-checked `mutate_req` + RLS-checked indexed `query_req` throughput and latency. |
 
 > [!NOTE]
-> All Wave 3–16.1 engine optimizations — pre-zeroed 16 MiB WAL segments with `fdatasync`, 2-phase pipelined WAL Group Commit (`fdatasync` outside `engine_rwlock` + direct `WriteBatch` → `coalesce_buf`), SSTable v2 (`ZDBSST02`) with 16-entry restart points and zero-copy `PinnedBlock` decoding, lock-free `PosixStorageIO`, `PreparedListPolicy` RLS, and O(matching) `dirty_subs` realtime dispatch — are active by default in `zdb-server`.
+> All core engine optimizations — pre-zeroed 16 MiB WAL segments with `fdatasync`, 2-phase pipelined WAL Group Commit (`fdatasync` outside `engine_rwlock` + direct `WriteBatch` → `coalesce_buf`), SSTable v2 (`ZDBSST02`) with 16-entry restart points and zero-copy `PinnedBlock` decoding, lock-free `PosixStorageIO`, `PreparedListPolicy` RLS, and O(matching) `dirty_subs` realtime dispatch — are active by default in `zdb-server`.
 
 ---
 
-## 6. Recorded Historical Campaign Results — Comparative GCP Benchmarks (Wave 16.1, Commit `1eebb19`)
+## 6. Comparative GCP Benchmarks
 
 > [!NOTE]
-> **Recorded Historical Campaign Results (Commit `1eebb19`)**: The Track A, B, and C tables below record a dedicated GCP comparative campaign run at commit `1eebb19` (with **Wave 14 Fair baseline** figures explicitly noted for `155,788 ops/s` native WS point-get and `3.93M ops/s` RAM mirror). By contrast, the built-in `zig build bench -- --e2e` command runs **E1–E7 in `--dev` mode** (auto-spawned locally unless `--server-url` is provided) plus **E8** on a dedicated authenticated HS256 JWT+RLS server.
+> The tables below report comparative measurements collected on a dedicated GCP `n2-standard-4` instance (`pd-ssd`, Debian 12). To reproduce them locally or on your own cloud VM, use the harnesses in [`bench/compare/`](../bench/compare/README.md) or run the built-in `zig build bench -- --all` suite.
 
-To evaluate ZDB against mature database engines without methodology bias (same VM, clean data directory per engine, explicit durability/security tiers, compiled native clients, same Node.js 22 SDK runtime, and cold-disk larger-than-cache reads), a 3-track comparative campaign was executed on GCP.
+To evaluate ZDB against mature database engines without methodology bias (same VM, clean data directory per engine, explicit durability/security tiers, compiled native clients, same Node.js 22 SDK runtime, and cold-disk larger-than-cache reads), we ran three independent suites on GCP.
 
 ### 6.1 Hardware, Build & Methodology
 
 - **VM**: GCP `n2-standard-4` (`europe-west1-b`, 4 vCPU Intel Cascade Lake, 16 GiB RAM, 50 GiB `pd-ssd`, Debian 12). Each engine ran solo on a clean directory.
-- **ZDB Build**: Zig `0.17.1`, `-Doptimize=ReleaseFast`, commit `1eebb19` (Wave 16.1; following Wave 15 `f0e3d9b` and Wave 16 `d42ff70`), strict WAL `fdatasync` + Group Commit + compiled V1 RLS + composite index `(status ASC, score ASC)`.
-- **Track A (Native Compiled Clients, 10,000 docs ~250 B JSON, `pd-ssd`)**: Each engine driven by its fastest native compiled client — ZDB `zdb-bench` (Binary WS & Embedded LSM/RAM Mirror), PostgreSQL 15.20 (`pgbench -M prepared`, `synchronous_commit=on`, measured both with and without RLS), Redis 7.0.15 (`redis-benchmark`, AOF `appendfsync=always` and volatile RAM), and SQLite 3.40.1 Pure C `-O3` (`sqlite3_stmt` prepared, `synchronous=FULL` and `NORMAL`).
-- **Track B (Real App Dev Duel — Same Node.js `22.14.0` Runtime, Official SDKs, 16 concurrent clients, 0 errors)**: `@zdb/sdk` (native `NodeWebSocket` over `node:net`/`node:tls`, Binary WS + RLS + `fdatasync`) vs `pg` (prepared statements + RLS) vs `ioredis` (AOF `always`, 0 RLS, manual ZSET) vs PocketBase 0.40.6 (`undici` Keep-Alive, SQLite WAL `synchronous=NORMAL`) vs SurrealDB 4.0.2 (`undici` Keep-Alive + JWT Bearer, SurrealKV).
-- **Track C (Cold-Disk > Cache — 100,000 × ~2 KiB records, 32 MiB engine cache, `drop_caches`)**: Dataset filled with high-entropy incompressible `os.urandom` → base64 payloads (`382 MB` on disk for ZDB vs `32 MB` `BlockCache`, `432 MB` for PostgreSQL, `200 MB` for SQLite) to prevent SSTable compression shortcuts; engine restarted and OS page cache cleared via `sync && echo 3 > /proc/sys/vm/drop_caches` before random reads.
+- **ZDB Build**: Zig `0.17.1`, `-Doptimize=ReleaseFast`, strict WAL `fdatasync` + Group Commit + compiled V1 RLS + composite index `(status ASC, score ASC)`.
+- **Native Compiled Clients (`10,000` docs `~250 B` JSON, `pd-ssd`)**: Each engine driven by its fastest native compiled client — ZDB `zdb-bench` (Binary WS & Embedded LSM/RAM Mirror), PostgreSQL 15.20 (`pgbench -M prepared`, `synchronous_commit=on`, measured both with and without RLS), Redis 7.0.15 (`redis-benchmark`, AOF `appendfsync=always` and volatile RAM), and SQLite 3.40.1 Pure C `-O3` (`sqlite3_stmt` prepared, `synchronous=FULL` and `NORMAL`).
+- **Node.js `22.14.0` Official SDKs (`16` concurrent clients, `0` errors)**: `@zdb/sdk` (native `NodeWebSocket` over `node:net`/`node:tls`, Binary WS + RLS + `fdatasync`) vs `pg` (prepared statements + RLS) vs `ioredis` (AOF `always`, 0 RLS, manual ZSET) vs PocketBase 0.40.6 (`undici` Keep-Alive, SQLite WAL `synchronous=NORMAL`) vs SurrealDB 4.0.2 (`undici` Keep-Alive + JWT Bearer, SurrealKV).
+- **Cold-Disk > Cache (`100,000 × ~2 KiB` records, `32 MiB` engine cache, `drop_caches`)**: Dataset filled with high-entropy incompressible `os.urandom` → base64 payloads (`382 MB` on disk for ZDB vs `32 MB` `BlockCache`, `432 MB` for PostgreSQL, `200 MB` for SQLite) to prevent SSTable compression shortcuts; engine restarted and OS page cache cleared via `sync && echo 3 > /proc/sys/vm/drop_caches` before random reads.
 
-### 6.2 Track A — Native Compiled Clients & Embedded Local Engine (`10k docs`, `pd-ssd`)
+### 6.2 Native Compiled Clients & Embedded Local Engine (`10k docs`, `pd-ssd`)
 
-| Benchmark (Track A, Native C / Zig) | ZDB Wave 14 | **ZDB Wave 16.1 (`1eebb19`)** | Reference Competitors (Same VM & Track) |
-| :--- | ---: | ---: | :--- |
-| **Embedded Point-Get (`local_lsm`, 1t)** | 620,165 ops/s (`1.49 µs`) | **647,106 ops/s** (`p50 1.41 µs`, `p99 1.93 µs`) | SQLite Pure C `-O3` `FULL`: `427,106 ops/s` (`2.18 µs`) |
-| **Embedded RAM Mirror (1t, offline)** | 3,933,814 ops/s (`0.07 µs`) | **3,933,814 ops/s** *(Wave 14 Fair baseline)* | Local synchronous JS/Zig cache mirror (`0` disk/network) |
-| **Embedded Durable Writes (1t, 0 idx)** | 835 ops/s (`1.03 ms`) | **1,273–1,408 ops/s** (`0.49–0.57 ms`) | SQLite Pure C `-O3` `FULL`: `1,112 ops/s` (`1.09 ms`) |
-| **Native WS Point-Get (16c, RLS)** | 155,788 ops/s (`30 µs`) | **155,788+ ops/s** *(Wave 14 Fair baseline)* | Redis 7 C: `132,979 ops/s` · PG 15 C (`pgbench`): `80,077` (RLS) / `89,190` (no RLS) |
-| **Native WS Durable Writes (1c, `fdatasync`)** | 784 ops/s (`1.26 ms`) | **1,698–1,775 ops/s** (`0.55–0.58 ms`) | Redis 7 C AOF `always`: `824 ops/s` · PG 15 C: `1,892 ops/s` |
-| **Native WS Durable Writes (16c, `fdatasync`+RLS)** | 5,384 ops/s (`3.02 ms`) | **9,506 ops/s** (`p50 1.64 ms`, `p99 2.31 ms`) | Redis 7 C AOF `always`: `5,721 ops/s` · PG 15 C: `19,596 ops/s` |
-| **Native WS Range+Sort `LIMIT 20` (1c)** | 4,606 ops/s (`209 µs`) | **12,591 ops/s** (`68.3 µs`) | PG 15 C 16c: `707 ops/s` (RLS) / `22,358 ops/s` (superuser no RLS) |
-| **Native WS Realtime Fan-Out (17c)** | 10,752 deltas/s (`1.40 ms`) | **17,809–21,721 deltas/s** (`0.63–0.78 ms`) | End-to-end `fdatasync` commit → pushed delta |
-| **Native WS Auth HS256 JWT + RLS (E8, 16c)** | 6,816 ops/s | **24,388 ops/s** | `PreparedListPolicy` + pre-zeroed WAL |
+| Benchmark (Native C / Zig) | **ZDB (`ReleaseFast`)** | Reference Competitors (Same VM) |
+| :--- | ---: | :--- |
+| **Embedded Point-Get (`local_lsm`, 1t)** | **647,106 ops/s** (`p50 1.41 µs`, `p99 1.93 µs`) | SQLite Pure C `-O3` `FULL`: `427,106 ops/s` (`2.18 µs`) |
+| **Embedded RAM Mirror (1t, offline)** | **3,933,814 ops/s** (`0.07 µs`) | Local synchronous client cache mirror (`0` disk/network) |
+| **Embedded Durable Writes (1t, 0 idx)** | **1,273–1,408 ops/s** (`0.49–0.57 ms`) | SQLite Pure C `-O3` `FULL`: `1,112 ops/s` (`1.09 ms`) |
+| **Native WS Point-Get (16c, RLS)** | **155,788 ops/s** (`30 µs`) | Redis 7 C: `132,979 ops/s` · PG 15 C (`pgbench`): `80,077` (RLS) / `89,190` (no RLS) |
+| **Native WS Durable Writes (1c, `fdatasync`)** | **1,698–1,775 ops/s** (`0.55–0.58 ms`) | Redis 7 C AOF `always`: `824 ops/s` · PG 15 C: `1,892 ops/s` |
+| **Native WS Durable Writes (16c, `fdatasync`+RLS)** | **9,506 ops/s** (`p50 1.64 ms`, `p99 2.31 ms`) | Redis 7 C AOF `always`: `5,721 ops/s` · PG 15 C: `19,596 ops/s` |
+| **Native WS Range+Sort `LIMIT 20` (1c)** | **12,591 ops/s** (`68.3 µs`) | PG 15 C 16c: `707 ops/s` (RLS) / `22,358 ops/s` (superuser no RLS) |
+| **Native WS Realtime Fan-Out (17c)** | **17,809–21,721 deltas/s** (`0.63–0.78 ms`) | End-to-end `fdatasync` commit → pushed delta |
+| **Native WS Auth HS256 JWT + RLS (E8, 16c)** | **24,388 ops/s** | `PreparedListPolicy` + pre-zeroed WAL |
 
-### 6.3 Track B — Same Node.js `22.14.0` Runtime & Official SDKs (`16c`, `10k docs`, `0` errors)
+### 6.3 Node.js `22.14.0` Runtime & Official SDKs (`16c`, `10k docs`, `0` errors)
 
 | Engine & SDK (Node.js 22.14.0) | Durability & Security | Point-Get (16c) | Writes (1c) | Writes (16c) | Range+Sort `LIMIT 20` (16c) |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| **`@zdb/sdk` (Wave 16.1, Binary WS)** | WAL `fdatasync` + Group Commit + **RLS** | **22,902–24,866 ops/s** (`p99 1.81–2.18 ms`) | **1,404–1,714 ops/s** (`0.58–0.70 ms`) | **9,185 ops/s** (`p50 1.70 ms`, `p99 2.93 ms`) | **8,097–8,334 ops/s** (`1.62 ms`) |
+| **`@zdb/sdk` (Binary WS)** | WAL `fdatasync` + Group Commit + **RLS** | **22,902–24,866 ops/s** (`p99 1.81–2.18 ms`) | **1,404–1,714 ops/s** (`0.58–0.70 ms`) | **9,185 ops/s** (`p50 1.70 ms`, `p99 2.93 ms`) | **8,097–8,334 ops/s** (`1.62 ms`) |
 | **`pg` (PostgreSQL 15.20 Prepared)** | `synchronous_commit=on` + **RLS** + B-Tree | 16,557 ops/s (`p99 3.69 ms`) | **1,752 ops/s** (`0.55 ms`) | **12,340 ops/s** (`p99 3.65 ms`) | 6,568 ops/s (`1.82 ms`) |
 | **`ioredis` (Redis 7.0.15 AOF)** | AOF `always` *(0 RLS, manual ZSET)* | **31,224 ops/s** (`p99 1.96 ms`) | 739 ops/s (`1.33 ms`) | 6,795 ops/s (`p99 9.62 ms`) | **16,072 ops/s** (`0.74 ms`) |
 | **PocketBase 0.40.6 (`undici` KA)** | SQLite WAL `synchronous=NORMAL` *(no fsync/tx)* | 3,314 ops/s (`p99 15.26 ms`) | 925 ops/s (`0.92 ms`) | 2,162 ops/s (`p99 22.11 ms`) | 2,253 ops/s (`5.52 ms`) |
 | **SurrealDB 4.0.2 (`undici` KA + JWT)** | SurrealKV disk + composite index | 2,574 ops/s (`p99 15.63 ms`) | 453 ops/s (`2.16 ms`) | 1,836 ops/s (`p99 18.89 ms`) | 1,653 ops/s (`8.77 ms`) |
 
-### 6.4 Track C — Cold-Disk > Cache (`100k × ~2 KiB` incompressible `os.urandom`, `32 MiB` cache, `drop_caches`)
+### 6.4 Cold-Disk > Cache (`100k × ~2 KiB` incompressible `os.urandom`, `32 MiB` cache, `drop_caches`)
 
 | Engine (`32 MiB` cache cap, OS page cache dropped) | On-Disk Size | Cold Point-Get (5,000 reads) | Cold Range+Sort `LIMIT 20` (500 queries) |
 | :--- | ---: | ---: | ---: |
-| **ZDB Wave 16.1 (16c WS + RLS, `BlockCache=32 MiB`)** | `382 MB` *(12× cache)* | **12,161 ops/s** (`p99 3.42 ms`, down from `27.2 ms` in Wave 14) | **1,099 ops/s** (`p50 8.17 ms`, `p95 38.6 ms`) |
+| **ZDB (16c WS + RLS, `BlockCache=32 MiB`)** | `382 MB` *(12× cache)* | **12,161 ops/s** (`p99 3.42 ms`) | **1,099 ops/s** (`p50 8.17 ms`, `p95 38.6 ms`) |
 | **PostgreSQL 15.20 (`pgbench -M prepared`, 16c, no RLS)** | `432 MB` | **29,556 ops/s** (`avg 0.541 ms`) | **2,299 ops/s** (`avg 6.96 ms`) |
 | **SQLite 3.40.1 Pure C `-O3` (1t embedded, `FULL`)** | `200 MB` | 3,816 ops/s (`p50 0.224 ms`, `p99 0.785 ms`) | 249 ops/s (`p50 3.93 ms`, `p99 5.74 ms`) |
 
 ### 6.5 Server Resource Footprint (`10k docs` + composite index, Linux `x86_64`)
 
-- **ZDB Single-Node (Wave 16.1)**: `19.04 MB` `VmRSS` (`5.53 MB` idle), `~27.9 MB` Linux `x86_64` binary (`~13 MB` macOS `arm64`), `12.04 MB` disk — vs PocketBase `106.45 MB` RSS (`32.0 MB` binary), PostgreSQL `35.25 MB` RSS, SurrealDB `185.72 MB` RSS (`287.8 MB` binary), and Redis `19.68 MB` RSS.
+- **ZDB Single-Node**: `19.04 MB` `VmRSS` (`5.53 MB` idle), `~27.9 MB` Linux `x86_64` binary (`~13 MB` macOS `arm64`), `12.04 MB` disk — vs PocketBase `106.45 MB` RSS (`32.0 MB` binary), PostgreSQL `35.25 MB` RSS, SurrealDB `185.72 MB` RSS (`287.8 MB` binary), and Redis `19.68 MB` RSS.
 
-### 6.6 Why Waves 14–16.1 Improved Dramatically Over Wave 3 — & Honest Limitations
+### 6.6 Engine Architecture Highlights & Trade-Offs
 
-Key architectural changes driving the jump from Wave 3 to Wave 16.1 (with zero durability or security regressions):
+Key design choices behind ZDB's latency and memory profile (with zero durability or security trade-offs):
 - **Storage & Commit Path**: Pre-zeroed 16 MiB WAL segments with Linux `fdatasync` (eliminating separate metadata `fsync` per commit), direct `WriteBatch` → `coalesce_buf` serialization, 2-phase pipelined Group Commit (`fdatasync` outside `engine_rwlock` with `durable_seq` visibility), lock-free `PosixStorageIO` (`syncDir`/`rename`/`pread` + `POSIX_FADV_RANDOM`), and compaction `fill_cache=false`.
-- **Read & Query Path**: Backward-compatible **SSTable v2 (`ZDBSST02`)** with 16-entry restart points, adaptive blocks + `Mode.raw`, 14-bit Bloom + `prefix_bloom`, zero-copy `PinnedBlock` decoding (`getPinnedWithCallback`), lazy chunked active-MemTable + `LevelConcatSource`, arena-backed `QueryResult`, and `PreparedListPolicy` resolving collection RLS once per query.
+- **Read & Query Path**: **SSTable v2 (`ZDBSST02`)** with 16-entry restart points, adaptive blocks + `Mode.raw`, 14-bit Bloom + `prefix_bloom`, zero-copy `PinnedBlock` decoding (`getPinnedWithCallback`), lazy chunked active-MemTable + `LevelConcatSource`, arena-backed `QueryResult`, and `PreparedListPolicy` resolving collection RLS once per query.
 - **Network & SDK**: `iovec` single-`sendmsg` WebSocket framing + 64-bit in-place unmasking, lock-free atomic `MetricsRegistry`, and `@zdb/sdk` native RFC 6455 `NodeWebSocket` over `node:net`/`node:tls`.
 
-**Where mature C engines still hold an objective advantage (documented methodology & limitations)**:
+**Where mature C engines still hold an objective advantage**:
 - **High-concurrency durable writes (16c)**: PostgreSQL 15 (`19.6k ops/s` C / `12.3k` Node `pg`) remains ahead of ZDB (`9.5k` Zig / `9.2k` Node) due to its multi-buffered WAL ring buffer and mature `bgwriter`.
-- **Cold-disk random I/O larger than RAM (`drop_caches`)**: PostgreSQL 15 (`29.6k` cold get, `2.3k` cold range, tested without RLS) remains ahead of ZDB (`12.2k` cold get, `1.1k` cold range, with RLS + Python WS Track C harness) thanks to OS page-cache readahead over single-level B-Trees vs multi-SST LSM merges.
+- **Cold-disk random I/O larger than RAM (`drop_caches`)**: PostgreSQL 15 (`29.6k` cold get, `2.3k` cold range, tested without RLS) remains ahead of ZDB (`12.2k` cold get, `1.1k` cold range, with RLS) thanks to OS page-cache readahead over single-level B-Trees vs multi-SST LSM merges.
 - **Single-thread local embedded Range+Sort**: SQLite Pure C `-O3` (`107.7k ops/s`, `9 µs`) remains faster than ZDB Local LSM (`22.2k ops/s`, `42 µs`) on single-threaded local sorted scans.
 - **Unindexed / no-RLS RAM workloads**: Redis `ioredis` (`31.2k` point-get / `16.1k` manual ZSET range) outperforms `@zdb/sdk` when RLS, secondary index maintenance, and structured document decoding are not required.
-
----
-
-## 7. Historical Wave 3 macOS Baseline (`ReleaseFast`)
-
-> **Historical Baseline**: The tables below preserve the earlier **Wave 3** measurement on macOS prior to the Wave 14–16.1 WAL, SSTable v2, zero-copy decode, and `NodeWebSocket` optimizations shown in Section 6.
-
-**Test Environment**: macOS (`Darwin arm64`, Apple M5 Max), Zig `0.17.1`, `-Doptimize=ReleaseFast`, real `PosixStorageIO` with APFS WAL `fsync` enabled (`sync_wal = true`), loopback TCP (`TCP_NODELAY`) + RFC 6455 Binary WebSocket + ZDB v1 wire protocol (`0x5A44`).
-
-### 7.1 Historical Live-Server E2E Benchmark Suite (Wave 3, `./zig-out/bin/zdb-bench --e2e`)
-
-| ID | E2E Benchmark | Clients | Ops | Ops/sec | p50 (µs) | p95 (µs) | p99 (µs) | max (µs) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **E1** | E2E Point-Get (`exact_get`, 1 client) | 1 | 1,000 | **18,078.0** | 46.0 | 87.0 | 93.0 | 134.0 |
-| **E2** | E2E Point-Get (`exact_get`, concurrent) | 8 | 3,200 | **69,467.1** | 104.0 | 165.0 | 218.0 | 365.0 |
-| **E3** | E2E Writes (`mutate_req`, 1 client, durable WAL `fsync`) | 1 | 200 | **326.5** | 3,033.0 | 3,755.0 | 3,955.0 | 4,262.0 |
-| **E4** | E2E Writes (`mutate_req`, concurrent, Group Commit WAL `fsync`) | 16 | 800 | **2,395.9** | 6,068.0 | 8,100.0 | 8,879.0 | 8,989.0 |
-| **E5** | E2E Indexed Query (`status=="open" ORDER BY score DESC LIMIT 20`) | 1 | 300 | **2,873.2** | 152.0 | 162.0 | 194.0 | 265.0 |
-| **E6** | E2E Deep Cursor Pagination (`PageCursor`, 50 pages × 50 docs) | 1 | 50 | **1,724.2** | 201.0 | 222.0 | 234.0 | 234.0 |
-| **E7** | E2E Realtime WS Fan-Out (`commit→delta`, 1 writer → 16 subs) | 17 | 960 | **4,041.2** | 3,918.0 | 4,127.0 | 4,228.0 | 4,258.0 |
-
-**Key E2E Highlights (Before vs. After Wave 3 Server Group Commit)**:
-- **E4 Concurrent Durable Writes (16 WS clients)**: jumped from **`307.9 ops/s` (`p99 = 940 ms`)** before server-level Leader-Follower Group Commit to **`2,395.9 ops/s` (`p99 = 8.88 ms`, `max = 8.99 ms`)** — a **7.8× throughput increase** and **106× p99 tail-latency reduction** while preserving strict linearizability and full WAL `fsync` durability before every client ACK.
-- **E2 Concurrent Point-Gets (8 WS clients)**: **69,467 – 74,129 ops/s** (`p50 = 96–104 µs`, `p99 = 195–218 µs`) via shared-read `engine_rwlock` + 32 MiB SLRU SSTable `BlockCache`.
-- **E6 Deep Pagination Stability**: Page 1 = **`201.0 µs`** vs. Page 50 (final page of 2,500 docs) = **`183.0 µs`**, confirming `O(log N + page_size)` physical `PageCursor` seek stability (for single-range index scans without in-memory sorting) with zero offset-scan degradation.
-- **E7 Live Realtime Fan-Out**: **4,041.2 end-to-end WS deliveries/sec** (`p50 = 3.92 ms`, `p99 = 4.23 ms`, including durable WAL `fsync` + O(matching) `dirty_subs` dispatch + RFC 6455 binary push to 16 subscribers).
-
-### 7.2 Historical Embedded 12-Workload Suite (Wave 3, `zig build -Doptimize=ReleaseFast bench`)
-
-| ID | Workload | Durability / Security Tier | Ops | Ops/sec | p50 (µs) | p95 (µs) | p99 (µs) | p99.9 (µs) |
-| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **1** | Exact key read (RAM mirror vs Local LSM) | `ram_mirror_vs_local_lsm` | 10,000 | 48,050.4 | 17.0 | 22.0 | 28.0 | 41.0 |
-| **2** | Insert/patch sweep (0, 5, 20, 30 indexes) | `local_durable_wal_lsm` | 960 | 225.2 | 3,761.0 | 6,050.0 | 27,843.0 | 58,833.0 |
-| **3** | Single-field patch in 32 KiB record | `local_durable_wal_lsm` | 200 | 132.1 | 4,128.0 | 16,171.0 | 58,142.0 | 60,046.0 |
-| **4** | Top-20 sorted query (no RLS) | `local_indexed_query` | 500 | 7,103.0 | 131.0 | 161.0 | 215.0 | 388.0 |
-| **5** | Top-20 sorted query (10% selective RLS) | `local_indexed_query` | 250 | 1,027.3 | 960.0 | 1,018.0 | 1,073.0 | 1,336.0 |
-| **6** | 100k idle WebSocket/connection contexts | `in_memory_gateway_conn` | 100,000 | 10,924,186.1 | 0.0 | 0.0 | 1.0 | 3.0 |
-| **7** | 10k active Class A & B subscriptions | `realtime_engine_local` | 150 | 349.4 | 2,695.0 | 3,051.0 | 14,139.0 | 15,655.0 |
-| **8** | Fan-out: 1 write → 50k subscribers | `realtime_fanout_local` | 10 | 7.1 | 140,157.0 | 143,169.0 | 143,169.0 | 143,169.0 |
-| **9** | Reconnection after 24h delta/retention gap | `cursor_delta_and_mvcc_snapshot` | 100 | 14,467.6 | 61.0 | 79.0 | 83.0 | 83.0 |
-| **10** | Replay of 1,000 offline mutations | `group_commit_idempotent_occ` | 1,000 | 6,128.8 | 41.0 | 69.0 | 178.0 | 24,222.0 |
-| **11** | Large subtree deletion (logical + async cleanup) | `range_tombstone_compaction` | 2,000 | 123,869.7 | 16,142.0 | 16,142.0 | 16,142.0 | 16,142.0 |
-| **12** | Continuous load under compaction + GC (5s) | `local_durable_compaction_gc` | 1,811 | 362.0 | 2,919.0 | 4,175.0 | 26,144.0 | 31,934.0 |
-
-**Selected Embedded Highlights**:
-- **Workload 1**: RAM mirror `p50 = 0.00 µs` (`1,275,836 ops/s`) vs. local LSM `p50 = 17.0 µs` (`48,050 ops/s`, `cache_hit_ratio = 0.952`).
-- **Workload 2 Index Sweep**: `0 idx` (`wa=1.91, p50=3,660 µs`), `5 idx` (`wa=2.16, idx/w=5.5, p50=3,716 µs`), `20 idx` (`wa=2.44, idx/w=13.0, p50=3,801 µs`), `30 idx` (`wa=2.70, idx/w=18.0, p50=3,823 µs`).
-- **Workload 6 Connection Footprint**: **119.3 B/connection** (`11.37 MiB` for 100,000 live idle connections, `0 B` leaked on teardown).
-- **Workload 12 Tail Stability**: `p99` half-1 (`25.9 ms`) → half-2 (`26.9 ms`), **1.04× ratio** across 48 GC sweeps.

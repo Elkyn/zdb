@@ -31,7 +31,7 @@ zig build server c-abi napi wasm bench
 zig build bench -- --smoke
 ```
 
-You can also run targeted milestone suites during development:
+You can also run targeted subsystem test suites during development:
 
 ```bash
 zig build test-jalon0   # Canonical model, codecs, I/O, conformance, 1,024-seed DST

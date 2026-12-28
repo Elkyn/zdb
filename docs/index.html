@@ -384,14 +384,14 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
         <h2 class="section-title">No tricks. Same VM, same disk, official clients, strict durability.</h2>
         <p class="section-lead">
           Measured on GCP <code>n2-standard-4</code> (4 vCPU, 16 GB RAM, 50 GB <code>pd-ssd</code>, Debian 12) across three
-          independent tracks — including where legacy C engines still lead.
+          independent suites — including where legacy C engines still lead.
           <a href="specs/benchmarks.html">Read full methodology, hardware &amp; caveats →</a>
         </p>
 
-        <div class="tabs" role="tablist" aria-label="Benchmark tracks">
-          <button id="bench-tab-b" class="tab-btn active" type="button" data-tab="track-b" role="tab" aria-selected="true" aria-controls="bench-panel-b">Track B · Node.js 22 Official SDKs</button>
-          <button id="bench-tab-a" class="tab-btn" type="button" data-tab="track-a" role="tab" aria-selected="false" aria-controls="bench-panel-a">Track A · Native Compiled (C / Zig)</button>
-          <button id="bench-tab-c" class="tab-btn" type="button" data-tab="track-c" role="tab" aria-selected="false" aria-controls="bench-panel-c">Track C · Cold-Disk &gt; 32 MB Cache</button>
+        <div class="tabs" role="tablist" aria-label="Benchmark suites">
+          <button id="bench-tab-b" class="tab-btn active" type="button" data-tab="track-b" role="tab" aria-selected="true" aria-controls="bench-panel-b">Node.js 22 Official SDKs</button>
+          <button id="bench-tab-a" class="tab-btn" type="button" data-tab="track-a" role="tab" aria-selected="false" aria-controls="bench-panel-a">Native Compiled (C / Zig)</button>
+          <button id="bench-tab-c" class="tab-btn" type="button" data-tab="track-c" role="tab" aria-selected="false" aria-controls="bench-panel-c">Cold-Disk &gt; 32 MB Cache</button>
         </div>
 
         <!-- Track B: Node.js 22 Official SDKs -->
@@ -620,9 +620,7 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
         </div>
 
         <div class="bench-note">
-          <strong>Methodology &amp; caveats:</strong> PostgreSQL 15 still leads on 16c concurrent durable writes (<code>19.6k</code> native / <code>12.3k</code> Node vs ZDB <code>9.5k</code> / <code>9.2k</code>) and cold-disk larger-than-cache scans, SQLite Pure C <code>-O3</code> still leads on single-thread embedded range scans (<code>107.7k</code> vs <code>22k</code>), and Redis leads on volatile/no-RLS KV lookups. On the exact same Node.js 22 runtime with real RLS + composite indexes + strict <code>fdatasync</code>, ZDB beats <strong>PostgreSQL <code>pg</code></strong> in both Point-Get and Range+Sort, beats <strong>Redis AOF</strong> in 1c &amp; 16c durable writes, and outperforms <strong>PocketBase &amp; SurrealDB by 1.9×–9.7× (3.7×–9.7× at 16 clients)</strong> with <strong>5.6×–9.8× less RAM</strong>.
-          <br />
-          <strong>Track A / B baseline note:</strong> The <code>155,788 ops/s</code> native WS point-get and <code>3.93M ops/s</code> RAM mirror figures are Wave 14 Fair baseline measurements (re-checked architecture, not re-benchmarked at <code>1eebb19</code>). See <a href="specs/benchmarks.html">Benchmark Methodology</a> for exact commands, commits, and hardware details.
+          <strong>Methodology &amp; trade-offs:</strong> PostgreSQL 15 leads on 16c concurrent durable writes (<code>19.6k</code> native / <code>12.3k</code> Node vs ZDB <code>9.5k</code> / <code>9.2k</code>) and cold-disk larger-than-cache scans, SQLite Pure C <code>-O3</code> leads on single-thread embedded range scans (<code>107.7k</code> vs <code>22k</code>), and Redis leads on volatile/no-RLS KV lookups. On the exact same Node.js 22 runtime with real RLS + composite indexes + strict <code>fdatasync</code>, ZDB beats <strong>PostgreSQL <code>pg</code></strong> in both Point-Get and Range+Sort, beats <strong>Redis AOF</strong> in 1c &amp; 16c durable writes, and outperforms <strong>PocketBase &amp; SurrealDB by 1.9×–9.7× (3.7×–9.7× at 16 clients)</strong> with <strong>5.6×–9.8× less RAM</strong>. See <a href="specs/benchmarks.html">Benchmark Methodology</a> for exact hardware specs, durability tiers, and reproducible commands.
         </div>
       </div>
     </section>

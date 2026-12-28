@@ -1,8 +1,8 @@
 # ZDB Reproducible Comparative Benchmark Suite
 
-> **Reference Campaign Results & Full Methodology**: [`docs/BENCHMARKS.md`](../../docs/BENCHMARKS.md)
+> **Reference Results & Full Methodology**: [`docs/BENCHMARKS.md`](../../docs/BENCHMARKS.md)
 
-This directory contains self-contained, zero-dependency (for ZDB) benchmark harnesses so anyone can independently reproduce **Track A** (native compiled Zig core + E2E), **Track B** (same-runtime Node.js 22+ official SDK duel), and **Track C** (incompressible cold-disk reads larger than engine cache).
+This directory contains self-contained, zero-dependency (for ZDB) benchmark harnesses so anyone can independently reproduce the **native compiled Zig core + E2E suite**, the **same-runtime Node.js 22+ official SDK suite**, and the **incompressible cold-disk suite** (dataset larger than engine cache).
 
 ---
 
@@ -22,7 +22,7 @@ This directory contains self-contained, zero-dependency (for ZDB) benchmark harn
 
 ## One-Command Reproduction
 
-### 1. Track A — Built-In Zig Native Suite (Embedded Core + Live-Server E2E)
+### 1. Built-In Zig Native Suite (Embedded Core + Live-Server E2E)
 
 Exercises all 12 embedded workloads (`LsmEngine`, `PartitionEngine`, `Executor`, `RlsEngine`, `RealtimeEngine`) plus live-server TCP + RFC 6455 Binary WebSocket E2E benchmarks (**E1–E8**, including authenticated HS256 JWT + RLS):
 
@@ -39,7 +39,7 @@ Pass `--json` to emit a machine-readable JSON summary block, or `--e2e --server-
 
 ---
 
-### 2. Track B — Node.js 22+ `@zdb/sdk` & Comparative SDK Runner
+### 2. Node.js 22+ `@zdb/sdk` & Comparative SDK Runner
 
 Runs real `@zdb/sdk` (`ZdbClient` over native RFC 6455 `NodeWebSocket`) against an auto-spawned `zdb-server` (or `--url ws://127.0.0.1:7654/ws`), seeding `N` records, registering composite index `(status ASC, score DESC)` via `client.ensureIndex(...)`, warming up, and measuring:
 
@@ -52,7 +52,7 @@ Runs real `@zdb/sdk` (`ZdbClient` over native RFC 6455 `NodeWebSocket`) against 
 # Zero-install fast smoke run (1,000 records, auto-spawns & cleans up zdb-server)
 node bench/compare/run_node_compare.mjs --smoke
 
-# Full Track B run (10,000 records, 16 concurrent clients, JSON summary included)
+# Full run (10,000 records, 16 concurrent clients, JSON summary included)
 node bench/compare/run_node_compare.mjs --records 10000 --json
 
 # Head-to-head ZDB vs built-in node:sqlite (zero npm installs)
@@ -71,7 +71,7 @@ ZDB_TOKEN="<jwt>" node bench/compare/run_node_compare.mjs --url ws://127.0.0.1:7
 
 ---
 
-### 3. Track C — Incompressible Cold-Disk Benchmark (`Dataset > Cache`)
+### 3. Incompressible Cold-Disk Benchmark (`Dataset > Cache`)
 
 Generates high-entropy incompressible `~2 KiB` payloads (`crypto.randomBytes(1536).toString("base64")`) so SSTable compression cannot shrink the dataset into RAM, caps ZDB's SSTable `BlockCache` (`--block-cache-mb 32`), reports exact on-disk footprint and dataset/cache ratio, and measures **Cold Point-Get** and **Cold Indexed Range + Sort `LIMIT 20`**.
 
@@ -123,7 +123,7 @@ Never compare durable `fsync` commits against volatile RAM or relaxed-durability
 | **PostgreSQL (`pg`)** | `SET synchronous_commit = on;` (`fsync` per commit) | Server-side prepared statements + typed columns + composite B-Tree `(status ASC, score DESC)` | Supports SQL RLS policies; realtime benchmark uses transactional `LISTEN` / `pg_notify` |
 | **Redis (`ioredis`)** | `appendonly yes` + `appendfsync always` *(configure on `redis-server`; runner checks and warns if relaxed)* | Manual ZSET (`MULTI SET + ZADD`; `ZREVRANGEBYSCORE` + `MGET` = 2 RTTs) | No native RLS or structured secondary query planner; realtime uses `PUBLISH` / `SUBSCRIBE` |
 
-To start a durability-equivalent local Redis instance for Track B:
+To start a durability-equivalent local Redis instance for the Node.js comparative suite:
 
 ```bash
 redis-server --appendonly yes --appendfsync always --save ""
@@ -136,4 +136,4 @@ redis-server --appendonly yes --appendfsync always --save ""
 - **Build Mode**: Always build `zdb-server` with `-Doptimize=ReleaseFast` before recording numbers; debug builds include safety checks and unoptimized codecs that reduce throughput by 5–15×.
 - **Isolation**: Run one engine at a time on a clean local SSD directory to prevent cross-engine disk I/O contention or OS page-cache pollution.
 - **High-Resolution Timing**: Both Node.js runners record every individual operation latency and wall-clock duration using `process.hrtime.bigint()` (nanosecond monotonic clock) and compute exact `ops/s`, `p50`, `p95`, and `p99` (ms).
-- **Reference GCP Baseline**: The recorded Wave 16.1 comparative numbers in [`docs/BENCHMARKS.md`](../../docs/BENCHMARKS.md) were measured on a dedicated GCP `n2-standard-4` (`4 vCPU` Intel Cascade Lake, `16 GiB` RAM, `50 GiB pd-ssd`, Debian 12, Node.js `22.14.0`). Expect higher single-client write latency on macOS APFS (`F_FULLFSYNC` barrier) than on Linux `ext4`/`xfs` `fdatasync` on NVMe/SSD.
+- **Reference GCP Baseline**: The comparative numbers in [`docs/BENCHMARKS.md`](../../docs/BENCHMARKS.md) were measured on a dedicated GCP `n2-standard-4` (`4 vCPU` Intel Cascade Lake, `16 GiB` RAM, `50 GiB pd-ssd`, Debian 12, Node.js `22.14.0`). Expect higher single-client write latency on macOS APFS (`F_FULLFSYNC` barrier) than on Linux `ext4`/`xfs` `fdatasync` on NVMe/SSD.
