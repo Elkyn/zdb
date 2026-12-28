@@ -15,6 +15,7 @@ pub const WalError = StorageError || error{
     FrameTooLarge,
     InvalidBatchPayload,
     DurableMetaFailed,
+    PipelineBatchOpen,
 };
 
 pub const wal_magic: [8]u8 = "ZDBWAL01".*;
@@ -31,6 +32,7 @@ pub const wal_durable_slot_bytes: usize = 24; // [magic(4) | generation(4) | dur
 pub const wal_durable_meta_bytes: usize = wal_durable_slot_bytes * 2; // 48 bytes (2 alternating 24-byte slots)
 pub const wal_durable_meta_filename: []const u8 = "wal_durable.meta";
 pub const wal_recycle_filename: []const u8 = "wal_recycle.tmp";
+pub const wal_init_filename: []const u8 = "wal_init.tmp";
 const preallocate_min_segment_bytes: u64 = 64 * 1024;
 const zero_chunk: [65536]u8 = @splat(0);
 
@@ -421,6 +423,14 @@ pub const SegmentInfo = struct {
     filename: []u8,
 };
 
+/// Atomic durability boundary exposed to `WalArchiver` so it NEVER reads or uploads
+/// un-synced frames sitting in the OS page cache past the last completed `fdatasync`.
+pub const DurableArchiveFence = struct {
+    segment_id: u64 = 0,
+    byte_offset: u64 = 0,
+    seq: u64 = 0,
+};
+
 /// Detached coalesced WAL flush ticket for Pipelined 2-Phase Group Commit.
 /// Assigned a strictly monotonic `ticket_id` under `io_queue_mutex` during Phase 1 (zero disk I/O),
 /// then flushed to disk in strict FIFO `ticket_id` order during Phase 2 (`flushDetachedOrdered`)
@@ -461,8 +471,9 @@ pub const Wal = struct {
     coalesce_active: bool = false,
     coalesce_buf: std.ArrayList(u8) = .empty,
     coalesce_max_seq: u64 = 0,
+    pipeline_batch_open: std.atomic.Value(bool) = .init(false),
 
-    // Pipelined 2-phase flush ordering & buffer recycling state.
+    // Pipelined 2-phase flush ordering, atomic durable archive fence & buffer recycling state.
     // `io_queue_mutex` is a tiny leaf lock (NEVER held across disk I/O);
     // `wal_io_mutex` serializes actual disk operations (`pwriteAll`/`fsync`/segment rotation).
     io_queue_mutex: SyncMutex = .init,
@@ -472,6 +483,7 @@ pub const Wal = struct {
     last_flushed_ticket_id: u64 = 0,
     flush_poisoned: bool = false,
     flush_poison_err: ?WalError = null,
+    durable_fence: DurableArchiveFence = .{},
     recycled_bufs: [4]std.ArrayList(u8) = @splat(.empty),
     recycled_buf_count: usize = 0,
 
@@ -486,6 +498,13 @@ pub const Wal = struct {
         errdefer self.close();
 
         try self.loadDurableWatermark();
+
+        // K3: Best-effort cleanup of any orphaned crash-staged WAL segment temp file before listing.
+        {
+            const init_tmp = try self.initTempPath(allocator);
+            defer allocator.free(init_tmp);
+            io.remove(init_tmp) catch {};
+        }
 
         const segs = try self.listSegments(allocator);
         defer freeSegments(allocator, segs);
@@ -511,7 +530,46 @@ pub const Wal = struct {
                 @atomicStore(u64, &self.active_segment_id, last.id, .release);
             }
         }
+        self.durable_fence = .{
+            .segment_id = self.activeSegmentId(),
+            .byte_offset = self.active_offset,
+            .seq = @atomicLoad(u64, &self.persisted_durable_seq, .acquire),
+        };
         return self;
+    }
+
+    /// Returns a consistent atomic snapshot of the last durably fsynced WAL position.
+    pub fn durableArchiveFence(self: *Wal) DurableArchiveFence {
+        self.io_queue_mutex.lock();
+        defer self.io_queue_mutex.unlock();
+        return self.durable_fence;
+    }
+
+    fn updateDurableFence(self: *Wal, seg_id: u64, byte_offset: u64, seq: u64) void {
+        self.io_queue_mutex.lock();
+        defer self.io_queue_mutex.unlock();
+        self.durable_fence = .{
+            .segment_id = seg_id,
+            .byte_offset = byte_offset,
+            .seq = @max(self.durable_fence.seq, seq),
+        };
+    }
+
+    fn poisonWritePath(self: *Wal, err: WalError) void {
+        self.io_queue_mutex.lock();
+        defer self.io_queue_mutex.unlock();
+        self.flush_poisoned = true;
+        if (self.flush_poison_err == null) self.flush_poison_err = err;
+    }
+
+    /// Marks whether `coalesce_buf` is currently owned by an active Phase 1 pipeline batch
+    /// so `syncActive()` refuses to flush/clear it out from under `detachCoalescedLocked()`.
+    pub fn setPipelineBatchOpen(self: *Wal, open_flag: bool) void {
+        self.pipeline_batch_open.store(open_flag, .release);
+    }
+
+    pub fn isPipelineBatchOpen(self: *const Wal) bool {
+        return self.pipeline_batch_open.load(.acquire);
     }
 
     pub fn activeSegmentId(self: *const Wal) u64 {
@@ -724,6 +782,7 @@ pub const Wal = struct {
         self.coalesce_buf.clearRetainingCapacity();
         self.coalesce_max_seq = 0;
         self.coalesce_active = false;
+        self.pipeline_batch_open.store(false, .release);
     }
 
     fn recycleBufferLocked(self: *Wal, buf: *std.ArrayList(u8)) void {
@@ -795,6 +854,7 @@ pub const Wal = struct {
         const max_seq = self.coalesce_max_seq;
         self.coalesce_max_seq = 0;
         self.coalesce_active = false;
+        self.pipeline_batch_open.store(false, .release);
 
         if (self.coalesce_buf.items.len == 0) {
             self.io_queue_mutex.lock();
@@ -896,6 +956,7 @@ pub const Wal = struct {
     pub fn close(self: *Wal) void {
         self.coalesce_buf.deinit(self.allocator);
         self.coalesce_active = false;
+        self.pipeline_batch_open.store(false, .release);
         for (0..self.recycled_buf_count) |i| {
             self.recycled_bufs[i].deinit(self.allocator);
             self.recycled_bufs[i] = .empty;
@@ -962,6 +1023,10 @@ pub const Wal = struct {
         return std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.dir, wal_recycle_filename });
     }
 
+    fn initTempPath(self: *const Wal, allocator: Allocator) Allocator.Error![]u8 {
+        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.dir, wal_init_filename });
+    }
+
     fn zeroFillRange(self: *Wal, h: FileHandle, start_offset: u64, end_offset: u64) WalError!void {
         var off = start_offset;
         while (off < end_offset) {
@@ -973,11 +1038,13 @@ pub const Wal = struct {
 
     /// Zero-overwrites only chunks containing non-zero bytes in `[start_offset..end_offset)`,
     /// preserving pre-allocated segment size while erasing torn tail bytes cleanly.
-    fn zeroDirtyTailRange(self: *Wal, h: FileHandle, start_offset: u64, end_offset: u64) WalError!void {
-        if (start_offset >= end_offset) return;
+    /// Returns `true` if any non-zero byte was actually found and scrubbed, `false` if already all-zero.
+    fn zeroDirtyTailRange(self: *Wal, h: FileHandle, start_offset: u64, end_offset: u64) WalError!bool {
+        if (start_offset >= end_offset) return false;
         const probe_buf = try self.allocator.alloc(u8, @intCast(@min(end_offset - start_offset, @as(u64, zero_chunk.len))));
         defer self.allocator.free(probe_buf);
 
+        var scrubbed = false;
         var off = start_offset;
         while (off < end_offset) {
             const chunk_len: usize = @intCast(@min(end_offset - off, @as(u64, probe_buf.len)));
@@ -985,12 +1052,16 @@ pub const Wal = struct {
             if (nr == 0) break;
             if (std.mem.indexOfNone(u8, probe_buf[0..nr], &.{0}) != null) {
                 try self.io.pwriteAll(h, zero_chunk[0..nr], off);
+                scrubbed = true;
             }
             off += nr;
         }
+        return scrubbed;
     }
 
-    fn rollbackUncommittedWrite(self: *Wal, h: FileHandle, prev_offset: u64, write_len: usize) void {
+    /// Rolls back an uncommitted `pwriteAll` back to `prev_offset`, returning `true` only if
+    /// the zero-fill or truncate succeeded cleanly.
+    fn rollbackUncommittedWrite(self: *Wal, h: FileHandle, prev_offset: u64, write_len: usize) bool {
         if (self.shouldPreallocate()) {
             const cur_size = self.io.fileSize(h) catch 0;
             if (cur_size >= self.config.max_segment_bytes and cur_size > prev_offset) {
@@ -998,13 +1069,14 @@ pub const Wal = struct {
                     @max(@as(u64, write_len), @as(u64, frame_header_bytes)),
                     cur_size - prev_offset,
                 );
-                self.zeroFillRange(h, prev_offset, prev_offset + clear_len) catch {
-                    self.io.truncate(h, prev_offset) catch {};
-                };
-                return;
+                if (self.zeroFillRange(h, prev_offset, prev_offset + clear_len)) |_| {
+                    return true;
+                } else |_| {
+                    if (self.io.truncate(h, prev_offset)) |_| return true else |_| return false;
+                }
             }
         }
-        self.io.truncate(h, prev_offset) catch {};
+        if (self.io.truncate(h, prev_offset)) |_| return true else |_| return false;
     }
 
     /// Scans frame headers on an opened active segment to locate the valid write cursor before
@@ -1036,9 +1108,17 @@ pub const Wal = struct {
         return offset;
     }
 
+    /// Crash-atomic segment creation (K3): stages header + optional pre-zeroing + `fsync`
+    /// in `wal_init.tmp` (reusing `wal_recycle.tmp` into `wal_init.tmp` when available),
+    /// then atomically renames `wal_init.tmp` -> `wal_NNNNNNNN.log` + `syncDir` so a crash
+    /// can never expose an uninitialized or wrong-`seg_id` recycled segment.
     fn createSegment(self: *Wal, seg_id: u64) WalError!void {
-        const path = try self.segmentPath(self.allocator, seg_id);
-        defer self.allocator.free(path);
+        const final_path = try self.segmentPath(self.allocator, seg_id);
+        defer self.allocator.free(final_path);
+        const init_path = try self.initTempPath(self.allocator);
+        defer self.allocator.free(init_path);
+
+        self.io.remove(init_path) catch {};
 
         var reused_recycle = false;
         if (self.shouldPreallocate()) {
@@ -1048,7 +1128,7 @@ pub const Wal = struct {
                 const rsz = self.io.fileSize(rh) catch 0;
                 self.io.close(rh);
                 if (rsz == self.config.max_segment_bytes) {
-                    if (self.io.rename(recycle_path, path)) |_| {
+                    if (self.io.rename(recycle_path, init_path)) |_| {
                         reused_recycle = true;
                     } else |_| {
                         self.io.remove(recycle_path) catch {};
@@ -1059,32 +1139,41 @@ pub const Wal = struct {
             } else |_| {}
         }
 
-        const h = if (reused_recycle)
-            try self.io.open(path, .{ .read = true, .write = true, .create = false, .truncate = false })
+        const tmp_h = if (reused_recycle)
+            try self.io.open(init_path, .{ .read = true, .write = true, .create = false, .truncate = false })
         else
-            try self.io.open(path, .{ .read = true, .write = true, .create = true, .truncate = true });
+            try self.io.open(init_path, .{ .read = true, .write = true, .create = true, .truncate = true });
+        var tmp_open = true;
         errdefer {
-            self.io.close(h);
-            self.io.remove(path) catch {};
+            if (tmp_open) self.io.close(tmp_h);
+            self.io.remove(init_path) catch {};
         }
 
         var hdr: [wal_header_bytes]u8 = undefined;
         @memcpy(hdr[0..8], &wal_magic);
         std.mem.writeInt(u64, hdr[8..16], seg_id, .little);
-        try self.io.pwriteAll(h, &hdr, 0);
+        try self.io.pwriteAll(tmp_h, &hdr, 0);
 
         if (self.shouldPreallocate()) {
-            self.zeroFillRange(h, wal_header_bytes, self.config.max_segment_bytes) catch |err| switch (err) {
+            self.zeroFillRange(tmp_h, wal_header_bytes, self.config.max_segment_bytes) catch |err| switch (err) {
                 error.NoSpaceLeft => {
                     // Degrade gracefully when disk quota is smaller than a full pre-allocated segment
-                    self.io.truncate(h, wal_header_bytes) catch {};
+                    self.io.truncate(tmp_h, wal_header_bytes) catch {};
                 },
                 else => return err,
             };
         }
 
-        try self.io.fsync(h);
+        try self.io.fsync(tmp_h);
+        self.io.close(tmp_h);
+        tmp_open = false;
+
+        try self.io.rename(init_path, final_path);
         try self.io.syncDir(self.dir);
+
+        const h = try self.io.open(final_path, .{ .read = true, .write = true, .create = false, .truncate = false });
+        errdefer self.io.close(h);
+
         _ = @atomicRmw(u64, &self.bytes_written, .Add, wal_header_bytes, .monotonic);
 
         if (self.active_handle) |old_h| {
@@ -1097,17 +1186,33 @@ pub const Wal = struct {
 
     fn rotateSegmentUnlocked(self: *Wal) WalError!void {
         if (self.active_handle) |h| {
-            try self.io.fsync(h);
+            self.io.fsync(h) catch |err| {
+                self.poisonWritePath(err);
+                return err;
+            };
             if (self.shouldPreallocate()) {
-                const cur_size = try self.io.fileSize(h);
+                const cur_size = self.io.fileSize(h) catch |err| {
+                    self.poisonWritePath(err);
+                    return err;
+                };
                 if (cur_size > self.active_offset) {
-                    try self.io.truncate(h, self.active_offset);
-                    try self.io.fsync(h);
+                    self.io.truncate(h, self.active_offset) catch |err| {
+                        self.poisonWritePath(err);
+                        return err;
+                    };
+                    self.io.fsync(h) catch |err| {
+                        self.poisonWritePath(err);
+                        return err;
+                    };
                 }
             }
         }
         const next_id = self.active_segment_id + 1;
-        try self.createSegment(next_id);
+        self.createSegment(next_id) catch |err| {
+            if (err != error.NoSpaceLeft) self.poisonWritePath(err);
+            return err;
+        };
+        self.updateDurableFence(self.active_segment_id, self.active_offset, self.highest_written_seq);
     }
 
     pub fn rotateSegment(self: *Wal) WalError!void {
@@ -1126,24 +1231,38 @@ pub const Wal = struct {
             if (self.active_offset > wal_header_bytes and self.active_offset + data.len > self.config.max_segment_bytes) {
                 try self.rotateSegmentUnlocked();
             }
-            const h = self.active_handle orelse return error.InvalidHandle;
+            const h = self.active_handle orelse {
+                self.poisonWritePath(error.InvalidHandle);
+                return error.InvalidHandle;
+            };
             const prev_offset = self.active_offset;
             self.io.pwriteAll(h, data, prev_offset) catch |err| {
-                self.rollbackUncommittedWrite(h, prev_offset, data.len);
+                const rolled_back = self.rollbackUncommittedWrite(h, prev_offset, data.len);
+                if (!rolled_back or err != error.NoSpaceLeft) {
+                    self.poisonWritePath(err);
+                }
                 return err;
             };
             if (fsync_now) {
                 self.io.fsync(h) catch |err| {
-                    self.rollbackUncommittedWrite(h, prev_offset, data.len);
+                    _ = self.rollbackUncommittedWrite(h, prev_offset, data.len);
+                    self.poisonWritePath(err);
                     return err;
                 };
             }
             self.active_offset = prev_offset + data.len;
             if (batch_max_seq > self.highest_written_seq) self.highest_written_seq = batch_max_seq;
             _ = @atomicRmw(u64, &self.bytes_written, .Add, data.len, .monotonic);
+            if (fsync_now) {
+                self.updateDurableFence(self.active_segment_id, self.active_offset, self.highest_written_seq);
+            }
         } else if (fsync_now) {
             const h = self.active_handle orelse return;
-            try self.io.fsync(h);
+            self.io.fsync(h) catch |err| {
+                self.poisonWritePath(err);
+                return err;
+            };
+            self.updateDurableFence(self.active_segment_id, self.active_offset, self.highest_written_seq);
         }
 
         if (fsync_now and self.config.sync_durable_meta_per_commit) {
@@ -1152,7 +1271,10 @@ pub const Wal = struct {
             // and fail-stops (poisons) instead of ever reusing a sequence number.
             const new_durable = self.highest_written_seq;
             if (new_durable > @atomicLoad(u64, &self.persisted_durable_seq, .acquire)) {
-                self.persistDurableWatermark(new_durable) catch return error.DurableMetaFailed;
+                self.persistDurableWatermark(new_durable) catch {
+                    self.poisonWritePath(error.DurableMetaFailed);
+                    return error.DurableMetaFailed;
+                };
             }
         }
     }
@@ -1343,22 +1465,36 @@ pub const Wal = struct {
     }
 
     pub fn syncActive(self: *Wal) WalError!void {
+        if (self.pipeline_batch_open.load(.acquire)) {
+            return error.PipelineBatchOpen;
+        }
         const turn = try self.acquireOrderedIoTurn();
-        defer self.releaseOrderedIoTurn(turn, null);
+        var poison_err: ?WalError = null;
+        defer self.releaseOrderedIoTurn(turn, poison_err);
 
         self.wal_io_mutex.lock();
         defer self.wal_io_mutex.unlock();
 
+        if (self.pipeline_batch_open.load(.acquire)) {
+            return error.PipelineBatchOpen;
+        }
+
         if (self.coalesce_buf.items.len > 0) {
             const pending = self.coalesce_buf.items;
             const max_seq = self.coalesce_max_seq;
-            try self.writeAndSyncRawLocked(pending, max_seq, true);
+            self.writeAndSyncRawLocked(pending, max_seq, true) catch |err| {
+                poison_err = err;
+                return err;
+            };
             self.coalesce_buf.clearRetainingCapacity();
             self.coalesce_max_seq = 0;
             self.coalesce_active = false;
         } else {
             self.coalesce_active = false;
-            try self.writeAndSyncRawLocked(&.{}, 0, true);
+            self.writeAndSyncRawLocked(&.{}, 0, true) catch |err| {
+                poison_err = err;
+                return err;
+            };
         }
     }
 
@@ -1425,7 +1561,10 @@ pub const Wal = struct {
 
             var hdr: [wal_header_bytes]u8 = undefined;
             const hdr_read = try self.io.preadAll(h, &hdr, 0);
-            if (hdr_read != wal_header_bytes or !std.mem.eql(u8, hdr[0..8], &wal_magic)) {
+            if (hdr_read != wal_header_bytes or
+                !std.mem.eql(u8, hdr[0..8], &wal_magic) or
+                std.mem.readInt(u64, hdr[8..16], .little) != seg.id)
+            {
                 return error.CorruptWal;
             }
 
@@ -1460,13 +1599,18 @@ pub const Wal = struct {
                 // A valid WAL frame can never have (raw_len == 0, crc == 0, seq == 0).
                 // Stop cleanly at `offset` (without shrinking a pre-allocated file) as long as
                 // we have reached `durable_watermark` and no valid synced frame follows.
+                // Scrub any dirty non-zero bytes behind the zeroed header before new writes append.
                 if (is_active and raw_len == 0 and expected_crc == 0 and seq == 0) {
                     if (last_valid_seq < durable_watermark or
-                        self.hasValidFollowingSyncedFrameScanning(h, offset + frame_header_bytes, file_size, last_valid_seq))
+                        try self.hasValidFollowingSyncedFrameScanning(h, offset + frame_header_bytes, file_size, last_valid_seq))
                     {
                         return error.CorruptWal;
                     }
-                    if (!(self.shouldPreallocate() and file_size >= self.config.max_segment_bytes)) {
+                    if (self.shouldPreallocate() and file_size >= self.config.max_segment_bytes) {
+                        if (try self.zeroDirtyTailRange(h, offset + frame_header_bytes, file_size)) {
+                            try self.io.fsync(h);
+                        }
+                    } else {
                         truncated = true;
                     }
                     break;
@@ -1476,10 +1620,10 @@ pub const Wal = struct {
                     // Corrupted `len` field or truncated frame:
                     // NEVER silently truncate acknowledged frames behind a corrupted `len`!
                     // When `wal_durable.meta` is present, `durable_watermark` is authoritative;
-                    // for legacy WALs without `wal_durable.meta`, scan forward for synced frames.
+                    // without `wal_durable.meta`, scan the entire remaining segment for synced frames.
                     if (!is_active or
                         last_valid_seq < durable_watermark or
-                        (!self.has_durable_meta and self.hasValidFollowingSyncedFrameScanning(h, offset + 1, file_size, last_valid_seq)))
+                        (!self.has_durable_meta and try self.hasValidFollowingSyncedFrameScanning(h, offset + 1, file_size, last_valid_seq)))
                     {
                         return error.CorruptWal;
                     }
@@ -1513,13 +1657,28 @@ pub const Wal = struct {
                     //   * Any CRC failure once `last_valid_seq >= durable_watermark` is strictly an
                     //     unacknowledged tail (e.g. deferred-sync frames written before `syncWal()` hit
                     //     power-loss writeback reordering): cleanly truncate and boot!
-                    // - Legacy WALs without `wal_durable.meta` (`has_durable_meta == false`):
-                    //   * Fail closed on any synced frame (`is_synced_frame`, including `frame_end == file_size`)
-                    //     or mid-file corruption preceding a valid synced frame.
+                    // - Production single-fdatasync mode (`has_durable_meta == false` and
+                    //   `sync_durable_meta_per_commit == false`):
+                    //   * `frame_flag_synced` is stamped BEFORE `fdatasync()`, so a power loss mid-write
+                    //     leaves a CRC-invalid final frame with `is_synced_frame == true`.
+                    //   * Fail closed if ANY CRC-valid synced frame with `seq > last_valid_seq` follows
+                    //     in the segment (mid-log corruption); otherwise cleanly truncate/scrub the torn tail!
+                    // - Legacy strict WALs (`has_durable_meta == false` and `sync_durable_meta_per_commit == true`,
+                    //   e.g. `wal_durable.meta` absent/deleted in strict mode):
+                    //   * Preserve fail-closed behavior on any synced frame (`is_synced_frame`) or following synced frame.
                     const frame_end = offset + frame_header_bytes + payload_len;
                     const within_durable_watermark = last_valid_seq < durable_watermark;
-                    const legacy_corruption = !self.has_durable_meta and (is_synced_frame or
-                        (frame_end < file_size and self.hasValidFollowingSyncedFrame(h, frame_end, file_size)));
+                    const legacy_corruption = if (!self.has_durable_meta and is_active) blk: {
+                        if (self.config.sync_durable_meta_per_commit) {
+                            if (is_synced_frame) break :blk true;
+                            if (frame_end < file_size and try self.hasValidFollowingSyncedFrame(h, frame_end, file_size)) {
+                                break :blk true;
+                            }
+                            break :blk try self.hasValidFollowingSyncedFrameScanning(h, offset + 1, file_size, last_valid_seq);
+                        } else {
+                            break :blk try self.hasValidFollowingSyncedFrameScanning(h, offset + 1, file_size, last_valid_seq);
+                        }
+                    } else false;
                     if (!is_active or within_durable_watermark or legacy_corruption) {
                         return error.CorruptWal;
                     }
@@ -1547,8 +1706,9 @@ pub const Wal = struct {
                     return error.CorruptWal;
                 }
                 if (self.shouldPreallocate() and file_size >= self.config.max_segment_bytes) {
-                    try self.zeroDirtyTailRange(h, offset, file_size);
-                    try self.io.fsync(h);
+                    if (try self.zeroDirtyTailRange(h, offset, file_size)) {
+                        try self.io.fsync(h);
+                    }
                 } else {
                     try self.io.truncate(h, offset);
                     try self.io.fsync(h);
@@ -1565,61 +1725,97 @@ pub const Wal = struct {
         if (last_valid_seq > self.highest_written_seq) {
             self.highest_written_seq = last_valid_seq;
         }
+        self.updateDurableFence(self.activeSegmentId(), self.active_offset, @max(self.highest_written_seq, last_valid_seq));
 
         return max_seq;
     }
 
-    /// Scans forward from `start_offset` (up to 256 KiB) when a frame's `len` field is corrupted
-    /// to detect any valid CRC32C-verified `frame_flag_synced` commit hidden behind the bad length.
+    /// Streams the ENTIRE remaining segment `[start_offset .. file_size)` using a fixed 64 KiB
+    /// chunk buffer (keeping 15 bytes of overlap across chunk boundaries and skipping all-zero
+    /// chunks) to detect any CRC32C-verified `frame_flag_synced` commit with `seq > last_valid_seq`.
+    /// Propagates all I/O and allocation errors instead of silently returning `false`.
     fn hasValidFollowingSyncedFrameScanning(
         self: *Wal,
         h: FileHandle,
         start_offset: u64,
         file_size: u64,
         last_valid_seq: u64,
-    ) bool {
+    ) WalError!bool {
         if (start_offset + frame_header_bytes > file_size) return false;
-        const max_scan_bytes: usize = 256 * 1024;
-        const avail: usize = @intCast(@min(file_size - start_offset, @as(u64, max_scan_bytes)));
-        if (avail < frame_header_bytes) return false;
+        const stream_chunk_bytes: usize = 64 * 1024;
+        const overlap_bytes: usize = frame_header_bytes - 1;
+        const buf_cap: usize = @intCast(@min(file_size - start_offset, @as(u64, stream_chunk_bytes)));
 
-        const scan_buf = self.allocator.alloc(u8, avail) catch return false;
+        const scan_buf = try self.allocator.alloc(u8, buf_cap);
         defer self.allocator.free(scan_buf);
-        const nr = self.io.preadAll(h, scan_buf, start_offset) catch return false;
-        if (nr < frame_header_bytes) return false;
 
-        var pos: usize = 0;
-        while (pos + frame_header_bytes <= nr) : (pos += 1) {
-            // Fast-skip all-zero regions (common on pre-allocated WAL segments)
-            if (scan_buf[pos + 3] == 0) {
-                const nz_rel = std.mem.indexOfNone(u8, scan_buf[pos + 3 .. nr], &.{0}) orelse break;
-                pos += nz_rel;
-                if (pos + frame_header_bytes > nr) break;
+        var file_off: u64 = start_offset;
+        var buf_file_start: u64 = start_offset;
+        var carry: usize = 0;
+
+        while (file_off < file_size) {
+            const to_read: usize = @intCast(@min(file_size - file_off, @as(u64, scan_buf.len - carry)));
+            const nr = try self.io.preadAll(h, scan_buf[carry .. carry + to_read], file_off);
+            if (nr == 0) break;
+
+            const valid_len = carry + nr;
+            file_off += nr;
+
+            // Fast-skip completely zero chunks (preserving zero overlap across chunk boundaries).
+            if (std.mem.indexOfNone(u8, scan_buf[0..valid_len], &.{0}) == null) {
+                const next_carry = @min(valid_len, overlap_bytes);
+                buf_file_start += valid_len - next_carry;
+                carry = next_carry;
+                continue;
             }
-            const nraw = std.mem.readInt(u32, scan_buf[pos..][0..4], .little);
-            if ((nraw & frame_flag_synced) == 0) continue;
-            const n_len: u64 = nraw & ~frame_flag_synced;
-            if (n_len == 0 or n_len > self.config.max_frame_bytes) continue;
-            const abs_off = start_offset + pos;
-            if (abs_off + frame_header_bytes + n_len > file_size) continue;
-            const n_crc = std.mem.readInt(u32, scan_buf[pos + 4 ..][0..4], .little);
-            const n_seq = std.mem.readInt(u64, scan_buf[pos + 8 ..][0..8], .little);
-            if (n_seq <= last_valid_seq) continue;
 
-            var nhasher = Crc32c.init();
-            nhasher.update(scan_buf[pos..][0..4]);
-            nhasher.update(scan_buf[pos + 8 ..][0..8]);
+            var pos: usize = 0;
+            while (pos + frame_header_bytes <= valid_len) : (pos += 1) {
+                // Fast-skip zero spans: a synced frame has bit 31 set in LE `raw_len` (byte `pos + 3` != 0).
+                if (scan_buf[pos + 3] == 0) {
+                    const nz_rel = std.mem.indexOfNone(u8, scan_buf[pos + 3 .. valid_len], &.{0}) orelse break;
+                    pos += nz_rel;
+                    if (pos + frame_header_bytes > valid_len) break;
+                }
+                const nraw = std.mem.readInt(u32, scan_buf[pos..][0..4], .little);
+                if ((nraw & frame_flag_synced) == 0) continue;
+                const n_len: u64 = nraw & ~frame_flag_synced;
+                if (n_len == 0 or n_len > self.config.max_frame_bytes) continue;
+                const abs_off = buf_file_start + pos;
+                if (abs_off + frame_header_bytes + n_len > file_size) continue;
+                const n_crc = std.mem.readInt(u32, scan_buf[pos + 4 ..][0..4], .little);
+                const n_seq = std.mem.readInt(u64, scan_buf[pos + 8 ..][0..8], .little);
+                if (n_seq <= last_valid_seq) continue;
 
-            if (pos + frame_header_bytes + n_len <= nr) {
-                nhasher.update(scan_buf[pos + frame_header_bytes .. pos + frame_header_bytes + @as(usize, @intCast(n_len))]);
-            } else {
-                const npayload = self.allocator.alloc(u8, @intCast(n_len)) catch continue;
-                defer self.allocator.free(npayload);
-                const npr = self.io.preadAll(h, npayload, abs_off + frame_header_bytes) catch continue;
-                if (npr != n_len) continue;
-                nhasher.update(npayload);
+                var nhasher = Crc32c.init();
+                nhasher.update(scan_buf[pos..][0..4]);
+                nhasher.update(scan_buf[pos + 8 ..][0..8]);
+
+                if (pos + frame_header_bytes + n_len <= valid_len) {
+                    nhasher.update(scan_buf[pos + frame_header_bytes .. pos + frame_header_bytes + @as(usize, @intCast(n_len))]);
+                } else {
+                    var p_rem = n_len;
+                    var p_off = abs_off + frame_header_bytes;
+                    var p_buf: [4096]u8 = undefined;
+                    while (p_rem > 0) {
+                        const p_want: usize = @intCast(@min(p_rem, @as(u64, p_buf.len)));
+                        const npr = try self.io.preadAll(h, p_buf[0..p_want], p_off);
+                        if (npr != p_want) break;
+                        nhasher.update(p_buf[0..npr]);
+                        p_off += npr;
+                        p_rem -= npr;
+                    }
+                    if (p_rem > 0) continue;
+                }
+                if (nhasher.final() == n_crc) return true;
             }
-            if (nhasher.final() == n_crc) return true;
+
+            const next_carry = @min(valid_len, overlap_bytes);
+            if (next_carry > 0 and valid_len > next_carry) {
+                std.mem.copyForwards(u8, scan_buf[0..next_carry], scan_buf[valid_len - next_carry .. valid_len]);
+            }
+            buf_file_start += valid_len - next_carry;
+            carry = next_carry;
         }
         return false;
     }
@@ -1627,11 +1823,11 @@ pub const Wal = struct {
     /// Walks forward from `start_offset` to detect whether any subsequent frame in the segment
     /// is a valid `sync=true` commit (valid CRC32C + `frame_flag_synced`). If so, `fsync()`
     /// completed at or after `start_offset`, proving an earlier CRC failure is mid-file corruption.
-    fn hasValidFollowingSyncedFrame(self: *Wal, h: FileHandle, start_offset: u64, file_size: u64) bool {
+    fn hasValidFollowingSyncedFrame(self: *Wal, h: FileHandle, start_offset: u64, file_size: u64) WalError!bool {
         var scan_off = start_offset;
         while (scan_off + frame_header_bytes <= file_size) {
             var nfhdr: [frame_header_bytes]u8 = undefined;
-            const nn = self.io.preadAll(h, &nfhdr, scan_off) catch return false;
+            const nn = try self.io.preadAll(h, &nfhdr, scan_off);
             if (nn != frame_header_bytes) return false;
             const nraw = std.mem.readInt(u32, nfhdr[0..4], .little);
             const n_synced = (nraw & frame_flag_synced) != 0;
@@ -1640,9 +1836,9 @@ pub const Wal = struct {
             if (n_len > self.config.max_frame_bytes or scan_off + frame_header_bytes + n_len > file_size) {
                 return false;
             }
-            const npayload = self.allocator.alloc(u8, n_len) catch return false;
+            const npayload = try self.allocator.alloc(u8, n_len);
             defer self.allocator.free(npayload);
-            const npr = self.io.preadAll(h, npayload, scan_off + frame_header_bytes) catch return false;
+            const npr = try self.io.preadAll(h, npayload, scan_off + frame_header_bytes);
             if (npr != n_len) return false;
 
             var nhasher = Crc32c.init();
@@ -2640,4 +2836,304 @@ test "Wave 16: Pipelined detachCoalescedLocked + flushDetachedOrdered enforces s
         sim.faults.enospc_after_bytes = null;
         try testing.expectError(error.NoSpaceLeft, wal.flushDetachedOrdered(&t2));
     }
+}
+
+test "Wave 17 K2: Single-fdatasync mode recovers torn synced final frame, detects 320 KiB streaming mid-log corruption, and scrubs dirty tail behind zero header" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(1701);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    // 1. Production single-fdatasync mode (`sync_durable_meta_per_commit = false`, `preallocate_segments = true`)
+    //    MUST recover cleanly from a torn synced final frame (where `frame_flag_synced` was stamped before fdatasync).
+    {
+        const cfg = WalConfig{
+            .max_segment_bytes = 64 * 1024,
+            .preallocate_segments = true,
+            .sync_durable_meta_per_commit = false,
+        };
+        var frame2_off: u64 = 0;
+        {
+            var wal = try Wal.open(testing.allocator, sio, "w17_torn_synced/wal", cfg);
+            defer wal.close();
+            try testing.expect(!wal.has_durable_meta);
+
+            const p1 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k1", .value = "committed-v1" }}, &.{});
+            defer testing.allocator.free(p1);
+            const p2 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k2", .value = "in-flight-torn-v2" }}, &.{});
+            defer testing.allocator.free(p2);
+
+            try wal.appendFrame(1, p1, true);
+            frame2_off = wal.active_offset;
+            // Deferred-sync frame with `durable_flag = true` (matches `applyWriteBatchDeferredSync`)
+            try wal.appendFrameWithDurability(2, p2, true, false);
+        }
+
+        // Corrupt a payload byte inside frame 2 (simulating power-loss tear mid-write before fdatasync completed)
+        {
+            const h = try sio.open("w17_torn_synced/wal/wal_00000001.log", .{ .read = true, .write = true });
+            defer sio.close(h);
+            var b: [1]u8 = undefined;
+            _ = try sio.preadAll(h, &b, frame2_off + frame_header_bytes);
+            b[0] ^= 0xFF;
+            try sio.pwriteAll(h, &b, frame2_off + frame_header_bytes);
+            try sio.fsync(h);
+        }
+
+        var wal2 = try Wal.open(testing.allocator, sio, "w17_torn_synced/wal", cfg);
+        defer wal2.close();
+        var replayed: std.ArrayList(u64) = .empty;
+        defer replayed.deinit(testing.allocator);
+        const max_seq = try wal2.recoverAndReplay(1, &replayed, struct {
+            fn onFrame(list: *std.ArrayList(u64), seq: u64, _: []const u8) !void {
+                try list.append(std.testing.allocator, seq);
+            }
+        }.onFrame);
+        try testing.expectEqual(@as(u64, 1), max_seq);
+        try testing.expectEqualSlices(u64, &.{1}, replayed.items);
+        try testing.expectEqual(frame2_off, wal2.active_offset);
+
+        // New write after recovery appends cleanly at `frame2_off`
+        const p2_new = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k2", .value = "new-v2" }}, &.{});
+        defer testing.allocator.free(p2_new);
+        try wal2.appendFrame(2, p2_new, true);
+    }
+
+    // 2. Mid-log zeroed corruption with next valid synced frame 320 KiB away (> 256 KiB old cap!)
+    //    MUST fail closed with `error.CorruptWal` via full streaming scan!
+    {
+        const seg_size: u64 = 512 * 1024;
+        const cfg = WalConfig{
+            .max_segment_bytes = seg_size,
+            .preallocate_segments = true,
+            .sync_durable_meta_per_commit = false,
+        };
+        var frame2_off: u64 = 0;
+        {
+            var wal = try Wal.open(testing.allocator, sio, "w17_320k/wal", cfg);
+            defer wal.close();
+            const p1 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k1", .value = "ok1" }}, &.{});
+            defer testing.allocator.free(p1);
+            try wal.appendFrame(1, p1, true);
+            frame2_off = wal.active_offset;
+
+            // Write a 320 KiB frame (seq 2) followed by a valid synced frame (seq 3) > 320 KiB past frame2_off!
+            const big_val = try testing.allocator.alloc(u8, 320 * 1024);
+            defer testing.allocator.free(big_val);
+            @memset(big_val, 'Z');
+            const p2 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "big", .value = big_val }}, &.{});
+            defer testing.allocator.free(p2);
+            try wal.appendFrame(2, p2, true);
+
+            const p3 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k3", .value = "after-320k" }}, &.{});
+            defer testing.allocator.free(p3);
+            try wal.appendFrame(3, p3, true);
+        }
+
+        // Zero out frame 2's 16-byte header while frame 3 sits > 320 KiB further down the segment!
+        {
+            const h = try sio.open("w17_320k/wal/wal_00000001.log", .{ .read = true, .write = true });
+            defer sio.close(h);
+            const zeros: [frame_header_bytes]u8 = @splat(0);
+            try sio.pwriteAll(h, &zeros, frame2_off);
+            try sio.fsync(h);
+        }
+
+        var wal2 = try Wal.open(testing.allocator, sio, "w17_320k/wal", cfg);
+        defer wal2.close();
+        var count: usize = 0;
+        try testing.expectError(error.CorruptWal, wal2.recoverAndReplay(1, &count, struct {
+            fn onFrame(c: *usize, _: u64, _: []const u8) !void {
+                c.* += 1;
+            }
+        }.onFrame));
+    }
+
+    // 3. Dirty garbage behind a `(0, 0, 0)` header on a pre-allocated segment MUST be scrubbed on Reopen #1
+    //    so subsequent writes and Reopen #2 succeed cleanly!
+    {
+        const seg_size: u64 = 64 * 1024;
+        const cfg = WalConfig{
+            .max_segment_bytes = seg_size,
+            .preallocate_segments = true,
+            .sync_durable_meta_per_commit = false,
+        };
+        var end_after_1: u64 = 0;
+        {
+            var wal = try Wal.open(testing.allocator, sio, "w17_dirty_tail/wal", cfg);
+            defer wal.close();
+            const p1 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "d1", .value = "v1" }}, &.{});
+            defer testing.allocator.free(p1);
+            try wal.appendFrame(1, p1, true);
+            end_after_1 = wal.active_offset;
+
+            // Leave 16 zero bytes at `end_after_1` (the `(0,0,0)` stop header), then plant dirty
+            // non-zero garbage bytes right after it (`end_after_1 + 32`)!
+            const dirty = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+            try sio.pwriteAll(wal.active_handle.?, &dirty, end_after_1 + 32);
+            try sio.fsync(wal.active_handle.?);
+        }
+
+        // Reopen #1: stops at `(0,0,0)`, scrubs dirty tail bytes behind it, and appends seq 2 cleanly
+        {
+            var wal1 = try Wal.open(testing.allocator, sio, "w17_dirty_tail/wal", cfg);
+            defer wal1.close();
+            var replayed: std.ArrayList(u64) = .empty;
+            defer replayed.deinit(testing.allocator);
+            const max_seq = try wal1.recoverAndReplay(1, &replayed, struct {
+                fn onFrame(list: *std.ArrayList(u64), seq: u64, _: []const u8) !void {
+                    try list.append(std.testing.allocator, seq);
+                }
+            }.onFrame);
+            try testing.expectEqual(@as(u64, 1), max_seq);
+            try testing.expectEqual(end_after_1, wal1.active_offset);
+
+            // Verify dirty bytes at `end_after_1 + 32` were actually scrubbed to zero!
+            var check: [12]u8 = undefined;
+            _ = try sio.preadAll(wal1.active_handle.?, &check, end_after_1 + 32);
+            try testing.expect(std.mem.indexOfNone(u8, &check, &.{0}) == null);
+
+            const p2 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "d2", .value = "v2" }}, &.{});
+            defer testing.allocator.free(p2);
+            try wal1.appendFrame(2, p2, true);
+        }
+
+        // Reopen #2: replays seq 1 & 2 cleanly with zero leftover garbage!
+        {
+            var wal2 = try Wal.open(testing.allocator, sio, "w17_dirty_tail/wal", cfg);
+            defer wal2.close();
+            var replayed: std.ArrayList(u64) = .empty;
+            defer replayed.deinit(testing.allocator);
+            const max_seq = try wal2.recoverAndReplay(1, &replayed, struct {
+                fn onFrame(list: *std.ArrayList(u64), seq: u64, _: []const u8) !void {
+                    try list.append(std.testing.allocator, seq);
+                }
+            }.onFrame);
+            try testing.expectEqual(@as(u64, 2), max_seq);
+            try testing.expectEqualSlices(u64, &.{ 1, 2 }, replayed.items);
+        }
+    }
+}
+
+test "Wave 17 K3: Orphan wal_init.tmp cleanup on open and header seg_id mismatch returns CorruptWal" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(1702);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    // 1. Seed an orphaned `wal_init.tmp` before opening WAL -> `Wal.open` MUST delete it cleanly!
+    try sio.mkdirAll("w17_k3/wal");
+    {
+        const th = try sio.open("w17_k3/wal/" ++ wal_init_filename, .{ .read = true, .write = true, .create = true, .truncate = true });
+        try sio.pwriteAll(th, "partial-orphan-staging-bytes", 0);
+        try sio.fsync(th);
+        sio.close(th);
+    }
+
+    {
+        var wal = try Wal.open(testing.allocator, sio, "w17_k3/wal", .{
+            .max_segment_bytes = 64 * 1024,
+            .preallocate_segments = true,
+            .sync_durable_meta_per_commit = false,
+        });
+        defer wal.close();
+
+        // Orphan `wal_init.tmp` MUST be gone!
+        try testing.expectError(error.FileNotFound, sio.open("w17_k3/wal/" ++ wal_init_filename, .{ .read = true }));
+
+        const p1 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k1", .value = "v1" }}, &.{});
+        defer testing.allocator.free(p1);
+        try wal.appendFrame(1, p1, true);
+    }
+
+    // 2. Corrupt the segment header's embedded `seg_id` (write 99 instead of 1) -> MUST fail with CorruptWal!
+    {
+        const h = try sio.open("w17_k3/wal/wal_00000001.log", .{ .read = true, .write = true });
+        defer sio.close(h);
+        var bad_id: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bad_id, 99, .little);
+        try sio.pwriteAll(h, &bad_id, 8);
+        try sio.fsync(h);
+    }
+
+    {
+        var wal2 = try Wal.open(testing.allocator, sio, "w17_k3/wal", .{
+            .max_segment_bytes = 64 * 1024,
+            .preallocate_segments = true,
+            .sync_durable_meta_per_commit = false,
+        });
+        defer wal2.close();
+        var count: usize = 0;
+        try testing.expectError(error.CorruptWal, wal2.recoverAndReplay(1, &count, struct {
+            fn onFrame(c: *usize, _: u64, _: []const u8) !void {
+                c.* += 1;
+            }
+        }.onFrame));
+    }
+}
+
+test "Wave 17 K6-wal: durableArchiveFence advances strictly after fdatasync and syncActive guards open pipeline batch" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(1703);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    var wal = try Wal.open(testing.allocator, sio, "w17_k6/wal", .{
+        .max_segment_bytes = 64 * 1024,
+        .preallocate_segments = true,
+        .sync_durable_meta_per_commit = false,
+    });
+    defer wal.close();
+
+    // Initial fence sits at header end (`seq = 0`, `byte_offset = 16`, `segment_id = 1`)
+    const f0 = wal.durableArchiveFence();
+    try testing.expectEqual(@as(u64, 1), f0.segment_id);
+    try testing.expectEqual(wal_header_bytes, f0.byte_offset);
+    try testing.expectEqual(@as(u64, 0), f0.seq);
+
+    // Un-synced write (`fsync_now = false`) writes bytes to active segment WITHOUT advancing durableArchiveFence!
+    const p1 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k1", .value = "unsynced" }}, &.{});
+    defer testing.allocator.free(p1);
+    try wal.appendFrameWithDurability(1, p1, true, false);
+    try testing.expect(wal.active_offset > wal_header_bytes);
+
+    const f_before_sync = wal.durableArchiveFence();
+    try testing.expectEqual(f0.segment_id, f_before_sync.segment_id);
+    try testing.expectEqual(f0.byte_offset, f_before_sync.byte_offset);
+    try testing.expectEqual(@as(u64, 0), f_before_sync.seq);
+
+    // Open pipeline batch guard: `syncActive()` MUST fail closed with `PipelineBatchOpen` without clearing state!
+    wal.setPipelineBatchOpen(true);
+    try testing.expectError(error.PipelineBatchOpen, wal.syncActive());
+    try testing.expectEqual(@as(u64, 0), wal.durableArchiveFence().seq);
+    wal.setPipelineBatchOpen(false);
+
+    // Once `syncActive()` completes `fdatasync`, `durableArchiveFence()` advances to exact active_offset and seq 1!
+    try wal.syncActive();
+    const f_after_sync = wal.durableArchiveFence();
+    try testing.expectEqual(@as(u64, 1), f_after_sync.segment_id);
+    try testing.expectEqual(wal.active_offset, f_after_sync.byte_offset);
+    try testing.expectEqual(@as(u64, 1), f_after_sync.seq);
+
+    // Rotation fsyncs old segment and advances fence to `(seg 2, wal_header_bytes, seq 1)`
+    try wal.rotateSegment();
+    const f_after_rot = wal.durableArchiveFence();
+    try testing.expectEqual(@as(u64, 2), f_after_rot.segment_id);
+    try testing.expectEqual(wal_header_bytes, f_after_rot.byte_offset);
+    try testing.expectEqual(@as(u64, 1), f_after_rot.seq);
+
+    // Direct WAL fsync/write failure poisons WAL so subsequent direct writes fail closed!
+    if (wal.active_handle) |ah| {
+        sio.close(ah);
+        wal.active_handle = null;
+    }
+    const p2 = try encodeBatchPayload(testing.allocator, &.{.{ .key = "k2", .value = "fail-poison" }}, &.{});
+    defer testing.allocator.free(p2);
+    try testing.expectError(error.InvalidHandle, wal.appendFrame(2, p2, true));
+    try testing.expect(wal.flush_poisoned);
+    // Even after a valid handle could exist, poisoned WAL refuses all subsequent writes!
+    try testing.expectError(error.InvalidHandle, wal.syncActive());
 }

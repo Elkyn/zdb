@@ -249,8 +249,30 @@ pub const LocalObjectStoreServer = struct {
             return;
         }
 
-        // Bucket-level operations: PUT /{bucket} or GET /{bucket}?list-type=2&prefix=...
+        // Bucket-level operations: HEAD /{bucket}, PUT /{bucket}, or GET /{bucket}?list-type=2&prefix=...
         if (obj_key.len == 0) {
+            if (std.mem.eql(u8, req.method, "HEAD")) {
+                self.dir_mutex.lockUncancelable(self.io);
+                const exists = blk: {
+                    var bdir = self.base_dir.openDir(self.io, bucket, .{}) catch |err| switch (err) {
+                        error.FileNotFound => break :blk false,
+                        else => {
+                            self.dir_mutex.unlock(self.io);
+                            writeHttpResp(stream, self.io, 500, "text/plain", "", null, true) catch {};
+                            return;
+                        },
+                    };
+                    bdir.close(self.io);
+                    break :blk true;
+                };
+                self.dir_mutex.unlock(self.io);
+                if (exists) {
+                    writeHttpResp(stream, self.io, 200, "text/plain", "", null, true) catch {};
+                } else {
+                    writeHttpResp(stream, self.io, 404, "text/plain", "", null, true) catch {};
+                }
+                return;
+            }
             if (std.mem.eql(u8, req.method, "PUT")) {
                 self.dir_mutex.lockUncancelable(self.io);
                 defer self.dir_mutex.unlock(self.io);
@@ -532,9 +554,12 @@ pub const ObjectStoreClient = struct {
                 // Real GCS/S3 buckets are typically pre-provisioned (and GCS rejects `PUT /<bucket>`
                 // without `x-goog-project-id` with 400). Probe with `HEAD /<bucket>` first so
                 // existing cloud buckets succeed without requiring bucket-create permissions.
-                if (self.executeHttp(.HEAD, path, null, &.{}, .discard, null)) |head_meta| {
-                    if (head_meta.status >= 200 and head_meta.status < 300) return;
-                } else |_| {}
+                // F25: Propagate transport errors and non-404 HTTP errors (401/403/5xx) directly;
+                // ONLY attempt `PUT /<bucket>` creation when `HEAD` explicitly returns 404.
+                const head_meta = try self.executeHttp(.HEAD, path, null, &.{}, .discard, null);
+                if (head_meta.status >= 200 and head_meta.status < 300) return;
+                if (head_meta.status != 404) return error.HttpError;
+
                 const meta = try self.executeHttp(.PUT, path, null, &.{}, .discard, null);
                 if (meta.status == 409) return; // BucketAlreadyOwnedByYou
                 if (meta.status >= 400) return error.HttpError;
@@ -1823,5 +1848,96 @@ test "Finding #15: oversized Content-Length, endless chunked response, oversized
         release_server.store(true, .release);
         t.join();
         try testing.expect(std.meta.isError(res));
+    }
+}
+
+test "Wave 17 F25: ensureBucket does NOT fall back to PUT on 401/403/500 and only creates bucket on HEAD 404" {
+    const testing = std.testing;
+
+    // 1. HEAD returning 401, 403, or 500 MUST return HttpError immediately without sending PUT!
+    const fail_statuses = [_]u16{ 401, 403, 500 };
+    for (fail_statuses) |status_code| {
+        const addr = try parseListenAddress("127.0.0.1:0");
+        var listener = try addr.listen(testing.io, .{ .reuse_address = true, .kernel_backlog = 8 });
+        defer listener.deinit(testing.io);
+        const port = listener.socket.address.getPort();
+
+        var saw_requests = std.atomic.Value(usize).init(0);
+        var saw_put = std.atomic.Value(bool).init(false);
+        var stop_srv = std.atomic.Value(bool).init(false);
+
+        const t = try std.Thread.spawn(.{}, struct {
+            fn run(
+                io: std.Io,
+                srv: *std.Io.net.Server,
+                code: u16,
+                reqs: *std.atomic.Value(usize),
+                got_put: *std.atomic.Value(bool),
+                stop: *std.atomic.Value(bool),
+            ) void {
+                while (!stop.load(.acquire)) {
+                    var fds = [_]std.posix.pollfd{.{
+                        .fd = srv.socket.handle,
+                        .events = std.posix.POLL.IN,
+                        .revents = 0,
+                    }};
+                    const ready = std.posix.poll(&fds, 20) catch break;
+                    if (ready == 0) continue;
+                    const stream = srv.accept(io) catch break;
+                    defer stream.close(io);
+                    var buf: [1024]u8 = undefined;
+                    var iov = [_][]u8{&buf};
+                    const n = stream.read(io, &iov) catch continue;
+                    _ = reqs.fetchAdd(1, .acq_rel);
+                    if (n >= 4 and std.mem.startsWith(u8, buf[0..n], "PUT ")) {
+                        got_put.store(true, .release);
+                    }
+                    writeHttpResp(stream, io, code, "text/plain", "", null, true) catch {};
+                }
+            }
+        }.run, .{ testing.io, &listener, status_code, &saw_requests, &saw_put, &stop_srv });
+
+        const endpoint = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}", .{port});
+        defer testing.allocator.free(endpoint);
+        var client = try ObjectStoreClient.initHttp(testing.allocator, testing.io, endpoint, "auth-bkt");
+        defer client.deinit();
+
+        const res = client.ensureBucket();
+        stop_srv.store(true, .release);
+        t.join();
+
+        try testing.expectError(error.HttpError, res);
+        try testing.expectEqual(@as(usize, 1), saw_requests.load(.acquire));
+        try testing.expect(!saw_put.load(.acquire));
+    }
+
+    // 2. LocalObjectStoreServer: HEAD returns 404 for missing bucket -> PUT creates it -> second HEAD returns 200!
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const root = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/f25_srv", .{&tmp.sub_path});
+        defer testing.allocator.free(root);
+
+        const srv = try LocalObjectStoreServer.start(testing.allocator, testing.io, root, "127.0.0.1:0");
+        defer srv.destroy();
+        const srv_thread = try std.Thread.spawn(.{}, LocalObjectStoreServer.serve, .{srv});
+        defer {
+            srv.requestStop();
+            srv_thread.join();
+        }
+
+        const endpoint = try srv.endpointAlloc(testing.allocator);
+        defer testing.allocator.free(endpoint);
+        var client = try ObjectStoreClient.initHttp(testing.allocator, testing.io, endpoint, "f25-bucket");
+        defer client.deinit();
+
+        // First call: HEAD -> 404, falls back to PUT -> 200
+        try client.ensureBucket();
+        // Second call: HEAD -> 200, succeeds directly without PUT
+        try client.ensureBucket();
+        try client.putObject("ok.txt", "hello");
+        const got = try client.getObject(testing.allocator, "ok.txt");
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings("hello", got);
     }
 }

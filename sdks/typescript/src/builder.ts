@@ -768,6 +768,9 @@ export class ZdbBuilder<T = ZdbValue> {
     const kind =
       opts.kind ?? (this.hasQueryModifiers ? SubscriptionKind.DIRECT_COLLECTION : SubscriptionKind.EXACT_PATH);
 
+    let snapshotEmitted = false;
+    let earlyEvents: WatchEvent<ZdbValue>[] | null = null;
+
     if (querySpec) {
       let active = true;
       const reqSnapshot = this.buildRequest(kind === SubscriptionKind.EXACT_PATH);
@@ -780,24 +783,49 @@ export class ZdbBuilder<T = ZdbValue> {
           return null;
         }
       });
+      const queuedHandler: WatchCallback<ZdbValue> = (ev) => {
+        if (!snapshotEmitted) {
+          if (earlyEvents === null) earlyEvents = [ev];
+          else earlyEvents.push(ev);
+          return;
+        }
+        onTransportEvent(ev);
+      };
       const { ack, unsubscribe } = await this.transport.subscribe(
         this.path,
         kind,
-        onTransportEvent,
+        queuedHandler,
         opts.cursor,
         querySpec,
       );
       onAck(ack);
+      snapshotEmitted = true;
+      if (earlyEvents !== null) {
+        const queued = earlyEvents;
+        earlyEvents = null;
+        for (let i = 0; i < queued.length; i++) {
+          onTransportEvent(queued[i]);
+        }
+      }
       return async () => {
         active = false;
         await unsubscribe();
       };
     }
 
+    const rawCb = cb as WatchCallback<ZdbValue>;
+    const queuedCb: WatchCallback<ZdbValue> = (ev) => {
+      if (!snapshotEmitted) {
+        if (earlyEvents === null) earlyEvents = [ev];
+        else earlyEvents.push(ev);
+        return;
+      }
+      rawCb(ev);
+    };
     const { ack, unsubscribe } = await this.transport.subscribe(
       this.path,
       kind,
-      cb as WatchCallback<ZdbValue>,
+      queuedCb,
       opts.cursor,
     );
     cb({
@@ -807,6 +835,14 @@ export class ZdbBuilder<T = ZdbValue> {
       snapshot: ack.snapshot as RecordEnvelope<T>[],
       deltas: ack.deltas,
     });
+    snapshotEmitted = true;
+    if (earlyEvents !== null) {
+      const queued = earlyEvents;
+      earlyEvents = null;
+      for (let i = 0; i < queued.length; i++) {
+        rawCb(queued[i]);
+      }
+    }
     return unsubscribe;
   }
 
@@ -940,12 +976,16 @@ export class ZdbDocRef<T = Record<string, ZdbValue>> {
   }
 
   get(): Promise<T | typeof ABSENT> {
-    if (this.includeRefsList === undefined && this._builder === null && this.transport.executeExactGet) {
-      return this.transport.executeExactGet<T>(this.path);
+    try {
+      if (this.includeRefsList === undefined && this._builder === null && this.transport.executeExactGet) {
+        return this.transport.executeExactGet<T>(this.path);
+      }
+      return this.getBuilder()
+        .get()
+        .then((env) => env.data as T | typeof ABSENT);
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
     }
-    return this.getBuilder()
-      .get()
-      .then((env) => env.data as T | typeof ABSENT);
   }
 
   async getEnvelope(): Promise<ResultEnvelope<T | typeof ABSENT>> {
@@ -953,15 +993,19 @@ export class ZdbDocRef<T = Record<string, ZdbValue>> {
   }
 
   set(value: T, opts: MutationOptions = {}): Promise<MutationReceipt> {
-    return this.transport.executeMutate({
-      clientId: opts.clientId ?? this.transport.defaultClientId,
-      mutationId: opts.mutationId ?? this.transport.nextMutationId(),
-      baseRevision: toBigIntOpt(opts.baseRevision),
-      recordGeneration: toNullableBigInt(opts.recordGeneration),
-      op: MutationOp.SET,
-      path: this.path,
-      payload: value as unknown as ZdbValue,
-    });
+    try {
+      return this.transport.executeMutate({
+        clientId: opts.clientId ?? this.transport.defaultClientId,
+        mutationId: opts.mutationId ?? this.transport.nextMutationId(),
+        baseRevision: toBigIntOpt(opts.baseRevision),
+        recordGeneration: toNullableBigInt(opts.recordGeneration),
+        op: MutationOp.SET,
+        path: this.path,
+        payload: value as unknown as ZdbValue,
+      });
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   update(patch: Partial<T>, opts: MutationOptions = {}): Promise<MutationReceipt> {
@@ -969,27 +1013,35 @@ export class ZdbDocRef<T = Record<string, ZdbValue>> {
   }
 
   patch(fields: Partial<T> | Record<string, ZdbValue>, opts: MutationOptions = {}): Promise<MutationReceipt> {
-    return this.transport.executeMutate({
-      clientId: opts.clientId ?? this.transport.defaultClientId,
-      mutationId: opts.mutationId ?? this.transport.nextMutationId(),
-      baseRevision: toBigIntOpt(opts.baseRevision),
-      recordGeneration: toNullableBigInt(opts.recordGeneration),
-      op: MutationOp.PATCH,
-      path: this.path,
-      payload: fields as unknown as ZdbValue,
-    });
+    try {
+      return this.transport.executeMutate({
+        clientId: opts.clientId ?? this.transport.defaultClientId,
+        mutationId: opts.mutationId ?? this.transport.nextMutationId(),
+        baseRevision: toBigIntOpt(opts.baseRevision),
+        recordGeneration: toNullableBigInt(opts.recordGeneration),
+        op: MutationOp.PATCH,
+        path: this.path,
+        payload: fields as unknown as ZdbValue,
+      });
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   increment(delta: bigint | number, opts: MutationOptions = {}): Promise<MutationReceipt> {
-    return this.transport.executeMutate({
-      clientId: opts.clientId ?? this.transport.defaultClientId,
-      mutationId: opts.mutationId ?? this.transport.nextMutationId(),
-      baseRevision: toBigIntOpt(opts.baseRevision),
-      recordGeneration: toNullableBigInt(opts.recordGeneration),
-      op: MutationOp.INCREMENT,
-      path: this.path,
-      payload: delta,
-    });
+    try {
+      return this.transport.executeMutate({
+        clientId: opts.clientId ?? this.transport.defaultClientId,
+        mutationId: opts.mutationId ?? this.transport.nextMutationId(),
+        baseRevision: toBigIntOpt(opts.baseRevision),
+        recordGeneration: toNullableBigInt(opts.recordGeneration),
+        op: MutationOp.INCREMENT,
+        path: this.path,
+        payload: delta,
+      });
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   compareAndSet(
@@ -998,28 +1050,36 @@ export class ZdbDocRef<T = Record<string, ZdbValue>> {
     value: T,
     opts: MutationOptions = {},
   ): Promise<MutationReceipt> {
-    return this.transport.executeMutate({
-      clientId: opts.clientId ?? this.transport.defaultClientId,
-      mutationId: opts.mutationId ?? this.transport.nextMutationId(),
-      baseRevision: toBigIntOpt(opts.baseRevision),
-      op: MutationOp.COMPARE_AND_SET,
-      path: this.path,
-      payload: value as unknown as ZdbValue,
-      casExpectedRevision: BigInt(expectedRevision),
-      casExpectedGeneration: BigInt(expectedGeneration),
-    });
+    try {
+      return this.transport.executeMutate({
+        clientId: opts.clientId ?? this.transport.defaultClientId,
+        mutationId: opts.mutationId ?? this.transport.nextMutationId(),
+        baseRevision: toBigIntOpt(opts.baseRevision),
+        op: MutationOp.COMPARE_AND_SET,
+        path: this.path,
+        payload: value as unknown as ZdbValue,
+        casExpectedRevision: BigInt(expectedRevision),
+        casExpectedGeneration: BigInt(expectedGeneration),
+      });
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   delete(opts: MutationOptions = {}): Promise<MutationReceipt> {
-    return this.transport.executeMutate({
-      clientId: opts.clientId ?? this.transport.defaultClientId,
-      mutationId: opts.mutationId ?? this.transport.nextMutationId(),
-      baseRevision: toBigIntOpt(opts.baseRevision),
-      recordGeneration: toNullableBigInt(opts.recordGeneration),
-      op: MutationOp.DELETE,
-      path: this.path,
-      payload: ABSENT,
-    });
+    try {
+      return this.transport.executeMutate({
+        clientId: opts.clientId ?? this.transport.defaultClientId,
+        mutationId: opts.mutationId ?? this.transport.nextMutationId(),
+        baseRevision: toBigIntOpt(opts.baseRevision),
+        recordGeneration: toNullableBigInt(opts.recordGeneration),
+        op: MutationOp.DELETE,
+        path: this.path,
+        payload: ABSENT,
+      });
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   async watch(cb: WatchCallback<T>, opts: WatchOptions = {}): Promise<() => Promise<void>> {

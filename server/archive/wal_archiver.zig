@@ -482,6 +482,17 @@ pub const ScannedWalInfo = struct {
 /// - When `allow_torn_tail == false` (sealed segment or archived segment verification): rejects any
 ///   truncation or CRC32C mismatch with `error.CorruptWalSegment`.
 pub fn scanValidWalPrefix(raw: []const u8, expected_seg_id: ?u64, allow_torn_tail: bool) WalArchiveError!ScannedWalInfo {
+    return scanValidWalPrefixBounded(raw, expected_seg_id, allow_torn_tail, null);
+}
+
+/// Validates a WAL segment byte slice, checking the 16-byte WAL header, every frame's CRC32C,
+/// and optionally enforcing `seq <= max_seq_limit` (durable archive fence).
+pub fn scanValidWalPrefixBounded(
+    raw: []const u8,
+    expected_seg_id: ?u64,
+    allow_torn_tail: bool,
+    max_seq_limit: ?u64,
+) WalArchiveError!ScannedWalInfo {
     if (raw.len < wal_mod.wal_header_bytes) {
         if (allow_torn_tail) {
             return .{
@@ -532,6 +543,13 @@ pub fn scanValidWalPrefix(raw: []const u8, expected_seg_id: ?u64, allow_torn_tai
         if (hasher.final() != expected_crc) {
             if (allow_torn_tail) break;
             return error.CorruptWalSegment;
+        }
+
+        if (max_seq_limit) |limit| {
+            if (seq > limit) {
+                if (allow_torn_tail) break;
+                return error.CorruptWalSegment;
+            }
         }
 
         if (frame_count == 0 or seq < min_seq) min_seq = seq;
@@ -622,6 +640,7 @@ pub const WalArchiverOptions = struct {
     node_id: []const u8 = default_node_id,
     clock_override: ?io_mod.Clock = null,
     lsm: ?*storage.LsmEngine = null,
+    wal: ?*wal_mod.Wal = null,
     on_sealed_archived: ?SealedArchivedCallback = null,
     on_sealed_archived_ctx: ?*anyopaque = null,
     allow_legacy_lineage_adopt: bool = false,
@@ -646,6 +665,7 @@ pub const WalArchiver = struct {
     clock_override: ?io_mod.Clock = null,
 
     lsm: ?*storage.LsmEngine = null,
+    wal: ?*wal_mod.Wal = null,
     on_sealed_archived: ?SealedArchivedCallback = null,
     on_sealed_archived_ctx: ?*anyopaque = null,
     allow_legacy_lineage_adopt: bool = false,
@@ -709,6 +729,7 @@ pub const WalArchiver = struct {
             .real_clock = io_mod.RealClock.init(io),
             .clock_override = opts.clock_override,
             .lsm = opts.lsm,
+            .wal = opts.wal,
             .on_sealed_archived = opts.on_sealed_archived,
             .on_sealed_archived_ctx = opts.on_sealed_archived_ctx,
             .allow_legacy_lineage_adopt = opts.allow_legacy_lineage_adopt,
@@ -756,6 +777,18 @@ pub const WalArchiver = struct {
         self.lsm = lsm;
         self.mutex.unlock(self.io);
         lsm.enableWalArchivalPin(true);
+    }
+
+    pub fn attachWal(self: *WalArchiver, wal: *wal_mod.Wal) void {
+        self.mutex.lockUncancelable(self.io);
+        self.wal = wal;
+        self.mutex.unlock(self.io);
+    }
+
+    fn currentDurableFenceLocked(self: *const WalArchiver) ?wal_mod.DurableArchiveFence {
+        if (self.wal) |w| return w.durableArchiveFence();
+        if (self.lsm) |l| return l.wal.durableArchiveFence();
+        return null;
     }
 
     pub fn setSealedArchivedCallback(
@@ -926,6 +959,10 @@ pub const WalArchiver = struct {
             try self.ensureLineageIdLocked();
             try self.ensureRemoteManifestLoadedLocked();
 
+            // K6-archiver: Sample the atomic durable archive fence BEFORE reading WAL files so
+            // WalArchiver NEVER reads or uploads un-synced frames from the OS page cache.
+            const fence_opt = self.currentDurableFenceLocked();
+
             const wal_dir_path = try std.fmt.allocPrint(self.allocator, "{s}/wal", .{self.data_dir});
             defer self.allocator.free(wal_dir_path);
 
@@ -979,22 +1016,39 @@ pub const WalArchiver = struct {
                     const now_ns = self.nowNs();
 
                     for (local_segs.items) |seg| {
+                        if (fence_opt) |fence| {
+                            if (seg.id > fence.segment_id) continue;
+                        }
                         stats.segments_scanned += 1;
-                        const is_active = (seg.id == highest_seg_id);
+                        const is_active = if (fence_opt) |fence|
+                            (seg.id == fence.segment_id)
+                        else
+                            (seg.id == highest_seg_id);
                         const is_sealed = !is_active;
 
-                        const raw = readWalFileReadOnly(self.allocator, self.io, wal_dir, seg.name) catch |err| switch (err) {
+                        const max_read_bytes: ?u64 = if (fence_opt) |fence|
+                            (if (is_active) fence.byte_offset else null)
+                        else
+                            null;
+
+                        const raw = readWalFileReadOnlyBounded(self.allocator, self.io, wal_dir, seg.name, max_read_bytes) catch |err| switch (err) {
                             error.FileNotFound => continue, // Deleted by compaction concurrently
                             else => return err,
                         };
                         defer self.allocator.free(raw);
 
-                        const scan = try scanValidWalPrefix(raw, seg.id, is_active);
+                        const capped_raw: []const u8 = if (fence_opt) |fence|
+                            (if (is_active) raw[0..@min(raw.len, @as(usize, @intCast(fence.byte_offset)))] else raw)
+                        else
+                            raw;
+                        const max_seq_limit: ?u64 = if (fence_opt) |fence| fence.seq else null;
+
+                        const scan = try scanValidWalPrefixBounded(capped_raw, seg.id, is_active, max_seq_limit);
                         if (scan.frame_count == 0 or scan.valid_end_offset <= wal_mod.wal_header_bytes) {
                             continue;
                         }
 
-                        const valid_slice = raw[0..scan.valid_end_offset];
+                        const valid_slice = capped_raw[0..scan.valid_end_offset];
                         const seg_crc = Crc32c.hash(valid_slice);
 
                         // Check against strictly PUBLISHED state (`self.archived`).
@@ -1298,12 +1352,19 @@ fn parseWalSegmentFilename(name: []const u8) ?u64 {
     return std.fmt.parseInt(u64, inner, 10) catch null;
 }
 
-fn readWalFileReadOnly(allocator: Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8) ![]u8 {
+fn readWalFileReadOnlyBounded(
+    allocator: Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    name: []const u8,
+    max_read_bytes: ?u64,
+) ![]u8 {
     const f = try dir.openFile(io, name, .{ .mode = .read_only });
     defer f.close(io);
     const sz = try f.length(io);
     if (sz > max_wal_archive_segment_bytes) return error.CorruptWalSegment;
-    const buf = try allocator.alloc(u8, @intCast(sz));
+    const read_sz: u64 = if (max_read_bytes) |cap| @min(sz, cap) else sz;
+    const buf = try allocator.alloc(u8, @intCast(read_sz));
     errdefer allocator.free(buf);
     if (buf.len > 0) {
         const n = try f.readPositionalAll(io, buf, 0);
@@ -2266,4 +2327,75 @@ test "I3-pitr: WalArchiver enforces ownership validation and 60s restore grace w
         // Foreign-node object MUST remain untouched!
         try testing.expect((try client.headObject(foreign_key)) != null);
     }
+}
+
+test "Wave 17 K6-archiver: WalArchiver enforces durableArchiveFence and never uploads un-synced OS page-cache frames" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const arch_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/k6_arch", .{&tmp.sub_path});
+    defer testing.allocator.free(arch_dir);
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/k6_src", .{&tmp.sub_path});
+    defer testing.allocator.free(src_dir);
+
+    var client = try ObjectStoreClient.initLocalDir(testing.allocator, testing.io, arch_dir, "zdb-k6");
+    defer client.deinit();
+
+    try std.Io.Dir.cwd().createDirPath(testing.io, src_dir);
+    var sh = try std.Io.Dir.cwd().openDir(testing.io, src_dir, .{ .iterate = true });
+    defer sh.close(testing.io);
+    var posix = io_mod.PosixStorageIO.init(testing.allocator, testing.io, sh);
+    defer posix.deinit();
+    var sim_clock = io_mod.SimClock.init(1_800_000_000_000_000_000);
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, posix.storageIO(), sim_clock.clock(), ".", .{
+        .wal_segment_bytes = 64 * 1024,
+        .max_memtable_bytes = 64 * 1024,
+        .auto_compact_on_flush = false,
+        .wal_sync_durable_meta_per_commit = false,
+    });
+    defer lsm.close();
+
+    const epoch = lsm.manifest.database_epoch;
+    const node_id = "node-k6";
+
+    var arch = try WalArchiver.initWithOptions(testing.allocator, testing.io, src_dir, &client, epoch, .{
+        .node_id = node_id,
+        .clock_override = sim_clock.clock(),
+        .lsm = &lsm,
+    });
+    defer arch.deinit();
+
+    // 1. Durable write seq 1 (`sync = true`) -> archived cleanly!
+    const seq1 = try lsm.applyBatch(&.{.{ .key = "k1", .value = "durable-v1" }}, &.{}, true);
+    const st1 = try arch.archiveOnce();
+    try testing.expectEqual(@as(usize, 1), st1.segments_uploaded);
+    try testing.expectEqual(seq1, st1.max_archived_seq);
+
+    // 2. Un-synced write seq 2 (`sync = false`) lands in OS page cache BEFORE fdatasync:
+    //    `durableArchiveFence()` MUST still point at seq 1, and `WalArchiver` MUST NOT upload seq 2!
+    const seq2 = try lsm.applyBatch(&.{.{ .key = "k2", .value = "unsynced-page-cache-v2" }}, &.{}, false);
+    try testing.expectEqual(seq1 + 1, seq2);
+    try testing.expectEqual(seq1, lsm.wal.durableArchiveFence().seq);
+
+    const st2 = try arch.archiveOnce();
+    try testing.expectEqual(@as(usize, 0), st2.segments_uploaded);
+    try testing.expectEqual(seq1, st2.max_archived_seq);
+
+    {
+        const man = try WalArchiver.loadManifestForNode(testing.allocator, &client, epoch, node_id);
+        defer man.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), man.segments.len);
+        try testing.expectEqual(seq1, man.segments[0].max_seq);
+    }
+
+    // 3. After `syncWal()` completes `fdatasync`, `durableArchiveFence()` advances to seq 2 and
+    //    `WalArchiver` archives seq 2 cleanly!
+    try lsm.syncWal(1);
+    try testing.expectEqual(seq2, lsm.wal.durableArchiveFence().seq);
+
+    const st3 = try arch.archiveOnce();
+    try testing.expectEqual(@as(usize, 1), st3.segments_uploaded);
+    try testing.expectEqual(seq2, st3.max_archived_seq);
 }

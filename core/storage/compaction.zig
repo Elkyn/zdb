@@ -27,6 +27,7 @@ const SyncMutex = block_cache_mod.SyncMutex;
 pub const CompactionLocks = struct {
     rwlock: *SyncRwLock,
     mvcc_mutex: *SyncMutex,
+    manifest_renamed_out: ?*bool = null,
 };
 
 pub const CompactionConfig = struct {
@@ -269,17 +270,18 @@ pub fn runCompactionStepWithContext(
         }
 
         // Retain input readers in exact merge priority order (src newest-first, then dst)
+        try retained_inputs.ensureUnusedCapacity(allocator, src_ids.items.len + dst_ids.items.len);
         var si: usize = src_ids.items.len;
         while (si > 0) {
             si -= 1;
             const reader = readers.get(src_ids.items[si]) orelse return error.CorruptSstable;
             reader.retain();
-            try retained_inputs.append(allocator, reader);
+            retained_inputs.appendAssumeCapacity(reader);
         }
         for (dst_ids.items) |id| {
             const reader = readers.get(id) orelse return error.CorruptSstable;
             reader.retain();
-            try retained_inputs.append(allocator, reader);
+            retained_inputs.appendAssumeCapacity(reader);
         }
 
         if (locks) |lk| {
@@ -307,14 +309,20 @@ pub fn runCompactionStepWithContext(
     for (retained_inputs.items, 0..) |reader, rank| {
         bytes_read += reader.file_size;
         var it = reader.iteratorWithOptions(allocator, .{ .fill_cache = false });
-        errdefer it.deinit();
+        var it_owned = false;
+        errdefer if (!it_owned) it.deinit();
         try it.seekToFirst();
         const first = try it.next();
         try inputs.append(allocator, .{ .reader = reader, .iter = it, .rank = rank, .current = first });
+        it_owned = true;
         for (reader.range_tombstones) |rt| {
-            try all_rts.append(allocator, .{
-                .start_key = try allocator.dupe(u8, rt.start_key),
-                .end_key = try allocator.dupe(u8, rt.end_key),
+            try all_rts.ensureUnusedCapacity(allocator, 1);
+            const sk = try allocator.dupe(u8, rt.start_key);
+            errdefer allocator.free(sk);
+            const ek = try allocator.dupe(u8, rt.end_key);
+            all_rts.appendAssumeCapacity(.{
+                .start_key = sk,
+                .end_key = ek,
                 .seq = rt.seq,
             });
         }
@@ -346,7 +354,7 @@ pub fn runCompactionStepWithContext(
     var new_metas: std.ArrayList(SstableMeta) = .empty;
     defer {
         for (new_metas.items) |m| {
-            store.removeSst(m.id) catch {};
+            if (!committed) store.removeSst(m.id) catch {};
             m.deinit(allocator);
         }
         new_metas.deinit(allocator);
@@ -454,15 +462,19 @@ pub fn runCompactionStepWithContext(
             try out_readers.append(alloc, reader);
             reader_owned = true;
 
-            try metas.append(alloc, .{
+            try metas.ensureUnusedCapacity(alloc, 1);
+            const mk = try alloc.dupe(u8, stats.min_key);
+            errdefer alloc.free(mk);
+            const xk = try alloc.dupe(u8, stats.max_key);
+            metas.appendAssumeCapacity(.{
                 .id = st.sst_id,
                 .level = dst_lvl,
                 .file_size = stats.file_size,
                 .entry_count = stats.entry_count,
                 .min_seq = stats.min_seq,
                 .max_seq = stats.max_seq,
-                .min_key = try alloc.dupe(u8, stats.min_key),
-                .max_key = try alloc.dupe(u8, stats.max_key),
+                .min_key = mk,
+                .max_key = xk,
                 .has_unbounded_range_del = stats.has_unbounded_range_del,
             });
 
@@ -634,7 +646,22 @@ pub fn runCompactionStepWithContext(
     }
 
     // Durable manifest save OUTSIDE rwlock
-    try staged.save();
+    var manifest_renamed = false;
+    staged.saveWithRenameFlag(&manifest_renamed) catch |err| {
+        if (manifest_renamed) {
+            // MANIFEST.tmp -> MANIFEST already succeeded on disk, while syncDir failed.
+            // Mark committed = true so errdefer NEVER rolls back next_sst_id and defer
+            // NEVER deletes the newly published output SSTables!
+            committed = true;
+            if (locks) |lk| {
+                if (lk.manifest_renamed_out) |out| out.* = true;
+            }
+        }
+        return err;
+    };
+    if (locks) |lk| {
+        if (lk.manifest_renamed_out) |out| out.* = manifest_renamed;
+    }
     committed = true;
 
     // 6. Manifest is now durable on disk; perform infallible atomic swap under rwlock exclusive
@@ -899,4 +926,146 @@ test "Compaction rolls back cleanly on ENOSPC during manifest.save()" {
     try testing.expectEqual(CompactionStepStatus.compacted, ok_res.status);
     try testing.expectEqual(@as(usize, 0), manifest.levels[0].items.len);
     try testing.expectEqual(@as(usize, 1), manifest.levels[1].items.len);
+}
+
+test "Wave 17 K4: Compaction retains newly published output SSTables when syncDir fails after MANIFEST rename" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(1707);
+    var clock = io_mod.SimClock.init(1_000_000_000);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    const PostRenameSyncFailIO = struct {
+        inner: StorageIO,
+        arm_fail: bool = false,
+        saw_rename: bool = false,
+
+        fn storageIO(self: *@This()) StorageIO {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .open = openFn,
+                    .close = closeFn,
+                    .pread = preadFn,
+                    .pwrite = pwriteFn,
+                    .fsync = fsyncFn,
+                    .truncate = truncateFn,
+                    .fileSize = fileSizeFn,
+                    .rename = renameFn,
+                    .remove = removeFn,
+                    .listDir = listDirFn,
+                    .mkdirAll = mkdirAllFn,
+                    .syncDir = syncDirFn,
+                },
+            };
+        }
+        fn openFn(p: *anyopaque, path: []const u8, flags: io_mod.OpenFlags) io_mod.StorageError!io_mod.FileHandle {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.open(path, flags);
+        }
+        fn closeFn(p: *anyopaque, h: io_mod.FileHandle) void {
+            @as(*@This(), @ptrCast(@alignCast(p))).inner.close(h);
+        }
+        fn preadFn(p: *anyopaque, h: io_mod.FileHandle, buf: []u8, off: u64) io_mod.StorageError!usize {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.pread(h, buf, off);
+        }
+        fn pwriteFn(p: *anyopaque, h: io_mod.FileHandle, data: []const u8, off: u64) io_mod.StorageError!usize {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.pwrite(h, data, off);
+        }
+        fn fsyncFn(p: *anyopaque, h: io_mod.FileHandle) io_mod.StorageError!void {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.fsync(h);
+        }
+        fn truncateFn(p: *anyopaque, h: io_mod.FileHandle, nl: u64) io_mod.StorageError!void {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.truncate(h, nl);
+        }
+        fn fileSizeFn(p: *anyopaque, h: io_mod.FileHandle) io_mod.StorageError!u64 {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.fileSize(h);
+        }
+        fn renameFn(p: *anyopaque, o: []const u8, n: []const u8) io_mod.StorageError!void {
+            const self: *@This() = @ptrCast(@alignCast(p));
+            try self.inner.rename(o, n);
+            if (std.mem.endsWith(u8, n, "/MANIFEST")) self.saw_rename = true;
+        }
+        fn removeFn(p: *anyopaque, path: []const u8) io_mod.StorageError!void {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.remove(path);
+        }
+        fn listDirFn(p: *anyopaque, path: []const u8, alloc: Allocator) io_mod.StorageError![][]u8 {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.listDir(path, alloc);
+        }
+        fn mkdirAllFn(p: *anyopaque, path: []const u8) io_mod.StorageError!void {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.mkdirAll(path);
+        }
+        fn syncDirFn(p: *anyopaque, path: []const u8) io_mod.StorageError!void {
+            const self: *@This() = @ptrCast(@alignCast(p));
+            if (self.arm_fail and self.saw_rename) {
+                self.arm_fail = false;
+                self.saw_rename = false;
+                return error.InputOutput;
+            }
+            return self.inner.syncDir(path);
+        }
+    };
+
+    var fio = PostRenameSyncFailIO{ .inner = sim.storageIO() };
+    const sio = fio.storageIO();
+
+    var store = try SegmentStore.init(testing.allocator, sio, "db_comp_k4");
+    defer store.deinit();
+    var manifest = try Manifest.loadOrCreate(testing.allocator, sio, "db_comp_k4");
+    defer manifest.deinit();
+    var readers: std.AutoHashMapUnmanaged(u64, *SstableReader) = .empty;
+    defer {
+        var vit = readers.valueIterator();
+        while (vit.next()) |r| r.*.close();
+        readers.deinit(testing.allocator);
+    }
+    var mvcc = SnapshotRegistry.init(testing.allocator);
+    defer mvcc.deinit();
+
+    for (0..3) |i| {
+        const id = manifest.allocSstId();
+        const path = try store.sstPath(testing.allocator, id);
+        defer testing.allocator.free(path);
+        var b = try SstableBuilder.init(testing.allocator, sio, path, .{});
+        defer b.deinit();
+        try b.addEntry(.{ .key = "k1", .seq = i + 1, .kind = .put, .value = "payload" });
+        const stats = try b.finish();
+        defer stats.deinit(testing.allocator);
+        try readers.put(testing.allocator, id, try SstableReader.open(testing.allocator, sio, path));
+        try manifest.addSstable(.{
+            .id = id,
+            .level = 0,
+            .file_size = stats.file_size,
+            .entry_count = stats.entry_count,
+            .min_seq = stats.min_seq,
+            .max_seq = stats.max_seq,
+            .min_key = try testing.allocator.dupe(u8, stats.min_key),
+            .max_key = try testing.allocator.dupe(u8, stats.max_key),
+        });
+    }
+    try manifest.save();
+
+    const id_before = manifest.next_sst_id;
+    var throttler = CompactionThrottler{};
+    const cfg = CompactionConfig{ .l0_compaction_trigger = 3 };
+    fio.saw_rename = false;
+    fio.arm_fail = true;
+    try testing.expectError(
+        error.InputOutput,
+        runCompactionStep(testing.allocator, sio, clock.clock(), &store, &manifest, &readers, &mvcc, 3, cfg, &throttler),
+    );
+
+    // next_sst_id MUST NOT roll back, and the renamed MANIFEST's L1 SSTable MUST still exist and be readable!
+    try testing.expect(manifest.next_sst_id > id_before);
+    var reloaded = try Manifest.loadOrCreate(testing.allocator, sim.storageIO(), "db_comp_k4");
+    defer reloaded.deinit();
+    try testing.expectEqual(@as(usize, 0), reloaded.levels[0].items.len);
+    try testing.expectEqual(@as(usize, 1), reloaded.levels[1].items.len);
+    const out_id = reloaded.levels[1].items[0].id;
+    const out_path = try store.sstPath(testing.allocator, out_id);
+    defer testing.allocator.free(out_path);
+    const out_r = try SstableReader.open(testing.allocator, sim.storageIO(), out_path);
+    defer out_r.close();
+    const got = try out_r.get("k1", 3, testing.allocator);
+    defer got.deinit(testing.allocator);
+    try testing.expectEqualStrings("payload", got.found.value);
 }

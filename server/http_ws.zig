@@ -266,25 +266,71 @@ fn buildSchemaMatchPatternAlloc(allocator: Allocator, collection_pattern: []cons
     return allocator.dupe(u8, collection_pattern);
 }
 
+const max_coalesced_batch_bytes: usize = 12 * 1024 * 1024;
+
+fn estimateValuePayloadBytesDepth(val: Value, depth: usize) usize {
+    if (depth > codec.storage_codec.max_value_depth) return 1;
+    return switch (val) {
+        .absent, .null => 1,
+        .boolean => 2,
+        .int64, .float64, .timestamp => 9,
+        .string => |s| 5 + s.len,
+        .bytes => |b| 5 + b.len,
+        .reference => |p| 5 + p.bytes.len,
+        .array => |items| blk: {
+            var total: usize = 5;
+            for (items) |it| total +|= estimateValuePayloadBytesDepth(it, depth + 1);
+            break :blk total;
+        },
+        .object => |fields| blk: {
+            var total: usize = 5;
+            for (fields) |f| {
+                total +|= 4 + f.key.len + estimateValuePayloadBytesDepth(f.value, depth + 1);
+            }
+            break :blk total;
+        },
+    };
+}
+
+fn estimateMutationEnvelopeBytes(env: MutationEnvelope) usize {
+    // Base overhead covers record envelope + change journal + receipt + meta keys (~512 B).
+    var total: usize = 512 + env.client_id.len + env.mutation_id.len + env.path.bytes.len;
+    if (env.op == .tx) {
+        if (env.tx) |tx| {
+            total +|= tx.partition_id.len;
+            for (tx.ops) |sub| {
+                total +|= 256 + sub.path.bytes.len + estimateValuePayloadBytesDepth(sub.payload, 0);
+            }
+        }
+    } else {
+        total +|= estimateValuePayloadBytesDepth(env.payload, 0);
+    }
+    return total;
+}
+
 const MutateWaiter = struct {
     env: MutationEnvelope,
     auth: ?AuthContext,
     start_ns: i64,
+    estimated_bytes: usize = 0,
     result: ?(anyerror!partition.MutateOutcome) = null,
     done: bool = false,
     cond: std.Io.Condition = .init,
 };
 
 fn resolveBlockCacheBytes(cfg: ServerConfig) usize {
+    const min_mb: usize = 1;
+    const max_mb: usize = if (@sizeOf(usize) >= 8) 65536 else 1024;
     if (comptime @hasField(ServerConfig, "block_cache_mb")) {
-        const mb: usize = @intCast(@max(cfg.block_cache_mb, 1));
+        const mb: usize = std.math.clamp(@as(usize, cfg.block_cache_mb), min_mb, max_mb);
         return mb * 1024 * 1024;
     }
     if (comptime @import("builtin").link_libc) {
         if (std.c.getenv("ZDB_BLOCK_CACHE_MB")) |raw_ptr| {
             const raw = std.mem.sliceTo(raw_ptr, 0);
-            if (std.fmt.parseInt(usize, raw, 10)) |mb| {
-                if (mb > 0) return mb * 1024 * 1024;
+            if (std.fmt.parseInt(usize, raw, 10)) |raw_mb| {
+                const mb = std.math.clamp(raw_mb, min_mb, max_mb);
+                return mb * 1024 * 1024;
             } else |_| {}
         }
     }
@@ -407,6 +453,14 @@ pub const ServerRuntime = struct {
     pub fn lockEngineExclusive(self: *ServerRuntime) void {
         self.engine_mutex.lockUncancelable(self.io);
         self.engine_rwlock.lockUncancelable(self.io);
+    }
+
+    /// Acquires exclusive engine locks AND drains any in-flight Phase 2 pipelined WAL flush so
+    /// `durable_seq == applied_seq` before exclusive writers (GC, online index builder, admin
+    /// mutations, shutdown, subscriptions) inspect or modify storage state.
+    pub fn lockEngineExclusiveDrained(self: *ServerRuntime) void {
+        self.lockEngineExclusive();
+        self.lsm.waitForWalPipelineDrain();
     }
 
     pub fn unlockEngineExclusive(self: *ServerRuntime) void {
@@ -572,7 +626,7 @@ pub const ServerRuntime = struct {
         self.refreshAtomicHealthSnapshotLocked();
 
         // Resume any persisted `.building` indexes BEFORE starting Raft so local recovery never races Raft apply (R2-14)
-        self.lockEngineExclusive();
+        self.lockEngineExclusiveDrained();
         self.resumePersistedBuildingIndexesLocked();
         if (self.online_index_builder.hasActiveJobs()) {
             self.index_builder_signaled = true;
@@ -858,7 +912,7 @@ pub const ServerRuntime = struct {
                 var raft_promote_name_buf: [128]u8 = undefined;
                 var raft_promote_name_len: usize = 0;
 
-                self.lockEngineExclusive();
+                self.lockEngineExclusiveDrained();
                 const step_res = self.online_index_builder.runStep(512);
                 if (step_res) |maybe_out| {
                     if (maybe_out) |out| {
@@ -1000,7 +1054,7 @@ pub const ServerRuntime = struct {
                         }
                     }
                     // Physically sweep ONLY up to the Raft-replicated `gc_floor_revision`.
-                    self.lockEngineExclusive();
+                    self.lockEngineExclusiveDrained();
                     const s_res = self.gc_manager.sweepUpToReplicatedFloor(pid);
                     self.unlockEngineExclusive();
                     if (s_res) |s| {
@@ -1017,7 +1071,7 @@ pub const ServerRuntime = struct {
                         });
                     }
                 }
-                self.lockEngineExclusive();
+                self.lockEngineExclusiveDrained();
                 if (self.gc_manager.collectDroppedIndexes(null)) |d| {
                     agg.dropped_index_keys_deleted += d.keys_deleted;
                     agg.dropped_indexes_removed += d.indexes_removed;
@@ -1041,7 +1095,7 @@ pub const ServerRuntime = struct {
                 continue;
             }
 
-            self.lockEngineExclusive();
+            self.lockEngineExclusiveDrained();
             const pids = self.discoverActivePartitionsLocked(self.allocator) catch |err| {
                 self.unlockEngineExclusive();
                 logger.err(self.io, "gc", "background GC partition discovery failed", &.{
@@ -1318,7 +1372,7 @@ pub const ServerRuntime = struct {
     }
 
     pub fn registerWsConn(self: *ServerRuntime, conn: *WsConnection) !void {
-        self.lockEngineExclusive();
+        self.lockEngineExclusiveDrained();
         self.realtime_engine.registerConnection(conn.id, "default") catch |err| {
             self.unlockEngineExclusive();
             return err;
@@ -1329,7 +1383,7 @@ pub const ServerRuntime = struct {
         self.ws_mutex.lockUncancelable(self.io);
         errdefer {
             self.ws_mutex.unlock(self.io);
-            self.lockEngineExclusive();
+            self.lockEngineExclusiveDrained();
             self.realtime_engine.unsubscribeConnection(conn.id);
             self.unlockEngineExclusive();
         }
@@ -1344,7 +1398,7 @@ pub const ServerRuntime = struct {
     }
 
     pub fn unregisterWsConn(self: *ServerRuntime, conn: *WsConnection) void {
-        self.lockEngineExclusive();
+        self.lockEngineExclusiveDrained();
         self.realtime_engine.unsubscribeConnection(conn.id);
         conn.sub_mutex.lockUncancelable(self.io);
         conn.sub_ids.clearRetainingCapacity();
@@ -2112,6 +2166,7 @@ pub const ServerRuntime = struct {
             .env = env,
             .auth = auth,
             .start_ns = start_ns,
+            .estimated_bytes = estimateMutationEnvelopeBytes(env),
         };
 
         self.gc_mutex.lockUncancelable(self.io);
@@ -2149,10 +2204,20 @@ pub const ServerRuntime = struct {
             self.gc_leader_waiting_coalesce = false;
         }
 
-        // We are the elected group-commit leader: drain up to 64 queued waiters (always including `&waiter`).
+        // We are the elected group-commit leader: drain up to 64 queued waiters bounded by the
+        // aggregate payload byte budget (always taking at least 1 writer, including `&waiter`).
         var batch_buf: [64]*MutateWaiter = undefined;
-        const batch_len = @min(self.gc_queue.items.len, batch_buf.len);
-        @memcpy(batch_buf[0..batch_len], self.gc_queue.items[0..batch_len]);
+        const max_take = @min(self.gc_queue.items.len, batch_buf.len);
+        var batch_len: usize = 0;
+        var batch_bytes: usize = 0;
+        for (self.gc_queue.items[0..max_take]) |w| {
+            if (batch_len > 0 and batch_bytes +| w.estimated_bytes > max_coalesced_batch_bytes) {
+                break;
+            }
+            batch_buf[batch_len] = w;
+            batch_len += 1;
+            batch_bytes +|= w.estimated_bytes;
+        }
         const remaining = self.gc_queue.items.len - batch_len;
         if (remaining > 0) {
             std.mem.copyForwards(*MutateWaiter, self.gc_queue.items[0..remaining], self.gc_queue.items[batch_len..]);
@@ -2171,16 +2236,32 @@ pub const ServerRuntime = struct {
         var detach_err: ?anyerror = null;
         var wal_ticket: ?zdb_core.storage.wal.WalFlushTicket = null;
         var has_active_subs = false;
+        var ft_pids_buf: [64][]u8 = undefined;
+        var ft_pids_len: usize = 0;
+        defer {
+            for (ft_pids_buf[0..ft_pids_len]) |pid| self.allocator.free(pid);
+        }
         {
             const prev_sync = self.partition_engine.sync_wal;
             const prev_defer = self.partition_engine.defer_wal_sync;
-            defer self.partition_engine.defer_wal_sync = prev_defer;
+            const prev_defer_ft = self.partition_engine.defer_fulltext_catchup;
+            defer {
+                self.partition_engine.defer_wal_sync = prev_defer;
+                self.partition_engine.defer_fulltext_catchup = prev_defer_ft;
+            }
+
+            const has_builtin_ft = self.partition_engine.auto_fulltext_enabled and
+                self.partition_engine.fulltext_index == null and
+                self.partition_engine.hasActiveFulltextDef();
 
             const applied_guard = self.lsm.beginAppliedVisibility();
             defer applied_guard.deinit();
 
             if (prev_sync) {
                 self.partition_engine.defer_wal_sync = true;
+                if (has_builtin_ft) {
+                    self.partition_engine.defer_fulltext_catchup = true;
+                }
                 self.lsm.beginWalPipelineBatch();
             }
             defer if (prev_sync) self.lsm.abortWalPipelineBatch();
@@ -2193,10 +2274,35 @@ pub const ServerRuntime = struct {
                 w.result = self.partition_engine.mutate(w.env, w.auth);
                 if (self.partition_engine.commit_count > prev_commits) {
                     committed_count += 1;
+                    if (prev_sync and has_builtin_ft and ft_pids_len < ft_pids_buf.len) {
+                        var resolved_opt: ?model.path.ResolvedBoundary = null;
+                        defer if (resolved_opt) |r| r.deinit(self.allocator);
+                        const pid_slice: ?[]const u8 = if (w.env.op == .tx)
+                            (if (w.env.tx) |tx| tx.partition_id else null)
+                        else blk_p: {
+                            resolved_opt = self.boundaries.resolve(self.allocator, w.env.path) catch null;
+                            break :blk_p if (resolved_opt) |r| r.partition_id else null;
+                        };
+                        if (pid_slice) |pid| {
+                            var dup_found = false;
+                            for (ft_pids_buf[0..ft_pids_len]) |existing| {
+                                if (std.mem.eql(u8, existing, pid)) {
+                                    dup_found = true;
+                                    break;
+                                }
+                            }
+                            if (!dup_found) {
+                                if (self.allocator.dupe(u8, pid)) |owned_pid| {
+                                    ft_pids_buf[ft_pids_len] = owned_pid;
+                                    ft_pids_len += 1;
+                                } else |_| {}
+                            }
+                        }
+                    }
                 }
             }
 
-            if (prev_sync and committed_count > 0) {
+            if (prev_sync and (committed_count > 0 or self.lsm.wal.coalesce_buf.items.len > 0)) {
                 if (self.lsm.detachPendingWal(@intCast(committed_count))) |ticket| {
                     wal_ticket = ticket;
                 } else |err| {
@@ -2243,6 +2349,21 @@ pub const ServerRuntime = struct {
                     }
                 }
             };
+        }
+
+        // Deferred built-in fulltext catch-up strictly AFTER Phase 2 durability succeeds (K5 / Astra F11),
+        // so concurrent durable fulltext queries never observe uncommitted Phase 1 state or miss a still-durable doc!
+        if (!sync_failed and committed_count > 0 and ft_pids_len > 0) {
+            self.lockEngineExclusive();
+            defer self.unlockEngineExclusive();
+            if (self.partition_engine.auto_fulltext_enabled and
+                self.partition_engine.fulltext_index == null and
+                self.partition_engine.hasActiveFulltextDef())
+            {
+                for (ft_pids_buf[0..ft_pids_len]) |pid| {
+                    self.partition_engine.catchUpBuiltInFulltext(pid) catch {};
+                }
+            }
         }
 
         // Lock-free atomic health snapshot update after Phase 2 completes
@@ -2521,10 +2642,7 @@ pub const ServerRuntime = struct {
             }
         }
 
-        self.lockEngineExclusive();
-        if (self.lsm.isWalPipelineActive()) {
-            self.lsm.waitForWalPipelineDrain();
-        }
+        self.lockEngineExclusiveDrained();
         if (self.realtime_engine.backpressure.connections.get(conn.id) == null) {
             self.realtime_engine.registerConnection(conn.id, "default") catch |err| {
                 self.unlockEngineExclusive();
@@ -2614,7 +2732,7 @@ pub const ServerRuntime = struct {
             return encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed UnsubscribeReq", "");
         };
         if (conn.removeSubId(sub_id)) {
-            self.lockEngineExclusive();
+            self.lockEngineExclusiveDrained();
             _ = self.realtime_engine.unsubscribe(sub_id);
             self.unlockEngineExclusive();
             self.refreshEngineMetrics();
@@ -2920,7 +3038,7 @@ pub const ServerRuntime = struct {
         }
 
         var should_wake_builder = false;
-        self.lockEngineExclusive();
+        self.lockEngineExclusiveDrained();
         defer {
             self.unlockEngineExclusive();
             if (should_wake_builder) self.wakeIndexBuilder();
@@ -3215,7 +3333,7 @@ pub const ServerRuntime = struct {
                         },
                     }
                 } else {
-                    self.lockEngineExclusive();
+                    self.lockEngineExclusiveDrained();
                     defer self.unlockEngineExclusive();
                     // Validate by parsing in a scratch registry BEFORE persisting to LSM
                     var check_reg = model.BoundaryRegistry.init(allocator);
@@ -3299,7 +3417,7 @@ pub const ServerRuntime = struct {
                     };
                 }
 
-                self.lockEngineExclusive();
+                self.lockEngineExclusiveDrained();
                 self.rls.registerPolicy(raw_pol) catch {
                     self.unlockEngineExclusive();
                     return .{
@@ -3374,7 +3492,7 @@ pub const ServerRuntime = struct {
                     };
                 }
 
-                self.lockEngineExclusive();
+                self.lockEngineExclusiveDrained();
                 const ev = self.membership_store.grantMembership(org_id, uid, role) catch |err| {
                     self.unlockEngineExclusive();
                     return err;
@@ -3442,7 +3560,7 @@ pub const ServerRuntime = struct {
                     };
                 }
 
-                self.lockEngineExclusive();
+                self.lockEngineExclusiveDrained();
                 const ev = self.membership_store.revokeMembership(org_id, uid) catch |err| {
                     self.unlockEngineExclusive();
                     return err;
@@ -4420,7 +4538,7 @@ pub const ServerRuntime = struct {
             }
 
             var wake_raft_builder = false;
-            self.lockEngineExclusive();
+            self.lockEngineExclusiveDrained();
             defer {
                 self.unlockEngineExclusive();
                 if (wake_raft_builder) self.wakeIndexBuilder();
@@ -4450,7 +4568,7 @@ pub const ServerRuntime = struct {
         }
 
         var should_wake_builder = false;
-        self.lockEngineExclusive();
+        self.lockEngineExclusiveDrained();
         defer {
             self.unlockEngineExclusive();
             if (should_wake_builder) self.wakeIndexBuilder();
@@ -4529,7 +4647,7 @@ pub const ServerRuntime = struct {
                 .timeout => return .{ .status_code = 504, .body = try allocator.dupe(u8, "{\"error\":\"raft_timeout\"}") },
             }
         } else {
-            self.lockEngineExclusive();
+            self.lockEngineExclusiveDrained();
             defer self.unlockEngineExclusive();
             if (self.partition_engine.index_mgr.getIndex(index_id)) |existing| {
                 var dropping_def = existing;
@@ -4628,7 +4746,7 @@ pub const ServerRuntime = struct {
                 return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
             }
 
-            self.lockEngineExclusive();
+            self.lockEngineExclusiveDrained();
             defer self.unlockEngineExclusive();
             removed = self.partition_engine.deleteSchemaRule(target_col) catch |err| {
                 return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"internal_error\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
@@ -4737,7 +4855,7 @@ pub const ServerRuntime = struct {
             return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
         }
 
-        self.lockEngineExclusive();
+        self.lockEngineExclusiveDrained();
         defer self.unlockEngineExclusive();
 
         self.partition_engine.putSchemaRule(schema_rule) catch |err| {
@@ -5089,7 +5207,7 @@ pub const ServerRuntime = struct {
                 const gid: u32 = if (re.groupCount() > 1) re.groupForPartition(pid) else 0;
                 const is_leader = re.groupStatus(gid).role == .leader;
                 if (is_leader) {
-                    self.lockEngineExclusive();
+                    self.lockEngineExclusiveDrained();
                     const saved_retain = self.gc_manager.config.retain_revisions;
                     const saved_ret_ns = self.gc_manager.config.retention_ns;
                     if (retain_override) |ro| {
@@ -5129,7 +5247,7 @@ pub const ServerRuntime = struct {
                 }
 
                 // Physically sweep ONLY up to the Raft-replicated `gc_floor_revision`.
-                self.lockEngineExclusive();
+                self.lockEngineExclusiveDrained();
                 const s = self.gc_manager.sweepUpToReplicatedFloor(pid) catch |err| {
                     self.unlockEngineExclusive();
                     return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"gc_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
@@ -5143,7 +5261,7 @@ pub const ServerRuntime = struct {
                 stats.snapshots_expired += s.snapshots_expired;
                 if (s.has_more) stats.has_more = true;
             }
-            self.lockEngineExclusive();
+            self.lockEngineExclusiveDrained();
             const d = self.gc_manager.collectDroppedIndexes(null) catch |err| {
                 self.unlockEngineExclusive();
                 return .{ .status_code = 500, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"gc_failed\",\"message\":\"{s}\"}}", .{@errorName(err)}) };
@@ -5174,7 +5292,7 @@ pub const ServerRuntime = struct {
             };
         }
 
-        self.lockEngineExclusive();
+        self.lockEngineExclusiveDrained();
         defer self.unlockEngineExclusive();
 
         const saved_retain = self.gc_manager.config.retain_revisions;
@@ -5270,7 +5388,7 @@ pub const ServerRuntime = struct {
         const sids = conn.popAllSubIds(self.allocator) catch return;
         defer self.allocator.free(sids);
         if (sids.len == 0) return;
-        self.lockEngineExclusive();
+        self.lockEngineExclusiveDrained();
         for (sids) |sid| {
             _ = self.realtime_engine.unsubscribe(sid);
         }
@@ -5288,7 +5406,7 @@ pub const ServerRuntime = struct {
         defer self.allocator.free(sids);
         if (sids.len == 0) return;
 
-        self.lockEngineExclusive();
+        self.lockEngineExclusiveDrained();
         for (sids) |sid| {
             const ok = self.realtime_engine.rebindSubscriptionAuth(sid, new_auth) catch false;
             if (!ok) {
@@ -5368,14 +5486,10 @@ pub const ServerRuntime = struct {
         const now_sec: i64 = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
 
         self.ws_mutex.lockUncancelable(self.io);
-        self.lockEngineExclusive();
-
         // Ensure all in-flight pipelined WAL flushes are durable before emitting ANY realtime event!
         // Safe & deadlock-free: Phase 2 never acquires `engine_rwlock` or `ws_mutex`, and holding
         // `engine_rwlock` exclusively prevents new Phase 1 batches from starting until drain completes.
-        if (self.lsm.isWalPipelineActive()) {
-            self.lsm.waitForWalPipelineDrain();
-        }
+        self.lockEngineExclusiveDrained();
         if (self.lsm.isPoisoned()) {
             self.unlockEngineExclusive();
             self.ws_mutex.unlock(self.io);
@@ -6808,6 +6922,7 @@ fn writeIovecsBounded(
     deadline_ns: i64,
 ) error{ WriteTimeout, ConnectionClosed }!void {
     var iovs: [2]std.posix.iovec_const = undefined;
+    std.debug.assert(iovs_in.len <= iovs.len);
     var count: usize = 0;
     for (iovs_in) |v| {
         if (v.len > 0) {
@@ -6820,9 +6935,9 @@ fn writeIovecsBounded(
     var idx: usize = 0;
     var need_poll = false;
     while (idx < count) {
+        const now_ns = clock.nowNs();
+        if (now_ns >= deadline_ns) return error.WriteTimeout;
         if (need_poll) {
-            const now_ns = clock.nowNs();
-            if (now_ns >= deadline_ns) return error.WriteTimeout;
             const rem_ns = deadline_ns - now_ns;
             const rem_ms: i32 = @intCast(@min(@max(@divFloor(rem_ns, std.time.ns_per_ms), 1), 100));
             var fds = [_]std.posix.pollfd{.{
@@ -8140,4 +8255,312 @@ test "Wave 16: Pipelined 2-Phase executeMutateSingleNode serializes concurrent w
         defer shared.deinit(testing.allocator);
         try testing.expect(shared.found);
     }
+}
+
+test "Wave 17 K1: lockEngineExclusiveDrained prevents GC sweep from deleting a freshly re-created tombstoned key during Phase 2" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/w17_k1_gc", .{&tmp.sub_path});
+    defer testing.allocator.free(data_path);
+
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=single-node",
+        "--listen=127.0.0.1:0",
+        "--data-dir",
+        data_path,
+        "--allow-anonymous-dev",
+    }, null);
+    defer cfg.deinit();
+    cfg.gc_interval_sec = 0;
+
+    const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+    defer rt.destroy();
+
+    // Aggressive GC retention so any tombstone behind latest revision is immediately eligible for sweep
+    rt.gc_manager.config.retain_revisions = 0;
+    rt.gc_manager.config.retention_ns = 0;
+
+    const target_path = try Path.parse("/notes/k1_reborn");
+    const pad_path = try Path.parse("/notes/k1_pad");
+
+    // Part A: Deterministic proof of the exact Phase 1 -> Phase 2 race window!
+    {
+        const v1 = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "ver", .value = .{ .int64 = 1 } },
+        });
+        defer v1.deinit(testing.allocator);
+        const r1 = try rt.executeMutateSingleNode(.{
+            .client_id = "k1",
+            .mutation_id = "m1",
+            .op = .set,
+            .path = target_path,
+            .payload = v1,
+        }, null, rt.clock.clock().nowNs());
+        defer r1.deinit(rt.allocator);
+        try testing.expect(r1 == .ok);
+
+        const r2 = try rt.executeMutateSingleNode(.{
+            .client_id = "k1",
+            .mutation_id = "m2",
+            .op = .delete,
+            .path = target_path,
+        }, null, rt.clock.clock().nowNs());
+        defer r2.deinit(rt.allocator);
+        try testing.expect(r2 == .ok);
+
+        const r3 = try rt.executeMutateSingleNode(.{
+            .client_id = "k1",
+            .mutation_id = "m3",
+            .op = .set,
+            .path = pad_path,
+            .payload = v1,
+        }, null, rt.clock.clock().nowNs());
+        defer r3.deinit(rt.allocator);
+        try testing.expect(r3 == .ok);
+
+        // Manually execute Phase 1 re-creating `/notes/k1_reborn` and hold Phase 2 ticket in flight!
+        const v2 = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "ver", .value = .{ .int64 = 2 } },
+        });
+        defer v2.deinit(testing.allocator);
+
+        rt.lockEngineExclusive();
+        var ticket: zdb_core.storage.wal.WalFlushTicket = undefined;
+        {
+            const prev_defer = rt.partition_engine.defer_wal_sync;
+            defer rt.partition_engine.defer_wal_sync = prev_defer;
+            rt.partition_engine.defer_wal_sync = true;
+
+            const applied_guard = rt.lsm.beginAppliedVisibility();
+            defer applied_guard.deinit();
+
+            rt.lsm.beginWalPipelineBatch();
+            defer rt.lsm.abortWalPipelineBatch();
+
+            const out = try rt.partition_engine.mutate(.{
+                .client_id = "k1",
+                .mutation_id = "m4",
+                .op = .set,
+                .path = target_path,
+                .payload = v2,
+            }, null);
+            defer out.deinit(rt.allocator);
+            try testing.expect(out == .ok);
+
+            ticket = try rt.lsm.detachPendingWal(1);
+        }
+        rt.unlockEngineExclusive();
+
+        // Spawn GC thread calling lockEngineExclusiveDrained() while Phase 2 ticket is still in flight.
+        const GcCtx = struct {
+            rt: *ServerRuntime,
+            entered: *std.atomic.Value(bool),
+            failed: *std.atomic.Value(bool),
+
+            fn run(c: @This()) void {
+                c.rt.lockEngineExclusiveDrained();
+                c.entered.store(true, .release);
+                _ = c.rt.gc_manager.runCycleAllPartitions(&.{"notes"}) catch {
+                    c.failed.store(true, .release);
+                };
+                c.rt.unlockEngineExclusive();
+            }
+        };
+
+        var gc_entered = std.atomic.Value(bool).init(false);
+        var gc_failed = std.atomic.Value(bool).init(false);
+        const gc_thread = try std.Thread.spawn(.{}, GcCtx.run, .{GcCtx{
+            .rt = rt,
+            .entered = &gc_entered,
+            .failed = &gc_failed,
+        }});
+
+        // Give GC thread time to block on waitForWalPipelineDrain()
+        _ = std.posix.poll(&.{}, 15) catch {};
+        try testing.expect(!gc_entered.load(.acquire));
+
+        // Now complete Phase 2 -> GC thread unblocks and sees durable_seq == applied_seq!
+        try rt.lsm.syncDetachedWal(&ticket);
+        gc_thread.join();
+
+        try testing.expect(gc_entered.load(.acquire));
+        try testing.expect(!gc_failed.load(.acquire));
+
+        // Verify the freshly re-created key was NEVER deleted by GC!
+        rt.lockEngineShared();
+        const got = try rt.partition_engine.getWithMetadata(testing.allocator, target_path, null, null);
+        rt.unlockEngineShared();
+        defer got.deinit(testing.allocator);
+        try testing.expect(got.found);
+        try testing.expectEqual(@as(i64, 2), got.value.getField("ver").int64);
+    }
+
+    // Part B: Concurrent stress loop racing GC (lockEngineExclusiveDrained) against executeMutateSingleNode delete/re-create!
+    {
+        var stop_gc = std.atomic.Value(bool).init(false);
+        var gc_err = std.atomic.Value(bool).init(false);
+        const StressGc = struct {
+            rt: *ServerRuntime,
+            stop: *std.atomic.Value(bool),
+            err: *std.atomic.Value(bool),
+
+            fn run(c: @This()) void {
+                while (!c.stop.load(.acquire)) {
+                    c.rt.lockEngineExclusiveDrained();
+                    _ = c.rt.gc_manager.runCycleAllPartitions(&.{"notes"}) catch {
+                        c.err.store(true, .release);
+                    };
+                    c.rt.unlockEngineExclusive();
+                    std.Thread.yield() catch {};
+                }
+            }
+        };
+
+        const gct = try std.Thread.spawn(.{}, StressGc.run, .{StressGc{
+            .rt = rt,
+            .stop = &stop_gc,
+            .err = &gc_err,
+        }});
+
+        for (0..30) |round| {
+            var mid1_buf: [24]u8 = undefined;
+            var mid2_buf: [24]u8 = undefined;
+            var mid3_buf: [24]u8 = undefined;
+            const mid_del = try std.fmt.bufPrint(&mid1_buf, "sd_{d}", .{round});
+            const mid_pad = try std.fmt.bufPrint(&mid2_buf, "sp_{d}", .{round});
+            const mid_rec = try std.fmt.bufPrint(&mid3_buf, "sr_{d}", .{round});
+
+            const val = try model.buildCanonicalObject(testing.allocator, &.{
+                .{ .key = "round", .value = .{ .int64 = @intCast(round) } },
+            });
+            defer val.deinit(testing.allocator);
+
+            const o_del = try rt.executeMutateSingleNode(.{
+                .client_id = "stress",
+                .mutation_id = mid_del,
+                .op = .delete,
+                .path = target_path,
+            }, null, rt.clock.clock().nowNs());
+            defer o_del.deinit(rt.allocator);
+            try testing.expect(o_del == .ok);
+
+            const o_pad = try rt.executeMutateSingleNode(.{
+                .client_id = "stress",
+                .mutation_id = mid_pad,
+                .op = .set,
+                .path = pad_path,
+                .payload = val,
+            }, null, rt.clock.clock().nowNs());
+            defer o_pad.deinit(rt.allocator);
+            try testing.expect(o_pad == .ok);
+
+            const o_rec = try rt.executeMutateSingleNode(.{
+                .client_id = "stress",
+                .mutation_id = mid_rec,
+                .op = .set,
+                .path = target_path,
+                .payload = val,
+            }, null, rt.clock.clock().nowNs());
+            defer o_rec.deinit(rt.allocator);
+            try testing.expect(o_rec == .ok);
+
+            // Key MUST remain present with the exact re-created payload!
+            rt.lockEngineShared();
+            const got = try rt.partition_engine.getWithMetadata(testing.allocator, target_path, null, null);
+            rt.unlockEngineShared();
+            defer got.deinit(testing.allocator);
+            try testing.expect(got.found);
+            try testing.expectEqual(@as(i64, @intCast(round)), got.value.getField("round").int64);
+        }
+
+        stop_gc.store(true, .release);
+        gct.join();
+        try testing.expect(!gc_err.load(.acquire));
+    }
+}
+
+test "Wave 17 K5/K6/K9: deferred fulltext catchup after Phase 2, block cache clamp, and expired deadline write timeout" {
+    const testing = std.testing;
+
+    // 1. resolveBlockCacheBytes clamps out-of-bounds values cleanly
+    var cfg_lo = try ServerConfig.parseSlice(testing.allocator, &.{}, null);
+    defer cfg_lo.deinit();
+    cfg_lo.block_cache_mb = 0;
+    try testing.expectEqual(@as(usize, 1 * 1024 * 1024), resolveBlockCacheBytes(cfg_lo));
+
+    var cfg_hi = try ServerConfig.parseSlice(testing.allocator, &.{}, null);
+    defer cfg_hi.deinit();
+    cfg_hi.block_cache_mb = 1_000_000;
+    const expected_max: usize = (if (@sizeOf(usize) >= 8) @as(usize, 65536) else @as(usize, 1024)) * 1024 * 1024;
+    try testing.expectEqual(expected_max, resolveBlockCacheBytes(cfg_hi));
+
+    // 2. writeIovecsBounded immediately returns error.WriteTimeout on an already-expired deadline
+    var sim_clk = io_mod.SimClock.init(10_000);
+    const dummy_iov = [_]std.posix.iovec_const{.{ .base = "hi", .len = 2 }};
+    try testing.expectError(
+        error.WriteTimeout,
+        writeIovecsBounded(-1, &dummy_iov, sim_clk.clock(), 10_000),
+    );
+    try testing.expectError(
+        error.WriteTimeout,
+        writeIovecsBounded(-1, &dummy_iov, sim_clk.clock(), 5_000),
+    );
+
+    // 3. K5-fulltext: executeMutateSingleNode defers built-in fulltext catchup until after Phase 2 durability
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/w17_k5_ft", .{&tmp.sub_path});
+    defer testing.allocator.free(data_path);
+
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=single-node",
+        "--listen=127.0.0.1:0",
+        "--data-dir",
+        data_path,
+        "--allow-anonymous-dev",
+    }, null);
+    defer cfg.deinit();
+    cfg.gc_interval_sec = 0;
+
+    const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+    defer rt.destroy();
+
+    rt.lockEngineExclusiveDrained();
+    try rt.partition_engine.index_mgr.addIndex(.{
+        .id = 77,
+        .name = "notes_body_ft",
+        .collection_pattern = "/notes/$id",
+        .kind = .fulltext,
+        .fields = &.{.{ .name = "body", .direction = .asc }},
+        .state = .ready,
+    });
+    _ = try rt.partition_engine.syncBuiltInFulltextIndex();
+    rt.unlockEngineExclusive();
+
+    const doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "antigravity durability alignment" } },
+    });
+    defer doc.deinit(testing.allocator);
+
+    const out = try rt.executeMutateSingleNode(.{
+        .client_id = "ft1",
+        .mutation_id = "m1",
+        .op = .set,
+        .path = try Path.parse("/notes/ft_doc_1"),
+        .payload = doc,
+    }, null, rt.clock.clock().nowNs());
+    defer out.deinit(rt.allocator);
+    try testing.expect(out == .ok);
+
+    // After ACK, built-in fulltext index MUST be caught up and find the document!
+    rt.lockEngineShared();
+    defer rt.unlockEngineShared();
+    const ft = rt.partition_engine.activeFulltextIndex() orelse return error.TestUnexpectedResult;
+    const hits = try ft.search("notes", "durability alignment", testing.allocator);
+    defer zdb_core.partition.fulltext.FulltextIndex.freeSearchResults(testing.allocator, hits);
+    try testing.expectEqual(@as(usize, 1), hits.len);
+    try testing.expectEqualStrings("/notes/ft_doc_1", hits[0].bytes);
 }

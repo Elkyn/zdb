@@ -72,6 +72,8 @@ export interface ZdbClientOptions {
   clientId?: string;
   token?: string;
   requestTimeoutMs?: number;
+  /** Maximum time to wait for the WebSocket upgrade handshake before failing (default: 10000ms). */
+  handshakeTimeoutMs?: number;
   onError?: (err: Error) => void;
   autoReconnect?: boolean | ReconnectOptions;
   /** Transport selection: "auto" (default: native node:net/tls on Node.js, WebSocket elsewhere), "node", or "websocket". */
@@ -98,10 +100,12 @@ function isNativeNodeRuntime(): boolean {
   );
 }
 
-let cachedNodeWsCtor: Promise<WebSocketConstructor> | null = null;
-function loadNodeWsCtor(): Promise<WebSocketConstructor> {
+type NodeWebSocketCtor = typeof import("./node_ws.ts").NodeWebSocket;
+
+let cachedNodeWsCtor: Promise<NodeWebSocketCtor> | null = null;
+function loadNodeWsCtor(): Promise<NodeWebSocketCtor> {
   if (cachedNodeWsCtor === null) {
-    cachedNodeWsCtor = import("./node_ws.ts").then((m) => m.NodeWebSocket as unknown as WebSocketConstructor);
+    cachedNodeWsCtor = import("./node_ws.ts").then((m) => m.NodeWebSocket);
   }
   return cachedNodeWsCtor;
 }
@@ -197,24 +201,41 @@ function indexMatchesDef(existing: IndexDef, target: IndexDef): boolean {
 interface PendingRpc {
   expectedMsgType: MsgType | 0;
   decode: (payload: Uint8Array) => unknown;
+  onDecoded?: (decoded: any) => void;
   resolve: (value: any) => void;
   reject: (err: Error) => void;
   deadlineMs: number;
   allowResync: boolean;
+  connGen: number;
 }
 
 function generateUniqueToken(): string {
-  const g = globalThis as { crypto?: { randomUUID?: () => string } };
+  const g = globalThis as {
+    crypto?: { randomUUID?: () => string; getRandomValues?: (buf: Uint8Array) => Uint8Array };
+  };
   if (typeof g.crypto?.randomUUID === "function") {
-    return g.crypto.randomUUID();
+    return g.crypto.randomUUID().replace(/-/g, "");
   }
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}-${Math.random().toString(36).slice(2, 10)}`;
+  if (typeof g.crypto?.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    g.crypto.getRandomValues(bytes);
+    let hex = "";
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i].toString(16).padStart(2, "0");
+    }
+    return hex;
+  }
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}${Math.random().toString(36).slice(2, 10)}${Math.random().toString(36).slice(2, 10)}`.slice(
+    0,
+    32,
+  );
 }
 
 export class ZdbClient implements ZdbTransport {
   readonly url: string;
   readonly defaultClientId: string;
   private readonly requestTimeoutMs: number;
+  private readonly handshakeTimeoutMs: number;
   private initialToken?: string;
   private readonly onError?: (err: Error) => void;
   private readonly reconnectOpts: ReconnectOptions;
@@ -223,6 +244,10 @@ export class ZdbClient implements ZdbTransport {
   private lastAuthResp: AuthResp | null = null;
 
   private ws: WebSocketLike | null = null;
+  private connectingWs: WebSocketLike | null = null;
+  private cancelConnecting: (() => void) | null = null;
+  private connGen = 0;
+  private wsCopiesOnSend = false;
   private nextReqId = 1;
   private readonly mutPrefix: string;
   private mutSeq = 0;
@@ -241,8 +266,9 @@ export class ZdbClient implements ZdbTransport {
   constructor(opts: ZdbClientOptions) {
     this.url = opts.url;
     this.defaultClientId = opts.clientId ?? `ts-${generateUniqueToken().slice(0, 12)}`;
-    this.mutPrefix = `${this.defaultClientId}-${generateUniqueToken().slice(0, 12)}`;
+    this.mutPrefix = `${this.defaultClientId}-${generateUniqueToken()}`;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 15_000;
+    this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? 10_000;
     this.initialToken = opts.token;
     this.onError = opts.onError;
     this.transportMode = opts.transport ?? "auto";
@@ -379,6 +405,13 @@ export class ZdbClient implements ZdbTransport {
     return gen;
   }
 
+  private allocReqId(): number {
+    const id = this.nextReqId;
+    this.nextReqId = (this.nextReqId + 1) >>> 0;
+    if (this.nextReqId === 0) this.nextReqId = 1;
+    return id;
+  }
+
   nextMutationId(): string {
     return `${this.mutPrefix}-${++this.mutSeq}`;
   }
@@ -390,10 +423,13 @@ export class ZdbClient implements ZdbTransport {
     return isNativeNodeRuntime();
   }
 
-  private async createSocket(): Promise<WebSocketLike> {
+  private async createSocket(): Promise<{ ws: WebSocketLike; copiesOnSend: boolean }> {
     if (this.shouldUseNativeNodeWs()) {
       const NodeWs = await loadNodeWsCtor();
-      return new NodeWs(this.url);
+      return {
+        ws: new NodeWs(this.url, { handshakeTimeoutMs: this.handshakeTimeoutMs }),
+        copiesOnSend: true,
+      };
     }
     const WsCtor =
       this.customWebSocket ?? (globalThis.WebSocket as unknown as WebSocketConstructor | undefined);
@@ -402,7 +438,29 @@ export class ZdbClient implements ZdbTransport {
     }
     const ws = new WsCtor(this.url);
     ws.binaryType = "arraybuffer";
-    return ws;
+    return { ws, copiesOnSend: false };
+  }
+
+  private closeSocketQuietly(ws: WebSocketLike): void {
+    if (this.ws === ws) {
+      this.ws = null;
+    }
+    try {
+      if (ws.readyState === WS_OPEN || ws.readyState === WS_CONNECTING) {
+        ws.close();
+      }
+    } catch {
+      // ignore close errors
+    }
+  }
+
+  private reportCallbackError(err: unknown): void {
+    if (!this.onError) return;
+    try {
+      this.onError(err instanceof Error ? err : new Error(String(err)));
+    } catch {
+      // ignore user error callback failures
+    }
   }
 
   async connect(): Promise<void> {
@@ -417,29 +475,97 @@ export class ZdbClient implements ZdbTransport {
       return;
     }
 
+    const myGen = ++this.connGen;
+    if (this.cancelConnecting) {
+      const prevCancel = this.cancelConnecting;
+      this.cancelConnecting = null;
+      prevCancel();
+    } else if (this.connectingWs) {
+      const prevWs = this.connectingWs;
+      this.connectingWs = null;
+      try {
+        prevWs.close();
+      } catch {
+        // ignore
+      }
+    }
+
     this.setConnectionState(isReconnect ? "reconnecting" : "connecting");
 
     try {
-      const ws = await this.createSocket();
+      const { ws, copiesOnSend } = await this.createSocket();
+      if (this.intentionallyClosed || this.connGen !== myGen) {
+        this.closeSocketQuietly(ws);
+        throw new Error("WebSocket connection cancelled");
+      }
+
+      this.connectingWs = ws;
       await new Promise<void>((resolve, reject) => {
         let settled = false;
+        let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const cleanup = () => {
+          if (handshakeTimer !== null) {
+            clearTimeout(handshakeTimer);
+            handshakeTimer = null;
+          }
+          ws.onopen = null;
+          ws.onerror = null;
+          ws.onclose = null;
+          if (this.connectingWs === ws) {
+            this.connectingWs = null;
+          }
+          if (this.cancelConnecting === cancel) {
+            this.cancelConnecting = null;
+          }
+        };
+
+        const cancel = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          this.closeSocketQuietly(ws);
+          reject(new Error("WebSocket connection cancelled"));
+        };
+
+        this.cancelConnecting = cancel;
+
+        if (this.handshakeTimeoutMs > 0 && Number.isFinite(this.handshakeTimeoutMs)) {
+          handshakeTimer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            this.closeSocketQuietly(ws);
+            reject(new Error(`WebSocket handshake timed out after ${this.handshakeTimeoutMs}ms`));
+          }, this.handshakeTimeoutMs);
+          (handshakeTimer as { unref?: () => void }).unref?.();
+        }
+
         const onOpen = () => {
           if (settled) return;
           settled = true;
-          ws.onopen = null;
-          ws.onerror = null;
-          ws.onclose = null;
+          cleanup();
+          if (this.intentionallyClosed || this.connGen !== myGen) {
+            this.closeSocketQuietly(ws);
+            reject(new Error("WebSocket connection cancelled"));
+            return;
+          }
           this.ws = ws;
-          this.attachHandlers(ws);
+          this.wsCopiesOnSend = copiesOnSend;
+          this.attachHandlers(ws, myGen);
           resolve();
         };
-        const onFail = () => {
+
+        const onFail = (ev?: unknown) => {
           if (settled) return;
           settled = true;
-          ws.onopen = null;
-          ws.onerror = null;
-          ws.onclose = null;
-          reject(new Error(`Failed to connect WebSocket to ${this.url}`));
+          cleanup();
+          if (this.intentionallyClosed || this.connGen !== myGen) {
+            reject(new Error("WebSocket connection cancelled"));
+            return;
+          }
+          const detail = ev instanceof Error ? `: ${ev.message}` : "";
+          reject(new Error(`Failed to connect WebSocket to ${this.url}${detail}`));
         };
 
         ws.onopen = onOpen;
@@ -450,9 +576,25 @@ export class ZdbClient implements ZdbTransport {
         }
       });
 
-      if (this.initialToken) {
-        await this.authenticate(this.initialToken);
+      if (this.intentionallyClosed || this.connGen !== myGen) {
+        this.closeSocketQuietly(ws);
+        throw new Error("WebSocket connection cancelled");
       }
+
+      if (this.initialToken) {
+        try {
+          await this.authenticate(this.initialToken);
+        } catch (authErr) {
+          this.closeSocketQuietly(ws);
+          throw authErr;
+        }
+      }
+
+      if (this.intentionallyClosed || this.connGen !== myGen) {
+        this.closeSocketQuietly(ws);
+        throw new Error("WebSocket connection cancelled");
+      }
+
       this.reconnectAttempt = 0;
       this.setConnectionState("connected");
     } catch (err) {
@@ -463,36 +605,61 @@ export class ZdbClient implements ZdbTransport {
     }
   }
 
-  private attachHandlers(ws: WebSocketLike): void {
+  private attachHandlers(ws: WebSocketLike, socketGen: number): void {
     ws.onmessage = (event) => {
       try {
         const bytes = toUint8Array(event.data);
         if (!bytes) return;
         this.handleIncomingFrame(bytes);
       } catch (err) {
-        this.handleProtocolError(ws, err);
+        this.handleProtocolError(ws, socketGen, err);
       }
     };
 
+    ws.onerror = (event) => {
+      const err =
+        event instanceof Error
+          ? event
+          : typeof event === "object" &&
+              event !== null &&
+              "error" in event &&
+              (event as { error: unknown }).error instanceof Error
+            ? (event as { error: Error }).error
+            : typeof event === "object" &&
+                event !== null &&
+                "message" in event &&
+                typeof (event as { message: unknown }).message === "string"
+              ? new Error((event as { message: string }).message)
+              : new Error("WebSocket transport error");
+      this.reportCallbackError(err);
+    };
+
     ws.onclose = () => {
-      this.stopTimeoutSweep();
-      for (const [, p] of this.pending) {
-        p.reject(new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket connection closed"));
+      const closeErr = new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket connection closed");
+      for (const [reqId, p] of this.pending) {
+        if (p.connGen === socketGen) {
+          this.pending.delete(reqId);
+          p.reject(closeErr);
+        }
       }
-      this.pending.clear();
+      if (this.pending.size === 0) {
+        this.stopTimeoutSweep();
+      }
       const wasCurrent = this.ws === ws;
       if (wasCurrent) {
         this.ws = null;
       }
       if (this.intentionallyClosed) {
-        this.setConnectionState("disconnected");
+        if (wasCurrent || !this.ws) {
+          this.setConnectionState("disconnected");
+        }
       } else if (wasCurrent) {
         this.scheduleAutoReconnect();
       }
     };
   }
 
-  private handleProtocolError(ws: WebSocketLike, err: unknown): void {
+  private handleProtocolError(ws: WebSocketLike, socketGen: number, err: unknown): void {
     const zdbErr =
       err instanceof ZdbError
         ? err
@@ -501,22 +668,23 @@ export class ZdbClient implements ZdbTransport {
             err instanceof Error ? `Malformed wire frame: ${err.message}` : `Malformed wire frame: ${String(err)}`,
           );
 
-    this.stopTimeoutSweep();
-    for (const [, p] of this.pending) {
-      p.reject(zdbErr);
+    for (const [reqId, p] of this.pending) {
+      if (p.connGen === socketGen) {
+        this.pending.delete(reqId);
+        p.reject(zdbErr);
+      }
     }
-    this.pending.clear();
+    if (this.pending.size === 0) {
+      this.stopTimeoutSweep();
+    }
 
-    if (this.ws === ws) {
+    const wasCurrent = this.ws === ws;
+    if (wasCurrent) {
       this.ws = null;
+      this.setConnectionState("disconnected");
     }
-    this.setConnectionState("disconnected");
 
-    try {
-      this.onError?.(zdbErr);
-    } catch {
-      // ignore user error callback failures
-    }
+    this.reportCallbackError(zdbErr);
 
     try {
       if (ws.readyState === WS_OPEN || ws.readyState === WS_CONNECTING) {
@@ -535,11 +703,15 @@ export class ZdbClient implements ZdbTransport {
       const delta = decodeSubscribeDelta(payload);
       const cb = this.watchers.get(delta.subscriptionId);
       if (cb) {
-        cb({
-          type: "delta",
-          subscriptionId: delta.subscriptionId,
-          deltas: delta.deltas,
-        });
+        try {
+          cb({
+            type: "delta",
+            subscriptionId: delta.subscriptionId,
+            deltas: delta.deltas,
+          });
+        } catch (err) {
+          this.reportCallbackError(err);
+        }
       }
       return;
     }
@@ -550,11 +722,15 @@ export class ZdbClient implements ZdbTransport {
         const resync = decodeSubscribeResync(payload);
         const cb = this.watchers.get(resync.subscriptionId);
         if (cb) {
-          cb({
-            type: "resync",
-            subscriptionId: resync.subscriptionId,
-            resync,
-          });
+          try {
+            cb({
+              type: "resync",
+              subscriptionId: resync.subscriptionId,
+              resync,
+            });
+          } catch (err) {
+            this.reportCallbackError(err);
+          }
         }
       }
       return;
@@ -587,7 +763,9 @@ export class ZdbClient implements ZdbTransport {
     }
 
     try {
-      entry.resolve(entry.decode(payload));
+      const decoded = entry.decode(payload);
+      entry.onDecoded?.(decoded);
+      entry.resolve(decoded);
     } catch (err) {
       entry.reject(err instanceof Error ? err : new Error(String(err)));
     }
@@ -595,16 +773,33 @@ export class ZdbClient implements ZdbTransport {
 
   async close(): Promise<void> {
     this.intentionallyClosed = true;
+    this.connGen++;
     this.clearReconnectTimer();
-    this.stopTimeoutSweep();
+
+    if (this.cancelConnecting) {
+      const cancel = this.cancelConnecting;
+      this.cancelConnecting = null;
+      cancel();
+    } else if (this.connectingWs) {
+      const cws = this.connectingWs;
+      this.connectingWs = null;
+      this.closeSocketQuietly(cws);
+    }
+
     const ws = this.ws;
     if (!ws) {
+      if (this.pending.size === 0) {
+        this.stopTimeoutSweep();
+      }
       this.setConnectionState("disconnected");
       return;
     }
     this.ws = null;
     await new Promise<void>((resolve) => {
       if (ws.readyState === WS_CLOSED) {
+        const prevClose = ws.onclose;
+        ws.onclose = null;
+        prevClose?.({ code: 1000, reason: "", wasClean: true });
         resolve();
         return;
       }
@@ -616,6 +811,9 @@ export class ZdbClient implements ZdbTransport {
       };
       ws.close();
     });
+    if (this.pending.size === 0) {
+      this.stopTimeoutSweep();
+    }
     this.setConnectionState("disconnected");
   }
 
@@ -625,27 +823,39 @@ export class ZdbClient implements ZdbTransport {
     expectedMsgType: MsgType | 0,
     decode: (payload: Uint8Array) => T,
     allowResync = false,
+    onDecoded?: (decoded: T) => void,
   ): Promise<T> {
     const ws = this.ws;
     if (!ws || ws.readyState !== WS_OPEN) {
       return Promise.reject(new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket is not connected"));
     }
 
-    const wireFrame = this.customWebSocket !== undefined ? frame.slice() : frame;
+    const wireFrame = this.wsCopiesOnSend ? frame : frame.slice();
+    const socketGen = this.connGen;
     return new Promise<T>((resolve, reject) => {
       const deadlineMs = Date.now() + this.requestTimeoutMs;
       this.pending.set(requestId, {
         expectedMsgType,
         decode,
+        onDecoded,
         resolve,
         reject,
         deadlineMs,
         allowResync,
+        connGen: socketGen,
       });
       if (this.pending.size === 1) {
         this.ensureTimeoutSweep();
       }
-      ws.send(wireFrame);
+      try {
+        ws.send(wireFrame);
+      } catch (err) {
+        this.pending.delete(requestId);
+        if (this.pending.size === 0) {
+          this.stopTimeoutSweep();
+        }
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -659,7 +869,10 @@ export class ZdbClient implements ZdbTransport {
       this.watchers.clear();
       this.emitAuthChange("pending");
     }
-    const reqId = this.nextReqId++;
+    if (!this.ws || this.ws.readyState !== WS_OPEN) {
+      throw new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket is not connected");
+    }
+    const reqId = this.allocReqId();
     const frame = encodeAuthReqInto(this.frameWriter, reqId, token);
     const auth = await this.sendTypedRpc(reqId, frame, MsgType.AUTH_RESP, decodeAuthResp);
     this.lastAuthResp = auth;
@@ -668,9 +881,16 @@ export class ZdbClient implements ZdbTransport {
   }
 
   ping(payload = EMPTY_PAYLOAD): Promise<Uint8Array> {
-    const reqId = this.nextReqId++;
-    const frame = encodeFrameInto(this.frameWriter, MsgType.PING, reqId, payload);
-    return this.sendTypedRpc(reqId, frame, MsgType.PONG, copyPayloadAsUint8Array);
+    if (!this.ws || this.ws.readyState !== WS_OPEN) {
+      return Promise.reject(new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket is not connected"));
+    }
+    try {
+      const reqId = this.allocReqId();
+      const frame = encodeFrameInto(this.frameWriter, MsgType.PING, reqId, payload);
+      return this.sendTypedRpc(reqId, frame, MsgType.PONG, copyPayloadAsUint8Array);
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   at<T = ZdbValue>(path: string): ZdbBuilder<T> {
@@ -686,38 +906,73 @@ export class ZdbClient implements ZdbTransport {
   }
 
   executeQuery(req: QueryRequest): Promise<QueryResponse> {
-    const reqId = this.nextReqId++;
-    const frame = encodeQueryReqInto(this.frameWriter, reqId, req);
-    return this.sendTypedRpc(reqId, frame, MsgType.QUERY_RESP, decodeQueryResp);
+    if (!this.ws || this.ws.readyState !== WS_OPEN) {
+      return Promise.reject(new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket is not connected"));
+    }
+    try {
+      const reqId = this.allocReqId();
+      const frame = encodeQueryReqInto(this.frameWriter, reqId, req);
+      return this.sendTypedRpc(reqId, frame, MsgType.QUERY_RESP, decodeQueryResp);
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   executeExactGet<T = ZdbValue>(path: string): Promise<T | typeof ABSENT> {
-    const reqId = this.nextReqId++;
-    const frame = encodeExactGetReqInto(this.frameWriter, reqId, path);
-    return this.sendTypedRpc(
-      reqId,
-      frame,
-      MsgType.QUERY_RESP,
-      decodeExactGetPayload as (payload: Uint8Array) => T | typeof ABSENT,
-    );
+    if (!this.ws || this.ws.readyState !== WS_OPEN) {
+      return Promise.reject(new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket is not connected"));
+    }
+    try {
+      const reqId = this.allocReqId();
+      const frame = encodeExactGetReqInto(this.frameWriter, reqId, path);
+      return this.sendTypedRpc(
+        reqId,
+        frame,
+        MsgType.QUERY_RESP,
+        decodeExactGetPayload as (payload: Uint8Array) => T | typeof ABSENT,
+      );
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   executeExplain(req: QueryRequest): Promise<ExplainReport> {
-    const reqId = this.nextReqId++;
-    const frame = encodeExplainReqInto(this.frameWriter, reqId, req);
-    return this.sendTypedRpc(reqId, frame, MsgType.EXPLAIN_RESP, decodeExplainResp);
+    if (!this.ws || this.ws.readyState !== WS_OPEN) {
+      return Promise.reject(new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket is not connected"));
+    }
+    try {
+      const reqId = this.allocReqId();
+      const frame = encodeExplainReqInto(this.frameWriter, reqId, req);
+      return this.sendTypedRpc(reqId, frame, MsgType.EXPLAIN_RESP, decodeExplainResp);
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   executeMutate(env: MutationEnvelope): Promise<MutationReceipt> {
-    const reqId = this.nextReqId++;
-    const frame = encodeMutateReqInto(this.frameWriter, reqId, env);
-    return this.sendTypedRpc(reqId, frame, MsgType.MUTATE_RESP, decodeMutationReceipt);
+    if (!this.ws || this.ws.readyState !== WS_OPEN) {
+      return Promise.reject(new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket is not connected"));
+    }
+    try {
+      const reqId = this.allocReqId();
+      const frame = encodeMutateReqInto(this.frameWriter, reqId, env);
+      return this.sendTypedRpc(reqId, frame, MsgType.MUTATE_RESP, decodeMutationReceipt);
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   executeTx(tx: TxRequest): Promise<MutationReceipt> {
-    const reqId = this.nextReqId++;
-    const frame = encodeTxReqInto(this.frameWriter, reqId, tx);
-    return this.sendTypedRpc(reqId, frame, MsgType.TX_RESP, decodeMutationReceipt);
+    if (!this.ws || this.ws.readyState !== WS_OPEN) {
+      return Promise.reject(new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket is not connected"));
+    }
+    try {
+      const reqId = this.allocReqId();
+      const frame = encodeTxReqInto(this.frameWriter, reqId, tx);
+      return this.sendTypedRpc(reqId, frame, MsgType.TX_RESP, decodeMutationReceipt);
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   async subscribe(
@@ -727,15 +982,26 @@ export class ZdbClient implements ZdbTransport {
     cursor?: Cursor,
     querySpec?: SubscribeQuerySpec,
   ): Promise<{ ack: SubscribeAck; unsubscribe: () => Promise<void> }> {
-    const reqId = this.nextReqId++;
+    if (!this.ws || this.ws.readyState !== WS_OPEN) {
+      throw new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket is not connected");
+    }
+    const reqId = this.allocReqId();
     const frame = encodeSubscribeReqInto(this.frameWriter, reqId, path, kind, cursor, querySpec);
-    const ack = await this.sendTypedRpc(reqId, frame, MsgType.SUBSCRIBE_ACK, decodeSubscribeAck, true);
-    this.watchers.set(ack.subscriptionId, cb);
+    const ack = await this.sendTypedRpc(
+      reqId,
+      frame,
+      MsgType.SUBSCRIBE_ACK,
+      decodeSubscribeAck,
+      true,
+      (decodedAck) => {
+        this.watchers.set(decodedAck.subscriptionId, cb);
+      },
+    );
 
     const unsubscribe = async (): Promise<void> => {
       this.watchers.delete(ack.subscriptionId);
       if (!this.ws || this.ws.readyState !== WS_OPEN) return;
-      const uReqId = this.nextReqId++;
+      const uReqId = this.allocReqId();
       const uFrame = encodeUnsubscribeReqInto(this.frameWriter, uReqId, ack.subscriptionId);
       await this.sendTypedRpc(uReqId, uFrame, 0, noopDecoder);
     };
@@ -749,22 +1015,36 @@ export class ZdbClient implements ZdbTransport {
     expectedEpoch?: bigint | number,
     afterOrdinal?: number,
   ): Promise<SyncPullResp> {
-    const reqId = this.nextReqId++;
-    const after = typeof afterRevision === "bigint" ? afterRevision : BigInt(afterRevision);
-    const epoch =
-      expectedEpoch === undefined
-        ? undefined
-        : typeof expectedEpoch === "bigint"
-          ? expectedEpoch
-          : BigInt(expectedEpoch);
-    const frame = encodeSyncPullReqInto(this.frameWriter, reqId, partitionId, after, epoch, afterOrdinal);
-    return this.sendTypedRpc(reqId, frame, MsgType.SYNC_PULL_RESP, decodeSyncPullResp);
+    if (!this.ws || this.ws.readyState !== WS_OPEN) {
+      return Promise.reject(new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket is not connected"));
+    }
+    try {
+      const reqId = this.allocReqId();
+      const after = typeof afterRevision === "bigint" ? afterRevision : BigInt(afterRevision);
+      const epoch =
+        expectedEpoch === undefined
+          ? undefined
+          : typeof expectedEpoch === "bigint"
+            ? expectedEpoch
+            : BigInt(expectedEpoch);
+      const frame = encodeSyncPullReqInto(this.frameWriter, reqId, partitionId, after, epoch, afterOrdinal);
+      return this.sendTypedRpc(reqId, frame, MsgType.SYNC_PULL_RESP, decodeSyncPullResp);
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   registerIndex(def: IndexDef): Promise<IndexDef[]> {
-    const reqId = this.nextReqId++;
-    const frame = encodeAdminIndexReqInto(this.frameWriter, reqId, 0, def);
-    return this.sendTypedRpc(reqId, frame, MsgType.ADMIN_INDEX_RESP, decodeAdminIndexResp);
+    if (!this.ws || this.ws.readyState !== WS_OPEN) {
+      return Promise.reject(new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket is not connected"));
+    }
+    try {
+      const reqId = this.allocReqId();
+      const frame = encodeAdminIndexReqInto(this.frameWriter, reqId, 0, def);
+      return this.sendTypedRpc(reqId, frame, MsgType.ADMIN_INDEX_RESP, decodeAdminIndexResp);
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 
   /**
@@ -800,9 +1080,16 @@ export class ZdbClient implements ZdbTransport {
   }
 
   listIndexes(): Promise<IndexDef[]> {
-    const reqId = this.nextReqId++;
-    const frame = encodeAdminIndexReqInto(this.frameWriter, reqId, 3, { id: 0 });
-    return this.sendTypedRpc(reqId, frame, MsgType.ADMIN_INDEX_RESP, decodeAdminIndexResp);
+    if (!this.ws || this.ws.readyState !== WS_OPEN) {
+      return Promise.reject(new ZdbError(ErrorCode.INTERNAL_ERROR, "WebSocket is not connected"));
+    }
+    try {
+      const reqId = this.allocReqId();
+      const frame = encodeAdminIndexReqInto(this.frameWriter, reqId, 3, { id: 0 });
+      return this.sendTypedRpc(reqId, frame, MsgType.ADMIN_INDEX_RESP, decodeAdminIndexResp);
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
   }
 }
 

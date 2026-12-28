@@ -18,23 +18,23 @@ pub const HdrHistogram = struct {
 
     pub fn record(self: *HdrHistogram, value_us: u64) void {
         const idx = bucketIndex(value_us);
-        _ = self.counts[idx].fetchAdd(1, .monotonic);
+        _ = self.min_us.fetchMin(value_us, .release);
+        _ = self.max_us.fetchMax(value_us, .release);
+        _ = self.counts[idx].fetchAdd(1, .release);
         _ = self.total_count.fetchAdd(1, .monotonic);
         _ = self.total_sum_us.fetchAdd(value_us, .monotonic);
-        _ = self.min_us.fetchMin(value_us, .monotonic);
-        _ = self.max_us.fetchMax(value_us, .monotonic);
     }
 
     pub fn percentile(self: *const HdrHistogram, permille: u64) u64 {
         var snap_counts: [num_buckets]u64 = undefined;
         var total: u64 = 0;
         for (0..num_buckets) |i| {
-            const c = self.counts[i].load(.monotonic);
+            const c = self.counts[i].load(.acquire);
             snap_counts[i] = c;
             total += c;
         }
         if (total == 0) return 0;
-        const max_v = self.max_us.load(.monotonic);
+        const max_v = self.max_us.load(.acquire);
         const target = ((total * permille) + 999) / 1000;
         const clamped_target = @max(@as(u64, 1), @min(target, total));
 
@@ -194,7 +194,7 @@ pub const MetricsRegistry = struct {
         if (delta >= 0) {
             self.pending_socket_bytes +|= @as(u64, @intCast(delta));
         } else {
-            const sub: u64 = @intCast(-delta);
+            const sub: u64 = @abs(delta);
             self.pending_socket_bytes = if (self.pending_socket_bytes > sub) self.pending_socket_bytes - sub else 0;
         }
     }
@@ -436,4 +436,58 @@ test "MetricsRegistry records query latency and backup success/failure counters"
     try testing.expect(std.mem.find(u8, prom, "zdb_backup_success_total 2") != null);
     try testing.expect(std.mem.find(u8, prom, "zdb_backup_failures_total 1") != null);
     try testing.expect(std.mem.find(u8, prom, "query_latency_p99") != null);
+}
+
+test "Wave 17 K9: HdrHistogram concurrent record/percentile release-acquire ordering and minInt(i64) pending bytes safety" {
+    const testing = std.testing;
+
+    // 1. addPendingSocketBytes(std.math.minInt(i64)) must not panic on signed negation overflow
+    var reg: MetricsRegistry = .{};
+    reg.addPendingSocketBytes(testing.io, 1024);
+    try testing.expectEqual(@as(u64, 1024), reg.snapshot(testing.io).pending_socket_bytes);
+    reg.addPendingSocketBytes(testing.io, std.math.minInt(i64));
+    try testing.expectEqual(@as(u64, 0), reg.snapshot(testing.io).pending_socket_bytes);
+
+    // 2. Concurrent record/percentile on fresh histograms must never return 0 once a non-zero bucket is visible
+    const sample_us: u64 = 1000;
+    const sample_idx = HdrHistogram.bucketIndex(sample_us);
+
+    const Shared = struct {
+        hist: HdrHistogram = .{},
+        sample_idx: usize,
+        start: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        saw_zero: std.atomic.Value(bool) = .init(false),
+    };
+
+    const Reader = struct {
+        fn run(s: *Shared) void {
+            while (!s.start.load(.acquire)) {
+                std.atomic.spinLoopHint();
+            }
+            while (!s.done.load(.acquire)) {
+                const visible = s.hist.counts[s.sample_idx].load(.acquire) > 0;
+                const p = s.hist.percentile(990);
+                if (visible and p == 0) {
+                    s.saw_zero.store(true, .release);
+                    return;
+                }
+            }
+        }
+    };
+
+    for (0..64) |_| {
+        var shared: Shared = .{ .sample_idx = sample_idx };
+        const reader = try std.Thread.spawn(.{}, Reader.run, .{&shared});
+        shared.start.store(true, .release);
+        for (0..64) |i| {
+            shared.hist.record(sample_us + i);
+        }
+        shared.done.store(true, .release);
+        reader.join();
+
+        try testing.expect(!shared.saw_zero.load(.acquire));
+        try testing.expect(shared.hist.percentile(500) > 0);
+        try testing.expect(shared.hist.percentile(990) >= sample_us);
+    }
 }

@@ -286,23 +286,23 @@ pub const IndexManager = struct {
         const max_arr = std.mem.readInt(u32, raw[pos + 6 ..][0..4], .little);
         pos += 10;
 
-        if (pos + 4 > raw.len) return error.CorruptCatalog;
+        if (@as(u64, pos) + 4 > raw.len) return error.CorruptCatalog;
         const name_len = std.mem.readInt(u32, raw[pos..][0..4], .little);
         pos += 4;
-        if (pos + name_len > raw.len) return error.CorruptCatalog;
+        if (@as(u64, pos) + @as(u64, name_len) > raw.len) return error.CorruptCatalog;
         const name = try allocator.dupe(u8, raw[pos .. pos + name_len]);
         errdefer allocator.free(name);
         pos += name_len;
 
-        if (pos + 4 > raw.len) return error.CorruptCatalog;
+        if (@as(u64, pos) + 4 > raw.len) return error.CorruptCatalog;
         const pat_len = std.mem.readInt(u32, raw[pos..][0..4], .little);
         pos += 4;
-        if (pos + pat_len > raw.len) return error.CorruptCatalog;
+        if (@as(u64, pos) + @as(u64, pat_len) > raw.len) return error.CorruptCatalog;
         const pat = try allocator.dupe(u8, raw[pos .. pos + pat_len]);
         errdefer allocator.free(pat);
         pos += pat_len;
 
-        if (pos + 4 > raw.len) return error.CorruptCatalog;
+        if (@as(u64, pos) + 4 > raw.len) return error.CorruptCatalog;
         const fcount = std.mem.readInt(u32, raw[pos..][0..4], .little);
         pos += 4;
         if (@as(u64, fcount) * 5 > raw.len - pos) return error.CorruptCatalog;
@@ -315,10 +315,10 @@ pub const IndexManager = struct {
         }
 
         for (0..fcount) |i| {
-            if (pos + 4 > raw.len) return error.CorruptCatalog;
+            if (@as(u64, pos) + 4 > raw.len) return error.CorruptCatalog;
             const flen = std.mem.readInt(u32, raw[pos..][0..4], .little);
             pos += 4;
-            if (pos + flen + 1 > raw.len) return error.CorruptCatalog;
+            if (@as(u64, pos) + @as(u64, flen) + 1 > raw.len) return error.CorruptCatalog;
             const fname = try allocator.dupe(u8, raw[pos .. pos + flen]);
             pos += flen;
             const dir = std.enums.fromInt(SortDirection, raw[pos]) orelse {
@@ -610,6 +610,16 @@ pub const IndexManager = struct {
         pos: *usize,
         dir: SortDirection,
     ) storage_codec.StorageCodecError!void {
+        return skipKeyValueDirectedDepth(input, pos, dir, 0);
+    }
+
+    fn skipKeyValueDirectedDepth(
+        input: []const u8,
+        pos: *usize,
+        dir: SortDirection,
+        depth: usize,
+    ) storage_codec.StorageCodecError!void {
+        if (depth > storage_codec.max_value_depth) return error.MaxDepthExceeded;
         const invert = dir == .desc;
         const mask: u8 = if (invert) 0xFF else 0x00;
         if (pos.* >= input.len) return error.UnexpectedEof;
@@ -654,7 +664,7 @@ pub const IndexManager = struct {
                     pos.* += 1;
                     if (marker == 0x00) break;
                     if (marker != 0x01) return error.InvalidEncoding;
-                    try skipKeyValueDirected(input, pos, dir);
+                    try skipKeyValueDirectedDepth(input, pos, dir, depth + 1);
                 }
             },
             storage_codec.KeyValueTag.object => {
@@ -665,7 +675,7 @@ pub const IndexManager = struct {
                     if (marker == 0x00) break;
                     if (marker != 0x01) return error.InvalidEncoding;
                     try skipEncodedBytesDirected(input, pos, invert);
-                    try skipKeyValueDirected(input, pos, dir);
+                    try skipKeyValueDirectedDepth(input, pos, dir, depth + 1);
                 }
             },
             else => return error.InvalidEncoding,
@@ -709,12 +719,14 @@ pub const IndexManager = struct {
         if (zero_pos + 1 >= key.len) return error.UnexpectedEof;
         const next = key[zero_pos + 1];
         if (next == 0x00) {
+            if (zero_pos + 2 != key.len) return error.InvalidEncoding;
             const raw_path = key[path_start..zero_pos];
             _ = Path.parse(raw_path) catch return error.InvalidPath;
             return .{ .path = raw_path, .owned = false };
         } else if (next == 0xFF) {
             const decoded = try storage_codec.decodeBytes(key, &pos, fallback_alloc);
             errdefer fallback_alloc.free(decoded);
+            if (pos != key.len) return error.InvalidEncoding;
             _ = Path.parse(decoded) catch return error.InvalidPath;
             return .{ .path = decoded, .owned = true };
         } else {
@@ -772,6 +784,7 @@ pub const IndexManager = struct {
 
         const raw_path = try storage_codec.decodeBytes(key, &pos, allocator);
         errdefer allocator.free(raw_path);
+        if (pos != key.len) return error.InvalidEncoding;
         const p = Path.parse(raw_path) catch return error.InvalidPath;
         return .{ .values = values, .path = p };
     }
@@ -993,4 +1006,45 @@ test "Wave 15 P4: extractIndexKeyPathView zero-alloc differential test across al
         defer dup_path.deinit(alloc);
         try testing.expectEqualStrings(target_path.bytes, dup_path.bytes);
     }
+}
+
+test "Wave 17 K9: extractIndexKeyPathView rejects trailing garbage in both zero-copy and escaped branches" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const fields = [_]IndexField{.{ .name = "score", .direction = .asc }};
+    const def = IndexDef{
+        .id = 9,
+        .name = "score_idx",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &fields,
+        .state = .ready,
+    };
+    const comps = [_]storage_codec.IndexKeyComponent{.{ .value = .{ .int64 = 123 }, .direction = .asc }};
+    const encoded = try storage_codec.encodeIndexKey(alloc, "acme", def.id, &comps, try Path.parse("/orgs/acme/posts/p1"));
+    defer alloc.free(encoded);
+
+    // 1. Zero-copy branch with trailing garbage bytes after 0x00 0x00 terminator
+    var with_garbage = try alloc.alloc(u8, encoded.len + 3);
+    defer alloc.free(with_garbage);
+    @memcpy(with_garbage[0..encoded.len], encoded);
+    with_garbage[encoded.len] = 0xDE;
+    with_garbage[encoded.len + 1] = 0xAD;
+    with_garbage[encoded.len + 2] = 0xBE;
+
+    try testing.expectError(error.InvalidEncoding, IndexManager.extractIndexKeyPathView(with_garbage, &def, alloc));
+    try testing.expectError(error.InvalidEncoding, IndexManager.decodeIndexKeyComponents(alloc, with_garbage, def));
+
+    // 2. Fallback escaped (0x00 0xFF) branch with trailing garbage after 0x00 0x00 terminator
+    var esc_buf: std.ArrayList(u8) = .empty;
+    defer esc_buf.deinit(alloc);
+    try esc_buf.append(alloc, @intFromEnum(storage_codec.KeyFamily.index));
+    try storage_codec.encodeBytes(&esc_buf, alloc, "acme");
+    try storage_codec.encodeU32Be(&esc_buf, alloc, def.id);
+    try storage_codec.encodeKeyValueDirected(&esc_buf, alloc, .{ .int64 = 123 }, .asc);
+    try storage_codec.encodeBytes(&esc_buf, alloc, "/orgs/\x00bad");
+    try esc_buf.appendSlice(alloc, &.{ 0x01, 0x02 });
+
+    try testing.expectError(error.InvalidEncoding, IndexManager.extractIndexKeyPathView(esc_buf.items, &def, alloc));
 }

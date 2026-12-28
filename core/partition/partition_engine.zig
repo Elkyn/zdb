@@ -98,6 +98,11 @@ const PartitionMetaCache = struct {
     ) void {
         self.rwlock.lock();
         defer self.rwlock.unlock();
+        // Never allow an unguarded reader at an older seq/epoch to regress or overwrite fresher cache state.
+        if (self.initialized) {
+            if (epoch < self.valid_epoch) return;
+            if (epoch == self.valid_epoch and seq < self.valid_seq) return;
+        }
         if (!self.initialized or self.valid_seq != seq or self.valid_epoch != epoch) {
             self.clearLocked();
             self.initialized = true;
@@ -129,7 +134,11 @@ const PartitionMetaCache = struct {
     ) void {
         self.rwlock.lock();
         defer self.rwlock.unlock();
-        if (self.initialized and self.valid_seq == pre_seq and self.valid_epoch == pre_epoch and post_epoch == pre_epoch) {
+        if (self.initialized and self.valid_epoch == post_epoch and post_seq < self.valid_seq) {
+            self.clearLocked();
+            return;
+        }
+        if (self.initialized and self.valid_seq == pre_seq and self.valid_epoch == pre_epoch and post_epoch == pre_epoch and post_seq == pre_seq + 1) {
             self.valid_seq = post_seq;
         } else {
             self.clearLocked();
@@ -162,7 +171,11 @@ const PartitionMetaCache = struct {
     ) void {
         self.rwlock.lock();
         defer self.rwlock.unlock();
-        if (self.initialized and self.valid_seq == pre_seq and self.valid_epoch == pre_epoch and post_epoch == pre_epoch) {
+        if (self.initialized and self.valid_epoch == post_epoch and post_seq < self.valid_seq) {
+            self.clearLocked();
+            return;
+        }
+        if (self.initialized and self.valid_seq == pre_seq and self.valid_epoch == pre_epoch and post_epoch == pre_epoch and post_seq == pre_seq + 1) {
             self.valid_seq = post_seq;
         } else {
             self.clearLocked();
@@ -259,6 +272,7 @@ pub const PartitionEngine = struct {
     clock: Clock,
     sync_wal: bool = true,
     defer_wal_sync: bool = false,
+    defer_fulltext_catchup: bool = false,
     fulltext_index: ?*const fulltext_mod.FulltextIndex = null,
     owned_fulltext: ?*fulltext_mod.FulltextIndex = null,
     auto_fulltext_enabled: bool = true,
@@ -1537,13 +1551,13 @@ pub const PartitionEngine = struct {
         const pre = self.lsmSeqAndEpoch();
         const post_seq = try self.applyWriteBatch(&wb);
         self.meta_cache.onWriteCommit(pre.seq, pre.epoch, post_seq, self.lsm.manifest.database_epoch, part_id, new_rev + 1, tx_id + 1);
-        if (self.auto_fulltext_enabled and self.fulltext_index == null and self.hasActiveFulltextDef()) {
+        self.recordCommitMetrics(start_ns);
+        if (!self.defer_fulltext_catchup and self.auto_fulltext_enabled and self.fulltext_index == null and self.hasActiveFulltextDef()) {
             self.catchUpBuiltInFulltext(part_id) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {},
             };
         }
-        self.recordCommitMetrics(start_ns);
         self.notifyListeners(events.items);
 
         return .{ .ok = try receipt.clone(self.allocator) };
@@ -2012,7 +2026,7 @@ pub const PartitionEngine = struct {
                     receipt,
                 );
                 self.recordCommitMetrics(start_ns);
-                if (self.auto_fulltext_enabled and self.fulltext_index == null and self.hasActiveFulltextDef()) {
+                if (!self.defer_fulltext_catchup and self.auto_fulltext_enabled and self.fulltext_index == null and self.hasActiveFulltextDef()) {
                     self.catchUpBuiltInFulltext(part_id) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => {},
@@ -2132,7 +2146,7 @@ pub const PartitionEngine = struct {
             receipt,
         );
         self.recordCommitMetrics(start_ns);
-        if (self.auto_fulltext_enabled and self.fulltext_index == null and self.hasActiveFulltextDef()) {
+        if (!self.defer_fulltext_catchup and self.auto_fulltext_enabled and self.fulltext_index == null and self.hasActiveFulltextDef()) {
             self.catchUpBuiltInFulltext(part_id) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {},
@@ -3425,4 +3439,95 @@ test "Wave 15 S2: PartitionMetaCache write-through, historical snapshot isolatio
     defer res.deinit(testing.allocator);
     try testing.expect(res == .ok);
     try testing.expectEqual(@as(u64, 6), res.ok.generation);
+}
+
+test "Wave 17 K5/P2-16: PartitionMetaCache rejects stale seq regression and invalidates siblings on seq gap, and defer_fulltext_catchup defers indexing" {
+    const testing = std.testing;
+
+    // 1. PartitionMetaCache hardening: stale putFieldAt cannot regress valid_seq; non-contiguous post_seq clears sibling partitions
+    {
+        var cache = try PartitionMetaCache.create(testing.allocator);
+        defer cache.destroy();
+
+        cache.putFieldAt(10, 1, "pA", .{ .next_rev = 5 });
+        cache.putFieldAt(10, 1, "pB", .{ .next_rev = 9 });
+        // Stale unguarded reader at seq=8 must NOT regress valid_seq or evict seq=10 entries
+        cache.putFieldAt(8, 1, "pA", .{ .next_rev = 1 });
+        try testing.expectEqual(@as(u64, 10), cache.valid_seq);
+        try testing.expectEqual(@as(?u64, 5), cache.getEntryIfFresh(10, 1, "pA").?.next_rev);
+        try testing.expectEqual(@as(?u64, 9), cache.getEntryIfFresh(10, 1, "pB").?.next_rev);
+
+        // Contiguous commit (pre_seq=10 -> post_seq=11) preserves sibling pB
+        cache.onWriteCommit(10, 1, 11, 1, "pA", 6, 6);
+        try testing.expectEqual(@as(?u64, 6), cache.getEntryIfFresh(11, 1, "pA").?.next_rev);
+        try testing.expectEqual(@as(?u64, 9), cache.getEntryIfFresh(11, 1, "pB").?.next_rev);
+
+        // Non-contiguous gap (pre_seq=11 -> post_seq=13) MUST invalidate sibling pB!
+        cache.onWriteCommit(11, 1, 13, 1, "pA", 7, 7);
+        try testing.expectEqual(@as(?u64, 7), cache.getEntryIfFresh(13, 1, "pA").?.next_rev);
+        try testing.expect(cache.getEntryIfFresh(13, 1, "pB") == null);
+
+        // Same for onGcFloorAdvance gap (pre_seq=13 -> post_seq=15)
+        cache.putFieldAt(13, 1, "pB", .{ .gc_floor = 2 });
+        cache.onGcFloorAdvance(13, 1, 15, 1, "pA", 4);
+        try testing.expectEqual(@as(?u64, 4), cache.getEntryIfFresh(15, 1, "pA").?.gc_floor);
+        try testing.expect(cache.getEntryIfFresh(15, 1, "pB") == null);
+    }
+
+    // 2. defer_fulltext_catchup skips catchUpBuiltInFulltext during mutate until explicitly caught up
+    {
+        var rng = io_mod.Rng.init(1705);
+        var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+        var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+        defer sim_io.deinit();
+
+        var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "defer_ft_db", .{});
+        defer lsm.close();
+
+        var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+        defer boundaries.deinit();
+        var schemas = SchemaRegistry.init(testing.allocator);
+        defer schemas.deinit();
+        var rls = security.RlsEngine.init(testing.allocator);
+        defer rls.deinit();
+
+        var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+        defer pe.deinit();
+
+        try pe.index_mgr.addIndex(.{
+            .id = 1,
+            .name = "posts_ft",
+            .collection_pattern = "/orgs/$orgId/posts/$postId",
+            .kind = .fulltext,
+            .fields = &.{.{ .name = "body", .direction = .asc }},
+            .state = .ready,
+        });
+        _ = try pe.syncBuiltInFulltextIndex();
+
+        pe.defer_fulltext_catchup = true;
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "body", .value = .{ .string = "deferred fulltext token" } },
+        });
+        defer doc.deinit(testing.allocator);
+        const out = try pe.mutate(.{
+            .client_id = "c1",
+            .mutation_id = "m1",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p1"),
+            .payload = doc,
+        }, null);
+        defer out.deinit(testing.allocator);
+        try testing.expect(out == .ok);
+
+        const ft = pe.activeFulltextIndex() orelse return error.TestUnexpectedResult;
+        const pre_hits = try ft.search("acme", "deferred", testing.allocator);
+        defer fulltext_mod.FulltextIndex.freeSearchResults(testing.allocator, pre_hits);
+        try testing.expectEqual(@as(usize, 0), pre_hits.len);
+
+        try pe.catchUpBuiltInFulltext("acme");
+        const post_hits = try ft.search("acme", "deferred", testing.allocator);
+        defer fulltext_mod.FulltextIndex.freeSearchResults(testing.allocator, post_hits);
+        try testing.expectEqual(@as(usize, 1), post_hits.len);
+        try testing.expectEqualStrings("/orgs/acme/posts/p1", post_hits[0].bytes);
+    }
 }

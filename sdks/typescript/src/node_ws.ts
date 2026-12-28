@@ -35,12 +35,37 @@ export interface NodeWebSocketOptions {
   maxFrameBytes?: number;
   rejectUnauthorized?: boolean;
   headers?: Record<string, string>;
+  handshakeTimeoutMs?: number;
 }
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HANDSHAKE_BYTES = 16 * 1024;
 const MASK_POOL_SIZE = 4096;
 const DEFAULT_MAX_FRAME_BYTES = HEADER_SIZE + MAX_FRAME_BYTES;
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
+const STASH_COPY_THRESHOLD = 4096;
+const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
+
+function decodeUtf8Strict(bytes: Uint8Array): string {
+  return utf8FatalDecoder.decode(bytes);
+}
+
+function isValidWireCloseCode(code: number): boolean {
+  if (code < 1000 || code >= 5000) return false;
+  if (code === 1004 || code === 1005 || code === 1006 || code === 1015) return false;
+  if (code >= 1016 && code < 3000) return false;
+  return true;
+}
+
+function truncateUtf8Bytes(buf: Buffer, maxBytes: number): number {
+  if (buf.length <= maxBytes) return buf.length;
+  let end = maxBytes;
+  // Walk back past any trailing UTF-8 continuation bytes (10xxxxxx)
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end--;
+  }
+  return end;
+}
 
 interface NodeMods {
   net: typeof Net;
@@ -116,6 +141,7 @@ export class NodeWebSocket implements WebSocketLike {
   private readonly maxFrameBytes: number;
   private readonly rejectUnauthorized?: boolean;
   private readonly extraHeaders?: Record<string, string>;
+  private readonly handshakeTimeoutMs: number;
 
   private readonly isTls: boolean;
   private readonly host: string;
@@ -129,6 +155,7 @@ export class NodeWebSocket implements WebSocketLike {
   private expectedAccept = "";
   private handshakeChunks: Buffer[] = [];
   private handshakeBytes = 0;
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Incoming frame reassembly state (zero-copy fast path when pendingChunks is empty)
   private pendingChunks: Buffer[] = [];
@@ -163,7 +190,17 @@ export class NodeWebSocket implements WebSocketLike {
     this.hostHeader = parsed.host;
     this.maxFrameBytes = opts.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES;
     this.rejectUnauthorized = opts.rejectUnauthorized;
-    this.extraHeaders = opts.headers;
+    this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    if (opts.headers) {
+      const validated: Record<string, string> = {};
+      for (const [k, v] of Object.entries(opts.headers)) {
+        if (k.length === 0 || /[\r\n:]/.test(k) || /[\r\n]/.test(v)) {
+          throw new Error(`Invalid WebSocket header (CRLF or malformed name/value): ${JSON.stringify(k)}`);
+        }
+        validated[k] = v;
+      }
+      this.extraHeaders = validated;
+    }
 
     void this.initiateConnection();
   }
@@ -216,6 +253,17 @@ export class NodeWebSocket implements WebSocketLike {
   }
 
   private async initiateConnection(): Promise<void> {
+    if (this.handshakeTimeoutMs > 0 && Number.isFinite(this.handshakeTimeoutMs)) {
+      this.clearHandshakeTimer();
+      this.handshakeTimer = setTimeout(() => {
+        this.handshakeTimer = null;
+        if (!this.handshakeDone && this._readyState === WS_CONNECTING) {
+          this.failWithError(new Error("WebSocket handshake timed out"));
+        }
+      }, this.handshakeTimeoutMs);
+      (this.handshakeTimer as { unref?: () => void }).unref?.();
+    }
+
     let mods: NodeMods;
     try {
       mods = await loadNodeMods();
@@ -224,6 +272,7 @@ export class NodeWebSocket implements WebSocketLike {
       return;
     }
     if (this._readyState !== WS_CONNECTING) {
+      this.clearHandshakeTimer();
       this.emitCloseOnce();
       return;
     }
@@ -288,6 +337,7 @@ export class NodeWebSocket implements WebSocketLike {
     });
 
     socket.on("close", () => {
+      this.clearHandshakeTimer();
       this.clearCloseTimer();
       this.socket = null;
       this.emitCloseOnce();
@@ -297,17 +347,21 @@ export class NodeWebSocket implements WebSocketLike {
   private onHandshakeData(chunk: Buffer): void {
     if (this._readyState !== WS_CONNECTING) return;
     this.handshakeBytes += chunk.length;
-    if (this.handshakeBytes > MAX_HANDSHAKE_BYTES) {
-      this.failWithError(new Error("WebSocket handshake response headers exceed 16 KiB limit"));
-      return;
-    }
     this.handshakeChunks.push(chunk);
     const combined =
       this.handshakeChunks.length === 1
         ? this.handshakeChunks[0]
         : Buffer.concat(this.handshakeChunks, this.handshakeBytes);
 
-    const headerEnd = combined.indexOf("\r\n\r\n");
+    const searchLimit = Math.min(combined.length, MAX_HANDSHAKE_BYTES + 4);
+    const headerEnd =
+      searchLimit < combined.length
+        ? combined.subarray(0, searchLimit).indexOf("\r\n\r\n")
+        : combined.indexOf("\r\n\r\n");
+    if ((headerEnd === -1 && this.handshakeBytes > MAX_HANDSHAKE_BYTES) || headerEnd > MAX_HANDSHAKE_BYTES) {
+      this.failWithError(new Error("WebSocket handshake response headers exceed 16 KiB limit"));
+      return;
+    }
     if (headerEnd === -1) return;
 
     const headerText = combined.toString("latin1", 0, headerEnd);
@@ -328,16 +382,21 @@ export class NodeWebSocket implements WebSocketLike {
       const name = line.slice(0, colon).trim().toLowerCase();
       const val = line.slice(colon + 1).trim();
       if (name === "upgrade") upgrade = val.toLowerCase();
-      else if (name === "connection") connection = val.toLowerCase();
+      else if (name === "connection") connection = connection ? `${connection}, ${val}` : val;
       else if (name === "sec-websocket-accept") accept = val;
     }
 
-    if (upgrade !== "websocket" || !connection.includes("upgrade") || accept !== this.expectedAccept) {
+    const connTokens = connection
+      .split(",")
+      .map((tok) => tok.trim().toLowerCase())
+      .filter((tok) => tok.length > 0);
+    if (upgrade !== "websocket" || !connTokens.includes("upgrade") || accept !== this.expectedAccept) {
       this.failWithError(new Error("WebSocket upgrade response failed RFC 6455 Sec-WebSocket-Accept verification"));
       return;
     }
 
     this.handshakeDone = true;
+    this.clearHandshakeTimer();
     this.handshakeChunks = [];
     this.handshakeBytes = 0;
     this._readyState = WS_OPEN;
@@ -407,6 +466,10 @@ export class NodeWebSocket implements WebSocketLike {
         }
         hdrLen = 4;
         payloadLen = (buf[offset + 2] << 8) | buf[offset + 3];
+        if (payloadLen < 126) {
+          this.protocolFail(1002, `Non-minimal 16-bit WebSocket payload length: ${payloadLen}`);
+          return;
+        }
       } else if (len7 === 127) {
         if (avail < 10) {
           this.stashRemainder(buf, offset, 10);
@@ -430,6 +493,10 @@ export class NodeWebSocket implements WebSocketLike {
             buf[offset + 9]) >>>
           0;
         payloadLen = hi * 0x100000000 + lo;
+        if (payloadLen < 65536) {
+          this.protocolFail(1002, `Non-minimal 64-bit WebSocket payload length: ${payloadLen}`);
+          return;
+        }
       }
 
       if (payloadLen > this.maxFrameBytes) {
@@ -466,6 +533,7 @@ export class NodeWebSocket implements WebSocketLike {
         }
         if (opcode === 0x08) {
           // Close
+          let hasWireCode = false;
           let code = 1005;
           let reason = "";
           if (payloadLen === 1) {
@@ -473,9 +541,19 @@ export class NodeWebSocket implements WebSocketLike {
             return;
           }
           if (payloadLen >= 2) {
+            hasWireCode = true;
             code = (buf[payloadStart] << 8) | buf[payloadStart + 1];
+            if (!isValidWireCloseCode(code)) {
+              this.protocolFail(1002, `Invalid WebSocket Close status code: ${code}`);
+              return;
+            }
             if (payloadLen > 2) {
-              reason = buf.toString("utf8", payloadStart + 2, payloadEnd);
+              try {
+                reason = decodeUtf8Strict(buf.subarray(payloadStart + 2, payloadEnd));
+              } catch {
+                this.protocolFail(1007, "Invalid UTF-8 in WebSocket Close reason");
+                return;
+              }
             }
           }
           this.closeCode = code;
@@ -483,10 +561,17 @@ export class NodeWebSocket implements WebSocketLike {
           this.closeWasClean = true;
           if (this._readyState === WS_OPEN) {
             this._readyState = WS_CLOSING;
-            this.sendCloseFrame(code, reason);
+            if (hasWireCode) {
+              this.sendCloseFrame(code, reason);
+            } else {
+              // RFC 6455 §7.4.1: NEVER send status code 1005 on the wire; echo an empty Close frame
+              this.sendCloseFrame(undefined, "");
+            }
             this.socket?.end();
+            this.armCloseTimer();
           } else {
             this.socket?.end();
+            this.armCloseTimer();
           }
           return;
         }
@@ -506,7 +591,14 @@ export class NodeWebSocket implements WebSocketLike {
           if (opcode === 0x02) {
             this.dispatch("message", { data: payload });
           } else {
-            this.dispatch("message", { data: payload.toString("utf8") });
+            let text: string;
+            try {
+              text = decodeUtf8Strict(payload);
+            } catch {
+              this.protocolFail(1007, "Invalid UTF-8 in WebSocket text frame");
+              return;
+            }
+            this.dispatch("message", { data: text });
           }
         } else {
           this.fragOpcode = opcode;
@@ -538,7 +630,14 @@ export class NodeWebSocket implements WebSocketLike {
           if (op === 0x02) {
             this.dispatch("message", { data: full });
           } else {
-            this.dispatch("message", { data: full.toString("utf8") });
+            let text: string;
+            try {
+              text = decodeUtf8Strict(full);
+            } catch {
+              this.protocolFail(1007, "Invalid UTF-8 in fragmented WebSocket text frame");
+              return;
+            }
+            this.dispatch("message", { data: text });
           }
         }
         continue;
@@ -550,8 +649,10 @@ export class NodeWebSocket implements WebSocketLike {
   }
 
   private stashRemainder(buf: Buffer, offset: number, needed: number): void {
-    this.pendingChunks = [buf.subarray(offset)];
-    this.pendingBytes = buf.length - offset;
+    const remLen = buf.length - offset;
+    const slice = buf.subarray(offset);
+    this.pendingChunks = [remLen <= STASH_COPY_THRESHOLD ? Buffer.from(slice) : slice];
+    this.pendingBytes = remLen;
     this.neededFrameBytes = needed;
   }
 
@@ -579,7 +680,7 @@ export class NodeWebSocket implements WebSocketLike {
       return;
     }
     const reasonBuf = reason ? Buffer.from(reason, "utf8") : Buffer.alloc(0);
-    const maxReason = Math.min(reasonBuf.length, 123);
+    const maxReason = truncateUtf8Bytes(reasonBuf, 123);
     const payload = Buffer.allocUnsafe(2 + maxReason);
     payload[0] = (code >>> 8) & 0xff;
     payload[1] = code & 0xff;
@@ -653,10 +754,12 @@ export class NodeWebSocket implements WebSocketLike {
   close(code?: number, reason?: string): void {
     if (this._readyState === WS_CLOSED || this._readyState === WS_CLOSING) return;
     const wasOpen = this._readyState === WS_OPEN;
+    this.clearHandshakeTimer();
     this._readyState = WS_CLOSING;
     this.closeCode = code ?? 1000;
     this.closeReason = reason ?? "";
-    this.closeWasClean = wasOpen;
+    // Derive closeWasClean strictly from completed peer Close handshake, never optimistically
+    this.closeWasClean = false;
 
     if (!this.socket) {
       queueMicrotask(() => this.emitCloseOnce());
@@ -674,19 +777,24 @@ export class NodeWebSocket implements WebSocketLike {
       } catch {
         // ignore end errors
       }
-      this.clearCloseTimer();
-      this.closeTimer = setTimeout(() => {
-        this.closeTimer = null;
-        this.socket?.destroy();
-      }, 200);
-      (this.closeTimer as { unref?: () => void }).unref?.();
+      this.armCloseTimer();
     } else {
       this.socket.destroy();
     }
   }
 
+  private armCloseTimer(): void {
+    this.clearCloseTimer();
+    this.closeTimer = setTimeout(() => {
+      this.closeTimer = null;
+      this.socket?.destroy();
+    }, 200);
+    (this.closeTimer as { unref?: () => void }).unref?.();
+  }
+
   private protocolFail(code: number, message: string): void {
     const err = new Error(message);
+    this.clearHandshakeTimer();
     this.closeCode = code;
     this.closeReason = message;
     this.closeWasClean = false;
@@ -705,12 +813,21 @@ export class NodeWebSocket implements WebSocketLike {
 
   private failWithError(err: Error): void {
     if (this._readyState === WS_CLOSED) return;
+    this.clearHandshakeTimer();
+    this.closeWasClean = false;
     this._readyState = WS_CLOSING;
     this.dispatch("error", err);
     if (this.socket) {
       this.socket.destroy();
     } else {
       this.emitCloseOnce();
+    }
+  }
+
+  private clearHandshakeTimer(): void {
+    if (this.handshakeTimer !== null) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
     }
   }
 
@@ -724,7 +841,11 @@ export class NodeWebSocket implements WebSocketLike {
   private emitCloseOnce(): void {
     if (this.closeEmitted) return;
     this.closeEmitted = true;
+    this.clearHandshakeTimer();
+    this.clearCloseTimer();
     this._readyState = WS_CLOSED;
+    this.handshakeChunks = [];
+    this.handshakeBytes = 0;
     this.pendingChunks = [];
     this.pendingBytes = 0;
     this.neededFrameBytes = 0;

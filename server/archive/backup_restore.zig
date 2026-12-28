@@ -815,61 +815,73 @@ pub const BackupManager = struct {
             const sio = posix_io.storageIO();
 
             var real_clock = io_mod.RealClock.init(io);
-            var lsm = try LsmEngine.open(allocator, sio, real_clock.clock(), ".", .{});
-            defer lsm.close();
+            {
+                // K2-restore: open in single-fdatasync mode so restore never writes a stale `wal_durable.meta`
+                // that would freeze `has_durable_meta = true` when zdb-server later boots single-fdatasync.
+                var lsm = try LsmEngine.open(allocator, sio, real_clock.clock(), ".", .{
+                    .wal_sync_durable_meta_per_commit = false,
+                });
+                defer lsm.close();
 
-            prev_epoch = lsm.manifest.database_epoch;
-            recovered_max_seq = if (lsm.next_seq > 0) lsm.next_seq - 1 else 0;
+                prev_epoch = lsm.manifest.database_epoch;
+                recovered_max_seq = if (lsm.next_seq > 0) lsm.next_seq - 1 else 0;
 
-            if (target_time_ns != null or target_seq != null or replay_wal) {
-                const pitr_res = try replayArchivedWalForPitr(
-                    allocator,
-                    client,
-                    &lsm,
-                    prev_epoch,
-                    effective_node_id,
-                    desc.lineage_id,
-                    recovered_max_seq,
-                    target_time_ns,
-                    target_seq,
-                    &remaining_budget,
-                    allow_legacy_lineage,
-                );
-                wal_segments_replayed = pitr_res.segments_replayed;
-                wal_frames_replayed = pitr_res.frames_replayed;
-                if (pitr_res.max_replayed_seq > recovered_max_seq) {
-                    recovered_max_seq = pitr_res.max_replayed_seq;
+                if (target_time_ns != null or target_seq != null or replay_wal) {
+                    const pitr_res = try replayArchivedWalForPitr(
+                        allocator,
+                        client,
+                        &lsm,
+                        prev_epoch,
+                        effective_node_id,
+                        desc.lineage_id,
+                        recovered_max_seq,
+                        target_time_ns,
+                        target_seq,
+                        &remaining_budget,
+                        allow_legacy_lineage,
+                    );
+                    wal_segments_replayed = pitr_res.segments_replayed;
+                    wal_frames_replayed = pitr_res.frames_replayed;
+                    if (pitr_res.max_replayed_seq > recovered_max_seq) {
+                        recovered_max_seq = pitr_res.max_replayed_seq;
+                    }
                 }
+
+                new_epoch = try lsm.bumpDatabaseEpoch();
+
+                const part_ids = try collectKnownPartitions(allocator, &lsm);
+                defer {
+                    for (part_ids) |pid| allocator.free(pid);
+                    allocator.free(part_ids);
+                }
+
+                var wb = WriteBatch.init(allocator);
+                defer wb.deinit();
+
+                var ep_buf: [8]u8 = undefined;
+                std.mem.writeInt(u64, &ep_buf, new_epoch, .big);
+
+                for (part_ids) |pid| {
+                    const ek = try storage_codec.encodeMetaKey(allocator, pid, "database_epoch");
+                    defer allocator.free(ek);
+                    try wb.put(ek, &ep_buf);
+                    updated_count += 1;
+                }
+                if (updated_count == 0) {
+                    const ek = try storage_codec.encodeMetaKey(allocator, "default", "database_epoch");
+                    defer allocator.free(ek);
+                    try wb.put(ek, &ep_buf);
+                    updated_count = 1;
+                }
+
+                _ = try lsm.applyWriteBatch(&wb, true);
             }
 
-            new_epoch = try lsm.bumpDatabaseEpoch();
-
-            const part_ids = try collectKnownPartitions(allocator, &lsm);
-            defer {
-                for (part_ids) |pid| allocator.free(pid);
-                allocator.free(part_ids);
-            }
-
-            var wb = WriteBatch.init(allocator);
-            defer wb.deinit();
-
-            var ep_buf: [8]u8 = undefined;
-            std.mem.writeInt(u64, &ep_buf, new_epoch, .big);
-
-            for (part_ids) |pid| {
-                const ek = try storage_codec.encodeMetaKey(allocator, pid, "database_epoch");
-                defer allocator.free(ek);
-                try wb.put(ek, &ep_buf);
-                updated_count += 1;
-            }
-            if (updated_count == 0) {
-                const ek = try storage_codec.encodeMetaKey(allocator, "default", "database_epoch");
-                defer allocator.free(ek);
-                try wb.put(ek, &ep_buf);
-                updated_count = 1;
-            }
-
-            _ = try lsm.applyWriteBatch(&wb, true);
+            // Ensure no stale `wal_durable.meta` survives clean restore shutdown (K2-restore).
+            sio.remove("wal/" ++ storage.wal.wal_durable_meta_filename) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
 
             // Fsync staging subdirectories before closing handles and committing swap.
             try sio.syncDir("sst");

@@ -21,12 +21,15 @@ pub const KeyFamily = enum(u8) {
     meta = 0x05,
 };
 
+pub const max_value_depth: usize = 64;
+
 pub const StorageCodecError = error{
     AbsentNotEncodable,
     InvalidEncoding,
     UnexpectedEof,
     InvalidPath,
     InvalidUtf8,
+    MaxDepthExceeded,
     OutOfMemory,
 };
 
@@ -399,6 +402,11 @@ fn encodeNormalizedNumber(
 }
 
 pub fn decodeKeyValue(input: []const u8, pos: *usize, allocator: Allocator) StorageCodecError!Value {
+    return decodeKeyValueInternal(input, pos, allocator, 0);
+}
+
+fn decodeKeyValueInternal(input: []const u8, pos: *usize, allocator: Allocator, depth: usize) StorageCodecError!Value {
+    if (depth > max_value_depth) return error.MaxDepthExceeded;
     if (pos.* >= input.len) return error.UnexpectedEof;
     const tag = input[pos.*];
     pos.* += 1;
@@ -449,7 +457,7 @@ pub fn decodeKeyValue(input: []const u8, pos: *usize, allocator: Allocator) Stor
                 pos.* += 1;
                 if (marker == 0x00) break;
                 if (marker != 0x01) return error.InvalidEncoding;
-                const elem = try decodeKeyValue(input, pos, allocator);
+                const elem = try decodeKeyValueInternal(input, pos, allocator, depth + 1);
                 errdefer elem.deinit(allocator);
                 try list.append(allocator, elem);
             }
@@ -473,7 +481,7 @@ pub fn decodeKeyValue(input: []const u8, pos: *usize, allocator: Allocator) Stor
                 const k = try decodeBytes(input, pos, allocator);
                 errdefer allocator.free(k);
                 if (!std.unicode.utf8ValidateSlice(k)) return error.InvalidUtf8;
-                const v = try decodeKeyValue(input, pos, allocator);
+                const v = try decodeKeyValueInternal(input, pos, allocator, depth + 1);
                 errdefer v.deinit(allocator);
                 try list.append(allocator, .{ .key = k, .value = v });
             }
@@ -576,13 +584,13 @@ pub fn encodePayloadValue(buf: *std.ArrayList(u8), allocator: Allocator, val: Va
 }
 
 pub fn decodePayloadValue(input: []const u8, pos: *usize, allocator: Allocator) StorageCodecError!Value {
-    return decodePayloadValueInternal(true, input, pos, allocator);
+    return decodePayloadValueInternal(true, input, pos, allocator, 0);
 }
 
 /// Decodes an exact tag-preserving payload from CRC32C-verified internal storage bytes,
 /// preserving all bounds/tag/count checks while skipping redundant UTF-8 re-validation.
 pub fn decodePayloadValueTrusted(input: []const u8, pos: *usize, allocator: Allocator) StorageCodecError!Value {
-    return decodePayloadValueInternal(false, input, pos, allocator);
+    return decodePayloadValueInternal(false, input, pos, allocator, 0);
 }
 
 fn decodePayloadValueInternal(
@@ -590,7 +598,9 @@ fn decodePayloadValueInternal(
     input: []const u8,
     pos: *usize,
     allocator: Allocator,
+    depth: usize,
 ) StorageCodecError!Value {
+    if (depth > max_value_depth) return error.MaxDepthExceeded;
     if (pos.* >= input.len) return error.UnexpectedEof;
     const raw_tag = input[pos.*];
     pos.* += 1;
@@ -649,7 +659,7 @@ fn decodePayloadValueInternal(
                 allocator.free(out);
             }
             for (0..count) |i| {
-                out[i] = try decodePayloadValueInternal(validate_utf8, input, pos, allocator);
+                out[i] = try decodePayloadValueInternal(validate_utf8, input, pos, allocator, depth + 1);
                 init_count += 1;
             }
             return .{ .array = out };
@@ -676,7 +686,7 @@ fn decodePayloadValueInternal(
                 }
                 const kdup = try allocator.dupe(u8, kslice);
                 errdefer allocator.free(kdup);
-                const val = try decodePayloadValueInternal(validate_utf8, input, pos, allocator);
+                const val = try decodePayloadValueInternal(validate_utf8, input, pos, allocator, depth + 1);
                 out[i] = .{ .key = kdup, .value = val };
                 init_count += 1;
             }
@@ -733,7 +743,7 @@ fn decodeRecordValueInternal(
         1 => true,
         else => return error.InvalidEncoding,
     };
-    const payload = try decodePayloadValueInternal(validate_utf8, encoded, &pos, allocator);
+    const payload = try decodePayloadValueInternal(validate_utf8, encoded, &pos, allocator, 0);
     errdefer payload.deinit(allocator);
     const pid_dup = try allocator.dupe(u8, partition_id);
     errdefer allocator.free(pid_dup);
@@ -1036,4 +1046,66 @@ test "Wave 16: decodeRecordValueTrusted matches decodeRecordValue and preserves 
         0xFF, 0xFE, // invalid UTF-8
     };
     try testing.expectError(error.InvalidUtf8, decodeRecordValue(testing.allocator, "acme", p, &bad_utf8));
+}
+
+test "Wave 17 K9: StorageCodec enforces max_value_depth recursion limit without stack overflow" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // Build an 80-level nested array payload (> max_value_depth = 64)
+    var deep_arr: std.ArrayList(u8) = .empty;
+    defer deep_arr.deinit(alloc);
+    for (0..max_value_depth + 16) |_| {
+        try deep_arr.append(alloc, @intFromEnum(ValueTag.array));
+        try encodeU32Be(&deep_arr, alloc, 1);
+    }
+    try deep_arr.append(alloc, @intFromEnum(ValueTag.null));
+
+    var pos: usize = 0;
+    try testing.expectError(error.MaxDepthExceeded, decodePayloadValue(deep_arr.items, &pos, alloc));
+    pos = 0;
+    try testing.expectError(error.MaxDepthExceeded, decodePayloadValueTrusted(deep_arr.items, &pos, alloc));
+
+    // Build an 80-level nested object payload (> max_value_depth = 64)
+    var deep_obj: std.ArrayList(u8) = .empty;
+    defer deep_obj.deinit(alloc);
+    for (0..max_value_depth + 16) |_| {
+        try deep_obj.append(alloc, @intFromEnum(ValueTag.object));
+        try encodeU32Be(&deep_obj, alloc, 1);
+        try encodeU32Be(&deep_obj, alloc, 1);
+        try deep_obj.append(alloc, 'k');
+    }
+    try deep_obj.append(alloc, @intFromEnum(ValueTag.null));
+
+    pos = 0;
+    try testing.expectError(error.MaxDepthExceeded, decodePayloadValue(deep_obj.items, &pos, alloc));
+
+    // Build an 80-level nested key-encoded array (> max_value_depth = 64)
+    var deep_key_arr: std.ArrayList(u8) = .empty;
+    defer deep_key_arr.deinit(alloc);
+    for (0..max_value_depth + 16) |_| {
+        try deep_key_arr.append(alloc, KeyValueTag.array);
+        try deep_key_arr.append(alloc, 0x01);
+    }
+    try deep_key_arr.append(alloc, KeyValueTag.null);
+    for (0..max_value_depth + 16) |_| {
+        try deep_key_arr.append(alloc, 0x00);
+    }
+
+    pos = 0;
+    try testing.expectError(error.MaxDepthExceeded, decodeKeyValue(deep_key_arr.items, &pos, alloc));
+
+    // Exactly max_value_depth levels of nesting (leaf at depth == max_value_depth) must succeed cleanly
+    var exact_arr: std.ArrayList(u8) = .empty;
+    defer exact_arr.deinit(alloc);
+    for (0..max_value_depth) |_| {
+        try exact_arr.append(alloc, @intFromEnum(ValueTag.array));
+        try encodeU32Be(&exact_arr, alloc, 1);
+    }
+    try exact_arr.append(alloc, @intFromEnum(ValueTag.null));
+
+    pos = 0;
+    const ok_val = try decodePayloadValue(exact_arr.items, &pos, alloc);
+    defer ok_val.deinit(alloc);
+    try testing.expectEqual(exact_arr.items.len, pos);
 }

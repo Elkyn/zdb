@@ -149,22 +149,20 @@ pub const SstableBuilder = struct {
 
     fn updateBounds(self: *SstableBuilder, key: []const u8) Allocator.Error!void {
         if (self.min_key.len == 0 or std.mem.order(u8, key, self.min_key) == .lt) {
+            const dup = try self.allocator.dupe(u8, key);
             if (self.min_key.len > 0) self.allocator.free(self.min_key);
-            self.min_key = try self.allocator.dupe(u8, key);
+            self.min_key = dup;
         }
         if (self.max_key.len == 0 or std.mem.order(u8, key, self.max_key) == .gt) {
+            const dup = try self.allocator.dupe(u8, key);
             if (self.max_key.len > 0) self.allocator.free(self.max_key);
-            self.max_key = try self.allocator.dupe(u8, key);
+            self.max_key = dup;
         }
     }
 
     /// Appends an internal entry. Entries MUST arrive in strict `(key ASC, seq DESC)` order.
     pub fn addEntry(self: *SstableBuilder, entry: InternalEntry) SstableError!void {
-        if (self.min_key.len == 0) {
-            self.min_key = try self.allocator.dupe(u8, entry.key);
-        }
-        if (self.max_key.len > 0) self.allocator.free(self.max_key);
-        self.max_key = try self.allocator.dupe(u8, entry.key);
+        try self.updateBounds(entry.key);
 
         if (entry.seq < self.min_seq) self.min_seq = entry.seq;
         if (entry.seq > self.max_seq) self.max_seq = entry.seq;
@@ -665,7 +663,7 @@ pub const SstableReader = struct {
         offset: u64,
         size: u32,
     ) SstableError![]u8 {
-        if (size < 4 or offset + size > file_size) return error.CorruptSstable;
+        if (size < 4 or size > file_size or offset > file_size - size) return error.CorruptSstable;
         const raw = try allocator.alloc(u8, size);
         defer allocator.free(raw);
         if (try io.preadAll(h, raw, offset) != size) return error.CorruptSstable;
@@ -691,12 +689,12 @@ pub const SstableReader = struct {
         }
 
         for (0..count) |i| {
-            if (pos + 16 > raw.len) return error.CorruptSstable;
+            if (raw.len - pos < 16) return error.CorruptSstable;
             const klen = std.mem.readInt(u32, raw[pos..][0..4], .little);
             const off = std.mem.readInt(u64, raw[pos + 4 ..][0..8], .little);
             const sz = std.mem.readInt(u32, raw[pos + 12 ..][0..4], .little);
             pos += 16;
-            if (pos + klen > raw.len) return error.CorruptSstable;
+            if (@as(u64, klen) > @as(u64, raw.len - pos)) return error.CorruptSstable;
             const lk = try allocator.dupe(u8, raw[pos .. pos + klen]);
             pos += klen;
             out[i] = .{ .last_key = lk, .offset = off, .size = sz };
@@ -723,12 +721,12 @@ pub const SstableReader = struct {
         }
 
         for (0..count) |i| {
-            if (pos + 16 > raw.len) return error.CorruptSstable;
+            if (raw.len - pos < 16) return error.CorruptSstable;
             const sk_len = std.mem.readInt(u32, raw[pos..][0..4], .little);
             const ek_len = std.mem.readInt(u32, raw[pos + 4 ..][0..4], .little);
             const seq = std.mem.readInt(u64, raw[pos + 8 ..][0..8], .little);
             pos += 16;
-            if (pos + sk_len + ek_len > raw.len) return error.CorruptSstable;
+            if (@as(u64, sk_len) + @as(u64, ek_len) > @as(u64, raw.len - pos)) return error.CorruptSstable;
             const sk = try allocator.dupe(u8, raw[pos .. pos + sk_len]);
             pos += sk_len;
             errdefer allocator.free(sk);
@@ -777,7 +775,7 @@ pub const SstableReader = struct {
     }
 
     fn readDataBlockDecoded(self: *const SstableReader, blk: BlockHandle) SstableError!DecodedBlock {
-        if (blk.size < 4 or blk.offset + blk.size > self.file_size) return error.CorruptSstable;
+        if (blk.size < 4 or blk.size > self.file_size or blk.offset > self.file_size - blk.size) return error.CorruptSstable;
         const raw = try self.allocator.alloc(u8, blk.size);
         errdefer self.allocator.free(raw);
         if (try self.io.preadAll(self.handle, raw, blk.offset) != blk.size) return error.CorruptSstable;
@@ -794,6 +792,7 @@ pub const SstableReader = struct {
         // Mode.raw == 0x00: zero-copy slice directly into `raw`, avoiding a 2nd 8 KiB alloc + memcpy!
         if (mode_raw == 0x00) {
             if (data_len - 5 != uncomp_len) return error.CorruptInput;
+            _ = try validateRestartArray(raw[5 .. 5 + uncomp_len], self.has_restarts);
             return .{
                 .buf = raw,
                 .slice_start = 5,
@@ -802,6 +801,8 @@ pub const SstableReader = struct {
         }
 
         const decomp = try compress.decompress(self.allocator, raw[0..data_len], max_uncompressed_block_bytes);
+        errdefer self.allocator.free(decomp);
+        _ = try validateRestartArray(decomp, self.has_restarts);
         self.allocator.free(raw);
         return .{
             .buf = decomp,
@@ -1026,11 +1027,13 @@ pub const SstableReader = struct {
             self.block_idx = bidx;
             if (bidx >= self.reader.blocks.len) return;
             const bs = try self.reader.getDataBlockWithOptions(bidx, self.fill_cache);
-            errdefer bs.release(self.reader.allocator);
+            var transferred = false;
+            errdefer if (!transferred) bs.release(self.reader.allocator);
             const bounds = try findRestartOffset(bs.bytes, self.reader.has_restarts, target_key);
             self.block_buf = bs.bytes[0..bounds.data_end];
             self.block_owned_alloc = bs.owned_alloc;
             self.block_pinned = bs.pinned;
+            transferred = true;
             self.pos = bounds.start_pos;
 
             // Advance pos to first entry with key >= target_key
@@ -1103,11 +1106,35 @@ fn dataBlockPayloadEnd(block_bytes: []const u8, has_restarts: bool) SstableError
     return block_bytes.len - @as(usize, @intCast(trailer_bytes));
 }
 
+/// Validates a v2 SSTable data block's restart array once at block load time:
+/// verifies `num_restarts > 0`, `restart[0] == 0`, strict monotonicity (`off > prev_off`),
+/// and `off < data_end` for every restart offset.
+pub fn validateRestartArray(block_bytes: []const u8, has_restarts: bool) SstableError!usize {
+    if (!has_restarts) return block_bytes.len;
+    const data_end = try dataBlockPayloadEnd(block_bytes, true);
+    if (data_end == 0) return error.CorruptSstable;
+    const num_restarts: usize = std.mem.readInt(u32, block_bytes[block_bytes.len - 4 ..][0..4], .little);
+    const restarts_base = data_end;
+    var prev_off: usize = 0;
+    for (0..num_restarts) |i| {
+        const off_pos = restarts_base + i * 4;
+        const off: usize = std.mem.readInt(u32, block_bytes[off_pos..][0..4], .little);
+        if (i == 0) {
+            if (off != 0) return error.CorruptSstable;
+        } else {
+            if (off <= prev_off) return error.CorruptSstable;
+        }
+        if (off >= data_end) return error.CorruptSstable;
+        prev_off = off;
+    }
+    return data_end;
+}
+
 fn peekEntryKey(data: []const u8, off: usize) SstableError![]const u8 {
-    if (off + 17 > data.len) return error.CorruptSstable;
+    if (off > data.len or data.len - off < 17) return error.CorruptSstable;
     const klen: usize = std.mem.readInt(u32, data[off..][0..4], .little);
     const vlen: usize = std.mem.readInt(u32, data[off + 13 ..][0..4], .little);
-    if (@as(u64, off) + 17 + klen + vlen > data.len) return error.CorruptSstable;
+    if (@as(u64, klen) + @as(u64, vlen) > @as(u64, data.len - off - 17)) return error.CorruptSstable;
     return data[off + 17 .. off + 17 + klen];
 }
 
@@ -1151,13 +1178,13 @@ pub fn findRestartOffset(
 }
 
 fn decodeEntry(buf: []const u8, pos: *usize) SstableError!InternalEntry {
-    if (pos.* + 17 > buf.len) return error.CorruptSstable;
+    if (pos.* > buf.len or buf.len - pos.* < 17) return error.CorruptSstable;
     const klen = std.mem.readInt(u32, buf[pos.*..][0..4], .little);
     const seq = std.mem.readInt(u64, buf[pos.* + 4 ..][0..8], .little);
     const kind = std.enums.fromInt(ValueKind, buf[pos.* + 12]) orelse return error.CorruptSstable;
     const vlen = std.mem.readInt(u32, buf[pos.* + 13 ..][0..4], .little);
     pos.* += 17;
-    if (pos.* + klen + vlen > buf.len) return error.CorruptSstable;
+    if (@as(u64, klen) + @as(u64, vlen) > @as(u64, buf.len - pos.*)) return error.CorruptSstable;
     const key = buf[pos.* .. pos.* + klen];
     pos.* += klen;
     const val = buf[pos.* .. pos.* + vlen];
@@ -1647,5 +1674,68 @@ test "Wave 16: SSTable backwards compatibility reading legacy ZDBSST01 format wi
         const eg = (try it.next()).?;
         try testing.expectEqualStrings("gamma", eg.key);
         try testing.expect((try it.next()) == null);
+    }
+}
+
+test "Wave 17 K7: SSTable validateRestartArray, addEntry max_key preservation, and overflow-safe bounds" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(1705);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    // 1. validateRestartArray rejects num_restarts==0, restart[0]!=0, non-monotonic, and out-of-bounds
+    {
+        // num_restarts == 0
+        const bad_zero = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        try testing.expectError(error.CorruptSstable, validateRestartArray(&bad_zero, true));
+
+        // restart[0] != 0
+        var bad_first: [12]u8 = @splat(0);
+        std.mem.writeInt(u32, bad_first[4..8], 1, .little); // restart[0] = 1
+        std.mem.writeInt(u32, bad_first[8..12], 1, .little); // num_restarts = 1
+        try testing.expectError(error.CorruptSstable, validateRestartArray(&bad_first, true));
+
+        // non-monotonic (restart[0]=0, restart[1]=0)
+        var bad_mono: [16]u8 = @splat(0);
+        std.mem.writeInt(u32, bad_mono[4..8], 0, .little);
+        std.mem.writeInt(u32, bad_mono[8..12], 0, .little);
+        std.mem.writeInt(u32, bad_mono[12..16], 2, .little);
+        try testing.expectError(error.CorruptSstable, validateRestartArray(&bad_mono, true));
+
+        // out-of-bounds (off >= data_end)
+        var bad_oob: [16]u8 = @splat(0);
+        std.mem.writeInt(u32, bad_oob[4..8], 0, .little);
+        std.mem.writeInt(u32, bad_oob[8..12], 4, .little); // data_end == 4 -> invalid!
+        std.mem.writeInt(u32, bad_oob[12..16], 2, .little);
+        try testing.expectError(error.CorruptSstable, validateRestartArray(&bad_oob, true));
+
+        // valid strictly monotonic restart array (data_end=8, restarts=[0, 4])
+        var good: [20]u8 = @splat(0);
+        std.mem.writeInt(u32, good[8..12], 0, .little);
+        std.mem.writeInt(u32, good[12..16], 4, .little);
+        std.mem.writeInt(u32, good[16..20], 2, .little);
+        try testing.expectEqual(@as(usize, 8), try validateRestartArray(&good, true));
+    }
+
+    // 2. Opus P2-11: addEntry MUST NOT shrink max_key set earlier by addRangeTombstone
+    {
+        var b = try SstableBuilder.init(testing.allocator, sio, "sst/bounds_check.sst", .{});
+        defer b.deinit();
+        try b.addRangeTombstone(.{ .start_key = "a", .end_key = "zzz", .seq = 2 });
+        try b.addEntry(.{ .key = "mid", .seq = 1, .kind = .put, .value = "v" });
+        const stats = try b.finish();
+        defer stats.deinit(testing.allocator);
+        try testing.expectEqualStrings("a", stats.min_key);
+        try testing.expectEqualStrings("zzz", stats.max_key);
+    }
+
+    // 3. Overflow-safe decodeEntry & readVerifiedBlock bounds
+    {
+        var raw_entry: [17]u8 = @splat(0);
+        std.mem.writeInt(u32, raw_entry[0..4], std.math.maxInt(u32), .little);
+        std.mem.writeInt(u32, raw_entry[13..17], std.math.maxInt(u32), .little);
+        var pos: usize = 0;
+        try testing.expectError(error.CorruptSstable, decodeEntry(&raw_entry, &pos));
     }
 }

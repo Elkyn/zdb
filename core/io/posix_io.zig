@@ -13,16 +13,34 @@ const NetworkError = network_io.NetworkError;
 const NodeId = network_io.NodeId;
 const NetMessage = network_io.NetMessage;
 
+const OpenFileEntry = struct {
+    file: std.Io.File,
+    refcount: std.atomic.Value(u32) = .init(1),
+
+    fn retain(self: *OpenFileEntry) void {
+        _ = self.refcount.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *OpenFileEntry, allocator: Allocator, io: std.Io) void {
+        if (self.refcount.fetchSub(1, .acq_rel) == 1) {
+            self.file.close(io);
+            allocator.destroy(self);
+        }
+    }
+};
+
 /// Real OS POSIX StorageIO implementation backed by Zig 0.17.1 `std.Io.Dir` and `std.Io.File`.
-/// Internally synchronized with `std.Io.RwLock` so a single `PosixStorageIO` can be safely shared
-/// concurrently across `LsmEngine` background compaction, `WalArchiver`, `BackupManager`, and Raft.
+/// Internally synchronized with `std.Io.RwLock` and refcounted `OpenFileEntry` handles so a single
+/// `PosixStorageIO` can be safely shared concurrently across `LsmEngine` readers, background
+/// compaction, `WalArchiver`, `BackupManager`, and Raft with zero locks held across syscalls
+/// and zero FD-reuse ABA races.
 pub const PosixStorageIO = struct {
     allocator: Allocator,
     io: std.Io,
     base_dir: std.Io.Dir,
     rwlock: std.Io.RwLock = .init,
     next_handle: FileHandle = 1,
-    files: std.AutoHashMapUnmanaged(FileHandle, std.Io.File) = .empty,
+    files: std.AutoHashMapUnmanaged(FileHandle, *OpenFileEntry) = .empty,
 
     pub fn init(allocator: Allocator, io: std.Io, base_dir: std.Io.Dir) PosixStorageIO {
         return .{
@@ -36,8 +54,8 @@ pub const PosixStorageIO = struct {
         self.rwlock.lockUncancelable(self.io);
         defer self.rwlock.unlock(self.io);
         var it = self.files.valueIterator();
-        while (it.next()) |f| {
-            f.close(self.io);
+        while (it.next()) |entry_ptr| {
+            entry_ptr.*.release(self.allocator, self.io);
         }
         self.files.deinit(self.allocator);
     }
@@ -123,14 +141,20 @@ pub const PosixStorageIO = struct {
             applyAdvice(file.handle, 0, 0, .sequential);
         }
 
+        const entry = self.allocator.create(OpenFileEntry) catch {
+            file.close(self.io);
+            return error.OutOfMemory;
+        };
+        entry.* = .{ .file = file };
+
         self.rwlock.lockUncancelable(self.io);
         const h = self.next_handle;
         self.next_handle += 1;
-        const put_res = self.files.put(self.allocator, h, file);
+        const put_res = self.files.put(self.allocator, h, entry);
         self.rwlock.unlock(self.io);
 
         put_res catch {
-            file.close(self.io);
+            entry.release(self.allocator, self.io);
             return error.OutOfMemory;
         };
         return h;
@@ -142,27 +166,30 @@ pub const PosixStorageIO = struct {
         const removed = self.files.fetchRemove(handle);
         self.rwlock.unlock(self.io);
         if (removed) |kv| {
-            kv.value.close(self.io);
+            kv.value.release(self.allocator, self.io);
         }
     }
 
-    fn lookupFile(self: *PosixStorageIO, handle: FileHandle) StorageError!std.Io.File {
+    fn lookupEntry(self: *PosixStorageIO, handle: FileHandle) StorageError!*OpenFileEntry {
         self.rwlock.lockSharedUncancelable(self.io);
-        const file = self.files.get(handle);
+        const entry = self.files.get(handle);
+        if (entry) |e| e.retain();
         self.rwlock.unlockShared(self.io);
-        return file orelse error.InvalidHandle;
+        return entry orelse error.InvalidHandle;
     }
 
     fn preadImpl(ptr: *anyopaque, handle: FileHandle, buf: []u8, offset: u64) StorageError!usize {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
-        const file = try self.lookupFile(handle);
-        return file.readPositional(self.io, &.{buf}, offset) catch |err| mapError(err);
+        const entry = try self.lookupEntry(handle);
+        defer entry.release(self.allocator, self.io);
+        return entry.file.readPositional(self.io, &.{buf}, offset) catch |err| mapError(err);
     }
 
     fn pwriteImpl(ptr: *anyopaque, handle: FileHandle, data: []const u8, offset: u64) StorageError!usize {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
-        const file = try self.lookupFile(handle);
-        return file.writePositional(self.io, &.{data}, offset) catch |err| mapError(err);
+        const entry = try self.lookupEntry(handle);
+        defer entry.release(self.allocator, self.io);
+        return entry.file.writePositional(self.io, &.{data}, offset) catch |err| mapError(err);
     }
 
     fn fsyncFd(fd: std.posix.fd_t) StorageError!void {
@@ -202,26 +229,30 @@ pub const PosixStorageIO = struct {
 
     fn fsyncImpl(ptr: *anyopaque, handle: FileHandle) StorageError!void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
-        const file = try self.lookupFile(handle);
-        try fdatasyncFd(file.handle);
+        const entry = try self.lookupEntry(handle);
+        defer entry.release(self.allocator, self.io);
+        try fdatasyncFd(entry.file.handle);
     }
 
     fn truncateImpl(ptr: *anyopaque, handle: FileHandle, new_len: u64) StorageError!void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
-        const file = try self.lookupFile(handle);
-        file.setLength(self.io, new_len) catch |err| return mapError(err);
+        const entry = try self.lookupEntry(handle);
+        defer entry.release(self.allocator, self.io);
+        entry.file.setLength(self.io, new_len) catch |err| return mapError(err);
     }
 
     fn fileSizeImpl(ptr: *anyopaque, handle: FileHandle) StorageError!u64 {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
-        const file = try self.lookupFile(handle);
-        return file.length(self.io) catch |err| return mapError(err);
+        const entry = try self.lookupEntry(handle);
+        defer entry.release(self.allocator, self.io);
+        return entry.file.length(self.io) catch |err| return mapError(err);
     }
 
     fn adviseImpl(ptr: *anyopaque, handle: FileHandle, offset: u64, len: u64, advice: FileAdvice) void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
-        const file = self.lookupFile(handle) catch return;
-        applyAdvice(file.handle, offset, len, advice);
+        const entry = self.lookupEntry(handle) catch return;
+        defer entry.release(self.allocator, self.io);
+        applyAdvice(entry.file.handle, offset, len, advice);
     }
 
     fn syncDirUnlocked(self: *PosixStorageIO, path: []const u8) StorageError!void {
@@ -463,4 +494,109 @@ test "C5: PosixStorageIO concurrent multi-threaded open/pwrite/pread/close/listD
     defer StorageIO.freeListDir(testing.allocator, remaining);
     try testing.expectEqual(@as(usize, 1), remaining.len);
     try testing.expectEqualStrings("shared.bin", remaining[0]);
+}
+
+test "K7: PosixStorageIO refcounted OpenFileEntry prevents concurrent pread/close/open FD-reuse ABA" {
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return;
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var posix = PosixStorageIO.init(testing.allocator, testing.io, tmp.dir);
+    defer posix.deinit();
+    const sio = posix.storageIO();
+
+    try sio.mkdirAll("aba");
+    var payload_a: [4096]u8 = @splat('A');
+    var payload_b: [4096]u8 = @splat('B');
+
+    {
+        const ha = try sio.open("aba/file_a.bin", .{ .read = true, .write = true, .create = true, .truncate = true });
+        defer sio.close(ha);
+        try sio.pwriteAll(ha, &payload_a, 0);
+        try sio.fsync(ha);
+
+        const hb = try sio.open("aba/file_b.bin", .{ .read = true, .write = true, .create = true, .truncate = true });
+        defer sio.close(hb);
+        try sio.pwriteAll(hb, &payload_b, 0);
+        try sio.fsync(hb);
+    }
+
+    var current_a_handle = std.atomic.Value(FileHandle).init(
+        try sio.open("aba/file_a.bin", .{ .read = true }),
+    );
+    var stop = std.atomic.Value(bool).init(false);
+    var aba_detected = std.atomic.Value(bool).init(false);
+    var unexpected_err = std.atomic.Value(bool).init(false);
+    var successful_reads = std.atomic.Value(u64).init(0);
+
+    const ReaderWorker = struct {
+        sio: StorageIO,
+        handle_ptr: *std.atomic.Value(FileHandle),
+        stop: *std.atomic.Value(bool),
+        aba_detected: *std.atomic.Value(bool),
+        unexpected_err: *std.atomic.Value(bool),
+        successful_reads: *std.atomic.Value(u64),
+
+        fn run(ctx: @This()) void {
+            var buf: [4096]u8 = undefined;
+            while (!ctx.stop.load(.acquire)) {
+                const h = ctx.handle_ptr.load(.acquire);
+                if (h == 0) continue;
+                const n = ctx.sio.pread(h, &buf, 0) catch |err| {
+                    if (err == error.InvalidHandle) continue;
+                    ctx.unexpected_err.store(true, .release);
+                    return;
+                };
+                if (n != buf.len) {
+                    ctx.aba_detected.store(true, .release);
+                    return;
+                }
+                for (buf) |b| {
+                    if (b != 'A') {
+                        ctx.aba_detected.store(true, .release);
+                        return;
+                    }
+                }
+                _ = ctx.successful_reads.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+
+    const num_readers = 4;
+    var readers: [num_readers]std.Thread = undefined;
+    for (0..num_readers) |i| {
+        readers[i] = try std.Thread.spawn(.{}, ReaderWorker.run, .{ReaderWorker{
+            .sio = sio,
+            .handle_ptr = &current_a_handle,
+            .stop = &stop,
+            .aba_detected = &aba_detected,
+            .unexpected_err = &unexpected_err,
+            .successful_reads = &successful_reads,
+        }});
+    }
+
+    // Churn close(hA) + immediate open(file_b) (reusing the exact OS fd!) + open(file_a)
+    for (0..250) |_| {
+        const old_h = current_a_handle.load(.acquire);
+        const new_a = try sio.open("aba/file_a.bin", .{ .read = true });
+        current_a_handle.store(new_a, .release);
+        sio.close(old_h);
+
+        // Open & close File B immediately to aggressively reuse the closed OS fd number
+        const hb = try sio.open("aba/file_b.bin", .{ .read = true });
+        var b_probe: [64]u8 = undefined;
+        const nb = try sio.pread(hb, &b_probe, 0);
+        try testing.expectEqual(@as(usize, 64), nb);
+        try testing.expectEqual(@as(u8, 'B'), b_probe[0]);
+        sio.close(hb);
+    }
+
+    stop.store(true, .release);
+    for (readers) |th| th.join();
+    sio.close(current_a_handle.load(.acquire));
+
+    try testing.expect(!aba_detected.load(.acquire));
+    try testing.expect(!unexpected_err.load(.acquire));
+    try testing.expect(successful_reads.load(.monotonic) > 0);
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Rng = @import("rng.zig").Rng;
 const SimClock = @import("clock.zig").SimClock;
@@ -12,6 +13,44 @@ const NetworkIO = network_io.NetworkIO;
 const NetworkError = network_io.NetworkError;
 const NodeId = network_io.NodeId;
 const NetMessage = network_io.NetMessage;
+
+const can_use_threads: bool = !builtin.single_threaded and builtin.os.tag != .freestanding;
+
+/// Lightweight cross-target RwLock (zero-cost no-op on single-threaded/wasm32 targets)
+/// making `SimStorageIO` safe for multi-threaded LSM tests (e.g. background compaction + parallel readers).
+const SimRwLock = struct {
+    inner: if (can_use_threads) std.Io.RwLock else void = if (can_use_threads) .init else {},
+
+    pub const init: SimRwLock = .{};
+
+    inline fn syncIo() std.Io {
+        return std.Io.Threaded.global_single_threaded.io();
+    }
+
+    pub inline fn lock(self: *SimRwLock) void {
+        if (comptime can_use_threads) {
+            self.inner.lockUncancelable(syncIo());
+        }
+    }
+
+    pub inline fn unlock(self: *SimRwLock) void {
+        if (comptime can_use_threads) {
+            self.inner.unlock(syncIo());
+        }
+    }
+
+    pub inline fn lockShared(self: *SimRwLock) void {
+        if (comptime can_use_threads) {
+            self.inner.lockSharedUncancelable(syncIo());
+        }
+    }
+
+    pub inline fn unlockShared(self: *SimRwLock) void {
+        if (comptime can_use_threads) {
+            self.inner.unlockShared(syncIo());
+        }
+    }
+};
 
 pub const StorageFaultConfig = struct {
     torn_write_prob_ppm: u32 = 0,
@@ -52,10 +91,13 @@ const OpenHandle = struct {
 
 /// Fault-injecting deterministic in-memory StorageIO for DST.
 /// Supports torn writes, un-fsynced write reordering, bit flips, ENOSPC, and power-loss crash().
+/// Internally synchronized with `SimRwLock` (zero-cost no-op on single-threaded/wasm32) so
+/// multi-threaded LSM tests can safely run parallel `pread`/`fileSize`/`listDir` alongside mutations.
 pub const SimStorageIO = struct {
     allocator: Allocator,
     rng: *Rng,
     faults: StorageFaultConfig,
+    rwlock: SimRwLock = .init,
     files: std.StringHashMapUnmanaged(*SimFile) = .empty,
     dirs: std.StringHashMapUnmanaged(void) = .empty,
     handles: std.AutoHashMapUnmanaged(FileHandle, OpenHandle) = .empty,
@@ -71,6 +113,8 @@ pub const SimStorageIO = struct {
     }
 
     pub fn deinit(self: *SimStorageIO) void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         var hit = self.handles.valueIterator();
         while (hit.next()) |h| self.allocator.free(h.path);
         self.handles.deinit(self.allocator);
@@ -108,7 +152,7 @@ pub const SimStorageIO = struct {
         };
     }
 
-    pub fn totalBytesUsed(self: *const SimStorageIO) u64 {
+    fn totalBytesUsedUnlocked(self: *const SimStorageIO) u64 {
         var total: u64 = 0;
         var it = self.files.valueIterator();
         while (it.next()) |f| {
@@ -117,11 +161,26 @@ pub const SimStorageIO = struct {
         return total;
     }
 
+    pub fn totalBytesUsed(self: *const SimStorageIO) u64 {
+        const lk = @constCast(&self.rwlock);
+        lk.lockShared();
+        defer lk.unlockShared();
+        return self.totalBytesUsedUnlocked();
+    }
+
+    pub fn setFaultConfig(self: *SimStorageIO, faults: StorageFaultConfig) void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+        self.faults = faults;
+    }
+
     /// Simulates an abrupt power-loss crash:
     /// - Closes all open file descriptors
     /// - Reverts un-fsynced writes (or applies a random subset / torn prefixes if `reorder_before_fsync` is set)
     /// - Removes files that were never fsynced
     pub fn crash(self: *SimStorageIO) Allocator.Error!void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         var hit = self.handles.valueIterator();
         while (hit.next()) |h| self.allocator.free(h.path);
         self.handles.clearRetainingCapacity();
@@ -176,6 +235,8 @@ pub const SimStorageIO = struct {
 
     fn openImpl(ptr: *anyopaque, path: []const u8, flags: OpenFlags) StorageError!FileHandle {
         const self: *SimStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         if (path.len == 0) return error.InvalidPath;
 
         const existing = self.files.get(path);
@@ -210,6 +271,8 @@ pub const SimStorageIO = struct {
 
     fn closeImpl(ptr: *anyopaque, handle: FileHandle) void {
         const self: *SimStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         if (self.handles.fetchRemove(handle)) |kv| {
             self.allocator.free(kv.value.path);
         }
@@ -217,6 +280,19 @@ pub const SimStorageIO = struct {
 
     fn preadImpl(ptr: *anyopaque, handle: FileHandle, buf: []u8, offset: u64) StorageError!usize {
         const self: *SimStorageIO = @ptrCast(@alignCast(ptr));
+        const needs_rng = self.faults.bit_flip_prob_ppm > 0;
+        if (needs_rng) {
+            self.rwlock.lock();
+        } else {
+            self.rwlock.lockShared();
+        }
+        defer {
+            if (needs_rng) {
+                self.rwlock.unlock();
+            } else {
+                self.rwlock.unlockShared();
+            }
+        }
         const h = self.handles.get(handle) orelse return error.InvalidHandle;
         if (!h.read) return error.AccessDenied;
         const f = self.files.get(h.path) orelse return error.FileNotFound;
@@ -236,6 +312,8 @@ pub const SimStorageIO = struct {
 
     fn pwriteImpl(ptr: *anyopaque, handle: FileHandle, data: []const u8, offset: u64) StorageError!usize {
         const self: *SimStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         const h = self.handles.get(handle) orelse return error.InvalidHandle;
         if (!h.write) return error.AccessDenied;
         const f = self.files.get(h.path) orelse return error.FileNotFound;
@@ -244,7 +322,7 @@ pub const SimStorageIO = struct {
         const end = std.math.add(u64, offset, data.len) catch return error.InputOutput;
         const growth: u64 = if (end > f.working.items.len) end - f.working.items.len else 0;
         if (self.faults.enospc_after_bytes) |quota| {
-            if (self.totalBytesUsed() + growth > quota) {
+            if (self.totalBytesUsedUnlocked() + growth > quota) {
                 return error.NoSpaceLeft;
             }
         }
@@ -264,6 +342,8 @@ pub const SimStorageIO = struct {
 
     fn fsyncImpl(ptr: *anyopaque, handle: FileHandle) StorageError!void {
         const self: *SimStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         const h = self.handles.get(handle) orelse return error.InvalidHandle;
         const f = self.files.get(h.path) orelse return error.FileNotFound;
         f.durable.clearRetainingCapacity();
@@ -274,6 +354,8 @@ pub const SimStorageIO = struct {
 
     fn truncateImpl(ptr: *anyopaque, handle: FileHandle, new_len: u64) StorageError!void {
         const self: *SimStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         const h = self.handles.get(handle) orelse return error.InvalidHandle;
         if (!h.write) return error.AccessDenied;
         const f = self.files.get(h.path) orelse return error.FileNotFound;
@@ -287,6 +369,8 @@ pub const SimStorageIO = struct {
 
     fn fileSizeImpl(ptr: *anyopaque, handle: FileHandle) StorageError!u64 {
         const self: *SimStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lockShared();
+        defer self.rwlock.unlockShared();
         const h = self.handles.get(handle) orelse return error.InvalidHandle;
         const f = self.files.get(h.path) orelse return error.FileNotFound;
         return f.working.items.len;
@@ -294,6 +378,8 @@ pub const SimStorageIO = struct {
 
     fn renameImpl(ptr: *anyopaque, old_path: []const u8, new_path: []const u8) StorageError!void {
         const self: *SimStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         if (!self.files.contains(old_path)) return error.FileNotFound;
         if (std.mem.eql(u8, old_path, new_path)) return;
 
@@ -333,6 +419,8 @@ pub const SimStorageIO = struct {
 
     fn removeImpl(ptr: *anyopaque, path: []const u8) StorageError!void {
         const self: *SimStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         const kv = self.files.fetchRemove(path) orelse return error.FileNotFound;
         self.allocator.free(kv.key);
         kv.value.deinit(self.allocator);
@@ -341,6 +429,8 @@ pub const SimStorageIO = struct {
 
     fn listDirImpl(ptr: *anyopaque, path: []const u8, allocator: Allocator) StorageError![][]u8 {
         const self: *SimStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lockShared();
+        defer self.rwlock.unlockShared();
         const norm = std.mem.trimEnd(u8, path, "/");
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         defer seen.deinit(allocator);
@@ -375,11 +465,15 @@ pub const SimStorageIO = struct {
 
     fn syncDirImpl(ptr: *anyopaque, _: []const u8) StorageError!void {
         const self: *SimStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         self.dir_sync_count += 1;
     }
 
     fn mkdirAllImpl(ptr: *anyopaque, path: []const u8) StorageError!void {
         const self: *SimStorageIO = @ptrCast(@alignCast(ptr));
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
         if (path.len == 0) return;
         if (!self.dirs.contains(path)) {
             const dup = try self.allocator.dupe(u8, path);

@@ -230,8 +230,13 @@ pub const Manifest = struct {
         if (pos != body.len) return error.CorruptManifest;
     }
 
-    /// Atomically persists Manifest via `MANIFEST.tmp` + `fsync` + `rename`.
-    pub fn save(self: *const Manifest) ManifestError!void {
+    /// Atomically persists Manifest via `MANIFEST.tmp` + `fsync` + `rename` + `syncDir`.
+    /// Sets `renamed_out.* = true` immediately after `rename(MANIFEST.tmp, MANIFEST)` succeeds
+    /// and BEFORE `syncDir(base_dir)` runs so callers know whether the new Manifest is already
+    /// live on disk if `syncDir` subsequently fails.
+    pub fn saveWithRenameFlag(self: *const Manifest, renamed_out: *bool) ManifestError!void {
+        renamed_out.* = false;
+
         const encoded = try self.encodeBytes(self.allocator);
         defer self.allocator.free(encoded);
 
@@ -241,15 +246,25 @@ pub const Manifest = struct {
         defer self.allocator.free(final);
 
         const h = try self.io.open(tmp, .{ .read = true, .write = true, .create = true, .truncate = true });
+        var handle_open = true;
         errdefer {
-            self.io.close(h);
-            self.io.remove(tmp) catch {};
+            if (handle_open) self.io.close(h);
+            if (!renamed_out.*) self.io.remove(tmp) catch {};
         }
         try self.io.pwriteAll(h, encoded, 0);
         try self.io.fsync(h);
         self.io.close(h);
+        handle_open = false;
+
         try self.io.rename(tmp, final);
+        renamed_out.* = true;
         try self.io.syncDir(self.base_dir);
+    }
+
+    /// Atomically persists Manifest via `MANIFEST.tmp` + `fsync` + `rename` + `syncDir`.
+    pub fn save(self: *const Manifest) ManifestError!void {
+        var renamed = false;
+        return self.saveWithRenameFlag(&renamed);
     }
 
     pub fn allocSstId(self: *Manifest) u64 {
@@ -328,4 +343,89 @@ test "Manifest atomic save/load roundtrip and corruption detection" {
     try sio.pwriteAll(h, "BAD", 0);
     sio.close(h);
     try testing.expectError(error.CorruptManifest, Manifest.loadOrCreate(testing.allocator, sio, "db"));
+}
+
+test "Wave 17 K4: Manifest.saveWithRenameFlag reports renamed=true when syncDir fails post-rename" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(1706);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    const FailSyncDirIO = struct {
+        inner: StorageIO,
+        fail_sync_dir: bool = false,
+
+        fn storageIO(self: *@This()) StorageIO {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .open = openFn,
+                    .close = closeFn,
+                    .pread = preadFn,
+                    .pwrite = pwriteFn,
+                    .fsync = fsyncFn,
+                    .truncate = truncateFn,
+                    .fileSize = fileSizeFn,
+                    .rename = renameFn,
+                    .remove = removeFn,
+                    .listDir = listDirFn,
+                    .mkdirAll = mkdirAllFn,
+                    .syncDir = syncDirFn,
+                },
+            };
+        }
+        fn openFn(p: *anyopaque, path: []const u8, flags: io_mod.OpenFlags) StorageError!io_mod.FileHandle {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.open(path, flags);
+        }
+        fn closeFn(p: *anyopaque, h: io_mod.FileHandle) void {
+            @as(*@This(), @ptrCast(@alignCast(p))).inner.close(h);
+        }
+        fn preadFn(p: *anyopaque, h: io_mod.FileHandle, buf: []u8, off: u64) StorageError!usize {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.pread(h, buf, off);
+        }
+        fn pwriteFn(p: *anyopaque, h: io_mod.FileHandle, data: []const u8, off: u64) StorageError!usize {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.pwrite(h, data, off);
+        }
+        fn fsyncFn(p: *anyopaque, h: io_mod.FileHandle) StorageError!void {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.fsync(h);
+        }
+        fn truncateFn(p: *anyopaque, h: io_mod.FileHandle, nl: u64) StorageError!void {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.truncate(h, nl);
+        }
+        fn fileSizeFn(p: *anyopaque, h: io_mod.FileHandle) StorageError!u64 {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.fileSize(h);
+        }
+        fn renameFn(p: *anyopaque, o: []const u8, n: []const u8) StorageError!void {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.rename(o, n);
+        }
+        fn removeFn(p: *anyopaque, path: []const u8) StorageError!void {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.remove(path);
+        }
+        fn listDirFn(p: *anyopaque, path: []const u8, alloc: Allocator) StorageError![][]u8 {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.listDir(path, alloc);
+        }
+        fn mkdirAllFn(p: *anyopaque, path: []const u8) StorageError!void {
+            return @as(*@This(), @ptrCast(@alignCast(p))).inner.mkdirAll(path);
+        }
+        fn syncDirFn(p: *anyopaque, path: []const u8) StorageError!void {
+            const self: *@This() = @ptrCast(@alignCast(p));
+            if (self.fail_sync_dir) return error.InputOutput;
+            return self.inner.syncDir(path);
+        }
+    };
+
+    var fio = FailSyncDirIO{ .inner = sim.storageIO() };
+    var m = try Manifest.loadOrCreate(testing.allocator, fio.storageIO(), "db_k4");
+    defer m.deinit();
+
+    m.next_seq = 99;
+    fio.fail_sync_dir = true;
+    var renamed = false;
+    try testing.expectError(error.InputOutput, m.saveWithRenameFlag(&renamed));
+    try testing.expect(renamed);
+
+    // Reloading from disk MUST see next_seq == 99 (rename already published!)
+    var reloaded = try Manifest.loadOrCreate(testing.allocator, sim.storageIO(), "db_k4");
+    defer reloaded.deinit();
+    try testing.expectEqual(@as(u64, 99), reloaded.next_seq);
 }

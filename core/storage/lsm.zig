@@ -142,6 +142,7 @@ const MemSlot = struct {
     mem: *MemTable,
     wal_min_seg: u64,
     max_seq: u64 = 0,
+    required_durable_seq: u64 = 0,
 };
 
 const CommitWaiter = struct {
@@ -542,6 +543,7 @@ pub const LsmEngine = struct {
                 .mem = active_mem_ptr,
                 .wal_min_seg = wal.activeSegmentId(),
                 .max_seq = if (manifest.next_seq > 0) manifest.next_seq - 1 else 0,
+                .required_durable_seq = if (manifest.next_seq > 0) manifest.next_seq - 1 else 0,
             },
             .next_seq = manifest.next_seq,
         };
@@ -572,6 +574,7 @@ pub const LsmEngine = struct {
                         try ctx.eng.active_mem.mem.put(e.key, seq, kind, e.value);
                     }
                     if (seq > ctx.eng.active_mem.max_seq) ctx.eng.active_mem.max_seq = seq;
+                    if (seq > ctx.eng.active_mem.required_durable_seq) ctx.eng.active_mem.required_durable_seq = seq;
                     if (seq >= ctx.eng.next_seq) ctx.eng.next_seq = seq + 1;
                 }
             }.onFrame,
@@ -590,7 +593,10 @@ pub const LsmEngine = struct {
     }
 
     pub fn close(self: *LsmEngine) void {
-        self.waitForWalPipelineDrain();
+        if (self.pipeline_batch_open) {
+            self.abortWalPipelineBatch();
+        }
+        self.waitForWalPipelineQuiesce();
         self.stopBgWorker();
 
         self.active_mem.mem.release();
@@ -636,11 +642,16 @@ pub const LsmEngine = struct {
     }
 
     /// Returns the default read-visible sequence number for the calling thread:
+    /// - When the engine is poisoned: ALWAYS `@min(latestDurableSeq(), applied)` even after
+    ///   `wal_pipeline_inflight` drops back to 0 (closing poison-vs-inflight races).
     /// - During Phase 1 apply (`AppliedVisibilityGuard` active on this thread): `latestAppliedSeq()`.
     /// - While a pipelined WAL flush is active: `latestDurableSeq()` (never exposing un-synced writes!).
     /// - Otherwise: `latestAppliedSeq()`.
     pub fn latestSeq(self: *const LsmEngine) u64 {
         const applied = self.applied_seq.load(.acquire);
+        if (self.isPoisoned()) {
+            return @min(self.durable_seq.load(.acquire), applied);
+        }
         if (AppliedVisibilityState.isActiveFor(self.sync)) return applied;
         if (self.isWalPipelineActive()) {
             return @min(self.durable_seq.load(.acquire), applied);
@@ -651,11 +662,23 @@ pub const LsmEngine = struct {
     /// Caller MUST hold `self.sync.rwlock` (shared or exclusive).
     inline fn defaultReadSeqLocked(self: *const LsmEngine) u64 {
         const applied: u64 = if (self.next_seq > 0) self.next_seq - 1 else 0;
+        if (self.isPoisoned()) {
+            return @min(self.durable_seq.load(.acquire), applied);
+        }
         if (AppliedVisibilityState.isActiveFor(self.sync)) return applied;
         if (self.isWalPipelineActive()) {
             return @min(self.durable_seq.load(.acquire), applied);
         }
         return applied;
+    }
+
+    /// Caller MUST hold `self.sync.rwlock` (shared or exclusive).
+    /// Clamps any caller-supplied `requested` snapshot sequence to `defaultReadSeqLocked()`
+    /// so explicit future sequence numbers (including `maxInt(u64)`) can NEVER expose
+    /// un-synced pipelined writes or post-poison un-synced entries.
+    inline fn effectiveReadSeqLocked(self: *const LsmEngine, requested: ?u64) u64 {
+        const visible = self.defaultReadSeqLocked();
+        return if (requested) |s| @min(s, visible) else visible;
     }
 
     /// Enables latest-applied visibility on the calling thread for Phase 1 serial write execution.
@@ -781,6 +804,52 @@ pub const LsmEngine = struct {
                 self.sync.recordMaxGroupSize(ticket.committed_count);
             }
         }
+
+        // K5-4: In synchronous mode (`!background_compaction`), flush eligible immutable memtables
+        // that were deferred during Phase 1 once their WAL ticket has synced durably!
+        if (!self.config.background_compaction) {
+            if (self.sync.imm_mem_count.load(.acquire) > 0 and !self.isPoisoned()) {
+                self.sync.bg_work_mutex.lock();
+                defer self.sync.bg_work_mutex.unlock();
+
+                var flushed_any = false;
+                while (!self.isPoisoned()) {
+                    const eligible = blk: {
+                        self.sync.rwlock.lockShared();
+                        defer self.sync.rwlock.unlockShared();
+                        if (self.imm_mems.items.len == 0) break :blk false;
+                        break :blk self.imm_mems.items[0].required_durable_seq <= self.durableSeq();
+                    };
+                    if (!eligible) break;
+                    const did_flush = self.flushOneImmUnderBgLock(false) catch |err| {
+                        if (self.isPoisoned()) return err;
+                        break;
+                    };
+                    if (!did_flush) break;
+                    flushed_any = true;
+                }
+
+                if (flushed_any and !self.isPoisoned()) {
+                    const need_compact = blk: {
+                        self.sync.rwlock.lockShared();
+                        defer self.sync.rwlock.unlockShared();
+                        break :blk self.config.auto_compact_on_flush and self.manifest.levels[0].items.len >= self.config.l0_compaction_trigger;
+                    };
+                    if (need_compact) {
+                        _ = self.compactStepUnderBgLock(false) catch |err| {
+                            if (self.isPoisoned()) {
+                                return switch (err) {
+                                    error.EnginePoisoned => error.EnginePoisoned,
+                                    else => error.InputOutput,
+                                };
+                            }
+                        };
+                    }
+                }
+            }
+        } else if (self.sync.imm_mem_count.load(.acquire) > 0) {
+            self.signalBgWorker();
+        }
     }
 
     /// Waits until all in-flight detached pipelined WAL flushes have completed (or engine poisoned).
@@ -789,6 +858,18 @@ pub const LsmEngine = struct {
         self.sync.wal_pipeline_mutex.lock();
         defer self.sync.wal_pipeline_mutex.unlock();
         while (self.isWalPipelineActive() and !self.isPoisoned()) {
+            self.sync.wal_pipeline_cond.wait(&self.sync.wal_pipeline_mutex);
+        }
+    }
+
+    /// Waits unconditionally until `wal_pipeline_inflight == 0` EVEN WHEN `isPoisoned()`.
+    /// Used on shutdown (`server/http_ws.zig` and `LsmEngine.close()`) to guarantee zero UAF
+    /// while Phase 2 worker threads are still executing `syncDetachedWal()`.
+    pub fn waitForWalPipelineQuiesce(self: *LsmEngine) void {
+        if (!self.isWalPipelineActive()) return;
+        self.sync.wal_pipeline_mutex.lock();
+        defer self.sync.wal_pipeline_mutex.unlock();
+        while (self.isWalPipelineActive()) {
             self.sync.wal_pipeline_cond.wait(&self.sync.wal_pipeline_mutex);
         }
     }
@@ -846,6 +927,7 @@ pub const LsmEngine = struct {
     pub inline fn setPoisoned(self: *LsmEngine) void {
         @atomicStore(bool, &self.poisoned, true, .release);
         self.notifyWalPipelineWaiters();
+        self.notifyBackpressureWaiters();
     }
 
     /// Explicitly starts the background flush & compaction worker thread if `background_compaction` is enabled.
@@ -896,9 +978,13 @@ pub const LsmEngine = struct {
     }
 
     fn bgWorkerMain(self: *LsmEngine) void {
+        var wait_for_signal = false;
         while (true) {
             self.sync.bg_signal_mutex.lock();
-            while (!self.sync.bg_stopping and !self.sync.bg_work_pending and self.sync.imm_mem_count.load(.acquire) == 0) {
+            while (!self.sync.bg_stopping and
+                (self.isPoisoned() or
+                    (!self.sync.bg_work_pending and (wait_for_signal or self.sync.imm_mem_count.load(.acquire) == 0))))
+            {
                 self.sync.bg_cond.wait(&self.sync.bg_signal_mutex);
             }
             if (self.sync.bg_stopping) {
@@ -906,6 +992,7 @@ pub const LsmEngine = struct {
                 return;
             }
             self.sync.bg_work_pending = false;
+            wait_for_signal = false;
             self.sync.bg_signal_mutex.unlock();
 
             self.sync.bg_work_mutex.lock();
@@ -920,9 +1007,15 @@ pub const LsmEngine = struct {
                     self.sync.bg_last_err = err;
                     self.sync.backpressure_cond.broadcast();
                     self.sync.bg_signal_mutex.unlock();
+                    wait_for_signal = true;
                     break;
                 };
-                if (!did_flush) break;
+                if (!did_flush) {
+                    if (self.sync.imm_mem_count.load(.acquire) > 0) {
+                        wait_for_signal = true;
+                    }
+                    break;
+                }
             }
 
             // 2. Run L0->L1 and deeper compactions while eligible
@@ -957,10 +1050,12 @@ pub const LsmEngine = struct {
         const next_mem = try self.allocNewMemTable();
         self.active_mem.mem.freeze();
         self.imm_mems.appendAssumeCapacity(self.active_mem);
+        const base_seq: u64 = if (self.next_seq > 0) self.next_seq - 1 else 0;
         self.active_mem = .{
             .mem = next_mem,
             .wal_min_seg = active_wal_seg,
-            .max_seq = self.next_seq - 1,
+            .max_seq = base_seq,
+            .required_durable_seq = @min(base_seq, self.durable_seq.load(.acquire)),
         };
         self.sync.imm_mem_count.store(self.imm_mems.items.len, .release);
     }
@@ -969,6 +1064,8 @@ pub const LsmEngine = struct {
     /// Caller MUST hold `self.sync.bg_work_mutex` and MUST NOT hold `self.sync.rwlock`.
     /// Heavy SSTable serialization and Manifest persistence execute completely OUTSIDE `rwlock`.
     fn flushOneImmUnderBgLock(self: *LsmEngine, is_bg_worker: bool) LsmError!bool {
+        if (self.isPoisoned()) return error.EnginePoisoned;
+
         var slot: MemSlot = undefined;
         var sst_id: u64 = 0;
         var saved_next_sst_id: u64 = 0;
@@ -977,6 +1074,7 @@ pub const LsmEngine = struct {
             self.sync.rwlock.lock();
             defer self.sync.rwlock.unlock();
 
+            if (self.isPoisoned()) return error.EnginePoisoned;
             if (self.imm_mems.items.len == 0) {
                 self.sync.imm_mem_count.store(0, .release);
                 return false;
@@ -999,12 +1097,12 @@ pub const LsmEngine = struct {
             self.sync.rwlock.unlock();
         };
 
-        // MemTable Flush invariant: NEVER flush an immutable MemTable containing un-synced
-        // pipelined WAL entries to an SSTable! Wait until `durable_seq >= slot.max_seq`.
-        if (self.isWalPipelineActive() and self.durableSeq() < slot.max_seq) {
+        // K5-2 MemTable Flush durability & poison fence (UNCONDITIONAL — NOT gated on `isWalPipelineActive()`!):
+        // NEVER flush an immutable MemTable containing un-synced durable/pipelined WAL entries to an SSTable!
+        if (self.durableSeq() < slot.required_durable_seq) {
             self.sync.wal_pipeline_mutex.lock();
-            while (self.isWalPipelineActive() and
-                self.durableSeq() < slot.max_seq and
+            while (self.durableSeq() < slot.required_durable_seq and
+                self.isWalPipelineActive() and
                 !self.isPoisoned() and
                 !self.sync.bg_stopping_atomic.load(.acquire))
             {
@@ -1013,7 +1111,9 @@ pub const LsmEngine = struct {
             self.sync.wal_pipeline_mutex.unlock();
 
             if (self.isPoisoned()) return error.EnginePoisoned;
-            if (self.sync.bg_stopping_atomic.load(.acquire) and self.durableSeq() < slot.max_seq) {
+            if (self.durableSeq() < slot.required_durable_seq) {
+                // Still not durably synced (bg stopping or deferred-sync writes not yet synced).
+                // Refuse to publish un-synced writes to an SSTable; roll back next_sst_id and leave slot intact.
                 self.sync.rwlock.lock();
                 self.manifest.next_sst_id = saved_next_sst_id;
                 self.sync.rwlock.unlock();
@@ -1021,6 +1121,7 @@ pub const LsmEngine = struct {
                 return false;
             }
         }
+        if (self.isPoisoned()) return error.EnginePoisoned;
 
         const sst_path = try self.store.sstPath(self.allocator, sst_id);
         defer self.allocator.free(sst_path);
@@ -1109,8 +1210,24 @@ pub const LsmEngine = struct {
             try staged.levels[0].append(self.allocator, meta);
         }
 
+        // Re-verify poison & durability fence right BEFORE atomic Manifest publication.
+        if (self.isPoisoned()) return error.EnginePoisoned;
+        if (self.durableSeq() < slot.required_durable_seq) return error.EnginePoisoned;
+
         // 3. Persist staged Manifest durably OUTSIDE `rwlock`
-        try staged.save();
+        var manifest_renamed = false;
+        staged.saveWithRenameFlag(&manifest_renamed) catch |err| {
+            if (manifest_renamed) {
+                // K4-lsm: `MANIFEST.tmp -> MANIFEST` already succeeded while `syncDir` failed.
+                // NEVER delete the already-referenced SSTable or roll back `next_sst_id`!
+                // Free local handles/meta copy, mark `committed = true`, and poison engine.
+                committed = true;
+                reader.close();
+                meta.deinit(self.allocator);
+                self.setPoisoned();
+            }
+            return err;
+        };
         committed = true;
 
         // 4. Manifest is durable on disk; commit in-memory state infallibly under `rwlock` exclusive
@@ -1149,7 +1266,8 @@ pub const LsmEngine = struct {
             break :blk self.next_seq - 1;
         };
 
-        const res = try comp_mod.runCompactionStepWithContext(
+        var manifest_renamed = false;
+        const res = comp_mod.runCompactionStepWithContext(
             self.allocator,
             self.io,
             self.clock,
@@ -1164,8 +1282,14 @@ pub const LsmEngine = struct {
             .{
                 .rwlock = &self.sync.rwlock,
                 .mvcc_mutex = &self.sync.mvcc_mutex,
+                .manifest_renamed_out = &manifest_renamed,
             },
-        );
+        ) catch |err| {
+            if (manifest_renamed) {
+                self.setPoisoned();
+            }
+            return err;
+        };
 
         if (res.status == .compacted) {
             self.sync.rwlock.lock();
@@ -1389,10 +1513,24 @@ pub const LsmEngine = struct {
 
         // Serialize directly into WAL `coalesce_buf` (or stack/frame buf) & optionally fsync OUTSIDE `rwlock`!
         self.wal.appendBatchEntriesDirect(seq, entries, range_deletes, durable_flag, fsync_now) catch |err| switch (err) {
-            error.DurableMetaFailed => {
-                // H1: Frame `seq` is ALREADY fsynced on disk while `wal_durable.meta` failed.
-                // Advance `next_seq` past `seq` and fail-stop (poison engine) so NO subsequent
-                // write can ever reuse sequence `seq` and cause `CorruptWal` on reopen.
+            error.FrameTooLarge, error.OutOfMemory, error.NoSpaceLeft => {
+                if (self.wal.flush_poisoned or self.wal.highest_written_seq >= seq) {
+                    {
+                        self.sync.rwlock.lock();
+                        defer self.sync.rwlock.unlock();
+                        if (self.next_seq <= seq) {
+                            self.next_seq = seq + 1;
+                            self.applied_seq.store(seq, .release);
+                        }
+                    }
+                    self.setPoisoned();
+                }
+                return err;
+            },
+            else => {
+                // H1 / Opus P1-4: WAL append or sync failed after sequence assignment (e.g.
+                // DurableMetaFailed, InputOutput, AccessDenied, InvalidHandle). Advance `next_seq`
+                // past `seq` and fail-stop (poison engine) so `seq` can NEVER be reused!
                 {
                     self.sync.rwlock.lock();
                     defer self.sync.rwlock.unlock();
@@ -1402,9 +1540,8 @@ pub const LsmEngine = struct {
                     }
                 }
                 self.setPoisoned();
-                return error.DurableMetaFailed;
+                return err;
             },
-            else => return err,
         };
 
         // Once the frame is in WAL, advance `next_seq` immediately so `seq` can NEVER be reused,
@@ -1428,11 +1565,13 @@ pub const LsmEngine = struct {
             }
 
             self.active_mem.max_seq = seq;
+            if (durable_flag and seq > self.active_mem.required_durable_seq) {
+                self.active_mem.required_durable_seq = seq;
+            }
             self.applied_seq.store(seq, .release);
-        }
-
-        if (fsync_now) {
-            self.advanceDurableSeq(seq);
+            if (fsync_now) {
+                self.advanceDurableSeq(seq);
+            }
         }
         return seq;
     }
@@ -1599,10 +1738,24 @@ pub const LsmEngine = struct {
 
         // Flush ALL valid frames in ONE contiguous WAL write and at most ONE `fsync` OUTSIDE `rwlock`!
         self.wal.appendFramesWithDurability(frames, any_durable, any_fsync) catch |err| switch (err) {
-            error.DurableMetaFailed => {
-                // H1: Frames `base_seq .. assigned - 1` are ALREADY fsynced on disk while
-                // `wal_durable.meta` failed. Advance `next_seq` past all fsynced frames and
-                // fail-stop (poison engine) so NO subsequent write can ever reuse a sequence number.
+            error.FrameTooLarge, error.OutOfMemory, error.NoSpaceLeft => {
+                if (self.wal.flush_poisoned or self.wal.highest_written_seq >= base_seq) {
+                    {
+                        self.sync.rwlock.lock();
+                        defer self.sync.rwlock.unlock();
+                        if (self.next_seq < assigned) {
+                            self.next_seq = assigned;
+                            if (assigned > 0) self.applied_seq.store(assigned - 1, .release);
+                        }
+                    }
+                    self.setPoisoned();
+                }
+                return err;
+            },
+            else => {
+                // H1 / Opus P1-4: WAL append/sync failed after sequence assignment.
+                // Advance `next_seq` past all assigned frames and fail-stop (poison engine)
+                // so NO subsequent write can ever reuse a sequence number.
                 {
                     self.sync.rwlock.lock();
                     defer self.sync.rwlock.unlock();
@@ -1612,9 +1765,8 @@ pub const LsmEngine = struct {
                     }
                 }
                 self.setPoisoned();
-                return error.DurableMetaFailed;
+                return err;
             },
-            else => return err,
         };
 
         // Record group commit metrics only for fsynced batches; deferred server batches are counted once in syncWal().
@@ -1646,12 +1798,14 @@ pub const LsmEngine = struct {
                     self.logical_bytes_written += e.key.len + (if (e.is_tombstone) 0 else e.value.len);
                 }
                 self.active_mem.max_seq = seq;
+                if (w.durable_flag and seq > self.active_mem.required_durable_seq) {
+                    self.active_mem.required_durable_seq = seq;
+                }
             }
             if (assigned > 0) self.applied_seq.store(assigned - 1, .release);
-        }
-
-        if (any_fsync and assigned > base_seq) {
-            self.advanceDurableSeq(assigned - 1);
+            if (any_fsync and assigned > base_seq) {
+                self.advanceDurableSeq(assigned - 1);
+            }
         }
     }
 
@@ -1724,7 +1878,23 @@ pub const LsmEngine = struct {
 
         // Direct WAL serialization into `coalesce_buf` (or stack/frame buffer) OUTSIDE `rwlock`!
         self.wal.appendBatchDirect(seq, batch, durable_flag, fsync_now) catch |err| switch (err) {
-            error.DurableMetaFailed => {
+            error.FrameTooLarge, error.OutOfMemory, error.NoSpaceLeft => {
+                if (self.wal.flush_poisoned or self.wal.highest_written_seq >= seq) {
+                    {
+                        self.sync.rwlock.lock();
+                        defer self.sync.rwlock.unlock();
+                        if (self.next_seq <= seq) {
+                            self.next_seq = seq + 1;
+                            self.applied_seq.store(seq, .release);
+                        }
+                    }
+                    self.setPoisoned();
+                }
+                return err;
+            },
+            else => {
+                // H1 / Opus P1-4: WAL append/sync failed after sequence assignment.
+                // Advance `next_seq` past `seq` and fail-stop (poison engine) so `seq` is NEVER reused!
                 {
                     self.sync.rwlock.lock();
                     defer self.sync.rwlock.unlock();
@@ -1734,9 +1904,8 @@ pub const LsmEngine = struct {
                     }
                 }
                 self.setPoisoned();
-                return error.DurableMetaFailed;
+                return err;
             },
-            else => return err,
         };
 
         // Publish directly from `WriteBatch` into `active_mem` under brief exclusive `rwlock`
@@ -1758,11 +1927,13 @@ pub const LsmEngine = struct {
             }
 
             self.active_mem.max_seq = seq;
+            if (durable_flag and seq > self.active_mem.required_durable_seq) {
+                self.active_mem.required_durable_seq = seq;
+            }
             self.applied_seq.store(seq, .release);
-        }
-
-        if (fsync_now) {
-            self.advanceDurableSeq(seq);
+            if (fsync_now) {
+                self.advanceDurableSeq(seq);
+            }
         }
         return seq;
     }
@@ -1773,24 +1944,24 @@ pub const LsmEngine = struct {
         self.sync.write_mutex.lock();
         defer self.sync.write_mutex.unlock();
         if (self.isPoisoned()) return error.EnginePoisoned;
+        // Opus P1-7: NEVER allow `syncWal` (which invokes `wal.syncActive()` and clears
+        // `coalesce_buf`) to run out from under an open Phase 1 pipelined batch!
+        if (self.pipeline_batch_open) return error.WriteStall;
 
-        self.wal.syncActive() catch |err| switch (err) {
-            error.DurableMetaFailed => {
-                // H1: WAL segment is ALREADY fsynced on disk while `wal_durable.meta` failed.
-                // Ensure `next_seq` is past all written WAL frames and fail-stop (poison engine).
-                {
-                    self.sync.rwlock.lock();
-                    defer self.sync.rwlock.unlock();
-                    const wal_high = self.wal.highest_written_seq;
-                    if (self.next_seq <= wal_high) {
-                        self.next_seq = wal_high + 1;
-                        self.applied_seq.store(wal_high, .release);
-                    }
+        self.wal.syncActive() catch |err| {
+            // H1 / Opus P1-4: WAL sync failed; ensure `next_seq` is past all written WAL frames
+            // and fail-stop (poison engine) so un-synced frames can never diverge or reuse sequences.
+            {
+                self.sync.rwlock.lock();
+                defer self.sync.rwlock.unlock();
+                const wal_high = self.wal.highest_written_seq;
+                if (self.next_seq <= wal_high) {
+                    self.next_seq = wal_high + 1;
+                    self.applied_seq.store(wal_high, .release);
                 }
-                self.setPoisoned();
-                return error.DurableMetaFailed;
-            },
-            else => return err,
+            }
+            self.setPoisoned();
+            return err;
         };
         const synced_seq: u64 = blk: {
             self.sync.rwlock.lockShared();
@@ -1803,6 +1974,9 @@ pub const LsmEngine = struct {
         if (batch_count > 0) {
             _ = self.sync.group_commit_batches.fetchAdd(@intCast(batch_count), .monotonic);
             self.sync.recordMaxGroupSize(@intCast(batch_count));
+        }
+        if (self.config.background_compaction and self.sync.imm_mem_count.load(.acquire) > 0) {
+            self.signalBgWorker();
         }
     }
 
@@ -1837,7 +2011,7 @@ pub const LsmEngine = struct {
             defer self.sync.rwlock.unlockShared();
 
             if (self.isPoisoned()) return error.EnginePoisoned;
-            snap = snapshot_seq orelse self.defaultReadSeqLocked();
+            snap = self.effectiveReadSeqLocked(snapshot_seq);
             if (snap == 0) return null;
 
             // Active MemTable
@@ -1951,7 +2125,7 @@ pub const LsmEngine = struct {
             defer self.sync.rwlock.unlockShared();
 
             if (self.isPoisoned()) return error.EnginePoisoned;
-            snap = snap_seq orelse self.defaultReadSeqLocked();
+            snap = self.effectiveReadSeqLocked(snap_seq);
             if (snap == 0) return false;
 
             // Active MemTable
@@ -2085,8 +2259,7 @@ pub const LsmEngine = struct {
             defer self.sync.rwlock.unlockShared();
 
             if (self.isPoisoned()) return;
-            const latest_seq = self.defaultReadSeqLocked();
-            const effective_snap = if (snap_seq == 0) latest_seq else @min(snap_seq, self.next_seq - 1);
+            const effective_snap = self.effectiveReadSeqLocked(if (snap_seq == 0) null else snap_seq);
             if (effective_snap == 0) return;
 
             const bc = self.sync.block_cache;
@@ -2238,8 +2411,7 @@ pub const LsmEngine = struct {
             defer self.sync.rwlock.unlockShared();
 
             if (self.isPoisoned()) return error.EnginePoisoned;
-            const latest_seq = self.defaultReadSeqLocked();
-            snap = if (snapshot_seq) |s| @min(s, self.next_seq - 1) else latest_seq;
+            snap = self.effectiveReadSeqLocked(snapshot_seq);
 
             if (snap > 0) {
                 if (!self.active_mem.mem.isEmpty()) {
@@ -2424,7 +2596,7 @@ pub const LsmEngine = struct {
     pub fn openSnapshot(self: *LsmEngine) Allocator.Error!Snapshot {
         self.sync.rwlock.lockShared();
         defer self.sync.rwlock.unlockShared();
-        const seq = self.defaultReadSeqLocked();
+        const seq = self.effectiveReadSeqLocked(null);
         self.sync.mvcc_mutex.lock();
         defer self.sync.mvcc_mutex.unlock();
         return self.mvcc.openSnapshot(seq);
@@ -2446,6 +2618,7 @@ pub const LsmEngine = struct {
         defer self.sync.write_mutex.unlock();
 
         if (self.isPoisoned()) return error.EnginePoisoned;
+        if (self.pipeline_batch_open) return error.WriteStall;
         self.wal.syncActive() catch |err| switch (err) {
             error.DurableMetaFailed => {
                 // H1: WAL segment is ALREADY fsynced on disk while `wal_durable.meta` failed.
@@ -2559,8 +2732,13 @@ pub const LsmEngine = struct {
 
         const prev = self.manifest.database_epoch;
         self.manifest.database_epoch = prev + 1;
-        self.manifest.save() catch |err| {
-            self.manifest.database_epoch = prev;
+        var renamed = false;
+        self.manifest.saveWithRenameFlag(&renamed) catch |err| {
+            if (renamed) {
+                self.setPoisoned();
+            } else {
+                self.manifest.database_epoch = prev;
+            }
             return err;
         };
         return self.manifest.database_epoch;
@@ -4375,5 +4553,396 @@ test "Wave 16: Pipelined 2-Phase Group Commit — durable visibility barrier, fa
             _ = std.posix.poll(&.{}, 2) catch {};
         }
         try testing.expect(db.stats().l0_count >= 1);
+    }
+}
+
+test "Wave 17 K5: explicit future snapshot_seq clamped during Phase 2, post-poison reader isolation, bg flush refusal, quiesce, sync-mode flush, and syncWal guard" {
+    const testing = std.testing;
+
+    const FaultIO = struct {
+        inner: StorageIO,
+        mutex: SyncMutex = .init,
+        cond: SyncCond = .init,
+        block_next_fsync: bool = false,
+        fsync_entered: bool = false,
+        release_fsync: bool = false,
+        fail_next_fsync: bool = false,
+        fail_next_sync_dir_after_rename: bool = false,
+        saw_manifest_rename: bool = false,
+
+        fn storageIO(self: *@This()) StorageIO {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .open = openFn,
+                    .close = closeFn,
+                    .pread = preadFn,
+                    .pwrite = pwriteFn,
+                    .fsync = fsyncFn,
+                    .truncate = truncateFn,
+                    .fileSize = fileSizeFn,
+                    .rename = renameFn,
+                    .remove = removeFn,
+                    .listDir = listDirFn,
+                    .mkdirAll = mkdirAllFn,
+                    .syncDir = syncDirFn,
+                    .advise = adviseFn,
+                },
+            };
+        }
+
+        fn openFn(ptr: *anyopaque, path: []const u8, flags: OpenFlags) StorageError!FileHandle {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.open(path, flags);
+        }
+        fn closeFn(ptr: *anyopaque, h: FileHandle) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.inner.close(h);
+        }
+        fn preadFn(ptr: *anyopaque, h: FileHandle, buf: []u8, off: u64) StorageError!usize {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.pread(h, buf, off);
+        }
+        fn pwriteFn(ptr: *anyopaque, h: FileHandle, data: []const u8, off: u64) StorageError!usize {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.pwrite(h, data, off);
+        }
+        fn fsyncFn(ptr: *anyopaque, h: FileHandle) StorageError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.mutex.lock();
+            if (self.block_next_fsync) {
+                self.block_next_fsync = false;
+                self.fsync_entered = true;
+                self.cond.broadcast();
+                while (!self.release_fsync) {
+                    self.cond.wait(&self.mutex);
+                }
+                self.release_fsync = false;
+            }
+            const should_fail = self.fail_next_fsync;
+            if (should_fail) self.fail_next_fsync = false;
+            self.mutex.unlock();
+
+            if (should_fail) return error.InputOutput;
+            return self.inner.fsync(h);
+        }
+        fn truncateFn(ptr: *anyopaque, h: FileHandle, nl: u64) StorageError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.truncate(h, nl);
+        }
+        fn fileSizeFn(ptr: *anyopaque, h: FileHandle) StorageError!u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.fileSize(h);
+        }
+        fn renameFn(ptr: *anyopaque, o: []const u8, n: []const u8) StorageError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try self.inner.rename(o, n);
+            if (std.mem.endsWith(u8, n, "/MANIFEST")) {
+                self.mutex.lock();
+                self.saw_manifest_rename = true;
+                self.mutex.unlock();
+            }
+        }
+        fn removeFn(ptr: *anyopaque, p: []const u8) StorageError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.remove(p);
+        }
+        fn listDirFn(ptr: *anyopaque, p: []const u8, alloc: Allocator) StorageError![][]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.listDir(p, alloc);
+        }
+        fn mkdirAllFn(ptr: *anyopaque, p: []const u8) StorageError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.mkdirAll(p);
+        }
+        fn syncDirFn(ptr: *anyopaque, p: []const u8) StorageError!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.mutex.lock();
+            const should_fail = self.fail_next_sync_dir_after_rename and self.saw_manifest_rename;
+            if (should_fail) {
+                self.fail_next_sync_dir_after_rename = false;
+                self.saw_manifest_rename = false;
+            }
+            self.mutex.unlock();
+            if (should_fail) return error.InputOutput;
+            return self.inner.syncDir(p);
+        }
+        fn adviseFn(ptr: *anyopaque, h: FileHandle, off: u64, len: u64, advice: io_mod.storage_io.FileAdvice) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.inner.advise(h, off, len, advice);
+        }
+    };
+
+    // 1. Explicit future snapshot_seq (and maxInt(u64)) clamped to durable_seq while Phase 2 is in flight,
+    //    plus Opus P1-7 syncWal guard while pipeline_batch_open is true.
+    {
+        var rng = io_mod.Rng.init(1701);
+        var clock = io_mod.SimClock.init(1_000_000_000);
+        var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+        defer sim.deinit();
+        var fio = FaultIO{ .inner = sim.storageIO() };
+
+        var db = try LsmEngine.open(testing.allocator, fio.storageIO(), clock.clock(), "k5_clamp", .{
+            .wal_sync_durable_meta_per_commit = false,
+            .background_compaction = false,
+        });
+        defer db.close();
+
+        _ = try db.applyBatch(&.{.{ .key = "k", .value = "durable-v1" }}, &.{}, true);
+        try testing.expectEqual(@as(u64, 1), db.latestDurableSeq());
+
+        db.beginWalPipelineBatch();
+        {
+            const vis = db.beginAppliedVisibility();
+            defer vis.deinit();
+            var wb = WriteBatch.init(testing.allocator);
+            defer wb.deinit();
+            try wb.put("k", "unsynced-v2");
+            try wb.put("k_only_unsynced", "secret");
+            _ = try db.applyWriteBatchDeferredSync(&wb);
+
+            // Opus P1-7: syncWal MUST NOT clear coalesce_buf while pipeline_batch_open is true!
+            try testing.expectError(error.WriteStall, db.syncWal(1));
+        }
+        var ticket = try db.detachPendingWal(1);
+        try testing.expectEqual(@as(u64, 2), db.latestAppliedSeq());
+        try testing.expectEqual(@as(u64, 1), db.latestDurableSeq());
+
+        // While Phase 2 is in flight (inflight == 1), explicit future snapshot_seq (2 and maxInt(u64))
+        // MUST clamp to durable_seq (1) across get, getPinnedWithCallback, iterator, and scan!
+        for ([_]u64{ 2, 999, std.math.maxInt(u64) }) |future_seq| {
+            const v = (try db.get("k", future_seq)).?;
+            defer testing.allocator.free(v);
+            try testing.expectEqualStrings("durable-v1", v);
+            try testing.expect((try db.get("k_only_unsynced", future_seq)) == null);
+
+            var got_cb = false;
+            try testing.expect(!(try db.getPinnedWithCallback("k_only_unsynced", future_seq, &got_cb, struct {
+                fn cb(flag: *bool, _: []const u8) !void {
+                    flag.* = true;
+                }
+            }.cb)));
+            try testing.expect(!got_cb);
+
+            const rows = try db.scan("", "", future_seq, testing.allocator);
+            defer freeScanResults(testing.allocator, rows);
+            try testing.expectEqual(@as(usize, 1), rows.len);
+            try testing.expectEqualStrings("durable-v1", rows[0].value);
+        }
+
+        // Complete Phase 2 -> now seq 2 becomes visible
+        try db.syncDetachedWal(&ticket);
+        try testing.expectEqual(@as(u64, 2), db.latestDurableSeq());
+        const v2 = (try db.get("k", std.math.maxInt(u64))).?;
+        defer testing.allocator.free(v2);
+        try testing.expectEqualStrings("unsynced-v2", v2);
+    }
+
+    // 2. Poisoned engine reader isolation even AFTER wal_pipeline_inflight == 0 (Opus P1-1)
+    //    AND sync-mode imm_mems flush after syncDetachedWal (Astra F12).
+    {
+        var rng = io_mod.Rng.init(1702);
+        var clock = io_mod.SimClock.init(1_000_000_000);
+        var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+        defer sim.deinit();
+        var fio = FaultIO{ .inner = sim.storageIO() };
+
+        var db = try LsmEngine.open(testing.allocator, fio.storageIO(), clock.clock(), "k5_poison_iso", .{
+            .max_memtable_bytes = 128,
+            .wal_sync_durable_meta_per_commit = false,
+            .background_compaction = false,
+            .auto_compact_on_flush = false,
+        });
+        defer db.close();
+
+        _ = try db.applyBatch(&.{.{ .key = "base", .value = "v0" }}, &.{}, true);
+        try testing.expectEqual(@as(u64, 1), db.latestDurableSeq());
+
+        // First verify sync-mode imm flush on successful syncDetachedWal (Astra F12)
+        db.beginWalPipelineBatch();
+        {
+            const vis = db.beginAppliedVisibility();
+            defer vis.deinit();
+            var wb = WriteBatch.init(testing.allocator);
+            defer wb.deinit();
+            try wb.put("sync_imm_1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+            _ = try db.applyWriteBatchDeferredSync(&wb);
+
+            var wb2 = WriteBatch.init(testing.allocator);
+            defer wb2.deinit();
+            try wb2.put("sync_imm_2", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+            _ = try db.applyWriteBatchDeferredSync(&wb2);
+        }
+        var ok_ticket = try db.detachPendingWal(2);
+        try testing.expect(db.stats().imm_memtable_count >= 1);
+        try testing.expectEqual(@as(usize, 0), db.stats().l0_count);
+        try db.syncDetachedWal(&ok_ticket);
+        // Sync-mode syncDetachedWal MUST have flushed the eligible immutable memtable to L0!
+        try testing.expectEqual(@as(usize, 0), db.stats().imm_memtable_count);
+        try testing.expect(db.stats().l0_count >= 1);
+
+        const durable_before_fail = db.latestDurableSeq();
+
+        // Now fail Phase 2 -> inflight drops to 0, engine is poisoned!
+        db.beginWalPipelineBatch();
+        {
+            const vis = db.beginAppliedVisibility();
+            defer vis.deinit();
+            var wb_fail = WriteBatch.init(testing.allocator);
+            defer wb_fail.deinit();
+            try wb_fail.put("base", "poisoned-uncommitted");
+            _ = try db.applyWriteBatchDeferredSync(&wb_fail);
+        }
+        var fail_ticket = try db.detachPendingWal(1);
+        fio.fail_next_fsync = true;
+        try testing.expectError(error.InputOutput, db.syncDetachedWal(&fail_ticket));
+
+        // Even though wal_pipeline_inflight == 0, poison MUST clamp latestSeq & openSnapshot to durable_seq
+        // and reject all reader APIs with EnginePoisoned!
+        try testing.expect(!db.isWalPipelineActive());
+        try testing.expect(db.isPoisoned());
+        try testing.expect(db.latestAppliedSeq() > durable_before_fail);
+        try testing.expectEqual(durable_before_fail, db.latestSeq());
+        const snap = try db.openSnapshot();
+        defer db.releaseSnapshot(snap);
+        try testing.expectEqual(durable_before_fail, snap.seq);
+        try testing.expectError(error.EnginePoisoned, db.get("base", null));
+        try testing.expectError(error.EnginePoisoned, db.get("base", std.math.maxInt(u64)));
+        try testing.expectError(error.EnginePoisoned, db.iterator("", "", null));
+    }
+
+    // 3. Background flush refuses to publish an immutable memtable after Phase 2 fails & poisons,
+    //    AND waitForWalPipelineQuiesce waits until inflight == 0 even when poisoned!
+    if (comptime can_use_threads) {
+        var rng = io_mod.Rng.init(1703);
+        var clock = io_mod.SimClock.init(1_000_000_000);
+        var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+        defer sim.deinit();
+        var fio = FaultIO{ .inner = sim.storageIO() };
+
+        var db = try LsmEngine.open(testing.allocator, fio.storageIO(), clock.clock(), "k5_bg_refuse", .{
+            .max_memtable_bytes = 128,
+            .background_compaction = true,
+            .auto_compact_on_flush = false,
+            .wal_sync_durable_meta_per_commit = false,
+        });
+        defer db.close();
+        try db.startBackgroundWorker();
+
+        db.beginWalPipelineBatch();
+        {
+            const vis = db.beginAppliedVisibility();
+            defer vis.deinit();
+            var wb1 = WriteBatch.init(testing.allocator);
+            defer wb1.deinit();
+            try wb1.put("bg_k1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+            _ = try db.applyWriteBatchDeferredSync(&wb1);
+
+            var wb2 = WriteBatch.init(testing.allocator);
+            defer wb2.deinit();
+            try wb2.put("bg_k2", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+            _ = try db.applyWriteBatchDeferredSync(&wb2);
+        }
+        var ticket = try db.detachPendingWal(2);
+        try testing.expect(db.stats().imm_memtable_count >= 1);
+
+        // Pause inside fsync, poison the engine while inflight == 1, verify waitForWalPipelineQuiesce
+        // blocks until the Phase 2 thread exits (even though poisoned!), and verify L0 remains 0!
+        fio.mutex.lock();
+        fio.block_next_fsync = true;
+        fio.fail_next_fsync = true;
+        fio.mutex.unlock();
+
+        var sync_err: ?anyerror = null;
+        const sync_th = try std.Thread.spawn(.{}, struct {
+            fn run(eng: *LsmEngine, t: *WalFlushTicket, out: *?anyerror) void {
+                eng.syncDetachedWal(t) catch |e| {
+                    out.* = e;
+                };
+            }
+        }.run, .{ &db, &ticket, &sync_err });
+
+        fio.mutex.lock();
+        while (!fio.fsync_entered) {
+            fio.cond.wait(&fio.mutex);
+        }
+        fio.mutex.unlock();
+
+        var quiesced = std.atomic.Value(bool).init(false);
+        const quiesce_th = try std.Thread.spawn(.{}, struct {
+            fn run(eng: *LsmEngine, done: *std.atomic.Value(bool)) void {
+                eng.waitForWalPipelineQuiesce();
+                done.store(true, .release);
+            }
+        }.run, .{ &db, &quiesced });
+
+        // Poison early; waitForWalPipelineQuiesce MUST stay blocked while sync_th is still in flight!
+        db.setPoisoned();
+        _ = std.posix.poll(&.{}, 10) catch {};
+        try testing.expect(!quiesced.load(.acquire));
+
+        // Release blocked fsync (which fails with InputOutput) -> sync_th exits, quiesce_th unblocks!
+        fio.mutex.lock();
+        fio.release_fsync = true;
+        fio.cond.broadcast();
+        fio.mutex.unlock();
+
+        sync_th.join();
+        quiesce_th.join();
+        try testing.expect(quiesced.load(.acquire));
+        try testing.expectEqual(error.InputOutput, sync_err.?);
+
+        // Give background worker time; it MUST NOT publish any L0 SSTable from the poisoned un-synced imm_mem!
+        _ = std.posix.poll(&.{}, 15) catch {};
+        try testing.expectEqual(@as(usize, 0), db.stats().l0_count);
+    }
+
+    // 4. K4-lsm: Manifest rename success + syncDir failure retains live SSTable, preserves next_sst_id,
+    //    poisons engine, and recovers cleanly on reopen!
+    {
+        var rng = io_mod.Rng.init(1704);
+        var clock = io_mod.SimClock.init(1_000_000_000);
+        var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+        defer sim.deinit();
+        var fio = FaultIO{ .inner = sim.storageIO() };
+
+        var expected_sst_id: u64 = 0;
+        {
+            var db = try LsmEngine.open(testing.allocator, fio.storageIO(), clock.clock(), "k4_rename_syncdir", .{
+                .max_memtable_bytes = 4096,
+                .auto_compact_on_flush = false,
+            });
+            defer db.close();
+
+            _ = try db.applyBatch(&.{
+                .{ .key = "persist_a", .value = "val-a" },
+                .{ .key = "persist_b", .value = "val-b" },
+            }, &.{}, true);
+
+            expected_sst_id = db.manifest.next_sst_id;
+            fio.saw_manifest_rename = false;
+            fio.fail_next_sync_dir_after_rename = true;
+            try testing.expectError(error.InputOutput, db.flush());
+
+            // Engine MUST be poisoned, next_sst_id MUST NOT have rolled back, and the live SST file MUST remain!
+            try testing.expect(db.isPoisoned());
+            try testing.expect(db.manifest.next_sst_id > expected_sst_id);
+        }
+
+        // Verify the SST file referenced by the renamed MANIFEST is STILL on disk and reopen succeeds!
+        var db2 = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "k4_rename_syncdir", .{
+            .max_memtable_bytes = 4096,
+            .auto_compact_on_flush = false,
+        });
+        defer db2.close();
+
+        try testing.expectEqual(@as(usize, 1), db2.manifest.levels[0].items.len);
+        try testing.expectEqual(expected_sst_id, db2.manifest.levels[0].items[0].id);
+        const va = (try db2.get("persist_a", null)).?;
+        defer testing.allocator.free(va);
+        try testing.expectEqualStrings("val-a", va);
+        const vb = (try db2.get("persist_b", null)).?;
+        defer testing.allocator.free(vb);
+        try testing.expectEqualStrings("val-b", vb);
     }
 }
