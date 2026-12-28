@@ -1436,3 +1436,105 @@ test("Wave 2 Regression (P0-B, P1-09, P1-11, __zdbJson, IDB tx.oncomplete): rest
     await fs.rm(cliDir, { recursive: true, force: true });
   }
 });
+
+test("OfflineZdbClient.collection() and .doc() support offline+online .watch(), honest ResultEnvelopes, and 0ms sync reads", async () => {
+  type Note = { title: string; score: number };
+  const transport = new MockOfflineServerTransport();
+  const storage = new MemoryPersistenceAdapter();
+  const client = new OfflineZdbClient({
+    transport,
+    storage,
+    online: true,
+    identity: { tenant: "acme", subject: "alice" },
+  });
+  await client.init();
+
+  const colEvents: ResultEnvelope<RecordEnvelope<Note>[]>[] = [];
+  const docEvents: ResultEnvelope<Note | typeof ABSENT>[] = [];
+
+  // 1. Both collection.watch() and collection.doc(id).watch() must work seamlessly on OfflineZdbClient!
+  const unsubCol = await client
+    .collection<Note>("/orgs/acme/posts")
+    .orderBy("score", "asc")
+    .watch((env) => {
+      colEvents.push(env);
+    });
+  const n1Ref = client.collection<Note>("/orgs/acme/posts").doc("n1");
+  const unsubDoc = await n1Ref.watch((env) => {
+    docEvents.push(env);
+  });
+
+  // Online write via doc ref
+  await n1Ref.set({ title: "First", score: 10 });
+  const gotOnline = await client.doc<Note>("/orgs/acme/posts/n1").get();
+  assert.notEqual(gotOnline, ABSENT);
+  if (gotOnline !== ABSENT) {
+    assert.equal(gotOnline.title, "First");
+    assert.equal(gotOnline.score, 10);
+  }
+  assert.ok(colEvents.some((e) => e.data.length === 1 && e.data[0].path === "/orgs/acme/posts/n1"));
+  assert.ok(docEvents.some((e) => e.data !== ABSENT && e.data.title === "First"));
+
+  // 2. Go offline: mutations through collection.doc() produce honest pendingWrites=true envelopes & sync reads!
+  await client.simulateOffline();
+  await client.collection<Note>("/orgs/acme/posts").doc("n2").set({ title: "Offline Note", score: 5 });
+  await n1Ref.update({ title: "First Updated Offline" });
+
+  const syncList = client.collection<Note>("/orgs/acme/posts").orderBy("score", "asc").listSync();
+  assert.equal(syncList.pendingWrites, true);
+  assert.equal(syncList.data.length, 2);
+  assert.equal(syncList.data[0].path, "/orgs/acme/posts/n2");
+  assert.equal(syncList.data[1].path, "/orgs/acme/posts/n1");
+
+  const asyncListEnv = await client.collection<Note>("/orgs/acme/posts").list();
+  assert.equal(asyncListEnv.pendingWrites, true);
+  assert.equal(asyncListEnv.data.length, 2);
+
+  const syncDoc = n1Ref.getSync();
+  assert.equal(syncDoc.pendingWrites, true);
+  assert.notEqual(syncDoc.data, ABSENT);
+  if (syncDoc.data !== ABSENT) {
+    assert.equal(syncDoc.data.title, "First Updated Offline");
+  }
+
+  const asyncDocEnv = await n1Ref.getEnvelope();
+  assert.equal(asyncDocEnv.pendingWrites, true);
+  assert.notEqual(asyncDocEnv.data, ABSENT);
+  if (asyncDocEnv.data !== ABSENT) {
+    assert.equal(asyncDocEnv.data.title, "First Updated Offline");
+  }
+
+  // Reactive watchers must have received the offline optimistic updates
+  const lastCol = colEvents[colEvents.length - 1];
+  assert.equal(lastCol.data.length, 2);
+  assert.equal(lastCol.pendingWrites, true);
+  const lastDoc = docEvents[docEvents.length - 1];
+  assert.notEqual(lastDoc.data, ABSENT);
+  if (lastDoc.data !== ABSENT) {
+    assert.equal(lastDoc.data.title, "First Updated Offline");
+  }
+
+  // 3. Reconnect drains outbox & clears pendingWrites across watchers and refs
+  const report = await client.reconnect();
+  assert.equal(report.drain.acked.length, 2);
+  assert.equal(report.drain.rejected.length, 0);
+
+  const finalDocs = await client.collection<Note>("/orgs/acme/posts").get();
+  assert.equal(finalDocs.length, 2);
+  const byPath = new Map(finalDocs.map((d) => [d.path, d.payload]));
+  assert.equal(byPath.get("/orgs/acme/posts/n2")?.title, "Offline Note");
+  assert.equal(byPath.get("/orgs/acme/posts/n1")?.title, "First Updated Offline");
+
+  const finalSyncSorted = client.collection<Note>("/orgs/acme/posts").orderBy("score", "asc").listSync();
+  assert.equal(finalSyncSorted.pendingWrites, false);
+  assert.equal(finalSyncSorted.data[0].path, "/orgs/acme/posts/n2");
+  assert.equal(finalSyncSorted.data[1].path, "/orgs/acme/posts/n1");
+
+  const finalEnv = await n1Ref.getEnvelope();
+  assert.equal(finalEnv.pendingWrites, false);
+  assert.equal(finalEnv.source, "server");
+
+  await unsubCol();
+  await unsubDoc();
+  await client.close();
+});

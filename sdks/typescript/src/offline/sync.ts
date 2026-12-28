@@ -33,8 +33,6 @@ import {
 import { hasSubscribeQuerySpec, normalizeFilterOp, normalizeSortDirection } from "../wire.ts";
 import { ZdbClient, computeReconnectDelayMs } from "../client.ts";
 import {
-  ZdbCollectionRef,
-  ZdbDocRef,
   normalizeOrBranches,
   type AuthChangeListener,
   type AuthChangePhase,
@@ -888,12 +886,12 @@ export class OfflineZdbClient implements ZdbTransport {
     return new OfflineZdbBuilder<T>(this, path);
   }
 
-  collection<T = Record<string, ZdbValue>>(path: string): ZdbCollectionRef<T> {
-    return new ZdbCollectionRef<T>(this, path);
+  collection<T = Record<string, ZdbValue>>(path: string): OfflineZdbCollectionRef<T> {
+    return new OfflineZdbCollectionRef<T>(this, path);
   }
 
-  doc<T = Record<string, ZdbValue>>(path: string): ZdbDocRef<T> {
-    return new ZdbDocRef<T>(this, path);
+  doc<T = Record<string, ZdbValue>>(path: string): OfflineZdbDocRef<T> {
+    return new OfflineZdbDocRef<T>(this, path);
   }
 
   /**
@@ -2782,6 +2780,186 @@ export class OfflineZdbBuilder<T = ZdbValue> {
       rangeReads: txDef.rangeReads,
       ops: txDef.ops,
     });
+  }
+}
+
+/**
+ * Offline-first strongly-typed document handle returned by `offlineClient.doc<T>(path)`
+ * or `offlineClient.collection<T>(path).doc(id)`.
+ * Supports 0ms synchronous reads (`getSync`), honest offline/optimistic `ResultEnvelope`s,
+ * and reactive offline+online `.watch()`.
+ */
+export class OfflineZdbDocRef<T = Record<string, ZdbValue>> {
+  readonly path: string;
+  private readonly builder: OfflineZdbBuilder<T>;
+
+  constructor(client: OfflineZdbClient, path: string) {
+    this.path = path;
+    this.builder = new OfflineZdbBuilder<T>(client, path);
+  }
+
+  include(...refFields: string[]): this {
+    this.builder.include(...refFields);
+    return this;
+  }
+
+  /**
+   * 0ms synchronous RAM read from reactive mirror (0 FFI/WASM calls).
+   */
+  getSync(): ResultEnvelope<T | typeof ABSENT> {
+    return this.builder.getSync() as ResultEnvelope<T | typeof ABSENT>;
+  }
+
+  async get(): Promise<T | typeof ABSENT> {
+    const env = await this.builder.get();
+    return env.data as T | typeof ABSENT;
+  }
+
+  async getEnvelope(): Promise<ResultEnvelope<T | typeof ABSENT>> {
+    return (await this.builder.get()) as ResultEnvelope<T | typeof ABSENT>;
+  }
+
+  async set(value: T, opts: MutationOptions = {}): Promise<MutationReceipt> {
+    return this.builder.set(value, opts);
+  }
+
+  async update(patch: Partial<T>, opts: MutationOptions = {}): Promise<MutationReceipt> {
+    return this.builder.update(patch, opts);
+  }
+
+  async patch(fields: Partial<T> | Record<string, ZdbValue>, opts: MutationOptions = {}): Promise<MutationReceipt> {
+    return this.builder.patch(fields, opts);
+  }
+
+  async increment(delta: bigint | number, opts: MutationOptions = {}): Promise<MutationReceipt> {
+    return this.builder.increment(delta, opts);
+  }
+
+  async compareAndSet(
+    expectedRevision: bigint | number,
+    expectedGeneration: bigint | number,
+    value: T,
+    opts: MutationOptions = {},
+  ): Promise<MutationReceipt> {
+    return this.builder.compareAndSet(expectedRevision, expectedGeneration, value as unknown as ZdbValue, opts);
+  }
+
+  async delete(opts: MutationOptions = {}): Promise<MutationReceipt> {
+    return this.builder.delete(opts);
+  }
+
+  async watch(
+    cb: OfflineWatchCallback<T | typeof ABSENT>,
+    opts: OfflineWatchOptions = {},
+  ): Promise<() => Promise<void>> {
+    return this.builder.watch(cb as OfflineWatchCallback<ZdbValue | RecordEnvelope[]>, {
+      ...opts,
+      kind: opts.kind ?? SubscriptionKind.EXACT_PATH,
+    });
+  }
+}
+
+/**
+ * Offline-first strongly-typed collection handle returned by `offlineClient.collection<T>(path)`.
+ * Supports 0ms synchronous reads (`listSync`), honest offline/optimistic `ResultEnvelope`s,
+ * fluent queries, and reactive offline+online `.watch()`.
+ */
+export class OfflineZdbCollectionRef<T = Record<string, ZdbValue>> {
+  readonly path: string;
+  private readonly client: OfflineZdbClient;
+  private readonly builder: OfflineZdbBuilder<T>;
+
+  constructor(client: OfflineZdbClient, path: string) {
+    this.client = client;
+    this.path = path;
+    this.builder = new OfflineZdbBuilder<T>(client, path);
+  }
+
+  doc(id: string): OfflineZdbDocRef<T> {
+    const cleanId = id.startsWith("/") ? id.slice(1) : id;
+    const base = this.path.endsWith("/") ? this.path.slice(0, -1) : this.path;
+    return new OfflineZdbDocRef<T>(this.client, `${base}/${cleanId}`);
+  }
+
+  where(field: (keyof T & string) | (string & {}), op: FilterOpInput, value: ZdbValue): this {
+    this.builder.where(field, op, value);
+    return this;
+  }
+
+  or(...branches: OrBranchInput[]): this {
+    this.builder.or(...branches);
+    return this;
+  }
+
+  fulltext(field: (keyof T & string) | (string & {}), query: string): this {
+    this.builder.fulltext(field, query);
+    return this;
+  }
+
+  orderBy(field: (keyof T & string) | (string & {}), direction: SortDirectionInput = "asc"): this {
+    this.builder.orderBy(field, direction);
+    return this;
+  }
+
+  limit(n: number): this {
+    this.builder.limit(n);
+    return this;
+  }
+
+  shallow(enabled = true): this {
+    this.builder.shallow(enabled);
+    return this;
+  }
+
+  depth(n: number): this {
+    this.builder.depth(n);
+    return this;
+  }
+
+  select(...fields: Array<(keyof T & string) | (string & {})>): this {
+    this.builder.select(...fields);
+    return this;
+  }
+
+  include(...refFields: string[]): this {
+    this.builder.include(...refFields);
+    return this;
+  }
+
+  cursor(pc: PageCursor): this {
+    this.builder.cursor(pc);
+    return this;
+  }
+
+  /**
+   * 0ms synchronous RAM read from reactive mirror (0 FFI/WASM calls).
+   */
+  listSync(): ResultEnvelope<RecordEnvelope<T>[]> {
+    return this.builder.listSync();
+  }
+
+  async get(): Promise<RecordEnvelope<T>[]> {
+    const env = await this.builder.list();
+    return env.data;
+  }
+
+  async list(): Promise<ResultEnvelope<RecordEnvelope<T>[]>> {
+    return this.builder.list();
+  }
+
+  async count(): Promise<ResultEnvelope<bigint>> {
+    return this.builder.count();
+  }
+
+  async explain(): Promise<ExplainReport> {
+    return this.builder.explain();
+  }
+
+  async watch(
+    cb: OfflineWatchCallback<RecordEnvelope<T>[]>,
+    opts: Omit<OfflineWatchOptions, "kind"> = {},
+  ): Promise<() => Promise<void>> {
+    return this.builder.watchCollection(cb as OfflineWatchCallback<ZdbValue | RecordEnvelope[]>, opts);
   }
 }
 
