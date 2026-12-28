@@ -443,7 +443,6 @@ pub const Executor = struct {
                 if (sr.index_def != null and can_early_stop) {
                     const idx_def = sr.index_def.?.asDef();
                     var entries: [32]PrefetchEntry = undefined;
-                    var prefetch_keys: [32][]const u8 = undefined;
 
                     while (!early_stop_has_more) {
                         _ = batch_arena.reset(.retain_capacity);
@@ -452,7 +451,6 @@ pub const Executor = struct {
                         const need = (eff_limit +| 1) -| candidates.items.len;
                         const batch_target: usize = @min(@max(need, 1), entries.len);
                         var entry_count: usize = 0;
-                        var prefetch_count: usize = 0;
 
                         while (entry_count < batch_target) {
                             const kv = (try it.next()) orelse break;
@@ -478,18 +476,10 @@ pub const Executor = struct {
                             const owned_path = if (view.owned) view.path else try batch_alloc.dupe(u8, view.path);
                             const rec_key = try storage_codec.encodeRecordKey(batch_alloc, plan.partition_id, Path{ .bytes = owned_path });
                             entries[entry_count] = .{ .path = owned_path, .rec_key = rec_key, .skip_fetch = false };
-                            prefetch_keys[prefetch_count] = rec_key;
-                            prefetch_count += 1;
                             entry_count += 1;
                         }
 
                         if (entry_count == 0) break;
-
-                        if (prefetch_count > 0) {
-                            if (comptime @hasDecl(storage.LsmEngine, "prefetchKeys")) {
-                                engine.lsm.prefetchKeys(prefetch_keys[0..prefetch_count], snap.seq);
-                            }
-                        }
 
                         for (entries[0..entry_count]) |ent| {
                             records_scanned += 1;

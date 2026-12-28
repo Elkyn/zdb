@@ -2210,15 +2210,10 @@ pub const ServerRuntime = struct {
         }
         self.unlockEngineExclusive();
 
-        // Release Phase 1 leadership & wake next queued leader IMMEDIATELY BEFORE `fdatasync`
-        // so batch k+1 runs Phase 1 Apply in parallel with batch k's Phase 2 disk sync, while
-        // concurrent readers run freely at `durable_seq` without blocking on `fdatasync`!
-        self.gc_mutex.lockUncancelable(self.io);
-        self.gc_leader_active = false;
-        if (self.gc_queue.items.len > 0) {
-            self.gc_queue.items[0].cond.signal(self.io);
-        }
-        self.gc_mutex.unlock(self.io);
+        // Note: `engine_rwlock` is released BEFORE Phase 2 `fdatasync` so concurrent readers NEVER
+        // stall on disk sync, while `gc_leader_active` remains held through Phase 2 so all writers
+        // arriving during the ~0.5 ms `fdatasync` coalesce into ONE full batch instead of spawning
+        // N solo 1-write `fdatasync`s behind `wal_io_mutex`.
 
         // --- PHASE 2 (Durable WAL `pwriteAll + fdatasync`, ZERO `engine_rwlock` held!) ---
         var sync_failed = (detach_err != null);
@@ -2277,20 +2272,20 @@ pub const ServerRuntime = struct {
             }
         }
 
-        // Immediately mark completed waiters done & signal each follower individually
-        // (zero extra `gc_mutex` lock at 1c when `batch.len == 1`!).
-        if (batch.len > 1) {
-            self.gc_mutex.lockUncancelable(self.io);
-            for (batch) |w| {
-                w.done = true;
-                if (w != &waiter) {
-                    w.cond.signal(self.io);
-                }
+        // Immediately mark completed waiters done, signal each follower individually, release
+        // leadership, and wake the next coalesced batch head BEFORE metrics & realtime broadcast.
+        self.gc_mutex.lockUncancelable(self.io);
+        for (batch) |w| {
+            w.done = true;
+            if (w != &waiter) {
+                w.cond.signal(self.io);
             }
-            self.gc_mutex.unlock(self.io);
-        } else {
-            waiter.done = true;
         }
+        self.gc_leader_active = false;
+        if (self.gc_queue.items.len > 0) {
+            self.gc_queue.items[0].cond.signal(self.io);
+        }
+        self.gc_mutex.unlock(self.io);
 
         // Record lock-free commit metrics after waking followers.
         if (ok_count > 0) {
