@@ -55,7 +55,6 @@
       <div class="sidebar-group">
         <div class="sidebar-title">Technical Specs</div>
         <ul class="sidebar-nav">
-          <li><a href="architecture.html">Architecture Plan (FR)</a></li>
           <li><a href="codecs.html">Binary &amp; Storage Codecs</a></li>
           <li><a href="semantic-contract.html">Semantic Contract</a></li>
           <li><a href="deploy-topologies.html" class="active" aria-current="page">Deploy Topologies</a></li>
@@ -72,7 +71,7 @@
 
 <h1 id="zdb-deployment-topologies-local-verification-guide-deploy-topologies-md">ZDB Deployment Topologies &amp; Local Verification Guide (<code>DEPLOY_TOPOLOGIES.md</code>)</h1>
 
-<p><strong>Status</strong>: Canonical (Jalon 3–5)<br /><strong>Scope</strong>: All five ZDB deployment topologies from <a href="architecture.html"><code>ARCHITECTURE_PLAN.md</code></a> Section 9, stateless Gateway/Core separation, S3/GCS-compatible backup/restore (<code>database_epoch</code>), declarative manifests under <code>deploy/</code>, and <strong>local-only</strong> verification procedures.</p>
+<p><strong>Status</strong>: Canonical<br /><strong>Scope</strong>: All five ZDB deployment topologies, stateless Gateway/Core separation, S3/GCS-compatible backup/restore (<code>database_epoch</code>), declarative manifests under <code>deploy/</code>, and <strong>local-only</strong> verification procedures.</p>
 
 <blockquote class="callout">
 <p><strong>Local-Only Declarative Manifests</strong>: All container images, Docker Compose profiles, Kubernetes StatefulSet manifests, and Knative/Cloud Run service manifests in <code>deploy/</code> are declarative reference configurations. Every verification procedure in this guide runs strictly locally via Zig test suites, multi-process localhost topologies, deterministic simulation testing (DST), or local container/filesystem archive endpoints (<code>ZDB_ARCHIVE_ENDPOINT</code>) — without provisioning live cloud infrastructure.</p>
@@ -80,8 +79,8 @@
 
 <hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
 
-<section id="1-deployment-modes-overview-architecture-plan-md-9">
-<h2>1. Deployment Modes Overview (<a href="architecture.html"><code>ARCHITECTURE_PLAN.md</code></a> §9)</h2>
+<section id="1-deployment-modes-overview">
+<h2>1. Deployment Modes Overview</h2>
 
 <div class="table-wrap">
 <table>
@@ -203,7 +202,7 @@
 
 <h3 id="mode-5-backup-restore-database-epoch-segmentstore-extension">Mode 5: Backup/Restore (<code>database_epoch</code>) &amp; <code>SegmentStore</code> Extension</h3>
 
-<p>Per <a href="architecture.html"><code>ARCHITECTURE_PLAN.md</code></a> and <a href="codecs.html"><code>SPEC_CODECS.md</code></a>, <strong>primary durability is always local WAL/LSM or Raft quorum</strong>, never remote object storage ahead of local/Raft commit. Archive storage (<code>ZDB_ARCHIVE_ENDPOINT</code>) is used strictly for consistent backups, MVCC snapshots, and WAL/ChangeJournal archiving:</p>
+<p>Per <a href="semantic-contract.html"><code>SPEC_SEMANTIC_CONTRACT.md</code></a> and <a href="codecs.html"><code>SPEC_CODECS.md</code></a>, <strong>primary durability is always local WAL/LSM or Raft quorum</strong>, never remote object storage ahead of local/Raft commit. Archive storage (<code>ZDB_ARCHIVE_ENDPOINT</code>) is used strictly for consistent backups, MVCC snapshots, and WAL/ChangeJournal archiving:</p>
 
 <ol>
 <li><strong>Consistent Checkpoint Export</strong>: <code>server/archive/backup_restore.zig</code> pins an MVCC snapshot at <code>revision</code> <code>R</code>, reads immutable SSTables and <code>Manifest</code> via <code>SegmentStore</code>, and writes SHA-256 verified segments + metadata to a local directory path (<code>--archive-endpoint ./archive</code>) or HTTP archive endpoint (<code>server/archive/local_object_store.zig</code> with optional <code>ZDB_ARCHIVE_BEARER_TOKEN</code> header).
@@ -443,7 +442,7 @@ for p in sorted(pathlib.Path(&quot;deploy&quot;).glob(&quot;*.y*ml&quot;)):
 
     <aside class="docs-toc" aria-label="On this page">
       <div class="docs-toc-title">On this page</div>
-      <a href="#1-deployment-modes-overview-architecture-plan-md-9" class="active">1. Deployment Modes Overview (ARCHITECTURE_PLAN.md §9)</a>
+      <a href="#1-deployment-modes-overview" class="active">1. Deployment Modes Overview</a>
       <a href="#2-mode-by-mode-architecture-contracts">2. Mode-by-Mode Architecture &amp; Contracts</a>
       <a href="#mode-1-embedded-sqlite-like-zero-external-dependencies" style="padding-left:20px;font-size:0.78rem">Mode 1: Embedded (SQLite-like, Zero External Dependencies)</a>
       <a href="#mode-2-single-node-server" style="padding-left:20px;font-size:0.78rem">Mode 2: Single-Node Server</a>
@@ -468,7 +467,6 @@ for p in sorted(pathlib.Path(&quot;deploy&quot;).glob(&quot;*.y*ml&quot;)):
       <div class="footer-links">
         <a href="../index.html">Home</a>
         <a href="../docs.html">Documentation</a>
-        <a href="architecture.html">Architecture</a>
         <a href="codecs.html">Codecs</a>
         <a href="semantic-contract.html">Semantics</a>
         <a href="deploy-topologies.html">Deploy</a>

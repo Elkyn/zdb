@@ -1,13 +1,13 @@
 # ZDB Deployment Topologies & Local Verification Guide (`DEPLOY_TOPOLOGIES.md`)
 
-**Status**: Canonical (Jalon 3–5)  
-**Scope**: All five ZDB deployment topologies from [`ARCHITECTURE_PLAN.md`](ARCHITECTURE_PLAN.md) Section 9, stateless Gateway/Core separation, S3/GCS-compatible backup/restore (`database_epoch`), declarative manifests under `deploy/`, and **local-only** verification procedures.
+**Status**: Canonical  
+**Scope**: All five ZDB deployment topologies, stateless Gateway/Core separation, S3/GCS-compatible backup/restore (`database_epoch`), declarative manifests under `deploy/`, and **local-only** verification procedures.
 
 > **Local-Only Declarative Manifests**: All container images, Docker Compose profiles, Kubernetes StatefulSet manifests, and Knative/Cloud Run service manifests in `deploy/` are declarative reference configurations. Every verification procedure in this guide runs strictly locally via Zig test suites, multi-process localhost topologies, deterministic simulation testing (DST), or local container/filesystem archive endpoints (`ZDB_ARCHIVE_ENDPOINT`) — without provisioning live cloud infrastructure.
 
 ---
 
-## 1. Deployment Modes Overview ([`ARCHITECTURE_PLAN.md`](ARCHITECTURE_PLAN.md) §9)
+## 1. Deployment Modes Overview
 
 | Mode | Topology | Primary Durability | Use Case | Declarative Artifacts |
 | :--- | :--- | :--- | :--- | :--- |
@@ -90,7 +90,7 @@ Scales write throughput and storage horizontally beyond a single Raft group:
 
 ### Mode 5: Backup/Restore (`database_epoch`) & `SegmentStore` Extension
 
-Per [`ARCHITECTURE_PLAN.md`](ARCHITECTURE_PLAN.md) and [`SPEC_CODECS.md`](SPEC_CODECS.md), **primary durability is always local WAL/LSM or Raft quorum**, never remote object storage ahead of local/Raft commit. Archive storage (`ZDB_ARCHIVE_ENDPOINT`) is used strictly for consistent backups, MVCC snapshots, and WAL/ChangeJournal archiving:
+Per [`SPEC_SEMANTIC_CONTRACT.md`](SPEC_SEMANTIC_CONTRACT.md) and [`SPEC_CODECS.md`](SPEC_CODECS.md), **primary durability is always local WAL/LSM or Raft quorum**, never remote object storage ahead of local/Raft commit. Archive storage (`ZDB_ARCHIVE_ENDPOINT`) is used strictly for consistent backups, MVCC snapshots, and WAL/ChangeJournal archiving:
 
 1. **Consistent Checkpoint Export**: `server/archive/backup_restore.zig` pins an MVCC snapshot at `revision` `R`, reads immutable SSTables and `Manifest` via `SegmentStore`, and writes SHA-256 verified segments + metadata to a local directory path (`--archive-endpoint ./archive`) or HTTP archive endpoint (`server/archive/local_object_store.zig` with optional `ZDB_ARCHIVE_BEARER_TOKEN` header).
 2. **Restore & `database_epoch` Bump**: Restoring from backup atomically increments `database_epoch` in metadata family `0x05`.

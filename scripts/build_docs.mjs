@@ -20,16 +20,6 @@ const SPECS_DIR = path.join(DOCS_DIR, "specs");
 
 const SPECS = [
   {
-    src: "ARCHITECTURE_PLAN.md",
-    out: "architecture.html",
-    title: "Architecture Plan (FR) — ZDB Specs",
-    shortTitle: "Architecture Plan (FR)",
-    badge: "Spec · FR",
-    lang: "fr",
-    description:
-      "Full ZDB system architecture, Multi-Raft partitioning, storage tiers, codecs, and implementation plan (FR).",
-  },
-  {
     src: "SPEC_CODECS.md",
     out: "codecs.html",
     title: "Binary & Storage Codecs — ZDB Specs",
@@ -91,7 +81,6 @@ const FORBIDDEN_CHECK_FILES = [
   path.join(DOCS_DIR, "index.html"),
   path.join(DOCS_DIR, "docs.html"),
   path.join(REPO_ROOT, "README.md"),
-  path.join(SPECS_DIR, "architecture.html"),
   path.join(SPECS_DIR, "codecs.html"),
   path.join(SPECS_DIR, "semantic-contract.html"),
   path.join(SPECS_DIR, "deploy-topologies.html"),
@@ -655,7 +644,6 @@ ${tocHtml}
       <div class="footer-links">
         <a href="../index.html">Home</a>
         <a href="../docs.html">Documentation</a>
-        <a href="architecture.html">Architecture</a>
         <a href="codecs.html">Codecs</a>
         <a href="semantic-contract.html">Semantics</a>
         <a href="deploy-topologies.html">Deploy</a>

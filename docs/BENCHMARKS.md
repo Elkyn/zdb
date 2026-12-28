@@ -1,6 +1,6 @@
 # ZDB Benchmarks & Observability Guide
 
-> **Reference Specifications**: [`SPEC_SEMANTIC_CONTRACT.md`](SPEC_SEMANTIC_CONTRACT.md) · [`SPEC_CODECS.md`](SPEC_CODECS.md) · [`ARCHITECTURE_PLAN.md`](ARCHITECTURE_PLAN.md) §10.2
+> **Reference Specifications**: [`SPEC_SEMANTIC_CONTRACT.md`](SPEC_SEMANTIC_CONTRACT.md) · [`SPEC_CODECS.md`](SPEC_CODECS.md) · [`DEPLOY_TOPOLOGIES.md`](DEPLOY_TOPOLOGIES.md)
 
 The ZDB benchmark suite (`bench/` / `zig build bench`) exercises both:
 
@@ -118,7 +118,7 @@ Every workload reports `ops`, `ops/sec`, and exact nanosecond-measured **p50, p9
 
 ---
 
-## 4. Interpreting the 15 Mandatory Observability Metrics ([`ARCHITECTURE_PLAN.md`](ARCHITECTURE_PLAN.md) §10.2)
+## 4. Interpreting the 15 Mandatory Observability Metrics
 
 These 15 metrics are emitted both by the live server (`/metrics` in Prometheus & JSON formats) and at the end of every `zdb-bench` run:
 

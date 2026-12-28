@@ -55,7 +55,6 @@
       <div class="sidebar-group">
         <div class="sidebar-title">Technical Specs</div>
         <ul class="sidebar-nav">
-          <li><a href="architecture.html">Architecture Plan (FR)</a></li>
           <li><a href="codecs.html">Binary &amp; Storage Codecs</a></li>
           <li><a href="semantic-contract.html">Semantic Contract</a></li>
           <li><a href="deploy-topologies.html">Deploy Topologies</a></li>
@@ -73,7 +72,7 @@
 <h1 id="zdb-benchmarks-observability-guide">ZDB Benchmarks &amp; Observability Guide</h1>
 
 <blockquote class="callout">
-<p><strong>Reference Specifications</strong>: <a href="semantic-contract.html"><code>SPEC_SEMANTIC_CONTRACT.md</code></a> · <a href="codecs.html"><code>SPEC_CODECS.md</code></a> · <a href="architecture.html"><code>ARCHITECTURE_PLAN.md</code></a> §10.2</p>
+<p><strong>Reference Specifications</strong>: <a href="semantic-contract.html"><code>SPEC_SEMANTIC_CONTRACT.md</code></a> · <a href="codecs.html"><code>SPEC_CODECS.md</code></a> · <a href="deploy-topologies.html"><code>DEPLOY_TOPOLOGIES.md</code></a></p>
 </blockquote>
 
 <p>The ZDB benchmark suite (<code>bench/</code> / <code>zig build bench</code>) exercises both:</p>
@@ -271,8 +270,8 @@ zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
 
 </section>
 
-<section id="4-interpreting-the-15-mandatory-observability-metrics-architecture-plan-md-10-2">
-<h2>4. Interpreting the 15 Mandatory Observability Metrics (<a href="architecture.html"><code>ARCHITECTURE_PLAN.md</code></a> §10.2)</h2>
+<section id="4-interpreting-the-15-mandatory-observability-metrics">
+<h2>4. Interpreting the 15 Mandatory Observability Metrics</h2>
 
 <p>These 15 metrics are emitted both by the live server (<code>/metrics</code> in Prometheus &amp; JSON formats) and at the end of every <code>zdb-bench</code> run:</p>
 
@@ -528,7 +527,7 @@ zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
       <a href="#2-cli-usage">2. CLI Usage</a>
       <a href="#supported-cli-flags" style="padding-left:20px;font-size:0.78rem">Supported CLI Flags</a>
       <a href="#3-the-12-application-workloads">3. The 12 Application Workloads</a>
-      <a href="#4-interpreting-the-15-mandatory-observability-metrics-architecture-plan-md-10-2">4. Interpreting the 15 Mandatory Observability Metrics (ARCHITECTURE_PLAN.md §10.2)</a>
+      <a href="#4-interpreting-the-15-mandatory-observability-metrics">4. Interpreting the 15 Mandatory Observability Metrics</a>
       <a href="#5-live-server-end-to-end-e2e-benchmark-suite-e2e">5. Live-Server End-to-End (E2E) Benchmark Suite (--e2e)</a>
       <a href="#6-recorded-historical-campaign-results-comparative-gcp-benchmarks-wave-16-1-commit-1eebb19">6. Recorded Historical Campaign Results — Comparative GCP Benchmarks (Wave 16.1, Commit 1eebb19)</a>
       <a href="#6-1-hardware-build-methodology" style="padding-left:20px;font-size:0.78rem">6.1 Hardware, Build &amp; Methodology</a>
@@ -549,7 +548,6 @@ zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
       <div class="footer-links">
         <a href="../index.html">Home</a>
         <a href="../docs.html">Documentation</a>
-        <a href="architecture.html">Architecture</a>
         <a href="codecs.html">Codecs</a>
         <a href="semantic-contract.html">Semantics</a>
         <a href="deploy-topologies.html">Deploy</a>

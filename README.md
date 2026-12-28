@@ -204,11 +204,11 @@ ZdbEmbeddedEngine.open(
                             S3 / GCS / Local Archive Store
 ```
 
-For full design specifications, see:
-- [`docs/ARCHITECTURE_PLAN.md`](docs/ARCHITECTURE_PLAN.md)
+For full technical specifications, see:
 - [`docs/SPEC_SEMANTIC_CONTRACT.md`](docs/SPEC_SEMANTIC_CONTRACT.md)
 - [`docs/SPEC_CODECS.md`](docs/SPEC_CODECS.md)
 - [`docs/DEPLOY_TOPOLOGIES.md`](docs/DEPLOY_TOPOLOGIES.md)
+- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)
 
 ---
 
