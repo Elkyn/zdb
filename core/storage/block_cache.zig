@@ -110,8 +110,35 @@ const CacheNode = struct {
     key: BlockKey,
     data: []u8,
     segment: Segment,
+    refcount: std.atomic.Value(u32) = .init(1),
     prev: ?*CacheNode = null,
     next: ?*CacheNode = null,
+
+    inline fn retain(self: *CacheNode) void {
+        _ = self.refcount.fetchAdd(1, .monotonic);
+    }
+
+    inline fn release(self: *CacheNode, allocator: Allocator) void {
+        if (self.refcount.fetchSub(1, .acq_rel) == 1) {
+            allocator.free(self.data);
+            allocator.destroy(self);
+        }
+    }
+};
+
+/// Zero-copy refcounted handle to a cached SSTable block.
+/// Keeps the underlying slice alive even if the block is concurrently evicted or invalidated.
+pub const PinnedBlock = struct {
+    node: *CacheNode,
+    allocator: Allocator,
+
+    pub inline fn bytes(self: PinnedBlock) []const u8 {
+        return self.node.data;
+    }
+
+    pub inline fn release(self: PinnedBlock) void {
+        self.node.release(self.allocator);
+    }
 };
 
 const LruList = struct {
@@ -187,9 +214,7 @@ const CacheShard = struct {
     fn deinit(self: *CacheShard, allocator: Allocator) void {
         var it = self.map.valueIterator();
         while (it.next()) |node_ptr| {
-            const node = node_ptr.*;
-            allocator.free(node.data);
-            allocator.destroy(node);
+            node_ptr.*.release(allocator);
         }
         self.map.deinit(allocator);
         self.probationary = .{};
@@ -297,10 +322,9 @@ pub const BlockCache = struct {
         return @intCast(hashBlockKey(key) % self.active_shards);
     }
 
-    /// Looks up `(file_id, block_offset)` and returns an owned copy allocated via `allocator`.
-    /// On hit, promotes the entry to MRU / protected segment and increments `hits`.
-    /// On miss (or OOM during copy), increments `misses` and returns `null`.
-    pub fn get(self: *BlockCache, allocator: Allocator, file_id: u64, block_offset: u64) ?[]u8 {
+    /// Zero-copy refcounted lookup returning a pinned handle to the cached block bytes.
+    /// Avoids per-read 8 KiB heap allocation and `memcpy` on hot SSTable reads.
+    pub fn getPinned(self: *BlockCache, file_id: u64, block_offset: u64) ?PinnedBlock {
         if (self.max_bytes == 0) {
             _ = self.misses.fetchAdd(1, .monotonic);
             return null;
@@ -316,14 +340,59 @@ pub const BlockCache = struct {
             return null;
         };
 
-        const copy = allocator.dupe(u8, node.data) catch {
-            _ = self.misses.fetchAdd(1, .monotonic);
+        node.retain();
+        shard.promoteToProtected(node);
+        _ = self.hits.fetchAdd(1, .monotonic);
+        return .{ .node = node, .allocator = self.allocator };
+    }
+
+    /// Inserts an already-allocated `owned_data` buffer (taking ownership if cached, or returning
+    /// `null` without freeing if uncacheable) and returns a pinned zero-copy handle.
+    pub fn putOwnedAndPin(self: *BlockCache, file_id: u64, block_offset: u64, owned_data: []u8) ?PinnedBlock {
+        if (self.max_bytes == 0 or owned_data.len == 0) return null;
+        const key = BlockKey{ .file_id = file_id, .block_offset = block_offset };
+        const shard = &self.shards[self.shardIndex(key)];
+
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+
+        if (shard.max_bytes == 0 or owned_data.len > shard.max_bytes) return null;
+
+        if (shard.map.get(key)) |existing| {
+            // Another concurrent reader populated this immutable SSTable block first; reuse it!
+            self.allocator.free(owned_data);
+            existing.retain();
+            shard.promoteToProtected(existing);
+            return .{ .node = existing, .allocator = self.allocator };
+        }
+
+        const node = self.allocator.create(CacheNode) catch return null;
+        node.* = .{
+            .key = key,
+            .data = owned_data,
+            .segment = .probationary,
+            .refcount = .init(2), // 1 for cache + 1 for returned PinnedBlock
+        };
+
+        shard.map.put(self.allocator, key, node) catch {
+            self.allocator.destroy(node);
             return null;
         };
 
-        shard.promoteToProtected(node);
-        _ = self.hits.fetchAdd(1, .monotonic);
-        return copy;
+        shard.probationary.pushFront(node);
+        shard.used_bytes += owned_data.len;
+        _ = self.current_bytes.fetchAdd(owned_data.len, .monotonic);
+        self.evictOverBudgetLocked(shard);
+        return .{ .node = node, .allocator = self.allocator };
+    }
+
+    /// Looks up `(file_id, block_offset)` and returns an owned copy allocated via `allocator`.
+    /// On hit, promotes the entry to MRU / protected segment and increments `hits`.
+    /// On miss (or OOM during copy), increments `misses` and returns `null`.
+    pub fn get(self: *BlockCache, allocator: Allocator, file_id: u64, block_offset: u64) ?[]u8 {
+        const pinned = self.getPinned(file_id, block_offset) orelse return null;
+        defer pinned.release();
+        return allocator.dupe(u8, pinned.bytes()) catch null;
     }
 
     /// Inserts or updates `(file_id, block_offset) -> data` into the probationary MRU head,
@@ -339,13 +408,25 @@ pub const BlockCache = struct {
         if (shard.max_bytes == 0 or data.len > shard.max_bytes) return;
 
         if (shard.map.get(key)) |existing| {
+            // Replace node safely without mutating `existing.data` while pinned readers may reference it.
             const new_data = self.allocator.dupe(u8, data) catch return;
+            const new_node = self.allocator.create(CacheNode) catch {
+                self.allocator.free(new_data);
+                return;
+            };
             const old_len = existing.data.len;
-            const seg_list = shard.listFor(existing.segment);
+            const seg = existing.segment;
+            const seg_list = shard.listFor(seg);
             seg_list.remove(existing);
-            self.allocator.free(existing.data);
-            existing.data = new_data;
-            seg_list.pushFront(existing);
+            new_node.* = .{
+                .key = key,
+                .data = new_data,
+                .segment = seg,
+                .refcount = .init(1),
+            };
+            shard.map.putAssumeCapacity(key, new_node);
+            seg_list.pushFront(new_node);
+            existing.release(self.allocator);
 
             shard.used_bytes = shard.used_bytes - old_len + new_data.len;
             if (new_data.len >= old_len) {
@@ -353,7 +434,7 @@ pub const BlockCache = struct {
             } else {
                 _ = self.current_bytes.fetchSub(old_len - new_data.len, .monotonic);
             }
-            if (existing.segment == .protected) {
+            if (seg == .protected) {
                 while (shard.protected.bytes > shard.protected_max_bytes) {
                     const demoted = shard.protected.popBack() orelse break;
                     demoted.segment = .probationary;
@@ -373,6 +454,7 @@ pub const BlockCache = struct {
             .key = key,
             .data = dup,
             .segment = .probationary,
+            .refcount = .init(1),
         };
 
         shard.map.put(self.allocator, key, node) catch {
@@ -396,8 +478,7 @@ pub const BlockCache = struct {
             shard.used_bytes -= vlen;
             _ = self.current_bytes.fetchSub(vlen, .monotonic);
             _ = self.evictions.fetchAdd(1, .monotonic);
-            self.allocator.free(victim.data);
-            self.allocator.destroy(victim);
+            victim.release(self.allocator);
         }
     }
 
@@ -428,8 +509,7 @@ pub const BlockCache = struct {
                     const nlen = node.data.len;
                     shard.used_bytes -= nlen;
                     _ = self.current_bytes.fetchSub(nlen, .monotonic);
-                    self.allocator.free(node.data);
-                    self.allocator.destroy(node);
+                    node.release(self.allocator);
                 }
             }
         }

@@ -74,6 +74,9 @@ pub const LsmConfig = struct {
     background_compaction: bool = false,
     /// Backpressure threshold on queued immutable memtables when `background_compaction` is enabled.
     max_immutable_memtables: usize = 4,
+    /// When false, skips the extra per-commit `fsync(wal_durable.meta)` and uses single-`fdatasync`
+    /// in-stream CRC32C + `frame_flag_synced` durability (parity with Postgres/Redis/RocksDB).
+    wal_sync_durable_meta_per_commit: bool = true,
 
     pub fn compactionConfig(self: LsmConfig) CompactionConfig {
         return .{
@@ -439,6 +442,7 @@ pub const LsmEngine = struct {
             .max_segment_bytes = config.wal_segment_bytes,
             .max_frame_bytes = config.wal_max_frame_bytes,
             .min_segment_id = manifest.wal_min_segment,
+            .sync_durable_meta_per_commit = config.wal_sync_durable_meta_per_commit,
         });
         errdefer if (!transferred) wal.close();
 

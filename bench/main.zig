@@ -10,12 +10,7 @@ const BenchSummary = stats_mod.BenchSummary;
 const E2eConfig = e2e_bench.E2eConfig;
 
 pub fn main(init: std.process.Init) !void {
-    var gpa = std.heap.DebugAllocator(.{ .stack_trace_frames = 0 }){};
-    var deinit_called = false;
-    defer if (!deinit_called) {
-        _ = gpa.deinit();
-    };
-    const allocator = gpa.allocator();
+    const allocator = init.gpa;
     const io = init.io;
 
     const cfg = parseArgs(init.minimal.args) catch |err| {
@@ -61,12 +56,6 @@ pub fn main(init: std.process.Init) !void {
         var w = std.Io.File.stdout().writer(io, &wbuf);
         try w.interface.writeAll(out_buf.items);
         try w.interface.flush();
-    }
-
-    deinit_called = true;
-    if (gpa.deinit() == .leak) {
-        std.debug.print("MEMORY LEAK DETECTED in zdb-bench\n", .{});
-        return error.MemoryLeakDetected;
     }
 }
 

@@ -158,12 +158,26 @@ pub const PosixStorageIO = struct {
         }
     }
 
+    fn fdatasyncFd(fd: std.posix.fd_t) StorageError!void {
+        if (builtin.os.tag == .linux) {
+            const rc = std.posix.system.fdatasync(fd);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => return,
+                .NOSPC => return error.NoSpaceLeft,
+                .ACCES, .PERM => return error.AccessDenied,
+                .INVAL, .NOSYS => {}, // Fallback to fsync
+                else => return error.InputOutput,
+            }
+        }
+        return fsyncFd(fd);
+    }
+
     fn fsyncImpl(ptr: *anyopaque, handle: FileHandle) StorageError!void {
         const self: *PosixStorageIO = @ptrCast(@alignCast(ptr));
         self.rwlock.lockSharedUncancelable(self.io);
         defer self.rwlock.unlockShared(self.io);
         const file = self.files.get(handle) orelse return error.InvalidHandle;
-        try fsyncFd(file.handle);
+        try fdatasyncFd(file.handle);
     }
 
     fn truncateImpl(ptr: *anyopaque, handle: FileHandle, new_len: u64) StorageError!void {

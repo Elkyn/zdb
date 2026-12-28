@@ -32,6 +32,10 @@ pub const WalConfig = struct {
     max_segment_bytes: u64 = default_max_segment_bytes,
     max_frame_bytes: u32 = default_max_frame_bytes,
     min_segment_id: u64 = 1,
+    /// When true (default for strict DST/unit tests), persists a second fsync on `wal_durable.meta`
+    /// after every commit. When false (production single-fdatasync mode, parity with Postgres/Redis/RocksDB),
+    /// relies on in-stream CRC32C + `frame_flag_synced` + single `fdatasync()` per coalesced batch.
+    sync_durable_meta_per_commit: bool = true,
 };
 
 pub const BatchEntry = struct {
@@ -339,6 +343,9 @@ pub const Wal = struct {
     has_durable_meta: bool = false,
     durable_meta_slot: u1 = 1,
     durable_meta_gen: u32 = 0,
+    coalesce_active: bool = false,
+    coalesce_buf: std.ArrayList(u8) = .empty,
+    coalesce_max_seq: u64 = 0,
 
     pub fn open(allocator: Allocator, io: StorageIO, dir: []const u8, config: WalConfig) WalError!Wal {
         try io.mkdirAll(dir);
@@ -358,7 +365,7 @@ pub const Wal = struct {
         const floor_seg = @max(@as(u64, 1), config.min_segment_id);
         if (segs.len == 0) {
             try self.createSegment(floor_seg);
-            if (!self.has_durable_meta) {
+            if (!self.has_durable_meta and config.sync_durable_meta_per_commit) {
                 try self.persistDurableWatermark(0);
             }
         } else {
@@ -570,7 +577,21 @@ pub const Wal = struct {
         self.has_durable_meta = true;
     }
 
+    pub fn beginCoalescedBatch(self: *Wal) void {
+        self.coalesce_buf.clearRetainingCapacity();
+        self.coalesce_max_seq = 0;
+        self.coalesce_active = true;
+    }
+
+    pub fn abortCoalescedBatch(self: *Wal) void {
+        self.coalesce_buf.clearRetainingCapacity();
+        self.coalesce_max_seq = 0;
+        self.coalesce_active = false;
+    }
+
     pub fn close(self: *Wal) void {
+        self.coalesce_buf.deinit(self.allocator);
+        self.coalesce_active = false;
         if (self.active_handle) |h| {
             self.io.close(h);
             self.active_handle = null;
@@ -701,6 +722,32 @@ pub const Wal = struct {
             if (f.seq > batch_max_seq) batch_max_seq = f.seq;
         }
 
+        if (self.coalesce_active and !fsync_now) {
+            const start_len = self.coalesce_buf.items.len;
+            try self.coalesce_buf.resize(self.allocator, start_len + total_bytes);
+            var cpos: usize = start_len;
+            for (frames) |f| {
+                const payload_len: u32 = @intCast(f.payload.len);
+                const raw_len: u32 = payload_len | (if (durable_flag) frame_flag_synced else 0);
+                std.mem.writeInt(u32, self.coalesce_buf.items[cpos..][0..4], raw_len, .little);
+                std.mem.writeInt(u64, self.coalesce_buf.items[cpos + 8 ..][0..8], f.seq, .little);
+                @memcpy(
+                    self.coalesce_buf.items[cpos + frame_header_bytes .. cpos + frame_header_bytes + f.payload.len],
+                    f.payload,
+                );
+
+                var hasher = Crc32c.init();
+                hasher.update(self.coalesce_buf.items[cpos..][0..4]);
+                hasher.update(self.coalesce_buf.items[cpos + 8 .. cpos + frame_header_bytes + f.payload.len]);
+                std.mem.writeInt(u32, self.coalesce_buf.items[cpos + 4 ..][0..4], hasher.final(), .little);
+
+                cpos += frame_header_bytes + f.payload.len;
+            }
+            if (batch_max_seq > self.coalesce_max_seq) self.coalesce_max_seq = batch_max_seq;
+            if (batch_max_seq > self.highest_written_seq) self.highest_written_seq = batch_max_seq;
+            return;
+        }
+
         if (self.active_offset > wal_header_bytes and self.active_offset + total_bytes > self.config.max_segment_bytes) {
             try self.rotateSegment();
         }
@@ -740,7 +787,7 @@ pub const Wal = struct {
         self.active_offset = prev_offset + buf.len;
         if (batch_max_seq > self.highest_written_seq) self.highest_written_seq = batch_max_seq;
         _ = @atomicRmw(u64, &self.bytes_written, .Add, buf.len, .monotonic);
-        if (fsync_now) {
+        if (fsync_now and self.config.sync_durable_meta_per_commit) {
             // NEVER truncate already-fsynced WAL frames if persisting `wal_durable.meta` fails!
             // Return `error.DurableMetaFailed` so LSM advances `next_seq` past the fsynced frame(s)
             // and fail-stops (poisons) instead of ever reusing a sequence number.
@@ -752,11 +799,39 @@ pub const Wal = struct {
     }
 
     pub fn syncActive(self: *Wal) WalError!void {
-        const h = self.active_handle orelse return;
-        try self.io.fsync(h);
-        const cur_durable = @atomicLoad(u64, &self.persisted_durable_seq, .acquire);
-        if (self.highest_written_seq > cur_durable) {
-            self.persistDurableWatermark(self.highest_written_seq) catch return error.DurableMetaFailed;
+        if (self.coalesce_buf.items.len > 0) {
+            const pending = self.coalesce_buf.items;
+            if (self.active_offset > wal_header_bytes and self.active_offset + pending.len > self.config.max_segment_bytes) {
+                try self.rotateSegment();
+            }
+            const h = self.active_handle orelse return error.InvalidHandle;
+            const prev_offset = self.active_offset;
+            self.io.pwriteAll(h, pending, prev_offset) catch |err| {
+                self.io.truncate(h, prev_offset) catch {};
+                return err;
+            };
+            self.io.fsync(h) catch |err| {
+                self.io.truncate(h, prev_offset) catch {};
+                return err;
+            };
+            self.active_offset = prev_offset + pending.len;
+            _ = @atomicRmw(u64, &self.bytes_written, .Add, pending.len, .monotonic);
+            if (self.coalesce_max_seq > self.highest_written_seq) {
+                self.highest_written_seq = self.coalesce_max_seq;
+            }
+            self.coalesce_buf.clearRetainingCapacity();
+            self.coalesce_max_seq = 0;
+            self.coalesce_active = false;
+        } else {
+            self.coalesce_active = false;
+            const h = self.active_handle orelse return;
+            try self.io.fsync(h);
+        }
+        if (self.config.sync_durable_meta_per_commit) {
+            const cur_durable = @atomicLoad(u64, &self.persisted_durable_seq, .acquire);
+            if (self.highest_written_seq > cur_durable) {
+                self.persistDurableWatermark(self.highest_written_seq) catch return error.DurableMetaFailed;
+            }
         }
     }
 

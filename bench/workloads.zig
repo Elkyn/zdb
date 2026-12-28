@@ -131,7 +131,9 @@ const BenchDbEnv = struct {
 
         const eng_clock = if (use_sim_clock) self.sim_clock.clock() else self.real_clock.clock();
 
-        self.lsm = try LsmEngine.open(allocator, storage_iface, eng_clock, ".", lsm_cfg);
+        var effective_lsm_cfg = lsm_cfg;
+        effective_lsm_cfg.wal_sync_durable_meta_per_commit = false;
+        self.lsm = try LsmEngine.open(allocator, storage_iface, eng_clock, ".", effective_lsm_cfg);
         errdefer self.lsm.close();
 
         self.boundaries = try BoundaryRegistry.initDefault(allocator, 8);

@@ -832,7 +832,7 @@ pub const PartitionEngine = struct {
         defer resolved.deinit(self.allocator);
 
         const rec_opt = try self.getEnvelopeDirect(resolved.partition_id, resolved.boundary_path, snapshot_seq);
-        const rec = rec_opt orelse return .absent;
+        var rec = rec_opt orelse return .absent;
         defer rec.deinit(self.allocator);
 
         if (rec.deleted) return .absent;
@@ -845,6 +845,11 @@ pub const PartitionEngine = struct {
             }
         }
 
+        if (resolved.subpath.len == 0) {
+            const payload = rec.payload;
+            rec.payload = .absent;
+            return payload;
+        }
         const projected = rec.projectSubpath(resolved.subpath);
         return try projected.clone(self.allocator);
     }
@@ -868,7 +873,7 @@ pub const PartitionEngine = struct {
         defer resolved.deinit(allocator);
 
         const rec_opt = try self.getEnvelopeDirectWithAllocator(allocator, resolved.partition_id, resolved.boundary_path, snapshot_seq);
-        const rec = rec_opt orelse return .{
+        var rec = rec_opt orelse return .{
             .value = .absent,
             .partition_id = try allocator.dupe(u8, resolved.partition_id),
             .revision = 0,
@@ -901,18 +906,32 @@ pub const PartitionEngine = struct {
             }
         }
 
-        const projected = rec.projectSubpath(resolved.subpath);
-        if (projected == .absent) {
-            return .{
-                .value = .absent,
-                .partition_id = try allocator.dupe(u8, resolved.partition_id),
-                .revision = 0,
-                .generation = 0,
-                .found = false,
-            };
-        }
-
-        const val = try projected.clone(allocator);
+        const val = if (resolved.subpath.len == 0) blk_mv: {
+            if (rec.payload == .absent) {
+                return .{
+                    .value = .absent,
+                    .partition_id = try allocator.dupe(u8, resolved.partition_id),
+                    .revision = 0,
+                    .generation = 0,
+                    .found = false,
+                };
+            }
+            const moved = rec.payload;
+            rec.payload = .absent;
+            break :blk_mv moved;
+        } else blk_proj: {
+            const projected = rec.projectSubpath(resolved.subpath);
+            if (projected == .absent) {
+                return .{
+                    .value = .absent,
+                    .partition_id = try allocator.dupe(u8, resolved.partition_id),
+                    .revision = 0,
+                    .generation = 0,
+                    .found = false,
+                };
+            }
+            break :blk_proj try projected.clone(allocator);
+        };
         errdefer val.deinit(allocator);
         const pid = try allocator.dupe(u8, resolved.partition_id);
         return .{

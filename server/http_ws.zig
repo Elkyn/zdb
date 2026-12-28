@@ -389,6 +389,7 @@ pub const ServerRuntime = struct {
             .enable_group_commit = true,
             .background_compaction = true,
             .block_cache_bytes = 32 * 1024 * 1024,
+            .wal_sync_durable_meta_per_commit = false,
         });
         errdefer self.lsm.close();
         try self.lsm.startBackgroundWorker();
@@ -2098,7 +2099,9 @@ pub const ServerRuntime = struct {
             defer self.partition_engine.defer_wal_sync = prev_defer;
             if (prev_sync) {
                 self.partition_engine.defer_wal_sync = true;
+                self.lsm.wal.beginCoalescedBatch();
             }
+            defer if (prev_sync) self.lsm.wal.abortCoalescedBatch();
 
             for (batch) |w| {
                 if (w.env.op != .delete) {
@@ -4054,19 +4057,8 @@ pub const ServerRuntime = struct {
                 .not_leader => return .{ .status_code = 503, .body = try allocator.dupe(u8, "{\"error\":\"not_leader\"}") },
                 .timeout => return .{ .status_code = 504, .body = try allocator.dupe(u8, "{\"error\":\"raft_timeout\"}") },
             }
-        } else blk: {
-            self.lockEngineExclusive();
-            if (env.op != .delete) {
-                self.checkWarnSchemasLocked(path, payload_val);
-            }
-            const o = self.partition_engine.mutate(env, auth) catch {
-                self.unlockEngineExclusive();
-                return .{ .status_code = 500, .body = try allocator.dupe(u8, "{\"error\":\"internal_error\"}") };
-            };
-            self.realtime_engine.flushCoalesced() catch {};
-            self.refreshAtomicHealthSnapshotLocked();
-            self.unlockEngineExclusive();
-            break :blk o;
+        } else self.executeMutateSingleNode(env, auth, start_ns) catch {
+            return .{ .status_code = 500, .body = try allocator.dupe(u8, "{\"error\":\"internal_error\"}") };
         };
         defer outcome.deinit(self.allocator);
 
@@ -4095,8 +4087,10 @@ pub const ServerRuntime = struct {
                 };
             },
             .ok => |receipt| {
-                self.metrics.recordCommit(self.io, lat_us);
-                self.broadcastPendingDeltas();
+                if (self.raft_engine != null) {
+                    self.metrics.recordCommit(self.io, lat_us);
+                    self.broadcastPendingDeltas();
+                }
                 return .{
                     .status_code = 200,
                     .body = try std.fmt.allocPrint(allocator, "{{\"ok\":true,\"revision\":{d},\"generation\":{d}}}", .{ receipt.revision, receipt.generation }),

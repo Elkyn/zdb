@@ -386,10 +386,15 @@ pub const SstableReader = struct {
 
     const BlockSlice = struct {
         bytes: []const u8,
-        owned: bool,
+        owned: bool = false,
+        pinned: ?block_cache_mod.PinnedBlock = null,
 
         fn release(self: BlockSlice, allocator: Allocator) void {
-            if (self.owned) allocator.free(self.bytes);
+            if (self.pinned) |p| {
+                p.release();
+            } else if (self.owned) {
+                allocator.free(self.bytes);
+            }
         }
     };
 
@@ -706,11 +711,13 @@ pub const SstableReader = struct {
     fn getDataBlock(self: *const SstableReader, bidx: usize) SstableError!BlockSlice {
         const blk = self.blocks[bidx];
         if (self.shared_block_cache) |cache| {
-            if (cache.get(self.allocator, self.file_id, blk.offset)) |cached| {
-                return .{ .bytes = cached, .owned = true };
+            if (cache.getPinned(self.file_id, blk.offset)) |pinned| {
+                return .{ .bytes = pinned.bytes(), .pinned = pinned };
             }
             const decomp = try self.readDataBlockUncached(blk);
-            cache.put(self.file_id, blk.offset, decomp);
+            if (cache.putOwnedAndPin(self.file_id, blk.offset, decomp)) |pinned| {
+                return .{ .bytes = pinned.bytes(), .pinned = pinned };
+            }
             return .{ .bytes = decomp, .owned = true };
         }
         if (self.local_block_cache) |lcache| {
@@ -801,6 +808,7 @@ pub const SstableReader = struct {
         block_idx: usize = 0,
         block_buf: []const u8 = &.{},
         block_owned: bool = false,
+        block_pinned: ?block_cache_mod.PinnedBlock = null,
         pos: usize = 0,
 
         pub fn init(reader: *const SstableReader) Iterator {
@@ -821,6 +829,7 @@ pub const SstableReader = struct {
                 const bs = try self.reader.getDataBlock(0);
                 self.block_buf = bs.bytes;
                 self.block_owned = bs.owned;
+                self.block_pinned = bs.pinned;
             }
         }
 
@@ -837,6 +846,7 @@ pub const SstableReader = struct {
             const bs = try self.reader.getDataBlock(bidx);
             self.block_buf = bs.bytes;
             self.block_owned = bs.owned;
+            self.block_pinned = bs.pinned;
 
             // Advance pos to first entry with key >= target_key
             while (self.pos < self.block_buf.len) {
@@ -852,7 +862,10 @@ pub const SstableReader = struct {
         }
 
         fn freeBlock(self: *Iterator) void {
-            if (self.block_owned and self.block_buf.len > 0) {
+            if (self.block_pinned) |p| {
+                p.release();
+                self.block_pinned = null;
+            } else if (self.block_owned and self.block_buf.len > 0) {
                 self.reader.allocator.free(self.block_buf);
             }
             self.block_buf = &.{};
@@ -867,6 +880,7 @@ pub const SstableReader = struct {
                 const bs = try self.reader.getDataBlock(self.block_idx);
                 self.block_buf = bs.bytes;
                 self.block_owned = bs.owned;
+                self.block_pinned = bs.pinned;
             }
         }
 
