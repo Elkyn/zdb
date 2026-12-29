@@ -1130,3 +1130,239 @@ test "gateway: fails closed on symmetric HS256 secret without --unsafe-gateway-h
         gateway_main.GatewayServer.create(testing.allocator, testing.io, cfg, .{}),
     );
 }
+
+test "gateway: per-principal virtual connection isolation prevents one user's queue overflow from discarding another user's realtime updates" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/gw_iso_core", .{&tmp.sub_path});
+    defer testing.allocator.free(dir);
+
+    const cluster_secret = "isolation-e2e-cluster-secret-min-32-bytes!";
+    const jwt_secret = "isolation-e2e-jwt-hs256-secret-key-256b";
+
+    // Configure Core with a small per-principal backpressure limit (16 KiB) so Alice can overflow
+    // her own queue deterministically while sharing the SAME Gateway -> Core RPC peer as Bob.
+    var core_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=core",
+        "--listen=127.0.0.1:0",
+        "--core-rpc-listen=127.0.0.1:0",
+        "--cluster-secret",
+        cluster_secret,
+        "--jwt-hs256-secret",
+        jwt_secret,
+        "--ws-max-pending-bytes=16384",
+        "--ws-max-subs-per-conn=64",
+        "--data-dir",
+        dir,
+    }, null);
+    defer core_cfg.deinit();
+
+    const core_rt = try ServerRuntime.create(testing.allocator, testing.io, core_cfg);
+    defer core_rt.destroy();
+    try core_rt.rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "auth.authenticated == true",
+        .can_list = "auth.authenticated == true",
+        .can_create = "auth.authenticated == true",
+        .can_update = "auth.authenticated == true",
+    });
+
+    const core_node = try core_rpc.CoreNode.start(core_rt);
+    const core_th = try std.Thread.spawn(.{}, core_rpc.CoreNode.serve, .{core_node});
+    defer {
+        core_node.requestStop();
+        core_th.join();
+        core_node.deinit();
+    }
+
+    const core_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{core_node.bound_rpc_port});
+    defer testing.allocator.free(core_ep);
+
+    var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=gateway",
+        "--listen=127.0.0.1:0",
+        "--core-endpoints",
+        core_ep,
+        "--cluster-secret",
+        cluster_secret,
+        "--jwt-hs256-secret",
+        jwt_secret,
+        "--unsafe-gateway-hs256",
+    }, null);
+    defer gw_cfg.deinit();
+
+    const gw = try gateway_main.GatewayServer.create(testing.allocator, testing.io, gw_cfg, .{});
+    const gw_th = try std.Thread.spawn(.{}, gateway_main.GatewayServer.serve, .{gw});
+    defer {
+        gw.requestStop();
+        gw_th.join();
+        gw.destroy();
+    }
+
+    const gw_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(gw.bound_port) };
+    const now_sec: i64 = @divFloor(gw.clock.clock().nowNs(), std.time.ns_per_s);
+
+    const alice_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"alice\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(alice_claims);
+    const alice_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"default\"}", alice_claims, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(alice_jwt);
+
+    const bob_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"bob\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(bob_claims);
+    const bob_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"default\"}", bob_claims, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(bob_jwt);
+
+    // Connect Alice WS client
+    const ws_alice = try gw_addr.connect(testing.io, .{ .mode = .stream });
+    defer ws_alice.close(testing.io);
+    try sendAll(ws_alice, testing.io, "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    var rx_alice: std.ArrayList(u8) = .empty;
+    defer rx_alice.deinit(testing.allocator);
+    {
+        const hdr_end = try readUntilHttpEnd(&rx_alice, testing.allocator, ws_alice, testing.io);
+        try testing.expect(std.mem.find(u8, rx_alice.items[0..hdr_end], "101 Switching Protocols") != null);
+        const rem = rx_alice.items.len - hdr_end;
+        if (rem > 0) std.mem.copyForwards(u8, rx_alice.items[0..rem], rx_alice.items[hdr_end..]);
+        rx_alice.items.len = rem;
+    }
+
+    // Connect Bob WS client
+    const ws_bob = try gw_addr.connect(testing.io, .{ .mode = .stream });
+    defer ws_bob.close(testing.io);
+    try sendAll(ws_bob, testing.io, "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    var rx_bob: std.ArrayList(u8) = .empty;
+    defer rx_bob.deinit(testing.allocator);
+    {
+        const hdr_end = try readUntilHttpEnd(&rx_bob, testing.allocator, ws_bob, testing.io);
+        try testing.expect(std.mem.find(u8, rx_bob.items[0..hdr_end], "101 Switching Protocols") != null);
+        const rem = rx_bob.items.len - hdr_end;
+        if (rem > 0) std.mem.copyForwards(u8, rx_bob.items[0..rem], rx_bob.items[hdr_end..]);
+        rx_bob.items.len = rem;
+    }
+
+    // Authenticate Alice and Bob
+    {
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(testing.allocator);
+        try wire.writeBytes(&p, testing.allocator, alice_jwt);
+        const f = try wire.encodeFrame(testing.allocator, .auth_req, 0, 1, p.items);
+        defer testing.allocator.free(f);
+        try sendMaskedWsBinary(ws_alice, testing.io, f);
+        const resp = try readNextWsPayload(&rx_alice, testing.allocator, ws_alice, testing.io);
+        defer testing.allocator.free(resp);
+        try testing.expectEqual(wire.MsgType.auth_resp, (try wire.FrameHeader.decode(resp)).msg_type);
+    }
+    {
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(testing.allocator);
+        try wire.writeBytes(&p, testing.allocator, bob_jwt);
+        const f = try wire.encodeFrame(testing.allocator, .auth_req, 0, 1, p.items);
+        defer testing.allocator.free(f);
+        try sendMaskedWsBinary(ws_bob, testing.io, f);
+        const resp = try readNextWsPayload(&rx_bob, testing.allocator, ws_bob, testing.io);
+        defer testing.allocator.free(resp);
+        try testing.expectEqual(wire.MsgType.auth_resp, (try wire.FrameHeader.decode(resp)).msg_type);
+    }
+
+    // Alice registers 8 subscriptions to `/orgs/alice/posts` (all routed through the SAME Gateway RPC peer)
+    const alice_sub_count: usize = 8;
+    var alice_gw_subs: [alice_sub_count]u64 = undefined;
+    for (0..alice_sub_count) |i| {
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(testing.allocator);
+        try wire.writeBytes(&p, testing.allocator, "/orgs/alice/posts");
+        try p.append(testing.allocator, 1); // direct_collection
+        try p.append(testing.allocator, 0); // no cursor
+        const f = try wire.encodeFrame(testing.allocator, .subscribe_req, 0, @intCast(10 + i), p.items);
+        defer testing.allocator.free(f);
+        try sendMaskedWsBinary(ws_alice, testing.io, f);
+        const resp = try readNextWsPayload(&rx_alice, testing.allocator, ws_alice, testing.io);
+        defer testing.allocator.free(resp);
+        try testing.expectEqual(wire.MsgType.subscribe_ack, (try wire.FrameHeader.decode(resp)).msg_type);
+        alice_gw_subs[i] = std.mem.readInt(u64, resp[wire.header_size..][0..8], .little);
+    }
+
+    // Bob registers 1 subscription to `/orgs/bob/posts` (same Gateway RPC peer!)
+    var bob_gw_sub: u64 = 0;
+    {
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(testing.allocator);
+        try wire.writeBytes(&p, testing.allocator, "/orgs/bob/posts");
+        try p.append(testing.allocator, 1); // direct_collection
+        try p.append(testing.allocator, 0); // no cursor
+        const f = try wire.encodeFrame(testing.allocator, .subscribe_req, 0, 20, p.items);
+        defer testing.allocator.free(f);
+        try sendMaskedWsBinary(ws_bob, testing.io, f);
+        const resp = try readNextWsPayload(&rx_bob, testing.allocator, ws_bob, testing.io);
+        defer testing.allocator.free(resp);
+        try testing.expectEqual(wire.MsgType.subscribe_ack, (try wire.FrameHeader.decode(resp)).msg_type);
+        bob_gw_sub = std.mem.readInt(u64, resp[wire.header_size..][0..8], .little);
+    }
+
+    // Commit Bob's update AND Alice's huge fanout update atomically before Core drains so Alice's
+    // queue overflows WHILE Bob's update is still sitting pending inside Core's RealtimeEngine!
+    const bob_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "msg", .value = .{ .string = "bob-important-update" } },
+    });
+    defer bob_doc.deinit(testing.allocator);
+
+    const big_buf = try testing.allocator.alloc(u8, 4096);
+    defer testing.allocator.free(big_buf);
+    @memset(big_buf, 'A');
+    const alice_big_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "blob", .value = .{ .string = big_buf } },
+    });
+    defer alice_big_doc.deinit(testing.allocator);
+
+    {
+        core_rt.lockEngineExclusiveDrained();
+        const m_bob = try core_rt.partition_engine.mutate(.{
+            .client_id = "writer",
+            .mutation_id = "m-bob-1",
+            .op = .set,
+            .path = try Path.parse("/orgs/bob/posts/n1"),
+            .payload = bob_doc,
+        }, null);
+        defer m_bob.deinit(testing.allocator);
+
+        const m_alice = try core_rt.partition_engine.mutate(.{
+            .client_id = "writer",
+            .mutation_id = "m-alice-big",
+            .op = .set,
+            .path = try Path.parse("/orgs/alice/posts/d1"),
+            .payload = alice_big_doc,
+        }, null);
+        defer m_alice.deinit(testing.allocator);
+        core_rt.unlockEngineExclusive();
+    }
+
+    core_node.rpc_srv.broadcastCoreDeltas();
+
+    // 1. Bob MUST receive his delta intact (NOT discarded by Alice's overflow!)
+    {
+        const bob_msg = try readNextWsPayload(&rx_bob, testing.allocator, ws_bob, testing.io);
+        defer testing.allocator.free(bob_msg);
+        const bhdr = try wire.FrameHeader.decode(bob_msg);
+        try testing.expectEqual(wire.MsgType.subscribe_delta, bhdr.msg_type);
+        const got_sub = std.mem.readInt(u64, bob_msg[wire.header_size..][0..8], .little);
+        try testing.expectEqual(bob_gw_sub, got_sub);
+        try testing.expect(std.mem.find(u8, bob_msg, "bob-important-update") != null);
+    }
+
+    // 2. Alice MUST receive FORCE_RESYNC on ALL 8 of her subscriptions (zero silent drop!)
+    var seen_resync_subs: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer seen_resync_subs.deinit(testing.allocator);
+    for (0..alice_sub_count) |_| {
+        const alice_msg = try readNextWsPayload(&rx_alice, testing.allocator, ws_alice, testing.io);
+        defer testing.allocator.free(alice_msg);
+        const ahdr = try wire.FrameHeader.decode(alice_msg);
+        try testing.expectEqual(wire.MsgType.subscribe_resync, ahdr.msg_type);
+        const got_sub = std.mem.readInt(u64, alice_msg[wire.header_size..][0..8], .little);
+        try seen_resync_subs.put(testing.allocator, got_sub, {});
+    }
+    try testing.expectEqual(alice_sub_count, seen_resync_subs.count());
+    for (alice_gw_subs) |sid| {
+        try testing.expect(seen_resync_subs.contains(sid));
+    }
+}

@@ -250,11 +250,36 @@ const ActiveSub = struct {
     last_revision: u64 = 0,
     last_ordinal: u32 = std.math.maxInt(u32),
     has_last_event: bool = false,
+    delivered_paths: std.StringHashMapUnmanaged(void) = .empty,
 
     fn deinit(self: *ActiveSub, allocator: Allocator) void {
         self.target_path.deinit(allocator);
         allocator.free(self.partition_id);
         if (self.auth) |a| a.deinit(allocator);
+        var dit = self.delivered_paths.keyIterator();
+        while (dit.next()) |k| allocator.free(k.*);
+        self.delivered_paths.deinit(allocator);
+    }
+
+    fn recordDeliveredPath(self: *ActiveSub, allocator: Allocator, path_bytes: []const u8) Allocator.Error!void {
+        if (self.delivered_paths.contains(path_bytes)) return;
+        const dup = try allocator.dupe(u8, path_bytes);
+        errdefer allocator.free(dup);
+        try self.delivered_paths.put(allocator, dup, {});
+    }
+
+    fn takeDeliveredPath(self: *ActiveSub, allocator: Allocator, path_bytes: []const u8) bool {
+        if (self.delivered_paths.fetchRemove(path_bytes)) |kv| {
+            allocator.free(kv.key);
+            return true;
+        }
+        return false;
+    }
+
+    fn clearDeliveredPaths(self: *ActiveSub, allocator: Allocator) void {
+        var dit = self.delivered_paths.keyIterator();
+        while (dit.next()) |k| allocator.free(k.*);
+        self.delivered_paths.clearRetainingCapacity();
     }
 
     fn shouldAcceptEvent(self: *const ActiveSub, revision: u64, ordinal: u32) bool {
@@ -890,6 +915,9 @@ pub const RealtimeEngine = struct {
         const sub = self.subs.get(sub_id).?;
         sub.last_revision = replay_from_rev;
         sub.has_last_event = replay_from_rev > 0;
+        for (attachment.snapshot_items) |rec| {
+            try sub.recordDeliveredPath(self.allocator, rec.path.bytes);
+        }
 
         // Replay R+1..live that committed concurrently with snapshot (bounded)
         const replay_scan = ChangeJournal.scanFromBounded(
@@ -941,6 +969,12 @@ pub const RealtimeEngine = struct {
             if (try self.view_maintainer.applyEventToViewForSub(self.allocator, sub_id, ev)) |eval_out| {
                 defer eval_out.deinit(self.allocator);
                 for (eval_out.deltas) |vd| {
+                    if (vd.kind == .exit) {
+                        if (!sub.takeDeliveredPath(self.allocator, vd.record_path.bytes)) continue;
+                    } else {
+                        if (!self.passesViewDeltaRls(sub, vd, cur_sec_ver)) continue;
+                        try sub.recordDeliveredPath(self.allocator, vd.record_path.bytes);
+                    }
                     try view_deltas.append(self.allocator, try vd.clone(self.allocator));
                 }
             }
@@ -1159,18 +1193,47 @@ pub const RealtimeEngine = struct {
             std.mem.eql(u8, key, "auth_time");
     }
 
+    fn ephemeralClaimValueChanged(old_auth: AuthContext, new_auth: AuthContext, claim_name: []const u8) bool {
+        if (std.mem.eql(u8, claim_name, "exp")) {
+            if (old_auth.effectiveExpSec() != new_auth.effectiveExpSec()) return true;
+        }
+        const old_val: Value = if (old_auth.claims == .object) old_auth.claims.getField(claim_name) else .absent;
+        const new_val: Value = if (new_auth.claims == .object) new_auth.claims.getField(claim_name) else .absent;
+        return !Value.eql(old_val, new_val);
+    }
+
+    fn rlsReferencedEphemeralClaimChanged(
+        self: *const RealtimeEngine,
+        target_path: Path,
+        old_opt: ?AuthContext,
+        new_auth: AuthContext,
+    ) bool {
+        const old_auth = old_opt orelse return false;
+        const ephemeral_keys = [_][]const u8{ "exp", "iat", "nbf", "jti", "auth_time" };
+        for (ephemeral_keys) |k| {
+            if (ephemeralClaimValueChanged(old_auth, new_auth, k) and
+                self.partition_engine.rls.readPoliciesReferenceClaim(target_path, k))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Updates an active subscription's `AuthContext` on explicit same-subject JWT refresh.
     /// Returns `false` if `sub_id` does not exist or the authenticated subject differs.
-    /// When authorization claims change (beyond ephemeral JWT timestamp/ID fields), Class B
-    /// subscriptions are immediately detached from their stale `SharedView` (whose cloned
-    /// `view.auth` still carries the old claims) and marked for mandatory `FORCE_RESYNC`
-    /// (`security_revoked`) so future private records can never leak via `view_exit`.
+    /// When authorization claims change (or when an ephemeral JWT claim such as `jti`/`exp`
+    /// referenced by the collection's RLS policy changes), Class B subscriptions are
+    /// immediately detached from their stale `SharedView` (whose cloned `view.auth` still
+    /// carries the old claims) and marked for mandatory `FORCE_RESYNC` (`security_revoked`)
+    /// so future private records can never leak via `view_exit`.
     pub fn rebindSubscriptionAuth(self: *RealtimeEngine, sub_id: u64, new_auth: AuthContext) Allocator.Error!bool {
         const sub = self.subs.get(sub_id) orelse return false;
         if (sub.auth) |old| {
             if (!std.mem.eql(u8, old.uid, new_auth.uid)) return false;
         }
-        const claims_equiv = authClaimsEquivalent(sub.auth, new_auth);
+        const claims_equiv = authClaimsEquivalent(sub.auth, new_auth) and
+            !self.rlsReferencedEphemeralClaimChanged(sub.target_path, sub.auth, new_auth);
         const cloned = try new_auth.clone(self.allocator);
         if (sub.auth) |old| old.deinit(self.allocator);
         sub.auth = cloned;
@@ -1181,8 +1244,9 @@ pub const RealtimeEngine = struct {
             switch (sub.class) {
                 .class_b => {
                     _ = self.view_maintainer.detachClassB(sub_id);
+                    sub.clearDeliveredPaths(self.allocator);
                     _ = self.sub_index.unregisterSubscription(sub_id);
-                    _ = self.backpressure.markForceResyncForSub(sub_id, .{
+                    _ = try self.backpressure.markForceResyncForSub(sub_id, .{
                         .code = .force_resync,
                         .reason = .security_revoked,
                         .message = "subscription authorization claims changed; resync required",
@@ -1226,6 +1290,8 @@ pub const RealtimeEngine = struct {
                     self.backpressure.filterConnectionQueued(sub.conn_id, &bctx, BpCtx.keep);
                 },
             }
+        } else if (sub.class == .class_b) {
+            self.view_maintainer.refreshViewAuthExpiry(sub_id, new_auth);
         }
 
         return true;
@@ -1351,7 +1417,11 @@ pub const RealtimeEngine = struct {
 
                             for (eval_out.subscriber_ids) |target_sid| {
                                 const target_sub = self.subs.get(target_sid) orelse continue;
-                                if (!self.passesViewDeltaRls(target_sub, vd, cur_sec_ver)) continue;
+                                if (vd.kind == .exit) {
+                                    if (!self.canEnqueueViewExitForSub(target_sub, vd.record_path.bytes)) continue;
+                                } else {
+                                    if (!self.passesViewDeltaRls(target_sub, vd, cur_sec_ver)) continue;
+                                }
                                 if (shared_vd == null) {
                                     vd_bytes = bp_mod.estimateViewDeltaBytes(vd);
                                     const cloned = try vd.clone(self.backpressure.allocator);
@@ -1486,16 +1556,16 @@ pub const RealtimeEngine = struct {
         return out.toOwnedSlice(allocator);
     }
 
-    /// Returns true if the connection owning `sub_id` currently has a pending backpressure `FORCE_RESYNC`.
+    /// Returns true if `sub_id` currently has a pending `FORCE_RESYNC`.
     pub fn subNeedsResync(self: *const RealtimeEngine, sub_id: u64) bool {
-        const sub = self.subs.get(sub_id) orelse return false;
-        return self.backpressure.isForceResyncPending(sub.conn_id);
+        if (!self.subs.contains(sub_id)) return false;
+        return self.backpressure.isSubForceResyncPending(sub_id);
     }
 
-    /// Clears any pending backpressure `FORCE_RESYNC` flag on the connection owning `sub_id`.
+    /// Clears any pending `FORCE_RESYNC` flag for `sub_id` without clearing sibling subscriptions.
     pub fn clearSubResync(self: *RealtimeEngine, sub_id: u64) void {
-        const sub = self.subs.get(sub_id) orelse return;
-        self.backpressure.clearForceResync(sub.conn_id);
+        if (!self.subs.contains(sub_id)) return;
+        self.backpressure.clearSubForceResync(sub_id);
     }
 
     /// Single-pass O(M) connection-grouped drain returning one RLS-sanitized `DrainedSubBatch`
@@ -1515,38 +1585,51 @@ pub const RealtimeEngine = struct {
             _ = self.dirty_subs.remove(sid);
         }
 
+        var out: std.ArrayList(DrainedSubBatch) = .empty;
+        errdefer {
+            for (out.items) |b| b.deinit(allocator);
+            out.deinit(allocator);
+        }
+
+        if (cq.force_resync_pending or cq.resync_subs.count() > 0) {
+            const default_sig = cq.force_resync_signal orelse ResyncSignal{
+                .code = .force_resync,
+                .reason = .backpressure,
+                .message = "outbound queue exceeded max_pending_bytes; resync required",
+            };
+            const was_conn_wide = cq.force_resync_pending and cq.resync_subs.count() == 0;
+            for (cq.sub_ids.items) |sid| {
+                const sig_opt: ?ResyncSignal = cq.resync_subs.get(sid) orelse (if (was_conn_wide) default_sig else null);
+                if (sig_opt) |resync_sig| {
+                    const sub = self.subs.get(sid) orelse continue;
+                    sub.clearDeliveredPaths(self.allocator);
+                    try out.append(allocator, .{
+                        .sub_id = sid,
+                        .conn_id = conn_id,
+                        .class = sub.class,
+                        .events = try allocator.alloc(ChangeEvent, 0),
+                        .view_deltas = try allocator.alloc(ViewDelta, 0),
+                        .invalidates = try allocator.alloc(InvalidateSignal, 0),
+                        .resync = resync_sig,
+                        .target_path = null,
+                    });
+                }
+            }
+            cq.resync_subs.clearRetainingCapacity();
+            cq.force_resync_pending = false;
+            cq.force_resync_signal = null;
+        }
+
         const drained = try self.backpressure.drainAllForConnection(self.backpressure.allocator, conn_id);
         defer drained.deinit(self.backpressure.allocator);
 
-        if (drained.force_resync) |resync_sig| {
-            var resync_batches: std.ArrayList(DrainedSubBatch) = .empty;
-            errdefer {
-                for (resync_batches.items) |b| b.deinit(allocator);
-                resync_batches.deinit(allocator);
-            }
-            for (cq.sub_ids.items) |sid| {
-                const sub = self.subs.get(sid) orelse continue;
-                try resync_batches.append(allocator, .{
-                    .sub_id = sid,
-                    .conn_id = conn_id,
-                    .class = sub.class,
-                    .events = try allocator.alloc(ChangeEvent, 0),
-                    .view_deltas = try allocator.alloc(ViewDelta, 0),
-                    .invalidates = try allocator.alloc(InvalidateSignal, 0),
-                    .resync = resync_sig,
-                    .target_path = null,
-                });
-            }
-            return resync_batches.toOwnedSlice(allocator);
-        }
-
         if (drained.items.len == 0) {
-            return allocator.alloc(DrainedSubBatch, 0);
+            return out.toOwnedSlice(allocator);
         }
 
         const SubBuilder = struct {
             sub_id: u64,
-            sub: *const ActiveSub,
+            sub: *ActiveSub,
             events: std.ArrayList(ChangeEvent) = .empty,
             view_deltas: std.ArrayList(ViewDelta) = .empty,
             invalidates: std.ArrayList(InvalidateSignal) = .empty,
@@ -1589,7 +1672,7 @@ pub const RealtimeEngine = struct {
                     }
                 },
                 .view_delta => |vd| {
-                    if (try self.sanitizeViewDeltaForSub(allocator, sub, vd, cur_sec_ver)) |sanitized_vd| {
+                    if (try self.deliverViewDeltaForSub(allocator, sub, vd, cur_sec_ver)) |sanitized_vd| {
                         try b.view_deltas.append(allocator, sanitized_vd);
                     }
                 },
@@ -1606,11 +1689,6 @@ pub const RealtimeEngine = struct {
             }
         }
 
-        var out: std.ArrayList(DrainedSubBatch) = .empty;
-        errdefer {
-            for (out.items) |b| b.deinit(allocator);
-            out.deinit(allocator);
-        }
         for (builders.items) |*b| {
             if (b.events.items.len == 0 and b.view_deltas.items.len == 0 and b.invalidates.items.len == 0) {
                 continue;
@@ -1676,14 +1754,8 @@ pub const RealtimeEngine = struct {
             .resync = null,
         };
 
-        if (cq.force_resync_pending) {
-            cq.force_resync_pending = false;
-            const sig = cq.force_resync_signal orelse ResyncSignal{
-                .code = .force_resync,
-                .reason = .backpressure,
-                .message = "outbound queue exceeded max_pending_bytes; resync required",
-            };
-            cq.force_resync_signal = null;
+        if (self.backpressure.takeSubForceResync(sub_id)) |sig| {
+            sub.clearDeliveredPaths(self.allocator);
             return .{
                 .sub_id = sub_id,
                 .conn_id = sub.conn_id,
@@ -1754,7 +1826,7 @@ pub const RealtimeEngine = struct {
                     }
                 },
                 .view_delta => |vd| {
-                    if (try self.sanitizeViewDeltaForSub(allocator, sub, vd, cur_sec_ver)) |sanitized_vd| {
+                    if (try self.deliverViewDeltaForSub(allocator, sub, vd, cur_sec_ver)) |sanitized_vd| {
                         try vd_out.append(allocator, sanitized_vd);
                     }
                 },
@@ -1820,14 +1892,31 @@ pub const RealtimeEngine = struct {
         try self.syncSecurityVersionIfNeeded();
         try self.tick();
 
-        // Final defense-in-depth outbound filter pass right before socket write
+        // Final defense-in-depth outbound filter pass right before socket write,
+        // including per-subscription Class B delivered-path tracking so an unseen
+        // private record's `view_exit` can never be disclosed.
         const cur_sec_ver = self.partition_engine.currentSecurityVersion();
         const FilterCtx = struct {
-            engine: *const RealtimeEngine,
+            engine: *RealtimeEngine,
             sec_ver: u64,
             fn keep(ctx_ptr: *anyopaque, item: OutboundItem) bool {
                 const ctx: *@This() = @ptrCast(@alignCast(ctx_ptr));
-                return ctx.engine.passesOutboundItemRls(item, ctx.sec_ver);
+                const sub = ctx.engine.subs.get(item.sub_id) orelse return false;
+                return switch (item.payload) {
+                    .change_event => |ev| ctx.engine.passesOutboundRls(sub, ev, ctx.sec_ver),
+                    .view_delta => |vd| blk: {
+                        if (vd.kind == .exit) {
+                            if (sub.auth) |auth| {
+                                if (ctx.engine.isAuthExpired(auth)) break :blk false;
+                            }
+                            break :blk sub.takeDeliveredPath(ctx.engine.allocator, vd.record_path.bytes);
+                        }
+                        if (!ctx.engine.passesViewDeltaRls(sub, vd, ctx.sec_ver)) break :blk false;
+                        sub.recordDeliveredPath(ctx.engine.allocator, vd.record_path.bytes) catch break :blk false;
+                        break :blk true;
+                    },
+                    .invalidate => |sig| ctx.engine.passesInvalidateRls(sub, sig, ctx.sec_ver),
+                };
             }
         };
         var fctx = FilterCtx{ .engine = self, .sec_ver = cur_sec_ver };
@@ -1839,7 +1928,17 @@ pub const RealtimeEngine = struct {
             }
         }
 
-        return self.backpressure.drainConnection(allocator, conn_id);
+        const drained = try self.backpressure.drainConnection(allocator, conn_id);
+        if (drained.force_resync != null) {
+            if (self.backpressure.connections.get(conn_id)) |cq| {
+                for (cq.sub_ids.items) |sid| {
+                    if (self.subs.get(sid)) |sub| {
+                        sub.clearDeliveredPaths(self.allocator);
+                    }
+                }
+            }
+        }
+        return drained;
     }
 
     // --- Metrics ---
@@ -1922,7 +2021,11 @@ pub const RealtimeEngine = struct {
             for (vo.subscriber_ids) |sid| {
                 const target_sub = self.subs.get(sid) orelse continue;
                 for (vo.deltas) |vd| {
-                    if (!self.passesViewDeltaRls(target_sub, vd, new_sec_ver)) continue;
+                    if (vd.kind == .exit) {
+                        if (!self.canEnqueueViewExitForSub(target_sub, vd.record_path.bytes)) continue;
+                    } else {
+                        if (!self.passesViewDeltaRls(target_sub, vd, new_sec_ver)) continue;
+                    }
                     const status = try self.backpressure.enqueueViewDelta(sid, vd);
                     try self.markSubDirty(sid, status);
                 }
@@ -1958,9 +2061,73 @@ pub const RealtimeEngine = struct {
 
     fn markSubDirty(self: *RealtimeEngine, sub_id: u64, status: bp_mod.EnqueueStatus) Allocator.Error!void {
         switch (status) {
-            .enqueued, .dropped_force_resync => try self.dirty_subs.put(self.allocator, sub_id, {}),
+            .enqueued => try self.dirty_subs.put(self.allocator, sub_id, {}),
+            .dropped_force_resync => {
+                try self.dirty_subs.put(self.allocator, sub_id, {});
+                if (self.subs.get(sub_id)) |sub| {
+                    if (self.backpressure.connections.get(sub.conn_id)) |cq| {
+                        var rit = cq.resync_subs.keyIterator();
+                        while (rit.next()) |rsid| {
+                            try self.dirty_subs.put(self.allocator, rsid.*, {});
+                        }
+                    }
+                }
+            },
             .connection_not_found => {},
         }
+    }
+
+    fn hasQueuedNonExitViewDelta(self: *const RealtimeEngine, conn_id: u64, sub_id: u64, path_bytes: []const u8) bool {
+        const cq = self.backpressure.connections.get(conn_id) orelse return false;
+        for (cq.queue.items) |it| {
+            if (it.sub_id != sub_id) continue;
+            switch (it.payload) {
+                .view_delta => |vd| {
+                    if (vd.kind != .exit and std.mem.eql(u8, vd.record_path.bytes, path_bytes)) {
+                        return true;
+                    }
+                },
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    fn canEnqueueViewExitForSub(self: *const RealtimeEngine, sub: *const ActiveSub, path_bytes: []const u8) bool {
+        if (sub.auth) |auth| {
+            if (self.isAuthExpired(auth)) return false;
+        }
+        return sub.delivered_paths.contains(path_bytes) or
+            self.hasQueuedNonExitViewDelta(sub.conn_id, sub.id, path_bytes);
+    }
+
+    fn deliverViewDeltaForSub(
+        self: *RealtimeEngine,
+        allocator: Allocator,
+        sub: *ActiveSub,
+        vd: ViewDelta,
+        cur_sec_ver: u64,
+    ) Allocator.Error!?ViewDelta {
+        if (vd.kind == .exit) {
+            if (sub.auth) |auth| {
+                if (self.isAuthExpired(auth)) return null;
+            }
+            if (!sub.takeDeliveredPath(self.allocator, vd.record_path.bytes)) return null;
+            return .{
+                .kind = .exit,
+                .record_path = try vd.record_path.clone(allocator),
+                .old_rank = vd.old_rank,
+                .new_rank = null,
+                .record = null,
+                .full_payload = null,
+                .revision = vd.revision,
+                .ordinal = vd.ordinal,
+            };
+        }
+        const sanitized = (try self.sanitizeViewDeltaForSub(allocator, sub, vd, cur_sec_ver)) orelse return null;
+        errdefer sanitized.deinit(allocator);
+        try sub.recordDeliveredPath(self.allocator, vd.record_path.bytes);
+        return sanitized;
     }
 
     fn releaseBackpressureBytes(self: *RealtimeEngine, cq: anytype, bytes: usize) void {
@@ -4404,4 +4571,365 @@ test "RealtimeEngine redacts cursor.revision on empty authenticated Class A/B/C 
         try testing.expectEqual(@as(u64, 2), drained.events[0].revision);
         _ = rt.unsubscribe(sub_empty.ok.subscription_id);
     }
+}
+
+test "Backpressure overflow preserves per-subscription FORCE_RESYNC across individual drainSubscriptionEvents calls" {
+    const testing = std.testing;
+    const storage = @import("../storage/mod.zig");
+
+    var rng = io_mod.Rng.init(7788);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "rt_per_sub_resync", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    try boundaries.addRule("/orgs/$orgId/a/$id", "orgId", false, null, 0);
+    try boundaries.addRule("/orgs/$orgId/b/$id", "orgId", false, null, 0);
+    try boundaries.addRule("/orgs/$orgId/c/$id", "orgId", false, null, 0);
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    var rt = RealtimeEngine.init(testing.allocator, &pe, .{
+        .coalesce_window_ns = 0,
+        .backpressure = .{
+            .max_pending_bytes = 4096,
+            .max_tenant_pending_bytes = 8192,
+            .max_subscriptions_per_conn = 16,
+            .max_subscriptions_per_tenant = 32,
+        },
+    });
+    defer rt.deinit();
+    try rt.attachListener();
+    try rt.registerConnection(1, "tenant-a");
+
+    const s1 = try rt.subscribeClassA(1, try Path.parse("/orgs/acme/a"), .direct_collection, null, null);
+    defer s1.deinit(testing.allocator);
+    const s2 = try rt.subscribeClassA(1, try Path.parse("/orgs/acme/b"), .direct_collection, null, null);
+    defer s2.deinit(testing.allocator);
+    const s3 = try rt.subscribeClassA(1, try Path.parse("/orgs/acme/c"), .direct_collection, null, null);
+    defer s3.deinit(testing.allocator);
+
+    const sid1 = s1.ok.subscription_id;
+    const sid2 = s2.ok.subscription_id;
+    const sid3 = s3.ok.subscription_id;
+
+    // Enqueue small valid updates for sub 2 and sub 3 first
+    const small_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "v", .value = .{ .string = "ok" } },
+    });
+    defer small_doc.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "c",
+        .mutation_id = "m-b1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/b/item1"),
+        .payload = small_doc,
+    }, null)).deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "c",
+        .mutation_id = "m-c1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/c/item1"),
+        .payload = small_doc,
+    }, null)).deinit(testing.allocator);
+
+    // Now overflow conn 1 via a 6 KiB payload targeting sub 1 -> purges conn 1 queue!
+    const big_buf = try testing.allocator.alloc(u8, 6144);
+    defer testing.allocator.free(big_buf);
+    @memset(big_buf, 'Z');
+    const big_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "blob", .value = .{ .string = big_buf } },
+    });
+    defer big_doc.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "c",
+        .mutation_id = "m-a-big",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/a/big1"),
+        .payload = big_doc,
+    }, null)).deinit(testing.allocator);
+
+    // Every subscription on the overflowed connection MUST be marked needing resync AND dirty!
+    try testing.expect(rt.subNeedsResync(sid1));
+    try testing.expect(rt.subNeedsResync(sid2));
+    try testing.expect(rt.subNeedsResync(sid3));
+
+    const dirty = try rt.takeDirtySubscriptionIds(testing.allocator);
+    defer testing.allocator.free(dirty);
+    try testing.expectEqual(@as(usize, 3), dirty.len);
+
+    // Draining sub 1 returns FORCE_RESYNC WITHOUT clearing sub 2 or sub 3!
+    {
+        const b1 = try rt.drainSubscriptionEvents(testing.allocator, sid1);
+        defer b1.deinit(testing.allocator);
+        try testing.expect(b1.resync != null);
+        try testing.expectEqual(ErrorCode.force_resync, b1.resync.?.code);
+        try testing.expectEqual(SubscribeResyncReason.backpressure, b1.resync.?.reason);
+    }
+    try testing.expect(!rt.subNeedsResync(sid1));
+    try testing.expect(rt.subNeedsResync(sid2));
+    try testing.expect(rt.subNeedsResync(sid3));
+
+    // Draining sub 2 STILL returns FORCE_RESYNC WITHOUT clearing sub 3!
+    {
+        const b2 = try rt.drainSubscriptionEvents(testing.allocator, sid2);
+        defer b2.deinit(testing.allocator);
+        try testing.expect(b2.resync != null);
+        try testing.expectEqual(ErrorCode.force_resync, b2.resync.?.code);
+        try testing.expectEqual(SubscribeResyncReason.backpressure, b2.resync.?.reason);
+    }
+    try testing.expect(!rt.subNeedsResync(sid2));
+    try testing.expect(rt.subNeedsResync(sid3));
+
+    // Draining sub 3 STILL returns FORCE_RESYNC, and only then is the connection resync fully cleared!
+    {
+        const b3 = try rt.drainSubscriptionEvents(testing.allocator, sid3);
+        defer b3.deinit(testing.allocator);
+        try testing.expect(b3.resync != null);
+        try testing.expectEqual(ErrorCode.force_resync, b3.resync.?.code);
+        try testing.expectEqual(SubscribeResyncReason.backpressure, b3.resync.?.reason);
+    }
+    try testing.expect(!rt.subNeedsResync(sid3));
+    try testing.expect(!rt.backpressure.isForceResyncPending(1));
+}
+
+test "JWT refresh with RLS-referenced jti detaches Class B view and delivered_paths blocks unseen view_exit paths" {
+    const testing = std.testing;
+    const storage = @import("../storage/mod.zig");
+
+    var rng = io_mod.Rng.init(4249);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "rt_jti_refresh", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    try boundaries.addRule("/orgs/$orgId/jti_posts/$postId", "orgId", false, null, 0);
+    try boundaries.addRule("/orgs/$orgId/role_posts/$postId", "orgId", false, null, 0);
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    try schemas.addIndex(.{
+        .id = 1,
+        .name = "jti_posts_score",
+        .collection_pattern = "/orgs/$orgId/jti_posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "score", .direction = .desc }},
+        .state = .ready,
+    });
+    try schemas.addIndex(.{
+        .id = 2,
+        .name = "role_posts_score",
+        .collection_pattern = "/orgs/$orgId/role_posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "score", .direction = .desc }},
+        .state = .ready,
+    });
+
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    // Policy 1: explicitly references ephemeral JWT claim `auth.claims.jti`
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/jti_posts/$postId",
+        .can_get = "record.visibility == 'public' || record.allowedToken == auth.claims.jti",
+        .can_list = "record.visibility == 'public' || record.allowedToken == auth.claims.jti",
+        .can_create = "true",
+        .can_update = "true",
+        .can_delete = "true",
+    });
+    // Policy 2: standard role-based policy (does NOT reference ephemeral claims)
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/role_posts/$postId",
+        .can_get = "record.visibility == 'public' || auth.claims.role == 'reader'",
+        .can_list = "record.visibility == 'public' || auth.claims.role == 'reader'",
+        .can_create = "true",
+        .can_update = "true",
+        .can_delete = "true",
+    });
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    var rt = RealtimeEngine.init(testing.allocator, &pe, .{});
+    defer rt.deinit();
+    try rt.attachListener();
+    try rt.registerConnection(1, "acme");
+    try rt.registerConnection(2, "acme");
+    try rt.registerConnection(3, "acme");
+    try rt.registerConnection(4, "acme");
+
+    const tok_a_claims = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "role", .value = .{ .string = "reader" } },
+        .{ .key = "jti", .value = .{ .string = "tok-a" } },
+        .{ .key = "exp", .value = .{ .int64 = 1_700_000_600 } },
+    });
+    defer tok_a_claims.deinit(testing.allocator);
+    const tok_a = AuthContext{ .uid = "alice", .claims = tok_a_claims, .authenticated = true, .exp_sec = 1_700_000_600 };
+
+    const tok_b_claims = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "role", .value = .{ .string = "reader" } },
+        .{ .key = "jti", .value = .{ .string = "tok-b" } },
+        .{ .key = "exp", .value = .{ .int64 = 1_700_001_200 } },
+    });
+    defer tok_b_claims.deinit(testing.allocator);
+    const tok_b = AuthContext{ .uid = "alice", .claims = tok_b_claims, .authenticated = true, .exp_sec = 1_700_001_200 };
+
+    // Part A: Policy references `auth.claims.jti` -> refreshing tok-a -> tok-b MUST detach Class B SharedView!
+    const q_jti = QueryAst{
+        .collection_path = try Path.parse("/orgs/acme/jti_posts"),
+        .order_by = &.{.{ .field = "score", .direction = .desc }},
+        .limit = 2,
+    };
+    const s1 = try rt.subscribeClassB(1, q_jti, tok_a, null);
+    defer s1.deinit(testing.allocator);
+    const sid1 = s1.ok.subscription_id;
+    const s2 = try rt.subscribeClassB(2, q_jti, tok_a, null);
+    defer s2.deinit(testing.allocator);
+    const sid2 = s2.ok.subscription_id;
+
+    try testing.expect(try rt.rebindSubscriptionAuth(sid1, tok_b));
+    try testing.expect(rt.view_maintainer.getViewForSub(sid1) == null);
+    try testing.expect(rt.subNeedsResync(sid1));
+    // Sibling sid2 stays attached and does NOT get forced to resync
+    try testing.expect(rt.view_maintainer.getViewForSub(sid2) != null);
+    try testing.expect(!rt.subNeedsResync(sid2));
+
+    {
+        const b1 = try rt.drainSubscriptionEvents(testing.allocator, sid1);
+        defer b1.deinit(testing.allocator);
+        try testing.expect(b1.resync != null);
+        try testing.expectEqual(SubscribeResyncReason.security_revoked, b1.resync.?.reason);
+    }
+
+    // Insert a tok-a-only private doc and then delete it -> sid2 sees enter+exit, sid1 sees NOTHING!
+    const a_only_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "score", .value = .{ .int64 = 500 } },
+        .{ .key = "visibility", .value = .{ .string = "private" } },
+        .{ .key = "allowedToken", .value = .{ .string = "tok-a" } },
+    });
+    defer a_only_doc.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "admin",
+        .mutation_id = "m-jti-1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/jti_posts/secret-jti-only"),
+        .payload = a_only_doc,
+    }, null)).deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "admin",
+        .mutation_id = "m-jti-del",
+        .op = .delete,
+        .path = try Path.parse("/orgs/acme/jti_posts/secret-jti-only"),
+    }, null)).deinit(testing.allocator);
+
+    {
+        const b2 = try rt.drainSubscriptionEvents(testing.allocator, sid2);
+        defer b2.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), b2.view_deltas.len);
+        try testing.expectEqual(ViewDeltaKind.enter, b2.view_deltas[0].kind);
+        try testing.expectEqual(ViewDeltaKind.exit, b2.view_deltas[1].kind);
+    }
+    {
+        const b1 = try rt.drainSubscriptionEvents(testing.allocator, sid1);
+        defer b1.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 0), b1.view_deltas.len);
+    }
+
+    // Part B: Defense-in-depth delivered_paths & view.auth expiry on non-ephemeral policy
+    const q_role = QueryAst{
+        .collection_path = try Path.parse("/orgs/acme/role_posts"),
+        .order_by = &.{.{ .field = "score", .direction = .desc }},
+        .limit = 2,
+    };
+    const s3 = try rt.subscribeClassB(3, q_role, tok_a, null);
+    defer s3.deinit(testing.allocator);
+    const sid3 = s3.ok.subscription_id;
+    const s4 = try rt.subscribeClassB(4, q_role, tok_a, null);
+    defer s4.deinit(testing.allocator);
+    const sid4 = s4.ok.subscription_id;
+
+    // Routine refresh on non-ephemeral policy keeps sid3 attached and extends view.auth exp!
+    try testing.expect(try rt.rebindSubscriptionAuth(sid3, tok_b));
+    try testing.expect(rt.view_maintainer.getViewForSub(sid3) != null);
+    try testing.expect(!rt.subNeedsResync(sid3));
+
+    // Defense-in-depth: an unseen `view_exit` for a path never delivered to sid3 MUST be dropped!
+    {
+        const unseen_exit = ViewDelta{
+            .kind = .exit,
+            .record_path = try Path.parse("/orgs/acme/role_posts/never-delivered-secret"),
+            .old_rank = 0,
+            .revision = 99,
+            .ordinal = 0,
+        };
+        _ = try rt.backpressure.enqueueViewDelta(sid3, unseen_exit);
+        const b3_unseen = try rt.drainSubscriptionEvents(testing.allocator, sid3);
+        defer b3_unseen.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 0), b3_unseen.view_deltas.len);
+
+        // Same defense-in-depth via `drainConnection` path (used by WS server)!
+        _ = try rt.backpressure.enqueueViewDelta(sid3, unseen_exit);
+        const d3_unseen = try rt.drainConnection(testing.allocator, 3);
+        defer d3_unseen.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 0), d3_unseen.items.len);
+    }
+
+    // Advance clock past tok_a exp (600s) but before tok_b exp (1200s):
+    // sid3 (refreshed) STILL receives enter+exit; sid4 (expired) receives NOTHING!
+    clock.advanceNs(700 * std.time.ns_per_s);
+    const role_priv = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "score", .value = .{ .int64 = 100 } },
+        .{ .key = "visibility", .value = .{ .string = "private" } },
+    });
+    defer role_priv.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "admin",
+        .mutation_id = "m-role-1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/role_posts/p1"),
+        .payload = role_priv,
+    }, null)).deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "admin",
+        .mutation_id = "m-role-del",
+        .op = .delete,
+        .path = try Path.parse("/orgs/acme/role_posts/p1"),
+    }, null)).deinit(testing.allocator);
+
+    {
+        const b3 = try rt.drainSubscriptionEvents(testing.allocator, sid3);
+        defer b3.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), b3.view_deltas.len);
+        try testing.expectEqual(ViewDeltaKind.enter, b3.view_deltas[0].kind);
+        try testing.expectEqual(ViewDeltaKind.exit, b3.view_deltas[1].kind);
+    }
+    {
+        const b4 = try rt.drainSubscriptionEvents(testing.allocator, sid4);
+        defer b4.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 0), b4.view_deltas.len);
+    }
+
+    // Advance clock past tok_b exp (1200s): view.auth is now expired -> SharedView stops admitting records!
+    clock.advanceNs(600 * std.time.ns_per_s);
+    (try pe.mutate(.{
+        .client_id = "admin",
+        .mutation_id = "m-role-after-exp",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/role_posts/p2"),
+        .payload = role_priv,
+    }, null)).deinit(testing.allocator);
+
+    const view_after_exp = rt.view_maintainer.getViewForSub(sid3).?;
+    try testing.expectEqual(@as(usize, 0), view_after_exp.items.items.len);
 }

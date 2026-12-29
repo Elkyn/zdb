@@ -337,6 +337,13 @@ const WorkerSlot = struct {
 const OwnedPeerSub = struct {
     sub_id: u64,
     owner_uid: []u8,
+    principal_key: []u8,
+    virtual_conn_id: u64,
+};
+
+const VirtualConn = struct {
+    conn_id: u64,
+    active_subs: usize = 0,
 };
 
 const CorePeerConn = struct {
@@ -347,6 +354,7 @@ const CorePeerConn = struct {
     write_mutex: std.Io.Mutex = .init,
     sub_mutex: std.Io.Mutex = .init,
     sub_ids: std.ArrayList(OwnedPeerSub) = .empty,
+    principal_conns: std.StringHashMapUnmanaged(VirtualConn) = .empty,
     ref_count: std.atomic.Value(usize) = .init(1),
     closed: std.atomic.Value(bool) = .init(false),
 
@@ -371,15 +379,78 @@ const CorePeerConn = struct {
         }
     }
 
-    fn addSubIdWithOwner(self: *CorePeerConn, allocator: Allocator, sub_id: u64, owner_uid: []const u8) Allocator.Error!void {
-        const uid_dup = try allocator.dupe(u8, owner_uid);
-        errdefer allocator.free(uid_dup);
+    fn acquireVirtualConn(
+        self: *CorePeerConn,
+        allocator: Allocator,
+        principal_key: []const u8,
+        next_conn_id: *std.atomic.Value(u64),
+    ) Allocator.Error!struct { conn_id: u64, created: bool } {
         self.sub_mutex.lockUncancelable(self.io);
         defer self.sub_mutex.unlock(self.io);
-        try self.sub_ids.append(allocator, .{ .sub_id = sub_id, .owner_uid = uid_dup });
+        if (self.principal_conns.getPtr(principal_key)) |vc| {
+            vc.active_subs += 1;
+            return .{ .conn_id = vc.conn_id, .created = false };
+        }
+        const key_dup = try allocator.dupe(u8, principal_key);
+        errdefer allocator.free(key_dup);
+        const vconn_id = next_conn_id.fetchAdd(1, .monotonic);
+        try self.principal_conns.put(allocator, key_dup, .{
+            .conn_id = vconn_id,
+            .active_subs = 1,
+        });
+        return .{ .conn_id = vconn_id, .created = true };
     }
 
-    fn removeSubIdForOwner(self: *CorePeerConn, allocator: Allocator, sub_id: u64, caller_uid: ?[]const u8) enum { removed, forbidden, not_found } {
+    fn releaseVirtualConn(self: *CorePeerConn, allocator: Allocator, principal_key: []const u8) ?u64 {
+        self.sub_mutex.lockUncancelable(self.io);
+        defer self.sub_mutex.unlock(self.io);
+        return self.releaseVirtualConnLocked(allocator, principal_key);
+    }
+
+    fn releaseVirtualConnLocked(self: *CorePeerConn, allocator: Allocator, principal_key: []const u8) ?u64 {
+        const vc = self.principal_conns.getPtr(principal_key) orelse return null;
+        vc.active_subs -|= 1;
+        if (vc.active_subs == 0) {
+            const vconn_id = vc.conn_id;
+            if (self.principal_conns.fetchRemove(principal_key)) |rem| {
+                allocator.free(rem.key);
+            }
+            return vconn_id;
+        }
+        return null;
+    }
+
+    fn addSubIdWithPrincipal(
+        self: *CorePeerConn,
+        allocator: Allocator,
+        sub_id: u64,
+        owner_uid: []const u8,
+        principal_key: []const u8,
+        virtual_conn_id: u64,
+    ) Allocator.Error!void {
+        const uid_dup = try allocator.dupe(u8, owner_uid);
+        errdefer allocator.free(uid_dup);
+        const pkey_dup = try allocator.dupe(u8, principal_key);
+        errdefer allocator.free(pkey_dup);
+        self.sub_mutex.lockUncancelable(self.io);
+        defer self.sub_mutex.unlock(self.io);
+        try self.sub_ids.append(allocator, .{
+            .sub_id = sub_id,
+            .owner_uid = uid_dup,
+            .principal_key = pkey_dup,
+            .virtual_conn_id = virtual_conn_id,
+        });
+    }
+
+    const RemoveSubOutcome = union(enum) {
+        removed: struct {
+            unregister_vconn_id: ?u64,
+        },
+        forbidden,
+        not_found,
+    };
+
+    fn removeSubIdForOwner(self: *CorePeerConn, allocator: Allocator, sub_id: u64, caller_uid: ?[]const u8) RemoveSubOutcome {
         self.sub_mutex.lockUncancelable(self.io);
         defer self.sub_mutex.unlock(self.io);
         for (self.sub_ids.items, 0..) |entry, i| {
@@ -390,8 +461,10 @@ const CorePeerConn = struct {
                     entry.owner_uid.len == 0;
                 if (!allowed) return .forbidden;
                 const rem = self.sub_ids.swapRemove(i);
+                const expired_vconn = self.releaseVirtualConnLocked(allocator, rem.principal_key);
                 allocator.free(rem.owner_uid);
-                return .removed;
+                allocator.free(rem.principal_key);
+                return .{ .removed = .{ .unregister_vconn_id = expired_vconn } };
             }
         }
         return .not_found;
@@ -413,8 +486,14 @@ const CorePeerConn = struct {
 
     fn deinit(self: *CorePeerConn, allocator: Allocator) void {
         self.channel.deinit();
-        for (self.sub_ids.items) |entry| allocator.free(entry.owner_uid);
+        for (self.sub_ids.items) |entry| {
+            allocator.free(entry.owner_uid);
+            allocator.free(entry.principal_key);
+        }
         self.sub_ids.deinit(allocator);
+        var pit = self.principal_conns.keyIterator();
+        while (pit.next()) |k| allocator.free(k.*);
+        self.principal_conns.deinit(allocator);
     }
 };
 
@@ -430,6 +509,7 @@ pub const CoreRpcServer = struct {
     peers_mutex: std.Io.Mutex = .init,
     peers: std.ArrayList(*CorePeerConn) = .empty,
     peers_by_id: std.AutoHashMapUnmanaged(u64, *CorePeerConn) = .empty,
+    vconn_to_peer: std.AutoHashMapUnmanaged(u64, *CorePeerConn) = .empty,
     threads_mutex: std.Io.Mutex = .init,
     conn_threads: std.ArrayList(*WorkerSlot) = .empty,
     flush_mutex: std.Io.Mutex = .init,
@@ -460,15 +540,21 @@ pub const CoreRpcServer = struct {
         const rt = try runtime.allocator.create(RealtimeEngine);
         errdefer runtime.allocator.destroy(rt);
         const cfg = runtime.config;
+        const per_principal_bytes: usize = if (cfg.ws_max_pending_bytes > 0)
+            cfg.ws_max_pending_bytes
+        else
+            1024 * 1024;
+        const per_principal_subs: usize = if (cfg.ws_max_subs_per_conn > 0)
+            cfg.ws_max_subs_per_conn
+        else
+            256;
         rt.* = RealtimeEngine.init(runtime.allocator, &runtime.partition_engine, .{
             .coalesce_window_ns = 0,
             .backpressure = .{
-                .max_pending_bytes = if (cfg.ws_max_pending_bytes > 0)
-                    cfg.ws_max_pending_bytes *| 16
-                else
-                    16 * 1024 * 1024,
-                .max_subscriptions_per_conn = @max(@as(usize, 65536), cfg.ws_max_subs_per_conn *| 64),
-                .max_subscriptions_per_tenant = @max(@as(usize, 131072), cfg.ws_max_subs_per_conn *| 128),
+                .max_pending_bytes = per_principal_bytes,
+                .max_tenant_pending_bytes = per_principal_bytes *| 4,
+                .max_subscriptions_per_conn = per_principal_subs,
+                .max_subscriptions_per_tenant = @max(@as(usize, 4096), per_principal_subs *| 16),
             },
             .default_budget = .{
                 .unindexed_scan_threshold = cfg.unindexed_scan_threshold,
@@ -567,6 +653,7 @@ pub const CoreRpcServer = struct {
 
         self.peers.deinit(self.runtime.allocator);
         self.peers_by_id.deinit(self.runtime.allocator);
+        self.vconn_to_peer.deinit(self.runtime.allocator);
 
         self.runtime.lockEngineExclusiveDrained();
         self.realtime_engine.deinit();
@@ -705,13 +792,17 @@ pub const CoreRpcServer = struct {
             peer.closed.store(true, .release);
             stream.shutdown(self.io, .both) catch {};
 
-            // Unsubscribe all Class A/B/C subscriptions owned by this Gateway peer
-            self.runtime.lockEngineExclusiveDrained();
-            self.realtime_engine.unsubscribeConnection(peer.conn_id);
-            self.runtime.unlockEngineExclusive();
-
+            // Detach peer and all of its per-principal virtual connections from lookup tables
+            // before tearing down subscriptions in `RealtimeEngine` (strict lock order:
+            // `peers_mutex` -> `engine_rwlock`).
             self.peers_mutex.lockUncancelable(self.io);
             _ = self.peers_by_id.remove(peer.conn_id);
+            {
+                var vit = peer.principal_conns.valueIterator();
+                while (vit.next()) |vc| {
+                    _ = self.vconn_to_peer.remove(vc.conn_id);
+                }
+            }
             for (self.peers.items, 0..) |p, i| {
                 if (p == peer) {
                     _ = self.peers.swapRemove(i);
@@ -719,6 +810,18 @@ pub const CoreRpcServer = struct {
                 }
             }
             self.peers_mutex.unlock(self.io);
+
+            // Unsubscribe all Class A/B/C subscriptions across every per-principal virtual
+            // connection owned by this Gateway peer.
+            self.runtime.lockEngineExclusiveDrained();
+            self.realtime_engine.unsubscribeConnection(peer.conn_id);
+            {
+                var vit = peer.principal_conns.valueIterator();
+                while (vit.next()) |vc| {
+                    self.realtime_engine.unsubscribeConnection(vc.conn_id);
+                }
+            }
+            self.runtime.unlockEngineExclusive();
 
             peer.release(allocator);
         }
@@ -816,6 +919,9 @@ pub const CoreRpcServer = struct {
                     }
                     const out = [_]u8{ok_byte};
                     sendRpcPacket(allocator, stream, self.io, &peer.write_mutex, &peer.channel, .refresh_sub_auth_resp, pkt.hdr.rpc_id, &.{}, &out, rpc_write_timeout_ms, &self.stop_requested, &peer.closed) catch break;
+                    if (ok_byte == 1) {
+                        self.broadcastCoreDeltas();
+                    }
                 },
                 .wire_req => {
                     const auth = resolveCoreRpcAuth(self.runtime, allocator, pkt.auth_bytes) catch {
@@ -954,9 +1060,26 @@ pub const CoreRpcServer = struct {
             }
         }
 
+        const principal_key = try http_ws.deriveWsQuotaTenantAlloc(self.runtime.allocator, auth);
+        defer self.runtime.allocator.free(principal_key);
+
+        const vconn_acq = try peer.acquireVirtualConn(self.runtime.allocator, principal_key, &self.runtime.next_conn_id);
+        const vconn_id = vconn_acq.conn_id;
+        var vconn_committed = false;
+        defer if (!vconn_committed) {
+            self.releasePeerVirtualConn(peer, principal_key);
+        };
+
+        if (vconn_acq.created) {
+            self.peers_mutex.lockUncancelable(self.io);
+            const put_res = self.vconn_to_peer.put(self.runtime.allocator, vconn_id, peer);
+            self.peers_mutex.unlock(self.io);
+            try put_res;
+        }
+
         self.runtime.lockEngineExclusiveDrained();
-        if (self.realtime_engine.backpressure.connections.get(peer.conn_id) == null) {
-            self.realtime_engine.registerConnection(peer.conn_id, "gateway") catch |err| {
+        if (self.realtime_engine.backpressure.connections.get(vconn_id) == null) {
+            self.realtime_engine.registerConnection(vconn_id, principal_key) catch |err| {
                 self.runtime.unlockEngineExclusive();
                 return http_ws.encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
             };
@@ -972,8 +1095,8 @@ pub const CoreRpcServer = struct {
                 .limit = spec.limit,
                 .count_only = spec.count_only,
             };
-            break :blk_q self.realtime_engine.subscribeQuery(peer.conn_id, ast, auth, resume_cursor);
-        } else self.realtime_engine.subscribeClassA(peer.conn_id, path, kind, auth, resume_cursor)) catch |err| {
+            break :blk_q self.realtime_engine.subscribeQuery(vconn_id, ast, auth, resume_cursor);
+        } else self.realtime_engine.subscribeClassA(vconn_id, path, kind, auth, resume_cursor)) catch |err| {
             self.runtime.unlockEngineExclusive();
             const code: model.ErrorCode = switch (err) {
                 error.IndexRequired => .index_required,
@@ -1000,7 +1123,13 @@ pub const CoreRpcServer = struct {
             },
             .ok => |ack| {
                 const owner_uid: []const u8 = if (auth) |a| a.uid else "";
-                try peer.addSubIdWithOwner(self.runtime.allocator, ack.subscription_id, owner_uid);
+                peer.addSubIdWithPrincipal(self.runtime.allocator, ack.subscription_id, owner_uid, principal_key, vconn_id) catch |err| {
+                    self.runtime.lockEngineExclusiveDrained();
+                    _ = self.realtime_engine.unsubscribe(ack.subscription_id);
+                    self.runtime.unlockEngineExclusive();
+                    return err;
+                };
+                vconn_committed = true;
                 self.runtime.refreshEngineMetrics();
 
                 var out: std.ArrayList(u8) = .empty;
@@ -1026,6 +1155,18 @@ pub const CoreRpcServer = struct {
         }
     }
 
+    fn releasePeerVirtualConn(self: *CoreRpcServer, peer: *CorePeerConn, principal_key: []const u8) void {
+        if (peer.releaseVirtualConn(self.runtime.allocator, principal_key)) |expired_vconn_id| {
+            self.peers_mutex.lockUncancelable(self.io);
+            _ = self.vconn_to_peer.remove(expired_vconn_id);
+            self.peers_mutex.unlock(self.io);
+
+            self.runtime.lockEngineExclusiveDrained();
+            self.realtime_engine.unregisterConnection(expired_vconn_id);
+            self.runtime.unlockEngineExclusive();
+        }
+    }
+
     fn handleCoreUnsubscribe(
         self: *CoreRpcServer,
         allocator: Allocator,
@@ -1043,9 +1184,17 @@ pub const CoreRpcServer = struct {
         };
         const caller_uid: ?[]const u8 = if (auth) |a| a.uid else null;
         switch (peer.removeSubIdForOwner(self.runtime.allocator, sub_id, caller_uid)) {
-            .removed => {
+            .removed => |info| {
+                if (info.unregister_vconn_id) |expired_vconn_id| {
+                    self.peers_mutex.lockUncancelable(self.io);
+                    _ = self.vconn_to_peer.remove(expired_vconn_id);
+                    self.peers_mutex.unlock(self.io);
+                }
                 self.runtime.lockEngineExclusiveDrained();
                 _ = self.realtime_engine.unsubscribe(sub_id);
+                if (info.unregister_vconn_id) |expired_vconn_id| {
+                    self.realtime_engine.unregisterConnection(expired_vconn_id);
+                }
                 self.runtime.unlockEngineExclusive();
                 self.runtime.refreshEngineMetrics();
             },
@@ -1177,7 +1326,7 @@ pub const CoreRpcServer = struct {
             defer batch.deinit(allocator);
             if (batch.isEmpty()) continue;
 
-            const peer = self.peers_by_id.get(batch.conn_id) orelse continue;
+            const peer = self.vconn_to_peer.get(batch.conn_id) orelse self.peers_by_id.get(batch.conn_id) orelse continue;
             if (peer.closed.load(.acquire)) continue;
 
             if (batch.resync) |sig| {

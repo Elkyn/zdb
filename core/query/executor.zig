@@ -240,6 +240,11 @@ pub const Executor = struct {
 
         const eff_limit: usize = @min(plan.limit orelse budget.max_results, budget.max_results);
         const eff_max_scan: usize = if (plan.count_only) @as(usize, budget.max_count_scan_records) else budget.max_scan_records;
+        const rls_residual_active = plan.apply_rls_residual and auth != null;
+        const eff_max_rls_filtered_per_branch: usize = if (plan.count_only)
+            budget.max_count_rls_filtered_per_branch
+        else
+            budget.max_rls_filtered_per_branch;
         const can_early_stop = !plan.needs_in_memory_sort and !plan.count_only;
         const use_bounded_topk = plan.needs_in_memory_sort and !plan.count_only;
         const topk_cap: usize = eff_limit +| 1;
@@ -292,6 +297,7 @@ pub const Executor = struct {
         };
 
         var records_scanned: usize = 0;
+        var authorized_scanned: usize = 0;
         var rls_filtered: usize = 0;
         var streamed_count: usize = 0;
         var early_stop_has_more = false;
@@ -385,31 +391,118 @@ pub const Executor = struct {
                 }
             }
 
+            var branch_rls_filtered: usize = 0;
+            var branch_non_visible_skipped: usize = 0;
             for (ft_paths[start_idx..]) |cand_path| {
                 records_scanned += 1;
-                const is_lookahead = can_early_stop and candidates.items.len == eff_limit;
-                const scan_limit: usize = if (is_lookahead) eff_max_scan +| 1 else eff_max_scan;
-                if (records_scanned > scan_limit) {
-                    return .{ .err = .{
-                        .code = .query_too_expensive,
-                        .message = try allocator.dupe(u8, "max_scan_records budget exceeded"),
-                    } };
+                if (!rls_residual_active) {
+                    authorized_scanned += 1;
+                    const is_lookahead = can_early_stop and candidates.items.len == eff_limit;
+                    const scan_limit: usize = if (is_lookahead) eff_max_scan +| 1 else eff_max_scan;
+                    if (authorized_scanned > scan_limit) {
+                        return .{ .err = .{
+                            .code = .query_too_expensive,
+                            .message = try allocator.dupe(u8, "max_scan_records budget exceeded"),
+                        } };
+                    }
                 }
                 if (!cand_path.hasPrefix(plan.collection_path) or cand_path.eql(plan.collection_path)) {
+                    if (rls_residual_active) {
+                        branch_non_visible_skipped += 1;
+                        if (branch_non_visible_skipped > eff_max_rls_filtered_per_branch) {
+                            return .{ .err = .{
+                                .code = .query_too_expensive,
+                                .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                            } };
+                        }
+                    }
                     continue;
                 }
                 if (plan.shallow) {
-                    if (cand_path.depth() != base_depth + 1) continue;
+                    if (cand_path.depth() != base_depth + 1) {
+                        if (rls_residual_active) {
+                            branch_non_visible_skipped += 1;
+                            if (branch_non_visible_skipped > eff_max_rls_filtered_per_branch) {
+                                return .{ .err = .{
+                                    .code = .query_too_expensive,
+                                    .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                } };
+                            }
+                        }
+                        continue;
+                    }
                 } else if (plan.depth) |md| {
                     const d = cand_path.depth();
-                    if (d < base_depth or (d - base_depth) > md) continue;
+                    if (d < base_depth or (d - base_depth) > md) {
+                        if (rls_residual_active) {
+                            branch_non_visible_skipped += 1;
+                            if (branch_non_visible_skipped > eff_max_rls_filtered_per_branch) {
+                                return .{ .err = .{
+                                    .code = .query_too_expensive,
+                                    .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                } };
+                            }
+                        }
+                        continue;
+                    }
                 }
 
                 _ = scratch_arena.reset(.retain_capacity);
                 const scratch = scratch_arena.allocator();
 
-                const rec = (try engine.getEnvelopeDirectWithAllocator(scratch, plan.partition_id, cand_path, snap.seq)) orelse continue;
-                if (rec.deleted) continue;
+                const rec = (try engine.getEnvelopeDirectWithAllocator(scratch, plan.partition_id, cand_path, snap.seq)) orelse {
+                    if (rls_residual_active) {
+                        branch_non_visible_skipped += 1;
+                        if (branch_non_visible_skipped > eff_max_rls_filtered_per_branch) {
+                            return .{ .err = .{
+                                .code = .query_too_expensive,
+                                .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                            } };
+                        }
+                    }
+                    continue;
+                };
+                if (rec.deleted) {
+                    if (rls_residual_active) {
+                        branch_non_visible_skipped += 1;
+                        if (branch_non_visible_skipped > eff_max_rls_filtered_per_branch) {
+                            return .{ .err = .{
+                                .code = .query_too_expensive,
+                                .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                            } };
+                        }
+                    }
+                    continue;
+                }
+
+                // Mandatory residual RLS check BEFORE charging authorized_scanned, filters, LIMIT, PageCursor, and count
+                // so hidden rows can never flip query_too_expensive on authorized padding.
+                if (rls_residual_active) {
+                    const allowed = if (prepared_rls) |*prep|
+                        engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
+                    else
+                        engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
+                    if (!allowed) {
+                        rls_filtered += 1;
+                        branch_rls_filtered += 1;
+                        if (branch_rls_filtered > eff_max_rls_filtered_per_branch) {
+                            return .{ .err = .{
+                                .code = .query_too_expensive,
+                                .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                            } };
+                        }
+                        continue;
+                    }
+                    authorized_scanned += 1;
+                    const is_lookahead = can_early_stop and candidates.items.len == eff_limit;
+                    const scan_limit: usize = if (is_lookahead) eff_max_scan +| 1 else eff_max_scan;
+                    if (authorized_scanned > scan_limit) {
+                        return .{ .err = .{
+                            .code = .query_too_expensive,
+                            .message = try allocator.dupe(u8, "max_scan_records budget exceeded"),
+                        } };
+                    }
+                }
 
                 // Re-verify fulltext match against live snapshot doc (enforces field restriction & guards against async index lag)
                 if (!try matchesFulltext(scratch, rec.payload, ftq.field, ftq.match_mode, ft_query_tokens)) {
@@ -417,18 +510,6 @@ pub const Executor = struct {
                 }
                 if (!matchesAnyBranch(rec.payload, rec.path, plan.scan_ranges)) {
                     continue;
-                }
-
-                // Mandatory residual RLS check BEFORE LIMIT, PageCursor, and count
-                if (plan.apply_rls_residual and auth != null) {
-                    const allowed = if (prepared_rls) |*prep|
-                        engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
-                    else
-                        engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
-                    if (!allowed) {
-                        rls_filtered += 1;
-                        continue;
-                    }
                 }
 
                 if (!plan.needs_in_memory_sort or use_bounded_topk) {
@@ -473,6 +554,11 @@ pub const Executor = struct {
             };
 
             for (plan.scan_ranges) |sr| {
+                // Isolate residual-RLS filtered and skipped-entry ceilings per ScanRange (per OR branch)
+                // so hidden rows in one OR branch can never interact with counters in sibling branches.
+                var branch_rls_filtered: usize = 0;
+                var branch_non_visible_skipped: usize = 0;
+
                 // Real physical PageCursor seek for single-range order-preserving primary & secondary index scans:
                 // jumps directly past `(last_sort_tuple, last_path)` in O(log N + page_size) instead of scanning prior pages!
                 const seek_start_owned: ?[]u8 = if (page_cursor != null and !plan.needs_in_memory_sort and plan.scan_ranges.len == 1)
@@ -552,23 +638,36 @@ pub const Executor = struct {
 
                         for (entries[0..entry_count]) |ent| {
                             records_scanned += 1;
-                            if (plan.used_unindexed_scan and budget.unindexed_scan_threshold > 0 and records_scanned > budget.unindexed_scan_threshold) {
-                                return .{ .err = .{
-                                    .code = .index_required,
-                                    .suggested_index = if (plan.suggested_index) |si| try si.clone(allocator) else null,
-                                    .message = try allocator.dupe(u8, "unindexed scan exceeded unindexed_scan_threshold"),
-                                } };
+                            if (!rls_residual_active) {
+                                authorized_scanned += 1;
+                                if (plan.used_unindexed_scan and budget.unindexed_scan_threshold > 0 and authorized_scanned > budget.unindexed_scan_threshold) {
+                                    return .{ .err = .{
+                                        .code = .index_required,
+                                        .suggested_index = if (plan.suggested_index) |si| try si.clone(allocator) else null,
+                                        .message = try allocator.dupe(u8, "unindexed scan exceeded unindexed_scan_threshold"),
+                                    } };
+                                }
+                                const is_lookahead = can_early_stop and candidates.items.len == eff_limit;
+                                const scan_limit: usize = if (is_lookahead) eff_max_scan +| 1 else eff_max_scan;
+                                if (authorized_scanned > scan_limit) {
+                                    return .{ .err = .{
+                                        .code = .query_too_expensive,
+                                        .message = try allocator.dupe(u8, "max_scan_records budget exceeded"),
+                                    } };
+                                }
                             }
-                            const is_lookahead = can_early_stop and candidates.items.len == eff_limit;
-                            const scan_limit: usize = if (is_lookahead) eff_max_scan +| 1 else eff_max_scan;
-                            if (records_scanned > scan_limit) {
-                                return .{ .err = .{
-                                    .code = .query_too_expensive,
-                                    .message = try allocator.dupe(u8, "max_scan_records budget exceeded"),
-                                } };
+                            if (ent.skip_fetch or (needs_dedup and seen_paths.contains(ent.path))) {
+                                if (rls_residual_active) {
+                                    branch_non_visible_skipped += 1;
+                                    if (branch_non_visible_skipped > eff_max_rls_filtered_per_branch) {
+                                        return .{ .err = .{
+                                            .code = .query_too_expensive,
+                                            .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                        } };
+                                    }
+                                }
+                                continue;
                             }
-                            if (ent.skip_fetch) continue;
-                            if (needs_dedup and seen_paths.contains(ent.path)) continue;
 
                             const direct_to_result = (result_arena_ptr != null) and
                                 (candidates.items.len < eff_limit) and
@@ -585,10 +684,66 @@ pub const Executor = struct {
                                 plan.partition_id,
                                 Path{ .bytes = ent.path },
                                 snap.seq,
-                            )) orelse continue;
+                            )) orelse {
+                                if (rls_residual_active) {
+                                    branch_non_visible_skipped += 1;
+                                    if (branch_non_visible_skipped > eff_max_rls_filtered_per_branch) {
+                                        return .{ .err = .{
+                                            .code = .query_too_expensive,
+                                            .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                        } };
+                                    }
+                                }
+                                continue;
+                            };
                             if (rec.deleted) {
                                 if (direct_to_result) arena_wasted_decodes += 1;
+                                if (rls_residual_active) {
+                                    branch_non_visible_skipped += 1;
+                                    if (branch_non_visible_skipped > eff_max_rls_filtered_per_branch) {
+                                        return .{ .err = .{
+                                            .code = .query_too_expensive,
+                                            .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                        } };
+                                    }
+                                }
                                 continue;
+                            }
+
+                            // Mandatory residual RLS check BEFORE charging authorized_scanned, filters, deduplication, LIMIT, and PageCursor.
+                            if (rls_residual_active) {
+                                const allowed = if (prepared_rls) |*prep|
+                                    engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
+                                else
+                                    engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
+                                if (!allowed) {
+                                    if (direct_to_result) arena_wasted_decodes += 1;
+                                    rls_filtered += 1;
+                                    branch_rls_filtered += 1;
+                                    if (branch_rls_filtered > eff_max_rls_filtered_per_branch) {
+                                        return .{ .err = .{
+                                            .code = .query_too_expensive,
+                                            .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                        } };
+                                    }
+                                    continue;
+                                }
+                                authorized_scanned += 1;
+                                if (plan.used_unindexed_scan and budget.unindexed_scan_threshold > 0 and authorized_scanned > budget.unindexed_scan_threshold) {
+                                    return .{ .err = .{
+                                        .code = .index_required,
+                                        .suggested_index = if (plan.suggested_index) |si| try si.clone(allocator) else null,
+                                        .message = try allocator.dupe(u8, "unindexed scan exceeded unindexed_scan_threshold"),
+                                    } };
+                                }
+                                const is_lookahead = can_early_stop and candidates.items.len == eff_limit;
+                                const scan_limit: usize = if (is_lookahead) eff_max_scan +| 1 else eff_max_scan;
+                                if (authorized_scanned > scan_limit) {
+                                    return .{ .err = .{
+                                        .code = .query_too_expensive,
+                                        .message = try allocator.dupe(u8, "max_scan_records budget exceeded"),
+                                    } };
+                                }
                             }
 
                             if (!matchesAllFilters(rec.payload, rec.path, sr.branch_filters)) {
@@ -599,19 +754,6 @@ pub const Executor = struct {
                             if (plan.fulltext) |ftq| {
                                 if (!try matchesFulltext(scratch, rec.payload, ftq.field, ftq.match_mode, ft_query_tokens)) {
                                     if (direct_to_result) arena_wasted_decodes += 1;
-                                    continue;
-                                }
-                            }
-
-                            // Mandatory residual RLS check BEFORE deduplication, LIMIT, PageCursor, and count
-                            if (plan.apply_rls_residual and auth != null) {
-                                const allowed = if (prepared_rls) |*prep|
-                                    engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
-                                else
-                                    engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
-                                if (!allowed) {
-                                    if (direct_to_result) arena_wasted_decodes += 1;
-                                    rls_filtered += 1;
                                     continue;
                                 }
                             }
@@ -650,20 +792,23 @@ pub const Executor = struct {
                 } else {
                     while (try it.next()) |kv| {
                         records_scanned += 1;
-                        if (plan.used_unindexed_scan and budget.unindexed_scan_threshold > 0 and records_scanned > budget.unindexed_scan_threshold) {
-                            return .{ .err = .{
-                                .code = .index_required,
-                                .suggested_index = if (plan.suggested_index) |si| try si.clone(allocator) else null,
-                                .message = try allocator.dupe(u8, "unindexed scan exceeded unindexed_scan_threshold"),
-                            } };
-                        }
-                        const is_lookahead = can_early_stop and candidates.items.len == eff_limit;
-                        const scan_limit: usize = if (is_lookahead) eff_max_scan +| 1 else eff_max_scan;
-                        if (records_scanned > scan_limit) {
-                            return .{ .err = .{
-                                .code = .query_too_expensive,
-                                .message = try allocator.dupe(u8, "max_scan_records budget exceeded"),
-                            } };
+                        if (!rls_residual_active) {
+                            authorized_scanned += 1;
+                            if (plan.used_unindexed_scan and budget.unindexed_scan_threshold > 0 and authorized_scanned > budget.unindexed_scan_threshold) {
+                                return .{ .err = .{
+                                    .code = .index_required,
+                                    .suggested_index = if (plan.suggested_index) |si| try si.clone(allocator) else null,
+                                    .message = try allocator.dupe(u8, "unindexed scan exceeded unindexed_scan_threshold"),
+                                } };
+                            }
+                            const is_lookahead = can_early_stop and candidates.items.len == eff_limit;
+                            const scan_limit: usize = if (is_lookahead) eff_max_scan +| 1 else eff_max_scan;
+                            if (authorized_scanned > scan_limit) {
+                                return .{ .err = .{
+                                    .code = .query_too_expensive,
+                                    .message = try allocator.dupe(u8, "max_scan_records budget exceeded"),
+                                } };
+                            }
                         }
 
                         _ = scratch_arena.reset(.retain_capacity);
@@ -675,46 +820,115 @@ pub const Executor = struct {
                         const decode_alloc = if (direct_to_result) item_alloc else scratch;
 
                         var rec: RecordEnvelope = undefined;
+                        var skip_non_visible = false;
                         if (sr.index_def) |idx_meta| {
                             const idx_def = idx_meta.asDef();
                             const view = try IndexManager.extractIndexKeyPathView(kv.key, &idx_def, scratch);
                             const path = Path{ .bytes = view.path };
                             if (!path.hasPrefix(plan.collection_path) or path.eql(plan.collection_path)) {
-                                continue;
-                            }
-                            if (plan.shallow) {
-                                if (path.depth() != base_depth + 1) continue;
+                                skip_non_visible = true;
+                            } else if (plan.shallow) {
+                                if (path.depth() != base_depth + 1) skip_non_visible = true;
                             } else if (plan.depth) |md| {
                                 const d = path.depth();
-                                if (d < base_depth or (d - base_depth) > md) continue;
+                                if (d < base_depth or (d - base_depth) > md) skip_non_visible = true;
                             }
-                            if (needs_dedup and seen_paths.contains(path.bytes)) continue;
-
-                            const rec_opt = try engine.getEnvelopeDirectWithAllocator(decode_alloc, plan.partition_id, path, snap.seq);
-                            rec = rec_opt orelse continue;
+                            if (!skip_non_visible and needs_dedup and seen_paths.contains(path.bytes)) {
+                                skip_non_visible = true;
+                            }
+                            if (!skip_non_visible) {
+                                const rec_opt = try engine.getEnvelopeDirectWithAllocator(decode_alloc, plan.partition_id, path, snap.seq);
+                                if (rec_opt) |found| {
+                                    rec = found;
+                                } else {
+                                    skip_non_visible = true;
+                                }
+                            }
                         } else {
                             const parsed = try partition.partition_engine.decodeRecordKey(scratch, kv.key);
                             if (!parsed.path.hasPrefix(plan.collection_path) or parsed.path.eql(plan.collection_path)) {
-                                continue;
-                            }
-                            if (plan.shallow) {
-                                if (parsed.path.depth() != base_depth + 1) continue;
+                                skip_non_visible = true;
+                            } else if (plan.shallow) {
+                                if (parsed.path.depth() != base_depth + 1) skip_non_visible = true;
                             } else if (plan.depth) |md| {
                                 const d = parsed.path.depth();
-                                if (d < base_depth or (d - base_depth) > md) continue;
+                                if (d < base_depth or (d - base_depth) > md) skip_non_visible = true;
                             }
-                            if (needs_dedup and seen_paths.contains(parsed.path.bytes)) continue;
-                            rec = try storage_codec.decodeRecordValueTrusted(
-                                decode_alloc,
-                                parsed.partition_id,
-                                parsed.path,
-                                kv.value,
-                            );
+                            if (!skip_non_visible and needs_dedup and seen_paths.contains(parsed.path.bytes)) {
+                                skip_non_visible = true;
+                            }
+                            if (!skip_non_visible) {
+                                rec = try storage_codec.decodeRecordValueTrusted(
+                                    decode_alloc,
+                                    parsed.partition_id,
+                                    parsed.path,
+                                    kv.value,
+                                );
+                            }
+                        }
+
+                        if (skip_non_visible) {
+                            if (rls_residual_active) {
+                                branch_non_visible_skipped += 1;
+                                if (branch_non_visible_skipped > eff_max_rls_filtered_per_branch) {
+                                    return .{ .err = .{
+                                        .code = .query_too_expensive,
+                                        .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                    } };
+                                }
+                            }
+                            continue;
                         }
 
                         if (rec.deleted) {
                             if (direct_to_result) arena_wasted_decodes += 1;
+                            if (rls_residual_active) {
+                                branch_non_visible_skipped += 1;
+                                if (branch_non_visible_skipped > eff_max_rls_filtered_per_branch) {
+                                    return .{ .err = .{
+                                        .code = .query_too_expensive,
+                                        .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                    } };
+                                }
+                            }
                             continue;
+                        }
+
+                        // Mandatory residual RLS check BEFORE charging authorized_scanned, filters, deduplication, LIMIT, PageCursor, and count
+                        // so unauthorized rows in this branch or sibling OR branches can never tip max_scan_records over the limit.
+                        if (rls_residual_active) {
+                            const allowed = if (prepared_rls) |*prep|
+                                engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
+                            else
+                                engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
+                            if (!allowed) {
+                                if (direct_to_result) arena_wasted_decodes += 1;
+                                rls_filtered += 1;
+                                branch_rls_filtered += 1;
+                                if (branch_rls_filtered > eff_max_rls_filtered_per_branch) {
+                                    return .{ .err = .{
+                                        .code = .query_too_expensive,
+                                        .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                    } };
+                                }
+                                continue;
+                            }
+                            authorized_scanned += 1;
+                            if (plan.used_unindexed_scan and budget.unindexed_scan_threshold > 0 and authorized_scanned > budget.unindexed_scan_threshold) {
+                                return .{ .err = .{
+                                    .code = .index_required,
+                                    .suggested_index = if (plan.suggested_index) |si| try si.clone(allocator) else null,
+                                    .message = try allocator.dupe(u8, "unindexed scan exceeded unindexed_scan_threshold"),
+                                } };
+                            }
+                            const is_lookahead = can_early_stop and candidates.items.len == eff_limit;
+                            const scan_limit: usize = if (is_lookahead) eff_max_scan +| 1 else eff_max_scan;
+                            if (authorized_scanned > scan_limit) {
+                                return .{ .err = .{
+                                    .code = .query_too_expensive,
+                                    .message = try allocator.dupe(u8, "max_scan_records budget exceeded"),
+                                } };
+                            }
                         }
 
                         if (!matchesAllFilters(rec.payload, rec.path, sr.branch_filters)) {
@@ -725,19 +939,6 @@ pub const Executor = struct {
                         if (plan.fulltext) |ftq| {
                             if (!try matchesFulltext(scratch, rec.payload, ftq.field, ftq.match_mode, ft_query_tokens)) {
                                 if (direct_to_result) arena_wasted_decodes += 1;
-                                continue;
-                            }
-                        }
-
-                        // Mandatory residual RLS check BEFORE deduplication, LIMIT, PageCursor, and count
-                        if (plan.apply_rls_residual and auth != null) {
-                            const allowed = if (prepared_rls) |*prep|
-                                engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
-                            else
-                                engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
-                            if (!allowed) {
-                                if (direct_to_result) arena_wasted_decodes += 1;
-                                rls_filtered += 1;
                                 continue;
                             }
                         }
@@ -1970,5 +2171,232 @@ test "security.executor: fulltext query caps, repeated-token pre-tokenization, i
         defer res.deinit(testing.allocator);
         try testing.expect(res == .err);
         try testing.expectEqual(ErrorCode.query_too_expensive, res.err.code);
+    }
+}
+
+test "security.executor: residual RLS isolates scan budgets from hidden rows across OR branches and same range" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+
+    var rng = io_mod.Rng.init(20301);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "exec_rls_budget_oracle_test", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "record.owner == auth.uid || record.public == true",
+        .can_list = "record.owner == auth.uid || record.public == true",
+        .can_create = "auth.authenticated",
+    });
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    try pe.index_mgr.addIndex(.{
+        .id = 1,
+        .name = "posts_score_asc",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "score", .direction = .asc }},
+        .state = .ready,
+    });
+
+    const empty_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer empty_claims.deinit(testing.allocator);
+    const alice = AuthContext{ .authenticated = true, .uid = "alice", .claims = empty_claims };
+    const bob = AuthContext{ .authenticated = true, .uid = "bob", .claims = empty_claims };
+
+    // Attacker (Bob) creates exactly 1,000 authorized padding records at score = 10000
+    for (0..1000) |i| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/pad_{d:0>4}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "pad-{d}", .{i});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "owner", .value = .{ .string = "bob" } },
+            .{ .key = "public", .value = .{ .boolean = false } },
+            .{ .key = "score", .value = .{ .int64 = 10_000 } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "bob",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, bob)).deinit(testing.allocator);
+    }
+
+    const probe_branch = [_]QueryFilter{.{ .field = "score", .op = .le, .value = .{ .int64 = 50 } }};
+    const pad_branch = [_]QueryFilter{.{ .field = "score", .op = .eq, .value = .{ .int64 = 10_000 } }};
+    const or_groups = [_][]const QueryFilter{ &probe_branch, &pad_branch };
+
+    // 1. Baseline WITHOUT victim record: (score <= 50) OR (score == 10000) succeeds with 1,000 authorized records
+    {
+        const res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .or_groups = &or_groups,
+            .limit = 1000,
+        }, bob, .{});
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+        try testing.expectEqual(@as(usize, 1000), res.ok.items.len);
+    }
+
+    // 2. Seed 1 hidden victim record at score = 42 -> exact same OR query MUST STILL succeed (zero CWE-203 oracle!)
+    {
+        const victim_doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "owner", .value = .{ .string = "alice" } },
+            .{ .key = "public", .value = .{ .boolean = false } },
+            .{ .key = "score", .value = .{ .int64 = 42 } },
+            .{ .key = "secret", .value = .{ .string = "classified" } },
+        });
+        defer victim_doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "alice",
+            .mutation_id = "victim-1",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/victim_42"),
+            .payload = victim_doc,
+        }, alice)).deinit(testing.allocator);
+
+        const res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .or_groups = &or_groups,
+            .limit = 1000,
+        }, bob, .{});
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+        try testing.expectEqual(@as(usize, 1000), res.ok.items.len);
+
+        // Even with a failing secondary branch filter on the victim row, residual RLS runs first and does not charge authorized_scanned!
+        const probe_filtered = [_]QueryFilter{
+            .{ .field = "score", .op = .le, .value = .{ .int64 = 50 } },
+            .{ .field = "secret", .op = .eq, .value = .{ .string = "wrong-guess" } },
+        };
+        const or_groups_filtered = [_][]const QueryFilter{ &probe_filtered, &pad_branch };
+        const res_filt = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .or_groups = &or_groups_filtered,
+            .limit = 1000,
+        }, bob, .{});
+        defer res_filt.deinit(testing.allocator);
+        try testing.expect(res_filt == .ok);
+        try testing.expectEqual(@as(usize, 1000), res_filt.ok.items.len);
+    }
+
+    // 3. Same-range padding: 1,000 authorized records + 5 hidden victim records all with score <= 50 MUST succeed!
+    {
+        for (0..4) |i| {
+            var pbuf: [64]u8 = undefined;
+            var mbuf: [32]u8 = undefined;
+            const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/victim_extra_{d}", .{i});
+            const mstr = try std.fmt.bufPrint(&mbuf, "vextra-{d}", .{i});
+            const vdoc = try model.buildCanonicalObject(testing.allocator, &.{
+                .{ .key = "owner", .value = .{ .string = "alice" } },
+                .{ .key = "public", .value = .{ .boolean = false } },
+                .{ .key = "score", .value = .{ .int64 = @intCast(10 + i) } },
+            });
+            defer vdoc.deinit(testing.allocator);
+            (try pe.mutate(.{
+                .client_id = "alice",
+                .mutation_id = mstr,
+                .op = .set,
+                .path = try Path.parse(pstr),
+                .payload = vdoc,
+            }, alice)).deinit(testing.allocator);
+        }
+
+        // Seed 1,000 authorized records in the SAME range (score = 25 <= 50)
+        for (0..1000) |i| {
+            var pbuf: [64]u8 = undefined;
+            var mbuf: [32]u8 = undefined;
+            const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/same_{d:0>4}", .{i});
+            const mstr = try std.fmt.bufPrint(&mbuf, "same-{d}", .{i});
+            const doc = try model.buildCanonicalObject(testing.allocator, &.{
+                .{ .key = "owner", .value = .{ .string = "bob" } },
+                .{ .key = "public", .value = .{ .boolean = false } },
+                .{ .key = "score", .value = .{ .int64 = 25 } },
+            });
+            defer doc.deinit(testing.allocator);
+            (try pe.mutate(.{
+                .client_id = "bob",
+                .mutation_id = mstr,
+                .op = .set,
+                .path = try Path.parse(pstr),
+                .payload = doc,
+            }, bob)).deinit(testing.allocator);
+        }
+
+        const same_range_res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .filters = &probe_branch,
+            .limit = 1000,
+        }, bob, .{});
+        defer same_range_res.deinit(testing.allocator);
+        try testing.expect(same_range_res == .ok);
+        try testing.expectEqual(@as(usize, 1000), same_range_res.ok.items.len);
+
+        // Per-branch rls_filtered isolation: 4 hidden rows in score <= 20 + 1 hidden row in score == 42
+        // passes max_rls_filtered_per_branch = 4 across two separate OR branches, whereas a single branch
+        // spanning all 5 hidden rows (score <= 50) exceeds max_rls_filtered_per_branch = 4!
+        const b_lo = [_]QueryFilter{.{ .field = "score", .op = .le, .value = .{ .int64 = 20 } }};
+        const b_hi = [_]QueryFilter{.{ .field = "score", .op = .eq, .value = .{ .int64 = 42 } }};
+        const split_or = [_][]const QueryFilter{ &b_lo, &b_hi };
+        const split_res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .or_groups = &split_or,
+            .limit = 1000,
+        }, bob, .{ .max_rls_filtered_per_branch = 4 });
+        defer split_res.deinit(testing.allocator);
+        try testing.expect(split_res == .ok);
+
+        const combined_res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .filters = &probe_branch,
+            .limit = 1000,
+        }, bob, .{ .max_rls_filtered_per_branch = 4 });
+        defer combined_res.deinit(testing.allocator);
+        try testing.expect(combined_res == .err);
+        try testing.expectEqual(ErrorCode.query_too_expensive, combined_res.err.code);
+    }
+
+    // 4. > 1,000 authorized records (1,001 authorized records) MUST still return query_too_expensive!
+    {
+        const extra_auth = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "owner", .value = .{ .string = "bob" } },
+            .{ .key = "public", .value = .{ .boolean = false } },
+            .{ .key = "score", .value = .{ .int64 = 10_000 } },
+        });
+        defer extra_auth.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "bob",
+            .mutation_id = "pad-1000",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/pad_1000"),
+            .payload = extra_auth,
+        }, bob)).deinit(testing.allocator);
+
+        // OR query with 1,001 authorized records in score == 10000 (plus 1,000 in score <= 50) hits max_scan_records
+        const no_hit_branch = [_]QueryFilter{.{ .field = "score", .op = .eq, .value = .{ .int64 = -999 } }};
+        const over_or = [_][]const QueryFilter{ &no_hit_branch, &pad_branch };
+        const over_res = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .or_groups = &over_or,
+            .limit = 1000,
+        }, bob, .{});
+        defer over_res.deinit(testing.allocator);
+        try testing.expect(over_res == .err);
+        try testing.expectEqual(ErrorCode.query_too_expensive, over_res.err.code);
     }
 }

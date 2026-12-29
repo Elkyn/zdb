@@ -689,7 +689,64 @@ pub const RlsEngine = struct {
         const path_vars = extractPathVarsInto(policy.pattern, collection_or_record_path, &vars_buf);
         return rule.extractListConstraints(allocator, auth, path_vars, membership);
     }
+
+    /// Returns true if any `can_list` or `can_get` RLS rule applicable to `target_path`
+    /// or its descendants references `auth.claims.<claim_name>` (for example ephemeral JWT
+    /// claims such as `jti`, `exp`, `iat`, `nbf`, or `auth_time`).
+    pub fn readPoliciesReferenceClaim(self: *const RlsEngine, target_path: Path, claim_name: []const u8) bool {
+        if (self.findPolicyForList(target_path)) |pol| {
+            if (policyReadRulesReferenceClaim(pol, claim_name)) return true;
+        }
+        if (self.findPolicyForPath(target_path)) |pol| {
+            if (policyReadRulesReferenceClaim(pol, claim_name)) return true;
+        }
+        for (self.policies.items) |*p| {
+            if (patternCouldMatchUnder(p.pattern, target_path) and policyReadRulesReferenceClaim(p, claim_name)) {
+                return true;
+            }
+        }
+        return false;
+    }
 };
+
+fn policyReadRulesReferenceClaim(policy: *const CompiledPolicy, claim_name: []const u8) bool {
+    if (policy.can_list) |*rule| {
+        if (exprReferencesAuthClaim(&rule.root, claim_name)) return true;
+    }
+    if (policy.can_get) |*rule| {
+        if (exprReferencesAuthClaim(&rule.root, claim_name)) return true;
+    }
+    return false;
+}
+
+fn exprReferencesAuthClaim(expr: *const Expr, claim_name: []const u8) bool {
+    return switch (expr.*) {
+        .auth_claim => |segs| segs.len > 0 and std.mem.eql(u8, segs[0], claim_name),
+        .list => |items| blk: {
+            for (items) |*item| {
+                if (exprReferencesAuthClaim(item, claim_name)) break :blk true;
+            }
+            break :blk false;
+        },
+        .is_member => |m| exprReferencesAuthClaim(m.org_expr, claim_name),
+        .not => |inner| exprReferencesAuthClaim(inner, claim_name),
+        .binary => |b| exprReferencesAuthClaim(b.lhs, claim_name) or exprReferencesAuthClaim(b.rhs, claim_name),
+        else => false,
+    };
+}
+
+fn patternCouldMatchUnder(pattern: []const u8, target_path: Path) bool {
+    if (pattern.len < 2 or pattern[0] != '/') return false;
+    var pat_it = std.mem.splitScalar(u8, pattern[1..], '/');
+    var path_it = target_path.segments();
+    while (path_it.next()) |seg| {
+        const p_seg = pat_it.next() orelse return false;
+        if (p_seg.len == 0) return false;
+        if (p_seg[0] == '$' or std.mem.eql(u8, p_seg, "*")) continue;
+        if (!std.mem.eql(u8, p_seg, seg)) return false;
+    }
+    return true;
+}
 
 /// Extracts bound `$var` segments from `path` matching `pattern` (exact or collection-prefix).
 pub fn extractPathVarsAlloc(allocator: Allocator, pattern: []const u8, path: Path) Allocator.Error![]PathVar {

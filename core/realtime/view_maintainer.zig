@@ -432,6 +432,29 @@ pub const ViewMaintainer = struct {
         return self.views.get(vid);
     }
 
+    /// Updates `view.auth`'s effective expiration timestamp on a valid non-ephemeral JWT
+    /// refresh so a shared view with active refreshed subscribers does not prematurely expire
+    /// while unrefreshed/abandoned views still stop admitting records once their `exp` passes.
+    pub fn refreshViewAuthExpiry(self: *ViewMaintainer, sub_id: u64, new_auth: AuthContext) void {
+        const view = self.getViewForSub(sub_id) orelse return;
+        const cur_auth = &(view.auth orelse return);
+        const new_exp = new_auth.effectiveExpSec();
+        if (view.subscribers.items.len <= 1) {
+            cur_auth.exp_sec = new_exp;
+        } else if (new_exp) |ne| {
+            if (cur_auth.effectiveExpSec()) |ce| {
+                if (ne > ce) cur_auth.exp_sec = ne;
+            }
+        }
+    }
+
+    fn isViewAuthExpired(self: *const ViewMaintainer, view: *const SharedView) bool {
+        const auth = view.auth orelse return false;
+        const exp = auth.effectiveExpSec() orelse return false;
+        const now_sec = @divFloor(self.partition_engine.clock.nowNs(), std.time.ns_per_s);
+        return now_sec >= exp;
+    }
+
     /// Attaches a Class B subscription to an existing mutualized view (if `query_hash` +
     /// `security_context_key` match) or creates a new bounded top-K view from `Executor`.
     pub fn attachClassB(
@@ -452,6 +475,15 @@ pub const ViewMaintainer = struct {
 
         if (self.by_view_key.get(composite_key)) |vid| {
             const view = self.views.get(vid).?;
+            if (auth) |a| {
+                if (view.auth) |*va| {
+                    if (a.effectiveExpSec()) |ne| {
+                        if (va.effectiveExpSec()) |ce| {
+                            if (ne > ce) va.exp_sec = ne;
+                        }
+                    }
+                }
+            }
             if (view.security_version < cur_sec_ver) {
                 const deltas = try self.refreshViewFromStorage(self.allocator, view, cur_sec_ver);
                 for (deltas) |d| d.deinit(self.allocator);
@@ -1039,6 +1071,7 @@ pub const ViewMaintainer = struct {
     // --- Internal Helpers ---
 
     fn fetchNextKPlusOne(self: *ViewMaintainer, view: *SharedView) anyerror!?RecordEnvelope {
+        if (self.isViewAuthExpired(view)) return null;
         const epoch = self.partition_engine.databaseEpoch();
         const sec_ver = self.partition_engine.currentSecurityVersion();
         const cur_rev = try self.partition_engine.currentRevision(view.partition_id, null);
@@ -1169,6 +1202,11 @@ pub const ViewMaintainer = struct {
         revision: u64,
         ordinal: u32,
     ) anyerror![]ViewDelta {
+        if (self.isViewAuthExpired(view)) {
+            for (view.items.items) |r| r.deinit(self.allocator);
+            view.items.clearRetainingCapacity();
+            return try allocator.alloc(ViewDelta, 0);
+        }
         const ast = view.spec.asFullQueryAst(null, null);
         const out = try Executor.execute(self.allocator, self.partition_engine, ast, view.auth, view.budget);
         defer out.deinit(self.allocator);
@@ -1288,6 +1326,7 @@ pub const ViewMaintainer = struct {
             if (!try matchesFulltextDoc(self.allocator, ev.after_or_delta, ft)) return false;
         }
         if (view.auth) |ctx| {
+            if (self.isViewAuthExpired(view)) return false;
             if (!self.partition_engine.rls.canList(path, ctx, ev.after_or_delta, self.partition_engine.membership)) {
                 return false;
             }

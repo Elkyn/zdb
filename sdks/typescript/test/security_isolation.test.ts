@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   ABSENT,
@@ -583,6 +583,8 @@ test("Kanban example removes inline handlers/innerHTML and enforces strict scrip
   assert.match(serverJs, /isAllowedLoopbackOrigin/);
   assert.match(serverJs, /Forbidden: non-loopback Host/);
   assert.match(serverJs, /Forbidden: non-loopback Origin/);
+  assert.match(serverJs, /MAX_PROXY_BODY_BYTES\s*=\s*1024\s*\*\s*1024/);
+  assert.match(serverJs, /Payload Too Large/);
 
   // Studio extracts /studio.js & /studio.css with zero inline handlers or inline script/style blocks
   const studioHtml = await fs.readFile(path.join(repoRoot, "server/studio.html"), "utf8");
@@ -1361,4 +1363,131 @@ test("Concurrent authenticate() locks OfflineZdbClient and blocks previous-user 
   assert.equal(transport.sentMutations[1].env.path, "/shared/charlie-own");
 
   await client.close();
+});
+
+test("Kanban proxy enforces MAX_PROXY_BODY_BYTES and returns 413 on oversized POST bodies", async () => {
+  const kanbanServerPath = path.join(repoRoot, "examples/kanban-realtime/server.mjs");
+  const mod = (await import(pathToFileURL(kanbanServerPath).href)) as {
+    MAX_PROXY_BODY_BYTES: number;
+    proxyToUpstream: (
+      req: http.IncomingMessage,
+      res: http.ServerResponse,
+      reqUrl: URL,
+      targetOrigin: string,
+      maxBytes?: number,
+    ) => Promise<void>;
+  };
+
+  assert.equal(mod.MAX_PROXY_BODY_BYTES, 1024 * 1024);
+
+  let upstreamHits = 0;
+  let lastUpstreamBody = "";
+  const upstreamSrv = http.createServer(async (req, res) => {
+    upstreamHits += 1;
+    const parts: Buffer[] = [];
+    for await (const chunk of req) parts.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    lastUpstreamBody = Buffer.concat(parts).toString("utf8");
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, receivedBytes: lastUpstreamBody.length }));
+  });
+  await new Promise<void>((resolve) => upstreamSrv.listen(0, "127.0.0.1", () => resolve()));
+  const upstreamPort = (upstreamSrv.address() as net.AddressInfo).port;
+  const upstreamOrigin = `http://127.0.0.1:${upstreamPort}`;
+
+  const proxySrv = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+    await mod.proxyToUpstream(req, res, reqUrl, upstreamOrigin, mod.MAX_PROXY_BODY_BYTES);
+  });
+  await new Promise<void>((resolve) => proxySrv.listen(0, "127.0.0.1", () => resolve()));
+  const proxyPort = (proxySrv.address() as net.AddressInfo).port;
+
+  try {
+    // 1. Oversized Content-Length (> MAX_PROXY_BODY_BYTES) -> rejected immediately with 413, never forwarded
+    const clResp = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: proxyPort,
+          method: "POST",
+          path: "/admin/query",
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": String(mod.MAX_PROXY_BODY_BYTES + 1),
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          res.on("end", () =>
+            resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }),
+          );
+        },
+      );
+      req.on("error", (err) => {
+        // Ignore EPIPE/ECONNRESET if server closes socket right after sending 413
+        if ((err as NodeJS.ErrnoException).code !== "EPIPE" && (err as NodeJS.ErrnoException).code !== "ECONNRESET") {
+          reject(err);
+        }
+      });
+      req.end(Buffer.alloc(1024, 0x61));
+    });
+    assert.equal(clResp.status, 413);
+    assert.match(clResp.body, /Payload Too Large/);
+    assert.equal(upstreamHits, 0, "Oversized Content-Length must never reach upstream");
+
+    // 2. Oversized chunked transfer (no Content-Length) exceeding MAX_PROXY_BODY_BYTES -> 413, never forwarded
+    const chunkedResp = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: proxyPort,
+          method: "POST",
+          path: "/admin/query",
+          headers: {
+            "Content-Type": "application/json",
+            "Transfer-Encoding": "chunked",
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          res.on("end", () =>
+            resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }),
+          );
+        },
+      );
+      req.on("error", (err) => {
+        if ((err as NodeJS.ErrnoException).code !== "EPIPE" && (err as NodeJS.ErrnoException).code !== "ECONNRESET") {
+          reject(err);
+        }
+      });
+      const block = Buffer.alloc(64 * 1024, 0x62);
+      // 17 * 64 KiB = 1 MiB + 64 KiB > MAX_PROXY_BODY_BYTES
+      for (let i = 0; i < 17; i++) {
+        if (req.destroyed) break;
+        req.write(block);
+      }
+      if (!req.destroyed) req.end();
+    });
+    assert.equal(chunkedResp.status, 413);
+    assert.match(chunkedResp.body, /Payload Too Large/);
+    assert.equal(upstreamHits, 0, "Oversized chunked POST must never reach upstream");
+
+    // 3. Valid POST body within MAX_PROXY_BODY_BYTES succeeds and forwards cleanly
+    const validPayload = JSON.stringify({ collection: "/orgs/acme/posts", limit: 10 });
+    const okResp = await fetch(`http://127.0.0.1:${proxyPort}/admin/query`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: validPayload,
+    });
+    assert.equal(okResp.status, 200);
+    const okJson = (await okResp.json()) as { ok: boolean; receivedBytes: number };
+    assert.equal(okJson.ok, true);
+    assert.equal(okJson.receivedBytes, validPayload.length);
+    assert.equal(upstreamHits, 1);
+    assert.equal(lastUpstreamBody, validPayload);
+  } finally {
+    proxySrv.close();
+    upstreamSrv.close();
+  }
 });

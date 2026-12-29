@@ -129,6 +129,12 @@ const TenantState = struct {
     }
 };
 
+const default_backpressure_resync = ResyncSignal{
+    .code = .force_resync,
+    .reason = .backpressure,
+    .message = "outbound queue exceeded max_pending_bytes; resync required",
+};
+
 const ConnQueue = struct {
     conn_id: u64,
     tenant_id: []u8,
@@ -137,12 +143,14 @@ const ConnQueue = struct {
     pending_bytes: usize = 0,
     force_resync_pending: bool = false,
     force_resync_signal: ?ResyncSignal = null,
+    resync_subs: std.AutoHashMapUnmanaged(u64, ResyncSignal) = .empty,
 
     fn deinit(self: *ConnQueue, allocator: Allocator) void {
         allocator.free(self.tenant_id);
         self.sub_ids.deinit(allocator);
         for (self.queue.items) |it| it.deinit(allocator);
         self.queue.deinit(allocator);
+        self.resync_subs.deinit(allocator);
     }
 };
 
@@ -202,32 +210,77 @@ pub const BackpressureManager = struct {
 
     pub fn isForceResyncPending(self: *const BackpressureManager, conn_id: u64) bool {
         const conn = self.connections.get(conn_id) orelse return false;
-        return conn.force_resync_pending;
+        return conn.force_resync_pending or conn.resync_subs.count() > 0;
+    }
+
+    pub fn isSubForceResyncPending(self: *const BackpressureManager, sub_id: u64) bool {
+        const conn_id = self.sub_to_conn.get(sub_id) orelse return false;
+        const cq = self.connections.get(conn_id) orelse return false;
+        return cq.resync_subs.contains(sub_id) or (cq.force_resync_pending and cq.resync_subs.count() == 0);
+    }
+
+    /// Consumes and returns any pending `ResyncSignal` for `sub_id` without clearing
+    /// sibling subscriptions' pending resync state on the same connection.
+    pub fn takeSubForceResync(self: *BackpressureManager, sub_id: u64) ?ResyncSignal {
+        const conn_id = self.sub_to_conn.get(sub_id) orelse return null;
+        const cq = self.connections.get(conn_id) orelse return null;
+        if (cq.resync_subs.fetchRemove(sub_id)) |kv| {
+            if (cq.resync_subs.count() == 0) {
+                cq.force_resync_pending = false;
+                cq.force_resync_signal = null;
+            }
+            return kv.value;
+        }
+        if (cq.force_resync_pending and cq.resync_subs.count() == 0) {
+            const sig = cq.force_resync_signal orelse default_backpressure_resync;
+            cq.force_resync_pending = false;
+            cq.force_resync_signal = null;
+            return sig;
+        }
+        return null;
+    }
+
+    pub fn clearSubForceResync(self: *BackpressureManager, sub_id: u64) void {
+        _ = self.takeSubForceResync(sub_id);
     }
 
     pub fn clearForceResync(self: *BackpressureManager, conn_id: u64) void {
         const conn = self.connections.get(conn_id) orelse return;
         conn.force_resync_pending = false;
         conn.force_resync_signal = null;
+        conn.resync_subs.clearRetainingCapacity();
     }
 
-    /// Marks the connection owning `sub_id` for mandatory `FORCE_RESYNC` with an explicit
-    /// `ResyncSignal`, immediately purging all queued outbound items on that connection so
-    /// no stale pre-downgrade deltas or `view_exit` paths can be delivered.
-    pub fn markForceResyncForSub(self: *BackpressureManager, sub_id: u64, signal: ResyncSignal) bool {
+    /// Marks `sub_id` for mandatory `FORCE_RESYNC` with an explicit `ResyncSignal`,
+    /// immediately purging all queued outbound items belonging to `sub_id` so no stale
+    /// pre-downgrade deltas or `view_exit` paths can be delivered without disturbing
+    /// unrelated sibling subscriptions on the same connection.
+    pub fn markForceResyncForSub(self: *BackpressureManager, sub_id: u64, signal: ResyncSignal) Allocator.Error!bool {
         const conn_id = self.sub_to_conn.get(sub_id) orelse return false;
         const cq = self.connections.get(conn_id) orelse return false;
         if (cq.queue.items.len > 0) {
-            self.dropped_events_count += @intCast(cq.queue.items.len);
-            for (cq.queue.items) |it| it.deinit(self.allocator);
-            cq.queue.clearRetainingCapacity();
-            self.releaseBytes(cq, cq.pending_bytes);
+            var w: usize = 0;
+            var freed_bytes: usize = 0;
+            var dropped: u64 = 0;
+            for (cq.queue.items) |it| {
+                if (it.sub_id == sub_id) {
+                    freed_bytes += it.byte_size;
+                    it.deinit(self.allocator);
+                    dropped += 1;
+                } else {
+                    cq.queue.items[w] = it;
+                    w += 1;
+                }
+            }
+            cq.queue.items.len = w;
+            self.dropped_events_count += dropped;
+            self.releaseBytes(cq, freed_bytes);
         }
-        if (!cq.force_resync_pending) {
+        const already = cq.resync_subs.contains(sub_id);
+        try cq.resync_subs.put(self.allocator, sub_id, signal);
+        if (!already) {
             self.resync_triggered_count += 1;
         }
-        cq.force_resync_pending = true;
-        cq.force_resync_signal = signal;
         return true;
     }
 
@@ -354,6 +407,12 @@ pub const BackpressureManager = struct {
             }
         }
 
+        _ = cq.resync_subs.remove(sub_id);
+        if (cq.resync_subs.count() == 0 and cq.force_resync_pending) {
+            cq.force_resync_pending = false;
+            cq.force_resync_signal = null;
+        }
+
         // Drop any queued outbound items belonging to this removed subscription
         var w: usize = 0;
         var freed_bytes: usize = 0;
@@ -373,7 +432,7 @@ pub const BackpressureManager = struct {
     pub fn enqueueChangeEvent(self: *BackpressureManager, sub_id: u64, ev: ChangeEvent) Allocator.Error!EnqueueStatus {
         const conn_id = self.sub_to_conn.get(sub_id) orelse return .connection_not_found;
         const bytes = estimateEventBytes(ev);
-        if (self.checkAndTripQuota(conn_id, bytes)) |status| return status;
+        if (try self.checkAndTripQuota(conn_id, sub_id, bytes)) |status| return status;
         const cloned = try ev.clone(self.allocator);
         return self.enqueuePayload(conn_id, sub_id, bytes, .{ .change_event = cloned });
     }
@@ -381,7 +440,7 @@ pub const BackpressureManager = struct {
     pub fn enqueueViewDelta(self: *BackpressureManager, sub_id: u64, vd: ViewDelta) Allocator.Error!EnqueueStatus {
         const conn_id = self.sub_to_conn.get(sub_id) orelse return .connection_not_found;
         const bytes = estimateViewDeltaBytes(vd);
-        if (self.checkAndTripQuota(conn_id, bytes)) |status| return status;
+        if (try self.checkAndTripQuota(conn_id, sub_id, bytes)) |status| return status;
         const cloned = try vd.clone(self.allocator);
         return self.enqueuePayload(conn_id, sub_id, bytes, .{ .view_delta = cloned });
     }
@@ -389,7 +448,7 @@ pub const BackpressureManager = struct {
     pub fn enqueueInvalidate(self: *BackpressureManager, sig: InvalidateSignal) Allocator.Error!EnqueueStatus {
         const conn_id = self.sub_to_conn.get(sig.sub_id) orelse return .connection_not_found;
         const bytes = estimateInvalidateBytes(sig);
-        if (self.checkAndTripQuota(conn_id, bytes)) |status| return status;
+        if (try self.checkAndTripQuota(conn_id, sig.sub_id, bytes)) |status| return status;
         const cloned = try sig.clone(self.allocator);
         return self.enqueuePayload(conn_id, sig.sub_id, bytes, .{ .invalidate = cloned });
     }
@@ -404,24 +463,19 @@ pub const BackpressureManager = struct {
         const conn_id = self.sub_to_conn.get(sub_id) orelse return .connection_not_found;
         const cq = self.connections.get(conn_id) orelse return .connection_not_found;
 
-        if (cq.force_resync_pending) {
+        if (cq.resync_subs.contains(sub_id) or (cq.force_resync_pending and cq.resync_subs.count() == 0)) {
             self.dropped_events_count += 1;
             return .dropped_force_resync;
         }
 
         const t = self.tenants.get(cq.tenant_id).?;
         const conn_over = self.config.max_pending_bytes > 0 and
-            (cq.pending_bytes + byte_size > self.config.max_pending_bytes);
+            (cq.pending_bytes +| byte_size > self.config.max_pending_bytes);
         const tenant_over = self.config.max_tenant_pending_bytes > 0 and
-            (t.pending_bytes + byte_size > self.config.max_tenant_pending_bytes);
+            (t.pending_bytes +| byte_size > self.config.max_tenant_pending_bytes);
 
         if (conn_over or tenant_over) {
-            self.dropped_events_count += @intCast(cq.queue.items.len + 1);
-            for (cq.queue.items) |it| it.deinit(self.allocator);
-            cq.queue.clearRetainingCapacity();
-            self.releaseBytes(cq, cq.pending_bytes);
-            cq.force_resync_pending = true;
-            self.resync_triggered_count += 1;
+            try self.tripConnectionOverflow(cq);
             return .dropped_force_resync;
         }
 
@@ -498,14 +552,15 @@ pub const BackpressureManager = struct {
             .force_resync = null,
         };
 
-        if (cq.force_resync_pending) {
+        if (cq.force_resync_pending or cq.resync_subs.count() > 0) {
+            var sig = cq.force_resync_signal orelse default_backpressure_resync;
+            if (!cq.force_resync_pending and cq.resync_subs.count() > 0) {
+                var vit = cq.resync_subs.valueIterator();
+                if (vit.next()) |s| sig = s.*;
+            }
             cq.force_resync_pending = false;
-            const sig = cq.force_resync_signal orelse ResyncSignal{
-                .code = .force_resync,
-                .reason = .backpressure,
-                .message = "outbound queue exceeded max_pending_bytes; resync required",
-            };
             cq.force_resync_signal = null;
+            cq.resync_subs.clearRetainingCapacity();
             return .{
                 .items = try allocator.alloc(OutboundItem, 0),
                 .force_resync = sig,
@@ -562,9 +617,29 @@ pub const BackpressureManager = struct {
         };
     }
 
-    fn checkAndTripQuota(self: *BackpressureManager, conn_id: u64, byte_size: usize) ?EnqueueStatus {
+    fn tripConnectionOverflow(self: *BackpressureManager, cq: *ConnQueue) Allocator.Error!void {
+        self.dropped_events_count += @intCast(cq.queue.items.len + 1);
+        for (cq.queue.items) |it| it.deinit(self.allocator);
+        cq.queue.clearRetainingCapacity();
+        self.releaseBytes(cq, cq.pending_bytes);
+        cq.force_resync_pending = true;
+        if (cq.force_resync_signal == null) {
+            cq.force_resync_signal = default_backpressure_resync;
+        }
+        self.resync_triggered_count += 1;
+        // Mark EVERY active subscription on this connection as needing resync so
+        // per-subscription draining (`drainSubscriptionEvents`) never silently drops
+        // resync signals for sibling subscriptions after the first one drains.
+        for (cq.sub_ids.items) |sid| {
+            if (!cq.resync_subs.contains(sid)) {
+                try cq.resync_subs.put(self.allocator, sid, default_backpressure_resync);
+            }
+        }
+    }
+
+    fn checkAndTripQuota(self: *BackpressureManager, conn_id: u64, sub_id: u64, byte_size: usize) Allocator.Error!?EnqueueStatus {
         const cq = self.connections.get(conn_id) orelse return .connection_not_found;
-        if (cq.force_resync_pending) {
+        if (cq.resync_subs.contains(sub_id) or (cq.force_resync_pending and cq.resync_subs.count() == 0)) {
             self.dropped_events_count += 1;
             return .dropped_force_resync;
         }
@@ -574,12 +649,7 @@ pub const BackpressureManager = struct {
         const tenant_over = self.config.max_tenant_pending_bytes > 0 and
             (t.pending_bytes +| byte_size > self.config.max_tenant_pending_bytes);
         if (conn_over or tenant_over) {
-            self.dropped_events_count += @intCast(cq.queue.items.len + 1);
-            for (cq.queue.items) |it| it.deinit(self.allocator);
-            cq.queue.clearRetainingCapacity();
-            self.releaseBytes(cq, cq.pending_bytes);
-            cq.force_resync_pending = true;
-            self.resync_triggered_count += 1;
+            try self.tripConnectionOverflow(cq);
             return .dropped_force_resync;
         }
         return null;
@@ -597,7 +667,7 @@ pub const BackpressureManager = struct {
             return .connection_not_found;
         };
 
-        if (cq.force_resync_pending) {
+        if (cq.resync_subs.contains(sub_id) or (cq.force_resync_pending and cq.resync_subs.count() == 0)) {
             payload.deinit(self.allocator);
             self.dropped_events_count += 1;
             return .dropped_force_resync;
@@ -605,19 +675,14 @@ pub const BackpressureManager = struct {
 
         const t = self.tenants.get(cq.tenant_id).?;
         const conn_over = self.config.max_pending_bytes > 0 and
-            (cq.pending_bytes + byte_size > self.config.max_pending_bytes);
+            (cq.pending_bytes +| byte_size > self.config.max_pending_bytes);
         const tenant_over = self.config.max_tenant_pending_bytes > 0 and
-            (t.pending_bytes + byte_size > self.config.max_tenant_pending_bytes);
+            (t.pending_bytes +| byte_size > self.config.max_tenant_pending_bytes);
 
         if (conn_over or tenant_over) {
-            // Drop incoming + all queued items cleanly and emit FORCE_RESYNC
+            // Drop incoming + all queued items cleanly and emit FORCE_RESYNC for all subs on conn
             payload.deinit(self.allocator);
-            self.dropped_events_count += @intCast(cq.queue.items.len + 1);
-            for (cq.queue.items) |it| it.deinit(self.allocator);
-            cq.queue.clearRetainingCapacity();
-            self.releaseBytes(cq, cq.pending_bytes);
-            cq.force_resync_pending = true;
-            self.resync_triggered_count += 1;
+            try self.tripConnectionOverflow(cq);
             return .dropped_force_resync;
         }
 

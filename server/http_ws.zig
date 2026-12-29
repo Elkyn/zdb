@@ -1964,6 +1964,17 @@ pub const HttpWsServer = struct {
         }
     }
 
+    fn isReadyzDetailsAuthorized(self: *HttpWsServer, bearer_token: ?[]const u8) bool {
+        if (self.runtime.config.allow_anonymous_dev) return true;
+        const has_jwt_verifier = self.runtime.config.jwt_hs256_secret.len > 0 or self.runtime.config.jwks_url.len > 0;
+        if (!has_jwt_verifier) return false;
+        const tok = bearer_token orelse return false;
+        const sec_ver = self.runtime.security_tracker.currentVersion();
+        const auth = self.runtime.validateJwt(tok, sec_ver) catch return false;
+        defer auth.deinit(self.runtime.allocator);
+        return security.isMetricsAuthorized(auth);
+    }
+
     fn dispatchHttpRequest(
         self: *HttpWsServer,
         allocator: Allocator,
@@ -1987,6 +1998,17 @@ pub const HttpWsServer = struct {
             // Lock-free /readyz: NEVER acquires `engine_mutex` / `engine_rwlock` so readiness probes respond
             // instantaneously even under heavy write or index backfill load.
             const ready = self.runtime.ready_atomic.load(.acquire) and !self.runtime.lsm.isPoisoned();
+            if (!self.isReadyzDetailsAuthorized(req.bearer_token)) {
+                self.writeResp(
+                    stream,
+                    if (ready) 200 else 503,
+                    "application/json",
+                    if (ready) "{\"ready\":true}" else "{\"ready\":false}",
+                    keep_alive,
+                ) catch return false;
+                return true;
+            }
+
             const epoch = self.runtime.cached_epoch_atomic.load(.acquire);
             const cur_seq = self.runtime.cached_seq_atomic.load(.acquire);
 

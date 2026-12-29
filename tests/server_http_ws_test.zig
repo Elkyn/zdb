@@ -3756,3 +3756,105 @@ test "security: empty authenticated WS subscriptions redact cursor.revision and 
         try testing.expectEqual(@as(u64, 3), cur.revision);
     }
 }
+
+test "security.http: unauthenticated /readyz in auth mode omits epoch/seq/raft metadata while metrics/admin auth sees full details" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/readyz_auth_redact", .{&tmp.sub_path});
+    defer testing.allocator.free(data_path);
+
+    const jwt_secret = "zdb-readyz-redact-secret-key-32bytes!";
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=single-node",
+        "--listen=127.0.0.1:0",
+        "--data-dir",
+        data_path,
+        "--jwt-hs256-secret",
+        jwt_secret,
+    }, null);
+    defer cfg.deinit();
+
+    const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+    defer rt.destroy();
+
+    const now_sec: i64 = @divFloor(rt.clock.clock().nowNs(), std.time.ns_per_s);
+    const member_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"bob\",\"role\":\"member\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(member_claims);
+    const member_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"kid\":\"default\"}", member_claims, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(member_jwt);
+
+    const metrics_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"prom\",\"role\":\"metrics\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(metrics_claims);
+    const metrics_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"kid\":\"default\"}", metrics_claims, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(metrics_jwt);
+
+    const admin_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"ops\",\"role\":\"admin\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(admin_claims);
+    const admin_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"kid\":\"default\"}", admin_claims, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(admin_jwt);
+
+    var srv = try HttpWsServer.bind(rt);
+    const th = try std.Thread.spawn(.{}, HttpWsServer.serve, .{&srv});
+    defer {
+        srv.requestStop();
+        th.join();
+        srv.deinit();
+    }
+    const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(srv.bound_port) };
+
+    // 1. Unauthenticated /readyz -> 200 with minimal {"ready":true} ONLY (no epoch/seq/raft metadata)
+    {
+        const r = try sendHttpJsonBearer(testing.allocator, testing.io, addr, "GET", "/readyz", null, "");
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), r.status);
+        try testing.expectEqualStrings("{\"ready\":true}", r.body);
+        try testing.expect(std.mem.find(u8, r.body, "database_epoch") == null);
+        try testing.expect(std.mem.find(u8, r.body, "current_seq") == null);
+        try testing.expect(std.mem.find(u8, r.body, "raft_role") == null);
+    }
+
+    // 2. Non-privileged member JWT and invalid JWT -> minimal {"ready":true} ONLY
+    {
+        const r_mem = try sendHttpJsonBearer(testing.allocator, testing.io, addr, "GET", "/readyz", member_jwt, "");
+        defer r_mem.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), r_mem.status);
+        try testing.expectEqualStrings("{\"ready\":true}", r_mem.body);
+
+        const r_bad = try sendHttpJsonBearer(testing.allocator, testing.io, addr, "GET", "/readyz", "invalid.jwt.token", "");
+        defer r_bad.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), r_bad.status);
+        try testing.expectEqualStrings("{\"ready\":true}", r_bad.body);
+    }
+
+    // 3. Metrics JWT and Admin JWT -> full readiness details including database_epoch and current_seq
+    {
+        const r_met = try sendHttpJsonBearer(testing.allocator, testing.io, addr, "GET", "/readyz", metrics_jwt, "");
+        defer r_met.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), r_met.status);
+        try testing.expect(std.mem.find(u8, r_met.body, "\"ready\":true") != null);
+        try testing.expect(std.mem.find(u8, r_met.body, "\"database_epoch\":") != null);
+        try testing.expect(std.mem.find(u8, r_met.body, "\"current_seq\":") != null);
+
+        const r_adm = try sendHttpJsonBearer(testing.allocator, testing.io, addr, "GET", "/readyz", admin_jwt, "");
+        defer r_adm.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), r_adm.status);
+        try testing.expect(std.mem.find(u8, r_adm.body, "\"ready\":true") != null);
+        try testing.expect(std.mem.find(u8, r_adm.body, "\"database_epoch\":") != null);
+        try testing.expect(std.mem.find(u8, r_adm.body, "\"current_seq\":") != null);
+    }
+
+    // 4. Unhealthy node (poisoned LSM) -> unauthenticated /readyz returns 503 minimal {"ready":false} ONLY
+    rt.lsm.setPoisoned();
+    {
+        const r_unauth_503 = try sendHttpJsonBearer(testing.allocator, testing.io, addr, "GET", "/readyz", null, "");
+        defer r_unauth_503.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 503), r_unauth_503.status);
+        try testing.expectEqualStrings("{\"ready\":false}", r_unauth_503.body);
+
+        const r_admin_503 = try sendHttpJsonBearer(testing.allocator, testing.io, addr, "GET", "/readyz", admin_jwt, "");
+        defer r_admin_503.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 503), r_admin_503.status);
+        try testing.expect(std.mem.find(u8, r_admin_503.body, "\"ready\":false") != null);
+        try testing.expect(std.mem.find(u8, r_admin_503.body, "\"database_epoch\":") != null);
+    }
+}
