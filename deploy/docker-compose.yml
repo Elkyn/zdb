@@ -86,7 +86,7 @@ services:
       ZDB_WS_MAX_SUBS_PER_CONN: "256"
       ZDB_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
       ZDB_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
-      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:-zdb-local-dev-jwt-secret-change-in-prod-32b}
+      # Split Gateway/Core uses asymmetric ZDB_JWKS_URL (RS256/ES256/EdDSA); Gateway refuses symmetric ZDB_JWT_HS256_SECRET by default so a compromised Gateway cannot forge Core admin JWTs. Use --profile single-node for local HS256 dev.
       ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "127.0.0.1:8080:8080"
@@ -285,7 +285,7 @@ services:
       ZDB_WS_MAX_SUBS_PER_CONN: "256"
       ZDB_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
       ZDB_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
-      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:-zdb-local-dev-jwt-secret-change-in-prod-32b}
+      # Split Gateway/Core uses asymmetric ZDB_JWKS_URL (RS256/ES256/EdDSA); Gateway refuses symmetric ZDB_JWT_HS256_SECRET by default so a compromised Gateway cannot forge Core admin JWTs. Use --profile single-node for local HS256 dev.
       ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "127.0.0.1:8088:8080"

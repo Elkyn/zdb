@@ -281,11 +281,16 @@ pub const GatewayServer = struct {
                 error.UnsafeDevBind => logger.err(io, "security", "refusing to start gateway with allow_anonymous_dev on non-loopback address without --unsafe-dev-bind", &.{
                     logger.Field.str("listen", cfg.listen),
                 }),
+                error.UnsafeGatewayHs256 => logger.err(io, "security", "refusing to start stateless gateway with symmetric HS256 JWT secret (compromised gateway could forge Core admin JWTs); use asymmetric --jwks-url (RS256/ES256/EdDSA) or pass --unsafe-gateway-hs256 for dev/testing", &.{}),
                 error.MetricsAuthRequiresJwtVerifier => logger.err(io, "security", "refusing to start gateway with metrics_require_auth without a configured JWT verifier (--jwt-hs256-secret or --jwks-url)", &.{}),
                 error.WeakJwtSecret => logger.err(io, "security", "refusing to start gateway with HS256 JWT secret shorter than 32 bytes", &.{}),
             }
             return err;
         };
+        if (cfg.jwt_hs256_secret.len > 0 and !cfg.unsafe_gateway_hs256) {
+            logger.err(io, "security", "refusing to start stateless gateway with symmetric HS256 JWT secret (compromised gateway could forge Core admin JWTs); use asymmetric --jwks-url (RS256/ES256/EdDSA) or pass --unsafe-gateway-hs256 for dev/testing", &.{});
+            return error.UnsafeGatewayHs256;
+        }
 
         // Fail closed if any upstream Core endpoint is non-loopback without a >=32B Gateway PSK.
         const endpoints: []const []const u8 = if (cfg.core_endpoints.len > 0)
@@ -2743,5 +2748,29 @@ test "GatewayServer.create refuses allow_anonymous_dev on non-loopback address w
             error.InsecureClusterSecret,
             GatewayServer.create(testing.allocator, testing.io, cfg, .{}),
         );
+    }
+
+    // 5. Symmetric HS256 secret on Gateway MUST fail closed without --unsafe-gateway-hs256
+    {
+        var cfg = try ServerConfig.parseSlice(
+            testing.allocator,
+            &.{ "--mode=gateway", "--listen=127.0.0.1:0", "--jwt-hs256-secret=gateway-hs256-secret-at-least-32-bytes" },
+            null,
+        );
+        defer cfg.deinit();
+        try testing.expectError(
+            error.UnsafeGatewayHs256,
+            GatewayServer.create(testing.allocator, testing.io, cfg, .{}),
+        );
+    }
+    {
+        var cfg = try ServerConfig.parseSlice(
+            testing.allocator,
+            &.{ "--mode=gateway", "--listen=127.0.0.1:0", "--jwt-hs256-secret=gateway-hs256-secret-at-least-32-bytes", "--unsafe-gateway-hs256" },
+            null,
+        );
+        defer cfg.deinit();
+        const gw = try GatewayServer.create(testing.allocator, testing.io, cfg, .{});
+        gw.destroy();
     }
 }

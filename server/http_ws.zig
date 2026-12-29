@@ -399,6 +399,7 @@ pub const ServerRuntime = struct {
                 error.UnsafeDevBind => logger.err(io, "security", "refusing to start with allow_anonymous_dev on non-loopback address without --unsafe-dev-bind", &.{
                     logger.Field.str("listen", cfg.listen),
                 }),
+                error.UnsafeGatewayHs256 => logger.err(io, "security", "refusing to start stateless gateway with symmetric HS256 JWT secret (compromised gateway could forge Core admin JWTs); use asymmetric --jwks-url (RS256/ES256/EdDSA) or pass --unsafe-gateway-hs256 for dev/testing", &.{}),
                 error.MetricsAuthRequiresJwtVerifier => logger.err(io, "security", "refusing to start with metrics_require_auth without a configured JWT verifier (--jwt-hs256-secret or --jwks-url)", &.{}),
                 error.WeakJwtSecret => logger.err(io, "security", "refusing to start with HS256 JWT secret shorter than 32 bytes", &.{}),
             }

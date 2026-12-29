@@ -477,7 +477,7 @@ MINIO_ROOT_USER=zdbadmin MINIO_ROOT_PASSWORD=zdbsecret \
 
         <div class="callout">
           <strong>Local Development Only — Docker Compose Security &amp; Profiles:</strong>
-          <code>deploy/docker-compose.yml</code> is strictly for local development: it sets a default HS256 dev secret (<code>zdb-local-dev-jwt-secret-change-in-prod-32b</code>, issuer <code>https://auth.zdb.local/</code>, audience <code>zdb-api</code>) and exposes service ports on the host (<code>:8080</code> Gateway, <code>:8081</code> Core, <code>:8082</code> single-node, <code>:8088</code> Raft Gateway). Replace or remove the dev HS256 secret (use <code>ZDB_JWKS_URL</code> or a strong secret) and bind ports to loopback (<code>127.0.0.1:&lt;port&gt;:8080</code>) before any non-local exposure.
+          <code>deploy/docker-compose.yml</code> is strictly for local development: it sets a default HS256 dev secret (<code>zdb-local-dev-jwt-secret-change-in-prod-32b</code>, issuer <code>https://auth.zdb.local/</code>, audience <code>zdb-api</code>) on Core / single-node services (while <code>zdb-gateway</code> and <code>zdb-gateway-raft</code> omit <code>ZDB_JWT_HS256_SECRET</code> because split Gateway/Core requires asymmetric <code>ZDB_JWKS_URL</code> by default) and exposes service ports on the host (<code>:8080</code> Gateway, <code>:8081</code> Core, <code>:8082</code> single-node, <code>:8088</code> Raft Gateway). Use <code>--profile single-node</code> for local HS256 dev, and replace or remove all dev secrets before any non-local exposure.
           Note that <code>--profile single-node</code> and <code>--profile raft</code> start their profiled services <strong>alongside</strong> the unprofiled default services (<code>zdb-core</code>, <code>zdb-gateway</code>, <code>archive-emulator</code>). MinIO (<code>archive-emulator</code>) is only a local S3-compatible emulator — local file-backed archival via <code>--archive-endpoint ./archive</code> works out-of-the-box without MinIO.
         </div>
 
@@ -533,7 +533,7 @@ zdb-server restore <span class="str">"$BACKUP_ID"</span> \
               <tr><td><code>--data-dir</code> / <code>ZDB_DATA_DIR</code></td><td><code>./zdb_data</code></td><td>Persistent storage directory (WAL, SSTables, MANIFEST)</td></tr>
               <tr><td><code>--block-cache-mb</code> / <code>ZDB_BLOCK_CACHE_MB</code></td><td><code>32</code></td><td>Shared SLRU SSTable BlockCache budget in MiB (<code>1..65536</code>)</td></tr>
               <tr><td><code>--jwks-url</code> / <code>ZDB_JWKS_URL</code></td><td>—</td><td>HTTPS OIDC JWKS endpoint for production JWT auth</td></tr>
-              <tr><td><code>--jwt-hs256-secret</code> / <code>ZDB_JWT_HS256_SECRET</code></td><td>—</td><td>HMAC-SHA256 JWT secret</td></tr>
+              <tr><td><code>--jwt-hs256-secret</code> / <code>ZDB_JWT_HS256_SECRET</code></td><td>—</td><td>HMAC-SHA256 JWT secret (<code>single-node</code> / <code>core</code>; refused by default in <code>--mode=gateway</code> unless <code>--unsafe-gateway-hs256</code> is set)</td></tr>
               <tr><td><code>--raft-groups</code> / <code>ZDB_RAFT_GROUPS</code></td><td><code>1</code></td><td>Number of Multi-Raft consensus groups</td></tr>
               <tr><td><code>--archive-endpoint</code> / <code>--archive-bucket</code></td><td>— / <code>zdb-backups</code></td><td>S3 / GCS / local directory archive store for backups &amp; WAL archival (effective bucket default: <code>zdb-backups</code>)</td></tr>
               <tr><td><code>--backup-interval-sec</code> / <code>--gc-interval-sec</code></td><td><code>0</code> (disabled)</td><td>Scheduled periodic backup &amp; tombstone/receipt GC intervals in seconds</td></tr>
@@ -541,6 +541,7 @@ zdb-server restore <span class="str">"$BACKUP_ID"</span> \
               <tr><td><code>--unindexed-scan-threshold</code> / <code>ZDB_UNINDEXED_SCAN_THRESHOLD</code></td><td><code>0</code> (<code>1000</code> in <code>--dev</code>)</td><td>Max scanned records before rejecting unindexed queries (<code>0</code> = strict production mode)</td></tr>
               <tr><td><code>--log-format</code> / <code>ZDB_LOG_FORMAT</code></td><td><code>json</code> (<code>pretty</code> in <code>--dev</code>)</td><td>Structured log output format: <code>json</code> or <code>pretty</code></td></tr>
               <tr><td><code>--unsafe-dev-bind</code> / <code>ZDB_UNSAFE_DEV_BIND</code></td><td><code>false</code></td><td>Explicit override allowing <code>--allow-anonymous-dev</code> on non-loopback addresses (test harnesses only)</td></tr>
+              <tr><td><code>--unsafe-gateway-hs256</code> / <code>ZDB_UNSAFE_GATEWAY_HS256</code></td><td><code>false</code></td><td>Explicit dev/testing override allowing symmetric <code>ZDB_JWT_HS256_SECRET</code> in <code>--mode=gateway</code> (use asymmetric <code>ZDB_JWKS_URL</code> in production)</td></tr>
             </tbody>
           </table>
         </div>

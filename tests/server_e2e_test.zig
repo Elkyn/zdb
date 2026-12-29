@@ -485,6 +485,7 @@ test "End-to-end localhost Core <-> Gateway split + LocalObjectStore HTTP backup
         core_rpc_ep,
         "--jwt-hs256-secret",
         hmac_secret,
+        "--unsafe-gateway-hs256",
         "--jwt-issuer",
         "https://auth.zdb.local",
         "--jwt-audience",
@@ -784,6 +785,7 @@ test "Gateway & Core enforce admin privileges on admin_index_req and admin_backu
         core_rpc_ep,
         "--jwt-hs256-secret",
         hmac_secret,
+        "--unsafe-gateway-hs256",
         "--jwt-issuer",
         "https://auth.zdb.local",
         "--jwt-audience",
@@ -1794,6 +1796,7 @@ test "Encrypted 3-node TCP Raft cluster (--cluster-secret) + dynamic Admin RLS/M
         cluster_secret,
         "--jwt-hs256-secret",
         jwt_secret,
+        "--unsafe-gateway-hs256",
     }, null);
     defer gw_cfg.deinit();
 

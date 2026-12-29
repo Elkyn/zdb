@@ -616,6 +616,7 @@ fn handleRlsSimulate(self: *ServerRuntime, allocator: Allocator, obj: std.json.O
                                 .body = try formatRlsSimulateResp(allocator, false, null, null, "invalid auth.claims value"),
                             };
                         };
+                        errdefer v.deinit(allocator);
                         try claim_fields.append(allocator, .{ .key = k, .value = v });
                     }
                 }
@@ -641,6 +642,7 @@ fn handleRlsSimulate(self: *ServerRuntime, allocator: Allocator, obj: std.json.O
                                 .body = try formatRlsSimulateResp(allocator, false, null, null, "invalid auth.roles value"),
                             };
                         };
+                        errdefer v.deinit(allocator);
                         try claim_fields.append(allocator, .{ .key = k, .value = v });
                     }
                 }
@@ -975,7 +977,7 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
                     return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"too many filters in or_group (max 64)\"}") };
                 }
                 var g_list: std.ArrayList(wire.QueryFilter) = .empty;
-                errdefer {
+                defer {
                     for (g_list.items) |f| {
                         allocator.free(f.field);
                         f.value.deinit(allocator);
@@ -985,9 +987,11 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
                 parseJsonFilterList(allocator, grp_jv.array, &g_list) catch {
                     return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"malformed or_groups filter\"}") };
                 };
+                try or_groups_storage.ensureUnusedCapacity(allocator, 1);
+                try or_groups_slices.ensureUnusedCapacity(allocator, 1);
                 const owned = try g_list.toOwnedSlice(allocator);
-                try or_groups_storage.append(allocator, owned);
-                try or_groups_slices.append(allocator, owned);
+                or_groups_storage.appendAssumeCapacity(owned);
+                or_groups_slices.appendAssumeCapacity(owned);
             }
         }
     }
@@ -1145,7 +1149,8 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
             }
             const imp_uid_str = getJsonOptStr(impv.object, "uid") orelse "";
             const imp_uid_dup = try allocator.dupe(u8, imp_uid_str);
-            errdefer allocator.free(imp_uid_dup);
+            var imp_uid_owned = true;
+            defer if (imp_uid_owned) allocator.free(imp_uid_dup);
 
             var claim_fields: std.ArrayList(Field) = .empty;
             defer {
@@ -1168,6 +1173,7 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
                             allocator.free(k);
                             return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid impersonate claims\"}") };
                         };
+                        errdefer v.deinit(allocator);
                         try claim_fields.append(allocator, .{ .key = k, .value = v });
                     }
                 }
@@ -1181,6 +1187,7 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
                             allocator.free(k);
                             return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid impersonate roles\"}") };
                         };
+                        errdefer v.deinit(allocator);
                         try claim_fields.append(allocator, .{ .key = k, .value = v });
                     }
                 }
@@ -1192,6 +1199,7 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
                 .security_version = self.security_tracker.currentVersion(),
                 .authenticated = imp_uid_dup.len > 0,
             };
+            imp_uid_owned = false;
             impersonated_uid = imp_uid_dup;
         }
     }

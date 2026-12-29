@@ -2757,4 +2757,59 @@ test "http: allowed_origins permits configured cross-origin SPA while rejecting 
         defer r.deinit(testing.allocator);
         try testing.expectEqual(@as(u16, 400), r.status);
     }
+
+    // 4. Regression (CWE-401/CWE-400): malformed `or_groups` and `impersonate` HTTP 400 parse errors must leak 0 bytes
+    {
+        var large_str: [4096]u8 = undefined;
+        @memset(&large_str, 'A');
+
+        // 4a. Single or_group: first filter allocates 4 KiB string, second filter `{}` is malformed -> HTTP 400, 0 leaks
+        const body1 = try std.fmt.allocPrint(
+            testing.allocator,
+            "{{\"collection\":\"/orgs/acme/posts\",\"or_groups\":[[{{\"field\":\"x\",\"op\":\"==\",\"value\":\"{s}\"}},{{}}]]}}",
+            .{&large_str},
+        );
+        defer testing.allocator.free(body1);
+        const r1 = try sendHttpJsonWithHost(testing.allocator, testing.io, addr, "POST", "/admin/query", valid_host, "", body1);
+        defer r1.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 400), r1.status);
+
+        // 4b. Valid first or_group + malformed second or_group -> HTTP 400, 0 leaks
+        const body2 = try std.fmt.allocPrint(
+            testing.allocator,
+            "{{\"collection\":\"/orgs/acme/posts\",\"or_groups\":[[{{\"field\":\"ok\",\"op\":\"==\",\"value\":\"{s}\"}}],[{{\"field\":\"x\",\"op\":\"==\",\"value\":\"{s}\"}},{{}}]]}}",
+            .{ &large_str, &large_str },
+        );
+        defer testing.allocator.free(body2);
+        const r2 = try sendHttpJsonWithHost(testing.allocator, testing.io, addr, "POST", "/admin/query", valid_host, "", body2);
+        defer r2.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 400), r2.status);
+
+        // 4c. Malformed `impersonate` claims & roles (`$ref` invalid path) -> HTTP 400, 0 leaks (imp_uid_dup freed)
+        const r3 = try sendHttpJsonWithHost(
+            testing.allocator,
+            testing.io,
+            addr,
+            "POST",
+            "/admin/query",
+            valid_host,
+            "",
+            "{\"collection\":\"/orgs/acme/posts\",\"impersonate\":{\"uid\":\"impersonated-user-with-heap-dup\",\"claims\":{\"bad\":{\"$ref\":\"not-a-path\"}}}}",
+        );
+        defer r3.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 400), r3.status);
+
+        const r4 = try sendHttpJsonWithHost(
+            testing.allocator,
+            testing.io,
+            addr,
+            "POST",
+            "/admin/query",
+            valid_host,
+            "",
+            "{\"collection\":\"/orgs/acme/posts\",\"impersonate\":{\"uid\":\"impersonated-user-with-heap-dup\",\"roles\":[{\"$ref\":\"not-a-path\"}]}}",
+        );
+        defer r4.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 400), r4.status);
+    }
 }

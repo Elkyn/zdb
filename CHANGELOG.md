@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **C-ABI Status Return Width (`ZdbStatus`)**: Changed C-ABI status-returning functions from `u16` to 32-bit `c_int` (`ZdbStatus`) matching `ffi/include/zdb.h`; native C, Swift, and Kotlin consumers should rebuild against updated headers and libraries.
 - **OCC Journal Scan Caps**: Bounded optimistic concurrency control (OCC) conflict journal scans to `4,096` events / `4 MiB`, returning `TX_CONFLICT` safely when exceeded instead of performing unbounded scans.
 - **Hardened Auth, Admin & Studio Endpoints**:
-  - Enforced HS256 JWT secret minimum length (`>= 32` bytes outside `--dev`).
+  - Enforced HS256 JWT secret minimum length (`>= 32` bytes outside `--dev`) and fail-closed rejection of symmetric `ZDB_JWT_HS256_SECRET` in `--mode=gateway` (`error.UnsafeGatewayHs256`, requiring asymmetric `--jwks-url` `RS256`/`ES256`/`EdDSA` in split Gateway/Core topologies; `--unsafe-gateway-hs256` / `ZDB_UNSAFE_GATEWAY_HS256` dev/testing opt-in).
   - Rejected JWKS RSA keys `< 2048` bits and remote symmetric `oct` JWKS keys.
   - Enforced admin-only bearer JWT authorization on `GET /admin/schema` and `POST /admin/rls/simulate`.
   - Externalized embedded ZDB Studio assets to `/studio.js` and `/studio.css` (reverse proxies exposing `/studio` must also forward `/studio.js` and `/studio.css`; see `deploy/Caddyfile.example`).
@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Principal-Scoped Idempotency Receipts**: Isolated post-upgrade mutation idempotency receipts per authenticated principal `sub` with a safe legacy fallback strictly for pre-upgrade raw-key receipts where `request_hash == null` (anonymous `--dev` callers share the anonymous namespace).
 - **WAL PITR HMAC-SHA256 Authentication**: Extended optional HMAC-SHA256 archive signing (`ZDB_ARCHIVE_SIGNING_KEY`) beyond `backup_meta.bin` to archived WAL manifests and segments, and propagated `fsync` durability errors during restore staging and atomic cutover.
 - **`ZDB-ENC2` Peer Identity & 4-Phase Helm Rotation**: Validated expected `peer_node_id` during `ZDB-ENC2` cluster handshakes, wired `secrets.gatewaySecretPrevKey` / `secrets.raftSecretPrevKey` (`optional: true`) into the Helm StatefulSet chart, and corrected the rolling key-rotation runbook to the cluster-safe 4-phase order (accept `NEW` via `*_PREV` before promoting `NEW` to primary).
+- **Fail-Closed Split Gateway Symmetric HS256 Rejection (`CWE-269`)**: Refused symmetric `ZDB_JWT_HS256_SECRET` in `--mode=gateway` by default (`error.UnsafeGatewayHs256` in both `ServerConfig.validate` and `GatewayServer.create`, with dev/testing opt-in `--unsafe-gateway-hs256` / `ZDB_UNSAFE_GATEWAY_HS256`), and removed `ZDB_JWT_HS256_SECRET` from Gateway services in `deploy/docker-compose.yml` so compromised stateless Gateways cannot forge Core admin JWTs.
+- **Admin HTTP Query Parse-Error Leak Fix (`CWE-401/CWE-400`)**: Fixed memory leaks on handled HTTP `400` parse errors in `POST /admin/query` (`or_groups` filter arrays and `impersonate` UID/claims) and added `errdefer` cleanup for `jsonValueToModelValue` in `server/admin_http.zig`.
 
 ### Changed
 - **Storage & Hot-Path Performance**: Added backwards-compatible versioned SSTable Bloom filter v2 (`v2_hash_flag`, preserving full `v1` read support on upgrade) alongside compaction, query executor, and Gateway/HTTP-WS hot-path performance improvements.

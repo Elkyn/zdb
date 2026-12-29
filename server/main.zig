@@ -140,6 +140,7 @@ fn printUsage(io: std.Io) void {
         \\  --unindexed-scan-threshold <N>      ZDB_UNINDEXED_SCAN_THRESHOLD Max rows for unindexed fallback (0=strict, 1000 in --dev)
         \\  --allow-anonymous-dev               ZDB_ALLOW_ANONYMOUS_DEV      Allow unauthenticated access (dev only)
         \\  --unsafe-dev-bind                   ZDB_UNSAFE_DEV_BIND          Override loopback-only guard when anonymous dev is enabled
+        \\  --unsafe-gateway-hs256              ZDB_UNSAFE_GATEWAY_HS256     Allow symmetric HS256 JWT secret in --mode=gateway (dev/testing only)
         \\  --metrics-require-auth              ZDB_METRICS_REQUIRE_AUTH     Require role=metrics or admin JWT on GET /metrics
         \\  --log-format <json|pretty>          ZDB_LOG_FORMAT               Log output format (default: json; pretty in --dev)
         \\  --ws-max-pending-bytes <bytes>      ZDB_WS_MAX_PENDING_BYTES     Per-WS outbound backpressure cap (default: 1048576)

@@ -163,6 +163,7 @@ test "gateway: live 2-Core + 1-Gateway isolates overlapping sub_id=1 and enforce
         cluster_secret,
         "--jwt-hs256-secret",
         jwt_secret,
+        "--unsafe-gateway-hs256",
     }, null);
     defer gw_cfg.deinit();
 
@@ -452,6 +453,7 @@ test "gateway: role-bound SecureChannel, Core JWT verification, Raft snapshot ca
             rpc_ep,
             "--jwt-hs256-secret",
             jwt_sec,
+            "--unsafe-gateway-hs256",
             "--metrics-require-auth",
         }, null);
         defer gw_cfg.deinit();
@@ -604,6 +606,7 @@ test "gateway: blocks HTTP unsubscribe_req cross-user DoS and bounds pre-auth WS
         rpc_ep,
         "--jwt-hs256-secret",
         jwt_sec,
+        "--unsafe-gateway-hs256",
     }, null);
     defer gw_cfg.deinit();
     const gw = try gateway_main.GatewayServer.create(testing.allocator, testing.io, gw_cfg, .{
@@ -823,6 +826,7 @@ test "gateway parity: HTTP keep-alive, strict Studio CSP/assets, metrics/admin a
         rpc_ep,
         "--jwt-hs256-secret",
         jwt_sec,
+        "--unsafe-gateway-hs256",
     }, null);
     defer gw_cfg.deinit();
     const gw = try gateway_main.GatewayServer.create(testing.allocator, testing.io, gw_cfg, .{});
@@ -1033,6 +1037,7 @@ test "gateway: percent-decoded DELETE /admin/schema/rules?collection=... and htt
         core_ep,
         "--jwt-hs256-secret",
         jwt_secret,
+        "--unsafe-gateway-hs256",
         "--allowed-origins=https://spa.example.com",
     }, null);
     defer gw_cfg.deinit();
@@ -1101,4 +1106,23 @@ test "gateway: percent-decoded DELETE /admin/schema/rules?collection=... and htt
         try testing.expectEqual(@as(u16, 200), r.status);
         try testing.expect(std.mem.find(u8, r.body, "/orgs/$orgId/posts") == null);
     }
+}
+
+test "gateway: fails closed on symmetric HS256 secret without --unsafe-gateway-hs256 (CWE-269)" {
+    const jwt_secret = "shared-symmetric-hs256-secret-key-at-least-32-bytes";
+
+    // Default --mode=gateway with --jwt-hs256-secret MUST fail closed at both config.validate() and GatewayServer.create()
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=gateway",
+        "--listen=127.0.0.1:0",
+        "--jwt-hs256-secret",
+        jwt_secret,
+    }, null);
+    defer cfg.deinit();
+
+    try testing.expectError(error.UnsafeGatewayHs256, cfg.validate());
+    try testing.expectError(
+        error.UnsafeGatewayHs256,
+        gateway_main.GatewayServer.create(testing.allocator, testing.io, cfg, .{}),
+    );
 }

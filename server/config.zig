@@ -111,6 +111,7 @@ pub const ServerConfig = struct {
     gc_retention_sec: u64 = 86400,
     allow_anonymous_dev: bool = false,
     unsafe_dev_bind: bool = false,
+    unsafe_gateway_hs256: bool = false,
     metrics_require_auth: bool = false,
     dev_mode: bool = false,
     unindexed_scan_threshold: u32 = 0,
@@ -266,6 +267,7 @@ pub const ServerConfig = struct {
 
     pub const ValidationError = error{
         UnsafeDevBind,
+        UnsafeGatewayHs256,
         MetricsAuthRequiresJwtVerifier,
         WeakJwtSecret,
     };
@@ -273,6 +275,9 @@ pub const ServerConfig = struct {
     pub fn validate(self: *const ServerConfig) ValidationError!void {
         if (self.allow_anonymous_dev and !self.unsafe_dev_bind and !isLoopbackListenAddr(self.listen)) {
             return error.UnsafeDevBind;
+        }
+        if (self.mode == .gateway and self.jwt_hs256_secret.len > 0 and !self.unsafe_gateway_hs256) {
+            return error.UnsafeGatewayHs256;
         }
         if (self.metrics_require_auth and !self.allow_anonymous_dev and
             self.jwt_hs256_secret.len == 0 and self.jwks_url.len == 0)
@@ -595,6 +600,9 @@ pub const ServerConfig = struct {
         if (env.get("ZDB_UNSAFE_DEV_BIND")) |v| {
             cfg.unsafe_dev_bind = try parseBoolChecked(v, .env, "ZDB_UNSAFE_DEV_BIND", diag);
         }
+        if (env.get("ZDB_UNSAFE_GATEWAY_HS256")) |v| {
+            cfg.unsafe_gateway_hs256 = try parseBoolChecked(v, .env, "ZDB_UNSAFE_GATEWAY_HS256", diag);
+        }
         if (env.get("ZDB_METRICS_REQUIRE_AUTH")) |v| {
             cfg.metrics_require_auth = try parseBoolChecked(v, .env, "ZDB_METRICS_REQUIRE_AUTH", diag);
         }
@@ -670,6 +678,10 @@ pub const ServerConfig = struct {
             }
             if (std.mem.eql(u8, key, "unsafe-dev-bind")) {
                 cfg.unsafe_dev_bind = if (val_opt) |v| try parseBoolChecked(v, .flag, "--unsafe-dev-bind", diag) else true;
+                continue;
+            }
+            if (std.mem.eql(u8, key, "unsafe-gateway-hs256")) {
+                cfg.unsafe_gateway_hs256 = if (val_opt) |v| try parseBoolChecked(v, .flag, "--unsafe-gateway-hs256", diag) else true;
                 continue;
             }
             if (std.mem.eql(u8, key, "metrics-require-auth")) {
@@ -1385,5 +1397,56 @@ test "ServerConfig ZDB_HTTP_ADDR overrides invalid PORT, fail-closed InvalidBool
         try testing.expectEqualStrings("raft-prev-secret-0123456789abcdef0123456", cfg_env.raft_secret_prev);
         try testing.expectEqualStrings("cluster-file-secret-0123456789abcdef0123", cfg_env.cluster_secret);
         try testing.expectEqualStrings("https://spa.example.com", cfg_env.allowed_origins);
+    }
+
+    // 8. Split Gateway refuses symmetric HS256 JWT secret by default (error.UnsafeGatewayHs256)
+    {
+        var cfg = try ServerConfig.parseSlice(
+            testing.allocator,
+            &.{ "--mode=gateway", "--jwt-hs256-secret=gateway-secret-key-at-least-32-bytes" },
+            null,
+        );
+        defer cfg.deinit();
+        try testing.expectError(error.UnsafeGatewayHs256, cfg.validate());
+    }
+    {
+        var cfg = try ServerConfig.parseSlice(
+            testing.allocator,
+            &.{ "--mode=gateway", "--jwks-url=https://auth.example.com/.well-known/jwks.json" },
+            null,
+        );
+        defer cfg.deinit();
+        try cfg.validate();
+    }
+    {
+        var cfg = try ServerConfig.parseSlice(
+            testing.allocator,
+            &.{ "--mode=gateway", "--jwt-hs256-secret=gateway-secret-key-at-least-32-bytes", "--unsafe-gateway-hs256" },
+            null,
+        );
+        defer cfg.deinit();
+        try testing.expect(cfg.unsafe_gateway_hs256);
+        try cfg.validate();
+    }
+    {
+        var env = std.process.Environ.Map.init(testing.allocator);
+        defer env.deinit();
+        try env.put("ZDB_MODE", "gateway");
+        try env.put("ZDB_JWT_HS256_SECRET", "gateway-secret-key-at-least-32-bytes");
+        try env.put("ZDB_UNSAFE_GATEWAY_HS256", "true");
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{}, &env);
+        defer cfg.deinit();
+        try testing.expect(cfg.unsafe_gateway_hs256);
+        try cfg.validate();
+    }
+    {
+        var cfg = try ServerConfig.parseSlice(
+            testing.allocator,
+            &.{ "--mode=gateway", "--jwt-hs256-secret=gateway-secret-key-at-least-32-bytes", "--unsafe-gateway-hs256=false" },
+            null,
+        );
+        defer cfg.deinit();
+        try testing.expect(!cfg.unsafe_gateway_hs256);
+        try testing.expectError(error.UnsafeGatewayHs256, cfg.validate());
     }
 }

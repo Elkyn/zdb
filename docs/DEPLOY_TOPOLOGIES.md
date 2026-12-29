@@ -73,6 +73,7 @@ Key architectural invariants:
    - Configured with `timeoutSeconds: 3600` (Cloud Run 60-minute WebSocket ceiling) and `containerConcurrency: 1000`.
    - Clients reconnect using `Cursor { database_epoch, partition_id, revision, query_hash, security_version, partition_cursors }`: `ZdbClient` with `autoReconnect: true` handles WebSocket transport reconnection while applications manage resubscription and `resync` events; `OfflineZdbClient` builds on top of this with managed offline cache/outbox reconciliation (refresh JWT -> flush idempotent outbox -> reconcile ACKs -> pull deltas from `Cursor`). Multi-partition and scatter-gather cursors populate `partition_cursors: []PartitionRevision` so split/moved partitions resume accurately.
    - Gateways enforce per-connection/per-tenant quotas (`ZDB_WS_MAX_PENDING_BYTES`, `ZDB_WS_MAX_SUBS_PER_CONN`) and emit `FORCE_RESYNC` cleanly for slow consumers without OOM.
+   - **Asymmetric JWT Boundary (Fail-Closed HS256 Rejection)**: `--mode=gateway` refuses symmetric `ZDB_JWT_HS256_SECRET` by default (`error.UnsafeGatewayHs256`), requiring asymmetric public-key `--jwks-url` (`RS256`, `ES256`, or `EdDSA`) so a compromised Gateway holds zero client-signing authority and cannot forge Core admin JWTs. Explicit `--unsafe-gateway-hs256` / `ZDB_UNSAFE_GATEWAY_HS256=true` is available strictly for local dev/testing.
 
 ---
 
@@ -136,7 +137,8 @@ Per [`SPEC_SEMANTIC_CONTRACT.md`](SPEC_SEMANTIC_CONTRACT.md) and [`SPEC_CODECS.m
 | `ZDB_UNINDEXED_SCAN_THRESHOLD` | `0` *(strict prod; `1000` in `--dev`)* | *(inherits `0` strict)* | `core`, `single-node` | Max records scanned without a secondary index before returning `INDEX_REQUIRED` |
 | `ZDB_JWT_ISSUER` | `""` | `https://auth.example.com/` | All | Expected JWT `iss` claim (RFC 8725) |
 | `ZDB_JWT_AUDIENCE` | `""` | `zdb-api` | All | Expected JWT `aud` claim |
-| `ZDB_JWKS_URL` | `""` | `https://auth.example.com/.well-known/jwks.json` | All | HTTPS OIDC JWKS endpoint for key rotation (5-min TTL cache + 10s cooldown) |
+| `ZDB_JWKS_URL` | `""` | `https://auth.example.com/.well-known/jwks.json` | All | HTTPS OIDC JWKS endpoint for asymmetric (`RS256`/`ES256`/`EdDSA`) verification & key rotation (required for JWT auth in `--mode=gateway`, 5-min TTL cache + 10s cooldown) |
+| `ZDB_UNSAFE_GATEWAY_HS256` | `false` | *(unset)* | `gateway` | Dev/testing-only override allowing symmetric `ZDB_JWT_HS256_SECRET` in `--mode=gateway` (by default Gateway fails closed with `error.UnsafeGatewayHs256` so Gateways hold zero client-signing authority) |
 | `ZDB_METRICS_REQUIRE_AUTH` | `false` | `"true"` *(K8s & Cloud Run)* / `"false"` *(Helm default)* | All | Require a verified monitoring (`role: "metrics"`) or admin bearer JWT on `GET /metrics` across all modes (fails closed when enabled without a JWT verifier) |
 | `ZDB_ALLOWED_ORIGINS` | `""` *(same-host only)* | *(optional comma-separated origins)* | `single-node`, `gateway` | Explicit cross-origin browser SPA allowlist for HTTP/WebSocket `Origin` checks (`--allowed-origins`); wildcard `*` is rejected |
 | `ZDB_WS_IDLE_TIMEOUT_SEC` | `3600` | `"3600"` | `gateway`, `single-node` | Max WebSocket idle/connection lifetime in seconds |
@@ -175,7 +177,7 @@ Never pass raw production secrets inline on the command line (visible to local u
 | Gateway ↔ Core RPC (`ZDB-ENC2`) | `--gateway-secret-file <path>` (`ZDB_GATEWAY_SECRET_FILE`) | `ZDB_GATEWAY_SECRET` | `--gateway-secret-prev-file <path>` / `ZDB_GATEWAY_SECRET_PREV_FILE` / `ZDB_GATEWAY_SECRET_PREV` |
 | Core ↔ Core Raft (`ZDB-ENC2`) | `--raft-secret-file <path>` (`ZDB_RAFT_SECRET_FILE`) | `ZDB_RAFT_SECRET` | `--raft-secret-prev-file <path>` / `ZDB_RAFT_SECRET_PREV_FILE` / `ZDB_RAFT_SECRET_PREV` |
 | Fallback Shared Cluster Secret *(legacy; prefer role-separated keys)* | `--cluster-secret-file <path>` (`ZDB_CLUSTER_SECRET_FILE`) | `ZDB_CLUSTER_SECRET` | `ZDB_CLUSTER_SECRET_PREV` |
-| Static HS256 JWT Secret (`>= 32` B) | `--jwt-hs256-secret-file <path>` (`ZDB_JWT_HS256_SECRET_FILE`) | `ZDB_JWT_HS256_SECRET` | *(use OIDC JWKS `ZDB_JWKS_URL` for multi-`kid` rotation)* |
+| Static HS256 JWT Secret (`>= 32` B, `single-node` / `core` only by default) | `--jwt-hs256-secret-file <path>` (`ZDB_JWT_HS256_SECRET_FILE`) | `ZDB_JWT_HS256_SECRET` | *(use asymmetric OIDC JWKS `ZDB_JWKS_URL` for split Gateway/Core and multi-`kid` rotation; `--mode=gateway` refuses HS256 unless `--unsafe-gateway-hs256` is explicitly set)* |
 | Archive HMAC-SHA256 Signing Key | `--archive-signing-key-file <path>` (`ZDB_ARCHIVE_SIGNING_KEY_FILE`) | `ZDB_ARCHIVE_SIGNING_KEY` | *(keep previous key available offline for older archives)* |
 
 All `ZDB-ENC2` transport secrets must be at least **32 random bytes** (e.g., `openssl rand -hex 32`) and strictly role-separated: Gateways must **only** receive `ZDB_GATEWAY_SECRET`, never `ZDB_RAFT_SECRET`.
@@ -308,7 +310,7 @@ curl -fsS http://127.0.0.1:8081/metrics
 
 > **Archive emulator, profile & dev-secret notes**:
 > - **Profiles**: Passing `--profile single-node` or `--profile raft` to `docker compose` **adds** those profiled services alongside the unprofiled default services (`zdb-core`, `zdb-gateway`, `archive-emulator`).
-> - **Dev secret warning**: `deploy/docker-compose.yml` includes a known local dev HS256 JWT secret (`ZDB_JWT_HS256_SECRET`) and dev `ZDB_GATEWAY_SECRET` with host-exposed ports for disposable local testing only — replace or remove the dev secrets and restrict published ports before any non-local exposure.
+> - **Dev secret warning**: `deploy/docker-compose.yml` configures Core/single-node services with a known local dev HS256 JWT secret (`ZDB_JWT_HS256_SECRET`) and dev `ZDB_GATEWAY_SECRET` for disposable local testing only, while `zdb-gateway` and `zdb-gateway-raft` intentionally omit `ZDB_JWT_HS256_SECRET` (split Gateway/Core uses asymmetric `ZDB_JWKS_URL`; use `--profile single-node` for local HS256 dev). Replace or remove all dev secrets and restrict published ports before any non-local exposure.
 > - **Archive emulator**: MinIO in Docker Compose creates the `zdb-backups` bucket on boot and wires `ZDB_ARCHIVE_ACCESS_KEY_ID` / `ZDB_ARCHIVE_SECRET_ACCESS_KEY` from `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD`. ZDB natively signs S3/R2/MinIO/GCS requests with pure-Zig AWS SigV4 (`server/archive/sigv4.zig`) whenever access keys are configured (and also supports bearer token auth via `ZDB_ARCHIVE_BEARER_TOKEN`). For filesystem-only local backup and PITR testing without containers, pass a local directory directly via `--archive-endpoint ./archive`.
 
 Run **only** against a local Docker daemon — never push to or provision live cloud clusters:
