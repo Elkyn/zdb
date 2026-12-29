@@ -215,22 +215,34 @@ pub const TxExecutor = struct {
                         return .tx_conflict;
                     }
 
-                    // Filter events by caller's canList permission so hidden records never
-                    // trigger an observable tx_conflict oracle.
+                    // Filter events by caller's canList permission per row image so neither
+                    // hidden records nor hidden pre/post-transition images can trigger an
+                    // observable tx_conflict oracle on private indexed values.
+                    var allow_before = true;
+                    var allow_after = true;
                     if (auth) |ctx| {
                         if (rls) |rls_eng| {
-                            const before_ok = ev.before_indexed_fields == .object and
+                            allow_before = ev.before_indexed_fields == .object and
                                 rls_eng.canList(ev.record_path, ctx, ev.before_indexed_fields, membership);
-                            const after_ok = ev.after_or_delta == .object and
+                            allow_after = ev.after_or_delta == .object and
                                 rls_eng.canList(ev.record_path, ctx, ev.after_or_delta, membership);
-                            if (!before_ok and !after_ok) continue;
+                            if (!allow_before and !allow_after) continue;
                         }
                     }
 
                     for (tx.range_reads) |rr| {
                         if (rr.snapshot_revision >= current_revision) continue;
                         if (ev.revision <= rr.snapshot_revision or ev.revision > current_revision) continue;
-                        if (eventIntersectsRange(allocator, index_mgr, ev, rr.index_id, rr.start_key, rr.end_key)) {
+                        if (eventIntersectsRangeAuthorized(
+                            allocator,
+                            index_mgr,
+                            ev,
+                            rr.index_id,
+                            rr.start_key,
+                            rr.end_key,
+                            allow_before,
+                            allow_after,
+                        )) {
                             return .tx_conflict;
                         }
                     }
@@ -249,6 +261,19 @@ pub const TxExecutor = struct {
         start_key: []const u8,
         end_key: []const u8,
     ) bool {
+        return eventIntersectsRangeAuthorized(allocator, index_mgr, ev, index_id, start_key, end_key, true, true);
+    }
+
+    pub fn eventIntersectsRangeAuthorized(
+        allocator: Allocator,
+        index_mgr: *const IndexManager,
+        ev: ChangeEvent,
+        index_id: u32,
+        start_key: []const u8,
+        end_key: []const u8,
+        allow_before: bool,
+        allow_after: bool,
+    ) bool {
         if (index_id == 0) {
             // Primary path range check (supports raw path bounds or 0x01 encoded keys)
             if (start_key.len > 0 and start_key[0] == '/') {
@@ -265,10 +290,15 @@ pub const TxExecutor = struct {
         const idx_def = index_mgr.getIndex(index_id) orelse return true;
         if (!BoundaryRegistry.matchCollectionOrRecordPattern(idx_def.collection_pattern, ev.record_path)) return false;
 
-        const docs = [_]Value{ ev.before_indexed_fields, ev.after_or_delta };
-        for (docs) |doc| {
-            if (doc != .object) continue;
-            const keys = IndexManager.buildRecordIndexKeys(allocator, ev.partition_id, ev.record_path, doc, idx_def) catch return true;
+        // Only evaluate index keys from row images the caller is authorized to list,
+        // preventing binary-search conflict oracles across private<->public transitions.
+        const docs = [_]struct { allowed: bool, val: Value }{
+            .{ .allowed = allow_before, .val = ev.before_indexed_fields },
+            .{ .allowed = allow_after, .val = ev.after_or_delta },
+        };
+        for (docs) |entry| {
+            if (!entry.allowed or entry.val != .object) continue;
+            const keys = IndexManager.buildRecordIndexKeys(allocator, ev.partition_id, ev.record_path, entry.val, idx_def) catch return true;
             defer {
                 for (keys) |k| allocator.free(k);
                 allocator.free(keys);
@@ -404,4 +434,74 @@ fn extractPartitionBoundVars(
         .value = base_pid,
     };
     return buf[0..1];
+}
+
+test "TxExecutor.eventIntersectsRangeAuthorized masks RLS-forbidden before/after row images" {
+    const testing = std.testing;
+    var im = IndexManager.init(testing.allocator);
+    defer im.deinit();
+    try im.addIndex(.{
+        .id = 7,
+        .name = "score_asc",
+        .collection_pattern = "/orgs/$orgId/items/$id",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "score", .direction = .asc }},
+        .state = .ready,
+    });
+
+    const p = try Path.parse("/orgs/acme/items/i1");
+    const before_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "score", .value = .{ .int64 = 17737 } },
+    });
+    defer before_doc.deinit(testing.allocator);
+    const after_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "score", .value = .{ .int64 = 100 } },
+    });
+    defer after_doc.deinit(testing.allocator);
+
+    const ev = ChangeEvent{
+        .partition_id = "acme",
+        .revision = 5,
+        .ordinal = 0,
+        .tx_id = 0,
+        .mutation_id = "m1",
+        .op = .update,
+        .record_path = p,
+        .changed_fields = &.{"score"},
+        .before_indexed_fields = before_doc,
+        .after_or_delta = after_doc,
+    };
+
+    const idx_def = im.getIndex(7).?;
+    const before_keys = try IndexManager.buildRecordIndexKeys(testing.allocator, "acme", p, before_doc, idx_def);
+    defer {
+        for (before_keys) |k| testing.allocator.free(k);
+        testing.allocator.free(before_keys);
+    }
+    const after_keys = try IndexManager.buildRecordIndexKeys(testing.allocator, "acme", p, after_doc, idx_def);
+    defer {
+        for (after_keys) |k| testing.allocator.free(k);
+        testing.allocator.free(after_keys);
+    }
+
+    // Build tight upper bounds (key + 0x01) around each single key
+    const before_end = try testing.allocator.alloc(u8, before_keys[0].len + 1);
+    defer testing.allocator.free(before_end);
+    @memcpy(before_end[0..before_keys[0].len], before_keys[0]);
+    before_end[before_keys[0].len] = 0x01;
+
+    const after_end = try testing.allocator.alloc(u8, after_keys[0].len + 1);
+    defer testing.allocator.free(after_end);
+    @memcpy(after_end[0..after_keys[0].len], after_keys[0]);
+    after_end[after_keys[0].len] = 0x01;
+
+    // Private->Public transition (allow_before=false, allow_after=true):
+    // MUST NOT intersect before_doc's private score=17737, MUST intersect after_doc's public score=100.
+    try testing.expect(!TxExecutor.eventIntersectsRangeAuthorized(testing.allocator, &im, ev, 7, before_keys[0], before_end, false, true));
+    try testing.expect(TxExecutor.eventIntersectsRangeAuthorized(testing.allocator, &im, ev, 7, after_keys[0], after_end, false, true));
+
+    // Public->Private transition (allow_before=true, allow_after=false):
+    // MUST intersect before_doc's public score=17737, MUST NOT intersect after_doc's private score=100.
+    try testing.expect(TxExecutor.eventIntersectsRangeAuthorized(testing.allocator, &im, ev, 7, before_keys[0], before_end, true, false));
+    try testing.expect(!TxExecutor.eventIntersectsRangeAuthorized(testing.allocator, &im, ev, 7, after_keys[0], after_end, true, false));
 }

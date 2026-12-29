@@ -665,18 +665,52 @@ pub const FulltextIndex = struct {
                     if (pset.fetchRemove(record_path.bytes)) |rm| {
                         self.allocator.free(rm.key);
                     }
+                    // Prune empty posting sets immediately so vocabulary churn on a single
+                    // document cannot retain unbounded dead token keys in RAM.
+                    if (pset.count() == 0) {
+                        if (part.postings.fetchRemove(tok)) |rm_tok| {
+                            var empty_set = rm_tok.value;
+                            empty_set.deinit(self.allocator);
+                            self.allocator.free(rm_tok.key);
+                        }
+                    }
                 }
             }
         }
 
-        // 3. Compute symmetric difference of tokens to see if anything changed
+        // 3. Compute symmetric difference of tokens in O(T_old + T_new) only when hooks exist
         var changed: std.ArrayList([]const u8) = .empty;
         defer changed.deinit(self.allocator);
-        for (old_tokens) |ot| {
-            if (!containsStr(new_tokens, ot)) try changed.append(self.allocator, ot);
-        }
-        for (new_tokens) |nt| {
-            if (!containsStr(old_tokens, nt)) try changed.append(self.allocator, nt);
+        var changed_set: std.StringHashMapUnmanaged(void) = .empty;
+        defer changed_set.deinit(self.allocator);
+
+        if (self.hooks.items.len > 0) {
+            var old_set: std.StringHashMapUnmanaged(void) = .empty;
+            defer old_set.deinit(self.allocator);
+            try old_set.ensureTotalCapacity(self.allocator, @intCast(old_tokens.len));
+            for (old_tokens) |ot| {
+                old_set.putAssumeCapacity(ot, {});
+            }
+
+            var new_set: std.StringHashMapUnmanaged(void) = .empty;
+            defer new_set.deinit(self.allocator);
+            try new_set.ensureTotalCapacity(self.allocator, @intCast(new_tokens.len));
+            for (new_tokens) |nt| {
+                new_set.putAssumeCapacity(nt, {});
+            }
+
+            for (old_tokens) |ot| {
+                if (!new_set.contains(ot)) {
+                    try changed.append(self.allocator, ot);
+                    try changed_set.put(self.allocator, ot, {});
+                }
+            }
+            for (new_tokens) |nt| {
+                if (!old_set.contains(nt)) {
+                    try changed.append(self.allocator, nt);
+                    try changed_set.put(self.allocator, nt, {});
+                }
+            }
         }
 
         // 4. Insert new tokens into postings + doc_tokens
@@ -707,7 +741,7 @@ pub const FulltextIndex = struct {
             if (!std.mem.eql(u8, watch.partition_id, partition_id)) continue;
             var overlaps = false;
             for (watch.tokens) |wt| {
-                if (containsStr(changed.items, wt)) {
+                if (changed_set.contains(wt)) {
                     overlaps = true;
                     break;
                 }
@@ -874,13 +908,6 @@ fn getOrCreatePostingSet(
         gop.value_ptr.* = .empty;
     }
     return gop.value_ptr;
-}
-
-fn containsStr(haystack: []const []const u8, needle: []const u8) bool {
-    for (haystack) |item| {
-        if (std.mem.eql(u8, item, needle)) return true;
-    }
-    return false;
 }
 
 test "FulltextIndex async ChangeJournal ingestion, lag_revisions, search, and Class C invalidation hook" {
@@ -1103,4 +1130,62 @@ test "FulltextIndex 10k-doc single-token and multi-token all_terms search is O(N
         error.BudgetExceeded,
         ft.searchWithModeBounded("acme", "common rare", .all_terms, 100, testing.allocator),
     );
+}
+
+test "FulltextIndex vocabulary churn prunes empty posting sets and updates in O(T)" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    var rng = io_mod.Rng.init(9902);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "ft_churn", .{});
+    defer lsm.close();
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var sec_tracker = security.SecurityVersionTracker.init(1);
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, &sec_tracker, .{}, clock.clock());
+    defer pe.deinit();
+
+    var ft = FulltextIndex.init(testing.allocator, &pe);
+    defer ft.deinit();
+    try ft.registerIndex(.{
+        .id = 1,
+        .name = "posts_body_ft",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .fulltext,
+        .fields = &.{.{ .name = "body", .direction = .asc }},
+        .state = .ready,
+    });
+
+    const p = try Path.parse("/orgs/acme/posts/p1");
+    // Replace a single doc 5 times with 1,000 fresh disjoint tokens each round -> must NOT accumulate 5,000 posting sets!
+    for (0..5) |round| {
+        var body_buf: std.ArrayList(u8) = .empty;
+        defer body_buf.deinit(testing.allocator);
+        for (0..1_000) |w| {
+            try body_buf.print(testing.allocator, "r{d}w{d} ", .{ round, w });
+        }
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "body", .value = .{ .string = body_buf.items } },
+        });
+        defer doc.deinit(testing.allocator);
+        try ft.indexDocumentDirect("acme", p, doc, round + 1);
+
+        const part = ft.partitions.get("acme").?;
+        try testing.expectEqual(@as(usize, 1_000), part.postings.count());
+    }
+
+    // Delete the single document -> ALL posting sets and token keys must be pruned to 0!
+    const part = ft.partitions.get("acme").?;
+    _ = try ft.applyDocumentUpdate("acme", part, p, null, 6);
+    try testing.expectEqual(@as(usize, 0), part.postings.count());
+    try testing.expectEqual(@as(usize, 0), part.doc_tokens.count());
 }
