@@ -59,9 +59,9 @@ function makeValidEmbedded() {
         stalls: 0,
         gc_sweeps: 80,
         p99_ratio: 1.15,
-        recorder_mem_bytes: 33840,
+        recorder_mem_bytes: 101520,
         detail:
-          "duration=5s, p99_h1=800us -> h2=920us (ratio=1.15x), compactions=250, stalls=0, gc_sweeps=80, recorder_mem_bytes=33840",
+          "duration=5s, keys=100, p99_h1=800us -> h2=920us (ratio=1.15x), compactions=250, stalls=0, gc_sweeps=80, recorder_mem_bytes=101520 (3x33840)",
       },
     ],
   };
@@ -75,7 +75,13 @@ function makeValidE2e() {
       { id: 2, name: "E2 Point-Get (8 clients)", ops_per_sec: 120000, p99_us: 220 },
       { id: 4, name: "E4 Concurrent Durable Writes (16 clients)", ops_per_sec: 28000, p99_us: 1200 },
       { id: 5, name: "E5 Indexed Query Top-20", ops_per_sec: 12000, p99_us: 160 },
-      { id: 7, name: "E7 Realtime WS Fan-Out (17 clients)", ops_per_sec: 35000, p99_us: 4200 },
+      {
+        id: 7,
+        name: "E7 Realtime WS Fan-Out (17 clients)",
+        ops_per_sec: 48000,
+        p99_us: 420,
+        detail: "1 writer -> 16 active WS subscribers x 120 commits (+5 warmup) = 1920 end-to-end deltas, post_ack_skew_p99_us=48.5",
+      },
       { id: 8, name: "E8 Auth JWT + RLS (8 clients)", ops_per_sec: 24000, p99_us: 1400 },
     ],
   };
@@ -219,15 +225,26 @@ test("5. Throughput regression below floor or p99 regression above ceiling fails
   assert.equal(resTput.status, 1, "expected exit 1 on E2 throughput regression");
   assert.match(resTput.stdout, /E2 Point-Get \(8 clients\) throughput.*FAIL/);
 
-  // p99 above ceiling on E7
+  // p99 above ceiling on E7 (> 1500 us)
   const e2eHighP99 = makeValidE2e();
-  e2eHighP99.e2e_benchmarks.find((b) => b.id === 7).p99_us = 18500;
+  e2eHighP99.e2e_benchmarks.find((b) => b.id === 7).p99_us = 2500;
   const resP99 = runGate({
     e2e: e2eHighP99,
     extraArgs: ["--require-rss", "--embedded-rss-kb", "100000", "--e2e-rss-kb", "100000"],
   });
   assert.equal(resP99.status, 1, "expected exit 1 on E7 p99 regression");
   assert.match(resP99.stdout, /E7 Realtime WS Fan-Out \(17 clients\) p99.*FAIL/);
+
+  // post_ack_skew_p99_us above ceiling on E7 (> 500 us)
+  const e2eHighSkew = makeValidE2e();
+  e2eHighSkew.e2e_benchmarks.find((b) => b.id === 7).detail =
+    "1 writer -> 16 active WS subscribers x 120 commits (+5 warmup) = 1920 end-to-end deltas, post_ack_skew_p99_us=950.0";
+  const resSkew = runGate({
+    e2e: e2eHighSkew,
+    extraArgs: ["--require-rss", "--embedded-rss-kb", "100000", "--e2e-rss-kb", "100000"],
+  });
+  assert.equal(resSkew.status, 1, "expected exit 1 on E7 post_ack_skew_p99_us regression");
+  assert.match(resSkew.stdout, /E7 Realtime WS Fan-Out \(17 clients\) post-ack skew p99.*FAIL/);
 
   // Missing required benchmark entry fails explicitly
   const e2eMissingBench = makeValidE2e();

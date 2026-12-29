@@ -391,6 +391,20 @@ function main() {
           !hasVal ? "metric missing from JSON" : isSmoke && b.p99_us > rule.max_p99_us ? "smoke mode" : ""
         );
       }
+
+      if (rule.max_post_ack_skew_p99_us !== undefined) {
+        const skew = extractNumberFromDetail(b.detail, /post_ack_skew_p99_us=([0-9.]+)/);
+        const hasVal = isFiniteNumber(skew);
+        const ok = hasVal && (isSmoke ? true : skew <= rule.max_post_ack_skew_p99_us);
+        addCheck(
+          "E2E",
+          `${labelBase} post-ack skew p99`,
+          hasVal ? `${fmtNum(skew, 2)} us` : "MISSING",
+          `<= ${fmtNum(rule.max_post_ack_skew_p99_us, 2)} us`,
+          ok,
+          !hasVal ? "post_ack_skew_p99_us missing from detail" : isSmoke && skew > rule.max_post_ack_skew_p99_us ? "smoke mode" : ""
+        );
+      }
     }
   }
 

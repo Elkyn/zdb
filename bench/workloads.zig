@@ -1818,12 +1818,13 @@ fn runWorkload12ContinuousCompactionGc(
     });
     defer gc.deinit();
 
-    // Seed initial working set of 100 keys
+    // Seed initial working set: 100 keys for default CI runs (--records<=2000),
+    // scaling directly with --records when >2000 for larger-than-cache operator soaks.
     db.pe.sync_wal = false;
     var pbuf: [64]u8 = undefined;
     var mbuf: [32]u8 = undefined;
     var body_buf: [192]u8 = undefined;
-    const working_set: usize = 100;
+    const working_set: usize = if (cfg.records > 2000) cfg.records else 100;
     for (0..working_set) |i| {
         const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d}", .{i});
         const mstr = try std.fmt.bufPrint(&mbuf, "w12-s-{d}", .{i});
@@ -1949,15 +1950,17 @@ fn runWorkload12ContinuousCompactionGc(
     const p99_ratio = if (h1.p99_us <= 0.0) 1.0 else h2.p99_us / h1.p99_us;
 
     const lstats = db.lsm.stats();
-    const recorder_mem_bytes = all_lat.allocatedBytes();
+    const per_recorder_bytes = all_lat.allocatedBytes();
+    const recorder_mem_bytes = per_recorder_bytes + half1_lat.allocatedBytes() + half2_lat.allocatedBytes();
     acc.recordWriteAmp(lstats.write_amplification);
     acc.recordStorageFootprint(lstats.storage_bytes, working_set);
 
     const detail = try std.fmt.allocPrint(
         allocator,
-        "duration={d}s, p99_h1={d:.0}us -> h2={d:.0}us (ratio={d:.2}x), compactions={d}, stalls={d}, gc_sweeps={d}, ssts={d}, storage_bytes={d}, recorder_mem_bytes={d}, wa={d:.2}",
+        "duration={d}s, keys={d}, p99_h1={d:.0}us -> h2={d:.0}us (ratio={d:.2}x), compactions={d}, stalls={d}, gc_sweeps={d}, ssts={d}, storage_bytes={d}, recorder_mem_bytes={d} (3x{d}), wa={d:.2}",
         .{
             cfg.duration_sec,
+            working_set,
             h1.p99_us,
             h2.p99_us,
             p99_ratio,
@@ -1967,6 +1970,7 @@ fn runWorkload12ContinuousCompactionGc(
             lstats.total_sst_count,
             lstats.storage_bytes,
             recorder_mem_bytes,
+            per_recorder_bytes,
             lstats.write_amplification,
         },
     );

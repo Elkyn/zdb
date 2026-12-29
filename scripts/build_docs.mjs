@@ -1129,36 +1129,38 @@ function verifyK8sStatefulSetSecurityParity(errors) {
   }
 
   const content = fs.readFileSync(k8sPath, "utf8");
-  const requiredTokens = [
-    {
-      token: "allowPrivilegeEscalation: false",
-      reason: "Container securityContext must disable privilege escalation (parity with Helm chart)",
-    },
-    {
-      token: "readOnlyRootFilesystem: true",
-      reason: "Container securityContext must enforce read-only root filesystem (parity with Helm chart)",
-    },
-    {
-      token: "RuntimeDefault",
-      reason: "Pod and container securityContext must enforce seccompProfile RuntimeDefault (parity with Helm chart)",
-    },
-    {
-      token: "mountPath: /tmp",
-      reason: "Container must mount writable /tmp emptyDir alongside readOnlyRootFilesystem: true",
-    },
-  ];
+  const containersIdx = content.indexOf("containers:");
+  if (containersIdx < 0) {
+    errors.push("K8S PARITY INVALID: deploy/k8s-core-statefulset.yaml missing containers: block");
+    return;
+  }
+  const podSection = content.slice(0, containersIdx);
+  const containerSection = content.slice(containersIdx);
 
-  for (const req of requiredTokens) {
-    if (!content.includes(req.token)) {
-      errors.push(`K8S PARITY MISSING: deploy/k8s-core-statefulset.yaml must contain "${req.token}" — ${req.reason}`);
+  const podChecks = [
+    { token: "runAsNonRoot: true", reason: "Pod securityContext must enforce runAsNonRoot: true" },
+    { token: "RuntimeDefault", reason: "Pod securityContext must enforce seccompProfile RuntimeDefault" },
+  ];
+  for (const req of podChecks) {
+    if (!podSection.includes(req.token)) {
+      errors.push(`K8S PARITY MISSING (pod): deploy/k8s-core-statefulset.yaml must contain "${req.token}" — ${req.reason}`);
     }
   }
 
-  const runtimeDefaultMatches = content.match(/\bRuntimeDefault\b/g) ?? [];
-  if (runtimeDefaultMatches.length < 2) {
-    errors.push(
-      `K8S PARITY MISSING: deploy/k8s-core-statefulset.yaml must set seccompProfile RuntimeDefault at both pod and container level (found ${runtimeDefaultMatches.length})`,
-    );
+  const containerChecks = [
+    { token: "allowPrivilegeEscalation: false", reason: "Container securityContext must disable privilege escalation" },
+    { token: "readOnlyRootFilesystem: true", reason: "Container securityContext must enforce read-only root filesystem" },
+    { token: "runAsNonRoot: true", reason: "Container securityContext must enforce runAsNonRoot: true" },
+    { token: "drop:", reason: "Container securityContext must drop Linux capabilities" },
+    { token: "- ALL", reason: "Container securityContext must drop ALL capabilities" },
+    { token: "RuntimeDefault", reason: "Container securityContext must enforce seccompProfile RuntimeDefault" },
+    { token: "mountPath: /tmp", reason: "Container must mount writable /tmp emptyDir alongside readOnlyRootFilesystem: true" },
+    { token: "emptyDir: {}", reason: "Pod must declare writable /tmp emptyDir volume" },
+  ];
+  for (const req of containerChecks) {
+    if (!containerSection.includes(req.token)) {
+      errors.push(`K8S PARITY MISSING (container): deploy/k8s-core-statefulset.yaml must contain "${req.token}" — ${req.reason}`);
+    }
   }
 }
 

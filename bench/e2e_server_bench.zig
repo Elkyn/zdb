@@ -1315,8 +1315,8 @@ fn runE2eRealtimeFanout(
         if (round >= warmup_writes) {
             for (subs) |*s| {
                 const recv_ns = s.last_recv_ns.load(.acquire);
-                const fanout_dt: u64 = if (recv_ns > commit_done_ns) @intCast(recv_ns - commit_done_ns) else 0;
-                try fanout_lat.recordNs(fanout_dt);
+                const post_ack_skew_dt: u64 = if (recv_ns > commit_done_ns) @intCast(recv_ns - commit_done_ns) else 0;
+                try fanout_lat.recordNs(post_ack_skew_dt);
             }
         }
     }
@@ -1337,7 +1337,7 @@ fn runE2eRealtimeFanout(
 
     const detail = try std.fmt.allocPrint(
         allocator,
-        "1 writer -> {d} active WS subscribers x {d} commits (+{d} warmup) = {d} end-to-end deltas, fanout_p99_us={d:.1}",
+        "1 writer -> {d} active WS subscribers x {d} commits (+{d} warmup) = {d} end-to-end deltas, post_ack_skew_p99_us={d:.1}",
         .{ n_subs, n_writes, warmup_writes, total_deliveries, fanout_sum.p99_us },
     );
     return .{
