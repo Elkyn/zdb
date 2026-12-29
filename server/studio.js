@@ -808,9 +808,15 @@ function updateSdkSnippets() {
   for (const f of body.filters || []) {
     lines.push(`  .where(${JSON.stringify(f.field)}, ${JSON.stringify(f.op)}, ${JSON.stringify(f.value)})`);
   }
+  const hasHybridOrBm25 = Boolean(body.hybrid || body.fulltext_score);
   if (body.fulltext) {
-    const mmArg = body.fulltext.match_mode ? `, { matchMode: ${JSON.stringify(body.fulltext.match_mode)} }` : "";
-    lines.push(`  .fulltext(${JSON.stringify(body.fulltext.field || "")}, ${JSON.stringify(body.fulltext.text)}${mmArg})`);
+    const isAnyTerm = body.fulltext.match_mode === "any_term" || body.fulltext.match_mode === "any";
+    const allowMatchMode = Boolean(body.fulltext.match_mode) && (!isAnyTerm || hasHybridOrBm25);
+    const mmArg = allowMatchMode ? `, { matchMode: ${JSON.stringify(body.fulltext.match_mode)} }` : "";
+    const mmComment = (!allowMatchMode && isAnyTerm)
+      ? ` // matchMode "any_term" requires .hybrid({ bm25Only: true })`
+      : "";
+    lines.push(`  .fulltext(${JSON.stringify(body.fulltext.field || "")}, ${JSON.stringify(body.fulltext.text)}${mmArg})${mmComment}`);
   }
   if (body.vector) {
     const vOpts = {};
@@ -1515,6 +1521,14 @@ async function createSuggestedIndexAndRerun() {
     fields: fields.map((f) => ({ name: f.name, direction: (f.direction || "asc").toLowerCase() })),
     ...(si.collection_group ? { collection_group: true } : {}),
     ...(kind === "geo" ? { geo_min_level: si.geo_min_level ?? 4, geo_max_level: si.geo_max_level ?? 20 } : {}),
+    ...(kind === "vector"
+      ? {
+          ...(si.dimensions != null ? { dimensions: si.dimensions } : {}),
+          ...(si.metric != null ? { metric: si.metric } : {}),
+          ...(si.m != null ? { m: si.m } : {}),
+          ...(si.ef_construction != null ? { ef_construction: si.ef_construction } : {}),
+        }
+      : {}),
   };
   const r = await apiJson("/admin/index", {
     method: "POST",

@@ -268,7 +268,7 @@ struct ZdbWireCodecTests {
             state: .ready,
             fields: [IndexFieldDef(name: "likes", direction: .desc)]
         )
-        let adminReqFrame = ZdbWireCodec.encodeAdminIndexReq(requestId: 8, action: .add, def: idxDef)
+        let adminReqFrame = try ZdbWireCodec.encodeAdminIndexReq(requestId: 8, action: .add, def: idxDef)
         let (aih, aip) = try ZdbWireCodec.decodeFrame(adminReqFrame)
         #expect(aih.msgType == .adminIndexReq)
         let decAdminReq = try ZdbWireCodec.decodeAdminIndexReq(aip)
@@ -478,7 +478,7 @@ struct ZdbWireCodecTests {
             state: .ready,
             fields: [IndexFieldDef(name: "embedding", direction: .asc)]
         )
-        let adminFrame = ZdbWireCodec.encodeAdminIndexReq(requestId: 200, action: .add, def: vecIdxDef)
+        let adminFrame = try ZdbWireCodec.encodeAdminIndexReq(requestId: 200, action: .add, def: vecIdxDef)
         let (_, adminPayload) = try ZdbWireCodec.decodeFrame(adminFrame)
         let (adminAction, decAdminDef) = try ZdbWireCodec.decodeAdminIndexReq(adminPayload)
         #expect(adminAction == AdminIndexAction.add.rawValue)

@@ -132,6 +132,7 @@ const OwnedIndexDef = struct {
 pub const IndexManager = struct {
     allocator: Allocator,
     indexes: std.ArrayList(OwnedIndexDef) = .empty,
+    catalog_generation: u64 = 0,
 
     // Metrics
     total_writes: u64 = 0,
@@ -147,12 +148,23 @@ pub const IndexManager = struct {
         self.indexes.deinit(self.allocator);
     }
 
+    pub fn catalogGeneration(self: *const IndexManager) u64 {
+        return self.catalog_generation;
+    }
+
     pub fn validateDef(def: IndexDef) IndexError!void {
         if (def.id == 0 or def.name.len == 0 or def.collection_pattern.len == 0) {
             return error.InvalidIndexDef;
         }
         if (def.collection_group) {
+            if (def.kind == .vector or def.kind == .fulltext) {
+                return error.InvalidIndexDef;
+            }
             if (BoundaryRegistry.extractCollectionGroupId(def.collection_pattern) == null) {
+                return error.InvalidIndexDef;
+            }
+        } else {
+            if (std.mem.startsWith(u8, def.collection_pattern, "**/")) {
                 return error.InvalidIndexDef;
             }
         }
@@ -184,6 +196,7 @@ pub const IndexManager = struct {
         const owned = try OwnedIndexDef.fromDef(self.allocator, def);
         errdefer owned.deinit(self.allocator);
         try self.indexes.append(self.allocator, owned);
+        self.catalog_generation += 1;
     }
 
     pub fn syncFromSchemaRegistry(self: *IndexManager, schemas: *const SchemaRegistry) IndexManagerError!void {
@@ -205,6 +218,7 @@ pub const IndexManager = struct {
         for (self.indexes.items) |*idx| {
             if (idx.id == index_id) {
                 idx.state = state;
+                self.catalog_generation += 1;
                 return;
             }
         }
@@ -216,6 +230,7 @@ pub const IndexManager = struct {
             if (idx.id == index_id) {
                 idx.deinit(self.allocator);
                 _ = self.indexes.orderedRemove(i);
+                self.catalog_generation += 1;
                 return true;
             }
         }
@@ -541,7 +556,18 @@ pub const IndexManager = struct {
         defer it.deinit();
 
         while (try it.next()) |kv| {
-            const owned = decodeOwnedIndexDef(self.allocator, kv.value) catch continue;
+            const owned = decodeOwnedIndexDef(self.allocator, kv.value) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.CorruptCatalog => {
+                    std.log.warn("zdb: skipping corrupt persisted index catalog entry: {s}", .{@errorName(err)});
+                    continue;
+                },
+            };
+            validateDef(owned.asView()) catch |err| {
+                std.log.warn("zdb: skipping invalid persisted index catalog entry id={d} name='{s}': {s}", .{ owned.id, owned.name, @errorName(err) });
+                owned.deinit(self.allocator);
+                continue;
+            };
             var replaced = false;
             for (self.indexes.items) |*existing| {
                 if (existing.id == owned.id) {
@@ -555,6 +581,7 @@ pub const IndexManager = struct {
                 errdefer owned.deinit(self.allocator);
                 try self.indexes.append(self.allocator, owned);
             }
+            self.catalog_generation += 1;
         }
     }
 
@@ -1279,9 +1306,98 @@ test "IndexManager.validateDef and findMatchingIndex cover collection_group and 
         .geo_min_level = 4,
         .geo_max_level = 16,
     };
+    const gen_before = mgr.catalogGeneration();
     try mgr.addIndex(geo_def);
+    try testing.expectEqual(gen_before + 1, mgr.catalogGeneration());
     try testing.expect(mgr.findMatchingIndex(geo_def) != null);
     var geo_diff = geo_def;
     geo_diff.geo_max_level = 20;
     try testing.expect(mgr.findMatchingIndex(geo_diff) == null);
+
+    // Reject collection_group == true for .vector and .fulltext
+    try testing.expectError(error.InvalidIndexDef, IndexManager.validateDef(.{
+        .id = 6,
+        .name = "bad_vec_cg",
+        .collection_pattern = "**/articles/$id",
+        .kind = .vector,
+        .fields = &.{.{ .name = "emb", .direction = .asc }},
+        .vector_dims = 4,
+        .collection_group = true,
+    }));
+    try testing.expectError(error.InvalidIndexDef, IndexManager.validateDef(.{
+        .id = 7,
+        .name = "bad_ft_cg",
+        .collection_pattern = "**/articles/$id",
+        .kind = .fulltext,
+        .fields = &.{.{ .name = "body", .direction = .asc }},
+        .collection_group = true,
+    }));
+    // Reject "**/" prefix when !collection_group
+    try testing.expectError(error.InvalidIndexDef, IndexManager.validateDef(.{
+        .id = 8,
+        .name = "bad_prefix_non_cg",
+        .collection_pattern = "**/comments/$id",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "author", .direction = .asc }},
+        .collection_group = false,
+    }));
+
+    // catalogGeneration increments on setIndexState and removeIndex
+    const gen_mid = mgr.catalogGeneration();
+    try mgr.setIndexState(5, .dropping);
+    try testing.expectEqual(gen_mid + 1, mgr.catalogGeneration());
+    try testing.expect(mgr.removeIndex(5));
+    try testing.expectEqual(gen_mid + 2, mgr.catalogGeneration());
+}
+
+test "IndexManager.loadPersistedIndexes validates defs and propagates OutOfMemory" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+
+    var rng = io_mod.Rng.init(7779);
+    var clk = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clk.clock(), "idx_val_oom", .{});
+    defer lsm.close();
+
+    var writer_mgr = IndexManager.init(testing.allocator);
+    defer writer_mgr.deinit();
+
+    // Persist 1 valid index + 1 invalid index (vector + collection_group)
+    const good_def = IndexDef{
+        .id = 10,
+        .name = "good_idx",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "score", .direction = .asc }},
+        .state = .ready,
+    };
+    const bad_def = IndexDef{
+        .id = 11,
+        .name = "bad_vec_cg",
+        .collection_pattern = "**/posts/$postId",
+        .kind = .vector,
+        .fields = &.{.{ .name = "emb", .direction = .asc }},
+        .vector_dims = 4,
+        .collection_group = true,
+        .state = .ready,
+    };
+    _ = try writer_mgr.persistIndexDef(&lsm, good_def, true);
+    _ = try writer_mgr.persistIndexDef(&lsm, bad_def, true);
+
+    // Normal reload skips invalid def (11) and installs valid def (10)
+    var reader_mgr = IndexManager.init(testing.allocator);
+    defer reader_mgr.deinit();
+    try reader_mgr.loadPersistedIndexes(&lsm, null);
+    try testing.expect(reader_mgr.getIndex(10) != null);
+    try testing.expect(reader_mgr.getIndex(11) == null);
+    try testing.expect(reader_mgr.catalogGeneration() >= 1);
+
+    // Failing allocator propagates error.OutOfMemory instead of swallowing it!
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 4 });
+    var oom_mgr = IndexManager.init(failing.allocator());
+    defer oom_mgr.deinit();
+    try testing.expectError(error.OutOfMemory, oom_mgr.loadPersistedIndexes(&lsm, null));
 }

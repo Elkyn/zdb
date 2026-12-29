@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { ZdbClient } from "../src/client.ts";
 import {
   agg,
+  matchesFulltextQuery,
   matchesQueryFilter,
   ZdbBuilder,
   ZdbCollectionGroupRef,
@@ -18,6 +19,7 @@ import {
 import {
   evalQueryRecords,
   matchesFilter as matchesOfflineFilter,
+  NormalizedRecordCache,
 } from "../src/offline/cache.ts";
 import { MemoryStorage } from "../src/offline/idb_opfs_adapter.ts";
 import { OfflineZdbClient } from "../src/offline/sync.ts";
@@ -30,16 +32,20 @@ import {
   GeoCurve,
   GeoQueryKind,
   IndexKind,
+  IndexState,
   SortDirection,
   ValueTag,
   VectorMetric,
   ZdbError,
+  type IndexDef,
+  type MutationEnvelope,
   type QueryRequest,
   type QueryResponse,
   type RecordEnvelope,
 } from "../src/types.ts";
 import {
   ByteWriter,
+  decodeAdminIndexResp,
   decodeFrame,
   decodeQueryResp,
   encodeAdminIndexReq,
@@ -1252,3 +1258,402 @@ test(
     }
   },
 );
+
+test("Tour 2 parity: H6 collectionGroup revision isolation, H7 mutation guards, Neon #7 count envelope, M9/M10 AdminIndex v3 + ensureIndex, M12/M13/M14/M17/L1/L3", async () => {
+  // 1. H7 & Opus #6: Generic ZdbBuilder rejects every mutation in collectionGroup mode; ZdbCollectionGroupRef omits unsupported search modes
+  const dummyCaptured: QueryRequest[] = [];
+  const dummyTransport = makeDummyTransport(dummyCaptured);
+  const cgBuilder = new ZdbBuilder(dummyTransport, "/").collectionGroup("comments");
+  for (const fn of [
+    () => cgBuilder.set({ a: 1 }),
+    () => cgBuilder.patch({ a: 2 }),
+    () => cgBuilder.update({ a: 3 }),
+    () => cgBuilder.increment(1),
+    () => cgBuilder.compareAndSet(1n, 1n, { a: 4 }),
+    () => cgBuilder.delete(),
+    () => cgBuilder.transaction("p1", { ops: [] }),
+    () => cgBuilder.watch(() => {}),
+  ]) {
+    await assert.rejects(fn, (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.INVALID_ARGUMENT);
+  }
+  const cgRef = new ZdbCollectionGroupRef(dummyTransport, "comments");
+  assert.equal("fulltext" in cgRef, false);
+  assert.equal("nearVector" in cgRef, false);
+  assert.equal("hybrid" in cgRef, false);
+
+  // 2. L3: Geo index level validation (reject floats, out-of-range, inverted)
+  for (const bad of [
+    { geoMinLevel: 4.5, geoMaxLevel: 20 },
+    { geoMinLevel: 0, geoMaxLevel: 20 },
+    { geoMinLevel: 4, geoMaxLevel: 31 },
+    { geoMinLevel: 4, geoMaxLevel: 260 },
+    { geoMinLevel: 20, geoMaxLevel: 4 },
+  ]) {
+    assert.throws(
+      () =>
+        encodeAdminIndexReq(1, 0, {
+          id: 0,
+          name: "bad_geo",
+          collectionPattern: "/places/$id",
+          kind: IndexKind.GEO,
+          fields: [{ name: "loc" }],
+          ...bad,
+        }),
+      (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.INVALID_ARGUMENT,
+    );
+  }
+
+  // 3. M9: AdminIndexResp trailing v3 extension (ext_version == 0x01) decoding
+  {
+    const w = new ByteWriter(256);
+    w.writeU8(1); // ok
+    w.writeU32Le(3); // count = 3
+    // Index 0: vector
+    w.writeU32Le(10);
+    w.writeString("idx_vec");
+    w.writeString("/docs/$id");
+    w.writeU8(IndexKind.VECTOR);
+    w.writeU8(IndexState.READY);
+    w.writeU32Le(1);
+    w.writeString("emb");
+    w.writeU8(SortDirection.ASC);
+    // Index 1: geo + collectionGroup
+    w.writeU32Le(11);
+    w.writeString("idx_geo_cg");
+    w.writeString("**/places/$id");
+    w.writeU8(IndexKind.GEO);
+    w.writeU8(IndexState.READY);
+    w.writeU32Le(1);
+    w.writeString("loc");
+    w.writeU8(SortDirection.ASC);
+    // Index 2: plain scalar
+    w.writeU32Le(12);
+    w.writeString("idx_scalar");
+    w.writeString("/users/$id");
+    w.writeU8(IndexKind.SCALAR);
+    w.writeU8(IndexState.READY);
+    w.writeU32Le(1);
+    w.writeString("age");
+    w.writeU8(SortDirection.DESC);
+    // Trailing v3 extension
+    w.writeU8(0x01);
+    // i=0: vector (0x01)
+    w.writeU8(0x01);
+    w.writeU32Le(128);
+    w.writeU8(VectorMetric.DOT);
+    w.writeU16Le(24);
+    w.writeU16Le(200);
+    // i=1: geo + collectionGroup (0x02 | 0x04 = 0x06)
+    w.writeU8(0x06);
+    w.writeU8(GeoCurve.HILBERT64);
+    w.writeU8(5);
+    w.writeU8(18);
+    // i=2: none (0x00)
+    w.writeU8(0x00);
+
+    const decoded = decodeAdminIndexResp(w.finish());
+    assert.equal(decoded.length, 3);
+    assert.equal(decoded[0].dimensions, 128);
+    assert.equal(decoded[0].metric, VectorMetric.DOT);
+    assert.equal(decoded[0].m, 24);
+    assert.equal(decoded[0].efConstruction, 200);
+    assert.equal(decoded[0].collectionGroup, false);
+    assert.equal(decoded[1].geoCurve, GeoCurve.HILBERT64);
+    assert.equal(decoded[1].geoMinLevel, 5);
+    assert.equal(decoded[1].geoMaxLevel, 18);
+    assert.equal(decoded[1].collectionGroup, true);
+    assert.equal(decoded[2].collectionGroup, false);
+  }
+
+  // 4. M10: ensureIndex compares complete canonical definitions and never short-circuits on matching name alone
+  {
+    const existingList: IndexDef[] = [
+      {
+        id: 1,
+        name: "idx_conflict",
+        collectionPattern: "/docs/$id",
+        kind: IndexKind.VECTOR,
+        state: IndexState.READY,
+        fields: [{ name: "emb", direction: SortDirection.ASC }],
+        dimensions: 64,
+        metric: VectorMetric.COSINE,
+        m: 16,
+        efConstruction: 100,
+        collectionGroup: false,
+      },
+    ];
+    const client = new ZdbClient({ url: "ws://127.0.0.1:1/v1/ws", autoReconnect: false });
+    (client as unknown as { registerIndex: () => Promise<IndexDef[]> }).registerIndex = async () => {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "index already exists");
+    };
+    (client as unknown as { listIndexes: () => Promise<IndexDef[]> }).listIndexes = async () => existingList;
+
+    // Same name, incompatible dimensions -> MUST rethrow conflict!
+    await assert.rejects(
+      () =>
+        client.ensureIndex({
+          name: "idx_conflict",
+          collectionPattern: "/docs/$id",
+          kind: IndexKind.VECTOR,
+          fields: [{ name: "emb", direction: "asc" }],
+          dimensions: 128,
+          metric: "cosine",
+        }),
+      (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.INVALID_ARGUMENT,
+    );
+    // Same name, incompatible collectionGroup -> MUST rethrow conflict!
+    await assert.rejects(
+      () =>
+        client.ensureIndex({
+          name: "idx_conflict",
+          collectionPattern: "/docs/$id",
+          kind: IndexKind.VECTOR,
+          fields: [{ name: "emb", direction: "asc" }],
+          dimensions: 64,
+          metric: "cosine",
+          collectionGroup: true,
+        }),
+      (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.INVALID_ARGUMENT,
+    );
+    // Complete canonical match -> succeeds idempotently!
+    const okList = await client.ensureIndex({
+      name: "idx_conflict",
+      collectionPattern: "/docs/$id",
+      kind: IndexKind.VECTOR,
+      fields: [{ name: "emb", direction: "asc" }],
+      dimensions: 64,
+      metric: "cosine",
+      m: 16,
+      efConstruction: 100,
+      collectionGroup: false,
+    });
+    assert.equal(okList.length, 1);
+  }
+
+  // 5. M14 & L1: Exact Unicode fulltext token matching ("car" MUST NOT match "cart", empty query -> false)
+  assert.equal(matchesFulltextQuery({ body: "red cart" }, { field: "body", query: "car" }), false);
+  assert.equal(matchesFulltextQuery({ body: "red car" }, { field: "body", query: "car" }), true);
+  assert.equal(matchesFulltextQuery({ body: "Café au lait" }, { field: "body", query: "café" }), true);
+  assert.equal(matchesFulltextQuery({ body: "anything" }, { field: "body", query: "   " }), false);
+  assert.equal(
+    matchesFulltextQuery({ body: "alpha beta" }, { field: "body", query: "alpha gamma", matchMode: "all" }),
+    false,
+  );
+  assert.equal(
+    matchesFulltextQuery({ body: "alpha beta" }, { field: "body", query: "alpha gamma", matchMode: "any" }),
+    true,
+  );
+
+  // 6. H6 + M17 + M12 + M13 + Neon #7: Offline cache revision isolation, metadata stripping, cursor pagination, countOnly, executeCountEnvelope
+  {
+    const storage = new MemoryStorage();
+    const mutatedEnvs: MutationEnvelope[] = [];
+    const onlineCountResp = 42n;
+    const mockTransport: ZdbTransport = {
+      defaultClientId: "t-tour2",
+      nextMutationId: () => `m-${mutatedEnvs.length + 1}`,
+      async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+        if (req.countOnly) {
+          return {
+            snapshotRevision: 500n,
+            databaseEpoch: 1n,
+            count: onlineCountResp,
+            items: [],
+            nextPageCursor: null,
+            includedRefs: [],
+          };
+        }
+        if (req.collectionGroup) {
+          return {
+            snapshotRevision: 999n, // merged cross-partition max revision!
+            databaseEpoch: 1n,
+            count: 2n,
+            items: [
+              {
+                partitionId: "orgsA",
+                path: "/orgsA/p1/comments/c1",
+                revision: 999n,
+                generation: 1n,
+                deleted: false,
+                payload: { score: 10, body: "hello car", loc: { lat: 48.8566, lng: 2.3522 } },
+                geoDistanceM: 12.5,
+                score: 0.99,
+                distance: 0.05,
+                bm25Score: 4.2,
+              },
+              {
+                partitionId: "orgsB",
+                path: "/orgsB/p1/comments/c2",
+                revision: 5n,
+                generation: 1n,
+                deleted: false,
+                payload: { score: 20, body: "hello cart", loc: { lat: 48.8576, lng: 2.3522 } },
+                geoDistanceM: 111.0,
+              },
+            ],
+            nextPageCursor: null,
+            includedRefs: [],
+            geoDistancesM: [12.5, 111.0],
+          };
+        }
+        return {
+          snapshotRevision: 10n,
+          databaseEpoch: 1n,
+          count: 0n,
+          items: [],
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      },
+      async executeExplain() {
+        throw new Error("unused");
+      },
+      async executeMutate(env: MutationEnvelope) {
+        mutatedEnvs.push(env);
+        return { revision: (env.baseRevision ?? 0n) + 1n, generation: 1n, status: ErrorCode.OK, result: ABSENT };
+      },
+      async executeTx() {
+        throw new Error("unused");
+      },
+    };
+
+    const offline = new OfflineZdbClient({ storage, transport: mockTransport, online: true });
+    await offline.init();
+
+    // H6: Apply cross-partition collectionGroup query response
+    await offline.executeQuery({
+      path: "/",
+      collectionGroup: { collectionId: "comments" },
+    });
+    assert.equal(offline.getCache().getPartitionRevision("orgsA"), 999n);
+    assert.equal(offline.getCache().getPartitionRevision("orgsB"), 5n, "collectionGroup snapshotRevision MUST NOT pollute orgsB");
+
+    // Mutate orgsB online -> baseRevision MUST be 5n, NOT 999n!
+    await offline.executeMutate({
+      clientId: "t-tour2",
+      mutationId: "m-orgsB-1",
+      op: 0,
+      path: "/orgsB/p1/comments/c3",
+      payload: { score: 30, body: "fast car", loc: { lat: 48.8586, lng: 2.3522 } },
+    });
+    assert.equal(mutatedEnvs[0].baseRevision, 5n);
+
+    // M17: Unrelated offline query MUST NOT inherit stale geoDistanceM/score/distance/bm25Score from cache!
+    await offline.simulateOffline();
+    const plainList = await offline.executeQuery({
+      path: "/",
+      collectionGroup: { collectionId: "comments" },
+      orderBy: [{ field: "score", direction: SortDirection.ASC }],
+    });
+    assert.equal(plainList.items.length, 3);
+    assert.equal(plainList.items[0].geoDistanceM, undefined);
+    assert.equal(plainList.items[0].score, undefined);
+    assert.equal(plainList.items[0].distance, undefined);
+    assert.equal(plainList.items[0].bm25Score, undefined);
+
+    // M13: Offline countOnly with limit=1 MUST return full count (3n), NOT 0n or 1n!
+    const countResp = await offline.executeQuery({
+      path: "/",
+      collectionGroup: { collectionId: "comments" },
+      limit: 1,
+      countOnly: true,
+    });
+    assert.equal(countResp.items.length, 0);
+    assert.equal(countResp.count, 3n);
+
+    // M12: Offline pageCursor pagination with orderBy AND with nearGeo f64 distance tuple!
+    const page1 = await offline.executeQuery({
+      path: "/",
+      collectionGroup: { collectionId: "comments" },
+      orderBy: [{ field: "score", direction: SortDirection.ASC }],
+      limit: 2,
+    });
+    assert.deepEqual(
+      page1.items.map((r) => r.path),
+      ["/orgsA/p1/comments/c1", "/orgsB/p1/comments/c2"],
+    );
+    assert.ok(page1.nextPageCursor !== null);
+    const page2 = await offline.executeQuery({
+      path: "/",
+      collectionGroup: { collectionId: "comments" },
+      orderBy: [{ field: "score", direction: SortDirection.ASC }],
+      limit: 2,
+      pageCursor: page1.nextPageCursor!,
+    });
+    assert.deepEqual(
+      page2.items.map((r) => r.path),
+      ["/orgsB/p1/comments/c3"],
+    );
+    assert.equal(page2.nextPageCursor, null);
+
+    // Geo near cursor pagination
+    const geoP1 = await offline.executeQuery({
+      path: "/",
+      collectionGroup: { collectionId: "comments" },
+      geo: { field: "loc", kind: GeoQueryKind.NEAR, near: { lat: 48.8566, lng: 2.3522, radiusMeters: 5000 } },
+      limit: 1,
+    });
+    assert.equal(geoP1.items.length, 1);
+    assert.equal(geoP1.items[0].path, "/orgsA/p1/comments/c1");
+    assert.ok(geoP1.nextPageCursor !== null);
+    const geoP2 = await offline.executeQuery({
+      path: "/",
+      collectionGroup: { collectionId: "comments" },
+      geo: { field: "loc", kind: GeoQueryKind.NEAR, near: { lat: 48.8566, lng: 2.3522, radiusMeters: 5000 } },
+      limit: 1,
+      pageCursor: geoP1.nextPageCursor!,
+    });
+    assert.equal(geoP2.items.length, 1);
+    assert.equal(geoP2.items[0].path, "/orgsB/p1/comments/c2");
+    assert.ok(geoP2.nextPageCursor !== null);
+
+    // Queue a pending offline write in /orgsB (NOT in /orgsA) to test Neon #7
+    await offline.executeMutate({
+      clientId: "t-tour2",
+      mutationId: "m-pending-b",
+      op: 0,
+      path: "/orgsB/p1/comments/c4",
+      payload: { score: 40, body: "pending car" },
+    });
+    await offline.connect();
+
+    // Neon #7: collectionGroup scoped to /orgsA has NO pending writes -> MUST return authoritative server count (42n)
+    const cgCountA = await offline.executeCountEnvelope({
+      path: "/",
+      collectionGroup: { collectionId: "comments", scopePrefix: "/orgsA" },
+    });
+    assert.equal(cgCountA.source, "server");
+    assert.equal(cgCountA.data, 42n);
+    assert.equal(cgCountA.pendingWrites, false);
+
+    // Neon #7: Server-only mode (fulltext) on /orgsB with pending write MUST still preserve authoritative server count (42n)!
+    const ftCountB = await offline.executeCountEnvelope({
+      path: "/orgsB/p1/comments",
+      fulltext: { field: "body", query: "car" },
+    });
+    assert.equal(ftCountB.source, "server");
+    assert.equal(ftCountB.data, 42n);
+    assert.equal(ftCountB.pendingWrites, true);
+
+    // Verify direct NormalizedRecordCache.putRecord also strips metadata (M17)
+    const directCache = new NormalizedRecordCache(new MemoryStorage());
+    await directCache.putRecord({
+      partitionId: "p1",
+      path: "/p1/items/i1",
+      revision: 1n,
+      generation: 1n,
+      deleted: false,
+      payload: { name: "x" },
+      distance: 0.1,
+      score: 0.8,
+      bm25Score: 2.5,
+      geoDistanceM: 99.0,
+    });
+    const stored = directCache.getRecord("/p1/items/i1");
+    assert.ok(stored);
+    assert.equal(stored!.distance, undefined);
+    assert.equal(stored!.score, undefined);
+    assert.equal(stored!.bm25Score, undefined);
+    assert.equal(stored!.geoDistanceM, undefined);
+  }
+});

@@ -352,7 +352,7 @@ pub const RlsEngine = struct {
             }
         }
 
-        for (self.policies.items) |*p| {
+        for (self.policies.items, 0..) |*p, p_idx| {
             const rule = p.ruleFor(.list) orelse continue;
             if (p.pattern.len < 2 or p.pattern[0] != '/') continue;
 
@@ -409,17 +409,18 @@ pub const RlsEngine = struct {
             const dec = evalStaticDecisionForPattern(&rule.root, auth, pv_buf[0..pv_len], membership);
             if (dec == false) continue;
 
-            // If a strictly more-specific policy (higher literal_count, same depth) covers every
-            // path `p` can match under `(scope_prefix, collection_id)`, then `p` is completely
-            // shadowed and can never win `findPolicyForPath`; the covering policy (and any
-            // even-more-specific sub-policies) are evaluated directly by this outer loop.
+            // If a strictly more-specific policy (higher literal_count, same depth) or an
+            // earlier-registered policy of equal literal_count covers every path `p` can match
+            // under `(scope_prefix, collection_id)`, then `p` is completely shadowed and can
+            // never win `findPolicyForPath`; the covering policy (and any even-more-specific
+            // sub-policies) are evaluated directly by this outer loop.
             const p_lits = countPatternLiterals(p.pattern);
             var shadowed = false;
-            for (self.policies.items) |*q| {
-                if (q == p) continue;
+            for (self.policies.items, 0..) |*q, q_idx| {
+                if (q_idx == p_idx) continue;
                 if (q.pattern.len < 2 or q.pattern[0] != '/') continue;
                 const q_lits = countPatternLiterals(q.pattern);
-                if (q_lits <= p_lits) continue;
+                if (q_lits < p_lits or (q_lits == p_lits and q_idx > p_idx)) continue;
 
                 var q_segs: [model.path.max_depth][]const u8 = undefined;
                 var q_len: usize = 0;
@@ -1709,4 +1710,49 @@ test "RlsEngine.isCollectionGroupListFeasible respects more-specific static deny
         .can_list = "true",
     });
     try testing.expect(rls.isCollectionGroupListFeasible("comments", secret_scope, auth, null));
+}
+
+test "RlsEngine.isCollectionGroupListFeasible respects earlier equal-specificity deny policy tie-breaking" {
+    const testing = std.testing;
+    const auth = AuthContext{ .uid = "alice", .claims = .{ .object = &.{} }, .authenticated = true };
+
+    // Case 1: Earlier-registered deny policy of EQUAL literal_count shadows later allow policy
+    {
+        var rls = RlsEngine.init(testing.allocator);
+        defer rls.deinit();
+
+        try rls.registerPolicy(.{
+            .pattern = "/orgs/$orgA/comments/$idA",
+            .can_list = "false",
+        });
+        try rls.registerPolicy(.{
+            .pattern = "/orgs/$orgB/comments/$idB",
+            .can_list = "true",
+        });
+
+        const sample = try Path.parse("/orgs/acme/comments/c1");
+        try testing.expect(!rls.canList(sample, auth, null, null));
+        try testing.expect(!rls.isCollectionGroupListFeasible("comments", null, auth, null));
+        const acme_scope = try Path.parse("/orgs/acme");
+        try testing.expect(!rls.isCollectionGroupListFeasible("comments", acme_scope, auth, null));
+    }
+
+    // Case 2: Earlier-registered allow policy of EQUAL literal_count is NOT shadowed by later deny policy
+    {
+        var rls = RlsEngine.init(testing.allocator);
+        defer rls.deinit();
+
+        try rls.registerPolicy(.{
+            .pattern = "/orgs/$orgA/comments/$idA",
+            .can_list = "true",
+        });
+        try rls.registerPolicy(.{
+            .pattern = "/orgs/$orgB/comments/$idB",
+            .can_list = "false",
+        });
+
+        const sample = try Path.parse("/orgs/acme/comments/c1");
+        try testing.expect(rls.canList(sample, auth, null, null));
+        try testing.expect(rls.isCollectionGroupListFeasible("comments", null, auth, null));
+    }
 }

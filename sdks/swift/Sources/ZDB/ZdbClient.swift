@@ -938,15 +938,7 @@ public final class ZdbClient: @unchecked Sendable {
     internal func executeCount(_ req: QueryRequest) async throws -> ResultEnvelope<UInt64> {
         let session = try store.requireUnlockedSession("counting cached records")
         if !isOnline {
-            let local = try store.queryWithOverlay(req)
-            return ResultEnvelope(
-                data: UInt64(local.data.count),
-                source: .cache,
-                complete: false,
-                pendingWrites: local.pendingWrites,
-                revision: local.revision,
-                databaseEpoch: local.databaseEpoch
-            )
+            return try store.countWithOverlay(req)
         }
         let resp = try await transport.executeQuery(req)
         try store.assertSessionCurrent(session, operation: "counting cached records")
@@ -954,9 +946,14 @@ public final class ZdbClient: @unchecked Sendable {
         try store.assertSessionCurrent(session, operation: "counting cached records")
         let scopePath = req.collectionGroup?.scopePrefix ?? (req.collectionGroup != nil ? "/" : req.path)
         let hasPending = store.hasPendingWrites(at: scopePath)
-        let finalCount = (hasPending && !Self.isServerOnlyRankedOrAggregate(req))
-            ? UInt64(store.overlayServerList(resp.items, req: req).count)
-            : resp.count
+        let finalCount: UInt64
+        if !hasPending || Self.isServerOnlyRankedOrAggregate(req) {
+            finalCount = resp.count
+        } else if let overlaidCount = store.countOverlayIfComplete(serverCount: resp.count, req: req) {
+            finalCount = overlaidCount
+        } else {
+            finalCount = resp.count
+        }
         return ResultEnvelope(
             data: finalCount,
             source: .server,
@@ -2034,9 +2031,16 @@ public final class ZdbBuilder: @unchecked Sendable {
         return try await client.addWatch(path: path, isCollection: hasQueryModifiers, query: query, callback: callback)
     }
 
+    private func assertNotCollectionGroup(_ opName: String) throws {
+        if collectionGroupVal != nil {
+            throw ZdbError(code: .invalidArgument, message: "\(opName)() is not supported on collectionGroup queries")
+        }
+    }
+
     @discardableResult
     public func set(_ value: ZdbValue, options: MutationOptions = MutationOptions()) async throws -> MutationReceipt {
-        try await client.executeMutate(MutationEnvelope(
+        try assertNotCollectionGroup("set")
+        return try await client.executeMutate(MutationEnvelope(
             clientId: options.clientId ?? client.transport.defaultClientId,
             mutationId: options.mutationId ?? client.transport.nextMutationId(),
             baseRevision: options.baseRevision ?? 0,
@@ -2049,7 +2053,8 @@ public final class ZdbBuilder: @unchecked Sendable {
 
     @discardableResult
     public func patch(_ fields: [String: ZdbValue], options: MutationOptions = MutationOptions()) async throws -> MutationReceipt {
-        try await client.executeMutate(MutationEnvelope(
+        try assertNotCollectionGroup("patch")
+        return try await client.executeMutate(MutationEnvelope(
             clientId: options.clientId ?? client.transport.defaultClientId,
             mutationId: options.mutationId ?? client.transport.nextMutationId(),
             baseRevision: options.baseRevision ?? 0,
@@ -2062,7 +2067,8 @@ public final class ZdbBuilder: @unchecked Sendable {
 
     @discardableResult
     public func increment(_ delta: Int64, options: MutationOptions = MutationOptions()) async throws -> MutationReceipt {
-        try await client.executeMutate(MutationEnvelope(
+        try assertNotCollectionGroup("increment")
+        return try await client.executeMutate(MutationEnvelope(
             clientId: options.clientId ?? client.transport.defaultClientId,
             mutationId: options.mutationId ?? client.transport.nextMutationId(),
             baseRevision: options.baseRevision ?? 0,
@@ -2075,7 +2081,8 @@ public final class ZdbBuilder: @unchecked Sendable {
 
     @discardableResult
     public func increment(_ delta: Double, options: MutationOptions = MutationOptions()) async throws -> MutationReceipt {
-        try await client.executeMutate(MutationEnvelope(
+        try assertNotCollectionGroup("increment")
+        return try await client.executeMutate(MutationEnvelope(
             clientId: options.clientId ?? client.transport.defaultClientId,
             mutationId: options.mutationId ?? client.transport.nextMutationId(),
             baseRevision: options.baseRevision ?? 0,
@@ -2093,7 +2100,8 @@ public final class ZdbBuilder: @unchecked Sendable {
         value: ZdbValue,
         options: MutationOptions = MutationOptions()
     ) async throws -> MutationReceipt {
-        try await client.executeMutate(MutationEnvelope(
+        try assertNotCollectionGroup("compareAndSet")
+        return try await client.executeMutate(MutationEnvelope(
             clientId: options.clientId ?? client.transport.defaultClientId,
             mutationId: options.mutationId ?? client.transport.nextMutationId(),
             baseRevision: options.baseRevision ?? 0,
@@ -2108,7 +2116,8 @@ public final class ZdbBuilder: @unchecked Sendable {
 
     @discardableResult
     public func delete(options: MutationOptions = MutationOptions()) async throws -> MutationReceipt {
-        try await client.executeMutate(MutationEnvelope(
+        try assertNotCollectionGroup("delete")
+        return try await client.executeMutate(MutationEnvelope(
             clientId: options.clientId ?? client.transport.defaultClientId,
             mutationId: options.mutationId ?? client.transport.nextMutationId(),
             baseRevision: options.baseRevision ?? 0,
@@ -2127,7 +2136,8 @@ public final class ZdbBuilder: @unchecked Sendable {
         ops: [TxSubOp],
         options: MutationOptions = MutationOptions()
     ) async throws -> MutationReceipt {
-        try await client.executeTx(TxRequest(
+        try assertNotCollectionGroup("transaction")
+        return try await client.executeTx(TxRequest(
             clientId: options.clientId ?? client.transport.defaultClientId,
             mutationId: options.mutationId ?? client.transport.nextMutationId(),
             baseRevision: options.baseRevision ?? 0,
@@ -2181,50 +2191,6 @@ public final class ZdbCollectionGroupBuilder: @unchecked Sendable {
     @discardableResult
     public func or(_ groups: [[QueryFilter]]) -> ZdbCollectionGroupBuilder {
         _ = builder.or(groups)
-        return self
-    }
-
-    @discardableResult
-    public func fulltext(_ query: String, field: String = "") -> ZdbCollectionGroupBuilder {
-        _ = builder.fulltext(query, field: field)
-        return self
-    }
-
-    @discardableResult
-    public func nearVector(
-        _ field: String,
-        _ values: [Float],
-        metric: VectorMetric = .cosine,
-        efSearch: UInt16 = 0,
-        maxDistance: Float? = nil
-    ) throws -> ZdbCollectionGroupBuilder {
-        _ = try builder.nearVector(field, values, metric: metric, efSearch: efSearch, maxDistance: maxDistance)
-        return self
-    }
-
-    @discardableResult
-    public func hybrid(_ spec: HybridRrfSpec = HybridRrfSpec()) throws -> ZdbCollectionGroupBuilder {
-        _ = try builder.hybrid(spec)
-        return self
-    }
-
-    @discardableResult
-    public func bm25(
-        rrfK: UInt32 = 60,
-        k1: Float = 1.2,
-        b: Float = 0.75,
-        bm25K: UInt32 = 0,
-        candidateMultiplier: UInt16 = 4,
-        ftMatchMode: FulltextMatchMode = .allTerms
-    ) throws -> ZdbCollectionGroupBuilder {
-        _ = try builder.bm25(
-            rrfK: rrfK,
-            k1: k1,
-            b: b,
-            bm25K: bm25K,
-            candidateMultiplier: candidateMultiplier,
-            ftMatchMode: ftMatchMode
-        )
         return self
     }
 

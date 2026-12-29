@@ -599,9 +599,12 @@ pub const PartitionEngine = struct {
                 std.log.warn("zdb: built-in vector catchup failed after durable commit on partition '{s}': {s}", .{ part_id, @errorName(err) });
             };
         } else if (self.owned_vector) |vi| {
-            if (!vi.hasRemovedDef(&self.index_mgr)) {
-                _ = vi.tryAdvanceProcessedRevisionIfSynced(part_id, new_rev -| 1, new_rev);
-            }
+            _ = vi.tryAdvanceProcessedRevisionIfSynced(
+                part_id,
+                new_rev -| 1,
+                new_rev,
+                self.index_mgr.catalogGeneration(),
+            );
         }
     }
 
@@ -1841,7 +1844,11 @@ pub const PartitionEngine = struct {
             _ = scratch_arena.reset(.retain_capacity);
             const scratch = scratch_arena.allocator();
             const parsed = try decodeRecordKey(scratch, kv.key);
-            if (!BoundaryRegistry.matchCollectionOrRecordPattern(def.collection_pattern, parsed.path)) continue;
+            const matched_pat = if (def.collection_group)
+                BoundaryRegistry.matchCollectionGroupPattern(def.collection_pattern, parsed.path)
+            else
+                BoundaryRegistry.matchCollectionOrRecordPattern(def.collection_pattern, parsed.path);
+            if (!matched_pat) continue;
             const rec = try storage_codec.decodeRecordValue(scratch, parsed.partition_id, parsed.path, kv.value);
             if (rec.deleted) continue;
 

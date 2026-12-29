@@ -964,7 +964,7 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
     @discardableResult
     public func ensureIndex(_ def: IndexDef) async throws -> [IndexDef] {
         let reqId = nextRequestId()
-        let frame = WireCodec.encodeAdminIndexReq(requestId: reqId, action: .add, def: def)
+        let frame = try WireCodec.encodeAdminIndexReq(requestId: reqId, action: .add, def: def)
         let payload = try await sendRequest(requestId: reqId, frame: frame, expectedType: .adminIndexResp)
         return try WireCodec.decodeAdminIndexResp(payload)
     }
@@ -972,7 +972,7 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
     public func listIndexes() async throws -> [IndexDef] {
         let reqId = nextRequestId()
         let dummy = IndexDef(id: 0, name: "", collectionPattern: "", fields: [])
-        let frame = WireCodec.encodeAdminIndexReq(requestId: reqId, action: .list, def: dummy)
+        let frame = try WireCodec.encodeAdminIndexReq(requestId: reqId, action: .list, def: dummy)
         let payload = try await sendRequest(requestId: reqId, frame: frame, expectedType: .adminIndexResp)
         return try WireCodec.decodeAdminIndexResp(payload)
     }
@@ -981,7 +981,7 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
     public func dropIndex(id: UInt32) async throws -> [IndexDef] {
         let reqId = nextRequestId()
         let dummy = IndexDef(id: id, name: "", collectionPattern: "", fields: [])
-        let frame = WireCodec.encodeAdminIndexReq(requestId: reqId, action: .drop, def: dummy)
+        let frame = try WireCodec.encodeAdminIndexReq(requestId: reqId, action: .drop, def: dummy)
         let payload = try await sendRequest(requestId: reqId, frame: frame, expectedType: .adminIndexResp)
         return try WireCodec.decodeAdminIndexResp(payload)
     }

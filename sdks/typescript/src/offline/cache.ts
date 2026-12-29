@@ -14,6 +14,7 @@ import {
   type ChangeEvent,
   type CollectionGroupSpec,
   type GeoBox,
+  type PageCursor,
   type QueryFilter,
   type QueryOrderBy,
   type QueryRequest,
@@ -528,11 +529,45 @@ export function matchesCollectionGroupPath(
   return true;
 }
 
+function isCandidateAfterCursor(
+  rec: RecordEnvelope,
+  geoDistanceM: number | undefined,
+  sortByGeoDistance: boolean,
+  orderBy: QueryOrderBy[],
+  pc: PageCursor,
+): boolean {
+  if (sortByGeoDistance) {
+    if (pc.lastSortTuple.length === 0) {
+      return compareUtf8Strings(rec.path, pc.lastPath) > 0;
+    }
+    const cDist = valueToFiniteNumber(pc.lastSortTuple[0]);
+    if (cDist === null) {
+      return true;
+    }
+    const d = geoDistanceM ?? Number.POSITIVE_INFINITY;
+    if (d > cDist) return true;
+    if (d < cDist) return false;
+    return compareUtf8Strings(rec.path, pc.lastPath) > 0;
+  }
+  const len = Math.min(orderBy.length, pc.lastSortTuple.length);
+  for (let i = 0; i < len; i++) {
+    const item = orderBy[i];
+    const va = item.field === "__path__" ? rec.path : getFieldByPath(rec.payload, item.field);
+    const vb = pc.lastSortTuple[i];
+    const ord = compareValues(va, vb);
+    if (ord !== 0) {
+      const directed = item.direction === SortDirection.ASC ? ord : -ord;
+      return directed > 0;
+    }
+  }
+  return compareUtf8Strings(rec.path, pc.lastPath) > 0;
+}
+
 export function evalQueryRecords(
   records: Iterable<RecordEnvelope>,
   req: QueryRequest,
   boundaries?: BoundaryRegistryTs,
-): { count: number; items: RecordEnvelope[]; geoDistancesM?: number[] } {
+): { count: number; items: RecordEnvelope[]; nextPageCursor?: PageCursor; geoDistancesM?: number[] } {
   if (req.hybrid !== undefined) {
     throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "hybrid queries are not supported offline");
   }
@@ -642,13 +677,20 @@ export function evalQueryRecords(
     candidates.push({ rec, geoDistanceM });
   }
 
-  const totalCount = candidates.length;
+  const sortByGeoDistance = isGeoNear && orderBy.length === 0;
+  const filteredCandidates =
+    req.pageCursor !== undefined
+      ? candidates.filter((c) =>
+          isCandidateAfterCursor(c.rec, c.geoDistanceM, sortByGeoDistance, orderBy, req.pageCursor!),
+        )
+      : candidates;
+
+  const totalCount = filteredCandidates.length;
   if (req.countOnly) {
     return { count: totalCount, items: [] };
   }
 
-  const sortByGeoDistance = isGeoNear && orderBy.length === 0;
-  candidates.sort((a, b) => {
+  filteredCandidates.sort((a, b) => {
     if (sortByGeoDistance) {
       const da = a.geoDistanceM ?? Number.POSITIVE_INFINITY;
       const db = b.geoDistanceM ?? Number.POSITIVE_INFINITY;
@@ -658,19 +700,36 @@ export function evalQueryRecords(
     return compareRecords(a.rec, b.rec, orderBy);
   });
 
-  const sliced =
-    req.limit !== undefined && candidates.length > req.limit ? candidates.slice(0, req.limit) : candidates;
+  const hasMore = req.limit !== undefined && filteredCandidates.length > req.limit;
+  const sliced = hasMore ? filteredCandidates.slice(0, req.limit) : filteredCandidates;
+
+  let nextPageCursor: PageCursor | undefined;
+  if (hasMore && sliced.length > 0) {
+    const last = sliced[sliced.length - 1];
+    const lastSortTuple: ZdbValue[] = sortByGeoDistance
+      ? [last.geoDistanceM!]
+      : orderBy.map((item) =>
+          item.field === "__path__" ? last.rec.path : cloneValue(getFieldByPath(last.rec.payload, item.field)),
+        );
+    nextPageCursor = {
+      databaseEpoch: req.pageCursor?.databaseEpoch ?? 0n,
+      queryHash: req.pageCursor?.queryHash ?? 0n,
+      securityVersion: req.pageCursor?.securityVersion ?? 0n,
+      snapshotRevision: last.rec.revision,
+      lastSortTuple,
+      lastPath: last.rec.path,
+    };
+  }
 
   const outItems: RecordEnvelope[] = sliced.map(({ rec, geoDistanceM }): RecordEnvelope => {
+    const clean = stripQueryMetadata(rec);
     const base: RecordEnvelope =
       projection.length > 0
         ? {
-            ...rec,
-            payload: projectPayload(rec.payload, projection),
+            ...clean,
+            payload: projectPayload(clean.payload, projection),
           }
-        : geoDistanceM !== undefined
-          ? { ...rec }
-          : rec;
+        : clean;
     if (geoDistanceM !== undefined) {
       base.geoDistanceM = geoDistanceM;
     }
@@ -681,10 +740,15 @@ export function evalQueryRecords(
     return {
       count: totalCount,
       items: outItems,
+      ...(nextPageCursor !== undefined ? { nextPageCursor } : {}),
       geoDistancesM: sliced.map((c) => c.geoDistanceM!),
     };
   }
-  return { count: totalCount, items: outItems };
+  return {
+    count: totalCount,
+    items: outItems,
+    ...(nextPageCursor !== undefined ? { nextPageCursor } : {}),
+  };
 }
 
 export function cloneValue(val: ZdbValue): ZdbValue {
@@ -714,6 +778,17 @@ export function cloneValue(val: ZdbValue): ZdbValue {
     defineOwnField(out, k, cloneValue(v));
   }
   return out;
+}
+
+export function stripQueryMetadata(rec: RecordEnvelope): RecordEnvelope {
+  return {
+    partitionId: rec.partitionId,
+    path: rec.path,
+    revision: rec.revision,
+    generation: rec.generation,
+    deleted: rec.deleted,
+    payload: cloneValue(rec.payload),
+  };
 }
 
 export function cloneRecordEnvelope(rec: RecordEnvelope): RecordEnvelope {
@@ -1365,7 +1440,7 @@ export class NormalizedRecordCache {
   async putRecord(rec: RecordEnvelope, expectedGeneration?: number): Promise<void> {
     const gen = expectedGeneration ?? this.authGeneration;
     await this.assertStorageOwnership(gen);
-    const cloned = cloneRecordEnvelope(rec);
+    const cloned = stripQueryMetadata(rec);
     await this.persistRecord(cloned, gen);
     this.records.set(cloned.path, cloned);
     let metaDirty = this.clampBootstrappedCheckpointForPath(
@@ -1389,7 +1464,7 @@ export class NormalizedRecordCache {
     let metaDirty = false;
     for (const rec of recs) {
       await this.assertStorageOwnership(gen);
-      const cloned = cloneRecordEnvelope(rec);
+      const cloned = stripQueryMetadata(rec);
       const existing = this.records.get(cloned.path);
       if (existing && existing.revision > cloned.revision) {
         continue;
@@ -1426,22 +1501,25 @@ export class NormalizedRecordCache {
     }
     await this.assertStorageOwnership(gen);
 
-    const resolved = req.exactGet ? this.boundaries.resolve(req.path) : null;
-    const resolvedPid = resolved
-      ? resolved.partitionId
-      : this.boundaries.resolveCollectionPartition(req.path);
-    const pid = resolvedPid ?? (resp.items[0]?.partitionId ?? "");
-    if (pid) {
+    const isCollectionGroup = req.collectionGroup !== undefined;
+    const resolved = !isCollectionGroup && req.exactGet ? this.boundaries.resolve(req.path) : null;
+    const resolvedPid = isCollectionGroup
+      ? null
+      : resolved
+        ? resolved.partitionId
+        : this.boundaries.resolveCollectionPartition(req.path);
+    const pid = isCollectionGroup ? "" : (resolvedPid ?? (resp.items[0]?.partitionId ?? ""));
+    if (!isCollectionGroup && pid) {
       const prevRev = this.partitionRevisions.get(pid) ?? 0n;
       if (resp.snapshotRevision > prevRev) {
         this.partitionRevisions.set(pid, resp.snapshotRevision);
       }
     }
 
-    // Store normalized primary items
+    // Store normalized primary items (strip query-specific metadata so unrelated queries never inherit stale scores/distances)
     for (const item of resp.items) {
       await this.assertStorageOwnership(gen);
-      const cloned = cloneRecordEnvelope(item);
+      const cloned = stripQueryMetadata(item);
       const existing = this.records.get(cloned.path);
       if (existing && existing.revision > cloned.revision) {
         continue;
@@ -1455,7 +1533,7 @@ export class NormalizedRecordCache {
       this.clampBootstrappedCheckpointForPath(
         cloned.partitionId,
         cloned.path,
-        resp.snapshotRevision > 0n ? resp.snapshotRevision : cloned.revision,
+        !isCollectionGroup && resp.snapshotRevision > 0n ? resp.snapshotRevision : cloned.revision,
       );
     }
 
@@ -1463,7 +1541,7 @@ export class NormalizedRecordCache {
     for (const ref of resp.includedRefs) {
       if (ref.record) {
         await this.assertStorageOwnership(gen);
-        const cloned = cloneRecordEnvelope(ref.record);
+        const cloned = stripQueryMetadata(ref.record);
         const existing = this.records.get(cloned.path);
         if (existing && existing.revision > cloned.revision) {
           continue;
@@ -1755,9 +1833,12 @@ export class NormalizedRecordCache {
       }
     }
 
-    const partId = req.exactGet
-      ? this.boundaries.resolve(req.path)?.partitionId
-      : this.boundaries.resolveCollectionPartition(req.path);
+    const isCollectionGroup = req.collectionGroup !== undefined;
+    const partId = isCollectionGroup
+      ? null
+      : req.exactGet
+        ? this.boundaries.resolve(req.path)?.partitionId
+        : this.boundaries.resolveCollectionPartition(req.path);
     const partRev = partId ? this.getPartitionRevision(partId) : 0n;
     return {
       covered: false,
@@ -1779,11 +1860,14 @@ export class NormalizedRecordCache {
     if (this.databaseEpoch === 0n && databaseEpoch !== 0n) {
       this.databaseEpoch = databaseEpoch;
     }
-    const resolvedPid = req.exactGet
-      ? this.boundaries.resolve(req.path)?.partitionId
-      : this.boundaries.resolveCollectionPartition(req.path);
-    const pid = resolvedPid ?? partitionIdHint ?? "";
-    if (pid) {
+    const isCollectionGroup = req.collectionGroup !== undefined;
+    const resolvedPid = isCollectionGroup
+      ? null
+      : req.exactGet
+        ? this.boundaries.resolve(req.path)?.partitionId
+        : this.boundaries.resolveCollectionPartition(req.path);
+    const pid = isCollectionGroup ? "" : (resolvedPid ?? partitionIdHint ?? "");
+    if (!isCollectionGroup && pid) {
       const prevRev = this.partitionRevisions.get(pid) ?? 0n;
       if (revision > prevRev) {
         this.partitionRevisions.set(pid, revision);

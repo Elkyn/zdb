@@ -335,30 +335,27 @@ export class ZdbReactiveStore {
   }
 
   queryKey(collection: string, opts: ReactiveQueryOptions = {}): string {
-    return JSON.stringify(
-      {
-        collection,
-        where: opts.where ?? [],
-        orderBy: opts.orderBy ?? [],
-        limit: opts.limit ?? null,
-        fulltext: opts.fulltext ?? null,
-        vector: opts.vector
-          ? {
-              field: opts.vector.field,
-              values: Array.from(opts.vector.values),
-              metric: opts.vector.metric ?? null,
-              efSearch: opts.vector.efSearch ?? null,
-              maxDistance: opts.vector.maxDistance ?? null,
-            }
-          : null,
-        hybrid: opts.hybrid ?? null,
-        aggregate: opts.aggregate ?? null,
-        geo: opts.geo ?? null,
-        collectionGroup: opts.collectionGroup ?? null,
-        realtime: resolveEffectiveRealtime(opts),
-      },
-      (_k, v) => (typeof v === "bigint" ? `${v.toString()}n` : v),
-    );
+    return stableStringify({
+      collection,
+      where: opts.where ?? [],
+      orderBy: opts.orderBy ?? [],
+      limit: opts.limit ?? null,
+      fulltext: opts.fulltext ?? null,
+      vector: opts.vector
+        ? {
+            field: opts.vector.field,
+            values: Array.from(opts.vector.values),
+            metric: opts.vector.metric ?? null,
+            efSearch: opts.vector.efSearch ?? null,
+            maxDistance: opts.vector.maxDistance ?? null,
+          }
+        : null,
+      hybrid: opts.hybrid ?? null,
+      aggregate: opts.aggregate ?? null,
+      geo: opts.geo ?? null,
+      collectionGroup: opts.collectionGroup ?? null,
+      realtime: resolveEffectiveRealtime(opts),
+    });
   }
 
   docKey(path: string, opts: ReactiveDocOptions = {}): string {
@@ -996,7 +993,7 @@ export class ZdbReactiveStore {
 
     let items = Array.from(merged.values());
     if (!entry.opts.aggregate && entry.opts.where && entry.opts.where.length > 0) {
-      items = items.filter((item) => matchesWhereClauses(item.data, entry.opts.where!));
+      items = items.filter((item) => matchesWhereClauses(item.data, item.path, entry.opts.where!));
     }
     if (entry.opts.orderBy && entry.opts.orderBy.length > 0) {
       const orderBys = entry.opts.orderBy;
@@ -1004,8 +1001,8 @@ export class ZdbReactiveStore {
         for (const ob of orderBys) {
           const isDesc = ob.direction === "desc" || ob.direction === SortDirection.DESC;
           const mult = isDesc ? -1 : 1;
-          const av = getNestedField(a.data, ob.field);
-          const bv = getNestedField(b.data, ob.field);
+          const av = ob.field === "__path__" ? a.path : getNestedField(a.data, ob.field);
+          const bv = ob.field === "__path__" ? b.path : getNestedField(b.data, ob.field);
           if (av === bv) continue;
           if (av == null) return -1 * mult;
           if (bv == null) return 1 * mult;
@@ -1014,11 +1011,11 @@ export class ZdbReactiveStore {
           if (typeof av === "boolean" && typeof bv === "boolean") {
             if (av !== bv) return (av ? 1 : -1) * mult;
           } else {
-            const sCmp = String(av).localeCompare(String(bv));
+            const sCmp = compareValues(String(av), String(bv));
             if (sCmp !== 0) return sCmp * mult;
           }
         }
-        return a.path.localeCompare(b.path);
+        return compareValues(a.path, b.path);
       });
     }
 
@@ -1099,6 +1096,40 @@ export class ZdbReactiveStore {
 
     for (const fn of entry.listeners) fn();
   }
+}
+
+export function stableStringify(val: unknown): string {
+  if (val === ABSENT) return '{"$t":"absent"}';
+  if (val === undefined) return '{"$t":"undefined"}';
+  if (val === null) return "null";
+  if (typeof val === "boolean") return val ? "true" : "false";
+  if (typeof val === "bigint") return `{"$t":"bigint","v":${JSON.stringify(val.toString())}}`;
+  if (typeof val === "number") {
+    if (Number.isNaN(val)) return '{"$t":"number","v":"NaN"}';
+    if (!Number.isFinite(val)) return `{"$t":"number","v":${JSON.stringify(val > 0 ? "Infinity" : "-Infinity")}}`;
+    if (Object.is(val, -0)) return '{"$t":"number","v":"-0"}';
+    return JSON.stringify(val);
+  }
+  if (typeof val === "string") return JSON.stringify(val);
+  if (val instanceof Uint8Array) {
+    return `{"$t":"bytes","v":[${Array.from(val).join(",")}]}`;
+  }
+  if (val instanceof Float32Array) {
+    return `{"$t":"f32","v":[${Array.from(val).map((n) => stableStringify(n)).join(",")}]}`;
+  }
+  if (val instanceof Date) {
+    return `{"$t":"date","v":${Number.isNaN(val.getTime()) ? '"NaN"' : val.getTime()}}`;
+  }
+  if (Array.isArray(val)) {
+    return `[${val.map((item) => stableStringify(item)).join(",")}]`;
+  }
+  if (typeof val === "object") {
+    const obj = val as Record<string, unknown>;
+    const keys = Object.keys(obj).sort();
+    const entries = keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`);
+    return `{"$t":"obj","v":{${entries.join(",")}}}`;
+  }
+  return JSON.stringify(String(val));
 }
 
 function getUnsupportedRealtimeMode(opts: ReactiveQueryOptions): string | null {
@@ -1212,9 +1243,7 @@ function compareOrderable(a: unknown, b: unknown): number | null {
     return compareValues(a, b);
   }
   if (typeof a === "string" && typeof b === "string") {
-    if (a < b) return -1;
-    if (a > b) return 1;
-    return 0;
+    return compareValues(a, b);
   }
   return null;
 }
@@ -1229,10 +1258,11 @@ export function valuesEqual(a: unknown, b: unknown): boolean {
 
 function matchesWhereClauses(
   data: unknown,
+  recordPath: string,
   clauses: NonNullable<ReactiveQueryOptions["where"]>,
 ): boolean {
   for (const c of clauses) {
-    const v = getNestedField(data, c.field);
+    const v = c.field === "__path__" ? recordPath : getNestedField(data, c.field);
     const op = normalizeReactiveOp(c.op);
     if (op === "exists") {
       if (typeof c.value !== "boolean") return false;

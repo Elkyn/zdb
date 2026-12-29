@@ -313,6 +313,24 @@ pub fn queryHash(ast: QueryAst) u64 {
     }
     if (ast.hybrid != null or ast.fulltext_score) {
         h.update(&.{ 0x0B, @intFromBool(ast.fulltext_score) });
+        const eff_hyb: HybridRrfSpec = ast.hybrid orelse .{
+            .bm25_only = true,
+            .vector_weight = 0.0,
+        };
+        const eff_lim: usize = @min(ast.limit orelse max_hybrid_k, max_hybrid_k);
+        const auto_k: u32 = @intCast(@min(@max(eff_lim *| @as(usize, eff_hyb.candidate_multiplier), 64), max_hybrid_k));
+        const eff_bm25_k: u32 = if (eff_hyb.bm25_k > 0) @min(eff_hyb.bm25_k, @as(u32, @intCast(max_hybrid_k))) else auto_k;
+        const eff_vec_k: u32 = if (eff_hyb.bm25_only)
+            0
+        else if (eff_hyb.vector_k > 0)
+            @min(eff_hyb.vector_k, @as(u32, @intCast(max_hybrid_k)))
+        else
+            auto_k;
+        var kbuf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &kbuf, eff_bm25_k, .little);
+        h.update(&kbuf);
+        std.mem.writeInt(u32, &kbuf, eff_vec_k, .little);
+        h.update(&kbuf);
         if (ast.hybrid) |hyb| {
             h.update(&.{ 0x01, @intFromBool(hyb.bm25_only) });
             var u32buf: [4]u8 = undefined;

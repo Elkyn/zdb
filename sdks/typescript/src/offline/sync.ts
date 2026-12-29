@@ -1110,13 +1110,25 @@ export class OfflineZdbClient implements ZdbTransport {
       };
     }
 
+    if (req.countOnly) {
+      const countEnv = this.mirror.countSync(req);
+      return {
+        snapshotRevision: countEnv.revision,
+        databaseEpoch: countEnv.databaseEpoch ?? 0n,
+        count: countEnv.data,
+        items: [],
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    }
+
     const listEnv = this.mirror.listSync(req);
     return {
       snapshotRevision: listEnv.revision,
       databaseEpoch: listEnv.databaseEpoch ?? 0n,
       count: BigInt(listEnv.data.length),
       items: listEnv.data,
-      nextPageCursor: null,
+      nextPageCursor: listEnv.nextPageCursor ?? null,
       includedRefs: listEnv.includedRefs ?? [],
       ...(listEnv.geoDistancesM !== undefined ? { geoDistancesM: listEnv.geoDistancesM } : {}),
     };
@@ -1195,15 +1207,21 @@ export class OfflineZdbClient implements ZdbTransport {
     if (this.isOnline() && this.transport) {
       const resp = await this.transport.executeQuery({ ...req, countOnly: true });
       this.assertSessionCurrent(session, "count");
-      await this.cache.applyQueryResponse({ ...req, countOnly: true }, resp, session.authGeneration);
+      const epochReset = await this.cache.applyQueryResponse({ ...req, countOnly: true }, resp, session.authGeneration);
       this.assertSessionCurrent(session, "count");
       this.mirror.reconcile(this.outbox.getPending());
-      if (!this.mirror.hasPendingWriteAt(req.path)) {
+      if (epochReset) {
+        this.onEpochReset?.(resp.databaseEpoch);
+      }
+      const scopePath = req.collectionGroup?.scopePrefix ?? (req.collectionGroup ? "/" : req.path);
+      const pending = this.mirror.hasPendingWriteAt(scopePath);
+      const isServerOnlyMode = Boolean(req.hybrid || req.vector || req.aggregate || req.fulltext);
+      if (!pending || isServerOnlyMode) {
         return {
           data: resp.count,
           source: "server",
-          complete: true,
-          pendingWrites: false,
+          complete: !pending,
+          pendingWrites: pending,
           revision: resp.snapshotRevision,
           databaseEpoch: resp.databaseEpoch,
         };

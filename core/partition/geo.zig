@@ -377,7 +377,7 @@ pub fn coverBoxesHilbert(
     if (eff_max_ranges > max_geo_ranges) eff_max_ranges = max_geo_ranges;
     var max_level: u8 = max_level_in;
     if (max_level < 1) max_level = 1;
-    if (max_level > 24) max_level = 24;
+    if (max_level > 30) max_level = 30;
     const min_level: u8 = if (min_level_in > max_level) max_level else min_level_in;
 
     var qboxes_buf: [2]QBox = undefined;
@@ -574,4 +574,19 @@ test "geo: Hilbert 64-bit roundtrip, Haversine accuracy, anti-meridian seam & 10
         }
     }
     try testing.expect(seam_covered);
+
+    // 6. High-precision covering with max_level up to 30 keeps ranges bounded and preserves 100% recall
+    const fine_boxes = boundingBoxesForNear(48.8566, 2.3522, 10.0);
+    const fine_ranges = try coverBoxesHilbert(testing.allocator, fine_boxes.slice(), 10, 30, max_geo_ranges);
+    defer testing.allocator.free(fine_ranges);
+    try testing.expect(fine_ranges.len >= 1 and fine_ranges.len <= max_geo_ranges);
+    const h_center = hilbert64Encode(48.8566, 2.3522);
+    var fine_covered = false;
+    for (fine_ranges) |r| {
+        if (h_center >= r.start and h_center <= r.end) {
+            fine_covered = true;
+            break;
+        }
+    }
+    try testing.expect(fine_covered);
 }

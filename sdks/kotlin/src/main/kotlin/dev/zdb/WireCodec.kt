@@ -2167,6 +2167,12 @@ object WireCodec {
             if (def.collectionGroup) v3Flags = v3Flags or 0x04
             w.writeU8(v3Flags)
             if ((v3Flags and 0x02) != 0) {
+                if (def.geoMinLevel !in 1..30 || def.geoMaxLevel !in 1..30 || def.geoMinLevel > def.geoMaxLevel) {
+                    throw ZdbException(
+                        ZdbStatus.INVALID_ARGUMENT,
+                        "Invalid geo index levels: geoMinLevel=${def.geoMinLevel}, geoMaxLevel=${def.geoMaxLevel} (must be in 1..30 with min <= max)"
+                    )
+                }
                 w.writeU8(def.geoCurve)
                 w.writeU8(def.geoMinLevel)
                 w.writeU8(def.geoMaxLevel)
@@ -2255,6 +2261,44 @@ object WireCodec {
             }
             out.add(IndexDef(id = id, name = name, collectionPattern = collectionPattern, kind = kind, state = state, fields = fields))
         }
+        if (r.remaining > 0) {
+            val extVersion = r.readU8()
+            if (extVersion == 0x01) {
+                for (i in 0 until count) {
+                    val metaFlags = r.readU8()
+                    val base = out[i]
+                    var dims = base.vectorDimensions
+                    var metric = base.vectorMetric
+                    var vecM = base.vectorM
+                    var vecEf = base.vectorEfConstruction
+                    var geoCurve = base.geoCurve
+                    var geoMin = base.geoMinLevel
+                    var geoMax = base.geoMaxLevel
+                    if ((metaFlags and 0x01) != 0) {
+                        dims = r.readU32()
+                        metric = VectorMetric.fromCode(r.readU8())
+                        vecM = r.readU16()
+                        vecEf = r.readU16()
+                    }
+                    if ((metaFlags and 0x02) != 0) {
+                        geoCurve = r.readU8()
+                        geoMin = r.readU8()
+                        geoMax = r.readU8()
+                    }
+                    val isCg = (metaFlags and 0x04) != 0
+                    out[i] = base.copy(
+                        vectorDimensions = dims,
+                        vectorMetric = metric,
+                        vectorM = vecM,
+                        vectorEfConstruction = vecEf,
+                        geoCurve = geoCurve,
+                        geoMinLevel = geoMin,
+                        geoMaxLevel = geoMax,
+                        collectionGroup = isCg
+                    )
+                }
+            }
+        }
         return out
     }
 
@@ -2262,6 +2306,7 @@ object WireCodec {
         val w = ByteWriter(128)
         w.writeU8(if (ok) 1 else 0)
         w.writeU32(defs.size)
+        var hasV3Meta = false
         for (d in defs) {
             w.writeU32(d.id)
             w.writeString(d.name)
@@ -2272,6 +2317,30 @@ object WireCodec {
             for (f in d.fields) {
                 w.writeString(f.name)
                 w.writeU8(f.direction.code)
+            }
+            if (d.kind == IndexKind.VECTOR || d.kind == IndexKind.GEO || d.collectionGroup) {
+                hasV3Meta = true
+            }
+        }
+        if (hasV3Meta) {
+            w.writeU8(0x01)
+            for (d in defs) {
+                var metaFlags = 0
+                if (d.kind == IndexKind.VECTOR) metaFlags = metaFlags or 0x01
+                if (d.kind == IndexKind.GEO) metaFlags = metaFlags or 0x02
+                if (d.collectionGroup) metaFlags = metaFlags or 0x04
+                w.writeU8(metaFlags)
+                if ((metaFlags and 0x01) != 0) {
+                    w.writeU32(d.vectorDimensions)
+                    w.writeU8(d.vectorMetric.code)
+                    w.writeU16(d.vectorM)
+                    w.writeU16(d.vectorEfConstruction)
+                }
+                if ((metaFlags and 0x02) != 0) {
+                    w.writeU8(d.geoCurve)
+                    w.writeU8(d.geoMinLevel)
+                    w.writeU8(d.geoMaxLevel)
+                }
             }
         }
         return encodeFrame(MsgType.ADMIN_INDEX_RESP, requestId, w.toByteArray())

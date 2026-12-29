@@ -3094,9 +3094,12 @@ pub const RaftNode = struct {
             while (try it.next()) |kv| {
                 var arena = std.heap.ArenaAllocator.init(self.allocator);
                 defer arena.deinit();
-                const def = decodeIndexDefValue(arena.allocator(), kv.value) catch |err| {
-                    std.log.warn("zdb: skipping corrupt persisted raft index catalog entry: {s}", .{@errorName(err)});
-                    continue;
+                const def = decodeIndexDefValue(arena.allocator(), kv.value) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        std.log.warn("zdb: skipping corrupt persisted raft index catalog entry: {s}", .{@errorName(err)});
+                        continue;
+                    },
                 };
                 self.pe.index_mgr.addIndex(def) catch |err| switch (err) {
                     error.DuplicateIndexId => {},

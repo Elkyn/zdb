@@ -2653,7 +2653,7 @@ public enum WireCodec {
         )
     }
 
-    public static func encodeAdminIndexPayload(action: UInt8, def: IndexDef) -> Data {
+    public static func encodeAdminIndexPayload(action: UInt8, def: IndexDef) throws -> Data {
         var w = ByteWriter(capacity: 128)
         w.writeU8(action)
         w.writeU32(def.id)
@@ -2679,6 +2679,12 @@ public enum WireCodec {
             if def.collectionGroup { v3Flags |= 0x04 }
             w.writeU8(v3Flags)
             if (v3Flags & 0x02) != 0 {
+                if def.geoMinLevel < 1 || def.geoMinLevel > 30 || def.geoMaxLevel < 1 || def.geoMaxLevel > 30 || def.geoMinLevel > def.geoMaxLevel {
+                    throw ZdbError(
+                        code: .invalidArgument,
+                        message: "Invalid geo index levels: geoMinLevel=\(def.geoMinLevel), geoMaxLevel=\(def.geoMaxLevel) (must be in 1..30 with min <= max)"
+                    )
+                }
                 w.writeU8(def.geoCurve)
                 w.writeU8(def.geoMinLevel)
                 w.writeU8(def.geoMaxLevel)
@@ -2687,8 +2693,8 @@ public enum WireCodec {
         return w.data
     }
 
-    public static func encodeAdminIndexReq(requestId: UInt32, action: UInt8, def: IndexDef) -> Data {
-        encodeFrame(msgType: .adminIndexReq, requestId: requestId, payload: encodeAdminIndexPayload(action: action, def: def))
+    public static func encodeAdminIndexReq(requestId: UInt32, action: UInt8, def: IndexDef) throws -> Data {
+        encodeFrame(msgType: .adminIndexReq, requestId: requestId, payload: try encodeAdminIndexPayload(action: action, def: def))
     }
 
     public static func parseResponseFrame<T>(

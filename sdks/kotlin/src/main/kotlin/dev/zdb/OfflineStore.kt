@@ -1324,21 +1324,101 @@ class OfflineStore(
                 )
             }
             val overlaid = buildOverlaidRecordsLocked(records)
-            val (matches, geoDistances) = filterSortLimitRecordsWithGeo(overlaid.values, req)
+            val rev = maxRevisionLocked()
+            val eval = filterSortLimitRecordsWithGeo(
+                overlaid.values,
+                req,
+                databaseEpoch = meta.databaseEpoch,
+                snapshotRevision = rev
+            )
             val scopePath = req.collectionGroup?.scopePrefix ?: if (req.collectionGroup != null) "/" else req.path
             val pending = hasPendingWritesLocked(scopePath)
-            val refs = if (req.includeRefs.isEmpty()) emptyList() else resolveIncludedRefsLocked(matches, req.includeRefs, overlaid)
+            val refs = if (req.includeRefs.isEmpty()) emptyList() else resolveIncludedRefsLocked(eval.items, req.includeRefs, overlaid)
             ResultEnvelope(
-                data = matches,
+                data = eval.items,
                 source = ResultSource.CACHE,
                 complete = false,
                 pendingWrites = pending,
-                revision = maxRevisionLocked(),
+                revision = rev,
                 databaseEpoch = meta.databaseEpoch,
+                nextPageCursor = eval.nextPageCursor,
                 includedRefs = refs,
-                geoDistances = geoDistances
+                geoDistances = eval.geoDistances
             )
         }
+    }
+
+    /** Evaluates matching count over local cache + pending outbox BEFORE `limit` truncation. */
+    fun countWithOverlay(req: QueryRequest): ResultEnvelope<Long> {
+        if (req.hybrid != null) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Hybrid queries are not supported offline")
+        }
+        if (req.vector != null) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Vector queries are not supported offline")
+        }
+        if (req.aggregate != null) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Aggregate queries are not supported offline")
+        }
+        return synchronized(lock) {
+            if (isLockedLocked) {
+                return@synchronized ResultEnvelope(
+                    data = 0L,
+                    source = ResultSource.CACHE,
+                    complete = false,
+                    pendingWrites = false,
+                    revision = 0L,
+                    databaseEpoch = 0L
+                )
+            }
+            val overlaid = buildOverlaidRecordsLocked(records)
+            val rev = maxRevisionLocked()
+            val eval = filterSortLimitRecordsWithGeo(
+                overlaid.values,
+                req,
+                databaseEpoch = meta.databaseEpoch,
+                snapshotRevision = rev,
+                ignoreLimit = true
+            )
+            val scopePath = req.collectionGroup?.scopePrefix ?: if (req.collectionGroup != null) "/" else req.path
+            val pending = hasPendingWritesLocked(scopePath)
+            ResultEnvelope(
+                data = eval.totalCount.toLong(),
+                source = ResultSource.CACHE,
+                complete = false,
+                pendingWrites = pending,
+                revision = rev,
+                databaseEpoch = meta.databaseEpoch
+            )
+        }
+    }
+
+    /**
+     * Computes overlaid count for an online `countOnly` query only when the local cache
+     * matches the authoritative server baseline (`baseCount == serverCount`). Returns `null`
+     * when local cache is incomplete so callers preserve the authoritative server count.
+     */
+    fun countOverlayIfComplete(serverCount: Long, req: QueryRequest): Long? = synchronized(lock) {
+        if (isLockedLocked) return@synchronized null
+        val rev = maxRevisionLocked()
+        val baseEval = filterSortLimitRecordsWithGeo(
+            records.values,
+            req,
+            databaseEpoch = meta.databaseEpoch,
+            snapshotRevision = rev,
+            ignoreLimit = true
+        )
+        if (baseEval.totalCount.toLong() != serverCount) {
+            return@synchronized null
+        }
+        val overlaid = buildOverlaidRecordsLocked(records)
+        val overlaidEval = filterSortLimitRecordsWithGeo(
+            overlaid.values,
+            req,
+            databaseEpoch = meta.databaseEpoch,
+            snapshotRevision = rev,
+            ignoreLimit = true
+        )
+        overlaidEval.totalCount.toLong()
     }
 
     fun overlayServerListWithGeo(
@@ -1349,17 +1429,33 @@ class OfflineStore(
         val base = LinkedHashMap(records)
         for (item in serverItems) base[item.path] = item
         val overlaid = buildOverlaidRecordsLocked(base)
-        filterSortLimitRecordsWithGeo(overlaid.values, req)
+        val eval = filterSortLimitRecordsWithGeo(
+            overlaid.values,
+            req,
+            databaseEpoch = meta.databaseEpoch,
+            snapshotRevision = maxRevisionLocked()
+        )
+        eval.items to eval.geoDistances
     }
 
     fun overlayServerList(serverItems: List<RecordEnvelope>, req: QueryRequest): List<RecordEnvelope> =
         overlayServerListWithGeo(serverItems, req).first
 
+    private data class LocalEvalResult(
+        val totalCount: Int,
+        val items: List<RecordEnvelope>,
+        val geoDistances: List<Float>,
+        val nextPageCursor: PageCursor?
+    )
+
     private fun filterSortLimitRecordsWithGeo(
         items: Collection<RecordEnvelope>,
-        req: QueryRequest
-    ): Pair<List<RecordEnvelope>, List<Float>> {
-        val candidates = ArrayList<Pair<RecordEnvelope, Float?>>()
+        req: QueryRequest,
+        databaseEpoch: Long = 0L,
+        snapshotRevision: Long = 0L,
+        ignoreLimit: Boolean = false
+    ): LocalEvalResult {
+        val candidates = ArrayList<Pair<RecordEnvelope, Double?>>()
         for (env in items) {
             if (env.deleted) continue
             if (req.collectionGroup != null) {
@@ -1369,7 +1465,8 @@ class OfflineStore(
             }
             if (!matchesFilters(env, req.filters)) continue
             if (req.orGroups.isNotEmpty() && req.orGroups.none { grp -> matchesFilters(env, grp) }) continue
-            var geoDist: Float? = null
+            if (req.fulltext != null && !matchesFulltext(env.payload, req.fulltext)) continue
+            var geoDist: Double? = null
             if (req.geo != null) {
                 val fval = extractField(env.payload, req.geo.field)
                 val pt = extractGeoPoint(fval) ?: continue
@@ -1378,7 +1475,7 @@ class OfflineStore(
                         val gn = req.geo.near ?: continue
                         val d = haversineMeters(gn.lat, gn.lng, pt.first, pt.second)
                         if (d > gn.radiusMeters) continue
-                        geoDist = d.toFloat()
+                        geoDist = d
                     }
                     GeoQueryKind.WITHIN_BOX -> {
                         val gb = req.geo.box ?: continue
@@ -1390,35 +1487,71 @@ class OfflineStore(
         }
 
         val sortByGeoDistance = (req.geo?.kind == GeoQueryKind.NEAR && req.orderBy.isEmpty())
-        candidates.sortWith { a, b ->
-            if (sortByGeoDistance) {
-                val da = a.second ?: Float.MAX_VALUE
-                val db = b.second ?: Float.MAX_VALUE
-                val dcmp = da.compareTo(db)
-                if (dcmp != 0) return@sortWith dcmp
-                return@sortWith a.first.path.compareTo(b.first.path)
+        val afterCursor: MutableList<Pair<RecordEnvelope, Double?>> = if (req.pageCursor != null) {
+            candidates.filterTo(ArrayList()) { (env, dist) ->
+                isAfterCursor(env, dist, sortByGeoDistance, req.orderBy, req.pageCursor)
             }
-            for (ob in req.orderBy) {
-                val va = extractField(a.first.payload, ob.field)
-                val vb = extractField(b.first.payload, ob.field)
-                val cmp = ZdbValue.compare(va, vb)
-                if (cmp != 0) return@sortWith if (ob.direction == SortDirection.ASC) cmp else -cmp
-            }
-            a.first.path.compareTo(b.first.path)
-        }
-
-        val limited = if (req.limit != null && candidates.size > req.limit) {
-            candidates.subList(0, req.limit)
         } else {
             candidates
         }
+
+        val totalCount = afterCursor.size
+        if (ignoreLimit || req.countOnly) {
+            return LocalEvalResult(totalCount, emptyList(), emptyList(), null)
+        }
+
+        afterCursor.sortWith { a, b ->
+            if (sortByGeoDistance) {
+                val da = a.second ?: Double.MAX_VALUE
+                val db = b.second ?: Double.MAX_VALUE
+                val dcmp = da.compareTo(db)
+                if (dcmp != 0) return@sortWith dcmp
+                return@sortWith compareUtf8(a.first.path, b.first.path)
+            }
+            for (ob in req.orderBy) {
+                val va = if (ob.field == "__path__") ZdbValue.Str(a.first.path) else extractField(a.first.payload, ob.field)
+                val vb = if (ob.field == "__path__") ZdbValue.Str(b.first.path) else extractField(b.first.payload, ob.field)
+                val cmp = ZdbValue.compare(va, vb)
+                if (cmp != 0) return@sortWith if (ob.direction == SortDirection.ASC) cmp else -cmp
+            }
+            compareUtf8(a.first.path, b.first.path)
+        }
+
+        val hasMore = req.limit != null && afterCursor.size > req.limit
+        val limited = if (hasMore) {
+            afterCursor.subList(0, req.limit!!)
+        } else {
+            afterCursor
+        }
+
+        val nextCursor: PageCursor? = if (hasMore && limited.isNotEmpty()) {
+            val last = limited[limited.size - 1]
+            val tuple: List<ZdbValue> = if (sortByGeoDistance && last.second != null) {
+                listOf(ZdbValue.Float64(last.second!!))
+            } else {
+                req.orderBy.map { ob ->
+                    if (ob.field == "__path__") ZdbValue.Str(last.first.path) else extractField(last.first.payload, ob.field)
+                }
+            }
+            PageCursor(
+                databaseEpoch = req.pageCursor?.databaseEpoch ?: databaseEpoch,
+                queryHash = req.pageCursor?.queryHash ?: 0L,
+                securityVersion = req.pageCursor?.securityVersion ?: 0L,
+                snapshotRevision = if (snapshotRevision > 0L) snapshotRevision else last.first.revision,
+                lastSortTuple = tuple,
+                lastPath = last.first.path
+            )
+        } else {
+            null
+        }
+
         val outItems = limited.map { it.first }
         val outDists = if (req.geo?.kind == GeoQueryKind.NEAR) {
-            limited.mapNotNull { it.second }
+            limited.mapNotNull { it.second?.toFloat() }
         } else {
             emptyList()
         }
-        return outItems to outDists
+        return LocalEvalResult(totalCount, outItems, outDists, nextCursor)
     }
 
     internal fun matchesCollectionGroupPath(cg: CollectionGroupSpec, recordPath: String): Boolean {
@@ -1858,6 +1991,95 @@ class OfflineStore(
                 if (sb[i] != pb[i]) return false
             }
             return true
+        }
+
+        private fun compareUtf8(a: String, b: String): Int {
+            if (a == b) return 0
+            val ba = a.toByteArray(StandardCharsets.UTF_8)
+            val bb = b.toByteArray(StandardCharsets.UTF_8)
+            val n = minOf(ba.size, bb.size)
+            for (i in 0 until n) {
+                val ua = ba[i].toInt() and 0xFF
+                val ub = bb[i].toInt() and 0xFF
+                if (ua != ub) return if (ua < ub) -1 else 1
+            }
+            return ba.size.compareTo(bb.size)
+        }
+
+        private fun isAfterCursor(
+            env: RecordEnvelope,
+            geoDist: Double?,
+            sortByGeoDistance: Boolean,
+            orderBy: List<QueryOrderBy>,
+            pc: PageCursor
+        ): Boolean {
+            if (sortByGeoDistance) {
+                if (pc.lastSortTuple.isEmpty()) {
+                    return compareUtf8(env.path, pc.lastPath) > 0
+                }
+                val cDist = valueToFiniteDouble(pc.lastSortTuple[0]) ?: return true
+                val d = geoDist ?: Double.MAX_VALUE
+                if (d > cDist) return true
+                if (d < cDist) return false
+                return compareUtf8(env.path, pc.lastPath) > 0
+            }
+            val len = minOf(orderBy.size, pc.lastSortTuple.size)
+            for (i in 0 until len) {
+                val ob = orderBy[i]
+                val va = if (ob.field == "__path__") ZdbValue.Str(env.path) else extractField(env.payload, ob.field)
+                val vb = pc.lastSortTuple[i]
+                val cmp = ZdbValue.compare(va, vb)
+                if (cmp != 0) {
+                    val directed = if (ob.direction == SortDirection.ASC) cmp else -cmp
+                    return directed > 0
+                }
+            }
+            return compareUtf8(env.path, pc.lastPath) > 0
+        }
+
+        private fun tokenizeFulltext(text: String): List<String> {
+            val tokens = ArrayList<String>()
+            val sb = StringBuilder()
+            for (ch in text) {
+                if (ch.isLetterOrDigit() || ch == '_') {
+                    sb.append(ch)
+                } else if (sb.isNotEmpty()) {
+                    tokens.add(sb.toString().lowercase(java.util.Locale.ROOT))
+                    sb.setLength(0)
+                }
+            }
+            if (sb.isNotEmpty()) {
+                tokens.add(sb.toString().lowercase(java.util.Locale.ROOT))
+            }
+            return tokens
+        }
+
+        private fun collectValueTokens(valItem: ZdbValue, tokens: MutableSet<String>) {
+            when (valItem) {
+                is ZdbValue.Str -> tokens.addAll(tokenizeFulltext(valItem.value))
+                is ZdbValue.ArrayVal -> {
+                    for (item in valItem.items) {
+                        collectValueTokens(item, tokens)
+                    }
+                }
+                is ZdbValue.ObjectVal -> {
+                    for (v in valItem.fields.values) {
+                        collectValueTokens(v, tokens)
+                    }
+                }
+                else -> {}
+            }
+        }
+
+        private fun matchesFulltext(payload: ZdbValue, ft: FulltextQuery): Boolean {
+            val queryTokens = tokenizeFulltext(ft.query)
+            if (queryTokens.isEmpty()) return false
+            val targetVal = if (ft.field.isEmpty()) payload else extractField(payload, ft.field)
+            if (targetVal is ZdbValue.Absent) return false
+            val docTokens = HashSet<String>()
+            collectValueTokens(targetVal, docTokens)
+            if (docTokens.isEmpty()) return false
+            return queryTokens.all { it in docTokens }
         }
 
         /** WGS-84 mean spherical Earth radius in meters (matching `core/partition/geo.zig`). */

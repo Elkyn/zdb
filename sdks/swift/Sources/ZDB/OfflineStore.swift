@@ -1472,23 +1472,104 @@ public final class OfflineStore: @unchecked Sendable {
         }
 
         let overlaidRecords = buildOverlaidRecordsLocked(startingFrom: records)
-        let (matches, geoDistances) = filterSortLimitRecordsWithGeo(overlaidRecords.values, req: req)
+        let rev = maxRevisionLocked()
+        let eval = filterSortLimitRecordsWithGeo(
+            overlaidRecords.values,
+            req: req,
+            databaseEpoch: meta.databaseEpoch,
+            snapshotRevision: rev
+        )
         let scopePath = req.collectionGroup?.scopePrefix ?? (req.collectionGroup != nil ? "/" : req.path)
         let pending = hasPendingWritesLocked(at: scopePath)
         let refs = req.includeRefs.isEmpty
             ? []
-            : resolveIncludedRefsLocked(items: matches, includeRefs: req.includeRefs, records: overlaidRecords)
+            : resolveIncludedRefsLocked(items: eval.items, includeRefs: req.includeRefs, records: overlaidRecords)
 
         return ResultEnvelope(
-            data: matches,
+            data: eval.items,
             source: .cache,
             complete: false,
             pendingWrites: pending,
-            revision: maxRevisionLocked(),
+            revision: rev,
             databaseEpoch: meta.databaseEpoch,
+            nextPageCursor: eval.nextPageCursor,
             includedRefs: refs,
-            geoDistances: geoDistances
+            geoDistances: eval.geoDistances
         )
+    }
+
+    /// Evaluates matching count over local cache + pending outbox BEFORE `limit` truncation.
+    public func countWithOverlay(_ req: QueryRequest) throws -> ResultEnvelope<UInt64> {
+        if req.hybrid != nil {
+            throw ZdbError(code: .invalidArgument, message: "Hybrid queries are not supported offline")
+        }
+        if req.vector != nil {
+            throw ZdbError(code: .invalidArgument, message: "Vector queries are not supported offline")
+        }
+        if req.aggregate != nil {
+            throw ZdbError(code: .invalidArgument, message: "Aggregate queries are not supported offline")
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        if isLockedLocked {
+            return ResultEnvelope(
+                data: 0,
+                source: .cache,
+                complete: false,
+                pendingWrites: false,
+                revision: 0,
+                databaseEpoch: 0
+            )
+        }
+
+        let overlaidRecords = buildOverlaidRecordsLocked(startingFrom: records)
+        let rev = maxRevisionLocked()
+        let eval = filterSortLimitRecordsWithGeo(
+            overlaidRecords.values,
+            req: req,
+            databaseEpoch: meta.databaseEpoch,
+            snapshotRevision: rev,
+            ignoreLimit: true
+        )
+        let scopePath = req.collectionGroup?.scopePrefix ?? (req.collectionGroup != nil ? "/" : req.path)
+        let pending = hasPendingWritesLocked(at: scopePath)
+
+        return ResultEnvelope(
+            data: UInt64(eval.totalCount),
+            source: .cache,
+            complete: false,
+            pendingWrites: pending,
+            revision: rev,
+            databaseEpoch: meta.databaseEpoch
+        )
+    }
+
+    /// Computes overlaid count for an online `countOnly` query only when the local cache
+    /// matches the authoritative server baseline (`baseCount == serverCount`). Returns `nil`
+    /// when local cache is incomplete so callers preserve the authoritative server count.
+    public func countOverlayIfComplete(serverCount: UInt64, req: QueryRequest) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        if isLockedLocked { return nil }
+        let baseEval = filterSortLimitRecordsWithGeo(
+            records.values,
+            req: req,
+            databaseEpoch: meta.databaseEpoch,
+            snapshotRevision: maxRevisionLocked(),
+            ignoreLimit: true
+        )
+        guard UInt64(baseEval.totalCount) == serverCount else {
+            return nil
+        }
+        let overlaid = buildOverlaidRecordsLocked(startingFrom: records)
+        let overlaidEval = filterSortLimitRecordsWithGeo(
+            overlaid.values,
+            req: req,
+            databaseEpoch: meta.databaseEpoch,
+            snapshotRevision: maxRevisionLocked(),
+            ignoreLimit: true
+        )
+        return UInt64(overlaidEval.totalCount)
     }
 
     /// Overlays pending outbox mutations on top of server-returned query results, recomputing
@@ -1506,7 +1587,13 @@ public final class OfflineStore: @unchecked Sendable {
             base[item.path] = item
         }
         let overlaid = buildOverlaidRecordsLocked(startingFrom: base)
-        return filterSortLimitRecordsWithGeo(overlaid.values, req: req)
+        let eval = filterSortLimitRecordsWithGeo(
+            overlaid.values,
+            req: req,
+            databaseEpoch: meta.databaseEpoch,
+            snapshotRevision: maxRevisionLocked()
+        )
+        return (eval.items, eval.geoDistances)
     }
 
     /// Overlays pending outbox mutations on top of server-returned query results.
@@ -1514,11 +1601,107 @@ public final class OfflineStore: @unchecked Sendable {
         overlayServerListWithGeo(serverItems, req: req).items
     }
 
+    private struct LocalEvalResult {
+        let totalCount: Int
+        let items: [RecordEnvelope]
+        let geoDistances: [Float]
+        let nextPageCursor: PageCursor?
+    }
+
+    private static func compareUtf8(_ a: String, _ b: String) -> ComparisonResult {
+        if a == b { return .orderedSame }
+        return a.utf8.lexicographicallyPrecedes(b.utf8) ? .orderedAscending : .orderedDescending
+    }
+
+    private static func isAfterCursor(
+        env: RecordEnvelope,
+        geoDist: Double?,
+        sortByGeoDistance: Bool,
+        orderBy: [QueryOrderBy],
+        pc: PageCursor
+    ) -> Bool {
+        if sortByGeoDistance {
+            if pc.lastSortTuple.isEmpty {
+                return compareUtf8(env.path, pc.lastPath) == .orderedDescending
+            }
+            guard let cDist = valueToFiniteDouble(pc.lastSortTuple[0]) else {
+                return true
+            }
+            let d = geoDist ?? Double.greatestFiniteMagnitude
+            if d > cDist { return true }
+            if d < cDist { return false }
+            return compareUtf8(env.path, pc.lastPath) == .orderedDescending
+        }
+        let len = min(orderBy.count, pc.lastSortTuple.count)
+        for i in 0..<len {
+            let ob = orderBy[i]
+            let va: ZdbValue = (ob.field == "__path__")
+                ? .string(env.path)
+                : extractField(from: env.payload, fieldPath: ob.field)
+            let vb = pc.lastSortTuple[i]
+            let ord = ZdbValue.compare(va, vb)
+            if ord != .orderedSame {
+                return ob.direction == .asc ? (ord == .orderedDescending) : (ord == .orderedAscending)
+            }
+        }
+        return compareUtf8(env.path, pc.lastPath) == .orderedDescending
+    }
+
+    private static func tokenizeFulltext(_ text: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        for ch in text {
+            if ch.isLetter || ch.isNumber || ch == "_" {
+                current.append(ch.lowercased())
+            } else if !current.isEmpty {
+                tokens.append(current)
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+        if !current.isEmpty {
+            tokens.append(current)
+        }
+        return tokens
+    }
+
+    private static func collectValueTokens(from val: ZdbValue, into set: inout Set<String>) {
+        switch val {
+        case .string(let s):
+            for tok in tokenizeFulltext(s) {
+                set.insert(tok)
+            }
+        case .array(let items):
+            for item in items {
+                collectValueTokens(from: item, into: &set)
+            }
+        case .object(let fields):
+            for (_, v) in fields {
+                collectValueTokens(from: v, into: &set)
+            }
+        default:
+            break
+        }
+    }
+
+    private static func matchesFulltext(payload: ZdbValue, ft: FulltextQuery) -> Bool {
+        let queryTokens = tokenizeFulltext(ft.query)
+        guard !queryTokens.isEmpty else { return false }
+        let targetVal = ft.field.isEmpty ? payload : extractField(from: payload, fieldPath: ft.field)
+        guard !targetVal.isAbsent else { return false }
+        var docTokens = Set<String>()
+        collectValueTokens(from: targetVal, into: &docTokens)
+        guard !docTokens.isEmpty else { return false }
+        return queryTokens.allSatisfy { docTokens.contains($0) }
+    }
+
     private func filterSortLimitRecordsWithGeo<S: Sequence>(
         _ items: S,
-        req: QueryRequest
-    ) -> (items: [RecordEnvelope], geoDistances: [Float]) where S.Element == RecordEnvelope {
-        var candidates: [(env: RecordEnvelope, geoDist: Float?)] = []
+        req: QueryRequest,
+        databaseEpoch: UInt64 = 0,
+        snapshotRevision: UInt64 = 0,
+        ignoreLimit: Bool = false
+    ) -> LocalEvalResult where S.Element == RecordEnvelope {
+        var candidates: [(env: RecordEnvelope, geoDist: Double?)] = []
         for env in items where !env.deleted {
             if let cg = req.collectionGroup {
                 if !matchesCollectionGroupPath(cg, recordPath: env.path) { continue }
@@ -1534,7 +1717,10 @@ public final class OfflineStore: @unchecked Sendable {
                 }
                 if !anyOrMatched { continue }
             }
-            var geoDist: Float? = nil
+            if let ft = req.fulltext {
+                if !Self.matchesFulltext(payload: env.payload, ft: ft) { continue }
+            }
+            var geoDist: Double? = nil
             if let gq = req.geo {
                 let fval = Self.extractField(from: env.payload, fieldPath: gq.field)
                 guard let pt = Self.extractGeoPoint(from: fval) else { continue }
@@ -1543,7 +1729,7 @@ public final class OfflineStore: @unchecked Sendable {
                     guard let gn = gq.near else { continue }
                     let d = Self.haversineMeters(lat1: gn.lat, lng1: gn.lng, lat2: pt.lat, lng2: pt.lng)
                     if d > gn.radiusMeters { continue }
-                    geoDist = Float(d)
+                    geoDist = d
                 case .withinBox:
                     guard let gb = gq.box else { continue }
                     if !Self.pointInGeoBox(lat: pt.lat, lng: pt.lng, box: gb) { continue }
@@ -1553,30 +1739,78 @@ public final class OfflineStore: @unchecked Sendable {
         }
 
         let sortByGeoDistance = (req.geo?.kind == .near && req.orderBy.isEmpty)
+        if let pc = req.pageCursor {
+            candidates = candidates.filter { cand in
+                Self.isAfterCursor(
+                    env: cand.env,
+                    geoDist: cand.geoDist,
+                    sortByGeoDistance: sortByGeoDistance,
+                    orderBy: req.orderBy,
+                    pc: pc
+                )
+            }
+        }
+
+        let totalCount = candidates.count
+        if ignoreLimit || req.countOnly {
+            return LocalEvalResult(totalCount: totalCount, items: [], geoDistances: [], nextPageCursor: nil)
+        }
+
         candidates.sort { a, b in
             if sortByGeoDistance {
-                let da = a.geoDist ?? Float.greatestFiniteMagnitude
-                let db = b.geoDist ?? Float.greatestFiniteMagnitude
+                let da = a.geoDist ?? Double.greatestFiniteMagnitude
+                let db = b.geoDist ?? Double.greatestFiniteMagnitude
                 if da != db { return da < db }
-                return a.env.path < b.env.path
+                return Self.compareUtf8(a.env.path, b.env.path) == .orderedAscending
             }
             for ob in req.orderBy {
-                let va = Self.extractField(from: a.env.payload, fieldPath: ob.field)
-                let vb = Self.extractField(from: b.env.payload, fieldPath: ob.field)
+                let va: ZdbValue = (ob.field == "__path__")
+                    ? .string(a.env.path)
+                    : Self.extractField(from: a.env.payload, fieldPath: ob.field)
+                let vb: ZdbValue = (ob.field == "__path__")
+                    ? .string(b.env.path)
+                    : Self.extractField(from: b.env.payload, fieldPath: ob.field)
                 let ord = ZdbValue.compare(va, vb)
                 if ord != .orderedSame {
                     return ob.direction == .asc ? (ord == .orderedAscending) : (ord == .orderedDescending)
                 }
             }
-            return a.env.path < b.env.path
+            return Self.compareUtf8(a.env.path, b.env.path) == .orderedAscending
         }
 
+        let hasMore: Bool
         if let limit = req.limit, candidates.count > Int(limit) {
+            hasMore = true
             candidates = Array(candidates.prefix(Int(limit)))
+        } else {
+            hasMore = false
         }
+
+        var nextCursor: PageCursor? = nil
+        if hasMore, let last = candidates.last {
+            let tuple: [ZdbValue]
+            if sortByGeoDistance, let d = last.geoDist {
+                tuple = [.float64(d)]
+            } else {
+                tuple = req.orderBy.map { ob in
+                    (ob.field == "__path__")
+                        ? .string(last.env.path)
+                        : Self.extractField(from: last.env.payload, fieldPath: ob.field)
+                }
+            }
+            nextCursor = PageCursor(
+                databaseEpoch: req.pageCursor?.databaseEpoch ?? databaseEpoch,
+                queryHash: req.pageCursor?.queryHash ?? 0,
+                securityVersion: req.pageCursor?.securityVersion ?? 0,
+                snapshotRevision: snapshotRevision > 0 ? snapshotRevision : last.env.revision,
+                lastSortTuple: tuple,
+                lastPath: last.env.path
+            )
+        }
+
         let outItems = candidates.map { $0.env }
-        let outDists: [Float] = (req.geo?.kind == .near) ? candidates.compactMap { $0.geoDist } : []
-        return (outItems, outDists)
+        let outDists: [Float] = (req.geo?.kind == .near) ? candidates.compactMap { $0.geoDist.map(Float.init) } : []
+        return LocalEvalResult(totalCount: totalCount, items: outItems, geoDistances: outDists, nextPageCursor: nextCursor)
     }
 
     internal func matchesCollectionGroupPath(_ cg: CollectionGroupSpec, recordPath: String) -> Bool {

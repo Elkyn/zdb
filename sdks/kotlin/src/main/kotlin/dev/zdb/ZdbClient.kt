@@ -524,15 +524,7 @@ class ZdbClient(
     internal fun executeCount(req: QueryRequest): ResultEnvelope<Long> {
         val session = store.requireUnlockedSession("counting cached records")
         if (!_isOnline) {
-            val local = store.queryWithOverlay(req)
-            return ResultEnvelope(
-                data = local.data.size.toLong(),
-                source = ResultSource.CACHE,
-                complete = false,
-                pendingWrites = local.pendingWrites,
-                revision = local.revision,
-                databaseEpoch = local.databaseEpoch
-            )
+            return store.countWithOverlay(req)
         }
         val resp = transport.executeQuery(req)
         store.assertSessionCurrent(session, "counting cached records")
@@ -540,10 +532,10 @@ class ZdbClient(
         store.assertSessionCurrent(session, "counting cached records")
         val scopePath = req.collectionGroup?.scopePrefix ?: if (req.collectionGroup != null) "/" else req.path
         val hasPending = store.hasPendingWrites(scopePath)
-        val finalCount = if (hasPending && !isServerOnlyRankedOrAggregate(req)) {
-            store.overlayServerList(resp.items, req).size.toLong()
-        } else {
+        val finalCount = if (!hasPending || isServerOnlyRankedOrAggregate(req)) {
             resp.count
+        } else {
+            store.countOverlayIfComplete(resp.count, req) ?: resp.count
         }
         return ResultEnvelope(
             data = finalCount,
@@ -1505,8 +1497,15 @@ class ZdbBuilder internal constructor(
         return client.addWatch(path, hasQueryModifiers, query, callback)
     }
 
-    fun set(value: ZdbValue, options: MutationOptions = MutationOptions()): MutationReceipt =
-        client.executeMutate(
+    private fun assertNotCollectionGroup(opName: String) {
+        if (collectionGroupVal != null) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "$opName() is not supported on collectionGroup queries")
+        }
+    }
+
+    fun set(value: ZdbValue, options: MutationOptions = MutationOptions()): MutationReceipt {
+        assertNotCollectionGroup("set")
+        return client.executeMutate(
             MutationEnvelope(
                 clientId = options.clientId ?: client.transport.defaultClientId,
                 mutationId = options.mutationId ?: client.transport.nextMutationId(),
@@ -1517,9 +1516,11 @@ class ZdbBuilder internal constructor(
                 payload = value
             )
         )
+    }
 
-    fun patch(fields: Map<String, ZdbValue>, options: MutationOptions = MutationOptions()): MutationReceipt =
-        client.executeMutate(
+    fun patch(fields: Map<String, ZdbValue>, options: MutationOptions = MutationOptions()): MutationReceipt {
+        assertNotCollectionGroup("patch")
+        return client.executeMutate(
             MutationEnvelope(
                 clientId = options.clientId ?: client.transport.defaultClientId,
                 mutationId = options.mutationId ?: client.transport.nextMutationId(),
@@ -1530,9 +1531,11 @@ class ZdbBuilder internal constructor(
                 payload = ZdbValue.ObjectVal(fields)
             )
         )
+    }
 
-    fun increment(delta: Long, options: MutationOptions = MutationOptions()): MutationReceipt =
-        client.executeMutate(
+    fun increment(delta: Long, options: MutationOptions = MutationOptions()): MutationReceipt {
+        assertNotCollectionGroup("increment")
+        return client.executeMutate(
             MutationEnvelope(
                 clientId = options.clientId ?: client.transport.defaultClientId,
                 mutationId = options.mutationId ?: client.transport.nextMutationId(),
@@ -1543,9 +1546,11 @@ class ZdbBuilder internal constructor(
                 payload = ZdbValue.Int64(delta)
             )
         )
+    }
 
-    fun increment(delta: Double, options: MutationOptions = MutationOptions()): MutationReceipt =
-        client.executeMutate(
+    fun increment(delta: Double, options: MutationOptions = MutationOptions()): MutationReceipt {
+        assertNotCollectionGroup("increment")
+        return client.executeMutate(
             MutationEnvelope(
                 clientId = options.clientId ?: client.transport.defaultClientId,
                 mutationId = options.mutationId ?: client.transport.nextMutationId(),
@@ -1556,14 +1561,16 @@ class ZdbBuilder internal constructor(
                 payload = ZdbValue.Float64(delta)
             )
         )
+    }
 
     fun compareAndSet(
         expectedRevision: Long,
         expectedGeneration: Long,
         value: ZdbValue,
         options: MutationOptions = MutationOptions()
-    ): MutationReceipt =
-        client.executeMutate(
+    ): MutationReceipt {
+        assertNotCollectionGroup("compareAndSet")
+        return client.executeMutate(
             MutationEnvelope(
                 clientId = options.clientId ?: client.transport.defaultClientId,
                 mutationId = options.mutationId ?: client.transport.nextMutationId(),
@@ -1576,9 +1583,11 @@ class ZdbBuilder internal constructor(
                 casExpectedGeneration = expectedGeneration
             )
         )
+    }
 
-    fun delete(options: MutationOptions = MutationOptions()): MutationReceipt =
-        client.executeMutate(
+    fun delete(options: MutationOptions = MutationOptions()): MutationReceipt {
+        assertNotCollectionGroup("delete")
+        return client.executeMutate(
             MutationEnvelope(
                 clientId = options.clientId ?: client.transport.defaultClientId,
                 mutationId = options.mutationId ?: client.transport.nextMutationId(),
@@ -1589,6 +1598,7 @@ class ZdbBuilder internal constructor(
                 payload = ZdbValue.Absent
             )
         )
+    }
 
     fun transaction(
         partitionId: String,
@@ -1596,8 +1606,9 @@ class ZdbBuilder internal constructor(
         readSet: List<ReadSetEntry> = emptyList(),
         rangeReads: List<RangeReadEntry> = emptyList(),
         options: MutationOptions = MutationOptions()
-    ): MutationReceipt =
-        client.executeTx(
+    ): MutationReceipt {
+        assertNotCollectionGroup("transaction")
+        return client.executeTx(
             TxRequest(
                 clientId = options.clientId ?: client.transport.defaultClientId,
                 mutationId = options.mutationId ?: client.transport.nextMutationId(),
@@ -1608,6 +1619,7 @@ class ZdbBuilder internal constructor(
                 ops = ops
             )
         )
+    }
 }
 
 /**
@@ -1637,45 +1649,6 @@ class ZdbCollectionGroupBuilder internal constructor(
 
     fun or(groups: List<List<QueryFilter>>): ZdbCollectionGroupBuilder = apply {
         builder.or(groups)
-    }
-
-    fun fulltext(query: String, field: String = ""): ZdbCollectionGroupBuilder = apply {
-        builder.fulltext(query, field)
-    }
-
-    fun nearVector(
-        field: String,
-        values: FloatArray,
-        metric: VectorMetric = VectorMetric.COSINE,
-        efSearch: Int = 0,
-        maxDistance: Float? = null
-    ): ZdbCollectionGroupBuilder = apply {
-        builder.nearVector(field, values, metric, efSearch, maxDistance)
-    }
-
-    fun nearVector(
-        field: String,
-        values: List<Float>,
-        metric: VectorMetric = VectorMetric.COSINE,
-        efSearch: Int = 0,
-        maxDistance: Float? = null
-    ): ZdbCollectionGroupBuilder = apply {
-        builder.nearVector(field, values, metric, efSearch, maxDistance)
-    }
-
-    fun hybrid(spec: HybridRrfSpec = HybridRrfSpec()): ZdbCollectionGroupBuilder = apply {
-        builder.hybrid(spec)
-    }
-
-    fun bm25(
-        rrfK: Int = 60,
-        k1: Float = 1.2f,
-        b: Float = 0.75f,
-        bm25K: Int = 0,
-        candidateMultiplier: Int = 4,
-        ftMatchMode: FulltextMatchMode = FulltextMatchMode.ALL_TERMS
-    ): ZdbCollectionGroupBuilder = apply {
-        builder.bm25(rrfK, k1, b, bm25K, candidateMultiplier, ftMatchMode)
     }
 
     fun aggregate(aggs: List<AggExpr>): ZdbCollectionGroupBuilder = apply {

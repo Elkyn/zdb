@@ -663,13 +663,23 @@ pub const ZdbHandle = struct {
                     } else if (!std.mem.eql(u8, kv.string, "scalar")) {
                         return .invalid_argument;
                     }
+                } else if (kv != .null) {
+                    return .invalid_argument;
                 }
             }
 
             var state: IndexState = .ready;
             if (obj.get("state")) |sv| {
                 if (sv == .string) {
-                    if (std.mem.eql(u8, sv.string, "building")) state = .building else if (std.mem.eql(u8, sv.string, "dropping")) state = .dropping;
+                    if (std.mem.eql(u8, sv.string, "building")) {
+                        state = .building;
+                    } else if (std.mem.eql(u8, sv.string, "dropping")) {
+                        state = .dropping;
+                    } else if (!std.mem.eql(u8, sv.string, "ready")) {
+                        return .invalid_argument;
+                    }
+                } else if (sv != .null) {
+                    return .invalid_argument;
                 }
             }
 
@@ -702,9 +712,16 @@ pub const ZdbHandle = struct {
                 }
             }
 
+            var geo_curve: model.GeoCurve = .hilbert64;
             var geo_min_level: u8 = model.default_geo_min_level;
             var geo_max_level: u8 = model.default_geo_max_level;
             if (kind == .geo) {
+                if (obj.get("geo_curve")) |gcv| {
+                    if (gcv != .null) {
+                        if (gcv != .string or !std.mem.eql(u8, gcv.string, "hilbert64")) return .invalid_argument;
+                        geo_curve = .hilbert64;
+                    }
+                }
                 if (obj.get("geo_min_level")) |glv| {
                     if (glv != .integer or glv.integer < 1 or glv.integer > 30) return .invalid_argument;
                     geo_min_level = @intCast(glv.integer);
@@ -718,8 +735,16 @@ pub const ZdbHandle = struct {
 
             var collection_group: bool = false;
             if (obj.get("collection_group")) |cgv| {
-                if (cgv != .bool) return .invalid_argument;
-                collection_group = cgv.bool;
+                if (cgv != .null) {
+                    if (cgv != .bool) return .invalid_argument;
+                    collection_group = cgv.bool;
+                }
+            }
+            if (collection_group) {
+                if (kind == .vector or kind == .fulltext) return .invalid_argument;
+                if (model.BoundaryRegistry.extractCollectionGroupId(pat_v.string) == null) return .invalid_argument;
+            } else if (std.mem.startsWith(u8, pat_v.string, "**/")) {
+                return .invalid_argument;
             }
 
             const fields_v = obj.get("fields") orelse return .invalid_argument;
@@ -756,6 +781,7 @@ pub const ZdbHandle = struct {
                 .vector_metric = vector_metric,
                 .vector_m = vector_m,
                 .vector_ef_construction = vector_ef_construction,
+                .geo_curve = geo_curve,
                 .geo_min_level = geo_min_level,
                 .geo_max_level = geo_max_level,
                 .collection_group = collection_group,
@@ -838,6 +864,12 @@ pub const ZdbHandle = struct {
 
         switch (action) {
             0 => {
+                if (collection_group) {
+                    if (kind == .vector or kind == .fulltext) return .invalid_argument;
+                    if (model.BoundaryRegistry.extractCollectionGroupId(pat) == null) return .invalid_argument;
+                } else if (std.mem.startsWith(u8, pat, "**/")) {
+                    return .invalid_argument;
+                }
                 const new_def = IndexDef{
                     .id = id,
                     .name = name,

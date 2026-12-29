@@ -1606,53 +1606,7 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
     }
     const effective_auth: ?AuthContext = impersonated_auth orelse auth;
 
-    if (self.raft_engine) |re| {
-        const gcount = re.groupCount();
-        if (gcount > 1 and cg_opt != null) {
-            const cg = cg_opt.?;
-            const scope = cg.scope_prefix orelse Path.root;
-            var single_gid: ?u32 = null;
-            if (!scope.isRoot()) {
-                self.lockEngineShared();
-                const pid_res = self.boundaries.resolveCollectionPartition(allocator, scope) catch null;
-                self.unlockEngineShared();
-                if (pid_res) |pid| {
-                    defer allocator.free(pid);
-                    single_gid = re.groupForPartition(pid);
-                }
-            }
-            if (single_gid) |gid| {
-                if (try awaitLinearizableReadHttp(re, allocator, gid)) |err_res| return err_res;
-            } else {
-                // Unscoped or multi-partition collection_group: linearize across EVERY Raft group
-                // so stale follower state on any shard (group != 0) can never be observed.
-                for (0..gcount) |gi| {
-                    if (try awaitLinearizableReadHttp(re, allocator, @intCast(gi))) |err_res| return err_res;
-                }
-            }
-        } else {
-            const gid: u32 = if (gcount > 1) blk_g: {
-                self.lockEngineShared();
-                const pid_res = self.boundaries.resolveCollectionPartition(allocator, col_path) catch null;
-                self.unlockEngineShared();
-                if (pid_res) |pid| {
-                    defer allocator.free(pid);
-                    break :blk_g re.groupForPartition(pid);
-                }
-                break :blk_g 0;
-            } else 0;
-            if (try awaitLinearizableReadHttp(re, allocator, gid)) |err_res| return err_res;
-        }
-    }
-
-    self.lockEngineShared();
-    defer self.unlockEngineShared();
-
-    const query_budget = CostBudget{
-        .max_partitions = if (cg_opt != null) query.budgets.default_collection_group_max_partitions else query.budgets.default_max_partitions,
-        .unindexed_scan_threshold = self.config.unindexed_scan_threshold,
-    };
-    const outcome = try Executor.execute(allocator, &self.partition_engine, .{
+    const ast = QueryAst{
         .collection_path = col_path,
         .filters = filter_list.items,
         .or_groups = or_groups_slices.items,
@@ -1668,26 +1622,52 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
         .page_cursor = page_cursor_opt,
         .projection = projection_list.items,
         .include_refs = include_list.items,
-    }, effective_auth, query_budget);
+    };
+    const query_budget = CostBudget{
+        .max_partitions = if (cg_opt != null) query.budgets.default_collection_group_max_partitions else query.budgets.default_max_partitions,
+        .unindexed_scan_threshold = self.config.unindexed_scan_threshold,
+    };
+
+    // Validate AST BEFORE Raft ReadIndex barriers to eliminate request amplification on invalid queries.
+    if (try query.Planner.validateAst(allocator, ast, query_budget)) |fail| {
+        defer fail.deinit(allocator);
+        return formatPlanFailureHttp(allocator, fail);
+    }
+
+    var holding_shared_lock = false;
+    defer if (holding_shared_lock) self.unlockEngineShared();
+
+    if (self.raft_engine != null) {
+        if (cg_opt) |cg| {
+            if (effective_auth) |ctx| {
+                self.lockEngineShared();
+                if (!self.rls.isCollectionGroupListFeasible(cg.collection_id, cg.scope_prefix, ctx, self.membership_store.lookup())) {
+                    holding_shared_lock = true;
+                } else {
+                    self.unlockEngineShared();
+                }
+            }
+        }
+        if (!holding_shared_lock) {
+            if (try ensureLinearizableReadForQueryHttp(self, allocator, ast, query_budget)) |err_res| {
+                return err_res;
+            }
+        }
+    }
+
+    if (!holding_shared_lock) {
+        self.lockEngineShared();
+        holding_shared_lock = true;
+    }
+
+    const outcome = try Executor.execute(allocator, &self.partition_engine, ast, effective_auth, query_budget);
     defer outcome.deinit(allocator);
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
     switch (outcome) {
-        .err => |fail| {
-            const status_code: u16 = if (fail.code == .permission_denied) 403 else 400;
-            try out.print(allocator, "{{\"error\":\"{s}\",\"message\":", .{fail.code.name()});
-            try writeJsonString(&out, allocator, fail.message);
-            if (fail.suggested_index) |si| {
-                const si_json = try formatSuggestedIndexJson(allocator, si);
-                defer allocator.free(si_json);
-                try out.appendSlice(allocator, ",\"suggested_index\":");
-                try out.appendSlice(allocator, si_json);
-            }
-            try out.append(allocator, '}');
-            return .{ .status_code = status_code, .body = try out.toOwnedSlice(allocator) };
-        },
+        .err => |fail| return formatPlanFailureHttp(allocator, fail),
         .ok => |res| {
             self.metrics.recordQueryWithLatency(self.io, res.explain.elapsed_us, res.explain.records_scanned, res.explain.results_returned);
             if (caller_is_admin) {
@@ -1807,7 +1787,30 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
     }
 }
 
+fn formatPlanFailureHttp(allocator: Allocator, fail: query.PlanFailure) !AdminHttpResult {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const status_code: u16 = if (fail.code == .permission_denied) 403 else 400;
+    try out.print(allocator, "{{\"error\":\"{s}\",\"message\":", .{fail.code.name()});
+    try writeJsonString(&out, allocator, fail.message);
+    if (fail.suggested_index) |si| {
+        const si_json = try formatSuggestedIndexJson(allocator, si);
+        defer allocator.free(si_json);
+        try out.appendSlice(allocator, ",\"suggested_index\":");
+        try out.appendSlice(allocator, si_json);
+    }
+    try out.append(allocator, '}');
+    return .{ .status_code = status_code, .body = try out.toOwnedSlice(allocator) };
+}
+
 fn awaitLinearizableReadHttp(re: anytype, allocator: Allocator, gid: u32) !?AdminHttpResult {
+    const pre = re.groupStatus(gid);
+    if (pre.role != .leader) {
+        return .{
+            .status_code = 503,
+            .body = try allocator.dupe(u8, "{\"error\":\"not_leader\"}"),
+        };
+    }
     const barrier = re.awaitLinearizableRead(gid, 3000) catch {
         return .{ .status_code = 500, .body = try allocator.dupe(u8, "{\"error\":\"internal_error\"}") };
     };
@@ -1819,6 +1822,124 @@ fn awaitLinearizableReadHttp(re: anytype, allocator: Allocator, gid: u32) !?Admi
         },
         .timeout => .{ .status_code = 504, .body = try allocator.dupe(u8, "{\"error\":\"timeout\"}") },
     };
+}
+
+fn ensureLinearizableReadForQueryHttp(
+    self: *ServerRuntime,
+    allocator: Allocator,
+    ast: QueryAst,
+    budget: CostBudget,
+) !?AdminHttpResult {
+    const re = self.raft_engine orelse return null;
+    const gcount = re.groupCount();
+    if (gcount <= 1) {
+        return awaitLinearizableReadHttp(re, allocator, 0);
+    }
+
+    if (ast.collection_group) |cg| {
+        self.lockEngineShared();
+        const single_pid_opt = if (cg.scope_prefix) |scope|
+            query.planner.resolveSinglePartitionForCollectionGroupScope(allocator, &self.boundaries, scope, cg.collection_id) catch |err| {
+                self.unlockEngineShared();
+                return err;
+            }
+        else
+            null;
+        if (single_pid_opt) |spid| {
+            self.unlockEngineShared();
+            defer allocator.free(spid);
+            return awaitLinearizableReadHttp(re, allocator, re.groupForPartition(spid));
+        }
+
+        // Multi-partition collection_group fan-out: discover actual target partitions under shared lock
+        // and linearize ONLY the distinct targeted Raft groups (never blindly iterating 0..gcount).
+        const pids = self.partition_engine.discoverPartitionsBoundedAlloc(allocator, budget.max_partitions +| 1) catch |err| {
+            self.unlockEngineShared();
+            return err;
+        };
+        self.unlockEngineShared();
+        defer {
+            for (pids) |p| allocator.free(p);
+            allocator.free(pids);
+        }
+
+        if (pids.len > budget.max_partitions) {
+            return .{
+                .status_code = 400,
+                .body = try allocator.dupe(u8, "{\"error\":\"too_many_partitions\",\"message\":\"collection_group exceeds max_partitions\"}"),
+            };
+        }
+
+        var target_gids: std.ArrayList(u32) = .empty;
+        defer target_gids.deinit(allocator);
+        for (pids) |pid| {
+            const gid = re.groupForPartition(pid);
+            var seen = false;
+            for (target_gids.items) |existing| {
+                if (existing == gid) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) try target_gids.append(allocator, gid);
+        }
+        if (target_gids.items.len == 0) {
+            try target_gids.append(allocator, re.groupForPartition("default"));
+        }
+        std.mem.sort(u32, target_gids.items, {}, std.sort.asc(u32));
+
+        // Pre-check leadership across ALL targeted groups upfront (0ms fast-fail)
+        // before awaiting any 3s ReadIndex barrier.
+        var has_group0 = false;
+        var has_nonzero = false;
+        var g0_term_before: u64 = 0;
+        for (target_gids.items) |gid| {
+            const st = re.groupStatus(gid);
+            if (st.role != .leader) {
+                return .{
+                    .status_code = 503,
+                    .body = try allocator.dupe(u8, "{\"error\":\"not_leader\"}"),
+                };
+            }
+            if (gid == 0) {
+                has_group0 = true;
+                g0_term_before = st.term;
+            } else {
+                has_nonzero = true;
+            }
+        }
+
+        // Await deduplicated nonzero groups first; when this node leads Group 0,
+        // `awaitLinearizableRead(gid > 0)` already linearizes Group 0 internally, so
+        // avoid repeating Group 0 unless Group 0 leadership/term changed concurrently.
+        for (target_gids.items) |gid| {
+            if (gid == 0) continue;
+            if (try awaitLinearizableReadHttp(re, allocator, gid)) |err_res| {
+                return err_res;
+            }
+        }
+        if (has_group0) {
+            const need_g0_barrier = if (!has_nonzero) true else blk_g0: {
+                const st0_after = re.groupStatus(0);
+                break :blk_g0 (st0_after.role != .leader or st0_after.term != g0_term_before);
+            };
+            if (need_g0_barrier) {
+                if (try awaitLinearizableReadHttp(re, allocator, 0)) |err_res| {
+                    return err_res;
+                }
+            }
+        }
+        return null;
+    }
+
+    self.lockEngineShared();
+    const pid_res = self.boundaries.resolveCollectionPartition(allocator, ast.collection_path) catch null;
+    self.unlockEngineShared();
+    const gid: u32 = if (pid_res) |pid| blk_g: {
+        defer allocator.free(pid);
+        break :blk_g re.groupForPartition(pid);
+    } else 0;
+    return awaitLinearizableReadHttp(re, allocator, gid);
 }
 
 fn jsonNumToF64(opt_v: ?std.json.Value) ?f64 {
@@ -2138,8 +2259,15 @@ pub fn handleAdminIndexHttp(
         }
         break :blk_cg cgv.bool;
     } else false;
-    if (is_collection_group and model.BoundaryRegistry.extractCollectionGroupId(pat) == null) {
-        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"collection_group index requires pattern '**/collectionId' or '**/collectionId/$docId'\"}") };
+    if (is_collection_group) {
+        if (kind == .vector or kind == .fulltext) {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"collection_group index is not supported for vector or fulltext indexes\"}") };
+        }
+        if (model.BoundaryRegistry.extractCollectionGroupId(pat) == null) {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"collection_group index requires pattern '**/collectionId' or '**/collectionId/$docId'\"}") };
+        }
+    } else if (std.mem.startsWith(u8, pat, "**/")) {
+        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"pattern starting with '**/' requires collection_group: true\"}") };
     }
 
     if (kind != .fulltext and !(kind == .scalar and is_collection_group) and fields_list.items.len == 0) {

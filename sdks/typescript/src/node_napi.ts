@@ -3,18 +3,24 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { ZdbBuilder, ZdbCollectionRef, ZdbDocRef, type ZdbTransport } from "./builder.ts";
 import { normalizeEnsureIndexInput } from "./client.ts";
-import type {
-  EnsureIndexInput,
-  ExplainReport,
-  IndexDef,
-  MutationEnvelope,
-  MutationReceipt,
-  PolicyDef,
-  QueryRequest,
-  QueryResponse,
-  SyncPullResp,
-  TxRequest,
-  ZdbValue,
+import {
+  GeoCurve,
+  IndexKind,
+  IndexState,
+  VectorMetric,
+  type EnsureIndexInput,
+  type ExplainReport,
+  type GeoCurveInput,
+  type IndexDef,
+  type MutationEnvelope,
+  type MutationReceipt,
+  type PolicyDef,
+  type QueryRequest,
+  type QueryResponse,
+  type SyncPullResp,
+  type TxRequest,
+  type VectorMetricInput,
+  type ZdbValue,
 } from "./types.ts";
 import {
   MsgType,
@@ -67,6 +73,35 @@ function loadAddon(customPath?: string): NativeNapiAddon {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const defaultAddon = path.resolve(here, "../../../zig-out/lib/zdb_napi.node");
   return require(defaultAddon) as NativeNapiAddon;
+}
+
+function normalizeIndexKindStr(kind: IndexDef["kind"]): string {
+  if (kind === undefined || kind === "scalar" || kind === IndexKind.SCALAR) return "scalar";
+  if (kind === "composite" || kind === IndexKind.COMPOSITE) return "composite";
+  if (kind === "array_contains" || kind === IndexKind.ARRAY_CONTAINS) return "array_contains";
+  if (kind === "fulltext" || kind === IndexKind.FULLTEXT) return "fulltext";
+  if (kind === "vector" || kind === IndexKind.VECTOR) return "vector";
+  if (kind === "geo" || kind === IndexKind.GEO) return "geo";
+  throw new Error(`Unsupported index kind: ${String(kind)}`);
+}
+
+function normalizeIndexStateStr(state: IndexDef["state"]): string {
+  if (state === undefined || state === "ready" || state === IndexState.READY) return "ready";
+  if (state === "building" || state === IndexState.BUILDING) return "building";
+  if (state === "dropping" || state === IndexState.DROPPING) return "dropping";
+  throw new Error(`Unsupported index state: ${String(state)}`);
+}
+
+function normalizeVectorMetricStr(metric: VectorMetricInput | undefined): string {
+  if (metric === undefined || metric === "cosine" || metric === VectorMetric.COSINE) return "cosine";
+  if (metric === "l2" || metric === VectorMetric.L2) return "l2";
+  if (metric === "dot" || metric === VectorMetric.DOT) return "dot";
+  throw new Error(`Unsupported vector metric: ${String(metric)}`);
+}
+
+function normalizeGeoCurveStr(curve: GeoCurveInput | undefined): string {
+  if (curve === undefined || curve === "hilbert64" || curve === GeoCurve.HILBERT64) return "hilbert64";
+  throw new Error(`Unsupported geo curve: ${String(curve)}`);
 }
 
 export class ZdbEmbeddedClient implements ZdbTransport {
@@ -159,18 +194,34 @@ export class ZdbEmbeddedClient implements ZdbTransport {
 
   registerIndex(def: IndexDef): void {
     const h = this.ensureOpen();
-    const payload = {
+    const kind = normalizeIndexKindStr(def.kind);
+    const state = normalizeIndexStateStr(def.state);
+    const payload: Record<string, unknown> = {
       id: def.id,
       name: def.name,
       collection_pattern: def.collectionPattern,
-      kind: def.kind ?? "scalar",
-      state: def.state ?? "ready",
+      kind,
+      state,
       max_array_index_elements: def.maxArrayIndexElements ?? 64,
       fields: def.fields.map((f) => ({
         name: f.name,
         direction: f.direction === 1 || f.direction === "desc" ? "desc" : "asc",
       })),
     };
+    if (kind === "vector") {
+      if (def.dimensions !== undefined) payload.dimensions = def.dimensions;
+      if (def.metric !== undefined) payload.metric = normalizeVectorMetricStr(def.metric);
+      if (def.m !== undefined) payload.m = def.m;
+      if (def.efConstruction !== undefined) payload.ef_construction = def.efConstruction;
+    }
+    if (kind === "geo") {
+      if (def.geoCurve !== undefined) payload.geo_curve = normalizeGeoCurveStr(def.geoCurve);
+      if (def.geoMinLevel !== undefined) payload.geo_min_level = def.geoMinLevel;
+      if (def.geoMaxLevel !== undefined) payload.geo_max_level = def.geoMaxLevel;
+    }
+    if (def.collectionGroup !== undefined) {
+      payload.collection_group = Boolean(def.collectionGroup);
+    }
     this.addon.registerIndex(h, JSON.stringify(payload));
   }
 

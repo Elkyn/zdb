@@ -127,8 +127,8 @@ extension WireCodec {
         requestId: UInt32,
         action: AdminIndexAction,
         def: IndexDef
-    ) -> Data {
-        encodeAdminIndexReq(requestId: requestId, action: action.rawValue, def: def)
+    ) throws -> Data {
+        try encodeAdminIndexReq(requestId: requestId, action: action.rawValue, def: def)
     }
 
     public static func decodeAdminIndexResp(_ payload: Data) throws -> [IndexDef] {
@@ -171,6 +171,55 @@ extension WireCodec {
                 fields: fields
             ))
         }
+        if r.remaining > 0 {
+            let extVersion = try r.readU8()
+            if extVersion == 0x01 {
+                for i in 0..<count {
+                    let metaFlags = try r.readU8()
+                    let base = out[i]
+                    var dims = base.vectorDimensions
+                    var metric = base.vectorMetric
+                    var m = base.vectorM
+                    var ef = base.vectorEfConstruction
+                    var geoCurve = base.geoCurve
+                    var geoMinLevel = base.geoMinLevel
+                    var geoMaxLevel = base.geoMaxLevel
+                    if (metaFlags & 0x01) != 0 {
+                        dims = try r.readU32()
+                        let rawMetric = try r.readU8()
+                        guard let parsedMetric = VectorMetric(rawValue: rawMetric) else {
+                            throw ZdbError(code: .invalidArgument, message: "Invalid VectorMetric: \(rawMetric)")
+                        }
+                        metric = parsedMetric
+                        m = try r.readU16()
+                        ef = try r.readU16()
+                    }
+                    if (metaFlags & 0x02) != 0 {
+                        geoCurve = try r.readU8()
+                        geoMinLevel = try r.readU8()
+                        geoMaxLevel = try r.readU8()
+                    }
+                    let isCg = (metaFlags & 0x04) != 0
+                    out[i] = IndexDef(
+                        id: base.id,
+                        name: base.name,
+                        collectionPattern: base.collectionPattern,
+                        kind: base.kind,
+                        state: base.state,
+                        maxArrayIndexElements: base.maxArrayIndexElements,
+                        fields: base.fields,
+                        vectorDimensions: dims,
+                        vectorMetric: metric,
+                        vectorM: m,
+                        vectorEfConstruction: ef,
+                        geoCurve: geoCurve,
+                        geoMinLevel: geoMinLevel,
+                        geoMaxLevel: geoMaxLevel,
+                        collectionGroup: isCg
+                    )
+                }
+            }
+        }
         return out
     }
 
@@ -182,6 +231,7 @@ extension WireCodec {
         var w = ByteWriter(capacity: 128)
         w.writeU8(ok ? 1 : 0)
         w.writeU32(UInt32(defs.count))
+        var hasV3Meta = false
         for d in defs {
             w.writeU32(d.id)
             w.writeString(d.name)
@@ -192,6 +242,30 @@ extension WireCodec {
             for f in d.fields {
                 w.writeString(f.name)
                 w.writeU8(f.direction.rawValue)
+            }
+            if d.kind == .vector || d.kind == .geo || d.collectionGroup {
+                hasV3Meta = true
+            }
+        }
+        if hasV3Meta {
+            w.writeU8(0x01)
+            for d in defs {
+                var metaFlags: UInt8 = 0
+                if d.kind == .vector { metaFlags |= 0x01 }
+                if d.kind == .geo { metaFlags |= 0x02 }
+                if d.collectionGroup { metaFlags |= 0x04 }
+                w.writeU8(metaFlags)
+                if (metaFlags & 0x01) != 0 {
+                    w.writeU32(d.vectorDimensions)
+                    w.writeU8(d.vectorMetric.rawValue)
+                    w.writeU16(d.vectorM)
+                    w.writeU16(d.vectorEfConstruction)
+                }
+                if (metaFlags & 0x02) != 0 {
+                    w.writeU8(d.geoCurve)
+                    w.writeU8(d.geoMinLevel)
+                    w.writeU8(d.geoMaxLevel)
+                }
             }
         }
         return encodeFrame(msgType: .adminIndexResp, requestId: requestId, payload: w.data)

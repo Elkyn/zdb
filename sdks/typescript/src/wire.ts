@@ -2156,9 +2156,25 @@ export function encodeAdminIndexReqInto(
     if (isCollectionGroup) v3Flags |= 0x04;
     w.writeU8(v3Flags);
     if (isGeo) {
+      const minLevel = def.geoMinLevel ?? 4;
+      const maxLevel = def.geoMaxLevel ?? 20;
+      if (
+        !Number.isInteger(minLevel) ||
+        minLevel < 1 ||
+        minLevel > 30 ||
+        !Number.isInteger(maxLevel) ||
+        maxLevel < 1 ||
+        maxLevel > 30 ||
+        minLevel > maxLevel
+      ) {
+        throw new ZdbError(
+          ErrorCode.INVALID_ARGUMENT,
+          `Invalid geo index levels: geoMinLevel=${String(minLevel)}, geoMaxLevel=${String(maxLevel)} (must be integers in 1..30 with min <= max)`,
+        );
+      }
       w.writeU8(resolveGeoCurve(def.geoCurve));
-      w.writeU8(def.geoMinLevel ?? 4);
-      w.writeU8(def.geoMaxLevel ?? 20);
+      w.writeU8(minLevel);
+      w.writeU8(maxLevel);
     }
   }
   return w.finishFrame(MsgType.ADMIN_INDEX_REQ, requestId);
@@ -2193,6 +2209,27 @@ export function decodeAdminIndexResp(payload: Uint8Array): IndexDef[] {
       fields[j] = { name: r.readString(), direction: r.readU8() as SortDirection };
     }
     out[i] = { id, name, collectionPattern, kind, state, fields };
+  }
+  if (r.remaining > 0) {
+    const extVersion = r.readU8();
+    if (extVersion === 0x01) {
+      for (let i = 0; i < count; i++) {
+        const metaFlags = r.readU8();
+        const def = out[i];
+        if ((metaFlags & 0x01) !== 0) {
+          def.dimensions = r.readU32Le();
+          def.metric = r.readU8() as VectorMetric;
+          def.m = r.readU16Le();
+          def.efConstruction = r.readU16Le();
+        }
+        if ((metaFlags & 0x02) !== 0) {
+          def.geoCurve = r.readU8() as GeoCurve;
+          def.geoMinLevel = r.readU8();
+          def.geoMaxLevel = r.readU8();
+        }
+        def.collectionGroup = (metaFlags & 0x04) !== 0;
+      }
+    }
   }
   return out;
 }

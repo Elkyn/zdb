@@ -1091,3 +1091,75 @@ test("React store: defaults realtime to false for one-shot modes (hybrid/vector/
 
   store.dispose();
 });
+
+test("React store: M15 __path__ where filtering & orderBy sorting + M16 canonical type-tagged queryKey", async () => {
+  const docs: RecordEnvelope[] = [
+    { partitionId: "orgs", path: "/orgs/acme/items/b", revision: 1n, generation: 1n, deleted: false, payload: { label: "B" } },
+    { partitionId: "orgs", path: "/orgs/acme/items/a", revision: 1n, generation: 1n, deleted: false, payload: { label: "A" } },
+    { partitionId: "orgs", path: "/orgs/acme/items/c", revision: 1n, generation: 1n, deleted: false, payload: { label: "C" } },
+  ];
+  const transport: ZdbTransport = {
+    defaultClientId: "react-m15-m16",
+    nextMutationId: () => "m-15",
+    async executeQuery(): Promise<QueryResponse> {
+      return {
+        snapshotRevision: 1n,
+        databaseEpoch: 1n,
+        count: BigInt(docs.length),
+        items: docs,
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate() {
+      throw new Error("unused");
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+  };
+
+  const store = new ZdbReactiveStore(transport);
+
+  // M16: bigint 1n MUST NOT collide with string "1n", number 1, or object { $t: "bigint", v: "1" }
+  const kBigint = store.queryKey("/orgs/acme/items", { where: [{ field: "n", op: "==", value: 1n }] });
+  const kString = store.queryKey("/orgs/acme/items", { where: [{ field: "n", op: "==", value: "1n" }] });
+  const kNum = store.queryKey("/orgs/acme/items", { where: [{ field: "n", op: "==", value: 1 }] });
+  const kObj = store.queryKey("/orgs/acme/items", {
+    where: [{ field: "n", op: "==", value: { $t: "bigint", v: "1" } }],
+  });
+  const kBytes = store.queryKey("/orgs/acme/items", {
+    where: [{ field: "n", op: "==", value: new Uint8Array([1, 2]) }],
+  });
+  const kArr = store.queryKey("/orgs/acme/items", { where: [{ field: "n", op: "==", value: [1, 2] }] });
+  const allKeys = new Set([kBigint, kString, kNum, kObj, kBytes, kArr]);
+  assert.equal(allKeys.size, 6, "All distinct typed filter values must produce distinct queryKeys");
+
+  // Reordered object keys produce identical canonical queryKey
+  const kOrd1 = store.queryKey("/orgs/acme/items", { where: [{ field: "m", op: "==", value: { a: 1, b: 2 } }] });
+  const kOrd2 = store.queryKey("/orgs/acme/items", { where: [{ field: "m", op: "==", value: { b: 2, a: 1 } }] });
+  assert.equal(kOrd1, kOrd2);
+
+  // M15: Filter and sort by __path__
+  const pathOpts = {
+    where: [{ field: "__path__", op: ">" as const, value: "/orgs/acme/items/a" }],
+    orderBy: [{ field: "__path__", direction: "desc" as const }],
+    realtime: false,
+  };
+  const unsub = store.subscribeQuery("/orgs/acme/items", pathOpts, () => {});
+  for (let i = 0; i < 20; i++) {
+    if (!store.getQuerySnapshot("/orgs/acme/items", pathOpts).loading) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  const snap = store.getQuerySnapshot("/orgs/acme/items", pathOpts);
+  assert.equal(snap.error, null);
+  assert.deepEqual(
+    snap.items.map((it) => it.path),
+    ["/orgs/acme/items/c", "/orgs/acme/items/b"],
+  );
+  unsub();
+  store.dispose();
+});

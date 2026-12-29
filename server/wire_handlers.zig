@@ -227,22 +227,32 @@ fn handleAuthReq(
     return wire.encodeFrame(allocator, .auth_resp, 0, request_id, out.items);
 }
 
+fn encodeNotLeaderFrame(
+    allocator: Allocator,
+    request_id: u32,
+    leader_hint: ?zdb_core.io.NodeId,
+) ![]u8 {
+    var hbuf: [32]u8 = undefined;
+    const hstr = if (leader_hint) |lid| std.fmt.bufPrint(&hbuf, "leader_id={d}", .{lid}) catch "" else "";
+    return encodeErrorFrame(allocator, request_id, .not_leader, "not raft leader", hstr);
+}
+
 fn awaitLinearizableReadGroupFrame(
     re: anytype,
     allocator: Allocator,
     request_id: u32,
     gid: u32,
 ) !?[]u8 {
+    const pre = re.groupStatus(gid);
+    if (pre.role != .leader) {
+        return try encodeNotLeaderFrame(allocator, request_id, pre.leader_id);
+    }
     const barrier = re.awaitLinearizableRead(gid, 3000) catch |err| {
         return try encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
     };
     return switch (barrier) {
         .ready => null,
-        .not_leader => |hint| blk: {
-            var hbuf: [32]u8 = undefined;
-            const hstr = if (hint) |lid| std.fmt.bufPrint(&hbuf, "leader_id={d}", .{lid}) catch "" else "";
-            break :blk try encodeErrorFrame(allocator, request_id, .not_leader, "not raft leader", hstr);
-        },
+        .not_leader => |hint| try encodeNotLeaderFrame(allocator, request_id, hint),
         .timeout => try encodeErrorFrame(allocator, request_id, .internal_error, "linearizable read barrier timeout", ""),
     };
 }
@@ -253,6 +263,7 @@ fn ensureLinearizableReadForQuery(
     request_id: u32,
     ast: QueryAst,
     exact_get: bool,
+    budget: CostBudget,
 ) !?[]u8 {
     const re = self.raft_engine orelse return null;
     const gcount = re.groupCount();
@@ -260,25 +271,96 @@ fn ensureLinearizableReadForQuery(
         return awaitLinearizableReadGroupFrame(re, allocator, request_id, 0);
     }
 
-    if (ast.collection_group) |cg| {
-        const scope = cg.scope_prefix orelse Path.root;
-        if (!scope.isRoot()) {
+    if (!exact_get) {
+        if (ast.collection_group) |cg| {
             self.lockEngineShared();
-            const pid_res = self.boundaries.resolveCollectionPartition(allocator, scope) catch null;
+            const single_pid_opt = if (cg.scope_prefix) |scope|
+                query.planner.resolveSinglePartitionForCollectionGroupScope(allocator, &self.boundaries, scope, cg.collection_id) catch |err| {
+                    self.unlockEngineShared();
+                    return err;
+                }
+            else
+                null;
+            if (single_pid_opt) |spid| {
+                self.unlockEngineShared();
+                defer allocator.free(spid);
+                return awaitLinearizableReadGroupFrame(re, allocator, request_id, re.groupForPartition(spid));
+            }
+
+            // Multi-partition collection_group fan-out: discover actual target partitions under shared lock
+            // and linearize ONLY the distinct targeted Raft groups (never blindly iterating 0..gcount).
+            const pids = self.partition_engine.discoverPartitionsBoundedAlloc(allocator, budget.max_partitions +| 1) catch |err| {
+                self.unlockEngineShared();
+                return err;
+            };
             self.unlockEngineShared();
-            if (pid_res) |pid| {
-                defer allocator.free(pid);
-                return awaitLinearizableReadGroupFrame(re, allocator, request_id, re.groupForPartition(pid));
+            defer {
+                for (pids) |p| allocator.free(p);
+                allocator.free(pids);
             }
-        }
-        // Unscoped or multi-partition collection_group: linearize across EVERY Raft group
-        // so stale follower state on any shard (group != 0) can never be observed.
-        for (0..gcount) |gi| {
-            if (try awaitLinearizableReadGroupFrame(re, allocator, request_id, @intCast(gi))) |err_frame| {
-                return err_frame;
+
+            if (pids.len > budget.max_partitions) {
+                return try encodeErrorFrame(allocator, request_id, .too_many_partitions, "collection_group exceeds max_partitions", "");
             }
+
+            var target_gids: std.ArrayList(u32) = .empty;
+            defer target_gids.deinit(allocator);
+            for (pids) |pid| {
+                const gid = re.groupForPartition(pid);
+                var seen = false;
+                for (target_gids.items) |existing| {
+                    if (existing == gid) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) try target_gids.append(allocator, gid);
+            }
+            if (target_gids.items.len == 0) {
+                try target_gids.append(allocator, re.groupForPartition("default"));
+            }
+            std.mem.sort(u32, target_gids.items, {}, std.sort.asc(u32));
+
+            // Pre-check leadership across ALL targeted groups upfront (0ms fast-fail)
+            // before awaiting any 3s ReadIndex barrier.
+            var has_group0 = false;
+            var has_nonzero = false;
+            var g0_term_before: u64 = 0;
+            for (target_gids.items) |gid| {
+                const st = re.groupStatus(gid);
+                if (st.role != .leader) {
+                    return try encodeNotLeaderFrame(allocator, request_id, st.leader_id);
+                }
+                if (gid == 0) {
+                    has_group0 = true;
+                    g0_term_before = st.term;
+                } else {
+                    has_nonzero = true;
+                }
+            }
+
+            // Await deduplicated nonzero groups first; when this node leads Group 0,
+            // `awaitLinearizableRead(gid > 0)` already linearizes Group 0 internally, so
+            // avoid repeating Group 0 unless Group 0 leadership/term changed concurrently.
+            for (target_gids.items) |gid| {
+                if (gid == 0) continue;
+                if (try awaitLinearizableReadGroupFrame(re, allocator, request_id, gid)) |err_frame| {
+                    return err_frame;
+                }
+            }
+            if (has_group0) {
+                const need_g0_barrier = if (!has_nonzero) true else blk_g0: {
+                    const st0_after = re.groupStatus(0);
+                    break :blk_g0 (st0_after.role != .leader or st0_after.term != g0_term_before);
+                };
+                if (need_g0_barrier) {
+                    if (try awaitLinearizableReadGroupFrame(re, allocator, request_id, 0)) |err_frame| {
+                        return err_frame;
+                    }
+                }
+            }
+            return null;
         }
-        return null;
     }
 
     self.lockEngineShared();
@@ -314,19 +396,49 @@ fn handleQueryReq(
     };
     defer dec.deinit(allocator);
 
-    // Linearizable ReadIndex barrier when Raft consensus is active
-    if (try ensureLinearizableReadForQuery(self, allocator, request_id, dec.ast, dec.exact_get)) |err_frame| {
-        return err_frame;
-    }
-
-    self.lockEngineShared();
-    defer self.unlockEngineShared();
-
-    const epoch = self.partition_engine.databaseEpoch();
     const query_budget = CostBudget{
         .max_partitions = if (dec.ast.collection_group != null) query.budgets.default_collection_group_max_partitions else query.budgets.default_max_partitions,
         .unindexed_scan_threshold = self.config.unindexed_scan_threshold,
     };
+
+    // Validate AST BEFORE Raft ReadIndex barriers to eliminate request amplification on invalid queries.
+    if (try query.Planner.validateAst(allocator, dec.ast, query_budget)) |fail| {
+        defer fail.deinit(allocator);
+        const detail = if (fail.suggested_index) |si| try formatSuggestedIndexJson(allocator, si) else try allocator.dupe(u8, "");
+        defer allocator.free(detail);
+        return encodeErrorFrame(allocator, request_id, fail.code, fail.message, detail);
+    }
+
+    var holding_shared_lock = false;
+    defer if (holding_shared_lock) self.unlockEngineShared();
+
+    // Linearizable ReadIndex barrier when Raft consensus is active (bypassed when static RLS denies collection_group).
+    if (self.raft_engine != null) {
+        if (!dec.exact_get) {
+            if (dec.ast.collection_group) |cg| {
+                if (auth) |ctx| {
+                    self.lockEngineShared();
+                    if (!self.rls.isCollectionGroupListFeasible(cg.collection_id, cg.scope_prefix, ctx, self.membership_store.lookup())) {
+                        holding_shared_lock = true;
+                    } else {
+                        self.unlockEngineShared();
+                    }
+                }
+            }
+        }
+        if (!holding_shared_lock) {
+            if (try ensureLinearizableReadForQuery(self, allocator, request_id, dec.ast, dec.exact_get, query_budget)) |err_frame| {
+                return err_frame;
+            }
+        }
+    }
+
+    if (!holding_shared_lock) {
+        self.lockEngineShared();
+        holding_shared_lock = true;
+    }
+
+    const epoch = self.partition_engine.databaseEpoch();
 
     if (dec.exact_get) {
         const start_ns = self.clock.clock().nowNs();
@@ -436,17 +548,45 @@ fn handleExplainReq(
     };
     defer dec.deinit(allocator);
 
-    if (try ensureLinearizableReadForQuery(self, allocator, request_id, dec.ast, dec.exact_get)) |err_frame| {
-        return err_frame;
-    }
-
-    self.lockEngineShared();
-    defer self.unlockEngineShared();
-
     const query_budget = CostBudget{
         .max_partitions = if (dec.ast.collection_group != null) query.budgets.default_collection_group_max_partitions else query.budgets.default_max_partitions,
         .unindexed_scan_threshold = self.config.unindexed_scan_threshold,
     };
+
+    // Validate AST BEFORE Raft ReadIndex barriers to eliminate request amplification on invalid queries.
+    if (try query.Planner.validateAst(allocator, dec.ast, query_budget)) |fail| {
+        defer fail.deinit(allocator);
+        const detail = if (fail.suggested_index) |si| try formatSuggestedIndexJson(allocator, si) else try allocator.dupe(u8, "");
+        defer allocator.free(detail);
+        return encodeErrorFrame(allocator, request_id, fail.code, fail.message, detail);
+    }
+
+    var holding_shared_lock = false;
+    defer if (holding_shared_lock) self.unlockEngineShared();
+
+    if (self.raft_engine != null) {
+        if (dec.ast.collection_group) |cg| {
+            if (auth) |ctx| {
+                self.lockEngineShared();
+                if (!self.rls.isCollectionGroupListFeasible(cg.collection_id, cg.scope_prefix, ctx, self.membership_store.lookup())) {
+                    holding_shared_lock = true;
+                } else {
+                    self.unlockEngineShared();
+                }
+            }
+        }
+        if (!holding_shared_lock) {
+            if (try ensureLinearizableReadForQuery(self, allocator, request_id, dec.ast, false, query_budget)) |err_frame| {
+                return err_frame;
+            }
+        }
+    }
+
+    if (!holding_shared_lock) {
+        self.lockEngineShared();
+        holding_shared_lock = true;
+    }
+
     const outcome = try Executor.execute(allocator, &self.partition_engine, dec.ast, auth, query_budget);
     defer outcome.deinit(allocator);
 
@@ -1528,7 +1668,14 @@ fn handleAdminIndexReq(
                 return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
             }
         }
-        if (collection_group and model.BoundaryRegistry.extractCollectionGroupId(pat) == null) {
+        if (collection_group) {
+            if (kind == .vector or kind == .fulltext) {
+                return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
+            }
+            if (model.BoundaryRegistry.extractCollectionGroupId(pat) == null) {
+                return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
+            }
+        } else if (std.mem.startsWith(u8, pat, "**/")) {
             return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
         }
         if (kind != .fulltext and !(kind == .scalar and collection_group) and fields.len == 0) {
@@ -1805,6 +1952,26 @@ fn handleAdminIndexReq(
         for (d.fields) |f| {
             try wire.writeBytes(&out, allocator, f.name);
             try out.append(allocator, @backingInt(f.direction));
+        }
+    }
+    // Trailing v3 metadata extension block (backwards-compatible: legacy decoders stop after base entries)
+    try out.append(allocator, 0x01); // ext_version
+    for (defs) |d| {
+        var meta_flags: u8 = 0;
+        if (d.kind == .vector) meta_flags |= 0x01;
+        if (d.kind == .geo) meta_flags |= 0x02;
+        if (d.collection_group) meta_flags |= 0x04;
+        try out.append(allocator, meta_flags);
+        if ((meta_flags & 0x01) != 0) {
+            try wire.writeU32Le(&out, allocator, d.vector_dims);
+            try out.append(allocator, @backingInt(d.vector_metric));
+            try wire.writeU16Le(&out, allocator, d.vector_m);
+            try wire.writeU16Le(&out, allocator, d.vector_ef_construction);
+        }
+        if ((meta_flags & 0x02) != 0) {
+            try out.append(allocator, @backingInt(d.geo_curve));
+            try out.append(allocator, d.geo_min_level);
+            try out.append(allocator, d.geo_max_level);
         }
     }
     return wire.encodeFrame(allocator, .admin_index_resp, 0, request_id, out.items);

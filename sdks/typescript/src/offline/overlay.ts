@@ -23,6 +23,7 @@ import {
   evalQueryRecords,
   getFieldByPath,
   pathHasPrefix,
+  stripQueryMetadata,
 } from "./cache.ts";
 import type { OutboxEntry } from "./outbox.ts";
 
@@ -346,7 +347,7 @@ export class ReactiveMirror {
     this.dirtyPaths.clear();
 
     for (const rec of this.cache.getAllRecords()) {
-      this.overlayMap.set(rec.path, rec);
+      this.overlayMap.set(rec.path, stripQueryMetadata(rec));
     }
 
     const statuses: ErrorCode[] = [];
@@ -376,7 +377,7 @@ export class ReactiveMirror {
     this.dirtyPaths.clear();
 
     for (const rec of reconciledRecords) {
-      this.overlayMap.set(rec.path, cloneRecordEnvelope(rec));
+      this.overlayMap.set(rec.path, stripQueryMetadata(rec));
     }
 
     for (let i = 0; i < pendingOutbox.length; i++) {
@@ -475,7 +476,11 @@ export class ReactiveMirror {
    */
   listSync(req: QueryRequest): ResultEnvelope<RecordEnvelope[]> {
     const cov = this.cache.checkQueryCoverage({ ...req, exactGet: false });
-    const { items, geoDistancesM } = evalQueryRecords(this.overlayMap.values(), req, this.boundaries);
+    const { items, nextPageCursor, geoDistancesM } = evalQueryRecords(
+      this.overlayMap.values(),
+      req,
+      this.boundaries,
+    );
     const clonedItems = items.map(cloneRecordEnvelope);
     const scopePath = req.collectionGroup?.scopePrefix ?? (req.collectionGroup ? "/" : req.path);
     const pending = this.hasPendingWriteAt(scopePath);
@@ -483,6 +488,15 @@ export class ReactiveMirror {
       req.includeRefs && req.includeRefs.length > 0
         ? this.resolveRefsSync(clonedItems, req.includeRefs)
         : [];
+    const cursorWithMeta =
+      nextPageCursor !== undefined
+        ? {
+            ...nextPageCursor,
+            databaseEpoch: this.cache.getDatabaseEpoch(),
+            securityVersion: this.cache.getSecurityVersion(),
+            snapshotRevision: cov.revision > 0n ? cov.revision : nextPageCursor.snapshotRevision,
+          }
+        : undefined;
 
     return {
       data: clonedItems,
@@ -491,6 +505,7 @@ export class ReactiveMirror {
       pendingWrites: pending,
       revision: cov.revision,
       databaseEpoch: this.cache.getDatabaseEpoch(),
+      ...(cursorWithMeta !== undefined ? { nextPageCursor: cursorWithMeta } : {}),
       includedRefs,
       ...(geoDistancesM !== undefined ? { geoDistancesM } : {}),
     };

@@ -49,6 +49,7 @@ pub const QueryResult = struct {
     unindexed_scan_warning: bool = false,
     distances: []f32 = &.{},
     geo_distances: []f32 = &.{},
+    geo_distances_f64: []f64 = &.{},
     scores: []f32 = &.{},
     bm25_scores: []f32 = &.{},
     has_bm25_scores: bool = false,
@@ -66,6 +67,7 @@ pub const QueryResult = struct {
         }
         if (self.distances.len > 0) allocator.free(self.distances);
         if (self.geo_distances.len > 0) allocator.free(self.geo_distances);
+        if (self.geo_distances_f64.len > 0) allocator.free(self.geo_distances_f64);
         if (self.scores.len > 0) allocator.free(self.scores);
         if (self.bm25_scores.len > 0) allocator.free(self.bm25_scores);
         if (self.aggregate_result) |ar| ar.deinit(allocator);
@@ -280,6 +282,8 @@ pub const Executor = struct {
             switch (sg_out) {
                 .err => |fail| return .{ .err = fail },
                 .ok => |sg| {
+                    var sg_owned = true;
+                    errdefer if (sg_owned) sg.deinit(allocator);
                     // Compute max_rev ONLY over partitions that returned at least 1 authorized item/group/count (0 when 0 results overall)
                     var max_rev: u64 = 0;
                     const any_authorized = sg.items.len > 0 or sg.count > 0 or
@@ -324,8 +328,10 @@ pub const Executor = struct {
                         },
                         .unindexed_scan_warning = warn,
                         .geo_distances = sg.geo_distances,
+                        .geo_distances_f64 = sg.geo_distances_f64,
                         .aggregate_result = sg.aggregate_result,
                     };
+                    sg_owned = false;
                     sg.sync_cursor.deinit(allocator);
                     sg.explain.deinit(allocator);
                     return .{ .ok = res };
@@ -530,8 +536,14 @@ pub const Executor = struct {
             budget.max_count_rls_filtered_per_branch
         else
             budget.max_rls_filtered_per_branch;
-        const can_early_stop = !plan.needs_in_memory_sort and !plan.count_only;
-        const use_bounded_topk = plan.needs_in_memory_sort and !plan.count_only;
+        const cg_needs_path_sort = plan.collection_group != null and plan.order_by.len == 0 and blk_cg_ps: {
+            if (plan.scan_ranges.len != 1) break :blk_cg_ps true;
+            const id = plan.scan_ranges[0].index_def orelse break :blk_cg_ps false;
+            break :blk_cg_ps id.fields.len > 0;
+        };
+        const eff_needs_sort = plan.needs_in_memory_sort or cg_needs_path_sort;
+        const can_early_stop = !eff_needs_sort and !plan.count_only;
+        const use_bounded_topk = eff_needs_sort and !plan.count_only;
         const topk_cap: usize = eff_limit +| 1;
         const should_prefetch = engine.lsm.totalSstableBytes() > engine.lsm.blockCacheCapacity();
         const base_depth = plan.collection_path.depth();
@@ -674,17 +686,19 @@ pub const Executor = struct {
                 else
                     @min(@max(target_k, 1), partition.vector_index.max_vector_k);
 
+                // Deduplicate already-evaluated paths across fetch_k expansion retries so we never
+                // re-read LSM records, double-charge scan budgets, or reset RLS filtered counters.
+                var seen_vec_paths: std.StringHashMapUnmanaged(void) = .empty;
+                defer {
+                    var kit = seen_vec_paths.keyIterator();
+                    while (kit.next()) |k| allocator.free(k.*);
+                    seen_vec_paths.deinit(allocator);
+                }
+                var branch_rls_filtered: usize = 0;
+                var branch_non_visible_skipped: usize = 0;
+
                 var expansion_attempt: usize = 0;
                 while (expansion_attempt < 4) : (expansion_attempt += 1) {
-                    // Clear previous attempt if expanding
-                    if (scored.items.len > 0) {
-                        if (result_arena_ptr == null) {
-                            for (scored.items) |s| s.rec.deinit(item_alloc);
-                        }
-                        scored.clearRetainingCapacity();
-                    }
-                    streamed_count = 0;
-
                     const hits = vi.searchIndex(
                         allocator,
                         plan.partition_id,
@@ -709,9 +723,12 @@ pub const Executor = struct {
                         allocator.free(hits);
                     }
 
-                    var branch_rls_filtered: usize = 0;
-                    var branch_non_visible_skipped: usize = 0;
                     for (hits) |hit| {
+                        if (seen_vec_paths.contains(hit.path)) continue;
+                        const seen_key = try allocator.dupe(u8, hit.path);
+                        errdefer allocator.free(seen_key);
+                        try seen_vec_paths.put(allocator, seen_key, {});
+
                         records_scanned += 1;
                         const cand_path = Path.parse(hit.path) catch continue;
                         if (!cand_path.hasPrefix(plan.collection_path) or cand_path.eql(plan.collection_path)) continue;
@@ -892,8 +909,9 @@ pub const Executor = struct {
                     std.mem.sort(ScoredItem, scored.items[0..take_n], ObSortCtx{ .ob = plan.order_by }, ObSortCtx.less);
                 }
                 vector_distances = try allocator.alloc(f32, take_n);
+                try candidates.ensureTotalCapacity(item_alloc, candidates.items.len + take_n);
                 for (scored.items[0..take_n], 0..) |s, i| {
-                    try candidates.append(item_alloc, s.rec);
+                    candidates.appendAssumeCapacity(s.rec);
                     vector_distances[i] = s.dist;
                 }
                 if (result_arena_ptr == null) {
@@ -929,7 +947,7 @@ pub const Executor = struct {
             // Binary-search past `page_cursor.last_path` when results are naturally ordered by `path ASC`
             var start_idx: usize = 0;
             if (page_cursor) |pc| {
-                if (!plan.needs_in_memory_sort and plan.order_by.len == 0) {
+                if (!eff_needs_sort and plan.order_by.len == 0) {
                     var lo: usize = 0;
                     var hi: usize = ft_paths.len;
                     while (lo < hi) {
@@ -1070,7 +1088,7 @@ pub const Executor = struct {
                     continue;
                 }
 
-                if (!plan.needs_in_memory_sort or use_bounded_topk) {
+                if (!eff_needs_sort or use_bounded_topk) {
                     if (page_cursor) |pc| {
                         if (compareRecordToCursor(rec, eff_sort_fields, pc) != .gt) {
                             continue;
@@ -1119,7 +1137,7 @@ pub const Executor = struct {
 
                 // Real physical PageCursor seek for single-range order-preserving primary & secondary index scans:
                 // jumps directly past `(last_sort_tuple, last_path)` in O(log N + page_size) instead of scanning prior pages!
-                const seek_start_owned: ?[]u8 = if (page_cursor != null and !plan.needs_in_memory_sort and plan.scan_ranges.len == 1)
+                const seek_start_owned: ?[]u8 = if (page_cursor != null and !eff_needs_sort and plan.scan_ranges.len == 1)
                     try computeCursorSeekStartKey(allocator, plan, sr, page_cursor.?)
                 else
                     null;
@@ -1519,7 +1537,7 @@ pub const Executor = struct {
                             try seen_paths.put(allocator, path_key, {});
                         }
 
-                        if (!plan.needs_in_memory_sort or use_bounded_topk) {
+                        if (!eff_needs_sort or use_bounded_topk) {
                             if (page_cursor) |pc| {
                                 if (compareRecordToCursor(rec, eff_sort_fields, pc) != .gt) {
                                     if (direct_to_result) arena_wasted_decodes += 1;
@@ -1589,8 +1607,8 @@ pub const Executor = struct {
             };
         }
 
-        // In-memory sort + cursor skip if multi-range or array_contains with order_by
-        if (plan.needs_in_memory_sort and plan.vector == null) {
+        // In-memory sort + cursor skip if multi-range, array_contains with order_by, or collection_group path ASC
+        if (eff_needs_sort and plan.vector == null) {
             const SortCtx = struct {
                 ob: []const QueryOrderBy,
                 fn lessThan(ctx: @This(), a: RecordEnvelope, b: RecordEnvelope) bool {
@@ -2068,10 +2086,16 @@ pub const Executor = struct {
         else
             &.{};
         defer if (!transferred and geo_dists.len > 0) allocator.free(geo_dists);
+        const geo_dists_f64: []f64 = if (gq.kind == .near and matches.items.len > 0)
+            try allocator.alloc(f64, matches.items.len)
+        else
+            &.{};
+        defer if (!transferred and geo_dists_f64.len > 0) allocator.free(geo_dists_f64);
 
         for (matches.items, 0..) |m, i| {
             items[i] = m.rec;
             if (geo_dists.len > 0) geo_dists[i] = @floatCast(m.dist_f64);
+            if (geo_dists_f64.len > 0) geo_dists_f64[i] = m.dist_f64;
         }
         items_initialized = true;
         matches.items.len = 0;
@@ -2139,6 +2163,7 @@ pub const Executor = struct {
             .authorized_scanned = authorized_scanned,
             .unindexed_scan_warning = plan.used_unindexed_scan,
             .geo_distances = geo_dists,
+            .geo_distances_f64 = geo_dists_f64,
         } };
     }
 
@@ -2204,6 +2229,12 @@ pub const Executor = struct {
         // Only use FulltextIndex when the planner actually selected a READY fulltext index covering plan.collection_path.
         const ft_idx_id: ?u32 = if (hyb.bm25_only) plan.primary_index_id else plan.secondary_index_id;
         const use_ft_idx = (active_ft != null and ft_idx_id != null);
+        const ft_idx_fields_len: usize = blk_fl: {
+            const fid = ft_idx_id orelse break :blk_fl 0;
+            const idx_def = engine.index_mgr.getIndex(fid) orelse break :blk_fl 0;
+            break :blk_fl idx_def.fields.len;
+        };
+        const ft_use_global_fallback = (ft_idx_fields_len == 0);
         // When querying a specific field against an all-fields fulltext index (fields.len == 0),
         // `by_field` is not populated; collect candidates from the global scope and score per-field live.
         const ft_idx_has_explicit_field: bool = blk_ef: {
@@ -2248,6 +2279,8 @@ pub const Executor = struct {
                         q_tokens,
                         ftq.match_mode,
                         plan.collection_path.bytes,
+                        plan.shallow,
+                        ft_use_global_fallback,
                         budget.max_bm25_rls_candidates,
                         partition.fulltext.max_search_comparisons,
                     ) catch |err| switch (err) {
@@ -2303,46 +2336,78 @@ pub const Executor = struct {
                         }
                     }
                 } else {
-                    const hits = fi.searchBm25BoundedScoped(
-                        allocator,
-                        plan.partition_id,
-                        ftq.field,
-                        q_tokens,
-                        ftq.match_mode,
-                        hyb.bm25_k1,
-                        hyb.bm25_b,
-                        leg_k_ft,
-                        plan.collection_path.bytes,
-                    ) catch |err| switch (err) {
-                        error.BudgetExceeded => return .{ .err = .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "bm25 fulltext search budget exceeded") } },
-                        error.OutOfMemory => return error.OutOfMemory,
+                    const has_secondary_filters = blk_sf: {
+                        for (plan.scan_ranges) |sr| {
+                            if (sr.branch_filters.len > 0) break :blk_sf true;
+                        }
+                        break :blk_sf false;
                     };
-                    defer partition.fulltext.FulltextIndex.freeBm25Hits(allocator, hits);
+                    const max_fetch_ft: usize = @min(ast_mod.max_hybrid_k, eff_max_scan +| 1);
+                    var fetch_ft_k: usize = leg_k_ft;
+                    var seen_ft_paths: std.StringHashMapUnmanaged(void) = .empty;
+                    defer {
+                        var kit = seen_ft_paths.keyIterator();
+                        while (kit.next()) |k| allocator.free(k.*);
+                        seen_ft_paths.deinit(allocator);
+                    }
 
-                    for (hits) |hit| {
-                        records_scanned += 1;
-                        if (!hit.path.hasPrefix(plan.collection_path) or hit.path.eql(plan.collection_path)) continue;
-                        if (plan.shallow and hit.path.depth() != base_depth + 1) continue;
-                        if (plan.depth) |md| {
-                            const d = hit.path.depth();
-                            if (d < base_depth or (d - base_depth) > md) continue;
+                    const max_ft_attempts: usize = if (has_secondary_filters or plan.depth != null) 3 else 1;
+                    var ft_attempt: usize = 0;
+                    while (ft_attempt < max_ft_attempts) : (ft_attempt += 1) {
+                        const hits = fi.searchBm25BoundedScoped(
+                            allocator,
+                            plan.partition_id,
+                            ftq.field,
+                            q_tokens,
+                            ftq.match_mode,
+                            hyb.bm25_k1,
+                            hyb.bm25_b,
+                            fetch_ft_k,
+                            plan.collection_path.bytes,
+                            plan.shallow,
+                            ft_use_global_fallback,
+                        ) catch |err| switch (err) {
+                            error.BudgetExceeded => return .{ .err = .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "bm25 fulltext search budget exceeded") } },
+                            error.OutOfMemory => return error.OutOfMemory,
+                        };
+                        defer partition.fulltext.FulltextIndex.freeBm25Hits(allocator, hits);
+
+                        for (hits) |hit| {
+                            if (max_ft_attempts > 1) {
+                                if (seen_ft_paths.contains(hit.path.bytes)) continue;
+                                const seen_key = try allocator.dupe(u8, hit.path.bytes);
+                                errdefer allocator.free(seen_key);
+                                try seen_ft_paths.put(allocator, seen_key, {});
+                            }
+                            records_scanned += 1;
+                            if (!hit.path.hasPrefix(plan.collection_path) or hit.path.eql(plan.collection_path)) continue;
+                            if (plan.shallow and hit.path.depth() != base_depth + 1) continue;
+                            if (plan.depth) |md| {
+                                const d = hit.path.depth();
+                                if (d < base_depth or (d - base_depth) > md) continue;
+                            }
+                            _ = scratch_arena.reset(.retain_capacity);
+                            const scratch = scratch_arena.allocator();
+                            const rec = (try engine.getEnvelopeDirectWithAllocator(scratch, plan.partition_id, hit.path, snap_seq)) orelse continue;
+                            if (rec.deleted) continue;
+                            authorized_scanned += 1;
+                            if (authorized_scanned > eff_max_scan) {
+                                return .{ .err = .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "max_scan_records budget exceeded") } };
+                            }
+                            if (!matchesAnyBranch(rec.payload, rec.path, plan.scan_ranges)) continue;
+                            const live_stats = try extractLiveBm25QueryTfs(allocator, scratch, rec.payload, ftq.field, q_tokens, ft_mode);
+                            if (live_stats) |ls| {
+                                errdefer allocator.free(ls.q_tfs);
+                                const owned_rec = try rec.clone(allocator);
+                                errdefer owned_rec.deinit(allocator);
+                                try ft_list.append(allocator, .{ .rec = owned_rec, .dl = ls.dl, .q_tfs = ls.q_tfs, .bm25_score = hit.score });
+                            }
                         }
-                        _ = scratch_arena.reset(.retain_capacity);
-                        const scratch = scratch_arena.allocator();
-                        const rec = (try engine.getEnvelopeDirectWithAllocator(scratch, plan.partition_id, hit.path, snap_seq)) orelse continue;
-                        if (rec.deleted) continue;
-                        authorized_scanned += 1;
-                        if (authorized_scanned > eff_max_scan) {
-                            return .{ .err = .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "max_scan_records budget exceeded") } };
+
+                        if (ft_list.items.len >= leg_k_ft or hits.len < fetch_ft_k or fetch_ft_k >= max_fetch_ft) {
+                            break;
                         }
-                        if (!matchesAnyBranch(rec.payload, rec.path, plan.scan_ranges)) continue;
-                        const live_stats = try extractLiveBm25QueryTfs(allocator, scratch, rec.payload, ftq.field, q_tokens, ft_mode);
-                        if (live_stats) |ls| {
-                            errdefer allocator.free(ls.q_tfs);
-                            const owned_rec = try rec.clone(allocator);
-                            errdefer owned_rec.deinit(allocator);
-                            try ft_list.append(allocator, .{ .rec = owned_rec, .dl = ls.dl, .q_tfs = ls.q_tfs, .bm25_score = hit.score });
-                        }
+                        fetch_ft_k = @min(fetch_ft_k *| 4, max_fetch_ft);
                     }
                 }
             } else {
@@ -2968,234 +3033,373 @@ pub const Executor = struct {
         var key_buf: std.ArrayList(u8) = .empty;
         defer key_buf.deinit(allocator);
 
-        for (plan.scan_ranges) |sr| {
-            var it = try engine.lsm.iterator(sr.start_key, sr.end_key, snap_seq);
-            defer it.deinit();
+        // Fast path: when fulltext + aggregate has a READY fulltext index (and no geo),
+        // fetch bounded candidate paths from FulltextIndex instead of scanning the entire collection.
+        var used_ft_agg_index = false;
+        if (plan.fulltext) |ftq| {
+            if (plan.primary_index_id != null and plan.geo == null) {
+                if (engine.activeFulltextIndex()) |active_ft| {
+                    const fi = @constCast(active_ft);
+                    const ft_idx_fields_len: usize = blk_fl: {
+                        const fid = plan.primary_index_id orelse break :blk_fl 0;
+                        const idx_def = engine.index_mgr.getIndex(fid) orelse break :blk_fl 0;
+                        break :blk_fl idx_def.fields.len;
+                    };
+                    const ft_use_global_fallback = (ft_idx_fields_len == 0);
+                    const ft_cand_cap = eff_max_scan +| eff_max_rls_filtered +| 1;
+                    const ft_cands_opt: ?[]const []u8 = fi.collectStrictRlsCandidatesScoped(
+                        allocator,
+                        plan.partition_id,
+                        if (ft_use_global_fallback) null else ftq.field,
+                        ft_query_tokens,
+                        ftq.match_mode,
+                        plan.collection_path.bytes,
+                        plan.shallow,
+                        ft_use_global_fallback,
+                        ft_cand_cap,
+                        partition.fulltext.max_search_comparisons,
+                    ) catch |err| switch (err) {
+                        error.BudgetExceeded => null,
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    if (ft_cands_opt) |ft_cands| {
+                        defer {
+                            for (ft_cands) |p| allocator.free(p);
+                            allocator.free(ft_cands);
+                        }
+                        used_ft_agg_index = true;
+                        var branch_rls_filtered: usize = 0;
+                        var branch_non_visible_skipped: usize = 0;
+                        for (ft_cands) |cand_path_bytes| {
+                            records_scanned += 1;
+                            if (!rls_residual_active) {
+                                authorized_scanned += 1;
+                                if (authorized_scanned > eff_max_scan) {
+                                    return .{ .err = .{
+                                        .code = .query_too_expensive,
+                                        .message = try allocator.dupe(u8, "max_agg_scan_records budget exceeded"),
+                                    } };
+                                }
+                            }
+                            const cand_path = Path{ .bytes = cand_path_bytes };
+                            var skip_non_visible = false;
+                            if (!cand_path.hasPrefix(plan.collection_path) or cand_path.eql(plan.collection_path)) {
+                                skip_non_visible = true;
+                            } else if (plan.shallow) {
+                                if (cand_path.depth() != base_depth + 1) skip_non_visible = true;
+                            } else if (plan.depth) |md| {
+                                const d = cand_path.depth();
+                                if (d < base_depth or (d - base_depth) > md) skip_non_visible = true;
+                            }
+                            _ = scratch_arena.reset(.retain_capacity);
+                            const scratch = scratch_arena.allocator();
+                            var rec: RecordEnvelope = undefined;
+                            if (!skip_non_visible) {
+                                if (try engine.getEnvelopeDirectWithAllocator(scratch, plan.partition_id, cand_path, snap_seq)) |found| {
+                                    rec = found;
+                                } else {
+                                    skip_non_visible = true;
+                                }
+                            }
+                            if (skip_non_visible or rec.deleted) {
+                                if (rls_residual_active) {
+                                    branch_non_visible_skipped += 1;
+                                    if (branch_non_visible_skipped > eff_max_rls_filtered) {
+                                        return .{ .err = .{
+                                            .code = .query_too_expensive,
+                                            .message = try allocator.dupe(u8, "rls filtered aggregate scan budget exceeded"),
+                                        } };
+                                    }
+                                }
+                                continue;
+                            }
+                            if (rls_residual_active) {
+                                const allowed = if (prepared_rls) |*prep|
+                                    engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
+                                else
+                                    engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
+                                if (!allowed) {
+                                    rls_filtered += 1;
+                                    branch_rls_filtered += 1;
+                                    if (branch_rls_filtered > eff_max_rls_filtered or rls_filtered > eff_max_total_rls) {
+                                        return .{ .err = .{
+                                            .code = .query_too_expensive,
+                                            .message = try allocator.dupe(u8, "rls filtered aggregate scan budget exceeded"),
+                                        } };
+                                    }
+                                    continue;
+                                }
+                                authorized_scanned += 1;
+                                if (authorized_scanned > eff_max_scan) {
+                                    return .{ .err = .{
+                                        .code = .query_too_expensive,
+                                        .message = try allocator.dupe(u8, "max_agg_scan_records budget exceeded"),
+                                    } };
+                                }
+                            }
+                            if (!matchesAnyBranch(rec.payload, rec.path, plan.scan_ranges)) continue;
+                            if (!try matchesFulltext(scratch, rec.payload, ftq.field, ftq.match_mode, ft_query_tokens)) continue;
 
-            const br_rls_gop = try branch_rls_counts.getOrPut(allocator, sr.logical_branch_id);
-            if (!br_rls_gop.found_existing) br_rls_gop.value_ptr.* = 0;
-            const br_nv_gop = try branch_nonvis_counts.getOrPut(allocator, sr.logical_branch_id);
-            if (!br_nv_gop.found_existing) br_nv_gop.value_ptr.* = 0;
+                            total_authorized_rows += 1;
+                            for (agg_spec.group_by, 0..) |gf, gi| {
+                                key_vals_stack[gi] = if (std.mem.eql(u8, gf, "__path__"))
+                                    .{ .string = rec.path.bytes }
+                                else
+                                    partition.index_manager.getFieldByName(rec.payload, gf);
+                            }
+                            const g_vals = key_vals_stack[0..agg_spec.group_by.len];
+                            key_buf.clearRetainingCapacity();
+                            try agg_mod.encodeGroupKey(&key_buf, allocator, g_vals);
 
-            while (try it.next()) |kv| {
-                records_scanned += 1;
-                if (!rls_residual_active) {
-                    authorized_scanned += 1;
-                    if (plan.used_unindexed_scan and budget.unindexed_scan_threshold > 0 and authorized_scanned > budget.unindexed_scan_threshold) {
-                        return .{ .err = .{
-                            .code = .index_required,
-                            .suggested_index = if (plan.suggested_index) |si| try si.clone(allocator) else null,
-                            .message = try allocator.dupe(u8, "unindexed aggregate scan exceeded unindexed_scan_threshold"),
-                        } };
-                    }
-                    if (authorized_scanned > eff_max_scan) {
-                        return .{ .err = .{
-                            .code = .query_too_expensive,
-                            .message = try allocator.dupe(u8, "max_agg_scan_records budget exceeded"),
-                        } };
+                            const grp_state = table.getOrCreateGroup(allocator, key_buf.items, g_vals, agg_spec.aggs.len) catch |err| {
+                                return mapAggError(allocator, err);
+                            };
+                            for (agg_spec.aggs, 0..) |expr, ai| {
+                                const fv: Value = if (expr.field) |fld|
+                                    partition.index_manager.getFieldByName(rec.payload, fld)
+                                else
+                                    .null;
+                                grp_state.accs[ai].addValue(allocator, expr.op, expr.field != null, fv, &table.agg_bytes, eff_max_mem) catch |err| {
+                                    return mapAggError(allocator, err);
+                                };
+                            }
+                        }
                     }
                 }
+            }
+        }
 
-                _ = scratch_arena.reset(.retain_capacity);
-                const scratch = scratch_arena.allocator();
+        if (!used_ft_agg_index) {
+            for (plan.scan_ranges) |sr| {
+                var it = try engine.lsm.iterator(sr.start_key, sr.end_key, snap_seq);
+                defer it.deinit();
 
-                var rec: RecordEnvelope = undefined;
-                var skip_non_visible = false;
-                if (sr.index_def) |idx_meta| {
-                    const idx_def = idx_meta.asDef();
-                    const view = try IndexManager.extractIndexKeyPathView(kv.key, &idx_def, scratch);
-                    const path = Path{ .bytes = view.path };
-                    if (plan.collection_group) |cg| {
-                        if (!matchesCollectionGroupPath(cg, engine.boundaries, path)) skip_non_visible = true;
-                    } else if (!path.hasPrefix(plan.collection_path) or path.eql(plan.collection_path)) {
-                        skip_non_visible = true;
-                    } else if (plan.shallow) {
-                        if (path.depth() != base_depth + 1) skip_non_visible = true;
-                    } else if (plan.depth) |md| {
-                        const d = path.depth();
-                        if (d < base_depth or (d - base_depth) > md) skip_non_visible = true;
+                const br_rls_gop = try branch_rls_counts.getOrPut(allocator, sr.logical_branch_id);
+                if (!br_rls_gop.found_existing) br_rls_gop.value_ptr.* = 0;
+                const br_nv_gop = try branch_nonvis_counts.getOrPut(allocator, sr.logical_branch_id);
+                if (!br_nv_gop.found_existing) br_nv_gop.value_ptr.* = 0;
+
+                while (try it.next()) |kv| {
+                    records_scanned += 1;
+                    if (!rls_residual_active) {
+                        authorized_scanned += 1;
+                        if (plan.used_unindexed_scan and budget.unindexed_scan_threshold > 0 and authorized_scanned > budget.unindexed_scan_threshold) {
+                            return .{ .err = .{
+                                .code = .index_required,
+                                .suggested_index = if (plan.suggested_index) |si| try si.clone(allocator) else null,
+                                .message = try allocator.dupe(u8, "unindexed aggregate scan exceeded unindexed_scan_threshold"),
+                            } };
+                        }
+                        if (authorized_scanned > eff_max_scan) {
+                            return .{ .err = .{
+                                .code = .query_too_expensive,
+                                .message = try allocator.dupe(u8, "max_agg_scan_records budget exceeded"),
+                            } };
+                        }
                     }
-                    if (!skip_non_visible and needs_dedup and seen_paths.contains(path.bytes)) {
-                        skip_non_visible = true;
-                    }
-                    if (!skip_non_visible) {
-                        if (try engine.getEnvelopeDirectWithAllocator(scratch, plan.partition_id, path, snap_seq)) |found| {
-                            rec = found;
-                        } else {
+
+                    _ = scratch_arena.reset(.retain_capacity);
+                    const scratch = scratch_arena.allocator();
+
+                    var rec: RecordEnvelope = undefined;
+                    var skip_non_visible = false;
+                    if (sr.index_def) |idx_meta| {
+                        const idx_def = idx_meta.asDef();
+                        const view = try IndexManager.extractIndexKeyPathView(kv.key, &idx_def, scratch);
+                        const path = Path{ .bytes = view.path };
+                        if (plan.collection_group) |cg| {
+                            if (!matchesCollectionGroupPath(cg, engine.boundaries, path)) skip_non_visible = true;
+                        } else if (!path.hasPrefix(plan.collection_path) or path.eql(plan.collection_path)) {
+                            skip_non_visible = true;
+                        } else if (plan.shallow) {
+                            if (path.depth() != base_depth + 1) skip_non_visible = true;
+                        } else if (plan.depth) |md| {
+                            const d = path.depth();
+                            if (d < base_depth or (d - base_depth) > md) skip_non_visible = true;
+                        }
+                        if (!skip_non_visible and needs_dedup and seen_paths.contains(path.bytes)) {
                             skip_non_visible = true;
                         }
-                    }
-                } else {
-                    const parsed = try partition.partition_engine.decodeRecordKey(scratch, kv.key);
-                    if (plan.collection_group) |cg| {
-                        if (!matchesCollectionGroupPath(cg, engine.boundaries, parsed.path)) skip_non_visible = true;
-                    } else if (!parsed.path.hasPrefix(plan.collection_path) or parsed.path.eql(plan.collection_path)) {
-                        skip_non_visible = true;
-                    } else if (plan.shallow) {
-                        if (parsed.path.depth() != base_depth + 1) skip_non_visible = true;
-                    } else if (plan.depth) |md| {
-                        const d = parsed.path.depth();
-                        if (d < base_depth or (d - base_depth) > md) skip_non_visible = true;
-                    }
-                    if (!skip_non_visible and needs_dedup and seen_paths.contains(parsed.path.bytes)) {
-                        skip_non_visible = true;
-                    }
-                    if (!skip_non_visible) {
-                        rec = try storage_codec.decodeRecordValueTrusted(scratch, parsed.partition_id, parsed.path, kv.value);
-                    }
-                }
-
-                if (skip_non_visible or rec.deleted) {
-                    if (rls_residual_active) {
-                        br_nv_gop.value_ptr.* += 1;
-                        if (br_nv_gop.value_ptr.* > eff_max_rls_filtered) {
-                            return .{ .err = .{
-                                .code = .query_too_expensive,
-                                .message = try allocator.dupe(u8, "rls filtered aggregate scan budget exceeded"),
-                            } };
+                        if (!skip_non_visible) {
+                            if (try engine.getEnvelopeDirectWithAllocator(scratch, plan.partition_id, path, snap_seq)) |found| {
+                                rec = found;
+                            } else {
+                                skip_non_visible = true;
+                            }
+                        }
+                    } else {
+                        const parsed = try partition.partition_engine.decodeRecordKey(scratch, kv.key);
+                        if (plan.collection_group) |cg| {
+                            if (!matchesCollectionGroupPath(cg, engine.boundaries, parsed.path)) skip_non_visible = true;
+                        } else if (!parsed.path.hasPrefix(plan.collection_path) or parsed.path.eql(plan.collection_path)) {
+                            skip_non_visible = true;
+                        } else if (plan.shallow) {
+                            if (parsed.path.depth() != base_depth + 1) skip_non_visible = true;
+                        } else if (plan.depth) |md| {
+                            const d = parsed.path.depth();
+                            if (d < base_depth or (d - base_depth) > md) skip_non_visible = true;
+                        }
+                        if (!skip_non_visible and needs_dedup and seen_paths.contains(parsed.path.bytes)) {
+                            skip_non_visible = true;
+                        }
+                        if (!skip_non_visible) {
+                            rec = try storage_codec.decodeRecordValueTrusted(scratch, parsed.partition_id, parsed.path, kv.value);
                         }
                     }
-                    continue;
-                }
 
-                // STRICT ROW-LEVEL RLS BEFORE FILTERS, DEDUP, ACCUMULATION, OR TYPE/OVERFLOW CHECKS!
-                if (rls_residual_active) {
-                    const allowed = if (prepared_rls) |*prep|
-                        engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
-                    else
-                        engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
-                    if (!allowed) {
-                        rls_filtered += 1;
-                        br_rls_gop.value_ptr.* += 1;
-                        if (br_rls_gop.value_ptr.* > eff_max_rls_filtered or rls_filtered > eff_max_total_rls) {
-                            return .{ .err = .{
-                                .code = .query_too_expensive,
-                                .message = try allocator.dupe(u8, "rls filtered aggregate scan budget exceeded"),
-                            } };
+                    if (skip_non_visible or rec.deleted) {
+                        if (rls_residual_active) {
+                            br_nv_gop.value_ptr.* += 1;
+                            if (br_nv_gop.value_ptr.* > eff_max_rls_filtered) {
+                                return .{ .err = .{
+                                    .code = .query_too_expensive,
+                                    .message = try allocator.dupe(u8, "rls filtered aggregate scan budget exceeded"),
+                                } };
+                            }
                         }
                         continue;
                     }
-                    authorized_scanned += 1;
-                    if (plan.used_unindexed_scan and budget.unindexed_scan_threshold > 0 and authorized_scanned > budget.unindexed_scan_threshold) {
-                        return .{ .err = .{
-                            .code = .index_required,
-                            .suggested_index = if (plan.suggested_index) |si| try si.clone(allocator) else null,
-                            .message = try allocator.dupe(u8, "unindexed aggregate scan exceeded unindexed_scan_threshold"),
-                        } };
-                    }
-                    if (authorized_scanned > eff_max_scan) {
-                        return .{ .err = .{
-                            .code = .query_too_expensive,
-                            .message = try allocator.dupe(u8, "max_agg_scan_records budget exceeded"),
-                        } };
-                    }
-                }
 
-                if (!matchesAllFilters(rec.payload, rec.path, sr.branch_filters)) continue;
-                if (plan.geo) |gq| {
-                    const gval = partition.index_manager.getFieldByName(rec.payload, gq.field);
-                    const gpt = partition.geo.extractGeoPoint(gval) orelse continue;
-                    switch (gq.kind) {
-                        .within_box => {
-                            const gb = gq.box.?;
-                            if (!partition.geo.pointInGeoBox(gpt, .{ .min_lat = gb.min_lat, .min_lng = gb.min_lng, .max_lat = gb.max_lat, .max_lng = gb.max_lng })) continue;
-                        },
-                        .near => {
-                            const gn = gq.near.?;
-                            if (partition.geo.haversineMeters(gn.lat, gn.lng, gpt.lat, gpt.lng) > gn.radius_meters) continue;
-                        },
-                    }
-                }
-                if (plan.fulltext) |ftq| {
-                    if (!try matchesFulltext(scratch, rec.payload, ftq.field, ftq.match_mode, ft_query_tokens)) continue;
-                }
-
-                if (needs_dedup) {
-                    if (seen_paths.contains(rec.path.bytes)) continue;
-                    const pk = try allocator.dupe(u8, rec.path.bytes);
-                    errdefer allocator.free(pk);
-                    try seen_paths.put(allocator, pk, {});
-                }
-
-                total_authorized_rows += 1;
-
-                for (agg_spec.group_by, 0..) |gf, gi| {
-                    key_vals_stack[gi] = if (std.mem.eql(u8, gf, "__path__"))
-                        .{ .string = rec.path.bytes }
-                    else
-                        partition.index_manager.getFieldByName(rec.payload, gf);
-                }
-                const g_vals = key_vals_stack[0..agg_spec.group_by.len];
-                key_buf.clearRetainingCapacity();
-                try agg_mod.encodeGroupKey(&key_buf, allocator, g_vals);
-
-                if (use_streaming) {
-                    const is_same_group = if (cur_key_bytes) |ck| std.mem.eql(u8, ck, key_buf.items) else false;
-                    if (!is_same_group) {
-                        if (cur_accs) |accs| {
-                            const finalized = finalizeStreamingGroup(allocator, agg_spec, cur_key_vals.?, accs) catch |err| return mapAggError(allocator, err);
-                            try stream_groups.append(allocator, finalized);
-                            for (accs) |*a| a.deinit(allocator);
-                            allocator.free(accs);
-                            cur_accs = null;
-                            for (cur_key_vals.?) |v| v.deinit(allocator);
-                            allocator.free(cur_key_vals.?);
-                            cur_key_vals = null;
-                            allocator.free(cur_key_bytes.?);
-                            cur_key_bytes = null;
+                    // STRICT ROW-LEVEL RLS BEFORE FILTERS, DEDUP, ACCUMULATION, OR TYPE/OVERFLOW CHECKS!
+                    if (rls_residual_active) {
+                        const allowed = if (prepared_rls) |*prep|
+                            engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
+                        else
+                            engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
+                        if (!allowed) {
+                            rls_filtered += 1;
+                            br_rls_gop.value_ptr.* += 1;
+                            if (br_rls_gop.value_ptr.* > eff_max_rls_filtered or rls_filtered > eff_max_total_rls) {
+                                return .{ .err = .{
+                                    .code = .query_too_expensive,
+                                    .message = try allocator.dupe(u8, "rls filtered aggregate scan budget exceeded"),
+                                } };
+                            }
+                            continue;
                         }
-                        if (stream_groups.items.len >= eff_max_groups) {
+                        authorized_scanned += 1;
+                        if (plan.used_unindexed_scan and budget.unindexed_scan_threshold > 0 and authorized_scanned > budget.unindexed_scan_threshold) {
                             return .{ .err = .{
-                                .code = .query_too_expensive,
-                                .message = try allocator.dupe(u8, "aggregate groups exceeded max_agg_groups"),
+                                .code = .index_required,
+                                .suggested_index = if (plan.suggested_index) |si| try si.clone(allocator) else null,
+                                .message = try allocator.dupe(u8, "unindexed aggregate scan exceeded unindexed_scan_threshold"),
                             } };
                         }
-                        cur_key_bytes = try allocator.dupe(u8, key_buf.items);
-                        const kvs = try allocator.alloc(Value, g_vals.len);
-                        var ki: usize = 0;
-                        var kvs_owned = true;
-                        defer if (kvs_owned) {
-                            for (kvs[0..ki]) |v| v.deinit(allocator);
-                            allocator.free(kvs);
-                        };
-                        for (g_vals, 0..) |gv, i| {
-                            kvs[i] = try gv.clone(allocator);
-                            stream_mem_bytes +|= agg_mod.estimateValueMemBytes(gv);
-                            ki += 1;
-                        }
-                        if (stream_mem_bytes > eff_max_mem) {
+                        if (authorized_scanned > eff_max_scan) {
                             return .{ .err = .{
                                 .code = .query_too_expensive,
-                                .message = try allocator.dupe(u8, "aggregate memory exceeded max_agg_memory_bytes"),
+                                .message = try allocator.dupe(u8, "max_agg_scan_records budget exceeded"),
                             } };
                         }
-                        cur_key_vals = kvs;
-                        kvs_owned = false;
-                        const accs = try allocator.alloc(agg_mod.AggAccumulator, agg_spec.aggs.len);
-                        for (accs) |*a| a.* = .{};
-                        cur_accs = accs;
                     }
-                    for (agg_spec.aggs, 0..) |expr, ai| {
-                        const fv: Value = if (expr.field) |fld|
-                            partition.index_manager.getFieldByName(rec.payload, fld)
+
+                    if (!matchesAllFilters(rec.payload, rec.path, sr.branch_filters)) continue;
+                    if (plan.geo) |gq| {
+                        const gval = partition.index_manager.getFieldByName(rec.payload, gq.field);
+                        const gpt = partition.geo.extractGeoPoint(gval) orelse continue;
+                        switch (gq.kind) {
+                            .within_box => {
+                                const gb = gq.box.?;
+                                if (!partition.geo.pointInGeoBox(gpt, .{ .min_lat = gb.min_lat, .min_lng = gb.min_lng, .max_lat = gb.max_lat, .max_lng = gb.max_lng })) continue;
+                            },
+                            .near => {
+                                const gn = gq.near.?;
+                                if (partition.geo.haversineMeters(gn.lat, gn.lng, gpt.lat, gpt.lng) > gn.radius_meters) continue;
+                            },
+                        }
+                    }
+                    if (plan.fulltext) |ftq| {
+                        if (!try matchesFulltext(scratch, rec.payload, ftq.field, ftq.match_mode, ft_query_tokens)) continue;
+                    }
+
+                    if (needs_dedup) {
+                        if (seen_paths.contains(rec.path.bytes)) continue;
+                        const pk = try allocator.dupe(u8, rec.path.bytes);
+                        errdefer allocator.free(pk);
+                        try seen_paths.put(allocator, pk, {});
+                    }
+
+                    total_authorized_rows += 1;
+
+                    for (agg_spec.group_by, 0..) |gf, gi| {
+                        key_vals_stack[gi] = if (std.mem.eql(u8, gf, "__path__"))
+                            .{ .string = rec.path.bytes }
                         else
-                            .null;
-                        cur_accs.?[ai].addValue(allocator, expr.op, expr.field != null, fv, &stream_mem_bytes, eff_max_mem) catch |err| {
+                            partition.index_manager.getFieldByName(rec.payload, gf);
+                    }
+                    const g_vals = key_vals_stack[0..agg_spec.group_by.len];
+                    key_buf.clearRetainingCapacity();
+                    try agg_mod.encodeGroupKey(&key_buf, allocator, g_vals);
+
+                    if (use_streaming) {
+                        const is_same_group = if (cur_key_bytes) |ck| std.mem.eql(u8, ck, key_buf.items) else false;
+                        if (!is_same_group) {
+                            if (cur_accs) |accs| {
+                                const finalized = finalizeStreamingGroup(allocator, agg_spec, cur_key_vals.?, accs) catch |err| return mapAggError(allocator, err);
+                                errdefer finalized.deinit(allocator);
+                                try stream_groups.append(allocator, finalized);
+                                for (accs) |*a| a.deinit(allocator);
+                                allocator.free(accs);
+                                cur_accs = null;
+                                for (cur_key_vals.?) |v| v.deinit(allocator);
+                                allocator.free(cur_key_vals.?);
+                                cur_key_vals = null;
+                                allocator.free(cur_key_bytes.?);
+                                cur_key_bytes = null;
+                            }
+                            if (stream_groups.items.len >= eff_max_groups) {
+                                return .{ .err = .{
+                                    .code = .query_too_expensive,
+                                    .message = try allocator.dupe(u8, "aggregate groups exceeded max_agg_groups"),
+                                } };
+                            }
+                            cur_key_bytes = try allocator.dupe(u8, key_buf.items);
+                            const kvs = try allocator.alloc(Value, g_vals.len);
+                            var ki: usize = 0;
+                            var kvs_owned = true;
+                            defer if (kvs_owned) {
+                                for (kvs[0..ki]) |v| v.deinit(allocator);
+                                allocator.free(kvs);
+                            };
+                            for (g_vals, 0..) |gv, i| {
+                                kvs[i] = try gv.clone(allocator);
+                                stream_mem_bytes +|= agg_mod.estimateValueMemBytes(gv);
+                                ki += 1;
+                            }
+                            if (stream_mem_bytes > eff_max_mem) {
+                                return .{ .err = .{
+                                    .code = .query_too_expensive,
+                                    .message = try allocator.dupe(u8, "aggregate memory exceeded max_agg_memory_bytes"),
+                                } };
+                            }
+                            cur_key_vals = kvs;
+                            kvs_owned = false;
+                            const accs = try allocator.alloc(agg_mod.AggAccumulator, agg_spec.aggs.len);
+                            for (accs) |*a| a.* = .{};
+                            cur_accs = accs;
+                        }
+                        for (agg_spec.aggs, 0..) |expr, ai| {
+                            const fv: Value = if (expr.field) |fld|
+                                partition.index_manager.getFieldByName(rec.payload, fld)
+                            else
+                                .null;
+                            cur_accs.?[ai].addValue(allocator, expr.op, expr.field != null, fv, &stream_mem_bytes, eff_max_mem) catch |err| {
+                                return mapAggError(allocator, err);
+                            };
+                        }
+                    } else {
+                        const grp_state = table.getOrCreateGroup(allocator, key_buf.items, g_vals, agg_spec.aggs.len) catch |err| {
                             return mapAggError(allocator, err);
                         };
-                    }
-                } else {
-                    const grp_state = table.getOrCreateGroup(allocator, key_buf.items, g_vals, agg_spec.aggs.len) catch |err| {
-                        return mapAggError(allocator, err);
-                    };
-                    for (agg_spec.aggs, 0..) |expr, ai| {
-                        const fv: Value = if (expr.field) |fld|
-                            partition.index_manager.getFieldByName(rec.payload, fld)
-                        else
-                            .null;
-                        grp_state.accs[ai].addValue(allocator, expr.op, expr.field != null, fv, &table.agg_bytes, eff_max_mem) catch |err| {
-                            return mapAggError(allocator, err);
-                        };
+                        for (agg_spec.aggs, 0..) |expr, ai| {
+                            const fv: Value = if (expr.field) |fld|
+                                partition.index_manager.getFieldByName(rec.payload, fld)
+                            else
+                                .null;
+                            grp_state.accs[ai].addValue(allocator, expr.op, expr.field != null, fv, &table.agg_bytes, eff_max_mem) catch |err| {
+                                return mapAggError(allocator, err);
+                            };
+                        }
                     }
                 }
             }
@@ -3204,6 +3408,7 @@ pub const Executor = struct {
         if (use_streaming) {
             if (cur_accs) |accs| {
                 const finalized = finalizeStreamingGroup(allocator, agg_spec, cur_key_vals.?, accs) catch |err| return mapAggError(allocator, err);
+                errdefer finalized.deinit(allocator);
                 try stream_groups.append(allocator, finalized);
                 for (accs) |*a| a.deinit(allocator);
                 allocator.free(accs);
@@ -3387,7 +3592,31 @@ fn computeCursorSeekStartKey(
     if (sr.index_def) |idx_meta| {
         if (idx_meta.kind != .scalar and idx_meta.kind != .composite) return null;
         if (pc.last_sort_tuple.len != plan.order_by.len) return null;
-        if (idx_meta.fields.len == 0) return null;
+        if (idx_meta.fields.len == 0) {
+            // Pure collection-group presence index: `[0x02] || partition || index_id || path`
+            if (plan.order_by.len > 1) return null;
+            if (plan.order_by.len == 1) {
+                if (!std.mem.eql(u8, plan.order_by[0].field, "__path__") or plan.order_by[0].direction != .asc) {
+                    return null;
+                }
+            }
+            const base = storage_codec.encodeIndexKey(
+                allocator,
+                plan.partition_id,
+                idx_meta.id,
+                &.{},
+                pc.last_path,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            };
+            defer allocator.free(base);
+
+            const seek = try allocator.alloc(u8, base.len + 1);
+            @memcpy(seek[0..base.len], base);
+            seek[base.len] = 0x00;
+            return seek;
+        }
 
         const comps = try allocator.alloc(storage_codec.IndexKeyComponent, idx_meta.fields.len);
         defer allocator.free(comps);

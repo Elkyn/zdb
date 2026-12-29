@@ -745,13 +745,21 @@ pub const FulltextIndex = struct {
             b,
             max_hits,
             null,
+            false,
+            true,
         );
     }
 
     /// Collection-scoped bounded Okapi BM25 ranking over `FulltextIndex`.
-    /// - Filters candidate paths by `collection_path` prefix BEFORE scoring & truncating.
-    /// - Falls back to `part.postings` (`doc_count`/`total_tokens`) when `field != null` and
-    ///   `part.by_field.get(field)` is null (e.g., all-fields fulltext index `def.fields.len == 0`).
+    /// - Filters candidate paths by `collection_path` prefix (and `shallow` direct-child check)
+    ///   BEFORE scoring & truncating.
+    /// - Computes collection-scoped `n_docs`, `avgdl`, and per-token `df` strictly over documents
+    ///   matching `(collection_path, shallow)` when `collection_path != null` so sibling collections
+    ///   never leak term-frequency statistics into BM25 scores.
+    /// - When `field != null` and `!use_global_fallback` (declared-field index), requires an exact
+    ///   `part.by_field` entry and returns empty immediately if absent (never falls back to global).
+    /// - When `field == null` or `use_global_fallback == true` (all-fields index), reads
+    ///   `part.postings` / `part.doc_tokens` directly so another collection's `by_field` never shadows it.
     /// - Uses bounded Top-K min-heap retention (`O(N log K)` time, `O(K)` retained hits).
     pub fn searchBm25BoundedScoped(
         self: *const FulltextIndex,
@@ -764,6 +772,8 @@ pub const FulltextIndex = struct {
         b: f32,
         max_hits: usize,
         collection_path: ?[]const u8,
+        shallow: bool,
+        use_global_fallback: bool,
     ) SearchError![]Bm25Hit {
         @constCast(&self.rwlock).lockShared();
         defer @constCast(&self.rwlock).unlockShared();
@@ -788,15 +798,31 @@ pub const FulltextIndex = struct {
         }
         if (uniq_toks.items.len == 0) return try allocator.alloc(Bm25Hit, 0);
 
-        const scope_opt: ?*const ScopedInverted = if (field) |fld| blk_f: {
-            if (fld.len == 0) break :blk_f null;
-            break :blk_f part.by_field.getPtr(fld);
+        const scope_opt: ?*const ScopedInverted = if (field != null and !use_global_fallback) blk_f: {
+            const fld = field.?;
+            if (fld.len == 0) return try allocator.alloc(Bm25Hit, 0);
+            break :blk_f part.by_field.getPtr(fld) orelse return try allocator.alloc(Bm25Hit, 0);
         } else null;
 
         const scope_postings: *const std.StringHashMapUnmanaged(PostingSet) = if (scope_opt) |sc| &sc.postings else &part.postings;
         const scope_docs: *const std.StringHashMapUnmanaged(DocTermStats) = if (scope_opt) |sc| &sc.doc_entries else &part.doc_tokens;
-        const n_docs: u64 = if (scope_opt) |sc| sc.doc_count else part.doc_count;
-        const total_toks: u64 = if (scope_opt) |sc| sc.total_tokens else part.total_tokens;
+
+        var comparisons: usize = 0;
+        var n_docs: u64 = 0;
+        var total_toks: u64 = 0;
+        if (collection_path) |cp| {
+            var dit = scope_docs.iterator();
+            while (dit.next()) |de| {
+                comparisons += 1;
+                if (comparisons > max_search_comparisons) return error.BudgetExceeded;
+                if (!hasCollectionPrefix(de.key_ptr.*, cp, shallow)) continue;
+                n_docs += 1;
+                total_toks += de.value_ptr.dl;
+            }
+        } else {
+            n_docs = if (scope_opt) |sc| sc.doc_count else part.doc_count;
+            total_toks = if (scope_opt) |sc| sc.total_tokens else part.total_tokens;
+        }
 
         if (n_docs == 0 or total_toks == 0) return try allocator.alloc(Bm25Hit, 0);
         const avgdl: f64 = @as(f64, @floatFromInt(total_toks)) / @as(f64, @floatFromInt(n_docs));
@@ -832,12 +858,23 @@ pub const FulltextIndex = struct {
                     const ps = scope_postings.getPtr(tok) orelse return try allocator.alloc(Bm25Hit, 0);
                     if (ps.count() == 0) return try allocator.alloc(Bm25Hit, 0);
                     psets[i] = ps;
-                    const df_f: f64 = @floatFromInt(ps.count());
+                    var scoped_df: usize = 0;
+                    if (collection_path) |cp| {
+                        var kit = ps.keyIterator();
+                        while (kit.next()) |k| {
+                            comparisons += 1;
+                            if (comparisons > max_search_comparisons) return error.BudgetExceeded;
+                            if (hasCollectionPrefix(k.*, cp, shallow)) scoped_df += 1;
+                        }
+                        if (scoped_df == 0) return try allocator.alloc(Bm25Hit, 0);
+                    } else {
+                        scoped_df = ps.count();
+                    }
+                    const df_f: f64 = @floatFromInt(scoped_df);
                     idfs[i] = @log(1.0 + (n_f - df_f + 0.5) / (df_f + 0.5));
                     if (ps.count() < psets[min_idx].count()) min_idx = i;
                 }
                 const base_set = psets[min_idx];
-                var comparisons: usize = 0;
                 var matched_count: usize = 0;
                 var it = base_set.iterator();
                 while (it.next()) |e| {
@@ -845,7 +882,7 @@ pub const FulltextIndex = struct {
                     if (collection_path) |cp| {
                         comparisons += 1;
                         if (comparisons > max_search_comparisons) return error.BudgetExceeded;
-                        if (!hasCollectionPrefix(p_bytes, cp)) continue;
+                        if (!hasCollectionPrefix(p_bytes, cp, shallow)) continue;
                     }
                     const dl_f: f64 = @floatFromInt(if (scope_docs.get(p_bytes)) |ds| ds.dl else 1);
                     const denom_base: f64 = @as(f64, k1) * (1.0 - @as(f64, b) + @as(f64, b) * (dl_f / avgdl));
@@ -877,11 +914,22 @@ pub const FulltextIndex = struct {
             .any_term => {
                 var acc: std.StringHashMapUnmanaged(f64) = .empty;
                 defer acc.deinit(allocator);
-                var comparisons: usize = 0;
                 for (q_toks) |tok| {
                     const ps = scope_postings.getPtr(tok) orelse continue;
                     if (ps.count() == 0) continue;
-                    const df_f: f64 = @floatFromInt(ps.count());
+                    var scoped_df: usize = 0;
+                    if (collection_path) |cp| {
+                        var kit = ps.keyIterator();
+                        while (kit.next()) |k| {
+                            comparisons += 1;
+                            if (comparisons > max_search_comparisons) return error.BudgetExceeded;
+                            if (hasCollectionPrefix(k.*, cp, shallow)) scoped_df += 1;
+                        }
+                        if (scoped_df == 0) continue;
+                    } else {
+                        scoped_df = ps.count();
+                    }
+                    const df_f: f64 = @floatFromInt(scoped_df);
                     const idf = @log(1.0 + (n_f - df_f + 0.5) / (df_f + 0.5));
                     var it = ps.iterator();
                     while (it.next()) |e| {
@@ -889,7 +937,7 @@ pub const FulltextIndex = struct {
                         if (comparisons > max_search_comparisons) return error.BudgetExceeded;
                         const p_bytes = e.key_ptr.*;
                         if (collection_path) |cp| {
-                            if (!hasCollectionPrefix(p_bytes, cp)) continue;
+                            if (!hasCollectionPrefix(p_bytes, cp, shallow)) continue;
                         }
                         const tf_f: f64 = @floatFromInt(e.value_ptr.*);
                         const dl_f: f64 = @floatFromInt(if (scope_docs.get(p_bytes)) |ds| ds.dl else 1);
@@ -964,6 +1012,8 @@ pub const FulltextIndex = struct {
             q_tokens,
             qmode,
             null,
+            false,
+            true,
             max_search_candidates,
             max_search_comparisons,
         );
@@ -980,7 +1030,7 @@ pub const FulltextIndex = struct {
     }
 
     /// Collects deduplicated candidate path slices matching `query_tokens` (in `field` or global
-    /// fallback scope), filtered by `collection_path` prefix under `rwlock.lockShared()`, with
+    /// fallback scope), filtered by `(collection_path, shallow)` under `rwlock.lockShared()`, with
     /// strict `max_candidates` and `max_comparisons` budgets (`error.BudgetExceeded`).
     pub fn collectStrictRlsCandidatesScoped(
         self: *const FulltextIndex,
@@ -990,6 +1040,8 @@ pub const FulltextIndex = struct {
         query_tokens: []const []const u8,
         match_mode: query_ast.FulltextMatchMode,
         collection_path: ?[]const u8,
+        shallow: bool,
+        use_global_fallback: bool,
         max_candidates: usize,
         max_comparisons: usize,
     ) SearchError![]const []u8 {
@@ -1015,9 +1067,10 @@ pub const FulltextIndex = struct {
         }
         if (uniq_toks.items.len == 0) return try allocator.alloc([]u8, 0);
 
-        const scope_opt: ?*const ScopedInverted = if (field) |fld| blk_f: {
-            if (fld.len == 0) break :blk_f null;
-            break :blk_f part.by_field.getPtr(fld);
+        const scope_opt: ?*const ScopedInverted = if (field != null and !use_global_fallback) blk_f: {
+            const fld = field.?;
+            if (fld.len == 0) return try allocator.alloc([]u8, 0);
+            break :blk_f part.by_field.getPtr(fld) orelse return try allocator.alloc([]u8, 0);
         } else null;
         const scope_postings: *const std.StringHashMapUnmanaged(PostingSet) = if (scope_opt) |sc| &sc.postings else &part.postings;
 
@@ -1044,7 +1097,7 @@ pub const FulltextIndex = struct {
                     if (comparisons > max_comparisons) return error.BudgetExceeded;
                     const pb = k.*;
                     if (collection_path) |cp| {
-                        if (!hasCollectionPrefix(pb, cp)) continue;
+                        if (!hasCollectionPrefix(pb, cp, shallow)) continue;
                     }
                     var ok = true;
                     for (psets, 0..) |ps, i| {
@@ -1073,7 +1126,7 @@ pub const FulltextIndex = struct {
                         if (comparisons > max_comparisons) return error.BudgetExceeded;
                         const pb = k.*;
                         if (collection_path) |cp| {
-                            if (!hasCollectionPrefix(pb, cp)) continue;
+                            if (!hasCollectionPrefix(pb, cp, shallow)) continue;
                         }
                         const gop = try seen.getOrPut(allocator, pb);
                         if (!gop.found_existing) {
@@ -1540,13 +1593,23 @@ pub fn collectValueTokenStats(allocator: Allocator, val: Value) Allocator.Error!
     return .{ .dl = dl, .terms = terms };
 }
 
-fn hasCollectionPrefix(path: []const u8, collection_path: []const u8) bool {
-    if (collection_path.len == 0 or std.mem.eql(u8, collection_path, "/")) {
-        return path.len > 1 and path[0] == '/';
+fn hasCollectionPrefix(path: []const u8, col_prefix: []const u8, shallow: bool) bool {
+    if (col_prefix.len == 0 or std.mem.eql(u8, col_prefix, "/")) {
+        if (path.len <= 1 or path[0] != '/') return false;
+        if (shallow) {
+            return std.mem.findScalar(u8, path[1..], '/') == null;
+        }
+        return true;
     }
-    if (path.len <= collection_path.len) return false;
-    if (!std.mem.startsWith(u8, path, collection_path)) return false;
-    return path[collection_path.len] == '/';
+    if (path.len <= col_prefix.len) return false;
+    if (!std.mem.startsWith(u8, path, col_prefix)) return false;
+    if (path[col_prefix.len] != '/') return false;
+    const suffix = path[col_prefix.len + 1 ..];
+    if (suffix.len == 0) return false;
+    if (shallow) {
+        return std.mem.findScalar(u8, suffix, '/') == null;
+    }
+    return true;
 }
 
 fn addTokenCount(
@@ -2019,7 +2082,7 @@ test "FulltextIndex scoped RLS candidates, BM25 collection filter, all-fields fa
 
     const q_toks = [_][]const u8{"zig"};
 
-    // 1. All-fields fallback: field = "body" when by_field has no "body" scope still finds docs via part.postings!
+    // 1. All-fields fallback: field = "body" with use_global_fallback=true reads part.postings directly
     //    AND collection_path = "/orgs/acme/posts" filters out /orgs/acme/notes/n1 BEFORE scoring/truncating!
     {
         const hits = try ft.searchBm25BoundedScoped(
@@ -2032,6 +2095,8 @@ test "FulltextIndex scoped RLS candidates, BM25 collection filter, all-fields fa
             0.75,
             1,
             "/orgs/acme/posts",
+            false,
+            true,
         );
         defer FulltextIndex.freeBm25Hits(testing.allocator, hits);
         try testing.expectEqual(@as(usize, 1), hits.len);
@@ -2048,6 +2113,8 @@ test "FulltextIndex scoped RLS candidates, BM25 collection filter, all-fields fa
             &q_toks,
             .all_terms,
             "/orgs/acme/posts",
+            false,
+            true,
             10,
             100,
         );
@@ -2062,12 +2129,12 @@ test "FulltextIndex scoped RLS candidates, BM25 collection filter, all-fields fa
     // Exceeding max_candidates returns BudgetExceeded
     try testing.expectError(
         error.BudgetExceeded,
-        ft.collectStrictRlsCandidatesScoped(testing.allocator, "acme", "body", &q_toks, .all_terms, "/orgs/acme/posts", 1, 100),
+        ft.collectStrictRlsCandidatesScoped(testing.allocator, "acme", "body", &q_toks, .all_terms, "/orgs/acme/posts", false, true, 1, 100),
     );
     // Exceeding max_comparisons returns BudgetExceeded
     try testing.expectError(
         error.BudgetExceeded,
-        ft.collectStrictRlsCandidatesScoped(testing.allocator, "acme", "body", &q_toks, .all_terms, "/orgs/acme/posts", 10, 1),
+        ft.collectStrictRlsCandidatesScoped(testing.allocator, "acme", "body", &q_toks, .all_terms, "/orgs/acme/posts", false, true, 10, 1),
     );
 
     // 3. Long document with >16,384 total token occurrences still indexes late unique term ("needle")
@@ -2092,6 +2159,8 @@ test "FulltextIndex scoped RLS candidates, BM25 collection filter, all-fields fa
         &needle_toks,
         .all_terms,
         "/orgs/acme/posts",
+        false,
+        true,
         10,
         100,
     );
@@ -2101,4 +2170,182 @@ test "FulltextIndex scoped RLS candidates, BM25 collection filter, all-fields fa
     }
     try testing.expectEqual(@as(usize, 1), needle_cands.len);
     try testing.expectEqualStrings("/orgs/acme/posts/p_long", needle_cands[0]);
+}
+
+test "FulltextIndex strict field scoping, cross-collection non-shadowing, shallow filter, and BM25 side-channel isolation" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    var rng = io_mod.Rng.init(9904);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "ft_t2", .{});
+    defer lsm.close();
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    var ft = FulltextIndex.init(testing.allocator, &pe);
+    defer ft.deinit();
+
+    // Collection 1 ("posts"): declared-field fulltext index on ["title", "subtitle"]
+    try ft.registerIndex(.{
+        .id = 1,
+        .name = "posts_declared_ft",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .fulltext,
+        .fields = &.{ .{ .name = "title" }, .{ .name = "subtitle" } },
+        .state = .ready,
+    });
+    // Collection 2 ("notes"): all-fields fulltext index (fields.len == 0)
+    try ft.registerIndex(.{
+        .id = 2,
+        .name = "notes_all_ft",
+        .collection_pattern = "/orgs/$orgId/notes/$noteId",
+        .kind = .fulltext,
+        .fields = &.{},
+        .state = .ready,
+    });
+    // Subcollection ("posts/$postId/comments/$commentId"): declared-field index on ["title"]
+    try ft.registerIndex(.{
+        .id = 3,
+        .name = "comments_ft",
+        .collection_pattern = "/orgs/$orgId/posts/$postId/comments/$commentId",
+        .kind = .fulltext,
+        .fields = &.{.{ .name = "title" }},
+        .state = .ready,
+    });
+    // Sibling collection ("secrets"): declared-field index on ["title"]
+    try ft.registerIndex(.{
+        .id = 4,
+        .name = "secrets_ft",
+        .collection_pattern = "/orgs/$orgId/secrets/$secretId",
+        .kind = .fulltext,
+        .fields = &.{.{ .name = "title" }},
+        .state = .ready,
+    });
+
+    const post1 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "title", .value = .{ .string = "quantum database" } },
+    });
+    defer post1.deinit(testing.allocator);
+    const post2 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "title", .value = .{ .string = "ordinary article about trees" } },
+    });
+    defer post2.deinit(testing.allocator);
+    // Note has "quantum" in "title", indexed ONLY via all-fields index (not in by_field["title"])
+    const note1 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "title", .value = .{ .string = "quantum notes guide" } },
+    });
+    defer note1.deinit(testing.allocator);
+    // Subcollection comment with very high TF for "quantum"
+    const comment1 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "title", .value = .{ .string = "quantum quantum quantum quantum quantum" } },
+    });
+    defer comment1.deinit(testing.allocator);
+
+    try ft.indexDocumentDirect("acme", try Path.parse("/orgs/acme/posts/p1"), post1, 1);
+    try ft.indexDocumentDirect("acme", try Path.parse("/orgs/acme/posts/p2"), post2, 2);
+    try ft.indexDocumentDirect("acme", try Path.parse("/orgs/acme/notes/n1"), note1, 3);
+    try ft.indexDocumentDirect("acme", try Path.parse("/orgs/acme/posts/p1/comments/c1"), comment1, 4);
+
+    const q_quantum = [_][]const u8{"quantum"};
+
+    // (a) Declared-field index queried on empty field "subtitle" (use_global_fallback=false) returns 0,
+    //     NEVER falling back to part.postings where "quantum" exists in "title"!
+    {
+        const bm_hits = try ft.searchBm25BoundedScoped(testing.allocator, "acme", "subtitle", &q_quantum, .all_terms, 1.2, 0.75, 10, "/orgs/acme/posts", true, false);
+        defer FulltextIndex.freeBm25Hits(testing.allocator, bm_hits);
+        try testing.expectEqual(@as(usize, 0), bm_hits.len);
+
+        const cands = try ft.collectStrictRlsCandidatesScoped(testing.allocator, "acme", "subtitle", &q_quantum, .all_terms, "/orgs/acme/posts", true, false, 10, 100);
+        defer {
+            for (cands) |p| testing.allocator.free(p);
+            testing.allocator.free(cands);
+        }
+        try testing.expectEqual(@as(usize, 0), cands.len);
+    }
+
+    // (b) Cross-collection by_field["title"] (populated by posts) does NOT shadow all-fields index on notes
+    //     when use_global_fallback == true!
+    {
+        const bm_hits = try ft.searchBm25BoundedScoped(testing.allocator, "acme", "title", &q_quantum, .all_terms, 1.2, 0.75, 10, "/orgs/acme/notes", true, true);
+        defer FulltextIndex.freeBm25Hits(testing.allocator, bm_hits);
+        try testing.expectEqual(@as(usize, 1), bm_hits.len);
+        try testing.expectEqualStrings("/orgs/acme/notes/n1", bm_hits[0].path.bytes);
+
+        const cands = try ft.collectStrictRlsCandidatesScoped(testing.allocator, "acme", "title", &q_quantum, .all_terms, "/orgs/acme/notes", true, true, 10, 100);
+        defer {
+            for (cands) |p| testing.allocator.free(p);
+            testing.allocator.free(cands);
+        }
+        try testing.expectEqual(@as(usize, 1), cands.len);
+        try testing.expectEqualStrings("/orgs/acme/notes/n1", cands[0]);
+    }
+
+    // (c) shallow == true excludes subcollection comments BEFORE Top-K truncation!
+    var baseline_all_terms_score: f32 = 0.0;
+    var baseline_any_term_score: f32 = 0.0;
+    {
+        // With shallow=false and max_hits=1, high-TF comment c1 wins Top-1
+        const deep_hits = try ft.searchBm25BoundedScoped(testing.allocator, "acme", "title", &q_quantum, .all_terms, 1.2, 0.75, 1, "/orgs/acme/posts", false, false);
+        defer FulltextIndex.freeBm25Hits(testing.allocator, deep_hits);
+        try testing.expectEqual(@as(usize, 1), deep_hits.len);
+        try testing.expectEqualStrings("/orgs/acme/posts/p1/comments/c1", deep_hits[0].path.bytes);
+
+        // With shallow=true and max_hits=1, subcollection c1 is excluded BEFORE Top-K so direct child p1 wins!
+        const shallow_hits = try ft.searchBm25BoundedScoped(testing.allocator, "acme", "title", &q_quantum, .all_terms, 1.2, 0.75, 1, "/orgs/acme/posts", true, false);
+        defer FulltextIndex.freeBm25Hits(testing.allocator, shallow_hits);
+        try testing.expectEqual(@as(usize, 1), shallow_hits.len);
+        try testing.expectEqualStrings("/orgs/acme/posts/p1", shallow_hits[0].path.bytes);
+        baseline_all_terms_score = shallow_hits[0].score;
+
+        const shallow_any = try ft.searchBm25BoundedScoped(testing.allocator, "acme", "title", &q_quantum, .any_term, 1.2, 0.75, 1, "/orgs/acme/posts", true, false);
+        defer FulltextIndex.freeBm25Hits(testing.allocator, shallow_any);
+        try testing.expectEqual(@as(usize, 1), shallow_any.len);
+        try testing.expectEqualStrings("/orgs/acme/posts/p1", shallow_any[0].path.bytes);
+        baseline_any_term_score = shallow_any[0].score;
+
+        // collectStrictRlsCandidatesScoped with shallow=true also excludes subcollection c1
+        const shallow_cands = try ft.collectStrictRlsCandidatesScoped(testing.allocator, "acme", "title", &q_quantum, .all_terms, "/orgs/acme/posts", true, false, 10, 100);
+        defer {
+            for (shallow_cands) |p| testing.allocator.free(p);
+            testing.allocator.free(shallow_cands);
+        }
+        try testing.expectEqual(@as(usize, 1), shallow_cands.len);
+        try testing.expectEqualStrings("/orgs/acme/posts/p1", shallow_cands[0]);
+    }
+
+    // (d) Sibling collection docs in "/orgs/acme/secrets" MUST NOT alter bm25_score of "/orgs/acme/posts"!
+    const secret_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "title", .value = .{ .string = "quantum classified payload with many extra tokens to skew avgdl and df" } },
+    });
+    defer secret_doc.deinit(testing.allocator);
+    for (0..25) |i| {
+        var sbuf: [64]u8 = undefined;
+        const sp = try std.fmt.bufPrint(&sbuf, "/orgs/acme/secrets/s{d}", .{i});
+        try ft.indexDocumentDirect("acme", try Path.parse(sp), secret_doc, 10 + i);
+    }
+
+    {
+        const after_all = try ft.searchBm25BoundedScoped(testing.allocator, "acme", "title", &q_quantum, .all_terms, 1.2, 0.75, 1, "/orgs/acme/posts", true, false);
+        defer FulltextIndex.freeBm25Hits(testing.allocator, after_all);
+        try testing.expectEqual(@as(usize, 1), after_all.len);
+        try testing.expectEqualStrings("/orgs/acme/posts/p1", after_all[0].path.bytes);
+        try testing.expectEqual(baseline_all_terms_score, after_all[0].score);
+
+        const after_any = try ft.searchBm25BoundedScoped(testing.allocator, "acme", "title", &q_quantum, .any_term, 1.2, 0.75, 1, "/orgs/acme/posts", true, false);
+        defer FulltextIndex.freeBm25Hits(testing.allocator, after_any);
+        try testing.expectEqual(@as(usize, 1), after_any.len);
+        try testing.expectEqualStrings("/orgs/acme/posts/p1", after_any[0].path.bytes);
+        try testing.expectEqual(baseline_any_term_score, after_any[0].score);
+    }
 }

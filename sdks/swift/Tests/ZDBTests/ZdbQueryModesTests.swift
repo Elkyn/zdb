@@ -516,7 +516,7 @@ struct ZdbQueryModesTests {
             geoMaxLevel: 20,
             collectionGroup: true
         )
-        let frame = ZdbWireCodec.encodeAdminIndexReq(requestId: 300, action: .add, def: geoCgDef)
+        let frame = try ZdbWireCodec.encodeAdminIndexReq(requestId: 300, action: .add, def: geoCgDef)
         let (hdr, payload) = try ZdbWireCodec.decodeFrame(frame)
         #expect(hdr.msgType == .adminIndexReq)
         // Last 4 bytes must be [v3_flags=0x06, curve=0, min=4, max=20]
@@ -536,7 +536,7 @@ struct ZdbQueryModesTests {
             fields: [IndexFieldDef(name: "createdAt", direction: .desc)],
             collectionGroup: true
         )
-        let frame2 = ZdbWireCodec.encodeAdminIndexReq(requestId: 301, action: .add, def: scalarCgDef)
+        let frame2 = try ZdbWireCodec.encodeAdminIndexReq(requestId: 301, action: .add, def: scalarCgDef)
         let (_, payload2) = try ZdbWireCodec.decodeFrame(frame2)
         #expect(payload2.last == 0x04)
         let (_, decDef2) = try ZdbWireCodec.decodeAdminIndexReq(payload2)
@@ -555,7 +555,7 @@ struct ZdbQueryModesTests {
             vectorM: 24,
             vectorEfConstruction: 150
         )
-        let frame3 = ZdbWireCodec.encodeAdminIndexReq(requestId: 302, action: .add, def: vecDef)
+        let frame3 = try ZdbWireCodec.encodeAdminIndexReq(requestId: 302, action: .add, def: vecDef)
         let (_, payload3) = try ZdbWireCodec.decodeFrame(frame3)
         let (_, decDef3) = try ZdbWireCodec.decodeAdminIndexReq(payload3)
         #expect(decDef3 == vecDef)
@@ -797,6 +797,176 @@ struct ZdbQueryModesTests {
         await #expect(throws: ZdbError.self) {
             _ = try await client.at("/").collectionGroup("comments").watch { _ in }
         }
+    }
+
+    @Test("Tour 2 parity: H7 mutation guards, M9 AdminIndexResp v3, M12 pageCursor, M13 count, M14/L1 fulltext, L2 geo f64, L3 geo levels")
+    func testTour2ParityFixes() async throws {
+        // 1. H7: ZdbBuilder rejects every mutation method in collectionGroup mode
+        let store0 = try OfflineStore()
+        let transport0 = MockQueryModeTransport()
+        let client0 = try ZdbClient(transport: transport0, store: store0, isOnline: false)
+        let cgBuilder = try client0.at("/").collectionGroup("comments")
+        await #expect(throws: ZdbError.self) { _ = try await cgBuilder.set(.object(["a": .int64(1)])) }
+        await #expect(throws: ZdbError.self) { _ = try await cgBuilder.patch(["a": .int64(2)]) }
+        await #expect(throws: ZdbError.self) { _ = try await cgBuilder.increment(Int64(1)) }
+        await #expect(throws: ZdbError.self) { _ = try await cgBuilder.increment(Double(1.5)) }
+        await #expect(throws: ZdbError.self) {
+            _ = try await cgBuilder.compareAndSet(expectedRevision: 1, expectedGeneration: 1, value: .object([:]))
+        }
+        await #expect(throws: ZdbError.self) { _ = try await cgBuilder.delete() }
+        await #expect(throws: ZdbError.self) { _ = try await cgBuilder.transaction(partitionId: "p1", ops: []) }
+        await #expect(throws: ZdbError.self) { _ = try await cgBuilder.watch { _ in } }
+
+        // 2. L3: Geo index level validation (reject 0, 31, 200, min > max)
+        for (minL, maxL) in [(UInt8(0), UInt8(20)), (UInt8(4), UInt8(31)), (UInt8(4), UInt8(200)), (UInt8(20), UInt8(4))] {
+            let badGeo = IndexDef(
+                id: 0,
+                name: "bad_geo",
+                collectionPattern: "/places/$id",
+                kind: .geo,
+                state: .ready,
+                fields: [IndexFieldDef(name: "loc", direction: .asc)],
+                geoCurve: 0,
+                geoMinLevel: minL,
+                geoMaxLevel: maxL
+            )
+            #expect(throws: ZdbError.self) {
+                _ = try ZdbWireCodec.encodeAdminIndexReq(requestId: 1, action: .add, def: badGeo)
+            }
+        }
+
+        // 3. M9: AdminIndexResp trailing v3 extension (ext_version == 0x01) round-trip
+        let v3Defs: [IndexDef] = [
+            IndexDef(
+                id: 10,
+                name: "idx_vec",
+                collectionPattern: "/docs/$id",
+                kind: .vector,
+                state: .ready,
+                fields: [IndexFieldDef(name: "emb", direction: .asc)],
+                vectorDimensions: 128,
+                vectorMetric: .dot,
+                vectorM: 24,
+                vectorEfConstruction: 200,
+                collectionGroup: false
+            ),
+            IndexDef(
+                id: 11,
+                name: "idx_geo_cg",
+                collectionPattern: "**/places/$id",
+                kind: .geo,
+                state: .ready,
+                fields: [IndexFieldDef(name: "loc", direction: .asc)],
+                geoCurve: 0,
+                geoMinLevel: 5,
+                geoMaxLevel: 18,
+                collectionGroup: true
+            ),
+            IndexDef(
+                id: 12,
+                name: "idx_scalar",
+                collectionPattern: "/users/$id",
+                kind: .scalar,
+                state: .ready,
+                fields: [IndexFieldDef(name: "age", direction: .desc)],
+                collectionGroup: false
+            ),
+        ]
+        let respFrame = ZdbWireCodec.encodeAdminIndexResp(requestId: 77, defs: v3Defs)
+        let (_, respPayload) = try ZdbWireCodec.decodeFrame(respFrame)
+        let decodedDefs = try ZdbWireCodec.decodeAdminIndexResp(respPayload)
+        #expect(decodedDefs == v3Defs)
+
+        // 4. M14 & L1: OfflineStore fulltext exact token matching ("car" MUST NOT match "cart", empty -> empty)
+        let ftStore = try OfflineStore()
+        try ftStore.putRecords([
+            RecordEnvelope(partitionId: "docs", path: "/docs/d1", revision: 1, generation: 1, deleted: false, payload: .object(["body": .string("red cart")])),
+            RecordEnvelope(partitionId: "docs", path: "/docs/d2", revision: 2, generation: 1, deleted: false, payload: .object(["body": .string("red car")])),
+            RecordEnvelope(partitionId: "docs", path: "/docs/d3", revision: 3, generation: 1, deleted: false, payload: .object(["body": .string("Café au lait")])),
+        ], databaseEpoch: 1)
+        let ftCar = try ftStore.queryWithOverlay(QueryRequest(path: "/docs", fulltext: FulltextQuery(field: "body", query: "car")))
+        #expect(ftCar.data.map(\.path) == ["/docs/d2"])
+        let ftCafe = try ftStore.queryWithOverlay(QueryRequest(path: "/docs", fulltext: FulltextQuery(field: "body", query: "café")))
+        #expect(ftCafe.data.map(\.path) == ["/docs/d3"])
+        let ftEmpty = try ftStore.queryWithOverlay(QueryRequest(path: "/docs", fulltext: FulltextQuery(field: "body", query: "   ")))
+        #expect(ftEmpty.data.isEmpty)
+
+        // 5. M12 + L2: Offline pageCursor (geo f64 precision) & M13 count before limit + incomplete cache server count preservation
+        let pStore = try OfflineStore()
+        try pStore.putRecords([
+            RecordEnvelope(partitionId: "places", path: "/places/z_closer", revision: 1, generation: 1, deleted: false, payload: .object(["rank": .int64(1), "loc": .object(["lat": .float64(1.00000000), "lng": .float64(0.0)])])),
+            RecordEnvelope(partitionId: "places", path: "/places/a_farther", revision: 2, generation: 1, deleted: false, payload: .object(["rank": .int64(2), "loc": .object(["lat": .float64(1.00000004), "lng": .float64(0.0)])])),
+            RecordEnvelope(partitionId: "places", path: "/places/m_third", revision: 3, generation: 1, deleted: false, payload: .object(["rank": .int64(3), "loc": .object(["lat": .float64(1.00100000), "lng": .float64(0.0)])])),
+        ], databaseEpoch: 1)
+
+        // L2: Double precision preserves z_closer < a_farther even when Float(d1) == Float(d2)
+        let d1 = OfflineStore.haversineMeters(lat1: 0, lng1: 0, lat2: 1.00000000, lng2: 0)
+        let d2 = OfflineStore.haversineMeters(lat1: 0, lng1: 0, lat2: 1.00000004, lng2: 0)
+        #expect(d1 < d2)
+        #expect(Float(d1) == Float(d2))
+
+        let geoPage1 = try pStore.queryWithOverlay(QueryRequest(
+            path: "/places",
+            geo: GeoQuery.near(field: "loc", lat: 0.0, lng: 0.0, radiusMeters: 200_000.0),
+            limit: 1
+        ))
+        #expect(geoPage1.data.map(\.path) == ["/places/z_closer"])
+        #expect(geoPage1.nextPageCursor != nil)
+
+        let geoPage2 = try pStore.queryWithOverlay(QueryRequest(
+            path: "/places",
+            geo: GeoQuery.near(field: "loc", lat: 0.0, lng: 0.0, radiusMeters: 200_000.0),
+            limit: 1,
+            pageCursor: geoPage1.nextPageCursor
+        ))
+        #expect(geoPage2.data.map(\.path) == ["/places/a_farther"])
+        #expect(geoPage2.nextPageCursor != nil)
+
+        let geoPage3 = try pStore.queryWithOverlay(QueryRequest(
+            path: "/places",
+            geo: GeoQuery.near(field: "loc", lat: 0.0, lng: 0.0, radiusMeters: 200_000.0),
+            limit: 1,
+            pageCursor: geoPage2.nextPageCursor
+        ))
+        #expect(geoPage3.data.map(\.path) == ["/places/m_third"])
+        #expect(geoPage3.nextPageCursor == nil)
+
+        // M13: Offline count BEFORE limit truncation
+        let countTransport = CountMockTransport(serverCount: 50)
+        let offlineClient = try ZdbClient(transport: countTransport, store: pStore, isOnline: false)
+        let offCount = try await offlineClient.at("/places").limit(1).count()
+        #expect(offCount.data == 3)
+
+        // M13: Online count with incomplete local cache + pending write MUST preserve authoritative server count (50)
+        _ = try await offlineClient.at("/places/pending1").set(.object(["rank": .int64(99)]))
+        offlineClient.setOnline(true)
+        let onCountIncomplete = try await offlineClient.at("/places").count()
+        #expect(onCountIncomplete.data == 50)
+    }
+}
+
+private final class CountMockTransport: ZdbTransport, @unchecked Sendable {
+    let defaultClientId = "mock-count"
+    let serverCount: UInt64
+    init(serverCount: UInt64) { self.serverCount = serverCount }
+    func nextMutationId() -> String { "mc-1" }
+    func authenticate(_ token: String) async throws -> AuthResp {
+        AuthResp(authenticated: true, subject: "tester", securityVersion: 1)
+    }
+    func executeQuery(_ req: QueryRequest) async throws -> QueryResponse {
+        QueryResponse(snapshotRevision: 10, databaseEpoch: 1, count: serverCount, items: [])
+    }
+    func executeExplain(_ req: QueryRequest) async throws -> ExplainReport {
+        ExplainReport(planKind: 0, indexId: nil, indexName: "", recordsScanned: 0, resultsReturned: 0, rlsFiltered: 0, elapsedUs: 0, estimatedCost: 0)
+    }
+    func executeMutate(_ env: MutationEnvelope) async throws -> MutationReceipt {
+        MutationReceipt(revision: 1, generation: 1, status: .ok, result: .absent)
+    }
+    func executeTx(_ tx: TxRequest) async throws -> MutationReceipt {
+        MutationReceipt(revision: 1, generation: 1, status: .ok, result: .absent)
+    }
+    func pullChanges(partitionId: String, afterRevision: UInt64) async throws -> SyncPullResp {
+        SyncPullResp(databaseEpoch: 1, currentRevision: 1, gcFloorRevision: 0, securityVersion: 1, events: [])
     }
 }
 

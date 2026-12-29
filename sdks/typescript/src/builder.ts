@@ -4,6 +4,7 @@ import {
   ChangeOp,
   ErrorCode,
   FilterOp,
+  FulltextMatchMode,
   GeoQueryKind,
   MutationOp,
   SortDirection,
@@ -329,21 +330,60 @@ export function matchesOrGroups(
 function tokenizeFulltext(text: string): string[] {
   return text
     .toLowerCase()
-    .split(/[^a-z0-9_]+/i)
+    .split(/[^\p{L}\p{N}_]+/u)
     .filter((tok) => tok.length > 0);
 }
 
-export function matchesFulltextQuery(payload: ZdbValue, ft: FulltextQuery): boolean {
-  const actual = getFieldValueByPath(payload, ft.field);
-  if (typeof actual !== "string") return false;
-  const queryTokens = tokenizeFulltext(ft.query);
-  if (queryTokens.length === 0) return true;
-  const docTokens = new Set(tokenizeFulltext(actual));
-  const lowerActual = actual.toLowerCase();
-  for (const tok of queryTokens) {
-    if (!docTokens.has(tok) && !lowerActual.includes(tok)) {
-      return false;
+function collectValueTokensIntoSet(val: ZdbValue, tokens: Set<string>): void {
+  if (typeof val === "string") {
+    for (const tok of tokenizeFulltext(val)) {
+      tokens.add(tok);
     }
+  } else if (Array.isArray(val)) {
+    for (const item of val) {
+      collectValueTokensIntoSet(item, tokens);
+    }
+  } else if (
+    val !== ABSENT &&
+    val !== undefined &&
+    val !== null &&
+    typeof val === "object" &&
+    !(val instanceof Uint8Array) &&
+    !isZdbTaggedValue(val)
+  ) {
+    for (const v of Object.values(val as Record<string, ZdbValue>)) {
+      collectValueTokensIntoSet(v, tokens);
+    }
+  }
+}
+
+export function matchesFulltextQuery(payload: ZdbValue, ft: FulltextQuery): boolean {
+  const queryTokens = tokenizeFulltext(ft.query);
+  if (queryTokens.length === 0) return false;
+
+  const targetVal = ft.field === "" ? payload : getFieldValueByPath(payload, ft.field);
+  if (targetVal === ABSENT || targetVal === undefined) return false;
+
+  const docTokens = new Set<string>();
+  collectValueTokensIntoSet(targetVal, docTokens);
+  if (docTokens.size === 0) return false;
+
+  const mode = ft.matchMode;
+  const isAnyTerm = mode === FulltextMatchMode.ANY_TERM || mode === "any" || mode === "any_term";
+  const isAllTerms =
+    mode === undefined || mode === FulltextMatchMode.ALL_TERMS || mode === "all" || mode === "all_terms";
+  if (!isAllTerms && !isAnyTerm) {
+    throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Unknown fulltext match mode: ${String(mode)}`);
+  }
+
+  if (isAnyTerm) {
+    for (const tok of queryTokens) {
+      if (docTokens.has(tok)) return true;
+    }
+    return false;
+  }
+  for (const tok of queryTokens) {
+    if (!docTokens.has(tok)) return false;
   }
   return true;
 }
@@ -1175,7 +1215,14 @@ export class ZdbBuilder<T = ZdbValue> {
     return this.watch(cb, { ...opts, kind: SubscriptionKind.DIRECT_COLLECTION });
   }
 
+  private assertNotCollectionGroup(opName: string): void {
+    if (this.collectionGroupVal !== undefined) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `${opName}() is not supported on collectionGroup queries`);
+    }
+  }
+
   async set(value: T, opts: MutationOptions = {}): Promise<MutationReceipt> {
+    this.assertNotCollectionGroup("set");
     return this.transport.executeMutate({
       clientId: opts.clientId ?? this.transport.defaultClientId,
       mutationId: opts.mutationId ?? this.transport.nextMutationId(),
@@ -1188,6 +1235,7 @@ export class ZdbBuilder<T = ZdbValue> {
   }
 
   async patch(fields: Partial<T> | Record<string, ZdbValue>, opts: MutationOptions = {}): Promise<MutationReceipt> {
+    this.assertNotCollectionGroup("patch");
     return this.transport.executeMutate({
       clientId: opts.clientId ?? this.transport.defaultClientId,
       mutationId: opts.mutationId ?? this.transport.nextMutationId(),
@@ -1200,10 +1248,12 @@ export class ZdbBuilder<T = ZdbValue> {
   }
 
   async update(fields: Partial<T>, opts: MutationOptions = {}): Promise<MutationReceipt> {
+    this.assertNotCollectionGroup("update");
     return this.patch(fields, opts);
   }
 
   async increment(delta: bigint | number, opts: MutationOptions = {}): Promise<MutationReceipt> {
+    this.assertNotCollectionGroup("increment");
     return this.transport.executeMutate({
       clientId: opts.clientId ?? this.transport.defaultClientId,
       mutationId: opts.mutationId ?? this.transport.nextMutationId(),
@@ -1221,6 +1271,7 @@ export class ZdbBuilder<T = ZdbValue> {
     value: T,
     opts: MutationOptions = {},
   ): Promise<MutationReceipt> {
+    this.assertNotCollectionGroup("compareAndSet");
     return this.transport.executeMutate({
       clientId: opts.clientId ?? this.transport.defaultClientId,
       mutationId: opts.mutationId ?? this.transport.nextMutationId(),
@@ -1234,6 +1285,7 @@ export class ZdbBuilder<T = ZdbValue> {
   }
 
   async delete(opts: MutationOptions = {}): Promise<MutationReceipt> {
+    this.assertNotCollectionGroup("delete");
     return this.transport.executeMutate({
       clientId: opts.clientId ?? this.transport.defaultClientId,
       mutationId: opts.mutationId ?? this.transport.nextMutationId(),
@@ -1252,6 +1304,7 @@ export class ZdbBuilder<T = ZdbValue> {
       mutationId?: string;
     },
   ): Promise<MutationReceipt> {
+    this.assertNotCollectionGroup("transaction");
     return this.transport.executeTx({
       clientId: txDef.clientId ?? this.transport.defaultClientId,
       mutationId: txDef.mutationId ?? this.transport.nextMutationId(),
@@ -1595,14 +1648,6 @@ export class ZdbCollectionGroupRef<T = Record<string, ZdbValue>> {
 
   or(...branches: OrBranchInput[]): ZdbCollectionGroupRef<T> {
     return this.derive((b) => b.or(...branches));
-  }
-
-  fulltext(
-    field: (keyof T & string) | (string & {}),
-    query: string,
-    opts?: { matchMode?: FulltextMatchModeInput },
-  ): ZdbCollectionGroupRef<T> {
-    return this.derive((b) => b.fulltext(field, query, opts));
   }
 
   aggregate(spec: Record<string, AggExprDef>): ZdbCollectionGroupRef<T> {

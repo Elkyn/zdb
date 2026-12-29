@@ -4323,3 +4323,581 @@ test "query.audit: field-scoped BM25 on all-fields fulltext index, dev bm25_only
         try testing.expect(saw_finite_dist);
     }
 }
+
+test "query.tour2: cross-partition collectionGroup nearGeo f64 pagination (limit=1) has zero dupes or skips" {
+    var rng = io_mod.Rng.init(4201);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "tour2_geo_f64", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/shops/$shopId", "orgId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    try pe.index_mgr.addIndex(.{
+        .id = 701,
+        .name = "cg_shops_loc",
+        .collection_pattern = "**/shops/$shopId",
+        .kind = .geo,
+        .fields = &.{.{ .name = "loc", .direction = .asc }},
+        .state = .ready,
+        .collection_group = true,
+    });
+
+    const origin_lat: f64 = 37.7749;
+    const origin_lng: f64 = -122.4194;
+    // Choose two latitudes ~10 km from origin whose f64 Haversine distances differ by ~0.0002 m
+    // (smaller than f32 ULP at 10,000 m), placing the closer point on a lexicographically LARGER path
+    // in partition orgB and the farther point on a smaller path in orgA.
+    const lat_closer: f64 = origin_lat + 0.09;
+    const lat_farther: f64 = origin_lat + 0.09 + 5.0e-10;
+    const d_closer = partition.geo.haversineMeters(origin_lat, origin_lng, lat_closer, origin_lng);
+    const d_farther = partition.geo.haversineMeters(origin_lat, origin_lng, lat_farther, origin_lng);
+    try testing.expect(d_closer < d_farther);
+    try testing.expectEqual(@as(f32, @floatCast(d_closer)), @as(f32, @floatCast(d_farther)));
+
+    const shops = [_]struct { path: []const u8, lat: f64, lng: f64 }{
+        .{ .path = "/orgs/orgA/shops/a_nearest", .lat = origin_lat + 0.01, .lng = origin_lng },
+        .{ .path = "/orgs/orgB/shops/z_closer", .lat = lat_closer, .lng = origin_lng },
+        .{ .path = "/orgs/orgA/shops/a_farther", .lat = lat_farther, .lng = origin_lng },
+        .{ .path = "/orgs/orgB/shops/b_furthest", .lat = origin_lat + 0.12, .lng = origin_lng },
+    };
+    for (shops, 0..) |sh, i| {
+        const loc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "lat", .value = .{ .float64 = sh.lat } },
+            .{ .key = "lng", .value = .{ .float64 = sh.lng } },
+        });
+        defer loc.deinit(testing.allocator);
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "loc", .value = loc },
+        });
+        defer doc.deinit(testing.allocator);
+        var mbuf: [32]u8 = undefined;
+        const mid = try std.fmt.bufPrint(&mbuf, "geo-f64-{d}", .{i});
+        (try pe.mutate(.{ .client_id = "c", .mutation_id = mid, .op = .set, .path = try Path.parse(sh.path), .payload = doc }, null)).deinit(testing.allocator);
+    }
+
+    const expected_order = [_][]const u8{
+        "/orgs/orgA/shops/a_nearest",
+        "/orgs/orgB/shops/z_closer",
+        "/orgs/orgA/shops/a_farther",
+        "/orgs/orgB/shops/b_furthest",
+    };
+
+    var cursor: ?PageCursor = null;
+    defer if (cursor) |pc| pc.deinit(testing.allocator);
+    var collected: usize = 0;
+    var prev_dist_f64: f64 = -1.0;
+
+    while (collected < 10) {
+        const page = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = Path.root,
+            .collection_group = .{ .collection_id = "shops" },
+            .geo = .{
+                .field = "loc",
+                .kind = .near,
+                .near = .{ .lat = origin_lat, .lng = origin_lng, .radius_meters = 20_000.0 },
+            },
+            .limit = 1,
+            .page_cursor = cursor,
+        }, null, .{ .max_partitions = 8 });
+        defer page.deinit(testing.allocator);
+        try testing.expect(page == .ok);
+        try testing.expectEqual(@as(usize, 1), page.ok.items.len);
+        try testing.expectEqual(@as(usize, 1), page.ok.geo_distances.len);
+        try testing.expectEqual(@as(usize, 1), page.ok.geo_distances_f64.len);
+        try testing.expectEqualStrings(expected_order[collected], page.ok.items[0].path.bytes);
+        try testing.expect(page.ok.geo_distances_f64[0] > prev_dist_f64);
+        prev_dist_f64 = page.ok.geo_distances_f64[0];
+        collected += 1;
+
+        if (cursor) |old| old.deinit(testing.allocator);
+        cursor = if (page.ok.next_page_cursor) |npc| try clonePageCursor(testing.allocator, npc) else null;
+        if (cursor == null) break;
+    }
+    try testing.expectEqual(expected_order.len, collected);
+}
+
+test "query.tour2: standalone vector search deduplicates across expansion retries and never resets RLS budget" {
+    var rng = io_mod.Rng.init(4202);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "tour2_vec_rls", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "record.visible == true",
+        .can_list = "record.visible == true",
+        .can_create = "true",
+    });
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    try pe.index_mgr.addIndex(.{
+        .id = 710,
+        .name = "posts_emb_vec",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .vector,
+        .fields = &.{.{ .name = "emb", .direction = .asc }},
+        .state = .ready,
+        .vector_dims = 2,
+        .vector_metric = .cosine,
+    });
+
+    // Seed 80 docs: 75 closest vectors are RLS-denied (visible=false), 5 farther vectors are allowed (visible=true).
+    // Attempt 0 fetches fetch_k = 64 (< 80), hits 0..63 (all denied or few allowed), triggering Attempt 1 (fetch_k = 256).
+    for (0..80) |i| {
+        const angle: f64 = @as(f64, @floatFromInt(i)) * 0.015;
+        const emb_arr = [_]Value{ .{ .float64 = @cos(angle) }, .{ .float64 = @sin(angle) } };
+        const visible = (i >= 75);
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "emb", .value = .{ .array = &emb_arr } },
+            .{ .key = "visible", .value = .{ .boolean = visible } },
+        });
+        defer doc.deinit(testing.allocator);
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/v{d:0>3}", .{i});
+        const mid = try std.fmt.bufPrint(&mbuf, "vec-{d}", .{i});
+        (try pe.mutate(.{ .client_id = "c", .mutation_id = mid, .op = .set, .path = try Path.parse(pstr), .payload = doc }, null)).deinit(testing.allocator);
+    }
+
+    const empty_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer empty_claims.deinit(testing.allocator);
+    const alice = AuthContext{ .uid = "alice", .claims = empty_claims, .security_version = 1, .authenticated = true };
+    const qv = [_]f32{ 1.0, 0.0 };
+
+    // 1. With sufficient RLS budget (100): returns all 5 visible docs, and dedup ensures records_scanned <= 80 & rls_filtered == 75!
+    {
+        const out = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .vector = .{ .field = "emb", .values = &qv, .metric = .cosine },
+            .limit = 10,
+        }, alice, .{ .max_rls_filtered_per_branch = 100 });
+        defer out.deinit(testing.allocator);
+        try testing.expect(out == .ok);
+        try testing.expectEqual(@as(usize, 5), out.ok.items.len);
+        try testing.expectEqual(@as(usize, 75), out.ok.explain.rls_filtered);
+        try testing.expectEqual(@as(usize, 80), out.ok.explain.records_scanned);
+    }
+
+    // 2. With RLS budget = 70 (> attempt 0's 64, < total 75): cumulative branch_rls_filtered across retries MUST reject with query_too_expensive!
+    {
+        const out = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/posts"),
+            .vector = .{ .field = "emb", .values = &qv, .metric = .cosine },
+            .limit = 10,
+        }, alice, .{ .max_rls_filtered_per_branch = 70 });
+        defer out.deinit(testing.allocator);
+        try testing.expect(out == .err);
+        try testing.expectEqual(ErrorCode.query_too_expensive, out.err.code);
+    }
+}
+
+test "query.tour2: contradictory fulltext_score+hybrid rejected, hybrid queryHash tracks limit window, and fulltext+agg uses index" {
+    var rng = io_mod.Rng.init(4203);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "tour2_hyb_ft", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    try pe.index_mgr.addIndex(.{
+        .id = 720,
+        .name = "posts_ft_title",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .fulltext,
+        .fields = &.{.{ .name = "title", .direction = .asc }},
+        .state = .ready,
+    });
+
+    const col = try Path.parse("/orgs/acme/posts");
+
+    // 1. Contradictory fulltext_score: true + hybrid: { bm25_only: false, vector_weight: 0.0 } with vector == null MUST return invalid_argument (no panic!)
+    {
+        const bad = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .fulltext = .{ .field = "title", .text = "zig" },
+            .fulltext_score = true,
+            .hybrid = .{ .bm25_only = false, .vector_weight = 0.0 },
+        }, null, .{});
+        defer bad.deinit(testing.allocator);
+        try testing.expect(bad == .err);
+        try testing.expectEqual(ErrorCode.invalid_argument, bad.err.code);
+    }
+
+    // 2. Seed 60 docs: 25 match "antigravity" (with amount=10), 35 are noise (amount=999)
+    for (0..60) |i| {
+        const is_match = (i < 25);
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "amount", .value = .{ .int64 = if (is_match) 10 else 999 } },
+            .{ .key = "title", .value = .{ .string = if (is_match) "antigravity zig search" else "ordinary entry" } },
+        });
+        defer doc.deinit(testing.allocator);
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/d{d:0>3}", .{i});
+        const mid = try std.fmt.bufPrint(&mbuf, "ftagg-{d}", .{i});
+        (try pe.mutate(.{ .client_id = "c", .mutation_id = mid, .op = .set, .path = try Path.parse(pstr), .payload = doc }, null)).deinit(testing.allocator);
+    }
+
+    // 3. Fulltext + Aggregate uses inverted index (scans ONLY 25 matching docs, NOT all 60!)
+    {
+        const out = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .fulltext = .{ .field = "title", .text = "antigravity" },
+            .aggregate = .{
+                .aggs = &.{
+                    .{ .alias = "cnt", .op = .count },
+                    .{ .alias = "total", .op = .sum, .field = "amount" },
+                },
+            },
+        }, null, .{});
+        defer out.deinit(testing.allocator);
+        try testing.expect(out == .ok);
+        try testing.expectEqual(@as(usize, 25), out.ok.count);
+        try testing.expectEqual(@as(usize, 25), out.ok.explain.records_scanned);
+        const grp = out.ok.aggregate_result.?.groups[0];
+        try testing.expectEqual(Value{ .int64 = 25 }, grp.agg_values[0]);
+        try testing.expectEqual(Value{ .int64 = 250 }, grp.agg_values[1]);
+    }
+
+    // 4. Hybrid/BM25 queryHash folds effective candidate window: changing limit 20 (auto_k=80) -> 50 (auto_k=200) invalidates PageCursor!
+    {
+        const p1 = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .fulltext = .{ .field = "title", .text = "antigravity" },
+            .fulltext_score = true,
+            .limit = 20,
+        }, null, .{});
+        defer p1.deinit(testing.allocator);
+        try testing.expect(p1 == .ok);
+        try testing.expect(p1.ok.next_page_cursor != null);
+
+        const p2_changed_limit = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .fulltext = .{ .field = "title", .text = "antigravity" },
+            .fulltext_score = true,
+            .limit = 50,
+            .page_cursor = p1.ok.next_page_cursor,
+        }, null, .{});
+        defer p2_changed_limit.deinit(testing.allocator);
+        try testing.expect(p2_changed_limit == .err);
+        try testing.expectEqual(ErrorCode.invalid_argument, p2_changed_limit.err.code);
+    }
+}
+
+test "query.tour2: cg exists(false) presence index + cursor seek, cg range empty order_by pagination, auto_boundary collapse, and sparse count_only" {
+    var rng = io_mod.Rng.init(4204);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "tour2_cg_misc", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/posts/$postId/comments/$commentId", "orgId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    // Seed comments across orgA and orgB:
+    // - Inverse score vs path order to catch merge/cursor ordering mismatches!
+    // - Mixed deletedAt (absent, null, int64) to test exists(deletedAt, false)
+    const comment_seed = [_]struct { path: []const u8, score: i64, del_kind: u8 }{
+        .{ .path = "/orgs/orgA/posts/p1/comments/c1", .score = 50, .del_kind = 0 }, // absent
+        .{ .path = "/orgs/orgA/posts/p1/comments/c2", .score = 10, .del_kind = 1 }, // null (exists=true)
+        .{ .path = "/orgs/orgA/posts/p1/comments/c3", .score = 45, .del_kind = 0 }, // absent
+        .{ .path = "/orgs/orgA/posts/p1/comments/c4", .score = 15, .del_kind = 0 }, // absent
+        .{ .path = "/orgs/orgB/posts/p2/comments/b1", .score = 40, .del_kind = 0 }, // absent
+        .{ .path = "/orgs/orgB/posts/p2/comments/b2", .score = 20, .del_kind = 2 }, // int64 (exists=true)
+    };
+    for (comment_seed, 0..) |cs, i| {
+        const doc = switch (cs.del_kind) {
+            0 => try model.buildCanonicalObject(testing.allocator, &.{
+                .{ .key = "score", .value = .{ .int64 = cs.score } },
+            }),
+            1 => try model.buildCanonicalObject(testing.allocator, &.{
+                .{ .key = "deletedAt", .value = .null },
+                .{ .key = "score", .value = .{ .int64 = cs.score } },
+            }),
+            else => try model.buildCanonicalObject(testing.allocator, &.{
+                .{ .key = "deletedAt", .value = .{ .int64 = 999 } },
+                .{ .key = "score", .value = .{ .int64 = cs.score } },
+            }),
+        };
+        defer doc.deinit(testing.allocator);
+        var mbuf: [32]u8 = undefined;
+        const mid = try std.fmt.bufPrint(&mbuf, "cgm-{d}", .{i});
+        (try pe.mutate(.{ .client_id = "c", .mutation_id = mid, .op = .set, .path = try Path.parse(cs.path), .payload = doc }, null)).deinit(testing.allocator);
+    }
+
+    // 1. Standalone exists(deletedAt, false) without index suggests 0-field presence index
+    {
+        const out_need = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = Path.root,
+            .collection_group = .{ .collection_id = "comments" },
+            .filters = &.{.{ .field = "deletedAt", .op = .exists, .value = .{ .boolean = false } }},
+        }, null, .{ .max_partitions = 8 });
+        defer out_need.deinit(testing.allocator);
+        try testing.expect(out_need == .err);
+        try testing.expectEqual(ErrorCode.index_required, out_need.err.code);
+        try testing.expect(out_need.err.suggested_index != null);
+        try testing.expect(out_need.err.suggested_index.?.collection_group);
+        try testing.expectEqual(@as(usize, 0), out_need.err.suggested_index.?.fields.len);
+    }
+
+    // Register that exact 0-field presence index + score ASC index and backfill
+    const presence_idx = IndexDef{
+        .id = 730,
+        .name = "idx_cg_comments_presence",
+        .collection_pattern = "**/comments/$commentId",
+        .kind = .scalar,
+        .fields = &.{},
+        .state = .ready,
+        .collection_group = true,
+    };
+    const score_idx = IndexDef{
+        .id = 731,
+        .name = "idx_cg_comments_score",
+        .collection_pattern = "**/comments/$commentId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "score", .direction = .asc }},
+        .state = .ready,
+        .collection_group = true,
+    };
+    try pe.index_mgr.addIndex(presence_idx);
+    try pe.index_mgr.addIndex(score_idx);
+    _ = try pe.backfillIndex(presence_idx);
+    _ = try pe.backfillIndex(score_idx);
+
+    // 2. Standalone exists(deletedAt, false) is now satisfied by the 0-field presence index & paginates cleanly via PageCursor
+    {
+        const expected = [_][]const u8{
+            "/orgs/orgA/posts/p1/comments/c1",
+            "/orgs/orgA/posts/p1/comments/c3",
+            "/orgs/orgA/posts/p1/comments/c4",
+            "/orgs/orgB/posts/p2/comments/b1",
+        };
+        var cursor: ?PageCursor = null;
+        defer if (cursor) |pc| pc.deinit(testing.allocator);
+        var idx: usize = 0;
+        while (idx < 10) {
+            const page = try Executor.execute(testing.allocator, &pe, .{
+                .collection_path = Path.root,
+                .collection_group = .{ .collection_id = "comments" },
+                .filters = &.{.{ .field = "deletedAt", .op = .exists, .value = .{ .boolean = false } }},
+                .limit = 2,
+                .page_cursor = cursor,
+            }, null, .{ .max_partitions = 8 });
+            defer page.deinit(testing.allocator);
+            try testing.expect(page == .ok);
+            try testing.expectEqual(PlanKind.collection_group_scan, page.ok.explain.plan_kind);
+            for (page.ok.items) |it| {
+                try testing.expectEqualStrings(expected[idx], it.path.bytes);
+                idx += 1;
+            }
+            if (cursor) |old| old.deinit(testing.allocator);
+            cursor = if (page.ok.next_page_cursor) |npc| try clonePageCursor(testing.allocator, npc) else null;
+            if (cursor == null) break;
+        }
+        try testing.expectEqual(expected.len, idx);
+    }
+
+    // 3. Presence-index physical cursor seek (M1): scoped to orgA with limit=1 scans O(1) entries on later pages!
+    {
+        // Seed 6 additional comments c5..c9 + c9a so skipping earlier pages is unmistakably bounded
+        for (5..11) |ci| {
+            const doc = try model.buildCanonicalObject(testing.allocator, &.{
+                .{ .key = "score", .value = .{ .int64 = @intCast(ci) } },
+            });
+            defer doc.deinit(testing.allocator);
+            var pbuf: [64]u8 = undefined;
+            var mbuf: [32]u8 = undefined;
+            const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/orgA/posts/p1/comments/z{d:0>2}", .{ci});
+            const mid = try std.fmt.bufPrint(&mbuf, "cgm-extra-{d}", .{ci});
+            (try pe.mutate(.{ .client_id = "c", .mutation_id = mid, .op = .set, .path = try Path.parse(pstr), .payload = doc }, null)).deinit(testing.allocator);
+        }
+
+        var cursor: ?PageCursor = null;
+        defer if (cursor) |pc| pc.deinit(testing.allocator);
+        var page_num: usize = 0;
+        while (page_num < 12) : (page_num += 1) {
+            const page = try Executor.execute(testing.allocator, &pe, .{
+                .collection_path = Path.root,
+                .collection_group = .{ .collection_id = "comments", .scope_prefix = try Path.parse("/orgs/orgA") },
+                .limit = 1,
+                .page_cursor = cursor,
+            }, null, .{ .max_partitions = 1 });
+            defer page.deinit(testing.allocator);
+            try testing.expect(page == .ok);
+            try testing.expectEqual(@as(usize, 1), page.ok.items.len);
+            // Physical cursor seek jumps directly past last_path -> O(limit) scanned per page (<= 3, NEVER 10)!
+            try testing.expect(page.ok.explain.records_scanned <= 3);
+            if (cursor) |old| old.deinit(testing.allocator);
+            cursor = if (page.ok.next_page_cursor) |npc| try clonePageCursor(testing.allocator, npc) else null;
+            if (cursor == null) break;
+        }
+        try testing.expectEqual(@as(usize, 9), page_num); // 10 comments in orgA -> 10 pages (0..9)
+    }
+
+    // 4. collection_group range query (`score > 11`) with EMPTY `order_by` paginates consistently in `path ASC` across partitions!
+    {
+        const expected = [_][]const u8{
+            "/orgs/orgA/posts/p1/comments/c1",
+            "/orgs/orgA/posts/p1/comments/c3",
+            "/orgs/orgA/posts/p1/comments/c4",
+            "/orgs/orgB/posts/p2/comments/b1",
+            "/orgs/orgB/posts/p2/comments/b2",
+        };
+        var cursor: ?PageCursor = null;
+        defer if (cursor) |pc| pc.deinit(testing.allocator);
+        var idx: usize = 0;
+        while (idx < 12) {
+            const page = try Executor.execute(testing.allocator, &pe, .{
+                .collection_path = Path.root,
+                .collection_group = .{ .collection_id = "comments" },
+                .filters = &.{.{ .field = "score", .op = .gt, .value = .{ .int64 = 11 } }},
+                .limit = 1,
+                .page_cursor = cursor,
+            }, null, .{ .max_partitions = 8 });
+            defer page.deinit(testing.allocator);
+            try testing.expect(page == .ok);
+            try testing.expectEqual(@as(usize, 1), page.ok.items.len);
+            try testing.expectEqualStrings(expected[idx], page.ok.items[0].path.bytes);
+            if (page.ok.next_page_cursor) |npc| {
+                try testing.expectEqual(@as(usize, 0), npc.last_sort_tuple.len);
+            }
+            idx += 1;
+            if (cursor) |old| old.deinit(testing.allocator);
+            cursor = if (page.ok.next_page_cursor) |npc| try clonePageCursor(testing.allocator, npc) else null;
+            if (cursor == null) break;
+        }
+        try testing.expectEqual(expected.len, idx);
+    }
+
+    // 5. Sparse composite index completeness for count_only: WHERE status == "open" MUST NOT use sparse (status, extra)
+    {
+        try pe.index_mgr.addIndex(.{
+            .id = 732,
+            .name = "posts_status_extra",
+            .collection_pattern = "/orgs/$orgId/posts/$postId",
+            .kind = .composite,
+            .fields = &.{
+                .{ .name = "status", .direction = .asc },
+                .{ .name = "extra", .direction = .asc },
+            },
+            .state = .ready,
+        });
+        const d1 = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "extra", .value = .{ .int64 = 1 } },
+            .{ .key = "status", .value = .{ .string = "open" } },
+        });
+        defer d1.deinit(testing.allocator);
+        (try pe.mutate(.{ .client_id = "c", .mutation_id = "sp1", .op = .set, .path = try Path.parse("/orgs/orgA/posts/sp1"), .payload = d1 }, null)).deinit(testing.allocator);
+        const d2 = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "status", .value = .{ .string = "open" } },
+        });
+        defer d2.deinit(testing.allocator);
+        (try pe.mutate(.{ .client_id = "c", .mutation_id = "sp2", .op = .set, .path = try Path.parse("/orgs/orgA/posts/sp2"), .payload = d2 }, null)).deinit(testing.allocator);
+
+        const cnt_prod = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/orgA/posts"),
+            .filters = &.{.{ .field = "status", .op = .eq, .value = .{ .string = "open" } }},
+            .count_only = true,
+        }, null, .{ .unindexed_scan_threshold = 0 });
+        defer cnt_prod.deinit(testing.allocator);
+        try testing.expect(cnt_prod == .err);
+        try testing.expectEqual(ErrorCode.index_required, cnt_prod.err.code);
+
+        const cnt_dev = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/orgA/posts"),
+            .filters = &.{.{ .field = "status", .op = .eq, .value = .{ .string = "open" } }},
+            .count_only = true,
+        }, null, .{ .unindexed_scan_threshold = 100 });
+        defer cnt_dev.deinit(testing.allocator);
+        try testing.expect(cnt_dev == .ok);
+        try testing.expectEqual(@as(usize, 2), cnt_dev.ok.count);
+    }
+
+    // 6. Zero-config auto_boundary scoped collection_group collapses to 1 partition!
+    {
+        var sim_auto = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+        defer sim_auto.deinit();
+        var lsm_auto = try LsmEngine.open(testing.allocator, sim_auto.storageIO(), clock.clock(), "tour2_auto_cg", .{});
+        defer lsm_auto.close();
+        var b_auto = BoundaryRegistry.initAuto(testing.allocator);
+        defer b_auto.deinit();
+        var s_auto = SchemaRegistry.init(testing.allocator);
+        defer s_auto.deinit();
+        var rls_auto = RlsEngine.init(testing.allocator);
+        defer rls_auto.deinit();
+        var pe_auto = try PartitionEngine.init(testing.allocator, &lsm_auto, &b_auto, &s_auto, &rls_auto, null, null, .{}, clock.clock());
+        defer pe_auto.deinit();
+
+        try pe_auto.index_mgr.addIndex(.{
+            .id = 740,
+            .name = "idx_auto_cg_comments",
+            .collection_pattern = "**/comments/$commentId",
+            .kind = .scalar,
+            .fields = &.{},
+            .state = .ready,
+            .collection_group = true,
+        });
+
+        const auto_paths = [_][]const u8{
+            "/projects/p1/comments/c1",
+            "/projects/p2/comments/c2",
+            "/teams/t1/comments/c3",
+        };
+        for (auto_paths, 0..) |ap, i| {
+            const doc = try model.buildCanonicalObject(testing.allocator, &.{
+                .{ .key = "text", .value = .{ .string = "hi" } },
+            });
+            defer doc.deinit(testing.allocator);
+            var mbuf: [32]u8 = undefined;
+            const mid = try std.fmt.bufPrint(&mbuf, "auto-{d}", .{i});
+            (try pe_auto.mutate(.{ .client_id = "c", .mutation_id = mid, .op = .set, .path = try Path.parse(ap), .payload = doc }, null)).deinit(testing.allocator);
+        }
+
+        // Scoped under /projects/p1 collapses to single auto-partition "projects" -> succeeds even with max_partitions = 1!
+        const out_auto = try Executor.execute(testing.allocator, &pe_auto, .{
+            .collection_path = Path.root,
+            .collection_group = .{ .collection_id = "comments", .scope_prefix = try Path.parse("/projects/p1") },
+        }, null, .{ .max_partitions = 1 });
+        defer out_auto.deinit(testing.allocator);
+        try testing.expect(out_auto == .ok);
+        try testing.expectEqual(@as(usize, 1), out_auto.ok.items.len);
+        try testing.expectEqualStrings("/projects/p1/comments/c1", out_auto.ok.items[0].path.bytes);
+    }
+}

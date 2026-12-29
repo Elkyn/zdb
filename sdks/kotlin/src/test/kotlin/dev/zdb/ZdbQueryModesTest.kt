@@ -860,6 +860,176 @@ class ZdbQueryModesTest {
         }
     }
 
+    @Test
+    fun tour2ParityGuardsAdminV3PageCursorCountFulltextGeoPrecisionAndLevels() {
+        // 1. H7: ZdbBuilder rejects every mutation method in collectionGroup mode
+        val store0 = OfflineStore()
+        val transport0 = MockQueryModeTransport()
+        val client0 = ZdbClient(transport0, store0, online = false)
+        val cgBuilder = client0.at("/").collectionGroup("comments")
+        assertThrows(ZdbException::class.java) { cgBuilder.set(ZdbValue.ObjectVal(mapOf("a" to ZdbValue.Int64(1L)))) }
+        assertThrows(ZdbException::class.java) { cgBuilder.patch(mapOf("a" to ZdbValue.Int64(2L))) }
+        assertThrows(ZdbException::class.java) { cgBuilder.increment(1L) }
+        assertThrows(ZdbException::class.java) { cgBuilder.increment(1.5) }
+        assertThrows(ZdbException::class.java) { cgBuilder.compareAndSet(1L, 1L, ZdbValue.ObjectVal(emptyMap())) }
+        assertThrows(ZdbException::class.java) { cgBuilder.delete() }
+        assertThrows(ZdbException::class.java) { cgBuilder.transaction("p1", emptyList()) }
+        assertThrows(ZdbException::class.java) { cgBuilder.watch {} }
+
+        // 2. L3: Geo index level validation (reject 0, 31, 260, min > max)
+        for ((minL, maxL) in listOf(0 to 20, 4 to 31, 4 to 260, 20 to 4)) {
+            val badGeo = IndexDef(
+                id = 0,
+                name = "bad_geo",
+                collectionPattern = "/places/\$id",
+                kind = IndexKind.GEO,
+                state = IndexState.READY,
+                fields = listOf(IndexFieldDef("loc", SortDirection.ASC)),
+                geoCurve = 0,
+                geoMinLevel = minL,
+                geoMaxLevel = maxL
+            )
+            assertThrows(ZdbException::class.java) {
+                ZdbWireCodec.encodeAdminIndexReq(1L, AdminIndexAction.ADD, badGeo)
+            }
+        }
+
+        // 3. M9: AdminIndexResp trailing v3 extension (ext_version == 0x01) round-trip
+        val v3Defs = listOf(
+            IndexDef(
+                id = 10,
+                name = "idx_vec",
+                collectionPattern = "/docs/\$id",
+                kind = IndexKind.VECTOR,
+                state = IndexState.READY,
+                fields = listOf(IndexFieldDef("emb", SortDirection.ASC)),
+                vectorDimensions = 128,
+                vectorMetric = VectorMetric.DOT,
+                vectorM = 24,
+                vectorEfConstruction = 200,
+                collectionGroup = false
+            ),
+            IndexDef(
+                id = 11,
+                name = "idx_geo_cg",
+                collectionPattern = "**/places/\$id",
+                kind = IndexKind.GEO,
+                state = IndexState.READY,
+                fields = listOf(IndexFieldDef("loc", SortDirection.ASC)),
+                geoCurve = 0,
+                geoMinLevel = 5,
+                geoMaxLevel = 18,
+                collectionGroup = true
+            ),
+            IndexDef(
+                id = 12,
+                name = "idx_scalar",
+                collectionPattern = "/users/\$id",
+                kind = IndexKind.SCALAR,
+                state = IndexState.READY,
+                fields = listOf(IndexFieldDef("age", SortDirection.DESC)),
+                collectionGroup = false
+            )
+        )
+        val respFrame = ZdbWireCodec.encodeAdminIndexResp(77L, v3Defs)
+        val respPayload = ZdbWireCodec.decodeFrame(respFrame).payload
+        val decodedDefs = ZdbWireCodec.decodeAdminIndexResp(respPayload)
+        assertEquals(v3Defs, decodedDefs)
+
+        // 4. M14 & L1: OfflineStore fulltext exact token matching ("car" MUST NOT match "cart", empty -> empty)
+        val ftStore = OfflineStore()
+        ftStore.putRecords(
+            listOf(
+                RecordEnvelope("docs", "/docs/d1", 1L, 1L, false, ZdbValue.ObjectVal(mapOf("body" to ZdbValue.Str("red cart")))),
+                RecordEnvelope("docs", "/docs/d2", 2L, 1L, false, ZdbValue.ObjectVal(mapOf("body" to ZdbValue.Str("red car")))),
+                RecordEnvelope("docs", "/docs/d3", 3L, 1L, false, ZdbValue.ObjectVal(mapOf("body" to ZdbValue.Str("Café au lait"))))
+            ),
+            databaseEpoch = 1L
+        )
+        val ftCar = ftStore.queryWithOverlay(QueryRequest(path = "/docs", fulltext = FulltextQuery(field = "body", query = "car")))
+        assertEquals(listOf("/docs/d2"), ftCar.data.map { it.path })
+        val ftCafe = ftStore.queryWithOverlay(QueryRequest(path = "/docs", fulltext = FulltextQuery(field = "body", query = "café")))
+        assertEquals(listOf("/docs/d3"), ftCafe.data.map { it.path })
+        val ftEmpty = ftStore.queryWithOverlay(QueryRequest(path = "/docs", fulltext = FulltextQuery(field = "body", query = "   ")))
+        assertTrue(ftEmpty.data.isEmpty())
+
+        // 5. M12 + L2: Offline pageCursor (geo f64 precision) & M13 count before limit + incomplete cache server count preservation
+        val pStore = OfflineStore()
+        pStore.putRecords(
+            listOf(
+                RecordEnvelope("places", "/places/z_closer", 1L, 1L, false, ZdbValue.ObjectVal(mapOf("rank" to ZdbValue.Int64(1L), "loc" to ZdbValue.ObjectVal(mapOf("lat" to ZdbValue.Float64(1.00000000), "lng" to ZdbValue.Float64(0.0)))))),
+                RecordEnvelope("places", "/places/a_farther", 2L, 1L, false, ZdbValue.ObjectVal(mapOf("rank" to ZdbValue.Int64(2L), "loc" to ZdbValue.ObjectVal(mapOf("lat" to ZdbValue.Float64(1.00000004), "lng" to ZdbValue.Float64(0.0)))))),
+                RecordEnvelope("places", "/places/m_third", 3L, 1L, false, ZdbValue.ObjectVal(mapOf("rank" to ZdbValue.Int64(3L), "loc" to ZdbValue.ObjectVal(mapOf("lat" to ZdbValue.Float64(1.00100000), "lng" to ZdbValue.Float64(0.0))))))
+            ),
+            databaseEpoch = 1L
+        )
+        val d1 = OfflineStore.haversineMeters(0.0, 0.0, 1.00000000, 0.0)
+        val d2 = OfflineStore.haversineMeters(0.0, 0.0, 1.00000004, 0.0)
+        assertTrue(d1 < d2)
+        assertEquals(d1.toFloat(), d2.toFloat())
+
+        val geoPage1 = pStore.queryWithOverlay(
+            QueryRequest(
+                path = "/places",
+                geo = GeoQuery.near("loc", 0.0, 0.0, 200_000.0),
+                limit = 1
+            )
+        )
+        assertEquals(listOf("/places/z_closer"), geoPage1.data.map { it.path })
+        assertNotNull(geoPage1.nextPageCursor)
+
+        val geoPage2 = pStore.queryWithOverlay(
+            QueryRequest(
+                path = "/places",
+                geo = GeoQuery.near("loc", 0.0, 0.0, 200_000.0),
+                limit = 1,
+                pageCursor = geoPage1.nextPageCursor
+            )
+        )
+        assertEquals(listOf("/places/a_farther"), geoPage2.data.map { it.path })
+        assertNotNull(geoPage2.nextPageCursor)
+
+        val geoPage3 = pStore.queryWithOverlay(
+            QueryRequest(
+                path = "/places",
+                geo = GeoQuery.near("loc", 0.0, 0.0, 200_000.0),
+                limit = 1,
+                pageCursor = geoPage2.nextPageCursor
+            )
+        )
+        assertEquals(listOf("/places/m_third"), geoPage3.data.map { it.path })
+        assertNull(geoPage3.nextPageCursor)
+
+        // M13: Offline count BEFORE limit truncation
+        val countTransport = CountMockTransport(serverCount = 50L)
+        val offlineClient = ZdbClient(countTransport, pStore, online = false)
+        val offCount = offlineClient.at("/places").limit(1).count()
+        assertEquals(3L, offCount.data)
+
+        // M13: Online count with incomplete local cache + pending write MUST preserve authoritative server count (50L)
+        offlineClient.at("/places/pending1").set(ZdbValue.ObjectVal(mapOf("rank" to ZdbValue.Int64(99L))))
+        offlineClient.isOnline = true
+        val onCountIncomplete = offlineClient.at("/places").count()
+        assertEquals(50L, onCountIncomplete.data)
+    }
+
+    private class CountMockTransport(private val serverCount: Long) : ZdbTransport {
+        override val defaultClientId: String = "mock-count"
+        override fun nextMutationId(): String = "mc-1"
+        override fun authenticate(token: String): AuthResp = AuthResp(true, "tester", 1L)
+        override fun executeQuery(req: QueryRequest): QueryResponse =
+            QueryResponse(10L, 1L, serverCount, emptyList(), null, emptyList())
+        override fun executeExplain(req: QueryRequest): ExplainReport =
+            ExplainReport(0, null, "", 0L, 0L, 0L, 0L, 0L)
+        override fun executeMutate(env: MutationEnvelope): MutationReceipt =
+            MutationReceipt(1L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+        override fun executeTx(tx: TxRequest): MutationReceipt =
+            MutationReceipt(1L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+        override fun pullChanges(partitionId: String, afterRevision: Long): SyncPullResp =
+            SyncPullResp(1L, 1L, 0L, 1L, emptyList())
+        override fun close() {}
+    }
+
     private class OverlayAwareMockTransport(
         private val hybridItems: List<RecordEnvelope>,
         private val hybridScores: List<Float>,

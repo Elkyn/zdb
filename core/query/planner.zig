@@ -444,14 +444,19 @@ pub const Planner = struct {
                 return fail;
             }
         }
-        if (ast.hybrid != null or ast.fulltext_score) {
-            const eff_hyb: ast_mod.HybridRrfSpec = ast.hybrid orelse .{
-                .bm25_only = true,
-                .vector_weight = 0.0,
-            };
-            if (try validateHybridSpec(allocator, ast, eff_hyb)) |fail| {
-                return fail;
-            }
+        switch (effectiveHybridSpec(ast)) {
+            .none => {},
+            .contradictory => |msg| {
+                return .{
+                    .code = .invalid_argument,
+                    .message = try allocator.dupe(u8, msg),
+                };
+            },
+            .ok => |eff_hyb| {
+                if (try validateHybridSpec(allocator, ast, eff_hyb)) |fail| {
+                    return fail;
+                }
+            },
         }
         if (budget.max_partitions == 0) {
             return .{
@@ -631,13 +636,20 @@ pub const Planner = struct {
             plan_cg = try OwnedCollectionGroupSpec.fromSpec(allocator, cg);
         }
 
-        if (ast.hybrid != null or ast.fulltext_score) {
-            const eff_hyb: ast_mod.HybridRrfSpec = ast.hybrid orelse .{
-                .bm25_only = true,
-                .vector_weight = 0.0,
-            };
+        const eff_hyb_opt: ?ast_mod.HybridRrfSpec = switch (effectiveHybridSpec(ast)) {
+            .none => null,
+            .contradictory => |msg| return .{ .err = .{
+                .code = .invalid_argument,
+                .message = try allocator.dupe(u8, msg),
+            } },
+            .ok => |h| h,
+        };
+        if (eff_hyb_opt) |eff_hyb| {
             plan_hybrid = eff_hyb;
-            const ftq = ast.fulltext.?;
+            const ftq = ast.fulltext orelse return .{ .err = .{
+                .code = .invalid_argument,
+                .message = try allocator.dupe(u8, "hybrid/BM25 ranking requires fulltext query"),
+            } };
             plan_fulltext = try OwnedFulltextQuery.fromQuery(allocator, ftq);
             const ft_idx = if (has_fulltext_index)
                 selectReadyFulltextIndex(index_mgr, ast.collection_path, ftq.field)
@@ -661,7 +673,10 @@ pub const Planner = struct {
                     } };
                 }
             } else {
-                const vq = ast.vector.?;
+                const vq = ast.vector orelse return .{ .err = .{
+                    .code = .invalid_argument,
+                    .message = try allocator.dupe(u8, "hybrid RRF requires both fulltext and vector queries"),
+                } };
                 plan_vector = try OwnedVectorQuery.fromQuery(allocator, vq);
                 const vec_idx = if (has_vector_index)
                     selectReadyVectorIndex(index_mgr, ast.collection_path, vq)
@@ -934,7 +949,7 @@ pub const Planner = struct {
                     continue;
                 }
 
-                const require_all_non_absent = (ast.aggregate != null);
+                const require_all_non_absent = (ast.aggregate != null or ast.count_only);
                 const candidate = if (ast.collection_group) |cg|
                     selectBestReadyCollectionGroupIndex(index_mgr, cg.collection_id, branch.items, agg_ob_slice, require_all_non_absent)
                 else
@@ -1009,7 +1024,7 @@ pub const Planner = struct {
                 }
 
                 if (idx_def.kind == .array_contains) {
-                    if (ast.order_by.len > 0) needs_sort = true;
+                    if (ast.order_by.len > 0 or (ast.collection_group != null and ast.order_by.len == 0)) needs_sort = true;
                     if (findArrayContainsValue(branch.items, idx_def.fields[0].name)) |target_val| {
                         chosen_plan_kind = if (branches.items.len > 1) .multi_range_index_scan else .array_index_scan;
                         const bounds = try buildSinglePrefixBounds(
@@ -1104,6 +1119,9 @@ pub const Planner = struct {
                 } else {
                     chosen_plan_kind = .index_scan;
                     if (!sel.preserves_order) needs_sort = true;
+                    if (ast.collection_group != null and ast.order_by.len == 0 and idx_def.fields.len > 0) {
+                        needs_sort = true;
+                    }
                 }
             }
         }
@@ -1222,7 +1240,7 @@ fn selectBestReadyCollectionGroupIndex(
     require_all_fields_non_absent: bool,
 ) ?IndexCandidate {
     var best: ?IndexCandidate = null;
-    const needs_specific = requiresSecondaryIndex(filters, order_by);
+    const allow_presence = canUseCollectionGroupPresenceIndex(filters, order_by);
     for (index_mgr.indexes.items) |*idx| {
         if (idx.state != .ready or !idx.collection_group) continue;
         if (idx.kind == .fulltext or idx.kind == .vector or idx.kind == .geo) continue;
@@ -1230,9 +1248,10 @@ fn selectBestReadyCollectionGroupIndex(
         if (!std.mem.eql(u8, cid, collection_id)) continue;
 
         const def = idx.asView();
-        // Pure collection-group presence index (`fields.len == 0`) serves unfiltered / path-ordered scans
+        // Pure collection-group presence index (`fields.len == 0`) serves unfiltered, path-ordered,
+        // and standalone `exists(f, false)` scans (evaluated with residual filter).
         if (def.fields.len == 0) {
-            if (!needs_specific) {
+            if (allow_presence) {
                 const cand = IndexCandidate{
                     .def = def,
                     .score = 1,
@@ -1447,7 +1466,28 @@ pub fn resolveSinglePartitionForCollectionGroupScope(
         }
     }
 
-    const cover_rule = if (best_idx) |bi| boundaries.rules.items[bi] else return null;
+    const cover_rule = if (best_idx) |bi| boundaries.rules.items[bi] else {
+        // Zero-config auto-boundary mode: when NO explicit rule covers or overlaps `scope_prefix`,
+        // every descendant under `scope_prefix` deterministically maps to partition `scope_segs[0]`.
+        if (!boundaries.auto_boundary) return null;
+        for (boundaries.rules.items) |rule| {
+            if (rule.segments.len <= scope_len) continue;
+            var prefix_overlaps = true;
+            for (0..scope_len) |i| {
+                switch (rule.segments[i]) {
+                    .literal => |lit| {
+                        if (!std.mem.eql(u8, lit, scope_segs[i])) {
+                            prefix_overlaps = false;
+                            break;
+                        }
+                    },
+                    .param => {},
+                }
+            }
+            if (prefix_overlaps) return null;
+        }
+        return try allocator.dupe(u8, scope_segs[0]);
+    };
     // Reject bucketed covering rule
     if (cover_rule.bucket_var != null and cover_rule.bucket_count > 1) return null;
 
@@ -1676,6 +1716,28 @@ fn buildGeoSuggestedIndex(
     };
 }
 
+const EffectiveHybridResult = union(enum) {
+    none,
+    ok: ast_mod.HybridRrfSpec,
+    contradictory: []const u8,
+};
+
+fn effectiveHybridSpec(ast: QueryAst) EffectiveHybridResult {
+    if (ast.hybrid) |hyb| {
+        if (ast.fulltext_score and !hyb.bm25_only) {
+            return .{ .contradictory = "fulltext_score cannot be combined with hybrid.bm25_only == false" };
+        }
+        return .{ .ok = hyb };
+    }
+    if (ast.fulltext_score) {
+        return .{ .ok = .{
+            .bm25_only = true,
+            .vector_weight = 0.0,
+        } };
+    }
+    return .none;
+}
+
 fn validateHybridSpec(allocator: Allocator, ast: QueryAst, hyb: ast_mod.HybridRrfSpec) Allocator.Error!?PlanFailure {
     if (ast.count_only) {
         return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "hybrid/BM25 ranking cannot be combined with count_only") };
@@ -1686,7 +1748,7 @@ fn validateHybridSpec(allocator: Allocator, ast: QueryAst, hyb: ast_mod.HybridRr
     if (ast.fulltext == null) {
         return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "hybrid/BM25 ranking requires fulltext query") };
     }
-    if (hyb.bm25_only or ast.fulltext_score) {
+    if (hyb.bm25_only) {
         if (ast.vector != null) {
             return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "bm25_only/fulltext_score mode cannot specify vector query") };
         }
@@ -1943,6 +2005,16 @@ fn requiresSecondaryIndex(filters: []const QueryFilter, order_by: []const QueryO
     return hasNonPathAscOrderBy(order_by);
 }
 
+fn canUseCollectionGroupPresenceIndex(filters: []const QueryFilter, order_by: []const QueryOrderBy) bool {
+    if (hasNonPathAscOrderBy(order_by)) return false;
+    for (filters) |f| {
+        if (std.mem.eql(u8, f.field, "__path__")) continue;
+        if (f.op == .exists and f.value == .boolean and !f.value.boolean) continue;
+        return false;
+    }
+    return true;
+}
+
 fn selectReadyFulltextIndex(
     index_mgr: *const IndexManager,
     collection_path: Path,
@@ -2149,8 +2221,9 @@ fn evaluateIndexCompatibility(
         }
     }
 
-    // For aggregations, every field in a sparse `0x02` index must be proven non-absent by `filters`
-    // so documents missing unused trailing index fields are never silently omitted from COUNT/SUM/GROUP BY.
+    // For aggregations and count_only, every field in a sparse `0x02` index must be proven
+    // non-absent by `filters` so documents missing unused trailing index fields are never silently
+    // omitted from COUNT/SUM/GROUP BY.
     if (require_all_fields_non_absent) {
         for (def.fields) |idx_f| {
             if (!isFieldGuaranteedNonAbsent(filters, idx_f.name)) return null;

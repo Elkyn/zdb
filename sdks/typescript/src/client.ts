@@ -199,16 +199,41 @@ function normalizeDirNum(dir: "asc" | "desc" | SortDirection | undefined): SortD
   return dir === "desc" || dir === SortDirection.DESC ? SortDirection.DESC : SortDirection.ASC;
 }
 
+function normalizeVectorMetricNum(metric: IndexDef["metric"]): number {
+  if (metric === undefined || metric === "cosine") return 0;
+  if (metric === "l2") return 1;
+  if (metric === "dot") return 2;
+  return metric;
+}
+
+function normalizeGeoCurveNum(curve: IndexDef["geoCurve"]): number {
+  if (curve === undefined || curve === "hilbert64") return 0;
+  return curve;
+}
+
 function indexMatchesDef(existing: IndexDef, target: IndexDef): boolean {
-  if (target.name && existing.name === target.name) return true;
   if (existing.collectionPattern !== target.collectionPattern) return false;
-  if (normalizeKindNum(existing.kind) !== normalizeKindNum(target.kind)) return false;
+  const existingKind = normalizeKindNum(existing.kind);
+  const targetKind = normalizeKindNum(target.kind);
+  if (existingKind !== targetKind) return false;
+  if (Boolean(existing.collectionGroup) !== Boolean(target.collectionGroup)) return false;
   if (existing.fields.length !== target.fields.length) return false;
   for (let i = 0; i < existing.fields.length; i++) {
     if (existing.fields[i].name !== target.fields[i].name) return false;
     if (normalizeDirNum(existing.fields[i].direction) !== normalizeDirNum(target.fields[i].direction)) {
       return false;
     }
+  }
+  if (targetKind === IndexKind.VECTOR) {
+    if ((existing.dimensions ?? 0) !== (target.dimensions ?? 0)) return false;
+    if (normalizeVectorMetricNum(existing.metric) !== normalizeVectorMetricNum(target.metric)) return false;
+    if ((existing.m ?? 16) !== (target.m ?? 16)) return false;
+    if ((existing.efConstruction ?? 100) !== (target.efConstruction ?? 100)) return false;
+  }
+  if (targetKind === IndexKind.GEO) {
+    if (normalizeGeoCurveNum(existing.geoCurve) !== normalizeGeoCurveNum(target.geoCurve)) return false;
+    if ((existing.geoMinLevel ?? 4) !== (target.geoMinLevel ?? 4)) return false;
+    if ((existing.geoMaxLevel ?? 20) !== (target.geoMaxLevel ?? 20)) return false;
   }
   return true;
 }

@@ -808,6 +808,8 @@ const OwnedVecDef = struct {
 
 const PartitionVectorState = struct {
     processed_rev: u64 = 0,
+    /// `IndexManager.catalogGeneration()` at which all active vector defs in this partition were synced
+    synced_catalog_gen: u64 = 0,
     /// index_id -> HnswGraph
     graphs: std.AutoHashMapUnmanaged(u32, *HnswGraph) = .empty,
     /// index_ids already synced for this partition (even if 0 records matched)
@@ -821,6 +823,7 @@ const PartitionVectorState = struct {
         }
         self.graphs.clearRetainingCapacity();
         self.synced_def_ids.clearRetainingCapacity();
+        self.synced_catalog_gen = 0;
     }
 
     fn deinit(self: *PartitionVectorState, allocator: Allocator) void {
@@ -836,6 +839,7 @@ pub const VectorIndex = struct {
     rwlock: SyncRwLock = .init,
     defs: std.ArrayList(OwnedVecDef) = .empty,
     partitions: std.StringHashMapUnmanaged(*PartitionVectorState) = .empty,
+    synced_catalog_gen: u64 = 0,
     rebuild_count: u64 = 0,
 
     pub fn init(allocator: Allocator, pe: *PartitionEngine) VectorIndex {
@@ -899,21 +903,40 @@ pub const VectorIndex = struct {
         }
     }
 
+    /// Marks `def_id` as synced in `partition_id` (creating partition state if needed),
+    /// e.g. when `OnlineIndexBuilder` finishes backfilling/replaying a `.vector` index.
+    pub fn markDefSynced(self: *VectorIndex, partition_id: []const u8, def_id: u32) Allocator.Error!void {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+        const ps = try self.getOrCreatePartitionLocked(partition_id);
+        try ps.synced_def_ids.put(self.allocator, def_id, {});
+        if (self.synced_catalog_gen != 0 and self.allDefsSyncedLocked(ps)) {
+            ps.synced_catalog_gen = self.synced_catalog_gen;
+        }
+    }
+
+    fn allDefsSyncedLocked(self: *const VectorIndex, ps: *const PartitionVectorState) bool {
+        for (self.defs.items) |def| {
+            if (!ps.synced_def_ids.contains(def.id)) return false;
+        }
+        return true;
+    }
+
     /// O(1) fast-path revision advance when a commit touched only records that do not match
-    /// any active vector def and `partition_id` is already synced up to `expected_prev_rev`.
+    /// any active vector def and `partition_id` is already synced up to `expected_prev_rev`
+    /// at the exact `catalog_gen`.
     pub fn tryAdvanceProcessedRevisionIfSynced(
         self: *VectorIndex,
         partition_id: []const u8,
         expected_prev_rev: u64,
         new_rev: u64,
+        catalog_gen: u64,
     ) bool {
         self.rwlock.lock();
         defer self.rwlock.unlock();
         const ps = self.partitions.get(partition_id) orelse return false;
         if (ps.processed_rev != expected_prev_rev) return false;
-        for (self.defs.items) |def| {
-            if (!ps.synced_def_ids.contains(def.id)) return false;
-        }
+        if (catalog_gen == 0 or ps.synced_catalog_gen != catalog_gen) return false;
         if (new_rev > ps.processed_rev) {
             ps.processed_rev = new_rev;
         }
@@ -938,6 +961,21 @@ pub const VectorIndex = struct {
                 const owned = try OwnedVecDef.fromDef(self.allocator, idx.asView());
                 errdefer owned.deinit(self.allocator);
                 try self.defs.append(self.allocator, owned);
+            }
+        }
+
+        if (self.hasRemovedDef(&self.pe.index_mgr)) {
+            self.synced_catalog_gen = 0;
+        } else {
+            const cur_gen = self.pe.index_mgr.catalogGeneration();
+            self.synced_catalog_gen = cur_gen;
+            var pit = self.partitions.valueIterator();
+            while (pit.next()) |ps_ptr| {
+                if (self.allDefsSyncedLocked(ps_ptr.*)) {
+                    ps_ptr.*.synced_catalog_gen = cur_gen;
+                } else {
+                    ps_ptr.*.synced_catalog_gen = 0;
+                }
             }
         }
     }
@@ -1023,6 +1061,7 @@ pub const VectorIndex = struct {
             try ps.synced_def_ids.put(self.allocator, def.id, {});
         }
         ps.processed_rev = snap_rev;
+        ps.synced_catalog_gen = self.synced_catalog_gen;
         self.rebuild_count += 1;
         return count;
     }
@@ -1382,9 +1421,33 @@ test "VectorIndex synced_def_ids prevents repeated full rebuilds when unrelated 
         .vector_dims = 4,
         .vector_metric = .l2,
     });
+    // Stale catalog_gen causes O(1) tryAdvanceProcessedRevisionIfSynced to reject immediately
+    try testing.expect(!vi.tryAdvanceProcessedRevisionIfSynced("acme", 30, 31, pe.index_mgr.catalogGeneration()));
+
     try vi.syncFromIndexManager();
     _ = try vi.catchUp("acme", 256);
     try testing.expectEqual(@as(u64, 2), vi.rebuild_count);
+    _ = try vi.catchUp("acme", 256);
+    try testing.expectEqual(@as(u64, 2), vi.rebuild_count);
+
+    // Matching catalog_gen allows O(1) fast-path revision advance
+    try testing.expect(vi.tryAdvanceProcessedRevisionIfSynced("acme", 30, 31, pe.index_mgr.catalogGeneration()));
+    try testing.expectEqual(@as(u64, 31), vi.partitions.get("acme").?.processed_rev);
+
+    // markDefSynced registers a new def on a partition without triggering a redundant rebuild
+    try pe.index_mgr.addIndex(.{
+        .id = 12,
+        .name = "items_emb",
+        .collection_pattern = "/orgs/$orgId/items/$id",
+        .kind = .vector,
+        .fields = &.{.{ .name = "emb", .direction = .asc }},
+        .state = .ready,
+        .vector_dims = 4,
+        .vector_metric = .cosine,
+    });
+    try vi.syncFromIndexManager();
+    try vi.markDefSynced("acme", 12);
+    try testing.expectEqual(pe.index_mgr.catalogGeneration(), vi.partitions.get("acme").?.synced_catalog_gen);
     _ = try vi.catchUp("acme", 256);
     try testing.expectEqual(@as(u64, 2), vi.rebuild_count);
 }

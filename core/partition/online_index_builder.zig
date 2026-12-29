@@ -508,6 +508,9 @@ pub const OnlineIndexBuilder = struct {
                     if (ft_opt) |ft| {
                         try ft.advanceProcessedRevision(partition_id, job.snapshot_rev);
                     }
+                    if (vec_opt) |vi| {
+                        try vi.advanceProcessedRevision(partition_id, job.snapshot_rev);
+                    }
                     job.phase = .replaying;
                     if (job.snapshot) |snap| {
                         self.pe.releaseSnapshot(snap);
@@ -739,6 +742,7 @@ pub const OnlineIndexBuilder = struct {
                     }
                 } else if (def.kind == .vector) {
                     if (try self.pe.syncBuiltInVectorIndex()) |vi| {
+                        try vi.markDefSynced(partition_id, index_id);
                         _ = try vi.catchUp(partition_id, batch_limit);
                     }
                 } else if (self.config.validate_on_complete) {
@@ -776,6 +780,11 @@ pub const OnlineIndexBuilder = struct {
 
                 _ = try self.pe.lsm.applyWriteBatch(&wb, self.pe.sync_wal);
                 try self.pe.index_mgr.setIndexState(index_id, .ready);
+                if (def.kind == .vector) {
+                    if (try self.pe.syncBuiltInVectorIndex()) |vi| {
+                        try vi.markDefSynced(partition_id, index_id);
+                    }
+                }
                 job.phase = .ready;
 
                 return .{
@@ -1520,4 +1529,80 @@ test "OnlineIndexBuilder builds .fulltext index cleanly through backfill, replay
     try testing.expectEqual(@as(usize, 2), hits.len);
     try testing.expectEqualStrings("/orgs/acme/posts/p2", hits[0].bytes);
     try testing.expectEqualStrings("/orgs/acme/posts/p9", hits[1].bytes);
+}
+
+test "OnlineIndexBuilder .vector build marks def synced without redundant full rebuild" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    var rng = io_mod.Rng.init(306);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "ob_vec_test", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    const v1_arr = [_]Value{ .{ .float64 = 1.0 }, .{ .float64 = 0.0 }, .{ .float64 = 0.0 }, .{ .float64 = 0.0 } };
+    const doc1 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "emb", .value = .{ .array = &v1_arr } },
+    });
+    defer doc1.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "seed-v1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p1"),
+        .payload = doc1,
+    }, null)).deinit(testing.allocator);
+
+    var builder = OnlineIndexBuilder.init(testing.allocator, &pe, .{ .max_records_per_step = 4 });
+    defer builder.deinit();
+
+    try builder.startBuild("acme", .{
+        .id = 302,
+        .name = "posts_vec_online",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .vector,
+        .fields = &.{.{ .name = "emb", .direction = .asc }},
+        .state = .building,
+        .vector_dims = 4,
+        .vector_metric = .cosine,
+    });
+
+    const done_out = try builder.runToCompletion("acme", 302);
+    try testing.expect(done_out.done);
+    try testing.expectEqual(BuildPhase.ready, done_out.phase);
+    try testing.expectEqual(IndexState.ready, pe.index_mgr.getIndex(302).?.state);
+
+    const vi = pe.owned_vector.?;
+    try testing.expectEqual(@as(u64, 0), vi.rebuild_count);
+    try testing.expectEqual(@as(usize, 1), vi.activeVectorCount("acme", 302));
+    try testing.expectEqual(pe.index_mgr.catalogGeneration(), vi.partitions.get("acme").?.synced_catalog_gen);
+
+    // Subsequent unrelated commit hits O(1) fast path without triggering any rebuild
+    const other_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "name", .value = .{ .string = "alice" } },
+    });
+    defer other_doc.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "other-1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/users/u1"),
+        .payload = other_doc,
+    }, null)).deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 0), vi.rebuild_count);
+    try testing.expectEqual(@as(u64, 2), vi.partitions.get("acme").?.processed_rev);
 }

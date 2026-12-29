@@ -142,9 +142,17 @@ test("ZdbReactiveStore filters optimistic records by where, supports multi-field
       realtime: false,
     };
 
-    // queryKey must handle bigint without throwing TypeError
+    // queryKey must handle bigint without throwing TypeError and must not collide with raw string "10n"
     const qk = store.queryKey("/orgs/acme/posts", opts);
-    assert.ok(qk.includes("10n"));
+    assert.ok(qk.includes('"$t":"bigint"') && qk.includes('"10"'));
+    const qkStr = store.queryKey("/orgs/acme/posts", {
+      ...opts,
+      where: [
+        { field: "active", op: "==" as const, value: true },
+        { field: "count", op: "==" as const, value: "10n" },
+      ],
+    });
+    assert.notEqual(qk, qkStr);
 
     const unsub = store.subscribeQuery("/orgs/acme/posts", opts, () => {});
     for (let i = 0; i < 40; i++) {
