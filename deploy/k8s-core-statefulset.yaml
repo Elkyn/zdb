@@ -94,7 +94,7 @@ spec:
                 topologyKey: topology.kubernetes.io/zone
       containers:
         - name: zdb-core
-          image: ghcr.io/ludoviclafole/zdb-core:0.1.0
+          image: ghcr.io/elkyn/zdb-core:0.1.0
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false

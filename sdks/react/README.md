@@ -1,9 +1,9 @@
 # `@zdb/react`
 
-React 18/19 hooks and optimistic reactive store for [ZDB](https://ludoviclafole.github.io/zdb/). Built on `useSyncExternalStore` with 0 ms optimistic writes, automatic rollback on rejection, live WebSocket synchronization, and seamless support for both online (`ZdbClient`) and offline-first (`OfflineZdbClient`) transports.
+React 18/19 hooks and optimistic reactive store for [ZDB](https://elkyn.github.io/zdb/). Built on `useSyncExternalStore` with 0 ms optimistic writes, automatic rollback on rejection, live WebSocket synchronization, and seamless support for both online (`ZdbClient`) and offline-first (`OfflineZdbClient`) transports.
 
-- **Documentation**: https://ludoviclafole.github.io/zdb/
-- **Repository**: https://github.com/ludoviclafole/zdb
+- **Documentation**: https://elkyn.github.io/zdb/
+- **Repository**: https://github.com/Elkyn/zdb
 - **Peer Dependencies**: `@zdb/sdk ^0.1.0`, `react >= 18.0.0`
 
 ## Install

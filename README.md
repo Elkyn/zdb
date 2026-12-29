@@ -4,12 +4,12 @@
 
 **Firebase's tree model. Real indexed queries. Deploy anywhere in a single binary.**
 
-[![CI](https://github.com/ludoviclafole/zdb/actions/workflows/ci.yml/badge.svg)](https://github.com/ludoviclafole/zdb/actions/workflows/ci.yml)
-[![Docs & Pages](https://github.com/ludoviclafole/zdb/actions/workflows/pages.yml/badge.svg)](https://ludoviclafole.github.io/zdb/)
-[![Release](https://img.shields.io/github/v/release/ludoviclafole/zdb)](https://github.com/ludoviclafole/zdb/releases/latest)
+[![CI](https://github.com/Elkyn/zdb/actions/workflows/ci.yml/badge.svg)](https://github.com/Elkyn/zdb/actions/workflows/ci.yml)
+[![Docs & Pages](https://github.com/Elkyn/zdb/actions/workflows/pages.yml/badge.svg)](https://elkyn.github.io/zdb/)
+[![Release](https://img.shields.io/github/v/release/Elkyn/zdb)](https://github.com/Elkyn/zdb/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-[**Website & Interactive Docs**](https://ludoviclafole.github.io/zdb/) · [**Quickstart**](https://ludoviclafole.github.io/zdb/docs.html#quickstart) · [**Benchmarks**](https://ludoviclafole.github.io/zdb/specs/benchmarks.html) · [**Auth Providers**](https://ludoviclafole.github.io/zdb/specs/auth-providers.html)
+[**Website & Interactive Docs**](https://elkyn.github.io/zdb/) · [**Quickstart**](https://elkyn.github.io/zdb/docs.html#quickstart) · [**Benchmarks**](https://elkyn.github.io/zdb/specs/benchmarks.html) · [**Auth Providers**](https://elkyn.github.io/zdb/specs/auth-providers.html)
 
 </div>
 
@@ -25,7 +25,7 @@ Start embedded on a single machine (like SQLite, ~19 MB RAM) or scale to a multi
 
 ```bash
 # Install the prebuilt binary (Linux / macOS, SHA-256 verified)
-curl -fsSL https://raw.githubusercontent.com/ludoviclafole/zdb/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Elkyn/zdb/main/scripts/install.sh | sh
 
 # Start an anonymous local dev server (loopback only, no JWT required, pretty logs, Studio UI)
 zdb-server --dev
@@ -40,7 +40,7 @@ Open **ZDB Studio** in your browser at **`http://127.0.0.1:7654/studio`** to bro
 
 ```bash
 # Docker (multi-arch linux/amd64 + linux/arm64)
-docker run --rm -p 127.0.0.1:7654:8080 ghcr.io/ludoviclafole/zdb-core:latest --mode=single-node --listen 0.0.0.0:8080 --dev --unsafe-dev-bind
+docker run --rm -p 127.0.0.1:7654:8080 ghcr.io/elkyn/zdb-core:latest --mode=single-node --listen 0.0.0.0:8080 --dev --unsafe-dev-bind
 
 # Build from source (requires Zig 0.17.1)
 zig build server && ./zig-out/bin/zdb-server --dev
@@ -180,14 +180,14 @@ zdb-server restore "$BACKUP_ID" --data-dir ./zdb_restored --archive-endpoint ./a
 | :--- | :--- | :--- |
 | **Embedded** | Mobile, desktop, CLI, edge workers | `zig build c-abi napi wasm` |
 | **Single-Node + TLS** | Most apps & VPS deployments | `install.sh` + [`deploy/Caddyfile.example`](deploy/Caddyfile.example) |
-| **Docker Compose / GHCR** | Local multi-service stacks & staging | [`deploy/docker-compose.yml`](deploy/docker-compose.yml) · `ghcr.io/ludoviclafole/zdb-{core,gateway}` |
+| **Docker Compose / GHCR** | Local multi-service stacks & staging | [`deploy/docker-compose.yml`](deploy/docker-compose.yml) · `ghcr.io/elkyn/zdb-{core,gateway}` |
 | **HA Multi-Raft + Edge** | Multi-zone HA, Cloud Run + GKE / Kubernetes | [`deploy/k8s-core-statefulset.yaml`](deploy/k8s-core-statefulset.yaml) · [`deploy/cloudrun-gateway.yaml`](deploy/cloudrun-gateway.yaml) · [`deploy/helm/zdb`](deploy/helm/zdb/Chart.yaml) |
 
 ---
 
 ## Documentation & Specifications
 
-- **Interactive Site & Developer Guide**: **[ludoviclafole.github.io/zdb](https://ludoviclafole.github.io/zdb/)** ([source](docs/docs.html))
+- **Interactive Site & Developer Guide**: **[elkyn.github.io/zdb](https://elkyn.github.io/zdb/)** ([source](docs/docs.html))
 - **OIDC Auth Providers (Clerk, Auth0, Supabase, Firebase, BetterAuth)**: [`docs/AUTH_PROVIDERS.md`](docs/AUTH_PROVIDERS.md)
 - **Deployment Topologies & PITR Runbooks**: [`docs/DEPLOY_TOPOLOGIES.md`](docs/DEPLOY_TOPOLOGIES.md)
 - **Benchmarks & Observability**: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) · [`bench/compare/`](bench/compare/README.md)

@@ -1,6 +1,6 @@
 # `@zdb/cli`
 
-Zero-dependency developer and operations CLI for [ZDB](https://github.com/ludoviclafole/zdb).
+Zero-dependency developer and operations CLI for [ZDB](https://github.com/Elkyn/zdb).
 
 Manage local development servers, mint dev HS256 JWTs, preview and apply declarative schemas/indexes/RLS policies, inspect health, trigger Raft compaction, and run Point-In-Time Recovery (PITR) restores.
 

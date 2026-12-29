@@ -5,12 +5,12 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ludoviclafole/zdb.git",
+    "url": "https://github.com/Elkyn/zdb.git",
     "directory": "sdks/typescript"
   },
-  "homepage": "https://ludoviclafole.github.io/zdb/",
+  "homepage": "https://elkyn.github.io/zdb/",
   "bugs": {
-    "url": "https://github.com/ludoviclafole/zdb/issues"
+    "url": "https://github.com/Elkyn/zdb/issues"
   },
   "keywords": [
     "zdb",

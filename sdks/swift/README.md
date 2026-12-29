@@ -1,8 +1,8 @@
 # ZDB Swift SDK
 
-Native Swift SDK for [ZDB](https://github.com/ludoviclafole/zdb) — supporting both **embedded C-ABI storage** (`libzdb`) and **real-time binary WebSocket** connections (`ZdbRemoteClient`), with a durable **offline-first store**, optimistic overlays, lossless `Codable` mapping, and `AsyncSequence` live subscriptions.
+Native Swift SDK for [ZDB](https://github.com/Elkyn/zdb) — supporting both **embedded C-ABI storage** (`libzdb`) and **real-time binary WebSocket** connections (`ZdbRemoteClient`), with a durable **offline-first store**, optimistic overlays, lossless `Codable` mapping, and `AsyncSequence` live subscriptions.
 
-> **Live Documentation**: [ludoviclafole.github.io/zdb](https://ludoviclafole.github.io/zdb/) · [Quickstart](https://ludoviclafole.github.io/zdb/docs.html#quickstart) · [Semantic Contract](https://ludoviclafole.github.io/zdb/specs/semantic-contract.html)
+> **Live Documentation**: [elkyn.github.io/zdb](https://elkyn.github.io/zdb/) · [Quickstart](https://elkyn.github.io/zdb/docs.html#quickstart) · [Semantic Contract](https://elkyn.github.io/zdb/specs/semantic-contract.html)
 
 ---
 

@@ -107,7 +107,7 @@ publishing {
             pom {
                 name.set("ZDB Kotlin SDK")
                 description.set("Embedded and remote offline-first Kotlin/JVM SDK for ZDB")
-                url.set("https://github.com/ludoviclafole/zdb")
+                url.set("https://github.com/Elkyn/zdb")
                 licenses {
                     license {
                         name.set("Apache License, Version 2.0")
@@ -115,9 +115,9 @@ publishing {
                     }
                 }
                 scm {
-                    url.set("https://github.com/ludoviclafole/zdb")
-                    connection.set("scm:git:git://github.com/ludoviclafole/zdb.git")
-                    developerConnection.set("scm:git:ssh://git@github.com/ludoviclafole/zdb.git")
+                    url.set("https://github.com/Elkyn/zdb")
+                    connection.set("scm:git:git://github.com/Elkyn/zdb.git")
+                    developerConnection.set("scm:git:ssh://git@github.com/Elkyn/zdb.git")
                 }
             }
         }

@@ -2,16 +2,16 @@
 # ZDB one-line installer (POSIX sh)
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/ludoviclafole/zdb/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/Elkyn/zdb/main/scripts/install.sh | sh
 #
 # Environment variables:
-#   ZDB_REPO         GitHub repository slug (default: ludoviclafole/zdb)
+#   ZDB_REPO         GitHub repository slug (default: Elkyn/zdb)
 #   ZDB_VERSION      Release version tag (e.g. v0.1.0) or "latest" (default: latest)
 #   ZDB_INSTALL_DIR  Destination directory for zdb-server (default: $HOME/.local/bin)
 
 set -eu
 
-ZDB_REPO="${ZDB_REPO:-ludoviclafole/zdb}"
+ZDB_REPO="${ZDB_REPO:-Elkyn/zdb}"
 ZDB_VERSION="${ZDB_VERSION:-latest}"
 ZDB_INSTALL_DIR="${ZDB_INSTALL_DIR:-${HOME}/.local/bin}"
 

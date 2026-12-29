@@ -4,7 +4,7 @@
 replicaCount: 3
 
 image:
-  repository: ghcr.io/ludoviclafole/zdb-core
+  repository: ghcr.io/elkyn/zdb-core
   tag: "0.1.0"
   pullPolicy: IfNotPresent
 

@@ -1,9 +1,9 @@
 # `@zdb/sdk`
 
-TypeScript SDK for [ZDB](https://ludoviclafole.github.io/zdb/) — zero-dependency binary WebSocket client, immutable typed query handles, offline-first local sync engine (IndexedDB / OPFS + WebAssembly overlay), and Node.js N-API embedded client.
+TypeScript SDK for [ZDB](https://elkyn.github.io/zdb/) — zero-dependency binary WebSocket client, immutable typed query handles, offline-first local sync engine (IndexedDB / OPFS + WebAssembly overlay), and Node.js N-API embedded client.
 
-- **Documentation**: https://ludoviclafole.github.io/zdb/
-- **Repository**: https://github.com/ludoviclafole/zdb
+- **Documentation**: https://elkyn.github.io/zdb/
+- **Repository**: https://github.com/Elkyn/zdb
 - **Runtime**: Node.js `>= 22.0.0` or modern browsers (ESM)
 
 ## Install

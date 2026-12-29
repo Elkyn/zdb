@@ -154,7 +154,7 @@ helm upgrade --install zdb deploy/helm/zdb \
 | Parameter | Default | Description |
 | :--- | :--- | :--- |
 | `replicaCount` | `3` | Number of `zdb-core` StatefulSet replicas |
-| `image.repository` | `ghcr.io/ludoviclafole/zdb-core` | Container image repository |
+| `image.repository` | `ghcr.io/elkyn/zdb-core` | Container image repository |
 | `image.tag` | `"0.1.0"` | Container image tag |
 | `podSecurityContext` | `runAsNonRoot: true`, `seccompProfile: RuntimeDefault` | Pod-level security context (`uid/gid/fsGroup: 10001`, `RuntimeDefault` seccomp) |
 | `containerSecurityContext` | `readOnlyRootFilesystem: true`, `drop: [ALL]` | Hardened container security context (`allowPrivilegeEscalation: false`, `runAsNonRoot: true`, `RuntimeDefault` seccomp, paired with writable `/tmp` `emptyDir`) |
