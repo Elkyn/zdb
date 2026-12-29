@@ -955,3 +955,258 @@ test("In-flight outbox drain stops immediately when identity switches mid-drain"
 
   await client.close();
 });
+
+test("Cross-instance shared persistence isolates stale Alice client from Bob across cache, outbox, and reload", async () => {
+  const tokenAlice = makeFakeJwt({
+    iss: "https://auth.example.com",
+    aud: "zdb-api",
+    tenant_id: "tenant-1",
+    sub: "alice",
+  });
+  const tokenBob = makeFakeJwt({
+    iss: "https://auth.example.com",
+    aud: "zdb-api",
+    tenant_id: "tenant-1",
+    sub: "bob",
+  });
+
+  // Shared persistence adapter (simulating same-origin IndexedDB or shared MemoryPersistenceAdapter across tabs)
+  const sharedStorage = new MemoryPersistenceAdapter();
+
+  // Separate transports for Alice and Bob
+  const aliceTransport = new AuthAwareMockTransport();
+  aliceTransport.records.set("/users/alice/secret", {
+    partitionId: "users",
+    path: "/users/alice/secret",
+    revision: 1n,
+    generation: 1n,
+    deleted: false,
+    payload: { secret: "alice-only-data" },
+  });
+
+  let lateAliceQueryDeferred: ReturnType<typeof createDeferred<QueryResponse>> | null = null;
+  const origAliceQuery = aliceTransport.executeQuery.bind(aliceTransport);
+  aliceTransport.executeQuery = async (req: QueryRequest): Promise<QueryResponse> => {
+    if (lateAliceQueryDeferred) {
+      const d = lateAliceQueryDeferred;
+      lateAliceQueryDeferred = null;
+      return d.promise;
+    }
+    return origAliceQuery(req);
+  };
+
+  const bobTransport = new AuthAwareMockTransport();
+
+  // 1. Client A (Alice) initializes on shared storage and caches /users/alice/secret
+  const clientA = new OfflineZdbClient({
+    url: "ws://127.0.0.1:7654/v1/ws",
+    database: "prod",
+    token: tokenAlice,
+    transport: aliceTransport,
+    storage: sharedStorage,
+    online: true,
+  });
+  await clientA.connect();
+  const aliceRes = await clientA.at("/users/alice/secret").get();
+  assert.deepEqual(aliceRes.data, { secret: "alice-only-data" });
+
+  // Start an in-flight Alice query that will resolve AFTER Bob rebinds the shared adapter
+  const lateDeferred = createDeferred<QueryResponse>();
+  lateAliceQueryDeferred = lateDeferred;
+  const lateAliceQueryPromise = clientA.executeQuery({
+    path: "/users/alice/late-secret",
+    exactGet: true,
+  });
+
+  // 2. Client B (Bob) initializes on the SAME shared adapter (re-binding it to Bob)
+  const clientB = new OfflineZdbClient({
+    url: "ws://127.0.0.1:7654/v1/ws",
+    database: "prod",
+    token: tokenBob,
+    transport: bobTransport,
+    storage: sharedStorage,
+    online: true,
+  });
+  await clientB.connect();
+  assert.equal(clientB.getBoundIdentity()?.subject, "bob");
+  assert.equal(clientB.getCache().getRecord("/users/alice/secret"), undefined);
+
+  // 3. Stale Client A (Alice) tries to:
+  //    (a) apply a late query response / cache a private Alice record
+  lateDeferred.resolve({
+    snapshotRevision: 2n,
+    databaseEpoch: 1n,
+    count: 1n,
+    items: [
+      {
+        partitionId: "users",
+        path: "/users/alice/late-secret",
+        revision: 2n,
+        generation: 1n,
+        deleted: false,
+        payload: { secret: "late-alice-leak" },
+      },
+    ],
+    nextPageCursor: null,
+    includedRefs: [],
+  });
+  await assert.rejects(
+    () => lateAliceQueryPromise,
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.PERMISSION_DENIED,
+  );
+  assert.equal(clientA.isIdentityLocked(), true, "Stale Alice client must lock itself on ownership loss");
+
+  // Direct stale cache write must also be rejected without touching shared storage
+  await assert.rejects(
+    () =>
+      clientA.getCache().putRecord({
+        partitionId: "users",
+        path: "/users/alice/direct-leak",
+        revision: 3n,
+        generation: 1n,
+        deleted: false,
+        payload: { secret: "direct-alice-leak" },
+      }),
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.PERMISSION_DENIED,
+  );
+
+  //    (b) enqueue an offline mutation to /users/bob/hack (both via client API and direct outbox API)
+  await clientA.simulateOffline();
+  await assert.rejects(
+    () => clientA.at("/users/bob/hack").set({ pwned: true }),
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.PERMISSION_DENIED,
+  );
+  await assert.rejects(
+    () =>
+      clientA.getOutbox().enqueue({
+        clientId: "stale-alice",
+        mutationId: "m-alice-hack",
+        baseRevision: 1n,
+        recordGeneration: null,
+        op: MutationOp.SET,
+        path: "/users/bob/hack",
+        payload: { pwned: true },
+      }),
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.PERMISSION_DENIED,
+  );
+
+  // 4. Defense-in-depth: even if raw untagged or Alice-owned records/outbox entries somehow exist in storage,
+  //    Bob reload (Client B2) MUST ignore & purge them on load and NEVER expose or replay them!
+  await sharedStorage.set(
+    "records",
+    "/users/alice/injected-unowned",
+    encodeJsonBytes({
+      partitionId: "users",
+      path: "/users/alice/injected-unowned",
+      revision: 99n,
+      generation: 1n,
+      deleted: false,
+      payload: { secret: "unowned-record" },
+    }),
+  );
+  await sharedStorage.set(
+    "records",
+    "/users/alice/injected-alice-owned",
+    encodeJsonBytes({
+      partitionId: "users",
+      path: "/users/alice/injected-alice-owned",
+      revision: 99n,
+      generation: 1n,
+      deleted: false,
+      payload: { secret: "alice-tagged-record" },
+      _ownerIdentityKey: JSON.stringify([
+        "ws://127.0.0.1:7654/v1/ws",
+        "prod",
+        "https://auth.example.com",
+        "zdb-api",
+        "tenant-1",
+        "alice",
+      ]),
+    }),
+  );
+  await sharedStorage.set(
+    "outbox",
+    "m-injected-unowned",
+    encodeJsonBytes({
+      seq: 1,
+      clientId: "stale-alice",
+      mutationId: "m-injected-unowned",
+      baseRevision: 1n,
+      recordGeneration: null,
+      op: MutationOp.SET,
+      path: "/users/bob/hack",
+      payload: { pwned: "unowned" },
+      status: "pending",
+      attempts: 0,
+      createdAtMs: Date.now(),
+      updatedAtMs: Date.now(),
+    }),
+  );
+  await sharedStorage.set(
+    "outbox",
+    "m-injected-alice-owned",
+    encodeJsonBytes({
+      seq: 2,
+      clientId: "stale-alice",
+      mutationId: "m-injected-alice-owned",
+      baseRevision: 1n,
+      recordGeneration: null,
+      op: MutationOp.SET,
+      path: "/users/bob/hack",
+      payload: { pwned: "alice-owned" },
+      status: "pending",
+      attempts: 0,
+      createdAtMs: Date.now(),
+      updatedAtMs: Date.now(),
+      ownerIdentityKey: JSON.stringify([
+        "ws://127.0.0.1:7654/v1/ws",
+        "prod",
+        "https://auth.example.com",
+        "zdb-api",
+        "tenant-1",
+        "alice",
+      ]),
+    }),
+  );
+
+  // 5. Client B2 (Bob reload on the SAME shared adapter) loads and drains outbox
+  const bobTransport2 = new AuthAwareMockTransport();
+  const clientB2 = new OfflineZdbClient({
+    url: "ws://127.0.0.1:7654/v1/ws",
+    database: "prod",
+    token: tokenBob,
+    transport: bobTransport2,
+    storage: sharedStorage,
+    online: false,
+  });
+  await clientB2.init();
+  assert.equal(clientB2.isIdentityLocked(), false);
+  assert.equal(clientB2.getBoundIdentity()?.subject, "bob");
+
+  // Bob NEVER sees ANY of Alice's private records (cached, late, direct, unowned, or Alice-tagged)
+  assert.equal(clientB2.getCache().getRecord("/users/alice/secret"), undefined);
+  assert.equal(clientB2.getCache().getRecord("/users/alice/late-secret"), undefined);
+  assert.equal(clientB2.getCache().getRecord("/users/alice/direct-leak"), undefined);
+  assert.equal(clientB2.getCache().getRecord("/users/alice/injected-unowned"), undefined);
+  assert.equal(clientB2.getCache().getRecord("/users/alice/injected-alice-owned"), undefined);
+  assert.equal(clientB2.at("/users/alice/secret").getSync().data, ABSENT);
+  assert.equal(clientB2.at("/users/alice/late-secret").getSync().data, ABSENT);
+  assert.equal(clientB2.at("/users/alice/injected-unowned").getSync().data, ABSENT);
+  assert.equal(clientB2.at("/users/alice/injected-alice-owned").getSync().data, ABSENT);
+
+  // Foreign/unowned entries were purged from storage too
+  assert.equal(await sharedStorage.get("records", "/users/alice/injected-unowned"), null);
+  assert.equal(await sharedStorage.get("records", "/users/alice/injected-alice-owned"), null);
+  assert.equal(await sharedStorage.get("outbox", "m-injected-unowned"), null);
+  assert.equal(await sharedStorage.get("outbox", "m-injected-alice-owned"), null);
+
+  // Bob reconnects and drains outbox -> ZERO Alice mutations replayed through Bob's transport!
+  assert.equal(clientB2.getOutbox().pendingCount(), 0);
+  const reportB2 = await clientB2.reconnect();
+  assert.equal(reportB2.drain.acked.length, 0);
+  assert.equal(bobTransport2.sentMutations.length, 0, "Alice's mutation must NEVER be replayed through Bob's transport");
+
+  await clientB2.close();
+  await clientB.close();
+  await clientA.close();
+});

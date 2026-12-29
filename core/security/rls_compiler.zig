@@ -494,6 +494,178 @@ pub const RlsEngine = struct {
         return decision != false;
     }
 
+    /// Fast zero-allocation static feasibility check for `list` over a collection or record
+    /// pattern (e.g. an index `collection_pattern` such as `/orgs/$orgId/posts/$postId` or
+    /// `/orgs/$orgId/posts`). `bound_vars` supplies known path variable bindings (for example
+    /// `orgId` derived from `tx.partition_id`). Returns `false` if no matching policy has a
+    /// `can_list` rule, or if the applicable rule statically evaluates to `false`.
+    pub fn isCollectionPatternListFeasible(
+        self: *const RlsEngine,
+        collection_pattern: []const u8,
+        bound_vars: []const PathVar,
+        auth: AuthContext,
+        membership: ?MembershipLookup,
+    ) bool {
+        if (collection_pattern.len < 2 or collection_pattern[0] != '/') return false;
+        var col_segs: [model.path.max_depth][]const u8 = undefined;
+        var col_len: usize = 0;
+        var col_it = std.mem.splitScalar(u8, collection_pattern[1..], '/');
+        while (col_it.next()) |s| {
+            if (s.len == 0 or col_len >= model.path.max_depth) return false;
+            col_segs[col_len] = s;
+            col_len += 1;
+        }
+        if (col_len == 0) return false;
+
+        var best_covering: ?*const CompiledPolicy = null;
+        var best_covering_lits: usize = 0;
+        var best_covering_vars: [model.path.max_depth]PathVar = undefined;
+        var best_covering_var_len: usize = 0;
+
+        for (self.policies.items) |*p| {
+            if (p.pattern.len < 2 or p.pattern[0] != '/') continue;
+            var pat_segs: [model.path.max_depth][]const u8 = undefined;
+            var pat_len: usize = 0;
+            var overflow = false;
+            var pat_it = std.mem.splitScalar(u8, p.pattern[1..], '/');
+            while (pat_it.next()) |s| {
+                if (s.len == 0 or pat_len >= model.path.max_depth) {
+                    overflow = true;
+                    break;
+                }
+                pat_segs[pat_len] = s;
+                pat_len += 1;
+            }
+            if (overflow) continue;
+            if (pat_len != col_len) {
+                if (!(pat_len == col_len + 1 and (pat_segs[col_len][0] == '$' or std.mem.eql(u8, pat_segs[col_len], "*")))) {
+                    continue;
+                }
+            }
+
+            var pv_buf: [model.path.max_depth]PathVar = undefined;
+            var pv_len: usize = 0;
+            var covers_all = true;
+            var overlaps = true;
+            for (0..col_len) |i| {
+                const ps = pat_segs[i];
+                const cs = col_segs[i];
+                const cs_concrete: ?[]const u8 = if (cs.len > 1 and cs[0] == '$')
+                    findPathVar(bound_vars, cs[1..])
+                else if (std.mem.eql(u8, cs, "*"))
+                    null
+                else
+                    cs;
+
+                if (ps[0] == '$') {
+                    if (cs_concrete) |cv| {
+                        if (ps.len > 1) {
+                            pv_buf[pv_len] = .{ .name = ps[1..], .value = cv };
+                            pv_len += 1;
+                        }
+                    }
+                } else if (std.mem.eql(u8, ps, "*")) {
+                    // Matches any segment
+                } else {
+                    if (cs_concrete) |cv| {
+                        if (!std.mem.eql(u8, ps, cv)) {
+                            overlaps = false;
+                            break;
+                        }
+                    } else {
+                        covers_all = false;
+                    }
+                }
+            }
+            if (!overlaps) continue;
+
+            if (covers_all) {
+                const lits = countPatternLiterals(p.pattern);
+                if (best_covering == null or lits > best_covering_lits) {
+                    best_covering = p;
+                    best_covering_lits = lits;
+                    @memcpy(best_covering_vars[0..pv_len], pv_buf[0..pv_len]);
+                    best_covering_var_len = pv_len;
+                }
+            }
+        }
+
+        if (best_covering) |pol| {
+            if (pol.ruleFor(.list)) |rule| {
+                const dec = evalStaticDecisionForPattern(
+                    &rule.root,
+                    auth,
+                    best_covering_vars[0..best_covering_var_len],
+                    membership,
+                );
+                if (dec != false) return true;
+            }
+        }
+
+        // Check whether any strictly more-specific overlapping literal sub-policy can allow listing.
+        for (self.policies.items) |*p| {
+            if (p.pattern.len < 2 or p.pattern[0] != '/') continue;
+            const lits = countPatternLiterals(p.pattern);
+            if (best_covering != null and lits <= best_covering_lits) continue;
+
+            var pat_segs: [model.path.max_depth][]const u8 = undefined;
+            var pat_len: usize = 0;
+            var overflow = false;
+            var pat_it = std.mem.splitScalar(u8, p.pattern[1..], '/');
+            while (pat_it.next()) |s| {
+                if (s.len == 0 or pat_len >= model.path.max_depth) {
+                    overflow = true;
+                    break;
+                }
+                pat_segs[pat_len] = s;
+                pat_len += 1;
+            }
+            if (overflow) continue;
+            if (pat_len != col_len) {
+                if (!(pat_len == col_len + 1 and (pat_segs[col_len][0] == '$' or std.mem.eql(u8, pat_segs[col_len], "*")))) {
+                    continue;
+                }
+            }
+
+            var pv_buf: [model.path.max_depth]PathVar = undefined;
+            var pv_len: usize = 0;
+            var overlaps = true;
+            for (0..col_len) |i| {
+                const ps = pat_segs[i];
+                const cs = col_segs[i];
+                const cs_concrete: ?[]const u8 = if (cs.len > 1 and cs[0] == '$')
+                    findPathVar(bound_vars, cs[1..])
+                else if (std.mem.eql(u8, cs, "*"))
+                    null
+                else
+                    cs;
+
+                if (ps[0] == '$') {
+                    if (cs_concrete) |cv| {
+                        if (ps.len > 1) {
+                            pv_buf[pv_len] = .{ .name = ps[1..], .value = cv };
+                            pv_len += 1;
+                        }
+                    }
+                } else if (!std.mem.eql(u8, ps, "*")) {
+                    if (cs_concrete) |cv| {
+                        if (!std.mem.eql(u8, ps, cv)) {
+                            overlaps = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!overlaps) continue;
+            if (p.ruleFor(.list)) |rule| {
+                const dec = evalStaticDecisionForPattern(&rule.root, auth, pv_buf[0..pv_len], membership);
+                if (dec != false) return true;
+            }
+        }
+
+        return false;
+    }
+
     /// Extracts planner-injectable predicates for `canList` against `collection_or_record_path`.
     pub fn extractListPredicates(
         self: *const RlsEngine,
@@ -599,6 +771,77 @@ fn usesPathVar(expr: *const Expr, name: []const u8) bool {
         .is_member => |m| usesPathVar(m.org_expr, name),
         .not => |inner| usesPathVar(inner, name),
         .binary => |b| usesPathVar(b.lhs, name) or usesPathVar(b.rhs, name),
+    };
+}
+
+fn usesUnboundPathVar(expr: *const Expr, bound_vars: []const PathVar) bool {
+    return switch (expr.*) {
+        .path_var => |n| findPathVar(bound_vars, n) == null,
+        .literal, .auth_obj, .auth_uid, .auth_authenticated, .auth_claim, .record_self, .record_field, .new_record_self, .new_record_field => false,
+        .list => |items| blk: {
+            for (items) |*item| {
+                if (usesUnboundPathVar(item, bound_vars)) break :blk true;
+            }
+            break :blk false;
+        },
+        .is_member => |m| usesUnboundPathVar(m.org_expr, bound_vars),
+        .not => |inner| usesUnboundPathVar(inner, bound_vars),
+        .binary => |b| usesUnboundPathVar(b.lhs, bound_vars) or usesUnboundPathVar(b.rhs, bound_vars),
+    };
+}
+
+fn evalStaticDecisionForPattern(
+    expr: *const Expr,
+    auth: AuthContext,
+    bound_vars: []const PathVar,
+    membership: ?MembershipLookup,
+) ?bool {
+    if (!usesRecord(expr) and !usesUnboundPathVar(expr, bound_vars)) {
+        return evalBool(expr, auth, bound_vars, null, null, membership);
+    }
+    return switch (expr.*) {
+        .not => |inner| if (evalStaticDecisionForPattern(inner, auth, bound_vars, membership)) |v| !v else null,
+        .binary => |b| switch (b.op) {
+            .and_op => blk: {
+                const l = evalStaticDecisionForPattern(b.lhs, auth, bound_vars, membership);
+                if (l == false) break :blk false;
+                const r = evalStaticDecisionForPattern(b.rhs, auth, bound_vars, membership);
+                if (r == false) break :blk false;
+                if (l == true and r == true) break :blk true;
+                break :blk null;
+            },
+            .or_op => blk: {
+                const l = evalStaticDecisionForPattern(b.lhs, auth, bound_vars, membership);
+                if (l == true) break :blk true;
+                const r = evalStaticDecisionForPattern(b.rhs, auth, bound_vars, membership);
+                if (r == true) break :blk true;
+                if (l == false and r == false) break :blk false;
+                break :blk null;
+            },
+            .eq, .lt, .lte, .gt, .gte => blk: {
+                if (b.lhs.* == .record_field and !usesRecord(b.rhs) and !usesUnboundPathVar(b.rhs, bound_vars)) {
+                    if (evalStaticValue(b.rhs, auth, bound_vars)) |v| {
+                        if (v == .absent) break :blk false;
+                    }
+                }
+                if (b.rhs.* == .record_field and !usesRecord(b.lhs) and !usesUnboundPathVar(b.lhs, bound_vars)) {
+                    if (evalStaticValue(b.lhs, auth, bound_vars)) |v| {
+                        if (v == .absent) break :blk false;
+                    }
+                }
+                break :blk null;
+            },
+            .in_op => blk: {
+                if (b.rhs.* == .record_field and !usesRecord(b.lhs) and !usesUnboundPathVar(b.lhs, bound_vars)) {
+                    if (evalStaticValue(b.lhs, auth, bound_vars)) |v| {
+                        if (v == .absent) break :blk false;
+                    }
+                }
+                break :blk null;
+            },
+            else => null,
+        },
+        else => null,
     };
 }
 

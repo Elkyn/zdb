@@ -24,6 +24,12 @@ pub const MatchMode = enum {
     any_term,
 };
 
+pub const max_search_candidates: usize = 65_536;
+pub const max_search_comparisons: usize = 1_000_000;
+pub const SearchError = Allocator.Error || error{BudgetExceeded};
+
+const PostingSet = std.StringHashMapUnmanaged(void);
+
 pub const InvalidationEvent = struct {
     sub_id: ?u64,
     partition_id: []const u8,
@@ -85,8 +91,8 @@ const OwnedFtDef = struct {
 
 const PartitionInverted = struct {
     processed_rev: u64 = 0,
-    // token -> list of owned record paths (sorted/unique)
-    postings: std.StringHashMapUnmanaged(std.ArrayList([]u8)) = .empty,
+    // token -> set of owned record paths (O(1) insert/remove/intersect)
+    postings: std.StringHashMapUnmanaged(PostingSet) = .empty,
     // record_path -> list of owned tokens
     doc_tokens: std.StringHashMapUnmanaged([][]u8) = .empty,
 
@@ -94,7 +100,8 @@ const PartitionInverted = struct {
         var pit = self.postings.iterator();
         while (pit.next()) |e| {
             allocator.free(e.key_ptr.*);
-            for (e.value_ptr.items) |p| allocator.free(p);
+            var kit = e.value_ptr.keyIterator();
+            while (kit.next()) |p| allocator.free(p.*);
             e.value_ptr.deinit(allocator);
         }
         self.postings.clearRetainingCapacity();
@@ -419,10 +426,47 @@ pub const FulltextIndex = struct {
         mode: MatchMode,
         allocator: Allocator,
     ) Allocator.Error![]Path {
+        return self.searchWithModeImpl(partition_id, query_text, mode, max_search_candidates, false, allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BudgetExceeded => unreachable,
+        };
+    }
+
+    /// Searches indexed documents in `partition_id` with a strict candidate/work budget.
+    /// Returns `error.BudgetExceeded` if matching postings exceed `max_candidates` (capped at
+    /// `max_search_candidates`) or comparisons exceed `max_search_comparisons`.
+    pub fn searchWithModeBounded(
+        self: *const FulltextIndex,
+        partition_id: []const u8,
+        query_text: []const u8,
+        mode: MatchMode,
+        max_candidates: usize,
+        allocator: Allocator,
+    ) SearchError![]Path {
+        return self.searchWithModeImpl(
+            partition_id,
+            query_text,
+            mode,
+            @min(max_candidates, max_search_candidates),
+            true,
+            allocator,
+        );
+    }
+
+    fn searchWithModeImpl(
+        self: *const FulltextIndex,
+        partition_id: []const u8,
+        query_text: []const u8,
+        mode: MatchMode,
+        max_candidates: usize,
+        fail_on_budget: bool,
+        allocator: Allocator,
+    ) SearchError![]Path {
         @constCast(&self.rwlock).lockShared();
         defer @constCast(&self.rwlock).unlockShared();
 
         const part = self.partitions.get(partition_id) orelse return try allocator.alloc(Path, 0);
+        // `tokenizeAlloc` deduplicates tokens (e.g. "common common common" -> ["common"]).
         const q_tokens = try tokenizeAlloc(allocator, query_text);
         defer freeTokenSlice(allocator, q_tokens);
 
@@ -430,44 +474,101 @@ pub const FulltextIndex = struct {
             return try allocator.alloc(Path, 0);
         }
 
+        const eff_cap = @min(max_candidates, max_search_candidates);
+
         var result_paths: std.ArrayList([]const u8) = .empty;
         defer result_paths.deinit(allocator);
 
         switch (mode) {
             .all_terms => {
-                // Start from smallest posting list for intersection
-                var min_list: ?[]const []u8 = null;
-                for (q_tokens) |tok| {
-                    const list = part.postings.get(tok) orelse return try allocator.alloc(Path, 0);
-                    if (list.items.len == 0) return try allocator.alloc(Path, 0);
-                    if (min_list == null or list.items.len < min_list.?.len) {
-                        min_list = list.items;
+                // Collect posting sets and pick the smallest one as the driving set.
+                const posting_sets = try allocator.alloc(*const PostingSet, q_tokens.len);
+                defer allocator.free(posting_sets);
+                var min_idx: usize = 0;
+                for (q_tokens, 0..) |tok, i| {
+                    const pset = part.postings.getPtr(tok) orelse return try allocator.alloc(Path, 0);
+                    if (pset.count() == 0) return try allocator.alloc(Path, 0);
+                    posting_sets[i] = pset;
+                    if (pset.count() < posting_sets[min_idx].count()) {
+                        min_idx = i;
                     }
                 }
-                const base = min_list orelse return try allocator.alloc(Path, 0);
-                for (base) |p_bytes| {
-                    var in_all = true;
-                    for (q_tokens) |tok| {
-                        const list = part.postings.get(tok).?;
-                        if (!containsStr(list.items, p_bytes)) {
-                            in_all = false;
-                            break;
-                        }
+
+                const base_set = posting_sets[min_idx];
+                if (posting_sets.len == 1) {
+                    // Single deduplicated token: return directly in O(N) without self-intersection.
+                    if (fail_on_budget and base_set.count() > eff_cap) return error.BudgetExceeded;
+                    const reserve = @min(base_set.count(), eff_cap);
+                    try result_paths.ensureTotalCapacity(allocator, reserve);
+                    var kit = base_set.keyIterator();
+                    while (kit.next()) |k| {
+                        if (result_paths.items.len >= eff_cap) break;
+                        result_paths.appendAssumeCapacity(k.*);
                     }
-                    if (in_all) {
-                        try result_paths.append(allocator, p_bytes);
+                } else {
+                    var comparisons: usize = 0;
+                    var kit = base_set.keyIterator();
+                    while (kit.next()) |k| {
+                        const p_bytes = k.*;
+                        var in_all = true;
+                        for (posting_sets, 0..) |pset, i| {
+                            if (i == min_idx) continue;
+                            comparisons += 1;
+                            if (comparisons > max_search_comparisons) {
+                                if (fail_on_budget) return error.BudgetExceeded;
+                                in_all = false;
+                                break;
+                            }
+                            if (!pset.contains(p_bytes)) {
+                                in_all = false;
+                                break;
+                            }
+                        }
+                        if (comparisons > max_search_comparisons) break;
+                        if (in_all) {
+                            if (result_paths.items.len >= eff_cap) {
+                                if (fail_on_budget) return error.BudgetExceeded;
+                                break;
+                            }
+                            try result_paths.append(allocator, p_bytes);
+                        }
                     }
                 }
             },
             .any_term => {
-                var seen: std.StringHashMapUnmanaged(void) = .empty;
-                defer seen.deinit(allocator);
-                for (q_tokens) |tok| {
-                    const list = part.postings.get(tok) orelse continue;
-                    for (list.items) |p_bytes| {
-                        if (!seen.contains(p_bytes)) {
-                            try seen.put(allocator, p_bytes, {});
-                            try result_paths.append(allocator, p_bytes);
+                if (q_tokens.len == 1) {
+                    if (part.postings.getPtr(q_tokens[0])) |pset| {
+                        if (fail_on_budget and pset.count() > eff_cap) return error.BudgetExceeded;
+                        const reserve = @min(pset.count(), eff_cap);
+                        try result_paths.ensureTotalCapacity(allocator, reserve);
+                        var kit = pset.keyIterator();
+                        while (kit.next()) |k| {
+                            if (result_paths.items.len >= eff_cap) break;
+                            result_paths.appendAssumeCapacity(k.*);
+                        }
+                    }
+                } else {
+                    var seen: std.StringHashMapUnmanaged(void) = .empty;
+                    defer seen.deinit(allocator);
+                    var comparisons: usize = 0;
+                    outer: for (q_tokens) |tok| {
+                        const pset = part.postings.getPtr(tok) orelse continue;
+                        var kit = pset.keyIterator();
+                        while (kit.next()) |k| {
+                            comparisons += 1;
+                            if (comparisons > max_search_comparisons) {
+                                if (fail_on_budget) return error.BudgetExceeded;
+                                break :outer;
+                            }
+                            const p_bytes = k.*;
+                            const gop = try seen.getOrPut(allocator, p_bytes);
+                            if (!gop.found_existing) {
+                                if (result_paths.items.len >= eff_cap) {
+                                    if (fail_on_budget) return error.BudgetExceeded;
+                                    break :outer;
+                                }
+                                try result_paths.append(allocator, p_bytes);
+                            }
                         }
                     }
                 }
@@ -488,8 +589,7 @@ pub const FulltextIndex = struct {
         }
         for (result_paths.items, 0..) |pb, i| {
             const dup = try allocator.dupe(u8, pb);
-            errdefer allocator.free(dup);
-            out[i] = Path.parse(dup) catch unreachable;
+            out[i] = .{ .bytes = dup };
             init_c += 1;
         }
         return out;
@@ -561,8 +661,10 @@ pub const FulltextIndex = struct {
             old_tokens = removed.value;
             old_tokens_owned = true;
             for (old_tokens) |tok| {
-                if (part.postings.getPtr(tok)) |plist| {
-                    removeStrFromList(self.allocator, plist, record_path.bytes);
+                if (part.postings.getPtr(tok)) |pset| {
+                    if (pset.fetchRemove(record_path.bytes)) |rm| {
+                        self.allocator.free(rm.key);
+                    }
                 }
             }
         }
@@ -580,9 +682,11 @@ pub const FulltextIndex = struct {
         // 4. Insert new tokens into postings + doc_tokens
         if (new_tokens.len > 0) {
             for (new_tokens) |tok| {
-                const plist = try getOrCreatePostingList(self.allocator, &part.postings, tok);
-                if (!containsStr(plist.items, record_path.bytes)) {
-                    try plist.append(self.allocator, try self.allocator.dupe(u8, record_path.bytes));
+                const pset = try getOrCreatePostingSet(self.allocator, &part.postings, tok);
+                const gop = try pset.getOrPut(self.allocator, record_path.bytes);
+                if (!gop.found_existing) {
+                    errdefer _ = pset.remove(record_path.bytes);
+                    gop.key_ptr.* = try self.allocator.dupe(u8, record_path.bytes);
                 }
             }
             const pkey = try self.allocator.dupe(u8, record_path.bytes);
@@ -758,11 +862,11 @@ fn collectValueTokens(
     }
 }
 
-fn getOrCreatePostingList(
+fn getOrCreatePostingSet(
     allocator: Allocator,
-    postings: *std.StringHashMapUnmanaged(std.ArrayList([]u8)),
+    postings: *std.StringHashMapUnmanaged(PostingSet),
     tok: []const u8,
-) Allocator.Error!*std.ArrayList([]u8) {
+) Allocator.Error!*PostingSet {
     const gop = try postings.getOrPut(allocator, tok);
     if (!gop.found_existing) {
         errdefer _ = postings.remove(tok);
@@ -777,16 +881,6 @@ fn containsStr(haystack: []const []const u8, needle: []const u8) bool {
         if (std.mem.eql(u8, item, needle)) return true;
     }
     return false;
-}
-
-fn removeStrFromList(allocator: Allocator, list: *std.ArrayList([]u8), needle: []const u8) void {
-    for (list.items, 0..) |item, i| {
-        if (std.mem.eql(u8, item, needle)) {
-            allocator.free(item);
-            _ = list.swapRemove(i);
-            return;
-        }
-    }
 }
 
 test "FulltextIndex async ChangeJournal ingestion, lag_revisions, search, and Class C invalidation hook" {
@@ -907,4 +1001,105 @@ test "FulltextIndex async ChangeJournal ingestion, lag_revisions, search, and Cl
         defer FulltextIndex.freeSearchResults(testing.allocator, hits);
         try testing.expectEqual(@as(usize, 0), hits.len);
     }
+}
+
+test "FulltextIndex 10k-doc single-token and multi-token all_terms search is O(N) and respects budget cap" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    var rng = io_mod.Rng.init(707);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "ft_10k", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    var ft = FulltextIndex.init(testing.allocator, &pe);
+    defer ft.deinit();
+
+    try ft.registerIndex(.{
+        .id = 100,
+        .name = "posts_ft_10k",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .fulltext,
+        .fields = &.{.{ .name = "body" }},
+        .state = .ready,
+    });
+
+    const part = try ft.getOrCreatePartition("acme");
+    const doc_common = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "common payload" } },
+    });
+    defer doc_common.deinit(testing.allocator);
+    const doc_both = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "common rare payload" } },
+    });
+    defer doc_both.deinit(testing.allocator);
+
+    var path_buf: [64]u8 = undefined;
+    for (0..10_000) |i| {
+        const p_str = try std.fmt.bufPrint(&path_buf, "/orgs/acme/posts/p{d:0>5}", .{i});
+        const p = try Path.parse(p_str);
+        const doc = if (i < 5_000) doc_both else doc_common;
+        _ = try ft.applyDocumentUpdate("acme", part, p, doc, i + 1);
+    }
+
+    // 1. Single-token "common" all_terms search -> 10,000 hits in < 50 ms (using ArenaAllocator like Executor)
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const t0 = std.Io.Clock.awake.now(testing.io).nanoseconds;
+        const hits = try ft.searchWithMode("acme", "common", .all_terms, arena.allocator());
+        const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(testing.io).nanoseconds - t0, std.time.ns_per_ms);
+        try testing.expectEqual(@as(usize, 10_000), hits.len);
+        try testing.expectEqualStrings("/orgs/acme/posts/p00000", hits[0].bytes);
+        try testing.expectEqualStrings("/orgs/acme/posts/p09999", hits[9_999].bytes);
+        try testing.expect(elapsed_ms < 50);
+    }
+
+    // 2. Duplicate-token "common common common" deduplicates to 1 token -> 10,000 hits in < 50 ms
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const t0 = std.Io.Clock.awake.now(testing.io).nanoseconds;
+        const hits = try ft.searchWithMode("acme", "common common common", .all_terms, arena.allocator());
+        const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(testing.io).nanoseconds - t0, std.time.ns_per_ms);
+        try testing.expectEqual(@as(usize, 10_000), hits.len);
+        try testing.expect(elapsed_ms < 50);
+    }
+
+    // 3. Two-token "common rare" all_terms search -> 5,000 hits in < 50 ms
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const t0 = std.Io.Clock.awake.now(testing.io).nanoseconds;
+        const hits = try ft.searchWithMode("acme", "common rare", .all_terms, arena.allocator());
+        const elapsed_ms = @divTrunc(std.Io.Clock.awake.now(testing.io).nanoseconds - t0, std.time.ns_per_ms);
+        try testing.expectEqual(@as(usize, 5_000), hits.len);
+        try testing.expectEqualStrings("/orgs/acme/posts/p00000", hits[0].bytes);
+        try testing.expectEqualStrings("/orgs/acme/posts/p04999", hits[4_999].bytes);
+        try testing.expect(elapsed_ms < 50);
+    }
+
+    // 4. Bounded search rejects exceeding max_candidates with error.BudgetExceeded
+    try testing.expectError(
+        error.BudgetExceeded,
+        ft.searchWithModeBounded("acme", "common", .all_terms, 100, testing.allocator),
+    );
+    try testing.expectError(
+        error.BudgetExceeded,
+        ft.searchWithModeBounded("acme", "common rare", .all_terms, 100, testing.allocator),
+    );
 }

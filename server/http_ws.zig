@@ -870,6 +870,7 @@ pub const ServerRuntime = struct {
         self.lockEngineShared();
         const pstats = self.partition_engine.stats();
         const sub_cnt = self.realtime_engine.activeCount();
+        const ft_catchup_errs = self.partition_engine.fulltext_catchup_errors;
         self.refreshAtomicHealthSnapshotLocked();
         self.unlockEngineShared();
 
@@ -881,6 +882,7 @@ pub const ServerRuntime = struct {
         self.metrics.cache_hits = pstats.lsm.block_cache_hits;
         self.metrics.cache_misses = pstats.lsm.block_cache_misses;
         self.metrics.mutex.unlock(self.io);
+        self.metrics.setEngineFulltextCatchupErrors(ft_catchup_errs);
 
         self.metrics.updateEngineGauges(
             self.io,
@@ -895,12 +897,15 @@ pub const ServerRuntime = struct {
     }
 
     pub fn renderMetricsJsonAlloc(self: *ServerRuntime, allocator: Allocator) Allocator.Error![]u8 {
+        self.lockEngineShared();
+        const ls = self.lsm.stats();
+        const ft_catchup_errs = self.partition_engine.fulltext_catchup_errors;
+        self.unlockEngineShared();
+        self.metrics.setEngineFulltextCatchupErrors(ft_catchup_errs);
+
         const base = try self.metrics.renderJsonAlloc(self.io, allocator);
         defer allocator.free(base);
 
-        self.lockEngineShared();
-        const ls = self.lsm.stats();
-        self.unlockEngineShared();
         const archive_errors: u64 = if (self.wal_archiver) |wa| wa.archiveErrorsTotal() else 0;
 
         const prefix = if (base.len > 0 and base[base.len - 1] == '}') base[0 .. base.len - 1] else base;
@@ -924,12 +929,15 @@ pub const ServerRuntime = struct {
     }
 
     pub fn renderMetricsPrometheusAlloc(self: *ServerRuntime, allocator: Allocator) Allocator.Error![]u8 {
+        self.lockEngineShared();
+        const ls = self.lsm.stats();
+        const ft_catchup_errs = self.partition_engine.fulltext_catchup_errors;
+        self.unlockEngineShared();
+        self.metrics.setEngineFulltextCatchupErrors(ft_catchup_errs);
+
         const base = try self.metrics.renderPrometheusAlloc(self.io, allocator);
         defer allocator.free(base);
 
-        self.lockEngineShared();
-        const ls = self.lsm.stats();
-        self.unlockEngineShared();
         const archive_errors: u64 = if (self.wal_archiver) |wa| wa.archiveErrorsTotal() else 0;
 
         return std.fmt.allocPrint(

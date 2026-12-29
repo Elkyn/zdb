@@ -1027,7 +1027,9 @@ internal struct ByteReader {
         if len == 0 {
             return ""
         }
-        guard let s = String(bytes: data[start..<end], encoding: .utf8) else {
+        let slice = data[start..<end]
+        let s = String(decoding: slice, as: UTF8.self)
+        guard s.utf8.elementsEqual(slice) else {
             throw ZdbError(code: .invalidArgument, message: "Invalid UTF-8 string in wire payload")
         }
         return s

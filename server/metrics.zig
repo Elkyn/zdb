@@ -114,6 +114,7 @@ pub const MetricsRegistry = struct {
     backup_success_total: std.atomic.Value(u64) = .init(0),
     backup_failures_total: std.atomic.Value(u64) = .init(0),
     fulltext_catchup_errors_total: std.atomic.Value(u64) = .init(0),
+    engine_fulltext_catchup_errors: std.atomic.Value(u64) = .init(0),
     realtime_delivery_errors_total: std.atomic.Value(u64) = .init(0),
     total_records_scanned: std.atomic.Value(u64) = .init(0),
     total_query_results: std.atomic.Value(u64) = .init(0),
@@ -185,6 +186,10 @@ pub const MetricsRegistry = struct {
     pub fn recordFulltextCatchupError(self: *MetricsRegistry, io: std.Io) void {
         _ = io;
         _ = self.fulltext_catchup_errors_total.fetchAdd(1, .monotonic);
+    }
+
+    pub fn setEngineFulltextCatchupErrors(self: *MetricsRegistry, count: u64) void {
+        self.engine_fulltext_catchup_errors.store(count, .monotonic);
     }
 
     pub fn recordRealtimeDeliveryError(self: *MetricsRegistry, io: std.Io) void {
@@ -301,7 +306,7 @@ pub const MetricsRegistry = struct {
             .query_latency_p99 = self.query_hist.percentile(990),
             .backup_success_total = self.backup_success_total.load(.monotonic),
             .backup_failures_total = self.backup_failures_total.load(.monotonic),
-            .fulltext_catchup_errors_total = self.fulltext_catchup_errors_total.load(.monotonic),
+            .fulltext_catchup_errors_total = self.fulltext_catchup_errors_total.load(.monotonic) +| self.engine_fulltext_catchup_errors.load(.monotonic),
             .realtime_delivery_errors_total = self.realtime_delivery_errors_total.load(.monotonic),
         };
     }
@@ -441,6 +446,9 @@ test "MetricsRegistry records query latency and backup success/failure counters"
     reg.recordBackupSuccess(testing.io);
     reg.recordBackupSuccess(testing.io);
     reg.recordBackupFailure(testing.io);
+    reg.recordFulltextCatchupError(testing.io);
+    reg.setEngineFulltextCatchupErrors(3);
+    reg.setEngineFulltextCatchupErrors(3); // idempotent refresh must not double-count
 
     const snap = reg.snapshot(testing.io);
     try testing.expectEqual(@as(u64, 2), snap.queries_total);
@@ -448,17 +456,20 @@ test "MetricsRegistry records query latency and backup success/failure counters"
     try testing.expect(snap.query_latency_p99 >= 400 and snap.query_latency_p99 <= 520);
     try testing.expectEqual(@as(u64, 2), snap.backup_success_total);
     try testing.expectEqual(@as(u64, 1), snap.backup_failures_total);
+    try testing.expectEqual(@as(u64, 4), snap.fulltext_catchup_errors_total);
 
     const json = try reg.renderJsonAlloc(testing.io, testing.allocator);
     defer testing.allocator.free(json);
     try testing.expect(std.mem.find(u8, json, "\"backup_success_total\":2") != null);
     try testing.expect(std.mem.find(u8, json, "\"backup_failures_total\":1") != null);
+    try testing.expect(std.mem.find(u8, json, "\"fulltext_catchup_errors_total\":4") != null);
     try testing.expect(std.mem.find(u8, json, "\"query_latency_p99\":") != null);
 
     const prom = try reg.renderPrometheusAlloc(testing.io, testing.allocator);
     defer testing.allocator.free(prom);
     try testing.expect(std.mem.find(u8, prom, "zdb_backup_success_total 2") != null);
     try testing.expect(std.mem.find(u8, prom, "zdb_backup_failures_total 1") != null);
+    try testing.expect(std.mem.find(u8, prom, "zdb_fulltext_catchup_errors_total 4") != null);
     try testing.expect(std.mem.find(u8, prom, "query_latency_p99") != null);
 }
 

@@ -182,17 +182,24 @@ All `ZDB-ENC2` transport secrets must be at least **32 random bytes** (e.g., `op
 
 ### 4.2 Rolling `ZDB-ENC2` Key Rotation (`ZDB_GATEWAY_SECRET_PREV` & `ZDB_RAFT_SECRET_PREV`)
 
-Because `ZDB-ENC2` handshakes accept both the primary secret and the configured `*_PREV` secret during transition windows, rotate cluster keys in three phases via a rolling StatefulSet restart where nodes accept both current and previous keys without cluster split:
+Outbound `ZDB-ENC2` peer dials (`handshakeInitiatorForRole` in `server/cluster_crypto.zig`) always authenticate `ZDB-ENC2-INIT` using the **primary** secret, whereas inbound responders accept **either** the primary secret or the configured `*_PREV` secret. Because of this asymmetry, setting `primary=NEW, prev=OLD` directly in Phase 1 would cause restarted Raft nodes to dial not-yet-restarted peers with `NEW` (which those peers do not yet recognize), creating one-way peer links.
 
-1. **Phase 1 — Introduce New Primary + Retain Old Key as `*_PREV`**:
-   - Generate a new 32+ byte secret (`NEW_KEY`).
-   - Update your secret store (e.g., Kubernetes `zdb-cluster-secret`) so the primary key is `NEW_KEY` and `ZDB_GATEWAY_SECRET_PREV` / `ZDB_GATEWAY_SECRET_PREV_FILE` (or `ZDB_RAFT_SECRET_PREV` / `ZDB_RAFT_SECRET_PREV_FILE`) holds `OLD_KEY`.
-   - Perform a rolling restart of **Core** replicas one pod at a time (waiting for `/readyz` + Raft leader health after each pod). During the rollout, restarted pods accept handshakes using either `NEW_KEY` or `OLD_KEY`.
-2. **Phase 2 — Roll Gateways / Remaining Peers onto New Primary**:
-   - For Gateway↔Core rotation, deploy/roll **Gateway** replicas with `ZDB_GATEWAY_SECRET=NEW_KEY` and `ZDB_GATEWAY_SECRET_PREV=OLD_KEY` (or their `*_FILE` equivalents).
-   - For Raft rotation, verify all Core peers have completed Phase 1 and are replicating cleanly on `NEW_KEY` (check `/readyz` and metrics).
-3. **Phase 3 — Retire `*_PREV`**:
-   - Remove `ZDB_GATEWAY_SECRET_PREV` / `ZDB_RAFT_SECRET_PREV` (leaving only `NEW_KEY`), then perform one final rolling restart so the retired key is no longer accepted anywhere in the cluster.
+To rotate Raft and Gateway transport secrets with zero one-way peer links and zero cluster split, always follow this **4-phase cluster-safe order** (verified end-to-end in `tests/server_e2e_test.zig`):
+
+1. **Phase 1 — Accept `NEW` on Core/Raft First (`primary=OLD`, `prev=NEW`)**:
+   - Generate new 32+ byte secrets (`NEW_RAFT_KEY`, `NEW_GATEWAY_KEY`).
+   - Keep `OLD` as the primary secret (`ZDB_RAFT_SECRET=OLD_RAFT_KEY`, `ZDB_GATEWAY_SECRET=OLD_GATEWAY_KEY`) and configure `NEW` in the `*_PREV` slot (`ZDB_RAFT_SECRET_PREV=NEW_RAFT_KEY`, `ZDB_GATEWAY_SECRET_PREV=NEW_GATEWAY_KEY`, or their `--*-secret-prev-file` / `ZDB_*_PREV_FILE` equivalents) on all Core/Raft nodes.
+   - Perform a rolling restart of **Core** replicas one pod at a time (waiting for `/readyz` and Raft leader health after each pod).
+   - *Why this is safe*: every Core node still initiates outbound Raft peer dials with `OLD` (accepted by every node), while restarted nodes already accept inbound `ZDB-ENC2` handshakes signed with `NEW` from any peer or Gateway.
+2. **Phase 2 — Promote `NEW` to Primary on Core/Raft (`primary=NEW`, `prev=OLD`)**:
+   - Once **all** Core replicas have completed Phase 1, flip Core/Raft secrets so `NEW` is primary (`ZDB_RAFT_SECRET=NEW_RAFT_KEY`, `ZDB_GATEWAY_SECRET=NEW_GATEWAY_KEY`) and `OLD` is in `*_PREV` (`ZDB_RAFT_SECRET_PREV=OLD_RAFT_KEY`, `ZDB_GATEWAY_SECRET_PREV=OLD_GATEWAY_KEY`).
+   - Perform a rolling restart of **Core** replicas one pod at a time (waiting for `/readyz` and Raft leader health after each pod).
+   - *Why this is safe*: every peer already accepts `NEW` (from Phase 1) and restarted peers still accept `OLD` via `*_PREV` (from Phase 2), so every Raft link stays bidirectional throughout the rollout with zero one-way peer links.
+3. **Phase 3 — Roll Stateless Gateways to `NEW`**:
+   - Update stateless **Gateway** replicas to `ZDB_GATEWAY_SECRET=NEW_GATEWAY_KEY` (or `--gateway-secret-file`) and roll Gateway pods. Because all Core nodes already accept `NEW`, Gateways switch cleanly without dropping Core RPC traffic.
+   - Verify `/readyz` and replication metrics across all Core replicas and Gateways.
+4. **Phase 4 — Revoke `OLD` (`*_PREV`)**:
+   - Remove `ZDB_RAFT_SECRET_PREV` and `ZDB_GATEWAY_SECRET_PREV` (and their `*_FILE` flags or Secret keys) from Core/Raft nodes so only `NEW` remains, then perform one final rolling restart of Core pods so the retired `OLD` keys are no longer accepted anywhere in the cluster.
 
 ---
 

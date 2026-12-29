@@ -915,10 +915,12 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
 
     const caller_is_admin = if (auth) |a| isAdminAuth(a) else self.config.allow_anonymous_dev;
 
-    const max_query_filters: usize = 64;
-    const max_query_order_by: usize = 16;
-    const max_query_or_groups: usize = 16;
-    const max_query_includes: usize = 16;
+    const max_query_filters = query.max_query_filters;
+    const max_query_order_by = query.max_query_order_by;
+    const max_query_or_groups = query.max_query_or_groups;
+    const max_query_includes = query.max_query_includes;
+    const max_query_projections = query.max_query_projections;
+    const max_query_projection_bytes = query.max_query_projection_bytes;
 
     // Parse filters
     var filter_list: std.ArrayList(wire.QueryFilter) = .empty;
@@ -1051,6 +1053,33 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
                     return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"includes entries must be strings\"}") };
                 }
                 try include_list.append(allocator, item.string);
+            }
+        }
+    }
+
+    // Parse optional projection / projections / select with hard count & byte caps
+    var projection_list: std.ArrayList([]const u8) = .empty;
+    defer projection_list.deinit(allocator);
+    if (obj.get("projection") orelse obj.get("projections") orelse obj.get("select")) |pv| {
+        if (pv != .null) {
+            if (pv != .array) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"projection must be an array\"}") };
+            }
+            if (pv.array.items.len > max_query_projections) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"too many projection fields (max 64)\"}") };
+            }
+            var proj_bytes: usize = 0;
+            for (pv.array.items) |item| {
+                if (item != .string) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"projection entries must be strings\"}") };
+                }
+                proj_bytes = std.math.add(usize, proj_bytes, item.string.len) catch {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"projection field names exceed max bytes (4096)\"}") };
+                };
+                if (proj_bytes > max_query_projection_bytes) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"projection field names exceed max bytes (4096)\"}") };
+                }
+                try projection_list.append(allocator, item.string);
             }
         }
     }
@@ -1206,6 +1235,7 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
         .order_by = order_list.items,
         .limit = limit,
         .page_cursor = page_cursor_opt,
+        .projection = projection_list.items,
         .include_refs = include_list.items,
     }, effective_auth, query_budget);
     defer outcome.deinit(allocator);

@@ -7,13 +7,17 @@ import {
   type MutationReceipt,
   type ZdbValue,
 } from "../types.ts";
-import { cloneValue } from "./cache.ts";
+import { cloneValue, readPersistedIdentity } from "./cache.ts";
 import {
   decodeJsonBytes,
   encodeJsonBytes,
   type StorageBackend,
 } from "./idb_opfs_adapter.ts";
-import type { OfflineIdentityBinding, QuarantinedOutboxBatch } from "./identity.ts";
+import {
+  canonicalIdentityKey,
+  type OfflineIdentityBinding,
+  type QuarantinedOutboxBatch,
+} from "./identity.ts";
 
 const QUARANTINE_META_KEY = "quarantined_outbox_v1";
 
@@ -36,6 +40,7 @@ export interface OutboxEntry {
   attempts: number;
   createdAtMs: number;
   updatedAtMs: number;
+  ownerIdentityKey?: string;
 }
 
 export interface OutboxEnqueueInput {
@@ -62,6 +67,7 @@ export interface OutboxDrainCallbacks {
   onReject?(entry: OutboxEntry, code: ErrorCode, message: string): Promise<void> | void;
   onConflict?(entry: OutboxEntry, code: ErrorCode, message: string): Promise<OutboxConflictOutcome>;
   expectedGeneration?: number;
+  expectedOwnerIdentityKey?: string;
   isStale?: () => boolean;
 }
 
@@ -129,9 +135,29 @@ export class PersistentOutbox {
   private readonly entriesMap = new Map<string, OutboxEntry>();
   private nextSeq = 1;
   private generation = 1;
+  private ownerIdentityKey = "";
+  private onOwnershipLost?: (observedPersisted: OfflineIdentityBinding | null) => void;
 
   constructor(storage: StorageBackend) {
     this.storage = storage;
+  }
+
+  setOnOwnershipLost(cb?: (observedPersisted: OfflineIdentityBinding | null) => void): void {
+    this.onOwnershipLost = cb;
+  }
+
+  getOwnerIdentityKey(): string {
+    return this.ownerIdentityKey;
+  }
+
+  setOwnerIdentityKey(key: string): void {
+    this.ownerIdentityKey = key;
+  }
+
+  invalidateInMemoryOnly(): void {
+    this.generation += 1;
+    this.entriesMap.clear();
+    this.nextSeq = 1;
   }
 
   getGeneration(): number {
@@ -152,12 +178,69 @@ export class PersistentOutbox {
     }
   }
 
-  async load(): Promise<void> {
+  private static ownerKeyMatches(entryOwnerKey: string | undefined, activeIdentityKey: string): boolean {
+    if (activeIdentityKey !== "") {
+      return entryOwnerKey === activeIdentityKey;
+    }
+    return entryOwnerKey === undefined || entryOwnerKey === "";
+  }
+
+  async assertStorageOwnership(expectedGeneration?: number): Promise<void> {
+    this.assertGeneration(expectedGeneration);
+    const storageIdentity = await readPersistedIdentity(this.storage);
+    const actualKey = canonicalIdentityKey(storageIdentity);
+    if (actualKey !== this.ownerIdentityKey) {
+      this.invalidateInMemoryOnly();
+      this.onOwnershipLost?.(storageIdentity);
+      throw new ZdbError(
+        ErrorCode.PERMISSION_DENIED,
+        "Offline store ownership changed to another identity",
+      );
+    }
+    this.assertGeneration(expectedGeneration);
+  }
+
+  async adoptOwnerIdentityKey(newKey: string, expectedGeneration?: number): Promise<void> {
+    const gen = expectedGeneration ?? this.generation;
+    this.assertGeneration(gen);
+    this.ownerIdentityKey = newKey;
+    await this.assertStorageOwnership(gen);
+    for (const entry of this.entriesMap.values()) {
+      await this.assertStorageOwnership(gen);
+      entry.ownerIdentityKey = newKey;
+      await this.storage.set("outbox", entry.mutationId, encodeJsonBytes(entry));
+      this.assertGeneration(gen);
+    }
+  }
+
+  async load(activeIdentityKey?: string): Promise<void> {
     this.entriesMap.clear();
+    let resolvedKey = activeIdentityKey;
+    if (resolvedKey === undefined) {
+      const storageIdentity = await readPersistedIdentity(this.storage);
+      resolvedKey = canonicalIdentityKey(storageIdentity);
+    }
+    this.ownerIdentityKey = resolvedKey;
     let maxSeq = 0;
     const rawEntries = await this.storage.entries("outbox");
     for (const item of rawEntries) {
-      const entry = decodeJsonBytes<OutboxEntry>(item.value);
+      let entry: OutboxEntry;
+      try {
+        entry = decodeJsonBytes<OutboxEntry>(item.value);
+      } catch {
+        await this.storage.delete("outbox", item.key).catch(() => {});
+        continue;
+      }
+      if (!entry || typeof entry !== "object" || typeof entry.mutationId !== "string") {
+        await this.storage.delete("outbox", item.key).catch(() => {});
+        continue;
+      }
+      const entryOwnerKey =
+        typeof entry.ownerIdentityKey === "string" ? entry.ownerIdentityKey : undefined;
+      if (!PersistentOutbox.ownerKeyMatches(entryOwnerKey, resolvedKey)) {
+        await this.storage.delete("outbox", item.key).catch(() => {});
+        continue;
+      }
       // Crash recovery: any previously inflight entry becomes pending for safe idempotent retry
       if (entry.status === "inflight") {
         entry.status = "pending";
@@ -170,7 +253,7 @@ export class PersistentOutbox {
 
   async enqueue(input: OutboxEnqueueInput, expectedGeneration?: number): Promise<OutboxEntry> {
     const gen = expectedGeneration ?? this.generation;
-    this.assertGeneration(gen);
+    await this.assertStorageOwnership(gen);
     const existing = this.entriesMap.get(input.mutationId);
     if (existing) {
       const incomingPayload = cloneValue(input.payload === undefined ? ABSENT : input.payload);
@@ -202,10 +285,11 @@ export class PersistentOutbox {
       attempts: 0,
       createdAtMs: now,
       updatedAtMs: now,
+      ownerIdentityKey: this.ownerIdentityKey,
     };
-    this.entriesMap.set(entry.mutationId, entry);
     await this.storage.set("outbox", entry.mutationId, encodeJsonBytes(entry));
     this.assertGeneration(gen);
+    this.entriesMap.set(entry.mutationId, entry);
     return this.cloneEntry(entry);
   }
 
@@ -257,7 +341,7 @@ export class PersistentOutbox {
 
   async acknowledge(mutationId: string, expectedGeneration?: number): Promise<OutboxEntry | undefined> {
     const gen = expectedGeneration ?? this.generation;
-    this.assertGeneration(gen);
+    await this.assertStorageOwnership(gen);
     const entry = this.entriesMap.get(mutationId);
     if (!entry) return undefined;
     // Duplicate ACK tolerance: if already acked/deleted, return cleanly
@@ -276,13 +360,14 @@ export class PersistentOutbox {
     expectedGeneration?: number,
   ): Promise<OutboxEntry | undefined> {
     const gen = expectedGeneration ?? this.generation;
-    this.assertGeneration(gen);
+    await this.assertStorageOwnership(gen);
     const entry = this.entriesMap.get(mutationId);
     if (!entry) return undefined;
     entry.status = "rejected";
     entry.errorCode = code;
     entry.errorMessage = message;
     entry.updatedAtMs = Date.now();
+    entry.ownerIdentityKey = this.ownerIdentityKey;
     await this.storage.set("outbox", mutationId, encodeJsonBytes(entry));
     this.assertGeneration(gen);
     return this.cloneEntry(entry);
@@ -290,7 +375,7 @@ export class PersistentOutbox {
 
   async discardPending(mutationId: string, expectedGeneration?: number): Promise<OutboxEntry | undefined> {
     const gen = expectedGeneration ?? this.generation;
-    this.assertGeneration(gen);
+    await this.assertStorageOwnership(gen);
     const entry = this.entriesMap.get(mutationId);
     if (!entry) return undefined;
     const cloned = this.cloneEntry(entry);
@@ -302,7 +387,7 @@ export class PersistentOutbox {
 
   async discardRejected(mutationId: string, expectedGeneration?: number): Promise<void> {
     const gen = expectedGeneration ?? this.generation;
-    this.assertGeneration(gen);
+    await this.assertStorageOwnership(gen);
     const entry = this.entriesMap.get(mutationId);
     if (entry && entry.status === "rejected") {
       this.entriesMap.delete(mutationId);
@@ -312,6 +397,7 @@ export class PersistentOutbox {
   }
 
   async clearAll(): Promise<void> {
+    await this.assertStorageOwnership();
     this.advanceGeneration();
     this.entriesMap.clear();
     await this.storage.clearNamespace("outbox");
@@ -362,8 +448,23 @@ export class PersistentOutbox {
 
   async drain(callbacks: OutboxDrainCallbacks): Promise<OutboxDrainReport> {
     const drainGen = callbacks.expectedGeneration ?? this.generation;
+    const activeOwnerKey = callbacks.expectedOwnerIdentityKey ?? this.ownerIdentityKey;
     const isStale = (): boolean =>
-      this.generation !== drainGen || Boolean(callbacks.isStale?.());
+      this.generation !== drainGen ||
+      this.ownerIdentityKey !== activeOwnerKey ||
+      Boolean(callbacks.isStale?.());
+
+    const verifyPersistedOwnerStillCurrent = async (): Promise<boolean> => {
+      if (isStale()) return false;
+      const storageIdentity = await readPersistedIdentity(this.storage);
+      const actualKey = canonicalIdentityKey(storageIdentity);
+      if (actualKey !== activeOwnerKey) {
+        this.invalidateInMemoryOnly();
+        this.onOwnershipLost?.(storageIdentity);
+        return false;
+      }
+      return !isStale();
+    };
 
     const queue = this.getPending();
     const acked: OutboxDrainReport["acked"] = [];
@@ -422,7 +523,7 @@ export class PersistentOutbox {
     };
 
     for (const item of queue) {
-      if (isStale()) {
+      if (!(await verifyPersistedOwnerStillCurrent())) {
         abortedOnIdentityChange = true;
         break;
       }
@@ -431,12 +532,21 @@ export class PersistentOutbox {
         continue;
       }
 
+      const entryOwnerKey =
+        typeof live.ownerIdentityKey === "string" ? live.ownerIdentityKey : undefined;
+      if (!PersistentOutbox.ownerKeyMatches(entryOwnerKey, activeOwnerKey)) {
+        // Entry lacks matching owner identity tag -> purge immediately and NEVER send over transport!
+        this.entriesMap.delete(live.mutationId);
+        await this.storage.delete("outbox", live.mutationId).catch(() => {});
+        continue;
+      }
+
       live.status = "inflight";
       live.attempts += 1;
       live.updatedAtMs = Date.now();
       await this.storage.set("outbox", live.mutationId, encodeJsonBytes(live));
 
-      if (isStale()) {
+      if (!(await verifyPersistedOwnerStillCurrent())) {
         abortedOnIdentityChange = true;
         break;
       }
@@ -473,8 +583,8 @@ export class PersistentOutbox {
           continue;
         }
 
-        // Transient/disconnect/timeout error -> revert to pending only if still on same generation
-        if (this.entriesMap.get(live.mutationId) === live && !isStale()) {
+        // Transient/disconnect/timeout error -> revert to pending only if still on same generation & storage owner
+        if (this.entriesMap.get(live.mutationId) === live && (await verifyPersistedOwnerStillCurrent())) {
           live.status = "pending";
           live.updatedAtMs = Date.now();
           await this.storage.set("outbox", live.mutationId, encodeJsonBytes(live));

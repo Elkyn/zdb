@@ -19,6 +19,8 @@ pub const max_query_filters = ast.max_query_filters;
 pub const max_query_order_by = ast.max_query_order_by;
 pub const max_query_or_groups = ast.max_query_or_groups;
 pub const max_query_includes = ast.max_query_includes;
+pub const max_query_projections = ast.max_query_projections;
+pub const max_query_projection_bytes = ast.max_query_projection_bytes;
 pub const max_suggested_index_fields = ast.max_suggested_index_fields;
 
 pub const CostBudget = budgets.CostBudget;

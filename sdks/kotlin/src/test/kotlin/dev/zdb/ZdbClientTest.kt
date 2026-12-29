@@ -75,7 +75,7 @@ class ZdbClientTest {
             }
         }
 
-        assertEquals(-0x7a6bbeb808c69818L, ZdbValue.fnv1a64("foobar")) // 0x85944171f73967e8
+        assertEquals(-0x7a6bbe8e08c69818L, ZdbValue.fnv1a64("foobar")) // 0x85944171f73967e8
         for (id in listOf("", "a", "foobar", "msg-1", "msg-42")) {
             for (n in listOf(1, 2, 8, 16, 64)) {
                 assertEquals(ZdbEmbeddedEngine.bucketFnv1a(id, n), ZdbValue.bucketFnv1a(id, n))

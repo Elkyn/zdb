@@ -46,6 +46,7 @@ import {
   BoundaryRegistryTs,
   NormalizedRecordCache,
   canonicalQueryKey,
+  readPersistedIdentity,
   type BoundaryRuleDef,
   type PartitionJournalCheckpoint,
   type QueryCoverageEntry,
@@ -59,9 +60,11 @@ import {
   type StorageBackend,
 } from "./idb_opfs_adapter.ts";
 import {
+  canonicalIdentityKey,
   deriveIdentityFromAuth,
   identitiesConflict,
   identitiesEqual,
+  identityNamespaceSuffix,
   isIdentityBound,
   normalizeIdentity,
   type IdentityMismatchEvent,
@@ -258,12 +261,28 @@ export class OfflineZdbClient implements ZdbTransport {
 
   constructor(opts: OfflineZdbClientOptions = {}) {
     this.defaultClientId = opts.clientId ?? `ts-off-${Math.random().toString(36).slice(2, 10)}`;
+    this.baseIdentity = {
+      endpoint: opts.identity?.endpoint ?? opts.url ?? opts.transport?.url ?? "",
+      database: opts.identity?.database ?? opts.database ?? "",
+      issuer: opts.identity?.issuer ?? "",
+      audience: opts.identity?.audience ?? "",
+      tenantId: opts.identity?.tenantId ?? "",
+      subject: opts.identity?.subject ?? "",
+    };
     if (opts.storage) {
       this.storage = opts.storage;
     } else {
       const hasIdb = Boolean((globalThis as { indexedDB?: unknown }).indexedDB);
       if (hasIdb) {
-        this.storage = createDefaultWebStorageAdapter(opts.storageDbName ?? "zdb_offline_v1");
+        const baseDbName = opts.storageDbName ?? "zdb_offline_v1";
+        const initialIdentity = deriveIdentityFromAuth(this.baseIdentity, opts.token, null);
+        const dbName =
+          !opts.storageDbName &&
+          isIdentityBound(initialIdentity) &&
+          (opts.identity !== undefined || initialIdentity.subject !== "")
+            ? `${baseDbName}__id_${identityNamespaceSuffix(initialIdentity)}`
+            : baseDbName;
+        this.storage = createDefaultWebStorageAdapter(dbName);
       } else {
         this.storage = new MemoryPersistenceAdapter();
         if (opts.warnOnMemoryFallback !== false) {
@@ -281,6 +300,8 @@ export class OfflineZdbClient implements ZdbTransport {
     this.cache = new NormalizedRecordCache(this.storage, this.boundaries);
     this.outbox = new PersistentOutbox(this.storage);
     this.mirror = new ReactiveMirror(this.cache, this.boundaries);
+    this.cache.setOnOwnershipLost(() => this.handleExternalOwnershipLoss());
+    this.outbox.setOnOwnershipLost(() => this.handleExternalOwnershipLoss());
     this.wasmBridge = opts.wasmBridge;
     this.refreshTokenFn = opts.refreshToken;
     this.currentToken = opts.token;
@@ -298,14 +319,6 @@ export class OfflineZdbClient implements ZdbTransport {
     } else {
       this.reconnectOpts = { enabled: Boolean(opts.url) };
     }
-    this.baseIdentity = {
-      endpoint: opts.identity?.endpoint ?? opts.url ?? opts.transport?.url ?? "",
-      database: opts.identity?.database ?? opts.database ?? "",
-      issuer: opts.identity?.issuer ?? "",
-      audience: opts.identity?.audience ?? "",
-      tenantId: opts.identity?.tenantId ?? "",
-      subject: opts.identity?.subject ?? "",
-    };
 
     if (opts.transport) {
       this.transport = opts.transport;
@@ -484,6 +497,16 @@ export class OfflineZdbClient implements ZdbTransport {
     }
   }
 
+  private handleExternalOwnershipLoss(): void {
+    this.identityLocked = true;
+    this.pendingResyncPaths.clear();
+    this.cache.invalidateInMemoryOnly();
+    this.outbox.invalidateInMemoryOnly();
+    this.mirror.clear();
+    this.detachRemoteWatches();
+    this.emitAuthChange(this.cache.getAuthGeneration(), "pending");
+  }
+
   private assertIdentityUnlocked(operation: string): void {
     if (this.identityLocked) {
       throw new ZdbError(
@@ -505,20 +528,33 @@ export class OfflineZdbClient implements ZdbTransport {
       );
     }
     const commitGen = expectedTransitionGen ?? this.advanceAuthGeneration();
+    const normalizedNew =
+      newIdentity && isIdentityBound(newIdentity) ? normalizeIdentity(newIdentity) : null;
+    const newOwnerKey = canonicalIdentityKey(normalizedNew);
     // Lock, clear in-memory mirror, and detach prior remote subscriptions synchronously BEFORE awaiting storage
     this.identityLocked = true;
     this.pendingResyncPaths.clear();
     this.mirror.clear();
     this.detachRemoteWatches();
 
-    const quarantined = await this.outbox.quarantineAll(previousIdentity, newIdentity);
+    // Immediately fence out any other live client instances sharing this persistence store
+    await this.cache.writeIdentityFence(normalizedNew, commitGen);
     if (this.cache.getAuthGeneration() !== commitGen) {
       throw new ZdbError(
         ErrorCode.PERMISSION_DENIED,
         "Concurrent identity transition superseded isolateForIdentityMismatch",
       );
     }
-    await this.cache.resetForIdentityChange(newIdentity, commitGen);
+
+    const quarantined = await this.outbox.quarantineAll(previousIdentity, normalizedNew);
+    this.outbox.setOwnerIdentityKey(newOwnerKey);
+    if (this.cache.getAuthGeneration() !== commitGen) {
+      throw new ZdbError(
+        ErrorCode.PERMISSION_DENIED,
+        "Concurrent identity transition superseded isolateForIdentityMismatch",
+      );
+    }
+    await this.cache.resetForIdentityChange(normalizedNew, commitGen);
     await this.storage.delete("meta", PENDING_RESYNC_PATHS_KEY).catch(() => {});
     if (this.cache.getAuthGeneration() !== commitGen) {
       throw new ZdbError(
@@ -531,7 +567,7 @@ export class OfflineZdbClient implements ZdbTransport {
     this.hadPersistedDataOnInit = false;
     this.onIdentityMismatch?.({
       previousIdentity,
-      newIdentity,
+      newIdentity: normalizedNew,
       quarantinedEntriesCount: quarantined.length,
     });
   }
@@ -549,9 +585,16 @@ export class OfflineZdbClient implements ZdbTransport {
       );
     }
     const commitGen = this.advanceAuthGeneration();
-    const persisted = this.cache.getIdentityBinding();
+    const localPersisted = this.cache.getIdentityBinding();
+    const storagePersisted = await readPersistedIdentity(this.storage);
+    if (this.cache.getAuthGeneration() !== commitGen) {
+      throw new ZdbError(
+        ErrorCode.PERMISSION_DENIED,
+        "Concurrent identity transition superseded reconcileAuthenticatedIdentity",
+      );
+    }
     if (!authResp.authenticated) {
-      if (isIdentityBound(persisted)) {
+      if (isIdentityBound(localPersisted) || isIdentityBound(storagePersisted)) {
         this.identityLocked = true;
         this.mirror.clear();
         this.detachRemoteWatches();
@@ -562,6 +605,17 @@ export class OfflineZdbClient implements ZdbTransport {
     const derived = deriveIdentityFromAuth(this.baseIdentity, tokenUsed ?? this.currentToken, authResp);
     this.lastAuthenticatedIdentity = derived;
 
+    // If another live client instance rebound the shared persistence store externally, always isolate!
+    if (!identitiesEqual(localPersisted, storagePersisted)) {
+      await this.isolateForIdentityMismatch(
+        storagePersisted,
+        isIdentityBound(derived) ? derived : null,
+        commitGen,
+      );
+      return { identityReset: true, identity: derived };
+    }
+
+    const persisted = localPersisted;
     if (!isIdentityBound(persisted)) {
       if (this.hadPersistedDataOnInit) {
         // Prior persisted data/outbox came from an unauthenticated session -> isolate before binding!
@@ -570,6 +624,9 @@ export class OfflineZdbClient implements ZdbTransport {
       }
       if (isIdentityBound(derived)) {
         await this.cache.setIdentityBinding(derived, commitGen);
+        const nextKey = this.cache.getIdentityKey();
+        await this.cache.adoptIdentityKey(commitGen);
+        await this.outbox.adoptOwnerIdentityKey(nextKey);
       }
       if (this.cache.getAuthGeneration() !== commitGen) {
         throw new ZdbError(
@@ -583,6 +640,7 @@ export class OfflineZdbClient implements ZdbTransport {
     }
 
     if (identitiesEqual(persisted, derived)) {
+      this.outbox.setOwnerIdentityKey(this.cache.getIdentityKey());
       this.identityLocked = false;
       this.mirror.reconcile(this.outbox.getPending());
       return { identityReset: false, identity: derived };
@@ -591,6 +649,9 @@ export class OfflineZdbClient implements ZdbTransport {
     if (!this.hadPersistedDataOnInit && !identitiesConflict(persisted!, derived)) {
       // Fresh session initialized with endpoint/database only before first AuthResp -> bind full identity
       await this.cache.setIdentityBinding(derived, commitGen);
+      const nextKey = this.cache.getIdentityKey();
+      await this.cache.adoptIdentityKey(commitGen);
+      await this.outbox.adoptOwnerIdentityKey(nextKey);
       if (this.cache.getAuthGeneration() !== commitGen) {
         throw new ZdbError(
           ErrorCode.PERMISSION_DENIED,
@@ -632,7 +693,7 @@ export class OfflineZdbClient implements ZdbTransport {
       return { intact: true, resetPerformed: false };
     }
     const { evicted, report } = await this.cache.load();
-    await this.outbox.load();
+    await this.outbox.load(this.cache.getIdentityKey());
     this.hadPersistedDataOnInit =
       this.cache.getAllRecords().length > 0 ||
       this.cache.listCoveredQueries().length > 0 ||
@@ -645,14 +706,28 @@ export class OfflineZdbClient implements ZdbTransport {
 
     if (!hasPersisted) {
       if (hasConfigured) {
-        await this.cache.setIdentityBinding(configured);
+        if (this.hadPersistedDataOnInit) {
+          // Prior persisted data/outbox came from an unauthenticated session -> isolate before binding!
+          await this.isolateForIdentityMismatch(null, configured);
+        } else {
+          await this.cache.setIdentityBinding(configured);
+          this.outbox.setOwnerIdentityKey(this.cache.getIdentityKey());
+          this.identityLocked = false;
+          if (!evicted) {
+            await this.loadPendingResyncPaths();
+          }
+          this.mirror.reconcile(this.outbox.getPending());
+        }
+      } else {
+        this.outbox.setOwnerIdentityKey("");
+        this.identityLocked = false;
+        if (!evicted) {
+          await this.loadPendingResyncPaths();
+        }
+        this.mirror.reconcile(this.outbox.getPending());
       }
-      this.identityLocked = false;
-      if (!evicted) {
-        await this.loadPendingResyncPaths();
-      }
-      this.mirror.reconcile(this.outbox.getPending());
     } else if (hasConfigured && identitiesEqual(persisted, configured)) {
+      this.outbox.setOwnerIdentityKey(this.cache.getIdentityKey());
       this.identityLocked = false;
       if (!evicted) {
         await this.loadPendingResyncPaths();
@@ -825,6 +900,7 @@ export class OfflineZdbClient implements ZdbTransport {
     session: CapturedOfflineSession,
   ): Promise<void> {
     if (!this.isSessionCurrent(session)) return;
+    await this.cache.assertStorageOwnership(session.authGeneration);
     const resolved = this.boundaries.resolve(targetPath);
     const boundaryPath = resolved?.boundaryPath ?? targetPath;
     const existing = this.cache.getRecord(boundaryPath);
@@ -838,6 +914,7 @@ export class OfflineZdbClient implements ZdbTransport {
         session.authGeneration,
       );
     }
+    await this.cache.assertStorageOwnership(session.authGeneration);
     await this.storage.delete("records", boundaryPath).catch(() => {});
   }
 
@@ -847,8 +924,30 @@ export class OfflineZdbClient implements ZdbTransport {
       const raw = await this.storage.get("meta", PENDING_RESYNC_PATHS_KEY);
       if (!raw) return;
       const decoded = decodeJsonBytes<unknown>(raw);
+      const activeKey = this.cache.getIdentityKey();
+      let items: unknown[] | null = null;
       if (Array.isArray(decoded)) {
-        for (const item of decoded) {
+        if (activeKey === "") {
+          items = decoded;
+        } else {
+          await this.storage.delete("meta", PENDING_RESYNC_PATHS_KEY).catch(() => {});
+          return;
+        }
+      } else if (decoded && typeof decoded === "object") {
+        const obj = decoded as { ownerIdentityKey?: unknown; paths?: unknown };
+        const ownerKey = typeof obj.ownerIdentityKey === "string" ? obj.ownerIdentityKey : undefined;
+        const ownerOk =
+          activeKey !== "" ? ownerKey === activeKey : ownerKey === undefined || ownerKey === "";
+        if (!ownerOk) {
+          await this.storage.delete("meta", PENDING_RESYNC_PATHS_KEY).catch(() => {});
+          return;
+        }
+        if (Array.isArray(obj.paths)) {
+          items = obj.paths;
+        }
+      }
+      if (items) {
+        for (const item of items) {
           if (typeof item === "string" && item.length > 0) {
             if (!this.addPendingResyncPath(item)) {
               break;
@@ -866,13 +965,17 @@ export class OfflineZdbClient implements ZdbTransport {
       return false;
     }
     try {
+      await this.cache.assertStorageOwnership(expectedAuthGen);
       if (this.pendingResyncPaths.size === 0) {
         await this.storage.delete("meta", PENDING_RESYNC_PATHS_KEY);
       } else {
         await this.storage.set(
           "meta",
           PENDING_RESYNC_PATHS_KEY,
-          encodeJsonBytes(Array.from(this.pendingResyncPaths)),
+          encodeJsonBytes({
+            ownerIdentityKey: this.cache.getIdentityKey(),
+            paths: Array.from(this.pendingResyncPaths),
+          }),
         );
       }
       return true;
@@ -923,6 +1026,7 @@ export class OfflineZdbClient implements ZdbTransport {
       return resp;
     }
 
+    await this.cache.assertStorageOwnership(session.authGeneration);
     // Offline cache/overlay fallback
     if (req.exactGet) {
       const env = this.mirror.getSync(req);
@@ -1007,11 +1111,13 @@ export class OfflineZdbClient implements ZdbTransport {
         if (err instanceof ZdbError && isPermanentRejectionCode(err.code)) {
           throw err;
         }
+        await this.cache.assertStorageOwnership(session.authGeneration);
         // Transient/disconnect fallback to local mirror
         return this.mirror.evaluateSubscription(req, Boolean(req.exactGet));
       }
     }
 
+    await this.cache.assertStorageOwnership(session.authGeneration);
     return this.mirror.evaluateSubscription(req, Boolean(req.exactGet));
   }
 
@@ -1036,6 +1142,7 @@ export class OfflineZdbClient implements ZdbTransport {
         };
       }
     }
+    await this.cache.assertStorageOwnership(session.authGeneration);
     return this.mirror.countSync(req);
   }
 
@@ -1156,6 +1263,7 @@ export class OfflineZdbClient implements ZdbTransport {
       );
     }
     const session = this.captureSession();
+    await this.cache.assertStorageOwnership(session.authGeneration);
     const receipt = await this.transport.executeTx(tx);
     this.assertSessionCurrent(session, "transaction");
     await this.reconnect();
@@ -1246,9 +1354,10 @@ export class OfflineZdbClient implements ZdbTransport {
       identityReset = rec.identityReset;
     }
 
-    // Refuse outbox replay / sync if persisted store is still identity-locked!
+    // Refuse outbox replay / sync if persisted store is still identity-locked or owned by another instance!
     this.assertIdentityUnlocked("reconnect/outbox replay");
     const session = this.captureSession();
+    await this.cache.assertStorageOwnership(session.authGeneration);
 
     // Capture pre-flush partition cursors, covered queries, and cached paths before Step 2/4
     const previouslyCoveredQueries = this.cache.listCoveredQueries();
@@ -1286,9 +1395,11 @@ export class OfflineZdbClient implements ZdbTransport {
     const hasPullChanges = typeof transport.pullChanges === "function";
     const drain = await this.outbox.drain({
       expectedGeneration: session.outboxGeneration,
+      expectedOwnerIdentityKey: this.cache.getIdentityKey(),
       isStale: () => !this.isSessionCurrent(session),
       sendMutation: async (env) => {
         this.assertSessionCurrent(session, "outbox drain");
+        await this.cache.assertStorageOwnership(session.authGeneration);
         return transport.executeMutate(env);
       },
       onConflict: this.onConflict
@@ -1940,13 +2051,8 @@ export class OfflineZdbClient implements ZdbTransport {
         continue;
       }
       if (this.cache.getRecord(pendingPath)) {
-        // Verify record is durably persisted in storage before dropping pending resync intent
-        let durablyStored = false;
-        try {
-          durablyStored = (await this.storage.get("records", pendingPath)) !== null;
-        } catch {
-          durablyStored = false;
-        }
+        // Verify record is durably persisted in storage with matching owner identity before dropping pending resync intent
+        const durablyStored = await this.cache.hasDurableRecord(pendingPath);
         if (durablyStored) {
           this.pendingResyncPaths.delete(pendingPath);
           continue;

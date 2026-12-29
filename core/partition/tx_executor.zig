@@ -153,7 +153,9 @@ pub const TxExecutor = struct {
                             if (!plan_c.allowed) return .permission_denied;
                         } else {
                             const idx_def = index_mgr.getIndex(rr.index_id) orelse return .permission_denied;
-                            // Reject if no policy allows listing this collection for caller when static check denies
+                            // Reject if no policy allows listing this collection for caller when static check denies.
+                            // Always precheck `idx_def.collection_pattern` (even for empty or `0x02`-encoded `start_key`),
+                            // and also check raw `'/'`-prefixed start_key when provided.
                             if (rr.start_key.len > 0 and rr.start_key[0] == '/') {
                                 const sp = Path.parse(rr.start_key) catch return .permission_denied;
                                 const col = if (rls_eng.findPolicyForList(sp) != null) sp else (sp.parent() orelse sp);
@@ -161,7 +163,11 @@ pub const TxExecutor = struct {
                                 defer plan_c.deinit(allocator);
                                 if (!plan_c.allowed) return .permission_denied;
                             }
-                            _ = idx_def;
+                            var bound_buf: [1]security.PathVar = undefined;
+                            const bound_vars = extractPartitionBoundVars(boundaries, idx_def.collection_pattern, tx.partition_id, &bound_buf);
+                            if (!rls_eng.isCollectionPatternListFeasible(idx_def.collection_pattern, bound_vars, ctx, membership)) {
+                                return .permission_denied;
+                            }
                         }
                     }
                 }
@@ -338,4 +344,64 @@ fn extractPrimaryRangePath(allocator: Allocator, partition_id: []const u8, start
         raw_path.deinit(allocator);
         return null;
     };
+}
+
+/// Derives the partition-source `$var` binding (if any) from `boundaries` and `tx.partition_id`
+/// for an index `collection_pattern` (e.g. binding `orgId = "acme"` for `/orgs/$orgId/posts/$postId`).
+fn extractPartitionBoundVars(
+    boundaries: *const BoundaryRegistry,
+    collection_pattern: []const u8,
+    partition_id: []const u8,
+    buf: *[1]security.PathVar,
+) []const security.PathVar {
+    if (collection_pattern.len < 2 or collection_pattern[0] != '/') return buf[0..0];
+
+    var col_segs: [model.path.max_depth][]const u8 = undefined;
+    var col_len: usize = 0;
+    var it = std.mem.splitScalar(u8, collection_pattern[1..], '/');
+    while (it.next()) |s| {
+        if (s.len == 0 or col_len >= model.path.max_depth) return buf[0..0];
+        col_segs[col_len] = s;
+        col_len += 1;
+    }
+
+    var best_rule: ?*const model.BoundaryRule = null;
+    var best_lits: usize = 0;
+    for (boundaries.rules.items) |*rule| {
+        if (rule.partition_is_literal) continue;
+        if (rule.segments.len != col_len) {
+            if (!(rule.segments.len == col_len + 1 and rule.segments[col_len] == .param)) continue;
+        }
+        var matched = true;
+        for (0..col_len) |i| {
+            switch (rule.segments[i]) {
+                .literal => |lit| {
+                    if (!std.mem.eql(u8, col_segs[i], lit)) {
+                        matched = false;
+                        break;
+                    }
+                },
+                .param => {},
+            }
+        }
+        if (!matched) continue;
+        if (best_rule == null or rule.literal_count > best_lits) {
+            best_rule = rule;
+            best_lits = rule.literal_count;
+        }
+    }
+
+    const rule = best_rule orelse return buf[0..0];
+    const base_pid = if (rule.bucket_var != null and rule.bucket_count > 1) blk: {
+        if (std.mem.lastIndexOf(u8, partition_id, "#b")) |idx| {
+            break :blk partition_id[0..idx];
+        }
+        break :blk partition_id;
+    } else partition_id;
+
+    buf[0] = .{
+        .name = rule.partition_source,
+        .value = base_pid,
+    };
+    return buf[0..1];
 }

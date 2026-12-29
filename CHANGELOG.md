@@ -7,25 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking & Operator-Visible Changes
+- **Query Complexity Limits**: Enforced bounded query complexity limits across wire frames, HTTP JSON, and the query planner (`max_query_filters = 64`, `max_query_order_by = 16`, `max_query_or_groups = 16`, `max_query_includes = 16`, `max_query_projections = 64`, `max_query_projection_bytes = 4096`).
+- **C-ABI Status Return Width (`ZdbStatus`)**: Changed C-ABI status-returning functions from `u16` to 32-bit `c_int` (`ZdbStatus`) matching `ffi/include/zdb.h`; native C, Swift, and Kotlin consumers should rebuild against updated headers and libraries.
+- **OCC Journal Scan Caps**: Bounded optimistic concurrency control (OCC) conflict journal scans to `4,096` events / `4 MiB`, returning `TX_CONFLICT` safely when exceeded instead of performing unbounded scans.
+- **Hardened Auth, Admin & Studio Endpoints**:
+  - Enforced HS256 JWT secret minimum length (`>= 32` bytes outside `--dev`).
+  - Rejected JWKS RSA keys `< 2048` bits and remote symmetric `oct` JWKS keys.
+  - Enforced admin-only bearer JWT authorization on `GET /admin/schema` and `POST /admin/rls/simulate`.
+  - Externalized embedded ZDB Studio assets to `/studio.js` and `/studio.css` (reverse proxies exposing `/studio` must also forward `/studio.js` and `/studio.css`; see `deploy/Caddyfile.example`).
+- **Storage Upgrade Note (Bloom v1/v2)**: `v0.1.0` SSTables remain 100% readable via versioned Bloom v1/v2 (`v2_hash_flag`); data directories created by pre-release development commit `a6d139e` must be rebuilt or restored from backup.
+
 ### Security
+- **Class C Payload Stripping**: Class C `count_only` invalidations no longer carry full document payloads, eliminating a memory quota bypass on count-only subscriptions.
+- **`handleAuthReq` OOM Double-Free Fix**: Fixed a potential out-of-memory double-free in `handleAuthReq`.
+- **Realtime `auth_generation` Revocation Fence**: Added a monotonic `auth_generation` revocation fence for real-time subscriptions so stale deltas from prior auth generations cannot bypass revocation.
+- **Atomic JWKS Loading**: Hardened `JwksFetcher` to load key sets atomically while skipping individual malformed or weak keys (`< 2048`-bit RSA, remote `oct`) instead of aborting valid key rotation.
+- **Pre-Auth RLS Checks on Index & Range Reads**: Enforced pre-authorization Row-Level Security (RLS) checks on secondary-index and primary range reads.
+- **Cross-Instance Shared Offline Persistence Identity Binding (`@zdb/sdk`)**: Bound shared offline persistence adapters to caller identity via `ownerIdentityKey` and persisted-owner verification to prevent cross-user cache/outbox leakage across shared browser or device storage.
+- **Fulltext `all_terms` Linear `O(N)` Intersection**: Replaced quadratic posting-list intersection with linear `O(N)` sorted intersection for `all_terms` full-text queries.
 - **Strict ZDB Studio CSP**: Externalized embedded Studio assets to `/studio.js` and `/studio.css` and enforced `Content-Security-Policy: script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'` alongside `X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff`.
-- **Admin Endpoint Auth**: Enforced admin-only bearer JWT authorization on `/admin/schema` and `/admin/rls/simulate` endpoints.
 - **Browser Origin Policy**: Allowed reverse-proxied TLS `https://<Host>` origins alongside same-host `http://<Host>`, added explicit cross-origin SPA allowlisting via `--allowed-origins` / `ZDB_ALLOWED_ORIGINS`, and rejected wildcard `*` origins.
-- **Secret-File Loading & Secret Hygiene**: Added `--jwt-hs256-secret-file`, `--gateway-secret-file`, `--gateway-secret-prev-file`, `--raft-secret-file`, `--raft-secret-prev-file`, `--cluster-secret-file`, and `--archive-signing-key-file` (plus matching `ZDB_*_FILE` environment variables and `zdb-server restore --signing-key-file` / `--archive-signing-key-file`), zeroed secret buffers on shutdown via `std.crypto.secureZero`, rejected weak HS256 secrets (`< 32` bytes), and unified fail-closed `/metrics` auth (`ZDB_METRICS_REQUIRE_AUTH`).
-- **Principal-Scoped Idempotency Receipts**: Isolated mutation idempotency receipts per authenticated principal `sub` with backwards-compatible legacy receipt upgrade fallback for pre-upgrade datasets (anonymous `--dev` callers share the anonymous namespace).
+- **Secret-File Loading & Secret Hygiene**: Added `--jwt-hs256-secret-file`, `--gateway-secret-file`, `--gateway-secret-prev-file`, `--raft-secret-file`, `--raft-secret-prev-file`, `--cluster-secret-file`, and `--archive-signing-key-file` (plus matching `ZDB_*_FILE` environment variables and `zdb-server restore --signing-key-file` / `--archive-signing-key-file`), zeroed secret buffers on shutdown via `std.crypto.secureZero`, and unified fail-closed `/metrics` auth (`ZDB_METRICS_REQUIRE_AUTH`).
+- **Principal-Scoped Idempotency Receipts**: Isolated post-upgrade mutation idempotency receipts per authenticated principal `sub` with a safe legacy fallback strictly for pre-upgrade raw-key receipts where `request_hash == null` (anonymous `--dev` callers share the anonymous namespace).
 - **WAL PITR HMAC-SHA256 Authentication**: Extended optional HMAC-SHA256 archive signing (`ZDB_ARCHIVE_SIGNING_KEY`) beyond `backup_meta.bin` to archived WAL manifests and segments, and propagated `fsync` durability errors during restore staging and atomic cutover.
-- **`ZDB-ENC2` Peer Identity & Helm Rotation**: Validated expected `peer_node_id` during `ZDB-ENC2` cluster handshakes and wired `secrets.gatewaySecretPrevKey` / `secrets.raftSecretPrevKey` (`optional: true`) into the Helm StatefulSet chart for rolling key rotation.
+- **`ZDB-ENC2` Peer Identity & 4-Phase Helm Rotation**: Validated expected `peer_node_id` during `ZDB-ENC2` cluster handshakes, wired `secrets.gatewaySecretPrevKey` / `secrets.raftSecretPrevKey` (`optional: true`) into the Helm StatefulSet chart, and corrected the rolling key-rotation runbook to the cluster-safe 4-phase order (accept `NEW` via `*_PREV` before promoting `NEW` to primary).
 
 ### Changed
-- **Storage & Hot-Path Performance**: Added backwards-compatible versioned SSTable Bloom filter v2 (preserving full `v1` read support on upgrade) alongside compaction, query executor, and Gateway/HTTP-WS hot-path performance improvements.
+- **Storage & Hot-Path Performance**: Added backwards-compatible versioned SSTable Bloom filter v2 (`v2_hash_flag`, preserving full `v1` read support on upgrade) alongside compaction, query executor, and Gateway/HTTP-WS hot-path performance improvements.
+- **Standardized Real-Time Subscription Taxonomy**: Reconciled subscription class naming across docs and engine — `Class A` covers `exact_path` & `direct_collection`, `Class B` covers filtered/sorted `ORDER BY ... LIMIT K` top-K live views, and `Class C` covers `count_only` / aggregations (superseding the earlier `0.1.0` changelog phrasing that listed `direct_collection` as Class B and top-K as Class C).
 - **Deployment, Docs & Release CI**:
-  - Added a `verify` release gate (`zig build test-security`, `zig build test-server`, `node scripts/build_docs.mjs --check`) to `.github/workflows/release.yml` prior to binary and Docker builds.
+  - Gated `.github/workflows/release.yml` on the full reusable `.github/workflows/ci.yml` suite (`workflow_call`) prior to cross-compiled binary and multi-arch Docker builds.
   - Updated `deploy/Caddyfile.example` to proxy `/studio.js`, `/studio.css`, and `/admin/*` alongside `/studio` and updated `/metrics` auth comments.
-  - Updated `docs/DEPLOY_TOPOLOGIES.md` (`backup_meta.bin`, Browser Origin Policy, rolling key-rotation flags, crash-recovery walkthrough), `SECURITY.md` threat model clarifications, and Helm rolling key-rotation commands.
-  - Clarified real-time subscription class taxonomy (`Class A`: `exact_path` & `direct_collection`, `Class B`: filtered/sorted `ORDER BY ... LIMIT K` top-K live views, `Class C`: `count_only` / aggregations).
+  - Updated `docs/DEPLOY_TOPOLOGIES.md` (`backup_meta.bin`, Browser Origin Policy, 4-phase Raft/Gateway rolling key-rotation runbook, crash-recovery walkthrough), `SECURITY.md` threat model and receipt-scope clarifications, and Helm 4-phase rolling key-rotation commands.
 
 ### Fixed
-- **SDKs & Wire Compatibility**: Hardened TypeScript, React, Swift, and Kotlin wire codecs, WASM `initAuto`, Gateway `/v1/ws` routing, and npm `.d.ts` declaration packaging; updated `README.md` quickstart cleanup to `await unsubscribe();`.
+- **SDKs & Byte-Exact UTF-8 Codecs**:
+  - Enforced byte-exact UTF-8 decoding across TypeScript (`ignoreBOM: true`), Kotlin (strict `CharsetDecoder`), and Swift (`String(decoding:as:UTF8.self)` byte-equality check preserving leading `U+FEFF` on macOS 14+).
+  - Fixed Kotlin FNV-1a test constant and offline cache empty exact-read crash.
+  - Hardened TypeScript, React, Swift, and Kotlin wire codecs, WASM `initAuto`, Gateway `/v1/ws` routing, and npm `.d.ts` declaration packaging; updated `README.md` quickstart cleanup to `await unsubscribe();`.
+
+### Removed
+- **Legacy `ClassAEngine`**: Retired `core/realtime/class_a.zig` (`ClassAEngine`) in favor of unified `RealtimeEngine.subscribeClassA`.
 
 ## [0.1.0] - 2026-12-28
 
@@ -41,7 +64,7 @@ Initial open-source release of ZDB — a local-first, real-time, single-binary d
 
 #### Real-Time Protocol, Auth & Cluster Architecture
 - Unified HTTP/WebSocket server (`zdb-server`) exposing `/ws` (binary WebSocket), `/v1/rpc` (HTTP RPC), `/studio`, `/healthz`, `/readyz`, and `/metrics` (Prometheus & JSON).
-- Class A (`exact_path`), Class B (`direct_collection`), and Class C (`ORDER BY ... LIMIT K`) real-time subscriptions with cursor-based resume, automatic delta catch-up, revocation handling, and bounded backpressure (`FORCE_RESYNC`).
+- Exact-path, direct-collection, and filtered/sorted `ORDER BY ... LIMIT K` real-time subscriptions *(initially described as Class A/B/C; taxonomy standardized in `[Unreleased]` above)* with cursor-based resume, automatic delta catch-up, revocation handling, and bounded backpressure (`FORCE_RESYNC`).
 - Split Stateless Edge Gateway (`--mode=gateway`) and Stateful Core (`--mode=core`) deployment modes alongside `--mode=single-node`.
 - Single-Group Raft and Multi-Raft consensus (`ZDB_RAFT_GROUPS`) with leader routing, shard migration, scatter-gather queries, and global index support.
 - Role-separated `ZDB-ENC2` forward-secret AEAD transport (X25519 + HKDF-SHA256 + ChaCha20-Poly1305) isolating Gateway↔Core (`ZDB_GATEWAY_SECRET`) and Core↔Core Raft (`ZDB_RAFT_SECRET`) domains with zero-downtime key rotation (`*_PREV`).

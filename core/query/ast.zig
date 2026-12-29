@@ -15,6 +15,8 @@ pub const max_query_filters: usize = 64;
 pub const max_query_order_by: usize = 16;
 pub const max_query_or_groups: usize = 16;
 pub const max_query_includes: usize = 16;
+pub const max_query_projections: usize = 64;
+pub const max_query_projection_bytes: usize = 4096;
 pub const max_suggested_index_fields: usize = 32;
 
 pub const FilterNode = union(enum) {

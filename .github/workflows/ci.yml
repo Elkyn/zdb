@@ -4,6 +4,7 @@ on:
   push:
     branches: ["main"]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -171,6 +172,9 @@ jobs:
 
       - name: Run CLI tests
         run: node --test cli/zdb.test.mjs
+
+      - name: Verify generated docs and links
+        run: node scripts/build_docs.mjs --check
 
   kotlin-sdk-linux:
     name: Kotlin SDK & JNI (Linux)

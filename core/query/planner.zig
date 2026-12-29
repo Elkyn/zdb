@@ -253,6 +253,27 @@ pub const Planner = struct {
                 .message = try allocator.dupe(u8, "query include_refs exceed max_query_includes"),
             } };
         }
+        if (ast.projection.len > ast_mod.max_query_projections) {
+            return .{ .err = .{
+                .code = .invalid_argument,
+                .message = try allocator.dupe(u8, "query projection exceeds max_query_projections"),
+            } };
+        }
+        var proj_bytes: usize = 0;
+        for (ast.projection) |p| {
+            proj_bytes = std.math.add(usize, proj_bytes, p.len) catch {
+                return .{ .err = .{
+                    .code = .invalid_argument,
+                    .message = try allocator.dupe(u8, "query projection bytes exceed max_query_projection_bytes"),
+                } };
+            };
+            if (proj_bytes > ast_mod.max_query_projection_bytes) {
+                return .{ .err = .{
+                    .code = .invalid_argument,
+                    .message = try allocator.dupe(u8, "query projection bytes exceed max_query_projection_bytes"),
+                } };
+            }
+        }
 
         if (budget.max_partitions == 0) {
             return .{ .err = .{
@@ -1511,4 +1532,28 @@ test "Planner rejects excessive filters/order_by/or_groups/includes and buildSug
     try testing.expectEqual(ast_mod.max_suggested_index_fields, suggested.fields.len);
     try testing.expectEqualStrings("field_0", suggested.fields[0].name);
     try testing.expectEqual(SortDirection.desc, suggested.fields[0].direction);
+
+    // 4. 65 projection fields rejected immediately with .invalid_argument
+    var projs: [ast_mod.max_query_projections + 1][]const u8 = undefined;
+    for (0..projs.len) |i| {
+        projs[i] = "f";
+    }
+    const out_proj_cnt = try Planner.plan(testing.allocator, .{
+        .collection_path = col,
+        .projection = &projs,
+    }, &boundaries, &idx_mgr, &rls, null, null, .{});
+    defer out_proj_cnt.deinit(testing.allocator);
+    try testing.expect(out_proj_cnt == .err);
+    try testing.expectEqual(ErrorCode.invalid_argument, out_proj_cnt.err.code);
+
+    // 5. Oversized cumulative projection bytes (> 4096) rejected immediately with .invalid_argument
+    const big_proj: [ast_mod.max_query_projection_bytes / 2 + 1]u8 = @splat('x');
+    const big_projs = [_][]const u8{ &big_proj, &big_proj };
+    const out_proj_bytes = try Planner.plan(testing.allocator, .{
+        .collection_path = col,
+        .projection = &big_projs,
+    }, &boundaries, &idx_mgr, &rls, null, null, .{});
+    defer out_proj_bytes.deinit(testing.allocator);
+    try testing.expect(out_proj_bytes == .err);
+    try testing.expectEqual(ErrorCode.invalid_argument, out_proj_bytes.err.code);
 }

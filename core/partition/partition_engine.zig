@@ -1822,6 +1822,7 @@ pub const PartitionEngine = struct {
     /// For `.tx`, sequentially stages every sub-operation in memory and authorizes each transition
     /// against the live staged state (matching `executeTx`), plus authorizes `read_set`/`range_reads`.
     pub fn checkMutationRls(self: *PartitionEngine, env: MutationEnvelope, auth: AuthContext) anyerror!bool {
+        env.validateEnvelope() catch return false;
         if (env.op == .tx) {
             const tx = env.tx orelse return false;
             if (tx.ops.len > max_tx_ops or tx.read_set.len > max_tx_read_set or tx.range_reads.len > max_tx_range_reads) {

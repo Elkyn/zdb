@@ -133,6 +133,7 @@ pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQuery
     errdefer if (page_cursor) |pc| pc.deinit(allocator);
 
     const proj_count = try wire.readU32Le(input, &pos);
+    if (proj_count > query.ast.max_query_projections) return error.InvalidEncoding;
     try checkDecodeCount(input, pos, proj_count, 4);
     const proj = try allocator.alloc([]const u8, proj_count);
     var p_init: usize = 0;
@@ -140,8 +141,12 @@ pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQuery
         for (proj[0..p_init]) |p| allocator.free(p);
         allocator.free(proj);
     }
+    var proj_bytes: usize = 0;
     for (0..proj_count) |i| {
-        proj[i] = try wire.readBytesDup(input, &pos, allocator);
+        const p_slice = try wire.readBytesSlice(input, &pos);
+        proj_bytes = std.math.add(usize, proj_bytes, p_slice.len) catch return error.InvalidEncoding;
+        if (proj_bytes > query.ast.max_query_projection_bytes) return error.InvalidEncoding;
+        proj[i] = try allocator.dupe(u8, p_slice);
         p_init += 1;
     }
 
@@ -763,5 +768,32 @@ test "decodeQueryPayload and decodeOptionalSubscribeQuerySpec reject excessive f
         try wire.writeU32Le(&buf, testing.allocator, 100); // > max_query_order_by
         var pos: usize = 0;
         try testing.expectError(error.InvalidEncoding, decodeOptionalSubscribeQuerySpec(testing.allocator, buf.items, &pos));
+    }
+
+    // 5. decodeQueryPayload with proj_count = 65 -> error.InvalidEncoding
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try wire.writeBytes(&buf, testing.allocator, "/orgs/acme/posts");
+        try buf.append(testing.allocator, 0); // flags
+        try wire.writeU32Le(&buf, testing.allocator, 0); // 0 filters
+        try wire.writeU32Le(&buf, testing.allocator, 0); // 0 order_by
+        try wire.writeU32Le(&buf, testing.allocator, query.ast.max_query_projections + 1); // 65 > 64
+        try testing.expectError(error.InvalidEncoding, decodeQueryPayload(testing.allocator, buf.items));
+    }
+
+    // 6. decodeQueryPayload with oversized cumulative projection bytes (> 4096) -> error.InvalidEncoding
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try wire.writeBytes(&buf, testing.allocator, "/orgs/acme/posts");
+        try buf.append(testing.allocator, 0); // flags
+        try wire.writeU32Le(&buf, testing.allocator, 0); // 0 filters
+        try wire.writeU32Le(&buf, testing.allocator, 0); // 0 order_by
+        try wire.writeU32Le(&buf, testing.allocator, 2); // 2 projection fields
+        const big_field: [query.ast.max_query_projection_bytes / 2 + 1]u8 = @splat('a');
+        try wire.writeBytes(&buf, testing.allocator, &big_field);
+        try wire.writeBytes(&buf, testing.allocator, &big_field);
+        try testing.expectError(error.InvalidEncoding, decodeQueryPayload(testing.allocator, buf.items));
     }
 }

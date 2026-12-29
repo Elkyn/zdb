@@ -71,7 +71,7 @@ public struct EmbeddedOpenOptions: Sendable {
         if let v = jwtAudience { dict["jwt_audience"] = v }
         if dict.isEmpty { return nil }
         let data = try JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys])
-        return String(data: data, encoding: .utf8)
+        return String(decoding: data, as: UTF8.self)
     }
 }
 
@@ -324,7 +324,7 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
             }
         }
         let jsonData = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-        let jsonStr = String(data: jsonData, encoding: .utf8) ?? "{}"
+        let jsonStr = String(decoding: jsonData, as: UTF8.self)
         let status = pattern.withCString { pPtr in
             jsonStr.withCString { rPtr in
                 zdb_register_policy(h, pPtr, rPtr)
@@ -432,7 +432,7 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
             throw ZdbError(code: code, message: "zdb_stats_json failed")
         }
         let data = Data(bytes: ptr, count: outBuf.len)
-        return String(data: data, encoding: .utf8) ?? "{}"
+        return String(decoding: data, as: UTF8.self)
     }
 
     public func stats() throws -> [String: Double] {

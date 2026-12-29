@@ -35,21 +35,24 @@ helm upgrade --install zdb deploy/helm/zdb \
 
 ## Rolling Cluster Secret Rotation
 
-`zdb-server` supports dual-key grace windows via `ZDB_GATEWAY_SECRET_PREV` (Gateway↔Core RPC) and `ZDB_RAFT_SECRET_PREV` (Core↔Core Raft) so `ZDB-ENC2` transport secrets can be rotated via a rolling StatefulSet restart where nodes accept both current and previous keys without cluster split:
+`zdb-server` supports dual-key grace windows via `ZDB_GATEWAY_SECRET_PREV` (Gateway↔Core RPC) and `ZDB_RAFT_SECRET_PREV` (Core↔Core Raft). Because outbound `ZDB-ENC2` peer dials (`handshakeInitiatorForRole` in `server/cluster_crypto.zig`) always sign `ZDB-ENC2-INIT` with the **primary** secret while inbound responders accept **both** primary and `*_PREV`, **Phase 1 must keep `primary=OLD` and add `prev=NEW`** before promoting `primary=NEW` in Phase 2 — otherwise restarted Raft pods would dial not-yet-restarted peers with `NEW` (rejected), creating one-way peer links.
+
+Follow this **4-phase cluster-safe order**:
 
 ```bash
-# Phase 1: Stage new primary secrets alongside the previous keys in zdb-cluster-secret
 NEW_GATEWAY_SECRET="$(openssl rand -hex 32)"
 NEW_RAFT_SECRET="$(openssl rand -hex 32)"
 
+# Phase 1 — Accept NEW on Core/Raft first (primary=OLD, prev=NEW):
+# Every Core node still dials Raft peers with OLD while already accepting NEW
+# from any peer or Gateway once restarted.
 kubectl -n zdb create secret generic zdb-cluster-secret \
-  --from-literal=gateway-secret="$NEW_GATEWAY_SECRET" \
-  --from-literal=gateway-secret-prev="$OLD_GATEWAY_SECRET" \
-  --from-literal=raft-secret="$NEW_RAFT_SECRET" \
-  --from-literal=raft-secret-prev="$OLD_RAFT_SECRET" \
+  --from-literal=gateway-secret="$OLD_GATEWAY_SECRET" \
+  --from-literal=gateway-secret-prev="$NEW_GATEWAY_SECRET" \
+  --from-literal=raft-secret="$OLD_RAFT_SECRET" \
+  --from-literal=raft-secret-prev="$NEW_RAFT_SECRET" \
   --dry-run=client -o yaml | kubectl apply -f -
 
-# Enable *_PREV env injection and roll Core StatefulSet pods one at a time
 helm upgrade zdb deploy/helm/zdb \
   --namespace zdb \
   --reuse-values \
@@ -57,15 +60,35 @@ helm upgrade zdb deploy/helm/zdb \
   --set secrets.raftSecretPrevKey=raft-secret-prev
 kubectl -n zdb rollout status statefulset/zdb
 
-# Phase 2: Roll stateless Gateway replicas onto NEW_GATEWAY_SECRET (with OLD_GATEWAY_SECRET as *_PREV)
-# and verify all Core peers and Gateways are healthy on the new primary keys (/readyz).
+# Phase 2 — Promote NEW to Primary on Core/Raft (primary=NEW, prev=OLD):
+# All Core peers already accept NEW (from Phase 1) and restarted pods still
+# accept OLD via *_PREV, preventing any one-way Raft peer links.
+kubectl -n zdb create secret generic zdb-cluster-secret \
+  --from-literal=gateway-secret="$NEW_GATEWAY_SECRET" \
+  --from-literal=gateway-secret-prev="$OLD_GATEWAY_SECRET" \
+  --from-literal=raft-secret="$NEW_RAFT_SECRET" \
+  --from-literal=raft-secret-prev="$OLD_RAFT_SECRET" \
+  --dry-run=client -o yaml | kubectl apply -f -
 
-# Phase 3: Remove *_PREV injection from the chart, roll Core once more, and prune retired Secret keys
+helm upgrade zdb deploy/helm/zdb \
+  --namespace zdb \
+  --reuse-values \
+  --set secrets.gatewaySecretPrevKey=gateway-secret-prev \
+  --set secrets.raftSecretPrevKey=raft-secret-prev \
+  --set podAnnotations.zdb-secret-rotation=phase-2
+kubectl -n zdb rollout status statefulset/zdb
+
+# Phase 3 — Roll stateless Gateway replicas onto NEW_GATEWAY_SECRET:
+# All Core nodes already accept NEW; update Gateways to ZDB_GATEWAY_SECRET=$NEW_GATEWAY_SECRET,
+# roll Gateway pods, and verify /readyz across Core and Gateways before Phase 4.
+
+# Phase 4 — Revoke OLD (*_PREV) from Core/Raft and prune retired Secret keys:
 helm upgrade zdb deploy/helm/zdb \
   --namespace zdb \
   --reuse-values \
   --set secrets.gatewaySecretPrevKey="" \
-  --set secrets.raftSecretPrevKey=""
+  --set secrets.raftSecretPrevKey="" \
+  --set podAnnotations.zdb-secret-rotation=null
 kubectl -n zdb rollout status statefulset/zdb
 
 kubectl -n zdb create secret generic zdb-cluster-secret \
@@ -74,7 +97,7 @@ kubectl -n zdb create secret generic zdb-cluster-secret \
   --dry-run=client -o yaml | kubectl apply -f -
 ```
 
-> See [`docs/DEPLOY_TOPOLOGIES.md`](../../../docs/DEPLOY_TOPOLOGIES.md) for the full 3-phase rotation runbook and `--*-secret-file` volume-mount pattern.
+> See [`docs/DEPLOY_TOPOLOGIES.md`](../../../docs/DEPLOY_TOPOLOGIES.md) for the full 4-phase rotation runbook and `--*-secret-file` volume-mount pattern.
 
 ## Backups & Failure Domain Warning
 

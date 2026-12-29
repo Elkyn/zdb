@@ -834,3 +834,186 @@ test "Legacy pre-upgrade raw-key receipt fallback hits safely while preventing c
     defer chk_alice.deinit(testing.allocator);
     try testing.expect(chk_alice == .miss);
 }
+
+test "checkMutationRls validates envelope and secondary-index range_reads enforce static RLS precheck before journal scan" {
+    const std = @import("std");
+    const testing = std.testing;
+    const model = @import("../model/mod.zig");
+    const codec = @import("../codec/mod.zig");
+    const io_mod = @import("../io/mod.zig");
+    const storage = @import("../storage/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    var rng = io_mod.Rng.init(909);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "tx_sec_idx_rls", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+
+    var tracker = security.SecurityVersionTracker.init(1);
+    var mstore = security.MembershipStore.init(testing.allocator, &tracker);
+    defer mstore.deinit();
+    _ = try mstore.grantMembership("acme", "alice", "editor");
+
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "isMember($orgId)",
+        .can_list = "isMember($orgId)",
+        .can_create = "isMember($orgId)",
+        .can_update = "isMember($orgId)",
+        .can_delete = "isMember($orgId)",
+    });
+
+    var pe = try PartitionEngine.init(
+        testing.allocator,
+        &lsm,
+        &boundaries,
+        &schemas,
+        &rls,
+        mstore.lookup(),
+        &tracker,
+        .{},
+        clock.clock(),
+    );
+    defer pe.deinit();
+
+    try pe.index_mgr.addIndex(.{
+        .id = 42,
+        .name = "idx_posts_status",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "status", .direction = .asc }},
+        .state = .ready,
+    });
+
+    const claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer claims.deinit(testing.allocator);
+    const alice = security.AuthContext{ .uid = "alice", .claims = claims, .security_version = 1, .authenticated = true };
+    const mallory = security.AuthContext{ .uid = "mallory", .claims = claims, .security_version = 1, .authenticated = true };
+
+    // Seed a record as Alice so partition "acme" has revision >= 1.
+    const doc1 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "status", .value = .{ .string = "open" } },
+    });
+    defer doc1.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "seed-1",
+        .op = .set,
+        .path = try model.Path.parse("/orgs/acme/posts/p1"),
+        .payload = doc1,
+    }, alice)).deinit(testing.allocator);
+
+    // 1. checkMutationRls rejects empty tx.ops (invalid envelope) BEFORE OCC/proposal!
+    const empty_tx_env = model.MutationEnvelope{
+        .client_id = "c1",
+        .mutation_id = "empty-tx",
+        .op = .tx,
+        .path = try model.Path.parse("/orgs/acme/posts/p1"),
+        .tx = .{
+            .partition_id = "acme",
+            .ops = &.{},
+        },
+    };
+    try testing.expect(!(try pe.checkMutationRls(empty_tx_env, alice)));
+
+    // 2. Unauthorized user (Mallory) with secondary-index range_read and EMPTY start_key
+    //    gets .permission_denied BEFORE gc_floor / journal scan (even with snapshot_revision=0 < gc_floor=10)!
+    const rr_empty = [_]model.RangeReadEntry{.{
+        .index_id = 42,
+        .start_key = "",
+        .end_key = "",
+        .snapshot_revision = 0,
+    }};
+    const tx_empty = model.TxPayload{
+        .partition_id = "acme",
+        .range_reads = &rr_empty,
+        .ops = &.{},
+    };
+    const st_empty = try TxExecutor.validateOccAuthorized(
+        testing.allocator,
+        &lsm,
+        &boundaries,
+        &pe.index_mgr,
+        tx_empty,
+        5,
+        10, // gc_floor > snapshot_revision: would return .tx_conflict if static RLS didn't run first!
+        null,
+        &rls,
+        mstore.lookup(),
+        mallory,
+    );
+    try testing.expectEqual(model.ErrorCode.permission_denied, st_empty);
+
+    // 3. Unauthorized user (Mallory) with secondary-index range_read and 0x02-encoded start_key
+    //    also gets .permission_denied BEFORE gc_floor / journal scan!
+    const enc_idx_start = try codec.storage_codec.encodeIndexKey(
+        testing.allocator,
+        "acme",
+        42,
+        &.{.{ .value = .{ .string = "open" }, .direction = .asc }},
+        try model.Path.parse("/orgs/acme/posts/p1"),
+    );
+    defer testing.allocator.free(enc_idx_start);
+    const rr_enc = [_]model.RangeReadEntry{.{
+        .index_id = 42,
+        .start_key = enc_idx_start,
+        .end_key = "",
+        .snapshot_revision = 0,
+    }};
+    const tx_enc = model.TxPayload{
+        .partition_id = "acme",
+        .range_reads = &rr_enc,
+        .ops = &.{},
+    };
+    const st_enc = try TxExecutor.validateOccAuthorized(
+        testing.allocator,
+        &lsm,
+        &boundaries,
+        &pe.index_mgr,
+        tx_enc,
+        5,
+        10,
+        null,
+        &rls,
+        mstore.lookup(),
+        mallory,
+    );
+    try testing.expectEqual(model.ErrorCode.permission_denied, st_enc);
+
+    // 4. Authorized member (Alice) passes static RLS precheck and proceeds to OCC validation (.ok at current_rev).
+    const rr_alice = [_]model.RangeReadEntry{.{
+        .index_id = 42,
+        .start_key = enc_idx_start,
+        .end_key = "",
+        .snapshot_revision = 1,
+    }};
+    const tx_alice = model.TxPayload{
+        .partition_id = "acme",
+        .range_reads = &rr_alice,
+        .ops = &.{},
+    };
+    const st_alice = try TxExecutor.validateOccAuthorized(
+        testing.allocator,
+        &lsm,
+        &boundaries,
+        &pe.index_mgr,
+        tx_alice,
+        1,
+        0,
+        null,
+        &rls,
+        mstore.lookup(),
+        alice,
+    );
+    try testing.expectEqual(model.ErrorCode.ok, st_alice);
+}

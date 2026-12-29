@@ -319,7 +319,19 @@ pub const Executor = struct {
 
             var ft_arena = std.heap.ArenaAllocator.init(allocator);
             defer ft_arena.deinit();
-            const ft_paths = try ft_eng.searchWithMode(plan.partition_id, ftq.text, ft_mode, ft_arena.allocator());
+            const ft_paths = ft_eng.searchWithModeBounded(
+                plan.partition_id,
+                ftq.text,
+                ft_mode,
+                partition.fulltext.max_search_candidates,
+                ft_arena.allocator(),
+            ) catch |err| switch (err) {
+                error.BudgetExceeded => return .{ .err = .{
+                    .code = .query_too_expensive,
+                    .message = try allocator.dupe(u8, "fulltext search candidate budget exceeded"),
+                } },
+                error.OutOfMemory => return error.OutOfMemory,
+            };
 
             // Binary-search past `page_cursor.last_path` when results are naturally ordered by `path ASC`
             var start_idx: usize = 0;
@@ -832,10 +844,15 @@ pub const Executor = struct {
         );
         errdefer RefResolver.freeResults(allocator, included_refs);
 
-        // Apply projection after resolving include_refs so ref fields aren't stripped prematurely
+        // Apply projection after resolving include_refs so ref fields aren't stripped prematurely.
+        // Deduplicate and sort projection field names ONCE before the per-row loop so `projectPayload`
+        // never runs redundant duplicate scans or per-row sorts.
         if (plan.projection.len > 0) {
+            var proj_stack: [ast_mod.max_query_projections][]const u8 = undefined;
+            const unique_proj = try dedupSortProjectionFields(allocator, plan.projection, &proj_stack);
+            defer if (unique_proj.heap_owned) allocator.free(unique_proj.items);
             for (candidates.items) |*rec| {
-                const projected = try projectPayload(item_alloc, rec.payload, plan.projection);
+                const projected = try projectPayload(item_alloc, rec.payload, unique_proj.items);
                 if (result_arena_ptr == null) rec.payload.deinit(allocator);
                 rec.payload = projected;
             }
@@ -1104,7 +1121,56 @@ fn buildPageCursor(
     };
 }
 
-fn projectPayload(allocator: Allocator, payload: Value, fields: []const []const u8) Allocator.Error!Value {
+const DedupedProjection = struct {
+    items: []const []const u8,
+    heap_owned: bool,
+};
+
+fn dedupSortProjectionFields(
+    allocator: Allocator,
+    fields: []const []const u8,
+    stack_buf: *[ast_mod.max_query_projections][]const u8,
+) Allocator.Error!DedupedProjection {
+    const lessThan = struct {
+        fn cmp(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.cmp;
+
+    if (fields.len <= ast_mod.max_query_projections) {
+        var count: usize = 0;
+        for (fields) |f| {
+            var dup = false;
+            for (stack_buf[0..count]) |existing| {
+                if (std.mem.eql(u8, existing, f)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                stack_buf[count] = f;
+                count += 1;
+            }
+        }
+        std.mem.sort([]const u8, stack_buf[0..count], {}, lessThan);
+        return .{ .items = stack_buf[0..count], .heap_owned = false };
+    }
+
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(allocator);
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (fields) |f| {
+        const gop = try seen.getOrPut(allocator, f);
+        if (!gop.found_existing) {
+            try out.append(allocator, f);
+        }
+    }
+    std.mem.sort([]const u8, out.items, {}, lessThan);
+    return .{ .items = try out.toOwnedSlice(allocator), .heap_owned = true };
+}
+
+fn projectPayload(allocator: Allocator, payload: Value, unique_sorted_fields: []const []const u8) Allocator.Error!Value {
     if (payload != .object) return payload.clone(allocator);
     var list: std.ArrayList(Field) = .empty;
     errdefer {
@@ -1114,28 +1180,15 @@ fn projectPayload(allocator: Allocator, payload: Value, fields: []const []const 
         }
         list.deinit(allocator);
     }
-    for (fields) |fname| {
+    try list.ensureTotalCapacity(allocator, @min(unique_sorted_fields.len, payload.object.len));
+    for (unique_sorted_fields) |fname| {
         const v = payload.getField(fname);
         if (v == .absent) continue;
-        // Avoid duplicates
-        var dup = false;
-        for (list.items) |existing| {
-            if (std.mem.eql(u8, existing.key, fname)) {
-                dup = true;
-                break;
-            }
-        }
-        if (dup) continue;
         const k = try allocator.dupe(u8, fname);
         errdefer allocator.free(k);
         const vc = try v.clone(allocator);
         try list.append(allocator, .{ .key = k, .value = vc });
     }
-    std.mem.sort(Field, list.items, {}, struct {
-        fn lessThan(_: void, a: Field, b: Field) bool {
-            return std.mem.order(u8, a.key, b.key) == .lt;
-        }
-    }.lessThan);
     return .{ .object = try list.toOwnedSlice(allocator) };
 }
 

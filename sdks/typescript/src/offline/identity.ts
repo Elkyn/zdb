@@ -1,6 +1,8 @@
 import { hasOwn, type AuthResp } from "../types.ts";
 import type { OutboxEntry } from "./outbox.ts";
 
+export const IDENTITY_META_KEY = "identity_binding_v1";
+
 export interface OfflineIdentityBinding {
   endpoint: string;
   database: string;
@@ -184,6 +186,13 @@ export function deriveIdentityFromAuth(
     tenantId: base?.tenantId || claims.tenantId,
     subject: authSubject || base?.subject || claims.subject,
   });
+}
+
+export function canonicalIdentityKey(identity: PartialOfflineIdentity | null | undefined): string {
+  if (!identity) return "";
+  const n = normalizeIdentity(identity);
+  if (!isIdentityBound(n)) return "";
+  return JSON.stringify([n.endpoint, n.database, n.issuer, n.audience, n.tenantId, n.subject]);
 }
 
 export function identityNamespaceSuffix(identity: PartialOfflineIdentity): string {
