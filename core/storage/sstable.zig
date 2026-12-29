@@ -1288,7 +1288,7 @@ test "SstableReader adaptive block target, Mode.raw zero-copy slice cache, findB
     for (&vals) |*v| rand.bytes(v);
 
     {
-        var b = try SstableBuilder.init(testing.allocator, sio, "sst/wave15.sst", .{ .block_bytes = 8192 });
+        var b = try SstableBuilder.init(testing.allocator, sio, "sst/adaptive_blocks.sst", .{ .block_bytes = 8192 });
         defer b.deinit();
         var kbuf: [16]u8 = undefined;
         for (0..6) |i| {
@@ -1303,7 +1303,7 @@ test "SstableReader adaptive block target, Mode.raw zero-copy slice cache, findB
     var cache = GlobalBlockCache.init(testing.allocator, 1024 * 1024);
     defer cache.deinit();
 
-    const r = try SstableReader.openWithCache(testing.allocator, sio, "sst/wave15.sst", 42, &cache);
+    const r = try SstableReader.openWithCache(testing.allocator, sio, "sst/adaptive_blocks.sst", 42, &cache);
     defer r.close();
 
     // Adaptive 4 KB target with 2026-byte entries produces <= 4096 B uncompressed blocks (3 blocks for 6 docs)

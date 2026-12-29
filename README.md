@@ -177,13 +177,13 @@ zdb-server restore "$BACKUP_ID" --data-dir ./zdb_restored --archive-endpoint ./a
 
 ## Development & Contributing
 
-Requires **Zig `0.17.1`**, **Node.js `18+`** (CLI), and **Node.js `22+`** (TypeScript/React SDK tests).
+Requires **Zig `0.17.1`** and **Node.js `22+`** (CLI, TypeScript/React SDKs, and documentation verification).
 
 ```bash
 zig build test                                   # Full Zig core, storage, security, Raft & server test suite
 zig build server c-abi napi wasm bench-build     # Build all binaries and FFI targets
-node --test sdks/typescript/test/*.test.ts       # TypeScript SDK tests (71 tests)
-node --test sdks/react/test/*.test.ts            # React SDK tests (8 tests)
+node --test sdks/typescript/test/*.test.ts       # TypeScript SDK tests
+node --test sdks/react/test/*.test.ts            # React SDK tests
 node --test cli/zdb.test.mjs                     # CLI tests
 node scripts/build_docs.mjs --check              # Verify GH Pages docs, links & anchors
 ```

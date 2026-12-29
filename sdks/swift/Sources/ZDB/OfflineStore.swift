@@ -92,21 +92,6 @@ public final class BoundaryRegistry: @unchecked Sendable {
         BoundaryRegistry(autoBoundary: true)
     }
 
-    /// Creates a registry pre-populated with `/orgs/$orgId/...` per-org rules plus `autoBoundary` fallback.
-    public static func defaultRegistry(messageBuckets: UInt32 = 8) -> BoundaryRegistry {
-        let reg = BoundaryRegistry(autoBoundary: true)
-        try? reg.addRule(pattern: "/orgs/$orgId", partitionSource: "orgId")
-        try? reg.addRule(pattern: "/orgs/$orgId/users/$userId", partitionSource: "orgId")
-        try? reg.addRule(pattern: "/orgs/$orgId/posts/$postId", partitionSource: "orgId")
-        try? reg.addRule(
-            pattern: "/orgs/$orgId/messages/$messageId",
-            partitionSource: "orgId",
-            bucketVar: "messageId",
-            bucketCount: messageBuckets
-        )
-        return reg
-    }
-
     public func addRule(
         pattern: String,
         partitionSource: String,

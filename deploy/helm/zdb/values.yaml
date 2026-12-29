@@ -17,7 +17,11 @@ fullnameOverride: ""
 podAnnotations: {}
 
 metrics:
-  requireAuth: true
+  # Default false so out-of-the-box pod-annotation Prometheus scraping (`prometheus.io/scrape`)
+  # receives 200 OK inside a NetworkPolicy-isolated cluster. For hardened production, set
+  # `requireAuth: true` (requiring a `role: "metrics"` or admin bearer JWT) and configure an
+  # authenticated Prometheus ServiceMonitor with bearer token credentials instead.
+  requireAuth: false
   prometheusScrape: true
   prometheusPath: "/metrics"
   # Optional override; defaults to service.adminPort (or service.ports.httpAdmin)

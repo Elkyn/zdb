@@ -26,7 +26,7 @@ interface Task {
 }
 
 const db = new ZdbClient({
-  url: "ws://127.0.0.1:8080/ws",
+  url: "ws://127.0.0.1:7654/ws",
   token: process.env.ZDB_TOKEN,
 });
 await db.connect();
@@ -42,14 +42,14 @@ const openTasks = tasks.where("status", "==", "todo");
 const urgentOpen = openTasks.where("priority", "<=", 2).orderBy("priority", "asc").limit(20);
 
 const page = await urgentOpen.list();
-console.log(page.items);
+console.log(page.data);
 
 // Live filtered subscription
 const unwatch = await openTasks.orderBy("priority", "asc").watch((event) => {
-  if (event.type === "snapshot") {
-    console.log("Initial snapshot:", event.records.length);
+  if (event.type === "snapshot" && event.snapshot) {
+    console.log("Initial snapshot:", event.snapshot.length);
   } else if (event.type === "delta") {
-    console.log("Live delta:", event.events);
+    console.log("Live delta:", event.deltas);
   }
 });
 
@@ -66,7 +66,7 @@ await db.close();
 import { OfflineZdbClient } from "@zdb/sdk/offline";
 
 const offline = new OfflineZdbClient({
-  url: "ws://127.0.0.1:8080/ws",
+  url: "ws://127.0.0.1:7654/ws",
   token: process.env.ZDB_TOKEN,
   onConflict: (ctx) => ctx.retryWith({ ...(ctx.serverValue as object), ...(ctx.localValue as object) }),
 });
@@ -84,7 +84,7 @@ console.log(local.data);
 
 // Watch local + server state with honest freshness metadata
 const stop = await tasks.watch((env) => {
-  console.log({ source: env.source, hasPendingWrites: env.hasPendingWrites, items: env.data });
+  console.log({ source: env.source, pendingWrites: env.pendingWrites, items: env.data });
 });
 
 // Reconnect drains the outbox idempotently and pulls missed partition journal deltas
@@ -99,7 +99,7 @@ Custom per-tenant sharding or bucketing rules can be passed opt-in via `boundari
 
 ```ts
 const offline = new OfflineZdbClient({
-  url: "ws://127.0.0.1:8080/ws",
+  url: "ws://127.0.0.1:7654/ws",
   boundaries: [
     { pattern: "/orgs/$orgId/messages/$messageId", partitionSource: "orgId", bucketVar: "messageId", bucketCount: 8 },
   ],

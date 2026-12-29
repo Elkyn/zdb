@@ -225,6 +225,7 @@ pub const ServerConfig = struct {
         self.allocator.free(self.raft_listen);
         self.allocator.free(self.archive_endpoint);
         self.allocator.free(self.archive_bucket);
+        if (self.archive_signing_key.len > 0) std.crypto.secureZero(u8, self.archive_signing_key);
         self.allocator.free(self.archive_signing_key);
         if (self.archive_bearer_token.len > 0) std.crypto.secureZero(u8, self.archive_bearer_token);
         self.allocator.free(self.archive_bearer_token);
@@ -239,21 +240,38 @@ pub const ServerConfig = struct {
         self.allocator.free(self.jwks_url);
         self.allocator.free(self.jwt_issuer);
         self.allocator.free(self.jwt_audience);
+        if (self.jwt_hs256_secret.len > 0) std.crypto.secureZero(u8, self.jwt_hs256_secret);
         self.allocator.free(self.jwt_hs256_secret);
+        if (self.cluster_secret.len > 0) std.crypto.secureZero(u8, self.cluster_secret);
         self.allocator.free(self.cluster_secret);
+        if (self.cluster_secret_prev.len > 0) std.crypto.secureZero(u8, self.cluster_secret_prev);
         self.allocator.free(self.cluster_secret_prev);
+        if (self.gateway_secret.len > 0) std.crypto.secureZero(u8, self.gateway_secret);
         self.allocator.free(self.gateway_secret);
+        if (self.gateway_secret_prev.len > 0) std.crypto.secureZero(u8, self.gateway_secret_prev);
         self.allocator.free(self.gateway_secret_prev);
+        if (self.raft_secret.len > 0) std.crypto.secureZero(u8, self.raft_secret);
         self.allocator.free(self.raft_secret);
+        if (self.raft_secret_prev.len > 0) std.crypto.secureZero(u8, self.raft_secret_prev);
         self.allocator.free(self.raft_secret_prev);
         self.allocator.free(self.node_id);
         freeStringList(self.allocator, self.peers);
         freeStringList(self.allocator, self.core_endpoints);
     }
 
-    pub fn validate(self: *const ServerConfig) error{UnsafeDevBind}!void {
+    pub const ValidationError = error{
+        UnsafeDevBind,
+        MetricsAuthRequiresJwtVerifier,
+    };
+
+    pub fn validate(self: *const ServerConfig) ValidationError!void {
         if (self.allow_anonymous_dev and !self.unsafe_dev_bind and !isLoopbackListenAddr(self.listen)) {
             return error.UnsafeDevBind;
+        }
+        if (self.metrics_require_auth and !self.allow_anonymous_dev and
+            self.jwt_hs256_secret.len == 0 and self.jwks_url.len == 0)
+        {
+            return error.MetricsAuthRequiresJwtVerifier;
         }
     }
 
@@ -263,8 +281,11 @@ pub const ServerConfig = struct {
         MissingFlagValue,
         InvalidPort,
         InvalidNumber,
+        InvalidBool,
         InvalidLogFormat,
     };
+
+    pub const ConfigError = ParseError || ValidationError;
 
     const ParseState = struct {
         explicit_allow_anon: bool = false,
@@ -395,12 +416,14 @@ pub const ServerConfig = struct {
             try replaceString(cfg.allocator, &cfg.listen, v);
             state.explicit_listen = true;
         }
-        if (env.get("PORT")) |port_str| {
-            const port = std.fmt.parseInt(u16, port_str, 10) catch {
-                recordDiag(diag, .env, "PORT", port_str, "expected TCP port integer 0..65535");
-                return error.InvalidPort;
-            };
-            state.port_from_env = port;
+        if (!state.explicit_listen) {
+            if (env.get("PORT")) |port_str| {
+                const port = std.fmt.parseInt(u16, port_str, 10) catch {
+                    recordDiag(diag, .env, "PORT", port_str, "expected TCP port integer 0..65535");
+                    return error.InvalidPort;
+                };
+                state.port_from_env = port;
+            }
         }
         if (env.get("ZDB_CORE_RPC_ADDR")) |v| {
             try replaceString(cfg.allocator, &cfg.core_rpc_listen, v);
@@ -431,7 +454,7 @@ pub const ServerConfig = struct {
             try replaceList(cfg.allocator, &cfg.peers, v);
         }
         if (env.get("ZDB_RAFT_ENABLED")) |v| {
-            cfg.raft_enabled = parseBoolChecked(v, .env, "ZDB_RAFT_ENABLED", diag);
+            cfg.raft_enabled = try parseBoolChecked(v, .env, "ZDB_RAFT_ENABLED", diag);
             cfg.raft_enabled_explicit = true;
         }
         if (env.get("ZDB_CORE_ENDPOINTS")) |v| {
@@ -526,17 +549,17 @@ pub const ServerConfig = struct {
             };
         }
         if (env.get("ZDB_DEV")) |v| {
-            cfg.dev_mode = parseBoolChecked(v, .env, "ZDB_DEV", diag);
+            cfg.dev_mode = try parseBoolChecked(v, .env, "ZDB_DEV", diag);
         }
         if (env.get("ZDB_ALLOW_ANONYMOUS_DEV")) |v| {
-            cfg.allow_anonymous_dev = parseBoolChecked(v, .env, "ZDB_ALLOW_ANONYMOUS_DEV", diag);
+            cfg.allow_anonymous_dev = try parseBoolChecked(v, .env, "ZDB_ALLOW_ANONYMOUS_DEV", diag);
             state.explicit_allow_anon = true;
         }
         if (env.get("ZDB_UNSAFE_DEV_BIND")) |v| {
-            cfg.unsafe_dev_bind = parseBoolChecked(v, .env, "ZDB_UNSAFE_DEV_BIND", diag);
+            cfg.unsafe_dev_bind = try parseBoolChecked(v, .env, "ZDB_UNSAFE_DEV_BIND", diag);
         }
         if (env.get("ZDB_METRICS_REQUIRE_AUTH")) |v| {
-            cfg.metrics_require_auth = parseBoolChecked(v, .env, "ZDB_METRICS_REQUIRE_AUTH", diag);
+            cfg.metrics_require_auth = try parseBoolChecked(v, .env, "ZDB_METRICS_REQUIRE_AUTH", diag);
         }
         if (env.get("ZDB_UNINDEXED_SCAN_THRESHOLD")) |v| {
             cfg.unindexed_scan_threshold = std.fmt.parseInt(u32, v, 10) catch {
@@ -604,24 +627,24 @@ pub const ServerConfig = struct {
             }
 
             if (std.mem.eql(u8, key, "allow-anonymous-dev")) {
-                cfg.allow_anonymous_dev = if (val_opt) |v| parseBoolChecked(v, .flag, "--allow-anonymous-dev", diag) else true;
+                cfg.allow_anonymous_dev = if (val_opt) |v| try parseBoolChecked(v, .flag, "--allow-anonymous-dev", diag) else true;
                 state.explicit_allow_anon = true;
                 continue;
             }
             if (std.mem.eql(u8, key, "unsafe-dev-bind")) {
-                cfg.unsafe_dev_bind = if (val_opt) |v| parseBoolChecked(v, .flag, "--unsafe-dev-bind", diag) else true;
+                cfg.unsafe_dev_bind = if (val_opt) |v| try parseBoolChecked(v, .flag, "--unsafe-dev-bind", diag) else true;
                 continue;
             }
             if (std.mem.eql(u8, key, "metrics-require-auth")) {
-                cfg.metrics_require_auth = if (val_opt) |v| parseBoolChecked(v, .flag, "--metrics-require-auth", diag) else true;
+                cfg.metrics_require_auth = if (val_opt) |v| try parseBoolChecked(v, .flag, "--metrics-require-auth", diag) else true;
                 continue;
             }
             if (std.mem.eql(u8, key, "dev")) {
-                cfg.dev_mode = if (val_opt) |v| parseBoolChecked(v, .flag, "--dev", diag) else true;
+                cfg.dev_mode = if (val_opt) |v| try parseBoolChecked(v, .flag, "--dev", diag) else true;
                 continue;
             }
             if (std.mem.eql(u8, key, "raft-enabled")) {
-                cfg.raft_enabled = if (val_opt) |v| parseBoolChecked(v, .flag, "--raft-enabled", diag) else true;
+                cfg.raft_enabled = if (val_opt) |v| try parseBoolChecked(v, .flag, "--raft-enabled", diag) else true;
                 cfg.raft_enabled_explicit = true;
                 continue;
             }
@@ -891,7 +914,7 @@ fn parseBoolChecked(
     source: enum { flag, env },
     name: []const u8,
     diag: ?*ParseDiagnostic,
-) bool {
+) error{InvalidBool}!bool {
     const trimmed = std.mem.trim(u8, v, " \t\r\n");
     if (std.mem.eql(u8, trimmed, "1") or
         std.ascii.eqlIgnoreCase(trimmed, "true") or
@@ -913,13 +936,9 @@ fn parseBoolChecked(
         if (source == .env) .env else .flag,
         name,
         v,
-        "unrecognized boolean value (expected true/false, 1/0, yes/no, on/off); treating as false",
+        "unrecognized boolean value (expected true/false, 1/0, yes/no, on/off)",
     );
-    std.log.warn(
-        "unrecognized boolean {s} '{s}' (value='{s}'); expected true/false/1/0/yes/no/on/off, treating as false",
-        .{ if (source == .env) "env var" else "flag", name, v },
-    );
-    return false;
+    return error.InvalidBool;
 }
 
 fn replaceString(allocator: Allocator, slot: *[]u8, val: []const u8) Allocator.Error!void {
@@ -1089,15 +1108,15 @@ test "ServerConfig parses S3 SigV4 credentials (ZDB_* with AWS_* fallback) and m
     }
 }
 
-test "ServerConfig ZDB_HTTP_ADDR overrides PORT, archive_bucket defaults to zdb-backups, and invalid bool records diagnostic" {
+test "ServerConfig ZDB_HTTP_ADDR overrides invalid PORT, fail-closed InvalidBool, and MetricsAuthRequiresJwtVerifier" {
     const testing = std.testing;
 
-    // 1. ZDB_HTTP_ADDR takes precedence over PORT and default archive_bucket is zdb-backups
+    // 1. ZDB_HTTP_ADDR takes precedence over PORT (even if PORT is invalid) and default archive_bucket is zdb-backups
     {
         var env = std.process.Environ.Map.init(testing.allocator);
         defer env.deinit();
         try env.put("ZDB_HTTP_ADDR", "127.0.0.1:9999");
-        try env.put("PORT", "8080");
+        try env.put("PORT", "not-a-valid-port");
 
         var cfg = try ServerConfig.parseSlice(testing.allocator, &.{}, &env);
         defer cfg.deinit();
@@ -1113,16 +1132,34 @@ test "ServerConfig ZDB_HTTP_ADDR overrides PORT, archive_bucket defaults to zdb-
         );
     }
 
-    // 3. Unrecognized boolean records diagnostic and evaluates to false
+    // 3. Unrecognized boolean fails closed with error.InvalidBool and records diagnostic
     {
         var env = std.process.Environ.Map.init(testing.allocator);
         defer env.deinit();
         try env.put("ZDB_METRICS_REQUIRE_AUTH", "ture");
         var diag = ParseDiagnostic{};
-        var cfg = try ServerConfig.parseSliceWithDiagnostics(testing.allocator, &.{}, &env, &diag);
-        defer cfg.deinit();
-        try testing.expect(!cfg.metrics_require_auth);
+        try testing.expectError(
+            error.InvalidBool,
+            ServerConfig.parseSliceWithDiagnostics(testing.allocator, &.{}, &env, &diag),
+        );
         try testing.expectEqualStrings("ZDB_METRICS_REQUIRE_AUTH", diag.nameSlice());
         try testing.expectEqualStrings("ture", diag.valueSlice());
+    }
+
+    // 4. metrics_require_auth without JWT verifier fails closed unless allow_anonymous_dev is set
+    {
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{"--metrics-require-auth"}, null);
+        defer cfg.deinit();
+        try testing.expectError(error.MetricsAuthRequiresJwtVerifier, cfg.validate());
+    }
+    {
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{ "--metrics-require-auth", "--jwt-hs256-secret=test-secret-key" }, null);
+        defer cfg.deinit();
+        try cfg.validate();
+    }
+    {
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{ "--metrics-require-auth", "--allow-anonymous-dev" }, null);
+        defer cfg.deinit();
+        try cfg.validate();
     }
 }

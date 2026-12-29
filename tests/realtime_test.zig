@@ -893,10 +893,10 @@ test "realtime: slow client overload triggers FORCE_RESYNC with bounded memory w
 test "realtime: Class B filtered, sorted, and limited live subscription with RLS and top-K eviction/promotion" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/w3_rt_classb", .{&tmp.sub_path});
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/rt_classb", .{&tmp.sub_path});
     defer testing.allocator.free(data_path);
 
-    const secret = "wave3-realtime-classb-jwt-secret-256b";
+    const secret = "test-realtime-classb-jwt-secret-256b";
     var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
         "--mode=single-node",
         "--listen=127.0.0.1:0",

@@ -195,6 +195,16 @@ pub fn isAdminClaims(auth: AuthContext) bool {
     return false;
 }
 
+/// Canonical monitoring/metrics claim check shared across Single-Node, Core, and Gateway:
+/// requires an authenticated context with admin privileges or `role: "metrics"`.
+pub fn isMetricsAuthorized(auth: AuthContext) bool {
+    if (isAdminClaims(auth)) return true;
+    if (!auth.authenticated) return false;
+    if (auth.claims != .object) return false;
+    const role = auth.claims.getField("role");
+    return role == .string and std.mem.eql(u8, role.string, "metrics");
+}
+
 pub const JwtValidationConfig = struct {
     expected_issuer: ?[]const u8 = null,
     expected_audience: ?[]const u8 = null,

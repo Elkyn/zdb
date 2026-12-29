@@ -570,7 +570,7 @@ test "storage: group commit writes durable-flagged WAL frames that fail closed o
         try testing.expect(std.mem.find(u8, prom_m, "archive_errors_total 0") != null);
     }
 
-    // 2. Verify WAL frame 1 on disk carries `frame_flag_synced` (C6) and corrupting its payload
+    // 2. Verify WAL frame 1 on disk carries `frame_flag_synced` and corrupting its payload
     // forces `LsmEngine.open` to FAIL CLOSED with `error.CorruptWal`!
     {
         const wal_path = try std.fmt.allocPrint(testing.allocator, "{s}/wal/wal_00000001.log", .{data_path});

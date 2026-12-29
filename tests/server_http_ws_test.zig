@@ -178,7 +178,7 @@ test "server: Studio lossless typed JSON roundtrip, CAS 409 conflict, and /admin
     const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/studio_v2", .{&tmp.sub_path});
     defer testing.allocator.free(data_path);
 
-    const jwt_secret = "wave2-studio-test-secret-key-256";
+    const jwt_secret = "test-studio-auth-secret-key-256b";
     var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
         "--mode=single-node",
         "--listen=127.0.0.1:0",
@@ -793,7 +793,7 @@ test "server: binary wire auto-ID admin_index_req ensureIndex, OR/fulltext query
 test "server: concurrent MVCC readers and group-commit writers through ServerRuntime with LsmStats in /metrics" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/w3_conc", .{&tmp.sub_path});
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/conc_rpc", .{&tmp.sub_path});
     defer testing.allocator.free(data_path);
 
     var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
@@ -985,7 +985,7 @@ test "server: concurrent MVCC readers and group-commit writers through ServerRun
 test "server: HTTP/1.1 Keep-Alive serves 5 sequential requests over a single TCP socket and shuts down cleanly" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/w3_keepalive", .{&tmp.sub_path});
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/http_keepalive", .{&tmp.sub_path});
     defer testing.allocator.free(data_path);
 
     var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
@@ -1813,7 +1813,7 @@ test "http: WebSocket cross-origin Origin and DNS-rebinding Host rejected with 4
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/w5_f9", .{&tmp.sub_path});
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/schema_cas", .{&tmp.sub_path});
     defer testing.allocator.free(data_path);
 
     var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
@@ -1933,7 +1933,7 @@ test "server: Studio DELETE with stale expected_revision returns 409 Conflict an
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/w5_del_cas", .{&tmp.sub_path});
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/del_cas", .{&tmp.sub_path});
     defer testing.allocator.free(data_path);
 
     var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
@@ -2068,7 +2068,7 @@ test "server: atomic lsm.isPoisoned immediately flips /readyz to 503 ready=false
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/w5_poison", .{&tmp.sub_path});
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/wal_poison", .{&tmp.sub_path});
     defer testing.allocator.free(data_path);
 
     var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
@@ -2125,7 +2125,7 @@ test "http: POST /v1/rpc in dev rejects cross-origin, DNS-rebinding Host, and no
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/w6_g6_rpc", .{&tmp.sub_path});
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/rpc_guard", .{&tmp.sub_path});
     defer testing.allocator.free(data_path);
 
     var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
@@ -2161,7 +2161,7 @@ test "http: POST /v1/rpc in dev rejects cross-origin, DNS-rebinding Host, and no
     const https_origin = try std.fmt.allocPrint(testing.allocator, "https://127.0.0.1:{d}", .{port});
     defer testing.allocator.free(https_origin);
 
-    const ping_frame = try wire.encodeFrame(testing.allocator, .ping, 0, 42, "g6-ping");
+    const ping_frame = try wire.encodeFrame(testing.allocator, .ping, 0, 42, "rpc-ping");
     defer testing.allocator.free(ping_frame);
 
     // 1. DNS-rebinding Host header rejected with 403 Forbidden
@@ -2269,7 +2269,7 @@ test "http: POST /v1/rpc in dev rejects cross-origin, DNS-rebinding Host, and no
 
     // Live GatewayServer test: missing Host returns 400 Bad Request + Connection: close
     {
-        const core_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/w6_g6_core", .{&tmp.sub_path});
+        const core_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/gw_host_core", .{&tmp.sub_path});
         defer testing.allocator.free(core_dir);
         var core_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
             "--mode=core",
@@ -2279,7 +2279,7 @@ test "http: POST /v1/rpc in dev rejects cross-origin, DNS-rebinding Host, and no
             "--peers=node1=127.0.0.1:9100",
             "--data-dir",
             core_dir,
-            "--node-id=w6-core-node",
+            "--node-id=test-core-node",
             "--allow-anonymous-dev",
         }, null);
         defer core_cfg.deinit();
@@ -2323,12 +2323,12 @@ test "http: POST /v1/rpc in dev rejects cross-origin, DNS-rebinding Host, and no
         defer empty_host_resp.deinit(testing.allocator);
         try testing.expectEqual(@as(u16, 400), empty_host_resp.status);
 
-        // Also verify G4-corerpc streamed pinned-checkpoint backup works via CoreRpcClient
+        // Also verify CoreRPC streamed pinned-checkpoint backup works via CoreRpcClient
         var rpc_cli = try core_rpc.CoreRpcClient.connect(testing.allocator, testing.io, rpc_ep, null);
         defer rpc_cli.deinit();
         var bp: std.ArrayList(u8) = .empty;
         defer bp.deinit(testing.allocator);
-        try wire.writeBytes(&bp, testing.allocator, "w6-corerpc-snap");
+        try wire.writeBytes(&bp, testing.allocator, "corerpc-snap");
         const bframe = try wire.encodeFrame(testing.allocator, .admin_backup_req, 0, 108, bp.items);
         defer testing.allocator.free(bframe);
         const bresp = try rpc_cli.callWireFrame(testing.allocator, null, bframe);

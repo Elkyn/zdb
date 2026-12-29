@@ -63,13 +63,18 @@
     "dist",
     "src",
     "scripts/build.mjs",
+    "tsconfig.json",
     "tsconfig.build.json",
     "README.md",
     "LICENSE"
   ],
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "typescript": "^5.8.2"
+  },
   "scripts": {
     "build": "node ./scripts/build.mjs",
-    "prepublishOnly": "node ./scripts/build.mjs",
+    "prepublishOnly": "node ./scripts/build.mjs --require-dts",
     "test": "node --test test/*.test.ts"
   },
   "engines": {

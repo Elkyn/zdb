@@ -32,7 +32,7 @@ interface Task {
   priority: number;
 }
 
-const client = new ZdbClient({ url: "ws://127.0.0.1:8080/ws" });
+const client = new ZdbClient({ url: "ws://127.0.0.1:7654/ws" });
 void client.connect();
 
 export function App() {
@@ -103,7 +103,7 @@ Pass an `OfflineZdbClient` from `@zdb/sdk/offline` directly to `<ZdbProvider>` â
 import { OfflineZdbClient } from "@zdb/sdk/offline";
 import { ZdbProvider } from "@zdb/react";
 
-const offline = new OfflineZdbClient({ url: "ws://127.0.0.1:8080/ws" });
+const offline = new OfflineZdbClient({ url: "ws://127.0.0.1:7654/ws" });
 void offline.init();
 
 export function OfflineApp({ children }: { children: React.ReactNode }) {

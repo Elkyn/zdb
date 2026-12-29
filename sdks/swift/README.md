@@ -88,7 +88,8 @@ let remote = ZdbRemoteClient(
 )
 defer { remote.close() }
 
-try await remote.connect(url: "ws://127.0.0.1:7654/v1/ws", token: ProcessInfo.processInfo.environment["ZDB_TOKEN"])
+// Connect to the WebSocket endpoint (`/v1/ws` is also accepted)
+try await remote.connect(url: "ws://127.0.0.1:7654/ws", token: ProcessInfo.processInfo.environment["ZDB_TOKEN"])
 
 // Live AsyncSequence deltas with automatic reconnect & cursor resumption
 for try await event in remote.watch(path: "/tasks", kind: .directCollection) {
@@ -121,7 +122,7 @@ let store = try OfflineStore(
 let client = try ZdbClient(
     transport: remote,
     store: store,
-    endpoint: "ws://127.0.0.1:7654/v1/ws",
+    endpoint: "ws://127.0.0.1:7654/ws",
     onConflict: { ctx in
         if ctx.code == .receiptExpired {
             return .retryWith(ctx.localValue)

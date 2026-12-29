@@ -1198,7 +1198,7 @@ test "time-based retention_ns protects young revisions and sweepUpToReplicatedFl
     try testing.expectEqual(@as(u64, 3), try gc.computeSafeTargetFloor("acme", null));
 
     // sweepUpToReplicatedFloor sweeps journal & tombstones up to persisted gc_floor (3)
-    // without modifying floor and NEVER deletes 0x04 receipts locally (J1).
+    // without modifying floor and NEVER deletes 0x04 receipts locally.
     try pe.advanceGcFloor("acme", 3);
     const rep_stats = try gc.sweepUpToReplicatedFloor("acme");
     try testing.expectEqual(@as(u64, 3), rep_stats.new_gc_floor);

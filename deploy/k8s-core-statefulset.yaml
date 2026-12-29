@@ -118,8 +118,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            - name: PORT
-              value: "8080"
             - name: ZDB_MODE
               value: core
             - name: ZDB_DATA_DIR

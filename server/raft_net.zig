@@ -175,7 +175,7 @@ pub const PeerTcpRaftNetwork = struct {
         num_groups: u32,
     ) !*PeerTcpRaftNetwork {
         try cluster_crypto.validateClusterSecretForAddress(raft_listen, cluster_secret);
-        const addr = try archive.local_object_store.parseListenAddress(raft_listen);
+        const addr = try net_util.parseListenAddress(raft_listen);
         var srv = try addr.listen(io, .{ .reuse_address = true, .kernel_backlog = 64 });
         errdefer srv.deinit(io);
 

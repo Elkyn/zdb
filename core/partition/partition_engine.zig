@@ -899,7 +899,7 @@ pub const PartitionEngine = struct {
                 model.schema.deinitOwnedSchemaRules(allocator, old.value);
             }
             try target.put(allocator, ver, rules);
-            // H2: Enforce bounded `max_schema_history_versions` window on reload too,
+            // Enforce bounded `max_schema_history_versions` window on reload too,
             // retaining only the newest 64 versions if more exist on disk.
             pruneSchemaHistoryToLimit(allocator, target);
         }
@@ -3563,7 +3563,7 @@ test "PartitionEngine rejects merged subpath payloads exceeding storage_codec.ma
     var sim_io = io_mod.SimStorageIO.init(alloc, &rng, .{});
     defer sim_io.deinit();
 
-    var lsm = try storage.LsmEngine.open(alloc, sim_io.storageIO(), clock.clock(), "w18_l6_depth_db", .{});
+    var lsm = try storage.LsmEngine.open(alloc, sim_io.storageIO(), clock.clock(), "schema_depth_db", .{});
     defer lsm.close();
 
     var boundaries = try BoundaryRegistry.initDefault(alloc, 8);

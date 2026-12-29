@@ -19,6 +19,9 @@ Run the relevant suites before opening a pull request. CI runs these checks on e
 ### Zig Core, Server, FFI, WASM & Benchmarks
 
 ```bash
+# Check Zig formatting across all source trees
+zig fmt --check build.zig build.zig.zon core server ffi bench tests
+
 # Run the full Zig test suite (core, C-ABI, server, Raft, Multi-Raft, black-box & hardening tests)
 zig build test
 
@@ -30,27 +33,40 @@ zig build server c-abi napi wasm bench
 zig build bench -- --smoke
 ```
 
-You can also run targeted subsystem test suites during development:
+You can also run any of the 8 targeted semantic Zig test suites during development:
 
 ```bash
-zig build test-core       # Canonical model, codecs, I/O, conformance, 1,024-seed DST
-zig build test-storage    # Storage, partition, query, RLS, realtime Class A, server
-zig build test-realtime   # Realtime Class B/C, revocation, backpressure, DST
-zig build test-ops        # Online indexing, GC, fulltext, archive, Gateway/Core
-zig build test-raft       # Single-Group Raft DST and cluster tests
-zig build test-multiraft  # Multi-Raft routing, migration, scatter-gather, global index
+zig build test-core       # Canonical model, codecs, I/O, conformance, and core unit tests
+zig build test-storage    # Core, server, storage/WAL, engine/query, and security/RLS tests
+zig build test-security   # Authentication, RLS, and Gateway/Core cluster security tests
+zig build test-realtime   # Realtime Class A/B/C, revocation, and backpressure tests
+zig build test-ops        # Online indexing, GC, fulltext, backup, and PITR archive tests
+zig build test-raft       # Single-Group Raft consensus and cluster harness tests
+zig build test-multiraft  # Multi-Raft routing, migration, scatter-gather, and cluster harness tests
+zig build test-server     # HTTP/WS server, Gateway/Core integration, and end-to-end server tests
 ```
 
-### TypeScript SDK, React SDK & CLI
+### TypeScript SDK, React SDK, Swift SDK, Kotlin SDK & CLI
 
-The SDK integration and conformance tests exercise `zig-out/bin/zdb-server`, `zig-out/lib/zdb_napi.node`, and `zig-out/bin/zdb_wasm.wasm`, so build those targets first:
+The TypeScript/React SDK integration tests exercise `zig-out/bin/zdb-server`, `zig-out/lib/zdb_napi.node`, and `zig-out/bin/zdb_wasm.wasm`, while Swift and Kotlin exercise `zig-out/lib/libzdb.*`:
 
 ```bash
-zig build server napi wasm
+zig build server c-abi napi wasm
 
+# TypeScript SDK, React SDK & CLI
 node --test sdks/typescript/test/*.test.ts
 node --test sdks/react/test/*.test.ts
 node --test cli/zdb.test.mjs
+
+# Swift SDK (macOS / Swift toolchain)
+(cd sdks/swift && swift test)
+
+# Kotlin SDK standalone C JNI test + Gradle JNI/JUnit suite (Java 17 + Gradle 8 + clang)
+clang -O2 -Wall -Wextra -Werror \
+  -Iffi/include -Isdks/kotlin/src/test/c/jni_stub \
+  sdks/kotlin/src/main/c/zdb_jni.c sdks/kotlin/src/test/c/zdb_jni_test.c \
+  zig-out/lib/libzdb.a -o /tmp/zdb_jni_test && /tmp/zdb_jni_test
+(cd sdks/kotlin && gradle compileZdbJni test)
 ```
 
 ### Documentation Build & Snippet Verification
@@ -71,6 +87,8 @@ If you modify markdown specifications under `docs/`, regenerate the HTML spec pa
 ```bash
 MINIO_ROOT_USER=ci MINIO_ROOT_PASSWORD=cisecret \
   docker compose -f deploy/docker-compose.yml config -q
+
+helm lint deploy/helm/zdb
 
 sh -n scripts/install.sh
 bash -n scripts/install.sh

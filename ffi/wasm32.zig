@@ -249,7 +249,7 @@ fn evalQueryImpl(input: []const u8) !u64 {
 
 /// Input:
 ///   - `records`: ffi.encodeRecordBatch
-///   - `boundary_rule_count`: u32_le (if 0, uses default boundaries with 8 buckets)
+///   - `boundary_rule_count`: u32_le (explicit rules registered on top of auto-boundaries via `initAuto`)
 ///     - each rule: (pattern: bytes, partition_source: bytes, partition_is_literal: u8, has_bucket: u8, [bucket_var: bytes, bucket_count: u32_le])
 ///   - `outbox_count`: u32_le + `outbox_count` serialized MutationEnvelopes (matching `wire.encodeMutationEnvelope`)
 /// Output: `[u32_le status | ffi.encodeRecordBatch(reconciled) | u32_le op_count | (u16_le op_status)*]`
@@ -313,13 +313,11 @@ fn reconcileOverlayImpl(input: []const u8) !u64 {
         });
     }
 
-    // Boundary registry
+    // Boundary registry: always start with initAuto so mixed custom + auto-boundary paths
+    // behave identically to the TS SDK and zdb-server.
     const rule_count = try wire.readU32Le(input, &pos);
     if (rule_count > (input.len - pos) / 10) return error.InvalidEncoding;
-    var boundaries = if (rule_count == 0)
-        BoundaryRegistry.initAuto(allocator)
-    else
-        BoundaryRegistry.init(allocator);
+    var boundaries = BoundaryRegistry.initAuto(allocator);
     defer boundaries.deinit();
 
     for (0..rule_count) |_| {

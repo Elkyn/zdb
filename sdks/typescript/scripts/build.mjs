@@ -24,7 +24,7 @@ let rewriteSdkImports = false;
 let requireDts = false;
 
 for (let i = 0; i < argv.length; i++) {
-  if (argv[i] === "--dir" && i + 1 < argv.length) {
+  if ((argv[i] === "--dir" || argv[i] === "--pkg-dir") && i + 1 < argv.length) {
     pkgDir = path.resolve(argv[++i]);
   } else if (argv[i] === "--rewrite-sdk-imports") {
     rewriteSdkImports = true;
@@ -128,6 +128,39 @@ function findTscCommand() {
   return null;
 }
 
+function writeCompatTsconfig(buildConfigPath, outPath) {
+  const buildCfg = JSON.parse(fs.readFileSync(buildConfigPath, "utf8"));
+  let baseCfg = {};
+  if (typeof buildCfg.extends === "string") {
+    const basePath = path.resolve(path.dirname(buildConfigPath), buildCfg.extends);
+    if (fs.existsSync(basePath)) {
+      baseCfg = JSON.parse(fs.readFileSync(basePath, "utf8"));
+    }
+  }
+  const mergedCompilerOptions = {
+    ...(baseCfg.compilerOptions ?? {}),
+    ...(buildCfg.compilerOptions ?? {}),
+    noEmit: false,
+    declaration: true,
+    emitDeclarationOnly: true,
+  };
+  delete mergedCompilerOptions.erasableSyntaxOnly;
+  delete mergedCompilerOptions.rewriteRelativeImportExtensions;
+
+  const compatCfg = {
+    ...baseCfg,
+    ...buildCfg,
+    compilerOptions: mergedCompilerOptions,
+  };
+  delete compatCfg.extends;
+  fs.writeFileSync(outPath, `${JSON.stringify(compatCfg, null, 2)}\n`, "utf8");
+}
+
+function isUnsupportedNewerTsOptionError(diag) {
+  return /TS5023|Unknown compiler option/i.test(diag) &&
+    /(?:erasableSyntaxOnly|rewriteRelativeImportExtensions)/.test(diag);
+}
+
 // 1. Clean dist/
 fs.rmSync(distDir, { recursive: true, force: true });
 fs.mkdirSync(distDir, { recursive: true });
@@ -162,18 +195,40 @@ if (tscCmd && fs.existsSync(tsconfigBuildPath)) {
       jsEmittedByTsc = true;
     }
   } else {
-    // Fallback for older TypeScript (<5.7) without rewriteRelativeImportExtensions:
-    // attempt declaration-only emission while Node strips types for JS.
+    const firstDiag = `${res.stderr || ""}\n${res.stdout || ""}`.trim();
+    if (!isUnsupportedNewerTsOptionError(firstDiag)) {
+      console.error(`[build] ${pkgBaseName}: TypeScript declaration emission failed:\n${firstDiag}`);
+      process.exit(1);
+    }
+
+    // Fallback for older TypeScript (<5.8 / <5.7) without erasableSyntaxOnly or
+    // rewriteRelativeImportExtensions: emit declarations via a sanitized temporary tsconfig
+    // while Node 22+ strips types for JS.
     fs.rmSync(distDir, { recursive: true, force: true });
     fs.mkdirSync(distDir, { recursive: true });
-    const declRes = spawnSync(tscCmd, ["-p", tsconfigBuildPath, "--emitDeclarationOnly"], {
-      cwd: pkgDir,
-      stdio: "pipe",
-      encoding: "utf8",
-    });
+    const compatTsconfigPath = path.join(pkgDir, ".tsconfig.build.compat.json");
+    let declRes;
+    try {
+      writeCompatTsconfig(tsconfigBuildPath, compatTsconfigPath);
+      declRes = spawnSync(tscCmd, ["-p", compatTsconfigPath], {
+        cwd: pkgDir,
+        stdio: "pipe",
+        encoding: "utf8",
+      });
+    } catch (err) {
+      console.error(
+        `[build] ${pkgBaseName}: TypeScript >= 5.8 is required for ${path.basename(tsconfigBuildPath)} ` +
+          `(failed to build compatibility tsconfig: ${err instanceof Error ? err.message : String(err)}).\n${firstDiag}`,
+      );
+      process.exit(1);
+    } finally {
+      fs.rmSync(compatTsconfigPath, { force: true });
+    }
     if (declRes.status !== 0) {
-      const diag = (res.stderr || res.stdout || declRes.stderr || declRes.stdout || "").trim();
-      console.error(`[build] ${pkgBaseName}: TypeScript declaration emission failed:\n${diag}`);
+      const compatDiag = `${declRes.stderr || ""}\n${declRes.stdout || ""}`.trim();
+      console.error(
+        `[build] ${pkgBaseName}: TypeScript declaration emission failed (TypeScript >= 5.8 is recommended):\n${compatDiag || firstDiag}`,
+      );
       process.exit(1);
     }
     if (rewriteSdkImports) {

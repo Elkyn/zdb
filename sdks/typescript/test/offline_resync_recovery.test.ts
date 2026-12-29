@@ -576,7 +576,7 @@ test("Sibling collection cached at rev 5 + full query of /posts at rev 50 does N
 
   const transport: OfflineTransport = {
     defaultClientId: "sibling-ckpt-client",
-    nextMutationId: () => "f8-m1",
+    nextMutationId: () => "sibling-ckpt-m1",
     async executeQuery(req: QueryRequest): Promise<QueryResponse> {
       if (req.exactGet && req.path === "/orgs/acme/comments/c1") {
         const rec = serverComments.get(req.path)!;
@@ -858,7 +858,7 @@ test("CURSOR_EXPIRED resync with shallow parent query preserves nested descendan
 
   const transport: OfflineTransport = {
     defaultClientId: "shallow-resync-client",
-    nextMutationId: () => "m-h4",
+    nextMutationId: () => "shallow-resync-m1",
     async executeQuery(req: QueryRequest): Promise<QueryResponse> {
       queriesSeen.push({ ...req });
       if (req.exactGet && req.path === "/orgs/acme/posts/p1/comments/c1") {
@@ -1030,7 +1030,7 @@ test("CURSOR_EXPIRED resync surfaces incomplete/failedPaths when descendant exac
 
   const transport: OfflineTransport = {
     defaultClientId: "incomplete-resync-client",
-    nextMutationId: () => "m-i3",
+    nextMutationId: () => "incomplete-resync-m1",
     async executeQuery(req: QueryRequest): Promise<QueryResponse> {
       if (req.exactGet && req.path === descendantPath) {
         descendantGetAttempts += 1;
@@ -1183,8 +1183,8 @@ test("CURSOR_EXPIRED resync surfaces incomplete/failedPaths when descendant exac
 });
 
 test("Simulated crash/restart mid-resync reloads durable pendingResyncPaths and recovers descendant cleanly on reconnect", async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "zdb-j3-crash-resync-"));
-  const persistFile = path.join(tmpDir, "j3_resync_state.json");
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "zdb-crash-resync-"));
+  const persistFile = path.join(tmpDir, "resync_state.json");
   const descendantPath = "/orgs/acme/posts/p1/comments/c1";
   const postPath = "/orgs/acme/posts/p1";
 
@@ -1204,8 +1204,8 @@ test("Simulated crash/restart mid-resync reloads durable pendingResyncPaths and 
     });
 
     const makeTransport = (): OfflineTransport => ({
-      defaultClientId: "j3-crash-client",
-      nextMutationId: () => "m-j3-crash",
+      defaultClientId: "crash-resync-client",
+      nextMutationId: () => "m-crash-resync",
       async executeQuery(req: QueryRequest): Promise<QueryResponse> {
         if (req.exactGet && req.path === descendantPath) {
           if (crashMidResync) {
@@ -1319,7 +1319,7 @@ test("Simulated crash/restart mid-resync reloads durable pendingResyncPaths and 
     // Session 1: seed shallow parent + nested descendant, then crash mid-resync after resetForEpochChange!
     const storage1 = new MemoryPersistenceAdapter({ filePath: persistFile });
     const client1 = new OfflineZdbClient({
-      clientId: "j3-crash-client",
+      clientId: "crash-resync-client",
       transport: makeTransport(),
       storage: storage1,
       online: true,
@@ -1349,7 +1349,7 @@ test("Simulated crash/restart mid-resync reloads durable pendingResyncPaths and 
     // Immediately instantiate a fresh OfflineZdbClient over the same persisted file BEFORE client1 finishes!
     const storage2 = new MemoryPersistenceAdapter({ filePath: persistFile });
     const client2 = new OfflineZdbClient({
-      clientId: "j3-crash-client",
+      clientId: "crash-resync-client",
       transport: makeTransport(),
       storage: storage2,
       online: true,
@@ -1400,8 +1400,8 @@ test("Permanent PERMISSION_DENIED/RECORD_DELETED drops path from pendingResyncPa
   let allowedAttempts = 0;
 
   const transport: OfflineTransport = {
-    defaultClientId: "j3-perm-client",
-    nextMutationId: () => "m-j3-perm",
+    defaultClientId: "perm-evict-client",
+    nextMutationId: () => "m-perm-evict",
     async executeQuery(req: QueryRequest): Promise<QueryResponse> {
       if (req.exactGet && req.path === deniedPath) {
         deniedAttempts += 1;
@@ -1487,7 +1487,7 @@ test("Permanent PERMISSION_DENIED/RECORD_DELETED drops path from pendingResyncPa
 
   const storage = new MemoryStorage();
   const client = new OfflineZdbClient({
-    clientId: "j3-perm-client",
+    clientId: "perm-evict-client",
     transport,
     storage,
     online: true,
@@ -1562,8 +1562,8 @@ test("Failed or pagination-exhausted collection resync surfaces incomplete: true
     const resyncEvents: OfflineResyncEvent[] = [];
 
     const transport: OfflineTransport = {
-      defaultClientId: "j3-col-fail",
-      nextMutationId: () => "m-j3-col-fail",
+      defaultClientId: "col-fail-client",
+      nextMutationId: () => "m-col-fail",
       async executeQuery(req: QueryRequest): Promise<QueryResponse> {
         if (!req.exactGet && req.path === "/orgs/acme/posts") {
           if (failCollection) {
@@ -1632,7 +1632,7 @@ test("Failed or pagination-exhausted collection resync surfaces incomplete: true
     };
 
     const client = new OfflineZdbClient({
-      clientId: "j3-col-fail",
+      clientId: "col-fail-client",
       transport,
       storage: new MemoryStorage(),
       online: true,
@@ -1665,8 +1665,8 @@ test("Failed or pagination-exhausted collection resync surfaces incomplete: true
     const resyncEvents: OfflineResyncEvent[] = [];
 
     const transport: OfflineTransport = {
-      defaultClientId: "j3-col-budget",
-      nextMutationId: () => "m-j3-col-budget",
+      defaultClientId: "col-budget-client",
+      nextMutationId: () => "m-col-budget",
       async executeQuery(req: QueryRequest): Promise<QueryResponse> {
         if (!req.exactGet && req.path === "/orgs/acme/posts") {
           return {
@@ -1725,7 +1725,7 @@ test("Failed or pagination-exhausted collection resync surfaces incomplete: true
     };
 
     const client = new OfflineZdbClient({
-      clientId: "j3-col-budget",
+      clientId: "col-budget-client",
       transport,
       storage: new MemoryStorage(),
       online: true,

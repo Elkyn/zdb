@@ -74,8 +74,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            - name: PORT
-              value: {{ $adminPort | quote }}
             - name: ZDB_MODE
               value: {{ .Values.config.mode | quote }}
             - name: ZDB_DATA_DIR

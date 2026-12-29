@@ -638,4 +638,3 @@ test("CLI zdb index create sends id=0, defaults to state=building, and supports 
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
 });
-

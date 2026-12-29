@@ -53,7 +53,7 @@ public struct SubscribeRequest: Sendable, Equatable {
 }
 
 extension WireCodec {
-    // MARK: - Internal Envelope Writers (matching server/http_ws.zig byte-for-byte)
+    // MARK: - Internal Envelope Writers (matching core/codec/wire_payloads.zig byte-for-byte)
 
     internal static func writeRecordEnvelope(_ rec: RecordEnvelope, to w: inout ByteWriter) {
         w.writeString(rec.partitionId)

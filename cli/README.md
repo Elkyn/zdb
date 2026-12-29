@@ -23,10 +23,12 @@ zdb --help
 ## Quickstart
 
 ```bash
-# 1. Start a local dev server (loopback only, Studio UI at http://127.0.0.1:7654/studio)
+# 1. Start a local dev server (loopback only, anonymous dev mode, Studio UI at http://127.0.0.1:7654/studio)
 zdb dev
 
-# 2. Mint a local dev admin JWT (default secret matches zdb-server --dev / docker-compose)
+# 2. When targeting an authenticated server (`zdb-server --jwt-hs256-secret ...` or `deploy/docker-compose.yml`),
+#    mint a matching HS256 admin JWT (`--secret` / `ZDB_JWT_HS256_SECRET` must match the server's secret;
+#    the built-in fallback secret matches `deploy/docker-compose.yml`, not a plain `zdb-server --dev`):
 export ZDB_TOKEN=$(zdb dev-token --sub alice --role admin --admin)
 
 # 3. Dry-run declarative changes (zero mutations)

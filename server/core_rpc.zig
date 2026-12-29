@@ -411,7 +411,7 @@ pub const CoreRpcServer = struct {
             gw_sec,
             runtime.config.raft_secret,
         );
-        const addr = try archive.local_object_store.parseListenAddress(runtime.config.core_rpc_listen);
+        const addr = try net_util.parseListenAddress(runtime.config.core_rpc_listen);
         const net_server = try addr.listen(runtime.io, .{
             .reuse_address = true,
             .kernel_backlog = 128,

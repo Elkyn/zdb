@@ -90,7 +90,7 @@ fun main() = runBlocking {
         reconnectPolicy = ReconnectPolicy(enabled = true)
     ).use { remote ->
         remote.connect(
-            url = "ws://127.0.0.1:7654/v1/ws",
+            url = "ws://127.0.0.1:7654/ws", // "/v1/ws" is also accepted
             token = System.getenv("ZDB_TOKEN")
         )
 
@@ -130,7 +130,7 @@ val store = OfflineStore(storageDir = File("./zdb_offline"))
 val client = ZdbClient(
     transport = transport,
     store = store,
-    endpoint = "ws://127.0.0.1:7654/v1/ws",
+    endpoint = "ws://127.0.0.1:7654/ws",
     onConflict = { ctx ->
         if (ctx.status == ZdbStatus.RECEIPT_EXPIRED) {
             ctx.retryWith(ctx.localValue)

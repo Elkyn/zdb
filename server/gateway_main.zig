@@ -7,7 +7,6 @@ const http_ws = @import("http_ws.zig");
 const http_codec = @import("http_codec.zig");
 const net_util = @import("net_util.zig");
 const core_rpc = @import("core_rpc.zig");
-const archive = @import("archive/mod.zig");
 const jwks_fetcher_mod = @import("jwks_fetcher.zig");
 const logger = @import("logger.zig");
 
@@ -244,17 +243,20 @@ pub const GatewayServer = struct {
         cfg: ServerConfig,
         quotas: GatewayQuotaConfig,
     ) !*GatewayServer {
-        if (cfg.allow_anonymous_dev and !cfg.unsafe_dev_bind and !config_mod.isLoopbackListenAddr(cfg.listen)) {
-            logger.err(io, "security", "refusing to start gateway with allow_anonymous_dev on non-loopback address without --unsafe-dev-bind", &.{
-                logger.Field.str("listen", cfg.listen),
-            });
-            return error.UnsafeDevBind;
-        }
+        cfg.validate() catch |err| {
+            switch (err) {
+                error.UnsafeDevBind => logger.err(io, "security", "refusing to start gateway with allow_anonymous_dev on non-loopback address without --unsafe-dev-bind", &.{
+                    logger.Field.str("listen", cfg.listen),
+                }),
+                error.MetricsAuthRequiresJwtVerifier => logger.err(io, "security", "refusing to start gateway with metrics_require_auth without a configured JWT verifier (--jwt-hs256-secret or --jwks-url)", &.{}),
+            }
+            return err;
+        };
 
         const self = try allocator.create(GatewayServer);
         errdefer allocator.destroy(self);
 
-        const addr = try archive.local_object_store.parseListenAddress(cfg.listen);
+        const addr = try net_util.parseListenAddress(cfg.listen);
         var net_server = try addr.listen(io, .{
             .reuse_address = true,
             .kernel_backlog = 128,
@@ -1028,7 +1030,7 @@ pub const GatewayServer = struct {
             return;
         };
 
-        if (std.mem.eql(u8, req.path_no_query, "/ws") and req.is_websocket) {
+        if ((std.mem.eql(u8, req.path_no_query, "/ws") or std.mem.eql(u8, req.path_no_query, "/v1/ws")) and req.is_websocket) {
             // 1. Optional authentication during HTTP upgrade: if Authorization: Bearer is supplied,
             //    validate BEFORE upgrading so invalid tokens never allocate a WS slot.
             var pre_auth: ?AuthContext = null;
@@ -1180,24 +1182,22 @@ pub const GatewayServer = struct {
         if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/metrics")) {
             if (self.config.metrics_require_auth and !self.config.allow_anonymous_dev) {
                 const has_jwt_verifier = self.config.jwt_hs256_secret.len > 0 or self.config.jwks_url.len > 0;
-                if (has_jwt_verifier) {
-                    const tok = req.bearer_token orelse {
-                        writeHttpResp(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"monitoring credentials required\"}") catch {};
-                        return;
-                    };
-                    const auth = self.jwks_fetcher.validateToken(self.jwt_validation_cfg, tok, self.clock.clock(), 1) catch {
-                        writeHttpResp(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}") catch {};
-                        return;
-                    };
-                    defer auth.deinit(self.allocator);
-                    const is_metrics_role = auth.claims == .object and blk_m: {
-                        const role = auth.claims.getField("role");
-                        break :blk_m role == .string and std.mem.eql(u8, role.string, "metrics");
-                    };
-                    if (!security.isAdminClaims(auth) and !is_metrics_role) {
-                        writeHttpResp(stream, self.io, 403, "application/json", "{\"error\":\"permission_denied\",\"message\":\"monitoring or admin role required\"}") catch {};
-                        return;
-                    }
+                if (!has_jwt_verifier) {
+                    writeHttpResp(stream, self.io, 503, "application/json", "{\"error\":\"permission_denied\",\"message\":\"metrics auth requires configured JWT verifier\"}") catch {};
+                    return;
+                }
+                const tok = req.bearer_token orelse {
+                    writeHttpResp(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"monitoring credentials required\"}") catch {};
+                    return;
+                };
+                const auth = self.jwks_fetcher.validateToken(self.jwt_validation_cfg, tok, self.clock.clock(), 1) catch {
+                    writeHttpResp(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}") catch {};
+                    return;
+                };
+                defer auth.deinit(self.allocator);
+                if (!security.isMetricsAuthorized(auth)) {
+                    writeHttpResp(stream, self.io, 403, "application/json", "{\"error\":\"permission_denied\",\"message\":\"monitoring or admin role required\"}") catch {};
+                    return;
                 }
             }
             const want_json = std.mem.find(u8, req.query, "format=json") != null or
@@ -1359,16 +1359,11 @@ pub const GatewayServer = struct {
     fn isMonitoringAuthorized(self: *GatewayServer, bearer_token: ?[]const u8) bool {
         if (self.config.allow_anonymous_dev) return true;
         const has_jwt_verifier = self.config.jwt_hs256_secret.len > 0 or self.config.jwks_url.len > 0;
-        if (!has_jwt_verifier) return true;
+        if (!has_jwt_verifier) return !self.config.metrics_require_auth;
         const tok = bearer_token orelse return false;
         const auth = self.jwks_fetcher.validateToken(self.jwt_validation_cfg, tok, self.clock.clock(), 1) catch return false;
         defer auth.deinit(self.allocator);
-        if (core_rpc.isAdminAuth(auth, false)) return true;
-        if (auth.claims == .object) {
-            const role = auth.claims.getField("role");
-            if (role == .string and std.mem.eql(u8, role.string, "metrics")) return true;
-        }
-        return false;
+        return security.isMetricsAuthorized(auth);
     }
 
     fn releaseSourceSlot(self: *GatewayServer, src_hash: u64) void {

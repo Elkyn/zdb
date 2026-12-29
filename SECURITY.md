@@ -58,9 +58,10 @@ ZDB is designed with defense-in-depth across client authentication, query execut
 - Optional HMAC-SHA256 backup descriptor signing and verification is available via `--archive-signing-key` on `zdb-server` and `--signing-key` on `zdb-server restore` (both also honor `ZDB_ARCHIVE_SIGNING_KEY`).
 
 ### 5. Non-Loopback `--dev` Guard
-- In `single-node` and `core` modes, `--dev` / `--allow-anonymous-dev` binds to `127.0.0.1:7654` by default and **unconditionally refuses to start** on any non-loopback address unless `--unsafe-dev-bind` (`ZDB_UNSAFE_DEV_BIND=true`) is explicitly provided.
-- **Important**: `GatewayServer` (`--mode=gateway`) does **not** have an anonymous-bind guard — never pass `--dev` or `--allow-anonymous-dev` to a Gateway instance. Always configure JWT/JWKS verification on production deployments.
+- Across all server modes (`single-node`, `core`, and `gateway`), `--dev` / `--allow-anonymous-dev` binds to `127.0.0.1:7654` by default and **unconditionally refuses to start** (`UnsafeDevBind`) on any non-loopback address unless `--unsafe-dev-bind` (`ZDB_UNSAFE_DEV_BIND=true`) is explicitly provided.
+- Never pass `--dev`, `--allow-anonymous-dev`, or `--unsafe-dev-bind` in production; always configure JWT/JWKS verification on production deployments.
 
-### 6. `/metrics` Network Isolation
-- In `single-node` and `core` modes, `GET /metrics` and `GET /metrics?format=json` are served without an application-level JWT check. Always restrict `/metrics` at the network boundary using loopback/VPC binding, Kubernetes `NetworkPolicy` (see `deploy/k8s-core-statefulset.yaml`), or an edge reverse proxy returning `403 Forbidden` to external clients (see `deploy/Caddyfile.example`).
-- In `gateway` mode, `GET /metrics` requires an authenticated monitoring (`role: "metrics"`) or admin bearer JWT whenever JWT verification is configured and anonymous dev access is disabled.
+### 6. `/metrics` Authentication & Network Isolation
+- `GET /metrics` and `GET /metrics?format=json` support unified application-level authentication across `single-node`, `core`, and `gateway` modes via `--metrics-require-auth` / `ZDB_METRICS_REQUIRE_AUTH=true`. When enabled, callers must present a verified monitoring (`role: "metrics"`) or admin bearer JWT; if enabled without a configured JWT verifier (`ZDB_JWKS_URL` / `ZDB_JWT_HS256_SECRET`), ZDB fails closed rather than serving unauthenticated metrics.
+- In `gateway` mode, `GET /metrics` also requires an authenticated monitoring (`role: "metrics"`) or admin bearer JWT whenever JWT verification is configured and anonymous dev access is disabled.
+- As defense-in-depth, restrict `/metrics` at the network boundary using loopback/VPC binding, Kubernetes `NetworkPolicy` (see `deploy/k8s-core-statefulset.yaml`), or an edge reverse proxy returning `403 Forbidden` to external clients (see `deploy/Caddyfile.example`).

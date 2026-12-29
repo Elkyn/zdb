@@ -91,7 +91,7 @@ const index_state_meta_prefix_end: []const u8 = "raft_index_state;";
 
 /// `0x05` per-partition metadata key recording whether a bounded `advance_gc_floor`
 /// receipt sweep still has expired `0x04` receipts remaining (`has_more == true`)
-/// so the leader keeps proposing same-floor continuation sweeps through Raft (J1).
+/// so the leader keeps proposing same-floor continuation sweeps through Raft.
 pub const receipt_sweep_pending_meta_key: []const u8 = "receipt_sweep_pending";
 pub const default_replicated_receipt_sweep_max_count: u32 = 4096;
 pub const default_replicated_receipt_sweep_max_bytes: u32 = 4 * 1024 * 1024;
@@ -179,7 +179,7 @@ pub const DeleteSchemaCmd = struct {
 pub const AdvanceGcFloorCmd = struct {
     partition_id: []const u8,
     new_gc_floor: u64,
-    /// Deterministic per-commit receipt sweep caps replicated in the Raft log (J1).
+    /// Deterministic per-commit receipt sweep caps replicated in the Raft log.
     /// `0` defaults to `default_replicated_receipt_sweep_max_count` / `default_replicated_receipt_sweep_max_bytes`
     /// identically on every replica regardless of local `RaftConfig`.
     max_sweep_receipts: u32 = 0,
@@ -1761,7 +1761,7 @@ pub const RaftNode = struct {
         if (self.role != .leader or resp.term != self.log.currentTerm()) return;
 
         try self.peer_last_ack_ns.put(self.allocator, from, self.clock.nowNs());
-        // J2: Valid same-term AppendEntriesResp from an evicted peer clears eviction
+        // Valid same-term AppendEntriesResp from an evicted peer clears eviction
         // immediately so healed followers resume without waiting 60s.
         if (resp.success or resp.conflict_index > 0) {
             _ = self.evicted_snap_peers.remove(from);
@@ -2073,7 +2073,7 @@ pub const RaftNode = struct {
         try self.peer_last_ack_ns.put(self.allocator, from, self.clock.nowNs());
         if (!resp.success) {
             // Reset chunk progress on follower mismatch so leader restarts cleanly from offset 0.
-            // I2: Negative/rejected/stale responses MUST NOT clear eviction or re-pin `cached_snapshot`.
+            // Negative/rejected/stale responses MUST NOT clear eviction or re-pin `cached_snapshot`.
             _ = self.peer_snap_progress.remove(from);
             return;
         }
@@ -2271,7 +2271,7 @@ pub const RaftNode = struct {
         if (is_evicted) {
             if (self.evicted_snap_peers.get(peer)) |last_sent| {
                 if (self.cached_snapshot != null and last_sent > 0 and (now - last_sent) < snap_pin_timeout_ns) {
-                    return; // I2: Probe evicted dead peer at most once per 60s without rebuilding or re-pinning
+                    return; // Probe evicted dead peer at most once per 60s without rebuilding or re-pinning
                 }
             }
         }
@@ -5876,7 +5876,7 @@ test "Dead non-responding follower does not keep cached_snapshot pinned or block
     try testing.expect(nodes[li].raft.log.snapshotIndex() > initial_snap_idx);
 
     // Continue heartbeats for another 1s while follower stays dead:
-    // I2: cached_snapshot MUST NOT be rebuilt for an evicted dead follower (zero rebuild storm!)
+    // cached_snapshot MUST NOT be rebuilt for an evicted dead follower (zero rebuild storm!)
     // and peer_snap_progress MUST remain 0!
     const snap_id_after_evict = nodes[li].raft.cached_snapshot.?.snapshot_id;
     for (0..20) |_| {
@@ -6845,7 +6845,7 @@ test "proposeCommandBatch + batch-coalesced single-fsync applyCommitted replicat
             self.node_rng = Rng.init(1100 + nid);
             self.sim_io = io_mod.SimStorageIO.init(alloc, &self.node_rng, .{});
             errdefer self.sim_io.deinit();
-            self.lsm = try storage.LsmEngine.open(alloc, self.sim_io.storageIO(), clk, "w11_node", .{});
+            self.lsm = try storage.LsmEngine.open(alloc, self.sim_io.storageIO(), clk, "raft_node", .{});
             errdefer self.lsm.close();
             self.boundaries = try model.BoundaryRegistry.initDefault(alloc, 8);
             errdefer self.boundaries.deinit();

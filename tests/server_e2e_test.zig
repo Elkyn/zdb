@@ -12,6 +12,14 @@ const core_rpc = server.core_rpc;
 const gateway_main = server.gateway_main;
 const raft_net = server.raft_net;
 const cluster_crypto = server.cluster_crypto;
+const http_helpers = @import("support/http_helpers.zig");
+
+const sendAll = http_helpers.sendAll;
+const readAllHttp = http_helpers.readAllHttp;
+const readUntilHttpEnd = http_helpers.readUntilHttpEnd;
+const consumeHead = http_helpers.consumeHead;
+const sendMaskedWsBinary = http_helpers.sendMaskedWsBinary;
+const readNextWsPayload = http_helpers.readNextWsPayload;
 
 const ServerConfig = config.ServerConfig;
 const ServerMode = config.ServerMode;
@@ -377,94 +385,6 @@ test "Localhost HTTP + RFC 6455 Binary WebSocket server end-to-end" {
             const cnt = try wire.readU64Le(resp, &pos);
             try testing.expectEqual(@as(u64, 1), cnt);
         }
-    }
-}
-
-fn sendAll(stream: std.Io.net.Stream, io: std.Io, data: []const u8) !void {
-    var wbuf: [4096]u8 = undefined;
-    var w = stream.writer(io, &wbuf);
-    try w.interface.writeAll(data);
-    try w.interface.flush();
-}
-
-fn readAllHttp(allocator: std.mem.Allocator, stream: std.Io.net.Stream, io: std.Io) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var tmp: [2048]u8 = undefined;
-    while (true) {
-        var iov = [_][]u8{&tmp};
-        const n = try stream.read(io, &iov);
-        if (n == 0) break;
-        try out.appendSlice(allocator, tmp[0..n]);
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-fn readUntilHttpEnd(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, stream: std.Io.net.Stream, io: std.Io) !usize {
-    var tmp: [1024]u8 = undefined;
-    while (true) {
-        if (std.mem.find(u8, buf.items, "\r\n\r\n")) |idx| return idx + 4;
-        var iov = [_][]u8{&tmp};
-        const n = try stream.read(io, &iov);
-        if (n == 0) return error.UnexpectedEof;
-        try buf.appendSlice(allocator, tmp[0..n]);
-    }
-}
-
-fn consumeHead(buf: *std.ArrayList(u8), n: usize) void {
-    if (n >= buf.items.len) {
-        buf.clearRetainingCapacity();
-        return;
-    }
-    const rem = buf.items.len - n;
-    std.mem.copyForwards(u8, buf.items[0..rem], buf.items[n..]);
-    buf.items.len = rem;
-}
-
-fn sendMaskedWsBinary(stream: std.Io.net.Stream, io: std.Io, payload: []const u8) !void {
-    var hdr: [14]u8 = undefined;
-    var hlen: usize = 2;
-    hdr[0] = 0x82; // FIN + binary
-    if (payload.len < 126) {
-        hdr[1] = 0x80 | @as(u8, @intCast(payload.len));
-    } else if (payload.len <= std.math.maxInt(u16)) {
-        hdr[1] = 0x80 | 126;
-        std.mem.writeInt(u16, hdr[2..4], @intCast(payload.len), .big);
-        hlen = 4;
-    } else {
-        hdr[1] = 0x80 | 127;
-        std.mem.writeInt(u64, hdr[2..10], payload.len, .big);
-        hlen = 10;
-    }
-    const mask = [4]u8{ 0x12, 0x34, 0x56, 0x78 };
-    @memcpy(hdr[hlen .. hlen + 4], &mask);
-    hlen += 4;
-
-    var wbuf: [4096]u8 = undefined;
-    var w = stream.writer(io, &wbuf);
-    try w.interface.writeAll(hdr[0..hlen]);
-    for (payload, 0..) |b, i| {
-        try w.interface.writeByte(b ^ mask[i & 3]);
-    }
-    try w.interface.flush();
-}
-
-fn readNextWsPayload(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, stream: std.Io.net.Stream, io: std.Io) ![]u8 {
-    var tmp: [2048]u8 = undefined;
-    while (true) {
-        const parsed = http_ws.parseWsFrame(buf.items) catch |err| switch (err) {
-            error.NeedMoreData => {
-                var iov = [_][]u8{&tmp};
-                const n = try stream.read(io, &iov);
-                if (n == 0) return error.UnexpectedEof;
-                try buf.appendSlice(allocator, tmp[0..n]);
-                continue;
-            },
-            else => return err,
-        };
-        const out = try allocator.dupe(u8, parsed.payload);
-        consumeHead(buf, parsed.total_len);
-        return out;
     }
 }
 
@@ -853,7 +773,7 @@ test "Gateway & Core enforce admin privileges on admin_index_req and admin_backu
     const core_rpc_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{core_node.bound_rpc_port});
     defer testing.allocator.free(core_rpc_ep);
 
-    const hmac_secret = "wave2-admin-auth-secret-key-256b";
+    const hmac_secret = "test-admin-auth-secret-key-256b";
     var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
         "--mode=gateway",
         "--listen=127.0.0.1:0",
@@ -994,7 +914,7 @@ test "GatewayServer loads JWKS from file:// jwks_url and enforces backpressure F
     defer testing.allocator.free(jwks_path);
 
     // Encode HS256 secret as JWK oct key and write to jwks.json
-    const secret = "wave2-jwks-file-hs256-secret-key";
+    const secret = "test-jwks-file-hs256-secret-key";
     var b64_buf: [128]u8 = undefined;
     const k_b64 = std.base64.url_safe_no_pad.Encoder.encode(&b64_buf, secret);
     const jwks_json = try std.fmt.allocPrint(
@@ -2320,11 +2240,51 @@ test "Live Multi-Raft 3-node Core cluster (--raft-groups=4) + Gateway per-partit
     }
     const gw_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(gw.bound_port) };
 
-    // 3. Write across 6 distinct org partitions (spanning multiple Raft groups)
+    // 3. Register explicit /orgs/$orgId/posts/$postId -> orgId boundary via Gateway so each org
+    //    hashes to its own partition and spans multiple Raft groups.
+    {
+        const bresp = try sendGatewayAdminHttp(
+            testing.allocator,
+            testing.io,
+            gw_addr,
+            "POST",
+            "/admin/boundaries",
+            null,
+            "{\"pattern\":\"/orgs/$orgId/posts/$postId\",\"partition_source\":\"orgId\",\"partition_is_literal\":false}",
+        );
+        defer testing.allocator.free(bresp);
+        try testing.expect(std.mem.find(u8, bresp, "200 OK") != null);
+    }
+
+    // Wait for Raft Group 0 to replicate the boundary rule to all 3 Core nodes
+    const g0_leader = group_leaders[0].?;
+    const target_g0_idx = nodes[g0_leader].rt.raft_engine.?.groupStatus(0).applied_index;
+    for (0..100) |_| {
+        var all_caught_up = true;
+        for (0..3) |n| {
+            if (nodes[n].rt.raft_engine.?.groupStatus(0).applied_index < target_g0_idx) {
+                all_caught_up = false;
+                break;
+            }
+        }
+        if (all_caught_up) break;
+        var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }};
+        _ = std.posix.poll(&pfd, 20) catch {};
+    }
+
+    var pre_applied = [_]u64{ 0, 0, 0, 0 };
+    for (0..4) |g| {
+        pre_applied[g] = nodes[group_leaders[g].?].rt.raft_engine.?.groupStatus(@intCast(g)).applied_index;
+    }
+
+    // Write across 6 distinct org partitions (spanning multiple Raft groups)
     const orgs = [_][]const u8{ "org-a", "org-b", "org-c", "org-d", "org-e", "org-f" };
+    var target_groups = [_]bool{ false, false, false, false };
     for (orgs, 0..) |org, idx| {
         const path_str = try std.fmt.allocPrint(testing.allocator, "/orgs/{s}/posts/p1", .{org});
         defer testing.allocator.free(path_str);
+        const gid = nodes[0].rt.raft_engine.?.groupForPartition(org);
+        target_groups[gid] = true;
         const mid = try std.fmt.allocPrint(testing.allocator, "mr-pre-{s}", .{org});
         defer testing.allocator.free(mid);
         const doc = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "org", .value = .{ .string = org } }});
@@ -2345,6 +2305,17 @@ test "Live Multi-Raft 3-node Core cluster (--raft-groups=4) + Gateway per-partit
         defer testing.allocator.free(resp);
         try testing.expectEqual(wire.MsgType.mutate_resp, (try wire.FrameHeader.decode(resp)).msg_type);
     }
+
+    // Verify >= 2 distinct Raft groups were both targeted AND actually advanced applied_index
+    var mapped_groups: usize = 0;
+    var exercised_groups: usize = 0;
+    for (0..4) |g| {
+        if (target_groups[g]) mapped_groups += 1;
+        const post_idx = nodes[group_leaders[g].?].rt.raft_engine.?.groupStatus(@intCast(g)).applied_index;
+        if (post_idx > pre_applied[g]) exercised_groups += 1;
+    }
+    try testing.expect(mapped_groups >= 2);
+    try testing.expect(exercised_groups >= 2);
 
     // 4. Kill Node 0 (which leads at least one Raft group) and write p2 to ALL 6 orgs via the SAME Gateway!
     nodes[0].core.requestStop();

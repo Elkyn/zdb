@@ -1269,7 +1269,7 @@ test "ordered index scan micro-batching, arena QueryResult, and exact lookahead 
     var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
     defer sim_io.deinit();
 
-    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "exec_w15_test", .{});
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "exec_cursor_test", .{});
     defer lsm.close();
 
     var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
@@ -1295,7 +1295,7 @@ test "ordered index scan micro-batching, arena QueryResult, and exact lookahead 
         var pbuf: [64]u8 = undefined;
         var mbuf: [32]u8 = undefined;
         const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d:0>3}", .{i});
-        const mstr = try std.fmt.bufPrint(&mbuf, "w15-{d}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "cur-{d}", .{i});
         const doc = try model.buildCanonicalObject(testing.allocator, &.{
             .{ .key = "score", .value = .{ .int64 = @intCast(i * 10) } },
             .{ .key = "tag", .value = .{ .string = if (i % 2 == 0) "even" else "odd" } },
@@ -1363,7 +1363,7 @@ test "flushed SSTable v2 Range+Sort query with zero-copy pinned-block decode, di
     var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
     defer sim_io.deinit();
 
-    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "exec_w16_test", .{});
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "exec_sstable_v2_test", .{});
     defer lsm.close();
 
     var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
@@ -1384,7 +1384,7 @@ test "flushed SSTable v2 Range+Sort query with zero-copy pinned-block decode, di
 
     try pe.index_mgr.addIndex(.{
         .id = 20,
-        .name = "posts_score_desc_w16",
+        .name = "posts_score_desc_v2",
         .collection_pattern = "/orgs/$orgId/posts/$postId",
         .kind = .scalar,
         .fields = &.{.{ .name = "score", .direction = .desc }},
@@ -1396,7 +1396,7 @@ test "flushed SSTable v2 Range+Sort query with zero-copy pinned-block decode, di
         var pbuf: [64]u8 = undefined;
         var mbuf: [32]u8 = undefined;
         const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d:0>3}", .{i});
-        const mstr = try std.fmt.bufPrint(&mbuf, "w16-{d}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "sst-{d}", .{i});
         const owner: []const u8 = if (i % 2 == 0) "alice" else "bob";
         const doc = try model.buildCanonicalObject(testing.allocator, &.{
             .{ .key = "owner", .value = .{ .string = owner } },

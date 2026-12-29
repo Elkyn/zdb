@@ -67,7 +67,6 @@ const SubscriptionKind = realtime.SubscriptionKind;
 pub const ServerConfig = config_mod.ServerConfig;
 pub const MetricsRegistry = metrics_mod.MetricsRegistry;
 
-const ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const max_http_header_bytes: usize = 32 * 1024;
 const max_http_body_bytes: usize = 4 * 1024 * 1024;
 const max_ws_frame_bytes: usize = 8 * 1024 * 1024;
@@ -405,12 +404,15 @@ pub const ServerRuntime = struct {
     }
 
     pub fn create(allocator: Allocator, io: std.Io, cfg: ServerConfig) !*ServerRuntime {
-        if (cfg.allow_anonymous_dev and !cfg.unsafe_dev_bind and !config_mod.isLoopbackListenAddr(cfg.listen)) {
-            logger.err(io, "security", "refusing to start with allow_anonymous_dev on non-loopback address without --unsafe-dev-bind", &.{
-                logger.Field.str("listen", cfg.listen),
-            });
-            return error.UnsafeDevBind;
-        }
+        cfg.validate() catch |err| {
+            switch (err) {
+                error.UnsafeDevBind => logger.err(io, "security", "refusing to start with allow_anonymous_dev on non-loopback address without --unsafe-dev-bind", &.{
+                    logger.Field.str("listen", cfg.listen),
+                }),
+                error.MetricsAuthRequiresJwtVerifier => logger.err(io, "security", "refusing to start with metrics_require_auth without a configured JWT verifier (--jwt-hs256-secret or --jwks-url)", &.{}),
+            }
+            return err;
+        };
 
         const self = try allocator.create(ServerRuntime);
         errdefer allocator.destroy(self);
@@ -1845,25 +1847,23 @@ pub const HttpWsServer = struct {
         if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/metrics")) {
             if (self.runtime.config.metrics_require_auth and !self.runtime.config.allow_anonymous_dev) {
                 const has_jwt_verifier = self.runtime.config.jwt_hs256_secret.len > 0 or self.runtime.config.jwks_url.len > 0;
-                if (has_jwt_verifier) {
-                    const tok = req.bearer_token orelse {
-                        writeHttpResponseWithKeepAlive(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"monitoring credentials required\"}", keep_alive) catch return false;
-                        return true;
-                    };
-                    const sec_ver = self.runtime.security_tracker.currentVersion();
-                    const auth = self.runtime.validateJwt(tok, sec_ver) catch {
-                        writeHttpResponseWithKeepAlive(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}", keep_alive) catch return false;
-                        return true;
-                    };
-                    defer auth.deinit(self.runtime.allocator);
-                    const is_metrics_role = auth.claims == .object and blk_m: {
-                        const role = auth.claims.getField("role");
-                        break :blk_m role == .string and std.mem.eql(u8, role.string, "metrics");
-                    };
-                    if (!isAdminAuth(auth) and !is_metrics_role) {
-                        writeHttpResponseWithKeepAlive(stream, self.io, 403, "application/json", "{\"error\":\"permission_denied\",\"message\":\"monitoring or admin role required\"}", keep_alive) catch return false;
-                        return true;
-                    }
+                if (!has_jwt_verifier) {
+                    writeHttpResponseWithKeepAlive(stream, self.io, 503, "application/json", "{\"error\":\"permission_denied\",\"message\":\"metrics auth requires configured JWT verifier\"}", keep_alive) catch return false;
+                    return true;
+                }
+                const tok = req.bearer_token orelse {
+                    writeHttpResponseWithKeepAlive(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"monitoring credentials required\"}", keep_alive) catch return false;
+                    return true;
+                };
+                const sec_ver = self.runtime.security_tracker.currentVersion();
+                const auth = self.runtime.validateJwt(tok, sec_ver) catch {
+                    writeHttpResponseWithKeepAlive(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}", keep_alive) catch return false;
+                    return true;
+                };
+                defer auth.deinit(self.runtime.allocator);
+                if (!security.isMetricsAuthorized(auth)) {
+                    writeHttpResponseWithKeepAlive(stream, self.io, 403, "application/json", "{\"error\":\"permission_denied\",\"message\":\"monitoring or admin role required\"}", keep_alive) catch return false;
+                    return true;
                 }
             }
             self.runtime.refreshEngineMetrics();
@@ -2332,41 +2332,34 @@ pub fn sameAuthIdentity(a: AuthContext, b: AuthContext) bool {
     return true;
 }
 
-pub const parseListenAddress = net_util.parseListenAddress;
+const parseListenAddress = net_util.parseListenAddress;
 const writeStreamAll = net_util.writeStreamAll;
-pub const enableTcpNoDelay = net_util.enableTcpNoDelay;
-pub const connectTcpWithTimeout = net_util.connectTcpWithTimeout;
+const enableTcpNoDelay = net_util.enableTcpNoDelay;
 
 const writeHttpResponse = http_codec.writeHttpResponse;
 const writeHttpResponseWithKeepAlive = http_codec.writeHttpResponseWithKeepAlive;
-pub const ParsedHttpHead = http_codec.ParsedHttpHead;
+const ParsedHttpHead = http_codec.ParsedHttpHead;
 const hasInvalidLineEndingInHeader = http_codec.hasInvalidLineEndingInHeader;
-pub const isAllowedLoopbackHost = http_codec.isAllowedLoopbackHost;
+const isAllowedLoopbackHost = http_codec.isAllowedLoopbackHost;
 const isAllowedRpcContentType = http_codec.isAllowedRpcContentType;
-pub const isAllowedAdminOrigin = http_codec.isAllowedAdminOrigin;
-pub const parseHttpHead = http_codec.parseHttpHead;
+const isAllowedAdminOrigin = http_codec.isAllowedAdminOrigin;
+const parseHttpHead = http_codec.parseHttpHead;
 pub const computeWsAccept = http_codec.computeWsAccept;
-pub const ParsedWsFrame = http_codec.ParsedWsFrame;
 pub const parseWsFrame = http_codec.parseWsFrame;
 const writeIovecsBounded = http_codec.writeIovecsBounded;
-pub const writeAllBounded = http_codec.writeAllBounded;
-pub const writeWsFrameBounded = http_codec.writeWsFrameBounded;
-pub const writeWsFrame = http_codec.writeWsFrame;
+const writeWsFrameBounded = http_codec.writeWsFrameBounded;
+const writeWsFrame = http_codec.writeWsFrame;
 const consumePrefix = http_codec.consumePrefix;
 const extractQueryParamAlloc = http_codec.extractQueryParamAlloc;
 
 // --- Wire Payload Encoders / Decoders (re-exported from core/codec/wire_payloads.zig) ---
 
-pub const DecodedQueryPayload = wire_payloads.DecodedQueryPayload;
-pub const DecodedSubscribeQuerySpec = wire_payloads.DecodedSubscribeQuerySpec;
 pub const decodeOptionalSubscribeQuerySpec = wire_payloads.decodeOptionalSubscribeQuerySpec;
 const checkDecodeCount = wire_payloads.checkDecodeCount;
 const decodeQueryPayload = wire_payloads.decodeQueryPayload;
 const encodeQueryRespPayload = wire_payloads.encodeQueryRespPayload;
 pub const encodeWireRecordEnvelope = wire_payloads.encodeWireRecordEnvelope;
 pub const encodeWireChangeEvent = wire_payloads.encodeWireChangeEvent;
-pub const decodeMutationEnvelope = wire_payloads.decodeMutationEnvelope;
-pub const freeDecodedMutationEnvelope = wire_payloads.freeDecodedMutationEnvelope;
 const DecodedTxReq = wire_payloads.DecodedTxReq;
 const decodeTxReq = wire_payloads.decodeTxReq;
 const formatSuggestedIndexJson = wire_payloads.formatSuggestedIndexJson;

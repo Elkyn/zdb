@@ -106,7 +106,7 @@
 </li>
 <li><strong>JWKS Caching &amp; Rotation</strong> (<code>server/jwks_fetcher.zig</code>): Cached for <strong>5 minutes</strong> (<code>default_ttl_ns</code>). On an unknown or expired <code>kid</code>, ZDB automatically refreshes the JWKS endpoint (rate-limited by a <strong>10-second</strong> anti-DoS cooldown, <strong>10s</strong> HTTP timeout, <strong>256 KiB</strong> max payload).
 </li>
-<li><strong>Admin Privilege Check</strong> (<code>server/http_ws.zig</code>): Admin endpoints (<code>/admin/rls</code>, <code>/admin/memberships</code>, <code>/admin/boundaries</code>, <code>/admin/schema</code>, <code>/admin/raft/compact</code>, and <code>AdminIndexReq</code> / <code>client.ensureIndex</code>) authorize callers whose verified JWT has top-level <code>role == &quot;admin&quot;</code> (string) <strong>or</strong> <code>admin == true</code> (boolean).
+<li><strong>Admin Privilege Check</strong> (<code>core/security/jwt.zig</code>, <code>isAdminClaims</code>): Admin endpoints (<code>/admin/rls</code>, <code>/admin/memberships</code>, <code>/admin/boundaries</code>, <code>/admin/schema</code>, <code>/admin/raft/compact</code>, and <code>AdminIndexReq</code> / <code>client.ensureIndex</code>) authorize callers whose verified JWT has top-level <code>role == &quot;admin&quot;</code> (string) <strong>or</strong> <code>admin == true</code> (boolean).
 </li>
 <li><strong>Strict CEL V1 RLS Syntax</strong> (<code>core/security/rls_parser.zig</code>):
 <ul>
@@ -159,7 +159,7 @@ export ZDB_JWT_AUDIENCE=&quot;zdb&quot;
 
 <div class="callout cyan" role="note">
   <p style="margin:0 0 6px"><strong>Tip</strong></p>
-  <p>If you also need a Clerk user to invoke ZDB <code>/admin/*</code> endpoints, include <code>&quot;role&quot;: &quot;{{user.public_metadata.role}}&quot;</code> at the top level of the template (so <code>role == &quot;admin&quot;</code> satisfies ZDB&#39;s <code>isAdminAuth</code> check) or mint a separate service token for CI/CD migrations.</p>
+  <p>If you also need a Clerk user to invoke ZDB <code>/admin/*</code> endpoints, include <code>&quot;role&quot;: &quot;{{user.public_metadata.role}}&quot;</code> at the top level of the template (so <code>role == &quot;admin&quot;</code> satisfies ZDB&#39;s <code>isAdminClaims</code> check) or mint a separate service token for CI/CD migrations.</p>
 </div>
 
 <h3 id="client-authentication-zdb-sdk">Client Authentication (<code>@zdb/sdk</code>)</h3>

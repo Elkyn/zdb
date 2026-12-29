@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const net_util = @import("net_util.zig");
+const config_mod = @import("config.zig");
 
 const X25519 = std.crypto.dh.X25519;
 const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
@@ -33,14 +34,9 @@ pub const ClusterCryptoError = error{
     OutOfMemory,
 };
 
-/// Returns true iff `listen` binds strictly to a loopback interface (`127.0.0.1`, `localhost`, `::1`, `[::1]`).
+/// Returns true iff `listen` binds strictly to a loopback interface (`127.0.0.0/8`, `localhost`, `::1`, `[::1]`).
 pub fn isLoopbackListen(listen: []const u8) bool {
-    const trimmed = std.mem.trim(u8, listen, " \t\r\n");
-    if (trimmed.len == 0) return true;
-    if (std.mem.startsWith(u8, trimmed, "127.")) return true;
-    if (std.mem.startsWith(u8, trimmed, "localhost:") or std.mem.eql(u8, trimmed, "localhost")) return true;
-    if (std.mem.startsWith(u8, trimmed, "[::1]:") or std.mem.eql(u8, trimmed, "[::1]") or std.mem.eql(u8, trimmed, "::1")) return true;
-    return false;
+    return config_mod.isLoopbackListenAddr(listen);
 }
 
 /// Refuses to expose Core RPC or Raft listeners on non-loopback interfaces without a
@@ -545,4 +541,12 @@ test "SecureChannel X25519 + ChaCha20-Poly1305 mutual auth handshake and wrong-s
         th.join();
         try testing.expectEqual(@as(usize, 2), rctx.ok_count);
     }
+
+    // 4. isLoopbackListen strictly rejects empty strings and spoofed hostnames like 127.example.com
+    try testing.expect(!isLoopbackListen(""));
+    try testing.expect(!isLoopbackListen("127.example.com:9090"));
+    try testing.expect(!isLoopbackListen("0.0.0.0:9090"));
+    try testing.expect(isLoopbackListen("127.0.0.1:9090"));
+    try testing.expect(isLoopbackListen("localhost:9090"));
+    try testing.expect(isLoopbackListen("[::1]:9090"));
 }

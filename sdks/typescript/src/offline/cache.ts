@@ -57,9 +57,7 @@ export class BoundaryRegistryTs {
   public autoBoundary = true;
 
   static createAuto(): BoundaryRegistryTs {
-    const reg = new BoundaryRegistryTs();
-    reg.autoBoundary = true;
-    return reg;
+    return new BoundaryRegistryTs();
   }
 
   addRule(def: BoundaryRuleDef): void {

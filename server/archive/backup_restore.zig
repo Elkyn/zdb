@@ -3431,19 +3431,19 @@ test "replayArchivedWalForPitr reloads manifest ONCE on segment NotFound and fai
     }
 }
 
-test "J3-pitr: replayArchivedWalForPitr re-validates target_time_ns horizon on refreshed manifest" {
+test "pitr: replayArchivedWalForPitr re-validates target_time_ns horizon on refreshed manifest" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    const arch_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/j3_pitr_arch", .{&tmp.sub_path});
+    const arch_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/pitr_horizon_arch", .{&tmp.sub_path});
     defer testing.allocator.free(arch_dir);
-    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/j3_pitr_src", .{&tmp.sub_path});
+    const src_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/pitr_horizon_src", .{&tmp.sub_path});
     defer testing.allocator.free(src_dir);
-    const dst_err_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/j3_pitr_dst_err", .{&tmp.sub_path});
+    const dst_err_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/pitr_horizon_dst_err", .{&tmp.sub_path});
     defer testing.allocator.free(dst_err_dir);
 
-    const bucket = "zdb-j3-pitr";
+    const bucket = "zdb-pitr-horizon";
     var local_client = try ObjectStoreClient.initLocalDir(testing.allocator, testing.io, arch_dir, bucket);
     defer local_client.deinit();
 
@@ -3456,7 +3456,7 @@ test "J3-pitr: replayArchivedWalForPitr re-validates target_time_ns horizon on r
     };
 
     var base_epoch: u64 = 0;
-    const node_id = "node-j3-horizon";
+    const node_id = "node-pitr-horizon";
     var t1_ns: i64 = 0;
     var t2_ns: i64 = 0;
     var first_man_json: []u8 = &.{};
@@ -3483,7 +3483,7 @@ test "J3-pitr: replayArchivedWalForPitr re-validates target_time_ns horizon on r
         defer arch.deinit();
 
         _ = try lsm.applyBatch(&.{.{ .key = "k0", .value = "base" }}, &.{}, true);
-        const bsum = try BackupManager.backupToStoreWithOptions(testing.allocator, &lsm, &local_client, "j3-snap", .{
+        const bsum = try BackupManager.backupToStoreWithOptions(testing.allocator, &lsm, &local_client, "pitr-horizon-snap", .{
             .node_id = node_id,
         });
         defer bsum.deinit(testing.allocator);
@@ -3660,7 +3660,7 @@ test "J3-pitr: replayArchivedWalForPitr re-validates target_time_ns horizon on r
         try testing.expectError(
             error.TargetTimeNotReached,
             BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
-                .backup_id_or_path = "j3-snap",
+                .backup_id_or_path = "pitr-horizon-snap",
                 .target_data_dir = dst_err_dir,
                 .archive_endpoint = endpoint,
                 .archive_bucket = bucket,
@@ -3698,7 +3698,7 @@ test "J3-pitr: replayArchivedWalForPitr re-validates target_time_ns horizon on r
         try testing.expectError(
             error.TargetTimeNotReached,
             BackupManager.restoreFromArchive(testing.allocator, testing.io, .{
-                .backup_id_or_path = "j3-snap",
+                .backup_id_or_path = "pitr-horizon-snap",
                 .target_data_dir = dst_err_dir,
                 .archive_endpoint = endpoint,
                 .archive_bucket = bucket,

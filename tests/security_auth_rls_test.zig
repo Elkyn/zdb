@@ -642,7 +642,7 @@ test "security: Multi-Raft transaction preauthorization enforces sequential stag
 test "security: sync_pull requires canList, unsubscribe enforces auth/ownership, explain redacts non-admin, and OCC authorizes read_set before conflict" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/sec_wave_a", .{&tmp.sub_path});
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/sec_rls_auth", .{&tmp.sub_path});
     defer testing.allocator.free(data_path);
 
     var cfg = try ServerConfig.parseSlice(testing.allocator, &.{

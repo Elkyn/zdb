@@ -216,18 +216,6 @@ class BoundaryRegistry(autoBoundary: Boolean = false) {
          * (even depth = document record, odd depth >= 3 = field subpath, partitioned by root segment).
          */
         fun autoRegistry(): BoundaryRegistry = BoundaryRegistry(autoBoundary = true)
-
-        /**
-         * Creates a registry pre-populated with `/orgs/$orgId/...` per-org rules plus `autoBoundary` fallback.
-         */
-        fun defaultRegistry(messageBuckets: Int = 8): BoundaryRegistry {
-            val reg = BoundaryRegistry(autoBoundary = true)
-            reg.addRule("/orgs/\$orgId", "orgId")
-            reg.addRule("/orgs/\$orgId/users/\$userId", "orgId")
-            reg.addRule("/orgs/\$orgId/posts/\$postId", "orgId")
-            reg.addRule("/orgs/\$orgId/messages/\$messageId", "orgId", bucketVar = "messageId", bucketCount = messageBuckets)
-            return reg
-        }
     }
 }
 

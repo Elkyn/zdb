@@ -313,7 +313,7 @@ pub fn main(init: std.process.Init) !void {
         },
         .core => {
             if (cfg.raft_listen.len > 0) {
-                const raft_addr = try archive.local_object_store.parseListenAddress(cfg.raft_listen);
+                const raft_addr = try net_util.parseListenAddress(cfg.raft_listen);
                 logger.info(io, "core", "starting core node", &.{
                     logger.Field.str("node_id", cfg.node_id),
                     logger.Field.str("listen", cfg.listen),

@@ -89,10 +89,29 @@ jobs:
       - name: Build server, Node-API, and WASM artifacts for SDK tests
         run: zig build server napi wasm
 
-      - name: Build @zdb/sdk and @zdb/react packages
+      - name: Install TypeScript and React SDK devDependencies
         run: |
-          npm --prefix sdks/typescript run build
-          npm --prefix sdks/react run build
+          npm --prefix sdks/typescript install --no-audit --no-fund
+          npm --prefix sdks/react install --no-audit --no-fund --legacy-peer-deps
+
+      - name: Type-check TypeScript SDK
+        run: npx --prefix sdks/typescript tsc --noEmit
+
+      - name: Build @zdb/sdk and @zdb/react packages with .d.ts enforcement
+        run: |
+          npm --prefix sdks/typescript run prepublishOnly
+          npm --prefix sdks/react run prepublishOnly
+          for f in \
+            sdks/typescript/dist/client.d.ts \
+            sdks/typescript/dist/types.d.ts \
+            sdks/typescript/dist/wire.d.ts \
+            sdks/typescript/dist/builder.d.ts \
+            sdks/typescript/dist/offline/index.d.ts \
+            sdks/typescript/dist/node_napi.d.ts \
+            sdks/react/dist/index.d.ts \
+            sdks/react/dist/store.d.ts; do
+            test -s "$f" || { echo "Missing emitted declaration file: $f" >&2; exit 1; }
+          done
 
       - name: Run TypeScript SDK tests
         run: node --test sdks/typescript/test/*.test.ts
@@ -102,6 +121,48 @@ jobs:
 
       - name: Run CLI tests
         run: node --test cli/zdb.test.mjs
+
+  kotlin-sdk-linux:
+    name: Kotlin SDK & JNI (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+          use-cache: true
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Build C-ABI libzdb libraries
+        run: zig build c-abi
+
+      - name: Compile and run C JNI smoke test
+        run: |
+          clang -O2 -Wall -Wextra -Werror \
+            -Iffi/include -Isdks/kotlin/src/test/c/jni_stub \
+            sdks/kotlin/src/main/c/zdb_jni.c sdks/kotlin/src/test/c/zdb_jni_test.c \
+            zig-out/lib/libzdb.a -lpthread -ldl -lm \
+            -o /tmp/zdb_jni_test
+          /tmp/zdb_jni_test
+
+      - name: Compile JNI shared library and run Kotlin Gradle tests
+        working-directory: sdks/kotlin
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/zig-out/lib
+        run: gradle compileZdbJni test
 
   deploy-validate:
     name: Validate Compose, Helm & Installer

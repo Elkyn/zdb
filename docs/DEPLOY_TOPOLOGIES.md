@@ -92,7 +92,7 @@ Scales write throughput and storage horizontally beyond a single Raft group:
 
 Per [`SPEC_SEMANTIC_CONTRACT.md`](SPEC_SEMANTIC_CONTRACT.md) and [`SPEC_CODECS.md`](SPEC_CODECS.md), **primary durability is always local WAL/LSM or Raft quorum**, never remote object storage ahead of local/Raft commit. Archive storage (`ZDB_ARCHIVE_ENDPOINT`) is used strictly for consistent backups, MVCC snapshots, and WAL/ChangeJournal archiving:
 
-1. **Consistent Checkpoint Export**: `server/archive/backup_restore.zig` pins an MVCC snapshot at `revision` `R`, reads immutable SSTables and `Manifest` via `SegmentStore`, and writes SHA-256 verified segments + metadata to a local directory path (`--archive-endpoint ./archive`) or HTTP archive endpoint (`server/archive/local_object_store.zig` with optional `ZDB_ARCHIVE_BEARER_TOKEN` header).
+1. **Consistent Checkpoint Export**: `server/archive/backup_restore.zig` pins an MVCC snapshot at `revision` `R`, reads immutable SSTables and `Manifest` via `SegmentStore`, and writes SHA-256 verified segments + metadata to a local directory path (`--archive-endpoint ./archive`) or S3/R2/MinIO/GCS-compatible HTTP archive endpoint (`server/archive/local_object_store.zig` with native pure-Zig AWS SigV4 signing via `server/archive/sigv4.zig` when `ZDB_ARCHIVE_ACCESS_KEY_ID` / `ZDB_ARCHIVE_SECRET_ACCESS_KEY` are set, or optional `ZDB_ARCHIVE_BEARER_TOKEN`).
 2. **Restore & `database_epoch` Bump**: Restoring from backup atomically increments `database_epoch` in metadata family `0x05`.
 3. **Client Resync Safety**: Any offline or reconnecting client presenting a `Cursor` with an older `database_epoch` (e.g., after a backup restore rolls back `revision`) is immediately rejected with a resync signal so the client discards stale cached state and reloads a clean snapshot.
 4. **Optional Future Extensions**: The split `Manifest` / `SegmentStore` boundary cleanly enables an optional future SlateDB-style primary object-storage profile and optional cross-partition 2PC without altering the canonical [`SPEC_SEMANTIC_CONTRACT.md`](SPEC_SEMANTIC_CONTRACT.md) `Value` or [`SPEC_CODECS.md`](SPEC_CODECS.md) `storage_codec` contracts.
@@ -117,7 +117,7 @@ Per [`SPEC_SEMANTIC_CONTRACT.md`](SPEC_SEMANTIC_CONTRACT.md) and [`SPEC_CODECS.m
 | Variable | Binary Default (`server/config.zig`) | Deployment Manifest Value (`deploy/*.yaml`) | Mode | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `ZDB_MODE` | `single-node` | `core`, `gateway`, or `single-node` | All | Operating mode: `single-node`, `core`, or `gateway` |
-| `ZDB_HTTP_ADDR` / `PORT` | `127.0.0.1:7654` *(if `PORT` set without `--listen`: `0.0.0.0:<PORT>`, or `127.0.0.1:<PORT>` in `--dev`)* | `PORT=8080` (`--listen=0.0.0.0:8080`) | All | HTTP/WS bind address or port (`PORT` is injected automatically by Cloud Run) |
+| `ZDB_HTTP_ADDR` / `PORT` | `127.0.0.1:7654` *(precedence: `--listen` > `ZDB_HTTP_ADDR` > `PORT`; bare `PORT` binds `0.0.0.0:<PORT>`, or `127.0.0.1:<PORT>` in `--dev`)* | `PORT=8080` *(Docker/Compose)* / `ZDB_HTTP_ADDR=0.0.0.0:8080` *(K8s/Helm)* | All | HTTP/WS bind address or port (`PORT` is injected automatically by Cloud Run) |
 | `ZDB_DATA_DIR` | `./zdb_data` | `/var/lib/zdb` | `core`, `single-node` | Persistent WAL/LSM/Manifest directory |
 | `ZDB_CORE_RPC_ADDR` | `127.0.0.1:7655` | `0.0.0.0:9090` | `core` | Internal Core binary RPC listen address |
 | `ZDB_CORE_ENDPOINTS` | `""` | `zdb-core:9090` / headless K8s `:9090` list | `gateway` | Comma-separated Core RPC endpoints |
@@ -129,6 +129,7 @@ Per [`SPEC_SEMANTIC_CONTRACT.md`](SPEC_SEMANTIC_CONTRACT.md) and [`SPEC_CODECS.m
 | `ZDB_BLOCK_CACHE_MB` | `32` | *(inherits `32` unless set)* | `core`, `single-node` | Shared SLRU SSTable block cache size in MiB |
 | `ZDB_ARCHIVE_ENDPOINT` | `""` | `http://archive-emulator:9000` | `core`, `single-node` | Backup archive target: local directory path (e.g., `./archive`) or HTTP endpoint |
 | `ZDB_ARCHIVE_BUCKET` | `zdb-backups` *(effective default when empty)* | `zdb-backups` | `core`, `single-node` | Target bucket/prefix name on the archive endpoint |
+| `ZDB_ARCHIVE_ACCESS_KEY_ID` / `ZDB_ARCHIVE_SECRET_ACCESS_KEY` | `""` *(falls back to `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`)* | `${MINIO_ROOT_USER}` / `${MINIO_ROOT_PASSWORD}` *(Compose)* | `core`, `single-node` | Enables native pure-Zig AWS SigV4 request signing (`server/archive/sigv4.zig`) for S3/R2/MinIO/GCS archive endpoints (with optional `ZDB_ARCHIVE_REGION` / `ZDB_ARCHIVE_SESSION_TOKEN`) |
 | `ZDB_BACKUP_INTERVAL_SEC` | `0` *(disabled)* | `"3600"` *(K8s StatefulSet)* | `core`, `single-node` | Periodic automated full backup interval in seconds (`0` disables) |
 | `ZDB_GC_INTERVAL_SEC` | `0` *(disabled)* | `"60"` | `core`, `single-node` | Background MVCC/tombstone GC sweep interval in seconds (`0` disables) |
 | `ZDB_GC_RETENTION_SEC` | `86400` | `"86400"` | `core`, `single-node` | ChangeJournal / receipt / tombstone retention window in seconds |
@@ -136,6 +137,7 @@ Per [`SPEC_SEMANTIC_CONTRACT.md`](SPEC_SEMANTIC_CONTRACT.md) and [`SPEC_CODECS.m
 | `ZDB_JWT_ISSUER` | `""` | `https://auth.example.com/` | All | Expected JWT `iss` claim (RFC 8725) |
 | `ZDB_JWT_AUDIENCE` | `""` | `zdb-api` | All | Expected JWT `aud` claim |
 | `ZDB_JWKS_URL` | `""` | `https://auth.example.com/.well-known/jwks.json` | All | HTTPS OIDC JWKS endpoint for key rotation (5-min TTL cache + 10s cooldown) |
+| `ZDB_METRICS_REQUIRE_AUTH` | `false` | `"true"` *(K8s & Cloud Run)* / `"false"` *(Helm default)* | All | Require a verified monitoring (`role: "metrics"`) or admin bearer JWT on `GET /metrics` across all modes (fails closed when enabled without a JWT verifier) |
 | `ZDB_WS_IDLE_TIMEOUT_SEC` | `3600` | `"3600"` | `gateway`, `single-node` | Max WebSocket idle/connection lifetime in seconds |
 | `ZDB_WS_MAX_PENDING_BYTES` | `1048576` | `"1048576"` | `gateway`, `single-node` | Per-connection outbound queue cap before `FORCE_RESYNC` |
 | `ZDB_WS_MAX_SUBS_PER_CONN` | `256` | `"256"` | `gateway`, `single-node` | Per-connection active subscription cap |
@@ -149,7 +151,7 @@ Per [`SPEC_SEMANTIC_CONTRACT.md`](SPEC_SEMANTIC_CONTRACT.md) and [`SPEC_CODECS.m
 - **`GET /metrics`** (and `GET /metrics?format=json`): Exports the 15 required engine metrics (documented in [`BENCHMARKS.md`](BENCHMARKS.md) §4):
   `commit_latency_p50`, `commit_latency_p95`, `commit_latency_p99`, `commit_latency_p999`, `write_amplification`, `index_entries_per_write`, `records_scanned_per_result`, `subscription_candidates_per_write`, `subscription_fanout`, `changefeed_lag`, `pending_socket_bytes`, `offline_replay_latency`, `transaction_conflict_rate`, `cache_hit_ratio`, `storage_bytes_per_record`.
   - **Live metric semantics**: On a live server, `cache_hit_ratio` reflects LSM SSTable block-cache hits (`block_cache_hits` / `block_cache_misses`) and `storage_bytes_per_record` approximates bytes per commit (`storage_bytes / max(1, commit_count)`).
-  - **Access control**: Single-Node and Core serve `/metrics` without an application-level JWT check (protect via `NetworkPolicy` or an authenticated reverse proxy); Gateway mode requires a monitoring (`role: "metrics"`) or admin bearer JWT whenever JWT verification is configured and anonymous dev mode is disabled.
+  - **Access control**: Unified across `single-node`, `core`, and `gateway` via `--metrics-require-auth` / `ZDB_METRICS_REQUIRE_AUTH=true` (requires a verified `role: "metrics"` or admin bearer JWT and fails closed if enabled without a JWT verifier). In `gateway` mode, `/metrics` also requires monitoring/admin auth whenever a JWT verifier is configured and anonymous dev mode is disabled. Combine with `NetworkPolicy` or an authenticated reverse proxy for network-layer isolation.
 
 ---
 
@@ -163,9 +165,14 @@ Verify Zig toolchain (`0.17.1`) and run the server build plus local Gateway/Core
 zig version
 zig build server
 
-# Online indexing, GC, full-text, local S3/GCS backup/restore (database_epoch bump),
-# and end-to-end two-process localhost Gateway <-> Core integration
+# Online indexing, GC, full-text (`index_gc_fulltext_test`), and S3/GCS backup/restore & PITR (`archive_pitr_test`)
 zig build test-ops
+
+# Authentication, RLS, and Gateway/Core cluster security tests
+zig build test-security
+
+# HTTP/WS server, Gateway <-> Core integration, and end-to-end server tests
+zig build test-server
 
 # Single-Group Raft DST partitions/failover + local cluster_single_raft smoke test
 zig build test-raft
@@ -220,7 +227,7 @@ curl -fsS http://127.0.0.1:8081/metrics
 > **Archive emulator, profile & dev-secret notes**:
 > - **Profiles**: Passing `--profile single-node` or `--profile raft` to `docker compose` **adds** those profiled services alongside the unprofiled default services (`zdb-core`, `zdb-gateway`, `archive-emulator`).
 > - **Dev secret warning**: `deploy/docker-compose.yml` includes a known local dev HS256 JWT secret (`ZDB_JWT_HS256_SECRET`) and dev `ZDB_GATEWAY_SECRET` with host-exposed ports for disposable local testing only — replace or remove the dev secrets and restrict published ports before any non-local exposure.
-> - **Archive emulator**: MinIO in Docker Compose is a local S3-compatible emulator container, whereas ZDB's HTTP archive client authenticates via bearer/auth headers (`ZDB_ARCHIVE_BEARER_TOKEN`) rather than AWS SigV4 signing. For out-of-the-box local backup and PITR testing without an authenticated HTTP proxy, pass a local filesystem path directly via `--archive-endpoint ./archive`.
+> - **Archive emulator**: MinIO in Docker Compose creates the `zdb-backups` bucket on boot and wires `ZDB_ARCHIVE_ACCESS_KEY_ID` / `ZDB_ARCHIVE_SECRET_ACCESS_KEY` from `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD`. ZDB natively signs S3/R2/MinIO/GCS requests with pure-Zig AWS SigV4 (`server/archive/sigv4.zig`) whenever access keys are configured (and also supports bearer token auth via `ZDB_ARCHIVE_BEARER_TOKEN`). For filesystem-only local backup and PITR testing without containers, pass a local directory directly via `--archive-endpoint ./archive`.
 
 Run **only** against a local Docker daemon — never push to or provision live cloud clusters:
 

@@ -13,11 +13,11 @@ services:
   # Local S3/GCS-compatible archive endpoint (strictly local loopback emulator, never live cloud)
   archive-emulator:
     image: minio/minio:RELEASE.2025-02-18T16-25-55Z
-    command: ["server", "/data", "--console-address", ":9001"]
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["mkdir -p /data/zdb-backups && exec minio server /data --console-address :9001"]
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER before starting archive-emulator}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD before starting archive-emulator}
-      MINIO_DEFAULT_BUCKETS: zdb-backups
     ports:
       - "127.0.0.1:9000:9000"
       - "127.0.0.1:9001:9001"
@@ -41,10 +41,11 @@ services:
       ZDB_MODE: core
       ZDB_NODE_ID: "core-1"
       ZDB_DATA_DIR: /var/lib/zdb
-      ZDB_HTTP_ADDR: 0.0.0.0:8080
       ZDB_CORE_RPC_ADDR: 0.0.0.0:9090
       ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
       ZDB_ARCHIVE_BUCKET: zdb-backups
+      ZDB_ARCHIVE_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER before starting archive-emulator}
+      ZDB_ARCHIVE_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD before starting archive-emulator}
       ZDB_GC_INTERVAL_SEC: "60"
       ZDB_GC_RETENTION_SEC: "86400"
       ZDB_LOG_FORMAT: json
@@ -110,9 +111,10 @@ services:
       PORT: "8080"
       ZDB_MODE: single-node
       ZDB_DATA_DIR: /var/lib/zdb
-      ZDB_HTTP_ADDR: 0.0.0.0:8080
       ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
       ZDB_ARCHIVE_BUCKET: zdb-backups
+      ZDB_ARCHIVE_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER before starting archive-emulator}
+      ZDB_ARCHIVE_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD before starting archive-emulator}
       ZDB_GC_INTERVAL_SEC: "60"
       ZDB_GC_RETENTION_SEC: "86400"
       ZDB_LOG_FORMAT: json
@@ -145,7 +147,6 @@ services:
       PORT: "8080"
       ZDB_MODE: core
       ZDB_DATA_DIR: /var/lib/zdb
-      ZDB_HTTP_ADDR: 0.0.0.0:8080
       ZDB_CORE_RPC_ADDR: 0.0.0.0:9090
       ZDB_RAFT_ADDR: 0.0.0.0:9100
       ZDB_RAFT_ENABLED: "true"
@@ -153,6 +154,8 @@ services:
       ZDB_RAFT_PEERS: "1=zdb-core-1:9100,2=zdb-core-2:9100,3=zdb-core-3:9100"
       ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
       ZDB_ARCHIVE_BUCKET: zdb-backups
+      ZDB_ARCHIVE_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER before starting archive-emulator}
+      ZDB_ARCHIVE_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD before starting archive-emulator}
       ZDB_GC_INTERVAL_SEC: "60"
       ZDB_GC_RETENTION_SEC: "86400"
       ZDB_LOG_FORMAT: json
@@ -187,7 +190,6 @@ services:
       PORT: "8080"
       ZDB_MODE: core
       ZDB_DATA_DIR: /var/lib/zdb
-      ZDB_HTTP_ADDR: 0.0.0.0:8080
       ZDB_CORE_RPC_ADDR: 0.0.0.0:9090
       ZDB_RAFT_ADDR: 0.0.0.0:9100
       ZDB_RAFT_ENABLED: "true"
@@ -195,6 +197,8 @@ services:
       ZDB_RAFT_PEERS: "1=zdb-core-1:9100,2=zdb-core-2:9100,3=zdb-core-3:9100"
       ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
       ZDB_ARCHIVE_BUCKET: zdb-backups
+      ZDB_ARCHIVE_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER before starting archive-emulator}
+      ZDB_ARCHIVE_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD before starting archive-emulator}
       ZDB_GC_INTERVAL_SEC: "60"
       ZDB_GC_RETENTION_SEC: "86400"
       ZDB_LOG_FORMAT: json
@@ -229,7 +233,6 @@ services:
       PORT: "8080"
       ZDB_MODE: core
       ZDB_DATA_DIR: /var/lib/zdb
-      ZDB_HTTP_ADDR: 0.0.0.0:8080
       ZDB_CORE_RPC_ADDR: 0.0.0.0:9090
       ZDB_RAFT_ADDR: 0.0.0.0:9100
       ZDB_RAFT_ENABLED: "true"
@@ -237,6 +240,8 @@ services:
       ZDB_RAFT_PEERS: "1=zdb-core-1:9100,2=zdb-core-2:9100,3=zdb-core-3:9100"
       ZDB_ARCHIVE_ENDPOINT: http://archive-emulator:9000
       ZDB_ARCHIVE_BUCKET: zdb-backups
+      ZDB_ARCHIVE_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER before starting archive-emulator}
+      ZDB_ARCHIVE_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD before starting archive-emulator}
       ZDB_GC_INTERVAL_SEC: "60"
       ZDB_GC_RETENTION_SEC: "86400"
       ZDB_LOG_FORMAT: json

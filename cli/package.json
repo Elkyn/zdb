@@ -1,7 +1,7 @@
 {
   "name": "@zdb/cli",
   "version": "0.1.0",
-  "description": "ZDB Declarative CLI (dev, apply, index, schema, query, health, compact, restore)",
+  "description": "ZDB Declarative CLI (dev, dev-token, plan, apply, index, schema, query, health, compact, restore)",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
