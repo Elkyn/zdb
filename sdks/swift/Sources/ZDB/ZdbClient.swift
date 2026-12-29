@@ -889,6 +889,14 @@ public final class ZdbClient: @unchecked Sendable {
         if !resp.items.isEmpty {
             try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
         }
+        if resp.nextPageCursor == nil {
+            try store.markQueryCoverageComplete(
+                req: req,
+                snapshotRevision: resp.snapshotRevision,
+                partitionIdHint: resp.items.first?.partitionId,
+                expectedGeneration: session.authGeneration
+            )
+        }
         try store.assertSessionCurrent(session, operation: "listing cached records")
         let scopePath = req.collectionGroup?.scopePrefix ?? (req.collectionGroup != nil ? "/" : req.path)
         let hasPending = store.hasPendingWrites(at: scopePath)
@@ -959,19 +967,35 @@ public final class ZdbClient: @unchecked Sendable {
         try store.assertSessionCurrent(session, operation: "counting cached records")
         let scopePath = req.collectionGroup?.scopePrefix ?? (req.collectionGroup != nil ? "/" : req.path)
         let hasPending = store.hasPendingWrites(at: scopePath)
-        let finalCount: UInt64
         if !hasPending || Self.isServerOnlyRankedOrAggregate(req) {
-            finalCount = resp.count
-        } else if let overlaidCount = store.countOverlayIfComplete(serverCount: resp.count, req: req) {
-            finalCount = overlaidCount
-        } else {
-            finalCount = resp.count
+            return ResultEnvelope(
+                data: resp.count,
+                source: .server,
+                complete: !hasPending,
+                pendingWrites: hasPending,
+                revision: resp.snapshotRevision,
+                databaseEpoch: resp.databaseEpoch
+            )
+        }
+        if let overlaidCount = store.countOverlayIfComplete(
+            serverCount: resp.count,
+            req: req,
+            serverSnapshotRevision: resp.snapshotRevision
+        ) {
+            return ResultEnvelope(
+                data: overlaidCount,
+                source: .cache,
+                complete: true,
+                pendingWrites: true,
+                revision: resp.snapshotRevision,
+                databaseEpoch: resp.databaseEpoch
+            )
         }
         return ResultEnvelope(
-            data: finalCount,
+            data: resp.count,
             source: .server,
-            complete: !hasPending,
-            pendingWrites: hasPending,
+            complete: false,
+            pendingWrites: true,
             revision: resp.snapshotRevision,
             databaseEpoch: resp.databaseEpoch
         )
@@ -1340,6 +1364,9 @@ public final class ZdbClient: @unchecked Sendable {
     ) async throws -> () -> Void {
         if let q = query {
             try Self.validateWatchSupported(q)
+            if isOnline {
+                try Self.validateOnlinePageCursor(q)
+            }
         }
         let id = UUID()
         let entry = WatcherEntry(id: id, path: path, isCollection: isCollection, query: query, callback: callback)
@@ -1619,12 +1646,21 @@ public final class ZdbClient: @unchecked Sendable {
         for w in getWatcherSnapshotList() {
             try store.assertSessionCurrent(session, operation: "resyncing partition")
             if w.isCollection, let q = w.query {
+                try Self.validateOnlinePageCursor(q)
                 if let resp = try? await transport.executeQuery(q) {
                     try store.assertSessionCurrent(session, operation: "resyncing partition")
                     latestEpoch = max(latestEpoch, resp.databaseEpoch)
                     latestRevision = max(latestRevision, resp.snapshotRevision)
                     if !resp.items.isEmpty {
                         try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
+                    }
+                    if resp.nextPageCursor == nil {
+                        try store.markQueryCoverageComplete(
+                            req: q,
+                            snapshotRevision: resp.snapshotRevision,
+                            partitionIdHint: resp.items.first?.partitionId,
+                            expectedGeneration: session.authGeneration
+                        )
                     }
                 }
             }

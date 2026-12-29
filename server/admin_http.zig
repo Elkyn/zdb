@@ -1860,18 +1860,35 @@ fn ensureLinearizableReadForQueryHttp(
             }
         else
             null;
+        self.unlockEngineShared();
         if (single_pid_opt) |spid| {
-            self.unlockEngineShared();
             defer allocator.free(spid);
             return awaitLinearizableReadHttp(re, allocator, re.groupForPartition(spid));
         }
 
         // Multi-partition collection_group fan-out when `gcount > 1`:
-        // 1. Optional bounded discovery fast-fail for `too_many_partitions`.
-        // 2. 0ms upfront leadership pre-check across ALL `0..gcount` groups.
+        // 1. 0ms upfront in-memory leadership pre-check across ALL `0..gcount` groups
+        //    (returning retryable `not_leader` immediately on a follower without scanning local LSM).
+        // 2. Bounded discovery fast-fail for `too_many_partitions` under shared engine lock.
         // 3. Linearize ALL `0..gcount` groups (deduplicating Group 0 since `awaitLinearizableRead(gi > 0)`
         //    already linearizes Group 0 internally when this node leads Group 0), guaranteeing a lagging
         //    replica can never miss a newly committed partition on another group.
+        var g0_term_before: u64 = 0;
+        var gi: u32 = 0;
+        while (gi < gcount) : (gi += 1) {
+            const st = re.groupStatus(gi);
+            if (st.role != .leader) {
+                return .{
+                    .status_code = 503,
+                    .body = try allocator.dupe(u8, "{\"error\":\"not_leader\"}"),
+                };
+            }
+            if (gi == 0) {
+                g0_term_before = st.term;
+            }
+        }
+
+        self.lockEngineShared();
         const pids = self.partition_engine.discoverPartitionsBoundedAlloc(allocator, budget.max_partitions +| 1) catch |err| {
             self.unlockEngineShared();
             return err;
@@ -1887,21 +1904,6 @@ fn ensureLinearizableReadForQueryHttp(
                 .status_code = 400,
                 .body = try allocator.dupe(u8, "{\"error\":\"too_many_partitions\",\"message\":\"collection_group exceeds max_partitions\"}"),
             };
-        }
-
-        var g0_term_before: u64 = 0;
-        var gi: u32 = 0;
-        while (gi < gcount) : (gi += 1) {
-            const st = re.groupStatus(gi);
-            if (st.role != .leader) {
-                return .{
-                    .status_code = 503,
-                    .body = try allocator.dupe(u8, "{\"error\":\"not_leader\"}"),
-                };
-            }
-            if (gi == 0) {
-                g0_term_before = st.term;
-            }
         }
 
         gi = 1;

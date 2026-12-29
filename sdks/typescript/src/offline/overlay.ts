@@ -526,11 +526,40 @@ export class ReactiveMirror {
   }
 
   /**
-   * Computes overlaid count for an online `countOnly` query ONLY when the un-overlaid
-   * local cache matches the authoritative server baseline (`BigInt(baseCount) === serverCount`).
-   * Returns `null` when local cache is incomplete so callers preserve the authoritative server count.
+   * Computes overlaid count for an online `countOnly` query ONLY when:
+   * 1. The query is a non-collectionGroup, unpaginated collection query with a complete,
+   *    non-stale local cache coverage entry (`cov.covered && cov.complete` and
+   *    `cov.revision >= serverSnapshotRevision` when provided), AND
+   * 2. The un-overlaid local cache matches the authoritative server baseline
+   *    (`BigInt(baseCount) === serverCount`).
+   * Returns `null` when local cache coverage is incomplete or stale so callers preserve
+   * the authoritative server count.
    */
-  countOverlayIfComplete(serverCount: bigint, req: QueryRequest): bigint | null {
+  countOverlayIfComplete(
+    serverCount: bigint,
+    req: QueryRequest,
+    serverSnapshotRevision?: bigint,
+  ): bigint | null {
+    if (req.collectionGroup !== undefined || req.pageCursor !== undefined) {
+      return null;
+    }
+    const cov = this.cache.checkQueryCoverage({
+      ...req,
+      exactGet: false,
+      countOnly: false,
+      limit: undefined,
+      pageCursor: undefined,
+    });
+    if (!cov.covered || !cov.complete) {
+      return null;
+    }
+    if (
+      serverSnapshotRevision !== undefined &&
+      serverSnapshotRevision > 0n &&
+      cov.revision < serverSnapshotRevision
+    ) {
+      return null;
+    }
     const baseEval = evalQueryRecords(
       this.cache.getAllRecords(),
       { ...req, countOnly: true },

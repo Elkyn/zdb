@@ -783,12 +783,52 @@ pub const ScatterGatherExecutor = struct {
             defer if (single_pid_opt) |spid| allocator.free(spid);
 
             const all_leaf = try cluster.router.resolveCollectionPartitions(allocator, cluster.boundaries, Path.root);
-            if (single_pid_opt == null) {
-                break :blk_cg all_leaf;
-            }
-            defer {
+            var all_leaf_owned = true;
+            defer if (all_leaf_owned) {
                 for (all_leaf) |r| r.deinit(allocator);
                 allocator.free(all_leaf);
+            };
+            if (single_pid_opt == null) {
+                // Walk top-level/parent split routes via `collectRouterSplitLeaves` so split children
+                // always retain their root parent's `storage_partition_id`.
+                var child_pids: std.StringHashMapUnmanaged(void) = .empty;
+                defer child_pids.deinit(allocator);
+                var cit = cluster.router.routes.valueIterator();
+                while (cit.next()) |rp| {
+                    const r = rp.*;
+                    if (r.state == .splitting and r.split_children != null) {
+                        const ch = r.split_children.?;
+                        try child_pids.put(allocator, ch[0], {});
+                        try child_pids.put(allocator, ch[1], {});
+                    }
+                }
+                var leaf_to_spid: std.StringHashMapUnmanaged([]const u8) = .empty;
+                defer leaf_to_spid.deinit(allocator);
+                var rit = cluster.router.routes.valueIterator();
+                while (rit.next()) |rp| {
+                    const r = rp.*;
+                    if (child_pids.contains(r.partition_id)) continue;
+                    if (r.state == .splitting and r.split_children != null) {
+                        var split_leaves: std.StringHashMapUnmanaged(void) = .empty;
+                        defer split_leaves.deinit(allocator);
+                        try collectRouterSplitLeaves(&cluster.router, allocator, &split_leaves, r.partition_id, 0);
+                        var lit = split_leaves.keyIterator();
+                        while (lit.next()) |leaf_pid| {
+                            try leaf_to_spid.put(allocator, leaf_pid.*, r.partition_id);
+                        }
+                    }
+                }
+                for (all_leaf) |*r| {
+                    if (leaf_to_spid.get(r.partition_id)) |root_spid| {
+                        if (!std.mem.eql(u8, r.storage_partition_id, root_spid)) {
+                            const dup_spid = try allocator.dupe(u8, root_spid);
+                            allocator.free(r.storage_partition_id);
+                            r.storage_partition_id = dup_spid;
+                        }
+                    }
+                }
+                all_leaf_owned = false;
+                break :blk_cg all_leaf;
             }
             const spid = single_pid_opt.?;
             var split_leaves: std.StringHashMapUnmanaged(void) = .empty;
@@ -1866,5 +1906,142 @@ test "security.scatter_gather: RLS-empty list and count return revision 0 and in
         defer res.deinit(testing.allocator);
         try testing.expect(res == .err);
         try testing.expectEqual(ErrorCode.query_too_expensive, res.err.code);
+    }
+}
+
+test "ScatterGatherExecutor executeCluster unscoped collection_group and wildcard over split partition finds all records" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+
+    var rng = io_mod.Rng.init(8088);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_net = io_mod.SimNetworkIO.init(testing.allocator, &clock, &rng, .{});
+    defer sim_net.deinit();
+
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 4);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    try schemas.addIndex(.{
+        .id = 1,
+        .name = "cg_posts_score",
+        .collection_pattern = "**/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "score", .direction = .desc }},
+        .state = .ready,
+        .collection_group = true,
+    });
+    try schemas.addIndex(.{
+        .id = 2,
+        .name = "posts_score",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "score", .direction = .desc }},
+        .state = .ready,
+    });
+
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var sim_storages: [3]io_mod.SimStorageIO = undefined;
+    var node_rngs: [3]io_mod.Rng = undefined;
+    for (0..3) |i| {
+        node_rngs[i] = io_mod.Rng.init(900 + i);
+        sim_storages[i] = io_mod.SimStorageIO.init(testing.allocator, &node_rngs[i], .{});
+    }
+    defer for (&sim_storages) |*s| s.deinit();
+
+    var cluster = consensus.MultiRaftCluster.init(
+        testing.allocator,
+        &clock,
+        sim_net.networkIO(),
+        &boundaries,
+        &schemas,
+        &rls,
+    );
+    defer cluster.deinit();
+
+    for (0..3) |i| {
+        _ = try cluster.addNode(@intCast(i + 1), sim_storages[i].storageIO(), &node_rngs[i]);
+    }
+
+    const reps = [_]io_mod.NodeId{ 1, 2, 3 };
+    try cluster.createPartitionGroup("acme", "acme", "grp_acme", &reps, .{ .auto_compact_threshold = 0 });
+    try cluster.createPartitionGroup("beta", "beta", "grp_beta", &reps, .{ .auto_compact_threshold = 0 });
+    try testing.expect(try cluster.waitForAllLeaders(200, 5));
+
+    // Seed 6 posts in "acme" (so split children both get records) and 2 posts in "beta"
+    for (1..7) |i| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "acme-p{d}", .{i});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "score", .value = .{ .int64 = @intCast(i * 10) } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try cluster.mutate(.{
+            .client_id = "c1",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, null, 8)).deinit(testing.allocator);
+    }
+    for (1..3) |i| {
+        var pbuf: [64]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/beta/posts/b{d}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "beta-b{d}", .{i});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "score", .value = .{ .int64 = @intCast(100 + i) } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try cluster.mutate(.{
+            .client_id = "c1",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, null, 8)).deinit(testing.allocator);
+    }
+
+    // Split "acme" into "acme#s0" and "acme#s1" (both store records under parent storage_partition_id "acme")
+    const split_out = try cluster.splitPartitionGroup(
+        "acme",
+        .{ .partition_id = "acme#s0", .group_id = "grp_acme_s0", .replica_nodes = &reps },
+        .{ .partition_id = "acme#s1", .group_id = "grp_acme_s1", .replica_nodes = &reps },
+        null,
+        null,
+        false,
+    );
+    defer split_out.deinit(testing.allocator);
+    try testing.expect(split_out.child_a_records > 0 and split_out.child_b_records > 0);
+
+    // 1. Unscoped collection_group query across split "acme" + unsplit "beta" MUST find all 8 records!
+    {
+        const res = try ScatterGatherExecutor.executeCluster(testing.allocator, &cluster, .{
+            .collection_path = Path.root,
+            .collection_group = .{ .collection_id = "posts", .scope_prefix = null },
+            .order_by = &.{.{ .field = "score", .direction = .desc }},
+            .limit = 20,
+        }, null, .{ .max_partitions = 8 });
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+        try testing.expectEqual(@as(usize, 8), res.ok.items.len);
+        try testing.expectEqual(@as(i64, 102), res.ok.items[0].payload.getField("score").int64);
+        try testing.expectEqual(@as(i64, 10), res.ok.items[7].payload.getField("score").int64);
+    }
+
+    // 2. Wildcard query "/orgs/*/posts" across split "acme" + unsplit "beta" MUST also find all 8 records!
+    {
+        const res = try ScatterGatherExecutor.executeCluster(testing.allocator, &cluster, .{
+            .collection_path = try Path.parse("/orgs/*/posts"),
+            .order_by = &.{.{ .field = "score", .direction = .desc }},
+            .limit = 20,
+        }, null, .{ .max_partitions = 8 });
+        defer res.deinit(testing.allocator);
+        try testing.expect(res == .ok);
+        try testing.expectEqual(@as(usize, 8), res.ok.items.len);
     }
 }

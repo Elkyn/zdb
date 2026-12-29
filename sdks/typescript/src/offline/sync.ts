@@ -1238,14 +1238,15 @@ export class OfflineZdbClient implements ZdbTransport {
           databaseEpoch: resp.databaseEpoch,
         };
       }
-      // Pending local outbox writes affect this scope: only overlay if the un-overlaid local
-      // cache matches the authoritative server baseline (`baseCount === resp.count`).
-      const overlaidCount = this.mirror.countOverlayIfComplete(resp.count, req);
+      // Pending local outbox writes affect this scope: only overlay if the local cache holds a
+      // complete, non-stale baseline for this query AND `baseCount === resp.count`.
+      const overlaidCount = this.mirror.countOverlayIfComplete(resp.count, req, resp.snapshotRevision);
       if (overlaidCount !== null) {
         const synced = this.mirror.countSync(req);
         return {
           ...synced,
           data: overlaidCount,
+          source: "cache",
           complete: true,
           pendingWrites: true,
           revision: resp.snapshotRevision > synced.revision ? resp.snapshotRevision : synced.revision,
@@ -2062,6 +2063,7 @@ export class OfflineZdbClient implements ZdbTransport {
         return { count: totalItems, completed: false, writtenPaths: collectedPaths };
       }
       const pageReq: QueryRequest = pageCursor ? { ...baseReq, pageCursor } : { ...baseReq, pageCursor: undefined };
+      assertOnlinePageCursorAllowed(pageReq);
       const resp = await this.transport.executeQuery(pageReq);
       if (!this.isSessionCurrent(session)) {
         return { count: totalItems, completed: false, writtenPaths: collectedPaths };
@@ -2505,6 +2507,7 @@ export class OfflineZdbClient implements ZdbTransport {
     if (!this.isOnline() || !this.transport || !this.isSessionCurrent(session) || !this.activeWatches.has(handle.id)) {
       return;
     }
+    assertOnlinePageCursorAllowed(handle.request);
     const resp = await this.transport.executeQuery(handle.request);
     if (!this.isSessionCurrent(session) || !this.activeWatches.has(handle.id)) {
       return;
@@ -2587,6 +2590,7 @@ export class OfflineZdbClient implements ZdbTransport {
       if (!this.isSessionCurrent(session)) return;
       if (handle.unsubscribeRemote) continue;
       try {
+        assertOnlinePageCursorAllowed(handle.request);
         const querySpec = this.buildSubscribeQuerySpec(handle.request);
         const { ack, unsubscribe } = await this.transport.subscribe(
           handle.request.path,
@@ -2698,6 +2702,9 @@ export class OfflineZdbClient implements ZdbTransport {
       throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "watch() is not supported on geo queries");
     }
     await this.ensureInit();
+    if (this.isOnline() && this.transport) {
+      assertOnlinePageCursorAllowed(request);
+    }
     const watchId = this.nextWatchId++;
     const kind =
       opts.kind ?? (exactGet ? SubscriptionKind.EXACT_PATH : SubscriptionKind.DIRECT_COLLECTION);
@@ -2725,6 +2732,7 @@ export class OfflineZdbClient implements ZdbTransport {
       const session = this.captureSession();
       // Fetch initial server snapshot so cache and subscriber converge immediately
       try {
+        assertOnlinePageCursorAllowed(request);
         const resp = await this.transport.executeQuery(request);
         if (this.isSessionCurrent(session) && this.activeWatches.has(watchId)) {
           await this.cache.applyQueryResponse(request, resp, session.authGeneration);

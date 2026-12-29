@@ -480,6 +480,14 @@ class ZdbClient(
         if (resp.items.isNotEmpty()) {
             store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
         }
+        if (resp.nextPageCursor == null) {
+            store.markQueryCoverageComplete(
+                req = req,
+                snapshotRevision = resp.snapshotRevision,
+                partitionIdHint = resp.items.firstOrNull()?.partitionId,
+                expectedGeneration = session.authGeneration
+            )
+        }
         store.assertSessionCurrent(session, "listing cached records")
         val scopePath = req.collectionGroup?.scopePrefix ?: if (req.collectionGroup != null) "/" else req.path
         val hasPending = store.hasPendingWrites(scopePath)
@@ -546,16 +554,32 @@ class ZdbClient(
         store.assertSessionCurrent(session, "counting cached records")
         val scopePath = req.collectionGroup?.scopePrefix ?: if (req.collectionGroup != null) "/" else req.path
         val hasPending = store.hasPendingWrites(scopePath)
-        val finalCount = if (!hasPending || isServerOnlyRankedOrAggregate(req)) {
-            resp.count
-        } else {
-            store.countOverlayIfComplete(resp.count, req) ?: resp.count
+        if (!hasPending || isServerOnlyRankedOrAggregate(req)) {
+            return ResultEnvelope(
+                data = resp.count,
+                source = ResultSource.SERVER,
+                complete = !hasPending,
+                pendingWrites = hasPending,
+                revision = resp.snapshotRevision,
+                databaseEpoch = resp.databaseEpoch
+            )
+        }
+        val overlaidCount = store.countOverlayIfComplete(resp.count, req, resp.snapshotRevision)
+        if (overlaidCount != null) {
+            return ResultEnvelope(
+                data = overlaidCount,
+                source = ResultSource.CACHE,
+                complete = true,
+                pendingWrites = true,
+                revision = resp.snapshotRevision,
+                databaseEpoch = resp.databaseEpoch
+            )
         }
         return ResultEnvelope(
-            data = finalCount,
+            data = resp.count,
             source = ResultSource.SERVER,
-            complete = !hasPending,
-            pendingWrites = hasPending,
+            complete = false,
+            pendingWrites = true,
             revision = resp.snapshotRevision,
             databaseEpoch = resp.databaseEpoch
         )
@@ -905,6 +929,9 @@ class ZdbClient(
     ): () -> Unit {
         if (query != null) {
             validateWatchSupported(query)
+            if (_isOnline) {
+                validateOnlinePageCursor(query)
+            }
         }
         val id = UUID.randomUUID().toString()
         val entry = WatcherEntry(id, path, isCollection, query, callback)
@@ -1166,6 +1193,7 @@ class ZdbClient(
         for (w in currentWatchers) {
             store.assertSessionCurrent(session, "resyncing partition")
             if (w.isCollection && w.query != null) {
+                validateOnlinePageCursor(w.query)
                 val resp = runCatching { transport.executeQuery(w.query) }.getOrNull()
                 store.assertSessionCurrent(session, "resyncing partition")
                 if (resp != null) {
@@ -1173,6 +1201,14 @@ class ZdbClient(
                     latestRevision = maxOf(latestRevision, resp.snapshotRevision)
                     if (resp.items.isNotEmpty()) {
                         store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
+                    }
+                    if (resp.nextPageCursor == null) {
+                        store.markQueryCoverageComplete(
+                            req = w.query,
+                            snapshotRevision = resp.snapshotRevision,
+                            partitionIdHint = resp.items.firstOrNull()?.partitionId,
+                            expectedGeneration = session.authGeneration
+                        )
                     }
                 }
             }

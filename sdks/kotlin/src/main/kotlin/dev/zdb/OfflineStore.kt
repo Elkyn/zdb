@@ -472,9 +472,15 @@ class OfflineStore(
     val boundaries: BoundaryRegistry = BoundaryRegistry.autoRegistry(),
     expectedIdentity: OfflineIdentityBinding? = null
 ) {
+    private data class CoverageRecord(
+        val snapshotRevision: Long,
+        val partitionId: String
+    )
+
     private val lock = Any()
     private val stateFile: File?
     private val records = LinkedHashMap<String, RecordEnvelope>()
+    private val completedCoverageKeys = LinkedHashMap<String, CoverageRecord>()
     private val outbox = ArrayList<PendingMutation>()
     private val quarantinedBatches = ArrayList<QuarantinedOutboxBatch>()
     private val conflicts = ArrayList<PendingConflict>()
@@ -646,6 +652,7 @@ class OfflineStore(
             outbox.clear()
         }
         records.clear()
+        completedCoverageKeys.clear()
         conflicts.clear()
         meta.partitionRevisions.clear()
         meta.partitionCheckpoints.clear()
@@ -868,6 +875,7 @@ class OfflineStore(
                 meta.partitionRevisions[k] = dis.readLong()
             }
             records.clear()
+            completedCoverageKeys.clear()
             val recCount = dis.readInt()
             if (recCount < 0 || recCount > WireConstants.MAX_DECODE_NODES) {
                 throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid records count: $recCount")
@@ -959,6 +967,7 @@ class OfflineStore(
         assertGenerationLocked(expectedGeneration)
         if (meta.databaseEpoch != 0L && serverEpoch != 0L && meta.databaseEpoch != serverEpoch) {
             records.clear()
+            completedCoverageKeys.clear()
             meta.partitionRevisions.clear()
             meta.partitionCheckpoints.clear()
             meta.databaseEpoch = serverEpoch
@@ -975,6 +984,7 @@ class OfflineStore(
     fun resetCache(newEpoch: Long? = null, expectedGeneration: Long? = null) = synchronized(lock) {
         assertGenerationLocked(expectedGeneration)
         records.clear()
+        completedCoverageKeys.clear()
         meta.partitionRevisions.clear()
         meta.partitionCheckpoints.clear()
         if (newEpoch != null) meta.databaseEpoch = newEpoch
@@ -985,6 +995,7 @@ class OfflineStore(
         assertGenerationLocked(expectedGeneration)
         val cleared = records.values.filter { it.partitionId == partitionId }.map { it.path }.sorted()
         for (p in cleared) records.remove(p)
+        completedCoverageKeys.entries.removeIf { it.value.partitionId.isEmpty() || it.value.partitionId == partitionId }
         meta.partitionRevisions.remove(partitionId)
         meta.partitionCheckpoints.remove(partitionId)
         saveLocked()
@@ -1181,6 +1192,7 @@ class OfflineStore(
     private fun updateEpochLocked(databaseEpoch: Long?) {
         if (databaseEpoch != null && meta.databaseEpoch != 0L && databaseEpoch != 0L && databaseEpoch != meta.databaseEpoch) {
             records.clear()
+            completedCoverageKeys.clear()
             meta.partitionRevisions.clear()
             meta.partitionCheckpoints.clear()
             meta.databaseEpoch = databaseEpoch
@@ -1214,6 +1226,7 @@ class OfflineStore(
         assertGenerationLocked(expectedGeneration)
         if (meta.databaseEpoch != 0L && resp.databaseEpoch != 0L && meta.databaseEpoch != resp.databaseEpoch) {
             records.clear()
+            completedCoverageKeys.clear()
             meta.partitionRevisions.clear()
             meta.partitionCheckpoints.clear()
         }
@@ -1392,13 +1405,71 @@ class OfflineStore(
         }
     }
 
+    private fun canonicalCoverageKey(req: QueryRequest): String? {
+        if (req.exactGet || req.collectionGroup != null || req.pageCursor != null) return null
+        if (req.hybrid != null || req.vector != null || req.aggregate != null || req.fulltext != null) return null
+        val normalized = QueryRequest(
+            path = req.path,
+            shallow = req.shallow,
+            depth = req.depth,
+            filters = req.filters,
+            orGroups = req.orGroups,
+            geo = req.geo
+        )
+        return runCatching {
+            Base64.getEncoder().encodeToString(WireCodec.encodeQueryReq(0L, normalized))
+        }.getOrNull()
+    }
+
     /**
-     * Computes overlaid count for an online `countOnly` query only when the local cache
-     * matches the authoritative server baseline (`baseCount == serverCount`). Returns `null`
-     * when local cache is incomplete so callers preserve the authoritative server count.
+     * Records complete query coverage ONLY for full, un-truncated, non-`countOnly`,
+     * non-`collectionGroup`, non-projected collection queries.
      */
-    fun countOverlayIfComplete(serverCount: Long, req: QueryRequest): Long? = synchronized(lock) {
+    fun markQueryCoverageComplete(
+        req: QueryRequest,
+        snapshotRevision: Long,
+        partitionIdHint: String? = null,
+        expectedGeneration: Long? = null
+    ) = synchronized(lock) {
+        assertGenerationLocked(expectedGeneration)
+        if (req.countOnly || req.limit != null || req.projection.isNotEmpty()) return@synchronized
+        val key = canonicalCoverageKey(req) ?: return@synchronized
+        val pid = boundaries.resolveCollectionPartition(req.path) ?: partitionIdHint.orEmpty()
+        completedCoverageKeys[key] = CoverageRecord(snapshotRevision = snapshotRevision, partitionId = pid)
+    }
+
+    fun hasCompleteCoverage(req: QueryRequest, serverSnapshotRevision: Long = 0L): Boolean = synchronized(lock) {
+        if (isLockedLocked) return@synchronized false
+        hasCompleteCoverageLocked(req, serverSnapshotRevision)
+    }
+
+    private fun hasCompleteCoverageLocked(req: QueryRequest, serverSnapshotRevision: Long = 0L): Boolean {
+        val key = canonicalCoverageKey(req) ?: return false
+        val entry = completedCoverageKeys[key] ?: return false
+        if (serverSnapshotRevision > 0L && entry.snapshotRevision < serverSnapshotRevision) {
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Computes overlaid count for an online `countOnly` query ONLY when:
+     * 1. The local store holds a complete, non-stale coverage baseline for `req`
+     *    (`hasCompleteCoverageLocked(req, serverSnapshotRevision)`), AND
+     * 2. The un-overlaid local cache matches the authoritative server baseline
+     *    (`baseCount == serverCount`).
+     * Returns `null` when local cache coverage is incomplete or stale so callers preserve
+     * the authoritative server count.
+     */
+    fun countOverlayIfComplete(
+        serverCount: Long,
+        req: QueryRequest,
+        serverSnapshotRevision: Long = 0L
+    ): Long? = synchronized(lock) {
         if (isLockedLocked) return@synchronized null
+        if (!hasCompleteCoverageLocked(req, serverSnapshotRevision)) {
+            return@synchronized null
+        }
         val rev = maxRevisionLocked()
         val baseEval = filterSortLimitRecordsWithGeo(
             records.values,
@@ -1535,7 +1606,7 @@ class OfflineStore(
             }
             PageCursor(
                 databaseEpoch = req.pageCursor?.databaseEpoch ?: databaseEpoch,
-                queryHash = req.pageCursor?.queryHash ?: 0L,
+                queryHash = 0L,
                 securityVersion = req.pageCursor?.securityVersion ?: 0L,
                 snapshotRevision = if (snapshotRevision > 0L) snapshotRevision else last.first.revision,
                 lastSortTuple = tuple,

@@ -1136,14 +1136,136 @@ class ZdbQueryModesTest {
         assertEquals(0, countingTransport.explainCalls)
     }
 
+    @Test
+    fun tour4CompleteCoverageCountOverlayAndOfflineCursorWatchGuards() {
+        // 1. Astra HIGH: Stale/uncovered cache has doc A, server count is 1 (actually doc B),
+        // pending SET B -> MUST NOT return 2 with complete=true; MUST return 1 with source=SERVER, complete=false, pendingWrites=true!
+        val store = OfflineStore()
+        store.putRecord(
+            RecordEnvelope("items", "/items/a", 10L, 1L, false, ZdbValue.ObjectVal(mapOf("status" to ZdbValue.Str("active")))),
+            databaseEpoch = 1L
+        )
+        val covTransport = CoverageCountMockTransport(
+            serverCount = 1L,
+            snapshotRevision = 10L,
+            listItems = listOf(
+                RecordEnvelope("items", "/items/a", 10L, 1L, false, ZdbValue.ObjectVal(mapOf("status" to ZdbValue.Str("active"))))
+            )
+        )
+        val client = ZdbClient(covTransport, store, online = false)
+        client.at("/items/b").set(ZdbValue.ObjectVal(mapOf("status" to ZdbValue.Str("active"))))
+        client.isOnline = true
+
+        val staleUncovered = client.at("/items").where("status", FilterOp.EQ, ZdbValue.Str("active")).count()
+        assertEquals(1L, staleUncovered.data)
+        assertEquals(ResultSource.SERVER, staleUncovered.source)
+        assertFalse(staleUncovered.complete)
+        assertTrue(staleUncovered.pendingWrites)
+
+        // Complete baseline synced via full un-truncated list() -> count() overlays pending write with source=CACHE, complete=true, pendingWrites=true!
+        client.at("/items").where("status", FilterOp.EQ, ZdbValue.Str("active")).list()
+        val completeOverlaid = client.at("/items").where("status", FilterOp.EQ, ZdbValue.Str("active")).count()
+        assertEquals(2L, completeOverlaid.data)
+        assertEquals(ResultSource.CACHE, completeOverlaid.source)
+        assertTrue(completeOverlaid.complete)
+        assertTrue(completeOverlaid.pendingWrites)
+
+        // Stale complete baseline: server advances snapshotRevision (10L -> 20L, e.g. deleted A and inserted B, count still 1L)
+        // -> MUST preserve authoritative 1L with source=SERVER, complete=false, pendingWrites=true!
+        covTransport.snapshotRevision = 20L
+        val staleRevision = client.at("/items").where("status", FilterOp.EQ, ZdbValue.Str("active")).count()
+        assertEquals(1L, staleRevision.data)
+        assertEquals(ResultSource.SERVER, staleRevision.source)
+        assertFalse(staleRevision.complete)
+        assertTrue(staleRevision.pendingWrites)
+
+        // 2. Astra MEDIUM / Opus L2: Continuing offline from a server cursor with nonzero queryHash
+        // MUST emit queryHash == 0L, and watch/resync paths MUST reject queryHash == 0L without reaching transport!
+        val curStore = OfflineStore()
+        curStore.putRecords(
+            listOf(
+                RecordEnvelope("notes", "/notes/n1", 1L, 1L, false, ZdbValue.ObjectVal(mapOf("rank" to ZdbValue.Int64(1L)))),
+                RecordEnvelope("notes", "/notes/n2", 2L, 1L, false, ZdbValue.ObjectVal(mapOf("rank" to ZdbValue.Int64(2L)))),
+                RecordEnvelope("notes", "/notes/n3", 3L, 1L, false, ZdbValue.ObjectVal(mapOf("rank" to ZdbValue.Int64(3L))))
+            ),
+            databaseEpoch = 1L
+        )
+        val watchTransport = CountingCursorMockTransport()
+        val watchClient = ZdbClient(watchTransport, curStore, online = false)
+
+        val serverCursor = PageCursor(
+            databaseEpoch = 1L,
+            queryHash = 0xdeadbeefL,
+            securityVersion = 1L,
+            snapshotRevision = 10L,
+            lastSortTuple = listOf(ZdbValue.Int64(1L)),
+            lastPath = "/notes/n1"
+        )
+        val offPage = watchClient.at("/notes").orderBy("rank", SortDirection.ASC).limit(1).cursor(serverCursor).list()
+        assertEquals(listOf("/notes/n2"), offPage.data.map { it.path })
+        val offlineCursor = requireNotNull(offPage.nextPageCursor)
+        assertEquals(0L, offlineCursor.queryHash)
+
+        // Register watch while offline with offline cursor (succeeds offline)
+        val unsub = watchClient.at("/notes").orderBy("rank", SortDirection.ASC).limit(1).cursor(offlineCursor).watch {}
+
+        // Going online: direct watch() with offlineCursor MUST throw INVALID_ARGUMENT without hitting transport
+        watchClient.isOnline = true
+        val watchInitEx = assertThrows(ZdbException::class.java) {
+            watchClient.at("/notes").orderBy("rank", SortDirection.ASC).limit(1).cursor(offlineCursor).watch {}
+        }
+        assertEquals(ZdbStatus.INVALID_ARGUMENT, watchInitEx.status)
+        assertEquals(0, watchTransport.queryCalls)
+
+        // Reconnect CURSOR_EXPIRED resync path MUST throw INVALID_ARGUMENT (NOT swallow it in runCatching) without calling executeQuery for the watcher!
+        watchTransport.expirePullOnce = true
+        val resyncEx = assertThrows(ZdbException::class.java) {
+            watchClient.reconnect(partitions = listOf("notes"))
+        }
+        assertEquals(ZdbStatus.INVALID_ARGUMENT, resyncEx.status)
+        assertEquals(0, watchTransport.watcherCursorQueryCalls)
+        unsub()
+    }
+
+    private class CoverageCountMockTransport(
+        var serverCount: Long,
+        var snapshotRevision: Long,
+        private val listItems: List<RecordEnvelope>
+    ) : ZdbTransport {
+        override val defaultClientId: String = "mock-cov-count"
+        override fun nextMutationId(): String = "mc-cov-1"
+        override fun authenticate(token: String): AuthResp = AuthResp(true, "tester", 1L)
+        override fun executeQuery(req: QueryRequest): QueryResponse {
+            return if (req.countOnly) {
+                QueryResponse(snapshotRevision, 1L, serverCount, emptyList(), null, emptyList())
+            } else {
+                QueryResponse(snapshotRevision, 1L, listItems.size.toLong(), listItems, null, emptyList())
+            }
+        }
+        override fun executeExplain(req: QueryRequest): ExplainReport =
+            ExplainReport(0, null, "", 0L, 0L, 0L, 0L, 0L)
+        override fun executeMutate(env: MutationEnvelope): MutationReceipt =
+            MutationReceipt(1L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+        override fun executeTx(tx: TxRequest): MutationReceipt =
+            MutationReceipt(1L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+        override fun pullChanges(partitionId: String, afterRevision: Long): SyncPullResp =
+            SyncPullResp(1L, snapshotRevision, 0L, 1L, emptyList())
+        override fun close() {}
+    }
+
     private class CountingCursorMockTransport : ZdbTransport {
         var queryCalls: Int = 0
+        var watcherCursorQueryCalls: Int = 0
         var explainCalls: Int = 0
+        var expirePullOnce: Boolean = false
         override val defaultClientId: String = "mock-cursor"
         override fun nextMutationId(): String = "mc-cur-1"
         override fun authenticate(token: String): AuthResp = AuthResp(true, "tester", 1L)
         override fun executeQuery(req: QueryRequest): QueryResponse {
             queryCalls += 1
+            if (req.pageCursor != null) {
+                watcherCursorQueryCalls += 1
+            }
             return QueryResponse(10L, 1L, 0L, emptyList(), null, emptyList())
         }
         override fun executeExplain(req: QueryRequest): ExplainReport {
@@ -1154,8 +1276,13 @@ class ZdbQueryModesTest {
             MutationReceipt(1L, 1L, ZdbStatus.OK, ZdbValue.Absent)
         override fun executeTx(tx: TxRequest): MutationReceipt =
             MutationReceipt(1L, 1L, ZdbStatus.OK, ZdbValue.Absent)
-        override fun pullChanges(partitionId: String, afterRevision: Long): SyncPullResp =
-            SyncPullResp(1L, 1L, 0L, 1L, emptyList())
+        override fun pullChanges(partitionId: String, afterRevision: Long): SyncPullResp {
+            if (expirePullOnce) {
+                expirePullOnce = false
+                throw ZdbException(ZdbStatus.CURSOR_EXPIRED, "cursor expired")
+            }
+            return SyncPullResp(1L, 1L, 0L, 1L, emptyList())
+        }
         override fun close() {}
     }
 

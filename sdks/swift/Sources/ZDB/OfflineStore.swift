@@ -581,12 +581,18 @@ public struct OfflineSessionToken: Sendable, Equatable {
 }
 
 public final class OfflineStore: @unchecked Sendable {
+    private struct CoverageRecord {
+        let snapshotRevision: UInt64
+        let partitionId: String
+    }
+
     private let lock = NSLock()
     private let storageDir: URL?
     private let stateFileURL: URL?
     public let boundaries: BoundaryRegistry
 
     private var records: [String: RecordEnvelope] = [:]
+    private var completedCoverageKeys: [String: CoverageRecord] = [:]
     private var outbox: [PendingMutation] = []
     private var quarantinedBatches: [QuarantinedOutboxBatch] = []
     private var conflicts: [PendingConflict] = []
@@ -802,6 +808,7 @@ public final class OfflineStore: @unchecked Sendable {
             outbox.removeAll()
         }
         records.removeAll()
+        completedCoverageKeys.removeAll()
         conflicts.removeAll()
         meta.partitionRevisions.removeAll()
         meta.partitionCheckpoints.removeAll()
@@ -926,6 +933,7 @@ public final class OfflineStore: @unchecked Sendable {
         try assertGenerationLocked(expectedGeneration)
         if meta.databaseEpoch != 0 && serverEpoch != 0 && meta.databaseEpoch != serverEpoch {
             records.removeAll()
+            completedCoverageKeys.removeAll()
             meta.partitionRevisions.removeAll()
             meta.partitionCheckpoints.removeAll()
             meta.databaseEpoch = serverEpoch
@@ -944,6 +952,7 @@ public final class OfflineStore: @unchecked Sendable {
         defer { lock.unlock() }
         try assertGenerationLocked(expectedGeneration)
         records.removeAll()
+        completedCoverageKeys.removeAll()
         meta.partitionRevisions.removeAll()
         meta.partitionCheckpoints.removeAll()
         if let e = newEpoch {
@@ -965,6 +974,7 @@ public final class OfflineStore: @unchecked Sendable {
         for path in clearedPaths {
             records.removeValue(forKey: path)
         }
+        completedCoverageKeys = completedCoverageKeys.filter { !$0.value.partitionId.isEmpty && $0.value.partitionId != partitionId }
         meta.partitionRevisions.removeValue(forKey: partitionId)
         meta.partitionCheckpoints.removeValue(forKey: partitionId)
         try persistLocked()
@@ -1236,6 +1246,7 @@ public final class OfflineStore: @unchecked Sendable {
     private func updateEpochLocked(_ databaseEpoch: UInt64?) throws {
         if let e = databaseEpoch, meta.databaseEpoch != 0 && e != 0 && e != meta.databaseEpoch {
             records.removeAll()
+            completedCoverageKeys.removeAll()
             meta.partitionRevisions.removeAll()
             meta.partitionCheckpoints.removeAll()
             meta.databaseEpoch = e
@@ -1277,6 +1288,7 @@ public final class OfflineStore: @unchecked Sendable {
         try assertGenerationLocked(expectedGeneration)
         if meta.databaseEpoch != 0 && resp.databaseEpoch != 0 && meta.databaseEpoch != resp.databaseEpoch {
             records.removeAll()
+            completedCoverageKeys.removeAll()
             meta.partitionRevisions.removeAll()
             meta.partitionCheckpoints.removeAll()
         }
@@ -1312,6 +1324,7 @@ public final class OfflineStore: @unchecked Sendable {
         try assertGenerationLocked(expectedGeneration)
         if let e = databaseEpoch, meta.databaseEpoch != 0 && e != 0 && e != meta.databaseEpoch {
             records.removeAll()
+            completedCoverageKeys.removeAll()
             meta.partitionRevisions.removeAll()
             meta.partitionCheckpoints.removeAll()
         }
@@ -1544,13 +1557,72 @@ public final class OfflineStore: @unchecked Sendable {
         )
     }
 
-    /// Computes overlaid count for an online `countOnly` query only when the local cache
-    /// matches the authoritative server baseline (`baseCount == serverCount`). Returns `nil`
-    /// when local cache is incomplete so callers preserve the authoritative server count.
-    public func countOverlayIfComplete(serverCount: UInt64, req: QueryRequest) -> UInt64? {
+    private func canonicalCoverageKey(_ req: QueryRequest) -> String? {
+        if req.exactGet || req.collectionGroup != nil || req.pageCursor != nil { return nil }
+        if req.hybrid != nil || req.vector != nil || req.aggregate != nil || req.fulltext != nil { return nil }
+        let normalized = QueryRequest(
+            path: req.path,
+            shallow: req.shallow,
+            depth: req.depth,
+            filters: req.filters,
+            orGroups: req.orGroups,
+            geo: req.geo
+        )
+        return (try? WireCodec.encodeQueryReq(requestId: 0, req: normalized))?.base64EncodedString()
+    }
+
+    /// Records complete query coverage ONLY for full, un-truncated, non-`countOnly`,
+    /// non-`collectionGroup`, non-projected collection queries.
+    public func markQueryCoverageComplete(
+        req: QueryRequest,
+        snapshotRevision: UInt64,
+        partitionIdHint: String? = nil,
+        expectedGeneration: UInt64? = nil
+    ) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try assertGenerationLocked(expectedGeneration)
+        guard !req.countOnly && req.limit == nil && req.projection.isEmpty else { return }
+        guard let key = canonicalCoverageKey(req) else { return }
+        let pid = boundaries.resolveCollectionPartition(req.path) ?? partitionIdHint ?? ""
+        completedCoverageKeys[key] = CoverageRecord(snapshotRevision: snapshotRevision, partitionId: pid)
+    }
+
+    public func hasCompleteCoverage(_ req: QueryRequest, serverSnapshotRevision: UInt64 = 0) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if isLockedLocked { return false }
+        return hasCompleteCoverageLocked(req, serverSnapshotRevision: serverSnapshotRevision)
+    }
+
+    private func hasCompleteCoverageLocked(_ req: QueryRequest, serverSnapshotRevision: UInt64 = 0) -> Bool {
+        guard let key = canonicalCoverageKey(req), let entry = completedCoverageKeys[key] else {
+            return false
+        }
+        if serverSnapshotRevision > 0 && entry.snapshotRevision < serverSnapshotRevision {
+            return false
+        }
+        return true
+    }
+
+    /// Computes overlaid count for an online `countOnly` query ONLY when:
+    /// 1. The local store holds a complete, non-stale coverage baseline for `req`
+    ///    (`hasCompleteCoverageLocked(req, serverSnapshotRevision:)`), AND
+    /// 2. The un-overlaid local cache matches the authoritative server baseline
+    ///    (`baseCount == serverCount`).
+    /// Returns `nil` when local cache coverage is incomplete or stale so callers preserve
+    /// the authoritative server count.
+    public func countOverlayIfComplete(
+        serverCount: UInt64,
+        req: QueryRequest,
+        serverSnapshotRevision: UInt64 = 0
+    ) -> UInt64? {
         lock.lock()
         defer { lock.unlock() }
         if isLockedLocked { return nil }
+        guard hasCompleteCoverageLocked(req, serverSnapshotRevision: serverSnapshotRevision) else {
+            return nil
+        }
         let baseEval = filterSortLimitRecordsWithGeo(
             records.values,
             req: req,
@@ -1815,7 +1887,7 @@ public final class OfflineStore: @unchecked Sendable {
             }
             nextCursor = PageCursor(
                 databaseEpoch: req.pageCursor?.databaseEpoch ?? databaseEpoch,
-                queryHash: req.pageCursor?.queryHash ?? 0,
+                queryHash: 0,
                 securityVersion: req.pageCursor?.securityVersion ?? 0,
                 snapshotRevision: snapshotRevision > 0 ? snapshotRevision : last.env.revision,
                 lastSortTuple: tuple,

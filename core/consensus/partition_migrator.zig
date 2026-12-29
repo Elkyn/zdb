@@ -16,6 +16,8 @@ const IndexField = model.IndexField;
 const IndexKind = model.IndexKind;
 const IndexState = model.IndexState;
 const SortDirection = model.SortDirection;
+const VectorMetric = model.VectorMetric;
+const GeoCurve = model.GeoCurve;
 const RecordEnvelope = model.RecordEnvelope;
 const MutationReceipt = model.MutationReceipt;
 const ChangeEvent = model.ChangeEvent;
@@ -37,7 +39,7 @@ const ChildRouteSpec = router_mod.ChildRouteSpec;
 const RouteRefreshSignal = router_mod.RouteRefreshSignal;
 
 pub const mig_snapshot_magic: u32 = 0x5A504D47; // "ZPMG"
-pub const mig_snapshot_version: u8 = 1;
+pub const mig_snapshot_version: u8 = 2;
 
 pub const MigratorError = error{
     CorruptMigrationSnapshot,
@@ -86,6 +88,14 @@ pub const OwnedIndexDef = struct {
     fields: []IndexField,
     state: IndexState,
     max_array_index_elements: usize,
+    vector_dims: u32 = 0,
+    vector_metric: VectorMetric = .cosine,
+    vector_m: u16 = model.default_vector_m,
+    vector_ef_construction: u16 = model.default_vector_ef_construction,
+    geo_curve: GeoCurve = .hilbert64,
+    geo_min_level: u8 = model.default_geo_min_level,
+    geo_max_level: u8 = model.default_geo_max_level,
+    collection_group: bool = false,
 
     pub fn fromDef(allocator: Allocator, def: IndexDef) Allocator.Error!OwnedIndexDef {
         const name = try allocator.dupe(u8, def.name);
@@ -113,6 +123,14 @@ pub const OwnedIndexDef = struct {
             .fields = fields,
             .state = def.state,
             .max_array_index_elements = def.max_array_index_elements,
+            .vector_dims = def.vector_dims,
+            .vector_metric = def.vector_metric,
+            .vector_m = def.vector_m,
+            .vector_ef_construction = def.vector_ef_construction,
+            .geo_curve = def.geo_curve,
+            .geo_min_level = def.geo_min_level,
+            .geo_max_level = def.geo_max_level,
+            .collection_group = def.collection_group,
         };
     }
 
@@ -132,6 +150,14 @@ pub const OwnedIndexDef = struct {
             .fields = self.fields,
             .state = self.state,
             .max_array_index_elements = self.max_array_index_elements,
+            .vector_dims = self.vector_dims,
+            .vector_metric = self.vector_metric,
+            .vector_m = self.vector_m,
+            .vector_ef_construction = self.vector_ef_construction,
+            .geo_curve = self.geo_curve,
+            .geo_min_level = self.geo_min_level,
+            .geo_max_level = self.geo_max_level,
+            .collection_group = self.collection_group,
         };
     }
 };
@@ -222,6 +248,15 @@ pub const PartitionSnapshot = struct {
                 try wire.writeBytes(&buf, allocator, f.name);
                 try buf.append(allocator, @backingInt(f.direction));
             }
+            // v2: preserve v3 IndexDef metadata (collection_group, vector params, geo params)
+            try buf.append(allocator, @intFromBool(idx.collection_group));
+            try wire.writeU32Le(&buf, allocator, idx.vector_dims);
+            try buf.append(allocator, @backingInt(idx.vector_metric));
+            try wire.writeU16Le(&buf, allocator, idx.vector_m);
+            try wire.writeU16Le(&buf, allocator, idx.vector_ef_construction);
+            try buf.append(allocator, @backingInt(idx.geo_curve));
+            try buf.append(allocator, idx.geo_min_level);
+            try buf.append(allocator, idx.geo_max_level);
         }
 
         const crc = Crc32c.hash(buf.items);
@@ -241,7 +276,7 @@ pub const PartitionSnapshot = struct {
         if (pos >= body.len) return error.UnexpectedEof;
         const ver = body[pos];
         pos += 1;
-        if (ver != mig_snapshot_version) return error.CorruptMigrationSnapshot;
+        if (ver != 1 and ver != mig_snapshot_version) return error.CorruptMigrationSnapshot;
 
         const pid = wire.readBytesDup(body, &pos, allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -402,6 +437,28 @@ pub const PartitionSnapshot = struct {
                 fields[fi] = .{ .name = fname, .direction = dir };
                 f_init += 1;
             }
+            var collection_group = false;
+            var vector_dims: u32 = 0;
+            var vector_metric: VectorMetric = .cosine;
+            var vector_m: u16 = model.default_vector_m;
+            var vector_ef_construction: u16 = model.default_vector_ef_construction;
+            var geo_curve: GeoCurve = .hilbert64;
+            var geo_min_level: u8 = model.default_geo_min_level;
+            var geo_max_level: u8 = model.default_geo_max_level;
+            if (ver >= 2) {
+                if (pos + 13 > body.len) return error.UnexpectedEof;
+                collection_group = body[pos] != 0;
+                pos += 1;
+                vector_dims = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
+                vector_metric = std.enums.fromInt(VectorMetric, body[pos]) orelse return error.CorruptMigrationSnapshot;
+                pos += 1;
+                vector_m = wire.readU16Le(body, &pos) catch return error.UnexpectedEof;
+                vector_ef_construction = wire.readU16Le(body, &pos) catch return error.UnexpectedEof;
+                geo_curve = std.enums.fromInt(GeoCurve, body[pos]) orelse return error.CorruptMigrationSnapshot;
+                geo_min_level = body[pos + 1];
+                geo_max_level = body[pos + 2];
+                pos += 3;
+            }
             indexes[i] = .{
                 .id = id,
                 .name = name,
@@ -410,6 +467,14 @@ pub const PartitionSnapshot = struct {
                 .fields = fields,
                 .state = state,
                 .max_array_index_elements = max_arr,
+                .vector_dims = vector_dims,
+                .vector_metric = vector_metric,
+                .vector_m = vector_m,
+                .vector_ef_construction = vector_ef_construction,
+                .geo_curve = geo_curve,
+                .geo_min_level = geo_min_level,
+                .geo_max_level = geo_max_level,
+                .collection_group = collection_group,
             };
             idx_init += 1;
         }
@@ -1543,4 +1608,128 @@ test "PartitionMigrator live migration + delta tail + partition split preserve g
     defer split_out.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 4), split_out.child_a_records + split_out.child_b_records);
     try testing.expect(split_out.signal == .partition_split);
+}
+
+test "PartitionMigrator preserves v3 IndexDef metadata (geo, vector, collection_group) across encode/decode, install, and v1 compat" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(777);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+
+    var sim1 = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim1.deinit();
+    var lsm1 = try LsmEngine.open(testing.allocator, sim1.storageIO(), clock.clock(), "mig_v3_src", .{});
+    defer lsm1.close();
+    var b = try model.BoundaryRegistry.initDefault(testing.allocator, 4);
+    defer b.deinit();
+    var s = model.SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe1 = try PartitionEngine.init(testing.allocator, &lsm1, &b, &s, &rls, null, null, .{}, clock.clock());
+    defer pe1.deinit();
+    try pe1.index_mgr.addIndex(.{
+        .id = 20,
+        .name = "places_geo",
+        .collection_pattern = "/orgs/$orgId/places/$placeId",
+        .kind = .geo,
+        .fields = &.{.{ .name = "loc", .direction = .asc }},
+        .state = .ready,
+        .geo_curve = .hilbert64,
+        .geo_min_level = 6,
+        .geo_max_level = 22,
+    });
+    try pe1.index_mgr.addIndex(.{
+        .id = 21,
+        .name = "docs_vec",
+        .collection_pattern = "/orgs/$orgId/docs/$docId",
+        .kind = .vector,
+        .fields = &.{.{ .name = "embedding", .direction = .asc }},
+        .state = .ready,
+        .vector_dims = 128,
+        .vector_metric = .dot,
+        .vector_m = 32,
+        .vector_ef_construction = 200,
+    });
+    try pe1.index_mgr.addIndex(.{
+        .id = 22,
+        .name = "cg_notes_ts",
+        .collection_pattern = "**/notes/$noteId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "ts", .direction = .desc }},
+        .state = .ready,
+        .collection_group = true,
+    });
+
+    const snap = try PartitionMigrator.capturePartitionSnapshot(testing.allocator, &pe1, "acme");
+    defer snap.deinit(testing.allocator);
+    const enc = try snap.encode(testing.allocator);
+    defer testing.allocator.free(enc);
+    const dec = try PartitionSnapshot.decode(testing.allocator, enc);
+    defer dec.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 3), dec.indexes.len);
+    try testing.expectEqual(@as(u8, 6), dec.indexes[0].geo_min_level);
+    try testing.expectEqual(@as(u8, 22), dec.indexes[0].geo_max_level);
+    try testing.expectEqual(@as(u32, 128), dec.indexes[1].vector_dims);
+    try testing.expectEqual(VectorMetric.dot, dec.indexes[1].vector_metric);
+    try testing.expectEqual(@as(u16, 32), dec.indexes[1].vector_m);
+    try testing.expectEqual(@as(u16, 200), dec.indexes[1].vector_ef_construction);
+    try testing.expect(dec.indexes[2].collection_group);
+
+    // Install into destination PartitionEngine and verify all fields survive
+    var sim2 = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim2.deinit();
+    var lsm2 = try LsmEngine.open(testing.allocator, sim2.storageIO(), clock.clock(), "mig_v3_dst", .{});
+    defer lsm2.close();
+    var pe2 = try PartitionEngine.init(testing.allocator, &lsm2, &b, &s, &rls, null, null, .{}, clock.clock());
+    defer pe2.deinit();
+
+    try PartitionMigrator.installPartitionSnapshot(testing.allocator, &pe2, "acme", &dec, true);
+    const dst_defs = try pe2.index_mgr.listIndexesAlloc(testing.allocator);
+    defer testing.allocator.free(dst_defs);
+    try testing.expectEqual(@as(usize, 3), dst_defs.len);
+    try testing.expectEqual(@as(u8, 6), dst_defs[0].geo_min_level);
+    try testing.expectEqual(@as(u8, 22), dst_defs[0].geo_max_level);
+    try testing.expectEqual(@as(u32, 128), dst_defs[1].vector_dims);
+    try testing.expectEqual(VectorMetric.dot, dst_defs[1].vector_metric);
+    try testing.expectEqual(@as(u16, 32), dst_defs[1].vector_m);
+    try testing.expectEqual(@as(u16, 200), dst_defs[1].vector_ef_construction);
+    try testing.expect(dst_defs[2].collection_group);
+
+    // Backwards compatibility: decode a v1 migration snapshot (without 13-byte index trailer)
+    var v1_buf: std.ArrayList(u8) = .empty;
+    defer v1_buf.deinit(testing.allocator);
+    try wire.writeU32Le(&v1_buf, testing.allocator, mig_snapshot_magic);
+    try v1_buf.append(testing.allocator, 1); // legacy v1
+    try wire.writeBytes(&v1_buf, testing.allocator, "acme");
+    try wire.writeU64Le(&v1_buf, testing.allocator, 0); // snapshot_revision
+    try wire.writeU64Le(&v1_buf, testing.allocator, 0); // gc_floor_revision
+    try wire.writeU64Le(&v1_buf, testing.allocator, 1); // database_epoch
+    try wire.writeU64Le(&v1_buf, testing.allocator, 1); // security_version
+    try wire.writeU32Le(&v1_buf, testing.allocator, 0); // records
+    try wire.writeU32Le(&v1_buf, testing.allocator, 0); // change_events
+    try wire.writeU32Le(&v1_buf, testing.allocator, 0); // receipts
+    try wire.writeU32Le(&v1_buf, testing.allocator, 0); // metas
+    try wire.writeU32Le(&v1_buf, testing.allocator, 1); // indexes
+    try wire.writeU32Le(&v1_buf, testing.allocator, 1); // id
+    try wire.writeBytes(&v1_buf, testing.allocator, "legacy_mig_idx");
+    try wire.writeBytes(&v1_buf, testing.allocator, "/orgs/$orgId/posts/$postId");
+    try v1_buf.append(testing.allocator, @backingInt(IndexKind.scalar));
+    try v1_buf.append(testing.allocator, @backingInt(IndexState.ready));
+    try wire.writeU32Le(&v1_buf, testing.allocator, 64);
+    try wire.writeU32Le(&v1_buf, testing.allocator, 1);
+    try wire.writeBytes(&v1_buf, testing.allocator, "likes");
+    try v1_buf.append(testing.allocator, @backingInt(SortDirection.asc));
+    const v1_crc = Crc32c.hash(v1_buf.items);
+    try wire.writeU32Le(&v1_buf, testing.allocator, v1_crc);
+
+    const v1_dec = try PartitionSnapshot.decode(testing.allocator, v1_buf.items);
+    defer v1_dec.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), v1_dec.indexes.len);
+    try testing.expectEqualStrings("legacy_mig_idx", v1_dec.indexes[0].name);
+    try testing.expect(!v1_dec.indexes[0].collection_group);
+    try testing.expectEqual(model.default_vector_m, v1_dec.indexes[0].vector_m);
+    try testing.expectEqual(model.default_geo_min_level, v1_dec.indexes[0].geo_min_level);
+    try testing.expectEqual(model.default_geo_max_level, v1_dec.indexes[0].geo_max_level);
 }

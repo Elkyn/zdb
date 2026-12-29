@@ -410,11 +410,25 @@ pub const PartitionRouter = struct {
 
         // Check if collection_path contains wildcard segment '*' or is root '/'
         if (hasWildcardSegment(collection_path) or collection_path.isRoot()) {
+            // Identify all split-child routes so we start expansion from root/top-level routes
+            // and preserve each root parent's `storage_partition_id` down the entire split tree.
+            var child_pids: std.StringHashMapUnmanaged(void) = .empty;
+            defer child_pids.deinit(allocator);
+            var cit = self.routes.valueIterator();
+            while (cit.next()) |rp| {
+                const r = rp.*;
+                if (r.state == .splitting and r.split_children != null) {
+                    const ch = r.split_children.?;
+                    try child_pids.put(allocator, ch[0], {});
+                    try child_pids.put(allocator, ch[1], {});
+                }
+            }
+
             var it = self.routes.valueIterator();
             while (it.next()) |rp| {
                 const r = rp.*;
-                if (r.state == .splitting and r.split_children != null) continue;
-                try self.appendLeafRoute(allocator, &out, &seen, r.partition_id, r.partition_id);
+                if (child_pids.contains(r.partition_id)) continue;
+                try self.expandLeafRoutes(allocator, &out, &seen, r.partition_id, r.partition_id, 0);
             }
             sortCollectionPartitions(out.items);
             return out.toOwnedSlice(allocator);
@@ -874,4 +888,63 @@ test "PartitionRouter dynamic routing, bucket(id, N), NOT_LEADER, PARTITION_MOVE
     try testing.expectEqual(@as(usize, 2), col_parts.len);
     try testing.expectEqualStrings("acme#s0", col_parts[0].partition_id);
     try testing.expectEqualStrings("acme#s1", col_parts[1].partition_id);
+    try testing.expectEqualStrings("acme", col_parts[0].storage_partition_id);
+    try testing.expectEqualStrings("acme", col_parts[1].storage_partition_id);
+}
+
+test "PartitionRouter root and wildcard resolveCollectionPartitions preserves parent storage_partition_id across splits" {
+    const testing = std.testing;
+
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 4);
+    defer boundaries.deinit();
+
+    var router = PartitionRouter.init(testing.allocator);
+    defer router.deinit();
+
+    try router.upsertRoute(.{
+        .partition_id = "acme",
+        .group_id = "grp_acme",
+        .leader_node_id = 1,
+        .replica_nodes = &.{ 1, 2, 3 },
+    });
+    try router.upsertRoute(.{
+        .partition_id = "beta",
+        .group_id = "grp_beta",
+        .leader_node_id = 2,
+        .replica_nodes = &.{ 1, 2, 3 },
+    });
+
+    const sp1 = try router.handlePartitionSplit("acme", .{
+        .{ .partition_id = "acme#s0", .group_id = "grp_acme_s0", .leader_node_id = 1, .replica_nodes = &.{ 1, 2, 3 } },
+        .{ .partition_id = "acme#s1", .group_id = "grp_acme_s1", .leader_node_id = 2, .replica_nodes = &.{ 1, 2, 3 } },
+    }, null, null);
+    defer sp1.deinit(testing.allocator);
+
+    // Nested split on acme#s0 -> acme#s0#s0, acme#s0#s1: root storage_partition_id MUST still be "acme"
+    const sp2 = try router.handlePartitionSplit("acme#s0", .{
+        .{ .partition_id = "acme#s0#s0", .group_id = "grp_acme_s00", .leader_node_id = 1, .replica_nodes = &.{ 1, 2, 3 } },
+        .{ .partition_id = "acme#s0#s1", .group_id = "grp_acme_s01", .leader_node_id = 3, .replica_nodes = &.{ 1, 2, 3 } },
+    }, null, null);
+    defer sp2.deinit(testing.allocator);
+
+    const queries = [_]Path{
+        Path.root,
+        try Path.parse("/orgs/*/posts"),
+    };
+    for (queries) |qpath| {
+        const parts = try router.resolveCollectionPartitions(testing.allocator, &boundaries, qpath);
+        defer {
+            for (parts) |cp| cp.deinit(testing.allocator);
+            testing.allocator.free(parts);
+        }
+        try testing.expectEqual(@as(usize, 4), parts.len);
+        try testing.expectEqualStrings("acme#s0#s0", parts[0].partition_id);
+        try testing.expectEqualStrings("acme", parts[0].storage_partition_id);
+        try testing.expectEqualStrings("acme#s0#s1", parts[1].partition_id);
+        try testing.expectEqualStrings("acme", parts[1].storage_partition_id);
+        try testing.expectEqualStrings("acme#s1", parts[2].partition_id);
+        try testing.expectEqualStrings("acme", parts[2].storage_partition_id);
+        try testing.expectEqualStrings("beta", parts[3].partition_id);
+        try testing.expectEqualStrings("beta", parts[3].storage_partition_id);
+    }
 }

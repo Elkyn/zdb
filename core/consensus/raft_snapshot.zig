@@ -25,9 +25,11 @@ const IndexField = model.IndexField;
 const IndexKind = model.IndexKind;
 const IndexState = model.IndexState;
 const SortDirection = model.SortDirection;
+const VectorMetric = model.VectorMetric;
+const GeoCurve = model.GeoCurve;
 
 pub const snapshot_magic: u32 = 0x5A524653; // "ZRFS"
-pub const snapshot_version: u8 = 3;
+pub const snapshot_version: u8 = 4;
 pub const snapshot_chunk_magic: u32 = 0x5A534348; // "ZSCH"
 pub const snapshot_chunk_header_bytes: usize = 4 + 8 + 4 + 4 + 8 + 8 + 4 + 1;
 pub const default_snapshot_chunk_bytes: usize = 4 * 1024 * 1024;
@@ -613,6 +615,12 @@ const StagingReader = struct {
         return b[0];
     }
 
+    fn readU16Le(self: *StagingReader) anyerror!u16 {
+        var b: [2]u8 = undefined;
+        try self.readExact(&b);
+        return std.mem.readInt(u16, &b, .little);
+    }
+
     fn readU32Le(self: *StagingReader) anyerror!u32 {
         var b: [4]u8 = undefined;
         try self.readExact(&b);
@@ -677,7 +685,7 @@ fn readSnapshotHeader(reader: *StagingReader) anyerror!StreamSnapHeader {
     const magic = reader.readU32Le() catch return error.CorruptSnapshot;
     if (magic != snapshot_magic) return error.CorruptSnapshot;
     const ver = reader.readU8() catch return error.UnexpectedEof;
-    if (ver != 1 and ver != 2 and ver != snapshot_version) return error.CorruptSnapshot;
+    if (ver < 1 or ver > snapshot_version) return error.CorruptSnapshot;
     const snap_idx = reader.readU64Le() catch return error.UnexpectedEof;
     const snap_term = reader.readU64Le() catch return error.UnexpectedEof;
     const db_epoch = reader.readU64Le() catch return error.UnexpectedEof;
@@ -747,7 +755,7 @@ fn readSnapshotTail(allocator: Allocator, reader: *StagingReader, ver: u8) anyer
         allocator.free(indexes);
     }
 
-    if (ver == snapshot_version) {
+    if (ver >= 2) {
         const p_count = reader.readU32Le() catch return error.UnexpectedEof;
         if (@as(u64, p_count) * 9 > reader.remaining()) return error.CorruptSnapshot;
         allocator.free(policies);
@@ -776,7 +784,8 @@ fn readSnapshotTail(allocator: Allocator, reader: *StagingReader, ver: u8) anyer
         }
 
         const i_count = reader.readU32Le() catch return error.UnexpectedEof;
-        if (@as(u64, i_count) * 22 > reader.remaining()) return error.CorruptSnapshot;
+        const min_idx_bytes: u64 = if (ver >= 4) 35 else 22;
+        if (@as(u64, i_count) * min_idx_bytes > reader.remaining()) return error.CorruptSnapshot;
         allocator.free(indexes);
         indexes = try allocator.alloc(SnapshotIndex, i_count);
         for (0..i_count) |i| {
@@ -806,6 +815,24 @@ fn readSnapshotTail(allocator: Allocator, reader: *StagingReader, ver: u8) anyer
                 fields[fi] = .{ .name = fname, .direction = dir };
                 f_init += 1;
             }
+            var collection_group = false;
+            var vector_dims: u32 = 0;
+            var vector_metric: VectorMetric = .cosine;
+            var vector_m: u16 = model.default_vector_m;
+            var vector_ef_construction: u16 = model.default_vector_ef_construction;
+            var geo_curve: GeoCurve = .hilbert64;
+            var geo_min_level: u8 = model.default_geo_min_level;
+            var geo_max_level: u8 = model.default_geo_max_level;
+            if (ver >= 4) {
+                collection_group = (try reader.readU8()) != 0;
+                vector_dims = try reader.readU32Le();
+                vector_metric = std.enums.fromInt(VectorMetric, try reader.readU8()) orelse return error.CorruptSnapshot;
+                vector_m = try reader.readU16Le();
+                vector_ef_construction = try reader.readU16Le();
+                geo_curve = std.enums.fromInt(GeoCurve, try reader.readU8()) orelse return error.CorruptSnapshot;
+                geo_min_level = try reader.readU8();
+                geo_max_level = try reader.readU8();
+            }
             indexes[i] = .{
                 .id = id,
                 .name = name,
@@ -814,6 +841,14 @@ fn readSnapshotTail(allocator: Allocator, reader: *StagingReader, ver: u8) anyer
                 .fields = fields,
                 .state = state,
                 .max_array_index_elements = max_arr,
+                .vector_dims = vector_dims,
+                .vector_metric = vector_metric,
+                .vector_m = vector_m,
+                .vector_ef_construction = vector_ef_construction,
+                .geo_curve = geo_curve,
+                .geo_min_level = geo_min_level,
+                .geo_max_level = geo_max_level,
+                .collection_group = collection_group,
             };
             idx_init += 1;
         }
@@ -1002,6 +1037,14 @@ pub const SnapshotIndex = struct {
     fields: []IndexField,
     state: IndexState,
     max_array_index_elements: usize,
+    vector_dims: u32 = 0,
+    vector_metric: VectorMetric = .cosine,
+    vector_m: u16 = model.default_vector_m,
+    vector_ef_construction: u16 = model.default_vector_ef_construction,
+    geo_curve: GeoCurve = .hilbert64,
+    geo_min_level: u8 = model.default_geo_min_level,
+    geo_max_level: u8 = model.default_geo_max_level,
+    collection_group: bool = false,
 
     pub fn fromDef(allocator: Allocator, def: IndexDef) Allocator.Error!SnapshotIndex {
         const name = try allocator.dupe(u8, def.name);
@@ -1029,6 +1072,14 @@ pub const SnapshotIndex = struct {
             .fields = fields,
             .state = def.state,
             .max_array_index_elements = def.max_array_index_elements,
+            .vector_dims = def.vector_dims,
+            .vector_metric = def.vector_metric,
+            .vector_m = def.vector_m,
+            .vector_ef_construction = def.vector_ef_construction,
+            .geo_curve = def.geo_curve,
+            .geo_min_level = def.geo_min_level,
+            .geo_max_level = def.geo_max_level,
+            .collection_group = def.collection_group,
         };
     }
 
@@ -1052,6 +1103,14 @@ pub const SnapshotIndex = struct {
             .fields = self.fields,
             .state = self.state,
             .max_array_index_elements = self.max_array_index_elements,
+            .vector_dims = self.vector_dims,
+            .vector_metric = self.vector_metric,
+            .vector_m = self.vector_m,
+            .vector_ef_construction = self.vector_ef_construction,
+            .geo_curve = self.geo_curve,
+            .geo_min_level = self.geo_min_level,
+            .geo_max_level = self.geo_max_level,
+            .collection_group = self.collection_group,
         };
     }
 };
@@ -1241,6 +1300,15 @@ pub const RaftSnapshot = struct {
                 try wire.writeBytes(&buf, allocator, f.name);
                 try buf.append(allocator, @backingInt(f.direction));
             }
+            // v4: preserve v3 IndexDef metadata (collection_group, vector params, geo params)
+            try buf.append(allocator, @intFromBool(idx.collection_group));
+            try wire.writeU32Le(&buf, allocator, idx.vector_dims);
+            try buf.append(allocator, @backingInt(idx.vector_metric));
+            try wire.writeU16Le(&buf, allocator, idx.vector_m);
+            try wire.writeU16Le(&buf, allocator, idx.vector_ef_construction);
+            try buf.append(allocator, @backingInt(idx.geo_curve));
+            try buf.append(allocator, idx.geo_min_level);
+            try buf.append(allocator, idx.geo_max_level);
         }
 
         // v3: group scoping metadata + dynamic boundary rules
@@ -1272,7 +1340,7 @@ pub const RaftSnapshot = struct {
         if (pos >= body.len) return error.UnexpectedEof;
         const ver = body[pos];
         pos += 1;
-        if (ver != 1 and ver != 2 and ver != snapshot_version) return error.CorruptSnapshot;
+        if (ver < 1 or ver > snapshot_version) return error.CorruptSnapshot;
 
         const snap_idx = wire.readU64Le(body, &pos) catch return error.UnexpectedEof;
         const snap_term = wire.readU64Le(body, &pos) catch return error.UnexpectedEof;
@@ -1342,7 +1410,7 @@ pub const RaftSnapshot = struct {
             if (indexes.len > 0) allocator.free(indexes);
         }
 
-        if (ver == snapshot_version) {
+        if (ver >= 2) {
             const p_count = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
             if (@as(u64, p_count) * 9 > body.len - pos) return error.CorruptSnapshot;
             policies = try allocator.alloc(SnapshotPolicy, p_count);
@@ -1373,7 +1441,8 @@ pub const RaftSnapshot = struct {
             }
 
             const i_count = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
-            if (@as(u64, i_count) * 22 > body.len - pos) return error.CorruptSnapshot;
+            const min_idx_bytes: u64 = if (ver >= 4) 35 else 22;
+            if (@as(u64, i_count) * min_idx_bytes > body.len - pos) return error.CorruptSnapshot;
             indexes = try allocator.alloc(SnapshotIndex, i_count);
             for (0..i_count) |i| {
                 const id = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
@@ -1412,6 +1481,28 @@ pub const RaftSnapshot = struct {
                     fields[fi] = .{ .name = fname, .direction = dir };
                     f_init += 1;
                 }
+                var collection_group = false;
+                var vector_dims: u32 = 0;
+                var vector_metric: VectorMetric = .cosine;
+                var vector_m: u16 = model.default_vector_m;
+                var vector_ef_construction: u16 = model.default_vector_ef_construction;
+                var geo_curve: GeoCurve = .hilbert64;
+                var geo_min_level: u8 = model.default_geo_min_level;
+                var geo_max_level: u8 = model.default_geo_max_level;
+                if (ver >= 4) {
+                    if (pos + 13 > body.len) return error.UnexpectedEof;
+                    collection_group = body[pos] != 0;
+                    pos += 1;
+                    vector_dims = wire.readU32Le(body, &pos) catch return error.UnexpectedEof;
+                    vector_metric = std.enums.fromInt(VectorMetric, body[pos]) orelse return error.CorruptSnapshot;
+                    pos += 1;
+                    vector_m = wire.readU16Le(body, &pos) catch return error.UnexpectedEof;
+                    vector_ef_construction = wire.readU16Le(body, &pos) catch return error.UnexpectedEof;
+                    geo_curve = std.enums.fromInt(GeoCurve, body[pos]) orelse return error.CorruptSnapshot;
+                    geo_min_level = body[pos + 1];
+                    geo_max_level = body[pos + 2];
+                    pos += 3;
+                }
                 indexes[i] = .{
                     .id = id,
                     .name = name,
@@ -1420,6 +1511,14 @@ pub const RaftSnapshot = struct {
                     .fields = fields,
                     .state = state,
                     .max_array_index_elements = max_arr,
+                    .vector_dims = vector_dims,
+                    .vector_metric = vector_metric,
+                    .vector_m = vector_m,
+                    .vector_ef_construction = vector_ef_construction,
+                    .geo_curve = geo_curve,
+                    .geo_min_level = geo_min_level,
+                    .geo_max_level = geo_max_level,
+                    .collection_group = collection_group,
                 };
                 idx_init += 1;
             }
@@ -3009,4 +3108,177 @@ test "multi-crash mid-cleanup boots without CorruptRaftState and snapshot instal
         error.NoMatchingBoundary,
         b_dst.resolve(testing.allocator, try model.Path.parse("/orgs/acme/stale_deleted/x1")),
     );
+}
+
+test "RaftSnapshot preserves v3 IndexDef metadata (geo, vector, collection_group) across round-trip and streaming install" {
+    const testing = std.testing;
+
+    var rng = io_mod.Rng.init(4242);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+
+    var sim_src = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_src.deinit();
+    var lsm_src = try LsmEngine.open(testing.allocator, sim_src.storageIO(), clock.clock(), "snap_v3_src", .{});
+    defer lsm_src.close();
+    var b_src = try model.BoundaryRegistry.initDefault(testing.allocator, 4);
+    defer b_src.deinit();
+    var s_src = model.SchemaRegistry.init(testing.allocator);
+    defer s_src.deinit();
+    var rls_src = security.RlsEngine.init(testing.allocator);
+    defer rls_src.deinit();
+    var pe_src = try PartitionEngine.init(testing.allocator, &lsm_src, &b_src, &s_src, &rls_src, null, null, .{}, clock.clock());
+    defer pe_src.deinit();
+
+    try pe_src.index_mgr.addIndex(.{
+        .id = 10,
+        .name = "places_geo",
+        .collection_pattern = "/orgs/$orgId/places/$placeId",
+        .kind = .geo,
+        .fields = &.{.{ .name = "loc", .direction = .asc }},
+        .state = .ready,
+        .geo_curve = .hilbert64,
+        .geo_min_level = 6,
+        .geo_max_level = 22,
+    });
+    try pe_src.index_mgr.addIndex(.{
+        .id = 11,
+        .name = "docs_emb",
+        .collection_pattern = "/orgs/$orgId/docs/$docId",
+        .kind = .vector,
+        .fields = &.{.{ .name = "embedding", .direction = .asc }},
+        .state = .ready,
+        .vector_dims = 128,
+        .vector_metric = .l2,
+        .vector_m = 32,
+        .vector_ef_construction = 200,
+    });
+    try pe_src.index_mgr.addIndex(.{
+        .id = 12,
+        .name = "cg_comments_ts",
+        .collection_pattern = "**/comments/$commentId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "created_at", .direction = .desc }},
+        .state = .ready,
+        .collection_group = true,
+    });
+
+    const snap = try captureSnapshot(testing.allocator, &pe_src, null, 15, 3);
+    defer snap.deinit(testing.allocator);
+
+    // 1. In-memory encode/decode & clone round-trip
+    const cloned = try snap.clone(testing.allocator);
+    defer cloned.deinit(testing.allocator);
+    const enc = try cloned.encode(testing.allocator);
+    defer testing.allocator.free(enc);
+    const dec = try RaftSnapshot.decode(testing.allocator, enc);
+    defer dec.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 3), dec.indexes.len);
+    try testing.expectEqual(IndexKind.geo, dec.indexes[0].kind);
+    try testing.expectEqual(GeoCurve.hilbert64, dec.indexes[0].geo_curve);
+    try testing.expectEqual(@as(u8, 6), dec.indexes[0].geo_min_level);
+    try testing.expectEqual(@as(u8, 22), dec.indexes[0].geo_max_level);
+    try testing.expect(!dec.indexes[0].collection_group);
+
+    try testing.expectEqual(IndexKind.vector, dec.indexes[1].kind);
+    try testing.expectEqual(@as(u32, 128), dec.indexes[1].vector_dims);
+    try testing.expectEqual(VectorMetric.l2, dec.indexes[1].vector_metric);
+    try testing.expectEqual(@as(u16, 32), dec.indexes[1].vector_m);
+    try testing.expectEqual(@as(u16, 200), dec.indexes[1].vector_ef_construction);
+    try testing.expect(!dec.indexes[1].collection_group);
+
+    try testing.expectEqual(IndexKind.scalar, dec.indexes[2].kind);
+    try testing.expect(dec.indexes[2].collection_group);
+    try testing.expectEqualStrings("**/comments/$commentId", dec.indexes[2].collection_pattern);
+
+    // 2. Streaming receiver install preserves all v3 IndexDef fields on destination IndexManager
+    var sim_dst = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_dst.deinit();
+    var lsm_dst = try LsmEngine.open(testing.allocator, sim_dst.storageIO(), clock.clock(), "snap_v3_dst", .{});
+    defer lsm_dst.close();
+    var b_dst = try model.BoundaryRegistry.initDefault(testing.allocator, 4);
+    defer b_dst.deinit();
+    var s_dst = model.SchemaRegistry.init(testing.allocator);
+    defer s_dst.deinit();
+    var rls_dst = security.RlsEngine.init(testing.allocator);
+    defer rls_dst.deinit();
+    var pe_dst = try PartitionEngine.init(testing.allocator, &lsm_dst, &b_dst, &s_dst, &rls_dst, null, null, .{}, clock.clock());
+    defer pe_dst.deinit();
+    var rlog_dst = try raft_log.RaftLog.open(testing.allocator, &lsm_dst, "__raft__", true);
+    defer rlog_dst.deinit();
+
+    const enc_copy = try testing.allocator.dupe(u8, enc);
+    var sender = try SnapshotChunkSender.initAutoStaged(testing.allocator, sim_src.storageIO(), "snap_v3_src", "__raft__", 991, enc_copy, 512);
+    defer sender.deinit(testing.allocator);
+    var recv = try SnapshotStagingReceiver.init(
+        testing.allocator,
+        15,
+        3,
+        sender.snapshot_id,
+        sender.total_bytes,
+        sender.total_chunks,
+        64 * 1024 * 1024,
+        clock.clock().nowNs(),
+        sim_dst.storageIO(),
+        "snap_v3_dst",
+        "__raft__",
+    );
+    defer recv.deinit();
+    var off: u64 = 0;
+    while (off < sender.total_bytes) {
+        const oc = try sender.readChunkAtOffset(testing.allocator, off);
+        defer oc.deinit(testing.allocator);
+        const st = try recv.appendChunk(oc.chunk, clock.clock().nowNs());
+        off = recv.next_offset;
+        if (st == .complete) break;
+    }
+    _ = try recv.finishInstallScopedAtomicAndCleanup(testing.allocator, &pe_dst, &rls_dst, null, null, &b_dst, &rlog_dst, true, 0, 1);
+
+    const dst_defs = try pe_dst.index_mgr.listIndexesAlloc(testing.allocator);
+    defer testing.allocator.free(dst_defs);
+    try testing.expectEqual(@as(usize, 3), dst_defs.len);
+    try testing.expectEqual(@as(u8, 6), dst_defs[0].geo_min_level);
+    try testing.expectEqual(@as(u8, 22), dst_defs[0].geo_max_level);
+    try testing.expectEqual(@as(u32, 128), dst_defs[1].vector_dims);
+    try testing.expectEqual(VectorMetric.l2, dst_defs[1].vector_metric);
+    try testing.expectEqual(@as(u16, 32), dst_defs[1].vector_m);
+    try testing.expectEqual(@as(u16, 200), dst_defs[1].vector_ef_construction);
+    try testing.expect(dst_defs[2].collection_group);
+
+    // 3. Backwards compatibility: decode a v3 snapshot (without v4 13-byte index trailer)
+    var v3_buf: std.ArrayList(u8) = .empty;
+    defer v3_buf.deinit(testing.allocator);
+    try wire.writeU32Le(&v3_buf, testing.allocator, snapshot_magic);
+    try v3_buf.append(testing.allocator, 3); // legacy v3
+    try wire.writeU64Le(&v3_buf, testing.allocator, 1); // snapshot_index
+    try wire.writeU64Le(&v3_buf, testing.allocator, 1); // snapshot_term
+    try wire.writeU64Le(&v3_buf, testing.allocator, 1); // database_epoch
+    try wire.writeU64Le(&v3_buf, testing.allocator, 1); // security_version
+    try wire.writeU32Le(&v3_buf, testing.allocator, 0); // kv_count
+    try wire.writeU32Le(&v3_buf, testing.allocator, 0); // member_count
+    try wire.writeU32Le(&v3_buf, testing.allocator, 0); // policy_count
+    try wire.writeU32Le(&v3_buf, testing.allocator, 1); // index_count
+    try wire.writeU32Le(&v3_buf, testing.allocator, 1); // id
+    try wire.writeBytes(&v3_buf, testing.allocator, "legacy_idx");
+    try wire.writeBytes(&v3_buf, testing.allocator, "/orgs/$orgId/posts/$postId");
+    try v3_buf.append(testing.allocator, @backingInt(IndexKind.scalar));
+    try v3_buf.append(testing.allocator, @backingInt(IndexState.ready));
+    try wire.writeU32Le(&v3_buf, testing.allocator, 64);
+    try wire.writeU32Le(&v3_buf, testing.allocator, 1);
+    try wire.writeBytes(&v3_buf, testing.allocator, "score");
+    try v3_buf.append(testing.allocator, @backingInt(SortDirection.asc));
+    try wire.writeU32Le(&v3_buf, testing.allocator, 0); // group_index
+    try wire.writeU32Le(&v3_buf, testing.allocator, 1); // group_count
+    try wire.writeU32Le(&v3_buf, testing.allocator, 0); // boundary_count
+    const v3_crc = Crc32c.hash(v3_buf.items);
+    try wire.writeU32Le(&v3_buf, testing.allocator, v3_crc);
+
+    const v3_dec = try RaftSnapshot.decode(testing.allocator, v3_buf.items);
+    defer v3_dec.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), v3_dec.indexes.len);
+    try testing.expectEqualStrings("legacy_idx", v3_dec.indexes[0].name);
+    try testing.expect(!v3_dec.indexes[0].collection_group);
+    try testing.expectEqual(model.default_vector_m, v3_dec.indexes[0].vector_m);
+    try testing.expectEqual(model.default_geo_min_level, v3_dec.indexes[0].geo_min_level);
+    try testing.expectEqual(model.default_geo_max_level, v3_dec.indexes[0].geo_max_level);
 }

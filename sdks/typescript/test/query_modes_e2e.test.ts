@@ -27,6 +27,7 @@ import { OfflineZdbClient } from "../src/offline/sync.ts";
 import {
   ABSENT,
   AggOp,
+  ChangeOp,
   ErrorCode,
   FilterOp,
   FulltextMatchMode,
@@ -40,9 +41,11 @@ import {
   ZdbError,
   type IndexDef,
   type MutationEnvelope,
+  type PageCursor,
   type QueryRequest,
   type QueryResponse,
   type RecordEnvelope,
+  type WatchEvent,
 } from "../src/types.ts";
 import {
   ByteWriter,
@@ -1662,16 +1665,17 @@ test("Tour 2 parity: H6 collectionGroup revision isolation, H7 mutation guards, 
 test("Tour 3 Cross-SDK unit: online count() completeness check, Zig-identical fulltext tokenizer, and offline pageCursor guard", async () => {
   const enc = new TextEncoder();
 
-  // --- 1. Astra M1 / Opus #5: TypeScript online count() completeness check ---
+  // --- 1. Astra M1 / Opus #5 + Tour 4 Complete-Coverage Check: TypeScript online count() ---
   {
     let serverCount = 42n;
+    let serverRev = 50n;
     const transport: ZdbTransport = {
       defaultClientId: "t-tour3-count",
       nextMutationId: () => "m-t3",
       async executeQuery(req: QueryRequest): Promise<QueryResponse> {
         if (req.countOnly) {
           return {
-            snapshotRevision: 50n,
+            snapshotRevision: serverRev,
             databaseEpoch: 1n,
             count: serverCount,
             items: [],
@@ -1680,13 +1684,13 @@ test("Tour 3 Cross-SDK unit: online count() completeness check, Zig-identical fu
           };
         }
         return {
-          snapshotRevision: 50n,
+          snapshotRevision: serverRev,
           databaseEpoch: 1n,
           count: 1n,
           items: [
             {
               partitionId: "items",
-              path: "/items/d1",
+              path: "/items/a",
               revision: 10n,
               generation: 1n,
               deleted: false,
@@ -1722,7 +1726,8 @@ test("Tour 3 Cross-SDK unit: online count() completeness check, Zig-identical fu
       transport,
     });
     await offline.init();
-    // Seed 1 cached doc + 1 pending offline write in /items
+    // Seed 1 cached doc (/items/a) via a limited query (NOT complete coverage for filtered query)
+    // + 1 pending offline write (/items/b).
     await offline.connect();
     await offline.executeQuery({ path: "/items", limit: 1 });
     await offline.simulateOffline();
@@ -1730,32 +1735,59 @@ test("Tour 3 Cross-SDK unit: online count() completeness check, Zig-identical fu
       clientId: "t-tour3-count",
       mutationId: "m-pending-1",
       op: 0,
-      path: "/items/d2",
+      path: "/items/b",
       payload: { status: "active" },
     });
     await offline.connect();
 
+    const activeFilter = [{ field: "status", op: FilterOp.EQ, value: "active" }];
+
     // Astra M1: Server count = 42, local cache only has 1 base doc + 1 pending write
-    // -> MUST preserve authoritative 42n with complete: false, pendingWrites: true!
+    // -> MUST preserve authoritative 42n with source: "server", complete: false, pendingWrites: true!
     const incompleteCount = await offline.executeCountEnvelope({
       path: "/items",
-      filters: [{ field: "status", op: FilterOp.EQ, value: "active" }],
+      filters: activeFilter,
     });
     assert.equal(incompleteCount.data, 42n);
     assert.equal(incompleteCount.source, "server");
     assert.equal(incompleteCount.complete, false);
     assert.equal(incompleteCount.pendingWrites, true);
 
-    // Complete baseline case: server count = 1 matches local base cache count (1)
-    // -> MUST return overlaid count (2n) with complete: true, pendingWrites: true!
+    // Astra HIGH: Stale/uncovered cache contains doc A, server count is 1 (actually doc B),
+    // pending SET B -> baseCount == serverCount (1 === 1) MUST NOT return 2n with complete: true!
     serverCount = 1n;
+    const staleUncoveredCount = await offline.executeCountEnvelope({
+      path: "/items",
+      filters: activeFilter,
+    });
+    assert.equal(staleUncoveredCount.data, 1n);
+    assert.equal(staleUncoveredCount.source, "server");
+    assert.equal(staleUncoveredCount.complete, false);
+    assert.equal(staleUncoveredCount.pendingWrites, true);
+
+    // Complete baseline case: execute full un-truncated query for the filtered scope so coverage is complete,
+    // then count() at matching snapshotRevision -> MUST return overlaid 2n with source: "cache", complete: true, pendingWrites: true!
+    await offline.executeQuery({ path: "/items", filters: activeFilter });
     const completeCount = await offline.executeCountEnvelope({
       path: "/items",
-      filters: [{ field: "status", op: FilterOp.EQ, value: "active" }],
+      filters: activeFilter,
     });
     assert.equal(completeCount.data, 2n);
+    assert.equal(completeCount.source, "cache");
     assert.equal(completeCount.complete, true);
     assert.equal(completeCount.pendingWrites, true);
+
+    // Stale complete baseline case: server advances snapshotRevision (50n -> 60n, e.g. deleted A and inserted B, count still 1n)
+    // -> MUST NOT overlay stale baseline; preserve authoritative 1n with source: "server", complete: false, pendingWrites: true!
+    serverRev = 60n;
+    const staleRevCount = await offline.executeCountEnvelope({
+      path: "/items",
+      filters: activeFilter,
+    });
+    assert.equal(staleRevCount.data, 1n);
+    assert.equal(staleRevCount.source, "server");
+    assert.equal(staleRevCount.complete, false);
+    assert.equal(staleRevCount.pendingWrites, true);
   }
 
   // --- 2. Opus #8 / Astra M6: Server-identical UTF-8 byte fulltext tokenizer ---
@@ -1801,9 +1833,11 @@ test("Tour 3 Cross-SDK unit: online count() completeness check, Zig-identical fu
     );
   }
 
-  // --- 3. Opus #9 / Astra M5: Offline-generated pageCursor rejected cleanly on online dispatch ---
+  // --- 3. Opus #9 / Astra M5 + Tour 4: Offline-generated pageCursor queryHash=0n & watch/refresh guards ---
   {
     let wireQueries = 0;
+    let subscribeCalls = 0;
+    let pushedWatchCb: ((ev: WatchEvent) => void) | null = null;
     const transport: ZdbTransport = {
       defaultClientId: "t-tour3-cursor",
       nextMutationId: () => "m-c1",
@@ -1812,10 +1846,11 @@ test("Tour 3 Cross-SDK unit: online count() completeness check, Zig-identical fu
         return {
           snapshotRevision: 10n,
           databaseEpoch: 1n,
-          count: 2n,
+          count: 3n,
           items: [
             { partitionId: "notes", path: "/notes/n1", revision: 1n, generation: 1n, deleted: false, payload: { rank: 1 } },
             { partitionId: "notes", path: "/notes/n2", revision: 2n, generation: 1n, deleted: false, payload: { rank: 2 } },
+            { partitionId: "notes", path: "/notes/n3", revision: 3n, generation: 1n, deleted: false, payload: { rank: 3 } },
           ],
           nextPageCursor: null,
           includedRefs: [],
@@ -1840,6 +1875,26 @@ test("Tour 3 Cross-SDK unit: online count() completeness check, Zig-identical fu
       async executeTx() {
         throw new Error("unused");
       },
+      async subscribe(_path, _kind, cb) {
+        subscribeCalls++;
+        pushedWatchCb = cb;
+        return {
+          ack: {
+            subscriptionId: 1n,
+            cursor: {
+              databaseEpoch: 1n,
+              partitionId: "notes",
+              revision: 10n,
+              queryHash: 0n,
+              securityVersion: 1n,
+              partitionCursors: [],
+            },
+            snapshot: [],
+            deltas: [],
+          },
+          unsubscribe: async () => {},
+        };
+      },
     };
 
     const offline = new OfflineZdbClient({
@@ -1850,6 +1905,25 @@ test("Tour 3 Cross-SDK unit: online count() completeness check, Zig-identical fu
     await offline.connect();
     await offline.executeQuery({ path: "/notes" });
     await offline.simulateOffline();
+
+    // Continuing pagination offline from a SERVER cursor with nonzero queryHash MUST emit queryHash === 0n!
+    const serverIssuedCursor: PageCursor = {
+      databaseEpoch: 1n,
+      queryHash: 0xdeadbeefn,
+      securityVersion: 1n,
+      snapshotRevision: 10n,
+      lastSortTuple: [1],
+      lastPath: "/notes/n1",
+    };
+    const continuedOffline = await offline.executeQuery({
+      path: "/notes",
+      orderBy: [{ field: "rank", direction: SortDirection.ASC }],
+      limit: 1,
+      pageCursor: serverIssuedCursor,
+    });
+    assert.equal(continuedOffline.items.map((r) => r.path).join(","), "/notes/n2");
+    assert.ok(continuedOffline.nextPageCursor !== null);
+    assert.equal(continuedOffline.nextPageCursor!.queryHash, 0n);
 
     // Offline pagination produces queryHash === 0n cursor and works seamlessly offline
     const offPage1 = await offline.executeQuery({
@@ -1868,12 +1942,25 @@ test("Tour 3 Cross-SDK unit: online count() completeness check, Zig-identical fu
       pageCursor: offPage1.nextPageCursor!,
     });
     assert.equal(offPage2.items.map((r) => r.path).join(","), "/notes/n2");
-    assert.equal(offPage2.nextPageCursor, null);
+    assert.ok(offPage2.nextPageCursor !== null);
+    assert.equal(offPage2.nextPageCursor!.queryHash, 0n);
 
-    // Reconnect: passing offline cursor to online query/envelope/count/explain MUST throw INVALID_ARGUMENT without hitting transport!
-    await offline.connect();
-    const wireBefore = wireQueries;
+    // Offline watch registered with offline cursor works offline, and on reconnect MUST NOT dispatch to transport!
     const offlineCursor = offPage1.nextPageCursor!;
+    const unsubOfflineWatch = await offline.watchRequest(
+      { path: "/notes", orderBy: [{ field: "rank", direction: SortDirection.ASC }], limit: 1, pageCursor: offlineCursor },
+      false,
+      () => {},
+    );
+
+    // Reconnect: passing offline cursor to online query/envelope/count/explain/watch MUST throw INVALID_ARGUMENT without hitting transport!
+    const wireBefore = wireQueries;
+    const subBefore = subscribeCalls;
+    await offline.connect();
+    // Reattaching the offline-cursor watch MUST have skipped transport.subscribe!
+    assert.equal(subscribeCalls, subBefore);
+    await unsubOfflineWatch();
+
     const checkErr = (err: unknown): boolean =>
       err instanceof ZdbError &&
       err.code === ErrorCode.INVALID_ARGUMENT &&
@@ -1895,6 +1982,45 @@ test("Tour 3 Cross-SDK unit: online count() completeness check, Zig-identical fu
       () => offline.executeExplain({ path: "/notes", pageCursor: offlineCursor }),
       checkErr,
     );
+    await assert.rejects(
+      () => offline.watchRequest({ path: "/notes", pageCursor: offlineCursor }, false, () => {}),
+      checkErr,
+    );
+    await assert.rejects(
+      () => new ZdbBuilder(transport, "/notes").cursor(offlineCursor).watch(() => {}),
+      checkErr,
+    );
     assert.equal(wireQueries, wireBefore);
+    assert.equal(subscribeCalls, subBefore);
+
+    // Also verify requerySingleWatch rejects offline cursor without calling transport.executeQuery
+    const validWatchUnsub = await offline.watchRequest(
+      { path: "/notes", orderBy: [{ field: "rank", direction: SortDirection.ASC }], limit: 1, pageCursor: serverIssuedCursor },
+      false,
+      () => {},
+    );
+    const wireAfterValidWatch = wireQueries;
+    // Mutate the watch handle's cursor to an offline cursor (queryHash = 0n) and trigger VIEW_INVALIDATE
+    // to directly verify requerySingleWatch rejects before calling transport.executeQuery
+    const activeWatches = (offline as unknown as { activeWatches: Map<number, { request: QueryRequest }> }).activeWatches;
+    for (const h of activeWatches.values()) {
+      h.request = { ...h.request, pageCursor: offlineCursor };
+    }
+    assert.ok(pushedWatchCb !== null);
+    pushedWatchCb!({
+      type: "delta",
+      deltas: [
+        {
+          partitionId: "notes",
+          revision: 11n,
+          op: ChangeOp.VIEW_INVALIDATE,
+          recordPath: "/notes",
+          afterOrDelta: ABSENT,
+        },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(wireQueries, wireAfterValidWatch);
+    await validWatchUnsub();
   }
 });

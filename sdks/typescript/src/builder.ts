@@ -1051,9 +1051,20 @@ export class ZdbBuilder<T = ZdbValue> {
     return hasSubscribeQuerySpec(spec) ? spec : undefined;
   }
 
+  private assertOnlinePageCursorAllowed(req: QueryRequest): void {
+    if (req.pageCursor !== undefined && req.pageCursor.queryHash === 0n) {
+      throw new ZdbError(
+        ErrorCode.INVALID_ARGUMENT,
+        "offline-generated pageCursor cannot be resumed on server; restart pagination",
+      );
+    }
+  }
+
   async get(): Promise<ResultEnvelope<T | typeof ABSENT | RecordEnvelope<T>[]>> {
     if (!this.hasQueryModifiers) {
-      const resp = await this.transport.executeQuery(this.buildRequest(true));
+      const req = this.buildRequest(true);
+      this.assertOnlinePageCursorAllowed(req);
+      const resp = await this.transport.executeQuery(req);
       const val = (resp.items.length > 0 ? resp.items[0].payload : ABSENT) as T | typeof ABSENT;
       return {
         data: val,
@@ -1070,7 +1081,9 @@ export class ZdbBuilder<T = ZdbValue> {
   }
 
   async list(): Promise<ResultEnvelope<RecordEnvelope<T>[]>> {
-    const resp = await this.transport.executeQuery(this.buildRequest(false));
+    const req = this.buildRequest(false);
+    this.assertOnlinePageCursorAllowed(req);
+    const resp = await this.transport.executeQuery(req);
     return {
       data: resp.items as RecordEnvelope<T>[],
       source: "server",
@@ -1091,7 +1104,9 @@ export class ZdbBuilder<T = ZdbValue> {
   async count(): Promise<ResultEnvelope<bigint>> {
     this.countOnlyVal = true;
     this.hasQueryModifiers = true;
-    const resp = await this.transport.executeQuery(this.buildRequest(false));
+    const req = this.buildRequest(false);
+    this.assertOnlinePageCursorAllowed(req);
+    const resp = await this.transport.executeQuery(req);
     return {
       data: resp.count,
       source: "server",
@@ -1103,7 +1118,9 @@ export class ZdbBuilder<T = ZdbValue> {
   }
 
   async explain(): Promise<ExplainReport> {
-    return this.transport.executeExplain(this.buildRequest(false));
+    const req = this.buildRequest(false);
+    this.assertOnlinePageCursorAllowed(req);
+    return this.transport.executeExplain(req);
   }
 
   async watch(cb: WatchCallback<T>, opts: WatchOptions = {}): Promise<() => Promise<void>> {
@@ -1126,6 +1143,12 @@ export class ZdbBuilder<T = ZdbValue> {
     }
     if (this.geoVal !== undefined) {
       throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "watch() is not supported on geo queries");
+    }
+    if (this.pageCursorVal !== undefined && this.pageCursorVal.queryHash === 0n) {
+      throw new ZdbError(
+        ErrorCode.INVALID_ARGUMENT,
+        "offline-generated pageCursor cannot be resumed on server; restart pagination",
+      );
     }
     if (!this.transport.subscribe) {
       throw new Error("watch() is only supported on live WebSocket transports");

@@ -713,7 +713,7 @@ export function evalQueryRecords(
         );
     nextPageCursor = {
       databaseEpoch: req.pageCursor?.databaseEpoch ?? 0n,
-      queryHash: req.pageCursor?.queryHash ?? 0n,
+      queryHash: 0n,
       securityVersion: req.pageCursor?.securityVersion ?? 0n,
       snapshotRevision: last.rec.revision,
       lastSortTuple,
