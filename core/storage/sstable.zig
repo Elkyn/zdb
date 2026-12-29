@@ -1743,3 +1743,170 @@ test "SSTable validateRestartArray, addEntry max_key preservation, and overflow-
         try testing.expectError(error.CorruptSstable, decodeEntry(&raw_entry, &pos));
     }
 }
+
+test "SstableReader reads legacy v1 full-key and prefix Bloom filters with zero false negatives" {
+    const testing = std.testing;
+    const codec = @import("../codec/mod.zig").storage_codec;
+    const Path = @import("../model/mod.zig").Path;
+
+    var rng = io_mod.Rng.init(1706);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+    const sio = sim.storageIO();
+
+    const k1 = try codec.encodeRecordKey(testing.allocator, "acme", try Path.parse("/orgs/acme/posts/p1"));
+    defer testing.allocator.free(k1);
+    const k2 = try codec.encodeRecordKey(testing.allocator, "acme", try Path.parse("/orgs/acme/posts/p2"));
+    defer testing.allocator.free(k2);
+    const k3 = try codec.encodeRecordKey(testing.allocator, "beta", try Path.parse("/orgs/beta/posts/p1"));
+    defer testing.allocator.free(k3);
+
+    const path = "sst/legacy_v1_bloom.sst";
+    const h = try sio.open(path, .{ .create = true, .truncate = true, .read = true, .write = true });
+    var offset: u64 = 0;
+
+    // Single raw data block with 3 sorted record keys
+    var raw_blk: std.ArrayList(u8) = .empty;
+    defer raw_blk.deinit(testing.allocator);
+    const v1_entries = [_]InternalEntry{
+        .{ .key = k1, .seq = 1, .kind = .put, .value = "val-acme-1" },
+        .{ .key = k2, .seq = 2, .kind = .put, .value = "val-acme-2" },
+        .{ .key = k3, .seq = 3, .kind = .put, .value = "val-beta-1" },
+    };
+    for (v1_entries) |e| {
+        var hdr: [17]u8 = undefined;
+        std.mem.writeInt(u32, hdr[0..4], @intCast(e.key.len), .little);
+        std.mem.writeInt(u64, hdr[4..12], e.seq, .little);
+        hdr[12] = @backingInt(e.kind);
+        std.mem.writeInt(u32, hdr[13..17], @intCast(e.value.len), .little);
+        try raw_blk.appendSlice(testing.allocator, &hdr);
+        try raw_blk.appendSlice(testing.allocator, e.key);
+        try raw_blk.appendSlice(testing.allocator, e.value);
+    }
+
+    var comp_blk: std.ArrayList(u8) = .empty;
+    defer comp_blk.deinit(testing.allocator);
+    try comp_blk.append(testing.allocator, 0x00); // Mode.raw
+    var len_b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_b, @intCast(raw_blk.items.len), .little);
+    try comp_blk.appendSlice(testing.allocator, &len_b);
+    try comp_blk.appendSlice(testing.allocator, raw_blk.items);
+
+    const data_off = offset;
+    try sio.pwriteAll(h, comp_blk.items, offset);
+    offset += comp_blk.items.len;
+    var crc_b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &crc_b, Crc32c.hash(comp_blk.items), .little);
+    try sio.pwriteAll(h, &crc_b, offset);
+    offset += 4;
+    const data_sz: u32 = @intCast(comp_blk.items.len + 4);
+
+    // Block index
+    var idx_buf: std.ArrayList(u8) = .empty;
+    defer idx_buf.deinit(testing.allocator);
+    var cnt_b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &cnt_b, 1, .little);
+    try idx_buf.appendSlice(testing.allocator, &cnt_b);
+    var meta: [16]u8 = undefined;
+    std.mem.writeInt(u32, meta[0..4], @intCast(k3.len), .little);
+    std.mem.writeInt(u64, meta[4..12], data_off, .little);
+    std.mem.writeInt(u32, meta[12..16], data_sz, .little);
+    try idx_buf.appendSlice(testing.allocator, &meta);
+    try idx_buf.appendSlice(testing.allocator, k3);
+    const idx_off = offset;
+    try sio.pwriteAll(h, idx_buf.items, offset);
+    offset += idx_buf.items.len;
+    std.mem.writeInt(u32, &crc_b, Crc32c.hash(idx_buf.items), .little);
+    try sio.pwriteAll(h, &crc_b, offset);
+    offset += 4;
+    const idx_sz: u32 = @intCast(idx_buf.items.len + 4);
+
+    // Legacy v1 full-key Bloom filter (bit 7 = 0)
+    var bf_v1 = try BloomFilter.initWithVersion(testing.allocator, 3, bloom_mod.default_bits_per_key, .v1_dual_wyhash_mod);
+    defer bf_v1.deinit(testing.allocator);
+    bf_v1.add(k1);
+    bf_v1.add(k2);
+    bf_v1.add(k3);
+    var bf_buf: std.ArrayList(u8) = .empty;
+    defer bf_buf.deinit(testing.allocator);
+    try bf_v1.serialize(&bf_buf, testing.allocator);
+    try testing.expectEqual(@as(u8, 0), bf_buf.items[4] & bloom_mod.v2_hash_flag);
+    const bf_off = offset;
+    try sio.pwriteAll(h, bf_buf.items, offset);
+    offset += bf_buf.items.len;
+    std.mem.writeInt(u32, &crc_b, Crc32c.hash(bf_buf.items), .little);
+    try sio.pwriteAll(h, &crc_b, offset);
+    offset += 4;
+    const bf_sz: u32 = @intCast(bf_buf.items.len + 4);
+
+    // Legacy v1 prefix Bloom filter (bit 7 = 0)
+    const acme_pfx = bloom_mod.extractKeyPrefix(k1).?;
+    const beta_pfx = bloom_mod.extractKeyPrefix(k3).?;
+    var pbf_v1 = try BloomFilter.initWithVersion(testing.allocator, 2, bloom_mod.default_bits_per_key, .v1_dual_wyhash_mod);
+    defer pbf_v1.deinit(testing.allocator);
+    pbf_v1.add(acme_pfx);
+    pbf_v1.add(beta_pfx);
+    var pbf_buf: std.ArrayList(u8) = .empty;
+    defer pbf_buf.deinit(testing.allocator);
+    try pbf_v1.serialize(&pbf_buf, testing.allocator);
+    try testing.expectEqual(@as(u8, 0), pbf_buf.items[4] & bloom_mod.v2_hash_flag);
+    const pbf_off = offset;
+    try sio.pwriteAll(h, pbf_buf.items, offset);
+    offset += pbf_buf.items.len;
+    std.mem.writeInt(u32, &crc_b, Crc32c.hash(pbf_buf.items), .little);
+    try sio.pwriteAll(h, &crc_b, offset);
+    offset += 4;
+    const pbf_sz: u32 = @intCast(pbf_buf.items.len + 4);
+
+    // Range tombstones (0)
+    var rt_raw = [_]u8{ 0, 0, 0, 0 };
+    const rt_off = offset;
+    try sio.pwriteAll(h, &rt_raw, offset);
+    offset += rt_raw.len;
+    std.mem.writeInt(u32, &crc_b, Crc32c.hash(&rt_raw), .little);
+    try sio.pwriteAll(h, &crc_b, offset);
+    offset += 4;
+    const rt_sz: u32 = @intCast(rt_raw.len + 4);
+
+    // Legacy ZDBSST01 footer
+    var ftr: [footer_bytes]u8 = undefined;
+    std.mem.writeInt(u64, ftr[0..8], idx_off, .little);
+    std.mem.writeInt(u32, ftr[8..12], idx_sz, .little);
+    std.mem.writeInt(u64, ftr[12..20], bf_off, .little);
+    std.mem.writeInt(u32, ftr[20..24], bf_sz, .little);
+    std.mem.writeInt(u64, ftr[24..32], pbf_off, .little);
+    std.mem.writeInt(u32, ftr[32..36], pbf_sz, .little);
+    std.mem.writeInt(u64, ftr[36..44], rt_off, .little);
+    std.mem.writeInt(u32, ftr[44..48], rt_sz, .little);
+    std.mem.writeInt(u64, ftr[48..56], 1, .little);
+    std.mem.writeInt(u64, ftr[56..64], 3, .little);
+    std.mem.writeInt(u64, ftr[64..72], 3, .little);
+    std.mem.writeInt(u32, ftr[72..76], Crc32c.hash(ftr[0..72]), .little);
+    std.mem.writeInt(u64, ftr[76..84], sstable_magic, .little);
+    try sio.pwriteAll(h, &ftr, offset);
+    sio.close(h);
+
+    const r = try SstableReader.open(testing.allocator, sio, path);
+    defer r.close();
+    try testing.expectEqual(bloom_mod.HashVersion.v1_dual_wyhash_mod, r.bloom.hash_version);
+    try testing.expectEqual(bloom_mod.HashVersion.v1_dual_wyhash_mod, r.prefix_bloom.hash_version);
+
+    // Zero false negatives across point reads and prefix Bloom checks!
+    try testing.expect(r.mayContain(k1));
+    try testing.expect(r.mayContain(k2));
+    try testing.expect(r.mayContain(k3));
+    try testing.expect(r.mayContainPrefix(acme_pfx));
+    try testing.expect(r.mayContainPrefix(beta_pfx));
+
+    const r1 = try r.get(k1, 10, testing.allocator);
+    defer r1.deinit(testing.allocator);
+    try testing.expectEqualStrings("val-acme-1", r1.found.value);
+
+    const r2 = try r.get(k2, 10, testing.allocator);
+    defer r2.deinit(testing.allocator);
+    try testing.expectEqualStrings("val-acme-2", r2.found.value);
+
+    const r3 = try r.get(k3, 10, testing.allocator);
+    defer r3.deinit(testing.allocator);
+    try testing.expectEqualStrings("val-beta-1", r3.found.value);
+}

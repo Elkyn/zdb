@@ -477,7 +477,7 @@ test("Offline onConflict: resolves conflicts via retryWith and discard without q
     onOutboxReject: (e) => rejectedA.push(e.code),
     onConflict: ({ localValue, serverValue, retryWith }) => {
       conflictSeen = true;
-      const merged = {
+      const merged: Record<string, ZdbValue> = {
         ...(serverValue as Record<string, ZdbValue>),
         title: (localValue as Record<string, ZdbValue>).title,
       };

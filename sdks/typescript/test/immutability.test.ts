@@ -51,7 +51,7 @@ function makePageCursor(lastPath: string, lastScore: number): PageCursor {
   };
 }
 
-function createRecordingTransport(records: RecordEnvelope<Post>[]): {
+function createRecordingTransport(records: RecordEnvelope<ZdbValue>[]): {
   transport: ZdbTransport;
   queries: QueryRequest[];
   explains: QueryRequest[];
@@ -94,19 +94,22 @@ function createRecordingTransport(records: RecordEnvelope<Post>[]): {
     async executeExplain(req: QueryRequest): Promise<ExplainReport> {
       explains.push(snapshotRequest(req));
       return {
-        planKind: "scan",
+        planKind: 0,
+        indexId: null,
         indexName: "",
-        estimatedRows: BigInt(records.length),
-        rlsInjected: false,
+        recordsScanned: BigInt(records.length),
+        resultsReturned: BigInt(records.length),
+        rlsFiltered: 0n,
+        elapsedUs: 0n,
+        estimatedCost: 0n,
       };
     },
-    async executeMutate(env: MutationEnvelope): Promise<MutationReceipt> {
+    async executeMutate(_env: MutationEnvelope): Promise<MutationReceipt> {
       return {
-        clientId: env.clientId,
-        mutationId: env.mutationId,
-        committedRevision: 11n,
-        recordGeneration: 1n,
+        revision: 11n,
+        generation: 1n,
         status: 0,
+        result: ABSENT,
       };
     },
     async executeTx() {
@@ -156,8 +159,16 @@ function createRecordingTransport(records: RecordEnvelope<Post>[]): {
   return { transport, queries, explains, subscribes };
 }
 
-function seedPosts(): RecordEnvelope<Post>[] {
-  const mk = (id: string, payload: Post): RecordEnvelope<Post> => ({
+type SeedPost = {
+  title: string;
+  body: string;
+  status: "open" | "closed" | "draft";
+  score: number;
+  authorRef: string;
+};
+
+function seedPosts(): RecordEnvelope<ZdbValue>[] {
+  const mk = (id: string, payload: SeedPost): RecordEnvelope<ZdbValue> => ({
     partitionId: "p0",
     path: `/orgs/acme/posts/${id}`,
     revision: 1n,
@@ -487,7 +498,16 @@ class MockOfflineImmutabilityTransport implements OfflineTransport {
   }
 
   async executeExplain(): Promise<ExplainReport> {
-    return { planKind: "scan", indexName: "", estimatedRows: 0n, rlsInjected: false };
+    return {
+      planKind: 0,
+      indexId: null,
+      indexName: "",
+      recordsScanned: 0n,
+      resultsReturned: 0n,
+      rlsFiltered: 0n,
+      elapsedUs: 0n,
+      estimatedCost: 0n,
+    };
   }
 
   async executeMutate(env: MutationEnvelope): Promise<MutationReceipt> {
@@ -500,14 +520,13 @@ class MockOfflineImmutabilityTransport implements OfflineTransport {
       revision: this.revision,
       generation,
       deleted: false,
-      payload: env.payload,
+      payload: env.payload ?? ABSENT,
     });
     return {
-      clientId: env.clientId,
-      mutationId: env.mutationId,
-      committedRevision: this.revision,
-      recordGeneration: generation,
+      revision: this.revision,
+      generation,
       status: 0,
+      result: ABSENT,
     };
   }
 
@@ -535,7 +554,7 @@ test("OfflineZdbCollectionRef is 100% immutable across listSync(), get(), list()
     transport,
     storage,
     online: true,
-    identity: { tenant: "acme", subject: "alice" },
+    identity: { tenantId: "acme", subject: "alice" },
   });
   await client.init();
 

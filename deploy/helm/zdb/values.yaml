@@ -62,10 +62,17 @@ config:
 
 # Existing Kubernetes Secret containing role-separated >=32-byte AEAD secrets
 # (and optional HS256 JWT secret if not using OIDC JWKS exclusively).
+# During rolling key rotation, stage the previous key(s) in `existingSecret`
+# (e.g., `gateway-secret-prev` / `raft-secret-prev`) and set
+# `gatewaySecretPrevKey` / `raftSecretPrevKey` to those Secret key names so pods
+# inject `ZDB_GATEWAY_SECRET_PREV` / `ZDB_RAFT_SECRET_PREV` (with `optional: true`).
+# Reset both `*PrevKey` values back to `""` once rotation completes.
 secrets:
   existingSecret: zdb-cluster-secret
   gatewaySecretKey: gateway-secret
+  gatewaySecretPrevKey: ""
   raftSecretKey: raft-secret
+  raftSecretPrevKey: ""
   jwtHs256SecretKey: jwt-hs256-secret
 
 persistence:

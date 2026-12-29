@@ -127,11 +127,27 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.secrets.existingSecret }}
                   key: {{ .Values.secrets.gatewaySecretKey }}
+            {{- if .Values.secrets.gatewaySecretPrevKey }}
+            - name: ZDB_GATEWAY_SECRET_PREV
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret }}
+                  key: {{ .Values.secrets.gatewaySecretPrevKey }}
+                  optional: true
+            {{- end }}
             - name: ZDB_RAFT_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.secrets.existingSecret }}
                   key: {{ .Values.secrets.raftSecretKey }}
+            {{- if .Values.secrets.raftSecretPrevKey }}
+            - name: ZDB_RAFT_SECRET_PREV
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret }}
+                  key: {{ .Values.secrets.raftSecretPrevKey }}
+                  optional: true
+            {{- end }}
           livenessProbe:
             httpGet:
               path: {{ .Values.probes.liveness.path }}

@@ -2,11 +2,11 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const model = @import("../model/mod.zig");
 const codec = @import("../codec/mod.zig");
-const class_a = @import("class_a.zig");
+const types = @import("types.zig");
 const view_maintainer = @import("view_maintainer.zig");
 
 const ChangeEvent = model.ChangeEvent;
-const ResyncSignal = class_a.ResyncSignal;
+const ResyncSignal = types.ResyncSignal;
 const ViewDelta = view_maintainer.ViewDelta;
 const InvalidateSignal = view_maintainer.InvalidateSignal;
 
@@ -203,6 +203,18 @@ pub const BackpressureManager = struct {
         return conn.force_resync_pending;
     }
 
+    pub fn clearForceResync(self: *BackpressureManager, conn_id: u64) void {
+        const conn = self.connections.get(conn_id) orelse return;
+        conn.force_resync_pending = false;
+    }
+
+    /// Single-pass O(M) drain of all queued outbound items for `conn_id`.
+    /// Alias for `drainConnection` that clears `cq.queue`, resets `cq.pending_bytes`,
+    /// decrements tenant `pending_bytes`, and returns owned `OutboundItem`s tagged with `.sub_id`.
+    pub fn drainAllForConnection(self: *BackpressureManager, allocator: Allocator, conn_id: u64) Allocator.Error!DrainResult {
+        return self.drainConnection(allocator, conn_id);
+    }
+
     pub fn registerConnection(self: *BackpressureManager, conn_id: u64, tenant_id: []const u8) Allocator.Error!void {
         if (self.connections.contains(conn_id)) return;
         _ = try self.getOrCreateTenant(tenant_id);
@@ -293,6 +305,7 @@ pub const BackpressureManager = struct {
     pub fn enqueueChangeEvent(self: *BackpressureManager, sub_id: u64, ev: ChangeEvent) Allocator.Error!EnqueueStatus {
         const conn_id = self.sub_to_conn.get(sub_id) orelse return .connection_not_found;
         const bytes = estimateEventBytes(ev);
+        if (self.checkAndTripQuota(conn_id, bytes)) |status| return status;
         const cloned = try ev.clone(self.allocator);
         return self.enqueuePayload(conn_id, sub_id, bytes, .{ .change_event = cloned });
     }
@@ -300,6 +313,7 @@ pub const BackpressureManager = struct {
     pub fn enqueueViewDelta(self: *BackpressureManager, sub_id: u64, vd: ViewDelta) Allocator.Error!EnqueueStatus {
         const conn_id = self.sub_to_conn.get(sub_id) orelse return .connection_not_found;
         const bytes = estimateViewDeltaBytes(vd);
+        if (self.checkAndTripQuota(conn_id, bytes)) |status| return status;
         const cloned = try vd.clone(self.allocator);
         return self.enqueuePayload(conn_id, sub_id, bytes, .{ .view_delta = cloned });
     }
@@ -307,6 +321,7 @@ pub const BackpressureManager = struct {
     pub fn enqueueInvalidate(self: *BackpressureManager, sig: InvalidateSignal) Allocator.Error!EnqueueStatus {
         const conn_id = self.sub_to_conn.get(sig.sub_id) orelse return .connection_not_found;
         const bytes = estimateInvalidateBytes(sig);
+        if (self.checkAndTripQuota(conn_id, bytes)) |status| return status;
         const cloned = try sig.clone(self.allocator);
         return self.enqueuePayload(conn_id, sig.sub_id, bytes, .{ .invalidate = cloned });
     }
@@ -477,6 +492,29 @@ pub const BackpressureManager = struct {
         };
     }
 
+    fn checkAndTripQuota(self: *BackpressureManager, conn_id: u64, byte_size: usize) ?EnqueueStatus {
+        const cq = self.connections.get(conn_id) orelse return .connection_not_found;
+        if (cq.force_resync_pending) {
+            self.dropped_events_count += 1;
+            return .dropped_force_resync;
+        }
+        const t = self.tenants.get(cq.tenant_id).?;
+        const conn_over = self.config.max_pending_bytes > 0 and
+            (cq.pending_bytes +| byte_size > self.config.max_pending_bytes);
+        const tenant_over = self.config.max_tenant_pending_bytes > 0 and
+            (t.pending_bytes +| byte_size > self.config.max_tenant_pending_bytes);
+        if (conn_over or tenant_over) {
+            self.dropped_events_count += @intCast(cq.queue.items.len + 1);
+            for (cq.queue.items) |it| it.deinit(self.allocator);
+            cq.queue.clearRetainingCapacity();
+            self.releaseBytes(cq, cq.pending_bytes);
+            cq.force_resync_pending = true;
+            self.resync_triggered_count += 1;
+            return .dropped_force_resync;
+        }
+        return null;
+    }
+
     fn enqueuePayload(
         self: *BackpressureManager,
         conn_id: u64,
@@ -559,11 +597,21 @@ pub fn estimateViewDeltaBytes(vd: ViewDelta) usize {
     if (vd.record) |r| {
         total += r.partition_id.len + r.path.bytes.len + model.estimatePayloadBytes(r.payload);
     }
+    if (vd.full_payload) |fp| {
+        total += model.estimatePayloadBytes(fp);
+    }
     return total;
 }
 
 pub fn estimateInvalidateBytes(sig: InvalidateSignal) usize {
-    return 32 + sig.partition_id.len;
+    var total: usize = 32 + sig.partition_id.len;
+    if (sig.trigger_path) |tp| {
+        total += tp.bytes.len;
+    }
+    if (sig.trigger_doc) |td| {
+        total += model.estimatePayloadBytes(td);
+    }
+    return total;
 }
 
 test "BackpressureManager bounds memory, enforces quotas, and triggers FORCE_RESYNC" {
@@ -623,4 +671,62 @@ test "BackpressureManager bounds memory, enforces quotas, and triggers FORCE_RES
     try testing.expect(drained.force_resync != null);
     try testing.expectEqual(model.ErrorCode.force_resync, drained.force_resync.?.code);
     try testing.expectEqual(@as(usize, 0), drained.items.len);
+}
+
+test "BackpressureManager charges full recursive trigger_doc bytes on InvalidateSignal (16 subs x 64 KiB vs 128 KiB budget)" {
+    const testing = std.testing;
+    var bp = BackpressureManager.init(testing.allocator, .{
+        .max_pending_bytes = 128 * 1024,
+        .max_tenant_pending_bytes = 512 * 1024,
+        .max_subscriptions_per_conn = 64,
+        .max_subscriptions_per_tenant = 64,
+    });
+    defer bp.deinit();
+
+    try bp.registerConnection(1, "acme");
+    for (1..17) |i| {
+        try bp.addSubscription(1, @intCast(i));
+    }
+
+    const blob = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(blob);
+    @memset(blob, 'A');
+
+    const doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "blob", .value = .{ .string = blob } },
+    });
+    defer doc.deinit(testing.allocator);
+
+    const trig_path = try model.Path.parse("/orgs/acme/posts/p1");
+    var enqueued_count: usize = 0;
+    var dropped_count: usize = 0;
+
+    for (1..17) |i| {
+        const sig = InvalidateSignal{
+            .sub_id = @intCast(i),
+            .partition_id = "acme",
+            .revision = 1,
+            .trigger_path = trig_path,
+            .trigger_doc = doc,
+        };
+        try testing.expect(estimateInvalidateBytes(sig) > 64 * 1024);
+        const st = try bp.enqueueInvalidate(sig);
+        switch (st) {
+            .enqueued => enqueued_count += 1,
+            .dropped_force_resync => dropped_count += 1,
+            .connection_not_found => return error.TestUnexpectedResult,
+        }
+        try testing.expect(bp.pendingSocketBytes() <= 128 * 1024);
+    }
+
+    // With >64 KiB per invalidate signal and 128 KiB budget, at most 1 signal can fit before triggering FORCE_RESYNC
+    try testing.expect(enqueued_count <= 1);
+    try testing.expect(dropped_count >= 15);
+    try testing.expect(bp.isForceResyncPending(1));
+    try testing.expectEqual(@as(usize, 0), bp.pendingSocketBytes());
+
+    const drained = try bp.drainConnection(testing.allocator, 1);
+    defer drained.deinit(testing.allocator);
+    try testing.expect(drained.force_resync != null);
+    try testing.expectEqual(model.ErrorCode.force_resync, drained.force_resync.?.code);
 }

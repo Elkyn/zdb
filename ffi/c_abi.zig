@@ -547,13 +547,17 @@ pub const ZdbHandle = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        const val = self.partition_engine.get(path, auth, null) catch |err| switch (err) {
+        const snap = self.partition_engine.openSnapshot() catch return .{ .status = .internal_error, .bytes = null };
+        defer self.partition_engine.releaseSnapshot(snap);
+
+        const gm = self.partition_engine.getWithMetadata(abi_alloc, path, auth, snap.seq) catch |err| switch (err) {
             error.PermissionDenied => return .{ .status = .permission_denied, .bytes = null },
             error.NoMatchingBoundary => return .{ .status = .invalid_path, .bytes = null },
             else => return .{ .status = .internal_error, .bytes = null },
         };
-        defer val.deinit(abi_alloc);
+        defer gm.deinit(abi_alloc);
 
+        const val: Value = if (gm.found) gm.value else .absent;
         const enc = ffi_codec.encodeFfiValue(abi_alloc, val) catch return .{ .status = .internal_error, .bytes = null };
         return .{ .status = .ok, .bytes = enc };
     }
@@ -722,7 +726,9 @@ pub const ZdbHandle = struct {
                 self.partition_engine.index_mgr.setIndexState(id, state) catch return .not_found;
                 if (self.partition_engine.index_mgr.getIndex(id)) |updated| {
                     _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, updated, self.partition_engine.sync_wal) catch {
-                        self.partition_engine.index_mgr.setIndexState(id, prev_state) catch {};
+                        self.partition_engine.index_mgr.setIndexState(id, prev_state) catch |rollback_err| {
+                            std.log.warn("zdb c-abi: failed to roll back index {d} state after persist error: {s}", .{ id, @errorName(rollback_err) });
+                        };
                         return .internal_error;
                     };
                 }
@@ -913,6 +919,10 @@ pub const ZdbHandle = struct {
 
 // --- Exported C99 ABI Functions (`ffi/include/zdb.h`) ---
 
+inline fn cStatus(code: ErrorCode) c_int {
+    return @intCast(@backingInt(code));
+}
+
 pub export fn zdb_abi_version() callconv(.c) u32 {
     return 1;
 }
@@ -927,20 +937,20 @@ pub export fn zdb_open(
     data_dir: ?[*:0]const u8,
     config_json_or_null: ?[*:0]const u8,
     out: ?*?*ZdbHandle,
-) callconv(.c) u16 {
-    const dir_ptr = data_dir orelse return @backingInt(ErrorCode.invalid_argument);
-    const out_ptr = out orelse return @backingInt(ErrorCode.invalid_argument);
+) callconv(.c) c_int {
+    const dir_ptr = data_dir orelse return cStatus(.invalid_argument);
+    const out_ptr = out orelse return cStatus(.invalid_argument);
     out_ptr.* = null;
 
     const dir_slice = std.mem.span(dir_ptr);
     const cfg_slice: ?[]const u8 = if (config_json_or_null) |p| std.mem.span(p) else null;
 
     const h = ZdbHandle.open(dir_slice, cfg_slice) catch |err| switch (err) {
-        error.InvalidArgument => return @backingInt(ErrorCode.invalid_argument),
-        else => return @backingInt(ErrorCode.internal_error),
+        error.InvalidArgument => return cStatus(.invalid_argument),
+        else => return cStatus(.internal_error),
     };
     out_ptr.* = h;
-    return @backingInt(ErrorCode.ok);
+    return cStatus(.ok);
 }
 
 pub export fn zdb_close(handle: ?*ZdbHandle) callconv(.c) void {
@@ -954,7 +964,7 @@ pub export fn zdb_mutate(
     wire_req: ?[*]const u8,
     req_len: usize,
     out: ?*ZdbBuffer,
-) callconv(.c) u16 {
+) callconv(.c) c_int {
     return zdb_mutate_auth(handle, wire_req, req_len, null, 0, out);
 }
 
@@ -965,19 +975,19 @@ pub export fn zdb_mutate_auth(
     auth_ctx_or_null: ?[*]const u8,
     auth_len: usize,
     out: ?*ZdbBuffer,
-) callconv(.c) u16 {
-    const h = handle orelse return @backingInt(ErrorCode.invalid_argument);
-    const req_ptr = wire_req orelse return @backingInt(ErrorCode.invalid_argument);
-    const out_buf = out orelse return @backingInt(ErrorCode.invalid_argument);
+) callconv(.c) c_int {
+    const h = handle orelse return cStatus(.invalid_argument);
+    const req_ptr = wire_req orelse return cStatus(.invalid_argument);
+    const out_buf = out orelse return cStatus(.invalid_argument);
     out_buf.* = .{};
 
     const auth_slice: ?[]const u8 = if (auth_ctx_or_null) |ap| if (auth_len > 0) ap[0..auth_len] else null else null;
     const res = h.executeMutateWithAuth(req_ptr[0..req_len], auth_slice);
     if (res.frame) |frame| {
         defer abi_alloc.free(frame);
-        writeBufferArena(out_buf, frame) catch return @backingInt(ErrorCode.internal_error);
+        writeBufferArena(out_buf, frame) catch return cStatus(.internal_error);
     }
-    return @backingInt(res.status);
+    return cStatus(res.status);
 }
 
 pub export fn zdb_query(
@@ -985,7 +995,7 @@ pub export fn zdb_query(
     wire_req: ?[*]const u8,
     req_len: usize,
     out: ?*ZdbBuffer,
-) callconv(.c) u16 {
+) callconv(.c) c_int {
     return zdb_query_auth(handle, wire_req, req_len, null, 0, out);
 }
 
@@ -996,19 +1006,19 @@ pub export fn zdb_query_auth(
     auth_ctx_or_null: ?[*]const u8,
     auth_len: usize,
     out: ?*ZdbBuffer,
-) callconv(.c) u16 {
-    const h = handle orelse return @backingInt(ErrorCode.invalid_argument);
-    const req_ptr = wire_req orelse return @backingInt(ErrorCode.invalid_argument);
-    const out_buf = out orelse return @backingInt(ErrorCode.invalid_argument);
+) callconv(.c) c_int {
+    const h = handle orelse return cStatus(.invalid_argument);
+    const req_ptr = wire_req orelse return cStatus(.invalid_argument);
+    const out_buf = out orelse return cStatus(.invalid_argument);
     out_buf.* = .{};
 
     const auth_slice: ?[]const u8 = if (auth_ctx_or_null) |ap| if (auth_len > 0) ap[0..auth_len] else null else null;
     const res = h.executeQueryWithAuth(req_ptr[0..req_len], auth_slice);
     if (res.frame) |frame| {
         defer abi_alloc.free(frame);
-        writeBufferArena(out_buf, frame) catch return @backingInt(ErrorCode.internal_error);
+        writeBufferArena(out_buf, frame) catch return cStatus(.internal_error);
     }
-    return @backingInt(res.status);
+    return cStatus(res.status);
 }
 
 pub export fn zdb_explain(
@@ -1016,7 +1026,7 @@ pub export fn zdb_explain(
     wire_req: ?[*]const u8,
     req_len: usize,
     out: ?*ZdbBuffer,
-) callconv(.c) u16 {
+) callconv(.c) c_int {
     return zdb_explain_auth(handle, wire_req, req_len, null, 0, out);
 }
 
@@ -1027,19 +1037,19 @@ pub export fn zdb_explain_auth(
     auth_ctx_or_null: ?[*]const u8,
     auth_len: usize,
     out: ?*ZdbBuffer,
-) callconv(.c) u16 {
-    const h = handle orelse return @backingInt(ErrorCode.invalid_argument);
-    const req_ptr = wire_req orelse return @backingInt(ErrorCode.invalid_argument);
-    const out_buf = out orelse return @backingInt(ErrorCode.invalid_argument);
+) callconv(.c) c_int {
+    const h = handle orelse return cStatus(.invalid_argument);
+    const req_ptr = wire_req orelse return cStatus(.invalid_argument);
+    const out_buf = out orelse return cStatus(.invalid_argument);
     out_buf.* = .{};
 
     const auth_slice: ?[]const u8 = if (auth_ctx_or_null) |ap| if (auth_len > 0) ap[0..auth_len] else null else null;
     const res = h.executeExplainWithAuth(req_ptr[0..req_len], auth_slice);
     if (res.frame) |frame| {
         defer abi_alloc.free(frame);
-        writeBufferArena(out_buf, frame) catch return @backingInt(ErrorCode.internal_error);
+        writeBufferArena(out_buf, frame) catch return cStatus(.internal_error);
     }
-    return @backingInt(res.status);
+    return cStatus(res.status);
 }
 
 pub export fn zdb_get(
@@ -1048,40 +1058,40 @@ pub export fn zdb_get(
     auth_ctx_or_null: ?[*]const u8,
     auth_len: usize,
     out: ?*ZdbBuffer,
-) callconv(.c) u16 {
-    const h = handle orelse return @backingInt(ErrorCode.invalid_argument);
-    const p_ptr = path orelse return @backingInt(ErrorCode.invalid_argument);
-    const out_buf = out orelse return @backingInt(ErrorCode.invalid_argument);
+) callconv(.c) c_int {
+    const h = handle orelse return cStatus(.invalid_argument);
+    const p_ptr = path orelse return cStatus(.invalid_argument);
+    const out_buf = out orelse return cStatus(.invalid_argument);
     out_buf.* = .{};
 
     const auth_slice: ?[]const u8 = if (auth_ctx_or_null) |ap| ap[0..auth_len] else null;
     const res = h.executeGet(std.mem.span(p_ptr), auth_slice);
     if (res.bytes) |b| {
         defer abi_alloc.free(b);
-        writeBufferArena(out_buf, b) catch return @backingInt(ErrorCode.internal_error);
+        writeBufferArena(out_buf, b) catch return cStatus(.internal_error);
     }
-    return @backingInt(res.status);
+    return cStatus(res.status);
 }
 
 pub export fn zdb_register_index(
     handle: ?*ZdbHandle,
     index_def_wire_or_json: ?[*]const u8,
     def_len: usize,
-) callconv(.c) u16 {
-    const h = handle orelse return @backingInt(ErrorCode.invalid_argument);
-    const ptr = index_def_wire_or_json orelse return @backingInt(ErrorCode.invalid_argument);
-    return @backingInt(h.registerIndex(ptr[0..def_len]));
+) callconv(.c) c_int {
+    const h = handle orelse return cStatus(.invalid_argument);
+    const ptr = index_def_wire_or_json orelse return cStatus(.invalid_argument);
+    return cStatus(h.registerIndex(ptr[0..def_len]));
 }
 
 pub export fn zdb_register_policy(
     handle: ?*ZdbHandle,
     pattern: ?[*:0]const u8,
     rules_json: ?[*:0]const u8,
-) callconv(.c) u16 {
-    const h = handle orelse return @backingInt(ErrorCode.invalid_argument);
-    const p_ptr = pattern orelse return @backingInt(ErrorCode.invalid_argument);
-    const r_ptr = rules_json orelse return @backingInt(ErrorCode.invalid_argument);
-    return @backingInt(h.registerPolicy(std.mem.span(p_ptr), std.mem.span(r_ptr)));
+) callconv(.c) c_int {
+    const h = handle orelse return cStatus(.invalid_argument);
+    const p_ptr = pattern orelse return cStatus(.invalid_argument);
+    const r_ptr = rules_json orelse return cStatus(.invalid_argument);
+    return cStatus(h.registerPolicy(std.mem.span(p_ptr), std.mem.span(r_ptr)));
 }
 
 pub export fn zdb_pull_changes(
@@ -1089,29 +1099,29 @@ pub export fn zdb_pull_changes(
     partition_id: ?[*:0]const u8,
     after_rev: u64,
     out: ?*ZdbBuffer,
-) callconv(.c) u16 {
-    const h = handle orelse return @backingInt(ErrorCode.invalid_argument);
-    const pid_ptr = partition_id orelse return @backingInt(ErrorCode.invalid_argument);
-    const out_buf = out orelse return @backingInt(ErrorCode.invalid_argument);
+) callconv(.c) c_int {
+    const h = handle orelse return cStatus(.invalid_argument);
+    const pid_ptr = partition_id orelse return cStatus(.invalid_argument);
+    const out_buf = out orelse return cStatus(.invalid_argument);
     out_buf.* = .{};
 
     const res = h.pullChanges(std.mem.span(pid_ptr), after_rev);
     if (res.frame) |frame| {
         defer abi_alloc.free(frame);
-        writeBufferArena(out_buf, frame) catch return @backingInt(ErrorCode.internal_error);
+        writeBufferArena(out_buf, frame) catch return cStatus(.internal_error);
     }
-    return @backingInt(res.status);
+    return cStatus(res.status);
 }
 
-pub export fn zdb_stats_json(handle: ?*ZdbHandle, out: ?*ZdbBuffer) callconv(.c) u16 {
-    const h = handle orelse return @backingInt(ErrorCode.invalid_argument);
-    const out_buf = out orelse return @backingInt(ErrorCode.invalid_argument);
+pub export fn zdb_stats_json(handle: ?*ZdbHandle, out: ?*ZdbBuffer) callconv(.c) c_int {
+    const h = handle orelse return cStatus(.invalid_argument);
+    const out_buf = out orelse return cStatus(.invalid_argument);
     out_buf.* = .{};
 
-    const json = h.statsJson() catch return @backingInt(ErrorCode.internal_error);
+    const json = h.statsJson() catch return cStatus(.internal_error);
     defer abi_alloc.free(json);
-    writeBufferArena(out_buf, json) catch return @backingInt(ErrorCode.internal_error);
-    return @backingInt(ErrorCode.ok);
+    writeBufferArena(out_buf, json) catch return cStatus(.internal_error);
+    return cStatus(.ok);
 }
 
 pub export fn zdb_value_compare(
@@ -1120,14 +1130,14 @@ pub export fn zdb_value_compare(
     b_enc: ?[*]const u8,
     b_len: usize,
     out_cmp: ?*i32,
-) callconv(.c) u16 {
-    const ap = a_enc orelse return @backingInt(ErrorCode.invalid_argument);
-    const bp = b_enc orelse return @backingInt(ErrorCode.invalid_argument);
-    const cmp_ptr = out_cmp orelse return @backingInt(ErrorCode.invalid_argument);
+) callconv(.c) c_int {
+    const ap = a_enc orelse return cStatus(.invalid_argument);
+    const bp = b_enc orelse return cStatus(.invalid_argument);
+    const cmp_ptr = out_cmp orelse return cStatus(.invalid_argument);
 
-    const va = ffi_codec.decodeFfiValue(abi_alloc, ap[0..a_len]) catch return @backingInt(ErrorCode.invalid_argument);
+    const va = ffi_codec.decodeFfiValue(abi_alloc, ap[0..a_len]) catch return cStatus(.invalid_argument);
     defer va.deinit(abi_alloc);
-    const vb = ffi_codec.decodeFfiValue(abi_alloc, bp[0..b_len]) catch return @backingInt(ErrorCode.invalid_argument);
+    const vb = ffi_codec.decodeFfiValue(abi_alloc, bp[0..b_len]) catch return cStatus(.invalid_argument);
     defer vb.deinit(abi_alloc);
 
     cmp_ptr.* = switch (Value.compare(va, vb)) {
@@ -1135,7 +1145,7 @@ pub export fn zdb_value_compare(
         .eq => 0,
         .gt => 1,
     };
-    return @backingInt(ErrorCode.ok);
+    return cStatus(.ok);
 }
 
 pub export fn zdb_bucket_fnv1a(id: ?[*]const u8, id_len: usize, n: u32) callconv(.c) u32 {
@@ -1246,14 +1256,14 @@ test "c_abi zdb_mutate_auth, zdb_query_auth, zdb_explain_auth and DoS count guar
     defer testing.allocator.free(tmp_z);
 
     var handle: ?*ZdbHandle = null;
-    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_open(tmp_z.ptr, "{\"allow_anonymous\":false}", &handle));
+    try testing.expectEqual(cStatus(.ok), zdb_open(tmp_z.ptr, "{\"allow_anonymous\":false}", &handle));
     defer zdb_close(handle);
 
     // Register permissive policy for authenticated users with claims.role == "member"
     const policy_rules =
         \\{"can_get":"auth.authenticated == true && auth.claims.role == \"member\"","can_list":"auth.authenticated == true && auth.claims.role == \"member\"","can_create":"auth.authenticated == true && auth.claims.role == \"member\"","can_update":"auth.authenticated == true && auth.claims.role == \"member\"","can_delete":"auth.authenticated == true && auth.claims.role == \"member\""}
     ;
-    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_register_policy(handle, "/orgs/$orgId/posts/$postId", policy_rules));
+    try testing.expectEqual(cStatus(.ok), zdb_register_policy(handle, "/orgs/$orgId/posts/$postId", policy_rules));
 
     // Build MutateReq wire frame
     var m_payload: std.ArrayList(u8) = .empty;
@@ -1276,12 +1286,12 @@ test "c_abi zdb_mutate_auth, zdb_query_auth, zdb_explain_auth and DoS count guar
 
     // Unauthenticated zdb_mutate fails with permission_denied
     var out_buf: ZdbBuffer = .{};
-    try testing.expectEqual(@backingInt(ErrorCode.permission_denied), zdb_mutate(handle, m_frame.ptr, m_frame.len, &out_buf));
+    try testing.expectEqual(cStatus(.permission_denied), zdb_mutate(handle, m_frame.ptr, m_frame.len, &out_buf));
     zdb_buffer_free(&out_buf);
 
     // Authenticated zdb_mutate_auth succeeds
     const auth_json = "{\"uid\":\"u1\",\"authenticated\":true,\"claims\":{\"role\":\"member\"}}";
-    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_mutate_auth(handle, m_frame.ptr, m_frame.len, auth_json.ptr, auth_json.len, &out_buf));
+    try testing.expectEqual(cStatus(.ok), zdb_mutate_auth(handle, m_frame.ptr, m_frame.len, auth_json.ptr, auth_json.len, &out_buf));
     zdb_buffer_free(&out_buf);
 
     // Build QueryReq wire frame (collection /orgs/o1/posts)
@@ -1297,15 +1307,15 @@ test "c_abi zdb_mutate_auth, zdb_query_auth, zdb_explain_auth and DoS count guar
     defer testing.allocator.free(q_frame);
 
     // Unauthenticated zdb_query / zdb_explain fail
-    try testing.expectEqual(@backingInt(ErrorCode.permission_denied), zdb_query(handle, q_frame.ptr, q_frame.len, &out_buf));
+    try testing.expectEqual(cStatus(.permission_denied), zdb_query(handle, q_frame.ptr, q_frame.len, &out_buf));
     zdb_buffer_free(&out_buf);
-    try testing.expectEqual(@backingInt(ErrorCode.permission_denied), zdb_explain(handle, q_frame.ptr, q_frame.len, &out_buf));
+    try testing.expectEqual(cStatus(.permission_denied), zdb_explain(handle, q_frame.ptr, q_frame.len, &out_buf));
     zdb_buffer_free(&out_buf);
 
     // Authenticated zdb_query_auth / zdb_explain_auth succeed
-    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_query_auth(handle, q_frame.ptr, q_frame.len, auth_json.ptr, auth_json.len, &out_buf));
+    try testing.expectEqual(cStatus(.ok), zdb_query_auth(handle, q_frame.ptr, q_frame.len, auth_json.ptr, auth_json.len, &out_buf));
     zdb_buffer_free(&out_buf);
-    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_explain_auth(handle, q_frame.ptr, q_frame.len, auth_json.ptr, auth_json.len, &out_buf));
+    try testing.expectEqual(cStatus(.ok), zdb_explain_auth(handle, q_frame.ptr, q_frame.len, auth_json.ptr, auth_json.len, &out_buf));
     zdb_buffer_free(&out_buf);
 
     // DoS guard: QueryReq with fcount = 0xFFFFFFFF fails fast with invalid_argument
@@ -1316,7 +1326,7 @@ test "c_abi zdb_mutate_auth, zdb_query_auth, zdb_explain_auth and DoS count guar
     try wire.writeU32Le(&dos_payload, testing.allocator, 0xFFFF_FFFF);
     const dos_frame = try wire.encodeFrame(testing.allocator, .query_req, 0, 3, dos_payload.items);
     defer testing.allocator.free(dos_frame);
-    try testing.expectEqual(@backingInt(ErrorCode.invalid_argument), zdb_query_auth(handle, dos_frame.ptr, dos_frame.len, auth_json.ptr, auth_json.len, &out_buf));
+    try testing.expectEqual(cStatus(.invalid_argument), zdb_query_auth(handle, dos_frame.ptr, dos_frame.len, auth_json.ptr, auth_json.len, &out_buf));
     zdb_buffer_free(&out_buf);
 }
 
@@ -1336,13 +1346,13 @@ test "c_abi persists RLS policies, memberships, and security_version across clos
     // 1. Open, grant membership + register RLS policy, write doc d1 as alice, close
     {
         var handle: ?*ZdbHandle = null;
-        try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_open(tmp_z.ptr, "{\"allow_anonymous\":false}", &handle));
+        try testing.expectEqual(cStatus(.ok), zdb_open(tmp_z.ptr, "{\"allow_anonymous\":false}", &handle));
         defer zdb_close(handle);
 
         const rules =
             \\{"memberships":[{"org_id":"org1","uid":"alice","role":"editor"}],"can_get":"isMember($orgId)","can_list":"isMember($orgId)","can_create":"isMember($orgId)","can_update":"isMember($orgId)","can_delete":"isMember($orgId)"}
         ;
-        try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_register_policy(handle, "/orgs/$orgId/posts/$postId", rules));
+        try testing.expectEqual(cStatus(.ok), zdb_register_policy(handle, "/orgs/$orgId/posts/$postId", rules));
         sec_ver_before = handle.?.security_tracker.currentVersion();
         try testing.expect(sec_ver_before > 1);
 
@@ -1365,16 +1375,16 @@ test "c_abi persists RLS policies, memberships, and security_version across clos
         defer testing.allocator.free(m_frame);
 
         var out_buf: ZdbBuffer = .{};
-        try testing.expectEqual(@backingInt(ErrorCode.permission_denied), zdb_mutate_auth(handle, m_frame.ptr, m_frame.len, bob_auth.ptr, bob_auth.len, &out_buf));
+        try testing.expectEqual(cStatus(.permission_denied), zdb_mutate_auth(handle, m_frame.ptr, m_frame.len, bob_auth.ptr, bob_auth.len, &out_buf));
         zdb_buffer_free(&out_buf);
-        try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_mutate_auth(handle, m_frame.ptr, m_frame.len, alice_auth.ptr, alice_auth.len, &out_buf));
+        try testing.expectEqual(cStatus(.ok), zdb_mutate_auth(handle, m_frame.ptr, m_frame.len, alice_auth.ptr, alice_auth.len, &out_buf));
         zdb_buffer_free(&out_buf);
     }
 
     // 2. Reopen on the SAME data_dir WITHOUT calling zdb_register_policy again!
     {
         var handle: ?*ZdbHandle = null;
-        try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_open(tmp_z.ptr, "{\"allow_anonymous\":false}", &handle));
+        try testing.expectEqual(cStatus(.ok), zdb_open(tmp_z.ptr, "{\"allow_anonymous\":false}", &handle));
         defer zdb_close(handle);
 
         try testing.expectEqual(sec_ver_before, handle.?.security_tracker.currentVersion());
@@ -1393,23 +1403,23 @@ test "c_abi persists RLS policies, memberships, and security_version across clos
         var out_buf: ZdbBuffer = .{};
         // bob receives `.absent` (indistinguishable from missing doc, zero existence oracle) after reopen
         const doc_path = "/orgs/org1/posts/d1";
-        try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_get(handle, doc_path, bob_auth.ptr, bob_auth.len, &out_buf));
+        try testing.expectEqual(cStatus(.ok), zdb_get(handle, doc_path, bob_auth.ptr, bob_auth.len, &out_buf));
         try testing.expect(out_buf.ptr != null and out_buf.len == 1 and out_buf.ptr.?[0] == @backingInt(model.ValueTag.absent));
         zdb_buffer_free(&out_buf);
 
         // bob's collection query returns 0 visible rows (filtered by persisted RLS)
-        try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_query_auth(handle, q_frame.ptr, q_frame.len, bob_auth.ptr, bob_auth.len, &out_buf));
+        try testing.expectEqual(cStatus(.ok), zdb_query_auth(handle, q_frame.ptr, q_frame.len, bob_auth.ptr, bob_auth.len, &out_buf));
         try testing.expect(out_buf.ptr != null and out_buf.len > 0);
         try testing.expect(std.mem.find(u8, out_buf.ptr.?[0..out_buf.len], "persisted-rls") == null);
         zdb_buffer_free(&out_buf);
 
         // alice is STILL allowed point-get and collection query after reopen and sees d1
-        try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_get(handle, doc_path, alice_auth.ptr, alice_auth.len, &out_buf));
+        try testing.expectEqual(cStatus(.ok), zdb_get(handle, doc_path, alice_auth.ptr, alice_auth.len, &out_buf));
         try testing.expect(out_buf.ptr != null and out_buf.len > 0);
         try testing.expect(std.mem.find(u8, out_buf.ptr.?[0..out_buf.len], "persisted-rls") != null);
         zdb_buffer_free(&out_buf);
 
-        try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_query_auth(handle, q_frame.ptr, q_frame.len, alice_auth.ptr, alice_auth.len, &out_buf));
+        try testing.expectEqual(cStatus(.ok), zdb_query_auth(handle, q_frame.ptr, q_frame.len, alice_auth.ptr, alice_auth.len, &out_buf));
         try testing.expect(out_buf.ptr != null and out_buf.len > 0);
         const slice = out_buf.ptr.?[0..out_buf.len];
         try testing.expect(std.mem.find(u8, slice, "persisted-rls") != null);
@@ -1427,21 +1437,21 @@ test "JWT secret blocks unsigned JSON auth bypass and zdb_pull_changes enforces 
 
     var handle: ?*ZdbHandle = null;
     const cfg = "{\"allow_anonymous\":false,\"jwt_hs256_secret\":\"super-secret-hs256-key-for-cabi-test\"}";
-    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_open(dir_z.ptr, cfg, &handle));
+    try testing.expectEqual(cStatus(.ok), zdb_open(dir_z.ptr, cfg, &handle));
     defer zdb_close(handle);
 
     // Forged unsigned JSON auth context MUST be rejected when jwt_hs256_secret is configured
     const forged_json = "{\"uid\":\"admin\",\"authenticated\":true,\"claims\":{\"admin\":true}}";
     var out_buf: ZdbBuffer = .{};
     try testing.expectEqual(
-        @backingInt(ErrorCode.permission_denied),
+        cStatus(.permission_denied),
         zdb_get(handle, "/orgs/acme/posts/p1", forged_json.ptr, forged_json.len, &out_buf),
     );
     zdb_buffer_free(&out_buf);
 
     // Unauthenticated zdb_pull_changes MUST be rejected when allow_anonymous is false
     try testing.expectEqual(
-        @backingInt(ErrorCode.permission_denied),
+        cStatus(.permission_denied),
         zdb_pull_changes(handle, "acme", 0, &out_buf),
     );
     zdb_buffer_free(&out_buf);
@@ -1449,7 +1459,7 @@ test "JWT secret blocks unsigned JSON auth bypass and zdb_pull_changes enforces 
     // Invalid integer in config JSON is rejected cleanly
     var bad_handle: ?*ZdbHandle = null;
     try testing.expectEqual(
-        @backingInt(ErrorCode.invalid_argument),
+        cStatus(.invalid_argument),
         zdb_open(dir_z.ptr, "{\"max_payload_bytes\":0}", &bad_handle),
     );
     try testing.expect(bad_handle == null);
@@ -1464,13 +1474,13 @@ test "Native zdb_explain_auth redacts rls_filtered & records_scanned for non-adm
     defer testing.allocator.free(dir_z);
 
     var handle: ?*ZdbHandle = null;
-    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_open(dir_z.ptr, "{\"allow_anonymous\":false}", &handle));
+    try testing.expectEqual(cStatus(.ok), zdb_open(dir_z.ptr, "{\"allow_anonymous\":false}", &handle));
     defer zdb_close(handle);
 
     const rules =
         \\{"can_get":"record.public == true || record.owner == auth.uid","can_list":"record.public == true || record.owner == auth.uid","can_create":"auth.authenticated","can_update":"auth.authenticated"}
     ;
-    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_register_policy(handle, "/orgs/$orgId/posts/$postId", rules));
+    try testing.expectEqual(cStatus(.ok), zdb_register_policy(handle, "/orgs/$orgId/posts/$postId", rules));
 
     const alice_auth = "{\"uid\":\"alice\",\"authenticated\":true,\"claims\":{}}";
     const bob_auth = "{\"uid\":\"bob\",\"authenticated\":true,\"claims\":{}}";
@@ -1498,7 +1508,7 @@ test "Native zdb_explain_auth redacts rls_filtered & records_scanned for non-adm
     defer testing.allocator.free(m_frame);
 
     var out_buf: ZdbBuffer = .{};
-    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_mutate_auth(handle, m_frame.ptr, m_frame.len, alice_auth.ptr, alice_auth.len, &out_buf));
+    try testing.expectEqual(cStatus(.ok), zdb_mutate_auth(handle, m_frame.ptr, m_frame.len, alice_auth.ptr, alice_auth.len, &out_buf));
     zdb_buffer_free(&out_buf);
 
     // Build ExplainReq for /orgs/acme/secrets
@@ -1514,7 +1524,7 @@ test "Native zdb_explain_auth redacts rls_filtered & records_scanned for non-adm
     defer testing.allocator.free(q_frame);
 
     // Non-admin Bob MUST see redacted diagnostics (records_scanned=0, rls_filtered=0)
-    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_explain_auth(handle, q_frame.ptr, q_frame.len, bob_auth.ptr, bob_auth.len, &out_buf));
+    try testing.expectEqual(cStatus(.ok), zdb_explain_auth(handle, q_frame.ptr, q_frame.len, bob_auth.ptr, bob_auth.len, &out_buf));
     defer zdb_buffer_free(&out_buf);
     const bbytes = out_buf.ptr.?[0..out_buf.len];
     var bpos: usize = wire.header_size;
@@ -1530,7 +1540,7 @@ test "Native zdb_explain_auth redacts rls_filtered & records_scanned for non-adm
 
     // Admin retains full diagnostics (records_scanned >= 1, rls_filtered == 1)
     var adm_buf: ZdbBuffer = .{};
-    try testing.expectEqual(@backingInt(ErrorCode.ok), zdb_explain_auth(handle, q_frame.ptr, q_frame.len, admin_auth.ptr, admin_auth.len, &adm_buf));
+    try testing.expectEqual(cStatus(.ok), zdb_explain_auth(handle, q_frame.ptr, q_frame.len, admin_auth.ptr, admin_auth.len, &adm_buf));
     defer zdb_buffer_free(&adm_buf);
     const abytes = adm_buf.ptr.?[0..adm_buf.len];
     var apos: usize = wire.header_size;
@@ -1542,4 +1552,28 @@ test "Native zdb_explain_auth redacts rls_filtered & records_scanned for non-adm
     const a_filtered = try wire.readU64Le(abytes, &apos);
     try testing.expect(a_scanned >= 1);
     try testing.expectEqual(@as(u64, 1), a_filtered);
+}
+
+test "C-ABI ZdbStatus exports match 32-bit c_int enum ABI" {
+    comptime {
+        const exports = .{
+            zdb_open,
+            zdb_mutate,
+            zdb_mutate_auth,
+            zdb_query,
+            zdb_query_auth,
+            zdb_explain,
+            zdb_explain_auth,
+            zdb_get,
+            zdb_register_index,
+            zdb_register_policy,
+            zdb_pull_changes,
+            zdb_stats_json,
+            zdb_value_compare,
+        };
+        for (exports) |f| {
+            const ret = @typeInfo(@TypeOf(f)).@"fn".return_type.?;
+            if (ret != c_int) @compileError("ZdbStatus C-ABI export must return c_int");
+        }
+    }
 }

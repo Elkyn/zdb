@@ -183,7 +183,7 @@ fn handleAuthReq(
     const auth_ctx = self.validateJwt(token, sec_ver) catch {
         return encodeErrorFrame(allocator, request_id, .permission_denied, "JWT validation failed", "");
     };
-    errdefer auth_ctx.deinit(self.allocator);
+    defer auth_ctx.deinit(self.allocator);
 
     const subject_dup = try allocator.dupe(u8, auth_ctx.uid);
     defer allocator.free(subject_dup);
@@ -191,7 +191,6 @@ fn handleAuthReq(
     if (ws_conn) |conn| {
         const exp_sec: ?i64 = auth_ctx.effectiveExpSec();
         const cloned = try auth_ctx.clone(self.allocator);
-        auth_ctx.deinit(self.allocator);
 
         const same_identity = if (conn.auth) |old| sameAuthIdentity(old, cloned) else false;
         if (conn.auth) |old| old.deinit(self.allocator);
@@ -206,8 +205,6 @@ fn handleAuthReq(
             // Explicit same-subject refresh: rebind active subscriptions with refreshed claims & exp.
             self.rebindWsConnSubscriptions(conn, cloned);
         }
-    } else {
-        auth_ctx.deinit(self.allocator);
     }
 
     var out: std.ArrayList(u8) = .empty;

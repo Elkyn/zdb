@@ -58,6 +58,13 @@ pub fn build(b: *std.Build) void {
     });
     const run_core_tests = b.addRunArtifact(core_tests);
 
+    const core_security_tests = b.addTest(.{
+        .name = "zdb-core-security-tests",
+        .root_module = core_mod,
+        .filters = &.{ "security.", "partition.receipts." },
+    });
+    const run_core_security_tests = b.addRunArtifact(core_security_tests);
+
     const server_test_mod = b.createModule(.{
         .root_source_file = b.path("server/main.zig"),
         .target = target,
@@ -116,7 +123,9 @@ pub fn build(b: *std.Build) void {
     test_storage_step.dependOn(&suite_runs[@backingInt(SuiteId.engine_query)].step);
     test_storage_step.dependOn(&suite_runs[@backingInt(SuiteId.security_auth_rls)].step);
 
-    const test_security_step = b.step("test-security", "Run authentication, RLS, HTTP/WS, gateway/cluster, archive/PITR, and C-ABI security tests");
+    const test_security_step = b.step("test-security", "Run core security/receipts, server unit, authentication, RLS, HTTP/WS, gateway/cluster, archive/PITR, and C-ABI security tests");
+    test_security_step.dependOn(&run_core_security_tests.step);
+    test_security_step.dependOn(&run_server_tests.step);
     test_security_step.dependOn(&suite_runs[@backingInt(SuiteId.security_auth_rls)].step);
     test_security_step.dependOn(&suite_runs[@backingInt(SuiteId.gateway_cluster)].step);
     test_security_step.dependOn(&suite_runs[@backingInt(SuiteId.server_http_ws)].step);

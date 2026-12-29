@@ -75,6 +75,7 @@ class AuthAwareMockTransport implements OfflineTransport {
   readonly records = new Map<string, RecordEnvelope>();
   readonly sentMutations: Array<{ subject: string; env: MutationEnvelope }> = [];
   revision = 1n;
+  subscribe?: OfflineTransport["subscribe"];
 
   nextMutationId(): string {
     return `m-${this.nextMut++}`;
@@ -718,7 +719,7 @@ test("Stale in-flight query, includedRefs, watch callbacks, and outbox drains ca
 
   let nextQueryDeferred: ReturnType<typeof createDeferred<QueryResponse>> | null = null;
   let nextMutateDeferred: ReturnType<typeof createDeferred<MutationReceipt>> | null = null;
-  let capturedWatchCb: WatchCallback | null = null;
+  const watchCapture: { cb: WatchCallback | null } = { cb: null };
   let unsubscribedCount = 0;
 
   const transport = new AuthAwareMockTransport();
@@ -746,7 +747,7 @@ test("Stale in-flight query, includedRefs, watch callbacks, and outbox drains ca
     _kind: SubscriptionKind,
     onEvent: WatchCallback,
   ): Promise<{ ack: SubscribeAck; unsubscribe: () => Promise<void> }> => {
-    capturedWatchCb = onEvent;
+    watchCapture.cb = onEvent;
     return {
       ack: {
         subscriptionId: 1n,
@@ -782,7 +783,7 @@ test("Stale in-flight query, includedRefs, watch callbacks, and outbox drains ca
   const unwatch = await client.at("/orgs/acme/posts/alice-secret").watch((env) => {
     watchDeliveries.push(env);
   });
-  assert.ok(capturedWatchCb !== null, "Remote watch callback should be registered");
+  assert.ok(watchCapture.cb !== null, "Remote watch callback should be registered");
 
   // 2. Start Alice's executeQuery AND executeQueryEnvelope (with includedRefs) using deferred promises
   const deferredExec = createDeferred<QueryResponse>();
@@ -841,6 +842,7 @@ test("Stale in-flight query, includedRefs, watch callbacks, and outbox drains ca
   // Fire delayed remote watch delta from Alice's old subscription
   const delayedEvent: WatchEvent = {
     type: "delta",
+    subscriptionId: 1n,
     deltas: [
       {
         partitionId: "acme",
@@ -856,7 +858,8 @@ test("Stale in-flight query, includedRefs, watch callbacks, and outbox drains ca
       },
     ],
   };
-  capturedWatchCb!(delayedEvent);
+  assert.ok(watchCapture.cb !== null);
+  watchCapture.cb(delayedEvent);
   await new Promise((r) => setTimeout(r, 15));
 
   // Verify direct store-boundary stale generation write is also rejected

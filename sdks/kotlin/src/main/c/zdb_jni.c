@@ -5,6 +5,10 @@
 
 #include "zdb.h"
 
+static ZdbStatus normalize_status(ZdbStatus status) {
+    return (ZdbStatus)((uint16_t)status);
+}
+
 static ZdbHandle* handle_from_jlong(jlong h) {
     return (ZdbHandle*)(intptr_t)h;
 }
@@ -109,7 +113,7 @@ JNIEXPORT jlong JNICALL Java_dev_zdb_ZdbNative_nativeOpen(
     }
 
     ZdbHandle* handle = NULL;
-    ZdbStatus status = zdb_open(dir_utf, cfg_utf, &handle);
+    ZdbStatus status = normalize_status(zdb_open(dir_utf, cfg_utf, &handle));
 
     if (cfg_utf != NULL) {
         (*env)->ReleaseStringUTFChars(env, config_json_or_null, cfg_utf);
@@ -152,7 +156,7 @@ JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativeMutate(
     }
 
     ZdbBuffer out = {0};
-    ZdbStatus status = zdb_mutate(h, (const uint8_t*)req_bytes, (size_t)req_len, &out);
+    ZdbStatus status = normalize_status(zdb_mutate(h, (const uint8_t*)req_bytes, (size_t)req_len, &out));
     (*env)->ReleaseByteArrayElements(env, wire_req, req_bytes, JNI_ABORT);
 
     return handle_wire_buffer_result(env, status, &out, "zdb_mutate failed");
@@ -178,7 +182,7 @@ JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativeQuery(
     }
 
     ZdbBuffer out = {0};
-    ZdbStatus status = zdb_query(h, (const uint8_t*)req_bytes, (size_t)req_len, &out);
+    ZdbStatus status = normalize_status(zdb_query(h, (const uint8_t*)req_bytes, (size_t)req_len, &out));
     (*env)->ReleaseByteArrayElements(env, wire_req, req_bytes, JNI_ABORT);
 
     return handle_wire_buffer_result(env, status, &out, "zdb_query failed");
@@ -204,7 +208,7 @@ JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativeExplain(
     }
 
     ZdbBuffer out = {0};
-    ZdbStatus status = zdb_explain(h, (const uint8_t*)req_bytes, (size_t)req_len, &out);
+    ZdbStatus status = normalize_status(zdb_explain(h, (const uint8_t*)req_bytes, (size_t)req_len, &out));
     (*env)->ReleaseByteArrayElements(env, wire_req, req_bytes, JNI_ABORT);
 
     return handle_wire_buffer_result(env, status, &out, "zdb_explain failed");
@@ -243,13 +247,13 @@ JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativeGet(
     }
 
     ZdbBuffer out = {0};
-    ZdbStatus status = zdb_get(
+    ZdbStatus status = normalize_status(zdb_get(
         h,
         path_utf,
         auth_bytes != NULL ? (const uint8_t*)auth_bytes : NULL,
         (size_t)auth_len,
         &out
-    );
+    ));
 
     if (auth_bytes != NULL) {
         (*env)->ReleaseByteArrayElements(env, auth_ctx_or_null, auth_bytes, JNI_ABORT);
@@ -283,7 +287,7 @@ JNIEXPORT jint JNICALL Java_dev_zdb_ZdbNative_nativeRegisterIndex(
         return (jint)ZDB_STATUS_INTERNAL_ERROR;
     }
 
-    ZdbStatus status = zdb_register_index(h, (const uint8_t*)def_bytes, (size_t)def_len);
+    ZdbStatus status = normalize_status(zdb_register_index(h, (const uint8_t*)def_bytes, (size_t)def_len));
     (*env)->ReleaseByteArrayElements(env, def_wire_or_json, def_bytes, JNI_ABORT);
     return (jint)status;
 }
@@ -311,7 +315,7 @@ JNIEXPORT jint JNICALL Java_dev_zdb_ZdbNative_nativeRegisterPolicy(
         return (jint)ZDB_STATUS_INTERNAL_ERROR;
     }
 
-    ZdbStatus status = zdb_register_policy(h, pat_utf, rules_utf);
+    ZdbStatus status = normalize_status(zdb_register_policy(h, pat_utf, rules_utf));
 
     (*env)->ReleaseStringUTFChars(env, rules_json, rules_utf);
     (*env)->ReleaseStringUTFChars(env, pattern, pat_utf);
@@ -338,7 +342,7 @@ JNIEXPORT jbyteArray JNICALL Java_dev_zdb_ZdbNative_nativePullChanges(
     }
 
     ZdbBuffer out = {0};
-    ZdbStatus status = zdb_pull_changes(h, pid_utf, (uint64_t)after_rev, &out);
+    ZdbStatus status = normalize_status(zdb_pull_changes(h, pid_utf, (uint64_t)after_rev, &out));
     (*env)->ReleaseStringUTFChars(env, partition_id, pid_utf);
 
     return handle_wire_buffer_result(env, status, &out, "zdb_pull_changes failed");
@@ -357,7 +361,7 @@ JNIEXPORT jstring JNICALL Java_dev_zdb_ZdbNative_nativeStatsJson(
     }
 
     ZdbBuffer out = {0};
-    ZdbStatus status = zdb_stats_json(h, &out);
+    ZdbStatus status = normalize_status(zdb_stats_json(h, &out));
     if (status != ZDB_STATUS_OK) {
         zdb_buffer_free(&out);
         throw_zdb_exception(env, status, "zdb_stats_json failed");
@@ -406,13 +410,13 @@ JNIEXPORT jint JNICALL Java_dev_zdb_ZdbNative_nativeValueCompare(
     }
 
     int32_t cmp = 0;
-    ZdbStatus status = zdb_value_compare(
+    ZdbStatus status = normalize_status(zdb_value_compare(
         (const uint8_t*)a_bytes,
         (size_t)a_len,
         (const uint8_t*)b_bytes,
         (size_t)b_len,
         &cmp
-    );
+    ));
 
     (*env)->ReleaseByteArrayElements(env, b_enc, b_bytes, JNI_ABORT);
     (*env)->ReleaseByteArrayElements(env, a_enc, a_bytes, JNI_ABORT);

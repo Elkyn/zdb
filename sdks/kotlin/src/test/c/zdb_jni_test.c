@@ -49,6 +49,15 @@ static jboolean g_has_exception = JNI_FALSE;
 static int32_t g_last_ex_code = 0;
 static char g_last_ex_msg[256] = {0};
 
+#define ASSERT_NO_EXC(env) \
+    do { \
+        if ((*(env))->ExceptionCheck(env)) { \
+            fprintf(stderr, "Unexpected JNI exception at %s:%d: code=%d msg=%s\n", \
+                __FILE__, __LINE__, (int)g_last_ex_code, g_last_ex_msg); \
+            assert(!(*(env))->ExceptionCheck(env)); \
+        } \
+    } while (0)
+
 static struct _jobject* alloc_obj(ObjKind kind) {
     struct _jobject* o = (struct _jobject*)calloc(1, sizeof(struct _jobject));
     assert(o != NULL);
@@ -351,11 +360,13 @@ int main(void) {
 
     /* 1. nativeAbiVersion */
     jint ver = Java_dev_zdb_ZdbNative_nativeAbiVersion(env, NULL);
+    ASSERT_NO_EXC(env);
     assert(ver >= 1);
 
     /* 2. nativeBucketFnv1a */
     jbyteArray foobar = make_jbytes(env, (const uint8_t*)"foobar", 6);
     jint bkt = Java_dev_zdb_ZdbNative_nativeBucketFnv1a(env, NULL, foobar, 16);
+    ASSERT_NO_EXC(env);
     assert(bkt == (jint)zdb_bucket_fnv1a("foobar", 6, 16));
     free_obj(foobar);
 
@@ -375,9 +386,11 @@ int main(void) {
     jbyteArray jb = make_jbytes(env, f5.data, f5.len);
     jbyteArray jc = make_jbytes(env, sa.data, sa.len);
     assert(Java_dev_zdb_ZdbNative_nativeValueCompare(env, NULL, ja, jb) == 0);
+    ASSERT_NO_EXC(env);
     assert(Java_dev_zdb_ZdbNative_nativeValueCompare(env, NULL, ja, jc) == -1);
+    ASSERT_NO_EXC(env);
     assert(Java_dev_zdb_ZdbNative_nativeValueCompare(env, NULL, jc, ja) == 1);
-    assert(!(*env)->ExceptionCheck(env));
+    ASSERT_NO_EXC(env);
     free_obj(ja);
     free_obj(jb);
     free_obj(jc);
@@ -387,8 +400,8 @@ int main(void) {
     /* 4. nativeOpen */
     jstring jdir = (*env)->NewStringUTF(env, dir);
     jlong handle = Java_dev_zdb_ZdbNative_nativeOpen(env, NULL, jdir, NULL);
+    ASSERT_NO_EXC(env);
     assert(handle != 0);
-    assert(!(*env)->ExceptionCheck(env));
     free_obj(jdir);
 
     /* 5. nativeRegisterIndex */
@@ -397,6 +410,7 @@ int main(void) {
         "\"kind\":\"scalar\",\"state\":\"ready\",\"fields\":[{\"name\":\"likes\",\"direction\":\"desc\"}]}";
     jbyteArray jidx = make_jbytes(env, (const uint8_t*)idx_json, strlen(idx_json));
     jint idx_status = Java_dev_zdb_ZdbNative_nativeRegisterIndex(env, NULL, handle, jidx);
+    ASSERT_NO_EXC(env);
     assert(idx_status == ZDB_STATUS_OK);
     free_obj(jidx);
 
@@ -404,6 +418,7 @@ int main(void) {
     jstring jpat = (*env)->NewStringUTF(env, "/orgs/$orgId/posts/$postId");
     jstring jrules = (*env)->NewStringUTF(env, "{\"can_get\":\"record.authorId == auth.uid\"}");
     jint pol_status = Java_dev_zdb_ZdbNative_nativeRegisterPolicy(env, NULL, handle, jpat, jrules);
+    ASSERT_NO_EXC(env);
     assert(pol_status == ZDB_STATUS_OK);
     free_obj(jpat);
     free_obj(jrules);
@@ -412,6 +427,7 @@ int main(void) {
     Buf m1 = build_set_post_req(1, "mut-1", "/orgs/acme/posts/p1", "alice", 10);
     jbyteArray jm1 = make_jbytes(env, m1.data, m1.len);
     jbyteArray rm1 = Java_dev_zdb_ZdbNative_nativeMutate(env, NULL, handle, jm1);
+    ASSERT_NO_EXC(env);
     assert(rm1 != NULL && rm1->len >= 16);
     assert(r_u16(rm1->bytes) == 0x5A44 && rm1->bytes[3] == 6 /* MUTATE_RESP */);
     free_obj(jm1);
@@ -421,6 +437,7 @@ int main(void) {
     Buf m2 = build_set_post_req(2, "mut-2", "/orgs/acme/posts/p2", "bob", 50);
     jbyteArray jm2 = make_jbytes(env, m2.data, m2.len);
     jbyteArray rm2 = Java_dev_zdb_ZdbNative_nativeMutate(env, NULL, handle, jm2);
+    ASSERT_NO_EXC(env);
     assert(rm2 != NULL && rm2->len >= 16);
     assert(r_u16(rm2->bytes) == 0x5A44 && rm2->bytes[3] == 6 /* MUTATE_RESP */);
     free_obj(jm2);
@@ -432,7 +449,7 @@ int main(void) {
     jbyteArray jauth = make_jbytes(env, (const uint8_t*)auth_alice, strlen(auth_alice));
     jstring jp1 = (*env)->NewStringUTF(env, "/orgs/acme/posts/p1");
     jbyteArray gp1 = Java_dev_zdb_ZdbNative_nativeGet(env, NULL, handle, jp1, jauth);
-    assert(!(*env)->ExceptionCheck(env));
+    ASSERT_NO_EXC(env);
     assert(gp1 != NULL && gp1->len > 0 && gp1->bytes[0] == 10 /* OBJECT */);
     free_obj(jp1);
     free_obj(gp1);
@@ -440,7 +457,7 @@ int main(void) {
     jstring jp2 = (*env)->NewStringUTF(env, "/orgs/acme/posts/p2");
     jbyteArray gp2 = Java_dev_zdb_ZdbNative_nativeGet(env, NULL, handle, jp2, jauth);
     /* RLS-denied point-get returns ABSENT identically to missing record (zero existence oracle) */
-    assert(!(*env)->ExceptionCheck(env));
+    ASSERT_NO_EXC(env);
     assert(gp2 != NULL && gp2->len == 1 && gp2->bytes[0] == 0 /* ABSENT */);
     free_obj(gp2);
     free_obj(jp2);
@@ -450,6 +467,7 @@ int main(void) {
     Buf q = build_likes_query_req(3, 3 /* QUERY_REQ */, "/orgs/acme/posts");
     jbyteArray jq = make_jbytes(env, q.data, q.len);
     jbyteArray rq = Java_dev_zdb_ZdbNative_nativeQuery(env, NULL, handle, jq);
+    ASSERT_NO_EXC(env);
     assert(rq != NULL && rq->len >= 16 + 28);
     assert(rq->bytes[3] == 4 /* QUERY_RESP */);
     uint64_t q_count = r_u64(rq->bytes + 16 + 16);
@@ -463,6 +481,7 @@ int main(void) {
     Buf ex = build_likes_query_req(4, 16 /* EXPLAIN_REQ */, "/orgs/acme/posts");
     jbyteArray jex = make_jbytes(env, ex.data, ex.len);
     jbyteArray rex = Java_dev_zdb_ZdbNative_nativeExplain(env, NULL, handle, jex);
+    ASSERT_NO_EXC(env);
     assert(rex != NULL && rex->len >= 16 + 6);
     assert(rex->bytes[3] == 17 /* EXPLAIN_RESP */);
     assert(rex->bytes[16 + 1] == 1 /* has_index */);
@@ -474,6 +493,7 @@ int main(void) {
     /* 11. nativePullChanges (auto-boundary routes /orgs/acme/posts/... -> partition "orgs") */
     jstring jpid = (*env)->NewStringUTF(env, "orgs");
     jbyteArray rpull = Java_dev_zdb_ZdbNative_nativePullChanges(env, NULL, handle, jpid, 0);
+    ASSERT_NO_EXC(env);
     assert(rpull != NULL && rpull->len >= 16 + 36);
     assert(rpull->bytes[3] == 15 /* SYNC_PULL_RESP */);
     uint32_t ev_count = r_u32(rpull->bytes + 16 + 32);
@@ -483,11 +503,44 @@ int main(void) {
 
     /* 12. nativeStatsJson */
     jstring jstats = Java_dev_zdb_ZdbNative_nativeStatsJson(env, NULL, handle);
+    ASSERT_NO_EXC(env);
     assert(jstats != NULL && strstr(jstats->str, "\"database_epoch\"") != NULL);
     free_obj(jstats);
 
     /* 13. nativeClose */
     Java_dev_zdb_ZdbNative_nativeClose(env, NULL, handle);
+    ASSERT_NO_EXC(env);
+
+    /* 14. Fail-closed auth enforcement when jwt_hs256_secret is configured and allow_anonymous is false */
+    jstring jdir2 = (*env)->NewStringUTF(env, dir);
+    jstring jsec_cfg = (*env)->NewStringUTF(
+        env,
+        "{\"allow_anonymous\":false,\"jwt_hs256_secret\":\"jni-test-hs256-secret-key\"}"
+    );
+    jlong sec_handle = Java_dev_zdb_ZdbNative_nativeOpen(env, NULL, jdir2, jsec_cfg);
+    ASSERT_NO_EXC(env);
+    assert(sec_handle != 0);
+    free_obj(jdir2);
+    free_obj(jsec_cfg);
+
+    jstring jsec_p1 = (*env)->NewStringUTF(env, "/orgs/acme/posts/p1");
+    jbyteArray jforged = make_jbytes(env, (const uint8_t*)auth_alice, strlen(auth_alice));
+    jbyteArray g_forged = Java_dev_zdb_ZdbNative_nativeGet(env, NULL, sec_handle, jsec_p1, jforged);
+    assert(g_forged == NULL);
+    assert((*env)->ExceptionCheck(env));
+    assert(g_last_ex_code == ZDB_STATUS_PERMISSION_DENIED);
+    (*env)->ExceptionClear(env);
+    free_obj(jforged);
+
+    jbyteArray g_anon = Java_dev_zdb_ZdbNative_nativeGet(env, NULL, sec_handle, jsec_p1, NULL);
+    assert(g_anon == NULL);
+    assert((*env)->ExceptionCheck(env));
+    assert(g_last_ex_code == ZDB_STATUS_PERMISSION_DENIED);
+    (*env)->ExceptionClear(env);
+    free_obj(jsec_p1);
+
+    Java_dev_zdb_ZdbNative_nativeClose(env, NULL, sec_handle);
+    ASSERT_NO_EXC(env);
 
     /* Cleanup temp directory */
     char rm_cmd[512];
@@ -495,6 +548,6 @@ int main(void) {
     int rc = system(rm_cmd);
     (void)rc;
 
-    printf("ALL 13 ZDB JNI C-ABI TESTS PASSED!\n");
+    printf("ALL 14 ZDB JNI C-ABI TESTS PASSED!\n");
     return 0;
 }

@@ -29,6 +29,9 @@ const MembershipLookup = security.MembershipLookup;
 /// - Validates `range_reads` against `ChangeJournal` for phantom conflicts (`TX_CONFLICT`)
 ///   while authorizing range scope & events via `canList` so hidden records cannot act as an oracle
 pub const TxExecutor = struct {
+    pub const max_occ_journal_scan_events: usize = 4096;
+    pub const max_occ_journal_scan_bytes: usize = 4 * 1024 * 1024;
+
     pub fn validateOcc(
         allocator: Allocator,
         lsm: *const LsmEngine,
@@ -135,29 +138,28 @@ pub const TxExecutor = struct {
         // 3. Authorize & validate range_reads for phantom conflicts via ChangeJournal
         if (tx.range_reads.len > 0) {
             // Pre-check static collection list permission when auth+rls are present so unauthorized
-            // range probes return `.permission_denied` instead of leaking gc_floor/conflict state.
+            // range probes return `.permission_denied` instead of leaking gc_floor/conflict state
+            // or scanning the journal. Fail-closed on empty/unparseable primary range keys.
             if (auth) |ctx| {
                 if (rls) |rls_eng| {
                     for (tx.range_reads) |rr| {
                         if (rr.index_id == 0) {
-                            if (rr.start_key.len > 0 and rr.start_key[0] == '/') {
-                                if (Path.parse(rr.start_key)) |sp| {
-                                    const col = sp.parent() orelse sp;
-                                    const plan_c = rls_eng.extractListPredicates(allocator, col, ctx, membership) catch return .permission_denied;
-                                    defer plan_c.deinit(allocator);
-                                    if (!plan_c.allowed) return .permission_denied;
-                                } else |_| {}
-                            }
+                            const range_path_owned = extractPrimaryRangePath(allocator, tx.partition_id, rr.start_key) orelse return .permission_denied;
+                            defer allocator.free(range_path_owned);
+                            const sp = Path.parse(range_path_owned) catch return .permission_denied;
+                            const col = if (rls_eng.findPolicyForList(sp) != null) sp else (sp.parent() orelse sp);
+                            const plan_c = rls_eng.extractListPredicates(allocator, col, ctx, membership) catch return .permission_denied;
+                            defer plan_c.deinit(allocator);
+                            if (!plan_c.allowed) return .permission_denied;
                         } else {
                             const idx_def = index_mgr.getIndex(rr.index_id) orelse return .permission_denied;
                             // Reject if no policy allows listing this collection for caller when static check denies
                             if (rr.start_key.len > 0 and rr.start_key[0] == '/') {
-                                if (Path.parse(rr.start_key)) |sp| {
-                                    const col = sp.parent() orelse sp;
-                                    const plan_c = rls_eng.extractListPredicates(allocator, col, ctx, membership) catch return .permission_denied;
-                                    defer plan_c.deinit(allocator);
-                                    if (!plan_c.allowed) return .permission_denied;
-                                } else |_| {}
+                                const sp = Path.parse(rr.start_key) catch return .permission_denied;
+                                const col = if (rls_eng.findPolicyForList(sp) != null) sp else (sp.parent() orelse sp);
+                                const plan_c = rls_eng.extractListPredicates(allocator, col, ctx, membership) catch return .permission_denied;
+                                defer plan_c.deinit(allocator);
+                                if (!plan_c.allowed) return .permission_denied;
                             }
                             _ = idx_def;
                         }
@@ -181,7 +183,7 @@ pub const TxExecutor = struct {
             }
 
             if (need_scan) {
-                const events = ChangeJournal.scanRange(
+                var stream = ChangeJournal.streamRange(
                     allocator,
                     lsm,
                     tx.partition_id,
@@ -192,23 +194,36 @@ pub const TxExecutor = struct {
                     error.CursorExpired => return .tx_conflict,
                     else => return err,
                 };
-                defer ChangeJournal.freeEvents(allocator, events);
+                defer stream.deinit();
 
-                for (tx.range_reads) |rr| {
-                    if (rr.snapshot_revision >= current_revision) continue;
-                    for (events) |ev| {
-                        if (ev.revision <= rr.snapshot_revision or ev.revision > current_revision) continue;
-                        // Filter events by caller's canList permission so hidden records never
-                        // trigger an observable tx_conflict oracle.
-                        if (auth) |ctx| {
-                            if (rls) |rls_eng| {
-                                const before_ok = ev.before_indexed_fields == .object and
-                                    rls_eng.canList(ev.record_path, ctx, ev.before_indexed_fields, membership);
-                                const after_ok = ev.after_or_delta == .object and
-                                    rls_eng.canList(ev.record_path, ctx, ev.after_or_delta, membership);
-                                if (!before_ok and !after_ok) continue;
-                            }
+                var scanned_events: usize = 0;
+                var scanned_bytes: usize = 0;
+
+                while (try stream.next()) |item| {
+                    const ev = item.event;
+                    defer ev.deinit(allocator);
+
+                    scanned_events += 1;
+                    scanned_bytes +|= item.encoded_bytes;
+                    if (scanned_events > max_occ_journal_scan_events or scanned_bytes > max_occ_journal_scan_bytes) {
+                        return .tx_conflict;
+                    }
+
+                    // Filter events by caller's canList permission so hidden records never
+                    // trigger an observable tx_conflict oracle.
+                    if (auth) |ctx| {
+                        if (rls) |rls_eng| {
+                            const before_ok = ev.before_indexed_fields == .object and
+                                rls_eng.canList(ev.record_path, ctx, ev.before_indexed_fields, membership);
+                            const after_ok = ev.after_or_delta == .object and
+                                rls_eng.canList(ev.record_path, ctx, ev.after_or_delta, membership);
+                            if (!before_ok and !after_ok) continue;
                         }
+                    }
+
+                    for (tx.range_reads) |rr| {
+                        if (rr.snapshot_revision >= current_revision) continue;
+                        if (ev.revision <= rr.snapshot_revision or ev.revision > current_revision) continue;
                         if (eventIntersectsRange(allocator, index_mgr, ev, rr.index_id, rr.start_key, rr.end_key)) {
                             return .tx_conflict;
                         }
@@ -263,3 +278,64 @@ pub const TxExecutor = struct {
         return false;
     }
 };
+
+/// Extracts a normalized path string from a primary (`index_id == 0`) range_read `start_key`.
+/// Supports raw `'/'`-prefixed paths and `0x01`-encoded record/prefix keys belonging to `partition_id`.
+/// Returns `null` on empty, unparseable, or cross-partition keys so callers fail closed.
+fn extractPrimaryRangePath(allocator: Allocator, partition_id: []const u8, start_key: []const u8) ?[]u8 {
+    if (start_key.len == 0) return null;
+    if (start_key[0] == '/') {
+        return allocator.dupe(u8, start_key) catch null;
+    }
+    if (start_key[0] != @backingInt(storage_codec.KeyFamily.record)) return null;
+
+    var pos: usize = 1;
+    const pid = storage_codec.decodeBytes(start_key, &pos, allocator) catch return null;
+    defer allocator.free(pid);
+    if (!std.mem.eql(u8, pid, partition_id)) return null;
+    if (pos >= start_key.len) return null;
+
+    // Decode either a null-terminated `enc_bytes` record path or a non-terminated `encodeRecordPrefixRange` path.
+    var raw_path: std.ArrayList(u8) = .empty;
+    errdefer raw_path.deinit(allocator);
+
+    var i = pos;
+    while (i < start_key.len) {
+        if (start_key[i] == 0x00) {
+            if (i + 1 >= start_key.len) {
+                raw_path.deinit(allocator);
+                return null;
+            }
+            if (start_key[i + 1] == 0xFF) {
+                raw_path.append(allocator, 0x00) catch {
+                    raw_path.deinit(allocator);
+                    return null;
+                };
+                i += 2;
+            } else if (start_key[i + 1] == 0x00 or start_key[i + 1] == 0x01) {
+                break;
+            } else {
+                raw_path.deinit(allocator);
+                return null;
+            }
+        } else {
+            raw_path.append(allocator, start_key[i]) catch {
+                raw_path.deinit(allocator);
+                return null;
+            };
+            i += 1;
+        }
+    }
+
+    if (raw_path.items.len > 1 and raw_path.items[raw_path.items.len - 1] == '/') {
+        raw_path.items.len -= 1;
+    }
+    if (raw_path.items.len == 0 or raw_path.items[0] != '/') {
+        raw_path.deinit(allocator);
+        return null;
+    }
+    return raw_path.toOwnedSlice(allocator) catch {
+        raw_path.deinit(allocator);
+        return null;
+    };
+}

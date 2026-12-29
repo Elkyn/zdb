@@ -9,6 +9,7 @@ import {
   type ConnectionState,
   type FilterOpInput,
   type MutationReceipt,
+  type QueryFilter,
   type RecordEnvelope,
   type SortDirectionInput,
   type SubscribeQuerySpec,
@@ -485,9 +486,9 @@ export class ZdbReactiveStore {
   }
 
   private buildSubscribeQuerySpec(opts: ReactiveQueryOptions): SubscribeQuerySpec | undefined {
-    const filters = (opts.where ?? [])
+    const filters: QueryFilter[] = (opts.where ?? [])
       .filter((w) => canEncodeWireFilterOp(w.op))
-      .map((w) => ({
+      .map((w): QueryFilter => ({
         field: w.field,
         op: normalizeFilterOp(w.op as FilterOpInput),
         value: w.value,

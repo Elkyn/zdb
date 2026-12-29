@@ -15,6 +15,11 @@ pub const PageCursor = ast.PageCursor;
 pub const FulltextQuery = ast.FulltextQuery;
 pub const FulltextMatchMode = ast.FulltextMatchMode;
 pub const queryHash = ast.queryHash;
+pub const max_query_filters = ast.max_query_filters;
+pub const max_query_order_by = ast.max_query_order_by;
+pub const max_query_or_groups = ast.max_query_or_groups;
+pub const max_query_includes = ast.max_query_includes;
+pub const max_suggested_index_fields = ast.max_suggested_index_fields;
 
 pub const CostBudget = budgets.CostBudget;
 pub const QueryBudget = budgets.QueryBudget;

@@ -11,6 +11,12 @@ pub const QueryFilter = codec.wire_codec.QueryFilter;
 pub const QueryOrderBy = codec.wire_codec.QueryOrderBy;
 pub const PageCursor = codec.wire_codec.PageCursor;
 
+pub const max_query_filters: usize = 64;
+pub const max_query_order_by: usize = 16;
+pub const max_query_or_groups: usize = 16;
+pub const max_query_includes: usize = 16;
+pub const max_suggested_index_fields: usize = 32;
+
 pub const FilterNode = union(enum) {
     predicate: QueryFilter,
     and_nodes: []const FilterNode,

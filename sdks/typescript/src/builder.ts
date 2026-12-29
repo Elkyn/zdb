@@ -117,7 +117,7 @@ export function normalizeOrBranches(branches: readonly OrBranchInput[]): QueryFi
         out.push(fb.filters);
       }
     } else if (Array.isArray(branch)) {
-      const normalized = (branch as readonly FilterClauseInput[]).map((c) => ({
+      const normalized: QueryFilter[] = (branch as readonly FilterClauseInput[]).map((c): QueryFilter => ({
         field: c.field,
         op: normalizeFilterOp(c.op),
         value: c.value,
@@ -193,7 +193,6 @@ export function getFieldValueByPath(payload: ZdbValue, fieldPath: string): ZdbVa
   let cur: ZdbValue = payload;
   for (const seg of segs) {
     if (
-      cur === ABSENT ||
       cur === undefined ||
       cur === null ||
       typeof cur !== "object" ||
@@ -811,7 +810,7 @@ export class ZdbBuilder<T = ZdbValue> {
     let snapshotEmitted = false;
     let aborted = false;
     let earlyOverflow = false;
-    let earlyEvents: WatchEvent<ZdbValue>[] | null = null;
+    let earlyEvents: WatchEvent<ZdbValue>[] = [];
 
     if (querySpec) {
       let active = true;
@@ -828,8 +827,7 @@ export class ZdbBuilder<T = ZdbValue> {
       const queuedHandler: WatchCallback<ZdbValue> = (ev) => {
         if (aborted) return;
         if (!snapshotEmitted) {
-          if (earlyEvents === null) earlyEvents = [ev];
-          else if (earlyEvents.length < MAX_EARLY_EVENTS) earlyEvents.push(ev);
+          if (earlyEvents.length < MAX_EARLY_EVENTS) earlyEvents.push(ev);
           else earlyOverflow = true;
           return;
         }
@@ -851,9 +849,9 @@ export class ZdbBuilder<T = ZdbValue> {
         }
         onAck(ack);
         snapshotEmitted = true;
-        if (earlyEvents !== null) {
+        if (earlyEvents.length > 0) {
           const queued = earlyEvents;
-          earlyEvents = null;
+          earlyEvents = [];
           for (let i = 0; i < queued.length; i++) {
             onTransportEvent(queued[i]);
           }
@@ -862,7 +860,7 @@ export class ZdbBuilder<T = ZdbValue> {
         active = false;
         aborted = true;
         snapshotEmitted = true;
-        earlyEvents = null;
+        earlyEvents = [];
         void unsubscribe().catch(() => {});
         throw err;
       }
@@ -877,8 +875,7 @@ export class ZdbBuilder<T = ZdbValue> {
     const queuedCb: WatchCallback<ZdbValue> = (ev) => {
       if (aborted) return;
       if (!snapshotEmitted) {
-        if (earlyEvents === null) earlyEvents = [ev];
-        else if (earlyEvents.length < MAX_EARLY_EVENTS) earlyEvents.push(ev);
+        if (earlyEvents.length < MAX_EARLY_EVENTS) earlyEvents.push(ev);
         else earlyOverflow = true;
         return;
       }
@@ -905,9 +902,9 @@ export class ZdbBuilder<T = ZdbValue> {
         deltas: ack.deltas,
       });
       snapshotEmitted = true;
-      if (earlyEvents !== null) {
+      if (earlyEvents.length > 0) {
         const queued = earlyEvents;
-        earlyEvents = null;
+        earlyEvents = [];
         for (let i = 0; i < queued.length; i++) {
           rawCb(queued[i]);
         }
@@ -915,7 +912,7 @@ export class ZdbBuilder<T = ZdbValue> {
     } catch (err) {
       aborted = true;
       snapshotEmitted = true;
-      earlyEvents = null;
+      earlyEvents = [];
       void unsubscribe().catch(() => {});
       throw err;
     }

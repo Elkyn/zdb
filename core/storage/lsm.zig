@@ -460,6 +460,7 @@ pub const LsmEngine = struct {
     mem_seed_counter: u64 = 1,
     logical_bytes_written: u64 = 0,
     sst_bytes_written: u64 = 0,
+    total_sstable_bytes_cached: std.atomic.Value(u64) = .init(0),
     poisoned: bool = false,
 
     pub fn open(
@@ -588,6 +589,7 @@ pub const LsmEngine = struct {
         engine.durable_seq.store(init_seq, .release);
         engine.sync.wal_max_detached_seq.store(init_seq, .release);
         engine.sync.l0_stalled.store(comp_mod.isWriteStalled(&engine.manifest, config.compactionConfig()), .release);
+        engine.total_sstable_bytes_cached.store(engine.manifest.totalStorageBytes(), .release);
 
         return engine;
     }
@@ -620,11 +622,9 @@ pub const LsmEngine = struct {
         return self.sync.block_cache;
     }
 
-    /// Returns the total on-disk bytes of all live SSTables across all levels.
+    /// Returns the total on-disk bytes of all live SSTables across all levels in O(1) lock-free.
     pub fn totalSstableBytes(self: *const LsmEngine) u64 {
-        self.sync.rwlock.lockShared();
-        defer self.sync.rwlock.unlockShared();
-        return self.manifest.totalStorageBytes();
+        return self.total_sstable_bytes_cached.load(.acquire);
     }
 
     /// Returns the configured BlockCache capacity in bytes.
@@ -1285,6 +1285,7 @@ pub const LsmEngine = struct {
             _ = self.imm_mems.orderedRemove(0);
             self.sync.imm_mem_count.store(self.imm_mems.items.len, .release);
             self.sync.l0_stalled.store(comp_mod.isWriteStalled(&self.manifest, self.config.compactionConfig()), .release);
+            self.total_sstable_bytes_cached.store(self.manifest.totalStorageBytes(), .release);
         }
 
         // 5. Release flushed MemTable ref (frees immediately if no iterator pins it), prune obsolete WAL segments
@@ -1336,6 +1337,7 @@ pub const LsmEngine = struct {
             self.sync.rwlock.lock();
             self.sst_bytes_written += res.bytes_written;
             self.sync.l0_stalled.store(comp_mod.isWriteStalled(&self.manifest, self.config.compactionConfig()), .release);
+            self.total_sstable_bytes_cached.store(self.manifest.totalStorageBytes(), .release);
             self.sync.rwlock.unlock();
 
             if (is_bg_worker) {
@@ -2235,45 +2237,18 @@ pub const LsmEngine = struct {
         }
 
         // 2. Search retained SSTable readers completely OUTSIDE `rwlock` (zero-copy via PinnedBlock)
-        if (comptime @hasDecl(SstableReader, "getWithCallback")) {
-            for (inline_candidates[0..inline_len]) |reader| {
-                switch (try reader.getWithCallback(key, snap, ctx, cb)) {
-                    .found => return true,
-                    .tombstone => return false,
-                    .not_found => {},
-                }
+        for (inline_candidates[0..inline_len]) |reader| {
+            switch (try reader.getWithCallback(key, snap, ctx, cb)) {
+                .found => return true,
+                .tombstone => return false,
+                .not_found => {},
             }
-            for (heap_candidates.items) |reader| {
-                switch (try reader.getWithCallback(key, snap, ctx, cb)) {
-                    .found => return true,
-                    .tombstone => return false,
-                    .not_found => {},
-                }
-            }
-        } else {
-            for (inline_candidates[0..inline_len]) |reader| {
-                const res = try reader.get(key, snap, self.allocator);
-                switch (res) {
-                    .found => |f| {
-                        defer self.allocator.free(f.value);
-                        try cb(ctx, f.value);
-                        return true;
-                    },
-                    .deleted => return false,
-                    .not_found => {},
-                }
-            }
-            for (heap_candidates.items) |reader| {
-                const res = try reader.get(key, snap, self.allocator);
-                switch (res) {
-                    .found => |f| {
-                        defer self.allocator.free(f.value);
-                        try cb(ctx, f.value);
-                        return true;
-                    },
-                    .deleted => return false,
-                    .not_found => {},
-                }
+        }
+        for (heap_candidates.items) |reader| {
+            switch (try reader.getWithCallback(key, snap, ctx, cb)) {
+                .found => return true,
+                .tombstone => return false,
+                .not_found => {},
             }
         }
 
@@ -2320,6 +2295,7 @@ pub const LsmEngine = struct {
                 }
 
                 // Check L0 newest to oldest
+                var hit_l0 = false;
                 const l0 = self.manifest.levels[0].items;
                 var l0_i: usize = l0.len;
                 while (l0_i > 0) {
@@ -2327,7 +2303,9 @@ pub const LsmEngine = struct {
                     const meta = l0[l0_i];
                     if (!meta.overlapsRange(key, key, false)) continue;
                     const reader = self.readers.get(meta.id) orelse continue;
+                    if (!reader.mayContain(key)) continue;
                     if (reader.findBlockHandleForKey(key)) |blk| {
+                        hit_l0 = true;
                         if (!bc.hasBlock(reader.cacheFileId(), blk.offset)) {
                             const fh = reader.fileHandle();
                             var dup = false;
@@ -2351,17 +2329,21 @@ pub const LsmEngine = struct {
                         }
                     }
                 }
+                if (hit_l0) continue :outer;
 
-                // Check L1..Ln via binary search
+                // Check L1..Ln via binary search; stop on the first level whose Bloom filter hits
                 for (self.manifest.levels[1..]) |lvl| {
                     const items = lvl.items;
                     var idx = lowerBoundLevel(items, key);
+                    var level_hit = false;
                     while (idx < items.len) : (idx += 1) {
                         const meta = items[idx];
                         if (meta.min_key.len > 0 and std.mem.order(u8, meta.min_key, key) == .gt) break;
                         if (!meta.overlapsRange(key, key, false)) continue;
                         const reader = self.readers.get(meta.id) orelse continue;
+                        if (!reader.mayContain(key)) continue;
                         if (reader.findBlockHandleForKey(key)) |blk| {
+                            level_hit = true;
                             if (!bc.hasBlock(reader.cacheFileId(), blk.offset)) {
                                 const fh = reader.fileHandle();
                                 var dup = false;
@@ -2383,8 +2365,10 @@ pub const LsmEngine = struct {
                                     if (req_len >= reqs.len) break :outer;
                                 }
                             }
+                            break;
                         }
                     }
+                    if (level_hit) break;
                 }
             }
         }

@@ -97,7 +97,7 @@ test("React store: array_contains (underscore), array-contains (hyphen), and Fil
 });
 
 test("React store: ChangeEvent delta derives valid bigint generation instead of undefined d.generation", async () => {
-  let pushEvent: WatchCallback | null = null;
+  const subState: { pushEvent: WatchCallback | null } = { pushEvent: null };
   const transport: ZdbTransport = {
     defaultClientId: "react-gen",
     nextMutationId: () => "m-gen",
@@ -121,7 +121,7 @@ test("React store: ChangeEvent delta derives valid bigint generation instead of 
       throw new Error("unused");
     },
     async subscribe(_path, _kind, cb) {
-      pushEvent = cb;
+      subState.pushEvent = cb;
       const ack: SubscribeAck = {
         subscriptionId: 1n,
         cursor: makeMockCursor(),
@@ -135,9 +135,10 @@ test("React store: ChangeEvent delta derives valid bigint generation instead of 
   const store = new ZdbReactiveStore(transport);
   const unsub = store.subscribeQuery("/orgs/acme/posts", { realtime: true }, () => {});
   for (let i = 0; i < 20; i++) {
-    if (pushEvent) break;
+    if (subState.pushEvent) break;
     await new Promise((r) => setTimeout(r, 10));
   }
+  const pushEvent = subState.pushEvent;
   assert.ok(pushEvent);
 
   // INSERT -> generation = 1n

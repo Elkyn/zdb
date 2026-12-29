@@ -481,7 +481,7 @@ test("RECEIPT_EXPIRED routes to onConflict with fresh server record and retries 
   );
 
   const reportA = await clientA.reconnect();
-  assert.deepEqual(seenCodes, [ErrorCode.RECEIPT_EXPIRED]);
+  assert.deepEqual([...seenCodes], [ErrorCode.RECEIPT_EXPIRED]);
   assert.equal(rejected.length, 0);
   assert.equal(reportA.drain.acked.length, 1);
   assert.equal(reportA.drain.rejected.length, 0);
@@ -512,7 +512,7 @@ test("RECEIPT_EXPIRED routes to onConflict with fresh server record and retries 
     { mutationId: "old-expired-mut-2" },
   );
   const reportB = await clientB.reconnect();
-  assert.deepEqual(seenCodes, [ErrorCode.RECEIPT_EXPIRED]);
+  assert.deepEqual([...seenCodes], [ErrorCode.RECEIPT_EXPIRED]);
   assert.equal(rejected.length, 0);
   assert.equal(reportB.drain.discarded?.length, 1);
   assert.equal(clientB.getOutbox().pendingCount(), 0);
@@ -1684,7 +1684,14 @@ test("Failed or pagination-exhausted collection resync surfaces incomplete: true
               },
             ],
             nextPageCursor: infinitePages
-              ? { lastPath: "/orgs/acme/posts/p1", lastSortValues: [] }
+              ? {
+                  databaseEpoch: 1n,
+                  queryHash: 0n,
+                  securityVersion: 1n,
+                  snapshotRevision: 10n,
+                  lastSortTuple: [],
+                  lastPath: "/orgs/acme/posts/p1",
+                }
               : null,
             includedRefs: [],
           };

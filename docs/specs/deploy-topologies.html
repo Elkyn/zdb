@@ -267,6 +267,7 @@
 <tr><td style="text-align:left"><code>ZDB_JWT_AUDIENCE</code></td><td style="text-align:left"><code>&quot;&quot;</code></td><td style="text-align:left"><code>zdb-api</code></td><td style="text-align:left">All</td><td style="text-align:left">Expected JWT <code>aud</code> claim</td></tr>
 <tr><td style="text-align:left"><code>ZDB_JWKS_URL</code></td><td style="text-align:left"><code>&quot;&quot;</code></td><td style="text-align:left"><code>https://auth.example.com/.well-known/jwks.json</code></td><td style="text-align:left">All</td><td style="text-align:left">HTTPS OIDC JWKS endpoint for key rotation (5-min TTL cache + 10s cooldown)</td></tr>
 <tr><td style="text-align:left"><code>ZDB_METRICS_REQUIRE_AUTH</code></td><td style="text-align:left"><code>false</code></td><td style="text-align:left"><code>&quot;true&quot;</code> <em>(K8s &amp; Cloud Run)</em> / <code>&quot;false&quot;</code> <em>(Helm default)</em></td><td style="text-align:left">All</td><td style="text-align:left">Require a verified monitoring (<code>role: &quot;metrics&quot;</code>) or admin bearer JWT on <code>GET /metrics</code> across all modes (fails closed when enabled without a JWT verifier)</td></tr>
+<tr><td style="text-align:left"><code>ZDB_ALLOWED_ORIGINS</code></td><td style="text-align:left"><code>&quot;&quot;</code> <em>(same-host only)</em></td><td style="text-align:left"><em>(optional comma-separated origins)</em></td><td style="text-align:left"><code>single-node</code>, <code>gateway</code></td><td style="text-align:left">Explicit cross-origin browser SPA allowlist for HTTP/WebSocket <code>Origin</code> checks (<code>--allowed-origins</code>); wildcard <code>*</code> is rejected</td></tr>
 <tr><td style="text-align:left"><code>ZDB_WS_IDLE_TIMEOUT_SEC</code></td><td style="text-align:left"><code>3600</code></td><td style="text-align:left"><code>&quot;3600&quot;</code></td><td style="text-align:left"><code>gateway</code>, <code>single-node</code></td><td style="text-align:left">Max WebSocket idle/connection lifetime in seconds</td></tr>
 <tr><td style="text-align:left"><code>ZDB_WS_MAX_PENDING_BYTES</code></td><td style="text-align:left"><code>1048576</code></td><td style="text-align:left"><code>&quot;1048576&quot;</code></td><td style="text-align:left"><code>gateway</code>, <code>single-node</code></td><td style="text-align:left">Per-connection outbound queue cap before <code>FORCE_RESYNC</code></td></tr>
 <tr><td style="text-align:left"><code>ZDB_WS_MAX_SUBS_PER_CONN</code></td><td style="text-align:left"><code>256</code></td><td style="text-align:left"><code>&quot;256&quot;</code></td><td style="text-align:left"><code>gateway</code>, <code>single-node</code></td><td style="text-align:left">Per-connection active subscription cap</td></tr>
@@ -298,41 +299,55 @@
 </li>
 </ul>
 
+<h3 id="browser-origin-policy-http-websocket">Browser Origin Policy (HTTP &amp; WebSocket)</h3>
+
+<p>When browser clients send an <code>Origin</code> header on HTTP RPC, admin, or WebSocket upgrade requests, <code>zdb-server</code> enforces strict origin validation to prevent cross-site WebSocket hijacking (CSWSH) and browser CSRF:</p>
+
+<ul>
+<li><strong>Same-Host HTTP &amp; HTTPS Allowed</strong>: Both <code>http://&lt;Host&gt;</code> and <code>https://&lt;Host&gt;</code> matching the request&#39;s <code>Host</code> header are accepted automatically, so TLS-terminating reverse proxies (Caddy, Nginx, Cloud Run, load balancers) work out of the box without extra configuration.
+</li>
+<li><strong>Explicit Cross-Origin SPA Allowlist</strong>: Browser SPAs served from a different origin (e.g., <code>https://app.example.com</code> calling <code>https://zdb.example.com</code>) must be explicitly opted in via <code>--allowed-origins</code> / <code>ZDB_ALLOWED_ORIGINS</code> (comma-separated exact origins such as <code>https://app.example.com,https://admin.example.com</code>).
+</li>
+<li><strong>Fail-Closed Wildcard Rejection</strong>: Wildcard <code>*</code> entries are rejected — never attempt to open all origins in production.
+</li>
+</ul>
+
 <hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
 
 </section>
 
-<section id="4-secrets-zero-downtime-key-rotation-runbook">
-<h2>4. Secrets &amp; Zero-Downtime Key Rotation Runbook</h2>
+<section id="4-secrets-rolling-key-rotation-runbook">
+<h2>4. Secrets &amp; Rolling Key Rotation Runbook</h2>
 
 <h3 id="4-1-passing-secrets-without-ps-exposure">4.1 Passing Secrets Without <code>ps</code> Exposure</h3>
 
-<p>Never pass raw production secrets inline on the command line (visible to local users via <code>ps</code> / <code>/proc/&lt;pid&gt;/cmdline</code> and shell history). Instead, mount <code>0400</code> read-only secret files (e.g., Kubernetes <code>Secret</code> volumes) and pass <strong><code>--*-secret-file</code></strong> flags — or inject them via environment variables:</p>
+<p>Never pass raw production secrets inline on the command line (visible to local users via <code>ps</code> / <code>/proc/&lt;pid&gt;/cmdline</code> and shell history). Instead, mount <code>0400</code> read-only secret files (e.g., Kubernetes <code>Secret</code> volumes) and pass <strong><code>--*-secret-file</code></strong> flags (or <code>ZDB_*_FILE</code> environment variables) — or inject them via environment variables:</p>
 
 <div class="table-wrap">
 <table>
-<thead><tr><th style="text-align:left">Secret Purpose</th><th style="text-align:left">Recommended File Flag</th><th style="text-align:left">Environment Variable</th><th style="text-align:left">Rotation Grace Variable</th></tr></thead>
+<thead><tr><th style="text-align:left">Secret Purpose</th><th style="text-align:left">Recommended File Flag (<code>Env File Var</code>)</th><th style="text-align:left">Environment Variable</th><th style="text-align:left">Rotation Grace Flag / Variable</th></tr></thead>
 <tbody>
-<tr><td style="text-align:left">Gateway ↔ Core RPC (<code>ZDB-ENC2</code>)</td><td style="text-align:left"><code>--gateway-secret-file &lt;path&gt;</code></td><td style="text-align:left"><code>ZDB_GATEWAY_SECRET</code></td><td style="text-align:left"><code>ZDB_GATEWAY_SECRET_PREV</code> (<code>--gateway-secret-prev-file</code>)</td></tr>
-<tr><td style="text-align:left">Core ↔ Core Raft (<code>ZDB-ENC2</code>)</td><td style="text-align:left"><code>--raft-secret-file &lt;path&gt;</code></td><td style="text-align:left"><code>ZDB_RAFT_SECRET</code></td><td style="text-align:left"><code>ZDB_RAFT_SECRET_PREV</code> (<code>--raft-secret-prev-file</code>)</td></tr>
-<tr><td style="text-align:left">Static HS256 JWT Secret (<code>&gt;= 32</code> B)</td><td style="text-align:left"><code>--jwt-hs256-secret-file &lt;path&gt;</code></td><td style="text-align:left"><code>ZDB_JWT_HS256_SECRET</code></td><td style="text-align:left"><em>(use OIDC JWKS <code>ZDB_JWKS_URL</code> for multi-<code>kid</code> rotation)</em></td></tr>
-<tr><td style="text-align:left">Archive HMAC-SHA256 Signing Key</td><td style="text-align:left"><code>--archive-signing-key-file &lt;path&gt;</code></td><td style="text-align:left"><code>ZDB_ARCHIVE_SIGNING_KEY</code></td><td style="text-align:left"><em>(keep previous key available offline for older archives)</em></td></tr>
+<tr><td style="text-align:left">Gateway ↔ Core RPC (<code>ZDB-ENC2</code>)</td><td style="text-align:left"><code>--gateway-secret-file &lt;path&gt;</code> (<code>ZDB_GATEWAY_SECRET_FILE</code>)</td><td style="text-align:left"><code>ZDB_GATEWAY_SECRET</code></td><td style="text-align:left"><code>--gateway-secret-prev-file &lt;path&gt;</code> / <code>ZDB_GATEWAY_SECRET_PREV_FILE</code> / <code>ZDB_GATEWAY_SECRET_PREV</code></td></tr>
+<tr><td style="text-align:left">Core ↔ Core Raft (<code>ZDB-ENC2</code>)</td><td style="text-align:left"><code>--raft-secret-file &lt;path&gt;</code> (<code>ZDB_RAFT_SECRET_FILE</code>)</td><td style="text-align:left"><code>ZDB_RAFT_SECRET</code></td><td style="text-align:left"><code>--raft-secret-prev-file &lt;path&gt;</code> / <code>ZDB_RAFT_SECRET_PREV_FILE</code> / <code>ZDB_RAFT_SECRET_PREV</code></td></tr>
+<tr><td style="text-align:left">Fallback Shared Cluster Secret <em>(legacy; prefer role-separated keys)</em></td><td style="text-align:left"><code>--cluster-secret-file &lt;path&gt;</code> (<code>ZDB_CLUSTER_SECRET_FILE</code>)</td><td style="text-align:left"><code>ZDB_CLUSTER_SECRET</code></td><td style="text-align:left"><code>ZDB_CLUSTER_SECRET_PREV</code></td></tr>
+<tr><td style="text-align:left">Static HS256 JWT Secret (<code>&gt;= 32</code> B)</td><td style="text-align:left"><code>--jwt-hs256-secret-file &lt;path&gt;</code> (<code>ZDB_JWT_HS256_SECRET_FILE</code>)</td><td style="text-align:left"><code>ZDB_JWT_HS256_SECRET</code></td><td style="text-align:left"><em>(use OIDC JWKS <code>ZDB_JWKS_URL</code> for multi-<code>kid</code> rotation)</em></td></tr>
+<tr><td style="text-align:left">Archive HMAC-SHA256 Signing Key</td><td style="text-align:left"><code>--archive-signing-key-file &lt;path&gt;</code> (<code>ZDB_ARCHIVE_SIGNING_KEY_FILE</code>)</td><td style="text-align:left"><code>ZDB_ARCHIVE_SIGNING_KEY</code></td><td style="text-align:left"><em>(keep previous key available offline for older archives)</em></td></tr>
 </tbody>
 </table>
 </div>
 
 <p>All <code>ZDB-ENC2</code> transport secrets must be at least <strong>32 random bytes</strong> (e.g., <code>openssl rand -hex 32</code>) and strictly role-separated: Gateways must <strong>only</strong> receive <code>ZDB_GATEWAY_SECRET</code>, never <code>ZDB_RAFT_SECRET</code>.</p>
 
-<h3 id="4-2-zero-downtime-zdb-enc2-key-rotation-zdb-gateway-secret-prev-zdb-raft-secret-prev">4.2 Zero-Downtime <code>ZDB-ENC2</code> Key Rotation (<code>ZDB_GATEWAY_SECRET_PREV</code> &amp; <code>ZDB_RAFT_SECRET_PREV</code>)</h3>
+<h3 id="4-2-rolling-zdb-enc2-key-rotation-zdb-gateway-secret-prev-zdb-raft-secret-prev">4.2 Rolling <code>ZDB-ENC2</code> Key Rotation (<code>ZDB_GATEWAY_SECRET_PREV</code> &amp; <code>ZDB_RAFT_SECRET_PREV</code>)</h3>
 
-<p>Because <code>ZDB-ENC2</code> handshakes accept both the primary secret and the configured <code>*_PREV</code> secret during transition windows, rotate cluster keys in three rolling phases with zero connection drops:</p>
+<p>Because <code>ZDB-ENC2</code> handshakes accept both the primary secret and the configured <code>*_PREV</code> secret during transition windows, rotate cluster keys in three phases via a rolling StatefulSet restart where nodes accept both current and previous keys without cluster split:</p>
 
 <ol>
 <li><strong>Phase 1 — Introduce New Primary + Retain Old Key as <code>*_PREV</code></strong>:
 <ul>
 <li>Generate a new 32+ byte secret (<code>NEW_KEY</code>).
 </li>
-<li>Update your secret store (e.g., Kubernetes <code>zdb-cluster-secret</code>) so the primary key is <code>NEW_KEY</code> and <code>ZDB_GATEWAY_SECRET_PREV</code> (or <code>ZDB_RAFT_SECRET_PREV</code>) is <code>OLD_KEY</code>.
+<li>Update your secret store (e.g., Kubernetes <code>zdb-cluster-secret</code>) so the primary key is <code>NEW_KEY</code> and <code>ZDB_GATEWAY_SECRET_PREV</code> / <code>ZDB_GATEWAY_SECRET_PREV_FILE</code> (or <code>ZDB_RAFT_SECRET_PREV</code> / <code>ZDB_RAFT_SECRET_PREV_FILE</code>) holds <code>OLD_KEY</code>.
 </li>
 <li>Perform a rolling restart of <strong>Core</strong> replicas one pod at a time (waiting for <code>/readyz</code> + Raft leader health after each pod). During the rollout, restarted pods accept handshakes using either <code>NEW_KEY</code> or <code>OLD_KEY</code>.
 </li>
@@ -340,7 +355,7 @@
 </li>
 <li><strong>Phase 2 — Roll Gateways / Remaining Peers onto New Primary</strong>:
 <ul>
-<li>For Gateway↔Core rotation, deploy/roll <strong>Gateway</strong> replicas with <code>ZDB_GATEWAY_SECRET=NEW_KEY</code> and <code>ZDB_GATEWAY_SECRET_PREV=OLD_KEY</code>.
+<li>For Gateway↔Core rotation, deploy/roll <strong>Gateway</strong> replicas with <code>ZDB_GATEWAY_SECRET=NEW_KEY</code> and <code>ZDB_GATEWAY_SECRET_PREV=OLD_KEY</code> (or their <code>*_FILE</code> equivalents).
 </li>
 <li>For Raft rotation, verify all Core peers have completed Phase 1 and are replicating cleanly on <code>NEW_KEY</code> (check <code>/readyz</code> and metrics).
 </li>
@@ -366,7 +381,7 @@
 <h3 id="5-1-verification-staging-phase-before-touching-target">5.1 Verification &amp; Staging Phase (Before Touching Target)</h3>
 
 <ol>
-<li><strong>Descriptor &amp; Archive Integrity</strong>: Downloads <code>backup.meta</code> into memory, verifies its HMAC-SHA256 tag in constant time when <code>ZDB_ARCHIVE_SIGNING_KEY</code> is configured (and fails closed if an HMAC-signed backup is restored without a key), validates safe relative filenames, and enforces total byte budgets.
+<li><strong>Descriptor &amp; Archive Integrity</strong>: Downloads <code>backup_meta.bin</code> into memory, verifies its HMAC-SHA256 tag in constant time when <code>ZDB_ARCHIVE_SIGNING_KEY</code> is configured (and fails closed if an HMAC-signed backup is restored without a key), validates safe relative filenames, and enforces total byte budgets.
 </li>
 <li><strong>Isolated Staging &amp; PITR Replay</strong>: Streams every SSTable and WAL segment into an isolated staging directory (<code>&lt;target&gt;.restore_staging.*</code> on the same filesystem), verifying per-file <strong>SHA-256</strong> checksums and (when <code>--target-time</code> / <code>--target-seq</code> is used) verifying archived WAL manifest &amp; segment HMAC-SHA256 signatures before replaying committed mutations.
 </li>
@@ -591,9 +606,10 @@ for p in sorted(pathlib.Path(&quot;deploy&quot;).glob(&quot;*.y*ml&quot;)):
       <a href="#standard-ports-binary-defaults-vs-deployment-manifests" style="padding-left:20px;font-size:0.78rem">Standard Ports (Binary Defaults vs. Deployment Manifests)</a>
       <a href="#key-environment-variables" style="padding-left:20px;font-size:0.78rem">Key Environment Variables</a>
       <a href="#health-prometheus-observability-endpoints" style="padding-left:20px;font-size:0.78rem">Health &amp; Prometheus Observability Endpoints</a>
-      <a href="#4-secrets-zero-downtime-key-rotation-runbook">4. Secrets &amp; Zero-Downtime Key Rotation Runbook</a>
+      <a href="#browser-origin-policy-http-websocket" style="padding-left:20px;font-size:0.78rem">Browser Origin Policy (HTTP &amp; WebSocket)</a>
+      <a href="#4-secrets-rolling-key-rotation-runbook">4. Secrets &amp; Rolling Key Rotation Runbook</a>
       <a href="#4-1-passing-secrets-without-ps-exposure" style="padding-left:20px;font-size:0.78rem">4.1 Passing Secrets Without ps Exposure</a>
-      <a href="#4-2-zero-downtime-zdb-enc2-key-rotation-zdb-gateway-secret-prev-zdb-raft-secret-prev" style="padding-left:20px;font-size:0.78rem">4.2 Zero-Downtime ZDB-ENC2 Key Rotation (ZDB_GATEWAY_SECRET_PREV &amp; ZDB_RAFT_SECRET_PREV)</a>
+      <a href="#4-2-rolling-zdb-enc2-key-rotation-zdb-gateway-secret-prev-zdb-raft-secret-prev" style="padding-left:20px;font-size:0.78rem">4.2 Rolling ZDB-ENC2 Key Rotation (ZDB_GATEWAY_SECRET_PREV &amp; ZDB_RAFT_SECRET_PREV)</a>
       <a href="#5-backup-restore-durability-crash-recovery-walkthrough">5. Backup &amp; Restore Durability &amp; Crash-Recovery Walkthrough</a>
       <a href="#5-1-verification-staging-phase-before-touching-target" style="padding-left:20px;font-size:0.78rem">5.1 Verification &amp; Staging Phase (Before Touching Target)</a>
       <a href="#5-2-atomic-cutover-same-filesystem-swap-vs-mountpoint-fallback" style="padding-left:20px;font-size:0.78rem">5.2 Atomic Cutover: Same-Filesystem Swap vs. Mountpoint Fallback</a>

@@ -89,6 +89,7 @@ pub const ServerConfig = struct {
     archive_region: []u8,
     archive_session_token: []u8,
     restore_root: []u8,
+    allowed_origins: []u8,
     jwks_url: []u8,
     jwt_issuer: []u8,
     jwt_audience: []u8,
@@ -164,6 +165,8 @@ pub const ServerConfig = struct {
         errdefer allocator.free(archive_session_token);
         const restore_root = try allocator.dupe(u8, "");
         errdefer allocator.free(restore_root);
+        const allowed_origins = try allocator.dupe(u8, "");
+        errdefer allocator.free(allowed_origins);
         const jwks_url = try allocator.dupe(u8, "");
         errdefer allocator.free(jwks_url);
         const jwt_issuer = try allocator.dupe(u8, "");
@@ -202,6 +205,7 @@ pub const ServerConfig = struct {
             .archive_region = archive_region,
             .archive_session_token = archive_session_token,
             .restore_root = restore_root,
+            .allowed_origins = allowed_origins,
             .jwks_url = jwks_url,
             .jwt_issuer = jwt_issuer,
             .jwt_audience = jwt_audience,
@@ -237,6 +241,7 @@ pub const ServerConfig = struct {
         if (self.archive_session_token.len > 0) std.crypto.secureZero(u8, self.archive_session_token);
         self.allocator.free(self.archive_session_token);
         self.allocator.free(self.restore_root);
+        self.allocator.free(self.allowed_origins);
         self.allocator.free(self.jwks_url);
         self.allocator.free(self.jwt_issuer);
         self.allocator.free(self.jwt_audience);
@@ -495,6 +500,9 @@ pub const ServerConfig = struct {
         if (env.get("ZDB_RESTORE_ROOT")) |v| {
             try replaceString(cfg.allocator, &cfg.restore_root, v);
         }
+        if (env.get("ZDB_ALLOWED_ORIGINS")) |v| {
+            try replaceString(cfg.allocator, &cfg.allowed_origins, v);
+        }
         if (env.get("ZDB_JWKS_URL")) |v| {
             try replaceString(cfg.allocator, &cfg.jwks_url, v);
         }
@@ -513,8 +521,14 @@ pub const ServerConfig = struct {
         if (env.get("ZDB_CLUSTER_SECRET")) |v| {
             try replaceString(cfg.allocator, &cfg.cluster_secret, v);
         }
+        if (env.get("ZDB_CLUSTER_SECRET_FILE")) |v| {
+            try replaceStringFromSecretFile(cfg.allocator, &cfg.cluster_secret, v, .env, "ZDB_CLUSTER_SECRET_FILE", diag);
+        }
         if (env.get("ZDB_CLUSTER_SECRET_PREV")) |v| {
             try replaceString(cfg.allocator, &cfg.cluster_secret_prev, v);
+        }
+        if (env.get("ZDB_CLUSTER_SECRET_PREV_FILE")) |v| {
+            try replaceStringFromSecretFile(cfg.allocator, &cfg.cluster_secret_prev, v, .env, "ZDB_CLUSTER_SECRET_PREV_FILE", diag);
         }
         if (env.get("ZDB_GATEWAY_SECRET")) |v| {
             try replaceString(cfg.allocator, &cfg.gateway_secret, v);
@@ -525,6 +539,9 @@ pub const ServerConfig = struct {
         if (env.get("ZDB_GATEWAY_SECRET_PREV")) |v| {
             try replaceString(cfg.allocator, &cfg.gateway_secret_prev, v);
         }
+        if (env.get("ZDB_GATEWAY_SECRET_PREV_FILE")) |v| {
+            try replaceStringFromSecretFile(cfg.allocator, &cfg.gateway_secret_prev, v, .env, "ZDB_GATEWAY_SECRET_PREV_FILE", diag);
+        }
         if (env.get("ZDB_RAFT_SECRET")) |v| {
             try replaceString(cfg.allocator, &cfg.raft_secret, v);
         }
@@ -533,6 +550,9 @@ pub const ServerConfig = struct {
         }
         if (env.get("ZDB_RAFT_SECRET_PREV")) |v| {
             try replaceString(cfg.allocator, &cfg.raft_secret_prev, v);
+        }
+        if (env.get("ZDB_RAFT_SECRET_PREV_FILE")) |v| {
+            try replaceStringFromSecretFile(cfg.allocator, &cfg.raft_secret_prev, v, .env, "ZDB_RAFT_SECRET_PREV_FILE", diag);
         }
         if (env.get("ZDB_WS_AUTH_DEADLINE_MS")) |v| {
             cfg.ws_auth_deadline_ms = std.fmt.parseInt(u32, v, 10) catch {
@@ -714,6 +734,8 @@ pub const ServerConfig = struct {
                 try replaceString(cfg.allocator, &cfg.archive_session_token, val);
             } else if (std.mem.eql(u8, key, "restore-root")) {
                 try replaceString(cfg.allocator, &cfg.restore_root, val);
+            } else if (std.mem.eql(u8, key, "allowed-origins")) {
+                try replaceString(cfg.allocator, &cfg.allowed_origins, val);
             } else if (std.mem.eql(u8, key, "jwks-url")) {
                 try replaceString(cfg.allocator, &cfg.jwks_url, val);
             } else if (std.mem.eql(u8, key, "jwt-issuer")) {
@@ -726,20 +748,28 @@ pub const ServerConfig = struct {
                 try replaceStringFromSecretFile(cfg.allocator, &cfg.jwt_hs256_secret, val, .flag, "--jwt-hs256-secret-file", diag);
             } else if (std.mem.eql(u8, key, "cluster-secret")) {
                 try replaceString(cfg.allocator, &cfg.cluster_secret, val);
+            } else if (std.mem.eql(u8, key, "cluster-secret-file")) {
+                try replaceStringFromSecretFile(cfg.allocator, &cfg.cluster_secret, val, .flag, "--cluster-secret-file", diag);
             } else if (std.mem.eql(u8, key, "cluster-secret-prev")) {
                 try replaceString(cfg.allocator, &cfg.cluster_secret_prev, val);
+            } else if (std.mem.eql(u8, key, "cluster-secret-prev-file")) {
+                try replaceStringFromSecretFile(cfg.allocator, &cfg.cluster_secret_prev, val, .flag, "--cluster-secret-prev-file", diag);
             } else if (std.mem.eql(u8, key, "gateway-secret")) {
                 try replaceString(cfg.allocator, &cfg.gateway_secret, val);
             } else if (std.mem.eql(u8, key, "gateway-secret-file")) {
                 try replaceStringFromSecretFile(cfg.allocator, &cfg.gateway_secret, val, .flag, "--gateway-secret-file", diag);
             } else if (std.mem.eql(u8, key, "gateway-secret-prev")) {
                 try replaceString(cfg.allocator, &cfg.gateway_secret_prev, val);
+            } else if (std.mem.eql(u8, key, "gateway-secret-prev-file")) {
+                try replaceStringFromSecretFile(cfg.allocator, &cfg.gateway_secret_prev, val, .flag, "--gateway-secret-prev-file", diag);
             } else if (std.mem.eql(u8, key, "raft-secret")) {
                 try replaceString(cfg.allocator, &cfg.raft_secret, val);
             } else if (std.mem.eql(u8, key, "raft-secret-file")) {
                 try replaceStringFromSecretFile(cfg.allocator, &cfg.raft_secret, val, .flag, "--raft-secret-file", diag);
             } else if (std.mem.eql(u8, key, "raft-secret-prev")) {
                 try replaceString(cfg.allocator, &cfg.raft_secret_prev, val);
+            } else if (std.mem.eql(u8, key, "raft-secret-prev-file")) {
+                try replaceStringFromSecretFile(cfg.allocator, &cfg.raft_secret_prev, val, .flag, "--raft-secret-prev-file", diag);
             } else if (std.mem.eql(u8, key, "ws-auth-deadline-ms")) {
                 cfg.ws_auth_deadline_ms = std.fmt.parseInt(u32, val, 10) catch {
                     recordDiag(diag, .flag, "--ws-auth-deadline-ms", val, "expected unsigned 32-bit integer");
@@ -867,19 +897,24 @@ fn isKnownValueFlag(key: []const u8) bool {
         "archive-region",
         "archive-session-token",
         "restore-root",
+        "allowed-origins",
         "jwks-url",
         "jwt-issuer",
         "jwt-audience",
         "jwt-hs256-secret",
         "jwt-hs256-secret-file",
         "cluster-secret",
+        "cluster-secret-file",
         "cluster-secret-prev",
+        "cluster-secret-prev-file",
         "gateway-secret",
         "gateway-secret-file",
         "gateway-secret-prev",
+        "gateway-secret-prev-file",
         "raft-secret",
         "raft-secret-file",
         "raft-secret-prev",
+        "raft-secret-prev-file",
         "ws-auth-deadline-ms",
         "raft-groups",
         "backup-interval-sec",
@@ -1283,5 +1318,72 @@ test "ServerConfig ZDB_HTTP_ADDR overrides invalid PORT, fail-closed InvalidBool
         try testing.expectEqualStrings("gw-file-secret-0123456789abcdef012345678", cfg.gateway_secret);
         try testing.expectEqualStrings("raft-file-secret-0123456789abcdef0123456", cfg.raft_secret);
         try testing.expectEqualStrings("archive-sign-key-0123456789abcdef", cfg.archive_signing_key);
+    }
+
+    // 7. Complete secret-file parity (--gateway-secret-prev-file, --raft-secret-prev-file, --cluster-secret-file + env) & --allowed-origins
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const dir_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+        defer testing.allocator.free(dir_path);
+
+        const files = [_]struct { name: []const u8, body: []const u8 }{
+            .{ .name = "gw_prev.sec", .body = "gw-prev-secret-0123456789abcdef012345678\r\n" },
+            .{ .name = "raft_prev.sec", .body = "raft-prev-secret-0123456789abcdef0123456\n" },
+            .{ .name = "cluster.sec", .body = "cluster-file-secret-0123456789abcdef0123\r\n\n" },
+            .{ .name = "cluster_prev.sec", .body = "cluster-prev-secret-0123456789abcdef0123\n" },
+        };
+        for (files) |f| {
+            const fp = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ dir_path, f.name });
+            defer testing.allocator.free(fp);
+            const fh = try std.Io.Dir.cwd().createFile(testing.io, fp, .{ .truncate = true });
+            defer fh.close(testing.io);
+            try fh.writePositionalAll(testing.io, f.body, 0);
+        }
+
+        // 7a. CLI flags
+        const p_gw_prev = try std.fmt.allocPrint(testing.allocator, "--gateway-secret-prev-file={s}/gw_prev.sec", .{dir_path});
+        defer testing.allocator.free(p_gw_prev);
+        const p_raft_prev = try std.fmt.allocPrint(testing.allocator, "--raft-secret-prev-file={s}/raft_prev.sec", .{dir_path});
+        defer testing.allocator.free(p_raft_prev);
+        const p_cluster = try std.fmt.allocPrint(testing.allocator, "--cluster-secret-file={s}/cluster.sec", .{dir_path});
+        defer testing.allocator.free(p_cluster);
+        const p_cluster_prev = try std.fmt.allocPrint(testing.allocator, "--cluster-secret-prev-file={s}/cluster_prev.sec", .{dir_path});
+        defer testing.allocator.free(p_cluster_prev);
+
+        var cfg_cli = try ServerConfig.parseSlice(testing.allocator, &.{
+            p_gw_prev,
+            p_raft_prev,
+            p_cluster,
+            p_cluster_prev,
+            "--allowed-origins=https://app.example.com,https://admin.example.com",
+        }, null);
+        defer cfg_cli.deinit();
+        try testing.expectEqualStrings("gw-prev-secret-0123456789abcdef012345678", cfg_cli.gateway_secret_prev);
+        try testing.expectEqualStrings("raft-prev-secret-0123456789abcdef0123456", cfg_cli.raft_secret_prev);
+        try testing.expectEqualStrings("cluster-file-secret-0123456789abcdef0123", cfg_cli.cluster_secret);
+        try testing.expectEqualStrings("cluster-prev-secret-0123456789abcdef0123", cfg_cli.cluster_secret_prev);
+        try testing.expectEqualStrings("https://app.example.com,https://admin.example.com", cfg_cli.allowed_origins);
+
+        // 7b. Environment variables
+        var env = std.process.Environ.Map.init(testing.allocator);
+        defer env.deinit();
+        const f_gw_prev = try std.fmt.allocPrint(testing.allocator, "{s}/gw_prev.sec", .{dir_path});
+        defer testing.allocator.free(f_gw_prev);
+        const f_raft_prev = try std.fmt.allocPrint(testing.allocator, "{s}/raft_prev.sec", .{dir_path});
+        defer testing.allocator.free(f_raft_prev);
+        const f_cluster = try std.fmt.allocPrint(testing.allocator, "{s}/cluster.sec", .{dir_path});
+        defer testing.allocator.free(f_cluster);
+        try env.put("ZDB_GATEWAY_SECRET_PREV_FILE", f_gw_prev);
+        try env.put("ZDB_RAFT_SECRET_PREV_FILE", f_raft_prev);
+        try env.put("ZDB_CLUSTER_SECRET_FILE", f_cluster);
+        try env.put("ZDB_ALLOWED_ORIGINS", "https://spa.example.com");
+
+        var cfg_env = try ServerConfig.parseSlice(testing.allocator, &.{}, &env);
+        defer cfg_env.deinit();
+        try testing.expectEqualStrings("gw-prev-secret-0123456789abcdef012345678", cfg_env.gateway_secret_prev);
+        try testing.expectEqualStrings("raft-prev-secret-0123456789abcdef0123456", cfg_env.raft_secret_prev);
+        try testing.expectEqualStrings("cluster-file-secret-0123456789abcdef0123", cfg_env.cluster_secret);
+        try testing.expectEqualStrings("https://spa.example.com", cfg_env.allowed_origins);
     }
 }

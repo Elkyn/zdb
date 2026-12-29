@@ -221,6 +221,39 @@ pub const Planner = struct {
         budget: CostBudget,
         has_fulltext_index: bool,
     ) anyerror!PlanOutcome {
+        if (ast.filters.len > ast_mod.max_query_filters) {
+            return .{ .err = .{
+                .code = .invalid_argument,
+                .message = try allocator.dupe(u8, "query filters exceed max_query_filters"),
+            } };
+        }
+        if (ast.order_by.len > ast_mod.max_query_order_by) {
+            return .{ .err = .{
+                .code = .invalid_argument,
+                .message = try allocator.dupe(u8, "query order_by exceeds max_query_order_by"),
+            } };
+        }
+        if (ast.or_groups.len > ast_mod.max_query_or_groups) {
+            return .{ .err = .{
+                .code = .invalid_argument,
+                .message = try allocator.dupe(u8, "query or_groups exceed max_query_or_groups"),
+            } };
+        }
+        for (ast.or_groups) |grp| {
+            if (grp.len > ast_mod.max_query_filters) {
+                return .{ .err = .{
+                    .code = .invalid_argument,
+                    .message = try allocator.dupe(u8, "query or_group filters exceed max_query_filters"),
+                } };
+            }
+        }
+        if (ast.include_refs.len > ast_mod.max_query_includes) {
+            return .{ .err = .{
+                .code = .invalid_argument,
+                .message = try allocator.dupe(u8, "query include_refs exceed max_query_includes"),
+            } };
+        }
+
         if (budget.max_partitions == 0) {
             return .{ .err = .{
                 .code = .too_many_partitions,
@@ -1134,48 +1167,65 @@ fn buildSuggestedIndex(
         fields.deinit(allocator);
     }
 
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(allocator);
+
+    var order_by_dir: std.StringHashMapUnmanaged(SortDirection) = .empty;
+    defer order_by_dir.deinit(allocator);
+    for (order_by) |ob| {
+        if (!order_by_dir.contains(ob.field)) {
+            try order_by_dir.put(allocator, ob.field, ob.direction);
+        }
+    }
+
     // 1. Equality / IN fields first (ASC)
     for (filters) |f| {
+        if (fields.items.len >= ast_mod.max_suggested_index_fields) break;
         if (std.mem.eql(u8, f.field, "__path__")) continue;
         if (f.op == .eq or f.op == .in) {
-            if (!hasSuggestedField(fields.items, f.field)) {
+            const gop = try seen.getOrPut(allocator, f.field);
+            if (!gop.found_existing) {
+                const dup = try allocator.dupe(u8, f.field);
+                errdefer allocator.free(dup);
                 try fields.append(allocator, .{
-                    .name = try allocator.dupe(u8, f.field),
+                    .name = dup,
                     .direction = .asc,
                 });
             }
         }
     }
     // 2. Range / ne field
-    for (filters) |f| {
-        if (std.mem.eql(u8, f.field, "__path__")) continue;
-        switch (f.op) {
-            .lt, .le, .gt, .ge, .ne => {
-                if (!hasSuggestedField(fields.items, f.field)) {
-                    // Use direction from order_by if same field appears first in order_by
-                    var dir: SortDirection = .asc;
-                    for (order_by) |ob| {
-                        if (std.mem.eql(u8, ob.field, f.field)) {
-                            dir = ob.direction;
-                            break;
-                        }
+    if (fields.items.len < ast_mod.max_suggested_index_fields) {
+        for (filters) |f| {
+            if (std.mem.eql(u8, f.field, "__path__")) continue;
+            switch (f.op) {
+                .lt, .le, .gt, .ge, .ne => {
+                    const gop = try seen.getOrPut(allocator, f.field);
+                    if (!gop.found_existing) {
+                        const dir: SortDirection = order_by_dir.get(f.field) orelse .asc;
+                        const dup = try allocator.dupe(u8, f.field);
+                        errdefer allocator.free(dup);
+                        try fields.append(allocator, .{
+                            .name = dup,
+                            .direction = dir,
+                        });
+                        break;
                     }
-                    try fields.append(allocator, .{
-                        .name = try allocator.dupe(u8, f.field),
-                        .direction = dir,
-                    });
-                    break;
-                }
-            },
-            else => {},
+                },
+                else => {},
+            }
         }
     }
     // 3. Remaining order_by fields
     for (order_by) |ob| {
+        if (fields.items.len >= ast_mod.max_suggested_index_fields) break;
         if (std.mem.eql(u8, ob.field, "__path__")) continue;
-        if (!hasSuggestedField(fields.items, ob.field)) {
+        const gop = try seen.getOrPut(allocator, ob.field);
+        if (!gop.found_existing) {
+            const dup = try allocator.dupe(u8, ob.field);
+            errdefer allocator.free(dup);
             try fields.append(allocator, .{
-                .name = try allocator.dupe(u8, ob.field),
+                .name = dup,
                 .direction = ob.direction,
             });
         }
@@ -1197,13 +1247,6 @@ fn buildSuggestedIndex(
         .kind = kind,
         .fields = try fields.toOwnedSlice(allocator),
     };
-}
-
-fn hasSuggestedField(fields: []const IndexField, name: []const u8) bool {
-    for (fields) |f| {
-        if (std.mem.eql(u8, f.name, name)) return true;
-    }
-    return false;
 }
 
 fn predicateToQueryFilter(pred: security.IndexablePredicate) QueryFilter {
@@ -1411,4 +1454,61 @@ fn cloneStrings(allocator: Allocator, items: []const []const u8) Allocator.Error
         init_count += 1;
     }
     return out;
+}
+
+test "Planner rejects excessive filters/order_by/or_groups/includes and buildSuggestedIndex is O(N) and capped" {
+    const testing = std.testing;
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var idx_mgr = IndexManager.init(testing.allocator);
+    defer idx_mgr.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    const col = try Path.parse("/orgs/acme/posts");
+
+    // 1. 100 order_by fields rejected immediately with .invalid_argument
+    var obs: [100]QueryOrderBy = undefined;
+    for (0..100) |i| {
+        obs[i] = .{ .field = "f", .direction = .asc };
+    }
+    const out_ob = try Planner.plan(testing.allocator, .{
+        .collection_path = col,
+        .order_by = &obs,
+    }, &boundaries, &idx_mgr, &rls, null, null, .{});
+    defer out_ob.deinit(testing.allocator);
+    try testing.expect(out_ob == .err);
+    try testing.expectEqual(ErrorCode.invalid_argument, out_ob.err.code);
+
+    // 2. 100 filters rejected immediately with .invalid_argument
+    var flts: [100]QueryFilter = undefined;
+    for (0..100) |i| {
+        flts[i] = .{ .field = "f", .op = .eq, .value = .{ .int64 = @intCast(i) } };
+    }
+    const out_flt = try Planner.plan(testing.allocator, .{
+        .collection_path = col,
+        .filters = &flts,
+    }, &boundaries, &idx_mgr, &rls, null, null, .{});
+    defer out_flt.deinit(testing.allocator);
+    try testing.expect(out_flt == .err);
+    try testing.expectEqual(ErrorCode.invalid_argument, out_flt.err.code);
+
+    // 3. Direct buildSuggestedIndex with 1000 unique order_by fields runs in O(N) and caps at max_suggested_index_fields
+    const n_fields: usize = 1000;
+    const names = try testing.allocator.alloc([]u8, n_fields);
+    defer {
+        for (names) |nm| testing.allocator.free(nm);
+        testing.allocator.free(names);
+    }
+    const many_ob = try testing.allocator.alloc(QueryOrderBy, n_fields);
+    defer testing.allocator.free(many_ob);
+    for (0..n_fields) |i| {
+        names[i] = try std.fmt.allocPrint(testing.allocator, "field_{d}", .{i});
+        many_ob[i] = .{ .field = names[i], .direction = .desc };
+    }
+    const suggested = try buildSuggestedIndex(testing.allocator, &boundaries, col, &.{}, many_ob);
+    defer suggested.deinit(testing.allocator);
+    try testing.expectEqual(ast_mod.max_suggested_index_fields, suggested.fields.len);
+    try testing.expectEqualStrings("field_0", suggested.fields[0].name);
+    try testing.expectEqual(SortDirection.desc, suggested.fields[0].direction);
 }

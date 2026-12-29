@@ -1867,12 +1867,12 @@ test "http: WebSocket cross-origin Origin and DNS-rebinding Host rejected with 4
     try testing.expectEqual(@as(u16, 403), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", evil_host, null));
     try testing.expectEqual(@as(u16, 403), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", evil_host, evil_port_origin));
 
-    // 1b. WebSocket /ws rejects cross-host loopback mismatch (127.0.0.1 vs localhost) and https:// scheme mismatch,
-    // while succeeding with exact matching loopback Origin or omitted Origin (CLI/SDK)
+    // 1b. WebSocket /ws rejects cross-host loopback mismatch (127.0.0.1 vs localhost),
+    // while accepting https:// same-host (TLS reverse proxy), exact matching http:// loopback Origin, or omitted Origin (CLI/SDK)
     const https_origin = try std.fmt.allocPrint(testing.allocator, "https://127.0.0.1:{d}", .{port});
     defer testing.allocator.free(https_origin);
     try testing.expectEqual(@as(u16, 403), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", valid_host, localhost_origin));
-    try testing.expectEqual(@as(u16, 403), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", valid_host, https_origin));
+    try testing.expectEqual(@as(u16, 101), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", valid_host, https_origin));
     try testing.expectEqual(@as(u16, 101), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", valid_host, valid_origin));
     try testing.expectEqual(@as(u16, 101), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", localhost_host, localhost_origin));
     try testing.expectEqual(@as(u16, 101), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", ipv6_host, ipv6_origin));
@@ -1905,7 +1905,14 @@ test "http: WebSocket cross-origin Origin and DNS-rebinding Host rejected with 4
         try testing.expectEqual(@as(u16, 403), r.status);
     }
 
-    // 1d. /admin/query succeeds with valid loopback Host + Origin (127.0.0.1, localhost, [::1])
+    // 1d. /admin/query succeeds with valid loopback Host + Origin (http & https same-host, 127.0.0.1, localhost, [::1])
+    {
+        const orig_hdr = try std.fmt.allocPrint(testing.allocator, "Origin: {s}\r\n", .{https_origin});
+        defer testing.allocator.free(orig_hdr);
+        const r = try sendHttpJsonWithHost(testing.allocator, testing.io, addr, "POST", "/admin/query", valid_host, orig_hdr, "{\"collection\":\"/items\"}");
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), r.status);
+    }
     {
         const orig_hdr = try std.fmt.allocPrint(testing.allocator, "Origin: {s}\r\n", .{valid_origin});
         defer testing.allocator.free(orig_hdr);
@@ -2190,7 +2197,8 @@ test "http: POST /v1/rpc in dev rejects cross-origin, DNS-rebinding Host, and no
         try testing.expectEqual(@as(u16, 403), r.status);
     }
 
-    // 3. Mismatched loopback host Origin (localhost vs 127.0.0.1) & https:// scheme mismatch rejected with 403
+    // 3. Mismatched loopback host Origin (localhost vs 127.0.0.1) rejected with 403;
+    //    same-host https:// Origin (TLS reverse proxy) accepted with 200
     {
         const raw = try std.fmt.allocPrint(
             testing.allocator,
@@ -2211,7 +2219,7 @@ test "http: POST /v1/rpc in dev rejects cross-origin, DNS-rebinding Host, and no
         defer testing.allocator.free(raw);
         const r = try sendRawHttp(testing.allocator, testing.io, addr, raw);
         defer r.deinit(testing.allocator);
-        try testing.expectEqual(@as(u16, 403), r.status);
+        try testing.expectEqual(@as(u16, 200), r.status);
     }
 
     // 4. Non-binary Content-Type (text/plain) and browser no-cors Blob (Origin present, Content-Type omitted) rejected with 403
@@ -2642,4 +2650,111 @@ test "http: split HTTP POST with large body growth does not trigger header-slice
     const rhdr = try wire.FrameHeader.decode(body);
     try testing.expectEqual(wire.MsgType.pong, rhdr.msg_type);
     try testing.expectEqual(@as(u32, 777), rhdr.request_id);
+}
+
+test "http: allowed_origins permits configured cross-origin SPA while rejecting evil origins, and /admin/query enforces clause caps" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/allowed_orig_caps", .{&tmp.sub_path});
+    defer testing.allocator.free(data_path);
+
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=single-node",
+        "--listen=127.0.0.1:0",
+        "--data-dir",
+        data_path,
+        "--dev",
+        "--allowed-origins=https://spa.example.com",
+    }, null);
+    defer cfg.deinit();
+
+    const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+    defer rt.destroy();
+    var srv = try HttpWsServer.bind(rt);
+    const port = srv.bound_port;
+    const srv_th = try std.Thread.spawn(.{}, HttpWsServer.serve, .{&srv});
+    defer {
+        srv.deinit();
+        srv_th.join();
+    }
+
+    const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
+    const valid_host = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{port});
+    defer testing.allocator.free(valid_host);
+
+    // 1. Unit check for reverse-proxy https:// same-host vs cross-host
+    try testing.expect(server.http_codec.isOriginAllowed("https://zdb.example.com", "zdb.example.com", "0.0.0.0:7654", 7654, ""));
+    try testing.expect(!server.http_codec.isOriginAllowed("https://evil.example.com", "zdb.example.com", "0.0.0.0:7654", 7654, ""));
+
+    // 2. Live HTTP/WS server allows configured SPA origin and rejects evil origin
+    try testing.expectEqual(@as(u16, 101), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", valid_host, "https://spa.example.com"));
+    try testing.expectEqual(@as(u16, 403), try sendWsHandshakeStatus(testing.allocator, testing.io, addr, "/ws", valid_host, "https://evil.example.com"));
+    {
+        const r_ok = try sendHttpJsonWithHost(testing.allocator, testing.io, addr, "POST", "/admin/query", valid_host, "Origin: https://spa.example.com\r\n", "{\"collection\":\"/items\"}");
+        defer r_ok.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), r_ok.status);
+
+        const r_bad = try sendHttpJsonWithHost(testing.allocator, testing.io, addr, "POST", "/admin/query", valid_host, "Origin: https://evil.example.com\r\n", "{\"collection\":\"/items\"}");
+        defer r_bad.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 403), r_bad.status);
+    }
+
+    // 3. POST /admin/query enforces caps: max_query_filters=64, max_query_order_by=16, max_query_or_groups=16, max_query_includes=16
+    {
+        // 65 filters -> 400
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try buf.appendSlice(testing.allocator, "{\"collection\":\"/items\",\"filters\":[");
+        for (0..65) |i| {
+            if (i > 0) try buf.append(testing.allocator, ',');
+            try buf.print(testing.allocator, "{{\"field\":\"f{d}\",\"op\":\"eq\",\"value\":{d}}}", .{ i, i });
+        }
+        try buf.appendSlice(testing.allocator, "]}");
+        const r = try sendHttpJsonWithHost(testing.allocator, testing.io, addr, "POST", "/admin/query", valid_host, "", buf.items);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 400), r.status);
+    }
+    {
+        // 17 order_by -> 400
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try buf.appendSlice(testing.allocator, "{\"collection\":\"/items\",\"order_by\":[");
+        for (0..17) |i| {
+            if (i > 0) try buf.append(testing.allocator, ',');
+            try buf.print(testing.allocator, "{{\"field\":\"f{d}\",\"direction\":\"asc\"}}", .{i});
+        }
+        try buf.appendSlice(testing.allocator, "]}");
+        const r = try sendHttpJsonWithHost(testing.allocator, testing.io, addr, "POST", "/admin/query", valid_host, "", buf.items);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 400), r.status);
+    }
+    {
+        // 17 or_groups -> 400
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try buf.appendSlice(testing.allocator, "{\"collection\":\"/items\",\"or_groups\":[");
+        for (0..17) |i| {
+            if (i > 0) try buf.append(testing.allocator, ',');
+            try buf.print(testing.allocator, "[{{\"field\":\"f{d}\",\"op\":\"eq\",\"value\":1}}]", .{i});
+        }
+        try buf.appendSlice(testing.allocator, "]}");
+        const r = try sendHttpJsonWithHost(testing.allocator, testing.io, addr, "POST", "/admin/query", valid_host, "", buf.items);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 400), r.status);
+    }
+    {
+        // 17 includes -> 400
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try buf.appendSlice(testing.allocator, "{\"collection\":\"/items\",\"includes\":[");
+        for (0..17) |i| {
+            if (i > 0) try buf.append(testing.allocator, ',');
+            try buf.print(testing.allocator, "\"ref_{d}\"", .{i});
+        }
+        try buf.appendSlice(testing.allocator, "]}");
+        const r = try sendHttpJsonWithHost(testing.allocator, testing.io, addr, "POST", "/admin/query", valid_host, "", buf.items);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 400), r.status);
+    }
 }

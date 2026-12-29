@@ -3,6 +3,7 @@ const archive = @import("archive/mod.zig");
 const logger = @import("logger.zig");
 
 fn writeStdout(io: std.Io, text: []const u8) void {
+    if (@import("builtin").is_test) return;
     var wbuf: [1024]u8 = undefined;
     var w = std.Io.File.stdout().writer(io, &wbuf);
     w.interface.writeAll(text) catch return;
@@ -19,6 +20,7 @@ pub fn printRestoreUsage(io: std.Io) void {
         \\  --archive-endpoint <url|dir>  HTTP/HTTPS S3 endpoint or local archive dir (env: ZDB_ARCHIVE_ENDPOINT)
         \\  --archive-bucket <name>       Archive bucket name (default: zdb-backups, env: ZDB_ARCHIVE_BUCKET)
         \\  --signing-key <key>                Optional HMAC-SHA256 verification key (alias: --archive-signing-key, env: ZDB_ARCHIVE_SIGNING_KEY)
+        \\  --signing-key-file <path>          Optional file containing HMAC-SHA256 key (alias: --archive-signing-key-file, env: ZDB_ARCHIVE_SIGNING_KEY_FILE)
         \\  --archive-bearer-token <tok>       Optional OAuth2/GCS bearer token (env: ZDB_ARCHIVE_BEARER_TOKEN)
         \\  --archive-access-key-id <id>       Optional AWS SigV4 access key ID (env: ZDB_ARCHIVE_ACCESS_KEY_ID / AWS_ACCESS_KEY_ID)
         \\  --archive-secret-access-key <key>  Optional AWS SigV4 secret key (env: ZDB_ARCHIVE_SECRET_ACCESS_KEY / AWS_SECRET_ACCESS_KEY)
@@ -144,6 +146,7 @@ pub const RestoreCliArgs = struct {
     archive_endpoint: []const u8 = "",
     archive_bucket: []const u8 = "zdb-backups",
     signing_key: ?[]const u8 = null,
+    signing_key_file: ?[]const u8 = null,
     bearer_token: ?[]const u8 = null,
     access_key_id: []const u8 = "",
     secret_access_key: []const u8 = "",
@@ -165,6 +168,7 @@ pub fn parseRestoreCliArgs(
         .archive_endpoint = if (env_map) |em| (em.get("ZDB_ARCHIVE_ENDPOINT") orelse "") else "",
         .archive_bucket = if (env_map) |em| (em.get("ZDB_ARCHIVE_BUCKET") orelse "zdb-backups") else "zdb-backups",
         .signing_key = if (env_map) |em| em.get("ZDB_ARCHIVE_SIGNING_KEY") else null,
+        .signing_key_file = if (env_map) |em| em.get("ZDB_ARCHIVE_SIGNING_KEY_FILE") else null,
         .bearer_token = if (env_map) |em| em.get("ZDB_ARCHIVE_BEARER_TOKEN") else null,
         .access_key_id = if (env_map) |em| (em.get("ZDB_ARCHIVE_ACCESS_KEY_ID") orelse em.get("AWS_ACCESS_KEY_ID") orelse "") else "",
         .secret_access_key = if (env_map) |em| (em.get("ZDB_ARCHIVE_SECRET_ACCESS_KEY") orelse em.get("AWS_SECRET_ACCESS_KEY") orelse "") else "",
@@ -225,6 +229,10 @@ pub fn parseRestoreCliArgs(
                 parsed.archive_bucket = val;
             } else if (std.mem.eql(u8, key, "signing-key") or std.mem.eql(u8, key, "archive-signing-key")) {
                 parsed.signing_key = val;
+                parsed.signing_key_file = null;
+            } else if (std.mem.eql(u8, key, "signing-key-file") or std.mem.eql(u8, key, "archive-signing-key-file")) {
+                parsed.signing_key_file = val;
+                parsed.signing_key = null;
             } else if (std.mem.eql(u8, key, "archive-bearer-token")) {
                 parsed.bearer_token = val;
             } else if (std.mem.eql(u8, key, "archive-access-key-id")) {
@@ -282,6 +290,27 @@ pub fn parseRestoreCliArgs(
     return parsed;
 }
 
+const max_restore_secret_file_bytes: usize = 64 * 1024;
+
+fn readTrimmedSecretFileAlloc(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    if (path.len == 0) return error.SecretFileReadFailed;
+    const f = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch return error.SecretFileReadFailed;
+    defer f.close(io);
+    const sz = f.length(io) catch return error.SecretFileReadFailed;
+    if (sz > max_restore_secret_file_bytes) return error.SecretFileReadFailed;
+    const raw = try allocator.alloc(u8, @intCast(sz));
+    defer {
+        if (raw.len > 0) std.crypto.secureZero(u8, raw);
+        allocator.free(raw);
+    }
+    if (raw.len > 0) {
+        const n = f.readPositionalAll(io, raw, 0) catch return error.SecretFileReadFailed;
+        if (n != raw.len) return error.SecretFileReadFailed;
+    }
+    const trimmed = std.mem.trimEnd(u8, raw, "\r\n");
+    return try allocator.dupe(u8, trimmed);
+}
+
 pub fn runRestoreSubcommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -299,6 +328,22 @@ pub fn runRestoreSubcommand(
         return error.MissingBackupId;
     };
 
+    var owned_signing_key: ?[]u8 = null;
+    defer if (owned_signing_key) |k| {
+        if (k.len > 0) std.crypto.secureZero(u8, k);
+        allocator.free(k);
+    };
+    if (parsed.signing_key_file) |sk_path| {
+        owned_signing_key = readTrimmedSecretFileAlloc(allocator, io, sk_path) catch |err| {
+            logger.err(io, "restore", "failed to read archive signing key file", &.{
+                logger.Field.str("path", sk_path),
+                logger.Field.str("error", @errorName(err)),
+            });
+            return err;
+        };
+    }
+    const effective_signing_key: ?[]const u8 = owned_signing_key orelse parsed.signing_key;
+
     const use_sigv4 = parsed.access_key_id.len > 0 and
         parsed.secret_access_key.len > 0 and
         (std.mem.startsWith(u8, parsed.archive_endpoint, "http://") or
@@ -310,7 +355,7 @@ pub fn runRestoreSubcommand(
             break :blk_sv4 err;
         };
         defer client.deinit();
-        if (parsed.signing_key) |sk| {
+        if (effective_signing_key) |sk| {
             if (sk.len > 0) client.setSigningKey(sk) catch |err| break :blk_sv4 err;
         }
         if (parsed.bearer_token) |bt| {
@@ -339,7 +384,7 @@ pub fn runRestoreSubcommand(
         .target_data_dir = parsed.data_dir,
         .archive_endpoint = parsed.archive_endpoint,
         .archive_bucket = parsed.archive_bucket,
-        .signing_key = parsed.signing_key,
+        .signing_key = effective_signing_key,
         .bearer_token = parsed.bearer_token,
         .node_id = parsed.node_id,
         .target_time_ns = parsed.target_time_ns,
@@ -534,4 +579,24 @@ test "parseRestoreCliArgs parses AWS SigV4 flags and env var fallbacks" {
     try testing.expectEqualStrings("ap-southeast-1", from_cli.region);
     try testing.expectEqualStrings("sts-cli", from_cli.session_token);
     try testing.expectEqualStrings("hmac-k", from_cli.signing_key.?);
+    try testing.expectEqual(@as(?[]const u8, null), from_cli.signing_key_file);
+
+    // Signing key file flags (--archive-signing-key-file, --signing-key-file) and ZDB_ARCHIVE_SIGNING_KEY_FILE env fallback
+    try env.put("ZDB_ARCHIVE_SIGNING_KEY_FILE", "/run/secrets/archive_hmac.key");
+    const from_env_file = try parseRestoreCliArgs(null, &.{ "snap-01", "--data-dir", "./db" }, &env);
+    try testing.expectEqualStrings("/run/secrets/archive_hmac.key", from_env_file.signing_key_file.?);
+
+    const from_cli_file = try parseRestoreCliArgs(null, &.{
+        "snap-01",
+        "--archive-signing-key-file=/etc/zdb/hmac.sec",
+    }, &env);
+    try testing.expectEqualStrings("/etc/zdb/hmac.sec", from_cli_file.signing_key_file.?);
+    try testing.expectEqual(@as(?[]const u8, null), from_cli_file.signing_key);
+
+    const from_alias_file = try parseRestoreCliArgs(null, &.{
+        "snap-01",
+        "--signing-key-file",
+        "/etc/zdb/hmac2.sec",
+    }, &env);
+    try testing.expectEqualStrings("/etc/zdb/hmac2.sec", from_alias_file.signing_key_file.?);
 }

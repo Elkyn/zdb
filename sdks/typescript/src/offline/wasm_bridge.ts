@@ -850,7 +850,7 @@ export class WasmWorkerClient {
       if (ok) {
         waiter.resolve(payload);
       } else {
-        let code = ErrorCode.INTERNAL_ERROR;
+        let code: ErrorCode = ErrorCode.INTERNAL_ERROR;
         let msg = "";
         if (payload.length >= 4) {
           code = new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0, true) as ErrorCode;

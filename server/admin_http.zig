@@ -915,6 +915,11 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
 
     const caller_is_admin = if (auth) |a| isAdminAuth(a) else self.config.allow_anonymous_dev;
 
+    const max_query_filters: usize = 64;
+    const max_query_order_by: usize = 16;
+    const max_query_or_groups: usize = 16;
+    const max_query_includes: usize = 16;
+
     // Parse filters
     var filter_list: std.ArrayList(wire.QueryFilter) = .empty;
     defer {
@@ -928,6 +933,9 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
         if (fv != .null) {
             if (fv != .array) {
                 return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"filters must be an array\"}") };
+            }
+            if (fv.array.items.len > max_query_filters) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"too many filters (max 64)\"}") };
             }
             parseJsonFilterList(allocator, fv.array, &filter_list) catch {
                 return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"malformed filter entry\"}") };
@@ -954,9 +962,15 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
             if (ogv != .array) {
                 return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"or_groups must be an array\"}") };
             }
+            if (ogv.array.items.len > max_query_or_groups) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"too many or_groups (max 16)\"}") };
+            }
             for (ogv.array.items) |grp_jv| {
                 if (grp_jv != .array) {
                     return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"or_groups entries must be filter arrays\"}") };
+                }
+                if (grp_jv.array.items.len > max_query_filters) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"too many filters in or_group (max 64)\"}") };
                 }
                 var g_list: std.ArrayList(wire.QueryFilter) = .empty;
                 errdefer {
@@ -1004,13 +1018,39 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
     var order_list: std.ArrayList(wire.QueryOrderBy) = .empty;
     defer order_list.deinit(allocator);
     if (obj.get("order_by")) |obv| {
-        if (obv == .array) {
+        if (obv != .null) {
+            if (obv != .array) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"order_by must be an array\"}") };
+            }
+            if (obv.array.items.len > max_query_order_by) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"too many order_by clauses (max 16)\"}") };
+            }
             for (obv.array.items) |item| {
                 if (item != .object) continue;
                 const fname = getJsonOptStr(item.object, "field") orelse continue;
                 const dir_str = getJsonOptStr(item.object, "direction") orelse "asc";
                 const dir: SortDirection = if (std.ascii.eqlIgnoreCase(dir_str, "desc")) .desc else .asc;
                 try order_list.append(allocator, .{ .field = fname, .direction = dir });
+            }
+        }
+    }
+
+    // Parse optional include_refs / includes with hard cap
+    var include_list: std.ArrayList([]const u8) = .empty;
+    defer include_list.deinit(allocator);
+    if (obj.get("include_refs") orelse obj.get("includes") orelse obj.get("include")) |incv| {
+        if (incv != .null) {
+            if (incv != .array) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"includes must be an array\"}") };
+            }
+            if (incv.array.items.len > max_query_includes) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"too many includes (max 16)\"}") };
+            }
+            for (incv.array.items) |item| {
+                if (item != .string) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"includes entries must be strings\"}") };
+                }
+                try include_list.append(allocator, item.string);
             }
         }
     }
@@ -1166,6 +1206,7 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
         .order_by = order_list.items,
         .limit = limit,
         .page_cursor = page_cursor_opt,
+        .include_refs = include_list.items,
     }, effective_auth, query_budget);
     defer outcome.deinit(allocator);
 

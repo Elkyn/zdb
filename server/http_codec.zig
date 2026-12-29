@@ -110,40 +110,74 @@ pub fn isAllowedRpcContentType(ct: []const u8) bool {
         std.ascii.eqlIgnoreCase(media, "application/x-zdb-frame");
 }
 
-pub fn isAllowedAdminOrigin(origin: []const u8, host_hdr: ?[]const u8, listen_addr: []const u8, bound_port: u16) bool {
-    @setRuntimeSafety(true);
-    const trimmed = std.mem.trim(u8, origin, " \t");
-    if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "null")) return false;
-    // Plain HTTP server: enforce scheme == "http" (reject "https://" mismatch).
-    if (!std.ascii.startsWithIgnoreCase(trimmed, "http://")) return false;
-    const default_port: u16 = 80;
-    const rest: []const u8 = trimmed["http://".len..];
-    // RFC 6454 Origin must contain only scheme://host[:port] — reject path/query/fragment/userinfo
-    for (rest) |c| {
-        if (c == '/' or c == '?' or c == '#' or c == '@') return false;
-    }
-    const origin_auth = parseAuthority(rest) orelse return false;
-    const origin_port: u16 = origin_auth.port orelse default_port;
+const ParsedOrigin = struct {
+    is_https: bool,
+    host: []const u8,
+    port: ?u16,
+    effective_port: u16,
+};
 
-    const is_loopback_listener = config_mod.isLoopbackListenAddr(listen_addr);
-    const origin_is_loopback = isStrictLoopbackHostName(origin_auth.host);
+fn parseOrigin(raw: []const u8) ?ParsedOrigin {
+    @setRuntimeSafety(true);
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "null")) return null;
+
+    var is_https = false;
+    var default_port: u16 = 80;
+    var rest: []const u8 = "";
+    if (std.ascii.startsWithIgnoreCase(trimmed, "http://")) {
+        is_https = false;
+        default_port = 80;
+        rest = trimmed["http://".len..];
+    } else if (std.ascii.startsWithIgnoreCase(trimmed, "https://")) {
+        is_https = true;
+        default_port = 443;
+        rest = trimmed["https://".len..];
+    } else {
+        return null;
+    }
+
+    // RFC 6454 Origin must contain only scheme://host[:port] — reject path/query/fragment/userinfo/wildcard/control chars.
+    for (rest) |c| {
+        if (c == '/' or c == '?' or c == '#' or c == '@' or c == '*' or c <= 0x20 or c >= 0x7f) return null;
+    }
+    const auth = parseAuthority(rest) orelse return null;
+    return .{
+        .is_https = is_https,
+        .host = auth.host,
+        .port = auth.port,
+        .effective_port = auth.port orelse default_port,
+    };
+}
+
+fn isSameOriginParsed(
+    origin_parsed: ParsedOrigin,
+    host_hdr: ?[]const u8,
+    listen_addr: []const u8,
+    bound_port: u16,
+) bool {
+    const default_port: u16 = if (origin_parsed.is_https) 443 else 80;
 
     if (host_hdr) |h| {
         const host_auth = parseAuthority(h) orelse return false;
         // Enforce exact host match against the Host header (do not conflate 127.0.0.1 vs localhost vs ::1).
-        if (!std.ascii.eqlIgnoreCase(origin_auth.host, host_auth.host)) return false;
+        if (!std.ascii.eqlIgnoreCase(origin_parsed.host, host_auth.host)) return false;
 
         if (host_auth.port) |hp| {
-            return origin_port == hp;
+            // Normalize implicit default ports (http://example.com <-> example.com:80, https://example.com <-> example.com:443)
+            // and require exact match for explicit ports (https://example.com:8443 <-> example.com:8443).
+            return origin_parsed.effective_port == hp;
         }
-        // Host header has no explicit port: accept matching implicit default port (e.g. reverse proxy)
+        // Host header has no explicit port: accept matching implicit default port (e.g. TLS reverse proxy)
         // or the server's exact bound port when loopback/direct.
-        if (origin_auth.port == null) return true;
-        if (origin_port == default_port) return true;
-        if (bound_port != 0 and origin_port == bound_port) return true;
+        if (origin_parsed.port == null) return true;
+        if (origin_parsed.effective_port == default_port) return true;
+        if (bound_port != 0 and origin_parsed.effective_port == bound_port) return true;
         return false;
     }
 
+    const is_loopback_listener = config_mod.isLoopbackListenAddr(listen_addr);
+    const origin_is_loopback = isStrictLoopbackHostName(origin_parsed.host);
     if (is_loopback_listener and origin_is_loopback) {
         const expected_port: ?u16 = if (bound_port != 0)
             bound_port
@@ -152,10 +186,51 @@ pub fn isAllowedAdminOrigin(origin: []const u8, host_hdr: ?[]const u8, listen_ad
         else
             null;
         if (expected_port) |ep| {
-            return origin_port == ep;
+            return origin_parsed.effective_port == ep;
         }
     }
     return false;
+}
+
+/// Returns true if `origin` is a valid same-host `http://` or `https://` origin matching `Host`
+/// (supporting TLS termination / reverse proxies with default-port normalization).
+pub fn isSameOrigin(origin: []const u8, host_hdr: ?[]const u8, listen_addr: []const u8, bound_port: u16) bool {
+    const parsed = parseOrigin(origin) orelse return false;
+    return isSameOriginParsed(parsed, host_hdr, listen_addr, bound_port);
+}
+
+/// Returns true if `origin` is either same-host (`http://` or `https://` matching `Host`)
+/// OR exactly matches an explicit origin in `allowed_origins_csv` (comma-separated, trimmed, `*` wildcard rejected).
+pub fn isOriginAllowed(
+    origin: []const u8,
+    host_hdr: ?[]const u8,
+    listen_addr: []const u8,
+    bound_port: u16,
+    allowed_origins_csv: []const u8,
+) bool {
+    @setRuntimeSafety(true);
+    const parsed = parseOrigin(origin) orelse return false;
+    if (isSameOriginParsed(parsed, host_hdr, listen_addr, bound_port)) return true;
+
+    if (allowed_origins_csv.len > 0) {
+        var it = std.mem.splitScalar(u8, allowed_origins_csv, ',');
+        while (it.next()) |raw_entry| {
+            const entry = std.mem.trim(u8, raw_entry, " \t\r\n");
+            if (entry.len == 0 or std.mem.findScalar(u8, entry, '*') != null) continue;
+            const allowed = parseOrigin(entry) orelse continue;
+            if (allowed.is_https == parsed.is_https and
+                std.ascii.eqlIgnoreCase(allowed.host, parsed.host) and
+                allowed.effective_port == parsed.effective_port)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+pub fn isAllowedAdminOrigin(origin: []const u8, host_hdr: ?[]const u8, listen_addr: []const u8, bound_port: u16) bool {
+    return isOriginAllowed(origin, host_hdr, listen_addr, bound_port, "");
 }
 
 /// Strict RFC 9112 HTTP/1.1 & HTTP/1.0 head parser with request-smuggling defenses:
@@ -514,31 +589,6 @@ pub fn parseWsFrame(buf: []const u8) error{ NeedMoreData, FrameTooLarge, Invalid
     };
 }
 
-pub fn writeWsFrame(stream: std.Io.net.Stream, io: std.Io, opcode: u4, payload: []const u8) !void {
-    var hdr: [10]u8 = undefined;
-    var hlen: usize = 2;
-    hdr[0] = 0x80 | @as(u8, opcode);
-    if (payload.len < 126) {
-        hdr[1] = @intCast(payload.len);
-    } else if (payload.len <= std.math.maxInt(u16)) {
-        hdr[1] = 126;
-        std.mem.writeInt(u16, hdr[2..4], @intCast(payload.len), .big);
-        hlen = 4;
-    } else {
-        hdr[1] = 127;
-        std.mem.writeInt(u64, hdr[2..10], payload.len, .big);
-        hlen = 10;
-    }
-
-    var wbuf: [4096]u8 = undefined;
-    var w = stream.writer(io, &wbuf);
-    try w.interface.writeAll(hdr[0..hlen]);
-    if (payload.len > 0) {
-        try w.interface.writeAll(payload);
-    }
-    try w.interface.flush();
-}
-
 pub fn writeIovecsBounded(
     fd: std.posix.fd_t,
     iovs_in: []const std.posix.iovec_const,
@@ -751,4 +801,39 @@ test "http_codec rejects duplicate security headers, requires RFC 6455 WS versio
     const resp = rbuf[0..n];
     try testing.expect(std.mem.find(u8, resp, "script-src 'self';") != null);
     try testing.expect(std.mem.find(u8, resp, "script-src 'self' 'unsafe-inline'") == null);
+}
+
+test "http_codec isOriginAllowed supports https same-host behind TLS proxies, default port normalization, and exact allowed_origins (rejecting *)" {
+    const testing = std.testing;
+
+    // 1. Same-host http:// and https:// with implicit and explicit default ports
+    try testing.expect(isOriginAllowed("https://zdb.example.com", "zdb.example.com", "0.0.0.0:7654", 7654, ""));
+    try testing.expect(isOriginAllowed("https://zdb.example.com", "zdb.example.com:443", "0.0.0.0:7654", 7654, ""));
+    try testing.expect(isOriginAllowed("https://zdb.example.com:443", "zdb.example.com", "0.0.0.0:7654", 7654, ""));
+    try testing.expect(isOriginAllowed("http://zdb.example.com", "zdb.example.com", "0.0.0.0:7654", 7654, ""));
+    try testing.expect(isOriginAllowed("http://zdb.example.com", "zdb.example.com:80", "0.0.0.0:7654", 7654, ""));
+    try testing.expect(isOriginAllowed("http://zdb.example.com:80", "zdb.example.com", "0.0.0.0:7654", 7654, ""));
+    try testing.expect(isOriginAllowed("https://zdb.example.com:8443", "zdb.example.com:8443", "0.0.0.0:7654", 7654, ""));
+    try testing.expect(isOriginAllowed("https://127.0.0.1:7654", "127.0.0.1:7654", "127.0.0.1:7654", 7654, ""));
+
+    // 2. Reject port mismatches, cross-host, null, userinfo, paths/queries, non-http/https schemes
+    try testing.expect(!isOriginAllowed("https://evil.example.com", "zdb.example.com", "0.0.0.0:7654", 7654, ""));
+    try testing.expect(!isOriginAllowed("http://zdb.example.com", "zdb.example.com:443", "0.0.0.0:7654", 7654, ""));
+    try testing.expect(!isOriginAllowed("https://zdb.example.com", "zdb.example.com:80", "0.0.0.0:7654", 7654, ""));
+    try testing.expect(!isOriginAllowed("https://zdb.example.com:8443", "zdb.example.com:9443", "0.0.0.0:7654", 7654, ""));
+    try testing.expect(!isOriginAllowed("null", "zdb.example.com", "0.0.0.0:7654", 7654, "https://spa.example.com"));
+    try testing.expect(!isOriginAllowed("https://user@zdb.example.com", "zdb.example.com", "0.0.0.0:7654", 7654, ""));
+    try testing.expect(!isOriginAllowed("https://zdb.example.com/path", "zdb.example.com", "0.0.0.0:7654", 7654, ""));
+    try testing.expect(!isOriginAllowed("https://zdb.example.com?q=1", "zdb.example.com", "0.0.0.0:7654", 7654, ""));
+    try testing.expect(!isOriginAllowed("wss://zdb.example.com", "zdb.example.com", "0.0.0.0:7654", 7654, ""));
+    try testing.expect(!isOriginAllowed("file:///etc/passwd", "zdb.example.com", "0.0.0.0:7654", 7654, ""));
+
+    // 3. Explicit allowed_origins CSV allows exact cross-origin SPA while rejecting others and rejecting '*'
+    const allowed_csv = " https://spa.example.com , https://admin.example.com:8443 , * ";
+    try testing.expect(isOriginAllowed("https://spa.example.com", "zdb.example.com", "0.0.0.0:7654", 7654, allowed_csv));
+    try testing.expect(isOriginAllowed("https://spa.example.com:443", "zdb.example.com", "0.0.0.0:7654", 7654, allowed_csv));
+    try testing.expect(isOriginAllowed("https://admin.example.com:8443", "zdb.example.com", "0.0.0.0:7654", 7654, allowed_csv));
+    try testing.expect(!isOriginAllowed("http://spa.example.com", "zdb.example.com", "0.0.0.0:7654", 7654, allowed_csv));
+    try testing.expect(!isOriginAllowed("https://evil.example.com", "zdb.example.com", "0.0.0.0:7654", 7654, allowed_csv));
+    try testing.expect(!isOriginAllowed("https://evil.example.com", "zdb.example.com", "0.0.0.0:7654", 7654, "*"));
 }

@@ -204,14 +204,6 @@ pub const WsConnection = struct {
         return self.sub_ids.toOwnedSlice(allocator);
     }
 
-    pub fn sendWsBinaryFrame(self: *WsConnection, payload: []const u8) !void {
-        if (self.closed.load(.acquire)) return error.ConnectionClosed;
-        self.write_mutex.lockUncancelable(self.io);
-        defer self.write_mutex.unlock(self.io);
-        if (self.closed.load(.acquire)) return error.ConnectionClosed;
-        try writeWsFrame(self.stream, self.io, 0x2, payload);
-    }
-
     pub fn sendWsBinaryBounded(self: *WsConnection, payload: []const u8, clock: io_mod.Clock, deadline_ns: i64) !void {
         if (self.closed.load(.acquire)) return error.ConnectionClosed;
         self.write_mutex.lockUncancelable(self.io);
@@ -232,12 +224,6 @@ pub const WsConnection = struct {
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
         writeWsFrameBounded(self.stream, 0x8, &.{}, clock, deadline_ns) catch {};
-    }
-
-    pub fn sendWsClose(self: *WsConnection) void {
-        self.write_mutex.lockUncancelable(self.io);
-        defer self.write_mutex.unlock(self.io);
-        writeWsFrame(self.stream, self.io, 0x8, &.{}) catch {};
     }
 };
 
@@ -1236,21 +1222,86 @@ pub const ServerRuntime = struct {
         }
     }
 
+    fn handleRealtimeDeliveryFailure(
+        self: *ServerRuntime,
+        conn: *WsConnection,
+        sub_id: u64,
+        expected_auth_gen: u64,
+        reason_msg: []const u8,
+    ) void {
+        self.metrics.recordRealtimeDeliveryError(self.io);
+        std.log.warn("realtime delivery failure conn_id={d} sub_id={d} reason={s}", .{ conn.id, sub_id, reason_msg });
+
+        conn.outbound_mutex.lockUncancelable(self.io);
+        if (conn.closed.load(.acquire) or conn.auth_generation.load(.acquire) != expected_auth_gen) {
+            conn.outbound_mutex.unlock(self.io);
+            return;
+        }
+        const dropped_bytes = conn.clearOutboundLocked(self.allocator);
+        if (dropped_bytes > 0) {
+            self.metrics.addPendingSocketBytes(self.io, -@as(i64, @intCast(dropped_bytes)));
+        }
+
+        if (!conn.resync_sent) {
+            const req_id = self.next_delta_req_id.fetchAdd(1, .monotonic);
+            if (encodeResyncFrame(
+                self.allocator,
+                req_id,
+                sub_id,
+                .force_resync,
+                .backpressure,
+                reason_msg,
+            )) |resync_frame| {
+                if (conn.outbound_queue.append(self.allocator, resync_frame)) |_| {
+                    conn.resync_sent = true;
+                    conn.queued_bytes += resync_frame.len;
+                    conn.outbound_cond.signal(self.io);
+                    conn.outbound_mutex.unlock(self.io);
+                    self.metrics.addPendingSocketBytes(self.io, @intCast(resync_frame.len));
+                    return;
+                } else |_| {
+                    self.allocator.free(resync_frame);
+                }
+            } else |_| {}
+        }
+
+        // Could not deliver delta or SUBSCRIBE_RESYNC: fail closed by closing the connection
+        // so the client NEVER silently misses a delta.
+        conn.closed.store(true, .release);
+        conn.outbound_cond.broadcast(self.io);
+        conn.outbound_mutex.unlock(self.io);
+        conn.stream.shutdown(self.io, .both) catch {};
+    }
+
     pub fn broadcastPendingDeltas(self: *ServerRuntime) void {
         const GatheredDelta = struct {
             conn: *WsConnection,
             sub_id: u64,
-            batch: realtime.engine.DrainedSubBatch,
-            fallback_pid: ?[]u8 = null,
+            auth_gen: u64,
+            events: std.ArrayList(ChangeEvent) = .empty,
+            resync: ?realtime.ResyncSignal = null,
         };
+        const FailedDelivery = struct {
+            conn: *WsConnection,
+            sub_id: u64,
+            auth_gen: u64,
+            reason: []const u8,
+        };
+
         var gathered: std.ArrayList(GatheredDelta) = .empty;
         defer {
-            for (gathered.items) |g| {
+            for (gathered.items) |*g| {
                 g.conn.release(self.allocator);
-                g.batch.deinit(self.allocator);
-                if (g.fallback_pid) |pid| self.allocator.free(pid);
+                for (g.events.items) |ev| ev.deinit(self.allocator);
+                g.events.deinit(self.allocator);
             }
             gathered.deinit(self.allocator);
+        }
+
+        var failed_deliveries: std.ArrayList(FailedDelivery) = .empty;
+        defer {
+            for (failed_deliveries.items) |f| f.conn.release(self.allocator);
+            failed_deliveries.deinit(self.allocator);
         }
 
         var total_candidates: u64 = 0;
@@ -1259,8 +1310,9 @@ pub const ServerRuntime = struct {
         var sec_ver: u64 = 0;
         const now_sec: i64 = @divFloor(self.clock.clock().nowNs(), std.time.ns_per_s);
 
-        // Phase 1 (under lock): ONLY drain pending subscription batches and retain target
-        // connections. Zero wire serialization or socket enqueueing happens while engine locks are held!
+        // Phase 1 (under lock): group dirty subscriptions by conn_id and drain each dirty
+        // connection's queue in a SINGLE O(Q) pass (eliminating O(S*Q) = O(N^2) scanning!).
+        // Zero wire serialization or socket enqueueing happens while engine locks are held.
         self.ws_mutex.lockUncancelable(self.io);
         self.lockEngineExclusiveDrained();
         if (self.lsm.isPoisoned()) {
@@ -1272,28 +1324,53 @@ pub const ServerRuntime = struct {
         epoch = self.partition_engine.databaseEpoch();
         sec_ver = self.partition_engine.currentSecurityVersion();
 
-        // O(matching dirty subscriptions): NEVER scan idle connections or idle subscriptions!
-        const dirty_ids = self.realtime_engine.takeDirtySubscriptionIds(self.allocator) catch &[_]u64{};
+        const dirty_ids = self.realtime_engine.takeDirtySubscriptionIds(self.allocator) catch |err| {
+            self.unlockEngineExclusive();
+            self.ws_mutex.unlock(self.io);
+            self.metrics.recordRealtimeDeliveryError(self.io);
+            std.log.warn("realtime takeDirtySubscriptionIds failed: {s}", .{@errorName(err)});
+            return;
+        };
         defer if (dirty_ids.len > 0) self.allocator.free(dirty_ids);
+
+        var dirty_conns: std.AutoArrayHashMapUnmanaged(u64, u64) = .empty;
+        defer dirty_conns.deinit(self.allocator);
 
         for (dirty_ids) |sid| {
             total_candidates += 1;
-            const batch = self.realtime_engine.drainSubscriptionEvents(self.allocator, sid) catch continue;
-            if (batch.isEmpty()) {
-                batch.deinit(self.allocator);
-                continue;
+            const cid = self.realtime_engine.getSubscriptionConnId(sid) orelse
+                self.realtime_engine.backpressure.sub_to_conn.get(sid) orelse continue;
+            if (!dirty_conns.contains(cid)) {
+                dirty_conns.put(self.allocator, cid, sid) catch {
+                    if (self.ws_conns_by_id.get(cid)) |c| {
+                        const ag = c.auth_generation.load(.acquire);
+                        if (c.retain()) {
+                            failed_deliveries.append(self.allocator, .{
+                                .conn = c,
+                                .sub_id = sid,
+                                .auth_gen = ag,
+                                .reason = "dirty_conn_group_oom",
+                            }) catch {
+                                c.closed.store(true, .release);
+                                c.release(self.allocator);
+                                self.metrics.recordRealtimeDeliveryError(self.io);
+                            };
+                        }
+                    }
+                    continue;
+                };
             }
+        }
 
-            const conn = self.ws_conns_by_id.get(batch.conn_id) orelse {
-                batch.deinit(self.allocator);
-                continue;
-            };
-            if (conn.closed.load(.acquire)) {
-                batch.deinit(self.allocator);
-                continue;
-            }
+        var dc_it = dirty_conns.iterator();
+        while (dc_it.next()) |dc_entry| {
+            const conn_id = dc_entry.key_ptr.*;
+            const fallback_sid = dc_entry.value_ptr.*;
+
+            const conn = self.ws_conns_by_id.get(conn_id) orelse continue;
+            if (conn.closed.load(.acquire)) continue;
             if (conn.isAuthExpired(now_sec)) {
-                batch.deinit(self.allocator);
+                _ = conn.auth_generation.fetchAdd(1, .acq_rel);
                 self.realtime_engine.unsubscribeConnection(conn.id);
                 conn.sub_mutex.lockUncancelable(self.io);
                 conn.sub_ids.clearRetainingCapacity();
@@ -1301,112 +1378,203 @@ pub const ServerRuntime = struct {
                 continue;
             }
 
-            var fallback_pid: ?[]u8 = null;
-            if (batch.resync == null) {
-                if (self.realtime_engine.getSubscriptionPartitionId(sid)) |pid| {
-                    if (pid.len > 0) {
-                        fallback_pid = self.allocator.dupe(u8, pid) catch {
-                            batch.deinit(self.allocator);
-                            continue;
-                        };
-                    }
+            const auth_gen = conn.auth_generation.load(.acquire);
+            const drained = self.realtime_engine.drainConnection(self.allocator, conn_id) catch {
+                if (conn.retain()) {
+                    failed_deliveries.append(self.allocator, .{
+                        .conn = conn,
+                        .sub_id = fallback_sid,
+                        .auth_gen = auth_gen,
+                        .reason = "drain_connection_oom",
+                    }) catch {
+                        conn.closed.store(true, .release);
+                        conn.release(self.allocator);
+                        self.metrics.recordRealtimeDeliveryError(self.io);
+                    };
                 }
-            }
-
-            if (!conn.retain()) {
-                if (fallback_pid) |pid| self.allocator.free(pid);
-                batch.deinit(self.allocator);
-                continue;
-            }
-
-            gathered.append(self.allocator, .{
-                .conn = conn,
-                .sub_id = sid,
-                .batch = batch,
-                .fallback_pid = fallback_pid,
-            }) catch {
-                conn.release(self.allocator);
-                if (fallback_pid) |pid| self.allocator.free(pid);
-                batch.deinit(self.allocator);
                 continue;
             };
+            defer drained.deinit(self.allocator);
+
+            if (drained.force_resync) |sig| {
+                if (!conn.retain()) continue;
+                gathered.append(self.allocator, .{
+                    .conn = conn,
+                    .sub_id = fallback_sid,
+                    .auth_gen = auth_gen,
+                    .resync = sig,
+                }) catch {
+                    failed_deliveries.append(self.allocator, .{
+                        .conn = conn,
+                        .sub_id = fallback_sid,
+                        .auth_gen = auth_gen,
+                        .reason = "gather_resync_oom",
+                    }) catch {
+                        conn.closed.store(true, .release);
+                        conn.release(self.allocator);
+                        self.metrics.recordRealtimeDeliveryError(self.io);
+                    };
+                };
+                continue;
+            }
+
+            if (drained.items.len == 0) continue;
+
+            var sub_to_gathered_idx: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+            defer sub_to_gathered_idx.deinit(self.allocator);
+            var conn_failed = false;
+
+            for (drained.items) |item| {
+                const sid = item.sub_id;
+                const wire_ev_opt: ?ChangeEvent = switch (item.payload) {
+                    .change_event => |ev| blk_ce: {
+                        const sub = self.realtime_engine.subs.get(sid) orelse break :blk_ce null;
+                        if (sub.auth) |auth| {
+                            const op: security.Operation = switch (sub.class_a_kind) {
+                                .exact_path => .get,
+                                .direct_collection => .list,
+                            };
+                            break :blk_ce security.sanitizeOutboundChangeEvent(
+                                self.allocator,
+                                self.partition_engine.rls,
+                                op,
+                                ev,
+                                auth,
+                                sub.sub_security_version,
+                                sec_ver,
+                                self.partition_engine.membership,
+                                auth.effectiveExpSec(),
+                                now_sec,
+                            ) catch {
+                                conn_failed = true;
+                                break :blk_ce null;
+                            };
+                        }
+                        break :blk_ce ev.clone(self.allocator) catch {
+                            conn_failed = true;
+                            break :blk_ce null;
+                        };
+                    },
+                    .view_delta => |vd| self.realtime_engine.sanitizeViewDeltaToChangeEvent(self.allocator, sid, vd) catch {
+                        conn_failed = true;
+                        break;
+                    },
+                    .invalidate => |sig| blk_inv: {
+                        const sub = self.realtime_engine.subs.get(sid) orelse break :blk_inv null;
+                        break :blk_inv realtime.engine.invalidateToChangeEvent(
+                            self.allocator,
+                            sig,
+                            sub.target_path,
+                            sub.partition_id,
+                        ) catch {
+                            conn_failed = true;
+                            break :blk_inv null;
+                        };
+                    },
+                };
+
+                if (conn_failed) break;
+                const wire_ev = wire_ev_opt orelse continue;
+
+                const g_idx = sub_to_gathered_idx.get(sid) orelse blk_new: {
+                    if (!conn.retain()) {
+                        wire_ev.deinit(self.allocator);
+                        continue;
+                    }
+                    const new_idx = gathered.items.len;
+                    gathered.append(self.allocator, .{
+                        .conn = conn,
+                        .sub_id = sid,
+                        .auth_gen = auth_gen,
+                    }) catch {
+                        conn.release(self.allocator);
+                        wire_ev.deinit(self.allocator);
+                        conn_failed = true;
+                        break;
+                    };
+                    sub_to_gathered_idx.put(self.allocator, sid, new_idx) catch {
+                        conn_failed = true;
+                        wire_ev.deinit(self.allocator);
+                        break;
+                    };
+                    break :blk_new new_idx;
+                };
+                if (conn_failed) break;
+
+                gathered.items[g_idx].events.append(self.allocator, wire_ev) catch {
+                    wire_ev.deinit(self.allocator);
+                    conn_failed = true;
+                    break;
+                };
+            }
+
+            if (conn_failed) {
+                if (conn.retain()) {
+                    failed_deliveries.append(self.allocator, .{
+                        .conn = conn,
+                        .sub_id = fallback_sid,
+                        .auth_gen = auth_gen,
+                        .reason = "sanitize_or_gather_oom",
+                    }) catch {
+                        conn.closed.store(true, .release);
+                        conn.release(self.allocator);
+                        self.metrics.recordRealtimeDeliveryError(self.io);
+                    };
+                }
+            }
         }
 
         self.unlockEngineExclusive();
         self.ws_mutex.unlock(self.io);
 
-        // Phase 2 (completely OFF-LOCK): encode wire frames and non-blockingly enqueue into each
-        // WsConnection's bounded outbound queue so slow subscribers or large payloads never stall engine locks.
+        // Phase 2 (completely OFF-LOCK): surface Phase 1 failures cleanly, then encode wire frames
+        // and non-blockingly enqueue into each WsConnection's bounded outbound queue.
+        for (failed_deliveries.items) |f| {
+            self.handleRealtimeDeliveryFailure(f.conn, f.sub_id, f.auth_gen, f.reason);
+        }
+
         for (gathered.items) |g| {
             const conn = g.conn;
             const sid = g.sub_id;
-            const batch = g.batch;
-            var frame_opt: ?[]u8 = null;
 
-            if (batch.resync) |sig| {
-                var out: std.ArrayList(u8) = .empty;
-                defer out.deinit(self.allocator);
-                if (wire.writeU64Le(&out, self.allocator, sid)) |_| {
-                    if (wire.writeU16Le(&out, self.allocator, @backingInt(sig.code))) |_| {
-                        if (out.append(self.allocator, @backingInt(sig.reason))) |_| {
-                            if (wire.writeBytes(&out, self.allocator, sig.message)) |_| {
-                                const req_id = self.next_delta_req_id.fetchAdd(1, .monotonic);
-                                frame_opt = wire.encodeFrame(self.allocator, .subscribe_resync, 0, req_id, out.items) catch null;
-                            } else |_| {}
-                        } else |_| {}
-                    } else |_| {}
-                } else |_| {}
-            } else {
-                const fallback_pid: []const u8 = g.fallback_pid orelse "";
-                const wire_events = batch.toWireChangeEvents(self.allocator, fallback_pid) catch continue;
-                defer {
-                    for (wire_events) |ev| ev.deinit(self.allocator);
-                    self.allocator.free(wire_events);
-                }
-
-                if (wire_events.len > 0) {
-                    var payload: std.ArrayList(u8) = .empty;
-                    defer payload.deinit(self.allocator);
-                    if (wire.writeU64Le(&payload, self.allocator, sid)) |_| {
-                        if (wire.writeU64Le(&payload, self.allocator, epoch)) |_| {
-                            if (wire.writeU64Le(&payload, self.allocator, sec_ver)) |_| {
-                                if (wire.writeU32Le(&payload, self.allocator, @intCast(wire_events.len))) |_| {
-                                    var ok = true;
-                                    for (wire_events) |ev| {
-                                        encodeWireChangeEvent(&payload, self.allocator, ev) catch {
-                                            ok = false;
-                                            break;
-                                        };
-                                    }
-                                    if (ok) {
-                                        const req_id = self.next_delta_req_id.fetchAdd(1, .monotonic);
-                                        frame_opt = wire.encodeFrame(self.allocator, .subscribe_delta, 0, req_id, payload.items) catch null;
-                                    }
-                                } else |_| {}
-                            } else |_| {}
-                        } else |_| {}
-                    } else |_| {}
-                } else if (batch.invalidates.len > 0) {
-                    var out: std.ArrayList(u8) = .empty;
-                    defer out.deinit(self.allocator);
-                    if (wire.writeU64Le(&out, self.allocator, sid)) |_| {
-                        if (wire.writeU16Le(&out, self.allocator, @backingInt(ErrorCode.force_resync))) |_| {
-                            if (out.append(self.allocator, @backingInt(wire.SubscribeResyncReason.backpressure))) |_| {
-                                if (wire.writeBytes(&out, self.allocator, "class_c_invalidate")) |_| {
-                                    const req_id = self.next_delta_req_id.fetchAdd(1, .monotonic);
-                                    frame_opt = wire.encodeFrame(self.allocator, .subscribe_resync, 0, req_id, out.items) catch null;
-                                } else |_| {}
-                            } else |_| {}
-                        } else |_| {}
-                    } else |_| {}
-                }
+            // Auth-generation revocation fence before encoding
+            if (conn.closed.load(.acquire) or conn.auth_generation.load(.acquire) != g.auth_gen or conn.isAuthExpired(now_sec)) {
+                continue;
             }
 
-            const frame = frame_opt orelse continue;
+            const frame: []u8 = if (g.resync) |sig| blk_rs: {
+                const req_id = self.next_delta_req_id.fetchAdd(1, .monotonic);
+                break :blk_rs encodeResyncFrame(
+                    self.allocator,
+                    req_id,
+                    sid,
+                    sig.code,
+                    sig.reason,
+                    sig.message,
+                ) catch {
+                    self.handleRealtimeDeliveryFailure(conn, sid, g.auth_gen, "resync_encode_oom");
+                    continue;
+                };
+            } else if (g.events.items.len > 0) blk_dl: {
+                const req_id = self.next_delta_req_id.fetchAdd(1, .monotonic);
+                break :blk_dl encodeDeltaFrame(
+                    self.allocator,
+                    req_id,
+                    sid,
+                    epoch,
+                    sec_ver,
+                    g.events.items,
+                ) catch {
+                    self.handleRealtimeDeliveryFailure(conn, sid, g.auth_gen, "delta_encode_oom");
+                    continue;
+                };
+            } else continue;
+
             total_fanout += 1;
 
             conn.outbound_mutex.lockUncancelable(self.io);
-            if (conn.closed.load(.acquire)) {
+            // Re-check auth-generation revocation fence right before enqueueing onto conn.outbound_queue!
+            if (conn.closed.load(.acquire) or conn.auth_generation.load(.acquire) != g.auth_gen or conn.isAuthExpired(now_sec)) {
                 conn.outbound_mutex.unlock(self.io);
                 self.allocator.free(frame);
                 continue;
@@ -1423,28 +1591,33 @@ pub const ServerRuntime = struct {
                 }
 
                 if (!conn.resync_sent) {
-                    conn.resync_sent = true;
-                    var out: std.ArrayList(u8) = .empty;
-                    defer out.deinit(self.allocator);
-                    if (wire.writeU64Le(&out, self.allocator, sid)) |_| {
-                        if (wire.writeU16Le(&out, self.allocator, @backingInt(ErrorCode.force_resync))) |_| {
-                            if (out.append(self.allocator, @backingInt(wire.SubscribeResyncReason.backpressure))) |_| {
-                                if (wire.writeBytes(&out, self.allocator, "ws max_pending_bytes exceeded")) |_| {
-                                    if (wire.encodeFrame(self.allocator, .subscribe_resync, 0, 0, out.items)) |resync_frame| {
-                                        conn.outbound_queue.append(self.allocator, resync_frame) catch {
-                                            self.allocator.free(resync_frame);
-                                        };
-                                        if (conn.outboundLen() > 0) {
-                                            conn.queued_bytes += resync_frame.len;
-                                            self.metrics.addPendingSocketBytes(self.io, @intCast(resync_frame.len));
-                                            conn.outbound_cond.signal(self.io);
-                                        }
-                                    } else |_| {}
-                                } else |_| {}
-                            } else |_| {}
-                        } else |_| {}
-                    } else |_| {}
+                    const resync_frame = encodeResyncFrame(
+                        self.allocator,
+                        0,
+                        sid,
+                        .force_resync,
+                        .backpressure,
+                        "ws max_pending_bytes exceeded",
+                    ) catch null;
+                    if (resync_frame) |rf| {
+                        if (conn.outbound_queue.append(self.allocator, rf)) |_| {
+                            conn.resync_sent = true;
+                            conn.queued_bytes += rf.len;
+                            conn.outbound_cond.signal(self.io);
+                            conn.outbound_mutex.unlock(self.io);
+                            self.metrics.addPendingSocketBytes(self.io, @intCast(rf.len));
+                            continue;
+                        } else |_| {
+                            self.allocator.free(rf);
+                        }
+                    }
+                    // Failed to encode/enqueue resync under backpressure: fail closed!
+                    conn.closed.store(true, .release);
+                    conn.outbound_cond.broadcast(self.io);
                     conn.outbound_mutex.unlock(self.io);
+                    conn.stream.shutdown(self.io, .both) catch {};
+                    self.metrics.recordRealtimeDeliveryError(self.io);
+                    std.log.warn("realtime backpressure resync delivery failed conn_id={d} sub_id={d}", .{ conn.id, sid });
                 } else {
                     // Already notified of backpressure and still stalled: disconnect slow client.
                     conn.closed.store(true, .release);
@@ -1458,6 +1631,7 @@ pub const ServerRuntime = struct {
             conn.outbound_queue.append(self.allocator, frame) catch {
                 conn.outbound_mutex.unlock(self.io);
                 self.allocator.free(frame);
+                self.handleRealtimeDeliveryFailure(conn, sid, g.auth_gen, "outbound_enqueue_oom");
                 continue;
             };
             conn.queued_bytes += frame.len;
@@ -1691,7 +1865,7 @@ pub const HttpWsServer = struct {
                     return;
                 }
                 if (req.origin) |origin| {
-                    if (!isAllowedAdminOrigin(origin, req.host, self.runtime.config.listen, self.bound_port)) {
+                    if (!isOriginAllowed(origin, req.host, self.runtime.config.listen, self.bound_port, self.runtime.config.allowed_origins)) {
                         self.writeRespClose(stream, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin WebSocket upgrade rejected\"}") catch {};
                         return;
                     }
@@ -1837,7 +2011,7 @@ pub const HttpWsServer = struct {
         }
         if (is_admin_path) {
             if (req.origin) |origin| {
-                if (!isAllowedAdminOrigin(origin, req.host, self.runtime.config.listen, self.bound_port)) {
+                if (!isOriginAllowed(origin, req.host, self.runtime.config.listen, self.bound_port, self.runtime.config.allowed_origins)) {
                     self.writeResp(stream, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin admin request rejected\"}", keep_alive) catch return false;
                     return true;
                 }
@@ -1933,7 +2107,7 @@ pub const HttpWsServer = struct {
                     return true;
                 }
                 if (req.origin) |origin| {
-                    if (!isAllowedAdminOrigin(origin, req.host, self.runtime.config.listen, self.bound_port)) {
+                    if (!isOriginAllowed(origin, req.host, self.runtime.config.listen, self.bound_port, self.runtime.config.allowed_origins)) {
                         self.writeResp(stream, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin rpc request rejected\"}", keep_alive) catch return false;
                         return true;
                     }
@@ -2134,7 +2308,7 @@ pub const HttpWsServer = struct {
 
     fn checkAdminCsrf(self: *const HttpWsServer, req: ParsedHttpHead, body: []const u8) ?[]const u8 {
         if (req.origin) |origin| {
-            if (!isAllowedAdminOrigin(origin, req.host, self.runtime.config.listen, self.bound_port)) {
+            if (!isOriginAllowed(origin, req.host, self.runtime.config.listen, self.bound_port, self.runtime.config.allowed_origins)) {
                 return "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin admin request rejected\"}";
             }
         }
@@ -2175,6 +2349,7 @@ pub const HttpWsServer = struct {
             };
         }
         defer {
+            _ = conn.auth_generation.fetchAdd(1, .acq_rel);
             conn.closed.store(true, .release);
             stream.shutdown(self.io, .both) catch {};
             conn.outbound_mutex.lockUncancelable(self.io);
@@ -2209,6 +2384,7 @@ pub const HttpWsServer = struct {
                 return;
             }
             if (conn.auth != null and conn.isAuthExpired(loop_now_sec)) {
+                _ = conn.auth_generation.fetchAdd(1, .acq_rel);
                 self.runtime.revokeWsConnSubscriptions(conn);
                 if (conn.auth) |old| old.deinit(self.runtime.allocator);
                 conn.auth = null;
@@ -2423,13 +2599,12 @@ const ParsedHttpHead = http_codec.ParsedHttpHead;
 const hasInvalidLineEndingInHeader = http_codec.hasInvalidLineEndingInHeader;
 const isAllowedLoopbackHost = http_codec.isAllowedLoopbackHost;
 const isAllowedRpcContentType = http_codec.isAllowedRpcContentType;
-const isAllowedAdminOrigin = http_codec.isAllowedAdminOrigin;
+const isOriginAllowed = http_codec.isOriginAllowed;
 const parseHttpHead = http_codec.parseHttpHead;
 pub const computeWsAccept = http_codec.computeWsAccept;
 pub const parseWsFrame = http_codec.parseWsFrame;
 const writeIovecsBounded = http_codec.writeIovecsBounded;
 const writeWsFrameBounded = http_codec.writeWsFrameBounded;
-const writeWsFrame = http_codec.writeWsFrame;
 const consumePrefix = http_codec.consumePrefix;
 const extractQueryParamAlloc = http_codec.extractQueryParamAlloc;
 
@@ -2444,6 +2619,43 @@ pub const encodeWireChangeEvent = wire_payloads.encodeWireChangeEvent;
 const DecodedTxReq = wire_payloads.DecodedTxReq;
 const decodeTxReq = wire_payloads.decodeTxReq;
 const formatSuggestedIndexJson = wire_payloads.formatSuggestedIndexJson;
+
+pub fn encodeResyncFrame(
+    allocator: Allocator,
+    request_id: u32,
+    sub_id: u64,
+    code: ErrorCode,
+    reason: wire.SubscribeResyncReason,
+    message: []const u8,
+) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try wire.writeU64Le(&out, allocator, sub_id);
+    try wire.writeU16Le(&out, allocator, @backingInt(code));
+    try out.append(allocator, @backingInt(reason));
+    try wire.writeBytes(&out, allocator, message);
+    return wire.encodeFrame(allocator, .subscribe_resync, 0, request_id, out.items);
+}
+
+fn encodeDeltaFrame(
+    allocator: Allocator,
+    request_id: u32,
+    sub_id: u64,
+    epoch: u64,
+    sec_ver: u64,
+    wire_events: []const ChangeEvent,
+) Allocator.Error![]u8 {
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(allocator);
+    try wire.writeU64Le(&payload, allocator, sub_id);
+    try wire.writeU64Le(&payload, allocator, epoch);
+    try wire.writeU64Le(&payload, allocator, sec_ver);
+    try wire.writeU32Le(&payload, allocator, @intCast(wire_events.len));
+    for (wire_events) |ev| {
+        try encodeWireChangeEvent(&payload, allocator, ev);
+    }
+    return wire.encodeFrame(allocator, .subscribe_delta, 0, request_id, payload.items);
+}
 
 pub fn encodeErrorFrame(
     allocator: Allocator,

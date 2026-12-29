@@ -100,7 +100,7 @@ class MockOfflineServerTransport implements OfflineTransport {
     };
   }
 
-  async executeExplain() {
+  async executeExplain(): Promise<never> {
     throw new Error("not used");
   }
 
@@ -556,21 +556,14 @@ test("Browser cache eviction recovery for Memory, IndexedDB, and OPFS adapters",
   const idbStores = new Map<string, Map<string, unknown>>();
   const mockIdbFactory = {
     open(_name: string) {
-      const req = {
-        result: null as unknown,
-        error: null,
-        onsuccess: null as ((ev: unknown) => void) | null,
-        onerror: null as ((ev: unknown) => void) | null,
-        onupgradeneeded: null as ((ev: unknown) => void) | null,
-      };
-      queueMicrotask(() => {
+      const makeDb = () => {
         const db = {
           objectStoreNames: { contains: (n: string) => idbStores.has(n) },
           createObjectStore(n: string) {
             idbStores.set(n, new Map());
             return makeStore(n);
           },
-          transaction(names: string | string[]) {
+          transaction(names: string | string[], _mode: "readonly" | "readwrite") {
             void names;
             const tx = {
               objectStore: (n: string) => makeStore(n, tx),
@@ -640,7 +633,17 @@ test("Browser cache eviction recovery for Memory, IndexedDB, and OPFS adapters",
             },
           };
         }
-        req.result = db;
+        return db;
+      };
+      const req = {
+        result: undefined as unknown as ReturnType<typeof makeDb>,
+        error: null,
+        onsuccess: null as ((ev: unknown) => void) | null,
+        onerror: null as ((ev: unknown) => void) | null,
+        onupgradeneeded: null as ((ev: unknown) => void) | null,
+      };
+      queueMicrotask(() => {
+        req.result = makeDb();
         req.onupgradeneeded?.({});
         req.onsuccess?.({});
       });
@@ -1045,6 +1048,8 @@ test("Multi-partition database_epoch rollback & Step 2 flush retention", async (
         gcFloorRevision: 0n,
         securityVersion: this.securityVersion,
         events,
+        hasMore: false,
+        lastOrdinal: 0xffffffff,
       };
     }
   }
@@ -1258,6 +1263,7 @@ test("Persistence & restart hygiene: unique mutationId, N-API restart, auto-boun
     clientId: existing.clientId,
     mutationId: existing.mutationId,
     baseRevision: existing.baseRevision,
+    recordGeneration: existing.recordGeneration,
     op: existing.op,
     path: existing.path,
     payload: existing.payload,
@@ -1269,6 +1275,7 @@ test("Persistence & restart hygiene: unique mutationId, N-API restart, auto-boun
         clientId: existing.clientId,
         mutationId: existing.mutationId,
         baseRevision: 0n,
+        recordGeneration: null,
         op: MutationOp.SET,
         path: "/orgs/different",
         payload: { name: "Collision" },
@@ -1310,14 +1317,7 @@ test("Persistence & restart hygiene: unique mutationId, N-API restart, auto-boun
   let onCompleteFired = false;
   const factory = {
     open(_name: string) {
-      const req = {
-        result: null as unknown,
-        error: null,
-        onsuccess: null as ((ev: unknown) => void) | null,
-        onerror: null as ((ev: unknown) => void) | null,
-        onupgradeneeded: null as ((ev: unknown) => void) | null,
-      };
-      queueMicrotask(() => {
+      const makeDb = () => {
         const db = {
           objectStoreNames: { contains: (n: string) => idbStores.has(n) },
           createObjectStore(n: string) {
@@ -1370,13 +1370,28 @@ test("Persistence & restart hygiene: unique mutationId, N-API restart, auto-boun
             delete: (k: string) => makeReq(() => { map.delete(k); return undefined; }),
             clear: () => makeReq(() => { map.clear(); return undefined; }),
             openCursor: () => {
-              const r = { result: null, error: null, onsuccess: null as ((ev: unknown) => void) | null, onerror: null };
+              const r = {
+                result: null as { key: unknown; value: unknown; continue(): void } | null,
+                error: null,
+                onsuccess: null as ((ev: unknown) => void) | null,
+                onerror: null as ((ev: unknown) => void) | null,
+              };
               queueMicrotask(() => r.onsuccess?.({}));
               return r;
             },
           };
         }
-        req.result = db;
+        return db;
+      };
+      const req = {
+        result: undefined as unknown as ReturnType<typeof makeDb>,
+        error: null,
+        onsuccess: null as ((ev: unknown) => void) | null,
+        onerror: null as ((ev: unknown) => void) | null,
+        onupgradeneeded: null as ((ev: unknown) => void) | null,
+      };
+      queueMicrotask(() => {
+        req.result = makeDb();
         req.onupgradeneeded?.({});
         req.onsuccess?.({});
       });
@@ -1446,7 +1461,7 @@ test("OfflineZdbClient.collection() and .doc() support offline+online .watch(), 
     transport,
     storage,
     online: true,
-    identity: { tenant: "acme", subject: "alice" },
+    identity: { tenantId: "acme", subject: "alice" },
   });
   await client.init();
 
@@ -1538,4 +1553,151 @@ test("OfflineZdbClient.collection() and .doc() support offline+online .watch(), 
   await unsubCol();
   await unsubDoc();
   await client.close();
+});
+
+test("LocalCache.applyQueryResponse handles empty exact-read for missing, deleted, subpath, stale response, and persisted reopen", async () => {
+  const storage = new MemoryPersistenceAdapter();
+  const transport = new MockOfflineServerTransport();
+  const client = new OfflineZdbClient({
+    clientId: "exact-empty-c1",
+    transport,
+    storage,
+    online: false,
+  });
+  await client.init();
+  const cache = client.getCache();
+
+  // 1. Missing record: empty exactGet records tombstone at snapshotRevision without throwing
+  await cache.applyQueryResponse(
+    { path: "/orgs/acme/posts/missing", exactGet: true },
+    {
+      snapshotRevision: 5n,
+      databaseEpoch: 1n,
+      count: 0n,
+      items: [],
+      nextPageCursor: null,
+      includedRefs: [],
+    },
+  );
+  const missingRec = cache.getRecord("/orgs/acme/posts/missing");
+  assert.ok(missingRec, "missing boundary exactGet should store a tombstone envelope");
+  assert.equal(missingRec.deleted, true);
+  assert.equal(missingRec.revision, 5n);
+  assert.equal(client.at("/orgs/acme/posts/missing").getSync().data, ABSENT);
+
+  // 2. Deleted record: empty exactGet at newer revision tombstones previously cached live record
+  await cache.putRecord({
+    partitionId: "orgs",
+    path: "/orgs/acme/posts/deleted",
+    revision: 3n,
+    generation: 2n,
+    deleted: false,
+    payload: { title: "Previously Alive" },
+  });
+  await cache.applyQueryResponse(
+    { path: "/orgs/acme/posts/deleted", exactGet: true },
+    {
+      snapshotRevision: 7n,
+      databaseEpoch: 1n,
+      count: 0n,
+      items: [],
+      nextPageCursor: null,
+      includedRefs: [],
+    },
+  );
+  const deletedRec = cache.getRecord("/orgs/acme/posts/deleted");
+  assert.ok(deletedRec);
+  assert.equal(deletedRec.deleted, true);
+  assert.equal(deletedRec.revision, 7n);
+  assert.equal(deletedRec.generation, 2n);
+  assert.equal(client.at("/orgs/acme/posts/deleted").getSync().data, ABSENT);
+
+  // 3. Subpath: empty exactGet on a field subpath MUST NOT tombstone the parent boundary record
+  await cache.putRecord({
+    partitionId: "orgs",
+    path: "/orgs/acme/posts/subdoc",
+    revision: 4n,
+    generation: 1n,
+    deleted: false,
+    payload: { title: "Parent Intact" },
+  });
+  await cache.applyQueryResponse(
+    { path: "/orgs/acme/posts/subdoc/missingField", exactGet: true },
+    {
+      snapshotRevision: 9n,
+      databaseEpoch: 1n,
+      count: 0n,
+      items: [],
+      nextPageCursor: null,
+      includedRefs: [],
+    },
+  );
+  const subdocRec = cache.getRecord("/orgs/acme/posts/subdoc");
+  assert.ok(subdocRec);
+  assert.equal(subdocRec.deleted, false);
+  assert.equal(subdocRec.revision, 4n);
+  assert.deepEqual(subdocRec.payload, { title: "Parent Intact" });
+
+  // 4. Stale empty exactGet MUST NOT overwrite a newer local record revision (and must not crash on `tomb`)
+  await cache.putRecord({
+    partitionId: "orgs",
+    path: "/orgs/acme/posts/fresh",
+    revision: 20n,
+    generation: 3n,
+    deleted: false,
+    payload: { title: "Newer Local Revision" },
+  });
+  await cache.applyQueryResponse(
+    { path: "/orgs/acme/posts/fresh", exactGet: true },
+    {
+      snapshotRevision: 10n,
+      databaseEpoch: 1n,
+      count: 0n,
+      items: [],
+      nextPageCursor: null,
+      includedRefs: [],
+    },
+  );
+  const freshRec = cache.getRecord("/orgs/acme/posts/fresh");
+  assert.ok(freshRec);
+  assert.equal(freshRec.deleted, false);
+  assert.equal(freshRec.revision, 20n);
+  assert.equal(freshRec.generation, 3n);
+  assert.deepEqual(freshRec.payload, { title: "Newer Local Revision" });
+
+  await client.close();
+
+  // 5. Persisted cache reopen preserves tombstones and unaffected/newer live records identically
+  const reopened = new OfflineZdbClient({
+    clientId: "exact-empty-c2",
+    transport,
+    storage,
+    online: false,
+  });
+  await reopened.init();
+  const rCache = reopened.getCache();
+
+  const rMissing = rCache.getRecord("/orgs/acme/posts/missing");
+  assert.ok(rMissing);
+  assert.equal(rMissing.deleted, true);
+  assert.equal(rMissing.revision, 5n);
+
+  const rDeleted = rCache.getRecord("/orgs/acme/posts/deleted");
+  assert.ok(rDeleted);
+  assert.equal(rDeleted.deleted, true);
+  assert.equal(rDeleted.revision, 7n);
+  assert.equal(rDeleted.generation, 2n);
+
+  const rSubdoc = rCache.getRecord("/orgs/acme/posts/subdoc");
+  assert.ok(rSubdoc);
+  assert.equal(rSubdoc.deleted, false);
+  assert.deepEqual(rSubdoc.payload, { title: "Parent Intact" });
+
+  const rFresh = rCache.getRecord("/orgs/acme/posts/fresh");
+  assert.ok(rFresh);
+  assert.equal(rFresh.deleted, false);
+  assert.equal(rFresh.revision, 20n);
+  assert.deepEqual(rFresh.payload, { title: "Newer Local Revision" });
+
+  await reopened.close();
 });

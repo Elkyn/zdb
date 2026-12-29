@@ -6,7 +6,7 @@ const io_mod = @import("../io/mod.zig");
 const partition = @import("../partition/mod.zig");
 const query = @import("../query/mod.zig");
 const security = @import("../security/mod.zig");
-const class_a = @import("class_a.zig");
+const types = @import("types.zig");
 const sub_idx_mod = @import("subscription_index.zig");
 const vm_mod = @import("view_maintainer.zig");
 const coalescer_mod = @import("coalescer.zig");
@@ -31,9 +31,14 @@ const QueryOrderBy = query.QueryOrderBy;
 const CostBudget = query.CostBudget;
 const Executor = query.Executor;
 
-const ClassAEngine = class_a.ClassAEngine;
-pub const SubscriptionKind = class_a.SubscriptionKind;
-pub const ResyncSignal = class_a.ResyncSignal;
+pub const SubscriptionKind = types.SubscriptionKind;
+pub const ResyncSignal = types.ResyncSignal;
+pub const max_replay_events = types.max_replay_events;
+pub const max_replay_bytes = types.max_replay_bytes;
+pub const max_replay_scanned_keys = types.max_replay_scanned_keys;
+pub const max_snapshot_scanned_keys = types.max_snapshot_scanned_keys;
+pub const max_snapshot_records = types.max_snapshot_records;
+pub const max_snapshot_bytes = types.max_snapshot_bytes;
 pub const SubscriptionClass = sub_idx_mod.SubscriptionClass;
 pub const SubscriptionIndex = sub_idx_mod.SubscriptionIndex;
 pub const ViewMaintainer = vm_mod.ViewMaintainer;
@@ -428,9 +433,9 @@ pub const RealtimeEngine = struct {
                 cur.revision,
                 null,
                 .{
-                    .max_events = ClassAEngine.max_replay_events,
-                    .max_bytes = ClassAEngine.max_replay_bytes,
-                    .max_scanned_keys = ClassAEngine.max_replay_scanned_keys,
+                    .max_events = types.max_replay_events,
+                    .max_bytes = types.max_replay_bytes,
+                    .max_scanned_keys = types.max_replay_scanned_keys,
                 },
             ) catch |err| switch (err) {
                 error.CursorExpired => return .{ .resync = .{
@@ -550,7 +555,7 @@ pub const RealtimeEngine = struct {
                 var scanned_keys: usize = 0;
                 var snap_bytes: usize = 0;
                 while (try it.next()) |kv| {
-                    if (scanned_keys >= ClassAEngine.max_snapshot_scanned_keys or snapshot_items.items.len >= ClassAEngine.max_snapshot_records) {
+                    if (scanned_keys >= types.max_snapshot_scanned_keys or snapshot_items.items.len >= types.max_snapshot_records) {
                         for (snapshot_items.items) |r| r.deinit(self.allocator);
                         snapshot_items.deinit(self.allocator);
                         return .{ .resync = .{
@@ -560,7 +565,7 @@ pub const RealtimeEngine = struct {
                         } };
                     }
                     const entry_bytes = kv.key.len + kv.value.len;
-                    if (snapshot_items.items.len > 0 and (entry_bytes > ClassAEngine.max_snapshot_bytes or snap_bytes > ClassAEngine.max_snapshot_bytes - entry_bytes)) {
+                    if (snapshot_items.items.len > 0 and (entry_bytes > types.max_snapshot_bytes or snap_bytes > types.max_snapshot_bytes - entry_bytes)) {
                         for (snapshot_items.items) |r| r.deinit(self.allocator);
                         snapshot_items.deinit(self.allocator);
                         return .{ .resync = .{
@@ -624,9 +629,9 @@ pub const RealtimeEngine = struct {
             snap_rev,
             null,
             .{
-                .max_events = ClassAEngine.max_replay_events,
-                .max_bytes = ClassAEngine.max_replay_bytes,
-                .max_scanned_keys = ClassAEngine.max_replay_scanned_keys,
+                .max_events = types.max_replay_events,
+                .max_bytes = types.max_replay_bytes,
+                .max_scanned_keys = types.max_replay_scanned_keys,
             },
         ) catch |err| switch (err) {
             error.CursorExpired => {
@@ -765,9 +770,9 @@ pub const RealtimeEngine = struct {
             attachment.snapshot_revision,
             null,
             .{
-                .max_events = ClassAEngine.max_replay_events,
-                .max_bytes = ClassAEngine.max_replay_bytes,
-                .max_scanned_keys = ClassAEngine.max_replay_scanned_keys,
+                .max_events = types.max_replay_events,
+                .max_bytes = types.max_replay_bytes,
+                .max_scanned_keys = types.max_replay_scanned_keys,
             },
         ) catch |err| switch (err) {
             error.CursorExpired => {
@@ -1124,17 +1129,15 @@ pub const RealtimeEngine = struct {
                         sub.markEventSeen(ev.revision, ev.ordinal);
                         if (!self.passesClassCRls(sub, ev, cur_sec_ver)) continue;
 
-                        const trig_doc: ?Value = switch (ev.op) {
-                            .delete => if (ev.before_indexed_fields == .object) ev.before_indexed_fields else null,
-                            .insert, .update => if (ev.after_or_delta == .object) ev.after_or_delta else null,
-                            .view_exit, .view_invalidate => null,
-                        };
+                        // Class C RLS has already been verified on the triggering event above, and
+                        // wire `VIEW_INVALIDATE` never transmits document payloads; pass `null` for
+                        // `trigger_doc` so large documents are never cloned across Class C fan-out.
                         if (try self.view_maintainer.recordClassCInvalidationForEvent(
                             self.allocator,
                             sid,
                             ev.revision,
                             ev.record_path,
-                            trig_doc,
+                            null,
                             now_ns,
                         )) |sig| {
                             defer sig.deinit(self.allocator);
@@ -1203,6 +1206,192 @@ pub const RealtimeEngine = struct {
         }
         self.dirty_subs.clearRetainingCapacity();
         return out;
+    }
+
+    /// Returns and clears the deduplicated set of `conn_id`s that currently have newly enqueued
+    /// outbound deltas, view deltas, invalidations, or backpressure resync signals.
+    /// Runs in O(dirty subscriptions) so callers can drain each dirty connection once in O(M)
+    /// via `drainConnectionEvents` instead of O(dirty_subs * conn_queue_len).
+    /// Caller owns the returned slice (`allocator.free`).
+    pub fn drainDirtyConnections(self: *RealtimeEngine, allocator: Allocator) anyerror![]u64 {
+        try self.syncSecurityVersionIfNeeded();
+        try self.tick();
+
+        if (self.dirty_subs.count() == 0) return allocator.alloc(u64, 0);
+
+        var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer seen.deinit(allocator);
+        try seen.ensureTotalCapacity(allocator, @intCast(@min(self.dirty_subs.count(), self.backpressure.connections.count() + 1)));
+
+        var out: std.ArrayList(u64) = .empty;
+        errdefer out.deinit(allocator);
+
+        var it = self.dirty_subs.keyIterator();
+        while (it.next()) |sid_ptr| {
+            const sub = self.subs.get(sid_ptr.*) orelse continue;
+            const gop = try seen.getOrPut(allocator, sub.conn_id);
+            if (!gop.found_existing) {
+                try out.append(allocator, sub.conn_id);
+            }
+        }
+        self.dirty_subs.clearRetainingCapacity();
+        return out.toOwnedSlice(allocator);
+    }
+
+    /// Returns true if the connection owning `sub_id` currently has a pending backpressure `FORCE_RESYNC`.
+    pub fn subNeedsResync(self: *const RealtimeEngine, sub_id: u64) bool {
+        const sub = self.subs.get(sub_id) orelse return false;
+        return self.backpressure.isForceResyncPending(sub.conn_id);
+    }
+
+    /// Clears any pending backpressure `FORCE_RESYNC` flag on the connection owning `sub_id`.
+    pub fn clearSubResync(self: *RealtimeEngine, sub_id: u64) void {
+        const sub = self.subs.get(sub_id) orelse return;
+        self.backpressure.clearForceResync(sub.conn_id);
+    }
+
+    /// Single-pass O(M) connection-grouped drain returning one RLS-sanitized `DrainedSubBatch`
+    /// per active subscription on `conn_id` that has deliverable items or a pending `FORCE_RESYNC`.
+    /// Resets the connection's queued bytes and decrements tenant/global pending byte quotas in O(1).
+    /// Caller owns the returned slice and must `deinit(allocator)` each batch then `allocator.free(slice)`.
+    pub fn drainConnectionEvents(
+        self: *RealtimeEngine,
+        allocator: Allocator,
+        conn_id: u64,
+    ) anyerror![]DrainedSubBatch {
+        try self.syncSecurityVersionIfNeeded();
+        try self.tick();
+
+        const cq = self.backpressure.connections.get(conn_id) orelse return allocator.alloc(DrainedSubBatch, 0);
+        for (cq.sub_ids.items) |sid| {
+            _ = self.dirty_subs.remove(sid);
+        }
+
+        const drained = try self.backpressure.drainAllForConnection(self.backpressure.allocator, conn_id);
+        defer drained.deinit(self.backpressure.allocator);
+
+        if (drained.force_resync) |resync_sig| {
+            var resync_batches: std.ArrayList(DrainedSubBatch) = .empty;
+            errdefer {
+                for (resync_batches.items) |b| b.deinit(allocator);
+                resync_batches.deinit(allocator);
+            }
+            for (cq.sub_ids.items) |sid| {
+                const sub = self.subs.get(sid) orelse continue;
+                try resync_batches.append(allocator, .{
+                    .sub_id = sid,
+                    .conn_id = conn_id,
+                    .class = sub.class,
+                    .events = try allocator.alloc(ChangeEvent, 0),
+                    .view_deltas = try allocator.alloc(ViewDelta, 0),
+                    .invalidates = try allocator.alloc(InvalidateSignal, 0),
+                    .resync = resync_sig,
+                    .target_path = null,
+                });
+            }
+            return resync_batches.toOwnedSlice(allocator);
+        }
+
+        if (drained.items.len == 0) {
+            return allocator.alloc(DrainedSubBatch, 0);
+        }
+
+        const SubBuilder = struct {
+            sub_id: u64,
+            sub: *const ActiveSub,
+            events: std.ArrayList(ChangeEvent) = .empty,
+            view_deltas: std.ArrayList(ViewDelta) = .empty,
+            invalidates: std.ArrayList(InvalidateSignal) = .empty,
+
+            fn deinit(b: *@This(), alloc: Allocator) void {
+                for (b.events.items) |ev| ev.deinit(alloc);
+                b.events.deinit(alloc);
+                for (b.view_deltas.items) |vd| vd.deinit(alloc);
+                b.view_deltas.deinit(alloc);
+                for (b.invalidates.items) |sig| sig.deinit(alloc);
+                b.invalidates.deinit(alloc);
+            }
+        };
+
+        var builders: std.ArrayList(SubBuilder) = .empty;
+        defer {
+            for (builders.items) |*b| b.deinit(allocator);
+            builders.deinit(allocator);
+        }
+        var sub_to_idx: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+        defer sub_to_idx.deinit(allocator);
+
+        const cur_sec_ver = self.partition_engine.currentSecurityVersion();
+        for (drained.items) |it| {
+            const sub = self.subs.get(it.sub_id) orelse continue;
+            const b_idx: usize = if (sub_to_idx.get(it.sub_id)) |existing|
+                existing
+            else blk: {
+                const idx = builders.items.len;
+                try builders.append(allocator, .{ .sub_id = it.sub_id, .sub = sub });
+                try sub_to_idx.put(allocator, it.sub_id, idx);
+                break :blk idx;
+            };
+            const b = &builders.items[b_idx];
+
+            switch (it.payload) {
+                .change_event => |ev| {
+                    if (try self.sanitizeEventForClassASub(allocator, sub, ev, cur_sec_ver)) |sanitized| {
+                        try b.events.append(allocator, sanitized);
+                    }
+                },
+                .view_delta => |vd| {
+                    if (try self.sanitizeViewDeltaForSub(allocator, sub, vd, cur_sec_ver)) |sanitized_vd| {
+                        try b.view_deltas.append(allocator, sanitized_vd);
+                    }
+                },
+                .invalidate => |sig| {
+                    if (self.passesInvalidateRls(sub, sig, cur_sec_ver)) {
+                        var sanitized_sig = try sig.clone(allocator);
+                        if (sanitized_sig.trigger_doc) |d| {
+                            d.deinit(allocator);
+                            sanitized_sig.trigger_doc = null;
+                        }
+                        try b.invalidates.append(allocator, sanitized_sig);
+                    }
+                },
+            }
+        }
+
+        var out: std.ArrayList(DrainedSubBatch) = .empty;
+        errdefer {
+            for (out.items) |b| b.deinit(allocator);
+            out.deinit(allocator);
+        }
+        for (builders.items) |*b| {
+            if (b.events.items.len == 0 and b.view_deltas.items.len == 0 and b.invalidates.items.len == 0) {
+                continue;
+            }
+            const tp = try b.sub.target_path.clone(allocator);
+            errdefer tp.deinit(allocator);
+            const evs = try b.events.toOwnedSlice(allocator);
+            errdefer {
+                for (evs) |ev| ev.deinit(allocator);
+                allocator.free(evs);
+            }
+            const vds = try b.view_deltas.toOwnedSlice(allocator);
+            errdefer {
+                for (vds) |vd| vd.deinit(allocator);
+                allocator.free(vds);
+            }
+            const invs = try b.invalidates.toOwnedSlice(allocator);
+            try out.append(allocator, .{
+                .sub_id = b.sub_id,
+                .conn_id = conn_id,
+                .class = b.sub.class,
+                .events = evs,
+                .view_deltas = vds,
+                .invalidates = invs,
+                .resync = null,
+                .target_path = tp,
+            });
+        }
+        return out.toOwnedSlice(allocator);
     }
 
     /// Drains all pending outbound events, view deltas, invalidation signals, and/or
@@ -1731,17 +1920,19 @@ pub const RealtimeEngine = struct {
         const auth = sub.auth orelse return true;
         if (self.isAuthExpired(auth)) return false;
         if (sig.trigger_path) |tp| {
-            const res = security.filterOutboundEventForOp(
-                self.partition_engine.rls,
-                .list,
-                tp,
-                sig.trigger_doc,
-                auth,
-                sub.sub_security_version,
-                cur_sec_ver,
-                self.partition_engine.membership,
-            );
-            return res == .allow;
+            if (sig.trigger_doc != null) {
+                const res = security.filterOutboundEventForOp(
+                    self.partition_engine.rls,
+                    .list,
+                    tp,
+                    sig.trigger_doc,
+                    auth,
+                    sub.sub_security_version,
+                    cur_sec_ver,
+                    self.partition_engine.membership,
+                );
+                return res == .allow;
+            }
         }
         if (self.partition_engine.rls.findPolicyForList(sub.target_path) != null) {
             const constraint = self.partition_engine.rls.extractListPredicates(
@@ -3236,4 +3427,165 @@ test "ChangeOp.view_exit, ChangeOp.view_invalidate, Class C wire events, and out
     try testing.expectEqual(model.ChangeOp.view_exit, sanitized.op);
     try testing.expectEqual(Value.absent, sanitized.before_indexed_fields);
     try testing.expectEqual(Value.absent, sanitized.after_or_delta);
+}
+
+test "RealtimeEngine O(N) connection-grouped drain for 1000 dirty subs on 1 connection resets byte quotas" {
+    const testing = std.testing;
+    const storage = @import("../storage/mod.zig");
+
+    var rng = io_mod.Rng.init(4242);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "rt_1k_drain", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    var rt = RealtimeEngine.init(testing.allocator, &pe, .{
+        .backpressure = .{
+            .max_pending_bytes = 64 * 1024 * 1024,
+            .max_tenant_pending_bytes = 64 * 1024 * 1024,
+            .max_subscriptions_per_conn = 2000,
+            .max_subscriptions_per_tenant = 2000,
+        },
+    });
+    defer rt.deinit();
+    try rt.attachListener();
+    try rt.registerConnection(1, "acme");
+
+    const col = try Path.parse("/orgs/acme/posts");
+    const n_subs: usize = 1000;
+    for (0..n_subs) |_| {
+        const ack = try rt.subscribeClassA(1, col, .direct_collection, null, null);
+        defer ack.deinit(testing.allocator);
+        try testing.expect(ack == .ok);
+    }
+
+    const doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "title", .value = .{ .string = "fanout-broadcast" } },
+    });
+    defer doc.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "m-1k",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p1"),
+        .payload = doc,
+    }, null)).deinit(testing.allocator);
+
+    try testing.expect(rt.pendingSocketBytes() > 0);
+    try testing.expect(rt.backpressure.connectionPendingBytes(1) > 0);
+    try testing.expect(rt.backpressure.tenantPendingBytes("acme") > 0);
+
+    // 1. drainDirtyConnections deduplicates 1,000 dirty subs down to 1 dirty connection
+    const dirty_conns = try rt.drainDirtyConnections(testing.allocator);
+    defer testing.allocator.free(dirty_conns);
+    try testing.expectEqual(@as(usize, 1), dirty_conns.len);
+    try testing.expectEqual(@as(u64, 1), dirty_conns[0]);
+    try testing.expectEqual(@as(usize, 0), rt.dirtySubsCount());
+
+    // 2. drainConnectionEvents drains all 1,000 sub batches in a single O(M) pass and resets all byte quotas to 0!
+    const batches = try rt.drainConnectionEvents(testing.allocator, 1);
+    defer {
+        for (batches) |b| b.deinit(testing.allocator);
+        testing.allocator.free(batches);
+    }
+    try testing.expectEqual(n_subs, batches.len);
+    for (batches) |b| {
+        try testing.expectEqual(@as(u64, 1), b.conn_id);
+        try testing.expectEqual(@as(usize, 1), b.events.len);
+        try testing.expectEqualStrings("/orgs/acme/posts/p1", b.events[0].record_path.bytes);
+    }
+
+    try testing.expectEqual(@as(usize, 0), rt.pendingSocketBytes());
+    try testing.expectEqual(@as(usize, 0), rt.backpressure.connectionPendingBytes(1));
+    try testing.expectEqual(@as(usize, 0), rt.backpressure.tenantPendingBytes("acme"));
+}
+
+test "RealtimeEngine Class C 16 count subscriptions with 64 KiB docs never bypass memory budget" {
+    const testing = std.testing;
+    const storage = @import("../storage/mod.zig");
+
+    var rng = io_mod.Rng.init(4243);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "rt_class_c_mem", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    var rt = RealtimeEngine.init(testing.allocator, &pe, .{
+        .class_c_throttle_ns = 0,
+        .backpressure = .{
+            .max_pending_bytes = 128 * 1024,
+            .max_tenant_pending_bytes = 512 * 1024,
+            .max_subscriptions_per_conn = 64,
+            .max_subscriptions_per_tenant = 64,
+        },
+    });
+    defer rt.deinit();
+    try rt.attachListener();
+    try rt.registerConnection(1, "acme");
+
+    const col = try Path.parse("/orgs/acme/posts");
+    for (0..16) |_| {
+        const ack = try rt.subscribeClassC(1, .{
+            .collection_path = col,
+            .count_only = true,
+        }, null, null);
+        defer ack.deinit(testing.allocator);
+        try testing.expect(ack == .ok);
+    }
+
+    const blob = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(blob);
+    @memset(blob, 'X');
+    const big_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "payload", .value = .{ .string = blob } },
+    });
+    defer big_doc.deinit(testing.allocator);
+
+    (try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "m-big-1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p1"),
+        .payload = big_doc,
+    }, null)).deinit(testing.allocator);
+
+    // trigger_doc is NOT retained by Class C invalidations, so pending bytes remain tiny (well below 4 KiB)
+    try testing.expect(rt.pendingSocketBytes() > 0);
+    try testing.expect(rt.pendingSocketBytes() < 4096);
+
+    const batches = try rt.drainConnectionEvents(testing.allocator, 1);
+    defer {
+        for (batches) |b| b.deinit(testing.allocator);
+        testing.allocator.free(batches);
+    }
+    try testing.expectEqual(@as(usize, 16), batches.len);
+    for (batches) |b| {
+        try testing.expectEqual(@as(usize, 1), b.invalidates.len);
+        try testing.expect(b.invalidates[0].trigger_doc == null);
+    }
+    try testing.expectEqual(@as(usize, 0), rt.pendingSocketBytes());
 }

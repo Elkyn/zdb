@@ -1,15 +1,12 @@
-pub const class_a = @import("class_a.zig");
+pub const types = @import("types.zig");
 pub const subscription_index = @import("subscription_index.zig");
 pub const view_maintainer = @import("view_maintainer.zig");
 pub const coalescer = @import("coalescer.zig");
 pub const backpressure = @import("backpressure.zig");
 pub const engine = @import("engine.zig");
 
-pub const ClassAEngine = class_a.ClassAEngine;
-pub const SubscriptionKind = class_a.SubscriptionKind;
-pub const ResyncSignal = class_a.ResyncSignal;
-pub const SubscribeAck = class_a.SubscribeAck;
-pub const SubscribeOutcome = class_a.SubscribeOutcome;
+pub const SubscriptionKind = types.SubscriptionKind;
+pub const ResyncSignal = types.ResyncSignal;
 
 pub const SubscriptionClass = subscription_index.SubscriptionClass;
 pub const SubscriptionSpec = subscription_index.SubscriptionSpec;
@@ -39,7 +36,7 @@ pub const invalidateToChangeEvent = engine.invalidateToChangeEvent;
 pub const RealtimeEngine = engine.RealtimeEngine;
 
 test {
-    _ = class_a;
+    _ = types;
     _ = subscription_index;
     _ = view_maintainer;
     _ = coalescer;
@@ -98,9 +95,10 @@ test "Realtime Class A gap-free snapshot + replay, deduplication, cursor expiry,
     );
     defer pe.deinit();
 
-    var rt = ClassAEngine.init(testing.allocator, &pe);
+    var rt = RealtimeEngine.init(testing.allocator, &pe, .{});
     defer rt.deinit();
     try rt.attachListener();
+    try rt.registerConnection(1, "acme");
 
     const claims = try model.buildCanonicalObject(testing.allocator, &.{});
     defer claims.deinit(testing.allocator);
@@ -125,7 +123,8 @@ test "Realtime Class A gap-free snapshot + replay, deduplication, cursor expiry,
     }, alice)).deinit(testing.allocator);
 
     // Subscribe to direct collection /orgs/acme/posts -> gets snapshot at R=1
-    const sub_res = try rt.subscribe(
+    const sub_res = try rt.subscribeClassA(
+        1,
         try model.Path.parse("/orgs/acme/posts"),
         .direct_collection,
         alice,
@@ -151,20 +150,20 @@ test "Realtime Class A gap-free snapshot + replay, deduplication, cursor expiry,
         .payload = doc2,
     }, alice)).deinit(testing.allocator);
 
-    // Duplicate poll / replay of revision 2 MUST be deduplicated by (revision, ordinal)
-    try rt.pollAndIngest(sub_id);
+    // Duplicate ingest of revision 2 MUST be deduplicated by (revision, ordinal)
+    const j_evs = try partition.ChangeJournal.scanFrom(testing.allocator, &lsm, "acme", 1, null);
+    defer partition.ChangeJournal.freeEvents(testing.allocator, j_evs);
+    try rt.ingestEvents(j_evs);
 
-    const deltas1 = try rt.drainPendingDeltas(testing.allocator, sub_id);
-    defer {
-        for (deltas1) |ev| ev.deinit(testing.allocator);
-        testing.allocator.free(deltas1);
-    }
-    try testing.expectEqual(@as(usize, 1), deltas1.len);
-    try testing.expectEqual(@as(u64, 2), deltas1[0].revision);
-    try testing.expectEqualStrings("/orgs/acme/posts/p2", deltas1[0].record_path.bytes);
+    const batch1 = try rt.drainSubscriptionEvents(testing.allocator, sub_id);
+    defer batch1.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), batch1.events.len);
+    try testing.expectEqual(@as(u64, 2), batch1.events[0].revision);
+    try testing.expectEqualStrings("/orgs/acme/posts/p2", batch1.events[0].record_path.bytes);
 
     // Resume from Cursor(R=1) -> replays R+1 (rev=2) cleanly
-    const resume_res = try rt.subscribe(
+    const resume_res = try rt.subscribeClassA(
+        1,
         try model.Path.parse("/orgs/acme/posts"),
         .direct_collection,
         alice,
@@ -187,16 +186,14 @@ test "Realtime Class A gap-free snapshot + replay, deduplication, cursor expiry,
     _ = try store.revokeMembership("acme", "alice");
 
     // Buffered outbound event MUST be blocked at drain via filterOutboundEvent!
-    const deltas_after_revoke = try rt.drainPendingDeltas(testing.allocator, sub_id);
-    defer {
-        for (deltas_after_revoke) |ev| ev.deinit(testing.allocator);
-        testing.allocator.free(deltas_after_revoke);
-    }
-    try testing.expectEqual(@as(usize, 0), deltas_after_revoke.len);
+    const batch_after_revoke = try rt.drainSubscriptionEvents(testing.allocator, sub_id);
+    defer batch_after_revoke.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), batch_after_revoke.events.len);
 
     // Cursor validation: GC floor expiration -> CURSOR_EXPIRED
     try pe.advanceGcFloor("acme", 5);
-    const expired_res = try rt.subscribe(
+    const expired_res = try rt.subscribeClassA(
+        1,
         try model.Path.parse("/orgs/acme/posts"),
         .direct_collection,
         null,
@@ -208,7 +205,8 @@ test "Realtime Class A gap-free snapshot + replay, deduplication, cursor expiry,
 
     // Cursor validation: database_epoch bump (backup restore) -> FORCE_RESYNC
     _ = try lsm.bumpDatabaseEpoch();
-    const epoch_res = try rt.subscribe(
+    const epoch_res = try rt.subscribeClassA(
+        1,
         try model.Path.parse("/orgs/acme/posts"),
         .direct_collection,
         null,
@@ -256,12 +254,13 @@ test "Realtime Class A exact_path subscription, replay, and unsubscribe" {
     );
     defer pe.deinit();
 
-    var rt = ClassAEngine.init(testing.allocator, &pe);
+    var rt = RealtimeEngine.init(testing.allocator, &pe, .{});
     defer rt.deinit();
     try rt.attachListener();
+    try rt.registerConnection(1, "acme");
 
     const target = try model.Path.parse("/orgs/acme/posts/p1");
-    const sub_ack = try rt.subscribe(target, .exact_path, null, null);
+    const sub_ack = try rt.subscribeClassA(1, target, .exact_path, null, null);
     defer sub_ack.deinit(testing.allocator);
     try testing.expect(sub_ack == .ok);
     try testing.expectEqual(@as(usize, 0), sub_ack.ok.snapshot.len);
@@ -289,15 +288,12 @@ test "Realtime Class A exact_path subscription, replay, and unsubscribe" {
         .path = target,
     }, null)).deinit(testing.allocator);
 
-    const deltas = try rt.drainPendingDeltas(testing.allocator, sub_ack.ok.subscription_id);
-    defer {
-        for (deltas) |ev| ev.deinit(testing.allocator);
-        testing.allocator.free(deltas);
-    }
+    const batch = try rt.drainSubscriptionEvents(testing.allocator, sub_ack.ok.subscription_id);
+    defer batch.deinit(testing.allocator);
     // Only p1's insert + delete arrived (p2 ignored by O(1) exact_path index)
-    try testing.expectEqual(@as(usize, 2), deltas.len);
-    try testing.expectEqual(model.ChangeOp.insert, deltas[0].op);
-    try testing.expectEqual(model.ChangeOp.delete, deltas[1].op);
+    try testing.expectEqual(@as(usize, 2), batch.events.len);
+    try testing.expectEqual(model.ChangeOp.insert, batch.events[0].op);
+    try testing.expectEqual(model.ChangeOp.delete, batch.events[1].op);
 
     try testing.expect(rt.unsubscribe(sub_ack.ok.subscription_id));
     try testing.expectEqual(@as(usize, 0), rt.activeCount());

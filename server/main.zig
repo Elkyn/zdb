@@ -114,11 +114,16 @@ fn printUsage(io: std.Io) void {
         \\  --gateway-secret <secret>           ZDB_GATEWAY_SECRET           Role-separated Gateway<->Core AEAD PSK (>=32B)
         \\  --gateway-secret-file <path>        ZDB_GATEWAY_SECRET_FILE      File containing Gateway<->Core AEAD PSK
         \\  --gateway-secret-prev <secret>      ZDB_GATEWAY_SECRET_PREV      Previous Gateway<->Core PSK for zero-downtime rotation
+        \\  --gateway-secret-prev-file <path>   ZDB_GATEWAY_SECRET_PREV_FILE File containing previous Gateway<->Core PSK
         \\  --raft-secret <secret>              ZDB_RAFT_SECRET              Role-separated Core<->Core Raft AEAD PSK (>=32B)
         \\  --raft-secret-file <path>           ZDB_RAFT_SECRET_FILE         File containing Raft AEAD PSK
         \\  --raft-secret-prev <secret>         ZDB_RAFT_SECRET_PREV         Previous Raft PSK for zero-downtime rotation
+        \\  --raft-secret-prev-file <path>      ZDB_RAFT_SECRET_PREV_FILE    File containing previous Raft PSK
         \\  --cluster-secret <secret>           ZDB_CLUSTER_SECRET           Fallback shared cluster PSK (>=32B)
+        \\  --cluster-secret-file <path>        ZDB_CLUSTER_SECRET_FILE      File containing fallback cluster PSK
         \\  --cluster-secret-prev <secret>      ZDB_CLUSTER_SECRET_PREV      Previous fallback cluster PSK for rotation
+        \\  --cluster-secret-prev-file <path>   ZDB_CLUSTER_SECRET_PREV_FILE File containing previous fallback cluster PSK
+        \\  --allowed-origins <csv>             ZDB_ALLOWED_ORIGINS          Comma-separated exact allowed cross-origin SPAs (no '*')
         \\  --archive-endpoint <url|dir>        ZDB_ARCHIVE_ENDPOINT         S3/GCS/local backup archive endpoint
         \\  --archive-bucket <name>             ZDB_ARCHIVE_BUCKET           Backup bucket name (default: zdb-backups)
         \\  --archive-signing-key <key>         ZDB_ARCHIVE_SIGNING_KEY      HMAC-SHA256 signing key for backup & WAL manifests

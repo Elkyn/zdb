@@ -551,3 +551,286 @@ test "Receipts, ChangeJournal retention floor, OCC phantom conflicts, and bounde
 
     try testing.expectError(error.CursorExpired, ChangeJournal.scanFrom(testing.allocator, &lsm, "acme", 1, null));
 }
+
+test "Denied transaction with empty-bound range_read rejects before loading ChangeJournal" {
+    const std = @import("std");
+    const testing = std.testing;
+    const model = @import("../model/mod.zig");
+    const io_mod = @import("../io/mod.zig");
+    const storage = @import("../storage/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    var rng = io_mod.Rng.init(313);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "occ_dos_test", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+
+    // Deny-all RLS policy on posts
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "false",
+        .can_list = "false",
+        .can_create = "false",
+        .can_update = "false",
+        .can_delete = "false",
+    });
+
+    var pe = try PartitionEngine.init(
+        testing.allocator,
+        &lsm,
+        &boundaries,
+        &schemas,
+        &rls,
+        null,
+        null,
+        .{},
+        clock.clock(),
+    );
+    defer pe.deinit();
+
+    // Populate 32 large (32 KiB) ChangeJournal events as system (total > 1 MiB of journal history)
+    const big_str = try testing.allocator.alloc(u8, 32 * 1024);
+    defer testing.allocator.free(big_str);
+    @memset(big_str, 'Z');
+    const big_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = big_str } },
+    });
+    defer big_doc.deinit(testing.allocator);
+
+    for (0..32) |i| {
+        var path_buf: [64]u8 = undefined;
+        var mid_buf: [32]u8 = undefined;
+        const p_str = try std.fmt.bufPrint(&path_buf, "/orgs/acme/posts/p{d}", .{i});
+        const m_str = try std.fmt.bufPrint(&mid_buf, "seed-{d}", .{i});
+        (try pe.mutate(.{
+            .client_id = "sys",
+            .mutation_id = m_str,
+            .op = .set,
+            .path = try model.Path.parse(p_str),
+            .payload = big_doc,
+        }, null)).deinit(testing.allocator);
+    }
+
+    const claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer claims.deinit(testing.allocator);
+    const mallory = security.AuthContext{
+        .uid = "mallory",
+        .claims = claims,
+        .security_version = 1,
+        .authenticated = true,
+    };
+
+    // Byte-capped allocator (64 KiB << 1 MiB journal) proves the denied TX NEVER loads the journal!
+    var cap_buf: [64 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&cap_buf);
+    var pe_capped = try PartitionEngine.init(
+        fba.allocator(),
+        &lsm,
+        &boundaries,
+        &schemas,
+        &rls,
+        null,
+        null,
+        .{},
+        clock.clock(),
+    );
+    defer pe_capped.deinit();
+
+    const small_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "hi" } },
+    });
+    defer small_doc.deinit(testing.allocator);
+
+    // 1. Denied write op + empty-bound primary range_read -> rejected before journal scan with .permission_denied
+    const denied_tx = try pe_capped.mutate(.{
+        .client_id = "mallory",
+        .mutation_id = "tx-dos-1",
+        .op = .tx,
+        .path = model.Path.root,
+        .tx = .{
+            .partition_id = "acme",
+            .range_reads = &.{.{
+                .index_id = 0,
+                .start_key = "",
+                .end_key = "",
+                .snapshot_revision = 0,
+            }},
+            .ops = &.{.{
+                .op = .set,
+                .path = try model.Path.parse("/orgs/acme/posts/p0"),
+                .payload = small_doc,
+            }},
+        },
+    }, mallory);
+    defer denied_tx.deinit(fba.allocator());
+    try testing.expect(denied_tx == .err);
+    try testing.expectEqual(model.ErrorCode.permission_denied, denied_tx.err);
+
+    // 2. Empty-bound primary range_read MUST fail closed with .permission_denied BEFORE loading the journal!
+    const occ_only = try TxExecutor.validateOccAuthorized(
+        fba.allocator(),
+        &lsm,
+        &boundaries,
+        &pe.index_mgr,
+        .{
+            .partition_id = "acme",
+            .range_reads = &.{.{
+                .index_id = 0,
+                .start_key = "",
+                .end_key = "",
+                .snapshot_revision = 0,
+            }},
+            .ops = &.{},
+        },
+        32,
+        0,
+        null,
+        &rls,
+        null,
+        mallory,
+    );
+    try testing.expectEqual(model.ErrorCode.permission_denied, occ_only);
+}
+
+test "Legacy pre-upgrade raw-key receipt fallback hits safely while preventing cross-user poisoning" {
+    const std = @import("std");
+    const testing = std.testing;
+    const model = @import("../model/mod.zig");
+    const io_mod = @import("../io/mod.zig");
+    const storage = @import("../storage/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    var rng = io_mod.Rng.init(314);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "legacy_rcpt", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "auth.authenticated",
+        .can_list = "auth.authenticated",
+        .can_create = "auth.authenticated",
+        .can_update = "auth.authenticated",
+        .can_delete = "auth.authenticated",
+    });
+
+    var pe = try PartitionEngine.init(
+        testing.allocator,
+        &lsm,
+        &boundaries,
+        &schemas,
+        &rls,
+        null,
+        null,
+        .{},
+        clock.clock(),
+    );
+    defer pe.deinit();
+
+    const claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer claims.deinit(testing.allocator);
+    const alice = security.AuthContext{ .uid = "alice", .claims = claims, .security_version = 1, .authenticated = true };
+    const mallory = security.AuthContext{ .uid = "mallory", .claims = claims, .security_version = 1, .authenticated = true };
+
+    // 1. Seed a pre-upgrade legacy receipt stored under raw client_id with request_hash == null
+    {
+        var wb = storage.WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        try Receipts.putToBatch(testing.allocator, &wb, "acme", "shared-client", "legacy-m1", .{
+            .revision = 42,
+            .generation = 7,
+            .status = .ok,
+            .result = .absent,
+            .request_hash = null,
+        });
+        _ = try lsm.applyWriteBatch(&wb, true);
+    }
+
+    // Authenticated retry of legacy-m1 hits the pre-upgrade receipt (rev=42, gen=7) without re-executing!
+    const doc_legacy = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "v", .value = .{ .int64 = 1 } }});
+    defer doc_legacy.deinit(testing.allocator);
+    const legacy_retry = try pe.mutate(.{
+        .client_id = "shared-client",
+        .mutation_id = "legacy-m1",
+        .op = .set,
+        .path = try model.Path.parse("/orgs/acme/posts/p_legacy"),
+        .payload = doc_legacy,
+    }, alice);
+    defer legacy_retry.deinit(testing.allocator);
+    try testing.expect(legacy_retry == .ok);
+    try testing.expectEqual(@as(u64, 42), legacy_retry.ok.revision);
+    try testing.expectEqual(@as(u64, 7), legacy_retry.ok.generation);
+
+    // 2. Post-upgrade: Mallory writes with ("shared-client", "fresh-m1"); her receipt is stored under
+    //    Mallory's principal-scoped key with request_hash != null. Alice MUST NOT see Mallory's receipt!
+    const doc_m = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "by", .value = .{ .string = "mallory" } }});
+    defer doc_m.deinit(testing.allocator);
+    const m_res = try pe.mutate(.{
+        .client_id = "shared-client",
+        .mutation_id = "fresh-m1",
+        .op = .set,
+        .path = try model.Path.parse("/orgs/acme/posts/p_mallory"),
+        .payload = doc_m,
+    }, mallory);
+    defer m_res.deinit(testing.allocator);
+    try testing.expect(m_res == .ok);
+
+    const doc_a = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "by", .value = .{ .string = "alice" } }});
+    defer doc_a.deinit(testing.allocator);
+    const a_res = try pe.mutate(.{
+        .client_id = "shared-client",
+        .mutation_id = "fresh-m1",
+        .op = .set,
+        .path = try model.Path.parse("/orgs/acme/posts/p_alice"),
+        .payload = doc_a,
+    }, alice);
+    defer a_res.deinit(testing.allocator);
+    try testing.expect(a_res == .ok);
+    try testing.expect(a_res.ok.revision != m_res.ok.revision);
+
+    // 3. Even a post-upgrade unauthenticated raw-key receipt (request_hash != null) is NOT matched
+    //    by an authenticated user via fallback!
+    const doc_sys = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "by", .value = .{ .string = "sys" } }});
+    defer doc_sys.deinit(testing.allocator);
+    const sys_res = try pe.mutate(.{
+        .client_id = "shared-client",
+        .mutation_id = "raw-hashed-m2",
+        .op = .set,
+        .path = try model.Path.parse("/orgs/acme/posts/p_sys"),
+        .payload = doc_sys,
+    }, null);
+    defer sys_res.deinit(testing.allocator);
+    try testing.expect(sys_res == .ok);
+
+    const chk_alice = try Receipts.checkIdempotencyOrExpiredScoped(
+        testing.allocator,
+        &lsm,
+        "acme",
+        "shared-client",
+        alice,
+        "raw-hashed-m2",
+        0,
+        null,
+    );
+    defer chk_alice.deinit(testing.allocator);
+    try testing.expect(chk_alice == .miss);
+}

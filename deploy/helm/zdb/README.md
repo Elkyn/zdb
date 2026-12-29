@@ -33,24 +33,45 @@ helm upgrade --install zdb deploy/helm/zdb \
 - `metrics.requireAuth` defaults to `false` (`ZDB_METRICS_REQUIRE_AUTH=false`, matching `values.yaml`) so out-of-the-box pod-annotation Prometheus scraping (`prometheus.io/scrape`) returns `200 OK` inside a `NetworkPolicy`-isolated cluster.
 - **Production hardening**: enable application-level metrics authentication with `--set metrics.requireAuth=true` (requiring a `role: "metrics"` or admin bearer JWT — fails closed if no JWT verifier is configured) and configure an authenticated Prometheus `ServiceMonitor` supplying bearer token credentials.
 
-## Zero-Downtime Cluster Secret Rotation
+## Rolling Cluster Secret Rotation
 
-`zdb-server` supports dual-key grace windows via `ZDB_GATEWAY_SECRET_PREV` (Gateway↔Core RPC) and `ZDB_RAFT_SECRET_PREV` (Core↔Core Raft) so `ZDB-ENC2` transport secrets can be rotated with zero dropped connections:
+`zdb-server` supports dual-key grace windows via `ZDB_GATEWAY_SECRET_PREV` (Gateway↔Core RPC) and `ZDB_RAFT_SECRET_PREV` (Core↔Core Raft) so `ZDB-ENC2` transport secrets can be rotated via a rolling StatefulSet restart where nodes accept both current and previous keys without cluster split:
 
 ```bash
-# 1. Stage the new primary secrets alongside the previous keys in zdb-cluster-secret
+# Phase 1: Stage new primary secrets alongside the previous keys in zdb-cluster-secret
+NEW_GATEWAY_SECRET="$(openssl rand -hex 32)"
+NEW_RAFT_SECRET="$(openssl rand -hex 32)"
+
 kubectl -n zdb create secret generic zdb-cluster-secret \
-  --from-literal=gateway-secret="$(openssl rand -hex 32)" \
+  --from-literal=gateway-secret="$NEW_GATEWAY_SECRET" \
   --from-literal=gateway-secret-prev="$OLD_GATEWAY_SECRET" \
-  --from-literal=raft-secret="$(openssl rand -hex 32)" \
+  --from-literal=raft-secret="$NEW_RAFT_SECRET" \
   --from-literal=raft-secret-prev="$OLD_RAFT_SECRET" \
   --dry-run=client -o yaml | kubectl apply -f -
 
-# 2. Wire ZDB_GATEWAY_SECRET_PREV / ZDB_RAFT_SECRET_PREV into Core & Gateway pods and run a rolling restart
-kubectl -n zdb rollout restart statefulset/zdb-core
-kubectl -n zdb rollout status statefulset/zdb-core
+# Enable *_PREV env injection and roll Core StatefulSet pods one at a time
+helm upgrade zdb deploy/helm/zdb \
+  --namespace zdb \
+  --reuse-values \
+  --set secrets.gatewaySecretPrevKey=gateway-secret-prev \
+  --set secrets.raftSecretPrevKey=raft-secret-prev
+kubectl -n zdb rollout status statefulset/zdb
 
-# 3. After all Core and Gateway replicas have switched to the new primary keys, remove the *_PREV entries and roll once more
+# Phase 2: Roll stateless Gateway replicas onto NEW_GATEWAY_SECRET (with OLD_GATEWAY_SECRET as *_PREV)
+# and verify all Core peers and Gateways are healthy on the new primary keys (/readyz).
+
+# Phase 3: Remove *_PREV injection from the chart, roll Core once more, and prune retired Secret keys
+helm upgrade zdb deploy/helm/zdb \
+  --namespace zdb \
+  --reuse-values \
+  --set secrets.gatewaySecretPrevKey="" \
+  --set secrets.raftSecretPrevKey=""
+kubectl -n zdb rollout status statefulset/zdb
+
+kubectl -n zdb create secret generic zdb-cluster-secret \
+  --from-literal=gateway-secret="$NEW_GATEWAY_SECRET" \
+  --from-literal=raft-secret="$NEW_RAFT_SECRET" \
+  --dry-run=client -o yaml | kubectl apply -f -
 ```
 
 > See [`docs/DEPLOY_TOPOLOGIES.md`](../../../docs/DEPLOY_TOPOLOGIES.md) for the full 3-phase rotation runbook and `--*-secret-file` volume-mount pattern.
@@ -101,6 +122,8 @@ helm upgrade --install zdb deploy/helm/zdb \
 | `config.archiveEndpoint` | `""` | External S3/GCS-compatible archive URL (empty = local PVC only) |
 | `config.archiveBucket` | `zdb-backups` | Archive bucket name |
 | `secrets.existingSecret` | `zdb-cluster-secret` | Name of Kubernetes Secret with `gateway-secret` and `raft-secret` |
+| `secrets.gatewaySecretPrevKey` | `""` | Optional Secret key injected as `ZDB_GATEWAY_SECRET_PREV` (`optional: true`) during rolling rotation |
+| `secrets.raftSecretPrevKey` | `""` | Optional Secret key injected as `ZDB_RAFT_SECRET_PREV` (`optional: true`) during rolling rotation |
 | `persistence.size` | `100Gi` | PersistentVolumeClaim size per replica |
 
 ## Validation

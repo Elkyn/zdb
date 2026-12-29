@@ -859,7 +859,7 @@ test "security: sync_pull requires canList, unsubscribe enforces auth/ownership,
     }
 }
 
-test "security: fractional JWT exp is enforced in JwtValidator, effectiveExpSec, and ClassAEngine" {
+test "security: fractional JWT exp is enforced in JwtValidator, effectiveExpSec, and RealtimeEngine" {
     var rng = io_mod.Rng.init(2002);
     var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
@@ -899,7 +899,7 @@ test "security: fractional JWT exp is enforced in JwtValidator, effectiveExpSec,
     const nan_auth = AuthContext{ .uid = "x", .claims = nan_claims, .security_version = 1, .authenticated = true };
     try testing.expectEqual(@as(?i64, 0), nan_auth.effectiveExpSec());
 
-    // Wire into ClassAEngine and confirm delivery stops after floor(exp)
+    // Wire into RealtimeEngine (Class A) and confirm delivery stops after floor(exp)
     var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "p2_exp_db", .{});
     defer lsm.close();
     var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
@@ -921,11 +921,12 @@ test "security: fractional JWT exp is enforced in JwtValidator, effectiveExpSec,
     defer ms.deinit();
     var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tr, .{}, clock.clock());
     defer pe.deinit();
-    var class_a = zdb_core.realtime.ClassAEngine.init(testing.allocator, &pe);
-    defer class_a.deinit();
-    try class_a.attachListener();
+    var rt = zdb_core.realtime.RealtimeEngine.init(testing.allocator, &pe, .{});
+    defer rt.deinit();
+    try rt.attachListener();
+    try rt.registerConnection(1, "acme");
 
-    const sub = try class_a.subscribe(try Path.parse("/orgs/acme/docs/d1"), .exact_path, bob, null);
+    const sub = try rt.subscribeClassA(1, try Path.parse("/orgs/acme/docs/d1"), .exact_path, bob, null);
     defer sub.deinit(testing.allocator);
     try testing.expect(sub == .ok);
     const sid = sub.ok.subscription_id;
@@ -943,12 +944,9 @@ test "security: fractional JWT exp is enforced in JwtValidator, effectiveExpSec,
     }, null);
     defer m.deinit(testing.allocator);
 
-    const deltas = try class_a.drainPendingDeltas(testing.allocator, sid);
-    defer {
-        for (deltas) |ev| ev.deinit(testing.allocator);
-        testing.allocator.free(deltas);
-    }
-    try testing.expectEqual(@as(usize, 0), deltas.len);
+    const deltas = try rt.drainSubscriptionEvents(testing.allocator, sid);
+    defer deltas.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), deltas.events.len);
 }
 
 test "security: denied increment returns uniform permission_denied without overflow or type oracle" {

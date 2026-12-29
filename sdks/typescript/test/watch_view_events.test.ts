@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import net from "node:net";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -18,6 +19,8 @@ import {
   ValueTag,
   ZdbError,
   type Cursor,
+  type MutationEnvelope,
+  type MutationReceipt,
   type QueryRequest,
   type QueryResponse,
   type RecordEnvelope,
@@ -534,7 +537,7 @@ test("CLI zdb index create sends id=0, defaults to state=building, and supports 
   };
 
   let createdName = "";
-  let createdState = IndexState.BUILDING;
+  let createdState: number = IndexState.BUILDING;
   const srv = http.createServer((req, res) => {
     const bodyChunks: Buffer[] = [];
     req.on("data", (c: Buffer) => bodyChunks.push(c));

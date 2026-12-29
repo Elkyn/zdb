@@ -397,6 +397,49 @@ test "JWKS RFC 7517/7518/8725 hardening: use=enc skip, unsupported alg skip, oct
         ;
         try testing.expectError(error.AlgorithmMismatch, jwks.loadFromJwksJson(okp_with_rs256, now_ns, null));
     }
+
+    // 6. Atomic JWKS load skips individual bad keys (oct, weak 1024-bit RSA, alg mismatch)
+    //    while loading valid sibling keys, and leaves existing cache untouched on alg:none abort.
+    {
+        const n_1024: [128]u8 = @splat(0xcd);
+        const n_1024_b64 = try encodeBase64UrlAlloc(testing.allocator, &n_1024);
+        defer testing.allocator.free(n_1024_b64);
+
+        const mixed_jwks = try std.fmt.allocPrint(testing.allocator,
+            \\{{"keys":[
+            \\  {{"kty":"oct","kid":"bad-oct","alg":"HS256","k":"c2VjcmV0"}},
+            \\  {{"kty":"RSA","kid":"bad-1024","alg":"RS256","n":"{s}","e":"AQAB"}},
+            \\  {{"kty":"RSA","kid":"bad-mismatch","alg":"ES256","n":"{s}","e":"AQAB"}},
+            \\  {{"kty":"RSA","kid":"good-rs256","alg":"RS256","n":"{s}","e":"AQAB"}}
+            \\]}}
+        , .{ n_1024_b64, valid_rsa_n, valid_rsa_n });
+        defer testing.allocator.free(mixed_jwks);
+
+        var jwks = JwksCache.init(testing.allocator);
+        defer jwks.deinit();
+
+        const loaded = try jwks.loadFromJwksJson(mixed_jwks, now_ns, null);
+        try testing.expectEqual(@as(usize, 1), loaded);
+        try testing.expectError(error.UnknownKeyId, jwks.getKey("bad-oct", now_ns));
+        try testing.expectError(error.UnknownKeyId, jwks.getKey("bad-1024", now_ns));
+        try testing.expectError(error.UnknownKeyId, jwks.getKey("bad-mismatch", now_ns));
+        const good = try jwks.getKey("good-rs256", now_ns);
+        try testing.expectEqual(Algorithm.RS256, good.algorithm());
+
+        // Atomic rollback: a subsequent JWKS with a valid key + an alg:none key MUST fail without
+        // mutating `jwks.keys` (neither adding the new valid key nor removing existing ones).
+        const poisoned_jwks = try std.fmt.allocPrint(testing.allocator,
+            \\{{"keys":[
+            \\  {{"kty":"RSA","kid":"should-not-commit","alg":"RS256","n":"{s}","e":"AQAB"}},
+            \\  {{"kty":"RSA","kid":"none-poison","alg":"none","n":"{s}","e":"AQAB"}}
+            \\]}}
+        , .{ valid_rsa_n, valid_rsa_n });
+        defer testing.allocator.free(poisoned_jwks);
+
+        try testing.expectError(error.AlgNoneRejected, jwks.loadFromJwksJson(poisoned_jwks, now_ns, null));
+        try testing.expectError(error.UnknownKeyId, jwks.getKey("should-not-commit", now_ns));
+        _ = try jwks.getKey("good-rs256", now_ns);
+    }
 }
 
 test "RLS CEL V1 compile-time rejection of get(), loops, user functions, multi-hop traversals" {

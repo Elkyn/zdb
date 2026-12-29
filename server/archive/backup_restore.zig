@@ -1281,11 +1281,36 @@ fn downloadAndVerifyStagedFile(
     remaining_budget.* -= res.bytes_written;
 }
 
+const RestoreFaultPoint = enum {
+    /// 1. Existing-directory rename failure (`<target>` -> `<target>.restore_prev.<ts>` fails)
+    existing_dir_rename_fail,
+    /// 2. Staging promotion failure (`<staging>` -> `<target>` fails after `<target>` moved to `<prev>`)
+    staging_promote_fail,
+    /// 3. Parent-directory fsync failure (post-promotion parent/target dir fsync fails)
+    parent_dir_fsync_fail,
+    /// 4. SST/WAL subdirectory fsync failure during in-place commit
+    subdir_fsync_fail,
+    /// 5. Partial rollback failure (promotion fails AND rollback fails -> `error.RestoreRollbackIncomplete` + `.restore_prev` preserved)
+    partial_rollback_fail,
+    /// 6. Interrupted in-place restoration (entry promotion fails mid-way after >=1 staged entry moved)
+    in_place_promote_interrupt,
+};
+
 fn commitStagedDirectory(
     allocator: Allocator,
     io: std.Io,
     staging_path: []const u8,
     target_path: []const u8,
+) !void {
+    return commitStagedDirectoryInternal(allocator, io, staging_path, target_path, null);
+}
+
+fn commitStagedDirectoryInternal(
+    allocator: Allocator,
+    io: std.Io,
+    staging_path: []const u8,
+    target_path: []const u8,
+    fault_point: ?RestoreFaultPoint,
 ) !void {
     const cwd = std.Io.Dir.cwd();
 
@@ -1300,6 +1325,7 @@ fn commitStagedDirectory(
 
     if (!target_exists) {
         try cwd.rename(staging_path, cwd, target_path, io);
+        if (fault_point == .parent_dir_fsync_fail) return error.DirSyncFailed;
         try fsyncParentDirPath(io, target_path);
         return;
     }
@@ -1314,6 +1340,10 @@ fn commitStagedDirectory(
     const prev_path = try std.fmt.allocPrint(allocator, "{s}.restore_prev.{d}_{s}", .{ target_path, ts_ms, &rand_hex });
     defer allocator.free(prev_path);
 
+    if (fault_point == .existing_dir_rename_fail) {
+        return error.RestoreFaultInjected;
+    }
+
     cwd.rename(target_path, cwd, prev_path, io) catch |err| switch (err) {
         error.FileBusy,
         error.AccessDenied,
@@ -1322,7 +1352,7 @@ fn commitStagedDirectory(
         => {
             // Mountpoint / volume fallback: crash-recoverable in-place swap using `.restore_prev`
             // and `.restore_staging` inside `target_path` so failure rolls back instead of wiping!
-            try replaceDirInPlace(allocator, io, staging_path, target_path);
+            try replaceDirInPlaceInternal(allocator, io, staging_path, target_path, fault_point);
             return;
         },
         else => return err,
@@ -1335,7 +1365,15 @@ fn commitStagedDirectory(
         return sync_err;
     };
 
-    cwd.rename(staging_path, cwd, target_path, io) catch |err| {
+    const promote_res: anyerror!void = if (fault_point == .staging_promote_fail or fault_point == .partial_rollback_fail)
+        error.RestoreFaultInjected
+    else
+        cwd.rename(staging_path, cwd, target_path, io);
+
+    promote_res catch |err| {
+        if (fault_point == .partial_rollback_fail) {
+            return error.RestoreRollbackIncomplete;
+        }
         cwd.rename(prev_path, cwd, target_path, io) catch return error.RestoreRollbackIncomplete;
         fsyncParentDirPath(io, target_path) catch return error.RestoreRollbackIncomplete;
         return err;
@@ -1344,6 +1382,9 @@ fn commitStagedDirectory(
     // Fsync parent directory BEFORE deleting `<target>.restore_prev.<ts>` so the new directory
     // is durably committed on disk first. If fsync fails, durable promotion is uncertain so
     // preserve `prev_path` and propagate the error!
+    if (fault_point == .parent_dir_fsync_fail) {
+        return error.DirSyncFailed;
+    }
     try fsyncParentDirPath(io, target_path);
     cwd.deleteTree(io, prev_path) catch {};
 }
@@ -1410,6 +1451,16 @@ fn replaceDirInPlace(
     io: std.Io,
     staging_path: []const u8,
     target_path: []const u8,
+) !void {
+    return replaceDirInPlaceInternal(allocator, io, staging_path, target_path, null);
+}
+
+fn replaceDirInPlaceInternal(
+    allocator: Allocator,
+    io: std.Io,
+    staging_path: []const u8,
+    target_path: []const u8,
+    fault_point: ?RestoreFaultPoint,
 ) !void {
     const cwd = std.Io.Dir.cwd();
     var target_dir = try cwd.openDir(io, target_path, .{ .iterate = true });
@@ -1498,8 +1549,17 @@ fn replaceDirInPlace(
         };
         defer local_stage_dir.close(io);
         for (staged_entries) |e| {
-            local_stage_dir.rename(e.name, target_dir, e.name, io) catch |err| {
-                const rb_ok = rollbackReplaceDirInPlace(io, target_dir, local_stage_name, local_prev_name, staged_entries, moved_staged_count, existing_entries, moved_existing_count);
+            const inject_interrupt = (fault_point == .in_place_promote_interrupt or fault_point == .partial_rollback_fail) and moved_staged_count >= 1;
+            const move_res: anyerror!void = if (inject_interrupt)
+                error.RestoreFaultInjected
+            else
+                local_stage_dir.rename(e.name, target_dir, e.name, io);
+
+            move_res catch |err| {
+                const rb_ok = if (fault_point == .partial_rollback_fail)
+                    false
+                else
+                    rollbackReplaceDirInPlace(io, target_dir, local_stage_name, local_prev_name, staged_entries, moved_staged_count, existing_entries, moved_existing_count);
                 if (!rb_ok) {
                     preserve_stage = true;
                     return error.RestoreRollbackIncomplete;
@@ -1514,6 +1574,10 @@ fn replaceDirInPlace(
     // 4. Fsync target directory and subdirectories BEFORE removing `.restore_prev`!
     //    If any durability fsync fails, durable promotion is uncertain: PRESERVE `.restore_prev`
     //    (and `.restore_staging`) and propagate the error!
+    if (fault_point == .parent_dir_fsync_fail) {
+        preserve_stage = true;
+        return error.DirSyncFailed;
+    }
     fsyncDirHandle(target_dir) catch |err| {
         preserve_stage = true;
         return err;
@@ -1521,7 +1585,11 @@ fn replaceDirInPlace(
     inline for (.{ "sst", "wal" }) |sub_name| {
         if (target_dir.openDir(io, sub_name, .{ .iterate = true })) |d| {
             defer d.close(io);
-            fsyncDirHandle(d) catch |err| {
+            const sub_sync_res: error{DirSyncFailed}!void = if (fault_point == .subdir_fsync_fail)
+                error.DirSyncFailed
+            else
+                fsyncDirHandle(d);
+            sub_sync_res catch |err| {
                 preserve_stage = true;
                 return err;
             };
@@ -3806,5 +3874,226 @@ test "pitr: replayArchivedWalForPitr re-validates target_time_ns horizon on refr
             }),
         );
         try testing.expectEqual(@as(usize, 2), mock.manifest_gets.load(.acquire));
+    }
+}
+
+fn createPopulatedTestDb(allocator: Allocator, io: std.Io, dir_path: []const u8, key: []const u8, val: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, dir_path);
+    var dir = try cwd.openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var posix_io = io_mod.PosixStorageIO.init(allocator, io, dir);
+    defer posix_io.deinit();
+    var real_clock = io_mod.RealClock.init(io);
+    var lsm = try LsmEngine.open(allocator, posix_io.storageIO(), real_clock.clock(), ".", .{});
+    defer lsm.close();
+    var wb = WriteBatch.init(allocator);
+    defer wb.deinit();
+    try wb.put(key, val);
+    _ = try lsm.applyWriteBatch(&wb, true);
+    try lsm.flush();
+}
+
+fn readKeyFromTestDb(allocator: Allocator, io: std.Io, dir_path: []const u8, key: []const u8) !?[]u8 {
+    const cwd = std.Io.Dir.cwd();
+    var dir = try cwd.openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var posix_io = io_mod.PosixStorageIO.init(allocator, io, dir);
+    defer posix_io.deinit();
+    var real_clock = io_mod.RealClock.init(io);
+    var lsm = try LsmEngine.open(allocator, posix_io.storageIO(), real_clock.clock(), ".", .{});
+    defer lsm.close();
+    return try lsm.get(key, null);
+}
+
+fn findPrefixEntryAlloc(allocator: Allocator, io: std.Io, parent_path: []const u8, prefix: []const u8) !?[]u8 {
+    const cwd = std.Io.Dir.cwd();
+    var dir = try cwd.openDir(io, parent_path, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.startsWith(u8, entry.name, prefix)) {
+            return try std.fmt.allocPrint(allocator, "{s}/{s}", .{ parent_path, entry.name });
+        }
+    }
+    return null;
+}
+
+test "restore durability fault injection exercises all 6 failure modes and preserves recoverability + .restore_prev" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const base_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/fi", .{&tmp.sub_path});
+    defer testing.allocator.free(base_dir);
+    try std.Io.Dir.cwd().createDirPath(testing.io, base_dir);
+
+    // 1. existing_dir_rename_fail: original DB remains intact at target, no .restore_prev created
+    {
+        const case_dir = try std.fmt.allocPrint(testing.allocator, "{s}/c1", .{base_dir});
+        defer testing.allocator.free(case_dir);
+        const target = try std.fmt.allocPrint(testing.allocator, "{s}/target", .{case_dir});
+        defer testing.allocator.free(target);
+        const stage = try std.fmt.allocPrint(testing.allocator, "{s}/target.restore_staging.1", .{case_dir});
+        defer testing.allocator.free(stage);
+        try createPopulatedTestDb(testing.allocator, testing.io, target, "k", "orig-db");
+        try createPopulatedTestDb(testing.allocator, testing.io, stage, "k", "new-db");
+
+        try testing.expectError(
+            error.RestoreFaultInjected,
+            commitStagedDirectoryInternal(testing.allocator, testing.io, stage, target, .existing_dir_rename_fail),
+        );
+        const got = (try readKeyFromTestDb(testing.allocator, testing.io, target, "k")).?;
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings("orig-db", got);
+        const prev_opt = try findPrefixEntryAlloc(testing.allocator, testing.io, case_dir, "target.restore_prev.");
+        try testing.expectEqual(@as(?[]u8, null), prev_opt);
+    }
+
+    // 2. staging_promote_fail: rollback restores original DB at target and removes .restore_prev
+    {
+        const case_dir = try std.fmt.allocPrint(testing.allocator, "{s}/c2", .{base_dir});
+        defer testing.allocator.free(case_dir);
+        const target = try std.fmt.allocPrint(testing.allocator, "{s}/target", .{case_dir});
+        defer testing.allocator.free(target);
+        const stage = try std.fmt.allocPrint(testing.allocator, "{s}/target.restore_staging.2", .{case_dir});
+        defer testing.allocator.free(stage);
+        try createPopulatedTestDb(testing.allocator, testing.io, target, "k", "orig-db");
+        try createPopulatedTestDb(testing.allocator, testing.io, stage, "k", "new-db");
+
+        try testing.expectError(
+            error.RestoreFaultInjected,
+            commitStagedDirectoryInternal(testing.allocator, testing.io, stage, target, .staging_promote_fail),
+        );
+        const got = (try readKeyFromTestDb(testing.allocator, testing.io, target, "k")).?;
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings("orig-db", got);
+        const prev_opt = try findPrefixEntryAlloc(testing.allocator, testing.io, case_dir, "target.restore_prev.");
+        try testing.expectEqual(@as(?[]u8, null), prev_opt);
+    }
+
+    // 3. parent_dir_fsync_fail: new DB is at target AND .restore_prev survives with original DB!
+    {
+        const case_dir = try std.fmt.allocPrint(testing.allocator, "{s}/c3", .{base_dir});
+        defer testing.allocator.free(case_dir);
+        const target = try std.fmt.allocPrint(testing.allocator, "{s}/target", .{case_dir});
+        defer testing.allocator.free(target);
+        const stage = try std.fmt.allocPrint(testing.allocator, "{s}/target.restore_staging.3", .{case_dir});
+        defer testing.allocator.free(stage);
+        try createPopulatedTestDb(testing.allocator, testing.io, target, "k", "orig-db");
+        try createPopulatedTestDb(testing.allocator, testing.io, stage, "k", "new-db");
+
+        try testing.expectError(
+            error.DirSyncFailed,
+            commitStagedDirectoryInternal(testing.allocator, testing.io, stage, target, .parent_dir_fsync_fail),
+        );
+        const got_new = (try readKeyFromTestDb(testing.allocator, testing.io, target, "k")).?;
+        defer testing.allocator.free(got_new);
+        try testing.expectEqualStrings("new-db", got_new);
+
+        const prev_path = (try findPrefixEntryAlloc(testing.allocator, testing.io, case_dir, "target.restore_prev.")).?;
+        defer testing.allocator.free(prev_path);
+        const got_prev = (try readKeyFromTestDb(testing.allocator, testing.io, prev_path, "k")).?;
+        defer testing.allocator.free(got_prev);
+        try testing.expectEqualStrings("orig-db", got_prev);
+    }
+
+    // 4. subdir_fsync_fail (SST/WAL dir fsync failure in replaceDirInPlaceInternal):
+    //    new DB is in target AND target/.restore_prev.* survives with original DB!
+    {
+        const case_dir = try std.fmt.allocPrint(testing.allocator, "{s}/c4", .{base_dir});
+        defer testing.allocator.free(case_dir);
+        const target = try std.fmt.allocPrint(testing.allocator, "{s}/target", .{case_dir});
+        defer testing.allocator.free(target);
+        const stage = try std.fmt.allocPrint(testing.allocator, "{s}/target.restore_staging.4", .{case_dir});
+        defer testing.allocator.free(stage);
+        try createPopulatedTestDb(testing.allocator, testing.io, target, "k", "orig-db");
+        try createPopulatedTestDb(testing.allocator, testing.io, stage, "k", "new-db");
+
+        try testing.expectError(
+            error.DirSyncFailed,
+            replaceDirInPlaceInternal(testing.allocator, testing.io, stage, target, .subdir_fsync_fail),
+        );
+        const got_new = (try readKeyFromTestDb(testing.allocator, testing.io, target, "k")).?;
+        defer testing.allocator.free(got_new);
+        try testing.expectEqualStrings("new-db", got_new);
+
+        const prev_path = (try findPrefixEntryAlloc(testing.allocator, testing.io, target, ".restore_prev.")).?;
+        defer testing.allocator.free(prev_path);
+        const got_prev = (try readKeyFromTestDb(testing.allocator, testing.io, prev_path, "k")).?;
+        defer testing.allocator.free(got_prev);
+        try testing.expectEqualStrings("orig-db", got_prev);
+    }
+
+    // 5. partial_rollback_fail (both atomic rename path & in-place path):
+    //    MUST return error.RestoreRollbackIncomplete AND preserve .restore_prev!
+    {
+        const case_dir = try std.fmt.allocPrint(testing.allocator, "{s}/c5a", .{base_dir});
+        defer testing.allocator.free(case_dir);
+        const target = try std.fmt.allocPrint(testing.allocator, "{s}/target", .{case_dir});
+        defer testing.allocator.free(target);
+        const stage = try std.fmt.allocPrint(testing.allocator, "{s}/target.restore_staging.5a", .{case_dir});
+        defer testing.allocator.free(stage);
+        try createPopulatedTestDb(testing.allocator, testing.io, target, "k", "orig-db");
+        try createPopulatedTestDb(testing.allocator, testing.io, stage, "k", "new-db");
+
+        try testing.expectError(
+            error.RestoreRollbackIncomplete,
+            commitStagedDirectoryInternal(testing.allocator, testing.io, stage, target, .partial_rollback_fail),
+        );
+        const prev_path = (try findPrefixEntryAlloc(testing.allocator, testing.io, case_dir, "target.restore_prev.")).?;
+        defer testing.allocator.free(prev_path);
+        const got_prev = (try readKeyFromTestDb(testing.allocator, testing.io, prev_path, "k")).?;
+        defer testing.allocator.free(got_prev);
+        try testing.expectEqualStrings("orig-db", got_prev);
+
+        const got_stage = (try readKeyFromTestDb(testing.allocator, testing.io, stage, "k")).?;
+        defer testing.allocator.free(got_stage);
+        try testing.expectEqualStrings("new-db", got_stage);
+    }
+    {
+        const case_dir = try std.fmt.allocPrint(testing.allocator, "{s}/c5b", .{base_dir});
+        defer testing.allocator.free(case_dir);
+        const target = try std.fmt.allocPrint(testing.allocator, "{s}/target", .{case_dir});
+        defer testing.allocator.free(target);
+        const stage = try std.fmt.allocPrint(testing.allocator, "{s}/target.restore_staging.5b", .{case_dir});
+        defer testing.allocator.free(stage);
+        try createPopulatedTestDb(testing.allocator, testing.io, target, "k", "orig-db");
+        try createPopulatedTestDb(testing.allocator, testing.io, stage, "k", "new-db");
+
+        try testing.expectError(
+            error.RestoreRollbackIncomplete,
+            replaceDirInPlaceInternal(testing.allocator, testing.io, stage, target, .partial_rollback_fail),
+        );
+        const prev_path = (try findPrefixEntryAlloc(testing.allocator, testing.io, target, ".restore_prev.")).?;
+        defer testing.allocator.free(prev_path);
+        const got_prev = (try readKeyFromTestDb(testing.allocator, testing.io, prev_path, "k")).?;
+        defer testing.allocator.free(got_prev);
+        try testing.expectEqualStrings("orig-db", got_prev);
+    }
+
+    // 6. in_place_promote_interrupt: in-place restoration interrupted after moving >=1 staged entry
+    //    rolls back completely to original DB and cleans up .restore_prev + .restore_staging
+    {
+        const case_dir = try std.fmt.allocPrint(testing.allocator, "{s}/c6", .{base_dir});
+        defer testing.allocator.free(case_dir);
+        const target = try std.fmt.allocPrint(testing.allocator, "{s}/target", .{case_dir});
+        defer testing.allocator.free(target);
+        const stage = try std.fmt.allocPrint(testing.allocator, "{s}/target.restore_staging.6", .{case_dir});
+        defer testing.allocator.free(stage);
+        try createPopulatedTestDb(testing.allocator, testing.io, target, "k", "orig-db");
+        try createPopulatedTestDb(testing.allocator, testing.io, stage, "k", "new-db");
+
+        try testing.expectError(
+            error.RestoreFaultInjected,
+            replaceDirInPlaceInternal(testing.allocator, testing.io, stage, target, .in_place_promote_interrupt),
+        );
+        const got = (try readKeyFromTestDb(testing.allocator, testing.io, target, "k")).?;
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings("orig-db", got);
+        const prev_opt = try findPrefixEntryAlloc(testing.allocator, testing.io, target, ".restore_prev.");
+        try testing.expectEqual(@as(?[]u8, null), prev_opt);
+        const stage_opt = try findPrefixEntryAlloc(testing.allocator, testing.io, target, ".restore_staging.");
+        try testing.expectEqual(@as(?[]u8, null), stage_opt);
     }
 }

@@ -967,8 +967,11 @@ pub const ViewMaintainer = struct {
             st.pending_revision = revision;
             if (st.pending_trigger_path) |p| p.deinit(self.allocator);
             st.pending_trigger_path = if (trigger_path) |p| try p.clone(self.allocator) else null;
+            // Never retain unbounded trigger_doc copies inside throttled Class C state;
+            // Class C RLS runs at ingest (`passesClassCRls`) and wire `VIEW_INVALIDATE`
+            // never transmits document payloads.
             if (st.pending_trigger_doc) |d| d.deinit(self.allocator);
-            st.pending_trigger_doc = if (trigger_doc) |d| try d.clone(self.allocator) else null;
+            st.pending_trigger_doc = null;
             try self.pending_class_c_subs.put(self.allocator, sub_id, {});
         }
         return null;

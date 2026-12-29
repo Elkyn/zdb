@@ -276,6 +276,7 @@ pub const PartitionEngine = struct {
     fulltext_index: ?*const fulltext_mod.FulltextIndex = null,
     owned_fulltext: ?*fulltext_mod.FulltextIndex = null,
     auto_fulltext_enabled: bool = true,
+    fulltext_catchup_errors: u64 = 0,
     backfill_index_calls: u64 = 0,
     meta_cache: *PartitionMetaCache,
 
@@ -953,23 +954,17 @@ pub const PartitionEngine = struct {
             break :blk kh;
         };
 
-        if (comptime @hasDecl(LsmEngine, "getPinnedWithCallback")) {
-            const MetaCtx = struct {
-                out: u64,
-                fn onBytes(ctx: *@This(), raw: []const u8) anyerror!void {
-                    if (raw.len >= 8) {
-                        ctx.out = std.mem.readInt(u64, raw[0..8], .big);
-                    }
+        const MetaCtx = struct {
+            out: u64,
+            fn onBytes(ctx: *@This(), raw: []const u8) anyerror!void {
+                if (raw.len >= 8) {
+                    ctx.out = std.mem.readInt(u64, raw[0..8], .big);
                 }
-            };
-            var ctx = MetaCtx{ .out = default_val };
-            _ = try self.lsm.getPinnedWithCallback(key, snapshot_seq, &ctx, MetaCtx.onBytes);
-            return ctx.out;
-        }
-        const raw = (try self.lsm.getWithAllocator(self.allocator, key, snapshot_seq)) orelse return default_val;
-        defer self.allocator.free(raw);
-        if (raw.len < 8) return default_val;
-        return std.mem.readInt(u64, raw[0..8], .big);
+            }
+        };
+        var ctx = MetaCtx{ .out = default_val };
+        _ = try self.lsm.getPinnedWithCallback(key, snapshot_seq, &ctx, MetaCtx.onBytes);
+        return ctx.out;
     }
 
     fn writeMetaU64ToBatch(
@@ -991,16 +986,8 @@ pub const PartitionEngine = struct {
     }
 
     fn lsmSeqAndEpoch(self: *const PartitionEngine) struct { seq: u64, epoch: u64 } {
-        if (comptime @hasDecl(LsmEngine, "latestSeq")) {
-            return .{
-                .seq = self.lsm.latestSeq(),
-                .epoch = self.lsm.manifest.database_epoch,
-            };
-        }
-        self.lsm.sync.rwlock.lockShared();
-        defer self.lsm.sync.rwlock.unlockShared();
         return .{
-            .seq = if (self.lsm.next_seq > 0) self.lsm.next_seq - 1 else 0,
+            .seq = self.lsm.latestSeq(),
             .epoch = self.lsm.manifest.database_epoch,
         };
     }
@@ -1257,35 +1244,30 @@ pub const PartitionEngine = struct {
         boundary_path: Path,
         snapshot_seq: ?u64,
     ) anyerror!?RecordEnvelope {
-        if (comptime @hasDecl(LsmEngine, "getPinnedWithCallback")) {
-            const DecodeCtx = struct {
-                allocator: Allocator,
-                partition_id: []const u8,
-                path: Path,
-                out: ?RecordEnvelope = null,
+        const DecodeCtx = struct {
+            allocator: Allocator,
+            partition_id: []const u8,
+            path: Path,
+            out: ?RecordEnvelope = null,
 
-                fn onBytes(ctx: *@This(), raw: []const u8) anyerror!void {
-                    ctx.out = try storage_codec.decodeRecordValueTrusted(
-                        ctx.allocator,
-                        ctx.partition_id,
-                        ctx.path,
-                        raw,
-                    );
-                }
-            };
-            var decode_ctx = DecodeCtx{
-                .allocator = target_allocator,
-                .partition_id = partition_id,
-                .path = boundary_path,
-            };
-            errdefer if (decode_ctx.out) |r| r.deinit(target_allocator);
-            const found = try self.lsm.getPinnedWithCallback(rec_key, snapshot_seq, &decode_ctx, DecodeCtx.onBytes);
-            if (!found) return null;
-            return decode_ctx.out;
-        }
-        const raw = (try self.lsm.getWithAllocator(target_allocator, rec_key, snapshot_seq)) orelse return null;
-        defer target_allocator.free(raw);
-        return try storage_codec.decodeRecordValueTrusted(target_allocator, partition_id, boundary_path, raw);
+            fn onBytes(ctx: *@This(), raw: []const u8) anyerror!void {
+                ctx.out = try storage_codec.decodeRecordValueTrusted(
+                    ctx.allocator,
+                    ctx.partition_id,
+                    ctx.path,
+                    raw,
+                );
+            }
+        };
+        var decode_ctx = DecodeCtx{
+            .allocator = target_allocator,
+            .partition_id = partition_id,
+            .path = boundary_path,
+        };
+        errdefer if (decode_ctx.out) |r| r.deinit(target_allocator);
+        const found = try self.lsm.getPinnedWithCallback(rec_key, snapshot_seq, &decode_ctx, DecodeCtx.onBytes);
+        if (!found) return null;
+        return decode_ctx.out;
     }
 
     pub fn getEnvelopeDirectWithAllocator(
@@ -1418,11 +1400,12 @@ pub const PartitionEngine = struct {
         const rcpt_client_id = Receipts.scopedClientId(&scoped_cid_buf, client_id, auth);
         const req_hash = Receipts.computeDeleteSubtreeHash(prefix_path);
 
-        const rcheck = try Receipts.checkIdempotencyOrExpired(
+        const rcheck = try Receipts.checkIdempotencyOrExpiredScoped(
             self.allocator,
             self.lsm,
             part_id,
-            rcpt_client_id,
+            client_id,
+            auth,
             mutation_id,
             base_revision,
             null,
@@ -1566,9 +1549,9 @@ pub const PartitionEngine = struct {
         self.meta_cache.onWriteCommit(pre.seq, pre.epoch, post_seq, self.lsm.manifest.database_epoch, part_id, new_rev + 1, tx_id + 1);
         self.recordCommitMetrics(start_ns);
         if (!self.defer_fulltext_catchup and self.auto_fulltext_enabled and self.fulltext_index == null and self.hasActiveFulltextDef()) {
-            self.catchUpBuiltInFulltext(part_id) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {},
+            self.catchUpBuiltInFulltext(part_id) catch |err| {
+                self.fulltext_catchup_errors += 1;
+                std.log.warn("zdb: built-in fulltext catchup failed after durable commit on partition '{s}': {s}", .{ part_id, @errorName(err) });
             };
         }
         self.notifyListeners(events.items);
@@ -1805,6 +1788,36 @@ pub const PartitionEngine = struct {
             self.rls.canCreate(boundary_path, ctx, Value{ .object = &.{} }, self.membership);
     }
 
+    fn precheckTxWriteOpsRls(
+        self: *const PartitionEngine,
+        tx: model.TxPayload,
+        auth: AuthContext,
+    ) anyerror!ErrorCode {
+        for (tx.ops) |sub| {
+            const resolved = self.boundaries.resolve(self.allocator, sub.path) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .invalid_path,
+            };
+            defer resolved.deinit(self.allocator);
+            if (!std.mem.eql(u8, resolved.partition_id, tx.partition_id)) {
+                return .cross_partition_tx_not_supported;
+            }
+            const is_boundary = resolved.subpath.len == 0;
+            const feasible = switch (sub.op) {
+                .delete => if (is_boundary)
+                    self.rls.isOperationFeasible(.delete, resolved.boundary_path, auth, self.membership)
+                else
+                    self.rls.isOperationFeasible(.update, resolved.boundary_path, auth, self.membership),
+                .patch => self.rls.isOperationFeasible(.update, resolved.boundary_path, auth, self.membership),
+                .set, .compare_and_set, .increment => self.rls.isOperationFeasible(.create, resolved.boundary_path, auth, self.membership) or
+                    self.rls.isOperationFeasible(.update, resolved.boundary_path, auth, self.membership),
+                .tx => false,
+            };
+            if (!feasible) return .permission_denied;
+        }
+        return .ok;
+    }
+
     /// Evaluates RLS write authorization for a mutation or transaction without mutating storage.
     /// For `.tx`, sequentially stages every sub-operation in memory and authorizes each transition
     /// against the live staged state (matching `executeTx`), plus authorizes `read_set`/`range_reads`.
@@ -1814,6 +1827,9 @@ pub const PartitionEngine = struct {
             if (tx.ops.len > max_tx_ops or tx.read_set.len > max_tx_read_set or tx.range_reads.len > max_tx_range_reads) {
                 return error.BatchLimitExceeded;
             }
+            const pre_status = try self.precheckTxWriteOpsRls(tx, auth);
+            if (pre_status == .permission_denied) return false;
+
             const part_id = tx.partition_id;
             const new_rev = try self.nextRevision(part_id, null);
             const cur_rev = if (new_rev > 0) new_rev - 1 else 0;
@@ -1965,12 +1981,13 @@ pub const PartitionEngine = struct {
         const rcpt_client_id = Receipts.scopedClientId(&scoped_cid_buf, env.client_id, auth);
         const req_hash = Receipts.computeMutationHash(env);
 
-        // 1. Idempotency receipt & GC floor check (principal-scoped + request fingerprint verified)
-        const rcheck = try Receipts.checkIdempotencyOrExpired(
+        // 1. Idempotency receipt & GC floor check (principal-scoped + legacy upgrade fallback + request fingerprint verified)
+        const rcheck = try Receipts.checkIdempotencyOrExpiredScoped(
             self.allocator,
             self.lsm,
             part_id,
-            rcpt_client_id,
+            env.client_id,
+            auth,
             env.mutation_id,
             env.base_revision,
             null,
@@ -2053,9 +2070,9 @@ pub const PartitionEngine = struct {
                 );
                 self.recordCommitMetrics(start_ns);
                 if (!self.defer_fulltext_catchup and self.auto_fulltext_enabled and self.fulltext_index == null and self.hasActiveFulltextDef()) {
-                    self.catchUpBuiltInFulltext(part_id) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => {},
+                    self.catchUpBuiltInFulltext(part_id) catch |err| {
+                        self.fulltext_catchup_errors += 1;
+                        std.log.warn("zdb: built-in fulltext catchup failed after durable commit on partition '{s}': {s}", .{ part_id, @errorName(err) });
                     };
                 }
                 self.notifyListeners(staged_events.items);
@@ -2080,12 +2097,13 @@ pub const PartitionEngine = struct {
         const rcpt_client_id = Receipts.scopedClientId(&scoped_cid_buf, env.client_id, auth);
         const req_hash = Receipts.computeMutationHash(env);
 
-        // 1. Idempotency & GC floor (principal-scoped + request fingerprint verified)
-        const rcheck = try Receipts.checkIdempotencyOrExpired(
+        // 1. Idempotency & GC floor (principal-scoped + legacy upgrade fallback + request fingerprint verified)
+        const rcheck = try Receipts.checkIdempotencyOrExpiredScoped(
             self.allocator,
             self.lsm,
             part_id,
-            rcpt_client_id,
+            env.client_id,
+            auth,
             env.mutation_id,
             env.base_revision,
             null,
@@ -2106,6 +2124,16 @@ pub const PartitionEngine = struct {
 
         self.tx_total += 1;
         const start_ns = self.clock.nowNs();
+
+        // 1b. Fast static write-op RLS pre-check BEFORE scanning any ChangeJournal entries
+        // so unauthorized transactions cannot force expensive journal scans or leak OCC state.
+        if (auth) |ctx| {
+            const pre_status = try self.precheckTxWriteOpsRls(tx, ctx);
+            if (pre_status != .ok) {
+                return .{ .err = pre_status };
+            }
+        }
+
         const new_rev = try self.nextRevision(part_id, null);
         const cur_rev = if (new_rev > 0) new_rev - 1 else 0;
         const gc_floor = try self.gcFloorRevision(part_id, null);
@@ -2186,9 +2214,9 @@ pub const PartitionEngine = struct {
         );
         self.recordCommitMetrics(start_ns);
         if (!self.defer_fulltext_catchup and self.auto_fulltext_enabled and self.fulltext_index == null and self.hasActiveFulltextDef()) {
-            self.catchUpBuiltInFulltext(part_id) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {},
+            self.catchUpBuiltInFulltext(part_id) catch |err| {
+                self.fulltext_catchup_errors += 1;
+                std.log.warn("zdb: built-in fulltext catchup failed after durable commit on partition '{s}': {s}", .{ part_id, @errorName(err) });
             };
         }
         self.notifyListeners(staged_events.items);
@@ -3851,4 +3879,112 @@ test "Empty tx rejection, cross-user idempotency receipt isolation, and request 
     defer conflict_res.deinit(alloc);
     try testing.expect(conflict_res == .err);
     try testing.expectEqual(ErrorCode.invalid_argument, conflict_res.err);
+}
+
+test "PartitionEngine fires commit listener even when built-in fulltext catchup fails with OOM" {
+    const testing = std.testing;
+
+    const PostCommitOomAlloc = struct {
+        backing: Allocator,
+        commit_count_ptr: ?*const u64 = null,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.commit_count_ptr) |p| {
+                if (p.* > 0) return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(buf, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(buf, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(buf, alignment, ret_addr);
+        }
+    };
+
+    var rng = io_mod.Rng.init(9912);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "ft_oom_listener", .{});
+    defer lsm.close();
+
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    try schemas.addIndex(.{
+        .id = 1,
+        .name = "posts_ft",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .fulltext,
+        .fields = &.{.{ .name = "body", .direction = .asc }},
+        .state = .ready,
+    });
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var oom_alloc = PostCommitOomAlloc{ .backing = testing.allocator };
+    var pe = try PartitionEngine.init(oom_alloc.allocator(), &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer {
+        oom_alloc.commit_count_ptr = null;
+        pe.deinit();
+    }
+
+    var listener_calls: usize = 0;
+    try pe.addListener(.{
+        .ptr = &listener_calls,
+        .onEvents = struct {
+            fn cb(ptr: *anyopaque, events: []const ChangeEvent) void {
+                const cnt: *usize = @ptrCast(@alignCast(ptr));
+                cnt.* += events.len;
+            }
+        }.cb,
+    });
+
+    // Enable OOM injection immediately after durable commit increments `pe.commit_count`
+    oom_alloc.commit_count_ptr = &pe.commit_count;
+
+    const doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "hello world fulltext" } },
+    });
+    defer doc.deinit(testing.allocator);
+
+    const res = try pe.mutate(.{
+        .client_id = "c1",
+        .mutation_id = "m1",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/posts/p1"),
+        .payload = doc,
+    }, null);
+    oom_alloc.commit_count_ptr = null;
+    defer res.deinit(testing.allocator);
+
+    // Durable commit MUST succeed, record fulltext_catchup_errors, AND still fire commit listener!
+    try testing.expect(res == .ok);
+    try testing.expectEqual(@as(u64, 1), pe.fulltext_catchup_errors);
+    try testing.expectEqual(@as(usize, 1), listener_calls);
 }

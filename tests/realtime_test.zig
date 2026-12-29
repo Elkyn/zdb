@@ -33,7 +33,6 @@ const PartitionEngine = partition.PartitionEngine;
 const ChangeJournal = partition.ChangeJournal;
 const QueryAst = query.QueryAst;
 
-const ClassAEngine = realtime.ClassAEngine;
 const RealtimeEngine = realtime.RealtimeEngine;
 const BackpressureManager = realtime.BackpressureManager;
 const Coalescer = realtime.Coalescer;
@@ -51,7 +50,7 @@ const readNextWsPayloadTimeout = http_helpers.readNextWsPayloadTimeout;
 const connectAndUpgradeWs = http_helpers.connectAndUpgradeWs;
 const makeJwt = http_helpers.makeJwt;
 
-test "realtime: ClassAEngine gap-free snapshot and replay, (rev, ordinal) dedup, and CURSOR_EXPIRED" {
+test "realtime: RealtimeEngine Class A gap-free snapshot and replay, (rev, ordinal) dedup, and CURSOR_EXPIRED" {
     var rng = io.Rng.init(1104);
     var clk = io.SimClock.init(1_700_000_000_000_000_000);
     var sim = io.SimStorageIO.init(testing.allocator, &rng, .{});
@@ -80,9 +79,10 @@ test "realtime: ClassAEngine gap-free snapshot and replay, (rev, ordinal) dedup,
     );
     defer pe.deinit();
 
-    var rt = ClassAEngine.init(testing.allocator, &pe);
+    var rt = RealtimeEngine.init(testing.allocator, &pe, .{});
     defer rt.deinit();
     try rt.attachListener();
+    try rt.registerConnection(1, "acme");
 
     // Commit p1 at rev=1
     (try pe.mutate(.{
@@ -94,7 +94,7 @@ test "realtime: ClassAEngine gap-free snapshot and replay, (rev, ordinal) dedup,
     }, null)).deinit(testing.allocator);
 
     // Subscribe to /orgs/acme/posts -> snapshot at R=1
-    const sub1 = try rt.subscribe(try Path.parse("/orgs/acme/posts"), .direct_collection, null, null);
+    const sub1 = try rt.subscribeClassA(1, try Path.parse("/orgs/acme/posts"), .direct_collection, null, null);
     defer sub1.deinit(testing.allocator);
     try testing.expect(sub1 == .ok);
     try testing.expectEqual(@as(u64, 1), sub1.ok.cursor.revision);
@@ -116,22 +116,21 @@ test "realtime: ClassAEngine gap-free snapshot and replay, (rev, ordinal) dedup,
         },
     }, null)).deinit(testing.allocator);
 
-    // Force duplicate replay via pollAndIngest -> (revision, ordinal) dedup prevents duplicates
-    try rt.pollAndIngest(sub1.ok.subscription_id);
+    // Force duplicate replay via ingestEvents -> (revision, ordinal) dedup prevents duplicates
+    const dup_evs = try ChangeJournal.scanFrom(testing.allocator, &lsm, "acme", 1, null);
+    defer ChangeJournal.freeEvents(testing.allocator, dup_evs);
+    try rt.ingestEvents(dup_evs);
 
-    const drained = try rt.drainPendingDeltas(testing.allocator, sub1.ok.subscription_id);
-    defer {
-        for (drained) |ev| ev.deinit(testing.allocator);
-        testing.allocator.free(drained);
-    }
-    try testing.expectEqual(@as(usize, 2), drained.len);
-    try testing.expectEqual(@as(u64, 2), drained[0].revision);
-    try testing.expectEqual(@as(u32, 0), drained[0].ordinal);
-    try testing.expectEqual(@as(u64, 2), drained[1].revision);
-    try testing.expectEqual(@as(u32, 1), drained[1].ordinal);
+    const drained = try rt.drainSubscriptionEvents(testing.allocator, sub1.ok.subscription_id);
+    defer drained.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), drained.events.len);
+    try testing.expectEqual(@as(u64, 2), drained.events[0].revision);
+    try testing.expectEqual(@as(u32, 0), drained.events[0].ordinal);
+    try testing.expectEqual(@as(u64, 2), drained.events[1].revision);
+    try testing.expectEqual(@as(u32, 1), drained.events[1].ordinal);
 
     // Resume from Cursor(R=1) -> gap-free replay of R+1..live (rev=2 ordinals 0, 1)
-    const resume_ack = try rt.subscribe(try Path.parse("/orgs/acme/posts"), .direct_collection, null, sub1.ok.cursor);
+    const resume_ack = try rt.subscribeClassA(1, try Path.parse("/orgs/acme/posts"), .direct_collection, null, sub1.ok.cursor);
     defer resume_ack.deinit(testing.allocator);
     try testing.expect(resume_ack == .ok);
     try testing.expectEqual(@as(usize, 0), resume_ack.ok.snapshot.len);
@@ -140,7 +139,7 @@ test "realtime: ClassAEngine gap-free snapshot and replay, (rev, ordinal) dedup,
 
     // Advance gc_floor_revision past R=1 -> resuming with Cursor(R=1) returns CURSOR_EXPIRED
     try pe.advanceGcFloor("acme", 5);
-    const expired = try rt.subscribe(try Path.parse("/orgs/acme/posts"), .direct_collection, null, sub1.ok.cursor);
+    const expired = try rt.subscribeClassA(1, try Path.parse("/orgs/acme/posts"), .direct_collection, null, sub1.ok.cursor);
     defer expired.deinit(testing.allocator);
     try testing.expect(expired == .resync);
     try testing.expectEqual(ErrorCode.cursor_expired, expired.resync.code);
@@ -1219,9 +1218,10 @@ test "realtime: redacts unauthorized before_indexed_fields and stops delivery af
     var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tr, .{}, clock.clock());
     defer pe.deinit();
 
-    var class_a = zdb_core.realtime.ClassAEngine.init(testing.allocator, &pe);
-    defer class_a.deinit();
-    try class_a.attachListener();
+    var rt = RealtimeEngine.init(testing.allocator, &pe, .{});
+    defer rt.deinit();
+    try rt.attachListener();
+    try rt.registerConnection(1, "acme");
 
     const alice_claims = try model.buildCanonicalObject(testing.allocator, &.{});
     defer alice_claims.deinit(testing.allocator);
@@ -1250,7 +1250,7 @@ test "realtime: redacts unauthorized before_indexed_fields and stops delivery af
     defer m1.deinit(testing.allocator);
 
     // 2. Bob subscribes to exact path before it becomes public
-    const sub_res = try class_a.subscribe(try Path.parse("/orgs/acme/docs/d1"), .exact_path, bob, null);
+    const sub_res = try rt.subscribeClassA(1, try Path.parse("/orgs/acme/docs/d1"), .exact_path, bob, null);
     defer sub_res.deinit(testing.allocator);
     try testing.expect(sub_res == .ok);
     const sub_id = sub_res.ok.subscription_id;
@@ -1273,17 +1273,14 @@ test "realtime: redacts unauthorized before_indexed_fields and stops delivery af
     defer m2.deinit(testing.allocator);
 
     // 4. Live delta MUST deliver SAFE_PUBLIC and MUST scrub before_indexed_fields to .absent!
-    const live_deltas = try class_a.drainPendingDeltas(testing.allocator, sub_id);
-    defer {
-        for (live_deltas) |ev| ev.deinit(testing.allocator);
-        testing.allocator.free(live_deltas);
-    }
-    try testing.expectEqual(@as(usize, 1), live_deltas.len);
-    try testing.expectEqualStrings("SAFE_PUBLIC", live_deltas[0].after_or_delta.getField("secret").string);
-    try testing.expect(live_deltas[0].before_indexed_fields == .absent);
+    const live_batch = try rt.drainSubscriptionEvents(testing.allocator, sub_id);
+    defer live_batch.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), live_batch.events.len);
+    try testing.expectEqualStrings("SAFE_PUBLIC", live_batch.events[0].after_or_delta.getField("secret").string);
+    try testing.expect(live_batch.events[0].before_indexed_fields == .absent);
 
     // 5. Replay via resume_cursor MUST also scrub before_indexed_fields to .absent!
-    const rep_res = try class_a.subscribe(try Path.parse("/orgs/acme/docs/d1"), .exact_path, bob, saved_cursor);
+    const rep_res = try rt.subscribeClassA(1, try Path.parse("/orgs/acme/docs/d1"), .exact_path, bob, saved_cursor);
     defer rep_res.deinit(testing.allocator);
     try testing.expect(rep_res == .ok);
     try testing.expectEqual(@as(usize, 1), rep_res.ok.deltas.len);
@@ -1306,12 +1303,9 @@ test "realtime: redacts unauthorized before_indexed_fields and stops delivery af
     }, alice);
     defer m3.deinit(testing.allocator);
 
-    const post_exp_deltas = try class_a.drainPendingDeltas(testing.allocator, sub_id);
-    defer {
-        for (post_exp_deltas) |ev| ev.deinit(testing.allocator);
-        testing.allocator.free(post_exp_deltas);
-    }
-    try testing.expectEqual(@as(usize, 0), post_exp_deltas.len);
+    const post_exp_batch = try rt.drainSubscriptionEvents(testing.allocator, sub_id);
+    defer post_exp_batch.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), post_exp_batch.events.len);
 }
 
 test "realtime: RealtimeEngine.subscribeClassA redacts unauthorized before_indexed_fields on replay" {

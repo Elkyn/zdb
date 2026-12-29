@@ -476,6 +476,24 @@ pub const RlsEngine = struct {
         return self.evaluate(.delete, path, auth, old_record, null, membership);
     }
 
+    /// Fast zero-allocation static feasibility check for `op` at `path`.
+    /// Returns `false` if no policy matches, no rule exists for `op`, or the rule
+    /// statically evaluates to `false` (independent of `record` / `newRecord`).
+    pub fn isOperationFeasible(
+        self: *const RlsEngine,
+        op: Operation,
+        path: Path,
+        auth: AuthContext,
+        membership: ?MembershipLookup,
+    ) bool {
+        const policy = self.findPolicyForPath(path) orelse return false;
+        const rule = policy.ruleFor(op) orelse return false;
+        var vars_buf: [model.path.max_depth]PathVar = undefined;
+        const path_vars = extractPathVarsInto(policy.pattern, path, &vars_buf);
+        const decision = evalStaticDecision(&rule.root, auth, path_vars, null, membership);
+        return decision != false;
+    }
+
     /// Extracts planner-injectable predicates for `canList` against `collection_or_record_path`.
     pub fn extractListPredicates(
         self: *const RlsEngine,

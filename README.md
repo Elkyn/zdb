@@ -102,7 +102,7 @@ const unsubscribe = await posts
   });
 
 // Clean up when shutting down
-unsubscribe();
+await unsubscribe();
 await client.close();
 ```
 

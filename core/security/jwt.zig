@@ -329,7 +329,19 @@ pub const JwksCache = struct {
         if (keys_val != .array) return error.InvalidJson;
 
         const expires_at: ?i64 = if (ttl_ns) |ttl| now_ns +| ttl else null;
-        var loaded: usize = 0;
+        var staged: std.StringHashMapUnmanaged(JwkKey) = .empty;
+        defer {
+            var sit = staged.valueIterator();
+            while (sit.next()) |entry| entry.deinit(self.allocator);
+            staged.deinit(self.allocator);
+        }
+
+        var first_reject_err: ?JwtError = null;
+        const recordReject = struct {
+            fn set(slot: *?JwtError, err: JwtError) void {
+                if (slot.* == null) slot.* = err;
+            }
+        }.set;
 
         for (keys_val.array.items) |item| {
             if (item != .object) continue;
@@ -347,68 +359,179 @@ pub const JwksCache = struct {
             if (kty_val != .string) continue;
             const kty = kty_val.string;
 
-            // Never import symmetric shared secrets ("oct") from remote JWKS.
-            if (std.mem.eql(u8, kty, "oct")) return error.InvalidKeyMaterial;
+            // Never import symmetric shared secrets ("oct") from remote JWKS; skip key.
+            if (std.mem.eql(u8, kty, "oct")) {
+                recordReject(&first_reject_err, error.InvalidKeyMaterial);
+                continue;
+            }
 
             var alg_opt: ?Algorithm = null;
             if (obj.get("alg")) |alg_val| {
-                if (alg_val != .string) return error.InvalidKeyMaterial;
+                if (alg_val != .string) {
+                    recordReject(&first_reject_err, error.InvalidKeyMaterial);
+                    continue;
+                }
                 alg_opt = Algorithm.fromString(alg_val.string) catch |err| switch (err) {
                     error.AlgNoneRejected => return error.AlgNoneRejected,
                     error.UnsupportedAlgorithm => continue,
-                    else => return err,
+                    else => {
+                        recordReject(&first_reject_err, err);
+                        continue;
+                    },
                 };
             }
 
+            var mat_opt: ?KeyMaterial = null;
             if (std.mem.eql(u8, kty, "OKP")) {
                 if (alg_opt) |a| {
-                    if (a != .EdDSA) return error.AlgorithmMismatch;
+                    if (a != .EdDSA) {
+                        recordReject(&first_reject_err, error.AlgorithmMismatch);
+                        continue;
+                    }
                 }
-                const crv = getJsonString(obj, "crv") orelse return error.InvalidKeyMaterial;
+                const crv = getJsonString(obj, "crv") orelse {
+                    recordReject(&first_reject_err, error.InvalidKeyMaterial);
+                    continue;
+                };
                 if (!std.mem.eql(u8, crv, "Ed25519")) continue;
-                const x_str = getJsonString(obj, "x") orelse return error.InvalidKeyMaterial;
-                const x_bytes = try decodeBase64UrlAlloc(self.allocator, x_str);
+                const x_str = getJsonString(obj, "x") orelse {
+                    recordReject(&first_reject_err, error.InvalidKeyMaterial);
+                    continue;
+                };
+                const x_bytes = decodeBase64UrlAlloc(self.allocator, x_str) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        recordReject(&first_reject_err, error.InvalidBase64);
+                        continue;
+                    },
+                };
                 defer self.allocator.free(x_bytes);
-                if (x_bytes.len != 32) return error.InvalidKeyMaterial;
-                try self.putKey(kid, .{ .EdDSA = x_bytes[0..32].* }, expires_at);
-                loaded += 1;
+                if (x_bytes.len != 32) {
+                    recordReject(&first_reject_err, error.InvalidKeyMaterial);
+                    continue;
+                }
+                mat_opt = .{ .EdDSA = x_bytes[0..32].* };
             } else if (std.mem.eql(u8, kty, "EC")) {
                 if (alg_opt) |a| {
-                    if (a != .ES256) return error.AlgorithmMismatch;
+                    if (a != .ES256) {
+                        recordReject(&first_reject_err, error.AlgorithmMismatch);
+                        continue;
+                    }
                 }
-                const crv = getJsonString(obj, "crv") orelse return error.InvalidKeyMaterial;
+                const crv = getJsonString(obj, "crv") orelse {
+                    recordReject(&first_reject_err, error.InvalidKeyMaterial);
+                    continue;
+                };
                 if (!std.mem.eql(u8, crv, "P-256")) continue;
-                const x_str = getJsonString(obj, "x") orelse return error.InvalidKeyMaterial;
-                const y_str = getJsonString(obj, "y") orelse return error.InvalidKeyMaterial;
-                const x_bytes = try decodeBase64UrlAlloc(self.allocator, x_str);
+                const x_str = getJsonString(obj, "x") orelse {
+                    recordReject(&first_reject_err, error.InvalidKeyMaterial);
+                    continue;
+                };
+                const y_str = getJsonString(obj, "y") orelse {
+                    recordReject(&first_reject_err, error.InvalidKeyMaterial);
+                    continue;
+                };
+                const x_bytes = decodeBase64UrlAlloc(self.allocator, x_str) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        recordReject(&first_reject_err, error.InvalidBase64);
+                        continue;
+                    },
+                };
                 defer self.allocator.free(x_bytes);
-                const y_bytes = try decodeBase64UrlAlloc(self.allocator, y_str);
+                const y_bytes = decodeBase64UrlAlloc(self.allocator, y_str) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        recordReject(&first_reject_err, error.InvalidBase64);
+                        continue;
+                    },
+                };
                 defer self.allocator.free(y_bytes);
-                if (x_bytes.len != 32 or y_bytes.len != 32) return error.InvalidKeyMaterial;
-                var sec1: [65]u8 = undefined;
+                if (x_bytes.len != 32 or y_bytes.len != 32) {
+                    recordReject(&first_reject_err, error.InvalidKeyMaterial);
+                    continue;
+                }
+                const sec1 = try self.allocator.alloc(u8, 65);
                 sec1[0] = 0x04;
                 @memcpy(sec1[1..33], x_bytes);
                 @memcpy(sec1[33..65], y_bytes);
-                try self.putKey(kid, .{ .ES256 = &sec1 }, expires_at);
-                loaded += 1;
+                mat_opt = .{ .ES256 = sec1 };
             } else if (std.mem.eql(u8, kty, "RSA")) {
                 if (alg_opt) |a| {
-                    if (a != .RS256) return error.AlgorithmMismatch;
+                    if (a != .RS256) {
+                        recordReject(&first_reject_err, error.AlgorithmMismatch);
+                        continue;
+                    }
                 }
-                const n_str = getJsonString(obj, "n") orelse return error.InvalidKeyMaterial;
-                const e_str = getJsonString(obj, "e") orelse return error.InvalidKeyMaterial;
-                const n_bytes = try decodeBase64UrlAlloc(self.allocator, n_str);
+                const n_str = getJsonString(obj, "n") orelse {
+                    recordReject(&first_reject_err, error.InvalidKeyMaterial);
+                    continue;
+                };
+                const e_str = getJsonString(obj, "e") orelse {
+                    recordReject(&first_reject_err, error.InvalidKeyMaterial);
+                    continue;
+                };
+                const n_bytes = decodeBase64UrlAlloc(self.allocator, n_str) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        recordReject(&first_reject_err, error.InvalidBase64);
+                        continue;
+                    },
+                };
                 defer self.allocator.free(n_bytes);
-                const e_bytes = try decodeBase64UrlAlloc(self.allocator, e_str);
+                const e_bytes = decodeBase64UrlAlloc(self.allocator, e_str) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        recordReject(&first_reject_err, error.InvalidBase64);
+                        continue;
+                    },
+                };
                 defer self.allocator.free(e_bytes);
                 const n_trimmed = trimLeadingZeros(n_bytes);
                 const e_trimmed = trimLeadingZeros(e_bytes);
                 // RFC 7518 §3.3: enforce >= 2048-bit RSA modulus (256..512 bytes).
-                if (n_trimmed.len < 256 or n_trimmed.len > 512 or e_trimmed.len == 0) return error.InvalidKeyMaterial;
-                try self.putKey(kid, .{ .RS256 = .{ .n = n_trimmed, .e = e_trimmed } }, expires_at);
-                loaded += 1;
+                if (n_trimmed.len < 256 or n_trimmed.len > 512 or e_trimmed.len == 0) {
+                    recordReject(&first_reject_err, error.InvalidKeyMaterial);
+                    continue;
+                }
+                const n_copy = try self.allocator.dupe(u8, n_trimmed);
+                errdefer self.allocator.free(n_copy);
+                const e_copy = try self.allocator.dupe(u8, e_trimmed);
+                mat_opt = .{ .RS256 = .{ .n = n_copy, .e = e_copy } };
+            }
+
+            if (mat_opt) |mat| {
+                errdefer mat.deinit(self.allocator);
+                const kid_copy = try self.allocator.dupe(u8, kid);
+                errdefer self.allocator.free(kid_copy);
+                if (staged.fetchRemove(kid)) |old| {
+                    old.value.deinit(self.allocator);
+                }
+                try staged.put(self.allocator, kid_copy, .{
+                    .kid = kid_copy,
+                    .material = mat,
+                    .expires_at_ns = expires_at,
+                });
             }
         }
+
+        const loaded: usize = staged.count();
+        if (loaded == 0) {
+            if (first_reject_err) |err| return err;
+            return 0;
+        }
+
+        // Atomically commit staged keys into `self.keys` (pre-reserve so no partial update on OOM).
+        try self.keys.ensureUnusedCapacity(self.allocator, @intCast(loaded));
+        var commit_it = staged.iterator();
+        while (commit_it.next()) |kv| {
+            const entry = kv.value_ptr.*;
+            if (self.keys.fetchRemove(entry.kid)) |old| {
+                old.value.deinit(self.allocator);
+            }
+            self.keys.putAssumeCapacity(entry.kid, entry);
+        }
+        staged.clearRetainingCapacity();
         return loaded;
     }
 };

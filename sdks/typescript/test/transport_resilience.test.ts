@@ -408,7 +408,7 @@ test("Empty server Close echoes empty Close (never 1005), closes without FIN, va
     | "bad-text-utf8"
     | "blackhole-local-close" = "empty-close-no-fin";
   let forbiddenCode = 1005;
-  let echoedClosePayload: Buffer | null = null;
+  const closeCapture: { echoedPayload: Buffer | null } = { echoedPayload: null };
 
   const srv = net.createServer({ allowHalfOpen: true }, (socket) => {
     sockets.add(socket);
@@ -450,7 +450,7 @@ test("Empty server Close echoes empty Close (never 1005), closes without FIN, va
         if (!frame) break;
         rx = rx.subarray(frame.consumed);
         if (frame.opcode === 0x08 && serverMode === "empty-close-no-fin") {
-          echoedClosePayload = Buffer.from(frame.payload);
+          closeCapture.echoedPayload = Buffer.from(frame.payload);
           // Deliberately do NOT call socket.end() to verify 200ms closeTimer closes cleanly!
         }
       }
@@ -463,7 +463,7 @@ test("Empty server Close echoes empty Close (never 1005), closes without FIN, va
   try {
     // 4a. Empty peer Close frame -> client MUST echo 0-byte Close (never 1005) and close via 200ms timer even without FIN
     serverMode = "empty-close-no-fin";
-    echoedClosePayload = null;
+    closeCapture.echoedPayload = null;
     const t0 = Date.now();
     const closeEv = await new Promise<WebSocketCloseEvent>((resolve, reject) => {
       const ws = new NodeWebSocket(`ws://127.0.0.1:${port}/ws`);
@@ -471,8 +471,9 @@ test("Empty server Close echoes empty Close (never 1005), closes without FIN, va
       ws.onclose = (ev) => resolve(ev);
     });
     const elapsed = Date.now() - t0;
-    assert.ok(echoedClosePayload !== null, "Server should have received echoed Close frame");
-    assert.equal(echoedClosePayload!.length, 0, "Echoed Close frame MUST be empty (never wire code 1005)");
+    const echoed = ((): Buffer | null => closeCapture.echoedPayload)();
+    assert.ok(echoed !== null, "Server should have received echoed Close frame");
+    assert.equal(echoed.length, 0, "Echoed Close frame MUST be empty (never wire code 1005)");
     assert.equal(closeEv.code, 1005);
     assert.equal(closeEv.wasClean, true);
     assert.ok(elapsed < 1500, `Close without peer FIN should complete via 200ms timer, took ${elapsed}ms`);
@@ -696,7 +697,7 @@ test("ZdbClient lifecycle: close() during connect(), auth failure cleanup, stale
         const errFrame = encodeFrame(
           MsgType.ERROR_RESP,
           f.header.requestId,
-          buildErrorRespPayload(ErrorCode.UNAUTHENTICATED, "bad token"),
+          buildErrorRespPayload(ErrorCode.PERMISSION_DENIED, "bad token"),
         );
         queueMicrotask(() => this.onmessage?.({ data: errFrame }));
       }
@@ -838,8 +839,8 @@ test("ZdbClient lifecycle: close() during connect(), auth failure cleanup, stale
 
     let inst: MockGlobalWs | null = null;
     (globalThis as unknown as { WebSocket: unknown }).WebSocket = class extends MockGlobalWs {
-      constructor(url: string) {
-        super(url);
+      constructor(_url: string) {
+        super();
         inst = this;
       }
     };
@@ -1351,10 +1352,14 @@ test("Throwing watch() snapshot callback cleans up subscription (unfiltered & fi
         includedRefs: [],
       }),
       executeExplain: async () => ({
-        planKind: "scan",
+        planKind: 0,
+        indexId: null,
         indexName: "",
-        estimatedCost: 0,
-        notes: [],
+        recordsScanned: 0n,
+        resultsReturned: 0n,
+        rlsFiltered: 0n,
+        elapsedUs: 0n,
+        estimatedCost: 0n,
       }),
       executeMutate: async () => {
         throw new Error("unused");

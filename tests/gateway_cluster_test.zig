@@ -991,3 +991,114 @@ test "gateway parity: HTTP keep-alive, strict Studio CSP/assets, metrics/admin a
         try testing.expect(closed);
     }
 }
+
+test "gateway: percent-decoded DELETE /admin/schema/rules?collection=... and https/allowed_origins parity" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/gw_schema_orig", .{&tmp.sub_path});
+    defer testing.allocator.free(data_path);
+
+    const jwt_secret = "gw-schema-orig-jwt-secret-0123456789abcdef";
+
+    var core_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=core",
+        "--listen=127.0.0.1:0",
+        "--core-rpc-listen=127.0.0.1:0",
+        "--data-dir",
+        data_path,
+        "--jwt-hs256-secret",
+        jwt_secret,
+    }, null);
+    defer core_cfg.deinit();
+
+    const core_rt = try ServerRuntime.create(testing.allocator, testing.io, core_cfg);
+    defer core_rt.destroy();
+    const core_node = try core_rpc.CoreNode.start(core_rt);
+    const core_rpc_port = core_node.bound_rpc_port;
+    const core_th = try std.Thread.spawn(.{}, core_rpc.CoreNode.serve, .{core_node});
+    defer {
+        core_node.requestStop();
+        core_th.join();
+        core_node.deinit();
+    }
+
+    const core_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{core_rpc_port});
+    defer testing.allocator.free(core_ep);
+
+    var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=gateway",
+        "--listen=127.0.0.1:0",
+        "--core-endpoints",
+        core_ep,
+        "--jwt-hs256-secret",
+        jwt_secret,
+        "--allowed-origins=https://spa.example.com",
+    }, null);
+    defer gw_cfg.deinit();
+
+    const gw = try gateway_main.GatewayServer.create(testing.allocator, testing.io, gw_cfg, .{});
+    const gw_port = gw.bound_port;
+    const gw_th = try std.Thread.spawn(.{}, gateway_main.GatewayServer.serve, .{gw});
+    defer {
+        gw.requestStop();
+        gw_th.join();
+        gw.destroy();
+    }
+
+    const exp = @divFloor(std.Io.Clock.real.now(testing.io).nanoseconds, std.time.ns_per_s) + 3600;
+    const admin_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"admin1\",\"role\":\"admin\",\"exp\":{d}}}", .{exp});
+    defer testing.allocator.free(admin_claims);
+    const admin_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"typ\":\"JWT\"}", admin_claims, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(admin_jwt);
+
+    const gw_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(gw_port) };
+    const gw_host = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{gw_port});
+    defer testing.allocator.free(gw_host);
+    const gw_https_origin = try std.fmt.allocPrint(testing.allocator, "https://127.0.0.1:{d}", .{gw_port});
+    defer testing.allocator.free(gw_https_origin);
+
+    // 1. Gateway WS accepts https:// same-host and configured allowed_origins, rejects evil origin
+    try testing.expectEqual(@as(u16, 101), try http_helpers.sendWsHandshakeStatus(testing.allocator, testing.io, gw_addr, "/ws", gw_host, gw_https_origin));
+    try testing.expectEqual(@as(u16, 101), try http_helpers.sendWsHandshakeStatus(testing.allocator, testing.io, gw_addr, "/ws", gw_host, "https://spa.example.com"));
+    try testing.expectEqual(@as(u16, 403), try http_helpers.sendWsHandshakeStatus(testing.allocator, testing.io, gw_addr, "/ws", gw_host, "https://evil.example.com"));
+
+    // 2. Upsert schema rule for `/orgs/$orgId/posts` then DELETE using percent-encoded query param
+    const rule_body = "{\"collection_pattern\":\"/orgs/$orgId/posts\",\"mode\":\"strict\",\"fields\":[{\"name\":\"title\",\"type\":\"string\",\"required\":true}]}";
+    {
+        const hdrs = try std.fmt.allocPrint(
+            testing.allocator,
+            "Authorization: Bearer {s}\r\nOrigin: https://spa.example.com\r\n",
+            .{admin_jwt},
+        );
+        defer testing.allocator.free(hdrs);
+        const r = try http_helpers.sendHttpJsonWithHost(testing.allocator, testing.io, gw_addr, "POST", "/admin/schema/rules", gw_host, hdrs, rule_body);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), r.status);
+    }
+    {
+        const raw = try std.fmt.allocPrint(
+            testing.allocator,
+            "DELETE /admin/schema/rules?collection=%2Forgs%2F%24orgId%2Fposts HTTP/1.1\r\nHost: {s}\r\nOrigin: {s}\r\nAuthorization: Bearer {s}\r\nConnection: close\r\n\r\n",
+            .{ gw_host, gw_https_origin, admin_jwt },
+        );
+        defer testing.allocator.free(raw);
+        const r = try http_helpers.sendRawHttp(testing.allocator, testing.io, gw_addr, raw);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), r.status);
+        try testing.expect(std.mem.find(u8, r.body, "\"removed\":true") != null);
+    }
+    // Verify schema rule is actually gone from GET /admin/schema
+    {
+        const raw = try std.fmt.allocPrint(
+            testing.allocator,
+            "GET /admin/schema HTTP/1.1\r\nHost: {s}\r\nAuthorization: Bearer {s}\r\nConnection: close\r\n\r\n",
+            .{ gw_host, admin_jwt },
+        );
+        defer testing.allocator.free(raw);
+        const r = try http_helpers.sendRawHttp(testing.allocator, testing.io, gw_addr, raw);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), r.status);
+        try testing.expect(std.mem.find(u8, r.body, "/orgs/$orgId/posts") == null);
+    }
+}

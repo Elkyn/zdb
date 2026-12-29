@@ -1041,11 +1041,11 @@ export function compareValues(a: ZdbValue, b: ZdbValue): -1 | 0 | 1 {
     default: {
       const oa = Object.entries(a as Record<string, ZdbValue>)
         .filter(([, v]) => v !== ABSENT && v !== undefined)
-        .map(([k, v]) => ({ k, kb: textEncoder.encode(k), v }))
+        .map(([k, v]): { k: string; kb: Uint8Array; v: ZdbValue } => ({ k, kb: textEncoder.encode(k), v }))
         .sort((x, y) => compareUint8Arrays(x.kb, y.kb));
       const ob = Object.entries(b as Record<string, ZdbValue>)
         .filter(([, v]) => v !== ABSENT && v !== undefined)
-        .map(([k, v]) => ({ k, kb: textEncoder.encode(k), v }))
+        .map(([k, v]): { k: string; kb: Uint8Array; v: ZdbValue } => ({ k, kb: textEncoder.encode(k), v }))
         .sort((x, y) => compareUint8Arrays(x.kb, y.kb));
       const n = Math.min(oa.length, ob.length);
       for (let i = 0; i < n; i++) {

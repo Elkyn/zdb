@@ -7,10 +7,12 @@
 #   1. Run `zdb-server` WITHOUT `--dev` / `--allow-anonymous-dev` and configure
 #      JWT/OIDC verification (`ZDB_JWKS_URL` or `ZDB_JWT_HS256_SECRET`,
 #      `ZDB_JWT_ISSUER`, and `ZDB_JWT_AUDIENCE`).
-#   2. `/metrics` is blocked externally below (`403 Forbidden`) because
-#      single-node and Core modes serve `/metrics` without an application-level
-#      JWT check. Scrape `http://127.0.0.1:7654/metrics` directly from a local
-#      or private-network Prometheus agent.
+#   2. `/metrics` is blocked externally below (`403 Forbidden`) as network-layer
+#      defense-in-depth. Both Core/single-node (when `ZDB_METRICS_REQUIRE_AUTH=true`)
+#      and Gateway (whenever a JWT verifier is configured) also enforce
+#      monitoring (`role: "metrics"`) or admin JWT authentication on `/metrics`.
+#      Scrape `http://127.0.0.1:7654/metrics` directly from a local or
+#      private-network Prometheus agent.
 #   3. Replace `zdb.example.com` with your real domain before running:
 #        caddy run --config /etc/caddy/Caddyfile
 
@@ -58,11 +60,12 @@ zdb.example.com {
 		}
 	}
 
-	# Embedded ZDB Studio UI
-	# Optional: restrict `/studio` to VPN/office IPs or add Caddy `basic_auth`
-	# in internet-facing deployments.
+	# Embedded ZDB Studio UI, static assets (required for strict `script-src 'self'` CSP),
+	# and admin API endpoints (which require an admin bearer JWT).
+	# Optional: restrict `/studio` and `/admin/*` to VPN/office IPs or add Caddy
+	# `basic_auth` in internet-facing deployments.
 	@studio {
-		path /studio /studio/*
+		path /studio /studio/* /studio.js /studio.css /admin/*
 	}
 	handle @studio {
 		reverse_proxy 127.0.0.1:7654 {

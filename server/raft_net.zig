@@ -1515,6 +1515,8 @@ pub const CoreRaftEngine = struct {
         defer gs.mutex.unlock(self.io);
         const r = &gs.raft;
         if (r.applied_index > r.log.snapshotIndex()) {
+            self.lockEngineExclusive();
+            defer self.unlockEngineExclusive();
             try r.compactLog(r.applied_index);
         }
         return r.log.snapshotIndex();

@@ -207,6 +207,62 @@ pub const Receipts = struct {
         };
     }
 
+    /// Looks up a receipt under the principal-scoped key for `(raw_client_id, auth)`,
+    /// safely falling back to the legacy raw `raw_client_id` key ONLY when:
+    /// - `auth != null`,
+    /// - no scoped receipt exists yet, and
+    /// - the legacy receipt has `request_hash == null` (pre-upgrade legacy receipt;
+    ///   post-upgrade writes ALWAYS set `request_hash != null` and authenticated writes
+    ///   NEVER store under raw `client_id`, preventing cross-user receipt poisoning).
+    pub fn lookupWithLegacyFallback(
+        allocator: Allocator,
+        lsm: *const LsmEngine,
+        partition_id: []const u8,
+        raw_client_id: []const u8,
+        auth: ?AuthContext,
+        mutation_id: []const u8,
+        snapshot_seq: ?u64,
+    ) anyerror!?MutationReceipt {
+        var scoped_buf: [scoped_client_id_len]u8 = undefined;
+        const rcpt_client_id = scopedClientId(&scoped_buf, raw_client_id, auth);
+        if (try lookup(allocator, lsm, partition_id, rcpt_client_id, mutation_id, snapshot_seq)) |receipt| {
+            return receipt;
+        }
+        if (auth != null and !std.mem.eql(u8, rcpt_client_id, raw_client_id)) {
+            if (try lookup(allocator, lsm, partition_id, raw_client_id, mutation_id, snapshot_seq)) |legacy| {
+                if (legacy.request_hash == null) {
+                    return legacy;
+                }
+                legacy.deinit(allocator);
+            }
+        }
+        return null;
+    }
+
+    pub fn checkIdempotencyOrExpiredScoped(
+        allocator: Allocator,
+        lsm: *const LsmEngine,
+        partition_id: []const u8,
+        raw_client_id: []const u8,
+        auth: ?AuthContext,
+        mutation_id: []const u8,
+        base_revision: u64,
+        snapshot_seq: ?u64,
+    ) anyerror!ReceiptCheck {
+        const gc_floor = try journal_mod.ChangeJournal.readGcFloor(allocator, lsm, partition_id, snapshot_seq);
+        if (try lookupWithLegacyFallback(allocator, lsm, partition_id, raw_client_id, auth, mutation_id, snapshot_seq)) |receipt| {
+            if (gc_floor > 0 and receipt.revision <= gc_floor) {
+                receipt.deinit(allocator);
+                return .expired;
+            }
+            return .{ .hit = receipt };
+        }
+        if (base_revision != 0 and base_revision <= gc_floor) {
+            return .expired;
+        }
+        return .miss;
+    }
+
     pub fn checkIdempotencyOrExpired(
         allocator: Allocator,
         lsm: *const LsmEngine,

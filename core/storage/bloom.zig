@@ -8,15 +8,36 @@ pub const BloomError = error{
 
 pub const default_bits_per_key: u8 = 14;
 
-/// Space-efficient Bloom filter using Kirsch-Mitzenmacher double hashing with Wyhash.
+/// High bit of the serialized `num_hashes` byte tagging v2 single-pass Wyhash + fastRange32 filters.
+/// Legacy v1 filters (with `num_hashes` in `1..30`) always have this bit cleared and decode as
+/// `.v1_dual_wyhash_mod` for 100% backwards-compatible SSTable reads across upgrades.
+pub const v2_hash_flag: u8 = 0x80;
+pub const max_num_hashes: u8 = 32;
+
+pub const HashVersion = enum {
+    v1_dual_wyhash_mod,
+    v2_split_wyhash_fastrange,
+};
+
+/// Space-efficient versioned Bloom filter using Kirsch-Mitzenmacher double hashing with Wyhash.
 pub const BloomFilter = struct {
     bits: []u64 = &.{},
     bit_count: u32 = 0,
     num_hashes: u8 = 0,
+    hash_version: HashVersion = .v2_split_wyhash_fastrange,
 
     pub fn init(allocator: Allocator, expected_keys: usize, bits_per_key: u8) Allocator.Error!BloomFilter {
+        return initWithVersion(allocator, expected_keys, bits_per_key, .v2_split_wyhash_fastrange);
+    }
+
+    pub fn initWithVersion(
+        allocator: Allocator,
+        expected_keys: usize,
+        bits_per_key: u8,
+        hash_version: HashVersion,
+    ) Allocator.Error!BloomFilter {
         if (expected_keys == 0) {
-            return .{};
+            return .{ .hash_version = hash_version };
         }
         const bpk: usize = @max(@as(usize, bits_per_key), 4);
         const raw_bits = @max(expected_keys * bpk, 64);
@@ -33,6 +54,7 @@ pub const BloomFilter = struct {
             .bits = words,
             .bit_count = bit_count,
             .num_hashes = k,
+            .hash_version = hash_version,
         };
     }
 
@@ -43,7 +65,7 @@ pub const BloomFilter = struct {
         self.* = .{};
     }
 
-    inline fn hashPair(key: []const u8) struct { h1: u32, h2: u32 } {
+    inline fn hashPairV2(key: []const u8) struct { h1: u32, h2: u32 } {
         const h = std.hash.Wyhash.hash(0x243f6a8885a308d3, key);
         const h1: u32 = @truncate(h);
         const h2: u32 = @as(u32, @truncate(h >> 32)) | 1;
@@ -56,40 +78,75 @@ pub const BloomFilter = struct {
 
     pub fn add(self: *BloomFilter, key: []const u8) void {
         if (self.bit_count == 0 or self.num_hashes == 0) return;
-        const hp = hashPair(key);
-        const m = self.bit_count;
-        var acc: u32 = hp.h1;
-
-        var i: u8 = 0;
-        while (i < self.num_hashes) : (i += 1) {
-            const bit_pos = fastRange32(acc, m);
-            self.bits[bit_pos >> 6] |= (@as(u64, 1) << @as(u6, @intCast(bit_pos & 63)));
-            acc +%= hp.h2;
+        switch (self.hash_version) {
+            .v1_dual_wyhash_mod => {
+                const h1 = std.hash.Wyhash.hash(0x243f6a8885a308d3, key);
+                const h2 = std.hash.Wyhash.hash(0x9e3779b97f4a7c15, key) | 1;
+                const m: u64 = self.bit_count;
+                var i: u8 = 0;
+                while (i < self.num_hashes) : (i += 1) {
+                    const bit_pos: usize = @intCast((h1 +% @as(u64, i) *% h2) % m);
+                    self.bits[bit_pos >> 6] |= (@as(u64, 1) << @as(u6, @intCast(bit_pos & 63)));
+                }
+            },
+            .v2_split_wyhash_fastrange => {
+                const hp = hashPairV2(key);
+                const m = self.bit_count;
+                var acc: u32 = hp.h1;
+                var i: u8 = 0;
+                while (i < self.num_hashes) : (i += 1) {
+                    const bit_pos = fastRange32(acc, m);
+                    self.bits[bit_pos >> 6] |= (@as(u64, 1) << @as(u6, @intCast(bit_pos & 63)));
+                    acc +%= hp.h2;
+                }
+            },
         }
     }
 
     pub fn mayContain(self: *const BloomFilter, key: []const u8) bool {
         if (self.bit_count == 0 or self.num_hashes == 0) return false;
-        const hp = hashPair(key);
-        const m = self.bit_count;
-        var acc: u32 = hp.h1;
-
-        var i: u8 = 0;
-        while (i < self.num_hashes) : (i += 1) {
-            const bit_pos = fastRange32(acc, m);
-            if ((self.bits[bit_pos >> 6] & (@as(u64, 1) << @as(u6, @intCast(bit_pos & 63)))) == 0) {
-                return false;
-            }
-            acc +%= hp.h2;
+        switch (self.hash_version) {
+            .v1_dual_wyhash_mod => {
+                const h1 = std.hash.Wyhash.hash(0x243f6a8885a308d3, key);
+                const h2 = std.hash.Wyhash.hash(0x9e3779b97f4a7c15, key) | 1;
+                const m: u64 = self.bit_count;
+                var i: u8 = 0;
+                while (i < self.num_hashes) : (i += 1) {
+                    const bit_pos: usize = @intCast((h1 +% @as(u64, i) *% h2) % m);
+                    if ((self.bits[bit_pos >> 6] & (@as(u64, 1) << @as(u6, @intCast(bit_pos & 63)))) == 0) {
+                        return false;
+                    }
+                }
+                return true;
+            },
+            .v2_split_wyhash_fastrange => {
+                const hp = hashPairV2(key);
+                const m = self.bit_count;
+                var acc: u32 = hp.h1;
+                var i: u8 = 0;
+                while (i < self.num_hashes) : (i += 1) {
+                    const bit_pos = fastRange32(acc, m);
+                    if ((self.bits[bit_pos >> 6] & (@as(u64, 1) << @as(u6, @intCast(bit_pos & 63)))) == 0) {
+                        return false;
+                    }
+                    acc +%= hp.h2;
+                }
+                return true;
+            },
         }
-        return true;
     }
 
-    /// Format: `[bit_count: u32 LE][num_hashes: u8][word_count: u32 LE][words: word_count * u64 LE]`
+    /// Format: `[bit_count: u32 LE][num_hashes_and_version_flag: u8][word_count: u32 LE][words: word_count * u64 LE]`
+    /// Bit 7 (`v2_hash_flag`) of byte 4 is 0 for legacy v1 filters and 1 for v2 filters.
     pub fn serialize(self: *const BloomFilter, buf: *std.ArrayList(u8), allocator: Allocator) Allocator.Error!void {
         var hdr: [9]u8 = undefined;
         std.mem.writeInt(u32, hdr[0..4], self.bit_count, .little);
-        hdr[4] = self.num_hashes;
+        hdr[4] = if (self.bit_count == 0 or self.num_hashes == 0)
+            0
+        else if (self.hash_version == .v2_split_wyhash_fastrange)
+            self.num_hashes | v2_hash_flag
+        else
+            self.num_hashes;
         std.mem.writeInt(u32, hdr[5..9], @intCast(self.bits.len), .little);
         try buf.appendSlice(allocator, &hdr);
 
@@ -103,11 +160,18 @@ pub const BloomFilter = struct {
     pub fn deserialize(allocator: Allocator, raw: []const u8) BloomError!BloomFilter {
         if (raw.len < 9) return error.CorruptBloom;
         const bit_count = std.mem.readInt(u32, raw[0..4], .little);
-        const num_hashes = raw[4];
+        const raw_num_hashes = raw[4];
         const word_count = std.mem.readInt(u32, raw[5..9], .little);
         if (raw.len != 9 + @as(usize, word_count) * 8) return error.CorruptBloom;
         if (bit_count == 0 and word_count == 0) return .{};
         if (word_count == 0 or @as(u64, word_count) * 64 < bit_count) return error.CorruptBloom;
+
+        const hash_version: HashVersion = if ((raw_num_hashes & v2_hash_flag) != 0)
+            .v2_split_wyhash_fastrange
+        else
+            .v1_dual_wyhash_mod;
+        const num_hashes: u8 = raw_num_hashes & ~v2_hash_flag;
+        if (num_hashes < 1 or num_hashes > max_num_hashes) return error.CorruptBloom;
 
         const words = try allocator.alloc(u64, word_count);
         errdefer allocator.free(words);
@@ -118,6 +182,7 @@ pub const BloomFilter = struct {
             .bits = words,
             .bit_count = bit_count,
             .num_hashes = num_hashes,
+            .hash_version = hash_version,
         };
     }
 };
@@ -231,4 +296,65 @@ test "extractKeyPrefix for 0x01 record keys and 0x02 index keys" {
     // 0x02 + "acme" (4) + "\x00\x00" (2) + index_id (4) = 11 bytes
     try testing.expectEqual(@as(usize, 11), idx_pfx.len);
     try testing.expectEqual(@as(u32, 42), std.mem.readInt(u32, idx_pfx[7..11], .big));
+}
+
+test "BloomFilter v1 backwards compatibility and v2 flag roundtrip" {
+    const testing = std.testing;
+    const n: usize = 500;
+
+    // 1. Construct an exact pre-upgrade v1 BloomFilter using original dual-Wyhash + mod
+    var bf_v1 = try BloomFilter.initWithVersion(testing.allocator, n, 14, .v1_dual_wyhash_mod);
+    defer bf_v1.deinit(testing.allocator);
+
+    var key_buf: [32]u8 = undefined;
+    for (0..n) |i| {
+        const k = try std.fmt.bufPrint(&key_buf, "legacy-k-{d:0>5}", .{i});
+        bf_v1.add(k);
+    }
+
+    var raw_v1: std.ArrayList(u8) = .empty;
+    defer raw_v1.deinit(testing.allocator);
+    try bf_v1.serialize(&raw_v1, testing.allocator);
+    // Legacy v1 MUST NOT set bit 7 on hdr[4]
+    try testing.expectEqual(@as(u8, 0), raw_v1.items[4] & v2_hash_flag);
+
+    var decoded_v1 = try BloomFilter.deserialize(testing.allocator, raw_v1.items);
+    defer decoded_v1.deinit(testing.allocator);
+    try testing.expectEqual(HashVersion.v1_dual_wyhash_mod, decoded_v1.hash_version);
+    for (0..n) |i| {
+        const k = try std.fmt.bufPrint(&key_buf, "legacy-k-{d:0>5}", .{i});
+        try testing.expect(decoded_v1.mayContain(k));
+    }
+
+    // 2. Default v2 BloomFilter sets bit 7 on hdr[4] and roundtrips cleanly
+    var bf_v2 = try BloomFilter.init(testing.allocator, n, 14);
+    defer bf_v2.deinit(testing.allocator);
+    for (0..n) |i| {
+        const k = try std.fmt.bufPrint(&key_buf, "v2-k-{d:0>5}", .{i});
+        bf_v2.add(k);
+    }
+
+    var raw_v2: std.ArrayList(u8) = .empty;
+    defer raw_v2.deinit(testing.allocator);
+    try bf_v2.serialize(&raw_v2, testing.allocator);
+    try testing.expect((raw_v2.items[4] & v2_hash_flag) != 0);
+
+    var decoded_v2 = try BloomFilter.deserialize(testing.allocator, raw_v2.items);
+    defer decoded_v2.deinit(testing.allocator);
+    try testing.expectEqual(HashVersion.v2_split_wyhash_fastrange, decoded_v2.hash_version);
+    for (0..n) |i| {
+        const k = try std.fmt.bufPrint(&key_buf, "v2-k-{d:0>5}", .{i});
+        try testing.expect(decoded_v2.mayContain(k));
+    }
+
+    // 3. Invalid num_hashes (0 or > 32) rejected as CorruptBloom
+    var bad_zero = try testing.allocator.dupe(u8, raw_v1.items);
+    defer testing.allocator.free(bad_zero);
+    bad_zero[4] = 0;
+    try testing.expectError(error.CorruptBloom, BloomFilter.deserialize(testing.allocator, bad_zero));
+
+    bad_zero[4] = 33;
+    try testing.expectError(error.CorruptBloom, BloomFilter.deserialize(testing.allocator, bad_zero));
+    bad_zero[4] = 33 | v2_hash_flag;
+    try testing.expectError(error.CorruptBloom, BloomFilter.deserialize(testing.allocator, bad_zero));
 }

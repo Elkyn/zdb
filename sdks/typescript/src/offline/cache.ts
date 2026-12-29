@@ -256,7 +256,6 @@ export function getFieldByPath(payload: ZdbValue, fieldPath: string): ZdbValue {
   let cur: ZdbValue = payload;
   for (const seg of segs) {
     if (
-      cur === ABSENT ||
       cur === null ||
       typeof cur !== "object" ||
       Array.isArray(cur) ||
@@ -962,8 +961,9 @@ export class NormalizedRecordCache {
     }
     this.assertGeneration(gen);
 
-    const resolvedPid = req.exactGet
-      ? this.boundaries.resolve(req.path)?.partitionId
+    const resolved = req.exactGet ? this.boundaries.resolve(req.path) : null;
+    const resolvedPid = resolved
+      ? resolved.partitionId
       : this.boundaries.resolveCollectionPartition(req.path);
     const pid = resolvedPid ?? (resp.items[0]?.partitionId ?? "");
     if (pid) {
@@ -1033,8 +1033,8 @@ export class NormalizedRecordCache {
         this.assertGeneration(gen);
       }
       this.clampBootstrappedCheckpointForPath(
-        tomb.partitionId,
-        tomb.path,
+        resolved.partitionId,
+        resolved.boundaryPath,
         resp.snapshotRevision,
       );
     }

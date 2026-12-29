@@ -5,6 +5,7 @@ const config_mod = @import("config.zig");
 const metrics_mod = @import("metrics.zig");
 const http_ws = @import("http_ws.zig");
 const http_codec = @import("http_codec.zig");
+const json_codec = @import("json_codec.zig");
 const net_util = @import("net_util.zig");
 const core_rpc = @import("core_rpc.zig");
 const cluster_crypto = @import("cluster_crypto.zig");
@@ -204,14 +205,6 @@ pub const GwWsConn = struct {
         return null;
     }
 
-    fn sendWsBinary(self: *GwWsConn, payload: []const u8) !void {
-        if (self.closed.load(.acquire)) return error.ConnectionClosed;
-        self.write_mutex.lockUncancelable(self.io);
-        defer self.write_mutex.unlock(self.io);
-        if (self.closed.load(.acquire)) return error.ConnectionClosed;
-        try http_codec.writeWsFrame(self.stream, self.io, 0x2, payload);
-    }
-
     fn sendWsBinaryBounded(self: *GwWsConn, payload: []const u8, clock: io_mod.Clock, deadline_ns: i64) !void {
         if (self.closed.load(.acquire)) return error.ConnectionClosed;
         self.write_mutex.lockUncancelable(self.io);
@@ -232,12 +225,6 @@ pub const GwWsConn = struct {
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
         http_codec.writeWsFrameBounded(self.stream, 0x8, &.{}, clock, deadline_ns) catch {};
-    }
-
-    fn sendWsClose(self: *GwWsConn) void {
-        self.write_mutex.lockUncancelable(self.io);
-        defer self.write_mutex.unlock(self.io);
-        http_codec.writeWsFrame(self.stream, self.io, 0x8, &.{}) catch {};
     }
 };
 
@@ -427,7 +414,13 @@ pub const GatewayServer = struct {
             }
         }
 
-        // 2. Reconnect any configured endpoint lacking a live client
+        // 2. Collect missing/dead endpoints under lock, then dial OUTSIDE `clients_mutex`
+        //    so TCP connect + AEAD handshake never stall healthy concurrent RPCs!
+        const DialTarget = struct { ep_idx: usize, ep: []const u8 };
+        const DialResult = struct { ep_idx: usize, ep: []const u8, client: ?*CoreRpcClient };
+        var to_dial: std.ArrayList(DialTarget) = .empty;
+        defer to_dial.deinit(self.allocator);
+
         const endpoints = self.configuredEndpoints();
         const has_any_live = self.core_clients.items.len > 0;
         if (self.core_clients.items.len < endpoints.len) {
@@ -445,22 +438,55 @@ pub const GatewayServer = struct {
                         if (now_ns < retry_after) continue;
                     }
                 }
-                const client = CoreRpcClient.connectSecure(
+                to_dial.append(self.allocator, .{ .ep_idx = ep_idx, .ep = ep }) catch break;
+            }
+        }
+
+        if (to_dial.items.len > 0) {
+            self.clients_mutex.unlock(self.io);
+
+            var dial_results: std.ArrayList(DialResult) = .empty;
+            defer dial_results.deinit(self.allocator);
+            for (to_dial.items) |dt| {
+                const dialed: ?*CoreRpcClient = CoreRpcClient.connectSecure(
                     self.allocator,
                     self.io,
-                    ep,
+                    dt.ep,
                     self.config.effectiveGatewaySecret(),
                     .{ .ptr = self, .onDelta = onCorePushDelta },
                     .{ .ptr = self, .onDisconnect = onCoreDisconnect },
-                ) catch {
-                    self.endpoint_retry_after_ns.put(self.allocator, ep_idx, now_ns + reconnect_backoff_ns) catch {};
-                    continue;
+                ) catch null;
+                dial_results.append(self.allocator, .{
+                    .ep_idx = dt.ep_idx,
+                    .ep = dt.ep,
+                    .client = dialed,
+                }) catch {
+                    if (dialed) |dc| dc.release();
                 };
-                _ = self.endpoint_retry_after_ns.remove(ep_idx);
-                self.core_clients.append(self.allocator, client) catch {
-                    client.release();
-                    continue;
-                };
+            }
+
+            const post_dial_ns = self.clock.clock().nowNs();
+            self.clients_mutex.lockUncancelable(self.io);
+            for (dial_results.items) |dr| {
+                if (dr.client) |client| {
+                    var already_live = false;
+                    for (self.core_clients.items) |c| {
+                        if (std.mem.eql(u8, c.endpoint, dr.ep) and c.isAlive()) {
+                            already_live = true;
+                            break;
+                        }
+                    }
+                    if (already_live) {
+                        dead_to_release.append(self.allocator, client) catch client.release();
+                    } else {
+                        _ = self.endpoint_retry_after_ns.remove(dr.ep_idx);
+                        self.core_clients.append(self.allocator, client) catch {
+                            dead_to_release.append(self.allocator, client) catch client.release();
+                        };
+                    }
+                } else {
+                    self.endpoint_retry_after_ns.put(self.allocator, dr.ep_idx, post_dial_ns + reconnect_backoff_ns) catch {};
+                }
             }
         }
 
@@ -912,7 +938,7 @@ pub const GatewayServer = struct {
         }
 
         conn.outbound_mutex.lockUncancelable(self.io);
-        if (conn.closed.load(.acquire)) {
+        if (conn.closed.load(.acquire) or conn.auth_generation.load(.acquire) != expected_gen or conn.isAuthExpired(now_sec)) {
             conn.outbound_mutex.unlock(self.io);
             return;
         }
@@ -927,34 +953,41 @@ pub const GatewayServer = struct {
             }
 
             if (!conn.resync_sent) {
-                conn.resync_sent = true;
-                var out: std.ArrayList(u8) = .empty;
-                defer out.deinit(self.allocator);
-                if (wire.writeU64Le(&out, self.allocator, gw_sub_id)) |_| {
-                    if (wire.writeU16Le(&out, self.allocator, @backingInt(model.ErrorCode.force_resync))) |_| {
-                        if (out.append(self.allocator, @backingInt(wire.SubscribeResyncReason.backpressure))) |_| {
-                            if (wire.writeBytes(&out, self.allocator, "gateway max_pending_bytes exceeded")) |_| {
-                                if (wire.encodeFrame(self.allocator, .subscribe_resync, 0, 0, out.items)) |resync_frame| {
-                                    conn.outbound_queue.append(self.allocator, resync_frame) catch {
-                                        self.allocator.free(resync_frame);
-                                    };
-                                    if (conn.outboundLen() > 0) {
-                                        conn.queued_bytes += resync_frame.len;
-                                        self.metrics.addPendingSocketBytes(self.io, @intCast(resync_frame.len));
-                                        conn.outbound_cond.signal(self.io);
-                                    }
-                                } else |_| {}
-                            } else |_| {}
-                        } else |_| {}
-                    } else |_| {}
-                } else |_| {}
+                const resync_frame = http_ws.encodeResyncFrame(
+                    self.allocator,
+                    0,
+                    gw_sub_id,
+                    .force_resync,
+                    .backpressure,
+                    "gateway max_pending_bytes exceeded",
+                ) catch null;
+                if (resync_frame) |rf| {
+                    if (conn.outbound_queue.append(self.allocator, rf)) |_| {
+                        conn.resync_sent = true;
+                        conn.queued_bytes += rf.len;
+                        conn.outbound_cond.signal(self.io);
+                        conn.outbound_mutex.unlock(self.io);
+                        self.metrics.addPendingSocketBytes(self.io, @intCast(rf.len));
+                        return;
+                    } else |_| {
+                        self.allocator.free(rf);
+                    }
+                }
+                // Failed to encode/enqueue resync: fail closed so client never silently misses deltas!
+                conn.closed.store(true, .release);
+                conn.outbound_cond.broadcast(self.io);
+                conn.outbound_mutex.unlock(self.io);
+                conn.stream.shutdown(self.io, .both) catch {};
+                self.metrics.recordRealtimeDeliveryError(self.io);
+                std.log.warn("gateway backpressure resync delivery failed conn_id={d} gw_sub_id={d}", .{ conn.id, gw_sub_id });
+                return;
             }
             conn.outbound_mutex.unlock(self.io);
             return;
         }
 
         const copy = self.allocator.dupe(u8, frame_bytes) catch {
-            conn.outbound_mutex.unlock(self.io);
+            self.failGatewayDeltaDeliveryLocked(conn, gw_sub_id, "gateway_delta_dupe_oom");
             return;
         };
         // Translate Core-local `sub_id` in SUBSCRIBE_DELTA payload header to Gateway-unique `gw_sub_id`
@@ -963,7 +996,7 @@ pub const GatewayServer = struct {
         }
         conn.outbound_queue.append(self.allocator, copy) catch {
             self.allocator.free(copy);
-            conn.outbound_mutex.unlock(self.io);
+            self.failGatewayDeltaDeliveryLocked(conn, gw_sub_id, "gateway_outbound_enqueue_oom");
             return;
         };
         conn.queued_bytes += copy.len;
@@ -971,6 +1004,43 @@ pub const GatewayServer = struct {
         conn.outbound_mutex.unlock(self.io);
 
         self.metrics.addPendingSocketBytes(self.io, @intCast(copy.len));
+    }
+
+    fn failGatewayDeltaDeliveryLocked(self: *GatewayServer, conn: *GwWsConn, gw_sub_id: u64, reason_msg: []const u8) void {
+        self.metrics.recordRealtimeDeliveryError(self.io);
+        std.log.warn("gateway realtime delivery failure conn_id={d} gw_sub_id={d} reason={s}", .{ conn.id, gw_sub_id, reason_msg });
+
+        const dropped_bytes = conn.clearOutboundLocked(self.allocator);
+        if (dropped_bytes > 0) {
+            self.metrics.addPendingSocketBytes(self.io, -@as(i64, @intCast(dropped_bytes)));
+        }
+
+        if (!conn.resync_sent) {
+            if (http_ws.encodeResyncFrame(
+                self.allocator,
+                0,
+                gw_sub_id,
+                .force_resync,
+                .backpressure,
+                reason_msg,
+            )) |rf| {
+                if (conn.outbound_queue.append(self.allocator, rf)) |_| {
+                    conn.resync_sent = true;
+                    conn.queued_bytes += rf.len;
+                    conn.outbound_cond.signal(self.io);
+                    conn.outbound_mutex.unlock(self.io);
+                    self.metrics.addPendingSocketBytes(self.io, @intCast(rf.len));
+                    return;
+                } else |_| {
+                    self.allocator.free(rf);
+                }
+            } else |_| {}
+        }
+
+        conn.closed.store(true, .release);
+        conn.outbound_cond.broadcast(self.io);
+        conn.outbound_mutex.unlock(self.io);
+        conn.stream.shutdown(self.io, .both) catch {};
     }
 
     fn wsWriterWorker(self: *GatewayServer, conn: *GwWsConn) void {
@@ -1047,7 +1117,7 @@ pub const GatewayServer = struct {
 
     fn checkAdminCsrf(self: *const GatewayServer, req: ParsedHttpHead, body: []const u8) ?[]const u8 {
         if (req.origin) |origin| {
-            if (!http_codec.isAllowedAdminOrigin(origin, req.host, self.config.listen, self.bound_port)) {
+            if (!http_codec.isOriginAllowed(origin, req.host, self.config.listen, self.bound_port, self.config.allowed_origins)) {
                 return "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin admin request rejected\"}";
             }
         }
@@ -1136,7 +1206,7 @@ pub const GatewayServer = struct {
                     return;
                 }
                 if (req.origin) |origin| {
-                    if (!http_codec.isAllowedAdminOrigin(origin, req.host, self.config.listen, self.bound_port)) {
+                    if (!http_codec.isOriginAllowed(origin, req.host, self.config.listen, self.bound_port, self.config.allowed_origins)) {
                         self.writeResp(stream, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin WebSocket upgrade rejected\"}", false) catch {};
                         return;
                     }
@@ -1365,7 +1435,7 @@ pub const GatewayServer = struct {
                     return true;
                 }
                 if (req.origin) |origin| {
-                    if (!http_codec.isAllowedAdminOrigin(origin, req.host, self.config.listen, self.bound_port)) {
+                    if (!http_codec.isOriginAllowed(origin, req.host, self.config.listen, self.bound_port, self.config.allowed_origins)) {
                         self.writeResp(stream, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin rpc request rejected\"}", keep_alive) catch return false;
                         return true;
                     }
@@ -1427,7 +1497,7 @@ pub const GatewayServer = struct {
 
         if (is_admin_path) {
             if (req.origin) |origin| {
-                if (!http_codec.isAllowedAdminOrigin(origin, req.host, self.config.listen, self.bound_port)) {
+                if (!http_codec.isOriginAllowed(origin, req.host, self.config.listen, self.bound_port, self.config.allowed_origins)) {
                     self.writeResp(stream, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin admin request rejected\"}", keep_alive) catch return false;
                     return true;
                 }
@@ -1516,15 +1586,13 @@ pub const GatewayServer = struct {
                         } else |_| {}
                     }
                 } else if (act == .delete_schema_rule) {
-                    if (extractQueryParamGateway(req.query, "collection")) |col_s| {
+                    if (http_codec.extractQueryParamAlloc(allocator, req.query, "collection") catch null) |col_s| {
+                        defer allocator.free(col_s);
                         var jbuf: std.ArrayList(u8) = .empty;
                         defer jbuf.deinit(allocator);
-                        jbuf.appendSlice(allocator, "{\"collection\":\"") catch break :blk_sb body;
-                        for (col_s) |c| {
-                            if (c == '"' or c == '\\' or c < 0x20) break :blk_sb body;
-                            jbuf.append(allocator, c) catch break :blk_sb body;
-                        }
-                        jbuf.appendSlice(allocator, "\"}") catch break :blk_sb body;
+                        jbuf.appendSlice(allocator, "{\"collection\":") catch break :blk_sb body;
+                        json_codec.writeJsonString(&jbuf, allocator, col_s) catch break :blk_sb body;
+                        jbuf.append(allocator, '}') catch break :blk_sb body;
                         synth_body = jbuf.toOwnedSlice(allocator) catch null;
                         if (synth_body) |sb| break :blk_sb sb;
                     }
@@ -1674,6 +1742,7 @@ pub const GatewayServer = struct {
         }
 
         defer {
+            _ = conn.auth_generation.fetchAdd(1, .acq_rel);
             conn.closed.store(true, .release);
             stream.shutdown(self.io, .both) catch {};
 
@@ -2272,7 +2341,7 @@ pub const GatewayServer = struct {
         const auth_ctx = self.jwks_fetcher.validateToken(self.jwt_validation_cfg, token, self.clock.clock(), 1) catch {
             return http_ws.encodeErrorFrame(allocator, request_id, .permission_denied, "JWT validation failed", "");
         };
-        errdefer auth_ctx.deinit(allocator);
+        defer auth_ctx.deinit(allocator);
 
         const subject_dup = try allocator.dupe(u8, auth_ctx.uid);
         defer allocator.free(subject_dup);
@@ -2280,7 +2349,8 @@ pub const GatewayServer = struct {
         if (ws_conn) |conn| {
             const exp_sec: ?i64 = auth_ctx.effectiveExpSec();
             const cloned = try auth_ctx.clone(allocator);
-            auth_ctx.deinit(allocator);
+            var cloned_owned = true;
+            errdefer if (cloned_owned) cloned.deinit(allocator);
             const jwt_dup = try allocator.dupe(u8, token);
 
             const had_auth = conn.auth != null;
@@ -2294,6 +2364,7 @@ pub const GatewayServer = struct {
 
             conn.clearAuth(allocator);
             conn.auth = cloned;
+            cloned_owned = false;
             conn.raw_jwt = jwt_dup;
             conn.setAuthExp(exp_sec);
 
@@ -2331,8 +2402,6 @@ pub const GatewayServer = struct {
                     }
                 }
             }
-        } else {
-            auth_ctx.deinit(allocator);
         }
 
         var out: std.ArrayList(u8) = .empty;

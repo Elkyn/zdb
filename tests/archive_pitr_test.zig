@@ -417,3 +417,105 @@ test "archive: backup includes .log WALs and post-restore synced writes survive 
         try testing.expectEqualStrings("MUST-SURVIVE", got.?);
     }
 }
+
+test "restore CLI: --archive-signing-key-file verifies HMAC-signed backup and rejects wrong key file" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const base = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/cli_keyfile", .{&tmp.sub_path});
+    defer testing.allocator.free(base);
+    const src_path = try std.fmt.allocPrint(testing.allocator, "{s}/src", .{base});
+    defer testing.allocator.free(src_path);
+    const arch_path = try std.fmt.allocPrint(testing.allocator, "{s}/arch", .{base});
+    defer testing.allocator.free(arch_path);
+    const dst_ok = try std.fmt.allocPrint(testing.allocator, "{s}/dst_ok", .{base});
+    defer testing.allocator.free(dst_ok);
+    const dst_bad = try std.fmt.allocPrint(testing.allocator, "{s}/dst_bad", .{base});
+    defer testing.allocator.free(dst_bad);
+    const good_key_path = try std.fmt.allocPrint(testing.allocator, "{s}/good.key", .{base});
+    defer testing.allocator.free(good_key_path);
+    const bad_key_path = try std.fmt.allocPrint(testing.allocator, "{s}/bad.key", .{base});
+    defer testing.allocator.free(bad_key_path);
+
+    try std.Io.Dir.cwd().createDirPath(testing.io, src_path);
+
+    // Write secret files with trailing CRLF / LF to verify trimming
+    const hmac_secret = "restore-cli-hmac-signing-key-0123456789abcdef";
+    {
+        const f = try std.Io.Dir.cwd().createFile(testing.io, good_key_path, .{ .truncate = true });
+        defer f.close(testing.io);
+        try f.writePositionalAll(testing.io, hmac_secret ++ "\r\n", 0);
+    }
+    {
+        const f = try std.Io.Dir.cwd().createFile(testing.io, bad_key_path, .{ .truncate = true });
+        defer f.close(testing.io);
+        try f.writePositionalAll(testing.io, "wrong-hmac-key-0123456789abcdef\n", 0);
+    }
+
+    // Create source DB and take an HMAC-signed backup
+    var clock = io_mod.RealClock.init(testing.io);
+    {
+        var src_dir = try std.Io.Dir.cwd().openDir(testing.io, src_path, .{ .iterate = true });
+        defer src_dir.close(testing.io);
+        var src_io = io_mod.PosixStorageIO.init(testing.allocator, testing.io, src_dir);
+        defer src_io.deinit();
+
+        var lsm = try LsmEngine.open(testing.allocator, src_io.storageIO(), clock.clock(), ".", .{});
+        defer lsm.close();
+        _ = try lsm.applyBatch(&.{.{ .key = "\x01p1\x00\x00/k/signed\x00\x00", .value = "VERIFIED-BY-KEYFILE" }}, &.{}, true);
+
+        var obj = try archive.ObjectStoreClient.initLocalDir(testing.allocator, testing.io, arch_path, "zdb-backups");
+        defer obj.deinit();
+        try obj.setSigningKey(hmac_secret);
+        const bsum = try archive.BackupManager.backupToStore(testing.allocator, &lsm, &obj, "snap-signed-keyfile");
+        defer bsum.deinit(testing.allocator);
+    }
+
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+
+    // 1. Wrong signing key file MUST fail closed with InvalidBackupSignature
+    try testing.expectError(
+        error.InvalidBackupSignature,
+        server.restore_cli.runRestoreSubcommand(
+            testing.allocator,
+            testing.io,
+            &.{
+                "snap-signed-keyfile",
+                "--data-dir",
+                dst_bad,
+                "--archive-endpoint",
+                arch_path,
+                "--archive-signing-key-file",
+                bad_key_path,
+            },
+            &env,
+        ),
+    );
+
+    // 2. Valid --archive-signing-key-file succeeds and restores the verified database
+    try server.restore_cli.runRestoreSubcommand(
+        testing.allocator,
+        testing.io,
+        &.{
+            "snap-signed-keyfile",
+            "--data-dir",
+            dst_ok,
+            "--archive-endpoint",
+            arch_path,
+            "--archive-signing-key-file",
+            good_key_path,
+        },
+        &env,
+    );
+
+    var dst_dir = try std.Io.Dir.cwd().openDir(testing.io, dst_ok, .{ .iterate = true });
+    defer dst_dir.close(testing.io);
+    var dst_io = io_mod.PosixStorageIO.init(testing.allocator, testing.io, dst_dir);
+    defer dst_io.deinit();
+    var lsm_restored = try LsmEngine.open(testing.allocator, dst_io.storageIO(), clock.clock(), ".", .{});
+    defer lsm_restored.close();
+    const got = (try lsm_restored.get("\x01p1\x00\x00/k/signed\x00\x00", null)).?;
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("VERIFIED-BY-KEYFILE", got);
+}

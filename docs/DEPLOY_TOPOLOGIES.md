@@ -138,6 +138,7 @@ Per [`SPEC_SEMANTIC_CONTRACT.md`](SPEC_SEMANTIC_CONTRACT.md) and [`SPEC_CODECS.m
 | `ZDB_JWT_AUDIENCE` | `""` | `zdb-api` | All | Expected JWT `aud` claim |
 | `ZDB_JWKS_URL` | `""` | `https://auth.example.com/.well-known/jwks.json` | All | HTTPS OIDC JWKS endpoint for key rotation (5-min TTL cache + 10s cooldown) |
 | `ZDB_METRICS_REQUIRE_AUTH` | `false` | `"true"` *(K8s & Cloud Run)* / `"false"` *(Helm default)* | All | Require a verified monitoring (`role: "metrics"`) or admin bearer JWT on `GET /metrics` across all modes (fails closed when enabled without a JWT verifier) |
+| `ZDB_ALLOWED_ORIGINS` | `""` *(same-host only)* | *(optional comma-separated origins)* | `single-node`, `gateway` | Explicit cross-origin browser SPA allowlist for HTTP/WebSocket `Origin` checks (`--allowed-origins`); wildcard `*` is rejected |
 | `ZDB_WS_IDLE_TIMEOUT_SEC` | `3600` | `"3600"` | `gateway`, `single-node` | Max WebSocket idle/connection lifetime in seconds |
 | `ZDB_WS_MAX_PENDING_BYTES` | `1048576` | `"1048576"` | `gateway`, `single-node` | Per-connection outbound queue cap before `FORCE_RESYNC` |
 | `ZDB_WS_MAX_SUBS_PER_CONN` | `256` | `"256"` | `gateway`, `single-node` | Per-connection active subscription cap |
@@ -153,33 +154,42 @@ Per [`SPEC_SEMANTIC_CONTRACT.md`](SPEC_SEMANTIC_CONTRACT.md) and [`SPEC_CODECS.m
   - **Live metric semantics**: On a live server, `cache_hit_ratio` reflects LSM SSTable block-cache hits (`block_cache_hits` / `block_cache_misses`) and `storage_bytes_per_record` approximates bytes per commit (`storage_bytes / max(1, commit_count)`).
   - **Access control**: Unified across `single-node`, `core`, and `gateway` via `--metrics-require-auth` / `ZDB_METRICS_REQUIRE_AUTH=true` (requires a verified `role: "metrics"` or admin bearer JWT and fails closed if enabled without a JWT verifier). In `gateway` mode, `/metrics` also requires monitoring/admin auth whenever a JWT verifier is configured and anonymous dev mode is disabled. Combine with `NetworkPolicy` or an authenticated reverse proxy for network-layer isolation.
 
+### Browser Origin Policy (HTTP & WebSocket)
+
+When browser clients send an `Origin` header on HTTP RPC, admin, or WebSocket upgrade requests, `zdb-server` enforces strict origin validation to prevent cross-site WebSocket hijacking (CSWSH) and browser CSRF:
+
+- **Same-Host HTTP & HTTPS Allowed**: Both `http://<Host>` and `https://<Host>` matching the request's `Host` header are accepted automatically, so TLS-terminating reverse proxies (Caddy, Nginx, Cloud Run, load balancers) work out of the box without extra configuration.
+- **Explicit Cross-Origin SPA Allowlist**: Browser SPAs served from a different origin (e.g., `https://app.example.com` calling `https://zdb.example.com`) must be explicitly opted in via `--allowed-origins` / `ZDB_ALLOWED_ORIGINS` (comma-separated exact origins such as `https://app.example.com,https://admin.example.com`).
+- **Fail-Closed Wildcard Rejection**: Wildcard `*` entries are rejected — never attempt to open all origins in production.
+
 ---
 
-## 4. Secrets & Zero-Downtime Key Rotation Runbook
+## 4. Secrets & Rolling Key Rotation Runbook
 
 ### 4.1 Passing Secrets Without `ps` Exposure
 
-Never pass raw production secrets inline on the command line (visible to local users via `ps` / `/proc/<pid>/cmdline` and shell history). Instead, mount `0400` read-only secret files (e.g., Kubernetes `Secret` volumes) and pass **`--*-secret-file`** flags — or inject them via environment variables:
+Never pass raw production secrets inline on the command line (visible to local users via `ps` / `/proc/<pid>/cmdline` and shell history). Instead, mount `0400` read-only secret files (e.g., Kubernetes `Secret` volumes) and pass **`--*-secret-file`** flags (or `ZDB_*_FILE` environment variables) — or inject them via environment variables:
 
-| Secret Purpose | Recommended File Flag | Environment Variable | Rotation Grace Variable |
+| Secret Purpose | Recommended File Flag (`Env File Var`) | Environment Variable | Rotation Grace Flag / Variable |
 | :--- | :--- | :--- | :--- |
-| Gateway ↔ Core RPC (`ZDB-ENC2`) | `--gateway-secret-file <path>` | `ZDB_GATEWAY_SECRET` | `ZDB_GATEWAY_SECRET_PREV` (`--gateway-secret-prev-file`) |
-| Core ↔ Core Raft (`ZDB-ENC2`) | `--raft-secret-file <path>` | `ZDB_RAFT_SECRET` | `ZDB_RAFT_SECRET_PREV` (`--raft-secret-prev-file`) |
-| Static HS256 JWT Secret (`>= 32` B) | `--jwt-hs256-secret-file <path>` | `ZDB_JWT_HS256_SECRET` | *(use OIDC JWKS `ZDB_JWKS_URL` for multi-`kid` rotation)* |
-| Archive HMAC-SHA256 Signing Key | `--archive-signing-key-file <path>` | `ZDB_ARCHIVE_SIGNING_KEY` | *(keep previous key available offline for older archives)* |
+| Gateway ↔ Core RPC (`ZDB-ENC2`) | `--gateway-secret-file <path>` (`ZDB_GATEWAY_SECRET_FILE`) | `ZDB_GATEWAY_SECRET` | `--gateway-secret-prev-file <path>` / `ZDB_GATEWAY_SECRET_PREV_FILE` / `ZDB_GATEWAY_SECRET_PREV` |
+| Core ↔ Core Raft (`ZDB-ENC2`) | `--raft-secret-file <path>` (`ZDB_RAFT_SECRET_FILE`) | `ZDB_RAFT_SECRET` | `--raft-secret-prev-file <path>` / `ZDB_RAFT_SECRET_PREV_FILE` / `ZDB_RAFT_SECRET_PREV` |
+| Fallback Shared Cluster Secret *(legacy; prefer role-separated keys)* | `--cluster-secret-file <path>` (`ZDB_CLUSTER_SECRET_FILE`) | `ZDB_CLUSTER_SECRET` | `ZDB_CLUSTER_SECRET_PREV` |
+| Static HS256 JWT Secret (`>= 32` B) | `--jwt-hs256-secret-file <path>` (`ZDB_JWT_HS256_SECRET_FILE`) | `ZDB_JWT_HS256_SECRET` | *(use OIDC JWKS `ZDB_JWKS_URL` for multi-`kid` rotation)* |
+| Archive HMAC-SHA256 Signing Key | `--archive-signing-key-file <path>` (`ZDB_ARCHIVE_SIGNING_KEY_FILE`) | `ZDB_ARCHIVE_SIGNING_KEY` | *(keep previous key available offline for older archives)* |
 
 All `ZDB-ENC2` transport secrets must be at least **32 random bytes** (e.g., `openssl rand -hex 32`) and strictly role-separated: Gateways must **only** receive `ZDB_GATEWAY_SECRET`, never `ZDB_RAFT_SECRET`.
 
-### 4.2 Zero-Downtime `ZDB-ENC2` Key Rotation (`ZDB_GATEWAY_SECRET_PREV` & `ZDB_RAFT_SECRET_PREV`)
+### 4.2 Rolling `ZDB-ENC2` Key Rotation (`ZDB_GATEWAY_SECRET_PREV` & `ZDB_RAFT_SECRET_PREV`)
 
-Because `ZDB-ENC2` handshakes accept both the primary secret and the configured `*_PREV` secret during transition windows, rotate cluster keys in three rolling phases with zero connection drops:
+Because `ZDB-ENC2` handshakes accept both the primary secret and the configured `*_PREV` secret during transition windows, rotate cluster keys in three phases via a rolling StatefulSet restart where nodes accept both current and previous keys without cluster split:
 
 1. **Phase 1 — Introduce New Primary + Retain Old Key as `*_PREV`**:
    - Generate a new 32+ byte secret (`NEW_KEY`).
-   - Update your secret store (e.g., Kubernetes `zdb-cluster-secret`) so the primary key is `NEW_KEY` and `ZDB_GATEWAY_SECRET_PREV` (or `ZDB_RAFT_SECRET_PREV`) is `OLD_KEY`.
+   - Update your secret store (e.g., Kubernetes `zdb-cluster-secret`) so the primary key is `NEW_KEY` and `ZDB_GATEWAY_SECRET_PREV` / `ZDB_GATEWAY_SECRET_PREV_FILE` (or `ZDB_RAFT_SECRET_PREV` / `ZDB_RAFT_SECRET_PREV_FILE`) holds `OLD_KEY`.
    - Perform a rolling restart of **Core** replicas one pod at a time (waiting for `/readyz` + Raft leader health after each pod). During the rollout, restarted pods accept handshakes using either `NEW_KEY` or `OLD_KEY`.
 2. **Phase 2 — Roll Gateways / Remaining Peers onto New Primary**:
-   - For Gateway↔Core rotation, deploy/roll **Gateway** replicas with `ZDB_GATEWAY_SECRET=NEW_KEY` and `ZDB_GATEWAY_SECRET_PREV=OLD_KEY`.
+   - For Gateway↔Core rotation, deploy/roll **Gateway** replicas with `ZDB_GATEWAY_SECRET=NEW_KEY` and `ZDB_GATEWAY_SECRET_PREV=OLD_KEY` (or their `*_FILE` equivalents).
    - For Raft rotation, verify all Core peers have completed Phase 1 and are replicating cleanly on `NEW_KEY` (check `/readyz` and metrics).
 3. **Phase 3 — Retire `*_PREV`**:
    - Remove `ZDB_GATEWAY_SECRET_PREV` / `ZDB_RAFT_SECRET_PREV` (leaving only `NEW_KEY`), then perform one final rolling restart so the retired key is no longer accepted anywhere in the cluster.
@@ -191,7 +201,7 @@ Because `ZDB-ENC2` handshakes accept both the primary secret and the configured 
 `zdb-server restore` is engineered so a crash, I/O error, tampered archive, or power loss never leaves the live `--data-dir` half-written or corrupted:
 
 ### 5.1 Verification & Staging Phase (Before Touching Target)
-1. **Descriptor & Archive Integrity**: Downloads `backup.meta` into memory, verifies its HMAC-SHA256 tag in constant time when `ZDB_ARCHIVE_SIGNING_KEY` is configured (and fails closed if an HMAC-signed backup is restored without a key), validates safe relative filenames, and enforces total byte budgets.
+1. **Descriptor & Archive Integrity**: Downloads `backup_meta.bin` into memory, verifies its HMAC-SHA256 tag in constant time when `ZDB_ARCHIVE_SIGNING_KEY` is configured (and fails closed if an HMAC-signed backup is restored without a key), validates safe relative filenames, and enforces total byte budgets.
 2. **Isolated Staging & PITR Replay**: Streams every SSTable and WAL segment into an isolated staging directory (`<target>.restore_staging.*` on the same filesystem), verifying per-file **SHA-256** checksums and (when `--target-time` / `--target-seq` is used) verifying archived WAL manifest & segment HMAC-SHA256 signatures before replaying committed mutations.
 3. **Epoch Bump & Pre-Cutover `fsync`**: Atomically increments `database_epoch` in metadata family `0x05`, removes any stale `wal_durable.meta`, and calls `fsync` on `sst/`, `wal/`, and the staging root directory. Any `fsync` or I/O error propagates immediately and aborts restore without modifying `<target>`.
 

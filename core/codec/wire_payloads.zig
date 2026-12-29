@@ -87,6 +87,7 @@ pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQuery
     const depth: ?u16 = if (has_depth) try wire.readU16Le(input, &pos) else null;
 
     const fcount = try wire.readU32Le(input, &pos);
+    if (fcount > query.ast.max_query_filters) return error.InvalidEncoding;
     try checkDecodeCount(input, pos, fcount, 6);
     const filters = try allocator.alloc(wire.QueryFilter, fcount);
     var f_init: usize = 0;
@@ -109,6 +110,7 @@ pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQuery
     }
 
     const ob_count = try wire.readU32Le(input, &pos);
+    if (ob_count > query.ast.max_query_order_by) return error.InvalidEncoding;
     try checkDecodeCount(input, pos, ob_count, 5);
     const order_by = try allocator.alloc(wire.QueryOrderBy, ob_count);
     var ob_init: usize = 0;
@@ -144,6 +146,7 @@ pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQuery
     }
 
     const ref_count = try wire.readU32Le(input, &pos);
+    if (ref_count > query.ast.max_query_includes) return error.InvalidEncoding;
     try checkDecodeCount(input, pos, ref_count, 4);
     const refs = try allocator.alloc([]const u8, ref_count);
     var r_init: usize = 0;
@@ -173,6 +176,7 @@ pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQuery
     }
     if (has_or_groups) {
         const og_count = try wire.readU32Le(input, &pos);
+        if (og_count > query.ast.max_query_or_groups) return error.InvalidEncoding;
         try checkDecodeCount(input, pos, og_count, 4);
         if (og_count > 0) {
             or_groups_owned = try allocator.alloc([]wire.QueryFilter, og_count);
@@ -180,6 +184,7 @@ pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQuery
             or_groups_const = const_slices;
             for (0..og_count) |gi| {
                 const g_len = try wire.readU32Le(input, &pos);
+                if (g_len > query.ast.max_query_filters) return error.InvalidEncoding;
                 try checkDecodeCount(input, pos, g_len, 6);
                 const grp = try allocator.alloc(wire.QueryFilter, g_len);
                 var g_init: usize = 0;
@@ -291,6 +296,7 @@ pub fn decodeOptionalSubscribeQuerySpec(
     var budget = wire.DecodeBudget{};
 
     const fcount = try wire.readU32Le(input, pos);
+    if (fcount > query.ast.max_query_filters) return error.InvalidEncoding;
     try checkDecodeCount(input, pos.*, fcount, 6);
     const filters = try allocator.alloc(wire.QueryFilter, fcount);
     var f_init: usize = 0;
@@ -313,6 +319,7 @@ pub fn decodeOptionalSubscribeQuerySpec(
     }
 
     const ob_count = try wire.readU32Le(input, pos);
+    if (ob_count > query.ast.max_query_order_by) return error.InvalidEncoding;
     try checkDecodeCount(input, pos.*, ob_count, 5);
     const order_by = try allocator.alloc(wire.QueryOrderBy, ob_count);
     var ob_init: usize = 0;
@@ -336,6 +343,7 @@ pub fn decodeOptionalSubscribeQuerySpec(
     const limit: ?u32 = if (has_limit) try wire.readU32Le(input, pos) else null;
 
     const og_count = try wire.readU32Le(input, pos);
+    if (og_count > query.ast.max_query_or_groups) return error.InvalidEncoding;
     try checkDecodeCount(input, pos.*, og_count, 4);
     const or_groups = try allocator.alloc([]wire.QueryFilter, og_count);
     var og_init: usize = 0;
@@ -351,6 +359,7 @@ pub fn decodeOptionalSubscribeQuerySpec(
     }
     for (0..og_count) |gi| {
         const g_len = try wire.readU32Le(input, pos);
+        if (g_len > query.ast.max_query_filters) return error.InvalidEncoding;
         try checkDecodeCount(input, pos.*, g_len, 6);
         const grp = try allocator.alloc(wire.QueryFilter, g_len);
         var g_init: usize = 0;
@@ -709,4 +718,50 @@ test "formatSuggestedIndexJson escapes strings and includes kind" {
     const f0 = obj.get("fields").?.array.items[0].object;
     try testing.expectEqualStrings("a\"b\\c", f0.get("name").?.string);
     try testing.expectEqualStrings("desc", f0.get("direction").?.string);
+}
+
+test "decodeQueryPayload and decodeOptionalSubscribeQuerySpec reject excessive filters and order_by" {
+    const testing = std.testing;
+
+    // 1. decodeQueryPayload with 100 filters -> error.InvalidEncoding
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try wire.writeBytes(&buf, testing.allocator, "/orgs/acme/posts");
+        try buf.append(testing.allocator, 0); // flags
+        try wire.writeU32Le(&buf, testing.allocator, 100); // > max_query_filters (64)
+        try testing.expectError(error.InvalidEncoding, decodeQueryPayload(testing.allocator, buf.items));
+    }
+
+    // 2. decodeQueryPayload with 100 order_by fields -> error.InvalidEncoding
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try wire.writeBytes(&buf, testing.allocator, "/orgs/acme/posts");
+        try buf.append(testing.allocator, 0); // flags
+        try wire.writeU32Le(&buf, testing.allocator, 0); // 0 filters
+        try wire.writeU32Le(&buf, testing.allocator, 100); // > max_query_order_by (16)
+        try testing.expectError(error.InvalidEncoding, decodeQueryPayload(testing.allocator, buf.items));
+    }
+
+    // 3. decodeOptionalSubscribeQuerySpec with 100 filters -> error.InvalidEncoding
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try buf.append(testing.allocator, 1); // has_spec
+        try wire.writeU32Le(&buf, testing.allocator, 100); // > max_query_filters
+        var pos: usize = 0;
+        try testing.expectError(error.InvalidEncoding, decodeOptionalSubscribeQuerySpec(testing.allocator, buf.items, &pos));
+    }
+
+    // 4. decodeOptionalSubscribeQuerySpec with 100 order_by -> error.InvalidEncoding
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try buf.append(testing.allocator, 1); // has_spec
+        try wire.writeU32Le(&buf, testing.allocator, 0); // 0 filters
+        try wire.writeU32Le(&buf, testing.allocator, 100); // > max_query_order_by
+        var pos: usize = 0;
+        try testing.expectError(error.InvalidEncoding, decodeOptionalSubscribeQuerySpec(testing.allocator, buf.items, &pos));
+    }
 }

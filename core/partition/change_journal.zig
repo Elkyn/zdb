@@ -274,6 +274,85 @@ pub const ChangeJournal = struct {
         return events.toOwnedSlice(allocator);
     }
 
+    /// Streaming iterator over `ChangeEvent`s in `[after_revision + 1, max_revision_inclusive]`.
+    /// Decodes only one event at a time so callers never materialize unbounded journal slices.
+    pub const RangeStream = struct {
+        allocator: Allocator,
+        partition_id: []const u8,
+        it: ?storage.SnapshotIterator = null,
+        start_key: ?[]u8 = null,
+        end_key: ?[]u8 = null,
+
+        pub const NextItem = struct {
+            event: ChangeEvent,
+            encoded_bytes: usize,
+        };
+
+        pub fn deinit(self: *RangeStream) void {
+            if (self.it) |*iter| iter.deinit();
+            if (self.start_key) |k| self.allocator.free(k);
+            if (self.end_key) |k| self.allocator.free(k);
+            self.it = null;
+            self.start_key = null;
+            self.end_key = null;
+        }
+
+        pub fn next(self: *RangeStream) anyerror!?NextItem {
+            const iter = if (self.it) |*i| i else return null;
+            const kv = (try iter.next()) orelse return null;
+            const parsed = try decodeJournalKeySuffix(self.allocator, kv.key, self.partition_id);
+            const ev = try storage_codec.decodeChangeEventValue(
+                self.allocator,
+                self.partition_id,
+                parsed.revision,
+                parsed.ordinal,
+                kv.value,
+            );
+            return .{
+                .event = ev,
+                .encoded_bytes = kv.key.len + kv.value.len,
+            };
+        }
+    };
+
+    /// Opens a streaming iterator over `ChangeEvent`s for `partition_id` within
+    /// `[after_revision + 1, max_revision_inclusive]`.
+    pub fn streamRange(
+        allocator: Allocator,
+        lsm: *const LsmEngine,
+        partition_id: []const u8,
+        after_revision: u64,
+        max_revision_inclusive: u64,
+        snapshot_seq: ?u64,
+    ) anyerror!RangeStream {
+        try checkRetention(allocator, lsm, partition_id, after_revision, snapshot_seq);
+        if (after_revision >= max_revision_inclusive) {
+            return .{
+                .allocator = allocator,
+                .partition_id = partition_id,
+            };
+        }
+
+        const start_rev = after_revision + 1;
+        const start_key = try storage_codec.encodeChangeJournalKey(allocator, partition_id, start_rev, 0);
+        errdefer allocator.free(start_key);
+
+        const end_key = if (max_revision_inclusive == std.math.maxInt(u64))
+            try encodeJournalPartitionEndKey(allocator, partition_id)
+        else
+            try storage_codec.encodeChangeJournalKey(allocator, partition_id, max_revision_inclusive + 1, 0);
+        errdefer allocator.free(end_key);
+
+        const it = try lsm.iterator(start_key, end_key, snapshot_seq);
+        return .{
+            .allocator = allocator,
+            .partition_id = partition_id,
+            .it = it,
+            .start_key = start_key,
+            .end_key = end_key,
+        };
+    }
+
     /// Scans `ChangeEvent`s for `partition_id` within `[min_revision_exclusive + 1, max_revision_inclusive]`.
     pub fn scanRange(
         allocator: Allocator,
