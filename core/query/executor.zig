@@ -176,25 +176,67 @@ pub const Executor = struct {
 
         // Cross-partition CollectionGroup fan-out on single-node PartitionEngine holding multiple logical partitions
         if (ast.collection_group) |cg| {
-            const scope = cg.scope_prefix orelse Path.root;
-            const single_pid_opt: ?[]u8 = if (!scope.isRoot())
-                engine.boundaries.resolveCollectionPartition(allocator, scope) catch null
+            // 1. Validate AST & compatibility matrix BEFORE partition discovery (prevents partition count oracle)
+            if (try Planner.validateAst(allocator, ast, budget)) |fail| {
+                return .{ .err = fail };
+            }
+
+            // 2. Static fail-closed RLS feasibility gate BEFORE partition discovery (zero partition count / revision leak!)
+            if (auth) |ctx| {
+                if (!engine.rls.isCollectionGroupListFeasible(cg.collection_id, cg.scope_prefix, ctx, engine.membership)) {
+                    const empty_agg: ?agg_mod.AggregateResult = if (ast.aggregate) |agg_spec| blk_ea: {
+                        const owned_spec = try agg_mod.OwnedAggregateSpec.fromSpec(allocator, agg_spec);
+                        defer owned_spec.deinit(allocator);
+                        break :blk_ea try agg_mod.buildEmptyAggregateResult(allocator, owned_spec);
+                    } else null;
+                    errdefer if (empty_agg) |ea| ea.deinit(allocator);
+                    const empty_items = try allocator.alloc(RecordEnvelope, 0);
+                    errdefer allocator.free(empty_items);
+                    const empty_refs = try allocator.alloc(RefResult, 0);
+                    const end_ns = engine.clock.nowNs();
+                    const elapsed_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
+                    return .{ .ok = .{
+                        .items = empty_items,
+                        .count = 0,
+                        .next_page_cursor = null,
+                        .snapshot_revision = 0,
+                        .included_refs = empty_refs,
+                        .explain = .{
+                            .plan_kind = .short_circuit_denied,
+                            .index_id = null,
+                            .index_name = null,
+                            .records_scanned = 0,
+                            .results_returned = 0,
+                            .rls_filtered = 0,
+                            .elapsed_us = elapsed_us,
+                            .estimated_cost = 0,
+                        },
+                        .aggregate_result = empty_agg,
+                    } };
+                }
+            }
+
+            // 3. Only collapse scope_prefix to a single partition when an explicit non-auto,
+            //    non-bucketed boundary rule covers scope_prefix and no deeper rule can route descendants elsewhere.
+            const single_pid_opt: ?[]u8 = if (cg.scope_prefix) |scope|
+                try planner_mod.resolveSinglePartitionForCollectionGroupScope(allocator, engine.boundaries, scope, cg.collection_id)
             else
                 null;
             defer if (single_pid_opt) |p| allocator.free(p);
 
             const pids: [][]u8 = if (single_pid_opt) |spid| blk_sp: {
                 const arr = try allocator.alloc([]u8, 1);
+                errdefer allocator.free(arr);
                 arr[0] = try allocator.dupe(u8, spid);
                 break :blk_sp arr;
-            } else try engine.discoverPartitionsAlloc(allocator, null);
+            } else try engine.discoverPartitionsBoundedAlloc(allocator, budget.max_partitions +| 1);
             defer {
                 for (pids) |p| allocator.free(p);
                 allocator.free(pids);
             }
 
             if (pids.len == 0) {
-                // Still run planner so validation / INDEX_REQUIRED / static RLS gate execute faithfully
+                // Still run planner so INDEX_REQUIRED / empty AggregateResult execute faithfully
                 const has_ft = engine.activeFulltextIndex() != null;
                 const has_vec = engine.activeVectorIndex() != null;
                 const plan_out = try Planner.planWithIndexes(
@@ -221,7 +263,7 @@ pub const Executor = struct {
             if (pids.len > budget.max_partitions) {
                 return .{ .err = .{
                     .code = .too_many_partitions,
-                    .message = try std.fmt.allocPrint(allocator, "collection_group spans {d} partitions exceeding max_partitions ({d})", .{ pids.len, budget.max_partitions }),
+                    .message = try allocator.dupe(u8, "collection_group exceeds max_partitions"),
                 } };
             }
 
@@ -238,9 +280,20 @@ pub const Executor = struct {
             switch (sg_out) {
                 .err => |fail| return .{ .err = fail },
                 .ok => |sg| {
-                    var max_rev: u64 = sg.sync_cursor.revision;
-                    for (sg.sync_cursor.partition_cursors) |pc| {
-                        if (pc.revision > max_rev) max_rev = pc.revision;
+                    // Compute max_rev ONLY over partitions that returned at least 1 authorized item/group/count (0 when 0 results overall)
+                    var max_rev: u64 = 0;
+                    const any_authorized = sg.items.len > 0 or sg.count > 0 or
+                        (if (sg.aggregate_result) |ar| ar.groups.len > 0 else false);
+                    if (any_authorized) {
+                        for (sg.sync_cursor.partition_cursors, 0..) |pc, pi| {
+                            const part_had_results = if (pi < sg.explain.per_partition.len)
+                                (sg.explain.per_partition[pi].results_returned > 0 or (ast.count_only and pc.revision > 0))
+                            else
+                                false;
+                            if (part_had_results and pc.revision > max_rev) {
+                                max_rev = pc.revision;
+                            }
+                        }
                     }
                     const primary_pk: PlanKind = if (sg.explain.per_partition.len > 0) sg.explain.per_partition[0].plan_kind else .collection_group_scan;
                     const idx_id: ?u32 = if (sg.explain.per_partition.len > 0) sg.explain.per_partition[0].index_id else null;
@@ -248,7 +301,10 @@ pub const Executor = struct {
                         try allocator.dupe(u8, sg.explain.per_partition[0].index_name.?)
                     else
                         null;
-                    const warn = if (sg.explain.per_partition.len > 0) sg.explain.per_partition[0].unindexed_scan_warning else false;
+                    var warn = false;
+                    for (sg.explain.per_partition) |rep| {
+                        warn = warn or rep.unindexed_scan_warning;
+                    }
                     const res = QueryResult{
                         .items = sg.items,
                         .count = sg.count,
@@ -587,7 +643,8 @@ pub const Executor = struct {
             plan.plan_kind;
 
         var vector_distances: []f32 = &.{};
-        errdefer if (vector_distances.len > 0) allocator.free(vector_distances);
+        var vector_distances_owned = true;
+        defer if (vector_distances_owned and vector_distances.len > 0) allocator.free(vector_distances);
 
         if (plan.vector) |vq| {
             const ScoredItem = struct {
@@ -902,7 +959,11 @@ pub const Executor = struct {
                         } };
                     }
                 }
-                if (!cand_path.hasPrefix(plan.collection_path) or cand_path.eql(plan.collection_path)) {
+                const ft_path_excluded = if (plan.collection_group) |cg|
+                    !matchesCollectionGroupPath(cg, engine.boundaries, cand_path)
+                else
+                    (!cand_path.hasPrefix(plan.collection_path) or cand_path.eql(plan.collection_path));
+                if (ft_path_excluded) {
                     if (rls_residual_active) {
                         branch_non_visible_skipped += 1;
                         if (branch_non_visible_skipped > eff_max_rls_filtered_per_branch) {
@@ -914,7 +975,7 @@ pub const Executor = struct {
                     }
                     continue;
                 }
-                if (plan.shallow) {
+                if (plan.collection_group == null and plan.shallow) {
                     if (cand_path.depth() != base_depth + 1) {
                         if (rls_residual_active) {
                             branch_non_visible_skipped += 1;
@@ -927,7 +988,8 @@ pub const Executor = struct {
                         }
                         continue;
                     }
-                } else if (plan.depth) |md| {
+                } else if (plan.collection_group == null and plan.depth != null) {
+                    const md = plan.depth.?;
                     const d = cand_path.depth();
                     if (d < base_depth or (d - base_depth) > md) {
                         if (rls_residual_active) {
@@ -1323,7 +1385,9 @@ pub const Executor = struct {
                             const idx_def = idx_meta.asDef();
                             const view = try IndexManager.extractIndexKeyPathView(kv.key, &idx_def, scratch);
                             const path = Path{ .bytes = view.path };
-                            if (!path.hasPrefix(plan.collection_path) or path.eql(plan.collection_path)) {
+                            if (plan.collection_group) |cg| {
+                                if (!matchesCollectionGroupPath(cg, engine.boundaries, path)) skip_non_visible = true;
+                            } else if (!path.hasPrefix(plan.collection_path) or path.eql(plan.collection_path)) {
                                 skip_non_visible = true;
                             } else if (plan.shallow) {
                                 if (path.depth() != base_depth + 1) skip_non_visible = true;
@@ -1344,7 +1408,9 @@ pub const Executor = struct {
                             }
                         } else {
                             const parsed = try partition.partition_engine.decodeRecordKey(scratch, kv.key);
-                            if (!parsed.path.hasPrefix(plan.collection_path) or parsed.path.eql(plan.collection_path)) {
+                            if (plan.collection_group) |cg| {
+                                if (!matchesCollectionGroupPath(cg, engine.boundaries, parsed.path)) skip_non_visible = true;
+                            } else if (!parsed.path.hasPrefix(plan.collection_path) or parsed.path.eql(plan.collection_path)) {
                                 skip_non_visible = true;
                             } else if (plan.shallow) {
                                 if (parsed.path.depth() != base_depth + 1) skip_non_visible = true;
@@ -1616,6 +1682,7 @@ pub const Executor = struct {
         else
             null;
         result_arena_owned = false;
+        vector_distances_owned = false;
 
         return .{
             .ok = .{
@@ -1714,8 +1781,46 @@ pub const Executor = struct {
 
         const GeoEntry = struct {
             rec: RecordEnvelope,
-            dist_f32: f32,
+            dist_f64: f64,
         };
+        const GeoCompare = struct {
+            fn order(a: GeoEntry, b: GeoEntry, by_dist: bool, ob: []const QueryOrderBy) std.math.Order {
+                if (by_dist) {
+                    if (a.dist_f64 < b.dist_f64) return .lt;
+                    if (a.dist_f64 > b.dist_f64) return .gt;
+                    return std.mem.order(u8, a.rec.path.bytes, b.rec.path.bytes);
+                }
+                return compareRecords(a.rec, b.rec, ob);
+            }
+            fn siftUp(items: []GeoEntry, start: usize, by_dist: bool, ob: []const QueryOrderBy) void {
+                var i = start;
+                while (i > 0) {
+                    const parent = (i - 1) / 2;
+                    if (order(items[i], items[parent], by_dist, ob) == .gt) {
+                        std.mem.swap(GeoEntry, &items[i], &items[parent]);
+                        i = parent;
+                    } else break;
+                }
+            }
+            fn siftDown(items: []GeoEntry, start: usize, by_dist: bool, ob: []const QueryOrderBy) void {
+                var i = start;
+                const n = items.len;
+                while (true) {
+                    const left = 2 * i + 1;
+                    if (left >= n) break;
+                    const right = left + 1;
+                    var largest = left;
+                    if (right < n and order(items[right], items[left], by_dist, ob) == .gt) {
+                        largest = right;
+                    }
+                    if (order(items[largest], items[i], by_dist, ob) == .gt) {
+                        std.mem.swap(GeoEntry, &items[i], &items[largest]);
+                        i = largest;
+                    } else break;
+                }
+            }
+        };
+        const geo_topk_cap: usize = eff_limit +| 1;
         var matches: std.ArrayList(GeoEntry) = .empty;
         defer {
             for (matches.items) |m| m.rec.deinit(allocator);
@@ -1838,7 +1943,7 @@ pub const Executor = struct {
 
                 const gval = partition.index_manager.getFieldByName(rec.payload, gq.field);
                 const gpt = partition.geo.extractGeoPoint(gval) orelse continue;
-                var dist_f32: f32 = 0.0;
+                var dist_f64: f64 = 0.0;
                 switch (gq.kind) {
                     .within_box => {
                         const gb = gq.box.?;
@@ -1848,7 +1953,7 @@ pub const Executor = struct {
                         const gn = gq.near.?;
                         const d_m = partition.geo.haversineMeters(gn.lat, gn.lng, gpt.lat, gpt.lng);
                         if (d_m > gn.radius_meters) continue;
-                        dist_f32 = @floatCast(d_m);
+                        dist_f64 = d_m;
                     },
                 }
 
@@ -1865,9 +1970,8 @@ pub const Executor = struct {
                             .int64 => |iv| @floatFromInt(iv),
                             else => break :blk_dc true,
                         };
-                        const my_dist: f64 = dist_f32;
-                        if (my_dist > c_dist) break :blk_dc true;
-                        if (my_dist < c_dist) break :blk_dc false;
+                        if (dist_f64 > c_dist) break :blk_dc true;
+                        if (dist_f64 < c_dist) break :blk_dc false;
                         break :blk_dc std.mem.order(u8, rec.path.bytes, pc.last_path.bytes) == .gt;
                     } else compareRecordToCursor(rec, plan.order_by, pc) == .gt;
                     if (!after_c) continue;
@@ -1878,8 +1982,21 @@ pub const Executor = struct {
                     continue;
                 }
 
-                const owned_rec = try rec.clone(allocator);
-                try matches.append(allocator, .{ .rec = owned_rec, .dist_f32 = dist_f32 });
+                // Bounded Top-K max-heap (at most eff_limit + 1 cloned records in RAM)
+                if (matches.items.len < geo_topk_cap) {
+                    const owned_rec = try rec.clone(allocator);
+                    errdefer owned_rec.deinit(allocator);
+                    try matches.append(allocator, .{ .rec = owned_rec, .dist_f64 = dist_f64 });
+                    GeoCompare.siftUp(matches.items, matches.items.len - 1, sort_by_distance, plan.order_by);
+                } else if (geo_topk_cap > 0) {
+                    const cand_entry = GeoEntry{ .rec = rec, .dist_f64 = dist_f64 };
+                    if (GeoCompare.order(cand_entry, matches.items[0], sort_by_distance, plan.order_by) == .lt) {
+                        const owned_rec = try rec.clone(allocator);
+                        matches.items[0].rec.deinit(allocator);
+                        matches.items[0] = .{ .rec = owned_rec, .dist_f64 = dist_f64 };
+                        GeoCompare.siftDown(matches.items, 0, sort_by_distance, plan.order_by);
+                    }
+                }
             }
         }
 
@@ -1887,15 +2004,22 @@ pub const Executor = struct {
         const elapsed_us_count: u64 = if (end_ns_count > start_ns) @intCast(@divTrunc(end_ns_count - start_ns, 1000)) else 0;
         const reported_pk: PlanKind = if (plan.used_unindexed_scan) .primary_scan else .geo_index_scan;
         const idx_name_dup = if (reported_pk == .primary_scan) null else if (plan.primary_index_name) |n| try allocator.dupe(u8, n) else null;
-        errdefer if (idx_name_dup) |n| allocator.free(n);
+        var idx_name_owned = true;
+        defer if (idx_name_owned) {
+            if (idx_name_dup) |n| allocator.free(n);
+        };
 
         if (plan.count_only) {
+            const empty_items = try allocator.alloc(RecordEnvelope, 0);
+            errdefer allocator.free(empty_items);
+            const empty_refs = try allocator.alloc(RefResult, 0);
+            idx_name_owned = false;
             return .{ .ok = .{
-                .items = try allocator.alloc(RecordEnvelope, 0),
+                .items = empty_items,
                 .count = streamed_count,
                 .next_page_cursor = null,
                 .snapshot_revision = if (auth != null and streamed_count == 0) 0 else cur_rev,
-                .included_refs = try allocator.alloc(RefResult, 0),
+                .included_refs = empty_refs,
                 .explain = .{
                     .plan_kind = reported_pk,
                     .index_id = if (reported_pk == .primary_scan) null else plan.primary_index_id,
@@ -1907,27 +2031,20 @@ pub const Executor = struct {
                     .estimated_cost = plan.estimated_cost,
                     .unindexed_scan_warning = plan.used_unindexed_scan,
                 },
+                .authorized_scanned = authorized_scanned,
                 .unindexed_scan_warning = plan.used_unindexed_scan,
             } };
         }
 
-        // Deterministic sort: (dist_f32 ASC, path ASC) for nearGeo without order_by, else (order_by, path ASC)
-        if (sort_by_distance) {
-            std.mem.sort(GeoEntry, matches.items, {}, struct {
-                fn lessThan(_: void, a: GeoEntry, b: GeoEntry) bool {
-                    if (a.dist_f32 != b.dist_f32) return a.dist_f32 < b.dist_f32;
-                    return std.mem.order(u8, a.rec.path.bytes, b.rec.path.bytes) == .lt;
-                }
-            }.lessThan);
-        } else {
-            const ObCtx = struct {
-                ob: []const QueryOrderBy,
-                fn lessThan(ctx: @This(), a: GeoEntry, b: GeoEntry) bool {
-                    return compareRecords(a.rec, b.rec, ctx.ob) == .lt;
-                }
-            };
-            std.mem.sort(GeoEntry, matches.items, ObCtx{ .ob = plan.order_by }, ObCtx.lessThan);
-        }
+        // Deterministic sort: (dist_f64 ASC, path ASC) for nearGeo without order_by, else (order_by, path ASC)
+        const SortGeoCtx = struct {
+            by_dist: bool,
+            ob: []const QueryOrderBy,
+            fn lessThan(ctx: @This(), a: GeoEntry, b: GeoEntry) bool {
+                return GeoCompare.order(a, b, ctx.by_dist, ctx.ob) == .lt;
+            }
+        };
+        std.mem.sort(GeoEntry, matches.items, SortGeoCtx{ .by_dist = sort_by_distance, .ob = plan.order_by }, SortGeoCtx.lessThan);
 
         const has_more = matches.items.len > eff_limit;
         if (matches.items.len > eff_limit) {
@@ -1935,34 +2052,45 @@ pub const Executor = struct {
             matches.items.len = eff_limit;
         }
 
+        const last_dist_f64: f64 = if (matches.items.len > 0) matches.items[matches.items.len - 1].dist_f64 else 0.0;
+
+        var transferred = false;
         const items = try allocator.alloc(RecordEnvelope, matches.items.len);
-        errdefer {
-            for (items) |r| r.deinit(allocator);
+        var items_initialized = false;
+        defer if (!transferred) {
+            if (items_initialized) {
+                for (items) |r| r.deinit(allocator);
+            }
             allocator.free(items);
-        }
+        };
         const geo_dists: []f32 = if (gq.kind == .near and matches.items.len > 0)
             try allocator.alloc(f32, matches.items.len)
         else
             &.{};
-        errdefer if (geo_dists.len > 0) allocator.free(geo_dists);
+        defer if (!transferred and geo_dists.len > 0) allocator.free(geo_dists);
 
         for (matches.items, 0..) |m, i| {
             items[i] = m.rec;
-            if (geo_dists.len > 0) geo_dists[i] = m.dist_f32;
+            if (geo_dists.len > 0) geo_dists[i] = @floatCast(m.dist_f64);
         }
+        items_initialized = true;
         matches.items.len = 0;
 
         const included_refs = RefResolver.resolveIncludedRefs(allocator, engine, items, plan.include_refs, auth, snap_seq) catch |err| switch (err) {
             error.QueryTooExpensive => return .{ .err = .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "included references exceeded budget") } },
             else => return err,
         };
-        errdefer RefResolver.freeResults(allocator, included_refs);
+        defer if (!transferred) RefResolver.freeResults(allocator, included_refs);
 
         var next_pc: ?PageCursor = null;
+        defer if (!transferred) {
+            if (next_pc) |pc| pc.deinit(allocator);
+        };
         if (has_more and items.len > 0) {
             if (sort_by_distance) {
                 const tup = try allocator.alloc(Value, 1);
-                tup[0] = .{ .float64 = @as(f64, geo_dists[items.len - 1]) };
+                errdefer allocator.free(tup);
+                tup[0] = .{ .float64 = last_dist_f64 };
                 next_pc = .{
                     .database_epoch = cur_epoch,
                     .query_hash = plan.query_hash,
@@ -1975,7 +2103,6 @@ pub const Executor = struct {
                 next_pc = try buildPageCursor(allocator, cur_epoch, plan.query_hash, cur_sec_ver, cur_rev, plan.order_by, items[items.len - 1]);
             }
         }
-        errdefer if (next_pc) |pc| pc.deinit(allocator);
 
         if (plan.projection.len > 0) {
             var proj_stack: [ast_mod.max_query_projections][]const u8 = undefined;
@@ -1990,6 +2117,8 @@ pub const Executor = struct {
 
         const end_ns = engine.clock.nowNs();
         const elapsed_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
+        transferred = true;
+        idx_name_owned = false;
         return .{ .ok = .{
             .items = items,
             .count = items.len,
@@ -2007,6 +2136,7 @@ pub const Executor = struct {
                 .estimated_cost = plan.estimated_cost,
                 .unindexed_scan_warning = plan.used_unindexed_scan,
             },
+            .authorized_scanned = authorized_scanned,
             .unindexed_scan_warning = plan.used_unindexed_scan,
             .geo_distances = geo_dists,
         } };
@@ -2050,15 +2180,15 @@ pub const Executor = struct {
             } };
         }
 
-        const window_k: usize = if (page_cursor != null) ast_mod.max_hybrid_k else eff_limit;
+        // Deterministic leg_k independent of page_cursor so Page 1 -> Page 2 ranking stays 100% stable!
         const leg_k_ft: usize = if (hyb.bm25_k > 0)
             @min(@as(usize, hyb.bm25_k), ast_mod.max_hybrid_k)
         else
-            @min(@max(window_k *| @as(usize, hyb.candidate_multiplier), 64), ast_mod.max_hybrid_k);
+            @min(@max(eff_limit *| @as(usize, hyb.candidate_multiplier), 64), ast_mod.max_hybrid_k);
         const leg_k_vec: usize = if (hyb.vector_k > 0)
             @min(@as(usize, hyb.vector_k), ast_mod.max_hybrid_k)
         else
-            @min(@max(window_k *| @as(usize, hyb.candidate_multiplier), 64), ast_mod.max_hybrid_k);
+            @min(@max(eff_limit *| @as(usize, hyb.candidate_multiplier), 64), ast_mod.max_hybrid_k);
 
         var scratch_arena = std.heap.ArenaAllocator.init(allocator);
         defer scratch_arena.deinit();
@@ -2071,9 +2201,27 @@ pub const Executor = struct {
         const active_vec = engine.activeVectorIndex();
         const ft_mode: partition.fulltext.MatchMode = if (ftq.match_mode == .any_term) .any_term else .all_terms;
 
+        // Only use FulltextIndex when the planner actually selected a READY fulltext index covering plan.collection_path.
+        const ft_idx_id: ?u32 = if (hyb.bm25_only) plan.primary_index_id else plan.secondary_index_id;
+        const use_ft_idx = (active_ft != null and ft_idx_id != null);
+        // When querying a specific field against an all-fields fulltext index (fields.len == 0),
+        // `by_field` is not populated; collect candidates from the global scope and score per-field live.
+        const ft_idx_has_explicit_field: bool = blk_ef: {
+            const fld = ftq.field orelse break :blk_ef false;
+            if (fld.len == 0) break :blk_ef false;
+            const fid = ft_idx_id orelse break :blk_ef false;
+            const idx_def = engine.index_mgr.getIndex(fid) orelse break :blk_ef false;
+            if (idx_def.fields.len == 0) break :blk_ef false;
+            for (idx_def.fields) |f| {
+                if (std.mem.eql(u8, f.name, fld)) break :blk_ef true;
+            }
+            break :blk_ef false;
+        };
+        const ft_idx_is_field_fallback: bool = (ftq.field != null and ftq.field.?.len > 0 and !ft_idx_has_explicit_field);
+
         // --- Leg A: BM25 Fulltext (strict post-RLS) ---
         const FtAuthEntry = struct {
-            rec: RecordEnvelope,
+            rec: ?RecordEnvelope,
             dl: u32,
             q_tfs: []u32,
             bm25_score: f32 = 0.0,
@@ -2081,23 +2229,39 @@ pub const Executor = struct {
         var ft_list: std.ArrayList(FtAuthEntry) = .empty;
         defer {
             for (ft_list.items) |e| {
-                e.rec.deinit(allocator);
+                if (e.rec) |r| r.deinit(allocator);
                 allocator.free(e.q_tfs);
             }
             ft_list.deinit(allocator);
         }
 
         if (q_tokens.len > 0) {
-            const use_ft_idx = (active_ft != null and !plan.used_unindexed_scan) or (active_ft != null and (hyb.bm25_only or plan.secondary_index_id != null));
             if (use_ft_idx) {
-                const fi = active_ft.?;
-                if (strict_rls_bm25_idf) {
-                    // Collect candidate paths WITHOUT pre-RLS truncation or 65k pre-RLS budget oracle
-                    const cand_paths = try fi.collectStrictRlsCandidates(plan.partition_id, ftq.text, ftq.field, ft_mode, allocator);
-                    defer partition.fulltext.FulltextIndex.freeSearchResults(allocator, cand_paths);
+                const fi = @constCast(active_ft.?);
+                const index_field: ?[]const u8 = if (ft_idx_is_field_fallback) null else ftq.field;
+                if (strict_rls_bm25_idf or ft_idx_is_field_fallback) {
+                    // Collect collection-scoped candidates with a strict DoS bound, then verify live per-field TFs & RLS
+                    const cand_paths = fi.collectStrictRlsCandidatesScoped(
+                        allocator,
+                        plan.partition_id,
+                        index_field,
+                        q_tokens,
+                        ftq.match_mode,
+                        plan.collection_path.bytes,
+                        budget.max_bm25_rls_candidates,
+                        partition.fulltext.max_search_comparisons,
+                    ) catch |err| switch (err) {
+                        error.BudgetExceeded => return .{ .err = .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "bm25 fulltext candidate budget exceeded") } },
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    defer {
+                        for (cand_paths) |p| allocator.free(p);
+                        allocator.free(cand_paths);
+                    }
 
                     var branch_rls_filtered: usize = 0;
-                    for (cand_paths) |cand_path| {
+                    for (cand_paths) |cand_path_bytes| {
+                        const cand_path = Path{ .bytes = cand_path_bytes };
                         records_scanned += 1;
                         if (!cand_path.hasPrefix(plan.collection_path) or cand_path.eql(plan.collection_path)) continue;
                         if (plan.shallow and cand_path.depth() != base_depth + 1) continue;
@@ -2134,19 +2298,21 @@ pub const Executor = struct {
                         if (live_stats) |ls| {
                             errdefer allocator.free(ls.q_tfs);
                             const owned_rec = try rec.clone(allocator);
+                            errdefer owned_rec.deinit(allocator);
                             try ft_list.append(allocator, .{ .rec = owned_rec, .dl = ls.dl, .q_tfs = ls.q_tfs });
                         }
                     }
                 } else {
-                    const hits = fi.searchBm25Bounded(
+                    const hits = fi.searchBm25BoundedScoped(
+                        allocator,
                         plan.partition_id,
-                        ftq.text,
                         ftq.field,
-                        ft_mode,
+                        q_tokens,
+                        ftq.match_mode,
                         hyb.bm25_k1,
                         hyb.bm25_b,
                         leg_k_ft,
-                        allocator,
+                        plan.collection_path.bytes,
                     ) catch |err| switch (err) {
                         error.BudgetExceeded => return .{ .err = .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "bm25 fulltext search budget exceeded") } },
                         error.OutOfMemory => return error.OutOfMemory,
@@ -2174,6 +2340,7 @@ pub const Executor = struct {
                         if (live_stats) |ls| {
                             errdefer allocator.free(ls.q_tfs);
                             const owned_rec = try rec.clone(allocator);
+                            errdefer owned_rec.deinit(allocator);
                             try ft_list.append(allocator, .{ .rec = owned_rec, .dl = ls.dl, .q_tfs = ls.q_tfs, .bm25_score = hit.score });
                         }
                     }
@@ -2227,13 +2394,14 @@ pub const Executor = struct {
                     if (live_stats) |ls| {
                         errdefer allocator.free(ls.q_tfs);
                         const owned_rec = try rec.clone(allocator);
+                        errdefer owned_rec.deinit(allocator);
                         try ft_list.append(allocator, .{ .rec = owned_rec, .dl = ls.dl, .q_tfs = ls.q_tfs });
                     }
                 }
             }
 
-            // Compute strictly post-RLS BM25 scores when strict_rls_bm25_idf or dev-mode unindexed scan
-            if (ft_list.items.len > 0 and (strict_rls_bm25_idf or active_ft == null or plan.used_unindexed_scan)) {
+            // Compute strictly post-RLS / per-field-fallback / dev-unindexed BM25 scores from live TFs
+            if (ft_list.items.len > 0 and (strict_rls_bm25_idf or ft_idx_is_field_fallback or !use_ft_idx)) {
                 const q_dfs = try allocator.alloc(u64, q_tokens.len);
                 defer allocator.free(q_dfs);
                 @memset(q_dfs, 0);
@@ -2255,12 +2423,12 @@ pub const Executor = struct {
             std.mem.sort(FtAuthEntry, ft_list.items, {}, struct {
                 fn lessThan(_: void, a: FtAuthEntry, b: FtAuthEntry) bool {
                     if (a.bm25_score != b.bm25_score) return a.bm25_score > b.bm25_score;
-                    return std.mem.order(u8, a.rec.path.bytes, b.rec.path.bytes) == .lt;
+                    return std.mem.order(u8, a.rec.?.path.bytes, b.rec.?.path.bytes) == .lt;
                 }
             }.lessThan);
             if (ft_list.items.len > leg_k_ft) {
                 for (ft_list.items[leg_k_ft..]) |e| {
-                    e.rec.deinit(allocator);
+                    if (e.rec) |r| r.deinit(allocator);
                     allocator.free(e.q_tfs);
                 }
                 ft_list.items.len = leg_k_ft;
@@ -2269,27 +2437,34 @@ pub const Executor = struct {
 
         // --- Leg B: Vector HNSW (strict post-RLS; skipped when bm25_only) ---
         const VecAuthEntry = struct {
-            rec: RecordEnvelope,
+            rec: ?RecordEnvelope,
             dist: f32,
         };
         var vec_list: std.ArrayList(VecAuthEntry) = .empty;
         defer {
-            for (vec_list.items) |e| e.rec.deinit(allocator);
+            for (vec_list.items) |e| {
+                if (e.rec) |r| r.deinit(allocator);
+            }
             vec_list.deinit(allocator);
         }
 
         if (!hyb.bm25_only) {
             const vq = plan.vector.?;
-            const use_vec_idx = (active_vec != null and plan.primary_index_id != null and !plan.used_unindexed_scan) or (active_vec != null and plan.primary_index_id != null);
+            const use_vec_idx = (active_vec != null and plan.primary_index_id != null);
             if (use_vec_idx) {
                 const vi = active_vec.?;
                 const idx_id = plan.primary_index_id.?;
+                // Deduplicate already-evaluated paths across fetch_k retries so we never re-fetch LSM records or double-charge budgets!
+                var seen_vec_paths: std.StringHashMapUnmanaged(void) = .empty;
+                defer {
+                    var kit = seen_vec_paths.keyIterator();
+                    while (kit.next()) |k| allocator.free(k.*);
+                    seen_vec_paths.deinit(allocator);
+                }
+                var branch_rls_filtered: usize = 0;
                 var fetch_k: usize = @min(@max(leg_k_vec, 64), partition.vector_index.max_vector_k);
                 var attempt: usize = 0;
                 while (attempt < 4) : (attempt += 1) {
-                    for (vec_list.items) |e| e.rec.deinit(allocator);
-                    vec_list.clearRetainingCapacity();
-
                     const hits = vi.searchIndex(
                         allocator,
                         plan.partition_id,
@@ -2308,8 +2483,12 @@ pub const Executor = struct {
                         allocator.free(hits);
                     }
 
-                    var branch_rls_filtered: usize = 0;
                     for (hits) |hit| {
+                        if (seen_vec_paths.contains(hit.path)) continue;
+                        const seen_key = try allocator.dupe(u8, hit.path);
+                        errdefer allocator.free(seen_key);
+                        try seen_vec_paths.put(allocator, seen_key, {});
+
                         records_scanned += 1;
                         const cand_path = Path.parse(hit.path) catch continue;
                         if (!cand_path.hasPrefix(plan.collection_path) or cand_path.eql(plan.collection_path)) continue;
@@ -2348,6 +2527,7 @@ pub const Executor = struct {
                             if (live_dist > md) continue;
                         }
                         const owned_rec = try rec.clone(allocator);
+                        errdefer owned_rec.deinit(allocator);
                         try vec_list.append(allocator, .{ .rec = owned_rec, .dist = live_dist });
                     }
                     if (vec_list.items.len >= leg_k_vec or hits.len < fetch_k or fetch_k >= partition.vector_index.max_vector_k) break;
@@ -2405,6 +2585,7 @@ pub const Executor = struct {
                         if (live_dist > md) continue;
                     }
                     const owned_rec = try rec.clone(allocator);
+                    errdefer owned_rec.deinit(allocator);
                     try vec_list.append(allocator, .{ .rec = owned_rec, .dist = live_dist });
                 }
             }
@@ -2413,20 +2594,26 @@ pub const Executor = struct {
             std.mem.sort(VecAuthEntry, vec_list.items, {}, struct {
                 fn lessThan(_: void, a: VecAuthEntry, b: VecAuthEntry) bool {
                     if (a.dist != b.dist) return a.dist < b.dist;
-                    return std.mem.order(u8, a.rec.path.bytes, b.rec.path.bytes) == .lt;
+                    return std.mem.order(u8, a.rec.?.path.bytes, b.rec.?.path.bytes) == .lt;
                 }
             }.lessThan);
             if (vec_list.items.len > leg_k_vec) {
-                for (vec_list.items[leg_k_vec..]) |e| e.rec.deinit(allocator);
+                for (vec_list.items[leg_k_vec..]) |e| {
+                    if (e.rec) |r| r.deinit(allocator);
+                }
                 vec_list.items.len = leg_k_vec;
             }
         }
 
         // --- Post-RLS Dense Rank Assignment & Reciprocal Rank Fusion ---
+        // Move RecordEnvelope ownership directly from ft_list/vec_list into `fused` (zero redundant cloning,
+        // and pre-allocated capacity prevents any OOM double-free during fusion).
         const FusedItem = struct {
             rec: RecordEnvelope,
             rrf_score: f32,
             bm25_score: f32,
+            /// Absent-distance sentinel for lexical-only hybrid hits is `NaN`: wire `distances` requires
+            /// one f32 per result slot; `admin_http.zig` omits `!isFinite` values and SDKs map them to `null`.
             dist: f32,
             has_dist: bool,
         };
@@ -2438,45 +2625,49 @@ pub const Executor = struct {
         var path_to_idx: std.StringHashMapUnmanaged(usize) = .empty;
         defer path_to_idx.deinit(allocator);
 
+        const max_fused_len = ft_list.items.len + vec_list.items.len;
+        try fused.ensureTotalCapacity(allocator, max_fused_len);
+        try path_to_idx.ensureTotalCapacity(allocator, @intCast(max_fused_len));
+
         const rrf_k_f: f64 = @floatFromInt(hyb.rrf_k);
         const w_ft: f64 = hyb.bm25_weight;
         const w_vec: f64 = hyb.vector_weight;
 
-        for (ft_list.items, 0..) |e, rank0| {
+        for (ft_list.items, 0..) |*e, rank0| {
             const rank1: f64 = @floatFromInt(rank0 + 1);
             const rrf_contrib: f32 = @floatCast(w_ft / (rrf_k_f + rank1));
-            const cloned = try e.rec.clone(allocator);
-            errdefer cloned.deinit(allocator);
+            const rec = e.rec.?;
             const idx = fused.items.len;
-            try fused.append(allocator, .{
-                .rec = cloned,
+            fused.appendAssumeCapacity(.{
+                .rec = rec,
                 .rrf_score = rrf_contrib,
                 .bm25_score = e.bm25_score,
                 .dist = std.math.nan(f32),
                 .has_dist = false,
             });
-            try path_to_idx.put(allocator, fused.items[idx].rec.path.bytes, idx);
+            e.rec = null; // ownership transferred to `fused`
+            path_to_idx.putAssumeCapacity(fused.items[idx].rec.path.bytes, idx);
         }
 
-        for (vec_list.items, 0..) |e, rank0| {
+        for (vec_list.items, 0..) |*e, rank0| {
             const rank1: f64 = @floatFromInt(rank0 + 1);
             const rrf_contrib: f32 = @floatCast(w_vec / (rrf_k_f + rank1));
-            if (path_to_idx.get(e.rec.path.bytes)) |idx| {
+            const rec = e.rec.?;
+            if (path_to_idx.get(rec.path.bytes)) |idx| {
                 fused.items[idx].rrf_score += rrf_contrib;
                 fused.items[idx].dist = e.dist;
                 fused.items[idx].has_dist = true;
             } else {
-                const cloned = try e.rec.clone(allocator);
-                errdefer cloned.deinit(allocator);
                 const idx = fused.items.len;
-                try fused.append(allocator, .{
-                    .rec = cloned,
+                fused.appendAssumeCapacity(.{
+                    .rec = rec,
                     .rrf_score = rrf_contrib,
                     .bm25_score = 0.0,
                     .dist = e.dist,
                     .has_dist = true,
                 });
-                try path_to_idx.put(allocator, fused.items[idx].rec.path.bytes, idx);
+                e.rec = null; // ownership transferred to `fused`
+                path_to_idx.putAssumeCapacity(fused.items[idx].rec.path.bytes, idx);
             }
         }
 
@@ -2532,19 +2723,23 @@ pub const Executor = struct {
             fused.items.len = eff_limit;
         }
 
+        var transferred = false;
         const items = try allocator.alloc(RecordEnvelope, fused.items.len);
-        errdefer {
-            for (items) |r| r.deinit(allocator);
+        var items_initialized = false;
+        defer if (!transferred) {
+            if (items_initialized) {
+                for (items) |r| r.deinit(allocator);
+            }
             allocator.free(items);
-        }
+        };
         const scores_out = try allocator.alloc(f32, fused.items.len);
-        errdefer allocator.free(scores_out);
+        defer if (!transferred) allocator.free(scores_out);
         const expose_bm25 = !strict_rls_bm25_idf;
         const bm25_out: []f32 = if (expose_bm25 and fused.items.len > 0) try allocator.alloc(f32, fused.items.len) else &.{};
-        errdefer if (bm25_out.len > 0) allocator.free(bm25_out);
+        defer if (!transferred and bm25_out.len > 0) allocator.free(bm25_out);
         const any_dist = !hyb.bm25_only and fused.items.len > 0;
         const dists_out: []f32 = if (any_dist) try allocator.alloc(f32, fused.items.len) else &.{};
-        errdefer if (dists_out.len > 0) allocator.free(dists_out);
+        defer if (!transferred and dists_out.len > 0) allocator.free(dists_out);
 
         for (fused.items, 0..) |fi, i| {
             items[i] = fi.rec;
@@ -2552,6 +2747,7 @@ pub const Executor = struct {
             if (bm25_out.len > 0) bm25_out[i] = fi.bm25_score;
             if (dists_out.len > 0) dists_out[i] = fi.dist;
         }
+        items_initialized = true;
         fused.items.len = 0; // ownership transferred to `items`
 
         const included_refs = RefResolver.resolveIncludedRefs(
@@ -2565,14 +2761,18 @@ pub const Executor = struct {
             error.QueryTooExpensive => return .{ .err = .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "included references exceeded budget") } },
             else => return err,
         };
-        errdefer RefResolver.freeResults(allocator, included_refs);
+        defer if (!transferred) RefResolver.freeResults(allocator, included_refs);
 
         var next_pc: ?PageCursor = null;
+        defer if (!transferred) {
+            if (next_pc) |pc| pc.deinit(allocator);
+        };
         if (has_more and items.len > 0) {
             if (plan.order_by.len > 0) {
                 next_pc = try buildPageCursor(allocator, cur_epoch, plan.query_hash, cur_sec_ver, cur_rev, plan.order_by, items[items.len - 1]);
             } else {
                 const tup = try allocator.alloc(Value, 1);
+                errdefer allocator.free(tup);
                 tup[0] = .{ .float64 = scores_out[items.len - 1] };
                 next_pc = .{
                     .database_epoch = cur_epoch,
@@ -2584,7 +2784,6 @@ pub const Executor = struct {
                 };
             }
         }
-        errdefer if (next_pc) |pc| pc.deinit(allocator);
 
         if (plan.projection.len > 0) {
             var proj_stack: [ast_mod.max_query_projections][]const u8 = undefined;
@@ -2601,6 +2800,7 @@ pub const Executor = struct {
         const elapsed_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
         const idx_name_dup = if (plan.primary_index_name) |n| try allocator.dupe(u8, n) else null;
 
+        transferred = true;
         return .{
             .ok = .{
                 .items = items,
@@ -2619,6 +2819,7 @@ pub const Executor = struct {
                     .estimated_cost = plan.estimated_cost,
                     .unindexed_scan_warning = plan.used_unindexed_scan,
                 },
+                .authorized_scanned = authorized_scanned,
                 .unindexed_scan_warning = plan.used_unindexed_scan,
                 .distances = dists_out,
                 .scores = scores_out,
@@ -2681,6 +2882,7 @@ pub const Executor = struct {
     ) anyerror!QueryOutcome {
         const eff_max_scan: usize = @as(usize, budget.max_agg_scan_records);
         const eff_max_rls_filtered: usize = budget.max_agg_rls_filtered_per_branch;
+        const eff_max_total_rls: usize = budget.max_count_total_rls_filtered;
         const eff_max_groups: usize = @min(budget.max_agg_groups, budgets_mod.hard_max_agg_groups);
         const eff_max_mem: usize = budget.max_agg_memory_bytes;
         const rls_residual_active = plan.apply_rls_residual and auth != null;
@@ -2756,6 +2958,12 @@ pub const Executor = struct {
         var rls_filtered: usize = 0;
         var total_authorized_rows: usize = 0;
 
+        // Grouped RLS counters per logical OR branch (so <= 32 Hilbert geo sub-ranges share 1 branch budget!)
+        var branch_rls_counts: std.AutoHashMapUnmanaged(u16, usize) = .empty;
+        defer branch_rls_counts.deinit(allocator);
+        var branch_nonvis_counts: std.AutoHashMapUnmanaged(u16, usize) = .empty;
+        defer branch_nonvis_counts.deinit(allocator);
+
         var key_vals_stack: [ast_mod.max_agg_group_by_fields]Value = undefined;
         var key_buf: std.ArrayList(u8) = .empty;
         defer key_buf.deinit(allocator);
@@ -2764,8 +2972,10 @@ pub const Executor = struct {
             var it = try engine.lsm.iterator(sr.start_key, sr.end_key, snap_seq);
             defer it.deinit();
 
-            var branch_rls_filtered: usize = 0;
-            var branch_non_visible_skipped: usize = 0;
+            const br_rls_gop = try branch_rls_counts.getOrPut(allocator, sr.logical_branch_id);
+            if (!br_rls_gop.found_existing) br_rls_gop.value_ptr.* = 0;
+            const br_nv_gop = try branch_nonvis_counts.getOrPut(allocator, sr.logical_branch_id);
+            if (!br_nv_gop.found_existing) br_nv_gop.value_ptr.* = 0;
 
             while (try it.next()) |kv| {
                 records_scanned += 1;
@@ -2837,8 +3047,8 @@ pub const Executor = struct {
 
                 if (skip_non_visible or rec.deleted) {
                     if (rls_residual_active) {
-                        branch_non_visible_skipped += 1;
-                        if (branch_non_visible_skipped > eff_max_rls_filtered) {
+                        br_nv_gop.value_ptr.* += 1;
+                        if (br_nv_gop.value_ptr.* > eff_max_rls_filtered) {
                             return .{ .err = .{
                                 .code = .query_too_expensive,
                                 .message = try allocator.dupe(u8, "rls filtered aggregate scan budget exceeded"),
@@ -2856,8 +3066,8 @@ pub const Executor = struct {
                         engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
                     if (!allowed) {
                         rls_filtered += 1;
-                        branch_rls_filtered += 1;
-                        if (branch_rls_filtered > eff_max_rls_filtered) {
+                        br_rls_gop.value_ptr.* += 1;
+                        if (br_rls_gop.value_ptr.* > eff_max_rls_filtered or rls_filtered > eff_max_total_rls) {
                             return .{ .err = .{
                                 .code = .query_too_expensive,
                                 .message = try allocator.dupe(u8, "rls filtered aggregate scan budget exceeded"),
@@ -2943,10 +3153,11 @@ pub const Executor = struct {
                         cur_key_bytes = try allocator.dupe(u8, key_buf.items);
                         const kvs = try allocator.alloc(Value, g_vals.len);
                         var ki: usize = 0;
-                        errdefer {
+                        var kvs_owned = true;
+                        defer if (kvs_owned) {
                             for (kvs[0..ki]) |v| v.deinit(allocator);
                             allocator.free(kvs);
-                        }
+                        };
                         for (g_vals, 0..) |gv, i| {
                             kvs[i] = try gv.clone(allocator);
                             stream_mem_bytes +|= agg_mod.estimateValueMemBytes(gv);
@@ -2959,6 +3170,7 @@ pub const Executor = struct {
                             } };
                         }
                         cur_key_vals = kvs;
+                        kvs_owned = false;
                         const accs = try allocator.alloc(agg_mod.AggAccumulator, agg_spec.aggs.len);
                         for (accs) |*a| a.* = .{};
                         cur_accs = accs;
@@ -3006,21 +3218,32 @@ pub const Executor = struct {
 
         const end_ns = engine.clock.nowNs();
         const elapsed_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
+        var transferred = false;
         const idx_name_dup = if (plan.primary_index_name) |n| try allocator.dupe(u8, n) else null;
-        errdefer if (idx_name_dup) |n| allocator.free(n);
+        defer if (!transferred) {
+            if (idx_name_dup) |n| allocator.free(n);
+        };
 
         if (emit_partials) {
             const partials = if (total_authorized_rows == 0)
                 try allocator.alloc(agg_mod.AggPartialGroup, 0)
             else
                 try table.toPartialGroups(allocator);
+            defer if (!transferred) {
+                for (partials) |*p| p.deinit(allocator);
+                allocator.free(partials);
+            };
+            const empty_items = try allocator.alloc(RecordEnvelope, 0);
+            errdefer allocator.free(empty_items);
+            const empty_refs = try allocator.alloc(RefResult, 0);
+            transferred = true;
             return .{
                 .ok = .{
-                    .items = try allocator.alloc(RecordEnvelope, 0),
+                    .items = empty_items,
                     .count = total_authorized_rows,
                     .next_page_cursor = null,
                     .snapshot_revision = if (auth != null and total_authorized_rows == 0) 0 else cur_rev,
-                    .included_refs = try allocator.alloc(RefResult, 0),
+                    .included_refs = empty_refs,
                     .explain = .{
                         .plan_kind = .aggregate_scan,
                         .index_id = plan.primary_index_id,
@@ -3032,6 +3255,7 @@ pub const Executor = struct {
                         .estimated_cost = plan.estimated_cost,
                         .unindexed_scan_warning = plan.used_unindexed_scan,
                     },
+                    .authorized_scanned = authorized_scanned,
                     .unindexed_scan_warning = plan.used_unindexed_scan,
                     .agg_partials = partials,
                 },
@@ -3071,15 +3295,19 @@ pub const Executor = struct {
         } else {
             agg_res = table.finalizeResult(allocator, agg_spec) catch |err| return mapAggError(allocator, err);
         }
-        errdefer agg_res.deinit(allocator);
+        defer if (!transferred) agg_res.deinit(allocator);
 
+        const empty_items = try allocator.alloc(RecordEnvelope, 0);
+        errdefer allocator.free(empty_items);
+        const empty_refs = try allocator.alloc(RefResult, 0);
+        transferred = true;
         return .{
             .ok = .{
-                .items = try allocator.alloc(RecordEnvelope, 0),
+                .items = empty_items,
                 .count = total_authorized_rows,
                 .next_page_cursor = null,
                 .snapshot_revision = if (auth != null and total_authorized_rows == 0) 0 else cur_rev,
-                .included_refs = try allocator.alloc(RefResult, 0),
+                .included_refs = empty_refs,
                 .explain = .{
                     .plan_kind = .aggregate_scan,
                     .index_id = plan.primary_index_id,
@@ -3091,6 +3319,7 @@ pub const Executor = struct {
                     .estimated_cost = plan.estimated_cost,
                     .unindexed_scan_warning = plan.used_unindexed_scan,
                 },
+                .authorized_scanned = authorized_scanned,
                 .unindexed_scan_warning = plan.used_unindexed_scan,
                 .aggregate_result = agg_res,
             },

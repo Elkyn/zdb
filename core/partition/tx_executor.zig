@@ -163,10 +163,17 @@ pub const TxExecutor = struct {
                                 defer plan_c.deinit(allocator);
                                 if (!plan_c.allowed) return .permission_denied;
                             }
-                            var bound_buf: [1]security.PathVar = undefined;
-                            const bound_vars = extractPartitionBoundVars(boundaries, idx_def.collection_pattern, tx.partition_id, &bound_buf);
-                            if (!rls_eng.isCollectionPatternListFeasible(idx_def.collection_pattern, bound_vars, ctx, membership)) {
-                                return .permission_denied;
+                            if (idx_def.collection_group or std.mem.startsWith(u8, idx_def.collection_pattern, "**/")) {
+                                const cid = BoundaryRegistry.extractCollectionGroupId(idx_def.collection_pattern) orelse return .permission_denied;
+                                if (!rls_eng.isCollectionGroupListFeasible(cid, null, ctx, membership)) {
+                                    return .permission_denied;
+                                }
+                            } else {
+                                var bound_buf: [1]security.PathVar = undefined;
+                                const bound_vars = extractPartitionBoundVars(boundaries, idx_def.collection_pattern, tx.partition_id, &bound_buf);
+                                if (!rls_eng.isCollectionPatternListFeasible(idx_def.collection_pattern, bound_vars, ctx, membership)) {
+                                    return .permission_denied;
+                                }
                             }
                         }
                     }
@@ -288,7 +295,11 @@ pub const TxExecutor = struct {
         }
 
         const idx_def = index_mgr.getIndex(index_id) orelse return true;
-        if (!BoundaryRegistry.matchCollectionOrRecordPattern(idx_def.collection_pattern, ev.record_path)) return false;
+        const matches_pat = if (idx_def.collection_group or std.mem.startsWith(u8, idx_def.collection_pattern, "**/"))
+            BoundaryRegistry.matchCollectionGroupPattern(idx_def.collection_pattern, ev.record_path)
+        else
+            BoundaryRegistry.matchCollectionOrRecordPattern(idx_def.collection_pattern, ev.record_path);
+        if (!matches_pat) return false;
 
         // Only evaluate index keys from row images the caller is authorized to list,
         // preventing binary-search conflict oracles across private<->public transitions.

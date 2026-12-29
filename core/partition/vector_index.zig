@@ -810,6 +810,8 @@ const PartitionVectorState = struct {
     processed_rev: u64 = 0,
     /// index_id -> HnswGraph
     graphs: std.AutoHashMapUnmanaged(u32, *HnswGraph) = .empty,
+    /// index_ids already synced for this partition (even if 0 records matched)
+    synced_def_ids: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     fn clear(self: *PartitionVectorState, allocator: Allocator) void {
         var it = self.graphs.valueIterator();
@@ -818,11 +820,13 @@ const PartitionVectorState = struct {
             allocator.destroy(gp.*);
         }
         self.graphs.clearRetainingCapacity();
+        self.synced_def_ids.clearRetainingCapacity();
     }
 
     fn deinit(self: *PartitionVectorState, allocator: Allocator) void {
         self.clear(allocator);
         self.graphs.deinit(allocator);
+        self.synced_def_ids.deinit(allocator);
     }
 };
 
@@ -832,6 +836,7 @@ pub const VectorIndex = struct {
     rwlock: SyncRwLock = .init,
     defs: std.ArrayList(OwnedVecDef) = .empty,
     partitions: std.StringHashMapUnmanaged(*PartitionVectorState) = .empty,
+    rebuild_count: u64 = 0,
 
     pub fn init(allocator: Allocator, pe: *PartitionEngine) VectorIndex {
         return .{
@@ -892,6 +897,27 @@ pub const VectorIndex = struct {
         if (rev > ps.processed_rev) {
             ps.processed_rev = rev;
         }
+    }
+
+    /// O(1) fast-path revision advance when a commit touched only records that do not match
+    /// any active vector def and `partition_id` is already synced up to `expected_prev_rev`.
+    pub fn tryAdvanceProcessedRevisionIfSynced(
+        self: *VectorIndex,
+        partition_id: []const u8,
+        expected_prev_rev: u64,
+        new_rev: u64,
+    ) bool {
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+        const ps = self.partitions.get(partition_id) orelse return false;
+        if (ps.processed_rev != expected_prev_rev) return false;
+        for (self.defs.items) |def| {
+            if (!ps.synced_def_ids.contains(def.id)) return false;
+        }
+        if (new_rev > ps.processed_rev) {
+            ps.processed_rev = new_rev;
+        }
+        return true;
     }
 
     /// Synchronizes registered `.vector` definitions from `pe.index_mgr`.
@@ -993,7 +1019,11 @@ pub const VectorIndex = struct {
             try self.indexDocIntoPartitionLocked(ps, rec.path, rec.payload);
             count += 1;
         }
+        for (self.defs.items) |def| {
+            try ps.synced_def_ids.put(self.allocator, def.id, {});
+        }
         ps.processed_rev = snap_rev;
+        self.rebuild_count += 1;
         return count;
     }
 
@@ -1014,7 +1044,7 @@ pub const VectorIndex = struct {
 
         // Ensure any newly-added vector index def gets populated via snapshot rebuild
         for (self.defs.items) |def| {
-            if (!ps.graphs.contains(def.id)) {
+            if (!ps.synced_def_ids.contains(def.id)) {
                 return self.rebuildPartitionLocked(partition_id);
             }
         }
@@ -1037,19 +1067,28 @@ pub const VectorIndex = struct {
         }
 
         for (events) |ev| {
-            if (ev.op == .delete) {
-                try self.indexDocIntoPartitionLocked(ps, ev.record_path, null);
-            } else {
-                const live = try self.pe.getEnvelopeDirect(partition_id, ev.record_path, null);
-                defer if (live) |r| r.deinit(self.allocator);
-                if (live) |r| {
-                    if (r.deleted) {
-                        try self.indexDocIntoPartitionLocked(ps, ev.record_path, null);
-                    } else {
-                        try self.indexDocIntoPartitionLocked(ps, ev.record_path, r.payload);
-                    }
-                } else {
+            var matches_any = false;
+            for (self.defs.items) |def| {
+                if (model.BoundaryRegistry.matchCollectionOrRecordPattern(def.collection_pattern, ev.record_path)) {
+                    matches_any = true;
+                    break;
+                }
+            }
+            if (matches_any) {
+                if (ev.op == .delete) {
                     try self.indexDocIntoPartitionLocked(ps, ev.record_path, null);
+                } else {
+                    const live = try self.pe.getEnvelopeDirect(partition_id, ev.record_path, null);
+                    defer if (live) |r| r.deinit(self.allocator);
+                    if (live) |r| {
+                        if (r.deleted) {
+                            try self.indexDocIntoPartitionLocked(ps, ev.record_path, null);
+                        } else {
+                            try self.indexDocIntoPartitionLocked(ps, ev.record_path, r.payload);
+                        }
+                    } else {
+                        try self.indexDocIntoPartitionLocked(ps, ev.record_path, null);
+                    }
                 }
             }
             if (ev.revision > ps.processed_rev) {
@@ -1261,4 +1300,91 @@ test "extractVectorFromValueAlloc supports JSON number arrays and packed f32 byt
     const bad_elems = [_]Value{ .{ .float64 = math.nan(f64) }, .{ .float64 = 1.0 } };
     try testing.expect((try extractVectorFromValueAlloc(testing.allocator, .{ .array = &bad_elems }, 2)) == null);
     try testing.expect((try extractVectorFromValueAlloc(testing.allocator, v_arr, 4)) == null);
+}
+
+test "VectorIndex synced_def_ids prevents repeated full rebuilds when unrelated vector def has 0 docs" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    var rng = io_mod.Rng.init(4242);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "vec_no_rebuild", .{});
+    defer lsm.close();
+
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    // Register a vector index on /orgs/$orgId/articles/$id (0 docs in partition "acme")
+    try pe.index_mgr.addIndex(.{
+        .id = 10,
+        .name = "articles_emb",
+        .collection_pattern = "/orgs/$orgId/articles/$id",
+        .kind = .vector,
+        .fields = &.{.{ .name = "emb", .direction = .asc }},
+        .state = .ready,
+        .vector_dims = 4,
+        .vector_metric = .cosine,
+    });
+
+    var vi = VectorIndex.init(testing.allocator, &pe);
+    defer vi.deinit();
+    try vi.syncFromIndexManager();
+
+    // Cold catchUp performs exactly 1 initial snapshot rebuild and marks def 10 synced
+    _ = try vi.catchUp("acme", 256);
+    try testing.expectEqual(@as(u64, 1), vi.rebuild_count);
+
+    // Write 30 records to an UNRELATED collection /orgs/acme/posts/* and call catchUp after each write
+    var pbuf: [64]u8 = undefined;
+    var mbuf: [32]u8 = undefined;
+    for (0..30) |i| {
+        const p_str = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d}", .{i});
+        const m_str = try std.fmt.bufPrint(&mbuf, "m{d}", .{i});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "title", .value = .{ .string = "hello" } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try pe.mutate(.{
+            .client_id = "c1",
+            .mutation_id = m_str,
+            .op = .set,
+            .path = try Path.parse(p_str),
+            .payload = doc,
+        }, null)).deinit(testing.allocator);
+
+        _ = try vi.catchUp("acme", 256);
+        // Must NEVER re-trigger full snapshot rebuild when def 10 has 0 docs!
+        try testing.expectEqual(@as(u64, 1), vi.rebuild_count);
+    }
+
+    try testing.expectEqual(@as(usize, 0), vi.activeVectorCount("acme", 10));
+    try testing.expectEqual(@as(u64, 30), vi.partitions.get("acme").?.processed_rev);
+
+    // Adding a second vector def DOES trigger 1 rebuild on next catchUp, then stays at 2
+    try pe.index_mgr.addIndex(.{
+        .id = 11,
+        .name = "notes_emb",
+        .collection_pattern = "/orgs/$orgId/notes/$id",
+        .kind = .vector,
+        .fields = &.{.{ .name = "emb", .direction = .asc }},
+        .state = .ready,
+        .vector_dims = 4,
+        .vector_metric = .l2,
+    });
+    try vi.syncFromIndexManager();
+    _ = try vi.catchUp("acme", 256);
+    try testing.expectEqual(@as(u64, 2), vi.rebuild_count);
+    _ = try vi.catchUp("acme", 256);
+    try testing.expectEqual(@as(u64, 2), vi.rebuild_count);
 }

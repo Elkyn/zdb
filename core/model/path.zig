@@ -587,7 +587,7 @@ pub const BoundaryRegistry = struct {
     pub fn isValidCollectionGroupId(cid: []const u8) bool {
         if (cid.len == 0 or cid.len > max_segment_bytes) return false;
         if (!std.unicode.utf8ValidateSlice(cid)) return false;
-        if (std.mem.eql(u8, cid, ".") or std.mem.eql(u8, cid, "..") or std.mem.eql(u8, cid, "*")) return false;
+        if (std.mem.eql(u8, cid, ".") or std.mem.eql(u8, cid, "..") or std.mem.eql(u8, cid, "*") or std.mem.eql(u8, cid, "**")) return false;
         if (cid[0] == '$') return false;
         for (cid) |c| {
             if (c == '/' or c == 0) return false;
@@ -728,4 +728,13 @@ test "BoundaryRegistry.initAuto resolves arbitrary nested collections uniformly 
     defer testing.allocator.free(expected_pid);
     try testing.expectEqualStrings(expected_pid, r_msg.partition_id);
     try testing.expectEqualStrings("/orgs/acme/messages/m1", r_msg.boundary_path.bytes);
+
+    // Collection-group ID validation rejects ".", "..", "*", "**", "$var", empty
+    try testing.expect(BoundaryRegistry.isValidCollectionGroupId("comments"));
+    try testing.expect(!BoundaryRegistry.isValidCollectionGroupId(""));
+    try testing.expect(!BoundaryRegistry.isValidCollectionGroupId("."));
+    try testing.expect(!BoundaryRegistry.isValidCollectionGroupId(".."));
+    try testing.expect(!BoundaryRegistry.isValidCollectionGroupId("*"));
+    try testing.expect(!BoundaryRegistry.isValidCollectionGroupId("**"));
+    try testing.expect(!BoundaryRegistry.isValidCollectionGroupId("$id"));
 }

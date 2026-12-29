@@ -26,6 +26,7 @@ pub const IndexManagerError = error{
     TypeMismatch,
     OutOfMemory,
 };
+pub const IndexError = IndexManagerError;
 
 /// Looks up a field by exact key first, then falls back to `.`-delimited nested object traversal.
 pub fn getFieldByName(doc: Value, name: []const u8) Value {
@@ -146,7 +147,7 @@ pub const IndexManager = struct {
         self.indexes.deinit(self.allocator);
     }
 
-    pub fn addIndex(self: *IndexManager, def: IndexDef) IndexManagerError!void {
+    pub fn validateDef(def: IndexDef) IndexError!void {
         if (def.id == 0 or def.name.len == 0 or def.collection_pattern.len == 0) {
             return error.InvalidIndexDef;
         }
@@ -157,6 +158,9 @@ pub const IndexManager = struct {
         }
         if (def.kind != .fulltext and !(def.kind == .scalar and def.collection_group) and def.fields.len == 0) {
             return error.InvalidIndexDef;
+        }
+        for (def.fields) |f| {
+            if (f.name.len == 0) return error.InvalidIndexDef;
         }
         if (def.kind == .array_contains and def.fields.len != 1) {
             return error.InvalidIndexDef;
@@ -170,6 +174,10 @@ pub const IndexManager = struct {
             if (def.fields[def.fields.len - 1].name.len == 0 or def.fields[def.fields.len - 1].direction != .asc) return error.InvalidIndexDef;
             if (def.geo_min_level < 1 or def.geo_max_level > 30 or def.geo_min_level > def.geo_max_level) return error.InvalidIndexDef;
         }
+    }
+
+    pub fn addIndex(self: *IndexManager, def: IndexDef) IndexManagerError!void {
+        try validateDef(def);
         for (self.indexes.items) |existing| {
             if (existing.id == def.id) return error.DuplicateIndexId;
         }
@@ -244,6 +252,7 @@ pub const IndexManager = struct {
         for (self.indexes.items) |*idx| {
             if (idx.state == .dropping) continue;
             if (idx.kind != def.kind) continue;
+            if (idx.collection_group != def.collection_group) continue;
             if (!std.mem.eql(u8, idx.collection_pattern, def.collection_pattern)) continue;
             if (idx.fields.len != def.fields.len) continue;
             var all_match = true;
@@ -255,6 +264,9 @@ pub const IndexManager = struct {
             }
             if (idx.kind == .vector) {
                 if (idx.vector_dims != def.vector_dims or idx.vector_metric != def.vector_metric) continue;
+            }
+            if (idx.kind == .geo) {
+                if (idx.geo_curve != def.geo_curve or idx.geo_min_level != def.geo_min_level or idx.geo_max_level != def.geo_max_level) continue;
             }
             if (all_match) return idx.asView();
         }
@@ -1208,4 +1220,68 @@ test "extractIndexKeyPathView rejects trailing garbage in both zero-copy and esc
     try esc_buf.appendSlice(alloc, &.{ 0x01, 0x02 });
 
     try testing.expectError(error.InvalidEncoding, IndexManager.extractIndexKeyPathView(esc_buf.items, &def, alloc));
+}
+
+test "IndexManager.validateDef and findMatchingIndex cover collection_group and geo parameters" {
+    const testing = std.testing;
+    var mgr = IndexManager.init(testing.allocator);
+    defer mgr.deinit();
+
+    // Reject empty field name
+    try testing.expectError(error.InvalidIndexDef, IndexManager.validateDef(.{
+        .id = 1,
+        .name = "bad_field",
+        .collection_pattern = "/orgs/$orgId/posts/$postId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "", .direction = .asc }},
+    }));
+
+    // Reject invalid geo levels and DESC geo field
+    try testing.expectError(error.InvalidIndexDef, IndexManager.validateDef(.{
+        .id = 2,
+        .name = "bad_geo_dir",
+        .collection_pattern = "/places/$id",
+        .kind = .geo,
+        .fields = &.{.{ .name = "loc", .direction = .desc }},
+    }));
+    try testing.expectError(error.InvalidIndexDef, IndexManager.validateDef(.{
+        .id = 3,
+        .name = "bad_geo_lvl",
+        .collection_pattern = "/places/$id",
+        .kind = .geo,
+        .fields = &.{.{ .name = "loc", .direction = .asc }},
+        .geo_min_level = 20,
+        .geo_max_level = 10,
+    }));
+
+    // Allow pure collection_group presence scalar index (fields.len == 0)
+    const cg_def = IndexDef{
+        .id = 4,
+        .name = "cg_comments",
+        .collection_pattern = "**/comments",
+        .kind = .scalar,
+        .fields = &.{},
+        .collection_group = true,
+    };
+    try mgr.addIndex(cg_def);
+    try testing.expect(mgr.findMatchingIndex(cg_def) != null);
+    var non_cg = cg_def;
+    non_cg.collection_group = false;
+    try testing.expect(mgr.findMatchingIndex(non_cg) == null);
+
+    // Geo findMatchingIndex distinguishes geo_min_level / geo_max_level
+    const geo_def = IndexDef{
+        .id = 5,
+        .name = "places_geo",
+        .collection_pattern = "/places/$id",
+        .kind = .geo,
+        .fields = &.{.{ .name = "loc", .direction = .asc }},
+        .geo_min_level = 4,
+        .geo_max_level = 16,
+    };
+    try mgr.addIndex(geo_def);
+    try testing.expect(mgr.findMatchingIndex(geo_def) != null);
+    var geo_diff = geo_def;
+    geo_diff.geo_max_level = 20;
+    try testing.expect(mgr.findMatchingIndex(geo_diff) == null);
 }

@@ -931,19 +931,15 @@ pub const RaftNode = struct {
     pub fn validateCommand(self: *const RaftNode, cmd: RaftCommand) anyerror!void {
         switch (cmd) {
             .add_index => |def| {
-                if (def.collection_pattern.len == 0 or (def.id != 0 and def.name.len == 0)) {
+                if (def.id != 0 and def.name.len == 0) {
                     return error.InvalidIndexDef;
                 }
-                if (def.kind != .fulltext and def.fields.len == 0) {
-                    return error.InvalidIndexDef;
+                var check_def = def;
+                if (check_def.id == 0) {
+                    check_def.id = 1;
+                    if (check_def.name.len == 0) check_def.name = "idx_auto";
                 }
-                if (def.kind == .array_contains and def.fields.len != 1) {
-                    return error.InvalidIndexDef;
-                }
-                if (def.kind == .vector) {
-                    if (def.fields.len != 1 or def.fields[0].name.len == 0) return error.InvalidIndexDef;
-                    if (def.vector_dims == 0 or def.vector_dims > model.max_vector_dimensions) return error.InvalidIndexDef;
-                }
+                try partition.IndexManager.validateDef(check_def);
             },
             .set_index_state => |s| {
                 // Note: do not require `getIndex(s.index_id) != null` here because a caller may
@@ -2801,18 +2797,16 @@ pub const RaftNode = struct {
                 return null;
             },
             .add_index => |raw_def| {
-                if (raw_def.collection_pattern.len == 0 or (raw_def.id != 0 and raw_def.name.len == 0)) {
+                if (raw_def.id != 0 and raw_def.name.len == 0) {
                     return error.InvalidIndexDef;
                 }
-                if (raw_def.kind != .fulltext and raw_def.fields.len == 0) {
-                    return error.InvalidIndexDef;
-                }
-                if (raw_def.kind == .array_contains and raw_def.fields.len != 1) {
-                    return error.InvalidIndexDef;
-                }
-                if (raw_def.kind == .vector) {
-                    if (raw_def.fields.len != 1 or raw_def.fields[0].name.len == 0) return error.InvalidIndexDef;
-                    if (raw_def.vector_dims == 0 or raw_def.vector_dims > model.max_vector_dimensions) return error.InvalidIndexDef;
+                {
+                    var check_def = raw_def;
+                    if (check_def.id == 0) {
+                        check_def.id = 1;
+                        if (check_def.name.len == 0) check_def.name = "idx_auto";
+                    }
+                    try partition.IndexManager.validateDef(check_def);
                 }
 
                 var def = raw_def;
@@ -2838,6 +2832,10 @@ pub const RaftNode = struct {
                     } else {
                         return error.IndexIdConflict;
                     }
+                }
+
+                if (!already_exists) {
+                    try partition.IndexManager.validateDef(def);
                 }
 
                 if (!already_exists and def.state == .ready and def.kind != .fulltext and def.kind != .vector) {
@@ -3096,9 +3094,15 @@ pub const RaftNode = struct {
             while (try it.next()) |kv| {
                 var arena = std.heap.ArenaAllocator.init(self.allocator);
                 defer arena.deinit();
-                const def = try decodeIndexDefValue(arena.allocator(), kv.value);
+                const def = decodeIndexDefValue(arena.allocator(), kv.value) catch |err| {
+                    std.log.warn("zdb: skipping corrupt persisted raft index catalog entry: {s}", .{@errorName(err)});
+                    continue;
+                };
                 self.pe.index_mgr.addIndex(def) catch |err| switch (err) {
                     error.DuplicateIndexId => {},
+                    error.InvalidIndexDef => {
+                        std.log.warn("zdb: skipping invalid persisted raft index catalog entry id={d} name='{s}'", .{ def.id, def.name });
+                    },
                     else => return err,
                 };
             }
@@ -3230,6 +3234,7 @@ pub const RaftNode = struct {
 
 fn indexDefsCanonicalEqual(a: IndexDef, b: IndexDef) bool {
     if (a.kind != b.kind) return false;
+    if (a.collection_group != b.collection_group) return false;
     if (!std.mem.eql(u8, a.collection_pattern, b.collection_pattern)) return false;
     if (a.fields.len != b.fields.len) return false;
     for (a.fields, b.fields) |af, bf| {
@@ -3237,6 +3242,9 @@ fn indexDefsCanonicalEqual(a: IndexDef, b: IndexDef) bool {
     }
     if (a.kind == .vector) {
         if (a.vector_dims != b.vector_dims or a.vector_metric != b.vector_metric) return false;
+    }
+    if (a.kind == .geo) {
+        if (a.geo_curve != b.geo_curve or a.geo_min_level != b.geo_min_level or a.geo_max_level != b.geo_max_level) return false;
     }
     return true;
 }
@@ -3360,6 +3368,15 @@ fn encodeIndexDefValue(allocator: Allocator, def: IndexDef) Allocator.Error![]u8
         try wire.writeU16Le(&buf, allocator, def.vector_m);
         try wire.writeU16Le(&buf, allocator, def.vector_ef_construction);
     }
+    if (def.kind == .geo or def.collection_group) {
+        var v3_flags: u8 = 0;
+        if (def.kind == .geo) v3_flags |= 0x02;
+        if (def.collection_group) v3_flags |= 0x04;
+        try buf.append(allocator, v3_flags);
+        if (def.kind == .geo) {
+            try buf.appendSlice(allocator, &.{ @backingInt(def.geo_curve), def.geo_min_level, def.geo_max_level });
+        }
+    }
     return buf.toOwnedSlice(allocator);
 }
 
@@ -3386,6 +3403,10 @@ fn decodeIndexDefValue(alloc: Allocator, bytes: []const u8) !IndexDef {
     var vector_metric: model.VectorMetric = .cosine;
     var vector_m: u16 = model.default_vector_m;
     var vector_ef_c: u16 = model.default_vector_ef_construction;
+    var geo_curve: model.GeoCurve = .hilbert64;
+    var geo_min_level: u8 = model.default_geo_min_level;
+    var geo_max_level: u8 = model.default_geo_max_level;
+    var collection_group: bool = false;
     if (kind == .vector and pos < bytes.len) {
         vector_dims = try wire.readU32Le(bytes, &pos);
         if (pos >= bytes.len) return error.UnexpectedEof;
@@ -3393,6 +3414,18 @@ fn decodeIndexDefValue(alloc: Allocator, bytes: []const u8) !IndexDef {
         pos += 1;
         vector_m = try wire.readU16Le(bytes, &pos);
         vector_ef_c = try wire.readU16Le(bytes, &pos);
+    }
+    if (pos < bytes.len) {
+        const v3_flags = bytes[pos];
+        pos += 1;
+        collection_group = (v3_flags & 0x04) != 0;
+        if ((v3_flags & 0x02) != 0) {
+            if (pos + 3 > bytes.len) return error.UnexpectedEof;
+            geo_curve = std.enums.fromInt(model.GeoCurve, bytes[pos]) orelse return error.InvalidEncoding;
+            geo_min_level = bytes[pos + 1];
+            geo_max_level = bytes[pos + 2];
+            pos += 3;
+        }
     }
     if (pos != bytes.len) return error.InvalidEncoding;
     return .{
@@ -3407,6 +3440,10 @@ fn decodeIndexDefValue(alloc: Allocator, bytes: []const u8) !IndexDef {
         .vector_metric = vector_metric,
         .vector_m = vector_m,
         .vector_ef_construction = vector_ef_c,
+        .geo_curve = geo_curve,
+        .geo_min_level = geo_min_level,
+        .geo_max_level = geo_max_level,
+        .collection_group = collection_group,
     };
 }
 

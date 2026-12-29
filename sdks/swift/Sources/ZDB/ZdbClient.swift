@@ -15,11 +15,38 @@ public struct ResultEnvelope<T: Sendable>: Sendable {
     public let databaseEpoch: UInt64
     public let nextPageCursor: PageCursor?
     public let includedRefs: [RefResult]
+    /// Vector distances aligned 1:1 with `data`. In hybrid queries, lexical-only hits carry `Float.nan`;
+    /// use `normalizedDistances` or `finiteDistance(at:)` for optional access.
     public let distances: [Float]
     public let scores: [Float]
     public let bm25Scores: [Float]
     public let aggregateResult: AggregateResult?
+    /// Great-circle geo distances in meters aligned 1:1 with `data` for geo NEAR queries.
     public let geoDistances: [Float]
+
+    /// Vector distances normalized to `nil` for non-finite (`NaN`) slots such as lexical-only hybrid hits.
+    public var normalizedDistances: [Float?] {
+        distances.map { $0.isFinite ? $0 : nil }
+    }
+
+    /// Geo distances normalized to `nil` for non-finite slots.
+    public var normalizedGeoDistances: [Float?] {
+        geoDistances.map { $0.isFinite ? $0 : nil }
+    }
+
+    /// Returns the finite vector distance for the item at `index`, or `nil` if absent/non-finite.
+    public func finiteDistance(at index: Int) -> Float? {
+        guard index >= 0 && index < distances.count else { return nil }
+        let d = distances[index]
+        return d.isFinite ? d : nil
+    }
+
+    /// Returns the finite geo distance (meters) for the item at `index`, or `nil` if absent/non-finite.
+    public func finiteGeoDistance(at index: Int) -> Float? {
+        guard index >= 0 && index < geoDistances.count else { return nil }
+        let d = geoDistances[index]
+        return d.isFinite ? d : nil
+    }
 
     public init(
         data: T,
@@ -757,14 +784,44 @@ public final class ZdbClient: @unchecked Sendable {
         ZdbBuilder(client: self, path: path)
     }
 
+    /// Returns a read-only `ZdbCollectionGroupBuilder` spanning all sub-collections named
+    /// `collectionId` without exposing document write methods (`set`/`patch`/`delete`) or `watch()`.
     public func collectionGroup(
         _ collectionId: String,
         scopePrefix: String? = nil,
         minDepth: UInt16? = nil,
         maxDepth: UInt16? = nil
-    ) throws -> ZdbBuilder {
-        try ZdbBuilder(client: self, path: scopePrefix ?? "/")
-            .collectionGroup(collectionId, scopePrefix: scopePrefix, minDepth: minDepth, maxDepth: maxDepth)
+    ) throws -> ZdbCollectionGroupBuilder {
+        let spec = CollectionGroupSpec(
+            collectionId: collectionId,
+            scopePrefix: scopePrefix,
+            minDepth: minDepth,
+            maxDepth: maxDepth
+        )
+        try spec.validate()
+        return try ZdbCollectionGroupBuilder(client: self, spec: spec)
+    }
+
+    internal static func isServerOnlyRankedOrAggregate(_ req: QueryRequest) -> Bool {
+        req.hybrid != nil || req.vector != nil || req.aggregate != nil || req.fulltext != nil
+    }
+
+    internal static func validateWatchSupported(_ req: QueryRequest) throws {
+        if req.hybrid != nil {
+            throw ZdbError(code: .invalidArgument, message: "watch() is not supported on hybrid queries")
+        }
+        if req.vector != nil {
+            throw ZdbError(code: .invalidArgument, message: "watch() is not supported on vector queries")
+        }
+        if req.aggregate != nil {
+            throw ZdbError(code: .invalidArgument, message: "watch() is not supported on aggregate queries")
+        }
+        if req.collectionGroup != nil {
+            throw ZdbError(code: .invalidArgument, message: "watch() is not supported on collectionGroup queries")
+        }
+        if req.geo != nil {
+            throw ZdbError(code: .invalidArgument, message: "watch() is not supported on geo queries")
+        }
     }
 
     internal func executeExactGet(_ req: QueryRequest) async throws -> ResultEnvelope<ZdbValue> {
@@ -813,7 +870,7 @@ public final class ZdbClient: @unchecked Sendable {
     internal func executeList(_ req: QueryRequest) async throws -> ResultEnvelope<[RecordEnvelope]> {
         let session = try store.requireUnlockedSession("listing cached records")
         if !isOnline {
-            return store.queryWithOverlay(req)
+            return try store.queryWithOverlay(req)
         }
         let resp = try await transport.executeQuery(req)
         try store.assertSessionCurrent(session, operation: "listing cached records")
@@ -822,9 +879,20 @@ public final class ZdbClient: @unchecked Sendable {
             try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
         }
         try store.assertSessionCurrent(session, operation: "listing cached records")
-        let scopePath = req.collectionGroup?.scopePrefix ?? req.path
+        let scopePath = req.collectionGroup?.scopePrefix ?? (req.collectionGroup != nil ? "/" : req.path)
         let hasPending = store.hasPendingWrites(at: scopePath)
-        let finalItems = hasPending ? store.overlayServerList(resp.items, req: req) : resp.items
+        let finalItems: [RecordEnvelope]
+        let finalGeoDistances: [Float]
+        if !hasPending || Self.isServerOnlyRankedOrAggregate(req) {
+            // Never run local pending-write overlay replacement on ranked/server-only modes
+            // (hybrid, vector, aggregate, fulltext) so server scores/distances/ranking never desync.
+            finalItems = resp.items
+            finalGeoDistances = resp.geoDistances
+        } else {
+            let overlaid = store.overlayServerListWithGeo(resp.items, req: req)
+            finalItems = overlaid.items
+            finalGeoDistances = (req.geo != nil) ? overlaid.geoDistances : resp.geoDistances
+        }
         return ResultEnvelope(
             data: finalItems,
             source: .server,
@@ -838,7 +906,7 @@ public final class ZdbClient: @unchecked Sendable {
             scores: resp.scores,
             bm25Scores: resp.bm25Scores,
             aggregateResult: resp.aggregateResult,
-            geoDistances: resp.geoDistances
+            geoDistances: finalGeoDistances
         )
     }
 
@@ -870,7 +938,7 @@ public final class ZdbClient: @unchecked Sendable {
     internal func executeCount(_ req: QueryRequest) async throws -> ResultEnvelope<UInt64> {
         let session = try store.requireUnlockedSession("counting cached records")
         if !isOnline {
-            let local = store.queryWithOverlay(req)
+            let local = try store.queryWithOverlay(req)
             return ResultEnvelope(
                 data: UInt64(local.data.count),
                 source: .cache,
@@ -884,8 +952,11 @@ public final class ZdbClient: @unchecked Sendable {
         try store.assertSessionCurrent(session, operation: "counting cached records")
         try store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration: session.authGeneration)
         try store.assertSessionCurrent(session, operation: "counting cached records")
-        let hasPending = store.hasPendingWrites(at: req.path)
-        let finalCount = hasPending ? UInt64(store.overlayServerList(resp.items, req: req).count) : resp.count
+        let scopePath = req.collectionGroup?.scopePrefix ?? (req.collectionGroup != nil ? "/" : req.path)
+        let hasPending = store.hasPendingWrites(at: scopePath)
+        let finalCount = (hasPending && !Self.isServerOnlyRankedOrAggregate(req))
+            ? UInt64(store.overlayServerList(resp.items, req: req).count)
+            : resp.count
         return ResultEnvelope(
             data: finalCount,
             source: .server,
@@ -1257,6 +1328,9 @@ public final class ZdbClient: @unchecked Sendable {
         query: QueryRequest?,
         callback: @escaping @Sendable (ResultEnvelope<[RecordEnvelope]>) -> Void
     ) async throws -> () -> Void {
+        if let q = query {
+            try Self.validateWatchSupported(q)
+        }
         let id = UUID()
         let entry = WatcherEntry(id: id, path: path, isCollection: isCollection, query: query, callback: callback)
         registerWatcher(entry)
@@ -1310,8 +1384,9 @@ public final class ZdbClient: @unchecked Sendable {
                 if !related { continue }
             }
             if w.isCollection, let q = w.query {
-                let env = store.queryWithOverlay(q)
-                w.callback(env)
+                if let env = try? store.queryWithOverlay(q) {
+                    w.callback(env)
+                }
             } else {
                 let env = store.readWithOverlay(at: w.path)
                 let recs: [RecordEnvelope] = env.data.isAbsent ? [] : [
@@ -1940,6 +2015,21 @@ public final class ZdbBuilder: @unchecked Sendable {
     }
 
     public func watch(_ callback: @escaping @Sendable (ResultEnvelope<[RecordEnvelope]>) -> Void) async throws -> () -> Void {
+        if hybridVal != nil {
+            throw ZdbError(code: .invalidArgument, message: "watch() is not supported on hybrid queries")
+        }
+        if vectorVal != nil {
+            throw ZdbError(code: .invalidArgument, message: "watch() is not supported on vector queries")
+        }
+        if !aggExprs.isEmpty || !groupByFields.isEmpty || !groupOrderByList.isEmpty || groupLimitVal != nil {
+            throw ZdbError(code: .invalidArgument, message: "watch() is not supported on aggregate queries")
+        }
+        if collectionGroupVal != nil {
+            throw ZdbError(code: .invalidArgument, message: "watch() is not supported on collectionGroup queries")
+        }
+        if geoVal != nil {
+            throw ZdbError(code: .invalidArgument, message: "watch() is not supported on geo queries")
+        }
         let query = hasQueryModifiers ? buildRequest(exactGet: false) : nil
         return try await client.addWatch(path: path, isCollection: hasQueryModifiers, query: query, callback: callback)
     }
@@ -2046,5 +2136,236 @@ public final class ZdbBuilder: @unchecked Sendable {
             rangeReads: rangeReads,
             ops: ops
         ))
+    }
+}
+
+/// Dedicated read-only query builder for `client.collectionGroup(...)`.
+/// Supports query/filter/geo/aggregate/orderBy/limit/pageCursor/get/list/count/explain
+/// without exposing document write methods (`set`, `patch`, `increment`, `compareAndSet`, `delete`, `transaction`)
+/// or realtime `watch()`.
+public final class ZdbCollectionGroupBuilder: @unchecked Sendable {
+    public let collectionId: String
+    public let scopePrefix: String?
+    public let minDepth: UInt16?
+    public let maxDepth: UInt16?
+    private let builder: ZdbBuilder
+
+    internal init(client: ZdbClient, spec: CollectionGroupSpec) throws {
+        try spec.validate()
+        self.collectionId = spec.collectionId
+        self.scopePrefix = spec.scopePrefix
+        self.minDepth = spec.minDepth
+        self.maxDepth = spec.maxDepth
+        let b = ZdbBuilder(client: client, path: spec.scopePrefix ?? "/")
+        _ = try b.collectionGroup(
+            spec.collectionId,
+            scopePrefix: spec.scopePrefix,
+            minDepth: spec.minDepth,
+            maxDepth: spec.maxDepth
+        )
+        self.builder = b
+    }
+
+    @discardableResult
+    public func `where`(_ field: String, _ op: FilterOp, _ value: ZdbValue) -> ZdbCollectionGroupBuilder {
+        _ = builder.where(field, op, value)
+        return self
+    }
+
+    @discardableResult
+    public func `where`(_ field: String, _ op: String, _ value: ZdbValue) throws -> ZdbCollectionGroupBuilder {
+        _ = try builder.where(field, op, value)
+        return self
+    }
+
+    @discardableResult
+    public func or(_ groups: [[QueryFilter]]) -> ZdbCollectionGroupBuilder {
+        _ = builder.or(groups)
+        return self
+    }
+
+    @discardableResult
+    public func fulltext(_ query: String, field: String = "") -> ZdbCollectionGroupBuilder {
+        _ = builder.fulltext(query, field: field)
+        return self
+    }
+
+    @discardableResult
+    public func nearVector(
+        _ field: String,
+        _ values: [Float],
+        metric: VectorMetric = .cosine,
+        efSearch: UInt16 = 0,
+        maxDistance: Float? = nil
+    ) throws -> ZdbCollectionGroupBuilder {
+        _ = try builder.nearVector(field, values, metric: metric, efSearch: efSearch, maxDistance: maxDistance)
+        return self
+    }
+
+    @discardableResult
+    public func hybrid(_ spec: HybridRrfSpec = HybridRrfSpec()) throws -> ZdbCollectionGroupBuilder {
+        _ = try builder.hybrid(spec)
+        return self
+    }
+
+    @discardableResult
+    public func bm25(
+        rrfK: UInt32 = 60,
+        k1: Float = 1.2,
+        b: Float = 0.75,
+        bm25K: UInt32 = 0,
+        candidateMultiplier: UInt16 = 4,
+        ftMatchMode: FulltextMatchMode = .allTerms
+    ) throws -> ZdbCollectionGroupBuilder {
+        _ = try builder.bm25(
+            rrfK: rrfK,
+            k1: k1,
+            b: b,
+            bm25K: bm25K,
+            candidateMultiplier: candidateMultiplier,
+            ftMatchMode: ftMatchMode
+        )
+        return self
+    }
+
+    @discardableResult
+    public func aggregate(_ aggs: [AggExpr]) throws -> ZdbCollectionGroupBuilder {
+        _ = try builder.aggregate(aggs)
+        return self
+    }
+
+    @discardableResult
+    public func aggregate(_ aggs: AggExpr...) throws -> ZdbCollectionGroupBuilder {
+        _ = try builder.aggregate(aggs)
+        return self
+    }
+
+    @discardableResult
+    public func groupBy(_ fields: [String]) -> ZdbCollectionGroupBuilder {
+        _ = builder.groupBy(fields)
+        return self
+    }
+
+    @discardableResult
+    public func groupBy(_ fields: String...) -> ZdbCollectionGroupBuilder {
+        _ = builder.groupBy(fields)
+        return self
+    }
+
+    @discardableResult
+    public func groupOrderBy(_ field: String, _ direction: SortDirection = .asc) -> ZdbCollectionGroupBuilder {
+        _ = builder.groupOrderBy(field, direction)
+        return self
+    }
+
+    @discardableResult
+    public func groupOrderBy(_ field: String, _ direction: String) throws -> ZdbCollectionGroupBuilder {
+        _ = try builder.groupOrderBy(field, direction)
+        return self
+    }
+
+    @discardableResult
+    public func groupLimit(_ n: UInt32) -> ZdbCollectionGroupBuilder {
+        _ = builder.groupLimit(n)
+        return self
+    }
+
+    @discardableResult
+    public func nearGeo(
+        _ field: String,
+        lat: Double,
+        lng: Double,
+        radiusMeters: Double
+    ) throws -> ZdbCollectionGroupBuilder {
+        _ = try builder.nearGeo(field, lat: lat, lng: lng, radiusMeters: radiusMeters)
+        return self
+    }
+
+    @discardableResult
+    public func withinBox(
+        _ field: String,
+        minLat: Double,
+        minLng: Double,
+        maxLat: Double,
+        maxLng: Double
+    ) throws -> ZdbCollectionGroupBuilder {
+        _ = try builder.withinBox(field, minLat: minLat, minLng: minLng, maxLat: maxLat, maxLng: maxLng)
+        return self
+    }
+
+    @discardableResult
+    public func orderBy(_ field: String, _ direction: SortDirection = .asc) -> ZdbCollectionGroupBuilder {
+        _ = builder.orderBy(field, direction)
+        return self
+    }
+
+    @discardableResult
+    public func orderBy(_ field: String, _ direction: String) throws -> ZdbCollectionGroupBuilder {
+        _ = try builder.orderBy(field, direction)
+        return self
+    }
+
+    @discardableResult
+    public func limit(_ n: UInt32) -> ZdbCollectionGroupBuilder {
+        _ = builder.limit(n)
+        return self
+    }
+
+    @discardableResult
+    public func select(_ fields: String...) -> ZdbCollectionGroupBuilder {
+        for f in fields {
+            _ = builder.select(f)
+        }
+        return self
+    }
+
+    @discardableResult
+    public func countOnly(_ enabled: Bool = true) -> ZdbCollectionGroupBuilder {
+        _ = builder.countOnly(enabled)
+        return self
+    }
+
+    @discardableResult
+    public func include(_ refFields: String...) -> ZdbCollectionGroupBuilder {
+        for rf in refFields {
+            _ = builder.include(rf)
+        }
+        return self
+    }
+
+    @discardableResult
+    public func cursor(_ pc: PageCursor) -> ZdbCollectionGroupBuilder {
+        _ = builder.cursor(pc)
+        return self
+    }
+
+    @discardableResult
+    public func pageCursor(_ pc: PageCursor) -> ZdbCollectionGroupBuilder {
+        _ = builder.cursor(pc)
+        return self
+    }
+
+    public func buildRequest(exactGet: Bool = false) -> QueryRequest {
+        builder.buildRequest(exactGet: exactGet)
+    }
+
+    public func get() async throws -> ResultEnvelope<[RecordEnvelope]> {
+        try await builder.list()
+    }
+
+    public func list() async throws -> ResultEnvelope<[RecordEnvelope]> {
+        try await builder.list()
+    }
+
+    public func executeAggregate() async throws -> ResultEnvelope<AggregateResult> {
+        try await builder.executeAggregate()
+    }
+
+    public func count() async throws -> ResultEnvelope<UInt64> {
+        try await builder.count()
+    }
+
+    public func explain() async throws -> ExplainReport {
+        try await builder.explain()
     }
 }

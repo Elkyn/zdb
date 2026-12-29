@@ -1235,6 +1235,24 @@ export function decodeAuthResp(payload: Uint8Array): AuthResp {
   };
 }
 
+function assertIntRange(value: number, name: string, min: number, max: number): void {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    throw new ZdbError(
+      ErrorCode.INVALID_ARGUMENT,
+      `${name} must be an integer in ${min}..${max} (got ${String(value)})`,
+    );
+  }
+}
+
+function assertFiniteFloat(value: number, name: string): void {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new ZdbError(
+      ErrorCode.INVALID_ARGUMENT,
+      `${name} must be a finite number (got ${String(value)})`,
+    );
+  }
+}
+
 function writeQueryPayload(w: ByteWriter, req: QueryRequest): void {
   const effectivePath =
     req.collectionGroup !== undefined && (!req.path || req.path.length === 0)
@@ -1254,7 +1272,10 @@ function writeQueryPayload(w: ByteWriter, req: QueryRequest): void {
   if (hasOrGroups) flags |= 0x40;
   if (hasFulltext) flags |= 0x80;
   w.writeU8(flags);
-  if (req.depth !== undefined) w.writeU16Le(req.depth);
+  if (req.depth !== undefined) {
+    assertIntRange(req.depth, "depth", 0, 0xffff);
+    w.writeU16Le(req.depth);
+  }
 
   const filters = req.filters;
   if (filters !== undefined && filters.length > 0) {
@@ -1281,7 +1302,10 @@ function writeQueryPayload(w: ByteWriter, req: QueryRequest): void {
     w.writeU32Le(0);
   }
 
-  if (req.limit !== undefined) w.writeU32Le(req.limit);
+  if (req.limit !== undefined) {
+    assertIntRange(req.limit, "limit", 0, 0xffffffff);
+    w.writeU32Le(req.limit);
+  }
   if (req.pageCursor !== undefined) writePageCursor(w, req.pageCursor);
 
   const proj = req.projection;
@@ -1315,6 +1339,15 @@ function writeQueryPayload(w: ByteWriter, req: QueryRequest): void {
     }
   }
   if (hasFulltext && req.fulltext) {
+    if (req.hybrid === undefined && req.fulltext.matchMode !== undefined) {
+      const explicitMode = resolveFulltextMatchMode(req.fulltext.matchMode, FulltextMatchMode.ALL_TERMS);
+      if (explicitMode === FulltextMatchMode.ANY_TERM) {
+        throw new ZdbError(
+          ErrorCode.INVALID_ARGUMENT,
+          "fulltext matchMode 'any' requires hybrid() or bm25 scoring",
+        );
+      }
+    }
     w.writeString(req.fulltext.field);
     w.writeString(req.fulltext.query);
   }
@@ -1334,18 +1367,21 @@ function writeQueryPayload(w: ByteWriter, req: QueryRequest): void {
       const vq = req.vector;
       const vals = vq.values;
       if (!vq.field || vq.field.length === 0) {
-        throw new Error("Vector query requires a non-empty field name");
+        throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "Vector query requires a non-empty field name");
       }
       if (vals.length === 0 || vals.length > 4096) {
-        throw new Error(`Vector query dimensions must be 1..4096 (got ${vals.length})`);
+        throw new ZdbError(
+          ErrorCode.INVALID_ARGUMENT,
+          `Vector query dimensions must be 1..4096 (got ${vals.length})`,
+        );
       }
+      const efSearch = vq.efSearch ?? 0;
+      assertIntRange(efSearch, "vector.efSearch", 0, 0xffff);
       w.writeString(vq.field);
       w.writeU8(resolveVectorMetric(vq.metric));
-      w.writeU16Le(vq.efSearch ?? 0);
+      w.writeU16Le(efSearch);
       if (vq.maxDistance !== undefined) {
-        if (!Number.isFinite(vq.maxDistance)) {
-          throw new Error("Vector query maxDistance must be finite");
-        }
+        assertFiniteFloat(vq.maxDistance, "vector.maxDistance");
         w.writeU8(1);
         w.writeF32Le(vq.maxDistance);
       } else {
@@ -1354,9 +1390,7 @@ function writeQueryPayload(w: ByteWriter, req: QueryRequest): void {
       w.writeU32Le(vals.length);
       for (let i = 0; i < vals.length; i++) {
         const f = vals[i];
-        if (!Number.isFinite(f)) {
-          throw new Error(`Vector query value at index ${i} must be finite`);
-        }
+        assertFiniteFloat(f, `vector.values[${i}]`);
         w.writeF32Le(f);
       }
     }
@@ -1374,16 +1408,16 @@ function writeQueryPayload(w: ByteWriter, req: QueryRequest): void {
       const candidateMultiplier = h.candidateMultiplier ?? 4;
       const ftMatchMode = resolveFulltextMatchMode(
         h.matchMode ?? req.fulltext?.matchMode,
-        FulltextMatchMode.ANY_TERM,
+        FulltextMatchMode.ALL_TERMS,
       );
-      if (
-        !Number.isFinite(bm25Weight) ||
-        !Number.isFinite(vectorWeight) ||
-        !Number.isFinite(bm25K1) ||
-        !Number.isFinite(bm25B)
-      ) {
-        throw new Error("Hybrid query weights and BM25 parameters must be finite numbers");
-      }
+      assertIntRange(rrfK, "hybrid.rrfK", 1, 10000);
+      assertIntRange(bm25K, "hybrid.bm25K", 0, 1000);
+      assertIntRange(vectorK, "hybrid.vectorK", 0, 1000);
+      assertIntRange(candidateMultiplier, "hybrid.candidateMultiplier", 1, 16);
+      assertFiniteFloat(bm25Weight, "hybrid.bm25Weight");
+      assertFiniteFloat(vectorWeight, "hybrid.vectorWeight");
+      assertFiniteFloat(bm25K1, "hybrid.bm25K1");
+      assertFiniteFloat(bm25B, "hybrid.bm25B");
       w.writeU8(configFlags);
       w.writeU32Le(rrfK);
       w.writeF32Le(bm25Weight);
@@ -1404,7 +1438,10 @@ function writeQueryPayload(w: ByteWriter, req: QueryRequest): void {
       }
       const aggs = ag.aggs;
       if (!aggs || aggs.length === 0) {
-        throw new Error("Aggregate query requires at least one aggregation expression");
+        throw new ZdbError(
+          ErrorCode.INVALID_ARGUMENT,
+          "Aggregate query requires at least one aggregation expression",
+        );
       }
       w.writeU32Le(aggs.length);
       for (let i = 0; i < aggs.length; i++) {
@@ -1419,6 +1456,7 @@ function writeQueryPayload(w: ByteWriter, req: QueryRequest): void {
         }
       }
       if (ag.groupLimit !== undefined) {
+        assertIntRange(ag.groupLimit, "aggregate.groupLimit", 1, 0xffffffff);
         w.writeU8(1);
         w.writeU32Le(ag.groupLimit);
       } else {
@@ -1434,46 +1472,70 @@ function writeQueryPayload(w: ByteWriter, req: QueryRequest): void {
     if (req.geo !== undefined) {
       const gq = req.geo;
       if (!gq.field || gq.field.length === 0) {
-        throw new Error("Geo query requires a non-empty field name");
+        throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "Geo query requires a non-empty field name");
       }
       w.writeString(gq.field);
       w.writeU8(gq.kind);
       if (gq.kind === GeoQueryKind.NEAR) {
         if (!gq.near) {
-          throw new Error("Geo NEAR query requires near parameters");
+          throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "Geo NEAR query requires near parameters");
         }
         const { lat, lng, radiusMeters } = gq.near;
-        if (!Number.isFinite(lat) || !Number.isFinite(lng) || !Number.isFinite(radiusMeters)) {
-          throw new Error("Geo NEAR query parameters must be finite numbers");
+        assertFiniteFloat(lat, "geo.near.lat");
+        assertFiniteFloat(lng, "geo.near.lng");
+        assertFiniteFloat(radiusMeters, "geo.near.radiusMeters");
+        if (lat < -90 || lat > 90 || lng < -180 || lng > 180 || radiusMeters < 0) {
+          throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "Geo NEAR coordinates or radius out of range");
         }
         w.writeF64Le(lat);
         w.writeF64Le(lng);
         w.writeF64Le(radiusMeters);
       } else if (gq.kind === GeoQueryKind.WITHIN_BOX) {
         if (!gq.box) {
-          throw new Error("Geo WITHIN_BOX query requires box parameters");
+          throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "Geo WITHIN_BOX query requires box parameters");
         }
         const { minLat, minLng, maxLat, maxLng } = gq.box;
+        assertFiniteFloat(minLat, "geo.box.minLat");
+        assertFiniteFloat(minLng, "geo.box.minLng");
+        assertFiniteFloat(maxLat, "geo.box.maxLat");
+        assertFiniteFloat(maxLng, "geo.box.maxLng");
         if (
-          !Number.isFinite(minLat) ||
-          !Number.isFinite(minLng) ||
-          !Number.isFinite(maxLat) ||
-          !Number.isFinite(maxLng)
+          minLat < -90 ||
+          minLat > 90 ||
+          maxLat < -90 ||
+          maxLat > 90 ||
+          minLng < -180 ||
+          minLng > 180 ||
+          maxLng < -180 ||
+          maxLng > 180 ||
+          minLat > maxLat
         ) {
-          throw new Error("Geo WITHIN_BOX query parameters must be finite numbers");
+          throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "Geo WITHIN_BOX coordinates out of range");
         }
         w.writeF64Le(minLat);
         w.writeF64Le(minLng);
         w.writeF64Le(maxLat);
         w.writeF64Le(maxLng);
       } else {
-        throw new Error(`Unknown GeoQueryKind: ${String(gq.kind)}`);
+        throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Unknown GeoQueryKind: ${String(gq.kind)}`);
       }
     }
     if (req.collectionGroup !== undefined) {
       const cg = req.collectionGroup;
       if (!cg.collectionId || cg.collectionId.length === 0) {
-        throw new Error("CollectionGroup query requires a non-empty collectionId");
+        throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "CollectionGroup query requires a non-empty collectionId");
+      }
+      if (cg.minDepth !== undefined) {
+        assertIntRange(cg.minDepth, "collectionGroup.minDepth", 2, 32);
+      }
+      if (cg.maxDepth !== undefined) {
+        assertIntRange(cg.maxDepth, "collectionGroup.maxDepth", 2, 32);
+      }
+      if (cg.minDepth !== undefined && cg.maxDepth !== undefined && cg.minDepth > cg.maxDepth) {
+        throw new ZdbError(
+          ErrorCode.INVALID_ARGUMENT,
+          `collectionGroup.minDepth (${cg.minDepth}) must be <= maxDepth (${cg.maxDepth})`,
+        );
       }
       w.writeString(cg.collectionId);
       if (cg.scopePrefix !== undefined && cg.scopePrefix.length > 0) {
@@ -1582,8 +1644,10 @@ export function decodeQueryResp(payload: Uint8Array): QueryResponse {
         distances = new Array(distCount);
         for (let i = 0; i < distCount; i++) {
           const d = r.readF32Le();
+          // Keep 1:1 array alignment (NaN marks lexical-only hybrid hits), while only
+          // attaching per-record `items[i].distance` when the distance is finite.
           distances[i] = d;
-          if (i < items.length) {
+          if (i < items.length && Number.isFinite(d)) {
             items[i].distance = d;
           }
         }
@@ -1600,13 +1664,13 @@ export function decodeQueryResp(payload: Uint8Array): QueryResponse {
         for (let i = 0; i < scoreCount; i++) {
           const s = r.readF32Le();
           scores[i] = s;
-          if (i < items.length) {
+          if (i < items.length && Number.isFinite(s)) {
             items[i].score = s;
           }
           if (hasBm25) {
             const b = r.readF32Le();
             bm25Scores![i] = b;
-            if (i < items.length) {
+            if (i < items.length && Number.isFinite(b)) {
               items[i].bm25Score = b;
             }
           }
@@ -1663,8 +1727,9 @@ export function decodeQueryResp(payload: Uint8Array): QueryResponse {
         geoDistancesM = new Array(geoCount);
         for (let i = 0; i < geoCount; i++) {
           const gd = r.readF32Le();
+          // Keep 1:1 array alignment while only attaching per-record `items[i].geoDistanceM` when finite.
           geoDistancesM[i] = gd;
-          if (i < items.length) {
+          if (i < items.length && Number.isFinite(gd)) {
             items[i].geoDistanceM = gd;
           }
         }
@@ -2000,10 +2065,15 @@ function resolveFulltextMatchMode(
   defaultMode: FulltextMatchMode,
 ): FulltextMatchMode {
   if (mode === undefined) return defaultMode;
-  if (typeof mode === "number") return mode;
+  if (typeof mode === "number") {
+    if (mode === FulltextMatchMode.ALL_TERMS || mode === FulltextMatchMode.ANY_TERM) {
+      return mode;
+    }
+    throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Unknown fulltext match mode: ${String(mode)}`);
+  }
   if (mode === "all" || mode === "all_terms") return FulltextMatchMode.ALL_TERMS;
   if (mode === "any" || mode === "any_term") return FulltextMatchMode.ANY_TERM;
-  throw new Error(`Unknown fulltext match mode: ${String(mode)}`);
+  throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `Unknown fulltext match mode: ${String(mode)}`);
 }
 
 export function normalizeAggOp(op: AggOpInput): AggOp {

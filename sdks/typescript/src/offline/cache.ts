@@ -3,12 +3,17 @@ import {
   ChangeOp,
   ErrorCode,
   FilterOp,
+  GeoQueryKind,
   SortDirection,
   ZdbError,
   defineOwnField,
   hasOwn,
+  isZdbFloat64,
+  isZdbInt64,
   isZdbTaggedValue,
   type ChangeEvent,
+  type CollectionGroupSpec,
+  type GeoBox,
   type QueryFilter,
   type QueryOrderBy,
   type QueryRequest,
@@ -18,7 +23,7 @@ import {
   type ZdbValue,
 } from "../types.ts";
 import { bucketFnv1a, compareValues } from "../wire.ts";
-import { matchesFulltextQuery, matchesOrGroups } from "../builder.ts";
+import { getFieldValueByPath, matchesFulltextQuery, matchesOrGroups } from "../builder.ts";
 import {
   decodeJsonBytes,
   encodeJsonBytes,
@@ -213,6 +218,28 @@ export class BoundaryRegistryTs {
     }
     return null;
   }
+
+  /**
+   * Checks whether `rawPath` is an exact record boundary (matching Zig `BoundaryRegistry.isRecordBoundary`).
+   */
+  isRecordBoundary(rawPath: string): boolean {
+    if (!isValidPath(rawPath) || rawPath === "/") return false;
+    const segs = rawPath.slice(1).split("/");
+    if (segs.length < 2) return false;
+    for (const rule of this.rules) {
+      if (rule.segments.length !== segs.length) continue;
+      let matched = true;
+      for (let i = 0; i < rule.segments.length; i++) {
+        const rs = rule.segments[i];
+        if (rs.kind === "literal" && rs.value !== segs[i]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) return true;
+    }
+    return (segs.length % 2) === 0;
+  }
 }
 
 export function isValidPath(raw: string): boolean {
@@ -394,51 +421,270 @@ export function projectPayload(payload: ZdbValue, fields: string[]): ZdbValue {
   return out;
 }
 
+/** WGS-84 mean spherical Earth radius in meters (matching `core/partition/geo.zig`). */
+export const EARTH_RADIUS_METERS = 6_371_000.0;
+
+/** Exact WGS-84 spherical Haversine distance in meters. */
+export function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const rad = Math.PI / 180.0;
+  const rLat1 = lat1 * rad;
+  const rLat2 = lat2 * rad;
+  const dLat = (lat2 - lat1) * rad;
+  const dLng = (lng2 - lng1) * rad;
+  const sinDLat = Math.sin(dLat * 0.5);
+  const sinDLng = Math.sin(dLng * 0.5);
+  const a = sinDLat * sinDLat + Math.cos(rLat1) * Math.cos(rLat2) * sinDLng * sinDLng;
+  const aClamped = Math.min(1.0, Math.max(0.0, a));
+  const c = 2.0 * Math.atan2(Math.sqrt(aClamped), Math.sqrt(1.0 - aClamped));
+  return EARTH_RADIUS_METERS * c;
+}
+
+/** Exact bounding box check supporting anti-meridian wrap (`minLng > maxLng`). */
+export function pointInGeoBox(lat: number, lng: number, box: GeoBox): boolean {
+  if (lat < box.minLat || lat > box.maxLat) return false;
+  if (box.minLng <= box.maxLng) {
+    return lng >= box.minLng && lng <= box.maxLng;
+  }
+  return lng >= box.minLng || lng <= box.maxLng;
+}
+
+function valueToFiniteNumber(v: ZdbValue | undefined): number | null {
+  if (v === undefined || v === ABSENT || v === null) return null;
+  let n: number;
+  if (typeof v === "number") {
+    n = v;
+  } else if (typeof v === "bigint") {
+    n = Number(v);
+  } else if (isZdbFloat64(v)) {
+    n = v.value;
+  } else if (isZdbInt64(v)) {
+    n = Number(v.value);
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(n)) return null;
+  return n === 0 ? 0 : n;
+}
+
+/** Extracts validated `{ lat, lng }` from `{ lat, lng }`, `{ lat, lon }`, or GeoJSON `Point`. */
+export function extractGeoPoint(val: ZdbValue): { lat: number; lng: number } | null {
+  if (
+    val === ABSENT ||
+    val === undefined ||
+    val === null ||
+    typeof val !== "object" ||
+    Array.isArray(val) ||
+    val instanceof Uint8Array ||
+    isZdbTaggedValue(val)
+  ) {
+    return null;
+  }
+  const obj = val as Record<string, ZdbValue>;
+  if (hasOwn(obj, "lat") && obj.lat !== ABSENT && obj.lat !== undefined) {
+    const rawLng =
+      hasOwn(obj, "lng") && obj.lng !== ABSENT && obj.lng !== undefined
+        ? obj.lng
+        : hasOwn(obj, "lon")
+          ? obj.lon
+          : undefined;
+    const lat = valueToFiniteNumber(obj.lat);
+    const lng = valueToFiniteNumber(rawLng);
+    if (lat === null || lng === null) return null;
+    if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+    return { lat, lng };
+  }
+  if (hasOwn(obj, "type") && obj.type === "Point" && hasOwn(obj, "coordinates") && Array.isArray(obj.coordinates)) {
+    const coords = obj.coordinates;
+    if (coords.length >= 2) {
+      const lng = valueToFiniteNumber(coords[0]);
+      const lat = valueToFiniteNumber(coords[1]);
+      if (lat === null || lng === null) return null;
+      if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+      return { lat, lng };
+    }
+  }
+  return null;
+}
+
+export function matchesCollectionGroupPath(
+  cg: CollectionGroupSpec,
+  recordPath: string,
+  boundaries?: BoundaryRegistryTs,
+): boolean {
+  if (!isValidPath(recordPath) || recordPath === "/") return false;
+  const segs = recordPath.slice(1).split("/");
+  if (segs.length < 2) return false;
+  // Direct parent collection segment must match collectionId
+  if (segs[segs.length - 2] !== cg.collectionId) return false;
+  // Enforce exact record path boundary (even segment count by default, or explicit boundary rule)
+  const isBoundary = boundaries ? boundaries.isRecordBoundary(recordPath) : (segs.length % 2) === 0;
+  if (!isBoundary) return false;
+  if (cg.scopePrefix !== undefined && cg.scopePrefix !== "" && cg.scopePrefix !== "/") {
+    if (!pathHasPrefix(recordPath, cg.scopePrefix) || recordPath === cg.scopePrefix) return false;
+  }
+  const d = segs.length;
+  if (cg.minDepth !== undefined && d < cg.minDepth) return false;
+  if (cg.maxDepth !== undefined && d > cg.maxDepth) return false;
+  return true;
+}
+
 export function evalQueryRecords(
   records: Iterable<RecordEnvelope>,
   req: QueryRequest,
-): { count: number; items: RecordEnvelope[] } {
+  boundaries?: BoundaryRegistryTs,
+): { count: number; items: RecordEnvelope[]; geoDistancesM?: number[] } {
+  if (req.hybrid !== undefined) {
+    throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "hybrid queries are not supported offline");
+  }
+  if (req.vector !== undefined) {
+    throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "vector queries are not supported offline");
+  }
+  if (req.aggregate !== undefined) {
+    throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "aggregate queries are not supported offline");
+  }
+
+  if (req.collectionGroup !== undefined) {
+    const cg = req.collectionGroup;
+    if (!cg.collectionId || cg.collectionId.length === 0) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "CollectionGroup query requires a non-empty collectionId");
+    }
+    if (cg.minDepth !== undefined && (!Number.isInteger(cg.minDepth) || cg.minDepth < 2 || cg.minDepth > 32)) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `collectionGroup.minDepth out of range 2..32: ${cg.minDepth}`);
+    }
+    if (cg.maxDepth !== undefined && (!Number.isInteger(cg.maxDepth) || cg.maxDepth < 2 || cg.maxDepth > 32)) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, `collectionGroup.maxDepth out of range 2..32: ${cg.maxDepth}`);
+    }
+    if (cg.minDepth !== undefined && cg.maxDepth !== undefined && cg.minDepth > cg.maxDepth) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "collectionGroup.minDepth must be <= maxDepth");
+    }
+  }
+
+  if (req.geo !== undefined) {
+    const gq = req.geo;
+    if (gq.kind === GeoQueryKind.NEAR) {
+      if (
+        !gq.near ||
+        !Number.isFinite(gq.near.lat) ||
+        !Number.isFinite(gq.near.lng) ||
+        !Number.isFinite(gq.near.radiusMeters) ||
+        gq.near.lat < -90 ||
+        gq.near.lat > 90 ||
+        gq.near.lng < -180 ||
+        gq.near.lng > 180 ||
+        gq.near.radiusMeters < 0
+      ) {
+        throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "Invalid Geo NEAR parameters");
+      }
+    } else if (gq.kind === GeoQueryKind.WITHIN_BOX) {
+      if (
+        !gq.box ||
+        !Number.isFinite(gq.box.minLat) ||
+        !Number.isFinite(gq.box.minLng) ||
+        !Number.isFinite(gq.box.maxLat) ||
+        !Number.isFinite(gq.box.maxLng) ||
+        gq.box.minLat < -90 ||
+        gq.box.minLat > 90 ||
+        gq.box.maxLat < -90 ||
+        gq.box.maxLat > 90 ||
+        gq.box.minLng < -180 ||
+        gq.box.minLng > 180 ||
+        gq.box.maxLng < -180 ||
+        gq.box.maxLng > 180 ||
+        gq.box.minLat > gq.box.maxLat
+      ) {
+        throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "Invalid Geo WITHIN_BOX parameters");
+      }
+    }
+  }
+
   const baseDepth = pathDepth(req.path);
   const filters = req.filters ?? [];
   const orGroups = req.orGroups ?? [];
   const fulltext = req.fulltext;
   const orderBy = req.orderBy ?? [];
   const projection = req.projection ?? [];
-  const matched: RecordEnvelope[] = [];
+  const isGeoNear = req.geo?.kind === GeoQueryKind.NEAR;
+  const candidates: Array<{ rec: RecordEnvelope; geoDistanceM?: number }> = [];
 
   for (const rec of records) {
     if (rec.deleted) continue;
-    if (!pathHasPrefix(rec.path, req.path) || rec.path === req.path) continue;
-    if (req.shallow) {
-      if (pathDepth(rec.path) !== baseDepth + 1) continue;
-    } else if (req.depth !== undefined) {
-      const d = pathDepth(rec.path);
-      if (d < baseDepth || d - baseDepth > req.depth) continue;
+    if (req.collectionGroup !== undefined) {
+      if (!matchesCollectionGroupPath(req.collectionGroup, rec.path, boundaries)) continue;
+    } else {
+      if (!pathHasPrefix(rec.path, req.path) || rec.path === req.path) continue;
+      if (req.shallow) {
+        if (pathDepth(rec.path) !== baseDepth + 1) continue;
+      } else if (req.depth !== undefined) {
+        const d = pathDepth(rec.path);
+        if (d < baseDepth || d - baseDepth > req.depth) continue;
+      }
     }
     if (!matchesAllFilters(rec.payload, rec.path, filters)) continue;
     if (orGroups.length > 0 && !matchesOrGroups(rec.payload, rec.path, orGroups)) continue;
     if (fulltext && !matchesFulltextQuery(rec.payload, fulltext)) continue;
-    matched.push(rec);
+
+    let geoDistanceM: number | undefined;
+    if (req.geo !== undefined) {
+      const fval = getFieldValueByPath(rec.payload, req.geo.field);
+      const pt = extractGeoPoint(fval);
+      if (!pt) continue;
+      if (req.geo.kind === GeoQueryKind.NEAR) {
+        const gn = req.geo.near!;
+        const d = haversineMeters(gn.lat, gn.lng, pt.lat, pt.lng);
+        if (d > gn.radiusMeters) continue;
+        geoDistanceM = d;
+      } else if (req.geo.kind === GeoQueryKind.WITHIN_BOX) {
+        const gb = req.geo.box!;
+        if (!pointInGeoBox(pt.lat, pt.lng, gb)) continue;
+      }
+    }
+
+    candidates.push({ rec, geoDistanceM });
   }
 
-  const totalCount = matched.length;
+  const totalCount = candidates.length;
   if (req.countOnly) {
     return { count: totalCount, items: [] };
   }
 
-  matched.sort((a, b) => compareRecords(a, b, orderBy));
-  const sliced = req.limit !== undefined && matched.length > req.limit ? matched.slice(0, req.limit) : matched;
+  const sortByGeoDistance = isGeoNear && orderBy.length === 0;
+  candidates.sort((a, b) => {
+    if (sortByGeoDistance) {
+      const da = a.geoDistanceM ?? Number.POSITIVE_INFINITY;
+      const db = b.geoDistanceM ?? Number.POSITIVE_INFINITY;
+      if (da !== db) return da < db ? -1 : 1;
+      return compareUtf8Strings(a.rec.path, b.rec.path);
+    }
+    return compareRecords(a.rec, b.rec, orderBy);
+  });
 
-  if (projection.length > 0) {
+  const sliced =
+    req.limit !== undefined && candidates.length > req.limit ? candidates.slice(0, req.limit) : candidates;
+
+  const outItems: RecordEnvelope[] = sliced.map(({ rec, geoDistanceM }): RecordEnvelope => {
+    const base: RecordEnvelope =
+      projection.length > 0
+        ? {
+            ...rec,
+            payload: projectPayload(rec.payload, projection),
+          }
+        : geoDistanceM !== undefined
+          ? { ...rec }
+          : rec;
+    if (geoDistanceM !== undefined) {
+      base.geoDistanceM = geoDistanceM;
+    }
+    return base;
+  });
+
+  if (isGeoNear) {
     return {
       count: totalCount,
-      items: sliced.map((r) => ({
-        ...r,
-        payload: projectPayload(r.payload, projection),
-      })),
+      items: outItems,
+      geoDistancesM: sliced.map((c) => c.geoDistanceM!),
     };
   }
-  return { count: totalCount, items: sliced };
+  return { count: totalCount, items: outItems };
 }
 
 export function cloneValue(val: ZdbValue): ZdbValue {
@@ -478,6 +724,10 @@ export function cloneRecordEnvelope(rec: RecordEnvelope): RecordEnvelope {
     generation: rec.generation,
     deleted: rec.deleted,
     payload: cloneValue(rec.payload),
+    ...(rec.distance !== undefined ? { distance: rec.distance } : {}),
+    ...(rec.score !== undefined ? { score: rec.score } : {}),
+    ...(rec.bm25Score !== undefined ? { bm25Score: rec.bm25Score } : {}),
+    ...(rec.geoDistanceM !== undefined ? { geoDistanceM: rec.geoDistanceM } : {}),
   };
 }
 

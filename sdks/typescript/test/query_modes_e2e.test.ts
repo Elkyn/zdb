@@ -15,12 +15,18 @@ import {
   ZdbCollectionGroupRef,
   type ZdbTransport,
 } from "../src/builder.ts";
-import { matchesFilter as matchesOfflineFilter } from "../src/offline/cache.ts";
+import {
+  evalQueryRecords,
+  matchesFilter as matchesOfflineFilter,
+} from "../src/offline/cache.ts";
+import { MemoryStorage } from "../src/offline/idb_opfs_adapter.ts";
+import { OfflineZdbClient } from "../src/offline/sync.ts";
 import {
   ABSENT,
   AggOp,
   ErrorCode,
   FilterOp,
+  FulltextMatchMode,
   GeoCurve,
   GeoQueryKind,
   IndexKind,
@@ -30,6 +36,7 @@ import {
   ZdbError,
   type QueryRequest,
   type QueryResponse,
+  type RecordEnvelope,
 } from "../src/types.ts";
 import {
   ByteWriter,
@@ -359,6 +366,271 @@ test("Builder guards: watch() rejects hybrid/vector/aggregate/collectionGroup/ge
   assert.equal(captured[1].limit, 10);
   assert.equal(captured[0].filters?.[0].value, "open");
   assert.equal(captured[1].filters?.[0].value, "closed");
+});
+
+test("Wire parity & validation: golden frames, canonical ALL_TERMS default, integer ranges, fulltext matchMode, NaN distance normalization", () => {
+  const toHex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
+
+  // Cross-SDK golden frames (must match Kotlin & Swift byte-for-byte!)
+  const hybridFrame = encodeQueryReq(42, {
+    path: "/docs",
+    fulltext: { field: "body", query: "zig" },
+    vector: { field: "emb", values: [1.0, 0.0], metric: VectorMetric.COSINE },
+    hybrid: {}, // Default matchMode MUST be ALL_TERMS (0)
+    limit: 5,
+  });
+  assert.equal(
+    toHex(hybridFrame),
+    "445a0103000000002a00000065000000050000002f646f637388000000000000000005000000000000000000000004000000626f6479030000007a69670303000000656d6200000000020000000000803f00000000003c0000000000803f0000803f9a99993f0000403f0000000000000000040000",
+  );
+  // Last byte is ft_match_mode = 0 (ALL_TERMS)
+  assert.equal(hybridFrame[hybridFrame.length - 1], FulltextMatchMode.ALL_TERMS);
+
+  const aggFrame = encodeQueryReq(43, {
+    path: "/orders",
+    aggregate: {
+      groupBy: ["dept"],
+      aggs: [
+        { alias: "cnt", op: AggOp.COUNT },
+        { alias: "sum_amt", op: AggOp.SUM, field: "amount" },
+      ],
+      groupLimit: 10,
+      groupOrderBy: [{ field: "sum_amt", direction: SortDirection.DESC }],
+    },
+  });
+  assert.equal(
+    toHex(aggFrame),
+    "445a0103000000002b00000062000000070000002f6f72646572730000000000000000000000000000000000040100000004000000646570740200000003000000636e7400000700000073756d5f616d74010106000000616d6f756e74010a000000010000000700000073756d5f616d7401",
+  );
+
+  const geoFrame = encodeQueryReq(44, {
+    path: "/places",
+    geo: { field: "loc", kind: GeoQueryKind.NEAR, near: { lat: 48.5, lng: 2.25, radiusMeters: 1000.0 } },
+    limit: 10,
+  });
+  assert.equal(
+    toHex(geoFrame),
+    "445a0103000000002c00000041000000070000002f706c616365730800000000000000000a000000000000000000000008030000006c6f6300000000000040484000000000000002400000000000408f40",
+  );
+
+  const cgFrame = encodeQueryReq(45, {
+    path: "/orgs/acme",
+    collectionGroup: { collectionId: "comments", scopePrefix: "/orgs/acme", minDepth: 4, maxDepth: 6 },
+  });
+  assert.equal(
+    toHex(cgFrame),
+    "445a0103000000002d000000400000000a0000002f6f7267732f61636d6500000000000000000000000000000000001008000000636f6d6d656e7473010a0000002f6f7267732f61636d650104000600",
+  );
+
+  // Plain fulltext with matchMode 'any' without hybrid() MUST throw INVALID_ARGUMENT
+  assert.throws(
+    () => encodeQueryReq(50, { path: "/docs", fulltext: { field: "body", query: "zig", matchMode: "any" } }),
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.INVALID_ARGUMENT,
+  );
+  assert.throws(
+    () =>
+      encodeQueryReq(51, {
+        path: "/docs",
+        fulltext: { field: "body", query: "zig", matchMode: FulltextMatchMode.ANY_TERM },
+      }),
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.INVALID_ARGUMENT,
+  );
+  // Plain fulltext with matchMode 'all' is allowed
+  assert.doesNotThrow(() =>
+    encodeQueryReq(52, { path: "/docs", fulltext: { field: "body", query: "zig", matchMode: "all" } }),
+  );
+
+  // Integer range validation: never silently truncate u16/u32!
+  const invalidReqs: QueryRequest[] = [
+    { path: "/", collectionGroup: { collectionId: "comments", maxDepth: 65536 } },
+    { path: "/", collectionGroup: { collectionId: "comments", minDepth: 1 } },
+    { path: "/", collectionGroup: { collectionId: "comments", maxDepth: 33 } },
+    { path: "/", collectionGroup: { collectionId: "comments", minDepth: 8, maxDepth: 4 } },
+    { path: "/docs", hybrid: { rrfK: 0 } },
+    { path: "/docs", hybrid: { rrfK: 10001 } },
+    { path: "/docs", hybrid: { rrfK: 1.5 } },
+    { path: "/docs", hybrid: { candidateMultiplier: 0 } },
+    { path: "/docs", hybrid: { candidateMultiplier: 17 } },
+    { path: "/docs", hybrid: { bm25K: 1001 } },
+    { path: "/docs", hybrid: { vectorK: -1 } },
+    { path: "/orders", aggregate: { aggs: [{ alias: "cnt", op: AggOp.COUNT }], groupLimit: 0 } },
+    { path: "/orders", aggregate: { aggs: [{ alias: "cnt", op: AggOp.COUNT }], groupLimit: 0x100000000 } },
+  ];
+  for (const badReq of invalidReqs) {
+    assert.throws(
+      () => encodeQueryReq(60, badReq),
+      (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.INVALID_ARGUMENT,
+      `Expected INVALID_ARGUMENT for ${JSON.stringify(badReq)}`,
+    );
+  }
+
+  // Missing vector distance (NaN) normalization: keep array alignment, omit per-record doc.distance on NaN
+  const w = new ByteWriter(256);
+  w.writeU64Le(10n);
+  w.writeU64Le(1n);
+  w.writeU64Le(2n);
+  w.writeU32Le(2); // 2 items
+  for (const id of ["d1", "d2"]) {
+    w.writeString("p0");
+    w.writeString(`/docs/${id}`);
+    w.writeU64Le(10n);
+    w.writeU64Le(1n);
+    w.writeU8(0);
+    w.writeU8(ValueTag.OBJECT);
+    w.writeU32Le(0);
+  }
+  w.writeU8(0); // no pageCursor
+  w.writeU32Le(0); // no refs
+  w.writeU8(0x01); // distances only
+  w.writeU32Le(2);
+  w.writeF32Le(0.25);
+  w.writeF32Le(Number.NaN); // lexical-only hybrid hit
+  const resp = decodeQueryResp(w.finish());
+  assert.equal(resp.distances?.length, 2);
+  assert.equal(resp.distances![0], 0.25);
+  assert.equal(Number.isNaN(resp.distances![1]), true);
+  assert.equal(resp.items[0].distance, 0.25);
+  assert.equal(resp.items[1].distance, undefined, "NaN lexical-only hit must not set doc.distance");
+});
+
+test("Offline evaluation: real Mode 4 Geo & Mode 5 CollectionGroup, and explicit rejection of hybrid/vector/aggregate", async () => {
+  const cachedPlaces: RecordEnvelope[] = [
+    {
+      partitionId: "p0",
+      path: "/orgs/acme/places/origin",
+      revision: 1n,
+      generation: 1n,
+      deleted: false,
+      payload: { name: "Origin", loc: { lat: 0, lng: 0 } },
+    },
+    {
+      partitionId: "p0",
+      path: "/orgs/acme/places/one_deg_east",
+      revision: 2n,
+      generation: 1n,
+      deleted: false,
+      payload: { name: "Far", loc: { lat: 0, lon: 1 } },
+    },
+    {
+      partitionId: "p0",
+      path: "/orgs/acme/places/fiji",
+      revision: 3n,
+      generation: 1n,
+      deleted: false,
+      payload: { name: "Fiji", loc: { type: "Point", coordinates: [178.065, -17.7134] } },
+    },
+    {
+      partitionId: "p0",
+      path: "/orgs/acme/places/samoa",
+      revision: 4n,
+      generation: 1n,
+      deleted: false,
+      payload: { name: "Samoa", loc: { lat: -13.759, lng: -172.1046 } },
+    },
+  ];
+
+  // Astra check #1: 10m geo radius at (0, 0) vs (0, 1) returns ONLY 1 record with geoDistancesM
+  const geoNearRes = evalQueryRecords(cachedPlaces, {
+    path: "/orgs/acme/places",
+    geo: { field: "loc", kind: GeoQueryKind.NEAR, near: { lat: 0, lng: 0, radiusMeters: 10 } },
+  });
+  assert.deepEqual(
+    geoNearRes.items.map((r) => r.path),
+    ["/orgs/acme/places/origin"],
+  );
+  assert.ok(geoNearRes.geoDistancesM && geoNearRes.geoDistancesM.length === 1);
+  assert.ok(geoNearRes.geoDistancesM[0] < 1e-6);
+  assert.equal(geoNearRes.items[0].geoDistanceM, geoNearRes.geoDistancesM[0]);
+
+  // Anti-meridian withinBox (minLng=170 > maxLng=-170) matches GeoJSON Point Fiji + Samoa
+  const wrapBoxRes = evalQueryRecords(cachedPlaces, {
+    path: "/orgs/acme/places",
+    geo: { field: "loc", kind: GeoQueryKind.WITHIN_BOX, box: { minLat: -20, minLng: 170, maxLat: 20, maxLng: -170 } },
+  });
+  assert.deepEqual(
+    wrapBoxRes.items.map((r) => r.path),
+    ["/orgs/acme/places/fiji", "/orgs/acme/places/samoa"],
+  );
+
+  // Astra check #2: `comments` collectionGroup over cached `places` returns empty!
+  const emptyCgRes = evalQueryRecords(cachedPlaces, {
+    path: "/",
+    collectionGroup: { collectionId: "comments" },
+  });
+  assert.equal(emptyCgRes.items.length, 0);
+
+  // CollectionGroup matches across parents, enforces even-segment record boundaries, scopePrefix & depth
+  const mixedRecords: RecordEnvelope[] = [
+    ...cachedPlaces,
+    { partitionId: "acme", path: "/orgs/acme/posts/p1/comments/c1", revision: 5n, generation: 1n, deleted: false, payload: { body: "a" } },
+    { partitionId: "beta", path: "/orgs/beta/posts/p2/comments/c2", revision: 6n, generation: 1n, deleted: false, payload: { body: "b" } },
+    { partitionId: "acme", path: "/comments/root_c1", revision: 7n, generation: 1n, deleted: false, payload: { body: "r" } },
+    // Odd-segment non-record path should NOT match collectionGroup!
+    { partitionId: "acme", path: "/orgs/acme/comments/odd_doc/extra", revision: 8n, generation: 1n, deleted: false, payload: { body: "bad" } },
+  ];
+  const allComments = evalQueryRecords(mixedRecords, {
+    path: "/",
+    collectionGroup: { collectionId: "comments" },
+  });
+  assert.deepEqual(
+    allComments.items.map((r) => r.path),
+    ["/comments/root_c1", "/orgs/acme/posts/p1/comments/c1", "/orgs/beta/posts/p2/comments/c2"],
+  );
+  const scopedComments = evalQueryRecords(mixedRecords, {
+    path: "/orgs/acme",
+    collectionGroup: { collectionId: "comments", scopePrefix: "/orgs/acme", minDepth: 6, maxDepth: 6 },
+  });
+  assert.deepEqual(
+    scopedComments.items.map((r) => r.path),
+    ["/orgs/acme/posts/p1/comments/c1"],
+  );
+
+  // Astra check #3: offline hybrid/vector/aggregate throws ZdbError(INVALID_ARGUMENT) cleanly!
+  const offlineClient = new OfflineZdbClient({ storage: new MemoryStorage(), online: false });
+  await offlineClient.init();
+  try {
+    await offlineClient.getCache().putRecords(cachedPlaces);
+    offlineClient.getMirror().reconcile([]);
+
+    await assert.rejects(
+      () =>
+        offlineClient.executeQuery({
+          path: "/orgs/acme/places",
+          fulltext: { field: "name", query: "origin" },
+          hybrid: { bm25Only: true },
+        }),
+      (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.INVALID_ARGUMENT,
+    );
+    await assert.rejects(
+      () =>
+        offlineClient.executeQuery({
+          path: "/orgs/acme/places",
+          vector: { field: "emb", values: [1, 0] },
+        }),
+      (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.INVALID_ARGUMENT,
+    );
+    await assert.rejects(
+      () =>
+        offlineClient.executeQuery({
+          path: "/orgs/acme/places",
+          aggregate: { aggs: [{ alias: "cnt", op: AggOp.COUNT }] },
+        }),
+      (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.INVALID_ARGUMENT,
+    );
+
+    // Offline client executes Geo & CollectionGroup cleanly!
+    const offGeo = await offlineClient.executeQuery({
+      path: "/orgs/acme/places",
+      geo: { field: "loc", kind: GeoQueryKind.NEAR, near: { lat: 0, lng: 0, radiusMeters: 10 } },
+    });
+    assert.deepEqual(
+      offGeo.items.map((r) => r.path),
+      ["/orgs/acme/places/origin"],
+    );
+    assert.ok(offGeo.geoDistancesM && offGeo.geoDistancesM.length === 1);
+  } finally {
+    await offlineClient.close();
+  }
 });
 
 // ============================================================================
@@ -879,7 +1151,14 @@ test(
           ["/orgs/o1/posts/p1/comments/c1", "/orgs/o1/posts/p2/comments/c2"],
         );
 
-        // CollectionGroup + Aggregate
+        // CollectionGroup + Aggregate: sparse (status, score) index cannot satisfy COUNT(*) without proving `score` exists -> suggests (status) index!
+        await admin.ensureIndex({
+          name: "idx_cg_comments_status",
+          collectionPattern: "**/comments/$docId",
+          kind: IndexKind.SCALAR,
+          fields: [{ name: "status", direction: "asc" }],
+          collectionGroup: true,
+        });
         const cgAgg = await alice
           .collectionGroup("comments")
           .where("status", "==", "open")

@@ -647,12 +647,266 @@ class ZdbQueryModesTest {
         assertEquals(listOf("n"), aggEnv.data.aliases)
         assertEquals(1, aggEnv.data.groups.size)
 
-        val cgGeoReq = client.collectionGroup("places", scopePrefix = "/orgs/acme", minDepth = 4, maxDepth = 6)
+        val cgBuilder: ZdbCollectionGroupBuilder = client.collectionGroup("places", scopePrefix = "/orgs/acme", minDepth = 4, maxDepth = 6)
+        val cgGeoReq = cgBuilder
             .nearGeo("loc", 48.8566, 2.3522, 2_000.0)
             .buildRequest(exactGet = false)
         assertEquals("/orgs/acme", cgGeoReq.path)
         assertEquals("places", cgGeoReq.collectionGroup?.collectionId)
         assertEquals(GeoQueryKind.NEAR, cgGeoReq.geo?.kind)
+    }
+
+    @Test
+    fun goldenFrameWireParityAndNanDistanceNormalization() {
+        fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+        val hybridFrame = ZdbWireCodec.encodeQueryReq(
+            42L,
+            QueryRequest(
+                path = "/docs",
+                fulltext = FulltextQuery(field = "body", query = "zig"),
+                vector = VectorQuery(field = "emb", values = floatArrayOf(1.0f, 0.0f), metric = VectorMetric.COSINE),
+                hybrid = HybridRrfSpec(),
+                limit = 5
+            )
+        )
+        assertEquals(
+            "445a0103000000002a00000065000000050000002f646f637388000000000000000005000000000000000000000004000000626f6479030000007a69670303000000656d6200000000020000000000803f00000000003c0000000000803f0000803f9a99993f0000403f0000000000000000040000",
+            hybridFrame.toHex()
+        )
+
+        val aggFrame = ZdbWireCodec.encodeQueryReq(
+            43L,
+            QueryRequest(
+                path = "/orders",
+                aggregate = AggregateSpec(
+                    groupBy = listOf("dept"),
+                    aggs = listOf(AggExpr.count("cnt"), AggExpr.sum("sum_amt", field = "amount")),
+                    groupLimit = 10,
+                    groupOrderBy = listOf(QueryOrderBy("sum_amt", SortDirection.DESC))
+                )
+            )
+        )
+        assertEquals(
+            "445a0103000000002b00000062000000070000002f6f72646572730000000000000000000000000000000000040100000004000000646570740200000003000000636e7400000700000073756d5f616d74010106000000616d6f756e74010a000000010000000700000073756d5f616d7401",
+            aggFrame.toHex()
+        )
+
+        val geoFrame = ZdbWireCodec.encodeQueryReq(
+            44L,
+            QueryRequest(
+                path = "/places",
+                geo = GeoQuery.near("loc", 48.5, 2.25, 1000.0),
+                limit = 10
+            )
+        )
+        assertEquals(
+            "445a0103000000002c00000041000000070000002f706c616365730800000000000000000a000000000000000000000008030000006c6f6300000000000040484000000000000002400000000000408f40",
+            geoFrame.toHex()
+        )
+
+        val cgFrame = ZdbWireCodec.encodeQueryReq(
+            45L,
+            QueryRequest(
+                path = "/orgs/acme",
+                collectionGroup = CollectionGroupSpec("comments", scopePrefix = "/orgs/acme", minDepth = 4, maxDepth = 6)
+            )
+        )
+        assertEquals(
+            "445a0103000000002d000000400000000a0000002f6f7267732f61636d6500000000000000000000000000000000001008000000636f6d6d656e7473010a0000002f6f7267732f61636d650104000600",
+            cgFrame.toHex()
+        )
+
+        // NaN vector distance normalization helper preserves array alignment
+        val nanResp = QueryResponse(
+            snapshotRevision = 1L,
+            databaseEpoch = 1L,
+            count = 2L,
+            items = emptyList(),
+            nextPageCursor = null,
+            includedRefs = emptyList(),
+            distances = listOf(0.25f, Float.NaN)
+        )
+        val decNan = ZdbWireCodec.parseResponseFrame(
+            ZdbWireCodec.encodeQueryResp(46L, nanResp),
+            MsgType.QUERY_RESP,
+            ZdbWireCodec::decodeQueryResp
+        )
+        assertEquals(2, decNan.distances.size)
+        assertEquals(0.25f, decNan.distances[0])
+        assertTrue(decNan.distances[1].isNaN())
+        assertEquals(listOf(0.25f, null), decNan.normalizedDistances)
+        assertEquals(0.25f, decNan.finiteDistanceAt(0))
+        assertNull(decNan.finiteDistanceAt(1))
+    }
+
+    @Test
+    fun wireRangeValidationOfflineRejectionsPendingOverlaysAndWatchGuards() {
+        // 1. Integer range validations
+        assertThrows(ZdbException::class.java) { CollectionGroupSpec("comments", minDepth = 1).validate() }
+        assertThrows(ZdbException::class.java) { CollectionGroupSpec("comments", maxDepth = 33).validate() }
+        assertThrows(ZdbException::class.java) { HybridRrfSpec(rrfK = 0).validate() }
+        assertThrows(ZdbException::class.java) { HybridRrfSpec(rrfK = 10_001).validate() }
+        assertThrows(ZdbException::class.java) { HybridRrfSpec(candidateMultiplier = 0).validate() }
+        assertThrows(ZdbException::class.java) { HybridRrfSpec(candidateMultiplier = 17).validate() }
+        assertThrows(ZdbException::class.java) { HybridRrfSpec(bm25K = 1_001).validate() }
+        assertThrows(ZdbException::class.java) { AggregateSpec(aggs = listOf(AggExpr.count("n")), groupLimit = 0).validate() }
+
+        // 2. OfflineStore.queryWithOverlay rejects hybrid / vector / aggregate
+        val store = OfflineStore()
+        assertThrows(ZdbException::class.java) {
+            store.queryWithOverlay(QueryRequest(path = "/docs", hybrid = HybridRrfSpec()))
+        }
+        assertThrows(ZdbException::class.java) {
+            store.queryWithOverlay(QueryRequest(path = "/docs", vector = VectorQuery("emb", floatArrayOf(1.0f))))
+        }
+        assertThrows(ZdbException::class.java) {
+            store.queryWithOverlay(QueryRequest(path = "/orders", aggregate = AggregateSpec(aggs = listOf(AggExpr.count("n")))))
+        }
+
+        // 3. Pending-write overlay:
+        //    - Hybrid query preserves server items/ranking/scores/distances
+        //    - Geo query recomputes aligned geoDistances over overlaid items
+        val serverDocA = RecordEnvelope(
+            partitionId = "acme",
+            path = "/orgs/acme/docs/a",
+            revision = 1L,
+            generation = 1L,
+            deleted = false,
+            payload = ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Second")))
+        )
+        val serverDocB = RecordEnvelope(
+            partitionId = "acme",
+            path = "/orgs/acme/docs/b",
+            revision = 2L,
+            generation = 1L,
+            deleted = false,
+            payload = ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("First")))
+        )
+        val serverPlaceFar = RecordEnvelope(
+            partitionId = "acme",
+            path = "/orgs/acme/places/far",
+            revision = 1L,
+            generation = 1L,
+            deleted = false,
+            payload = ZdbValue.ObjectVal(
+                mapOf("loc" to ZdbValue.ObjectVal(mapOf("lat" to ZdbValue.Float64(0.0), "lng" to ZdbValue.Float64(0.004))))
+            )
+        )
+        val overlayTransport = OverlayAwareMockTransport(
+            hybridItems = listOf(serverDocB, serverDocA),
+            hybridScores = listOf(0.92f, 0.41f),
+            hybridBm25 = listOf(4.2f, 1.5f),
+            hybridDistances = listOf(0.1f, Float.NaN),
+            geoItems = listOf(serverPlaceFar),
+            geoDistances = listOf(444.8f)
+        )
+        val client = ZdbClient(transport = overlayTransport, store = store, online = true)
+
+        store.enqueueMutation(
+            PendingMutation(
+                clientId = "c1",
+                mutationId = "m-doc",
+                op = MutationOp.SET,
+                path = "/orgs/acme/docs/local_only",
+                payload = ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Local")))
+            )
+        )
+        store.enqueueMutation(
+            PendingMutation(
+                clientId = "c1",
+                mutationId = "m-geo",
+                op = MutationOp.SET,
+                path = "/orgs/acme/places/origin",
+                payload = ZdbValue.ObjectVal(
+                    mapOf("loc" to ZdbValue.ObjectVal(mapOf("lat" to ZdbValue.Float64(0.0), "lng" to ZdbValue.Float64(0.0))))
+                )
+            )
+        )
+
+        val hybEnv = client.at("/orgs/acme/docs")
+            .fulltext("first", field = "title")
+            .nearVector("emb", floatArrayOf(1.0f, 0.0f))
+            .hybrid(HybridRrfSpec())
+            .list()
+        assertEquals(listOf("/orgs/acme/docs/b", "/orgs/acme/docs/a"), hybEnv.data.map { it.path })
+        assertEquals(listOf(0.92f, 0.41f), hybEnv.scores)
+        assertEquals(listOf(4.2f, 1.5f), hybEnv.bm25Scores)
+        assertEquals(listOf(0.1f, null), hybEnv.normalizedDistances)
+
+        val geoEnv = client.at("/orgs/acme/places")
+            .nearGeo("loc", 0.0, 0.0, 1_000.0)
+            .list()
+        assertEquals(listOf("/orgs/acme/places/origin", "/orgs/acme/places/far"), geoEnv.data.map { it.path })
+        assertEquals(2, geoEnv.geoDistances.size)
+        assertTrue(geoEnv.geoDistances[0] < 1.0f)
+        assertTrue(geoEnv.geoDistances[1] > 400.0f)
+
+        // 4. watch() rejects hybrid / vector / aggregate / geo / collectionGroup
+        assertThrows(ZdbException::class.java) {
+            client.at("/orgs/acme/docs").fulltext("zig", field = "body").hybrid().watch {}
+        }
+        assertThrows(ZdbException::class.java) {
+            client.at("/orgs/acme/docs").nearVector("emb", floatArrayOf(1.0f, 0.0f)).watch {}
+        }
+        assertThrows(ZdbException::class.java) {
+            client.at("/orgs/acme/orders").aggregate(AggExpr.count("n")).watch {}
+        }
+        assertThrows(ZdbException::class.java) {
+            client.at("/orgs/acme/places").nearGeo("loc", 0.0, 0.0, 100.0).watch {}
+        }
+        assertThrows(ZdbException::class.java) {
+            client.at("/").collectionGroup("comments").watch {}
+        }
+    }
+
+    private class OverlayAwareMockTransport(
+        private val hybridItems: List<RecordEnvelope>,
+        private val hybridScores: List<Float>,
+        private val hybridBm25: List<Float>,
+        private val hybridDistances: List<Float>,
+        private val geoItems: List<RecordEnvelope>,
+        private val geoDistances: List<Float>
+    ) : ZdbTransport {
+        override val defaultClientId: String = "mock-overlay"
+        override fun nextMutationId(): String = "m-ov"
+        override fun authenticate(token: String): AuthResp = AuthResp(true, "tester", 1L)
+        override fun executeQuery(req: QueryRequest): QueryResponse {
+            if (req.hybrid != null) {
+                return QueryResponse(
+                    snapshotRevision = 10L,
+                    databaseEpoch = 1L,
+                    count = hybridItems.size.toLong(),
+                    items = hybridItems,
+                    nextPageCursor = null,
+                    includedRefs = emptyList(),
+                    distances = hybridDistances,
+                    scores = hybridScores,
+                    bm25Scores = hybridBm25
+                )
+            }
+            if (req.geo != null) {
+                return QueryResponse(
+                    snapshotRevision = 10L,
+                    databaseEpoch = 1L,
+                    count = geoItems.size.toLong(),
+                    items = geoItems,
+                    nextPageCursor = null,
+                    includedRefs = emptyList(),
+                    geoDistances = geoDistances
+                )
+            }
+            return QueryResponse(10L, 1L, 0L, emptyList(), null, emptyList())
+        }
+        override fun executeExplain(req: QueryRequest): ExplainReport =
+            ExplainReport(0, null, "", 0L, 0L, 0L, 0L, 0L)
+        override fun executeMutate(env: MutationEnvelope): MutationReceipt =
+            MutationReceipt(1L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+        override fun executeTx(tx: TxRequest): MutationReceipt =
+            MutationReceipt(1L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+        override fun pullChanges(partitionId: String, afterRevision: Long): SyncPullResp =
+            SyncPullResp(1L, 1L, 0L, 1L, emptyList())
+        override fun close() {}
     }
 
     private class MockQueryModeTransport : ZdbTransport {

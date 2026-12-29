@@ -307,6 +307,7 @@ pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQuery
     if (pos < input.len) {
         const ext_flags = input[pos];
         pos += 1;
+        if ((ext_flags & ~@as(u8, 0x1F)) != 0) return error.InvalidEncoding;
         if ((ext_flags & 0x01) != 0) {
             const vfield_slice = try wire.readBytesSlice(input, &pos);
             if (vfield_slice.len == 0 or vfield_slice.len > query.ast.max_vector_field_bytes) return error.InvalidEncoding;
@@ -446,7 +447,9 @@ pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQuery
                 allocator.free(gob);
             }
             for (0..gob_count) |oi| {
-                const fname = try wire.readBytesDup(input, &pos, allocator);
+                const fs = try wire.readBytesSlice(input, &pos);
+                if (fs.len == 0 or fs.len > 256 or !std.unicode.utf8ValidateSlice(fs)) return error.InvalidEncoding;
+                const fname = try allocator.dupe(u8, fs);
                 errdefer allocator.free(fname);
                 if (pos >= input.len) return error.UnexpectedEof;
                 const dir = std.enums.fromInt(SortDirection, input[pos]) orelse return error.InvalidEncoding;
@@ -530,6 +533,7 @@ pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQuery
                 .max_depth = max_d,
             };
         }
+        if (pos != input.len) return error.InvalidEncoding;
     }
 
     return .{
@@ -1377,6 +1381,58 @@ test "security.wire_payloads: decodeQueryPayload vector trailing extension round
         try wire.writeU16Le(&buf, testing.allocator, 0);
         try buf.append(testing.allocator, 0);
         try wire.writeU32Le(&buf, testing.allocator, 4097);
+        try testing.expectError(error.InvalidEncoding, decodeQueryPayload(testing.allocator, buf.items));
+    }
+
+    // 4. Unknown/reserved ext_flags bits -> error.InvalidEncoding
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try wire.writeBytes(&buf, testing.allocator, "/orgs/acme/docs");
+        try buf.append(testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try buf.append(testing.allocator, 0x20); // reserved ext_flags bit
+        try testing.expectError(error.InvalidEncoding, decodeQueryPayload(testing.allocator, buf.items));
+    }
+
+    // 5. Trailing unparsed bytes after ext_flags -> error.InvalidEncoding
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try wire.writeBytes(&buf, testing.allocator, "/orgs/acme/docs");
+        try buf.append(testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try buf.append(testing.allocator, 0x00); // empty ext_flags
+        try buf.append(testing.allocator, 0xFF); // stray trailing byte
+        try testing.expectError(error.InvalidEncoding, decodeQueryPayload(testing.allocator, buf.items));
+    }
+
+    // 6. Empty group_order_by field name -> error.InvalidEncoding
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try wire.writeBytes(&buf, testing.allocator, "/orgs/acme/docs");
+        try buf.append(testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try buf.append(testing.allocator, 0x04); // ext_flags: aggregate
+        try wire.writeU32Le(&buf, testing.allocator, 0); // group_by count
+        try wire.writeU32Le(&buf, testing.allocator, 1); // agg count
+        try wire.writeBytes(&buf, testing.allocator, "total");
+        try buf.append(testing.allocator, @backingInt(query.ast.AggOp.count));
+        try buf.append(testing.allocator, 0); // has_field
+        try buf.append(testing.allocator, 0); // has_group_limit
+        try wire.writeU32Le(&buf, testing.allocator, 1); // group_order_by count
+        try wire.writeBytes(&buf, testing.allocator, ""); // empty field -> rejected
+        try buf.append(testing.allocator, @backingInt(SortDirection.asc));
         try testing.expectError(error.InvalidEncoding, decodeQueryPayload(testing.allocator, buf.items));
     }
 }

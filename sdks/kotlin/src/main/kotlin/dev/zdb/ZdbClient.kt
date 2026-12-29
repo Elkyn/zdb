@@ -21,12 +21,31 @@ data class ResultEnvelope<T>(
     val databaseEpoch: Long = 0L,
     val nextPageCursor: PageCursor? = null,
     val includedRefs: List<RefResult> = emptyList(),
+    /**
+     * Vector distances aligned 1:1 with [data]. In hybrid queries, lexical-only hits carry
+     * `Float.NaN`; use [normalizedDistances] or [finiteDistanceAt] for nullable access.
+     */
     val distances: List<Float> = emptyList(),
     val scores: List<Float> = emptyList(),
     val bm25Scores: List<Float> = emptyList(),
     val aggregateResult: AggregateResult? = null,
+    /** Great-circle geo distances in meters aligned 1:1 with [data] for geo NEAR queries. */
     val geoDistances: List<Float> = emptyList()
-)
+) {
+    /** Vector distances normalized to `null` for non-finite (`NaN`) slots such as lexical-only hybrid hits. */
+    val normalizedDistances: List<Float?>
+        get() = distances.map { if (it.isFinite()) it else null }
+
+    /** Geo distances normalized to `null` for non-finite slots. */
+    val normalizedGeoDistances: List<Float?>
+        get() = geoDistances.map { if (it.isFinite()) it else null }
+
+    /** Returns the finite vector distance at [index], or `null` if absent or non-finite. */
+    fun finiteDistanceAt(index: Int): Float? = distances.getOrNull(index)?.takeIf { it.isFinite() }
+
+    /** Returns the finite geo distance (meters) at [index], or `null` if absent or non-finite. */
+    fun finiteGeoDistanceAt(index: Int): Float? = geoDistances.getOrNull(index)?.takeIf { it.isFinite() }
+}
 
 data class EmbeddedOpenOptions(
     val allowAnonymous: Boolean? = null,
@@ -301,6 +320,27 @@ class ZdbClient(
             val store = OfflineStore(offlineDir, expectedIdentity = expectedIdentity)
             return ZdbClient(engine, store, online = true, baseIdentity = expectedIdentity)
         }
+
+        internal fun isServerOnlyRankedOrAggregate(req: QueryRequest): Boolean =
+            req.hybrid != null || req.vector != null || req.aggregate != null || req.fulltext != null
+
+        internal fun validateWatchSupported(req: QueryRequest) {
+            if (req.hybrid != null) {
+                throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "watch() is not supported on hybrid queries")
+            }
+            if (req.vector != null) {
+                throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "watch() is not supported on vector queries")
+            }
+            if (req.aggregate != null) {
+                throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "watch() is not supported on aggregate queries")
+            }
+            if (req.collectionGroup != null) {
+                throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "watch() is not supported on collectionGroup queries")
+            }
+            if (req.geo != null) {
+                throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "watch() is not supported on geo queries")
+            }
+        }
     }
 
     private fun performAuthentication(token: String): Pair<AuthResp, Boolean> = synchronized(authLock) {
@@ -355,13 +395,20 @@ class ZdbClient(
 
     fun at(path: String): ZdbBuilder = ZdbBuilder(this, path)
 
+    /**
+     * Returns a dedicated read-only [ZdbCollectionGroupBuilder] spanning all sub-collections
+     * named [collectionId] without exposing document write methods (`set`/`patch`/`delete`) or `watch()`.
+     */
     fun collectionGroup(
         collectionId: String,
         scopePrefix: String? = null,
         minDepth: Int? = null,
         maxDepth: Int? = null
-    ): ZdbBuilder = ZdbBuilder(this, scopePrefix ?: "/")
-        .collectionGroup(collectionId, scopePrefix, minDepth, maxDepth)
+    ): ZdbCollectionGroupBuilder {
+        val spec = CollectionGroupSpec(collectionId, scopePrefix, minDepth, maxDepth)
+        spec.validate()
+        return ZdbCollectionGroupBuilder(this, spec)
+    }
 
     override fun close() {
         transport.close()
@@ -422,9 +469,16 @@ class ZdbClient(
             store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
         }
         store.assertSessionCurrent(session, "listing cached records")
-        val scopePath = req.collectionGroup?.scopePrefix ?: req.path
+        val scopePath = req.collectionGroup?.scopePrefix ?: if (req.collectionGroup != null) "/" else req.path
         val hasPending = store.hasPendingWrites(scopePath)
-        val finalItems = if (hasPending) store.overlayServerList(resp.items, req) else resp.items
+        val (finalItems, finalGeoDistances) = if (!hasPending || isServerOnlyRankedOrAggregate(req)) {
+            // Never run local pending-write overlay replacement on ranked/server-only modes
+            // (hybrid, vector, aggregate, fulltext) so server scores/distances/ranking never desync.
+            resp.items to resp.geoDistances
+        } else {
+            val (overlaidItems, overlaidGeo) = store.overlayServerListWithGeo(resp.items, req)
+            overlaidItems to (if (req.geo != null) overlaidGeo else resp.geoDistances)
+        }
         return ResultEnvelope(
             data = finalItems,
             source = ResultSource.SERVER,
@@ -438,7 +492,7 @@ class ZdbClient(
             scores = resp.scores,
             bm25Scores = resp.bm25Scores,
             aggregateResult = resp.aggregateResult,
-            geoDistances = resp.geoDistances
+            geoDistances = finalGeoDistances
         )
     }
 
@@ -484,8 +538,13 @@ class ZdbClient(
         store.assertSessionCurrent(session, "counting cached records")
         store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration = session.authGeneration)
         store.assertSessionCurrent(session, "counting cached records")
-        val hasPending = store.hasPendingWrites(req.path)
-        val finalCount = if (hasPending) store.overlayServerList(resp.items, req).size.toLong() else resp.count
+        val scopePath = req.collectionGroup?.scopePrefix ?: if (req.collectionGroup != null) "/" else req.path
+        val hasPending = store.hasPendingWrites(scopePath)
+        val finalCount = if (hasPending && !isServerOnlyRankedOrAggregate(req)) {
+            store.overlayServerList(resp.items, req).size.toLong()
+        } else {
+            resp.count
+        }
         return ResultEnvelope(
             data = finalCount,
             source = ResultSource.SERVER,
@@ -838,6 +897,9 @@ class ZdbClient(
         query: QueryRequest?,
         callback: (ResultEnvelope<List<RecordEnvelope>>) -> Unit
     ): () -> Unit {
+        if (query != null) {
+            validateWatchSupported(query)
+        }
         val id = UUID.randomUUID().toString()
         val entry = WatcherEntry(id, path, isCollection, query, callback)
         synchronized(lock) { watchers[id] = entry }
@@ -887,7 +949,7 @@ class ZdbClient(
                 if (!related) continue
             }
             if (w.isCollection && w.query != null) {
-                w.callback(store.queryWithOverlay(w.query))
+                runCatching { store.queryWithOverlay(w.query) }.getOrNull()?.let { w.callback(it) }
             } else {
                 val env = store.readWithOverlay(w.path)
                 val items = if (env.data is ZdbValue.Absent) {
@@ -1424,6 +1486,21 @@ class ZdbBuilder internal constructor(
     fun explain(): ExplainReport = client.executeExplain(buildRequest(exactGet = false))
 
     fun watch(callback: (ResultEnvelope<List<RecordEnvelope>>) -> Unit): () -> Unit {
+        if (hybridVal != null) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "watch() is not supported on hybrid queries")
+        }
+        if (vectorVal != null) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "watch() is not supported on vector queries")
+        }
+        if (aggExprs.isNotEmpty() || groupByFields.isNotEmpty() || groupOrderByList.isNotEmpty() || groupLimitVal != null) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "watch() is not supported on aggregate queries")
+        }
+        if (collectionGroupVal != null) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "watch() is not supported on collectionGroup queries")
+        }
+        if (geoVal != null) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "watch() is not supported on geo queries")
+        }
         val query = if (hasQueryModifiers) buildRequest(exactGet = false) else null
         return client.addWatch(path, hasQueryModifiers, query, callback)
     }
@@ -1531,6 +1608,161 @@ class ZdbBuilder internal constructor(
                 ops = ops
             )
         )
+}
+
+/**
+ * Dedicated read-only query builder returned by [ZdbClient.collectionGroup].
+ * Supports query/filter/geo/aggregate/orderBy/limit/cursor/pageCursor/get/list/count/explain
+ * without exposing document write methods (`set`, `patch`, `increment`, `compareAndSet`, `delete`, `transaction`)
+ * or realtime `watch()`.
+ */
+class ZdbCollectionGroupBuilder internal constructor(
+    client: ZdbClient,
+    spec: CollectionGroupSpec
+) {
+    val collectionId: String = spec.collectionId
+    val scopePrefix: String? = spec.scopePrefix
+    val minDepth: Int? = spec.minDepth
+    val maxDepth: Int? = spec.maxDepth
+    private val builder: ZdbBuilder = ZdbBuilder(client, spec.scopePrefix ?: "/")
+        .collectionGroup(spec.collectionId, spec.scopePrefix, spec.minDepth, spec.maxDepth)
+
+    fun where(field: String, op: FilterOp, value: ZdbValue): ZdbCollectionGroupBuilder = apply {
+        builder.where(field, op, value)
+    }
+
+    fun where(field: String, op: String, value: ZdbValue): ZdbCollectionGroupBuilder = apply {
+        builder.where(field, op, value)
+    }
+
+    fun or(groups: List<List<QueryFilter>>): ZdbCollectionGroupBuilder = apply {
+        builder.or(groups)
+    }
+
+    fun fulltext(query: String, field: String = ""): ZdbCollectionGroupBuilder = apply {
+        builder.fulltext(query, field)
+    }
+
+    fun nearVector(
+        field: String,
+        values: FloatArray,
+        metric: VectorMetric = VectorMetric.COSINE,
+        efSearch: Int = 0,
+        maxDistance: Float? = null
+    ): ZdbCollectionGroupBuilder = apply {
+        builder.nearVector(field, values, metric, efSearch, maxDistance)
+    }
+
+    fun nearVector(
+        field: String,
+        values: List<Float>,
+        metric: VectorMetric = VectorMetric.COSINE,
+        efSearch: Int = 0,
+        maxDistance: Float? = null
+    ): ZdbCollectionGroupBuilder = apply {
+        builder.nearVector(field, values, metric, efSearch, maxDistance)
+    }
+
+    fun hybrid(spec: HybridRrfSpec = HybridRrfSpec()): ZdbCollectionGroupBuilder = apply {
+        builder.hybrid(spec)
+    }
+
+    fun bm25(
+        rrfK: Int = 60,
+        k1: Float = 1.2f,
+        b: Float = 0.75f,
+        bm25K: Int = 0,
+        candidateMultiplier: Int = 4,
+        ftMatchMode: FulltextMatchMode = FulltextMatchMode.ALL_TERMS
+    ): ZdbCollectionGroupBuilder = apply {
+        builder.bm25(rrfK, k1, b, bm25K, candidateMultiplier, ftMatchMode)
+    }
+
+    fun aggregate(aggs: List<AggExpr>): ZdbCollectionGroupBuilder = apply {
+        builder.aggregate(aggs)
+    }
+
+    fun aggregate(vararg aggs: AggExpr): ZdbCollectionGroupBuilder = apply {
+        builder.aggregate(*aggs)
+    }
+
+    fun groupBy(fields: List<String>): ZdbCollectionGroupBuilder = apply {
+        builder.groupBy(fields)
+    }
+
+    fun groupBy(vararg fields: String): ZdbCollectionGroupBuilder = apply {
+        builder.groupBy(*fields)
+    }
+
+    fun groupOrderBy(field: String, direction: SortDirection = SortDirection.ASC): ZdbCollectionGroupBuilder = apply {
+        builder.groupOrderBy(field, direction)
+    }
+
+    fun groupOrderBy(field: String, direction: String): ZdbCollectionGroupBuilder = apply {
+        builder.groupOrderBy(field, direction)
+    }
+
+    fun groupLimit(n: Int): ZdbCollectionGroupBuilder = apply {
+        builder.groupLimit(n)
+    }
+
+    fun nearGeo(field: String, lat: Double, lng: Double, radiusMeters: Double): ZdbCollectionGroupBuilder = apply {
+        builder.nearGeo(field, lat, lng, radiusMeters)
+    }
+
+    fun withinBox(
+        field: String,
+        minLat: Double,
+        minLng: Double,
+        maxLat: Double,
+        maxLng: Double
+    ): ZdbCollectionGroupBuilder = apply {
+        builder.withinBox(field, minLat, minLng, maxLat, maxLng)
+    }
+
+    fun orderBy(field: String, direction: SortDirection = SortDirection.ASC): ZdbCollectionGroupBuilder = apply {
+        builder.orderBy(field, direction)
+    }
+
+    fun orderBy(field: String, direction: String): ZdbCollectionGroupBuilder = apply {
+        builder.orderBy(field, direction)
+    }
+
+    fun limit(n: Int): ZdbCollectionGroupBuilder = apply {
+        builder.limit(n)
+    }
+
+    fun select(vararg fields: String): ZdbCollectionGroupBuilder = apply {
+        builder.select(*fields)
+    }
+
+    fun countOnly(enabled: Boolean = true): ZdbCollectionGroupBuilder = apply {
+        builder.countOnly(enabled)
+    }
+
+    fun include(vararg refFields: String): ZdbCollectionGroupBuilder = apply {
+        builder.include(*refFields)
+    }
+
+    fun cursor(pc: PageCursor): ZdbCollectionGroupBuilder = apply {
+        builder.cursor(pc)
+    }
+
+    fun pageCursor(pc: PageCursor): ZdbCollectionGroupBuilder = apply {
+        builder.cursor(pc)
+    }
+
+    fun buildRequest(exactGet: Boolean = false): QueryRequest = builder.buildRequest(exactGet = exactGet)
+
+    fun get(): ResultEnvelope<List<RecordEnvelope>> = builder.list()
+
+    fun list(): ResultEnvelope<List<RecordEnvelope>> = builder.list()
+
+    fun executeAggregate(): ResultEnvelope<AggregateResult> = builder.executeAggregate()
+
+    fun count(): ResultEnvelope<Long> = builder.count()
+
+    fun explain(): ExplainReport = builder.explain()
 }
 
 private fun escapeJson(s: String): String {

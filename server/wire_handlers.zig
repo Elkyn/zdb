@@ -227,6 +227,76 @@ fn handleAuthReq(
     return wire.encodeFrame(allocator, .auth_resp, 0, request_id, out.items);
 }
 
+fn awaitLinearizableReadGroupFrame(
+    re: anytype,
+    allocator: Allocator,
+    request_id: u32,
+    gid: u32,
+) !?[]u8 {
+    const barrier = re.awaitLinearizableRead(gid, 3000) catch |err| {
+        return try encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+    };
+    return switch (barrier) {
+        .ready => null,
+        .not_leader => |hint| blk: {
+            var hbuf: [32]u8 = undefined;
+            const hstr = if (hint) |lid| std.fmt.bufPrint(&hbuf, "leader_id={d}", .{lid}) catch "" else "";
+            break :blk try encodeErrorFrame(allocator, request_id, .not_leader, "not raft leader", hstr);
+        },
+        .timeout => try encodeErrorFrame(allocator, request_id, .internal_error, "linearizable read barrier timeout", ""),
+    };
+}
+
+fn ensureLinearizableReadForQuery(
+    self: *ServerRuntime,
+    allocator: Allocator,
+    request_id: u32,
+    ast: QueryAst,
+    exact_get: bool,
+) !?[]u8 {
+    const re = self.raft_engine orelse return null;
+    const gcount = re.groupCount();
+    if (gcount <= 1) {
+        return awaitLinearizableReadGroupFrame(re, allocator, request_id, 0);
+    }
+
+    if (ast.collection_group) |cg| {
+        const scope = cg.scope_prefix orelse Path.root;
+        if (!scope.isRoot()) {
+            self.lockEngineShared();
+            const pid_res = self.boundaries.resolveCollectionPartition(allocator, scope) catch null;
+            self.unlockEngineShared();
+            if (pid_res) |pid| {
+                defer allocator.free(pid);
+                return awaitLinearizableReadGroupFrame(re, allocator, request_id, re.groupForPartition(pid));
+            }
+        }
+        // Unscoped or multi-partition collection_group: linearize across EVERY Raft group
+        // so stale follower state on any shard (group != 0) can never be observed.
+        for (0..gcount) |gi| {
+            if (try awaitLinearizableReadGroupFrame(re, allocator, request_id, @intCast(gi))) |err_frame| {
+                return err_frame;
+            }
+        }
+        return null;
+    }
+
+    self.lockEngineShared();
+    const pid_res = if (exact_get) blk_p: {
+        if (self.boundaries.resolve(allocator, ast.collection_path)) |r| {
+            defer r.deinit(allocator);
+            break :blk_p allocator.dupe(u8, r.partition_id) catch null;
+        } else |_| break :blk_p null;
+    } else (self.boundaries.resolveCollectionPartition(allocator, ast.collection_path) catch null);
+    self.unlockEngineShared();
+
+    const gid: u32 = if (pid_res) |pid| blk_g: {
+        defer allocator.free(pid);
+        break :blk_g re.groupForPartition(pid);
+    } else 0;
+    return awaitLinearizableReadGroupFrame(re, allocator, request_id, gid);
+}
+
 fn handleQueryReq(
     self: *ServerRuntime,
     allocator: Allocator,
@@ -245,35 +315,8 @@ fn handleQueryReq(
     defer dec.deinit(allocator);
 
     // Linearizable ReadIndex barrier when Raft consensus is active
-    if (self.raft_engine) |re| {
-        const gid: u32 = if (re.groupCount() > 1) blk_g: {
-            self.lockEngineShared();
-            const pid_res = if (dec.exact_get) blk_p: {
-                if (self.boundaries.resolve(allocator, dec.ast.collection_path)) |r| {
-                    defer r.deinit(allocator);
-                    break :blk_p allocator.dupe(u8, r.partition_id) catch null;
-                } else |_| break :blk_p null;
-            } else (self.boundaries.resolveCollectionPartition(allocator, dec.ast.collection_path) catch null);
-            self.unlockEngineShared();
-            if (pid_res) |pid| {
-                defer allocator.free(pid);
-                break :blk_g re.groupForPartition(pid);
-            }
-            break :blk_g 0;
-        } else 0;
-
-        const barrier = re.awaitLinearizableRead(gid, 3000) catch |err| {
-            return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
-        };
-        switch (barrier) {
-            .ready => {},
-            .not_leader => |hint| {
-                var hbuf: [32]u8 = undefined;
-                const hstr = if (hint) |lid| std.fmt.bufPrint(&hbuf, "leader_id={d}", .{lid}) catch "" else "";
-                return encodeErrorFrame(allocator, request_id, .not_leader, "not raft leader", hstr);
-            },
-            .timeout => return encodeErrorFrame(allocator, request_id, .internal_error, "linearizable read barrier timeout", ""),
-        }
+    if (try ensureLinearizableReadForQuery(self, allocator, request_id, dec.ast, dec.exact_get)) |err_frame| {
+        return err_frame;
     }
 
     self.lockEngineShared();
@@ -393,12 +436,8 @@ fn handleExplainReq(
     };
     defer dec.deinit(allocator);
 
-    if (self.raft_engine != null) {
-        const part_opt = self.resolvePartitionForPathAlloc(allocator, dec.ast.collection_path, dec.exact_get);
-        defer if (part_opt) |p| allocator.free(p);
-        if (try self.ensureLinearizableReadForPartition(allocator, request_id, part_opt)) |err_frame| {
-            return err_frame;
-        }
+    if (try ensureLinearizableReadForQuery(self, allocator, request_id, dec.ast, dec.exact_get)) |err_frame| {
+        return err_frame;
     }
 
     self.lockEngineShared();
@@ -1448,13 +1487,20 @@ fn handleAdminIndexReq(
         };
         pos += 1;
         if (pos + 4 <= payload.len) {
-            vector_m = wire.readU16Le(payload, &pos) catch model.default_vector_m;
-            vector_ef_c = wire.readU16Le(payload, &pos) catch model.default_vector_ef_construction;
+            vector_m = wire.readU16Le(payload, &pos) catch {
+                return encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed AdminIndexReq vector_m", "");
+            };
+            vector_ef_c = wire.readU16Le(payload, &pos) catch {
+                return encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed AdminIndexReq vector_ef_construction", "");
+            };
         }
     }
     if (pos < payload.len) {
         const v3_flags = payload[pos];
         pos += 1;
+        if ((v3_flags & 0xF9) != 0) {
+            return encodeErrorFrame(allocator, request_id, .invalid_argument, "invalid AdminIndexReq v3_flags", "");
+        }
         collection_group = (v3_flags & 0x04) != 0;
         if ((v3_flags & 0x02) != 0) {
             if (pos + 3 > payload.len) {
@@ -1467,12 +1513,20 @@ fn handleAdminIndexReq(
             geo_max_level = payload[pos + 2];
             pos += 3;
         }
+        if (pos != payload.len) {
+            return encodeErrorFrame(allocator, request_id, .invalid_argument, "trailing bytes in AdminIndexReq", "");
+        }
     }
 
-    // Pre-validate AdminIndexReq before proposing to Raft
+    // Pre-validate AdminIndexReq before proposing to Raft (matching IndexManager.addIndex)
     if (action == 0) {
         if (pat.len == 0 or (id != 0 and name.len == 0)) {
             return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
+        }
+        for (fields) |f| {
+            if (f.name.len == 0) {
+                return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
+            }
         }
         if (collection_group and model.BoundaryRegistry.extractCollectionGroupId(pat) == null) {
             return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
@@ -1486,7 +1540,7 @@ fn handleAdminIndexReq(
         if (kind == .vector and (fields.len != 1 or vector_dims == 0 or vector_dims > model.max_vector_dimensions)) {
             return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
         }
-        if (kind == .geo and (fields.len == 0 or fields.len > 9 or geo_min_level < 1 or geo_max_level > 30 or geo_min_level > geo_max_level)) {
+        if (kind == .geo and (fields.len == 0 or fields.len > 9 or fields[fields.len - 1].direction != .asc or geo_min_level < 1 or geo_max_level > 30 or geo_min_level > geo_max_level)) {
             return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
         }
     } else if (action == 1 or action == 2) {

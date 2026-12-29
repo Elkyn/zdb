@@ -475,9 +475,10 @@ export class ReactiveMirror {
    */
   listSync(req: QueryRequest): ResultEnvelope<RecordEnvelope[]> {
     const cov = this.cache.checkQueryCoverage({ ...req, exactGet: false });
-    const { items } = evalQueryRecords(this.overlayMap.values(), req);
+    const { items, geoDistancesM } = evalQueryRecords(this.overlayMap.values(), req, this.boundaries);
     const clonedItems = items.map(cloneRecordEnvelope);
-    const pending = this.hasPendingWriteAt(req.path);
+    const scopePath = req.collectionGroup?.scopePrefix ?? (req.collectionGroup ? "/" : req.path);
+    const pending = this.hasPendingWriteAt(scopePath);
     const includedRefs =
       req.includeRefs && req.includeRefs.length > 0
         ? this.resolveRefsSync(clonedItems, req.includeRefs)
@@ -491,17 +492,19 @@ export class ReactiveMirror {
       revision: cov.revision,
       databaseEpoch: this.cache.getDatabaseEpoch(),
       includedRefs,
+      ...(geoDistancesM !== undefined ? { geoDistancesM } : {}),
     };
   }
 
   countSync(req: QueryRequest): ResultEnvelope<bigint> {
     const cov = this.cache.checkQueryCoverage({ ...req, exactGet: false });
-    const { count } = evalQueryRecords(this.overlayMap.values(), { ...req, countOnly: true });
+    const { count } = evalQueryRecords(this.overlayMap.values(), { ...req, countOnly: true }, this.boundaries);
+    const scopePath = req.collectionGroup?.scopePrefix ?? (req.collectionGroup ? "/" : req.path);
     return {
       data: BigInt(count),
       source: "cache",
       complete: cov.covered && cov.complete,
-      pendingWrites: this.hasPendingWriteAt(req.path),
+      pendingWrites: this.hasPendingWriteAt(scopePath),
       revision: cov.revision,
       databaseEpoch: this.cache.getDatabaseEpoch(),
     };

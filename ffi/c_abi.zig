@@ -424,7 +424,10 @@ pub const ZdbHandle = struct {
             return .{ .status = .ok, .frame = frame };
         }
 
-        const outcome = Executor.execute(abi_alloc, &self.partition_engine, dec.ast, auth, .{}) catch |err| {
+        const query_budget = query.CostBudget{
+            .max_partitions = if (dec.ast.collection_group != null) query.budgets.default_collection_group_max_partitions else query.budgets.default_max_partitions,
+        };
+        const outcome = Executor.execute(abi_alloc, &self.partition_engine, dec.ast, auth, query_budget) catch |err| {
             return .{
                 .status = .internal_error,
                 .frame = encodeErrFrame(hdr.request_id, .internal_error, @errorName(err), ""),
@@ -496,7 +499,10 @@ pub const ZdbHandle = struct {
             return .{ .status = .permission_denied, .frame = encodeErrFrame(hdr.request_id, .permission_denied, "authentication required", "") };
         };
 
-        const outcome = Executor.execute(abi_alloc, &self.partition_engine, dec.ast, auth, .{}) catch |err| {
+        const query_budget = query.CostBudget{
+            .max_partitions = if (dec.ast.collection_group != null) query.budgets.default_collection_group_max_partitions else query.budgets.default_max_partitions,
+        };
+        const outcome = Executor.execute(abi_alloc, &self.partition_engine, dec.ast, auth, query_budget) catch |err| {
             return .{ .status = .internal_error, .frame = encodeErrFrame(hdr.request_id, .internal_error, @errorName(err), "") };
         };
         defer outcome.deinit(abi_alloc);
@@ -700,13 +706,14 @@ pub const ZdbHandle = struct {
             var geo_max_level: u8 = model.default_geo_max_level;
             if (kind == .geo) {
                 if (obj.get("geo_min_level")) |glv| {
-                    if (glv != .integer or glv.integer < 1 or glv.integer > 20) return .invalid_argument;
+                    if (glv != .integer or glv.integer < 1 or glv.integer > 30) return .invalid_argument;
                     geo_min_level = @intCast(glv.integer);
                 }
                 if (obj.get("geo_max_level")) |glv| {
-                    if (glv != .integer or glv.integer < 1 or glv.integer > 20) return .invalid_argument;
+                    if (glv != .integer or glv.integer < 1 or glv.integer > 30) return .invalid_argument;
                     geo_max_level = @intCast(glv.integer);
                 }
+                if (geo_min_level > geo_max_level) return .invalid_argument;
             }
 
             var collection_group: bool = false;
@@ -731,6 +738,11 @@ pub const ZdbHandle = struct {
                 fields[i] = .{ .name = fn_v.string, .direction = dir };
             }
 
+            if (kind == .geo) {
+                if (fields.len == 0 or fields.len > 9) return .invalid_argument;
+                if (fields[fields.len - 1].name.len == 0 or fields[fields.len - 1].direction != .asc) return .invalid_argument;
+            }
+
             const idx_id = std.math.cast(u32, id_v.integer) orelse return .invalid_argument;
             const new_def = IndexDef{
                 .id = idx_id,
@@ -749,6 +761,12 @@ pub const ZdbHandle = struct {
                 .collection_group = collection_group,
             };
             self.partition_engine.index_mgr.addIndex(new_def) catch return .invalid_argument;
+            if (new_def.state == .ready) {
+                _ = self.partition_engine.backfillIndex(new_def) catch {
+                    _ = self.partition_engine.index_mgr.removeIndex(new_def.id);
+                    return .internal_error;
+                };
+            }
             _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, new_def, self.partition_engine.sync_wal) catch {
                 _ = self.partition_engine.index_mgr.removeIndex(new_def.id);
                 return .internal_error;
@@ -815,6 +833,7 @@ pub const ZdbHandle = struct {
                 pos += 1;
             }
             collection_group = (v3_flags & 0x04) != 0;
+            if (pos != def_bytes.len) return .invalid_argument;
         }
 
         switch (action) {
@@ -837,6 +856,12 @@ pub const ZdbHandle = struct {
                     .collection_group = collection_group,
                 };
                 self.partition_engine.index_mgr.addIndex(new_def) catch return .invalid_argument;
+                if (new_def.state == .ready) {
+                    _ = self.partition_engine.backfillIndex(new_def) catch {
+                        _ = self.partition_engine.index_mgr.removeIndex(id);
+                        return .internal_error;
+                    };
+                }
                 _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, new_def, self.partition_engine.sync_wal) catch {
                     _ = self.partition_engine.index_mgr.removeIndex(id);
                     return .internal_error;
@@ -845,6 +870,11 @@ pub const ZdbHandle = struct {
             1 => {
                 const prev = self.partition_engine.index_mgr.getIndex(id) orelse return .not_found;
                 const prev_state = prev.state;
+                if (state == .ready and prev_state != .ready) {
+                    var ready_def = prev;
+                    ready_def.state = .ready;
+                    _ = self.partition_engine.backfillIndex(ready_def) catch return .internal_error;
+                }
                 self.partition_engine.index_mgr.setIndexState(id, state) catch return .not_found;
                 if (self.partition_engine.index_mgr.getIndex(id)) |updated| {
                     _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, updated, self.partition_engine.sync_wal) catch {

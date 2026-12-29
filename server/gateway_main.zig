@@ -2492,28 +2492,126 @@ fn extractWireRouteHash(msg_type: wire.MsgType, payload: []const u8) ?u64 {
     return model.fnv1a64(raw_key[0..cut]);
 }
 
+fn skipJsonWs(s: []const u8, pos: *usize) void {
+    while (pos.* < s.len and (s[pos.*] == ' ' or s[pos.*] == '\t' or s[pos.*] == '\r' or s[pos.*] == '\n')) : (pos.* += 1) {}
+}
+
+fn skipJsonString(s: []const u8, pos: *usize) bool {
+    if (pos.* >= s.len or s[pos.*] != '"') return false;
+    pos.* += 1;
+    while (pos.* < s.len) {
+        const ch = s[pos.*];
+        pos.* += 1;
+        if (ch == '\\') {
+            if (pos.* >= s.len) return false;
+            pos.* += 1;
+        } else if (ch == '"') {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn skipJsonValue(s: []const u8, pos: *usize) bool {
+    skipJsonWs(s, pos);
+    if (pos.* >= s.len) return false;
+    switch (s[pos.*]) {
+        '"' => return skipJsonString(s, pos),
+        '{', '[' => {
+            var depth: usize = 0;
+            while (pos.* < s.len) {
+                const ch = s[pos.*];
+                if (ch == '"') {
+                    if (!skipJsonString(s, pos)) return false;
+                    continue;
+                }
+                if (ch == '{' or ch == '[') {
+                    depth += 1;
+                } else if (ch == '}' or ch == ']') {
+                    depth -= 1;
+                    pos.* += 1;
+                    if (depth == 0) return true;
+                    continue;
+                }
+                pos.* += 1;
+            }
+            return false;
+        },
+        else => {
+            const start = pos.*;
+            while (pos.* < s.len) {
+                switch (s[pos.*]) {
+                    ',', '}', ']', ' ', '\t', '\r', '\n' => break,
+                    else => pos.* += 1,
+                }
+            }
+            return pos.* > start;
+        },
+    }
+}
+
+/// Zero-allocation top-level JSON object field lookup (returns raw value slice).
+fn findJsonObjectFieldValue(obj_json: []const u8, target_key: []const u8) ?[]const u8 {
+    var pos: usize = 0;
+    skipJsonWs(obj_json, &pos);
+    if (pos >= obj_json.len or obj_json[pos] != '{') return null;
+    pos += 1;
+    while (true) {
+        skipJsonWs(obj_json, &pos);
+        if (pos >= obj_json.len or obj_json[pos] == '}') return null;
+        if (obj_json[pos] != '"') return null;
+        const key_start = pos + 1;
+        if (!skipJsonString(obj_json, &pos)) return null;
+        const key_raw = obj_json[key_start .. pos - 1];
+        skipJsonWs(obj_json, &pos);
+        if (pos >= obj_json.len or obj_json[pos] != ':') return null;
+        pos += 1;
+        skipJsonWs(obj_json, &pos);
+        const val_start = pos;
+        if (!skipJsonValue(obj_json, &pos)) return null;
+        const val_end = pos;
+        if (std.mem.eql(u8, key_raw, target_key)) {
+            return obj_json[val_start..val_end];
+        }
+        skipJsonWs(obj_json, &pos);
+        if (pos < obj_json.len and obj_json[pos] == ',') {
+            pos += 1;
+            continue;
+        }
+        return null;
+    }
+}
+
+fn unquoteSimpleJsonString(val_raw: []const u8) ?[]const u8 {
+    if (val_raw.len < 2 or val_raw[0] != '"' or val_raw[val_raw.len - 1] != '"') return null;
+    const inner = val_raw[1 .. val_raw.len - 1];
+    if (inner.len == 0) return null;
+    if (std.mem.findScalar(u8, inner, '\\') != null) return null;
+    return inner;
+}
+
 /// Extracts a zero-allocation partition locality hash from JSON `/admin/mutate` (`"path"`)
-/// or `/admin/query` (`"collection"`) bodies so Multi-Raft Gateway routes stick straight
-/// to the exact shard leader on hop 1 (and pool across up to 16 parallel CoreRPC sockets).
+/// or `/admin/query` (`"collection"` or `"collection_group"."scope_prefix"`) bodies so Multi-Raft
+/// Gateway routes stick straight to the exact shard leader on hop 1 (and pool across up to 16 parallel CoreRPC sockets).
 fn extractJsonAdminRouteHash(action_raw: u8, json_body: []const u8) ?u64 {
     const act = std.enums.fromInt(http_ws.AdminSecurityAction, action_raw) orelse return null;
-    const key_needle: []const u8 = switch (act) {
-        .json_mutate => "\"path\"",
-        .json_query => if (std.mem.find(u8, json_body, "\"scope_prefix\"") != null) "\"scope_prefix\"" else "\"collection\"",
+    const is_doc_path = (act == .json_mutate);
+    const raw: []const u8 = switch (act) {
+        .json_mutate => blk_m: {
+            const pv = findJsonObjectFieldValue(json_body, "path") orelse return null;
+            break :blk_m unquoteSimpleJsonString(pv) orelse return null;
+        },
+        .json_query => blk_q: {
+            if (findJsonObjectFieldValue(json_body, "collection_group")) |cg_val| {
+                // Only extract scope_prefix from inside the top-level collection_group object.
+                const sp_val = findJsonObjectFieldValue(cg_val, "scope_prefix") orelse return null;
+                break :blk_q unquoteSimpleJsonString(sp_val) orelse return null;
+            }
+            const col_val = findJsonObjectFieldValue(json_body, "collection") orelse return null;
+            break :blk_q unquoteSimpleJsonString(col_val) orelse return null;
+        },
         else => return null,
     };
-    const is_doc_path = (act == .json_mutate);
-    const kpos = std.mem.find(u8, json_body, key_needle) orelse return null;
-    var p = kpos + key_needle.len;
-    while (p < json_body.len and (json_body[p] == ' ' or json_body[p] == '\t' or json_body[p] == ':')) : (p += 1) {}
-    if (p >= json_body.len or json_body[p] != '"') return null;
-    p += 1;
-    const start = p;
-    while (p < json_body.len and json_body[p] != '"') : (p += 1) {
-        if (json_body[p] == '\\') return null;
-    }
-    if (p >= json_body.len or p == start) return null;
-    const raw = json_body[start..p];
     if (raw[0] != '/') return model.fnv1a64(raw);
 
     // Count segments: 2-segment doc "/col/id" -> "/col"; 3+-segment "/orgs/acme/..." -> "/orgs/acme"
@@ -2776,4 +2874,30 @@ test "GatewayServer.create refuses allow_anonymous_dev on non-loopback address w
         const gw = try GatewayServer.create(testing.allocator, testing.io, cfg, .{});
         gw.destroy();
     }
+}
+
+test "extractJsonAdminRouteHash ignores scope_prefix inside filter values and scopes to collection_group" {
+    const testing = std.testing;
+    const query_act = @backingInt(http_ws.AdminSecurityAction.json_query);
+
+    // Normal collection query with `"scope_prefix"` in a filter string must still route by `"collection"`
+    const normal_body =
+        \\{"collection":"/orgs/acme/posts","filters":[{"field":"note","op":"==","value":"\"scope_prefix\":\"/orgs/evil\""}]}
+    ;
+    const h_normal = extractJsonAdminRouteHash(query_act, normal_body);
+    try testing.expectEqual(@as(?u64, model.fnv1a64("/orgs/acme")), h_normal);
+
+    // Scoped collection_group query routes by collection_group.scope_prefix
+    const cg_scoped =
+        \\{"collection_group":{"collection_id":"comments","scope_prefix":"/orgs/beta/projects"}}
+    ;
+    const h_scoped = extractJsonAdminRouteHash(query_act, cg_scoped);
+    try testing.expectEqual(@as(?u64, model.fnv1a64("/orgs/beta")), h_scoped);
+
+    // Unscoped collection_group query with `"scope_prefix"` in a filter value returns null
+    const cg_unscoped =
+        \\{"collection_group":"comments","filters":[{"field":"scope_prefix","op":"==","value":"/orgs/evil"}]}
+    ;
+    const h_unscoped = extractJsonAdminRouteHash(query_act, cg_unscoped);
+    try testing.expectEqual(@as(?u64, null), h_unscoped);
 }

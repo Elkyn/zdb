@@ -1301,42 +1301,59 @@ class OfflineStore(
             )
         }
 
-    fun queryWithOverlay(req: QueryRequest): ResultEnvelope<List<RecordEnvelope>> = synchronized(lock) {
-        if (isLockedLocked) {
-            return@synchronized ResultEnvelope(
-                data = emptyList(),
+    fun queryWithOverlay(req: QueryRequest): ResultEnvelope<List<RecordEnvelope>> {
+        if (req.hybrid != null) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Hybrid queries are not supported offline")
+        }
+        if (req.vector != null) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Vector queries are not supported offline")
+        }
+        if (req.aggregate != null) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Aggregate queries are not supported offline")
+        }
+        return synchronized(lock) {
+            if (isLockedLocked) {
+                return@synchronized ResultEnvelope(
+                    data = emptyList(),
+                    source = ResultSource.CACHE,
+                    complete = false,
+                    pendingWrites = false,
+                    revision = 0L,
+                    databaseEpoch = 0L,
+                    includedRefs = emptyList()
+                )
+            }
+            val overlaid = buildOverlaidRecordsLocked(records)
+            val (matches, geoDistances) = filterSortLimitRecordsWithGeo(overlaid.values, req)
+            val scopePath = req.collectionGroup?.scopePrefix ?: if (req.collectionGroup != null) "/" else req.path
+            val pending = hasPendingWritesLocked(scopePath)
+            val refs = if (req.includeRefs.isEmpty()) emptyList() else resolveIncludedRefsLocked(matches, req.includeRefs, overlaid)
+            ResultEnvelope(
+                data = matches,
                 source = ResultSource.CACHE,
                 complete = false,
-                pendingWrites = false,
-                revision = 0L,
-                databaseEpoch = 0L,
-                includedRefs = emptyList()
+                pendingWrites = pending,
+                revision = maxRevisionLocked(),
+                databaseEpoch = meta.databaseEpoch,
+                includedRefs = refs,
+                geoDistances = geoDistances
             )
         }
-        val overlaid = buildOverlaidRecordsLocked(records)
-        val (matches, geoDistances) = filterSortLimitRecordsWithGeo(overlaid.values, req)
-        val scopePath = req.collectionGroup?.scopePrefix ?: req.path
-        val pending = hasPendingWritesLocked(scopePath)
-        val refs = if (req.includeRefs.isEmpty()) emptyList() else resolveIncludedRefsLocked(matches, req.includeRefs, overlaid)
-        ResultEnvelope(
-            data = matches,
-            source = ResultSource.CACHE,
-            complete = false,
-            pendingWrites = pending,
-            revision = maxRevisionLocked(),
-            databaseEpoch = meta.databaseEpoch,
-            includedRefs = refs,
-            geoDistances = geoDistances
-        )
     }
 
-    fun overlayServerList(serverItems: List<RecordEnvelope>, req: QueryRequest): List<RecordEnvelope> = synchronized(lock) {
-        if (isLockedLocked) return@synchronized emptyList()
+    fun overlayServerListWithGeo(
+        serverItems: List<RecordEnvelope>,
+        req: QueryRequest
+    ): Pair<List<RecordEnvelope>, List<Float>> = synchronized(lock) {
+        if (isLockedLocked) return@synchronized emptyList<RecordEnvelope>() to emptyList()
         val base = LinkedHashMap(records)
         for (item in serverItems) base[item.path] = item
         val overlaid = buildOverlaidRecordsLocked(base)
-        filterSortLimitRecordsWithGeo(overlaid.values, req).first
+        filterSortLimitRecordsWithGeo(overlaid.values, req)
     }
+
+    fun overlayServerList(serverItems: List<RecordEnvelope>, req: QueryRequest): List<RecordEnvelope> =
+        overlayServerListWithGeo(serverItems, req).first
 
     private fun filterSortLimitRecordsWithGeo(
         items: Collection<RecordEnvelope>,

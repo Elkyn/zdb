@@ -24,6 +24,7 @@ pub const default_max_geo_radius_meters: f64 = 200_000.0;
 pub const hard_max_geo_radius_meters: f64 = 20_015_086.0;
 pub const default_collection_group_max_partitions: usize = 32;
 pub const default_max_total_scan_records: usize = 16_000;
+pub const default_max_bm25_rls_candidates: usize = 16_384;
 
 pub const CostBudget = struct {
     max_scan_records: usize = default_max_scan_records,
@@ -33,6 +34,7 @@ pub const CostBudget = struct {
     max_total_rls_filtered: usize = default_max_total_rls_filtered,
     max_count_total_rls_filtered: usize = default_max_count_total_rls_filtered,
     max_total_scan_records: usize = default_max_total_scan_records,
+    max_bm25_rls_candidates: usize = default_max_bm25_rls_candidates,
     max_results: usize = default_max_results,
     max_partitions: usize = default_max_partitions,
     max_or_branches: usize = default_max_or_branches,

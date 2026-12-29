@@ -1118,6 +1118,7 @@ export class OfflineZdbClient implements ZdbTransport {
       items: listEnv.data,
       nextPageCursor: null,
       includedRefs: listEnv.includedRefs ?? [],
+      ...(listEnv.geoDistancesM !== undefined ? { geoDistancesM: listEnv.geoDistancesM } : {}),
     };
   }
 
@@ -1138,15 +1139,17 @@ export class OfflineZdbClient implements ZdbTransport {
         if (epochReset) {
           this.onEpochReset?.(resp.databaseEpoch);
         }
-        const pending = this.mirror.hasPendingWriteAt(req.path, Boolean(req.exactGet));
-        if (!pending) {
+        const scopePath = req.collectionGroup?.scopePrefix ?? (req.collectionGroup ? "/" : req.path);
+        const pending = this.mirror.hasPendingWriteAt(scopePath, Boolean(req.exactGet));
+        const isServerOnlyMode = Boolean(req.hybrid || req.vector || req.aggregate || req.fulltext);
+        if (!pending || isServerOnlyMode) {
           if (req.exactGet) {
             const val: ZdbValue = resp.items.length > 0 ? resp.items[0].payload : ABSENT;
             return {
               data: val,
               source: "server",
-              complete: true,
-              pendingWrites: false,
+              complete: !pending,
+              pendingWrites: pending,
               revision: resp.snapshotRevision,
               databaseEpoch: resp.databaseEpoch,
               includedRefs: resp.includedRefs,
@@ -1155,12 +1158,17 @@ export class OfflineZdbClient implements ZdbTransport {
           return {
             data: resp.items,
             source: "server",
-            complete: resp.nextPageCursor === null,
-            pendingWrites: false,
+            complete: !pending && resp.nextPageCursor === null,
+            pendingWrites: pending,
             revision: resp.snapshotRevision,
             databaseEpoch: resp.databaseEpoch,
             nextPageCursor: resp.nextPageCursor ?? undefined,
             includedRefs: resp.includedRefs,
+            ...(resp.distances !== undefined ? { distances: resp.distances } : {}),
+            ...(resp.scores !== undefined ? { scores: resp.scores } : {}),
+            ...(resp.bm25Scores !== undefined ? { bm25Scores: resp.bm25Scores } : {}),
+            ...(resp.groups !== undefined ? { groups: resp.groups } : {}),
+            ...(resp.geoDistancesM !== undefined ? { geoDistancesM: resp.geoDistancesM } : {}),
           };
         }
         // Pending local outbox writes affect this path -> return overlay merged with server state
@@ -2621,6 +2629,21 @@ export class OfflineZdbClient implements ZdbTransport {
     callback: OfflineWatchCallback<ZdbValue | RecordEnvelope[]>,
     opts: OfflineWatchOptions = {},
   ): Promise<() => Promise<void>> {
+    if (request.hybrid !== undefined) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "watch() is not supported on hybrid queries");
+    }
+    if (request.vector !== undefined) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "watch() is not supported on vector queries");
+    }
+    if (request.aggregate !== undefined) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "watch() is not supported on aggregate queries");
+    }
+    if (request.collectionGroup !== undefined) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "watch() is not supported on collectionGroup queries");
+    }
+    if (request.geo !== undefined) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "watch() is not supported on geo queries");
+    }
     await this.ensureInit();
     const watchId = this.nextWatchId++;
     const kind =

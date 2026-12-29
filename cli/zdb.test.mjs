@@ -764,12 +764,43 @@ test("query supports aggregations, hybrid RRF, geo, and collection-group modes",
     await runCli([
       "query",
       "/orgs/acme/places",
+      "--near-geo",
+      "loc:48.8566,2.3522,0",
+      "--url",
+      baseUrl,
+    ]);
+    assert.deepEqual(recorded[4], {
+      limit: 50,
+      collection: "/orgs/acme/places",
+      geo: { field: "loc", near: { lat: 48.8566, lng: 2.3522, radius_meters: 0 } },
+    });
+
+    await assert.rejects(
+      () =>
+        runCli([
+          "query",
+          "/orgs/acme/places",
+          "--near-geo",
+          "loc:48.8566,2.3522,-1",
+          "--url",
+          baseUrl,
+        ]),
+      (err) => {
+        assert.equal(err.code, 1);
+        assert.match(err.stderr, /Invalid --near-geo radius_m/);
+        return true;
+      },
+    );
+
+    await runCli([
+      "query",
+      "/orgs/acme/places",
       "--within-box",
       "loc:48.8,2.2,48.9,2.4",
       "--url",
       baseUrl,
     ]);
-    assert.deepEqual(recorded[4], {
+    assert.deepEqual(recorded[5], {
       limit: 50,
       collection: "/orgs/acme/places",
       geo: { field: "loc", within_box: { min_lat: 48.8, min_lng: 2.2, max_lat: 48.9, max_lng: 2.4 } },
@@ -777,7 +808,7 @@ test("query supports aggregations, hybrid RRF, geo, and collection-group modes",
 
     // 5. Collection Group (shorthand without collection, and full object with scope/depths)
     await runCli(["query", "--collection-group", "comments", "--limit", "25", "--url", baseUrl]);
-    assert.deepEqual(recorded[5], {
+    assert.deepEqual(recorded[6], {
       limit: 25,
       collection_group: "comments",
     });
@@ -797,7 +828,7 @@ test("query supports aggregations, hybrid RRF, geo, and collection-group modes",
       "--url",
       baseUrl,
     ]);
-    assert.deepEqual(recorded[6], {
+    assert.deepEqual(recorded[7], {
       limit: 50,
       filters: [{ field: "author", op: "==", value: "alice" }],
       collection_group: {

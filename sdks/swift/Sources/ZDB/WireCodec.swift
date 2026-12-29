@@ -399,6 +399,21 @@ public struct HybridRrfSpec: Sendable, Equatable, Codable {
     }
 
     public func validate() throws {
+        guard rrfK >= 1 && rrfK <= 10_000 else {
+            throw ZdbError(code: .invalidArgument, message: "HybridRrfSpec rrfK must be in 1...10000 (got \(rrfK))")
+        }
+        guard bm25K <= 1_000 else {
+            throw ZdbError(code: .invalidArgument, message: "HybridRrfSpec bm25K must be in 0...1000 (got \(bm25K))")
+        }
+        guard vectorK <= 1_000 else {
+            throw ZdbError(code: .invalidArgument, message: "HybridRrfSpec vectorK must be in 0...1000 (got \(vectorK))")
+        }
+        guard candidateMultiplier >= 1 && candidateMultiplier <= 16 else {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "HybridRrfSpec candidateMultiplier must be in 1...16 (got \(candidateMultiplier))"
+            )
+        }
         guard bm25Weight.isFinite && vectorWeight.isFinite && bm25K1.isFinite && bm25B.isFinite else {
             throw ZdbError(code: .invalidArgument, message: "HybridRrfSpec float parameters must be finite")
         }
@@ -508,6 +523,9 @@ public struct AggregateSpec: Sendable, Equatable, Codable {
                     throw ZdbError(code: .invalidArgument, message: "AggExpr field must be 1...256 UTF-8 bytes")
                 }
             }
+        }
+        if let gl = groupLimit, gl < 1 {
+            throw ZdbError(code: .invalidArgument, message: "AggregateSpec groupLimit must be >= 1 (got \(gl))")
         }
         guard groupOrderBy.count <= WireConstants.maxQueryOrderBy else {
             throw ZdbError(
@@ -668,6 +686,16 @@ public struct CollectionGroupSpec: Sendable, Equatable, Codable {
         }
         if let sp = scopePrefix {
             try ZdbPath.validate(sp)
+        }
+        if let minD = minDepth {
+            guard minD >= 2 && minD <= 32 else {
+                throw ZdbError(code: .invalidArgument, message: "CollectionGroupSpec minDepth must be in 2...32 (got \(minD))")
+            }
+        }
+        if let maxD = maxDepth {
+            guard maxD >= 2 && maxD <= 32 else {
+                throw ZdbError(code: .invalidArgument, message: "CollectionGroupSpec maxDepth must be in 2...32 (got \(maxD))")
+            }
         }
         if let minD = minDepth, let maxD = maxDepth, minD > maxD {
             throw ZdbError(code: .invalidArgument, message: "CollectionGroupSpec minDepth (\(minD)) > maxDepth (\(maxD))")
@@ -983,11 +1011,38 @@ public struct QueryResponse: Sendable, Equatable {
     public let items: [RecordEnvelope]
     public let nextPageCursor: PageCursor?
     public let includedRefs: [RefResult]
+    /// Vector distances aligned 1:1 with `items`. In hybrid queries, lexical-only hits carry `Float.nan`
+    /// to preserve array index alignment; use `normalizedDistances` or `finiteDistance(at:)` for optional access.
     public let distances: [Float]
     public let scores: [Float]
     public let bm25Scores: [Float]
     public let aggregateResult: AggregateResult?
+    /// Great-circle geo distances in meters aligned 1:1 with `items` for geo NEAR queries.
     public let geoDistances: [Float]
+
+    /// Vector distances normalized to `nil` for non-finite (`NaN`) slots such as lexical-only hybrid hits.
+    public var normalizedDistances: [Float?] {
+        distances.map { $0.isFinite ? $0 : nil }
+    }
+
+    /// Geo distances normalized to `nil` for non-finite slots.
+    public var normalizedGeoDistances: [Float?] {
+        geoDistances.map { $0.isFinite ? $0 : nil }
+    }
+
+    /// Returns the finite vector distance for the record at `index`, or `nil` if absent/non-finite.
+    public func finiteDistance(at index: Int) -> Float? {
+        guard index >= 0 && index < distances.count else { return nil }
+        let d = distances[index]
+        return d.isFinite ? d : nil
+    }
+
+    /// Returns the finite geo distance (meters) for the record at `index`, or `nil` if absent/non-finite.
+    public func finiteGeoDistance(at index: Int) -> Float? {
+        guard index >= 0 && index < geoDistances.count else { return nil }
+        let d = geoDistances[index]
+        return d.isFinite ? d : nil
+    }
 
     public init(
         snapshotRevision: UInt64,

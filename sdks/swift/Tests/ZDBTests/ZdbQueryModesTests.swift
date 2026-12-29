@@ -85,49 +85,49 @@ struct ZdbQueryModesTests {
 
         // EXISTS must be checked BEFORE absent:
         // - note exists == true -> i1 (.null IS present!) and i3 (.string), NOT i2 (absent)
-        let existsTrue = store.queryWithOverlay(QueryRequest(
+        let existsTrue = try store.queryWithOverlay(QueryRequest(
             path: "/orgs/acme/items",
             filters: [QueryFilter(field: "note", op: .exists, value: .bool(true))]
         ))
         #expect(existsTrue.data.map { $0.path } == ["/orgs/acme/items/i1", "/orgs/acme/items/i3"])
 
         // - note exists == false -> ONLY i2 (absent), NOT i1 (.null)!
-        let existsFalse = store.queryWithOverlay(QueryRequest(
+        let existsFalse = try store.queryWithOverlay(QueryRequest(
             path: "/orgs/acme/items",
             filters: [QueryFilter(field: "note", op: .exists, value: .bool(false))]
         ))
         #expect(existsFalse.data.map { $0.path } == ["/orgs/acme/items/i2"])
 
         // NOT_IN on absent field MUST evaluate to false (matching Zig executor.zig:109)
-        let notIn = store.queryWithOverlay(QueryRequest(
+        let notIn = try store.queryWithOverlay(QueryRequest(
             path: "/orgs/acme/items",
             filters: [QueryFilter(field: "status", op: .notIn, value: .array([.string("archived")]))]
         ))
         #expect(notIn.data.map { $0.path } == ["/orgs/acme/items/i1"])
 
         // NOT_IN with empty list matches present fields only (i1, i2), NOT absent (i3)
-        let notInEmpty = store.queryWithOverlay(QueryRequest(
+        let notInEmpty = try store.queryWithOverlay(QueryRequest(
             path: "/orgs/acme/items",
             filters: [QueryFilter(field: "status", op: .notIn, value: .array([]))]
         ))
         #expect(notInEmpty.data.map { $0.path } == ["/orgs/acme/items/i1", "/orgs/acme/items/i2"])
 
         // STARTS_WITH
-        let starts = store.queryWithOverlay(QueryRequest(
+        let starts = try store.queryWithOverlay(QueryRequest(
             path: "/orgs/acme/items",
             filters: [QueryFilter(field: "name", op: .startsWith, value: .string("alpha-"))]
         ))
         #expect(starts.data.map { $0.path } == ["/orgs/acme/items/i1", "/orgs/acme/items/i2"])
 
         // ARRAY_CONTAINS_ANY
-        let anyTag = store.queryWithOverlay(QueryRequest(
+        let anyTag = try store.queryWithOverlay(QueryRequest(
             path: "/orgs/acme/items",
             filters: [QueryFilter(field: "tags", op: .arrayContainsAny, value: .array([.string("swift"), .string("kotlin")]))]
         ))
         #expect(anyTag.data.map { $0.path } == ["/orgs/acme/items/i1", "/orgs/acme/items/i3"])
 
         // ARRAY_CONTAINS_ANY with empty candidate list -> false
-        let anyEmpty = store.queryWithOverlay(QueryRequest(
+        let anyEmpty = try store.queryWithOverlay(QueryRequest(
             path: "/orgs/acme/items",
             filters: [QueryFilter(field: "tags", op: .arrayContainsAny, value: .array([]))]
         ))
@@ -374,14 +374,14 @@ struct ZdbQueryModesTests {
         ])
 
         // nearGeo from Notre-Dame (48.8530, 2.3499) radius 5km -> Louvre (~1.2km) before Eiffel (~4.1km), excludes London
-        let nearOut = store.queryWithOverlay(try QueryRequest(path: "/orgs/acme/places")
+        let nearOut = try store.queryWithOverlay(try QueryRequest(path: "/orgs/acme/places")
             .nearGeo("loc", lat: 48.8530, lng: 2.3499, radiusMeters: 5_000.0))
         #expect(nearOut.data.map { $0.path } == ["/orgs/acme/places/louvre", "/orgs/acme/places/eiffel"])
         #expect(nearOut.geoDistances.count == 2)
         #expect(nearOut.geoDistances[0] < nearOut.geoDistances[1])
 
         // Anti-meridian withinBox [minLng=170, maxLng=-170] matches Fiji & Samoa
-        let wrapOut = store.queryWithOverlay(boxReq)
+        let wrapOut = try store.queryWithOverlay(boxReq)
         #expect(wrapOut.data.map { $0.path } == ["/orgs/acme/places/fiji", "/orgs/acme/places/samoa"])
     }
 
@@ -443,7 +443,7 @@ struct ZdbQueryModesTests {
         ])
 
         // All comments (depth 2..6)
-        let allComments = store.queryWithOverlay(try QueryRequest.collectionGroup("comments"))
+        let allComments = try store.queryWithOverlay(try QueryRequest.collectionGroup("comments"))
         #expect(allComments.data.map { $0.path } == [
             "/comments/root_c1",
             "/orgs/acme/posts/p1/comments/c1",
@@ -451,11 +451,11 @@ struct ZdbQueryModesTests {
         ])
 
         // Scoped to /orgs/acme
-        let acmeComments = store.queryWithOverlay(scopedReq)
+        let acmeComments = try store.queryWithOverlay(scopedReq)
         #expect(acmeComments.data.map { $0.path } == ["/orgs/acme/posts/p1/comments/c1"])
 
         // Depth range 6..6 with Mode 3 filter
-        let deepFiltered = store.queryWithOverlay(QueryRequest(
+        let deepFiltered = try store.queryWithOverlay(QueryRequest(
             path: "/",
             filters: [QueryFilter(field: "author", op: .startsWith, value: .string("b"))],
             collectionGroup: CollectionGroupSpec(collectionId: "comments", minDepth: 6, maxDepth: 6)
@@ -593,12 +593,276 @@ struct ZdbQueryModesTests {
         #expect(aggReq.aggregate?.groupLimit == 5)
         #expect(aggReq.aggregate?.groupOrderBy == [QueryOrderBy(field: "total", direction: .desc)])
 
-        let cgGeoReq = try client.collectionGroup("places", scopePrefix: "/orgs/acme", minDepth: 4, maxDepth: 6)
+        let cgBuilder: ZdbCollectionGroupBuilder = try client.collectionGroup("places", scopePrefix: "/orgs/acme", minDepth: 4, maxDepth: 6)
+        let cgGeoReq = try cgBuilder
             .nearGeo("loc", lat: 48.8566, lng: 2.3522, radiusMeters: 2_000.0)
             .buildRequest(exactGet: false)
         #expect(cgGeoReq.path == "/orgs/acme")
         #expect(cgGeoReq.collectionGroup?.collectionId == "places")
         #expect(cgGeoReq.geo?.kind == .near)
+    }
+
+    @Test("Cross-SDK golden-frame wire byte parity for Hybrid (ALL_TERMS default), Aggregate, Geo, and CollectionGroup")
+    func testGoldenFrameWireParity() throws {
+        func hex(_ data: Data) -> String {
+            data.map { String(format: "%02x", $0) }.joined()
+        }
+
+        let hybridFrame = try ZdbWireCodec.encodeQueryReq(
+            requestId: 42,
+            req: QueryRequest(
+                path: "/docs",
+                fulltext: FulltextQuery(field: "body", query: "zig"),
+                vector: VectorQuery(field: "emb", values: [1.0, 0.0], metric: .cosine),
+                hybrid: HybridRrfSpec(),
+                limit: 5
+            )
+        )
+        #expect(
+            hex(hybridFrame)
+                == "445a0103000000002a00000065000000050000002f646f637388000000000000000005000000000000000000000004000000626f6479030000007a69670303000000656d6200000000020000000000803f00000000003c0000000000803f0000803f9a99993f0000403f0000000000000000040000"
+        )
+
+        let aggFrame = try ZdbWireCodec.encodeQueryReq(
+            requestId: 43,
+            req: QueryRequest(
+                path: "/orders",
+                aggregate: AggregateSpec(
+                    groupBy: ["dept"],
+                    aggs: [.count("cnt"), .sum("sum_amt", field: "amount")],
+                    groupLimit: 10,
+                    groupOrderBy: [QueryOrderBy(field: "sum_amt", direction: .desc)]
+                )
+            )
+        )
+        #expect(
+            hex(aggFrame)
+                == "445a0103000000002b00000062000000070000002f6f72646572730000000000000000000000000000000000040100000004000000646570740200000003000000636e7400000700000073756d5f616d74010106000000616d6f756e74010a000000010000000700000073756d5f616d7401"
+        )
+
+        let geoFrame = try ZdbWireCodec.encodeQueryReq(
+            requestId: 44,
+            req: QueryRequest(
+                path: "/places",
+                geo: GeoQuery.near(field: "loc", lat: 48.5, lng: 2.25, radiusMeters: 1000.0),
+                limit: 10
+            )
+        )
+        #expect(
+            hex(geoFrame)
+                == "445a0103000000002c00000041000000070000002f706c616365730800000000000000000a000000000000000000000008030000006c6f6300000000000040484000000000000002400000000000408f40"
+        )
+
+        let cgFrame = try ZdbWireCodec.encodeQueryReq(
+            requestId: 45,
+            req: QueryRequest(
+                path: "/orgs/acme",
+                collectionGroup: CollectionGroupSpec(collectionId: "comments", scopePrefix: "/orgs/acme", minDepth: 4, maxDepth: 6)
+            )
+        )
+        #expect(
+            hex(cgFrame)
+                == "445a0103000000002d000000400000000a0000002f6f7267732f61636d6500000000000000000000000000000000001008000000636f6d6d656e7473010a0000002f6f7267732f61636d650104000600"
+        )
+
+        // NaN vector distance normalization helper preserves array alignment
+        let nanResp = QueryResponse(
+            snapshotRevision: 1,
+            databaseEpoch: 1,
+            count: 2,
+            items: [],
+            distances: [0.25, Float.nan]
+        )
+        let decNan = try ZdbWireCodec.parseResponseFrame(
+            ZdbWireCodec.encodeQueryResp(requestId: 46, resp: nanResp),
+            expectedType: .queryResp,
+            decode: ZdbWireCodec.decodeQueryResp
+        )
+        #expect(decNan.distances.count == 2)
+        #expect(decNan.distances[0] == 0.25)
+        #expect(decNan.distances[1].isNaN)
+        #expect(decNan.normalizedDistances == [0.25, nil])
+        #expect(decNan.finiteDistance(at: 0) == 0.25)
+        #expect(decNan.finiteDistance(at: 1) == nil)
+    }
+
+    @Test("Wire range validation, offline unsupported-mode rejection, pending-write overlay preservation, and watch restrictions")
+    func testValidationOverlaysAndWatchGuards() async throws {
+        // 1. Integer range validations
+        #expect(throws: ZdbError.self) { try CollectionGroupSpec(collectionId: "comments", minDepth: 1).validate() }
+        #expect(throws: ZdbError.self) { try CollectionGroupSpec(collectionId: "comments", maxDepth: 33).validate() }
+        #expect(throws: ZdbError.self) { try HybridRrfSpec(rrfK: 0).validate() }
+        #expect(throws: ZdbError.self) { try HybridRrfSpec(rrfK: 10_001).validate() }
+        #expect(throws: ZdbError.self) { try HybridRrfSpec(candidateMultiplier: 0).validate() }
+        #expect(throws: ZdbError.self) { try HybridRrfSpec(candidateMultiplier: 17).validate() }
+        #expect(throws: ZdbError.self) { try HybridRrfSpec(bm25K: 1_001).validate() }
+        #expect(throws: ZdbError.self) { try AggregateSpec(aggs: [.count("n")], groupLimit: 0).validate() }
+
+        // 2. OfflineStore.queryWithOverlay rejects hybrid / vector / aggregate
+        let store = try OfflineStore()
+        #expect(throws: ZdbError.self) {
+            _ = try store.queryWithOverlay(QueryRequest(path: "/docs", hybrid: HybridRrfSpec()))
+        }
+        #expect(throws: ZdbError.self) {
+            _ = try store.queryWithOverlay(QueryRequest(path: "/docs", vector: VectorQuery(field: "emb", values: [1.0])))
+        }
+        #expect(throws: ZdbError.self) {
+            _ = try store.queryWithOverlay(QueryRequest(path: "/orders", aggregate: AggregateSpec(aggs: [.count("n")])))
+        }
+
+        // 3. Pending-write overlay:
+        //    - Hybrid query MUST preserve server items/ranking/scores/distances (no local overlay overwrite!)
+        //    - Geo query MUST recompute aligned geoDistances over overlaid items!
+        let serverDocA = RecordEnvelope(
+            partitionId: "acme",
+            path: "/orgs/acme/docs/a",
+            revision: 1,
+            generation: 1,
+            deleted: false,
+            payload: .object(["title": .string("Second")])
+        )
+        let serverDocB = RecordEnvelope(
+            partitionId: "acme",
+            path: "/orgs/acme/docs/b",
+            revision: 2,
+            generation: 1,
+            deleted: false,
+            payload: .object(["title": .string("First")])
+        )
+        let serverPlaceFar = RecordEnvelope(
+            partitionId: "acme",
+            path: "/orgs/acme/places/far",
+            revision: 1,
+            generation: 1,
+            deleted: false,
+            payload: .object(["loc": .object(["lat": .float64(0.0), "lng": .float64(0.004)])])
+        )
+        let overlayTransport = OverlayAwareMockTransport(
+            hybridItems: [serverDocB, serverDocA],
+            hybridScores: [0.92, 0.41],
+            hybridBm25: [4.2, 1.5],
+            hybridDistances: [0.1, Float.nan],
+            geoItems: [serverPlaceFar],
+            geoDistances: [444.8]
+        )
+        let client = try ZdbClient(transport: overlayTransport, store: store, isOnline: true)
+
+        // Enqueue pending writes in both collections
+        try store.enqueueMutation(PendingMutation(
+            clientId: "c1",
+            mutationId: "m-doc",
+            op: .set,
+            path: "/orgs/acme/docs/local_only",
+            payload: .object(["title": .string("Local")])
+        ))
+        try store.enqueueMutation(PendingMutation(
+            clientId: "c1",
+            mutationId: "m-geo",
+            op: .set,
+            path: "/orgs/acme/places/origin",
+            payload: .object(["loc": .object(["lat": .float64(0.0), "lng": .float64(0.0)])])
+        ))
+
+        let hybEnv = try await client.at("/orgs/acme/docs")
+            .fulltext("first", field: "title")
+            .nearVector("emb", [1.0, 0.0])
+            .hybrid(HybridRrfSpec())
+            .list()
+        #expect(hybEnv.data.map { $0.path } == ["/orgs/acme/docs/b", "/orgs/acme/docs/a"])
+        #expect(hybEnv.scores == [0.92, 0.41])
+        #expect(hybEnv.bm25Scores == [4.2, 1.5])
+        #expect(hybEnv.normalizedDistances == [0.1, nil])
+
+        let geoEnv = try await client.at("/orgs/acme/places")
+            .nearGeo("loc", lat: 0.0, lng: 0.0, radiusMeters: 1_000.0)
+            .list()
+        #expect(geoEnv.data.map { $0.path } == ["/orgs/acme/places/origin", "/orgs/acme/places/far"])
+        #expect(geoEnv.geoDistances.count == 2)
+        #expect(geoEnv.geoDistances[0] < 1.0)
+        #expect(geoEnv.geoDistances[1] > 400.0)
+
+        // 4. watch() rejects hybrid / vector / aggregate / geo / collectionGroup
+        await #expect(throws: ZdbError.self) {
+            _ = try await client.at("/orgs/acme/docs").fulltext("zig", field: "body").hybrid().watch { _ in }
+        }
+        await #expect(throws: ZdbError.self) {
+            _ = try await client.at("/orgs/acme/docs").nearVector("emb", [1.0, 0.0]).watch { _ in }
+        }
+        await #expect(throws: ZdbError.self) {
+            _ = try await client.at("/orgs/acme/orders").aggregate(.count("n")).watch { _ in }
+        }
+        await #expect(throws: ZdbError.self) {
+            _ = try await client.at("/orgs/acme/places").nearGeo("loc", lat: 0, lng: 0, radiusMeters: 100).watch { _ in }
+        }
+        await #expect(throws: ZdbError.self) {
+            _ = try await client.at("/").collectionGroup("comments").watch { _ in }
+        }
+    }
+}
+
+private final class OverlayAwareMockTransport: ZdbTransport, @unchecked Sendable {
+    let defaultClientId = "mock-overlay"
+    let hybridItems: [RecordEnvelope]
+    let hybridScores: [Float]
+    let hybridBm25: [Float]
+    let hybridDistances: [Float]
+    let geoItems: [RecordEnvelope]
+    let geoDistances: [Float]
+
+    init(
+        hybridItems: [RecordEnvelope],
+        hybridScores: [Float],
+        hybridBm25: [Float],
+        hybridDistances: [Float],
+        geoItems: [RecordEnvelope],
+        geoDistances: [Float]
+    ) {
+        self.hybridItems = hybridItems
+        self.hybridScores = hybridScores
+        self.hybridBm25 = hybridBm25
+        self.hybridDistances = hybridDistances
+        self.geoItems = geoItems
+        self.geoDistances = geoDistances
+    }
+
+    func nextMutationId() -> String { "m-ov" }
+    func authenticate(_ token: String) async throws -> AuthResp {
+        AuthResp(authenticated: true, subject: "tester", securityVersion: 1)
+    }
+    func executeQuery(_ req: QueryRequest) async throws -> QueryResponse {
+        if req.hybrid != nil {
+            return QueryResponse(
+                snapshotRevision: 10,
+                databaseEpoch: 1,
+                count: UInt64(hybridItems.count),
+                items: hybridItems,
+                distances: hybridDistances,
+                scores: hybridScores,
+                bm25Scores: hybridBm25
+            )
+        }
+        if req.geo != nil {
+            return QueryResponse(
+                snapshotRevision: 10,
+                databaseEpoch: 1,
+                count: UInt64(geoItems.count),
+                items: geoItems,
+                geoDistances: geoDistances
+            )
+        }
+        return QueryResponse(snapshotRevision: 10, databaseEpoch: 1, count: 0, items: [])
+    }
+    func executeExplain(_ req: QueryRequest) async throws -> ExplainReport {
+        ExplainReport(planKind: 0, indexId: nil, indexName: "", recordsScanned: 0, resultsReturned: 0, rlsFiltered: 0, elapsedUs: 0, estimatedCost: 0)
+    }
+    func executeMutate(_ env: MutationEnvelope) async throws -> MutationReceipt {
+        MutationReceipt(revision: 1, generation: 1, status: .ok, result: .absent)
+    }
+    func executeTx(_ tx: TxRequest) async throws -> MutationReceipt {
+        MutationReceipt(revision: 1, generation: 1, status: .ok, result: .absent)
+    }
+    func pullChanges(partitionId: String, afterRevision: UInt64) async throws -> SyncPullResp {
+        SyncPullResp(databaseEpoch: 1, currentRevision: 1, gcFloorRevision: 0, securityVersion: 1, events: [])
     }
 }
 

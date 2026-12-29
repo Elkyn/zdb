@@ -327,14 +327,11 @@ pub const RlsEngine = struct {
         return self.evaluate(.list, path, auth, record, null, membership);
     }
 
-    /// Resolves a single deterministic `list` policy for all direct children of `collection_path`
-    /// once per query. Returns `null` if a more-specific literal child policy or nested collection
-    /// prefix policy could override a direct child (causing callers to use `canList`).
     /// Static fail-closed feasibility gate for `collectionGroup(collection_id)`.
     /// Returns `true` iff at least one registered policy matching a collection ending in
     /// `collection_id` (and compatible with `scope_prefix`, if provided) can feasibly allow
-    /// `can_list` for `auth`. When `false`, `Planner` short-circuits to `.short_circuit_denied`
-    /// without scanning any partition.
+    /// `can_list` for `auth` without being completely shadowed by a strictly more-specific policy.
+    /// When `false`, `Planner` short-circuits to `.short_circuit_denied` without scanning any partition.
     pub fn isCollectionGroupListFeasible(
         self: *const RlsEngine,
         collection_id: []const u8,
@@ -387,6 +384,8 @@ pub const RlsEngine = struct {
             if (scope_len > 0) {
                 if (pat_len <= scope_len) {
                     compatible = false;
+                } else if (pat_len - 2 < scope_len and !std.mem.eql(u8, scope_segs[pat_len - 2], collection_id)) {
+                    compatible = false;
                 } else {
                     for (0..scope_len) |i| {
                         const ps = pat_segs[i];
@@ -402,13 +401,70 @@ pub const RlsEngine = struct {
                 }
             }
             if (!compatible) continue;
+            if (col_seg.len > 1 and col_seg[0] == '$' and (pat_len - 2) >= scope_len) {
+                pv_buf[pv_len] = .{ .name = col_seg[1..], .value = collection_id };
+                pv_len += 1;
+            }
 
             const dec = evalStaticDecisionForPattern(&rule.root, auth, pv_buf[0..pv_len], membership);
-            if (dec != false) return true;
+            if (dec == false) continue;
+
+            // If a strictly more-specific policy (higher literal_count, same depth) covers every
+            // path `p` can match under `(scope_prefix, collection_id)`, then `p` is completely
+            // shadowed and can never win `findPolicyForPath`; the covering policy (and any
+            // even-more-specific sub-policies) are evaluated directly by this outer loop.
+            const p_lits = countPatternLiterals(p.pattern);
+            var shadowed = false;
+            for (self.policies.items) |*q| {
+                if (q == p) continue;
+                if (q.pattern.len < 2 or q.pattern[0] != '/') continue;
+                const q_lits = countPatternLiterals(q.pattern);
+                if (q_lits <= p_lits) continue;
+
+                var q_segs: [model.path.max_depth][]const u8 = undefined;
+                var q_len: usize = 0;
+                var q_overflow = false;
+                var qit = std.mem.splitScalar(u8, q.pattern[1..], '/');
+                while (qit.next()) |s| {
+                    if (s.len == 0 or q_len >= model.path.max_depth) {
+                        q_overflow = true;
+                        break;
+                    }
+                    q_segs[q_len] = s;
+                    q_len += 1;
+                }
+                if (q_overflow or q_len != pat_len) continue;
+
+                var covers_all = true;
+                for (0..pat_len) |i| {
+                    const qs = q_segs[i];
+                    if (qs[0] == '$' or std.mem.eql(u8, qs, "*")) continue;
+                    const constrained: ?[]const u8 = if (i < scope_len)
+                        scope_segs[i]
+                    else if (i == pat_len - 2)
+                        collection_id
+                    else if (pat_segs[i][0] != '$' and !std.mem.eql(u8, pat_segs[i], "*"))
+                        pat_segs[i]
+                    else
+                        null;
+                    if (constrained == null or !std.mem.eql(u8, qs, constrained.?)) {
+                        covers_all = false;
+                        break;
+                    }
+                }
+                if (covers_all) {
+                    shadowed = true;
+                    break;
+                }
+            }
+            if (!shadowed) return true;
         }
         return false;
     }
 
+    /// Resolves a single deterministic `list` policy for all direct children of `collection_path`
+    /// once per query. Returns `null` if a more-specific literal child policy or nested collection
+    /// prefix policy could override a direct child (causing callers to use `canList`).
     pub fn prepareListPolicy(
         self: *const RlsEngine,
         collection_path: Path,
@@ -1620,4 +1676,37 @@ test "PreparedListPolicy 100% equivalence with canList across roles, path vars, 
         const p = try Path.parse("/orgs/acme/unlisted/d1");
         try testing.expectEqual(rls.canList(p, admin_auth, doc_alice, mem), rls.evalPreparedList(&prep, admin_auth, p, doc_alice, mem));
     }
+}
+
+test "RlsEngine.isCollectionGroupListFeasible respects more-specific static deny override under concrete scope_prefix" {
+    const testing = std.testing;
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/comments/$id",
+        .can_list = "true",
+    });
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/secret/comments/$id",
+        .can_list = "false",
+    });
+
+    const auth = AuthContext{ .uid = "alice", .claims = .{ .object = &.{} }, .authenticated = true };
+    const secret_scope = try Path.parse("/orgs/secret");
+    const public_scope = try Path.parse("/orgs/public");
+
+    // Concrete scope `/orgs/secret` is completely shadowed by `/orgs/secret/comments/$id` (`false`) -> infeasible
+    try testing.expect(!rls.isCollectionGroupListFeasible("comments", secret_scope, auth, null));
+    // Unrelated concrete scope `/orgs/public` is still allowed by `/orgs/$orgId/comments/$id`
+    try testing.expect(rls.isCollectionGroupListFeasible("comments", public_scope, auth, null));
+    // Root scope (null) still has other orgs allowed
+    try testing.expect(rls.isCollectionGroupListFeasible("comments", null, auth, null));
+
+    // Adding an even-more-specific allow sub-policy under `/orgs/secret` makes it feasible again
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/secret/comments/public_announcement",
+        .can_list = "true",
+    });
+    try testing.expect(rls.isCollectionGroupListFeasible("comments", secret_scope, auth, null));
 }

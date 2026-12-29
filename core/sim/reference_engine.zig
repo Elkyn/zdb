@@ -422,7 +422,11 @@ pub const ReferenceEngine = struct {
         // Secondary index check: look up index definition by id and test before & after keys
         for (self.schemas.indexes.items) |idx_def| {
             if (idx_def.id != index_id) continue;
-            if (!BoundaryRegistry.matchCollectionOrRecordPattern(idx_def.collection_pattern, ev.record_path)) return false;
+            const matches_pat = if (idx_def.collection_group or std.mem.startsWith(u8, idx_def.collection_pattern, "**/"))
+                BoundaryRegistry.matchCollectionGroupPattern(idx_def.collection_pattern, ev.record_path)
+            else
+                BoundaryRegistry.matchCollectionOrRecordPattern(idx_def.collection_pattern, ev.record_path);
+            if (!matches_pat) return false;
 
             const vals_to_test = [_]Value{ ev.before_indexed_fields, ev.after_or_delta };
             for (vals_to_test) |doc| {

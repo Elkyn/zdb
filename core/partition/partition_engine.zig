@@ -570,6 +570,41 @@ pub const PartitionEngine = struct {
         _ = try vi.catchUp(partition_id, 256);
     }
 
+    fn eventsMatchActiveVectorDef(self: *const PartitionEngine, events: []const ChangeEvent) bool {
+        for (self.index_mgr.indexes.items) |*idx| {
+            if (idx.kind != .vector or idx.state == .dropping) continue;
+            for (events) |ev| {
+                const matched = if (idx.collection_group or std.mem.startsWith(u8, idx.collection_pattern, "**/"))
+                    BoundaryRegistry.matchCollectionGroupPattern(idx.collection_pattern, ev.record_path)
+                else
+                    BoundaryRegistry.matchCollectionOrRecordPattern(idx.collection_pattern, ev.record_path);
+                if (matched) return true;
+            }
+        }
+        return false;
+    }
+
+    fn onPostCommitBuiltInVector(
+        self: *PartitionEngine,
+        part_id: []const u8,
+        new_rev: u64,
+        events: []const ChangeEvent,
+    ) void {
+        if (self.defer_fulltext_catchup or !self.auto_vector_enabled or self.vector_index != null or !self.hasActiveVectorDef()) {
+            return;
+        }
+        if (self.eventsMatchActiveVectorDef(events)) {
+            self.catchUpBuiltInVector(part_id) catch |err| {
+                self.vector_catchup_errors += 1;
+                std.log.warn("zdb: built-in vector catchup failed after durable commit on partition '{s}': {s}", .{ part_id, @errorName(err) });
+            };
+        } else if (self.owned_vector) |vi| {
+            if (!vi.hasRemovedDef(&self.index_mgr)) {
+                _ = vi.tryAdvanceProcessedRevisionIfSynced(part_id, new_rev -| 1, new_rev);
+            }
+        }
+    }
+
     pub fn backfillBuiltInVectorAllPartitions(self: *PartitionEngine) anyerror!usize {
         const vi = (try self.syncBuiltInVectorIndex()) orelse return 0;
 
@@ -1047,46 +1082,82 @@ pub const PartitionEngine = struct {
         }
     }
 
-    /// Discovers all active data partition IDs stored in this `LsmEngine` (excluding `__catalog__`),
+    /// Discovers up to `max_count` active data partition IDs stored in this `LsmEngine`
+    /// (excluding all internal `"__*"` partitions such as `__catalog__` and `__raft__`),
+    /// seeking past each partition's meta prefix in `O(P)` seeks instead of scanning every key.
+    pub fn discoverPartitionsBoundedAlloc(
+        self: *const PartitionEngine,
+        allocator: Allocator,
+        max_count: usize,
+    ) anyerror![][]u8 {
+        return self.discoverPartitionsBoundedAtSeqAlloc(allocator, null, max_count);
+    }
+
+    /// Discovers all active data partition IDs stored in this `LsmEngine` (excluding internal `"__*"`),
     /// sorted deterministically for reproducible cross-partition `collectionGroup` queries.
     pub fn discoverPartitionsAlloc(
         self: *const PartitionEngine,
         allocator: Allocator,
         snap_seq: ?u64,
     ) anyerror![][]u8 {
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
-        defer seen.deinit(allocator);
+        return self.discoverPartitionsBoundedAtSeqAlloc(allocator, snap_seq, std.math.maxInt(usize));
+    }
+
+    fn discoverPartitionsBoundedAtSeqAlloc(
+        self: *const PartitionEngine,
+        allocator: Allocator,
+        snap_seq: ?u64,
+        max_count: usize,
+    ) anyerror![][]u8 {
+        if (max_count == 0) return allocator.alloc([]u8, 0);
+
         var out: std.ArrayList([]u8) = .empty;
         errdefer {
             for (out.items) |p| allocator.free(p);
             out.deinit(allocator);
         }
 
-        const meta_start = [_]u8{@backingInt(storage_codec.KeyFamily.meta)};
         const meta_end = [_]u8{@backingInt(storage_codec.KeyFamily.meta) + 1};
+        var seek_key: std.ArrayList(u8) = .empty;
+        defer seek_key.deinit(allocator);
+        try seek_key.append(allocator, @backingInt(storage_codec.KeyFamily.meta));
 
-        var it = try self.lsm.iterator(&meta_start, &meta_end, snap_seq);
-        defer it.deinit();
         var scratch_arena = std.heap.ArenaAllocator.init(allocator);
         defer scratch_arena.deinit();
-        while (try it.next()) |kv| {
+
+        while (out.items.len < max_count) {
+            if (std.mem.order(u8, seek_key.items, &meta_end) != .lt) break;
+            var it = try self.lsm.iterator(seek_key.items, &meta_end, snap_seq);
+            defer it.deinit();
+
+            const kv = (try it.next()) orelse break;
             _ = scratch_arena.reset(.retain_capacity);
             const scratch = scratch_arena.allocator();
+
             var kpos: usize = 1;
-            const pid = storage_codec.decodeBytes(kv.key, &kpos, scratch) catch continue;
-            if (pid.len == 0 or std.mem.eql(u8, pid, index_mod.IndexManager.catalog_partition_id)) continue;
-            if (!seen.contains(pid)) {
-                const dup = try allocator.dupe(u8, pid);
-                errdefer allocator.free(dup);
-                try seen.put(allocator, dup, {});
-                try out.append(allocator, dup);
+            const pid_opt: ?[]u8 = storage_codec.decodeBytes(kv.key, &kpos, scratch) catch null;
+            if (pid_opt) |pid| {
+                if (pid.len > 0 and !std.mem.startsWith(u8, pid, "__")) {
+                    try out.append(allocator, try allocator.dupe(u8, pid));
+                }
+                // Seek strictly past this partition's entire meta prefix:
+                // [KeyFamily.meta] || encodeBytesNoTerm(pid) || [0x00, 0x01]
+                seek_key.clearRetainingCapacity();
+                try seek_key.append(allocator, @backingInt(storage_codec.KeyFamily.meta));
+                try storage_codec.encodeBytesNoTerm(&seek_key, allocator, pid);
+                try seek_key.appendSlice(allocator, &.{ 0x00, 0x01 });
+                if (std.mem.order(u8, seek_key.items, kv.key) != .gt) {
+                    seek_key.clearRetainingCapacity();
+                    try seek_key.appendSlice(allocator, kv.key);
+                    try seek_key.append(allocator, 0x00);
+                }
+            } else {
+                seek_key.clearRetainingCapacity();
+                try seek_key.appendSlice(allocator, kv.key);
+                try seek_key.append(allocator, 0x00);
             }
         }
-        std.mem.sort([]u8, out.items, {}, struct {
-            fn lessThan(_: void, a: []u8, b: []u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.lessThan);
+
         return out.toOwnedSlice(allocator);
     }
 
@@ -1742,12 +1813,7 @@ pub const PartitionEngine = struct {
                 std.log.warn("zdb: built-in fulltext catchup failed after durable commit on partition '{s}': {s}", .{ part_id, @errorName(err) });
             };
         }
-        if (!self.defer_fulltext_catchup and self.auto_vector_enabled and self.vector_index == null and self.hasActiveVectorDef()) {
-            self.catchUpBuiltInVector(part_id) catch |err| {
-                self.vector_catchup_errors += 1;
-                std.log.warn("zdb: built-in vector catchup failed after durable commit on partition '{s}': {s}", .{ part_id, @errorName(err) });
-            };
-        }
+        self.onPostCommitBuiltInVector(part_id, new_rev, events.items);
         self.notifyListeners(events.items);
 
         return .{ .ok = try receipt.clone(self.allocator) };
@@ -2319,12 +2385,7 @@ pub const PartitionEngine = struct {
                         std.log.warn("zdb: built-in fulltext catchup failed after durable commit on partition '{s}': {s}", .{ part_id, @errorName(err) });
                     };
                 }
-                if (!self.defer_fulltext_catchup and self.auto_vector_enabled and self.vector_index == null and self.hasActiveVectorDef()) {
-                    self.catchUpBuiltInVector(part_id) catch |err| {
-                        self.vector_catchup_errors += 1;
-                        std.log.warn("zdb: built-in vector catchup failed after durable commit on partition '{s}': {s}", .{ part_id, @errorName(err) });
-                    };
-                }
+                self.onPostCommitBuiltInVector(part_id, new_rev, staged_events.items);
                 self.notifyListeners(staged_events.items);
                 return .{ .ok = receipt };
             },
@@ -2480,12 +2541,7 @@ pub const PartitionEngine = struct {
                 std.log.warn("zdb: built-in fulltext catchup failed after durable commit on partition '{s}': {s}", .{ part_id, @errorName(err) });
             };
         }
-        if (!self.defer_fulltext_catchup and self.auto_vector_enabled and self.vector_index == null and self.hasActiveVectorDef()) {
-            self.catchUpBuiltInVector(part_id) catch |err| {
-                self.vector_catchup_errors += 1;
-                std.log.warn("zdb: built-in vector catchup failed after durable commit on partition '{s}': {s}", .{ part_id, @errorName(err) });
-            };
-        }
+        self.onPostCommitBuiltInVector(part_id, new_rev, staged_events.items);
         self.notifyListeners(staged_events.items);
         return .{ .ok = receipt };
     }
@@ -4261,4 +4317,71 @@ test "PartitionEngine fires commit listener even when built-in fulltext catchup 
     try testing.expect(res == .ok);
     try testing.expectEqual(@as(u64, 1), pe.fulltext_catchup_errors);
     try testing.expectEqual(@as(usize, 1), listener_calls);
+}
+
+test "PartitionEngine.discoverPartitionsBoundedAlloc skips all internal __* partitions and bounds count" {
+    const testing = std.testing;
+    var rng = io_mod.Rng.init(8881);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "disc_part", .{});
+    defer lsm.close();
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    // Write internal __catalog__, __raft__, __internal__ meta keys + 3 user partitions ("alpha", "beta", "gamma")
+    {
+        var wb = WriteBatch.init(testing.allocator);
+        defer wb.deinit();
+        const k_cat = try storage_codec.encodeMetaKey(testing.allocator, "__catalog__", "schema_version");
+        defer testing.allocator.free(k_cat);
+        const k_raft = try storage_codec.encodeMetaKey(testing.allocator, "__raft__", "log_001");
+        defer testing.allocator.free(k_raft);
+        const k_int = try storage_codec.encodeMetaKey(testing.allocator, "__metrics__", "k1");
+        defer testing.allocator.free(k_int);
+        try wb.put(k_cat, "1");
+        try wb.put(k_raft, "2");
+        try wb.put(k_int, "3");
+        _ = try lsm.applyWriteBatch(&wb, false);
+    }
+
+    const doc = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "v", .value = .{ .int64 = 1 } }});
+    defer doc.deinit(testing.allocator);
+    for ([_][]const u8{ "gamma", "alpha", "beta" }) |org| {
+        const p_str = try std.fmt.allocPrint(testing.allocator, "/orgs/{s}/posts/p1", .{org});
+        defer testing.allocator.free(p_str);
+        const m_str = try std.fmt.allocPrint(testing.allocator, "m_{s}", .{org});
+        defer testing.allocator.free(m_str);
+        (try pe.mutate(.{ .client_id = "c1", .mutation_id = m_str, .op = .set, .path = try Path.parse(p_str), .payload = doc }, null)).deinit(testing.allocator);
+    }
+
+    // Full discovery returns sorted user partitions only
+    const all = try pe.discoverPartitionsAlloc(testing.allocator, null);
+    defer {
+        for (all) |p| testing.allocator.free(p);
+        testing.allocator.free(all);
+    }
+    try testing.expectEqual(@as(usize, 3), all.len);
+    try testing.expectEqualStrings("alpha", all[0]);
+    try testing.expectEqualStrings("beta", all[1]);
+    try testing.expectEqualStrings("gamma", all[2]);
+
+    // Bounded discovery stops at max_count = 2
+    const bounded = try pe.discoverPartitionsBoundedAlloc(testing.allocator, 2);
+    defer {
+        for (bounded) |p| testing.allocator.free(p);
+        testing.allocator.free(bounded);
+    }
+    try testing.expectEqual(@as(usize, 2), bounded.len);
+    try testing.expectEqualStrings("alpha", bounded[0]);
+    try testing.expectEqualStrings("beta", bounded[1]);
 }

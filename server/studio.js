@@ -726,20 +726,25 @@ function buildQueryRequestBody(includeCursor = true, strictValidate = false) {
   const geoMode = (document.getElementById("qGeoMode")?.value || "").trim();
   if (geoMode) {
     const geoField = (document.getElementById("qGeoField")?.value || "").trim() || "loc";
+    const parseGeoNum = (id) => {
+      const raw = (document.getElementById(id)?.value ?? "").trim();
+      if (raw === "") return NaN;
+      return Number(raw);
+    };
     if (geoMode === "near") {
-      const lat = Number(document.getElementById("qGeoLat")?.value);
-      const lng = Number(document.getElementById("qGeoLng")?.value);
-      const rad = Number(document.getElementById("qGeoRadius")?.value);
-      if (Number.isFinite(lat) && Number.isFinite(lng) && Number.isFinite(rad) && rad > 0) {
+      const lat = parseGeoNum("qGeoLat");
+      const lng = parseGeoNum("qGeoLng");
+      const rad = parseGeoNum("qGeoRadius");
+      if (Number.isFinite(lat) && Number.isFinite(lng) && Number.isFinite(rad) && rad >= 0) {
         body.geo = { field: geoField, near: { lat, lng, radius_meters: rad } };
       } else if (strictValidate) {
-        throw new Error("Geo near query requires finite lat, lng, and radius_meters > 0");
+        throw new Error("Geo near query requires finite lat, lng, and radius_meters >= 0");
       }
     } else if (geoMode === "within_box") {
-      const minLat = Number(document.getElementById("qGeoMinLat")?.value);
-      const minLng = Number(document.getElementById("qGeoMinLng")?.value);
-      const maxLat = Number(document.getElementById("qGeoMaxLat")?.value);
-      const maxLng = Number(document.getElementById("qGeoMaxLng")?.value);
+      const minLat = parseGeoNum("qGeoMinLat");
+      const minLng = parseGeoNum("qGeoMinLng");
+      const maxLat = parseGeoNum("qGeoMaxLat");
+      const maxLng = parseGeoNum("qGeoMaxLng");
       if (Number.isFinite(minLat) && Number.isFinite(minLng) && Number.isFinite(maxLat) && Number.isFinite(maxLng)) {
         body.geo = { field: geoField, within_box: { min_lat: minLat, min_lng: minLng, max_lat: maxLat, max_lng: maxLng } };
       } else if (strictValidate) {
@@ -808,26 +813,54 @@ function updateSdkSnippets() {
     lines.push(`  .fulltext(${JSON.stringify(body.fulltext.field || "")}, ${JSON.stringify(body.fulltext.text)}${mmArg})`);
   }
   if (body.vector) {
-    lines.push(`  .vector(${JSON.stringify(body.vector.field)}, ${JSON.stringify(body.vector.values)})`);
+    const vOpts = {};
+    if (body.vector.metric !== undefined) vOpts.metric = body.vector.metric;
+    if (body.vector.ef_search !== undefined) vOpts.efSearch = body.vector.ef_search;
+    if (body.vector.max_distance !== undefined) vOpts.maxDistance = body.vector.max_distance;
+    const vOptsArg = Object.keys(vOpts).length > 0 ? `, ${JSON.stringify(vOpts)}` : "";
+    lines.push(`  .nearVector(${JSON.stringify(body.vector.field)}, ${JSON.stringify(body.vector.values)}${vOptsArg})`);
   }
   if (body.hybrid) {
-    lines.push(`  .hybrid(${JSON.stringify(body.hybrid)})`);
+    const hOpts = {};
+    if (body.hybrid.rrf_k !== undefined) hOpts.rrfK = body.hybrid.rrf_k;
+    if (body.hybrid.bm25_weight !== undefined) hOpts.bm25Weight = body.hybrid.bm25_weight;
+    if (body.hybrid.vector_weight !== undefined) hOpts.vectorWeight = body.hybrid.vector_weight;
+    if (body.hybrid.bm25_only !== undefined) hOpts.bm25Only = body.hybrid.bm25_only;
+    if (body.fulltext && body.fulltext.match_mode !== undefined) hOpts.matchMode = body.fulltext.match_mode;
+    lines.push(`  .hybrid(${JSON.stringify(hOpts)})`);
   } else if (body.fulltext_score) {
-    lines.push(`  .fulltextScore(true)`);
+    const hOpts = { bm25Only: true };
+    if (body.fulltext && body.fulltext.match_mode !== undefined) hOpts.matchMode = body.fulltext.match_mode;
+    lines.push(`  .hybrid(${JSON.stringify(hOpts)})`);
   }
   if (body.geo) {
     if (body.geo.near) {
-      lines.push(`  .nearGeo(${JSON.stringify(body.geo.field)}, ${body.geo.near.lat}, ${body.geo.near.lng}, ${body.geo.near.radius_meters})`);
+      lines.push(`  .nearGeo(${JSON.stringify(body.geo.field)}, ${JSON.stringify({
+        lat: body.geo.near.lat,
+        lng: body.geo.near.lng,
+        radiusMeters: body.geo.near.radius_meters,
+      })})`);
     } else if (body.geo.within_box) {
       const b = body.geo.within_box;
-      lines.push(`  .withinBox(${JSON.stringify(body.geo.field)}, ${b.min_lat}, ${b.min_lng}, ${b.max_lat}, ${b.max_lng})`);
+      lines.push(`  .withinBox(${JSON.stringify(body.geo.field)}, ${JSON.stringify({
+        minLat: b.min_lat,
+        minLng: b.min_lng,
+        maxLat: b.max_lat,
+        maxLng: b.max_lng,
+      })})`);
     }
   }
   if (body.group_by && body.group_by.length > 0) {
     lines.push(`  .groupBy(${body.group_by.map((g) => JSON.stringify(g)).join(", ")})`);
   }
-  if (body.aggregations && body.aggregations.length > 0) {
-    lines.push(`  .aggregate(${JSON.stringify(body.aggregations)})`);
+  const hasAggs = Boolean(body.aggregations && body.aggregations.length > 0);
+  if (hasAggs) {
+    const aggParts = body.aggregations.map((a) => {
+      const key = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(a.alias) ? a.alias : JSON.stringify(a.alias);
+      const fnCall = a.field ? `agg.${a.op}(${JSON.stringify(a.field)})` : `agg.${a.op}()`;
+      return `${key}: ${fnCall}`;
+    });
+    lines.push(`  .aggregate({ ${aggParts.join(", ")} })`);
     if (body.group_order_by && body.group_order_by.length > 0) {
       for (const ob of body.group_order_by) {
         lines.push(`  .groupOrderBy(${JSON.stringify(ob.field)}, ${JSON.stringify(ob.direction)})`);
@@ -845,9 +878,12 @@ function updateSdkSnippets() {
     }
   }
   if (body.page_cursor) {
-    lines.push(`  .cursor(prevPage.nextCursor)`);
+    lines.push(`  .cursor(prevPage.nextPageCursor)`);
   }
-  lines.push(`  .get();`);
+  lines.push(`  .list();`);
+  if (hasAggs) {
+    lines.push(`console.log(res.groups);`);
+  }
   document.getElementById("snippetTs").textContent = lines.join("\n");
 
   const origin = location.origin && location.origin !== "null" ? location.origin : "http://127.0.0.1:7654";

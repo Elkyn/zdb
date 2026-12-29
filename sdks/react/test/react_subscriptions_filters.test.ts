@@ -5,8 +5,13 @@ import {
   ChangeOp,
   ErrorCode,
   FilterOp,
+  GeoQueryKind,
   SubscriptionKind,
   ZdbError,
+  zdbFloat64,
+  zdbInt64,
+  zdbRef,
+  zdbTimestamp,
   type ConnectionState,
   type ConnectionStateListener,
   type Cursor,
@@ -19,7 +24,7 @@ import {
   type ZdbValue,
 } from "../../typescript/src/types.ts";
 import type { WatchCallback, ZdbTransport } from "../../typescript/src/builder.ts";
-import { ZdbReactiveStore } from "../src/store.ts";
+import { ZdbReactiveStore, valuesEqual } from "../src/store.ts";
 
 function makeMockCursor(): Cursor {
   return {
@@ -830,6 +835,259 @@ test("React store: rejects realtime subscriptions on hybrid/vector/aggregate/geo
   assert.equal(cgSnap.subError.code, ErrorCode.INVALID_ARGUMENT);
   assert.equal(capturedReqs[capturedReqs.length - 1].collectionGroup?.collectionId, "comments");
   unsub3();
+
+  store.dispose();
+});
+
+test("React store: canonical structural valuesEqual handles timestamps, refs, bytes, arrays, objects, and int64/float64 equality", async () => {
+  // Direct unit checks on canonical valuesEqual
+  assert.equal(valuesEqual(zdbTimestamp(1_700_000_000_000n), zdbTimestamp(1_700_000_000_000n)), true);
+  assert.equal(valuesEqual(zdbTimestamp(1_700_000_000_000n), zdbTimestamp(1_700_000_000_001n)), false);
+  assert.equal(valuesEqual(zdbRef("/orgs/acme/users/u1"), zdbRef("/orgs/acme/users/u1")), true);
+  assert.equal(valuesEqual(zdbRef("/orgs/acme/users/u1"), zdbRef("/orgs/acme/users/u2")), false);
+  assert.equal(valuesEqual(new Uint8Array([1, 2, 3]), new Uint8Array([1, 2, 3])), true);
+  assert.equal(valuesEqual(new Uint8Array([1, 2, 3]), new Uint8Array([1, 2, 4])), false);
+  assert.equal(valuesEqual(zdbInt64(42), zdbFloat64(42.0)), true);
+  assert.equal(valuesEqual(42n, 42.0), true);
+  assert.equal(valuesEqual([1, { a: 2n, b: zdbRef("/x/1") }], [1.0, { b: zdbRef("/x/1"), a: zdbInt64(2) }]), true);
+  assert.equal(valuesEqual({ x: 1, y: [2, 3] }, { y: [2, 4], x: 1 }), false);
+  assert.equal(valuesEqual("42", 42), false);
+
+  // Verify React store local `where` filtering uses structural equality for refs, timestamps, bytes, and nested objects
+  const ts1 = zdbTimestamp(1000n);
+  const docs: RecordEnvelope[] = [
+    {
+      partitionId: "acme",
+      path: "/orgs/acme/events/e1",
+      revision: 1n,
+      generation: 1n,
+      deleted: false,
+      payload: {
+        author: zdbRef("/orgs/acme/users/alice"),
+        createdAt: zdbTimestamp(1000n),
+        sig: new Uint8Array([9, 8, 7]),
+        meta: { level: 3n, tag: "v1" },
+      },
+    },
+    {
+      partitionId: "acme",
+      path: "/orgs/acme/events/e2",
+      revision: 2n,
+      generation: 1n,
+      deleted: false,
+      payload: {
+        author: zdbRef("/orgs/acme/users/bob"),
+        createdAt: zdbTimestamp(2000n),
+        sig: new Uint8Array([1, 2, 3]),
+        meta: { level: 5n, tag: "v2" },
+      },
+    },
+  ];
+  const transport: ZdbTransport = {
+    defaultClientId: "react-eq",
+    nextMutationId: () => "m-eq",
+    async executeQuery(): Promise<QueryResponse> {
+      return { snapshotRevision: 2n, databaseEpoch: 1n, count: 2n, items: docs, nextPageCursor: null, includedRefs: [] };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate() {
+      throw new Error("unused");
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+  };
+  const store = new ZdbReactiveStore(transport);
+  const opts = {
+    where: [
+      { field: "author", op: "==" as const, value: zdbRef("/orgs/acme/users/alice") },
+      { field: "createdAt", op: "==" as const, value: ts1 },
+      { field: "sig", op: "==" as const, value: new Uint8Array([9, 8, 7]) },
+      { field: "meta", op: "==" as const, value: { tag: "v1", level: 3 } },
+    ],
+    realtime: false,
+  };
+  const unsub = store.subscribeQuery("/orgs/acme/events", opts, () => {});
+  for (let i = 0; i < 20; i++) {
+    if (!store.getQuerySnapshot("/orgs/acme/events", opts).loading) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  const snap = store.getQuerySnapshot("/orgs/acme/events", opts);
+  assert.deepEqual(
+    snap.items.map((it) => it.path),
+    ["/orgs/acme/events/e1"],
+  );
+  unsub();
+  store.dispose();
+});
+
+test("React store: metadata arrays (distances, scores, bm25Scores, geoDistancesM) remain 1:1 aligned after local filter/sort/slice", async () => {
+  const docs: RecordEnvelope[] = [
+    {
+      partitionId: "p0",
+      path: "/orgs/acme/places/p_zebra",
+      revision: 1n,
+      generation: 1n,
+      deleted: false,
+      payload: { name: "Zebra", active: true },
+    },
+    {
+      partitionId: "p0",
+      path: "/orgs/acme/places/p_hidden",
+      revision: 2n,
+      generation: 1n,
+      deleted: false,
+      payload: { name: "Hidden", active: false },
+    },
+    {
+      partitionId: "p0",
+      path: "/orgs/acme/places/p_alpha",
+      revision: 3n,
+      generation: 1n,
+      deleted: false,
+      payload: { name: "Alpha", active: true },
+    },
+    {
+      partitionId: "p0",
+      path: "/orgs/acme/places/p_mid",
+      revision: 4n,
+      generation: 1n,
+      deleted: false,
+      payload: { name: "Mid", active: true },
+    },
+  ];
+  const transport: ZdbTransport = {
+    defaultClientId: "react-meta",
+    nextMutationId: () => "m-meta",
+    async executeQuery(): Promise<QueryResponse> {
+      return {
+        snapshotRevision: 4n,
+        databaseEpoch: 1n,
+        count: 4n,
+        items: docs,
+        nextPageCursor: null,
+        includedRefs: [],
+        distances: [0.4, 0.9, Number.NaN, 0.2],
+        scores: [0.55, 0.1, 0.95, 0.75],
+        bm25Scores: [1.1, 0.2, 4.4, 2.2],
+        geoDistancesM: [400, 900, 100, 200],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate() {
+      throw new Error("unused");
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+  };
+
+  const store = new ZdbReactiveStore(transport);
+  // Filter out p_hidden, sort by name ASC -> [Alpha, Mid, Zebra], slice limit 2 -> [Alpha, Mid]
+  const opts = {
+    where: [{ field: "active", op: "==" as const, value: true }],
+    orderBy: [{ field: "name", direction: "asc" as const }],
+    limit: 2,
+    hybrid: { rrfK: 60 },
+  };
+  const unsub = store.subscribeQuery("/orgs/acme/places", opts, () => {});
+  for (let i = 0; i < 20; i++) {
+    if (!store.getQuerySnapshot("/orgs/acme/places", opts).loading) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  const snap = store.getQuerySnapshot("/orgs/acme/places", opts);
+  assert.deepEqual(
+    snap.items.map((it) => it.path),
+    ["/orgs/acme/places/p_alpha", "/orgs/acme/places/p_mid"],
+  );
+  // Metadata arrays MUST match [p_alpha, p_mid] order and length!
+  assert.deepEqual(snap.scores, [0.95, 0.75]);
+  assert.deepEqual(snap.bm25Scores, [4.4, 2.2]);
+  assert.deepEqual(snap.geoDistancesM, [100, 200]);
+  assert.equal(snap.distances?.length, 2);
+  assert.equal(Number.isNaN(snap.distances![0]), true);
+  assert.equal(snap.distances![1], 0.2);
+  // Per-item distance omits NaN cleanly
+  assert.equal(snap.items[0].distance, undefined);
+  assert.equal(snap.items[1].distance, 0.2);
+  assert.equal(snap.items[0].score, 0.95);
+  assert.equal(snap.items[1].score, 0.75);
+  assert.equal(snap.items[0].geoDistanceM, 100);
+  assert.equal(snap.items[1].geoDistanceM, 200);
+  unsub();
+  store.dispose();
+});
+
+test("React store: defaults realtime to false for one-shot modes (hybrid/vector/aggregate/geo/collectionGroup) unless explicitly enabled", async () => {
+  let subscribeCalls = 0;
+  const transport: ZdbTransport = {
+    defaultClientId: "react-oneshot",
+    nextMutationId: () => "m-os",
+    async executeQuery(): Promise<QueryResponse> {
+      return {
+        snapshotRevision: 1n,
+        databaseEpoch: 1n,
+        count: 0n,
+        items: [],
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate() {
+      throw new Error("unused");
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+    async subscribe() {
+      subscribeCalls++;
+      throw new Error("subscribe should not be called");
+    },
+  };
+
+  const store = new ZdbReactiveStore(transport);
+  const oneShotModes = [
+    { fulltext: { field: "body", query: "zig" }, hybrid: { rrfK: 60 } },
+    { vector: { field: "emb", values: [1, 0] } },
+    { aggregate: { aggs: { cnt: { op: "count" as const } } } },
+    { geo: { field: "loc", kind: GeoQueryKind.NEAR, near: { lat: 0, lng: 0, radiusMeters: 100 } } },
+    { collectionGroup: { collectionId: "comments" } },
+  ];
+
+  for (const opts of oneShotModes) {
+    // Omitting `realtime` defaults to false -> works cleanly out-of-the-box with subError === null!
+    const unsub = store.subscribeQuery("/orgs/acme/docs", opts, () => {});
+    for (let i = 0; i < 20; i++) {
+      if (!store.getQuerySnapshot("/orgs/acme/docs", opts).loading) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const snap = store.getQuerySnapshot("/orgs/acme/docs", opts);
+    assert.equal(snap.error, null);
+    assert.equal(snap.subError, null);
+    assert.equal(subscribeCalls, 0);
+    unsub();
+
+    // Explicitly passing `realtime: true` still rejects cleanly with INVALID_ARGUMENT!
+    const liveOpts = { ...opts, realtime: true };
+    const unsubLive = store.subscribeQuery("/orgs/acme/docs", liveOpts, () => {});
+    for (let i = 0; i < 20; i++) {
+      const s = store.getQuerySnapshot("/orgs/acme/docs", liveOpts);
+      if (!s.loading && s.subError) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const liveSnap = store.getQuerySnapshot("/orgs/acme/docs", liveOpts);
+    assert.ok(liveSnap.subError instanceof ZdbError);
+    assert.equal(liveSnap.subError.code, ErrorCode.INVALID_ARGUMENT);
+    assert.equal(subscribeCalls, 0);
+    unsubLive();
+  }
 
   store.dispose();
 });

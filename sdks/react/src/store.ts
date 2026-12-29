@@ -9,6 +9,10 @@ import {
   SortDirection,
   SubscriptionKind,
   ZdbError,
+  isZdbFloat64,
+  isZdbInt64,
+  isZdbRef,
+  isZdbTimestamp,
   type AggExprDef,
   type AggregateGroup,
   type CollectionGroupSpec,
@@ -25,7 +29,12 @@ import {
   type VectorQuery,
   type ZdbValue,
 } from "../../typescript/src/types.ts";
-import { hasSubscribeQuerySpec, normalizeFilterOp, normalizeSortDirection } from "../../typescript/src/wire.ts";
+import {
+  compareValues,
+  hasSubscribeQuerySpec,
+  normalizeFilterOp,
+  normalizeSortDirection,
+} from "../../typescript/src/wire.ts";
 
 export type ReactiveFilterOp = FilterOpInput | "prefix";
 
@@ -94,17 +103,25 @@ interface PendingOptimistic {
   payload?: Record<string, unknown>;
 }
 
+interface RecordQueryMeta {
+  distance?: number;
+  score?: number;
+  bm25Score?: number;
+  geoDistanceM?: number;
+}
+
 interface QuerySubEntry {
   key: string;
   collection: string;
   opts: ReactiveQueryOptions;
   serverRecords: Map<string, RecordEnvelope>;
+  recordMetaByPath: Map<string, RecordQueryMeta>;
   lastKnownGeneration: Map<string, bigint>;
-  distances?: number[];
-  scores?: number[];
-  bm25Scores?: number[];
+  hasDistances: boolean;
+  hasScores: boolean;
+  hasBm25Scores: boolean;
+  hasGeoDistancesM: boolean;
   groups?: AggregateGroup[];
-  geoDistancesM?: number[];
   loading: boolean;
   error: Error | null;
   subError: Error | null;
@@ -206,7 +223,13 @@ export class ZdbReactiveStore {
       entry.unsubscribeWs = undefined;
       if (unsub) void unsub().catch(() => {});
       entry.serverRecords.clear();
+      entry.recordMetaByPath.clear();
       entry.lastKnownGeneration.clear();
+      entry.hasDistances = false;
+      entry.hasScores = false;
+      entry.hasBm25Scores = false;
+      entry.hasGeoDistancesM = false;
+      entry.groups = undefined;
     }
     this.queries.clear();
     for (const entry of this.docs.values()) {
@@ -233,7 +256,13 @@ export class ZdbReactiveStore {
       entry.unsubscribeWs = undefined;
       if (unsub) void unsub().catch(() => {});
       entry.serverRecords.clear();
+      entry.recordMetaByPath.clear();
       entry.lastKnownGeneration.clear();
+      entry.hasDistances = false;
+      entry.hasScores = false;
+      entry.hasBm25Scores = false;
+      entry.hasGeoDistancesM = false;
+      entry.groups = undefined;
       entry.loading = true;
       entry.error = null;
       entry.subError = null;
@@ -266,7 +295,13 @@ export class ZdbReactiveStore {
       entry.unsubscribeWs = undefined;
       if (unsub) void unsub().catch(() => {});
       entry.serverRecords.clear();
+      entry.recordMetaByPath.clear();
       entry.lastKnownGeneration.clear();
+      entry.hasDistances = false;
+      entry.hasScores = false;
+      entry.hasBm25Scores = false;
+      entry.hasGeoDistancesM = false;
+      entry.groups = undefined;
       entry.loading = true;
       entry.error = null;
       entry.subError = null;
@@ -320,7 +355,7 @@ export class ZdbReactiveStore {
         aggregate: opts.aggregate ?? null,
         geo: opts.geo ?? null,
         collectionGroup: opts.collectionGroup ?? null,
-        realtime: opts.realtime ?? true,
+        realtime: resolveEffectiveRealtime(opts),
       },
       (_k, v) => (typeof v === "bigint" ? `${v.toString()}n` : v),
     );
@@ -487,7 +522,12 @@ export class ZdbReactiveStore {
         collection,
         opts,
         serverRecords: new Map(),
+        recordMetaByPath: new Map(),
         lastKnownGeneration: new Map(),
+        hasDistances: false,
+        hasScores: false,
+        hasBm25Scores: false,
+        hasGeoDistancesM: false,
         loading: true,
         error: null,
         subError: null,
@@ -564,7 +604,8 @@ export class ZdbReactiveStore {
     if (!entry.active || expectedGen !== this.authGeneration) return;
 
     const unsupportedRealtimeMode = getUnsupportedRealtimeMode(entry.opts);
-    if (entry.opts.realtime !== false && unsupportedRealtimeMode !== null) {
+    const effectiveRealtime = resolveEffectiveRealtime(entry.opts);
+    if (effectiveRealtime && unsupportedRealtimeMode !== null) {
       entry.subError = new ZdbError(
         ErrorCode.INVALID_ARGUMENT,
         `Realtime subscriptions are not supported on ${unsupportedRealtimeMode} queries; set realtime: false`,
@@ -573,7 +614,7 @@ export class ZdbReactiveStore {
       return;
     }
 
-    if (entry.opts.realtime !== false && typeof this.transport.subscribe === "function") {
+    if (effectiveRealtime && typeof this.transport.subscribe === "function") {
       try {
         const querySpec = this.buildSubscribeQuerySpec(entry.opts);
         const sub = await this.transport.subscribe(
@@ -653,17 +694,40 @@ export class ZdbReactiveStore {
       const res = await b.list();
       if (!entry.active || expectedGen !== this.authGeneration) return;
       entry.serverRecords.clear();
-      for (const item of res.data) {
+      entry.recordMetaByPath.clear();
+      entry.hasDistances = res.distances !== undefined;
+      entry.hasScores = res.scores !== undefined;
+      entry.hasBm25Scores = res.bm25Scores !== undefined;
+      entry.hasGeoDistancesM = res.geoDistancesM !== undefined;
+      for (let i = 0; i < res.data.length; i++) {
+        const item = res.data[i];
         if (!item.deleted) {
-          entry.serverRecords.set(item.path, item);
+          const rawDistance = res.distances !== undefined && i < res.distances.length ? res.distances[i] : item.distance;
+          const rawScore = res.scores !== undefined && i < res.scores.length ? res.scores[i] : item.score;
+          const rawBm25Score =
+            res.bm25Scores !== undefined && i < res.bm25Scores.length ? res.bm25Scores[i] : item.bm25Score;
+          const rawGeoDistanceM =
+            res.geoDistancesM !== undefined && i < res.geoDistancesM.length
+              ? res.geoDistancesM[i]
+              : item.geoDistanceM;
+          entry.recordMetaByPath.set(item.path, {
+            ...(rawDistance !== undefined ? { distance: rawDistance } : {}),
+            ...(rawScore !== undefined ? { score: rawScore } : {}),
+            ...(rawBm25Score !== undefined ? { bm25Score: rawBm25Score } : {}),
+            ...(rawGeoDistanceM !== undefined ? { geoDistanceM: rawGeoDistanceM } : {}),
+          });
+          entry.serverRecords.set(item.path, {
+            ...item,
+            distance: rawDistance !== undefined && Number.isFinite(rawDistance) ? rawDistance : undefined,
+            score: rawScore !== undefined && Number.isFinite(rawScore) ? rawScore : undefined,
+            bm25Score: rawBm25Score !== undefined && Number.isFinite(rawBm25Score) ? rawBm25Score : undefined,
+            geoDistanceM:
+              rawGeoDistanceM !== undefined && Number.isFinite(rawGeoDistanceM) ? rawGeoDistanceM : undefined,
+          });
           entry.lastKnownGeneration.set(item.path, item.generation);
         }
       }
-      entry.distances = res.distances;
-      entry.scores = res.scores;
-      entry.bm25Scores = res.bm25Scores;
       entry.groups = res.groups;
-      entry.geoDistancesM = res.geoDistancesM;
       entry.loading = false;
       entry.error = null;
       this.recomputeQuerySnapshot(entry);
@@ -671,11 +735,12 @@ export class ZdbReactiveStore {
       if (!entry.active || expectedGen !== this.authGeneration) return;
       // Never retain prior records when a refresh fails (e.g., PERMISSION_DENIED after auth change)
       entry.serverRecords.clear();
-      entry.distances = undefined;
-      entry.scores = undefined;
-      entry.bm25Scores = undefined;
+      entry.recordMetaByPath.clear();
+      entry.hasDistances = false;
+      entry.hasScores = false;
+      entry.hasBm25Scores = false;
+      entry.hasGeoDistancesM = false;
       entry.groups = undefined;
-      entry.geoDistancesM = undefined;
       entry.loading = false;
       entry.error = err instanceof Error ? err : new Error(String(err));
       this.recomputeQuerySnapshot(entry);
@@ -882,15 +947,23 @@ export class ZdbReactiveStore {
       }
     >();
     for (const [p, rec] of entry.serverRecords) {
+      const meta = entry.recordMetaByPath.get(p);
+      const itemDist = rec.distance ?? (meta?.distance !== undefined && Number.isFinite(meta.distance) ? meta.distance : undefined);
+      const itemScore = rec.score ?? (meta?.score !== undefined && Number.isFinite(meta.score) ? meta.score : undefined);
+      const itemBm25 =
+        rec.bm25Score ?? (meta?.bm25Score !== undefined && Number.isFinite(meta.bm25Score) ? meta.bm25Score : undefined);
+      const itemGeo =
+        rec.geoDistanceM ??
+        (meta?.geoDistanceM !== undefined && Number.isFinite(meta.geoDistanceM) ? meta.geoDistanceM : undefined);
       merged.set(p, {
         path: p,
         revision: rec.revision,
         generation: rec.generation,
         data: rec.payload,
-        ...(rec.distance !== undefined ? { distance: rec.distance } : {}),
-        ...(rec.score !== undefined ? { score: rec.score } : {}),
-        ...(rec.bm25Score !== undefined ? { bm25Score: rec.bm25Score } : {}),
-        ...(rec.geoDistanceM !== undefined ? { geoDistanceM: rec.geoDistanceM } : {}),
+        ...(itemDist !== undefined ? { distance: itemDist } : {}),
+        ...(itemScore !== undefined ? { score: itemScore } : {}),
+        ...(itemBm25 !== undefined ? { bm25Score: itemBm25 } : {}),
+        ...(itemGeo !== undefined ? { geoDistanceM: itemGeo } : {}),
       });
     }
 
@@ -949,18 +1022,47 @@ export class ZdbReactiveStore {
       });
     }
 
+    const finalItems = entry.opts.limit != null ? items.slice(0, entry.opts.limit) : items;
+
+    // Project metadata arrays from the final filtered/sorted/sliced items so array indices
+    // NEVER desynchronize from `items`.
+    const alignedDistances = entry.hasDistances
+      ? finalItems.map((it) => {
+          const meta = entry.recordMetaByPath.get(it.path);
+          return meta?.distance !== undefined ? meta.distance : Number.NaN;
+        })
+      : undefined;
+    const alignedScores = entry.hasScores
+      ? finalItems.map((it) => {
+          const meta = entry.recordMetaByPath.get(it.path);
+          return meta?.score !== undefined ? meta.score : Number.NaN;
+        })
+      : undefined;
+    const alignedBm25Scores = entry.hasBm25Scores
+      ? finalItems.map((it) => {
+          const meta = entry.recordMetaByPath.get(it.path);
+          return meta?.bm25Score !== undefined ? meta.bm25Score : Number.NaN;
+        })
+      : undefined;
+    const alignedGeoDistancesM = entry.hasGeoDistancesM
+      ? finalItems.map((it) => {
+          const meta = entry.recordMetaByPath.get(it.path);
+          return meta?.geoDistanceM !== undefined ? meta.geoDistanceM : Number.NaN;
+        })
+      : undefined;
+
     entry.cachedSnapshot = {
-      items: entry.opts.limit != null ? items.slice(0, entry.opts.limit) : items,
+      items: finalItems,
       loading: entry.loading,
       error: entry.error,
       subError: entry.subError,
       connectionState: this.getConnectionState(),
       pendingCount,
-      ...(entry.distances !== undefined ? { distances: entry.distances } : {}),
-      ...(entry.scores !== undefined ? { scores: entry.scores } : {}),
-      ...(entry.bm25Scores !== undefined ? { bm25Scores: entry.bm25Scores } : {}),
+      ...(alignedDistances !== undefined ? { distances: alignedDistances } : {}),
+      ...(alignedScores !== undefined ? { scores: alignedScores } : {}),
+      ...(alignedBm25Scores !== undefined ? { bm25Scores: alignedBm25Scores } : {}),
       ...(entry.groups !== undefined ? { groups: entry.groups } : {}),
-      ...(entry.geoDistancesM !== undefined ? { geoDistancesM: entry.geoDistancesM } : {}),
+      ...(alignedGeoDistancesM !== undefined ? { geoDistancesM: alignedGeoDistancesM } : {}),
     };
 
     for (const fn of entry.listeners) fn();
@@ -1006,6 +1108,11 @@ function getUnsupportedRealtimeMode(opts: ReactiveQueryOptions): string | null {
   if (opts.collectionGroup !== undefined) return "collectionGroup";
   if (opts.geo !== undefined) return "geo";
   return null;
+}
+
+function resolveEffectiveRealtime(opts: ReactiveQueryOptions): boolean {
+  if (opts.realtime !== undefined) return opts.realtime;
+  return getUnsupportedRealtimeMode(opts) === null;
 }
 
 function canEncodeWireFilterOp(op: ReactiveFilterOp): boolean {
@@ -1081,16 +1188,28 @@ function getNestedField(obj: unknown, fieldPath: string): unknown {
   return cur;
 }
 
-function isNumeric(v: unknown): v is number | bigint {
-  return (typeof v === "number" && !Number.isNaN(v)) || typeof v === "bigint";
+function isNumeric(v: unknown): boolean {
+  return (
+    (typeof v === "number" && !Number.isNaN(v)) ||
+    typeof v === "bigint" ||
+    isZdbInt64(v) ||
+    (isZdbFloat64(v) && !Number.isNaN(v.value))
+  );
 }
 
 function compareOrderable(a: unknown, b: unknown): number | null {
   if (a == null || b == null) return null;
   if (isNumeric(a) && isNumeric(b)) {
-    if (a < b) return -1;
-    if (a > b) return 1;
-    return 0;
+    return compareValues(a as ZdbValue, b as ZdbValue);
+  }
+  if (isZdbTimestamp(a) && isZdbTimestamp(b)) {
+    return compareValues(a, b);
+  }
+  if (isZdbRef(a) && isZdbRef(b)) {
+    return compareValues(a, b);
+  }
+  if (a instanceof Uint8Array && b instanceof Uint8Array) {
+    return compareValues(a, b);
   }
   if (typeof a === "string" && typeof b === "string") {
     if (a < b) return -1;
@@ -1100,10 +1219,12 @@ function compareOrderable(a: unknown, b: unknown): number | null {
   return null;
 }
 
-function valuesEqual(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (isNumeric(a) && isNumeric(b)) return a == b;
-  return false;
+export function valuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a instanceof Date || b instanceof Date) {
+    return a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
+  }
+  return compareValues(a as ZdbValue, b as ZdbValue) === 0;
 }
 
 function matchesWhereClauses(

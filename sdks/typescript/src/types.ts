@@ -266,10 +266,16 @@ export interface ResultEnvelope<T> {
   databaseEpoch?: bigint;
   nextPageCursor?: PageCursor;
   includedRefs?: RefResult[];
+  /**
+   * Vector distances aligned 1:1 with `items`. In hybrid queries, lexical-only hits that did
+   * not appear in the vector candidate set carry `NaN` in this array while `items[i].distance`
+   * is omitted (`undefined`).
+   */
   distances?: number[];
   scores?: number[];
   bm25Scores?: number[];
   groups?: AggregateGroup[];
+  /** Great-circle distances in meters aligned 1:1 with `items` for geo NEAR queries. */
   geoDistancesM?: number[];
 }
 
@@ -503,9 +509,11 @@ export interface RecordEnvelope<T = ZdbValue> {
   generation: bigint;
   deleted: boolean;
   payload: T;
+  /** Vector distance to query embedding when available (omitted for lexical-only hybrid hits). */
   distance?: number;
   score?: number;
   bm25Score?: number;
+  /** Great-circle distance in meters for geo NEAR queries when available. */
   geoDistanceM?: number;
 }
 
@@ -529,10 +537,16 @@ export interface QueryResponse {
   items: RecordEnvelope[];
   nextPageCursor: PageCursor | null;
   includedRefs: RefResult[];
+  /**
+   * Vector distances aligned 1:1 with `items`. In hybrid queries, lexical-only hits that did
+   * not appear in the vector candidate set carry `NaN` in this array while `items[i].distance`
+   * is omitted (`undefined`).
+   */
   distances?: number[];
   scores?: number[];
   bm25Scores?: number[];
   groups?: AggregateGroup[];
+  /** Great-circle distances in meters aligned 1:1 with `items` for geo NEAR queries. */
   geoDistancesM?: number[];
 }
 

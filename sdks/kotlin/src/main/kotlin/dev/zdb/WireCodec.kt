@@ -313,14 +313,23 @@ data class HybridRrfSpec(
     val ftMatchMode: FulltextMatchMode = FulltextMatchMode.ALL_TERMS
 ) {
     fun validate() {
-        if (!bm25Weight.isFinite() || !vectorWeight.isFinite() || !bm25K1.isFinite() || !bm25B.isFinite()) {
-            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "HybridRrfSpec float parameters must be finite")
+        if (rrfK !in 1..10_000) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "HybridRrfSpec rrfK must be in 1..10000 (got $rrfK)")
         }
-        if (candidateMultiplier < 0 || candidateMultiplier > 0xFFFF) {
+        if (bm25K !in 0..1_000) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "HybridRrfSpec bm25K must be in 0..1000 (got $bm25K)")
+        }
+        if (vectorK !in 0..1_000) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "HybridRrfSpec vectorK must be in 0..1000 (got $vectorK)")
+        }
+        if (candidateMultiplier !in 1..16) {
             throw ZdbException(
                 ZdbStatus.INVALID_ARGUMENT,
-                "HybridRrfSpec candidateMultiplier must be in 0..65535 (got $candidateMultiplier)"
+                "HybridRrfSpec candidateMultiplier must be in 1..16 (got $candidateMultiplier)"
             )
+        }
+        if (!bm25Weight.isFinite() || !vectorWeight.isFinite() || !bm25K1.isFinite() || !bm25B.isFinite()) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "HybridRrfSpec float parameters must be finite")
         }
     }
 }
@@ -401,6 +410,9 @@ data class AggregateSpec(
                     throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "AggExpr field must be 1..256 UTF-8 bytes")
                 }
             }
+        }
+        if (groupLimit != null && groupLimit < 1) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "AggregateSpec groupLimit must be >= 1 (got $groupLimit)")
         }
         if (groupOrderBy.size > WireConstants.MAX_QUERY_ORDER_BY) {
             throw ZdbException(
@@ -509,11 +521,11 @@ data class CollectionGroupSpec(
         if (scopePrefix != null) {
             ZdbPath.validate(scopePrefix)
         }
-        if (minDepth != null && (minDepth < 0 || minDepth > 0xFFFF)) {
-            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "CollectionGroupSpec minDepth out of u16 range: $minDepth")
+        if (minDepth != null && (minDepth < 2 || minDepth > 32)) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "CollectionGroupSpec minDepth must be in 2..32 (got $minDepth)")
         }
-        if (maxDepth != null && (maxDepth < 0 || maxDepth > 0xFFFF)) {
-            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "CollectionGroupSpec maxDepth out of u16 range: $maxDepth")
+        if (maxDepth != null && (maxDepth < 2 || maxDepth > 32)) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "CollectionGroupSpec maxDepth must be in 2..32 (got $maxDepth)")
         }
         if (minDepth != null && maxDepth != null && minDepth > maxDepth) {
             throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "CollectionGroupSpec minDepth ($minDepth) > maxDepth ($maxDepth)")
@@ -663,12 +675,32 @@ data class QueryResponse(
     val items: List<RecordEnvelope>,
     val nextPageCursor: PageCursor?,
     val includedRefs: List<RefResult>,
+    /**
+     * Vector distances aligned 1:1 with [items]. In hybrid queries, lexical-only hits carry
+     * `Float.NaN` to preserve array index alignment; use [normalizedDistances] or [finiteDistanceAt]
+     * for nullable access.
+     */
     val distances: List<Float> = emptyList(),
     val scores: List<Float> = emptyList(),
     val bm25Scores: List<Float> = emptyList(),
     val aggregateResult: AggregateResult? = null,
+    /** Great-circle geo distances in meters aligned 1:1 with [items] for geo NEAR queries. */
     val geoDistances: List<Float> = emptyList()
-)
+) {
+    /** Vector distances normalized to `null` for non-finite (`NaN`) slots such as lexical-only hybrid hits. */
+    val normalizedDistances: List<Float?>
+        get() = distances.map { if (it.isFinite()) it else null }
+
+    /** Geo distances normalized to `null` for non-finite slots. */
+    val normalizedGeoDistances: List<Float?>
+        get() = geoDistances.map { if (it.isFinite()) it else null }
+
+    /** Returns the finite vector distance at [index], or `null` if absent or non-finite. */
+    fun finiteDistanceAt(index: Int): Float? = distances.getOrNull(index)?.takeIf { it.isFinite() }
+
+    /** Returns the finite geo distance (meters) at [index], or `null` if absent or non-finite. */
+    fun finiteGeoDistanceAt(index: Int): Float? = geoDistances.getOrNull(index)?.takeIf { it.isFinite() }
+}
 
 enum class MutationOp(val code: Int) {
     SET(0),

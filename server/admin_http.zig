@@ -1247,7 +1247,13 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
 
     // Parse optional Hybrid RRF / BM25 scoring config (`hybrid` object and/or `fulltext_score: true`)
     var hybrid_opt: ?query.ast.HybridRrfSpec = null;
-    const fulltext_score_opt: bool = if (obj.get("fulltext_score")) |fsv| (fsv == .bool and fsv.bool) else false;
+    const fulltext_score_opt: bool = if (obj.get("fulltext_score")) |fsv| blk_fs: {
+        if (fsv == .null) break :blk_fs false;
+        if (fsv != .bool) {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"fulltext_score must be a boolean\"}") };
+        }
+        break :blk_fs fsv.bool;
+    } else false;
     if (obj.get("hybrid")) |hv| {
         if (hv != .null) {
             if (hv != .object) {
@@ -1395,10 +1401,24 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
                         return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"group_order_by exceeds max 16\"}") };
                     }
                     for (gobv.array.items) |item| {
-                        if (item != .object) continue;
-                        const fname = getJsonOptStr(item.object, "field") orelse continue;
-                        const dir_str = getJsonOptStr(item.object, "direction") orelse "asc";
-                        const dir: SortDirection = if (std.ascii.eqlIgnoreCase(dir_str, "desc")) .desc else .asc;
+                        if (item != .object) {
+                            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"group_order_by entries must be objects\"}") };
+                        }
+                        const fname = getJsonOptStr(item.object, "field") orelse {
+                            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"group_order_by entry requires non-empty field\"}") };
+                        };
+                        if (fname.len == 0) {
+                            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"group_order_by entry requires non-empty field\"}") };
+                        }
+                        const dir: SortDirection = if (item.object.get("direction")) |dv| blk_d: {
+                            if (dv == .null) break :blk_d .asc;
+                            if (dv != .string) {
+                                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"group_order_by direction must be 'asc' or 'desc'\"}") };
+                            }
+                            if (std.ascii.eqlIgnoreCase(dv.string, "asc")) break :blk_d .asc;
+                            if (std.ascii.eqlIgnoreCase(dv.string, "desc")) break :blk_d .desc;
+                            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"group_order_by direction must be 'asc' or 'desc'\"}") };
+                        } else .asc;
                         try agg_ob_list.append(allocator, .{ .field = fname, .direction = dir });
                     }
                 }
@@ -1434,7 +1454,17 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
             const gfield = getJsonOptStr(gv.object, "field") orelse {
                 return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo requires field\"}") };
             };
-            if (gv.object.get("near")) |nv| {
+            const near_v = if (gv.object.get("near")) |v| (if (v == .null) null else v) else null;
+            const box_v = blk_bv: {
+                if (gv.object.get("within_box")) |v| if (v != .null) break :blk_bv v;
+                if (gv.object.get("withinBox")) |v| if (v != .null) break :blk_bv v;
+                if (gv.object.get("box")) |v| if (v != .null) break :blk_bv v;
+                break :blk_bv null;
+            };
+            if (near_v != null and box_v != null) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo cannot specify both near and within_box\"}") };
+            }
+            if (near_v) |nv| {
                 if (nv != .object) return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo.near must be an object\"}") };
                 const lat = jsonNumToF64(nv.object.get("lat")) orelse return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo.near requires numeric lat\"}") };
                 const lng = jsonNumToF64(nv.object.get("lng") orelse nv.object.get("lon")) orelse return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo.near requires numeric lng\"}") };
@@ -1444,7 +1474,7 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
                     .kind = .near,
                     .near = .{ .lat = lat, .lng = lng, .radius_meters = rad },
                 };
-            } else if (gv.object.get("within_box") orelse gv.object.get("withinBox") orelse gv.object.get("box")) |bv| {
+            } else if (box_v) |bv| {
                 if (bv != .object) return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo.within_box must be an object\"}") };
                 const min_lat = jsonNumToF64(bv.object.get("min_lat") orelse bv.object.get("minLat")) orelse return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo.within_box requires min_lat\"}") };
                 const min_lng = jsonNumToF64(bv.object.get("min_lng") orelse bv.object.get("minLng")) orelse return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo.within_box requires min_lng\"}") };
@@ -1577,26 +1607,41 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
     const effective_auth: ?AuthContext = impersonated_auth orelse auth;
 
     if (self.raft_engine) |re| {
-        const gid: u32 = if (re.groupCount() > 1) blk_g: {
-            self.lockEngineShared();
-            const pid_res = self.boundaries.resolveCollectionPartition(allocator, col_path) catch null;
-            self.unlockEngineShared();
-            if (pid_res) |pid| {
-                defer allocator.free(pid);
-                break :blk_g re.groupForPartition(pid);
+        const gcount = re.groupCount();
+        if (gcount > 1 and cg_opt != null) {
+            const cg = cg_opt.?;
+            const scope = cg.scope_prefix orelse Path.root;
+            var single_gid: ?u32 = null;
+            if (!scope.isRoot()) {
+                self.lockEngineShared();
+                const pid_res = self.boundaries.resolveCollectionPartition(allocator, scope) catch null;
+                self.unlockEngineShared();
+                if (pid_res) |pid| {
+                    defer allocator.free(pid);
+                    single_gid = re.groupForPartition(pid);
+                }
             }
-            break :blk_g 0;
-        } else 0;
-        const barrier = re.awaitLinearizableRead(gid, 3000) catch {
-            return .{ .status_code = 500, .body = try allocator.dupe(u8, "{\"error\":\"internal_error\"}") };
-        };
-        switch (barrier) {
-            .ready => {},
-            .not_leader => return .{
-                .status_code = 503,
-                .body = try allocator.dupe(u8, "{\"error\":\"not_leader\"}"),
-            },
-            .timeout => return .{ .status_code = 504, .body = try allocator.dupe(u8, "{\"error\":\"timeout\"}") },
+            if (single_gid) |gid| {
+                if (try awaitLinearizableReadHttp(re, allocator, gid)) |err_res| return err_res;
+            } else {
+                // Unscoped or multi-partition collection_group: linearize across EVERY Raft group
+                // so stale follower state on any shard (group != 0) can never be observed.
+                for (0..gcount) |gi| {
+                    if (try awaitLinearizableReadHttp(re, allocator, @intCast(gi))) |err_res| return err_res;
+                }
+            }
+        } else {
+            const gid: u32 = if (gcount > 1) blk_g: {
+                self.lockEngineShared();
+                const pid_res = self.boundaries.resolveCollectionPartition(allocator, col_path) catch null;
+                self.unlockEngineShared();
+                if (pid_res) |pid| {
+                    defer allocator.free(pid);
+                    break :blk_g re.groupForPartition(pid);
+                }
+                break :blk_g 0;
+            } else 0;
+            if (try awaitLinearizableReadHttp(re, allocator, gid)) |err_res| return err_res;
         }
     }
 
@@ -1718,10 +1763,10 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
                 if (i < res.geo_distances.len and std.math.isFinite(res.geo_distances[i])) {
                     try out.print(allocator, ",\"distance_m\":{d:.2}", .{res.geo_distances[i]});
                 }
-                if (i < res.scores.len) {
+                if (i < res.scores.len and std.math.isFinite(res.scores[i])) {
                     try out.print(allocator, ",\"score\":{d:.6}", .{res.scores[i]});
                 }
-                if (res.has_bm25_scores and i < res.bm25_scores.len) {
+                if (res.has_bm25_scores and i < res.bm25_scores.len and std.math.isFinite(res.bm25_scores[i])) {
                     try out.print(allocator, ",\"bm25_score\":{d:.6}", .{res.bm25_scores[i]});
                 }
                 try out.appendSlice(allocator, ",\"value\":");
@@ -1760,6 +1805,20 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
             return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
         },
     }
+}
+
+fn awaitLinearizableReadHttp(re: anytype, allocator: Allocator, gid: u32) !?AdminHttpResult {
+    const barrier = re.awaitLinearizableRead(gid, 3000) catch {
+        return .{ .status_code = 500, .body = try allocator.dupe(u8, "{\"error\":\"internal_error\"}") };
+    };
+    return switch (barrier) {
+        .ready => null,
+        .not_leader => .{
+            .status_code = 503,
+            .body = try allocator.dupe(u8, "{\"error\":\"not_leader\"}"),
+        },
+        .timeout => .{ .status_code = 504, .body = try allocator.dupe(u8, "{\"error\":\"timeout\"}") },
+    };
 }
 
 fn jsonNumToF64(opt_v: ?std.json.Value) ?f64 {
@@ -2072,7 +2131,13 @@ pub fn handleAdminIndexHttp(
         return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"unknown index kind\"}") };
     } else if (fields_list.items.len > 1) .composite else .scalar;
 
-    const is_collection_group: bool = if (obj.get("collection_group")) |cgv| (cgv == .bool and cgv.bool) else false;
+    const is_collection_group: bool = if (obj.get("collection_group")) |cgv| blk_cg: {
+        if (cgv == .null) break :blk_cg false;
+        if (cgv != .bool) {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"collection_group must be a boolean\"}") };
+        }
+        break :blk_cg cgv.bool;
+    } else false;
     if (is_collection_group and model.BoundaryRegistry.extractCollectionGroupId(pat) == null) {
         return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"collection_group index requires pattern '**/collectionId' or '**/collectionId/$docId'\"}") };
     }

@@ -1447,7 +1447,16 @@ public final class OfflineStore: @unchecked Sendable {
         )
     }
 
-    public func queryWithOverlay(_ req: QueryRequest) -> ResultEnvelope<[RecordEnvelope]> {
+    public func queryWithOverlay(_ req: QueryRequest) throws -> ResultEnvelope<[RecordEnvelope]> {
+        if req.hybrid != nil {
+            throw ZdbError(code: .invalidArgument, message: "Hybrid queries are not supported offline")
+        }
+        if req.vector != nil {
+            throw ZdbError(code: .invalidArgument, message: "Vector queries are not supported offline")
+        }
+        if req.aggregate != nil {
+            throw ZdbError(code: .invalidArgument, message: "Aggregate queries are not supported offline")
+        }
         lock.lock()
         defer { lock.unlock() }
         if isLockedLocked {
@@ -1464,7 +1473,7 @@ public final class OfflineStore: @unchecked Sendable {
 
         let overlaidRecords = buildOverlaidRecordsLocked(startingFrom: records)
         let (matches, geoDistances) = filterSortLimitRecordsWithGeo(overlaidRecords.values, req: req)
-        let scopePath = req.collectionGroup?.scopePrefix ?? req.path
+        let scopePath = req.collectionGroup?.scopePrefix ?? (req.collectionGroup != nil ? "/" : req.path)
         let pending = hasPendingWritesLocked(at: scopePath)
         let refs = req.includeRefs.isEmpty
             ? []
@@ -1482,18 +1491,27 @@ public final class OfflineStore: @unchecked Sendable {
         )
     }
 
-    /// Overlays pending outbox mutations on top of server-returned query results.
-    public func overlayServerList(_ serverItems: [RecordEnvelope], req: QueryRequest) -> [RecordEnvelope] {
+    /// Overlays pending outbox mutations on top of server-returned query results, recomputing
+    /// aligned `geoDistances` when `req.geo` is set.
+    public func overlayServerListWithGeo(
+        _ serverItems: [RecordEnvelope],
+        req: QueryRequest
+    ) -> (items: [RecordEnvelope], geoDistances: [Float]) {
         lock.lock()
         defer { lock.unlock() }
-        if isLockedLocked { return [] }
+        if isLockedLocked { return ([], []) }
 
         var base = records
         for item in serverItems {
             base[item.path] = item
         }
         let overlaid = buildOverlaidRecordsLocked(startingFrom: base)
-        return filterSortLimitRecordsWithGeo(overlaid.values, req: req).items
+        return filterSortLimitRecordsWithGeo(overlaid.values, req: req)
+    }
+
+    /// Overlays pending outbox mutations on top of server-returned query results.
+    public func overlayServerList(_ serverItems: [RecordEnvelope], req: QueryRequest) -> [RecordEnvelope] {
+        overlayServerListWithGeo(serverItems, req: req).items
     }
 
     private func filterSortLimitRecordsWithGeo<S: Sequence>(

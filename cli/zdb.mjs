@@ -1389,7 +1389,7 @@ async function cmdQuery() {
     const lat = parseStrictFloat(parts[0], "--near-geo lat", -90, 90);
     const lng = parseStrictFloat(parts[1], "--near-geo lng", -180, 180);
     const radius_meters = parseStrictFloat(parts[2], "--near-geo radius_m", 0);
-    if (radius_meters <= 0) throw new Error("--near-geo radius_m must be > 0");
+    if (radius_meters < 0) throw new Error("--near-geo radius_m must be >= 0");
     geo = { field, near: { lat, lng, radius_meters } };
   } else if (withinBoxRaw) {
     const colon = withinBoxRaw.indexOf(":");

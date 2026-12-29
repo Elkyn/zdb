@@ -125,18 +125,14 @@ const PartitionStream = struct {
     snapshot_revision: u64,
     had_more: bool,
     explain: ExplainReport,
-    agg_partials: ?[]agg_mod.AggPartialGroup = null,
     geo_distances: []f32 = &.{},
+    authorized_count: usize = 0,
 
     fn deinit(self: *PartitionStream, allocator: Allocator) void {
         allocator.free(self.partition_id);
         for (self.items[self.cursor_idx..]) |it| it.deinit(allocator);
         allocator.free(self.items);
         self.explain.deinit(allocator);
-        if (self.agg_partials) |partials| {
-            for (partials) |*p| p.deinit(allocator);
-            allocator.free(partials);
-        }
         if (self.geo_distances.len > 0) allocator.free(self.geo_distances);
     }
 };
@@ -164,35 +160,69 @@ pub const ScatterGatherExecutor = struct {
         auth: ?AuthContext,
         budget: CostBudget,
     ) anyerror!ScatterGatherOutcome {
+        // Validate aggregate incompatibilities BEFORE stripping projection / include_refs for per-partition fan-out
+        if (ast.aggregate != null) {
+            if (ast.projection.len > 0) {
+                return .{ .err = .{
+                    .code = .invalid_argument,
+                    .message = try allocator.dupe(u8, "aggregate cannot be combined with projection"),
+                } };
+            }
+            if (ast.include_refs.len > 0) {
+                return .{ .err = .{
+                    .code = .invalid_argument,
+                    .message = try allocator.dupe(u8, "aggregate cannot be combined with include_refs"),
+                } };
+            }
+        }
+
         if (budget.max_partitions == 0 or targets.len > budget.max_partitions) {
             return .{ .err = .{
                 .code = .too_many_partitions,
-                .message = try std.fmt.allocPrint(
-                    allocator,
-                    "target partitions ({d}) exceed max_partitions budget ({d})",
-                    .{ targets.len, budget.max_partitions },
-                ),
+                .message = if (ast.collection_group != null)
+                    try allocator.dupe(u8, "collection_group exceeds max_partitions")
+                else
+                    try std.fmt.allocPrint(
+                        allocator,
+                        "target partitions ({d}) exceed max_partitions budget ({d})",
+                        .{ targets.len, budget.max_partitions },
+                    ),
             } };
         }
 
         if (targets.len == 0) {
+            const empty_agg: ?agg_mod.AggregateResult = if (ast.aggregate) |agg_spec| blk_ea: {
+                if (try Planner.validateAst(allocator, ast, budget)) |fail| {
+                    return .{ .err = fail };
+                }
+                const owned_spec = try agg_mod.OwnedAggregateSpec.fromSpec(allocator, agg_spec);
+                defer owned_spec.deinit(allocator);
+                break :blk_ea try agg_mod.buildEmptyAggregateResult(allocator, owned_spec);
+            } else null;
+            errdefer if (empty_agg) |ea| ea.deinit(allocator);
+            const empty_items = try allocator.alloc(RecordEnvelope, 0);
+            errdefer allocator.free(empty_items);
+            const empty_pid = try allocator.dupe(u8, "");
+            errdefer allocator.free(empty_pid);
+            const empty_refs = try allocator.alloc(RefResult, 0);
             return .{ .ok = .{
-                .items = try allocator.alloc(RecordEnvelope, 0),
+                .items = empty_items,
                 .count = 0,
                 .next_page_cursor = null,
                 .sync_cursor = .{
                     .database_epoch = 0,
-                    .partition_id = try allocator.dupe(u8, ""),
+                    .partition_id = empty_pid,
                     .revision = 0,
                     .query_hash = ast_mod.queryHash(ast),
                     .security_version = 1,
                     .partition_cursors = &.{},
                 },
-                .included_refs = try allocator.alloc(RefResult, 0),
+                .included_refs = empty_refs,
                 .explain = .{
                     .execution = .parallel_range_scan_merge,
                     .partitions_scanned = 0,
                 },
+                .aggregate_result = empty_agg,
             } };
         }
 
@@ -206,12 +236,27 @@ pub const ScatterGatherExecutor = struct {
             streams.deinit(allocator);
         }
 
+        const eff_max_groups = @min(budget.max_agg_groups, budgets_mod.hard_max_agg_groups);
+        const eff_max_mem = budget.max_agg_memory_bytes;
+        const agg_owned_spec: ?agg_mod.OwnedAggregateSpec = if (ast.aggregate) |agg_spec|
+            try agg_mod.OwnedAggregateSpec.fromSpec(allocator, agg_spec)
+        else
+            null;
+        defer if (agg_owned_spec) |spec| spec.deinit(allocator);
+        var global_agg_table = agg_mod.AggTable.init(eff_max_groups, eff_max_mem);
+        defer global_agg_table.deinit(allocator);
+        var agg_key_buf: std.ArrayList(u8) = .empty;
+        defer agg_key_buf.deinit(allocator);
+
         var total_count: usize = 0;
         var total_scanned: usize = 0;
         var total_authorized_scanned: usize = 0;
         var total_rls_filtered: usize = 0;
         const eff_max_total_scan = budget.max_total_scan_records;
-        const eff_max_total_rls = if (ast.count_only) budget.max_count_total_rls_filtered else budget.max_total_rls_filtered;
+        const eff_max_total_rls = if (ast.count_only or ast.aggregate != null)
+            budget.max_count_total_rls_filtered
+        else
+            budget.max_total_rls_filtered;
         var db_epoch: u64 = 0;
         var max_sec_ver: u64 = 1;
         var sort_fields_from_index: ?[]QueryOrderBy = null;
@@ -249,9 +294,27 @@ pub const ScatterGatherExecutor = struct {
             }
             part_ast.include_refs = &.{};
 
+            const rem_total_scan: usize = eff_max_total_scan -| total_authorized_scanned;
+            const rem_total_rls: usize = eff_max_total_rls -| total_rls_filtered;
             var part_budget = budget;
             part_budget.max_partitions = std.math.maxInt(usize);
             part_budget.max_results = if (ast.limit != null) eff_limit + 1 else budget.max_results;
+            part_budget.max_total_scan_records = rem_total_scan;
+            part_budget.max_total_rls_filtered = @min(budget.max_total_rls_filtered, rem_total_rls);
+            part_budget.max_count_total_rls_filtered = @min(budget.max_count_total_rls_filtered, rem_total_rls);
+            part_budget.max_scan_records = @min(budget.max_scan_records, rem_total_scan);
+            part_budget.max_rls_filtered_per_branch = @min(budget.max_rls_filtered_per_branch, rem_total_rls);
+            part_budget.max_count_rls_filtered_per_branch = @min(budget.max_count_rls_filtered_per_branch, rem_total_rls);
+            part_budget.max_agg_rls_filtered_per_branch = @min(budget.max_agg_rls_filtered_per_branch, rem_total_rls);
+            if (ast.collection_group != null) {
+                part_budget.max_count_scan_records = @intCast(@min(@as(usize, budget.max_count_scan_records), rem_total_scan));
+                part_budget.max_agg_scan_records = @intCast(@min(@as(usize, budget.max_agg_scan_records), rem_total_scan));
+            } else {
+                const count_rem = @max(eff_max_total_scan, @as(usize, budget.max_count_scan_records)) -| total_authorized_scanned;
+                const agg_rem = @max(eff_max_total_scan, @as(usize, budget.max_agg_scan_records)) -| total_authorized_scanned;
+                part_budget.max_count_scan_records = @intCast(@min(@as(usize, budget.max_count_scan_records), count_rem));
+                part_budget.max_agg_scan_records = @intCast(@min(@as(usize, budget.max_agg_scan_records), agg_rem));
+            }
 
             var plan_out = try Planner.plan(
                 allocator,
@@ -279,7 +342,8 @@ pub const ScatterGatherExecutor = struct {
 
                     // Capture effective sort fields from index if ast.order_by is empty
                     if (ast.order_by.len == 0 and sort_fields_from_index == null and
-                        plan.plan_kind == .index_scan and plan.scan_ranges.len == 1 and plan.scan_ranges[0].index_def != null)
+                        (plan.plan_kind == .index_scan or plan.plan_kind == .collection_group_scan) and
+                        plan.scan_ranges.len == 1 and plan.scan_ranges[0].index_def != null)
                     {
                         const idf = plan.scan_ranges[0].index_def.?.fields;
                         const sf = try allocator.alloc(QueryOrderBy, idf.len);
@@ -317,33 +381,85 @@ pub const ScatterGatherExecutor = struct {
                     switch (exec_out) {
                         .err => |fail| return .{ .err = fail },
                         .ok => |res| {
-                            total_scanned += res.explain.records_scanned;
-                            total_authorized_scanned += res.authorized_scanned;
-                            total_rls_filtered += res.explain.rls_filtered;
-                            total_count += res.count;
+                            var mut_res = res;
+                            var mut_res_owned = true;
+                            defer if (mut_res_owned) mut_res.deinit(allocator);
+
+                            total_scanned += mut_res.explain.records_scanned;
+                            total_authorized_scanned += mut_res.authorized_scanned;
+                            total_rls_filtered += mut_res.explain.rls_filtered;
+                            total_count += mut_res.count;
 
                             if (ast.collection_group != null and (total_authorized_scanned > eff_max_total_scan or total_rls_filtered > eff_max_total_rls)) {
-                                res.deinit(allocator);
                                 return .{ .err = .{
                                     .code = .query_too_expensive,
                                     .message = try allocator.dupe(u8, "collection_group cross-partition scan or RLS budget exceeded"),
                                 } };
                             }
+                            if (ast.collection_group == null) {
+                                if ((!ast.count_only and ast.aggregate == null and total_authorized_scanned > eff_max_total_scan) or
+                                    total_rls_filtered > eff_max_total_rls)
+                                {
+                                    return .{ .err = .{
+                                        .code = .query_too_expensive,
+                                        .message = try allocator.dupe(u8, "cross-partition scan or RLS budget exceeded"),
+                                    } };
+                                }
+                            }
 
-                            const has_more_part = res.next_page_cursor != null;
-                            if (res.next_page_cursor) |pc| pc.deinit(allocator);
-                            if (res.aggregate_result) |ar| ar.deinit(allocator);
-                            RefResolver.freeResults(allocator, res.included_refs);
+                            // Stream-merge this partition's aggregate partials directly into global_agg_table
+                            // and free them immediately before moving to the next partition.
+                            if (mut_res.agg_partials) |partials| {
+                                defer {
+                                    for (partials) |*p| p.deinit(allocator);
+                                    allocator.free(partials);
+                                    mut_res.agg_partials = null;
+                                }
+                                if (agg_owned_spec) |owned_spec| {
+                                    for (partials) |pg| {
+                                        agg_key_buf.clearRetainingCapacity();
+                                        try agg_mod.encodeGroupKey(&agg_key_buf, allocator, pg.key_values);
+                                        const grp = global_agg_table.getOrCreateGroup(allocator, agg_key_buf.items, pg.key_values, owned_spec.aggs.len) catch |err| {
+                                            return mapScatterAggError(allocator, err);
+                                        };
+                                        for (owned_spec.aggs, 0..) |expr, ai| {
+                                            grp.accs[ai].mergeFrom(allocator, expr.op, pg.accs[ai], &global_agg_table.agg_bytes, eff_max_mem) catch |err| {
+                                                return mapScatterAggError(allocator, err);
+                                            };
+                                        }
+                                    }
+                                }
+                            }
 
+                            const has_more_part = mut_res.next_page_cursor != null;
+                            const part_auth_count: usize = if (ast.count_only or ast.aggregate != null)
+                                mut_res.count
+                            else
+                                mut_res.items.len;
+
+                            if (mut_res.next_page_cursor) |pc| {
+                                pc.deinit(allocator);
+                                mut_res.next_page_cursor = null;
+                            }
+                            if (mut_res.aggregate_result) |ar| {
+                                ar.deinit(allocator);
+                                mut_res.aggregate_result = null;
+                            }
+                            RefResolver.freeResults(allocator, mut_res.included_refs);
+                            mut_res.included_refs = &.{};
+
+                            const pid_dup = try allocator.dupe(u8, t.partition_id);
+                            errdefer allocator.free(pid_dup);
                             try streams.append(allocator, .{
-                                .partition_id = try allocator.dupe(u8, t.partition_id),
-                                .items = res.items,
-                                .snapshot_revision = res.snapshot_revision,
+                                .partition_id = pid_dup,
+                                .items = mut_res.items,
+                                .snapshot_revision = mut_res.snapshot_revision,
                                 .had_more = has_more_part,
-                                .explain = res.explain,
-                                .agg_partials = res.agg_partials,
-                                .geo_distances = res.geo_distances,
+                                .explain = mut_res.explain,
+                                .geo_distances = mut_res.geo_distances,
+                                .authorized_count = part_auth_count,
                             });
+                            mut_res_owned = false;
                         },
                     }
                 },
@@ -353,20 +469,26 @@ pub const ScatterGatherExecutor = struct {
         // Build multi-partition Sync Cursor vector & per-partition ExplainReport slice
         const part_cursors = try allocator.alloc(PartitionRevision, streams.items.len);
         var pc_init: usize = 0;
-        errdefer {
+        var part_cursors_owned = true;
+        defer if (part_cursors_owned) {
             for (part_cursors[0..pc_init]) |pc| allocator.free(pc.partition_id);
             allocator.free(part_cursors);
-        }
+        };
         const per_part_explain = try allocator.alloc(ExplainReport, streams.items.len);
         var exp_init: usize = 0;
-        errdefer {
+        var per_part_explain_owned = true;
+        defer if (per_part_explain_owned) {
             for (per_part_explain[0..exp_init]) |rep| rep.deinit(allocator);
             allocator.free(per_part_explain);
-        }
+        };
         for (streams.items, 0..) |st, i| {
+            const eff_part_rev: u64 = if (ast.collection_group != null and st.authorized_count == 0)
+                0
+            else
+                st.snapshot_revision;
             part_cursors[i] = .{
                 .partition_id = try allocator.dupe(u8, st.partition_id),
-                .revision = st.snapshot_revision,
+                .revision = eff_part_rev,
             };
             pc_init += 1;
             per_part_explain[i] = try st.explain.clone(allocator);
@@ -377,11 +499,12 @@ pub const ScatterGatherExecutor = struct {
             try allocator.dupe(u8, streams.items[0].partition_id)
         else
             try allocator.dupe(u8, "");
-        errdefer allocator.free(primary_pid);
-        const primary_rev: u64 = if (streams.items.len > 0) streams.items[0].snapshot_revision else 0;
+        var primary_pid_owned = true;
+        defer if (primary_pid_owned) allocator.free(primary_pid);
+        const primary_rev: u64 = if (part_cursors.len > 0) part_cursors[0].revision else 0;
         var max_snap_rev: u64 = 0;
-        for (streams.items) |st| {
-            if (st.snapshot_revision > max_snap_rev) max_snap_rev = st.snapshot_revision;
+        for (part_cursors) |pc| {
+            if (pc.revision > max_snap_rev) max_snap_rev = pc.revision;
         }
 
         var sync_cursor = Cursor{
@@ -392,57 +515,38 @@ pub const ScatterGatherExecutor = struct {
             .security_version = max_sec_ver,
             .partition_cursors = part_cursors,
         };
-        errdefer sync_cursor.deinit(allocator);
+        primary_pid_owned = false;
+        part_cursors_owned = false;
+        var sync_cursor_owned = true;
+        defer if (sync_cursor_owned) sync_cursor.deinit(allocator);
 
-        if (ast.aggregate) |agg_spec| {
-            const owned_spec = try agg_mod.OwnedAggregateSpec.fromSpec(allocator, agg_spec);
-            defer owned_spec.deinit(allocator);
-
-            const eff_max_groups = @min(budget.max_agg_groups, budgets_mod.hard_max_agg_groups);
-            const eff_max_mem = budget.max_agg_memory_bytes;
-            var global_table = agg_mod.AggTable.init(eff_max_groups, eff_max_mem);
-            defer global_table.deinit(allocator);
-
-            var key_buf: std.ArrayList(u8) = .empty;
-            defer key_buf.deinit(allocator);
-
-            if (total_count > 0) {
-                for (streams.items) |st| {
-                    if (st.agg_partials) |partials| {
-                        for (partials) |pg| {
-                            key_buf.clearRetainingCapacity();
-                            try agg_mod.encodeGroupKey(&key_buf, allocator, pg.key_values);
-                            const grp = global_table.getOrCreateGroup(allocator, key_buf.items, pg.key_values, owned_spec.aggs.len) catch |err| {
-                                return mapScatterAggError(allocator, err);
-                            };
-                            for (owned_spec.aggs, 0..) |expr, ai| {
-                                grp.accs[ai].mergeFrom(allocator, expr.op, pg.accs[ai], &global_table.agg_bytes, eff_max_mem) catch |err| {
-                                    return mapScatterAggError(allocator, err);
-                                };
-                            }
-                        }
-                    }
-                }
-            }
-
+        if (agg_owned_spec) |owned_spec| {
             const agg_res = if (total_count == 0)
                 try agg_mod.buildEmptyAggregateResult(allocator, owned_spec)
             else
-                global_table.finalizeResult(allocator, owned_spec) catch |err| return mapScatterAggError(allocator, err);
-            errdefer agg_res.deinit(allocator);
+                global_agg_table.finalizeResult(allocator, owned_spec) catch |err| return mapScatterAggError(allocator, err);
+            var agg_res_owned = true;
+            defer if (agg_res_owned) agg_res.deinit(allocator);
 
-            if (auth != null and total_count == 0) {
+            if ((auth != null or ast.collection_group != null) and total_count == 0) {
                 sync_cursor.revision = 0;
                 for (part_cursors) |*pc| pc.revision = 0;
             }
             const end_ns = targets[0].engine.clock.nowNs();
             const elapsed_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
+            const empty_items = try allocator.alloc(RecordEnvelope, 0);
+            errdefer allocator.free(empty_items);
+            const empty_refs = try allocator.alloc(RefResult, 0);
+
+            sync_cursor_owned = false;
+            per_part_explain_owned = false;
+            agg_res_owned = false;
             return .{ .ok = .{
-                .items = try allocator.alloc(RecordEnvelope, 0),
+                .items = empty_items,
                 .count = total_count,
                 .next_page_cursor = null,
                 .sync_cursor = sync_cursor,
-                .included_refs = try allocator.alloc(RefResult, 0),
+                .included_refs = empty_refs,
                 .explain = .{
                     .execution = .parallel_range_scan_merge,
                     .partitions_scanned = streams.items.len,
@@ -457,18 +561,24 @@ pub const ScatterGatherExecutor = struct {
         }
 
         if (ast.count_only) {
-            if (auth != null and total_count == 0) {
+            if ((auth != null or ast.collection_group != null) and total_count == 0) {
                 sync_cursor.revision = 0;
                 for (part_cursors) |*pc| pc.revision = 0;
             }
             const end_ns = targets[0].engine.clock.nowNs();
             const elapsed_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
+            const empty_items = try allocator.alloc(RecordEnvelope, 0);
+            errdefer allocator.free(empty_items);
+            const empty_refs = try allocator.alloc(RefResult, 0);
+
+            sync_cursor_owned = false;
+            per_part_explain_owned = false;
             return .{ .ok = .{
-                .items = try allocator.alloc(RecordEnvelope, 0),
+                .items = empty_items,
                 .count = total_count,
                 .next_page_cursor = null,
                 .sync_cursor = sync_cursor,
-                .included_refs = try allocator.alloc(RefResult, 0),
+                .included_refs = empty_refs,
                 .explain = .{
                     .execution = .parallel_range_scan_merge,
                     .partitions_scanned = streams.items.len,
@@ -578,7 +688,10 @@ pub const ScatterGatherExecutor = struct {
                 merged.items[merged.items.len - 1],
             );
         } else null;
-        errdefer if (next_pc) |pc| pc.deinit(allocator);
+        var next_pc_owned = true;
+        defer if (next_pc_owned) {
+            if (next_pc) |pc| pc.deinit(allocator);
+        };
 
         // Resolve include_refs across cluster/target engines before applying projection
         const included_refs = (if (cluster_opt) |cl|
@@ -586,10 +699,6 @@ pub const ScatterGatherExecutor = struct {
         else
             resolveRefsAcrossTargets(allocator, targets, merged.items, ast.include_refs, auth)) catch |err| switch (err) {
             error.QueryTooExpensive => {
-                if (next_pc) |pc| pc.deinit(allocator);
-                sync_cursor.deinit(allocator);
-                for (per_part_explain) |rep| rep.deinit(allocator);
-                allocator.free(per_part_explain);
                 return .{ .err = .{
                     .code = .query_too_expensive,
                     .message = try allocator.dupe(u8, "included references exceeded budget"),
@@ -597,7 +706,8 @@ pub const ScatterGatherExecutor = struct {
             },
             else => return err,
         };
-        errdefer RefResolver.freeResults(allocator, included_refs);
+        var included_refs_owned = true;
+        defer if (included_refs_owned) RefResolver.freeResults(allocator, included_refs);
 
         if (ast.projection.len > 0) {
             var proj_stack: [ast_mod.max_query_projections][]const u8 = undefined;
@@ -611,21 +721,27 @@ pub const ScatterGatherExecutor = struct {
         }
 
         const out_items = try merged.toOwnedSlice(allocator);
-        errdefer {
+        var out_items_owned = true;
+        defer if (out_items_owned) {
             for (out_items) |r| r.deinit(allocator);
             allocator.free(out_items);
-        }
+        };
         const out_geo_dists: []f32 = if (merge_geo_dists and merged_geo_dists.items.len > 0)
             try merged_geo_dists.toOwnedSlice(allocator)
         else
             &.{};
-        if (auth != null and out_items.len == 0) {
+        if ((auth != null or ast.collection_group != null) and out_items.len == 0) {
             sync_cursor.revision = 0;
             for (part_cursors) |*pc| pc.revision = 0;
         }
         const end_ns = targets[0].engine.clock.nowNs();
         const elapsed_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
 
+        out_items_owned = false;
+        next_pc_owned = false;
+        included_refs_owned = false;
+        sync_cursor_owned = false;
+        per_part_explain_owned = false;
         return .{ .ok = .{
             .items = out_items,
             .count = out_items.len,
