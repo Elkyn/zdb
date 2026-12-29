@@ -154,12 +154,13 @@ pub fn decodeAuthContext(allocator: Allocator, bytes: []const u8) !?AuthContext 
     };
 }
 
-/// Core-side authentication resolver: when Core has JWT verification configured
-/// (`jwt_hs256_secret` or `jwks_url`) or binds non-loopback, Core INDEPENDENTLY verifies
+/// Core-side authentication resolver: outside explicit `--dev` mode on loopback (or whenever
+/// Core has JWT verification configured / binds non-loopback), Core INDEPENDENTLY verifies
 /// the original bearer JWT and refuses bare gateway-authored AuthContexts so a compromised
 /// gateway cannot self-assert admin or cross-tenant claims.
 fn resolveCoreRpcAuth(runtime: *ServerRuntime, allocator: Allocator, bytes: []const u8) !?AuthContext {
-    const core_verifies_jwt = runtime.config.jwt_hs256_secret.len > 0 or
+    const core_verifies_jwt = !runtime.config.allow_anonymous_dev or
+        runtime.config.jwt_hs256_secret.len > 0 or
         runtime.config.jwks_url.len > 0 or
         !cluster_crypto.isLoopbackListen(runtime.config.core_rpc_listen);
 
@@ -1589,7 +1590,25 @@ pub const CoreRpcClient = struct {
     ) !BackupRpcResult {
         const auth_bytes = try encodeAuthContextAlloc(self.allocator, auth);
         defer self.allocator.free(auth_bytes);
+        return self.triggerBackupRawAuth(auth_bytes, backup_name);
+    }
 
+    pub fn triggerBackupWithJwt(
+        self: *CoreRpcClient,
+        auth: ?AuthContext,
+        raw_jwt: ?[]const u8,
+        backup_name: []const u8,
+    ) !BackupRpcResult {
+        const auth_bytes = try encodeAuthWithJwtAlloc(self.allocator, auth, raw_jwt);
+        defer self.allocator.free(auth_bytes);
+        return self.triggerBackupRawAuth(auth_bytes, backup_name);
+    }
+
+    fn triggerBackupRawAuth(
+        self: *CoreRpcClient,
+        auth_bytes: []const u8,
+        backup_name: []const u8,
+    ) !BackupRpcResult {
         var req: std.ArrayList(u8) = .empty;
         defer req.deinit(self.allocator);
         try wire.writeBytes(&req, self.allocator, backup_name);

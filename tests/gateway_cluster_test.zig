@@ -98,6 +98,8 @@ test "gateway: live 2-Core + 1-Gateway isolates overlapping sub_id=1 and enforce
         "--core-rpc-listen=127.0.0.1:0",
         "--cluster-secret",
         cluster_secret,
+        "--jwt-hs256-secret",
+        jwt_secret,
         "--data-dir",
         dir1,
     }, null);
@@ -129,6 +131,8 @@ test "gateway: live 2-Core + 1-Gateway isolates overlapping sub_id=1 and enforce
         "--core-rpc-listen=127.0.0.1:0",
         "--cluster-secret",
         cluster_secret,
+        "--jwt-hs256-secret",
+        jwt_secret,
         "--data-dir",
         dir2,
     }, null);

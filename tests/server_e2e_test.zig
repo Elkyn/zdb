@@ -416,10 +416,17 @@ test "End-to-end localhost Core <-> Gateway split + LocalObjectStore HTTP backup
     defer testing.allocator.free(archive_ep);
 
     // 2. Start Stateful Core node (`--mode=core`)
+    const hmac_secret = "gw-core-hs256-secret-key-256bits";
     var core_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
         "--mode=core",
         "--listen=127.0.0.1:0",
         "--core-rpc-listen=127.0.0.1:0",
+        "--jwt-hs256-secret",
+        hmac_secret,
+        "--jwt-issuer",
+        "https://auth.zdb.local",
+        "--jwt-audience",
+        "zdb-api",
         "--data-dir",
         core_data_dir,
         "--archive-endpoint",
@@ -477,7 +484,6 @@ test "End-to-end localhost Core <-> Gateway split + LocalObjectStore HTTP backup
     }
 
     // 3. Start Stateless Gateway (`--mode=gateway`) pointing to Core's RPC endpoint
-    const hmac_secret = "gw-core-hs256-secret-key-256bits";
     var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
         "--mode=gateway",
         "--listen=127.0.0.1:0",
@@ -672,7 +678,7 @@ test "End-to-end localhost Core <-> Gateway split + LocalObjectStore HTTP backup
     const unauth_bres = try rpc_client.triggerBackup("e2e-snap-unauth");
     try testing.expect(!unauth_bres.ok);
 
-    // Admin-authenticated backup RPC succeeds
+    // Bare Gateway-authored admin AuthContext without signed JWT MUST be rejected on non-dev Core
     const admin_claims = try model.buildCanonicalObject(testing.allocator, &.{
         .{ .key = "admin", .value = .{ .boolean = true } },
     });
@@ -683,7 +689,26 @@ test "End-to-end localhost Core <-> Gateway split + LocalObjectStore HTTP backup
         .security_version = 1,
         .authenticated = true,
     };
-    const bres = try rpc_client.triggerBackupWithAuth(admin_auth, "e2e-snap-1");
+    const bare_forged_bres = try rpc_client.triggerBackupWithAuth(admin_auth, "e2e-snap-forged");
+    try testing.expect(!bare_forged_bres.ok);
+
+    // Independently verified admin JWT backup RPC succeeds
+    const admin_exp = @divFloor(std.Io.Clock.real.now(testing.io).nanoseconds, std.time.ns_per_s) + 3600;
+    const admin_jwt_claims = try std.fmt.allocPrint(
+        testing.allocator,
+        "{{\"sub\":\"ops-admin\",\"admin\":true,\"iss\":\"https://auth.zdb.local\",\"aud\":\"zdb-api\",\"exp\":{d}}}",
+        .{admin_exp},
+    );
+    defer testing.allocator.free(admin_jwt_claims);
+    const admin_jwt = try security.signCompactJwt(
+        testing.allocator,
+        \\{"alg":"HS256","typ":"JWT"}
+    ,
+        admin_jwt_claims,
+        .{ .HS256 = hmac_secret },
+    );
+    defer testing.allocator.free(admin_jwt);
+    const bres = try rpc_client.triggerBackupWithJwt(admin_auth, admin_jwt, "e2e-snap-1");
     try testing.expect(bres.ok);
     try testing.expectEqual(@as(u64, 1), bres.epoch);
     try testing.expect(bres.sst_count >= 1);
@@ -749,12 +774,19 @@ test "Gateway & Core enforce admin privileges on admin_index_req and admin_backu
     const archive_ep = try obj_srv.endpointAlloc(testing.allocator);
     defer testing.allocator.free(archive_ep);
 
+    const hmac_secret = "test-admin-auth-secret-key-256bit";
     var core_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
         "--mode=core",
         "--listen=127.0.0.1:0",
         "--core-rpc-listen=127.0.0.1:0",
         "--raft-listen=127.0.0.1:0",
         "--peers=node1=127.0.0.1:9100",
+        "--jwt-hs256-secret",
+        hmac_secret,
+        "--jwt-issuer",
+        "https://auth.zdb.local",
+        "--jwt-audience",
+        "zdb-api",
         "--data-dir",
         core_data_dir,
         "--archive-endpoint",
@@ -777,7 +809,6 @@ test "Gateway & Core enforce admin privileges on admin_index_req and admin_backu
     const core_rpc_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{core_node.bound_rpc_port});
     defer testing.allocator.free(core_rpc_ep);
 
-    const hmac_secret = "test-admin-auth-secret-key-256bit";
     var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
         "--mode=gateway",
         "--listen=127.0.0.1:0",
@@ -944,6 +975,12 @@ test "GatewayServer loads JWKS from file:// jwks_url and enforces backpressure F
         "--mode=core",
         "--listen=127.0.0.1:0",
         "--core-rpc-listen=127.0.0.1:0",
+        "--jwks-url",
+        jwks_url,
+        "--jwt-issuer",
+        "https://auth.zdb.local",
+        "--jwt-audience",
+        "zdb-api",
         "--data-dir",
         core_data_dir,
         "--node-id=core-bp-test",

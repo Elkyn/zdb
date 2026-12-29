@@ -211,23 +211,26 @@ pub const Executor = struct {
         if (plan.plan_kind == .short_circuit_denied) {
             const end_ns = engine.clock.nowNs();
             const elapsed_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
-            return .{ .ok = .{
-                .items = try allocator.alloc(RecordEnvelope, 0),
-                .count = 0,
-                .next_page_cursor = null,
-                .snapshot_revision = cur_rev,
-                .included_refs = try allocator.alloc(RefResult, 0),
-                .explain = .{
-                    .plan_kind = .short_circuit_denied,
-                    .index_id = null,
-                    .index_name = null,
-                    .records_scanned = 0,
-                    .results_returned = 0,
-                    .rls_filtered = 0,
-                    .elapsed_us = elapsed_us,
-                    .estimated_cost = 0,
+            return .{
+                .ok = .{
+                    .items = try allocator.alloc(RecordEnvelope, 0),
+                    .count = 0,
+                    .next_page_cursor = null,
+                    // Do not expose private partition activity on statically denied queries.
+                    .snapshot_revision = 0,
+                    .included_refs = try allocator.alloc(RefResult, 0),
+                    .explain = .{
+                        .plan_kind = .short_circuit_denied,
+                        .index_id = null,
+                        .index_name = null,
+                        .records_scanned = 0,
+                        .results_returned = 0,
+                        .rls_filtered = 0,
+                        .elapsed_us = elapsed_us,
+                        .estimated_cost = 0,
+                    },
                 },
-            } };
+            };
         }
 
         // Cursor tuple order always matches `(plan.order_by, path ASC)`:

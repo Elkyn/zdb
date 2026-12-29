@@ -294,7 +294,11 @@ fn handleQueryReq(
         };
         defer got.deinit(allocator);
 
-        const snap_rev = if (got.partition_id.len > 0) (self.partition_engine.currentRevision(got.partition_id, read_snap_seq) catch 0) else 0;
+        // Do not disclose private partition revision when an authenticated exact-get returns no authorized record.
+        const snap_rev = if ((got.found or auth == null) and got.partition_id.len > 0)
+            (self.partition_engine.currentRevision(got.partition_id, read_snap_seq) catch 0)
+        else
+            0;
 
         var items_buf: [1]RecordEnvelope = undefined;
         var items_len: usize = 0;
@@ -1042,6 +1046,9 @@ fn handleSyncPullReq(
     const part_id = wire.readBytesSlice(payload, &pos) catch {
         return encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed SyncPullReq", "");
     };
+    if (part_id.len == 0 or part_id.len > 256) {
+        return encodeErrorFrame(allocator, request_id, .invalid_argument, "invalid partition_id length", "");
+    }
     const after_rev = wire.readU64Le(payload, &pos) catch {
         return encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed SyncPullReq", "");
     };
@@ -1143,9 +1150,14 @@ fn handleSyncPullReq(
                 try filtered.append(allocator, try ev.clone(allocator));
             }
         }
+        // Do not disclose private partition revision or GC floor when an authenticated
+        // sync_pull yields zero authorized events.
+        if (auth != null and filtered.items.len == 0 and !has_more) {
+            resp_rev = if (after_rev == std.math.maxInt(u64)) 0 else after_rev;
+            gc_floor = 0;
+            last_ordinal = after_ordinal orelse std.math.maxInt(u32);
+        }
     }
-
-    // Wire serialization runs AFTER releasing `engine_mutex` so slow/large responses do not stall engine commits.
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try wire.writeU64Le(&out, allocator, cur_epoch);

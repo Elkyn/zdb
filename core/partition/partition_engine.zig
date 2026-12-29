@@ -89,6 +89,9 @@ const PartitionMetaCache = struct {
         return self.entries.get(partition_id);
     }
 
+    const max_cached_partitions: usize = 4096;
+    const max_cached_partition_id_bytes: usize = 256;
+
     fn putFieldAt(
         self: *PartitionMetaCache,
         seq: u64,
@@ -96,6 +99,7 @@ const PartitionMetaCache = struct {
         partition_id: []const u8,
         update: PartitionMetaEntry,
     ) void {
+        if (partition_id.len == 0 or partition_id.len > max_cached_partition_id_bytes) return;
         self.rwlock.lock();
         defer self.rwlock.unlock();
         // Never allow an unguarded reader at an older seq/epoch to regress or overwrite fresher cache state.
@@ -115,6 +119,9 @@ const PartitionMetaCache = struct {
             if (update.gc_floor) |v| slot.gc_floor = v;
             if (update.has_tombstone_watermarks) |v| slot.has_tombstone_watermarks = v;
         } else {
+            // Bound cached partition entries so untrusted read/sync requests with arbitrary
+            // nonexistent partition IDs cannot grow shared memory unboundedly (CWE-770).
+            if (self.entries.count() >= max_cached_partitions) return;
             const kdup = self.allocator.dupe(u8, partition_id) catch return;
             self.entries.put(self.allocator, kdup, update) catch {
                 self.allocator.free(kdup);
