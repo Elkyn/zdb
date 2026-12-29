@@ -895,7 +895,7 @@ test "IndexManager persists, updates, deletes, and reloads dynamic index catalog
     }
 }
 
-test "Wave 15 P4: extractIndexKeyPathView zero-alloc differential test across all Value types ASC and DESC" {
+test "extractIndexKeyPathView zero-alloc differential test across all Value types ASC and DESC" {
     const testing = std.testing;
     const alloc = testing.allocator;
 
@@ -1008,7 +1008,7 @@ test "Wave 15 P4: extractIndexKeyPathView zero-alloc differential test across al
     }
 }
 
-test "Wave 17 K9: extractIndexKeyPathView rejects trailing garbage in both zero-copy and escaped branches" {
+test "extractIndexKeyPathView rejects trailing garbage in both zero-copy and escaped branches" {
     const testing = std.testing;
     const alloc = testing.allocator;
 
@@ -1039,7 +1039,7 @@ test "Wave 17 K9: extractIndexKeyPathView rejects trailing garbage in both zero-
     // 2. Fallback escaped (0x00 0xFF) branch with trailing garbage after 0x00 0x00 terminator
     var esc_buf: std.ArrayList(u8) = .empty;
     defer esc_buf.deinit(alloc);
-    try esc_buf.append(alloc, @intFromEnum(storage_codec.KeyFamily.index));
+    try esc_buf.append(alloc, @backingInt(storage_codec.KeyFamily.index));
     try storage_codec.encodeBytes(&esc_buf, alloc, "acme");
     try storage_codec.encodeU32Be(&esc_buf, alloc, def.id);
     try storage_codec.encodeKeyValueDirected(&esc_buf, alloc, .{ .int64 = 123 }, .asc);

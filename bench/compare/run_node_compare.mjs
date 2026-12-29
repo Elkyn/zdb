@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * ZDB Track B — Reproducible Node.js 22+ Comparative Benchmark Runner
+ * ZDB Node.js SDK Comparative Benchmark Runner
  *
  * Zero external dependencies for ZDB (uses real `@zdb/sdk` directly via Node 22+ native TS support).
  * Optional dynamic imports for competitors (`node:sqlite`, `pg`, `ioredis`) only when requested via `--engines`.
@@ -146,7 +146,7 @@ function parsePositiveInt(raw, flagName) {
 }
 
 function printHelp() {
-  console.log(`ZDB Track B — Reproducible Node.js 22+ Comparative Benchmark Runner
+  console.log(`ZDB Node.js SDK Comparative Benchmark (Node.js 22+)
 
 Usage:
   node bench/compare/run_node_compare.mjs [OPTIONS]
@@ -185,7 +185,7 @@ function makeDoc(i) {
 }
 
 function rangeWindowForRecords(records) {
-  // At 10,000 records, 500-wide window has ~167 "open" docs (matches Track B GCP campaign).
+  // At 10,000 records, 500-wide window has ~167 "open" docs (matches the 10k-record benchmark preset).
   // At 1,000 records (--smoke), widen to 2500 (~83 "open" docs) so LIMIT 20 always fills 20 rows.
   if (records >= 5000) return 500;
   return Math.min(9000, Math.max(500, Math.ceil(2_500_000 / Math.max(records, 100))));
@@ -1242,7 +1242,7 @@ async function main() {
 
   const counts = getWorkloadCounts(opts);
   log(
-    `ZDB Track B Runner — Node ${process.version} | engines=[${opts.engines.join(",")}] | records=${opts.records} | clients=${counts.clients} | subscribers=${counts.subscribers}${opts.smoke ? " (--smoke)" : ""}`,
+    `ZDB Node.js SDK Comparative Benchmark — Node ${process.version} | engines=[${opts.engines.join(",")}] | records=${opts.records} | clients=${counts.clients} | subscribers=${counts.subscribers}${opts.smoke ? " (--smoke)" : ""}`,
   );
 
   const results = [];
@@ -1259,7 +1259,7 @@ async function main() {
   }
 
   const summaryPayload = {
-    track: "B",
+    suite: "node-compare",
     node_version: process.version,
     platform: `${os.platform()}/${os.arch()}`,
     cpu_count: os.cpus().length,

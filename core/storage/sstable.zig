@@ -1274,7 +1274,7 @@ test "SstableBuilder and SstableReader compression, bloom, prefix bloom, MVCC, r
     try testing.expect((try it.next()) == null);
 }
 
-test "Wave 15: SstableReader adaptive block target, Mode.raw zero-copy slice cache, findBlockHandleForKey, and fill_cache=false" {
+test "SstableReader adaptive block target, Mode.raw zero-copy slice cache, findBlockHandleForKey, and fill_cache=false" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(1502);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
@@ -1345,7 +1345,7 @@ test "Wave 15: SstableReader adaptive block target, Mode.raw zero-copy slice cac
     }
 }
 
-test "Wave 16: SSTable v2 restart points (150+ entries), MVCC across restart boundaries, getWithCallback, and Iterator" {
+test "SSTable v2 restart points (150+ entries), MVCC across restart boundaries, getWithCallback, and Iterator" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(1601);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
@@ -1516,7 +1516,7 @@ test "Wave 16: SSTable v2 restart points (150+ entries), MVCC across restart bou
     }
 }
 
-test "Wave 16: SSTable backwards compatibility reading legacy ZDBSST01 format without restart array" {
+test "SSTable backwards compatibility reading legacy ZDBSST01 format without restart array" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(1602);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
@@ -1681,7 +1681,7 @@ test "Wave 16: SSTable backwards compatibility reading legacy ZDBSST01 format wi
     }
 }
 
-test "Wave 17 K7: SSTable validateRestartArray, addEntry max_key preservation, and overflow-safe bounds" {
+test "SSTable validateRestartArray, addEntry max_key preservation, and overflow-safe bounds" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(1705);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
@@ -1722,7 +1722,7 @@ test "Wave 17 K7: SSTable validateRestartArray, addEntry max_key preservation, a
         try testing.expectEqual(@as(usize, 8), try validateRestartArray(&good, true));
     }
 
-    // 2. Opus P2-11: addEntry MUST NOT shrink max_key set earlier by addRangeTombstone
+    // 2. addEntry MUST NOT shrink max_key set earlier by addRangeTombstone
     {
         var b = try SstableBuilder.init(testing.allocator, sio, "sst/bounds_check.sst", .{});
         defer b.deinit();

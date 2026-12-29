@@ -499,7 +499,7 @@ pub const Wal = struct {
         errdefer self.close();
 
         try self.loadDurableWatermark();
-        // Wave 18.1: When opening in single-fdatasync mode (`sync_durable_meta_per_commit == false`),
+        // When opening in single-fdatasync mode (`sync_durable_meta_per_commit == false`),
         // remove any leftover `wal_durable.meta` from an earlier strict-mode run so a later reverse
         // flip back to strict mode can never treat a stale frozen watermark as authoritative.
         if (!config.sync_durable_meta_per_commit and self.has_durable_meta) {
@@ -511,7 +511,7 @@ pub const Wal = struct {
             @atomicStore(u64, &self.persisted_durable_seq, 0, .release);
         }
 
-        // K3: Best-effort cleanup of any orphaned crash-staged WAL segment temp file before listing.
+        // Best-effort cleanup of any orphaned crash-staged WAL segment temp file before listing.
         {
             const init_tmp = try self.initTempPath(allocator);
             defer allocator.free(init_tmp);
@@ -802,7 +802,7 @@ pub const Wal = struct {
     /// In single-fdatasync mode (`!sync_durable_meta_per_commit`), only the final durable frame
     /// of a coalesced batch carries `frame_flag_synced` so a multi-frame batch torn mid-write
     /// (e.g. frame #1 torn while frames #2..#(N-1) survived) recovers cleanly instead of
-    /// masquerading as mid-log corruption (L5 / Opus F3).
+    /// masquerading as mid-log corruption.
     fn stampLastCoalescedDurableFrame(self: *Wal) void {
         const off = self.coalesce_last_durable_offset orelse return;
         self.coalesce_last_durable_offset = null;
@@ -1145,7 +1145,7 @@ pub const Wal = struct {
         return offset;
     }
 
-    /// Crash-atomic segment creation (K3): stages header + optional pre-zeroing + `fsync`
+    /// Crash-atomic segment creation: stages header + optional pre-zeroing + `fsync`
     /// in `wal_init.tmp` (reusing `wal_recycle.tmp` into `wal_init.tmp` when available),
     /// then atomically renames `wal_init.tmp` -> `wal_NNNNNNNN.log` + `syncDir` so a crash
     /// can never expose an uninitialized or wrong-`seg_id` recycled segment.
@@ -1578,7 +1578,7 @@ pub const Wal = struct {
         defer freeSegments(self.allocator, segs);
 
         const durable_watermark = @atomicLoad(u64, &self.persisted_durable_seq, .acquire);
-        // L5 / Astra F06 == Opus F5: `wal_durable.meta` is authoritative ONLY when actively maintained
+        // `wal_durable.meta` is authoritative ONLY when actively maintained
         // on every commit (`sync_durable_meta_per_commit == true`). A frozen leftover `wal_durable.meta`
         // from an earlier strict-mode run must NEVER disable mid-log corruption scanning in single-fdatasync mode!
         const meta_authoritative = self.has_durable_meta and self.config.sync_durable_meta_per_commit;
@@ -2063,7 +2063,7 @@ test "Wal recoverAndReplay rejects corrupt frame in historical rotated segment w
     }.onFrame));
 }
 
-test "C6: Wal appendFrameWithDurability(durable=true, fsync=false) + syncActive fails closed on corruption" {
+test "Wal appendFrameWithDurability(durable=true, fsync=false) + syncActive fails closed on corruption" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(606);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
@@ -2110,7 +2110,7 @@ test "C6: Wal appendFrameWithDurability(durable=true, fsync=false) + syncActive 
     }.onFrame));
 }
 
-test "F2: Final acknowledged WAL frame corruption (frame_end == file_size) fails closed with CorruptWal" {
+test "Final acknowledged WAL frame corruption (frame_end == file_size) fails closed with CorruptWal" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(2021);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
@@ -2172,7 +2172,7 @@ test "F2: Final acknowledged WAL frame corruption (frame_end == file_size) fails
     }
 }
 
-test "F2: Bit-flipped len field in acknowledged WAL frame fails closed with CorruptWal" {
+test "Bit-flipped len field in acknowledged WAL frame fails closed with CorruptWal" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(2022);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
@@ -2234,7 +2234,7 @@ test "F2: Bit-flipped len field in acknowledged WAL frame fails closed with Corr
     }
 }
 
-test "F2: Unacknowledged deferred-sync frames before syncActive with reordered corruption truncate cleanly" {
+test "Unacknowledged deferred-sync frames before syncActive with reordered corruption truncate cleanly" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(2023);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
@@ -2289,7 +2289,7 @@ test "F2: Unacknowledged deferred-sync frames before syncActive with reordered c
     try testing.expectEqualSlices(u64, &.{1}, replayed.items);
 }
 
-test "G3: Dual-slot wal_durable.meta survives torn newer slot, upgrades legacy v1, and never truncates fsynced WAL on meta failure" {
+test "Dual-slot wal_durable.meta survives torn newer slot, upgrades legacy v1, and never truncates fsynced WAL on meta failure" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(3001);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
@@ -2426,7 +2426,7 @@ test "G3: Dual-slot wal_durable.meta survives torn newer slot, upgrades legacy v
     }
 }
 
-test "G3: Missing intermediate unflushed WAL segment fails closed with CorruptWal" {
+test "Missing intermediate unflushed WAL segment fails closed with CorruptWal" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(3002);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
@@ -2482,7 +2482,7 @@ test "G3: Missing intermediate unflushed WAL segment fails closed with CorruptWa
     }
 }
 
-test "Wave 15 (P1): Pre-zeroed WAL segments — clean reopen, torn tail before zero tail, mid-log corruption fail-closed, and rotation truncation" {
+test "Pre-zeroed WAL segments — clean reopen, torn tail before zero tail, mid-log corruption fail-closed, and rotation truncation" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(1501);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
@@ -2676,7 +2676,7 @@ test "Wave 15 (P1): Pre-zeroed WAL segments — clean reopen, torn tail before z
     }
 }
 
-test "Wave 16: Direct WAL serialization (appendBatchDirect & appendBatchEntriesDirect) matches encodeBatchPayload + appendFramesWithDurability byte-for-byte" {
+test "Direct WAL serialization (appendBatchDirect & appendBatchEntriesDirect) matches encodeBatchPayload + appendFramesWithDurability byte-for-byte" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(1601);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
@@ -2787,7 +2787,7 @@ test "Wave 16: Direct WAL serialization (appendBatchDirect & appendBatchEntriesD
     try testing.expectEqualSlices(u8, b_ref, b_ent);
 }
 
-test "Wave 16: Pipelined detachCoalescedLocked + flushDetachedOrdered enforces strict FIFO order, buffer reuse, and fail-closed poison propagation" {
+test "Pipelined detachCoalescedLocked + flushDetachedOrdered enforces strict FIFO order, buffer reuse, and fail-closed poison propagation" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(1602);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
@@ -2892,7 +2892,7 @@ test "Wave 16: Pipelined detachCoalescedLocked + flushDetachedOrdered enforces s
     }
 }
 
-test "Wave 17 K2: Single-fdatasync mode recovers torn synced final frame, detects 320 KiB streaming mid-log corruption, and scrubs dirty tail behind zero header" {
+test "Single-fdatasync mode recovers torn synced final frame, detects 320 KiB streaming mid-log corruption, and scrubs dirty tail behind zero header" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(1701);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
@@ -3070,7 +3070,7 @@ test "Wave 17 K2: Single-fdatasync mode recovers torn synced final frame, detect
     }
 }
 
-test "Wave 17 K3: Orphan wal_init.tmp cleanup on open and header seg_id mismatch returns CorruptWal" {
+test "Orphan wal_init.tmp cleanup on open and header seg_id mismatch returns CorruptWal" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(1702);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
@@ -3128,7 +3128,7 @@ test "Wave 17 K3: Orphan wal_init.tmp cleanup on open and header seg_id mismatch
     }
 }
 
-test "Wave 17 K6-wal: durableArchiveFence advances strictly after fdatasync and syncActive guards open pipeline batch" {
+test "durableArchiveFence advances strictly after fdatasync and syncActive guards open pipeline batch" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(1703);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
@@ -3192,7 +3192,7 @@ test "Wave 17 K6-wal: durableArchiveFence advances strictly after fdatasync and 
     try testing.expectError(error.InvalidHandle, wal.syncActive());
 }
 
-test "Wave 18 L5: Stale wal_durable.meta in single-fdatasync mode still detects mid-log corruption, and torn multi-frame coalesced batch recovers cleanly" {
+test "Stale wal_durable.meta in single-fdatasync mode still detects mid-log corruption, and torn multi-frame coalesced batch recovers cleanly" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(1805);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});

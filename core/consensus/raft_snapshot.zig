@@ -1711,7 +1711,7 @@ pub fn hasIncompleteSnapshotInstall(
     return true;
 }
 
-/// Pre-open startup recovery check (F4): runs BEFORE `RaftLog.open(...)` so even a 2nd or 3rd
+/// Pre-open startup recovery check: runs BEFORE `RaftLog.open(...)` so even a 2nd or 3rd
 /// crash mid-cleanup can NEVER trigger `CorruptRaftState` on reboot!
 /// If `__raft_snap_installing__` is present in `0x05`:
 ///   1. Reads persisted `HardState` directly from LSM to preserve `current_term` & `voted_for`.
@@ -2405,7 +2405,7 @@ fn applyCatalogMetadataFromParts(
 
     if (boundaries_mut) |breg| {
         // Clear stale in-memory boundary rules before restoring snapshot boundaries
-        // so boundaries deleted before the snapshot do not linger until restart (F4).
+        // so boundaries deleted before the snapshot do not linger until restart.
         for (breg.rules.items) |r| r.deinit(breg.allocator);
         breg.rules.clearRetainingCapacity();
         for (boundaries) |sb| {
@@ -2564,7 +2564,7 @@ test "RaftSnapshot captures and installs 0x01..0x05 preserving ChangeJournal, Re
     try testing.expectEqualStrings("posts_likes", pe2.index_mgr.getIndex(1).?.name);
 
     // Idempotency receipt m2 (rev=2 > gc_floor=1) still hits without re-executing,
-    // while m1 (rev=1 <= gc_floor=1) is logically expired (F6).
+    // while m1 (rev=1 <= gc_floor=1) is logically expired.
     const dup = try pe2.mutate(.{
         .client_id = "c1",
         .mutation_id = "m2",
@@ -2763,7 +2763,7 @@ test "Streamed RaftSnapshot multi-chunk transfer (>chunk_size), per-chunk CRC32C
     try testing.expectError(error.FileNotFound, sim2.storageIO().open(abort_path, .{ .read = true }));
 }
 
-test "Wave 4A C7: crash-atomic __raft_snap_installing__ recovery and bounded-RAM streaming install" {
+test "crash-atomic __raft_snap_installing__ recovery and bounded-RAM streaming install" {
     const testing = std.testing;
 
     var rng = io_mod.Rng.init(4007);
@@ -2891,7 +2891,7 @@ test "Wave 4A C7: crash-atomic __raft_snap_installing__ recovery and bounded-RAM
     try testing.expectEqualStrings("half-installed", s19.string);
 }
 
-test "Wave 5 F4: multi-crash mid-cleanup boots without CorruptRaftState and snapshot install clears deleted boundaries" {
+test "multi-crash mid-cleanup boots without CorruptRaftState and snapshot install clears deleted boundaries" {
     const testing = std.testing;
 
     var rng = io_mod.Rng.init(4044);

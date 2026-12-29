@@ -391,7 +391,7 @@ test "MemTable SkipList ordering, MVCC versions, range tombstones, and arena cle
     try testing.expectEqual(@as(u64, 2), second.seq);
 }
 
-test "D6: MemTable per-memtable atomic refcounting retains and frees independently" {
+test "MemTable per-memtable atomic refcounting retains and frees independently" {
     const testing = std.testing;
     const mem = try MemTable.create(testing.allocator, 4096, 77);
     try testing.expectEqual(@as(u32, 1), mem.refCount());

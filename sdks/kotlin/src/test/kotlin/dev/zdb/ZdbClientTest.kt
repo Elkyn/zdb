@@ -224,14 +224,14 @@ class ZdbClientTest {
                 engine.executeMutate(
                     MutationEnvelope("admin", "del-p9", op = MutationOp.DELETE, path = "/orgs/acme/posts/p9")
                 )
-                val report = db2.reconnect(partitions = listOf("acme"))
+                val report = db2.reconnect(partitions = listOf("orgs"))
                 assertEquals(1, report.rejected.size)
                 assertEquals(ZdbStatus.RECORD_DELETED, report.rejected[0].error.status)
                 assertTrue(db2.at("/orgs/acme/posts/p9").get().data is ZdbValue.Absent)
 
                 // database_epoch change triggers clean cache reset
                 reloadedStore.putRecord(
-                    RecordEnvelope("acme", "/orgs/acme/posts/stale", 999L, 1L, false, ZdbValue.ObjectVal(emptyMap())),
+                    RecordEnvelope("orgs", "/orgs/acme/posts/stale", 999L, 1L, false, ZdbValue.ObjectVal(emptyMap())),
                     databaseEpoch = 1L
                 )
                 assertTrue(reloadedStore.checkAndResetOnEpochChange(2L))
@@ -256,7 +256,7 @@ class ZdbClientTest {
                 store3.applyChangeEvents(
                     listOf(
                         ChangeEvent(
-                            partitionId = "acme",
+                            partitionId = "orgs",
                             revision = 99L,
                             ordinal = 0,
                             txId = 10L,
@@ -357,7 +357,7 @@ class ZdbClientTest {
 
     @Test
     fun offlineIdentityIsolationAcrossAccountsAndTenants() {
-        val offlineDir = tempDir("sec_f11")
+        val offlineDir = tempDir("identity_isolation")
         try {
             val secretRec = RecordEnvelope(
                 partitionId = "acme",
@@ -502,7 +502,7 @@ class ZdbClientTest {
     }
 
     @Test
-    fun pass2Finding5StaleGenerationCacheAndOutboxFlush() {
+    fun staleGenerationCacheAndOutboxFlush() {
         val tokenAlice = makeFakeJwt("""{"iss":"https://auth.example.com","aud":"zdb-api","tenant_id":"tenant-1","sub":"alice"}""")
         val tokenBob = makeFakeJwt("""{"iss":"https://auth.example.com","aud":"zdb-api","tenant_id":"tenant-1","sub":"bob"}""")
 
@@ -652,27 +652,27 @@ class ZdbClientTest {
     }
 
     @Test
-    fun f8UnsignedLongOrdinalsMultiPageReconnectCrashResumeAndConflictResolver() {
-        val offlineDir = tempDir("f8_parity")
+    fun unsignedLongOrdinalsMultiPageReconnectCrashResumeAndConflictResolver() {
+        val offlineDir = tempDir("midrev_crash_resume")
         try {
             val pullCalls = ArrayList<Triple<String, Long, Long?>>()
             val sentMutations = ArrayList<MutationEnvelope>()
             val serverRecords = LinkedHashMap<String, RecordEnvelope>()
             val conflictByMutId = LinkedHashMap<String, ZdbStatus>()
             val journalEvents = listOf(
-                ChangeEvent("acme", 5L, 0, 5L, "tx5", "/orgs/acme/posts/p1", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Ord0")))),
-                ChangeEvent("acme", 5L, 1, 5L, "tx5", "/orgs/acme/posts/p2", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Ord1")))),
-                ChangeEvent("acme", 5L, 2, 5L, "tx5", "/orgs/acme/posts/p3", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Ord2")))),
-                ChangeEvent("acme", 5L, 3, 5L, "tx5", "/orgs/acme/posts/p4", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Ord3")))),
-                ChangeEvent("acme", 6L, 0, 6L, "tx6", "/orgs/acme/posts/p5", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Rev6"))))
+                ChangeEvent("orgs", 5L, 0, 5L, "tx5", "/orgs/acme/posts/p1", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Ord0")))),
+                ChangeEvent("orgs", 5L, 1, 5L, "tx5", "/orgs/acme/posts/p2", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Ord1")))),
+                ChangeEvent("orgs", 5L, 2, 5L, "tx5", "/orgs/acme/posts/p3", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Ord2")))),
+                ChangeEvent("orgs", 5L, 3, 5L, "tx5", "/orgs/acme/posts/p4", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Ord3")))),
+                ChangeEvent("orgs", 6L, 0, 6L, "tx6", "/orgs/acme/posts/p5", ChangeOp.INSERT, emptyList(), ZdbValue.Absent, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Rev6"))))
             )
             var crashOnPullCall: Int? = 1
             var mutSeq = 1L
 
             val transport = object : ZdbTransport {
-                override val defaultClientId: String = "f8-kt"
-                override fun nextMutationId(): String = "f8-kt-m${mutSeq++}"
-                override fun authenticate(token: String): AuthResp = AuthResp(true, "f8-user", 1L)
+                override val defaultClientId: String = "reconnect-kt"
+                override fun nextMutationId(): String = "reconnect-kt-m${mutSeq++}"
+                override fun authenticate(token: String): AuthResp = AuthResp(true, "sync-user", 1L)
                 override fun executeQuery(req: QueryRequest): QueryResponse {
                     val rec = if (req.exactGet) serverRecords[req.path] else null
                     val items = if (rec != null) listOf(rec) else emptyList()
@@ -686,7 +686,7 @@ class ZdbClientTest {
                     if (forced != null) {
                         throw ZdbException(forced, "Forced conflict $forced")
                     }
-                    val rec = RecordEnvelope("acme", env.path, maxOf(env.baseRevision + 1L, 20L), env.recordGeneration ?: 1L, false, env.payload)
+                    val rec = RecordEnvelope("orgs", env.path, maxOf(env.baseRevision + 1L, 20L), env.recordGeneration ?: 1L, false, env.payload)
                     serverRecords[env.path] = rec
                     return MutationReceipt(rec.revision, rec.generation, ZdbStatus.OK, env.payload)
                 }
@@ -724,9 +724,9 @@ class ZdbClientTest {
             val store1 = OfflineStore(offlineDir)
             val client1 = ZdbClient(transport, store1, online = false)
             assertThrows(ZdbException::class.java) {
-                client1.reconnect(partitions = listOf("acme"))
+                client1.reconnect(partitions = listOf("orgs"))
             }
-            assertEquals(PartitionJournalCheckpoint(5L, 1L), store1.partitionCheckpoint("acme"))
+            assertEquals(PartitionJournalCheckpoint(5L, 1L), store1.partitionCheckpoint("orgs"))
             assertNotNull(store1.cachedRecord("/orgs/acme/posts/p1"))
             assertNotNull(store1.cachedRecord("/orgs/acme/posts/p2"))
             assertNull(store1.cachedRecord("/orgs/acme/posts/p3"))
@@ -734,14 +734,14 @@ class ZdbClientTest {
             // Reload from disk -> durable (5L, 1L) checkpoint survives crash
             crashOnPullCall = null
             val store2 = OfflineStore(offlineDir)
-            assertEquals(PartitionJournalCheckpoint(5L, 1L), store2.partitionCheckpoint("acme"))
+            assertEquals(PartitionJournalCheckpoint(5L, 1L), store2.partitionCheckpoint("orgs"))
             val client2 = ZdbClient(transport, store2, online = false)
-            val rep = client2.reconnect(partitions = listOf("acme"))
+            val rep = client2.reconnect(partitions = listOf("orgs"))
             assertEquals(3, rep.pulledEvents)
-            assertEquals(PartitionJournalCheckpoint(6L, null), store2.partitionCheckpoint("acme"))
-            assertEquals(Triple("acme", 0L, null), pullCalls[0])
-            assertEquals(Triple("acme", 5L, 1L), pullCalls[2])
-            assertEquals(Triple("acme", 5L, null), pullCalls[3])
+            assertEquals(PartitionJournalCheckpoint(6L, null), store2.partitionCheckpoint("orgs"))
+            assertEquals(Triple("orgs", 0L, null), pullCalls[0])
+            assertEquals(Triple("orgs", 5L, 1L), pullCalls[2])
+            assertEquals(Triple("orgs", 5L, null), pullCalls[3])
             for (i in 1..5) {
                 assertNotNull(store2.cachedRecord("/orgs/acme/posts/p$i"), "Missing p$i after crash-resume")
             }
@@ -750,15 +750,15 @@ class ZdbClientTest {
             val highOrd = 0x80000005L
             store2.applySyncPull(
                 SyncPullResp(1L, 7L, 0L, 1L, emptyList(), hasMore = true, lastOrdinal = highOrd),
-                partitionId = "acme"
+                partitionId = "orgs"
             )
             val reloadedHigh = OfflineStore(offlineDir)
-            assertEquals(PartitionJournalCheckpoint(7L, highOrd), reloadedHigh.partitionCheckpoint("acme"))
-            assertTrue((reloadedHigh.partitionCheckpoint("acme").ordinal ?: -1L) > Int.MAX_VALUE.toLong())
+            assertEquals(PartitionJournalCheckpoint(7L, highOrd), reloadedHigh.partitionCheckpoint("orgs"))
+            assertTrue((reloadedHigh.partitionCheckpoint("orgs").ordinal ?: -1L) > Int.MAX_VALUE.toLong())
 
             // 3. RECEIPT_EXPIRED onConflict resolver retryWith fresh mutationId, discard, and durable pendingConflicts
             serverRecords["/orgs/acme/posts/p1"] = RecordEnvelope(
-                "acme",
+                "orgs",
                 "/orgs/acme/posts/p1",
                 12L,
                 2L,
@@ -770,7 +770,7 @@ class ZdbClientTest {
             conflictByMutId["m-no-resolver"] = ZdbStatus.RECEIPT_EXPIRED
 
             val seenStatuses = ArrayList<ZdbStatus>()
-            val conflictStoreDir = tempDir("f8_conflicts")
+            val conflictStoreDir = tempDir("offline_conflicts")
             try {
                 val cStore = OfflineStore(conflictStoreDir)
                 val cClient = ZdbClient(
@@ -795,7 +795,7 @@ class ZdbClientTest {
                     MutationOptions(mutationId = "m-cas-discard")
                 )
 
-                val cRep = cClient.reconnect(partitions = listOf("acme"))
+                val cRep = cClient.reconnect(partitions = listOf("orgs"))
                 assertEquals(1, cRep.flushedCount)
                 assertEquals(1, cRep.rejected.size)
                 assertEquals(ZdbStatus.CAS_CONFLICT, cRep.rejected[0].error.status)
@@ -814,7 +814,7 @@ class ZdbClientTest {
                     ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("NeedsReview"))),
                     MutationOptions(mutationId = "m-no-resolver")
                 )
-                val repNoRes = noResolverClient.reconnect(partitions = listOf("acme"))
+                val repNoRes = noResolverClient.reconnect(partitions = listOf("orgs"))
                 assertEquals(1, repNoRes.rejected.size)
                 assertEquals(0, cStore.pendingCount())
                 assertEquals(1, noResolverClient.pendingConflicts().size)
@@ -833,23 +833,23 @@ class ZdbClientTest {
     }
 
     @Test
-    fun g6EpochChangeMidReconnectAndIncompleteFlagAndUnsignedOrdinal() {
+    fun epochChangeMidReconnectAndIncompleteFlagAndUnsignedOrdinal() {
         data class PullCall(val pid: String, val afterRev: Long, val expectedEpoch: Long?, val afterOrd: Long?)
 
         // 1. Epoch mismatch in SyncPullResp discards obsolete-cursor response and restarts cleanly from (0L, null)
         run {
             val store = OfflineStore()
             store.putRecord(
-                RecordEnvelope("acme", "/orgs/acme/posts/stale", 50L, 1L, false, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("StaleEpoch1")))),
+                RecordEnvelope("orgs", "/orgs/acme/posts/stale", 50L, 1L, false, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("StaleEpoch1")))),
                 databaseEpoch = 1L
             )
-            store.setPartitionRevision("acme", 50L, databaseEpoch = 1L)
+            store.setPartitionRevision("orgs", 50L, databaseEpoch = 1L)
 
             val calls = ArrayList<PullCall>()
             val transport = object : ZdbTransport {
-                override val defaultClientId = "g6-kt"
-                override fun nextMutationId() = "g6-m"
-                override fun authenticate(token: String) = AuthResp(true, "g6", 1L)
+                override val defaultClientId = "epoch-kt"
+                override fun nextMutationId() = "epoch-m"
+                override fun authenticate(token: String) = AuthResp(true, "epoch-user", 1L)
                 override fun executeQuery(req: QueryRequest) = QueryResponse(1L, 2L, 0L, emptyList(), null, emptyList())
                 override fun executeExplain(req: QueryRequest) = ExplainReport(0, null, "", 0L, 0L, 0L, 0L, 0L)
                 override fun executeMutate(env: MutationEnvelope) = MutationReceipt(1L, 1L, ZdbStatus.OK, env.payload)
@@ -888,7 +888,7 @@ class ZdbClientTest {
             }
 
             val client = ZdbClient(transport, store, online = false)
-            val rep = client.reconnect(partitions = listOf("acme"))
+            val rep = client.reconnect(partitions = listOf("orgs"))
             assertTrue(rep.epochReset)
             assertFalse(rep.incomplete)
             assertEquals(1, rep.pulledEvents)
@@ -898,8 +898,8 @@ class ZdbClientTest {
             assertNotNull(store.cachedRecord("/orgs/acme/posts/fresh"))
             assertEquals(
                 listOf(
-                    PullCall("acme", 50L, 1L, null),
-                    PullCall("acme", 0L, 2L, null)
+                    PullCall("orgs", 50L, 1L, null),
+                    PullCall("orgs", 0L, 2L, null)
                 ),
                 calls
             )
@@ -909,16 +909,16 @@ class ZdbClientTest {
         run {
             val store = OfflineStore()
             store.putRecord(
-                RecordEnvelope("acme", "/orgs/acme/posts/old", 20L, 1L, false, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Old")))),
+                RecordEnvelope("orgs", "/orgs/acme/posts/old", 20L, 1L, false, ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Old")))),
                 databaseEpoch = 1L
             )
-            store.setPartitionRevision("acme", 20L, databaseEpoch = 1L)
+            store.setPartitionRevision("orgs", 20L, databaseEpoch = 1L)
 
             val calls = ArrayList<PullCall>()
             val transport = object : ZdbTransport {
-                override val defaultClientId = "g6-kt"
-                override fun nextMutationId() = "g6-m"
-                override fun authenticate(token: String) = AuthResp(true, "g6", 1L)
+                override val defaultClientId = "epoch-kt"
+                override fun nextMutationId() = "epoch-m"
+                override fun authenticate(token: String) = AuthResp(true, "epoch-user", 1L)
                 override fun executeQuery(req: QueryRequest) = QueryResponse(1L, 3L, 0L, emptyList(), null, emptyList())
                 override fun executeExplain(req: QueryRequest) = ExplainReport(0, null, "", 0L, 0L, 0L, 0L, 0L)
                 override fun executeMutate(env: MutationEnvelope) = MutationReceipt(1L, 1L, ZdbStatus.OK, env.payload)
@@ -946,7 +946,7 @@ class ZdbClientTest {
             }
 
             val client = ZdbClient(transport, store, online = false)
-            val rep = client.reconnect(partitions = listOf("acme"))
+            val rep = client.reconnect(partitions = listOf("orgs"))
             assertTrue(rep.epochReset)
             assertFalse(rep.incomplete)
             assertEquals(1, rep.pulledEvents)
@@ -955,8 +955,8 @@ class ZdbClientTest {
             assertNotNull(store.cachedRecord("/orgs/acme/posts/ep3"))
             assertEquals(
                 listOf(
-                    PullCall("acme", 20L, 1L, null),
-                    PullCall("acme", 0L, null, null)
+                    PullCall("orgs", 20L, 1L, null),
+                    PullCall("orgs", 0L, null, null)
                 ),
                 calls
             )
@@ -967,9 +967,9 @@ class ZdbClientTest {
             val store = OfflineStore()
             val calls = ArrayList<PullCall>()
             val transport = object : ZdbTransport {
-                override val defaultClientId = "g6-kt"
-                override fun nextMutationId() = "g6-m"
-                override fun authenticate(token: String) = AuthResp(true, "g6", 1L)
+                override val defaultClientId = "epoch-kt"
+                override fun nextMutationId() = "epoch-m"
+                override fun authenticate(token: String) = AuthResp(true, "epoch-user", 1L)
                 override fun executeQuery(req: QueryRequest) = QueryResponse(1L, 1L, 0L, emptyList(), null, emptyList())
                 override fun executeExplain(req: QueryRequest) = ExplainReport(0, null, "", 0L, 0L, 0L, 0L, 0L)
                 override fun executeMutate(env: MutationEnvelope) = MutationReceipt(1L, 1L, ZdbStatus.OK, env.payload)
@@ -995,7 +995,7 @@ class ZdbClientTest {
             }
 
             val client = ZdbClient(transport, store, online = false, maxSyncPullPages = 2)
-            val rep = client.reconnect(partitions = listOf("acme"))
+            val rep = client.reconnect(partitions = listOf("orgs"))
             assertTrue(rep.incomplete)
             assertEquals(2, rep.pulledEvents)
             assertEquals(2, calls.size)
@@ -1003,7 +1003,7 @@ class ZdbClientTest {
 
         // 4. ChangeEvent.ordinalUnsigned handles values > Int.MAX_VALUE without sign extension
         val highOrdEv = ChangeEvent(
-            partitionId = "acme",
+            partitionId = "orgs",
             revision = 1L,
             ordinal = 0x80000005L.toInt(),
             txId = 1L,
@@ -1015,5 +1015,69 @@ class ZdbClientTest {
             afterOrDelta = ZdbValue.Null
         )
         assertEquals(0x80000005L, highOrdEv.ordinalUnsigned)
+    }
+
+    @Test
+    fun autoBoundaryRegistryMatchesZigInitAutoAndSupportsOptInRules() {
+        val reg = BoundaryRegistry.autoRegistry()
+
+        val rTask = reg.resolve("/tasks/t1")
+        assertNotNull(rTask)
+        assertEquals("tasks", rTask!!.partitionId)
+        assertEquals("/tasks/t1", rTask.boundaryPath)
+        assertEquals("", rTask.subpath)
+        assertEquals("/auto", rTask.rulePattern)
+
+        val rOrgTask = reg.resolve("/orgs/acme/tasks/t1")
+        assertNotNull(rOrgTask)
+        assertEquals("orgs", rOrgTask!!.partitionId)
+        assertEquals("/orgs/acme/tasks/t1", rOrgTask.boundaryPath)
+        assertEquals("", rOrgTask.subpath)
+        assertEquals("/auto", rOrgTask.rulePattern)
+
+        val rSub = reg.resolve("/orgs/acme/tasks/t1/title")
+        assertNotNull(rSub)
+        assertEquals("orgs", rSub!!.partitionId)
+        assertEquals("/orgs/acme/tasks/t1", rSub.boundaryPath)
+        assertEquals("title", rSub.subpath)
+        assertEquals("/auto", rSub.rulePattern)
+
+        // Single-segment collection path has no document boundary; resolves via resolveCollectionPartition
+        assertNull(reg.resolve("/tasks"))
+        assertNull(reg.resolve("/"))
+        assertEquals("tasks", reg.resolveCollectionPartition("/tasks"))
+        assertEquals("orgs", reg.resolveCollectionPartition("/orgs/acme/tasks"))
+
+        // OfflineStore defaults to autoRegistry() and overlays /tasks/t1 + /tasks/t1/title cleanly
+        val store = OfflineStore()
+        assertTrue(store.boundaries.autoBoundary)
+        assertEquals("tasks", store.resolvePartitionId("/tasks/t1"))
+        assertEquals("tasks", store.resolvePartitionId("/tasks"))
+        store.enqueueMutation(
+            PendingMutation(
+                clientId = "c1",
+                mutationId = "m1",
+                op = MutationOp.SET,
+                path = "/tasks/t1/title",
+                payload = ZdbValue.Str("Ship Auto-Boundary")
+            )
+        )
+        val overlaid = store.readWithOverlay("/tasks/t1")
+        assertTrue(overlaid.pendingWrites)
+        assertEquals(ZdbValue.Str("Ship Auto-Boundary"), (overlaid.data as ZdbValue.ObjectVal).fields["title"])
+
+        // Opt-in explicit boundary rule overrides per-org bucketing while preserving auto-boundary fallback
+        reg.addRule(
+            pattern = "/orgs/\$orgId/messages/\$messageId",
+            partitionSource = "orgId",
+            bucketVar = "messageId",
+            bucketCount = 8
+        )
+        val rMsg = reg.resolve("/orgs/acme/messages/m1")
+        assertNotNull(rMsg)
+        assertEquals("acme#b${ZdbValue.bucketFnv1a("m1", 8)}", rMsg!!.partitionId)
+        assertEquals("/orgs/acme/messages/m1", rMsg.boundaryPath)
+        assertEquals("", rMsg.subpath)
+        assertEquals("tasks", reg.resolve("/tasks/t2")?.partitionId)
     }
 }

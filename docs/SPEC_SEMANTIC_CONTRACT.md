@@ -67,10 +67,8 @@ Every value in ZDB (storage, wire, WASM, N-API, C-ABI, and SDKs) conforms to the
   - Max depth: `32` segments (root `/` is depth `0`).
   - Max segment length: `512` bytes.
 - **Boundary Resolution**:
-  - `BoundaryRegistry` matches longest/most-specific pattern (most segments, breaking ties by literal segment count).
-  - Example default patterns:
-    - `/orgs/$orgId` -> `partition_id = orgId`
-    - `/orgs/$orgId/users/$userId` -> `partition_id = orgId`
+  - **Zero-Config Auto-Boundary (Default)**: When no explicit boundary rule matches, `BoundaryRegistry` resolves paths uniformly using alternating collection/document depth — even depths (`2, 4, 6, ...`, e.g. `/tasks/t1`, `/orgs/acme/posts/p1`) are `RECORD` boundaries and odd depths (`>= 3`, e.g. `/orgs/acme/posts/p1/likes`) are field subpaths of their parent document, partitioned by the root segment.
+  - **Opt-In Explicit Boundaries**: Users can register explicit rules via `zdb.json` or `POST /admin/boundaries` for custom per-tenant partitioning or hotspot bucketing. Explicit rules take priority by longest/most-specific match (most segments, breaking ties by literal segment count). Examples:
     - `/orgs/$orgId/posts/$postId` -> `partition_id = orgId`
     - `/orgs/$orgId/messages/$messageId` -> `partition_id = "{orgId}#b{bucket(messageId, N)}"`
 - **Deterministic `bucket(id, N)`**:

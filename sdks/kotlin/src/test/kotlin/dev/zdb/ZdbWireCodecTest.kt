@@ -308,7 +308,7 @@ class ZdbWireCodecTest {
     }
 
     @Test
-    fun wave4WireParityOrFulltextSubscribeSpecViewOpsAndUnsignedLastOrdinal() {
+    fun extendedQueryOrFulltextSubscribeSpecViewOpsAndUnsignedLastOrdinal() {
         // 1. QueryRequest with orGroups (0x40) + fulltext (0x80)
         val extQuery = QueryRequest(
             path = "/orgs/acme/posts",
@@ -412,7 +412,7 @@ class ZdbWireCodecTest {
         val store = OfflineStore()
         store.putRecord(
             RecordEnvelope(
-                partitionId = "acme",
+                partitionId = "orgs",
                 path = "/orgs/acme/cards/c1",
                 revision = 1L,
                 generation = 1L,
@@ -423,5 +423,19 @@ class ZdbWireCodecTest {
         store.applyChangeEvents(listOf(exitEv, invEv))
         val cached = store.cachedEnvelopeIncludingTombstone("/orgs/acme/cards/c1")
         assertEquals(false, cached?.deleted)
+
+        // 6. Unified WireCodec surface matches ZdbWireCodec facade byte-for-byte
+        assertArrayEquals(
+            WireCodec.encodeAuthReq(42L, "tok"),
+            ZdbWireCodec.encodeAuthReq(42L, "tok")
+        )
+        assertArrayEquals(
+            WireCodec.encodeSyncPullReq(43L, "tasks", 10L, expectedEpoch = 2L, afterOrdinal = 7L),
+            ZdbWireCodec.encodeSyncPullReq(43L, "tasks", 10L, expectedEpoch = 2L, afterOrdinal = 7L)
+        )
+        assertArrayEquals(
+            WireCodec.encodePing(44L, "ok".toByteArray(StandardCharsets.UTF_8)),
+            ZdbWireCodec.encodePing(44L, "ok".toByteArray(StandardCharsets.UTF_8))
+        )
     }
 }

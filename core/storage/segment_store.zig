@@ -6,7 +6,7 @@ const StorageIO = io_mod.StorageIO;
 const StorageError = io_mod.StorageError;
 
 /// Abstracts immutable segment / SSTable storage over `StorageIO` for local disk
-/// and backup/archive export & import (Jalon 3).
+/// and backup/archive export & import.
 pub const SegmentStore = struct {
     allocator: Allocator,
     io: StorageIO,

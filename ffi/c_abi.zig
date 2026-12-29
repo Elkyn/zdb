@@ -11,6 +11,7 @@ const query = zdb_core.query;
 const security = zdb_core.security;
 
 const wire = codec.wire_codec;
+const wire_payloads = codec.wire_payloads;
 const ffi_codec = codec.ffi_codec;
 const ZdbBuffer = ffi_codec.ZdbBuffer;
 const FfiBufferArena = ffi_codec.FfiBufferArena;
@@ -80,7 +81,6 @@ pub const ZdbHandle = struct {
         errdefer abi_alloc.destroy(self);
 
         var allow_anon = true;
-        var msg_buckets: u32 = 8;
         var sync_wal = true;
         var max_payload: usize = model.default_max_payload_bytes;
         var jwt_secret: ?[]u8 = null;
@@ -103,10 +103,6 @@ pub const ZdbHandle = struct {
                 const obj = parsed.value.object;
                 if (obj.get("allow_anonymous")) |v| {
                     if (v == .bool) allow_anon = v.bool;
-                }
-                if (obj.get("message_buckets")) |v| {
-                    if (v != .integer or v.integer <= 0) return error.InvalidArgument;
-                    msg_buckets = std.math.cast(u32, v.integer) orelse return error.InvalidArgument;
                 }
                 if (obj.get("sync_wal")) |v| {
                     if (v == .bool) sync_wal = v.bool;
@@ -147,7 +143,7 @@ pub const ZdbHandle = struct {
         self.lsm = try LsmEngine.open(abi_alloc, self.storage_io.storageIO(), self.clock.clock(), ".", .{});
         errdefer self.lsm.close();
 
-        self.boundaries = try BoundaryRegistry.initDefault(abi_alloc, msg_buckets);
+        self.boundaries = BoundaryRegistry.initAuto(abi_alloc);
         errdefer self.boundaries.deinit();
         try partition.SecurityCatalog.loadBoundaries(abi_alloc, &self.lsm, &self.boundaries, null);
         self.schemas = SchemaRegistry.init(abi_alloc);
@@ -485,7 +481,7 @@ pub const ZdbHandle = struct {
                 return .{ .status = fail.code, .frame = encodeErrFrame(hdr.request_id, fail.code, fail.message, detail) };
             },
             .ok => |res| {
-                const caller_is_admin = if (auth) |a| isAdminAuth(a) else self.allow_anonymous;
+                const caller_is_admin = if (auth) |a| security.isAdminClaims(a) else self.allow_anonymous;
                 var out: std.ArrayList(u8) = .empty;
                 defer out.deinit(abi_alloc);
                 if (caller_is_admin) {
@@ -552,22 +548,6 @@ pub const ZdbHandle = struct {
 
         const enc = ffi_codec.encodeFfiValue(abi_alloc, val) catch return .{ .status = .internal_error, .bytes = null };
         return .{ .status = .ok, .bytes = enc };
-    }
-
-    fn isAdminAuth(auth: AuthContext) bool {
-        if (!auth.authenticated) return false;
-        if (auth.claims != .object) return false;
-        const admin = auth.claims.getField("admin");
-        if (admin == .boolean and admin.boolean) return true;
-        const role = auth.claims.getField("role");
-        if (role == .string and std.mem.eql(u8, role.string, "admin")) return true;
-        const roles = auth.claims.getField("roles");
-        if (roles == .array) {
-            for (roles.array) |r| {
-                if (r == .string and std.mem.eql(u8, r.string, "admin")) return true;
-            }
-        }
-        return false;
     }
 
     fn resolveAuth(self: *ZdbHandle, auth_raw: ?[]const u8, out_owned: *?AuthContext) !?AuthContext {
@@ -1176,373 +1156,17 @@ fn encodeErrFrame(request_id: u32, code: ErrorCode, message: []const u8, detail:
     return wire.encodeFrame(abi_alloc, .error_resp, 0, request_id, buf.items) catch null;
 }
 
-const DecodedQueryPayload = struct {
-    ast: QueryAst,
-    exact_get: bool,
-
-    fn deinit(self: *DecodedQueryPayload, allocator: Allocator) void {
-        allocator.free(self.ast.collection_path.bytes);
-        for (self.ast.filters) |f| {
-            allocator.free(f.field);
-            f.value.deinit(allocator);
-        }
-        allocator.free(self.ast.filters);
-        for (self.ast.order_by) |ob| allocator.free(ob.field);
-        allocator.free(self.ast.order_by);
-        if (self.ast.page_cursor) |pc| pc.deinit(allocator);
-        for (self.ast.projection) |p| allocator.free(p);
-        allocator.free(self.ast.projection);
-        for (self.ast.include_refs) |r| allocator.free(r);
-        allocator.free(self.ast.include_refs);
-    }
-};
-
-fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQueryPayload {
-    var pos: usize = 0;
-    const raw_path = try wire.readBytesDup(input, &pos, allocator);
-    errdefer allocator.free(raw_path);
-    const path = Path.parse(raw_path) catch return error.InvalidPath;
-
-    if (pos >= input.len) return error.UnexpectedEof;
-    const flags = input[pos];
-    pos += 1;
-
-    const shallow = (flags & 0x01) != 0;
-    const count_only = (flags & 0x02) != 0;
-    const has_depth = (flags & 0x04) != 0;
-    const has_limit = (flags & 0x08) != 0;
-    const has_pc = (flags & 0x10) != 0;
-    const exact_get = (flags & 0x20) != 0;
-
-    const depth: ?u16 = if (has_depth) try wire.readU16Le(input, &pos) else null;
-
-    const fcount = try wire.readU32Le(input, &pos);
-    try checkDecodeCount(input, pos, fcount, 6);
-    const filters = try allocator.alloc(wire.QueryFilter, fcount);
-    var f_init: usize = 0;
-    errdefer {
-        for (filters[0..f_init]) |f| {
-            allocator.free(f.field);
-            f.value.deinit(allocator);
-        }
-        allocator.free(filters);
-    }
-    for (0..fcount) |i| {
-        const fname = try wire.readBytesDup(input, &pos, allocator);
-        errdefer allocator.free(fname);
-        if (pos >= input.len) return error.UnexpectedEof;
-        const op = std.enums.fromInt(wire.FilterOp, input[pos]) orelse return error.InvalidEncoding;
-        pos += 1;
-        const val = try wire.decodeValue(input, &pos, allocator);
-        filters[i] = .{ .field = fname, .op = op, .value = val };
-        f_init += 1;
-    }
-
-    const ob_count = try wire.readU32Le(input, &pos);
-    try checkDecodeCount(input, pos, ob_count, 5);
-    const order_by = try allocator.alloc(wire.QueryOrderBy, ob_count);
-    var ob_init: usize = 0;
-    errdefer {
-        for (order_by[0..ob_init]) |ob| allocator.free(ob.field);
-        allocator.free(order_by);
-    }
-    for (0..ob_count) |i| {
-        const fname = try wire.readBytesDup(input, &pos, allocator);
-        errdefer allocator.free(fname);
-        if (pos >= input.len) return error.UnexpectedEof;
-        const dir = std.enums.fromInt(SortDirection, input[pos]) orelse return error.InvalidEncoding;
-        pos += 1;
-        order_by[i] = .{ .field = fname, .direction = dir };
-        ob_init += 1;
-    }
-
-    const limit: ?u32 = if (has_limit) try wire.readU32Le(input, &pos) else null;
-    const page_cursor: ?wire.PageCursor = if (has_pc) try wire.decodePageCursor(input, &pos, allocator) else null;
-    errdefer if (page_cursor) |pc| pc.deinit(allocator);
-
-    const proj_count = try wire.readU32Le(input, &pos);
-    try checkDecodeCount(input, pos, proj_count, 4);
-    const proj = try allocator.alloc([]const u8, proj_count);
-    var p_init: usize = 0;
-    errdefer {
-        for (proj[0..p_init]) |p| allocator.free(p);
-        allocator.free(proj);
-    }
-    for (0..proj_count) |i| {
-        proj[i] = try wire.readBytesDup(input, &pos, allocator);
-        p_init += 1;
-    }
-
-    const ref_count = try wire.readU32Le(input, &pos);
-    try checkDecodeCount(input, pos, ref_count, 4);
-    const refs = try allocator.alloc([]const u8, ref_count);
-    var r_init: usize = 0;
-    errdefer {
-        for (refs[0..r_init]) |r| allocator.free(r);
-        allocator.free(refs);
-    }
-    for (0..ref_count) |i| {
-        refs[i] = try wire.readBytesDup(input, &pos, allocator);
-        r_init += 1;
-    }
-
-    return .{
-        .ast = .{
-            .collection_path = path,
-            .filters = filters,
-            .order_by = order_by,
-            .limit = limit,
-            .page_cursor = page_cursor,
-            .shallow = shallow,
-            .depth = depth,
-            .projection = proj,
-            .count_only = count_only,
-            .include_refs = refs,
-        },
-        .exact_get = exact_get,
-    };
-}
-
-fn encodeQueryRespPayload(
-    buf: *std.ArrayList(u8),
-    allocator: Allocator,
-    snapshot_revision: u64,
-    database_epoch: u64,
-    count: usize,
-    items: []const RecordEnvelope,
-    next_page_cursor: ?wire.PageCursor,
-    included_refs: []const query.RefResult,
-) !void {
-    try wire.writeU64Le(buf, allocator, snapshot_revision);
-    try wire.writeU64Le(buf, allocator, database_epoch);
-    try wire.writeU64Le(buf, allocator, @intCast(count));
-    try wire.writeU32Le(buf, allocator, @intCast(items.len));
-    for (items) |rec| {
-        try encodeWireRecordEnvelope(buf, allocator, rec);
-    }
-    if (next_page_cursor) |pc| {
-        try buf.append(allocator, 1);
-        try wire.encodePageCursor(buf, allocator, pc);
-    } else {
-        try buf.append(allocator, 0);
-    }
-    try wire.writeU32Le(buf, allocator, @intCast(included_refs.len));
-    for (included_refs) |rr| {
-        try wire.writeBytes(buf, allocator, rr.path.bytes);
-        try buf.append(allocator, @backingInt(rr.status));
-        if (rr.record) |rec| {
-            try buf.append(allocator, 1);
-            try encodeWireRecordEnvelope(buf, allocator, rec);
-        } else {
-            try buf.append(allocator, 0);
-        }
-    }
-}
-
-fn encodeWireRecordEnvelope(buf: *std.ArrayList(u8), allocator: Allocator, rec: RecordEnvelope) !void {
-    try wire.writeBytes(buf, allocator, rec.partition_id);
-    try wire.writeBytes(buf, allocator, rec.path.bytes);
-    try wire.writeU64Le(buf, allocator, rec.revision);
-    try wire.writeU64Le(buf, allocator, rec.generation);
-    try buf.append(allocator, @intFromBool(rec.deleted));
-    try wire.encodeValue(buf, allocator, rec.payload);
-}
-
-fn encodeWireChangeEvent(buf: *std.ArrayList(u8), allocator: Allocator, ev: ChangeEvent) !void {
-    try wire.writeBytes(buf, allocator, ev.partition_id);
-    try wire.writeU64Le(buf, allocator, ev.revision);
-    try wire.writeU32Le(buf, allocator, ev.ordinal);
-    try wire.writeU64Le(buf, allocator, ev.tx_id);
-    try wire.writeBytes(buf, allocator, ev.mutation_id);
-    try wire.writeBytes(buf, allocator, ev.record_path.bytes);
-    try buf.append(allocator, @backingInt(ev.op));
-    try wire.writeU32Le(buf, allocator, @intCast(ev.changed_fields.len));
-    for (ev.changed_fields) |cf| {
-        try wire.writeBytes(buf, allocator, cf);
-    }
-    try wire.encodeValue(buf, allocator, ev.before_indexed_fields);
-    try wire.encodeValue(buf, allocator, ev.after_or_delta);
-}
-
-fn decodeMutationEnvelope(allocator: Allocator, input: []const u8) !MutationEnvelope {
-    var pos: usize = 0;
-    const cid = try wire.readBytesDup(input, &pos, allocator);
-    errdefer allocator.free(cid);
-    const mid = try wire.readBytesDup(input, &pos, allocator);
-    errdefer allocator.free(mid);
-    const base_rev = try wire.readU64Le(input, &pos);
-    if (pos >= input.len) return error.UnexpectedEof;
-    const has_gen = input[pos] != 0;
-    pos += 1;
-    const rec_gen: ?u64 = if (has_gen) try wire.readU64Le(input, &pos) else null;
-    if (pos >= input.len) return error.UnexpectedEof;
-    const op = std.enums.fromInt(MutationOp, input[pos]) orelse return error.InvalidEncoding;
-    pos += 1;
-    const raw_path = try wire.readBytesDup(input, &pos, allocator);
-    errdefer allocator.free(raw_path);
-    const path = Path.parse(raw_path) catch return error.InvalidPath;
-    const payload = try wire.decodeValue(input, &pos, allocator);
-    errdefer payload.deinit(allocator);
-    const cas_rev = try wire.readU64Le(input, &pos);
-    const cas_gen = try wire.readU64Le(input, &pos);
-    return .{
-        .client_id = cid,
-        .mutation_id = mid,
-        .base_revision = base_rev,
-        .record_generation = rec_gen,
-        .op = op,
-        .path = path,
-        .payload = payload,
-        .cas_expected_revision = cas_rev,
-        .cas_expected_generation = cas_gen,
-    };
-}
-
-fn freeDecodedMutationEnvelope(allocator: Allocator, env: MutationEnvelope) void {
-    allocator.free(env.client_id);
-    allocator.free(env.mutation_id);
-    allocator.free(env.path.bytes);
-    env.payload.deinit(allocator);
-}
-
-const DecodedTxReq = struct {
-    env: MutationEnvelope,
-    read_set: []ReadSetEntry,
-    range_reads: []RangeReadEntry,
-    ops: []TxSubOp,
-
-    fn deinit(self: *DecodedTxReq, allocator: Allocator) void {
-        allocator.free(self.env.client_id);
-        allocator.free(self.env.mutation_id);
-        if (self.env.tx) |t| allocator.free(t.partition_id);
-        for (self.read_set) |rs| allocator.free(rs.path.bytes);
-        allocator.free(self.read_set);
-        for (self.range_reads) |rr| {
-            allocator.free(rr.start_key);
-            allocator.free(rr.end_key);
-        }
-        allocator.free(self.range_reads);
-        for (self.ops) |op| {
-            allocator.free(op.path.bytes);
-            op.payload.deinit(allocator);
-        }
-        allocator.free(self.ops);
-    }
-};
-
-fn decodeTxReq(allocator: Allocator, input: []const u8) !DecodedTxReq {
-    var pos: usize = 0;
-    const cid = try wire.readBytesDup(input, &pos, allocator);
-    errdefer allocator.free(cid);
-    const mid = try wire.readBytesDup(input, &pos, allocator);
-    errdefer allocator.free(mid);
-    const base_rev = try wire.readU64Le(input, &pos);
-    const pid = try wire.readBytesDup(input, &pos, allocator);
-    errdefer allocator.free(pid);
-
-    const rs_count = try wire.readU32Le(input, &pos);
-    try checkDecodeCount(input, pos, rs_count, 20);
-    const read_set = try allocator.alloc(ReadSetEntry, rs_count);
-    var rs_init: usize = 0;
-    errdefer {
-        for (read_set[0..rs_init]) |r| allocator.free(r.path.bytes);
-        allocator.free(read_set);
-    }
-    for (0..rs_count) |i| {
-        const rp = try wire.readBytesDup(input, &pos, allocator);
-        errdefer allocator.free(rp);
-        const p = Path.parse(rp) catch return error.InvalidPath;
-        const rev = try wire.readU64Le(input, &pos);
-        const gen = try wire.readU64Le(input, &pos);
-        read_set[i] = .{ .path = p, .expected_revision = rev, .expected_generation = gen };
-        rs_init += 1;
-    }
-
-    const rr_count = try wire.readU32Le(input, &pos);
-    try checkDecodeCount(input, pos, rr_count, 20);
-    const range_reads = try allocator.alloc(RangeReadEntry, rr_count);
-    var rr_init: usize = 0;
-    errdefer {
-        for (range_reads[0..rr_init]) |r| {
-            allocator.free(r.start_key);
-            allocator.free(r.end_key);
-        }
-        allocator.free(range_reads);
-    }
-    for (0..rr_count) |i| {
-        const iid = try wire.readU32Le(input, &pos);
-        const sk = try wire.readBytesDup(input, &pos, allocator);
-        errdefer allocator.free(sk);
-        const ek = try wire.readBytesDup(input, &pos, allocator);
-        errdefer allocator.free(ek);
-        const srev = try wire.readU64Le(input, &pos);
-        range_reads[i] = .{ .index_id = iid, .start_key = sk, .end_key = ek, .snapshot_revision = srev };
-        rr_init += 1;
-    }
-
-    const ops_count = try wire.readU32Le(input, &pos);
-    try checkDecodeCount(input, pos, ops_count, 24);
-    const ops = try allocator.alloc(TxSubOp, ops_count);
-    var ops_init: usize = 0;
-    errdefer {
-        for (ops[0..ops_init]) |op| {
-            allocator.free(op.path.bytes);
-            op.payload.deinit(allocator);
-        }
-        allocator.free(ops);
-    }
-    for (0..ops_count) |i| {
-        if (pos >= input.len) return error.UnexpectedEof;
-        const op = std.enums.fromInt(MutationOp, input[pos]) orelse return error.InvalidEncoding;
-        pos += 1;
-        const rp = try wire.readBytesDup(input, &pos, allocator);
-        errdefer allocator.free(rp);
-        const p = Path.parse(rp) catch return error.InvalidPath;
-        if (pos >= input.len) return error.UnexpectedEof;
-        const has_gen = input[pos] != 0;
-        pos += 1;
-        const rgen: ?u64 = if (has_gen) try wire.readU64Le(input, &pos) else null;
-        const payload = try wire.decodeValue(input, &pos, allocator);
-        errdefer payload.deinit(allocator);
-        const cas_rev = try wire.readU64Le(input, &pos);
-        const cas_gen = try wire.readU64Le(input, &pos);
-        ops[i] = .{
-            .op = op,
-            .path = p,
-            .record_generation = rgen,
-            .payload = payload,
-            .cas_expected_revision = cas_rev,
-            .cas_expected_generation = cas_gen,
-        };
-        ops_init += 1;
-    }
-
-    return .{
-        .env = .{
-            .client_id = cid,
-            .mutation_id = mid,
-            .base_revision = base_rev,
-            .op = .tx,
-            .path = Path.root,
-            .tx = .{
-                .partition_id = pid,
-                .read_set = read_set,
-                .range_reads = range_reads,
-                .ops = ops,
-            },
-        },
-        .read_set = read_set,
-        .range_reads = range_reads,
-        .ops = ops,
-    };
-}
-
-fn checkDecodeCount(input: []const u8, pos: usize, count: u32, min_elem_bytes: usize) !void {
-    if (count > wire.max_decode_elements) return error.InvalidEncoding;
-    const rem = input.len -| pos;
-    const needed = std.math.mul(usize, count, min_elem_bytes) catch return error.UnexpectedEof;
-    if (needed > rem) return error.UnexpectedEof;
-}
+const checkDecodeCount = wire_payloads.checkDecodeCount;
+const DecodedQueryPayload = wire_payloads.DecodedQueryPayload;
+const decodeQueryPayload = wire_payloads.decodeQueryPayload;
+const encodeQueryRespPayload = wire_payloads.encodeQueryRespPayload;
+const encodeWireRecordEnvelope = wire_payloads.encodeWireRecordEnvelope;
+const encodeWireChangeEvent = wire_payloads.encodeWireChangeEvent;
+const decodeMutationEnvelope = wire_payloads.decodeMutationEnvelope;
+const freeDecodedMutationEnvelope = wire_payloads.freeDecodedMutationEnvelope;
+const DecodedTxReq = wire_payloads.DecodedTxReq;
+const decodeTxReq = wire_payloads.decodeTxReq;
+const formatSuggestedIndexJson = wire_payloads.formatSuggestedIndexJson;
 
 fn jsonToModelValue(allocator: Allocator, jv: std.json.Value) !Value {
     return jsonToModelValueDepth(allocator, jv, 0);
@@ -1603,19 +1227,6 @@ fn jsonToModelValueDepth(allocator: Allocator, jv: std.json.Value, depth: usize)
             break :blk built;
         },
     };
-}
-
-fn formatSuggestedIndexJson(allocator: Allocator, si: query.budgets.SuggestedIndex) Allocator.Error![]u8 {
-    var buf: std.ArrayList(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    try buf.print(allocator, "{{\"name\":\"{s}\",\"collection_pattern\":\"{s}\",\"fields\":[", .{ si.name, si.collection_pattern });
-    for (si.fields, 0..) |f, i| {
-        if (i > 0) try buf.append(allocator, ',');
-        const dir_str: []const u8 = if (f.direction == .asc) "asc" else "desc";
-        try buf.print(allocator, "{{\"name\":\"{s}\",\"direction\":\"{s}\"}}", .{ f.name, dir_str });
-    }
-    try buf.appendSlice(allocator, "]}");
-    return buf.toOwnedSlice(allocator);
 }
 
 test "c_abi zdb_mutate_auth, zdb_query_auth, zdb_explain_auth and DoS count guard" {
@@ -1798,7 +1409,7 @@ test "c_abi persists RLS policies, memberships, and security_version across clos
     }
 }
 
-test "Wave 1 (C-ABI): JWT secret blocks unsigned JSON auth bypass and zdb_pull_changes enforces auth" {
+test "JWT secret blocks unsigned JSON auth bypass and zdb_pull_changes enforces auth" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1827,16 +1438,16 @@ test "Wave 1 (C-ABI): JWT secret blocks unsigned JSON auth bypass and zdb_pull_c
     );
     zdb_buffer_free(&out_buf);
 
-    // Invalid integer overflow in config JSON is rejected cleanly
+    // Invalid integer in config JSON is rejected cleanly
     var bad_handle: ?*ZdbHandle = null;
     try testing.expectEqual(
         @backingInt(ErrorCode.invalid_argument),
-        zdb_open(dir_z.ptr, "{\"message_buckets\":5000000000}", &bad_handle),
+        zdb_open(dir_z.ptr, "{\"max_payload_bytes\":0}", &bad_handle),
     );
     try testing.expect(bad_handle == null);
 }
 
-test "Pass 3 #4: Native zdb_explain_auth redacts rls_filtered & records_scanned for non-admin callers" {
+test "Native zdb_explain_auth redacts rls_filtered & records_scanned for non-admin callers" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

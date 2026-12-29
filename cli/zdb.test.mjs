@@ -43,6 +43,18 @@ test("--help exits 0 and lists dev-token and plan", async () => {
   assert.equal(stderr, "");
   assert.match(stdout, /\bdev-token\b/);
   assert.match(stdout, /\bplan\b/);
+  assert.match(stdout, /'\/orgs\/\$orgId\/posts\/\$postId'/);
+});
+
+test("unknown subcommand exits 1 with stderr message", async () => {
+  await assert.rejects(
+    () => runCli(["bogus"]),
+    (err) => {
+      assert.equal(err.code, 1);
+      assert.match(err.stderr, /Unknown command: bogus/);
+      return true;
+    },
+  );
 });
 
 test("dev-token generates a valid default RFC 7519 HS256 JWT", async () => {

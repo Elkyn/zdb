@@ -201,8 +201,8 @@ function indexMatchesDef(existing: IndexDef, target: IndexDef): boolean {
 interface PendingRpc {
   expectedMsgType: MsgType | 0;
   decode: (payload: Uint8Array) => unknown;
-  onDecoded?: (decoded: any) => void;
-  resolve: (value: any) => void;
+  onDecoded?: (decoded: unknown) => void;
+  resolve: (value: unknown) => void;
   reject: (err: Error) => void;
   deadlineMs: number;
   allowResync: boolean;
@@ -847,8 +847,8 @@ export class ZdbClient implements ZdbTransport {
       this.pending.set(requestId, {
         expectedMsgType,
         decode,
-        onDecoded,
-        resolve,
+        onDecoded: onDecoded ? (decoded: unknown) => onDecoded(decoded as T) : undefined,
+        resolve: (value: unknown) => resolve(value as T),
         reject,
         deadlineMs,
         allowResync,

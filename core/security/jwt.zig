@@ -183,6 +183,18 @@ pub const AuthContext = struct {
     }
 };
 
+/// Canonical admin claim check shared across Single-Node, Core, CoreRPC, Gateway, and C-ABI:
+/// requires an authenticated context whose claims contain `role: "admin"` or `admin: true`.
+pub fn isAdminClaims(auth: AuthContext) bool {
+    if (!auth.authenticated) return false;
+    if (auth.claims != .object) return false;
+    const role = auth.claims.getField("role");
+    if (role == .string and std.mem.eql(u8, role.string, "admin")) return true;
+    const admin = auth.claims.getField("admin");
+    if (admin == .boolean and admin.boolean) return true;
+    return false;
+}
+
 pub const JwtValidationConfig = struct {
     expected_issuer: ?[]const u8 = null,
     expected_audience: ?[]const u8 = null,

@@ -25,7 +25,6 @@ data class ResultEnvelope<T>(
 
 data class EmbeddedOpenOptions(
     val allowAnonymous: Boolean? = null,
-    val messageBuckets: Int? = null,
     val syncWal: Boolean? = null,
     val maxPayloadBytes: Int? = null,
     val jwtHs256Secret: String? = null,
@@ -35,7 +34,6 @@ data class EmbeddedOpenOptions(
     fun toJsonOrNull(): String? {
         val parts = ArrayList<String>()
         if (allowAnonymous != null) parts.add("\"allow_anonymous\":$allowAnonymous")
-        if (messageBuckets != null) parts.add("\"message_buckets\":$messageBuckets")
         if (syncWal != null) parts.add("\"sync_wal\":$syncWal")
         if (maxPayloadBytes != null) parts.add("\"max_payload_bytes\":$maxPayloadBytes")
         if (jwtHs256Secret != null) parts.add("\"jwt_hs256_secret\":\"${escapeJson(jwtHs256Secret)}\"")
@@ -1033,9 +1031,14 @@ class ZdbClient(
 
         if (cachedPaths.isEmpty()) {
             store.assertSessionCurrent(session, "resyncing partition")
-            val baseOrg = partitionId.substringBefore('#')
-            if (baseOrg.isNotEmpty()) {
-                val resp = runCatching { transport.executeQuery(QueryRequest(path = "/orgs/$baseOrg")) }.getOrNull()
+            val basePart = partitionId.substringBefore('#')
+            if (basePart.isNotEmpty()) {
+                val fallbackPath = if (store.boundaries.resolve("/orgs/$basePart")?.partitionId == basePart) {
+                    "/orgs/$basePart"
+                } else {
+                    "/$basePart"
+                }
+                val resp = runCatching { transport.executeQuery(QueryRequest(path = fallbackPath)) }.getOrNull()
                 store.assertSessionCurrent(session, "resyncing partition")
                 if (resp != null) {
                     latestEpoch = maxOf(latestEpoch, resp.databaseEpoch)

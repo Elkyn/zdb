@@ -1,6 +1,7 @@
 plugins {
     kotlin("jvm") version "2.0.21"
     kotlin("plugin.serialization") version "2.0.21"
+    `maven-publish`
 }
 
 group = "dev.zdb"
@@ -23,6 +24,10 @@ kotlin {
     jvmToolchain(17)
 }
 
+java {
+    withSourcesJar()
+}
+
 val zdbRoot = projectDir.parentFile.parentFile
 val jniNativeLibDir = layout.buildDirectory.dir("native-lib")
 
@@ -35,12 +40,22 @@ tasks.register<Exec>("compileZdbJni") {
     val outFile = File(outDir, libName)
     val javaHome = System.getProperty("java.home")
     val osInclude = if (isMac) "darwin" else "linux"
+    val libzdbDir = File(zdbRoot, "zig-out/lib")
+    val libzdbArchive = File(libzdbDir, "libzdb.a")
+    val libzdbShared = File(libzdbDir, if (isMac) "libzdb.dylib" else "libzdb.so")
 
     inputs.file(file("src/main/c/zdb_jni.c"))
     inputs.file(File(zdbRoot, "ffi/include/zdb.h"))
+    inputs.file(libzdbArchive)
+    if (libzdbShared.exists()) {
+        inputs.file(libzdbShared)
+    }
     outputs.file(outFile)
 
     doFirst {
+        require(libzdbArchive.exists() || libzdbShared.exists()) {
+            "Missing native libzdb archive in ${libzdbDir.absolutePath}. Run `zig build c-abi` from the repository root first."
+        }
         outDir.mkdirs()
     }
 
@@ -56,7 +71,7 @@ tasks.register<Exec>("compileZdbJni") {
         "-I$javaHome/include",
         "-I$javaHome/include/$osInclude",
         file("src/main/c/zdb_jni.c").absolutePath,
-        "-L${File(zdbRoot, "zig-out/lib").absolutePath}",
+        "-L${libzdbDir.absolutePath}",
         "-lzdb",
         "-o",
         outFile.absolutePath,
@@ -67,4 +82,31 @@ tasks.test {
     useJUnitPlatform()
     dependsOn("compileZdbJni")
     systemProperty("java.library.path", jniNativeLibDir.get().asFile.absolutePath)
+}
+
+publishing {
+    publications {
+        create<MavenPublication>("mavenJava") {
+            from(components["java"])
+            groupId = project.group.toString()
+            artifactId = "zdb-kotlin"
+            version = project.version.toString()
+            pom {
+                name.set("ZDB Kotlin SDK")
+                description.set("Embedded and remote offline-first Kotlin/JVM SDK for ZDB")
+                url.set("https://github.com/ludoviclafole/zdb")
+                licenses {
+                    license {
+                        name.set("Apache License, Version 2.0")
+                        url.set("https://www.apache.org/licenses/LICENSE-2.0")
+                    }
+                }
+                scm {
+                    url.set("https://github.com/ludoviclafole/zdb")
+                    connection.set("scm:git:git://github.com/ludoviclafole/zdb.git")
+                    developerConnection.set("scm:git:ssh://git@github.com/ludoviclafole/zdb.git")
+                }
+            }
+        }
+    }
 }

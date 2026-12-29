@@ -339,8 +339,17 @@ pub const BoundaryRegistry = struct {
         try self.addRule(pattern, partition_source, partition_is_literal, bucket_var, bucket_count);
     }
 
-    /// Creates a registry pre-populated with standard ZDB record boundary patterns
-    /// and zero-config `auto_boundary` fallback enabled for schemaless arbitrary collections.
+    /// Creates a zero-config registry using uniform Firestore-style auto-boundaries
+    /// (even depth = document record, odd depth >= 3 = field subpath, partitioned by root segment).
+    /// Explicit boundary rules can be registered opt-in for custom sharding or per-tenant partitioning.
+    pub fn initAuto(allocator: Allocator) BoundaryRegistry {
+        var reg = BoundaryRegistry.init(allocator);
+        reg.auto_boundary = true;
+        return reg;
+    }
+
+    /// Creates a registry pre-populated with example `/orgs/$orgId/...` boundary patterns
+    /// (used primarily by core/cluster unit tests) plus `auto_boundary` fallback.
     pub fn initDefault(allocator: Allocator, message_buckets: u32) BoundaryError!BoundaryRegistry {
         var reg = BoundaryRegistry.init(allocator);
         errdefer reg.deinit();
@@ -627,4 +636,39 @@ test "BoundaryRegistry longest match and FNV-1a bucketing" {
 
     // Known FNV-1a 64-bit vector for "foobar": 0x85944171f73967e8
     try testing.expectEqual(@as(u64, 0x85944171f73967e8), fnv1a64("foobar"));
+}
+
+test "BoundaryRegistry.initAuto resolves arbitrary nested collections uniformly and supports opt-in overrides" {
+    const testing = std.testing;
+    var reg = BoundaryRegistry.initAuto(testing.allocator);
+    defer reg.deinit();
+
+    // Even depth = document record across arbitrary collections (including under /orgs/...)
+    const r_task = try reg.resolve(testing.allocator, try Path.parse("/tasks/t1"));
+    defer r_task.deinit(testing.allocator);
+    try testing.expectEqualStrings("tasks", r_task.partition_id);
+    try testing.expectEqualStrings("/tasks/t1", r_task.boundary_path.bytes);
+    try testing.expectEqualStrings("", r_task.subpath);
+
+    const r_org_task = try reg.resolve(testing.allocator, try Path.parse("/orgs/acme/tasks/t1"));
+    defer r_org_task.deinit(testing.allocator);
+    try testing.expectEqualStrings("orgs", r_org_task.partition_id);
+    try testing.expectEqualStrings("/orgs/acme/tasks/t1", r_org_task.boundary_path.bytes);
+    try testing.expectEqualStrings("", r_org_task.subpath);
+
+    // Odd depth >= 3 = field subpath of parent document
+    const r_sub = try reg.resolve(testing.allocator, try Path.parse("/orgs/acme/tasks/t1/title"));
+    defer r_sub.deinit(testing.allocator);
+    try testing.expectEqualStrings("orgs", r_sub.partition_id);
+    try testing.expectEqualStrings("/orgs/acme/tasks/t1", r_sub.boundary_path.bytes);
+    try testing.expectEqualStrings("title", r_sub.subpath);
+
+    // Explicit opt-in boundary overrides partition routing & bucketing cleanly
+    try reg.addRule("/orgs/$orgId/messages/$messageId", "orgId", false, "messageId", 8);
+    const r_msg = try reg.resolve(testing.allocator, try Path.parse("/orgs/acme/messages/m1"));
+    defer r_msg.deinit(testing.allocator);
+    const expected_pid = try std.fmt.allocPrint(testing.allocator, "acme#b{d}", .{bucket("m1", 8)});
+    defer testing.allocator.free(expected_pid);
+    try testing.expectEqualStrings(expected_pid, r_msg.partition_id);
+    try testing.expectEqualStrings("/orgs/acme/messages/m1", r_msg.boundary_path.bytes);
 }

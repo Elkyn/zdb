@@ -38,7 +38,6 @@ COPY build.zig build.zig.zon ./
 COPY core ./core
 COPY server ./server
 COPY ffi ./ffi
-COPY bench ./bench
 
 RUN set -eu; \
     case "${TARGETARCH:-amd64}" in \
@@ -70,10 +69,8 @@ ENV PORT=8080 \
     ZDB_RAFT_ADDR=0.0.0.0:9100 \
     ZDB_RAFT_GROUPS=1 \
     ZDB_BACKUP_INTERVAL_SEC=0 \
-    ZDB_CLUSTER_SECRET="" \
-    ZDB_CLUSTER_SECRET_PREV="" \
-    ZDB_METRICS_PATH=/metrics \
-    ZDB_HEALTH_PATH=/healthz
+    ZDB_GATEWAY_SECRET="" \
+    ZDB_RAFT_SECRET=""
 
 VOLUME ["/var/lib/zdb"]
 
@@ -89,4 +86,4 @@ HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
     CMD curl -fsS "http://127.0.0.1:${PORT:-8080}/healthz" || exit 1
 
 ENTRYPOINT ["/usr/local/bin/zdb-server"]
-CMD ["--mode=core", "--data-dir=/var/lib/zdb", "--listen=0.0.0.0:8080", "--core-rpc-listen=0.0.0.0:9090"]
+CMD []

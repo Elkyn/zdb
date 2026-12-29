@@ -1,0 +1,20 @@
+ZDB Core ({{ .Chart.AppVersion }}) has been deployed to namespace "{{ .Release.Namespace }}".
+
+1. Cluster Services:
+   - Core RPC (for zdb-gateway): {{ include "zdb.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.ports.coreRpc }}
+   - Admin / Health / Metrics:   {{ include "zdb.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ include "zdb.adminPort" . }}
+   - Headless Raft DNS:          {{ include "zdb.headlessName" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.ports.raft }}
+
+2. Verify pod readiness & health:
+   kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ include "zdb.fullname" . }}
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "zdb.fullname" . }} {{ include "zdb.adminPort" . }}:{{ include "zdb.adminPort" . }}
+   curl -fsS http://127.0.0.1:{{ include "zdb.adminPort" . }}/healthz
+
+3. Security & Backup Reminders:
+   - Ensure Secret "{{ .Values.secrets.existingSecret }}" exists with >=32-byte keys "{{ .Values.secrets.gatewaySecretKey }}" and "{{ .Values.secrets.raftSecretKey }}".
+{{- if .Values.metrics.requireAuth }}
+   - /metrics authentication is ENABLED (ZDB_METRICS_REQUIRE_AUTH=true); configure Prometheus with an admin/monitoring bearer token.
+{{- end }}
+{{- if not .Values.config.archiveEndpoint }}
+   - WARNING: config.archiveEndpoint is empty. Scheduled backups stay inside the pod PVC ({{ .Values.config.dataDir }}), sharing the same failure domain as primary data. Set config.archiveEndpoint for off-cluster disaster recovery.
+{{- end }}

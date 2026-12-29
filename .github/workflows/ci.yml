@@ -33,6 +33,9 @@ jobs:
             exit 1
           fi
 
+      - name: Check Zig formatting
+        run: zig fmt --check build.zig build.zig.zon core server ffi bench tests
+
       - name: Run full Zig test suite
         run: zig build test
 
@@ -43,7 +46,7 @@ jobs:
         run: zig build bench -- --smoke
 
   zig-core-macos:
-    name: Zig Core & Jalon 1 (macOS)
+    name: Zig Core & Storage (macOS)
     runs-on: macos-latest
     steps:
       - name: Checkout
@@ -58,8 +61,12 @@ jobs:
       - name: Build server and C-ABI libraries
         run: zig build server c-abi
 
-      - name: Run Jalon 1 test suite
-        run: zig build test-jalon1
+      - name: Run storage test suite
+        run: zig build test-storage
+
+      - name: Run Swift SDK tests
+        working-directory: sdks/swift
+        run: swift test
 
   sdks-and-cli:
     name: TypeScript SDK, React SDK & CLI
@@ -82,6 +89,11 @@ jobs:
       - name: Build server, Node-API, and WASM artifacts for SDK tests
         run: zig build server napi wasm
 
+      - name: Build @zdb/sdk and @zdb/react packages
+        run: |
+          npm --prefix sdks/typescript run build
+          npm --prefix sdks/react run build
+
       - name: Run TypeScript SDK tests
         run: node --test sdks/typescript/test/*.test.ts
 
@@ -92,7 +104,7 @@ jobs:
         run: node --test cli/zdb.test.mjs
 
   deploy-validate:
-    name: Validate Compose & Installer
+    name: Validate Compose, Helm & Installer
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -103,6 +115,12 @@ jobs:
           MINIO_ROOT_USER: ci
           MINIO_ROOT_PASSWORD: cisecret
         run: docker compose -f deploy/docker-compose.yml config -q
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint ZDB Helm chart
+        run: helm lint deploy/helm/zdb
 
       - name: Validate installer script syntax
         run: |

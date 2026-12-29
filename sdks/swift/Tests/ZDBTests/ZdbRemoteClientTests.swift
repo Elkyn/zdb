@@ -482,7 +482,7 @@ struct ZdbRemoteClientTests {
         // Valid connect + typed collection
         try await client.connect(url: "ws://127.0.0.1:7654/v1/ws", token: "valid")
         let notes = client.collection(path: "/orgs/acme/notes", as: Note.self)
-        let n1 = Note(text: "Ship Wave 2", priority: 1, createdAt: Date(timeIntervalSince1970: 1_700_000_000))
+        let n1 = Note(text: "Ship v0.1", priority: 1, createdAt: Date(timeIntervalSince1970: 1_700_000_000))
         _ = try await notes.set(id: "n1", value: n1)
         #expect(try await notes.get(id: "n1") == n1)
         #expect(try await notes.list() == [n1])

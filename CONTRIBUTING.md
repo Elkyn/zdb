@@ -7,8 +7,7 @@ Thank you for your interest in contributing to ZDB! This guide covers local setu
 ## Prerequisites
 
 - **Zig `0.17.1`** — exact toolchain version declared in [`build.zig.zon`](build.zig.zon) (required for the core engine, server, FFI targets, WASM build, and benchmarks).
-- **Node.js `22+`** — required for the TypeScript SDK (`sdks/typescript`), React SDK (`sdks/react`), and documentation verification tests (`docs/snippets/verify_docs.test.ts`).
-- **Node.js `18+`** — minimum runtime for the developer CLI (`cli/zdb.mjs`).
+- **Node.js `22+`** — required for the TypeScript SDK (`sdks/typescript`), React SDK (`sdks/react`), developer CLI (`cli/zdb.mjs`), and documentation verification tests (`docs/snippets/verify_docs.test.ts`).
 - **Docker / Docker Compose** *(optional)* — for validating `deploy/docker-compose.yml` and local containerized topologies.
 
 ---

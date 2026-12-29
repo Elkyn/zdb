@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * ZDB Declarative CLI (`zdb dev`, `zdb dev-token`, `zdb plan`, `zdb apply`, `zdb index`, `zdb schema`, `zdb query`, `zdb health`, `zdb compact`, `zdb restore`).
- * Zero external dependencies — Node 18+ built-in `fetch`, `crypto`, `child_process`, and binary wire codec for AdminIndexReq.
+ * Zero external dependencies — Node 22+ built-in `fetch`, `crypto`, `child_process`, and binary wire codec for AdminIndexReq.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -924,7 +924,7 @@ Examples:
   zdb dev
   export ZDB_TOKEN=$(zdb dev-token --sub alice --role admin --admin)
   zdb plan -f docs/snippets/rls_example.json --url http://127.0.0.1:7654
-  zdb index create /orgs/\$orgId/posts/\$postId status score:desc --kind composite --name posts_status_score
+  zdb index create '/orgs/\$orgId/posts/\$postId' status score:desc --kind composite --name posts_status_score
   zdb index list
   zdb restore auto-1-1735300000-1 --data-dir ./zdb_data --archive-endpoint http://127.0.0.1:9000
   zdb restore auto-1-1735300000-1 --data-dir ./zdb_data --target-time 2026-12-27T18:00:00Z
@@ -962,7 +962,9 @@ async function main() {
   else if (cmd === "query") await cmdQuery();
   else if (cmd === "compact") await cmdCompact();
   else {
-    printHelp();
+    console.error(`Unknown command: ${cmd}`);
+    console.error("Run 'zdb --help' for usage.");
+    process.exit(1);
   }
 }
 

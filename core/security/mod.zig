@@ -10,6 +10,7 @@ pub const CustomVerifier = jwt.CustomVerifier;
 pub const KeyMaterial = jwt.KeyMaterial;
 pub const JwkKey = jwt.JwkKey;
 pub const AuthContext = jwt.AuthContext;
+pub const isAdminClaims = jwt.isAdminClaims;
 pub const JwtValidationConfig = jwt.JwtValidationConfig;
 pub const JwksCache = jwt.JwksCache;
 pub const JwtValidator = jwt.JwtValidator;

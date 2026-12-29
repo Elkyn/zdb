@@ -366,7 +366,7 @@ test "PosixStorageIO basic file lifecycle" {
     try testing.expectEqualStrings("test2.wal", entries[0]);
 }
 
-test "C5: PosixStorageIO concurrent multi-threaded open/pwrite/pread/close/listDir stress" {
+test "PosixStorageIO concurrent multi-threaded open/pwrite/pread/close/listDir stress" {
     if (builtin.single_threaded or builtin.os.tag == .freestanding) return;
     const testing = std.testing;
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -495,7 +495,7 @@ test "C5: PosixStorageIO concurrent multi-threaded open/pwrite/pread/close/listD
     try testing.expectEqualStrings("shared.bin", remaining[0]);
 }
 
-test "K7: PosixStorageIO refcounted OpenFileEntry prevents concurrent pread/close/open FD-reuse ABA" {
+test "PosixStorageIO refcounted OpenFileEntry prevents concurrent pread/close/open FD-reuse ABA" {
     if (builtin.single_threaded or builtin.os.tag == .freestanding) return;
     const testing = std.testing;
     var tmp = testing.tmpDir(.{ .iterate = true });

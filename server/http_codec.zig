@@ -1,0 +1,596 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const core = @import("core");
+const io_mod = core.io;
+const config_mod = @import("config.zig");
+
+pub const ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+pub const max_ws_frame_bytes: usize = 8 * 1024 * 1024;
+
+pub const ParsedHttpHead = struct {
+    method: []const u8,
+    path_no_query: []const u8,
+    query: []const u8,
+    content_length: usize,
+    is_websocket: bool,
+    keep_alive: bool,
+    sec_websocket_key: ?[]const u8,
+    accept: ?[]const u8,
+    bearer_token: ?[]const u8,
+    host: ?[]const u8 = null,
+    origin: ?[]const u8 = null,
+    content_type: ?[]const u8 = null,
+    x_zdb_studio: ?[]const u8 = null,
+};
+
+pub const ParsedAuthority = struct {
+    host: []const u8,
+    port: ?u16,
+};
+
+pub fn isValidHttpHeaderName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| {
+        const ok = (c >= 'a' and c <= 'z') or
+            (c >= 'A' and c <= 'Z') or
+            (c >= '0' and c <= '9') or
+            c == '!' or c == '#' or c == '$' or c == '%' or c == '&' or
+            c == '\'' or c == '*' or c == '+' or c == '-' or c == '.' or
+            c == '^' or c == '_' or c == '`' or c == '|' or c == '~';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+pub fn isValidHttpHeaderValue(val: []const u8) bool {
+    for (val) |c| {
+        if (c == 0 or c == '\r' or c == '\n' or c == 0x7f) return false;
+        if (c < 0x20 and c != '\t') return false;
+    }
+    return true;
+}
+
+pub fn hasInvalidLineEndingInHeader(buf: []const u8) bool {
+    for (buf, 0..) |c, i| {
+        if (c == '\n') {
+            if (i == 0 or buf[i - 1] != '\r') return true;
+        } else if (c == '\r') {
+            if (i + 1 < buf.len and buf[i + 1] != '\n') return true;
+        }
+    }
+    return false;
+}
+
+pub fn parseAuthority(raw: []const u8) ?ParsedAuthority {
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (trimmed.len == 0) return null;
+    if (trimmed[0] == '[') {
+        const end = std.mem.findScalar(u8, trimmed, ']') orelse return null;
+        const host = trimmed[1..end];
+        if (host.len == 0) return null;
+        const tail = trimmed[end + 1 ..];
+        if (tail.len == 0) return .{ .host = host, .port = null };
+        if (tail[0] != ':' or tail.len == 1) return null;
+        const port = std.fmt.parseInt(u16, tail[1..], 10) catch return null;
+        if (port == 0) return null;
+        return .{ .host = host, .port = port };
+    }
+    if (std.mem.findScalarLast(u8, trimmed, ':')) |colon| {
+        if (std.mem.findScalar(u8, trimmed[0..colon], ':') != null) return null;
+        const host = trimmed[0..colon];
+        if (host.len == 0) return null;
+        const port_str = trimmed[colon + 1 ..];
+        if (port_str.len == 0) return null;
+        const port = std.fmt.parseInt(u16, port_str, 10) catch return null;
+        if (port == 0) return null;
+        return .{ .host = host, .port = port };
+    }
+    return .{ .host = trimmed, .port = null };
+}
+
+pub fn isStrictLoopbackHostName(host: []const u8) bool {
+    return std.mem.eql(u8, host, "127.0.0.1") or
+        std.ascii.eqlIgnoreCase(host, "localhost") or
+        std.mem.eql(u8, host, "::1");
+}
+
+pub fn isAllowedLoopbackHost(host_hdr: ?[]const u8) bool {
+    const h = host_hdr orelse return false;
+    const parsed = parseAuthority(h) orelse return false;
+    return isStrictLoopbackHostName(parsed.host);
+}
+
+pub fn isAllowedRpcContentType(ct: []const u8) bool {
+    const media = std.mem.trim(u8, if (std.mem.findScalar(u8, ct, ';')) |semi| ct[0..semi] else ct, " \t");
+    return std.ascii.eqlIgnoreCase(media, "application/octet-stream") or
+        std.ascii.eqlIgnoreCase(media, "application/x-zdb-frame");
+}
+
+pub fn isAllowedAdminOrigin(origin: []const u8, host_hdr: ?[]const u8, listen_addr: []const u8, bound_port: u16) bool {
+    const trimmed = std.mem.trim(u8, origin, " \t");
+    if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "null")) return false;
+    // Plain HTTP server: enforce scheme == "http" (reject "https://" mismatch).
+    if (!std.ascii.startsWithIgnoreCase(trimmed, "http://")) return false;
+    const default_port: u16 = 80;
+    const rest: []const u8 = trimmed["http://".len..];
+    // RFC 6454 Origin must contain only scheme://host[:port] — reject path/query/fragment/userinfo
+    for (rest) |c| {
+        if (c == '/' or c == '?' or c == '#' or c == '@') return false;
+    }
+    const origin_auth = parseAuthority(rest) orelse return false;
+    const origin_port: u16 = origin_auth.port orelse default_port;
+
+    const is_loopback_listener = config_mod.isLoopbackListenAddr(listen_addr);
+    const origin_is_loopback = isStrictLoopbackHostName(origin_auth.host);
+
+    if (host_hdr) |h| {
+        const host_auth = parseAuthority(h) orelse return false;
+        // Enforce exact host match against the Host header (do not conflate 127.0.0.1 vs localhost vs ::1).
+        if (!std.ascii.eqlIgnoreCase(origin_auth.host, host_auth.host)) return false;
+
+        if (host_auth.port) |hp| {
+            return origin_port == hp;
+        }
+        // Host header has no explicit port: accept matching implicit default port (e.g. reverse proxy)
+        // or the server's exact bound port when loopback/direct.
+        if (origin_auth.port == null) return true;
+        if (origin_port == default_port) return true;
+        if (bound_port != 0 and origin_port == bound_port) return true;
+        return false;
+    }
+
+    if (is_loopback_listener and origin_is_loopback) {
+        const expected_port: ?u16 = if (bound_port != 0)
+            bound_port
+        else if (parseAuthority(listen_addr)) |la|
+            la.port
+        else
+            null;
+        if (expected_port) |ep| {
+            return origin_port == ep;
+        }
+    }
+    return false;
+}
+
+/// Strict RFC 9112 HTTP/1.1 & HTTP/1.0 head parser with request-smuggling defenses:
+/// rejects Transfer-Encoding, duplicate Content-Length, obs-fold, bare CR/LF,
+/// duplicate/empty Host, duplicate Origin, and HTTP/1.1 requests missing Host.
+pub fn parseHttpHead(head: []const u8) !ParsedHttpHead {
+    if (head.len < 4 or !std.mem.endsWith(u8, head, "\r\n\r\n")) return error.InvalidHttp;
+    if (hasInvalidLineEndingInHeader(head)) return error.InvalidHttp;
+
+    var lines = std.mem.splitSequence(u8, head[0 .. head.len - 4], "\r\n");
+    const req_line = lines.next() orelse return error.InvalidHttp;
+    if (req_line.len == 0) return error.InvalidHttp;
+    var parts = std.mem.splitScalar(u8, req_line, ' ');
+    const method = parts.next() orelse return error.InvalidHttp;
+    const target = parts.next() orelse return error.InvalidHttp;
+    const version = parts.next() orelse return error.InvalidHttp;
+    if (parts.next() != null) return error.InvalidHttp;
+    if (!isValidHttpHeaderName(method) or target.len == 0) return error.InvalidHttp;
+    for (target) |c| {
+        if (c <= 0x20 or c >= 0x7f) return error.InvalidHttp;
+    }
+    const is_http11 = std.mem.eql(u8, version, "HTTP/1.1");
+    const is_http10 = std.mem.eql(u8, version, "HTTP/1.0");
+    if (!is_http11 and !is_http10) return error.InvalidHttp;
+
+    var path_no_query = target;
+    var query_str: []const u8 = "";
+    if (std.mem.findScalar(u8, target, '?')) |qidx| {
+        path_no_query = target[0..qidx];
+        query_str = target[qidx + 1 ..];
+    }
+
+    var content_length: usize = 0;
+    var seen_content_length = false;
+    var seen_host = false;
+    var has_upgrade_ws = false;
+    var has_conn_close = false;
+    var has_conn_keep_alive = false;
+    var sec_key: ?[]const u8 = null;
+    var accept: ?[]const u8 = null;
+    var bearer_token: ?[]const u8 = null;
+    var host: ?[]const u8 = null;
+    var origin: ?[]const u8 = null;
+    var content_type: ?[]const u8 = null;
+    var x_zdb_studio: ?[]const u8 = null;
+
+    while (lines.next()) |line| {
+        if (line.len == 0) return error.InvalidHttp;
+        // RFC 9112 §5.2: Reject obsolete line folding (obs-fold)
+        if (line[0] == ' ' or line[0] == '\t') return error.InvalidHttp;
+        const colon = std.mem.findScalar(u8, line, ':') orelse return error.InvalidHttp;
+        // RFC 9112 §5.1: No whitespace allowed between field-name and colon
+        const name = line[0..colon];
+        if (!isValidHttpHeaderName(name)) return error.InvalidHttp;
+        const raw_val = line[colon + 1 ..];
+        if (!isValidHttpHeaderValue(raw_val)) return error.InvalidHttp;
+        const val = std.mem.trim(u8, raw_val, " \t");
+
+        if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            // Strictly reject Transfer-Encoding to eliminate CL.TE / TE.CL / TE.TE request smuggling.
+            return error.InvalidHttp;
+        } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            if (seen_content_length) return error.InvalidHttp;
+            seen_content_length = true;
+            if (val.len == 0) return error.InvalidHttp;
+            for (val) |c| {
+                if (c < '0' or c > '9') return error.InvalidHttp;
+            }
+            content_length = std.fmt.parseInt(usize, val, 10) catch return error.InvalidHttp;
+        } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
+            if (std.ascii.eqlIgnoreCase(val, "websocket")) has_upgrade_ws = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
+            var toks = std.mem.splitScalar(u8, val, ',');
+            while (toks.next()) |raw_tok| {
+                const tok = std.mem.trim(u8, raw_tok, " \t");
+                if (std.ascii.eqlIgnoreCase(tok, "close")) has_conn_close = true;
+                if (std.ascii.eqlIgnoreCase(tok, "keep-alive")) has_conn_keep_alive = true;
+            }
+        } else if (std.ascii.eqlIgnoreCase(name, "sec-websocket-key")) {
+            sec_key = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "accept")) {
+            accept = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "authorization")) {
+            if (val.len > 7 and std.ascii.eqlIgnoreCase(val[0..7], "Bearer ")) {
+                bearer_token = std.mem.trim(u8, val[7..], " \t");
+            }
+        } else if (std.ascii.eqlIgnoreCase(name, "host")) {
+            if (seen_host or val.len == 0) return error.InvalidHttp;
+            seen_host = true;
+            host = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "origin")) {
+            if (origin != null) return error.InvalidHttp;
+            origin = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "content-type")) {
+            content_type = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "x-zdb-studio")) {
+            x_zdb_studio = val;
+        }
+    }
+
+    // RFC 9112 §3.2: HTTP/1.1 requests MUST include a non-empty Host header.
+    if (is_http11 and !seen_host) return error.InvalidHttp;
+
+    const keep_alive = if (is_http10)
+        (has_conn_keep_alive and !has_conn_close)
+    else
+        !has_conn_close;
+
+    return .{
+        .method = method,
+        .path_no_query = path_no_query,
+        .query = query_str,
+        .content_length = content_length,
+        .is_websocket = has_upgrade_ws,
+        .keep_alive = keep_alive,
+        .sec_websocket_key = sec_key,
+        .accept = accept,
+        .bearer_token = bearer_token,
+        .host = host,
+        .origin = origin,
+        .content_type = content_type,
+        .x_zdb_studio = x_zdb_studio,
+    };
+}
+
+pub fn writeHttpResponse(
+    stream: std.Io.net.Stream,
+    io: std.Io,
+    status_code: u16,
+    content_type: []const u8,
+    body: []const u8,
+) !void {
+    return writeHttpResponseWithKeepAlive(stream, io, status_code, content_type, body, false);
+}
+
+pub fn writeHttpResponseWithKeepAlive(
+    stream: std.Io.net.Stream,
+    io: std.Io,
+    status_code: u16,
+    content_type: []const u8,
+    body: []const u8,
+    keep_alive: bool,
+) !void {
+    const reason: []const u8 = switch (status_code) {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        else => "Error",
+    };
+    const is_html = std.mem.startsWith(u8, content_type, "text/html");
+    const conn_hdr: []const u8 = if (keep_alive) "keep-alive" else "close";
+    var hdr_buf: [1024]u8 = undefined;
+    const hdr = if (is_html)
+        try std.fmt.bufPrint(
+            &hdr_buf,
+            "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\nConnection: {s}\r\n\r\n",
+            .{ status_code, reason, content_type, body.len, conn_hdr },
+        )
+    else
+        try std.fmt.bufPrint(
+            &hdr_buf,
+            "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: {s}\r\n\r\n",
+            .{ status_code, reason, content_type, body.len, conn_hdr },
+        );
+    var wbuf: [4096]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    try w.interface.writeAll(hdr);
+    if (body.len > 0) {
+        try w.interface.writeAll(body);
+    }
+    try w.interface.flush();
+}
+
+pub fn consumePrefix(list: *std.ArrayList(u8), n: usize) void {
+    if (n == 0) return;
+    if (n >= list.items.len) {
+        list.clearRetainingCapacity();
+        return;
+    }
+    const rem = list.items.len - n;
+    std.mem.copyForwards(u8, list.items[0..rem], list.items[n..]);
+    list.items.len = rem;
+}
+
+pub fn extractQueryParam(query_str: []const u8, key: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, query_str, '&');
+    while (it.next()) |pair| {
+        if (pair.len == 0) continue;
+        const eq = std.mem.findScalar(u8, pair, '=') orelse continue;
+        if (std.mem.eql(u8, pair[0..eq], key)) {
+            return pair[eq + 1 ..];
+        }
+    }
+    return null;
+}
+
+pub fn extractQueryParamAlloc(allocator: Allocator, query_str: []const u8, key: []const u8) Allocator.Error!?[]u8 {
+    if (query_str.len == 0) return null;
+    var it = std.mem.splitScalar(u8, query_str, '&');
+    while (it.next()) |pair| {
+        const eq = std.mem.findScalar(u8, pair, '=') orelse continue;
+        if (!std.mem.eql(u8, pair[0..eq], key)) continue;
+        const raw_val = pair[eq + 1 ..];
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var i: usize = 0;
+        while (i < raw_val.len) {
+            if (raw_val[i] == '%' and i + 2 < raw_val.len) {
+                if (std.fmt.parseInt(u8, raw_val[i + 1 .. i + 3], 16)) |byte| {
+                    try out.append(allocator, byte);
+                    i += 3;
+                    continue;
+                } else |_| {}
+            }
+            try out.append(allocator, raw_val[i]);
+            i += 1;
+        }
+        return try out.toOwnedSlice(allocator);
+    }
+    return null;
+}
+
+// --- RFC 6455 WebSocket Framing ---
+
+pub fn computeWsAccept(client_key: []const u8, out: *[28]u8) void {
+    var hasher = std.crypto.hash.Sha1.init(.{});
+    hasher.update(client_key);
+    hasher.update(ws_guid);
+    var digest: [20]u8 = undefined;
+    hasher.final(&digest);
+    _ = std.base64.standard.Encoder.encode(out, &digest);
+}
+
+pub const ParsedWsFrame = struct {
+    fin: bool,
+    opcode: u4,
+    masked: bool,
+    mask_key: [4]u8,
+    payload: []const u8,
+    total_len: usize,
+};
+
+pub fn parseWsFrame(buf: []const u8) error{ NeedMoreData, FrameTooLarge, InvalidFrame }!ParsedWsFrame {
+    if (buf.len < 2) return error.NeedMoreData;
+    const b0 = buf[0];
+    const b1 = buf[1];
+    const fin = (b0 & 0x80) != 0;
+    const opcode: u4 = @intCast(b0 & 0x0F);
+    const masked = (b1 & 0x80) != 0;
+    var len: u64 = b1 & 0x7F;
+    var pos: usize = 2;
+
+    if (len == 126) {
+        if (buf.len < pos + 2) return error.NeedMoreData;
+        len = std.mem.readInt(u16, buf[pos..][0..2], .big);
+        pos += 2;
+    } else if (len == 127) {
+        if (buf.len < pos + 8) return error.NeedMoreData;
+        len = std.mem.readInt(u64, buf[pos..][0..8], .big);
+        pos += 8;
+    }
+    if (len > max_ws_frame_bytes) return error.FrameTooLarge;
+    // RFC 6455 §5.5: Control frames (opcodes 0x8..0xF) MUST NOT be fragmented and MUST have payload <= 125 bytes.
+    if (opcode >= 0x8 and (!fin or len > 125)) return error.InvalidFrame;
+
+    var mask_key: [4]u8 = .{ 0, 0, 0, 0 };
+    if (masked) {
+        if (buf.len < pos + 4) return error.NeedMoreData;
+        @memcpy(&mask_key, buf[pos..][0..4]);
+        pos += 4;
+    }
+    const plen: usize = @intCast(len);
+    if (buf.len < pos + plen) return error.NeedMoreData;
+
+    return .{
+        .fin = fin,
+        .opcode = opcode,
+        .masked = masked,
+        .mask_key = mask_key,
+        .payload = buf[pos .. pos + plen],
+        .total_len = pos + plen,
+    };
+}
+
+pub fn writeWsFrame(stream: std.Io.net.Stream, io: std.Io, opcode: u4, payload: []const u8) !void {
+    var hdr: [10]u8 = undefined;
+    var hlen: usize = 2;
+    hdr[0] = 0x80 | @as(u8, opcode);
+    if (payload.len < 126) {
+        hdr[1] = @intCast(payload.len);
+    } else if (payload.len <= std.math.maxInt(u16)) {
+        hdr[1] = 126;
+        std.mem.writeInt(u16, hdr[2..4], @intCast(payload.len), .big);
+        hlen = 4;
+    } else {
+        hdr[1] = 127;
+        std.mem.writeInt(u64, hdr[2..10], payload.len, .big);
+        hlen = 10;
+    }
+
+    var wbuf: [4096]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    try w.interface.writeAll(hdr[0..hlen]);
+    if (payload.len > 0) {
+        try w.interface.writeAll(payload);
+    }
+    try w.interface.flush();
+}
+
+pub fn writeIovecsBounded(
+    fd: std.posix.fd_t,
+    iovs_in: []const std.posix.iovec_const,
+    clock: io_mod.Clock,
+    deadline_ns: i64,
+) error{ WriteTimeout, ConnectionClosed }!void {
+    var iovs: [2]std.posix.iovec_const = undefined;
+    std.debug.assert(iovs_in.len <= iovs.len);
+    var count: usize = 0;
+    for (iovs_in) |v| {
+        if (v.len > 0) {
+            iovs[count] = v;
+            count += 1;
+        }
+    }
+    if (count == 0) return;
+
+    var idx: usize = 0;
+    var need_poll = false;
+    while (idx < count) {
+        const now_ns = clock.nowNs();
+        if (now_ns >= deadline_ns) return error.WriteTimeout;
+        if (need_poll) {
+            const rem_ns = deadline_ns - now_ns;
+            const rem_ms: i32 = @intCast(@min(@max(@divFloor(rem_ns, std.time.ns_per_ms), 1), 100));
+            var fds = [_]std.posix.pollfd{.{
+                .fd = fd,
+                .events = std.posix.POLL.OUT,
+                .revents = 0,
+            }};
+            const ready = std.posix.poll(&fds, rem_ms) catch return error.ConnectionClosed;
+            if (ready == 0) continue;
+            if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0 and
+                (fds[0].revents & std.posix.POLL.OUT) == 0)
+            {
+                return error.ConnectionClosed;
+            }
+            need_poll = false;
+        }
+
+        const msg: std.posix.msghdr_const = .{
+            .name = null,
+            .namelen = 0,
+            .iov = @ptrCast(&iovs[idx]),
+            .iovlen = @intCast(count - idx),
+            .control = null,
+            .controllen = 0,
+            .flags = 0,
+        };
+        const flags = std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT;
+        const rc = std.posix.system.sendmsg(fd, &msg, flags);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                var n: usize = @intCast(rc);
+                if (n == 0) return error.ConnectionClosed;
+                while (idx < count and n > 0) {
+                    if (n >= iovs[idx].len) {
+                        n -= iovs[idx].len;
+                        idx += 1;
+                    } else {
+                        iovs[idx].base += n;
+                        iovs[idx].len -= n;
+                        n = 0;
+                    }
+                }
+                if (idx < count) {
+                    need_poll = true;
+                }
+            },
+            .AGAIN => {
+                need_poll = true;
+            },
+            .INTR => continue,
+            else => return error.ConnectionClosed,
+        }
+    }
+}
+
+pub fn writeAllBounded(
+    fd: std.posix.fd_t,
+    data: []const u8,
+    clock: io_mod.Clock,
+    deadline_ns: i64,
+) error{ WriteTimeout, ConnectionClosed }!void {
+    if (data.len == 0) return;
+    const iovs = [_]std.posix.iovec_const{.{
+        .base = data.ptr,
+        .len = data.len,
+    }};
+    return writeIovecsBounded(fd, &iovs, clock, deadline_ns);
+}
+
+pub fn writeWsFrameBounded(
+    stream: std.Io.net.Stream,
+    opcode: u4,
+    payload: []const u8,
+    clock: io_mod.Clock,
+    deadline_ns: i64,
+) error{ WriteTimeout, ConnectionClosed }!void {
+    var hdr: [10]u8 = undefined;
+    var hlen: usize = 2;
+    hdr[0] = 0x80 | @as(u8, opcode);
+    if (payload.len < 126) {
+        hdr[1] = @intCast(payload.len);
+    } else if (payload.len <= std.math.maxInt(u16)) {
+        hdr[1] = 126;
+        std.mem.writeInt(u16, hdr[2..4], @intCast(payload.len), .big);
+        hlen = 4;
+    } else {
+        hdr[1] = 127;
+        std.mem.writeInt(u64, hdr[2..10], payload.len, .big);
+        hlen = 10;
+    }
+    if (payload.len > 0) {
+        const iovs = [_]std.posix.iovec_const{
+            .{ .base = &hdr, .len = hlen },
+            .{ .base = payload.ptr, .len = payload.len },
+        };
+        try writeIovecsBounded(stream.socket.handle, &iovs, clock, deadline_ns);
+    } else {
+        const iovs = [_]std.posix.iovec_const{
+            .{ .base = &hdr, .len = hlen },
+        };
+        try writeIovecsBounded(stream.socket.handle, &iovs, clock, deadline_ns);
+    }
+}

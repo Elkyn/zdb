@@ -185,8 +185,8 @@ export interface OfflineZdbClientOptions {
   storageDbName?: string;
   warnOnMemoryFallback?: boolean;
   wasmBridge?: WasmWorkerClient;
+  boundaries?: BoundaryRuleDef[];
   boundaryRules?: BoundaryRuleDef[];
-  messageBuckets?: number;
   online?: boolean;
   requestTimeoutMs?: number;
   autoReconnect?: boolean | ReconnectOptions;
@@ -273,11 +273,10 @@ export class OfflineZdbClient implements ZdbTransport {
         }
       }
     }
-    this.boundaries = BoundaryRegistryTs.createDefault(opts.messageBuckets ?? 8);
-    if (opts.boundaryRules) {
-      for (const r of opts.boundaryRules) {
-        this.boundaries.addRule(r);
-      }
+    this.boundaries = BoundaryRegistryTs.createAuto();
+    const customRules = [...(opts.boundaries ?? []), ...(opts.boundaryRules ?? [])];
+    for (const r of customRules) {
+      this.boundaries.addRule(r);
     }
     this.cache = new NormalizedRecordCache(this.storage, this.boundaries);
     this.outbox = new PersistentOutbox(this.storage);
@@ -1269,8 +1268,10 @@ export class OfflineZdbClient implements ZdbTransport {
       if (res) partitionsToSync.add(res.partitionId);
     }
     for (const handle of this.activeWatches.values()) {
-      const res = this.boundaries.resolve(handle.request.path);
-      if (res) partitionsToSync.add(res.partitionId);
+      const pid = handle.exactGet
+        ? this.boundaries.resolve(handle.request.path)?.partitionId
+        : this.boundaries.resolveCollectionPartition(handle.request.path);
+      if (pid) partitionsToSync.add(pid);
     }
 
     const preFlushCheckpoints = new Map<string, PartitionJournalCheckpoint>();
@@ -1812,7 +1813,12 @@ export class OfflineZdbClient implements ZdbTransport {
     const collectedPaths: string[] = [];
     let highestSnapRev = 0n;
     let snapEpoch = 0n;
-    let resolvedPid = partitionIdHint ?? this.boundaries.resolve(baseReq.path)?.partitionId ?? "";
+    let resolvedPid =
+      partitionIdHint ??
+      (baseReq.exactGet
+        ? this.boundaries.resolve(baseReq.path)?.partitionId
+        : this.boundaries.resolveCollectionPartition(baseReq.path)) ??
+      "";
 
     while (pages < this.maxSyncPullPages) {
       pages += 1;

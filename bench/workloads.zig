@@ -136,11 +136,13 @@ const BenchDbEnv = struct {
         self.lsm = try LsmEngine.open(allocator, storage_iface, eng_clock, ".", effective_lsm_cfg);
         errdefer self.lsm.close();
 
-        self.boundaries = try BoundaryRegistry.initDefault(allocator, 8);
+        self.boundaries = BoundaryRegistry.initAuto(allocator);
         errdefer self.boundaries.deinit();
+        try self.boundaries.addRule("/orgs/$orgId/posts/$postId", "orgId", false, null, 0);
         try self.boundaries.addRule("/orgs/$orgId/items/$itemId", "orgId", false, null, 0);
         try self.boundaries.addRule("/orgs/$orgId/docs/$docId", "orgId", false, null, 0);
         try self.boundaries.addRule("/orgs/$orgId/tasks/$taskId", "orgId", false, null, 0);
+        try self.boundaries.addRule("/orgs/$orgId/projects/$projId", "orgId", false, null, 0);
         try self.boundaries.addRule("/orgs/$orgId/projects/$projId/tasks/$taskId", "orgId", false, null, 0);
 
         self.schemas = SchemaRegistry.init(allocator);
@@ -1004,7 +1006,7 @@ fn runWorkload6IdleConnections(
 
     var lsm = try LsmEngine.open(allocator, sim_io.storageIO(), sim_clock.clock(), "w6", .{});
     defer lsm.close();
-    var boundaries = try BoundaryRegistry.initDefault(allocator, 8);
+    var boundaries = BoundaryRegistry.initAuto(allocator);
     defer boundaries.deinit();
     var schemas = SchemaRegistry.init(allocator);
     defer schemas.deinit();

@@ -816,7 +816,7 @@ pub const BackupManager = struct {
 
             var real_clock = io_mod.RealClock.init(io);
             {
-                // K2-restore: open in single-fdatasync mode so restore never writes a stale `wal_durable.meta`
+                // Open in single-fdatasync mode so restore never writes a stale `wal_durable.meta`
                 // that would freeze `has_durable_meta = true` when zdb-server later boots single-fdatasync.
                 var lsm = try LsmEngine.open(allocator, sio, real_clock.clock(), ".", .{
                     .wal_sync_durable_meta_per_commit = false,
@@ -877,7 +877,7 @@ pub const BackupManager = struct {
                 _ = try lsm.applyWriteBatch(&wb, true);
             }
 
-            // Ensure no stale `wal_durable.meta` survives clean restore shutdown (K2-restore).
+            // Ensure no stale `wal_durable.meta` survives clean restore shutdown.
             sio.remove("wal/" ++ storage.wal.wal_durable_meta_filename) catch |err| switch (err) {
                 error.FileNotFound => {},
                 else => return err,
@@ -1992,7 +1992,7 @@ fn readBackupFileEntry(
     };
 }
 
-test "Finding #15: malicious BackupMeta with huge file_count, bad paths, or legacy magic is rejected before allocation" {
+test "malicious BackupMeta with huge file_count, bad paths, or legacy magic is rejected before allocation" {
     const testing = std.testing;
 
     const dummy_hash_aa: [32]u8 = @splat(0xaa);
@@ -2155,7 +2155,7 @@ test "Finding #15: malicious BackupMeta with huge file_count, bad paths, or lega
     }
 }
 
-test "Finding #10: in-place restore removes higher-numbered post-backup WAL and unlisted files so LsmEngine never resurrects post-backup writes" {
+test "in-place restore removes higher-numbered post-backup WAL and unlisted files so LsmEngine never resurrects post-backup writes" {
     const testing = std.testing;
     const partition = zdb_core.partition;
     const security = zdb_core.security;
@@ -2343,7 +2343,7 @@ test "Finding #10: in-place restore removes higher-numbered post-backup WAL and 
     }
 }
 
-test "Finding #9: tampered backup objects and invalid HMAC signatures fail restore without corrupting target_dir" {
+test "tampered backup objects and invalid HMAC signatures fail restore without corrupting target_dir" {
     const testing = std.testing;
     const partition = zdb_core.partition;
     const security = zdb_core.security;
@@ -2498,7 +2498,7 @@ test "Finding #9: tampered backup objects and invalid HMAC signatures fail resto
     }
 }
 
-test "P0-5: generateImmutableBackupId produces collision-resistant safe IDs and restoreFromArchive restores by ID or path" {
+test "generateImmutableBackupId produces collision-resistant safe IDs and restoreFromArchive restores by ID or path" {
     const testing = std.testing;
     const partition = zdb_core.partition;
     const security = zdb_core.security;
@@ -2587,7 +2587,7 @@ test "P0-5: generateImmutableBackupId produces collision-resistant safe IDs and 
     try testing.expectEqual(@as(u64, 2), rsum.new_epoch);
 }
 
-test "C3: Fail-closed PITR rejects MissingWalArchive, WalArchiveGap, and TargetSeqNotReached" {
+test "Fail-closed PITR rejects MissingWalArchive, WalArchiveGap, and TargetSeqNotReached" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -2717,7 +2717,7 @@ test "C3: Fail-closed PITR rejects MissingWalArchive, WalArchiveGap, and TargetS
     }
 }
 
-test "F5: BackupDescriptor preserves source_node_id + lineage_id, auto-selects non-default node archive, and enforces LineageMismatch, TargetBeforeCheckpoint, TargetTimeNotReached" {
+test "BackupDescriptor preserves source_node_id + lineage_id, auto-selects non-default node archive, and enforces LineageMismatch, TargetBeforeCheckpoint, TargetTimeNotReached" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -2875,7 +2875,7 @@ test "F5: BackupDescriptor preserves source_node_id + lineage_id, auto-selects n
     }
 }
 
-test "G4: Consistent-cut streamed backup has zero post-checkpoint WAL overshoot, rejects target_time < checkpoint_ts_ns, and rejects lineage-less manifest" {
+test "Consistent-cut streamed backup has zero post-checkpoint WAL overshoot, rejects target_time < checkpoint_ts_ns, and rejects lineage-less manifest" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3040,7 +3040,7 @@ test "G4: Consistent-cut streamed backup has zero post-checkpoint WAL overshoot,
     }
 }
 
-test "H4-pitr: restoreFromArchive rejects mixed lineage-less/lineage-bearing states unless allow_legacy_lineage = true" {
+test "restoreFromArchive rejects mixed lineage-less/lineage-bearing states unless allow_legacy_lineage = true" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3184,7 +3184,7 @@ test "H4-pitr: restoreFromArchive rejects mixed lineage-less/lineage-bearing sta
     }
 }
 
-test "I3-pitr: replayArchivedWalForPitr reloads manifest ONCE on segment NotFound and fails closed if still missing" {
+test "replayArchivedWalForPitr reloads manifest ONCE on segment NotFound and fails closed if still missing" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

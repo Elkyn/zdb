@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * ZDB Track C — Reproducible Incompressible Cold-Disk Benchmark Runner
+ * ZDB Incompressible Cold-Disk Benchmark Runner
  *
  * Generates high-entropy incompressible ~2 KiB payloads (`crypto.randomBytes(1536).toString("base64")`)
  * to prevent SSTable compression shortcuts, caps ZDB's BlockCache (`--block-cache-mb 32`), measures
@@ -142,7 +142,7 @@ function parseArgs(argv) {
 }
 
 function printHelp() {
-  console.log(`ZDB Track C — Reproducible Incompressible Cold-Disk Benchmark Runner
+  console.log(`ZDB Incompressible Cold-Disk Benchmark
 
 Usage:
   node bench/compare/run_cold_disk_compare.mjs [OPTIONS]
@@ -479,7 +479,7 @@ async function main() {
   }
 
   log(
-    `ZDB Track C (Incompressible Cold-Disk) — Node ${process.version} | phase=${opts.phase} | records=${opts.records} | block-cache=${opts.blockCacheMb} MiB | clients=${opts.clients}${opts.smoke ? " (--smoke)" : ""}`,
+    `ZDB Incompressible Cold-Disk Benchmark — Node ${process.version} | phase=${opts.phase} | records=${opts.records} | block-cache=${opts.blockCacheMb} MiB | clients=${opts.clients}${opts.smoke ? " (--smoke)" : ""}`,
   );
 
   let seedStats = null;
@@ -525,7 +525,7 @@ async function main() {
     const cacheRatio = Number((diskMib / opts.blockCacheMb).toFixed(2));
 
     const payload = {
-      track: "C",
+      suite: "cold-disk",
       node_version: process.version,
       platform: `${os.platform()}/${os.arch()}`,
       phase: opts.phase,
@@ -547,7 +547,7 @@ async function main() {
     }
 
     console.log("");
-    console.log(`### Track C Cold-Disk Summary (${opts.records.toLocaleString("en-US")} × ~2 KiB incompressible docs, BlockCache=${opts.blockCacheMb} MiB)`);
+    console.log(`### ZDB Incompressible Cold-Disk Benchmark Summary (${opts.records.toLocaleString("en-US")} × ~2 KiB incompressible docs, BlockCache=${opts.blockCacheMb} MiB)`);
     console.log("");
     console.log("| Metric | Value |");
     console.log("| :--- | ---: |");

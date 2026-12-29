@@ -1301,7 +1301,7 @@ test "OnlineIndexBuilder stepChunk/runStep progress stats and error propagation 
     try testing.expectEqual(@as(usize, 2), all_prog.len);
 }
 
-test "Wave 4A D5: OnlineIndexBuilder enforces max_batch_bytes in backfill and replay phases" {
+test "OnlineIndexBuilder enforces max_batch_bytes in backfill and replay phases" {
     const testing = std.testing;
     const io_mod = @import("../io/mod.zig");
     const security = @import("../security/mod.zig");
@@ -1390,7 +1390,7 @@ test "Wave 4A D5: OnlineIndexBuilder enforces max_batch_bytes in backfill and re
     try testing.expectEqual(IndexState.ready, pe.index_mgr.getIndex(201).?.state);
 }
 
-test "Wave 5 F3: OnlineIndexBuilder builds .fulltext index cleanly through backfill, replay, and READY" {
+test "OnlineIndexBuilder builds .fulltext index cleanly through backfill, replay, and READY" {
     const testing = std.testing;
     const io_mod = @import("../io/mod.zig");
     const security = @import("../security/mod.zig");

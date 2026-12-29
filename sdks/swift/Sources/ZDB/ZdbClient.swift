@@ -39,7 +39,6 @@ public struct ResultEnvelope<T: Sendable>: Sendable {
 
 public struct EmbeddedOpenOptions: Sendable {
     public var allowAnonymous: Bool?
-    public var messageBuckets: UInt32?
     public var syncWal: Bool?
     public var maxPayloadBytes: Int?
     public var jwtHs256Secret: String?
@@ -48,7 +47,6 @@ public struct EmbeddedOpenOptions: Sendable {
 
     public init(
         allowAnonymous: Bool? = nil,
-        messageBuckets: UInt32? = nil,
         syncWal: Bool? = nil,
         maxPayloadBytes: Int? = nil,
         jwtHs256Secret: String? = nil,
@@ -56,7 +54,6 @@ public struct EmbeddedOpenOptions: Sendable {
         jwtAudience: String? = nil
     ) {
         self.allowAnonymous = allowAnonymous
-        self.messageBuckets = messageBuckets
         self.syncWal = syncWal
         self.maxPayloadBytes = maxPayloadBytes
         self.jwtHs256Secret = jwtHs256Secret
@@ -67,7 +64,6 @@ public struct EmbeddedOpenOptions: Sendable {
     internal func toJsonString() throws -> String? {
         var dict: [String: Any] = [:]
         if let v = allowAnonymous { dict["allow_anonymous"] = v }
-        if let v = messageBuckets { dict["message_buckets"] = Int(v) }
         if let v = syncWal { dict["sync_wal"] = v }
         if let v = maxPayloadBytes { dict["max_payload_bytes"] = v }
         if let v = jwtHs256Secret { dict["jwt_hs256_secret"] = v }
@@ -1407,13 +1403,15 @@ public final class ZdbClient: @unchecked Sendable {
             }
         }
 
-        // Fallback org collection snapshot when no specific paths/watchers were tracked
+        // Fallback collection snapshot when no specific paths/watchers were tracked
         if cachedPaths.isEmpty {
             try store.assertSessionCurrent(session, operation: "resyncing partition")
-            let baseOrg = partitionId.split(separator: "#").first.map(String.init) ?? partitionId
-            if !baseOrg.isEmpty {
-                let orgPath = "/orgs/\(baseOrg)"
-                if let resp = try? await transport.executeQuery(QueryRequest(path: orgPath)) {
+            let basePart = partitionId.split(separator: "#").first.map(String.init) ?? partitionId
+            if !basePart.isEmpty {
+                let fallbackPath = (store.boundaries.resolve("/orgs/\(basePart)")?.partitionId == basePart)
+                    ? "/orgs/\(basePart)"
+                    : "/\(basePart)"
+                if let resp = try? await transport.executeQuery(QueryRequest(path: fallbackPath)) {
                     try store.assertSessionCurrent(session, operation: "resyncing partition")
                     latestEpoch = max(latestEpoch, resp.databaseEpoch)
                     latestRevision = max(latestRevision, resp.snapshotRevision)

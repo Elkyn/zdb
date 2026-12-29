@@ -303,8 +303,8 @@ struct ZdbWireCodecTests {
         #expect(caught?.suggestedIndex?.name == "idx_likes")
     }
 
-    @Test("Wave 4 Parity: OR (0x40), fulltext (0x80), SubscribeQuerySpec (with countOnly), ChangeOp VIEW_EXIT/VIEW_INVALIDATE, SyncPull 0xFFFFFFFF -> nil, and OfflineStore VIEW_EXIT safety")
-    func testWave4WireParityAndViewEvents() throws {
+    @Test("Wire codec parity: OR (0x40), fulltext (0x80), SubscribeQuerySpec (with countOnly), ChangeOp VIEW_EXIT/VIEW_INVALIDATE, SyncPull 0xFFFFFFFF -> nil, and OfflineStore VIEW_EXIT safety")
+    func testExtendedQuerySubscribeSpecAndViewEvents() throws {
         // 1. QueryRequest with orGroups (0x40) + fulltext (0x80)
         let extQuery = QueryRequest(
             path: "/orgs/acme/posts",

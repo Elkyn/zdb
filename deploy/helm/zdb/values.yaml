@@ -12,10 +12,16 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
-podAnnotations:
-  prometheus.io/scrape: "true"
-  prometheus.io/port: "8080"
-  prometheus.io/path: "/metrics"
+# Additional pod annotations. Any prometheus.io/* key specified here overrides
+# the defaults derived from `metrics.*` and `service.adminPort` / `service.ports.httpAdmin`.
+podAnnotations: {}
+
+metrics:
+  requireAuth: true
+  prometheusScrape: true
+  prometheusPath: "/metrics"
+  # Optional override; defaults to service.adminPort (or service.ports.httpAdmin)
+  prometheusPort: ""
 
 podSecurityContext:
   runAsNonRoot: true
@@ -27,6 +33,8 @@ terminationGracePeriodSeconds: 30
 
 service:
   type: ClusterIP
+  # Optional shorthand override for service.ports.httpAdmin (also drives prometheus.io/port)
+  adminPort: ""
   ports:
     httpAdmin: 8080
     coreRpc: 9090

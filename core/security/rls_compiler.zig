@@ -1057,7 +1057,7 @@ fn lookupNested(root: Value, segs: []const []const u8) Value {
     return cur;
 }
 
-test "Wave 16: PreparedListPolicy 100% equivalence with canList across roles, path vars, wildcards, nested paths, and overrides" {
+test "PreparedListPolicy 100% equivalence with canList across roles, path vars, wildcards, nested paths, and overrides" {
     const testing = std.testing;
 
     const MockMembership = struct {

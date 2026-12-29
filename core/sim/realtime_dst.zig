@@ -238,43 +238,43 @@ pub fn runRealtimeSeed(allocator: Allocator, seed: u64) !void {
             const dr1 = try rt.drainConnection(allocator, 1);
             defer dr1.deinit(allocator);
             try std.testing.expect(dr1.force_resync == null);
-                for (dr1.items) |it| {
-                    switch (it.payload) {
-                        .change_event => |ev| {
-                            if (ev.op == .delete) {
-                                if (mirror_a.fetchRemove(ev.record_path.bytes)) |rem| {
-                                    allocator.free(rem.key);
-                                }
+            for (dr1.items) |it| {
+                switch (it.payload) {
+                    .change_event => |ev| {
+                        if (ev.op == .delete) {
+                            if (mirror_a.fetchRemove(ev.record_path.bytes)) |rem| {
+                                allocator.free(rem.key);
+                            }
+                        } else {
+                            const sc = ev.after_or_delta.getField("score").int64;
+                            if (mirror_a.getPtr(ev.record_path.bytes)) |ptr| {
+                                ptr.* = sc;
                             } else {
-                                const sc = ev.after_or_delta.getField("score").int64;
-                                if (mirror_a.getPtr(ev.record_path.bytes)) |ptr| {
-                                    ptr.* = sc;
-                                } else {
-                                    try mirror_a.put(allocator, try allocator.dupe(u8, ev.record_path.bytes), sc);
-                                }
+                                try mirror_a.put(allocator, try allocator.dupe(u8, ev.record_path.bytes), sc);
                             }
-                        },
-                        .view_delta => |vd| {
-                            // Apply ViewDelta to mirror_b
-                            for (mirror_b.items, 0..) |m, idx| {
-                                if (std.mem.eql(u8, m.path, vd.record_path.bytes)) {
-                                    allocator.free(m.path);
-                                    _ = mirror_b.orderedRemove(idx);
-                                    break;
-                                }
+                        }
+                    },
+                    .view_delta => |vd| {
+                        // Apply ViewDelta to mirror_b
+                        for (mirror_b.items, 0..) |m, idx| {
+                            if (std.mem.eql(u8, m.path, vd.record_path.bytes)) {
+                                allocator.free(m.path);
+                                _ = mirror_b.orderedRemove(idx);
+                                break;
                             }
-                            if (vd.kind != .exit) {
-                                const rec = vd.record.?;
-                                const pos = @min(vd.new_rank orelse mirror_b.items.len, mirror_b.items.len);
-                                try mirror_b.insert(allocator, pos, .{
-                                    .path = try allocator.dupe(u8, rec.path.bytes),
-                                    .score = rec.payload.getField("score").int64,
-                                });
-                            }
-                        },
-                        .invalidate => {},
-                    }
+                        }
+                        if (vd.kind != .exit) {
+                            const rec = vd.record.?;
+                            const pos = @min(vd.new_rank orelse mirror_b.items.len, mirror_b.items.len);
+                            try mirror_b.insert(allocator, pos, .{
+                                .path = try allocator.dupe(u8, rec.path.bytes),
+                                .score = rec.payload.getField("score").int64,
+                            });
+                        }
+                    },
+                    .invalidate => {},
                 }
+            }
             const dr2 = try rt.drainConnection(allocator, 2);
             defer dr2.deinit(allocator);
             for (dr2.items) |it| {

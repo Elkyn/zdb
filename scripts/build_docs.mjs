@@ -85,6 +85,10 @@ const FORBIDDEN_PATTERNS = [
   { regex: /\bctx\.localPayload\b/g, reason: "Invalid conflict context property ctx.localPayload (use ctx.localValue)" },
   { regex: /action:\s*["']retryWith["']/g, reason: "Invalid conflict resolution action 'retryWith' (call ctx.retryWith(...) or action: 'retry')" },
   { regex: /\bZDB_ARCHIVE_PATH_STYLE\b/g, reason: "Unsupported/stale env var ZDB_ARCHIVE_PATH_STYLE" },
+  { regex: /\bZDB_METRICS_PATH\b/g, reason: "Unsupported/phantom env var ZDB_METRICS_PATH (/metrics path is fixed)" },
+  { regex: /\bZDB_HEALTH_PATH\b/g, reason: "Unsupported/phantom env var ZDB_HEALTH_PATH (/healthz path is fixed)" },
+  { regex: /\bZDB_MESSAGE_BUCKETS\b/g, reason: "Deprecated/unused env var ZDB_MESSAGE_BUCKETS" },
+  { regex: /--message-buckets\b/g, reason: "Deprecated/unused CLI flag --message-buckets" },
 ];
 
 const FORBIDDEN_CHECK_FILES = [

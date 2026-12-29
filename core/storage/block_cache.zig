@@ -823,7 +823,7 @@ test "BlockCache multi-threaded sharded concurrent get/put/invalidate stress tes
     try testing.expect(st.current_bytes <= st.max_bytes);
 }
 
-test "Wave 15: BlockCache hasBlock, invalidateFiles, and putOwnedSliceAndPin zero-copy slicing" {
+test "BlockCache hasBlock, invalidateFiles, and putOwnedSliceAndPin zero-copy slicing" {
     const testing = std.testing;
     var cache = BlockCache.init(testing.allocator, 4096);
     defer cache.deinit();

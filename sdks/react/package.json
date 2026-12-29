@@ -8,7 +8,10 @@
     "url": "https://github.com/ludoviclafole/zdb.git",
     "directory": "sdks/react"
   },
-  "homepage": "https://github.com/ludoviclafole/zdb#readme",
+  "homepage": "https://ludoviclafole.github.io/zdb/",
+  "bugs": {
+    "url": "https://github.com/ludoviclafole/zdb/issues"
+  },
   "keywords": [
     "zdb",
     "react",
@@ -26,13 +29,22 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.ts",
-    "./store": "./src/store.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./store": {
+      "types": "./dist/store.d.ts",
+      "import": "./dist/store.js"
+    }
   },
   "files": [
     "dist",
     "src",
-    "tsconfig.build.json"
+    "tsconfig.json",
+    "tsconfig.build.json",
+    "README.md",
+    "LICENSE"
   ],
   "peerDependencies": {
     "@zdb/sdk": "^0.1.0",
@@ -40,7 +52,8 @@
   },
   "scripts": {
     "build": "node ../typescript/scripts/build.mjs --rewrite-sdk-imports",
-    "test": "node --test"
+    "prepublishOnly": "node ../typescript/scripts/build.mjs --rewrite-sdk-imports",
+    "test": "node --test test/*.test.ts"
   },
   "engines": {
     "node": ">=22.0.0"

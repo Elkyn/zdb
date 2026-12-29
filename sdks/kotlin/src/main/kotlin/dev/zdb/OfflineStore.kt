@@ -64,9 +64,14 @@ data class ResolvedBoundary(
     val rulePattern: String
 )
 
-class BoundaryRegistry {
+class BoundaryRegistry(autoBoundary: Boolean = false) {
     private val lock = Any()
     private val rules = ArrayList<BoundaryRule>()
+    private var _autoBoundary: Boolean = autoBoundary
+
+    var autoBoundary: Boolean
+        get() = synchronized(lock) { _autoBoundary }
+        set(value) = synchronized(lock) { _autoBoundary = value }
 
     fun addRule(
         pattern: String,
@@ -81,11 +86,7 @@ class BoundaryRegistry {
         }
     }
 
-    fun resolve(path: String): ResolvedBoundary? {
-        if (!ZdbPath.isValid(path) || path == "/") return null
-        val pathSegs = path.substring(1).split("/")
-        val currentRules = synchronized(lock) { rules.toList() }
-
+    private fun matchBestRule(pathSegs: List<String>, currentRules: List<BoundaryRule>): BoundaryRule? {
         var best: BoundaryRule? = null
         for (rule in currentRules) {
             if (pathSegs.size < rule.segments.size) continue
@@ -105,8 +106,10 @@ class BoundaryRegistry {
                 best = rule
             }
         }
+        return best
+    }
 
-        val rule = best ?: return null
+    private fun resolveMatchedRule(rule: BoundaryRule, pathSegs: List<String>): ResolvedBoundary? {
         var basePartition: String? = if (rule.partitionIsLiteral) rule.partitionSource else null
         var bucketVal: String? = null
 
@@ -122,8 +125,9 @@ class BoundaryRegistry {
         }
 
         val partBase = basePartition ?: return null
-        val partitionId = if (rule.bucketVar != null && rule.bucketCount > 1 && bucketVal != null) {
-            "$partBase#b${ZdbValue.bucketFnv1a(bucketVal, rule.bucketCount)}"
+        val partitionId = if (rule.bucketVar != null && rule.bucketCount > 1) {
+            val bval = bucketVal ?: return null
+            "$partBase#b${ZdbValue.bucketFnv1a(bval, rule.bucketCount)}"
         } else {
             partBase
         }
@@ -137,9 +141,87 @@ class BoundaryRegistry {
         return ResolvedBoundary(partitionId, boundaryPath, subpath, rule.pattern)
     }
 
+    fun resolve(path: String): ResolvedBoundary? {
+        if (!ZdbPath.isValid(path) || path == "/") return null
+        val pathSegs = path.substring(1).split("/")
+        val (currentRules, isAuto) = synchronized(lock) { rules.toList() to _autoBoundary }
+
+        val rule = matchBestRule(pathSegs, currentRules)
+        if (rule != null) {
+            return resolveMatchedRule(rule, pathSegs)
+        }
+
+        if (isAuto && pathSegs.size >= 2) {
+            val docDepth = if (pathSegs.size % 2 == 0) pathSegs.size else pathSegs.size - 1
+            val partitionId = pathSegs[0]
+            val boundaryPath = "/" + pathSegs.subList(0, docDepth).joinToString("/")
+            val subpath = if (pathSegs.size > docDepth) pathSegs[docDepth] else ""
+            return ResolvedBoundary(partitionId, boundaryPath, subpath, "/auto")
+        }
+        return null
+    }
+
+    /**
+     * Resolves the `partitionId` for a collection/subscription target path, matching Zig
+     * `BoundaryRegistry.resolveCollectionPartition`.
+     */
+    fun resolveCollectionPartition(path: String): String? {
+        if (!ZdbPath.isValid(path) || path == "/") return null
+        val segs = path.substring(1).split("/")
+        if (segs.isEmpty()) return null
+
+        val (currentRules, isAuto) = synchronized(lock) { rules.toList() to _autoBoundary }
+
+        // 1. Explicit rule whose parent collection prefix matches `path`
+        var bestPrefixRule: BoundaryRule? = null
+        for (rule in currentRules) {
+            if (rule.segments.size != segs.size + 1) continue
+            var matched = true
+            for (i in segs.indices) {
+                val rseg = rule.segments[i]
+                if (rseg is BoundarySegment.Literal && rseg.value != segs[i]) {
+                    matched = false
+                    break
+                }
+            }
+            if (!matched) continue
+            val existing = bestPrefixRule
+            if (existing == null || rule.literalCount > existing.literalCount) {
+                bestPrefixRule = rule
+            }
+        }
+        if (bestPrefixRule != null) {
+            if (bestPrefixRule.partitionIsLiteral) return bestPrefixRule.partitionSource
+            for (i in segs.indices) {
+                val rseg = bestPrefixRule.segments[i]
+                if (rseg is BoundarySegment.Param && rseg.name == bestPrefixRule.partitionSource) {
+                    return segs[i]
+                }
+            }
+        }
+
+        // 2. Explicit rule matching `path` directly (without auto-boundary fallback)
+        val directRule = matchBestRule(segs, currentRules)
+        if (directRule != null) {
+            resolveMatchedRule(directRule, segs)?.let { return it.partitionId }
+        }
+
+        // 3. Zero-config auto-boundary fallback: root segment
+        return if (isAuto) segs[0] else null
+    }
+
     companion object {
+        /**
+         * Creates a zero-config registry using uniform Firestore-style auto-boundaries
+         * (even depth = document record, odd depth >= 3 = field subpath, partitioned by root segment).
+         */
+        fun autoRegistry(): BoundaryRegistry = BoundaryRegistry(autoBoundary = true)
+
+        /**
+         * Creates a registry pre-populated with `/orgs/$orgId/...` per-org rules plus `autoBoundary` fallback.
+         */
         fun defaultRegistry(messageBuckets: Int = 8): BoundaryRegistry {
-            val reg = BoundaryRegistry()
+            val reg = BoundaryRegistry(autoBoundary = true)
             reg.addRule("/orgs/\$orgId", "orgId")
             reg.addRule("/orgs/\$orgId/users/\$userId", "orgId")
             reg.addRule("/orgs/\$orgId/posts/\$postId", "orgId")
@@ -377,7 +459,7 @@ data class OfflineSessionToken(
 
 class OfflineStore(
     private val storageDir: File? = null,
-    val boundaries: BoundaryRegistry = BoundaryRegistry.defaultRegistry(),
+    val boundaries: BoundaryRegistry = BoundaryRegistry.autoRegistry(),
     expectedIdentity: OfflineIdentityBinding? = null
 ) {
     private val lock = Any()
@@ -871,6 +953,7 @@ class OfflineStore(
 
     fun resolvePartitionId(path: String): String? {
         boundaries.resolve(path)?.let { return it.partitionId }
+        boundaries.resolveCollectionPartition(path)?.let { return it }
         return synchronized(lock) {
             val p = findParentRecordPath(path, records) ?: return@synchronized null
             records[p]?.partitionId?.takeIf { it.isNotEmpty() }

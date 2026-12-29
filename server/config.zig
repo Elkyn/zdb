@@ -102,7 +102,6 @@ pub const ServerConfig = struct {
     node_id: []u8,
     peers: [][]u8,
     core_endpoints: [][]u8,
-    message_buckets: u32 = 8,
     raft_groups: u32 = 1,
     raft_enabled: bool = false,
     raft_enabled_explicit: bool = false,
@@ -149,7 +148,7 @@ pub const ServerConfig = struct {
         errdefer allocator.free(raft_listen);
         const archive_endpoint = try allocator.dupe(u8, "");
         errdefer allocator.free(archive_endpoint);
-        const archive_bucket = try allocator.dupe(u8, "");
+        const archive_bucket = try allocator.dupe(u8, "zdb-backups");
         errdefer allocator.free(archive_bucket);
         const archive_signing_key = try allocator.dupe(u8, "");
         errdefer allocator.free(archive_signing_key);
@@ -394,6 +393,7 @@ pub const ServerConfig = struct {
         }
         if (env.get("ZDB_HTTP_ADDR")) |v| {
             try replaceString(cfg.allocator, &cfg.listen, v);
+            state.explicit_listen = true;
         }
         if (env.get("PORT")) |port_str| {
             const port = std.fmt.parseInt(u16, port_str, 10) catch {
@@ -431,7 +431,7 @@ pub const ServerConfig = struct {
             try replaceList(cfg.allocator, &cfg.peers, v);
         }
         if (env.get("ZDB_RAFT_ENABLED")) |v| {
-            cfg.raft_enabled = parseBoolLoose(v);
+            cfg.raft_enabled = parseBoolChecked(v, .env, "ZDB_RAFT_ENABLED", diag);
             cfg.raft_enabled_explicit = true;
         }
         if (env.get("ZDB_CORE_ENDPOINTS")) |v| {
@@ -441,7 +441,7 @@ pub const ServerConfig = struct {
             try replaceString(cfg.allocator, &cfg.archive_endpoint, v);
         }
         if (env.get("ZDB_ARCHIVE_BUCKET")) |v| {
-            try replaceString(cfg.allocator, &cfg.archive_bucket, v);
+            if (v.len > 0) try replaceString(cfg.allocator, &cfg.archive_bucket, v);
         }
         if (env.get("ZDB_ARCHIVE_SIGNING_KEY")) |v| {
             try replaceString(cfg.allocator, &cfg.archive_signing_key, v);
@@ -526,23 +526,17 @@ pub const ServerConfig = struct {
             };
         }
         if (env.get("ZDB_DEV")) |v| {
-            cfg.dev_mode = parseBoolLoose(v);
+            cfg.dev_mode = parseBoolChecked(v, .env, "ZDB_DEV", diag);
         }
         if (env.get("ZDB_ALLOW_ANONYMOUS_DEV")) |v| {
-            cfg.allow_anonymous_dev = parseBoolLoose(v);
+            cfg.allow_anonymous_dev = parseBoolChecked(v, .env, "ZDB_ALLOW_ANONYMOUS_DEV", diag);
             state.explicit_allow_anon = true;
         }
         if (env.get("ZDB_UNSAFE_DEV_BIND")) |v| {
-            cfg.unsafe_dev_bind = parseBoolLoose(v);
+            cfg.unsafe_dev_bind = parseBoolChecked(v, .env, "ZDB_UNSAFE_DEV_BIND", diag);
         }
         if (env.get("ZDB_METRICS_REQUIRE_AUTH")) |v| {
-            cfg.metrics_require_auth = parseBoolLoose(v);
-        }
-        if (env.get("ZDB_MESSAGE_BUCKETS")) |v| {
-            cfg.message_buckets = std.fmt.parseInt(u32, v, 10) catch {
-                recordDiag(diag, .env, "ZDB_MESSAGE_BUCKETS", v, "expected unsigned 32-bit integer");
-                return error.InvalidNumber;
-            };
+            cfg.metrics_require_auth = parseBoolChecked(v, .env, "ZDB_METRICS_REQUIRE_AUTH", diag);
         }
         if (env.get("ZDB_UNINDEXED_SCAN_THRESHOLD")) |v| {
             cfg.unindexed_scan_threshold = std.fmt.parseInt(u32, v, 10) catch {
@@ -610,24 +604,24 @@ pub const ServerConfig = struct {
             }
 
             if (std.mem.eql(u8, key, "allow-anonymous-dev")) {
-                cfg.allow_anonymous_dev = if (val_opt) |v| parseBoolLoose(v) else true;
+                cfg.allow_anonymous_dev = if (val_opt) |v| parseBoolChecked(v, .flag, "--allow-anonymous-dev", diag) else true;
                 state.explicit_allow_anon = true;
                 continue;
             }
             if (std.mem.eql(u8, key, "unsafe-dev-bind")) {
-                cfg.unsafe_dev_bind = if (val_opt) |v| parseBoolLoose(v) else true;
+                cfg.unsafe_dev_bind = if (val_opt) |v| parseBoolChecked(v, .flag, "--unsafe-dev-bind", diag) else true;
                 continue;
             }
             if (std.mem.eql(u8, key, "metrics-require-auth")) {
-                cfg.metrics_require_auth = if (val_opt) |v| parseBoolLoose(v) else true;
+                cfg.metrics_require_auth = if (val_opt) |v| parseBoolChecked(v, .flag, "--metrics-require-auth", diag) else true;
                 continue;
             }
             if (std.mem.eql(u8, key, "dev")) {
-                cfg.dev_mode = if (val_opt) |v| parseBoolLoose(v) else true;
+                cfg.dev_mode = if (val_opt) |v| parseBoolChecked(v, .flag, "--dev", diag) else true;
                 continue;
             }
             if (std.mem.eql(u8, key, "raft-enabled")) {
-                cfg.raft_enabled = if (val_opt) |v| parseBoolLoose(v) else true;
+                cfg.raft_enabled = if (val_opt) |v| parseBoolChecked(v, .flag, "--raft-enabled", diag) else true;
                 cfg.raft_enabled_explicit = true;
                 continue;
             }
@@ -663,7 +657,7 @@ pub const ServerConfig = struct {
             } else if (std.mem.eql(u8, key, "archive-endpoint")) {
                 try replaceString(cfg.allocator, &cfg.archive_endpoint, val);
             } else if (std.mem.eql(u8, key, "archive-bucket")) {
-                try replaceString(cfg.allocator, &cfg.archive_bucket, val);
+                if (val.len > 0) try replaceString(cfg.allocator, &cfg.archive_bucket, val);
             } else if (std.mem.eql(u8, key, "archive-signing-key")) {
                 try replaceString(cfg.allocator, &cfg.archive_signing_key, val);
             } else if (std.mem.eql(u8, key, "archive-bearer-token")) {
@@ -743,11 +737,6 @@ pub const ServerConfig = struct {
                 try replaceList(cfg.allocator, &cfg.peers, val);
             } else if (std.mem.eql(u8, key, "core-endpoints")) {
                 try replaceList(cfg.allocator, &cfg.core_endpoints, val);
-            } else if (std.mem.eql(u8, key, "message-buckets")) {
-                cfg.message_buckets = std.fmt.parseInt(u32, val, 10) catch {
-                    recordDiag(diag, .flag, "--message-buckets", val, "expected unsigned 32-bit integer");
-                    return error.InvalidNumber;
-                };
             } else if (std.mem.eql(u8, key, "ws-max-pending-bytes")) {
                 cfg.ws_max_pending_bytes = std.fmt.parseInt(usize, val, 10) catch {
                     recordDiag(diag, .flag, "--ws-max-pending-bytes", val, "expected unsigned integer");
@@ -850,7 +839,6 @@ fn isKnownValueFlag(key: []const u8) bool {
         "peers",
         "raft-peers",
         "core-endpoints",
-        "message-buckets",
         "ws-max-pending-bytes",
         "ws-max-subs-per-conn",
         "ws-idle-timeout-sec",
@@ -898,20 +886,40 @@ pub fn isLoopbackHost(raw_host: []const u8) bool {
     return false;
 }
 
-fn parseBoolLoose(v: []const u8) bool {
-    return std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "yes");
-}
-
-fn extractHost(listen: []const u8) []const u8 {
-    if (std.mem.startsWith(u8, listen, "[")) {
-        if (std.mem.findScalar(u8, listen, ']')) |end| {
-            return listen[0 .. end + 1];
-        }
+fn parseBoolChecked(
+    v: []const u8,
+    source: enum { flag, env },
+    name: []const u8,
+    diag: ?*ParseDiagnostic,
+) bool {
+    const trimmed = std.mem.trim(u8, v, " \t\r\n");
+    if (std.mem.eql(u8, trimmed, "1") or
+        std.ascii.eqlIgnoreCase(trimmed, "true") or
+        std.ascii.eqlIgnoreCase(trimmed, "yes") or
+        std.ascii.eqlIgnoreCase(trimmed, "on"))
+    {
+        return true;
     }
-    if (std.mem.findScalarLast(u8, listen, ':')) |colon| {
-        return listen[0..colon];
+    if (trimmed.len == 0 or
+        std.mem.eql(u8, trimmed, "0") or
+        std.ascii.eqlIgnoreCase(trimmed, "false") or
+        std.ascii.eqlIgnoreCase(trimmed, "no") or
+        std.ascii.eqlIgnoreCase(trimmed, "off"))
+    {
+        return false;
     }
-    return "0.0.0.0";
+    ServerConfig.recordDiag(
+        diag,
+        if (source == .env) .env else .flag,
+        name,
+        v,
+        "unrecognized boolean value (expected true/false, 1/0, yes/no, on/off); treating as false",
+    );
+    std.log.warn(
+        "unrecognized boolean {s} '{s}' (value='{s}'); expected true/false/1/0/yes/no/on/off, treating as false",
+        .{ if (source == .env) "env var" else "flag", name, v },
+    );
+    return false;
 }
 
 fn replaceString(allocator: Allocator, slot: *[]u8, val: []const u8) Allocator.Error!void {
@@ -1078,5 +1086,43 @@ test "ServerConfig parses S3 SigV4 credentials (ZDB_* with AWS_* fallback) and m
         try testing.expectEqualStrings("us-west-2", cfg.archive_region);
         try testing.expectEqualStrings("cli-token", cfg.archive_session_token);
         try testing.expect(cfg.metrics_require_auth);
+    }
+}
+
+test "ServerConfig ZDB_HTTP_ADDR overrides PORT, archive_bucket defaults to zdb-backups, and invalid bool records diagnostic" {
+    const testing = std.testing;
+
+    // 1. ZDB_HTTP_ADDR takes precedence over PORT and default archive_bucket is zdb-backups
+    {
+        var env = std.process.Environ.Map.init(testing.allocator);
+        defer env.deinit();
+        try env.put("ZDB_HTTP_ADDR", "127.0.0.1:9999");
+        try env.put("PORT", "8080");
+
+        var cfg = try ServerConfig.parseSlice(testing.allocator, &.{}, &env);
+        defer cfg.deinit();
+        try testing.expectEqualStrings("127.0.0.1:9999", cfg.listen);
+        try testing.expectEqualStrings("zdb-backups", cfg.archive_bucket);
+    }
+
+    // 2. Removed --message-buckets flag is rejected as InvalidFlag
+    {
+        try testing.expectError(
+            error.InvalidFlag,
+            ServerConfig.parseSlice(testing.allocator, &.{"--message-buckets=16"}, null),
+        );
+    }
+
+    // 3. Unrecognized boolean records diagnostic and evaluates to false
+    {
+        var env = std.process.Environ.Map.init(testing.allocator);
+        defer env.deinit();
+        try env.put("ZDB_METRICS_REQUIRE_AUTH", "ture");
+        var diag = ParseDiagnostic{};
+        var cfg = try ServerConfig.parseSliceWithDiagnostics(testing.allocator, &.{}, &env, &diag);
+        defer cfg.deinit();
+        try testing.expect(!cfg.metrics_require_auth);
+        try testing.expectEqualStrings("ZDB_METRICS_REQUIRE_AUTH", diag.nameSlice());
+        try testing.expectEqualStrings("ture", diag.valueSlice());
     }
 }

@@ -104,7 +104,7 @@ pub const FfiResultView = struct {
 /// Encodes `[u32_le status | payload]` for wasm32 / C-ABI flat result buffers.
 pub fn encodeFfiResult(allocator: Allocator, status: ErrorCode, payload: []const u8) Allocator.Error![]u8 {
     const out = try allocator.alloc(u8, 4 + payload.len);
-    std.mem.writeInt(u32, out[0..4], @intFromEnum(status), .little);
+    std.mem.writeInt(u32, out[0..4], @backingInt(status), .little);
     if (payload.len > 0) {
         @memcpy(out[4..], payload);
     }

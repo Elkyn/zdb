@@ -61,10 +61,9 @@ test {
     _ = fulltext;
     _ = global_index;
     _ = security_catalog;
-    _ = @import("../sim/jalon3_dst.zig");
 }
 
-test "PartitionEngine matches ReferenceEngine Jalon 0 mutation, generation, and subpath semantics" {
+test "PartitionEngine matches ReferenceEngine canonical mutation, generation, and subpath semantics" {
     const std = @import("std");
     const testing = std.testing;
     const model = @import("../model/mod.zig");
@@ -449,14 +448,14 @@ test "Receipts, ChangeJournal retention floor, OCC phantom conflicts, and bounde
     const codec = @import("../codec/mod.zig").storage_codec;
     var start_buf: std.ArrayList(u8) = .empty;
     defer start_buf.deinit(testing.allocator);
-    try start_buf.append(testing.allocator, @intFromEnum(codec.KeyFamily.index));
+    try start_buf.append(testing.allocator, @backingInt(codec.KeyFamily.index));
     try codec.encodeBytes(&start_buf, testing.allocator, "acme");
     try codec.encodeU32Be(&start_buf, testing.allocator, 1);
     try codec.encodeKeyValue(&start_buf, testing.allocator, .{ .int64 = 5 });
 
     var end_buf: std.ArrayList(u8) = .empty;
     defer end_buf.deinit(testing.allocator);
-    try end_buf.append(testing.allocator, @intFromEnum(codec.KeyFamily.index));
+    try end_buf.append(testing.allocator, @backingInt(codec.KeyFamily.index));
     try codec.encodeBytes(&end_buf, testing.allocator, "acme");
     try codec.encodeU32Be(&end_buf, testing.allocator, 1);
     try codec.encodeKeyValue(&end_buf, testing.allocator, .{ .int64 = 20 });

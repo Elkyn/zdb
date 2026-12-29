@@ -382,7 +382,7 @@ fn napiRegisterIndex(env: napi_env, cbinfo: napi_callback_info) callconv(.c) ?na
     if (st != .ok) return throwStatusError(env, st);
 
     var out: napi_value = undefined;
-    _ = napi_create_uint32(env, @intFromEnum(st), &out);
+    _ = napi_create_uint32(env, @backingInt(st), &out);
     return out;
 }
 
@@ -408,7 +408,7 @@ fn napiRegisterPolicy(env: napi_env, cbinfo: napi_callback_info) callconv(.c) ?n
     if (st != .ok) return throwStatusError(env, st);
 
     var out: napi_value = undefined;
-    _ = napi_create_uint32(env, @intFromEnum(st), &out);
+    _ = napi_create_uint32(env, @backingInt(st), &out);
     return out;
 }
 

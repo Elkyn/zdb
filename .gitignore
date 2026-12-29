@@ -1,12 +1,23 @@
 .zig-cache/
 zig-out/
+zdb_data/
 node_modules/
 sdks/swift/.build/
 sdks/swift/.swiftpm/
 sdks/kotlin/.gradle/
+sdks/kotlin/.kotlin/
 sdks/kotlin/build/
+local.properties
 sdks/typescript/dist/
 sdks/react/dist/
+*.tsbuildinfo
+*.log
+*.tgz
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
 .DS_Store
 
 examples/**/.zdb_*_data/

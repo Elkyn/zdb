@@ -184,9 +184,9 @@ struct ZdbSwiftTests {
         }
         #expect(gotCasConflict)
 
-        // Single-partition transaction across two records
+        // Single-partition transaction across two records (auto-boundary maps /orgs/... -> "orgs")
         let txReceipt = try await db.at("/").transaction(
-            partitionId: "acme",
+            partitionId: "orgs",
             ops: [
                 TxSubOp(op: .set, path: "/orgs/acme/posts/p3", payload: .object(["likes": .int64(10)])),
                 TxSubOp(op: .set, path: "/orgs/acme/posts/p4", payload: .object(["likes": .int64(25)])),
@@ -202,9 +202,9 @@ struct ZdbSwiftTests {
         var gotCrossPart = false
         do {
             _ = try await db.at("/").transaction(
-                partitionId: "acme",
+                partitionId: "orgs",
                 ops: [
-                    TxSubOp(op: .set, path: "/orgs/other/posts/p1", payload: .object(["likes": .int64(1)])),
+                    TxSubOp(op: .set, path: "/tasks/t1", payload: .object(["likes": .int64(1)])),
                 ]
             )
         } catch let err as ZdbError {
@@ -232,7 +232,7 @@ struct ZdbSwiftTests {
         let db = try ZdbClient(transport: engine)
 
         let txReceipt = try await db.at("/").transaction(
-            partitionId: "acme",
+            partitionId: "orgs",
             ops: [
                 TxSubOp(
                     op: .set,
@@ -444,7 +444,7 @@ struct ZdbSwiftTests {
         let dbReloaded = try ZdbClient(transport: engine, store: reloadedStore, isOnline: false)
 
         // Replay both mutations cleanly while record is alive
-        let reportOk = try await dbReloaded.reconnect(partitions: ["acme"])
+        let reportOk = try await dbReloaded.reconnect(partitions: ["orgs"])
         #expect(reportOk.flushedCount == 2)
         #expect(reportOk.rejected.isEmpty)
         #expect(reloadedStore.pendingCount() == 0)
@@ -469,7 +469,7 @@ struct ZdbSwiftTests {
             op: .delete,
             path: "/orgs/acme/posts/p9"
         ))
-        let reportConflict = try await dbReloaded.reconnect(partitions: ["acme"])
+        let reportConflict = try await dbReloaded.reconnect(partitions: ["orgs"])
         #expect(reportConflict.rejected.count == 1)
         #expect(reportConflict.rejected[0].error.code == .recordDeleted)
         let afterServerRead = try await dbReloaded.at("/orgs/acme/posts/p9").get()
@@ -495,7 +495,7 @@ struct ZdbSwiftTests {
             path: "/orgs/acme/posts/p10",
             payload: .object(["name": .string("Recreated")])
         ))
-        let reportGenMismatch = try await dbReloaded.reconnect(partitions: ["acme"])
+        let reportGenMismatch = try await dbReloaded.reconnect(partitions: ["orgs"])
         #expect(reportGenMismatch.rejected.count == 1)
         #expect(reportGenMismatch.rejected[0].error.code == .generationMismatch)
         let p10After = try await dbReloaded.at("/orgs/acme/posts/p10").get()
@@ -504,7 +504,7 @@ struct ZdbSwiftTests {
         // Verify database_epoch change triggers clean cache reset
         try reloadedStore.putRecord(
             RecordEnvelope(
-                partitionId: "acme",
+                partitionId: "orgs",
                 path: "/orgs/acme/posts/stale",
                 revision: 999,
                 generation: 1,
@@ -520,8 +520,8 @@ struct ZdbSwiftTests {
 
     @Test("Subpath offline overlay without pre-cached parent, ChangeEvent.update field deletion, tombstone anti-resurrection, FIFO outbox, and offline includeRefs")
     func testOfflineBoundaryOverlayUpdateDeletionTombstonesFifoAndIncludeRefs() async throws {
-        let dbDir = try makeTempDir("wave1_db")
-        let offlineDir = try makeTempDir("wave1_offline")
+        let dbDir = try makeTempDir("offline_overlay_db")
+        let offlineDir = try makeTempDir("offline_overlay_store")
         defer {
             try? FileManager.default.removeItem(at: dbDir)
             try? FileManager.default.removeItem(at: offlineDir)
@@ -558,7 +558,7 @@ struct ZdbSwiftTests {
         // 3. ChangeEvent.update replaces payload (removing deleted fields)
         try store.applyChangeEvents([
             ChangeEvent(
-                partitionId: "acme",
+                partitionId: "orgs",
                 revision: 99,
                 ordinal: 0,
                 txId: 10,
@@ -638,7 +638,7 @@ struct ZdbSwiftTests {
         #expect(store.cachedRecord(at: "/orgs/acme/posts/p_ref") == nil)
     }
 
-    // MARK: - Security Wave D Tests (Findings #11 & #16)
+    // MARK: - Offline Identity Isolation & Hostile Wire Input Tests
 
     private static func makeFakeJwt(_ claims: [String: Any]) throws -> String {
         func b64url(_ data: Data) -> String {
@@ -714,9 +714,9 @@ struct ZdbSwiftTests {
         }
     }
 
-    @Test("Finding #11: Swift OfflineStore isolates cached reads and outbox across authenticated identities")
+    @Test("OfflineStore isolates cached reads and outbox across authenticated identities")
     func testOfflineIdentityIsolation() async throws {
-        let offlineDir = try makeTempDir("sec_f11_identity")
+        let offlineDir = try makeTempDir("offline_identity_isolation")
         defer { try? FileManager.default.removeItem(at: offlineDir) }
 
         let secretRec = RecordEnvelope(
@@ -842,7 +842,7 @@ struct ZdbSwiftTests {
         #expect(storeOtherTenant.readWithOverlay(at: "/orgs/acme/posts/bob-draft").data.isAbsent)
     }
 
-    @Test("Finding #16: Swift WireCodec rejects count=0xffffffff, truncation, depth 65, and dense node bombs")
+    @Test("WireCodec rejects count=0xffffffff, truncation, depth 65, and dense node bombs")
     func testWireCodecHostileVectors() throws {
         // 1. Array count = 0xffffffff
         let hugeArr = Data([ZdbValueTag.array.rawValue, 0xff, 0xff, 0xff, 0xff])
@@ -902,7 +902,7 @@ struct ZdbSwiftTests {
         }
     }
 
-    // MARK: - Pass 2 Finding #5: Stale Generation Cache & Outbox Flush Protection
+    // MARK: - Stale Auth Generation Cache & Outbox Flush Protection
 
     private final class GatedIdentityTransport: ZdbTransport, @unchecked Sendable {
         let defaultClientId = "swift-gated"
@@ -1042,8 +1042,8 @@ struct ZdbSwiftTests {
         }
     }
 
-    @Test("Pass 2 Finding #5: Stale generation query completion and outbox flush are rejected across account switch")
-    func testPass2Finding5StaleGenerationCacheAndOutboxFlush() async throws {
+    @Test("Stale generation query completion and outbox flush are rejected across account switch")
+    func testStaleGenerationCacheAndOutboxFlush() async throws {
         let tokenAlice = try Self.makeFakeJwt([
             "iss": "https://auth.example.com",
             "aud": "zdb-api",
@@ -1156,11 +1156,11 @@ struct ZdbSwiftTests {
         #expect(store.cachedRecord(at: "/orgs/acme/posts/alice-m1") == nil)
     }
 
-    // MARK: - Wave 5 F8: Multi-Page Mid-Revision Reconnect, Crash-Resume & onConflict Resolver
+    // MARK: - Multi-Page Mid-Revision Reconnect, Crash-Resume & onConflict Resolver
 
-    private final class F8MockTransport: ZdbTransport, @unchecked Sendable {
+    private final class MultiPageReconnectMockTransport: ZdbTransport, @unchecked Sendable {
         private let lock = NSLock()
-        public let defaultClientId: String = "f8-swift"
+        public let defaultClientId: String = "reconnect-swift"
         private var mutSeq: UInt64 = 1
 
         var pullCalls: [(partitionId: String, afterRevision: UInt64, afterOrdinal: UInt32?)] = []
@@ -1180,7 +1180,7 @@ struct ZdbSwiftTests {
         }
 
         func authenticate(_ token: String) async throws -> AuthResp {
-            AuthResp(authenticated: true, subject: "f8-user", securityVersion: 1)
+            AuthResp(authenticated: true, subject: "sync-user", securityVersion: 1)
         }
 
         func executeQuery(_ req: QueryRequest) async throws -> QueryResponse {
@@ -1273,12 +1273,12 @@ struct ZdbSwiftTests {
         }
     }
 
-    @Test("F8-Swift: Multi-page mid-revision (revision, ordinal) reconnect loop and crash-resume without losing events")
-    func testF8MultiPageMidRevisionReconnectAndCrashResume() async throws {
-        let offlineDir = try makeTempDir("f8_midrev_crash")
+    @Test("Multi-page mid-revision (revision, ordinal) reconnect loop and crash-resume without losing events")
+    func testMultiPageMidRevisionReconnectAndCrashResume() async throws {
+        let offlineDir = try makeTempDir("midrev_crash_resume")
         defer { try? FileManager.default.removeItem(at: offlineDir) }
 
-        let transport = F8MockTransport()
+        let transport = MultiPageReconnectMockTransport()
         transport.pageSize = 2
         transport.journalEvents = [
             ChangeEvent(partitionId: "acme", revision: 5, ordinal: 0, txId: 5, mutationId: "tx5", recordPath: "/orgs/acme/posts/p1", op: .insert, changedFields: [], beforeIndexedFields: .absent, afterOrDelta: .object(["title": .string("Ord0")])),
@@ -1329,12 +1329,12 @@ struct ZdbSwiftTests {
         }
     }
 
-    @Test("F8-Swift: RECEIPT_EXPIRED onConflict resolver retryWith fresh mutationId, discard, and durable pendingConflicts quarantine")
-    func testF8ConflictResolverAndDurablePendingConflicts() async throws {
-        let offlineDir = try makeTempDir("f8_conflicts")
+    @Test("RECEIPT_EXPIRED onConflict resolver retryWith fresh mutationId, discard, and durable pendingConflicts quarantine")
+    func testConflictResolverAndDurablePendingConflicts() async throws {
+        let offlineDir = try makeTempDir("offline_conflicts")
         defer { try? FileManager.default.removeItem(at: offlineDir) }
 
-        let transport = F8MockTransport()
+        let transport = MultiPageReconnectMockTransport()
         transport.serverRecords["/orgs/acme/posts/p1"] = RecordEnvelope(
             partitionId: "acme",
             path: "/orgs/acme/posts/p1",
@@ -1409,8 +1409,8 @@ struct ZdbSwiftTests {
         #expect(reloadedStore.pendingConflicts()[0].mutation.mutationId == "m-no-resolver")
     }
 
-    private final class G6EpochMockTransport: ZdbTransport, @unchecked Sendable {
-        let defaultClientId = "g6-swift"
+    private final class EpochResyncMockTransport: ZdbTransport, @unchecked Sendable {
+        let defaultClientId = "epoch-swift"
         private let lock = NSLock()
         struct PullCall: Equatable {
             let partitionId: String
@@ -1421,9 +1421,9 @@ struct ZdbSwiftTests {
         var pullCalls: [PullCall] = []
         var handler: (@Sendable (String, UInt64, UInt64?, UInt32?) throws -> SyncPullResp)?
 
-        func nextMutationId() -> String { "g6-m" }
+        func nextMutationId() -> String { "epoch-m" }
         func authenticate(_ token: String) async throws -> AuthResp {
-            AuthResp(authenticated: true, subject: "g6", securityVersion: 1)
+            AuthResp(authenticated: true, subject: "epoch-user", securityVersion: 1)
         }
         func executeQuery(_ req: QueryRequest) async throws -> QueryResponse {
             QueryResponse(snapshotRevision: 1, databaseEpoch: 1, count: 0, items: [], nextPageCursor: nil, includedRefs: [])
@@ -1455,18 +1455,18 @@ struct ZdbSwiftTests {
         }
     }
 
-    @Test("G6-Swift: Epoch change mid-reconnect passes expectedEpoch, discards obsolete-cursor response, restarts from (0, nil), and reports incomplete when capped")
-    func testG6EpochChangeMidReconnectAndIncompleteFlag() async throws {
+    @Test("Epoch change mid-reconnect passes expectedEpoch, discards obsolete-cursor response, restarts from (0, nil), and reports incomplete when capped")
+    func testEpochChangeMidReconnectAndIncompleteFlag() async throws {
         // 1. Server returns response with new databaseEpoch=2 for obsolete cursor (50, nil) -> MUST discard & restart from (0, nil)
         do {
             let store = try OfflineStore()
             try store.putRecord(
-                RecordEnvelope(partitionId: "acme", path: "/orgs/acme/posts/stale", revision: 50, generation: 1, deleted: false, payload: .object(["title": .string("StaleEpoch1")])),
+                RecordEnvelope(partitionId: "orgs", path: "/orgs/acme/posts/stale", revision: 50, generation: 1, deleted: false, payload: .object(["title": .string("StaleEpoch1")])),
                 databaseEpoch: 1
             )
-            try store.setPartitionRevision("acme", revision: 50, databaseEpoch: 1)
+            try store.setPartitionRevision("orgs", revision: 50, databaseEpoch: 1)
 
-            let transport = G6EpochMockTransport()
+            let transport = EpochResyncMockTransport()
             transport.handler = { pid, afterRev, expectedEpoch, _ in
                 if afterRev == 50 {
                     // Obsolete-cursor response under new epoch 2 with poison event that MUST BE DISCARDED
@@ -1497,7 +1497,7 @@ struct ZdbSwiftTests {
             }
 
             let client = try ZdbClient(transport: transport, store: store, isOnline: false)
-            let rep = try await client.reconnect(partitions: ["acme"])
+            let rep = try await client.reconnect(partitions: ["orgs"])
 
             #expect(rep.epochReset == true)
             #expect(rep.incomplete == false)
@@ -1508,20 +1508,20 @@ struct ZdbSwiftTests {
             #expect(store.cachedRecord(at: "/orgs/acme/posts/fresh")?.payload.objectValue?["title"] == .string("FreshEpoch2"))
 
             #expect(transport.pullCalls.count == 2)
-            #expect(transport.pullCalls[0] == .init(partitionId: "acme", afterRevision: 50, expectedEpoch: 1, afterOrdinal: nil))
-            #expect(transport.pullCalls[1] == .init(partitionId: "acme", afterRevision: 0, expectedEpoch: 2, afterOrdinal: nil))
+            #expect(transport.pullCalls[0] == .init(partitionId: "orgs", afterRevision: 50, expectedEpoch: 1, afterOrdinal: nil))
+            #expect(transport.pullCalls[1] == .init(partitionId: "orgs", afterRevision: 0, expectedEpoch: 2, afterOrdinal: nil))
         }
 
         // 2. Server throws FORCE_RESYNC on expectedEpoch mismatch -> clears cache, updates epoch, restarts from (0, nil)
         do {
             let store = try OfflineStore()
             try store.putRecord(
-                RecordEnvelope(partitionId: "acme", path: "/orgs/acme/posts/old", revision: 20, generation: 1, deleted: false, payload: .object(["title": .string("Old")])),
+                RecordEnvelope(partitionId: "orgs", path: "/orgs/acme/posts/old", revision: 20, generation: 1, deleted: false, payload: .object(["title": .string("Old")])),
                 databaseEpoch: 1
             )
-            try store.setPartitionRevision("acme", revision: 20, databaseEpoch: 1)
+            try store.setPartitionRevision("orgs", revision: 20, databaseEpoch: 1)
 
-            let transport = G6EpochMockTransport()
+            let transport = EpochResyncMockTransport()
             transport.handler = { pid, afterRev, expectedEpoch, _ in
                 if expectedEpoch == 1 {
                     throw ZdbError(code: .forceResync, message: "database_epoch mismatch")
@@ -1540,7 +1540,7 @@ struct ZdbSwiftTests {
             }
 
             let client = try ZdbClient(transport: transport, store: store, isOnline: false)
-            let rep = try await client.reconnect(partitions: ["acme"])
+            let rep = try await client.reconnect(partitions: ["orgs"])
 
             #expect(rep.epochReset == true)
             #expect(rep.incomplete == false)
@@ -1556,7 +1556,7 @@ struct ZdbSwiftTests {
         // 3. maxSyncPullPages cap hit while hasMore == true -> report.incomplete == true
         do {
             let store = try OfflineStore()
-            let transport = G6EpochMockTransport()
+            let transport = EpochResyncMockTransport()
             transport.handler = { pid, afterRev, _, _ in
                 let nextRev = afterRev + 1
                 return SyncPullResp(
@@ -1573,10 +1573,68 @@ struct ZdbSwiftTests {
             }
 
             let client = try ZdbClient(transport: transport, store: store, isOnline: false, maxSyncPullPages: 2)
-            let rep = try await client.reconnect(partitions: ["acme"])
+            let rep = try await client.reconnect(partitions: ["orgs"])
             #expect(rep.incomplete == true)
             #expect(rep.pulledEvents == 2)
             #expect(transport.pullCalls.count == 2)
         }
+    }
+
+    @Test("BoundaryRegistry.autoRegistry resolves arbitrary nested paths identically to Zig initAuto and supports opt-in rules")
+    func testAutoBoundaryRegistryParityWithZigInitAuto() throws {
+        let reg = BoundaryRegistry.autoRegistry()
+
+        let rTask = try #require(reg.resolve("/tasks/t1"))
+        #expect(rTask.partitionId == "tasks")
+        #expect(rTask.boundaryPath == "/tasks/t1")
+        #expect(rTask.subpath == "")
+        #expect(rTask.rulePattern == "/auto")
+
+        let rOrgTask = try #require(reg.resolve("/orgs/acme/tasks/t1"))
+        #expect(rOrgTask.partitionId == "orgs")
+        #expect(rOrgTask.boundaryPath == "/orgs/acme/tasks/t1")
+        #expect(rOrgTask.subpath == "")
+        #expect(rOrgTask.rulePattern == "/auto")
+
+        let rSub = try #require(reg.resolve("/orgs/acme/tasks/t1/title"))
+        #expect(rSub.partitionId == "orgs")
+        #expect(rSub.boundaryPath == "/orgs/acme/tasks/t1")
+        #expect(rSub.subpath == "title")
+        #expect(rSub.rulePattern == "/auto")
+
+        // Single-segment collection path has no document boundary, resolves via resolveCollectionPartition
+        #expect(reg.resolve("/tasks") == nil)
+        #expect(reg.resolve("/") == nil)
+        #expect(reg.resolveCollectionPartition("/tasks") == "tasks")
+        #expect(reg.resolveCollectionPartition("/orgs/acme/tasks") == "orgs")
+
+        // OfflineStore defaults to autoRegistry() and overlays /tasks/t1 + /tasks/t1/title cleanly
+        let store = try OfflineStore()
+        #expect(store.boundaries.autoBoundary == true)
+        #expect(store.resolvePartitionId(for: "/tasks/t1") == "tasks")
+        #expect(store.resolvePartitionId(for: "/tasks") == "tasks")
+        try store.enqueueMutation(PendingMutation(
+            clientId: "c1",
+            mutationId: "m1",
+            op: .set,
+            path: "/tasks/t1/title",
+            payload: .string("Ship Auto-Boundary")
+        ))
+        let overlaid = store.readWithOverlay(at: "/tasks/t1")
+        #expect(overlaid.pendingWrites == true)
+        #expect(overlaid.data.objectValue?["title"] == .string("Ship Auto-Boundary"))
+
+        // Opt-in explicit boundary rule overrides per-org bucketing while preserving auto-boundary fallback
+        try reg.addRule(
+            pattern: "/orgs/$orgId/messages/$messageId",
+            partitionSource: "orgId",
+            bucketVar: "messageId",
+            bucketCount: 8
+        )
+        let rMsg = try #require(reg.resolve("/orgs/acme/messages/m1"))
+        #expect(rMsg.partitionId == "acme#b\(ZdbValue.bucket("m1", n: 8))")
+        #expect(rMsg.boundaryPath == "/orgs/acme/messages/m1")
+        #expect(rMsg.subpath == "")
+        #expect(reg.resolve("/tasks/t2")?.partitionId == "tasks")
     }
 }

@@ -40,24 +40,24 @@ pub fn compress(allocator: Allocator, src: []const u8) Allocator.Error![]u8 {
     std.mem.writeInt(u32, out[1..5], @intCast(src.len), .little);
 
     if (src.len < mf_limit) {
-        out[0] = @intFromEnum(Mode.raw);
+        out[0] = @backingInt(Mode.raw);
         @memcpy(out[5 .. 5 + src.len], src);
         return allocator.realloc(out, 5 + src.len);
     }
 
     const comp_len = compressLz4Block(src, out[5..]) orelse {
-        out[0] = @intFromEnum(Mode.raw);
+        out[0] = @backingInt(Mode.raw);
         @memcpy(out[5 .. 5 + src.len], src);
         return allocator.realloc(out, 5 + src.len);
     };
 
     if (comp_len >= src.len) {
-        out[0] = @intFromEnum(Mode.raw);
+        out[0] = @backingInt(Mode.raw);
         @memcpy(out[5 .. 5 + src.len], src);
         return allocator.realloc(out, 5 + src.len);
     }
 
-    out[0] = @intFromEnum(Mode.lz4);
+    out[0] = @backingInt(Mode.lz4);
     return allocator.realloc(out, 5 + comp_len);
 }
 
@@ -400,7 +400,7 @@ test "decompress returns CorruptInput on extended-length 255 when fewer than 255
         0x01, // mode = lz4
         20, 0, 0, 0, // uncomp_len = 20
         0xF0, // token: lit_base = 15, match_base = 0
-        255,  // ext_len = 255 (> remaining 5 bytes!)
+        255, // ext_len = 255 (> remaining 5 bytes!)
         0,
     };
     try testing.expectError(error.CorruptInput, decompress(testing.allocator, &bad_lit_ext, 1024));
@@ -410,7 +410,8 @@ test "decompress returns CorruptInput on extended-length 255 when fewer than 255
         0x01, // mode = lz4
         20, 0, 0, 0, // uncomp_len = 20
         0x2F, // token: lit_base = 2, match_base = 15
-        'a', 'b',
+        'a',
+        'b',
         1, 0, // offset = 1
         255, // match ext_len = 255 (> remaining 14 bytes!)
         0,

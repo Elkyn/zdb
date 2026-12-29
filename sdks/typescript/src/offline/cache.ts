@@ -34,9 +34,9 @@ import {
 export interface BoundaryRuleDef {
   pattern: string;
   partitionSource: string;
-  partitionIsLiteral: boolean;
-  bucketVar: string | null;
-  bucketCount: number;
+  partitionIsLiteral?: boolean;
+  bucketVar?: string | null;
+  bucketCount?: number;
 }
 
 export interface ResolvedBoundary {
@@ -56,37 +56,9 @@ export class BoundaryRegistryTs {
   private readonly rules: ParsedRule[] = [];
   public autoBoundary = true;
 
-  static createDefault(messageBuckets = 8): BoundaryRegistryTs {
+  static createAuto(): BoundaryRegistryTs {
     const reg = new BoundaryRegistryTs();
     reg.autoBoundary = true;
-    reg.addRule({
-      pattern: "/orgs/$orgId",
-      partitionSource: "orgId",
-      partitionIsLiteral: false,
-      bucketVar: null,
-      bucketCount: 0,
-    });
-    reg.addRule({
-      pattern: "/orgs/$orgId/users/$userId",
-      partitionSource: "orgId",
-      partitionIsLiteral: false,
-      bucketVar: null,
-      bucketCount: 0,
-    });
-    reg.addRule({
-      pattern: "/orgs/$orgId/posts/$postId",
-      partitionSource: "orgId",
-      partitionIsLiteral: false,
-      bucketVar: null,
-      bucketCount: 0,
-    });
-    reg.addRule({
-      pattern: "/orgs/$orgId/messages/$messageId",
-      partitionSource: "orgId",
-      partitionIsLiteral: false,
-      bucketVar: "messageId",
-      bucketCount: messageBuckets,
-    });
     return reg;
   }
 
@@ -94,7 +66,14 @@ export class BoundaryRegistryTs {
     if (def.pattern.length < 2 || !def.pattern.startsWith("/") || def.pattern.endsWith("/")) {
       throw new Error(`Invalid boundary pattern: ${def.pattern}`);
     }
-    const rawSegs = def.pattern.slice(1).split("/");
+    const normalizedDef: BoundaryRuleDef = {
+      pattern: def.pattern,
+      partitionSource: def.partitionSource,
+      partitionIsLiteral: def.partitionIsLiteral ?? false,
+      bucketVar: def.bucketVar ?? null,
+      bucketCount: def.bucketCount ?? 0,
+    };
+    const rawSegs = normalizedDef.pattern.slice(1).split("/");
     let literalCount = 0;
     const segments = rawSegs.map((s) => {
       if (s.startsWith("$")) {
@@ -103,7 +82,7 @@ export class BoundaryRegistryTs {
       literalCount += 1;
       return { kind: "literal" as const, value: s };
     });
-    this.rules.push({ def, segments, literalCount });
+    this.rules.push({ def: normalizedDef, segments, literalCount });
   }
 
   listDefs(): BoundaryRuleDef[] {
@@ -168,9 +147,10 @@ export class BoundaryRegistryTs {
 
     if (partBase === null) return null;
     let partitionId = partBase;
-    if (best.def.bucketVar && best.def.bucketCount > 1) {
+    const bucketCount = best.def.bucketCount ?? 0;
+    if (best.def.bucketVar && bucketCount > 1) {
       if (bucketVal === null) return null;
-      const b = bucketFnv1a(bucketVal, best.def.bucketCount);
+      const b = bucketFnv1a(bucketVal, bucketCount);
       partitionId = `${partBase}#b${b}`;
     }
 
@@ -182,6 +162,56 @@ export class BoundaryRegistryTs {
       subpath,
       rulePattern: best.def.pattern,
     };
+  }
+
+  /**
+   * Resolves the `partitionId` for a collection/subscription target path, matching Zig
+   * `BoundaryRegistry.resolveCollectionPartition`:
+   * 1. Explicit rule whose parent collection prefix matches `rawPath`.
+   * 2. Explicit rule matching `rawPath` directly (without auto-boundary fallback).
+   * 3. Zero-config auto-boundary fallback (`segs[0]`) when enabled and `rawPath` is non-root.
+   */
+  resolveCollectionPartition(rawPath: string): string | null {
+    if (!isValidPath(rawPath) || rawPath === "/") return null;
+    const segs = rawPath.slice(1).split("/");
+    if (segs.length === 0) return null;
+
+    let bestRule: ParsedRule | null = null;
+    for (const rule of this.rules) {
+      if (rule.segments.length !== segs.length + 1) continue;
+      let matched = true;
+      for (let i = 0; i < segs.length; i++) {
+        const rs = rule.segments[i];
+        if (rs.kind === "literal" && rs.value !== segs[i]) {
+          matched = false;
+          break;
+        }
+      }
+      if (!matched) continue;
+      if (!bestRule || rule.literalCount > bestRule.literalCount) {
+        bestRule = rule;
+      }
+    }
+    if (bestRule) {
+      if (bestRule.def.partitionIsLiteral) return bestRule.def.partitionSource;
+      for (let i = 0; i < segs.length; i++) {
+        const rs = bestRule.segments[i];
+        if (rs.kind === "param" && rs.value === bestRule.def.partitionSource) {
+          return segs[i];
+        }
+      }
+    }
+
+    const savedAuto = this.autoBoundary;
+    this.autoBoundary = false;
+    const direct = this.resolve(rawPath);
+    this.autoBoundary = savedAuto;
+    if (direct) return direct.partitionId;
+
+    if (this.autoBoundary) {
+      return segs[0];
+    }
+    return null;
   }
 }
 
@@ -541,7 +571,7 @@ export class NormalizedRecordCache {
   private persistedIdentity: OfflineIdentityBinding | null = null;
   private authGeneration = 1;
 
-  constructor(storage: StorageBackend, boundaries = BoundaryRegistryTs.createDefault()) {
+  constructor(storage: StorageBackend, boundaries = BoundaryRegistryTs.createAuto()) {
     this.storage = storage;
     this.boundaries = boundaries;
   }
@@ -934,8 +964,10 @@ export class NormalizedRecordCache {
     }
     this.assertGeneration(gen);
 
-    const resolved = this.boundaries.resolve(req.path);
-    const pid = resolved?.partitionId ?? (resp.items[0]?.partitionId ?? "");
+    const resolvedPid = req.exactGet
+      ? this.boundaries.resolve(req.path)?.partitionId
+      : this.boundaries.resolveCollectionPartition(req.path);
+    const pid = resolvedPid ?? (resp.items[0]?.partitionId ?? "");
     if (pid) {
       const prevRev = this.partitionRevisions.get(pid) ?? 0n;
       if (resp.snapshotRevision > prevRev) {
@@ -1268,8 +1300,10 @@ export class NormalizedRecordCache {
       }
     }
 
-    const resolved = this.boundaries.resolve(req.path);
-    const partRev = resolved ? this.getPartitionRevision(resolved.partitionId) : 0n;
+    const partId = req.exactGet
+      ? this.boundaries.resolve(req.path)?.partitionId
+      : this.boundaries.resolveCollectionPartition(req.path);
+    const partRev = partId ? this.getPartitionRevision(partId) : 0n;
     return {
       covered: false,
       complete: false,
@@ -1290,8 +1324,10 @@ export class NormalizedRecordCache {
     if (this.databaseEpoch === 0n && databaseEpoch !== 0n) {
       this.databaseEpoch = databaseEpoch;
     }
-    const resolved = this.boundaries.resolve(req.path);
-    const pid = resolved?.partitionId ?? partitionIdHint ?? "";
+    const resolvedPid = req.exactGet
+      ? this.boundaries.resolve(req.path)?.partitionId
+      : this.boundaries.resolveCollectionPartition(req.path);
+    const pid = resolvedPid ?? partitionIdHint ?? "";
     if (pid) {
       const prevRev = this.partitionRevisions.get(pid) ?? 0n;
       if (revision > prevRev) {

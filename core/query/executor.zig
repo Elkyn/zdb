@@ -127,7 +127,7 @@ pub const Executor = struct {
         const start_ns = engine.clock.nowNs();
 
         // 1. Plan query (AST normalize, RLS injection, READY index selection, bounds)
-        // Note (F3): Executor runs strictly read-only under shared read lock; `owned_fulltext`
+        // Note: Executor runs strictly read-only under shared read lock; `owned_fulltext`
         // is maintained exclusively on write/init/online-build paths.
         const has_ft = engine.activeFulltextIndex() != null;
         const plan_out = try Planner.planWithFulltext(
@@ -1120,7 +1120,7 @@ fn invertOrder(ord: std.math.Order) std.math.Order {
     };
 }
 
-test "Wave 4A D4: auto-maintained FulltextIndex, honest EXPLAIN, count_only > 1000, and limit == max_scan_records lookahead" {
+test "auto-maintained FulltextIndex, honest EXPLAIN, count_only > 1000, and limit == max_scan_records lookahead" {
     const testing = std.testing;
     const io_mod = @import("../io/mod.zig");
 
@@ -1260,7 +1260,7 @@ test "Wave 4A D4: auto-maintained FulltextIndex, honest EXPLAIN, count_only > 10
     }
 }
 
-test "Wave 15 P4/S3: ordered index scan micro-batching, arena QueryResult, and exact lookahead without 21st clone" {
+test "ordered index scan micro-batching, arena QueryResult, and exact lookahead without 21st clone" {
     const testing = std.testing;
     const io_mod = @import("../io/mod.zig");
 
@@ -1354,7 +1354,7 @@ test "Wave 15 P4/S3: ordered index scan micro-batching, arena QueryResult, and e
     try testing.expectEqual(@as(i64, 0), p3.ok.items[4].payload.getField("score").int64);
 }
 
-test "Wave 16: flushed SSTable v2 Range+Sort query with zero-copy pinned-block decode, direct arena decode, and PreparedListPolicy RLS" {
+test "flushed SSTable v2 Range+Sort query with zero-copy pinned-block decode, direct arena decode, and PreparedListPolicy RLS" {
     const testing = std.testing;
     const io_mod = @import("../io/mod.zig");
 
@@ -1401,7 +1401,7 @@ test "Wave 16: flushed SSTable v2 Range+Sort query with zero-copy pinned-block d
         const doc = try model.buildCanonicalObject(testing.allocator, &.{
             .{ .key = "owner", .value = .{ .string = owner } },
             .{ .key = "score", .value = .{ .int64 = @intCast(i * 5) } },
-            .{ .key = "title", .value = .{ .string = "Wave 16 Pinned Block Zero Copy" } },
+            .{ .key = "title", .value = .{ .string = "Pinned Block Zero Copy" } },
         });
         defer doc.deinit(testing.allocator);
         (try pe.mutate(.{

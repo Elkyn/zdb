@@ -697,7 +697,7 @@ test "RaftTransport RPC binary framing roundtrips and checksum verification" {
     defer testing.allocator.free(raw);
     try testing.expectEqual(rpc_version, raw[4]);
 
-    // Wave 8 I3-raft: Incompatible Wave 6 (v1) frame with valid CRC32C MUST be rejected with UnsupportedVersion!
+    // Transport protocol v1 frames with valid CRC32C MUST be rejected with UnsupportedVersion.
     const v1_frame = try testing.allocator.dupe(u8, raw);
     defer testing.allocator.free(v1_frame);
     v1_frame[4] = 1;

@@ -4,11 +4,14 @@
  *
  * Behavior:
  * - Cleans `dist/` in the target package directory (default: current working directory).
- * - When `tsc` is installed and `tsconfig.build.json` is present, attempts to emit `.d.ts`
- *   (and `.js` if supported by the installed TypeScript version).
- * - Emits clean runnable ESM `.js` into `dist/` using Node 22+'s built-in
- *   `module.stripTypeScriptTypes` whenever `tsc` is unavailable or did not emit `.js`,
- *   rewriting relative `.ts` import/export specifiers to `.js`.
+ * - When `tsc` is installed and `tsconfig.build.json` is present, emits `.d.ts` (and `.js`
+ *   when supported by the installed TypeScript version) and fails cleanly if declaration
+ *   emission fails — preventing broken or missing `.d.ts` publishes.
+ * - Flattens nested `dist/<pkg>/src/` layouts caused by cross-package monorepo imports when
+ *   `--rewrite-sdk-imports` is enabled, and rewrites relative `../../typescript/src/...`
+ *   specifiers to `@zdb/sdk` / `@zdb/sdk/*` in BOTH emitted `.js` and `.d.ts` files.
+ * - Falls back to Node 22+'s built-in `module.stripTypeScriptTypes` to emit runnable ESM `.js`
+ *   when `tsc` is unavailable (unless `--require-dts` is passed).
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -18,12 +21,15 @@ import * as nodeModule from "node:module";
 const argv = process.argv.slice(2);
 let pkgDir = process.cwd();
 let rewriteSdkImports = false;
+let requireDts = false;
 
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === "--dir" && i + 1 < argv.length) {
     pkgDir = path.resolve(argv[++i]);
   } else if (argv[i] === "--rewrite-sdk-imports") {
     rewriteSdkImports = true;
+  } else if (argv[i] === "--require-dts") {
+    requireDts = true;
   }
 }
 
@@ -36,22 +42,24 @@ if (!fs.existsSync(srcDir)) {
   process.exit(1);
 }
 
-const SDK_SPECIFIER_MAP = new Map([
-  ["../../typescript/src/client.ts", "@zdb/sdk"],
-  ["../../typescript/src/types.ts", "@zdb/sdk/types"],
-  ["../../typescript/src/wire.ts", "@zdb/sdk/wire"],
-  ["../../typescript/src/builder.ts", "@zdb/sdk/builder"],
-  ["../../typescript/src/node_napi.ts", "@zdb/sdk/node"],
-  ["../../typescript/src/offline/index.ts", "@zdb/sdk/offline"],
-  ["../../typescript/src/client.js", "@zdb/sdk"],
-  ["../../typescript/src/types.js", "@zdb/sdk/types"],
-  ["../../typescript/src/wire.js", "@zdb/sdk/wire"],
-  ["../../typescript/src/builder.js", "@zdb/sdk/builder"],
-  ["../../typescript/src/node_napi.js", "@zdb/sdk/node"],
-  ["../../typescript/src/offline/index.js", "@zdb/sdk/offline"],
+const SDK_SUBPATH_BY_FILE = new Map([
+  ["client", "@zdb/sdk"],
+  ["types", "@zdb/sdk/types"],
+  ["wire", "@zdb/sdk/wire"],
+  ["builder", "@zdb/sdk/builder"],
+  ["node_napi", "@zdb/sdk/node-napi"],
+  ["offline/index", "@zdb/sdk/offline"],
 ]);
 
+function mapSdkSpecifier(spec) {
+  const m = spec.match(/^(?:\.\.\/)+typescript\/src\/(.+?)(?:\.(?:ts|js|d\.ts))?$/);
+  if (!m) return null;
+  const key = m[1];
+  return SDK_SUBPATH_BY_FILE.get(key) ?? null;
+}
+
 function walkFiles(dir, predicate, out = []) {
+  if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
@@ -65,10 +73,10 @@ function walkFiles(dir, predicate, out = []) {
 
 function rewriteSpecifier(spec) {
   if (rewriteSdkImports) {
-    const mapped = SDK_SPECIFIER_MAP.get(spec);
+    const mapped = mapSdkSpecifier(spec);
     if (mapped) return mapped;
   }
-  if ((spec.startsWith("./") || spec.startsWith("../")) && spec.endsWith(".ts")) {
+  if ((spec.startsWith("./") || spec.startsWith("../")) && spec.endsWith(".ts") && !spec.endsWith(".d.ts")) {
     return `${spec.slice(0, -3)}.js`;
   }
   return spec;
@@ -77,17 +85,35 @@ function rewriteSpecifier(spec) {
 function rewriteRelativeSpecifiers(code) {
   return code
     .replace(
-      /(from\s*["'])(\.\.?\/[^"']+?\.(?:ts|js))(["'])/g,
+      /(from\s*["'])(\.\.?\/[^"']+)(["'])/g,
       (_m, pre, spec, post) => `${pre}${rewriteSpecifier(spec)}${post}`,
     )
     .replace(
-      /(\bimport\s*["'])(\.\.?\/[^"']+?\.(?:ts|js))(["'])/g,
+      /(\bimport\s*["'])(\.\.?\/[^"']+)(["'])/g,
       (_m, pre, spec, post) => `${pre}${rewriteSpecifier(spec)}${post}`,
     )
     .replace(
-      /(\bimport\s*\(\s*["'])(\.\.?\/[^"']+?\.(?:ts|js))(["']\s*\))/g,
+      /(\bimport\s*\(\s*["'])(\.\.?\/[^"']+)(["']\s*\))/g,
       (_m, pre, spec, post) => `${pre}${rewriteSpecifier(spec)}${post}`,
     );
+}
+
+function flattenNestedTscOutput(targetDistDir, pkgName) {
+  const nestedSrc = path.join(targetDistDir, pkgName, "src");
+  if (!fs.existsSync(nestedSrc)) return;
+  const nestedFiles = walkFiles(nestedSrc, () => true);
+  for (const file of nestedFiles) {
+    const rel = path.relative(nestedSrc, file);
+    const dest = path.join(targetDistDir, rel);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(file, dest);
+  }
+  // Remove monorepo sibling output directories emitted by tsc (e.g., dist/react/, dist/typescript/)
+  for (const entry of fs.readdirSync(targetDistDir, { withFileTypes: true })) {
+    if (entry.isDirectory() && (entry.name === pkgName || entry.name === "typescript")) {
+      fs.rmSync(path.join(targetDistDir, entry.name), { recursive: true, force: true });
+    }
+  }
 }
 
 function findTscCommand() {
@@ -106,31 +132,38 @@ function findTscCommand() {
 fs.rmSync(distDir, { recursive: true, force: true });
 fs.mkdirSync(distDir, { recursive: true });
 
+const pkgBaseName = path.basename(pkgDir);
 const srcTsFiles = walkFiles(srcDir, (f) => f.endsWith(".ts") && !f.endsWith(".d.ts"));
 const expectedJsFiles = srcTsFiles.map((f) => path.join(distDir, path.relative(srcDir, f).replace(/\.ts$/, ".js")));
+const expectedDtsFiles = srcTsFiles.map((f) => path.join(distDir, path.relative(srcDir, f).replace(/\.ts$/, ".d.ts")));
 
 let jsEmittedByTsc = false;
 let dtsCount = 0;
 
-// 2. Try tsc when available and tsconfig.build.json exists
+// 2. Run tsc when available and tsconfig.build.json exists
 const tscCmd = findTscCommand();
+if (!tscCmd && requireDts) {
+  console.error(`[build] ${pkgBaseName}: --require-dts was specified, but \`tsc\` is not installed.`);
+  process.exit(1);
+}
+
 if (tscCmd && fs.existsSync(tsconfigBuildPath)) {
   const res = spawnSync(tscCmd, ["-p", tsconfigBuildPath], {
     cwd: pkgDir,
     stdio: "pipe",
     encoding: "utf8",
   });
-  if (res.status === 0 && expectedJsFiles.every((f) => fs.existsSync(f))) {
-    jsEmittedByTsc = true;
+
+  if (res.status === 0) {
     if (rewriteSdkImports) {
-      for (const jsFile of expectedJsFiles) {
-        const content = fs.readFileSync(jsFile, "utf8");
-        fs.writeFileSync(jsFile, rewriteRelativeSpecifiers(content), "utf8");
-      }
+      flattenNestedTscOutput(distDir, pkgBaseName);
     }
-    dtsCount = walkFiles(distDir, (f) => f.endsWith(".d.ts")).length;
+    if (expectedJsFiles.every((f) => fs.existsSync(f))) {
+      jsEmittedByTsc = true;
+    }
   } else {
-    // Fallback: attempt declaration-only emission while Node strips types for JS
+    // Fallback for older TypeScript (<5.7) without rewriteRelativeImportExtensions:
+    // attempt declaration-only emission while Node strips types for JS.
     fs.rmSync(distDir, { recursive: true, force: true });
     fs.mkdirSync(distDir, { recursive: true });
     const declRes = spawnSync(tscCmd, ["-p", tsconfigBuildPath, "--emitDeclarationOnly"], {
@@ -138,10 +171,39 @@ if (tscCmd && fs.existsSync(tsconfigBuildPath)) {
       stdio: "pipe",
       encoding: "utf8",
     });
-    if (declRes.status === 0) {
-      dtsCount = walkFiles(distDir, (f) => f.endsWith(".d.ts")).length;
+    if (declRes.status !== 0) {
+      const diag = (res.stderr || res.stdout || declRes.stderr || declRes.stdout || "").trim();
+      console.error(`[build] ${pkgBaseName}: TypeScript declaration emission failed:\n${diag}`);
+      process.exit(1);
+    }
+    if (rewriteSdkImports) {
+      flattenNestedTscOutput(distDir, pkgBaseName);
     }
   }
+
+  const missingDts = expectedDtsFiles.filter((f) => !fs.existsSync(f));
+  if (missingDts.length > 0) {
+    console.error(
+      `[build] ${pkgBaseName}: tsc succeeded but expected declaration file(s) are missing:\n  ${missingDts.join("\n  ")}`,
+    );
+    process.exit(1);
+  }
+
+  if (rewriteSdkImports) {
+    const emittedDts = walkFiles(distDir, (f) => f.endsWith(".d.ts"));
+    for (const dtsFile of emittedDts) {
+      const content = fs.readFileSync(dtsFile, "utf8");
+      fs.writeFileSync(dtsFile, rewriteRelativeSpecifiers(content), "utf8");
+    }
+    if (jsEmittedByTsc) {
+      for (const jsFile of expectedJsFiles) {
+        const content = fs.readFileSync(jsFile, "utf8");
+        fs.writeFileSync(jsFile, rewriteRelativeSpecifiers(content), "utf8");
+      }
+    }
+  }
+
+  dtsCount = walkFiles(distDir, (f) => f.endsWith(".d.ts")).length;
 }
 
 // 3. Emit JS via Node 22+ module.stripTypeScriptTypes if tsc did not emit JS
@@ -163,8 +225,20 @@ if (!jsEmittedByTsc) {
   }
 }
 
+// 4. Post-emit sanity check: when rewriting SDK imports, forbid any leftover monorepo relative imports
+if (rewriteSdkImports) {
+  const emittedFiles = walkFiles(distDir, (f) => f.endsWith(".js") || f.endsWith(".d.ts"));
+  for (const file of emittedFiles) {
+    const text = fs.readFileSync(file, "utf8");
+    if (text.includes("typescript/src/")) {
+      console.error(`[build] ${pkgBaseName}: unrewritten monorepo import found in ${path.relative(pkgDir, file)}`);
+      process.exit(1);
+    }
+  }
+}
+
 const jsCount = walkFiles(distDir, (f) => f.endsWith(".js")).length;
 const modeLabel = jsEmittedByTsc ? "tsc" : "node:module stripTypeScriptTypes";
 console.log(
-  `[build] ${path.basename(pkgDir)}: emitted ${jsCount} .js file(s) and ${dtsCount} .d.ts file(s) into dist/ (${modeLabel})`,
+  `[build] ${pkgBaseName}: emitted ${jsCount} .js file(s) and ${dtsCount} .d.ts file(s) into dist/ (${modeLabel})`,
 );

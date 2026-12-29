@@ -214,13 +214,13 @@ pub const PartitionSnapshot = struct {
             try wire.writeU32Le(&buf, allocator, idx.id);
             try wire.writeBytes(&buf, allocator, idx.name);
             try wire.writeBytes(&buf, allocator, idx.collection_pattern);
-            try buf.append(allocator, @intFromEnum(idx.kind));
-            try buf.append(allocator, @intFromEnum(idx.state));
+            try buf.append(allocator, @backingInt(idx.kind));
+            try buf.append(allocator, @backingInt(idx.state));
             try wire.writeU32Le(&buf, allocator, @intCast(idx.max_array_index_elements));
             try wire.writeU32Le(&buf, allocator, @intCast(idx.fields.len));
             for (idx.fields) |f| {
                 try wire.writeBytes(&buf, allocator, f.name);
-                try buf.append(allocator, @intFromEnum(f.direction));
+                try buf.append(allocator, @backingInt(f.direction));
             }
         }
 
@@ -1229,12 +1229,12 @@ fn encodePartitionFamilyRange(
 ) Allocator.Error!storage_codec.KeyRange {
     var start: std.ArrayList(u8) = .empty;
     errdefer start.deinit(allocator);
-    try start.append(allocator, @intFromEnum(family));
+    try start.append(allocator, @backingInt(family));
     try storage_codec.encodeBytes(&start, allocator, partition_id);
 
     var end: std.ArrayList(u8) = .empty;
     errdefer end.deinit(allocator);
-    try end.append(allocator, @intFromEnum(family));
+    try end.append(allocator, @backingInt(family));
     try storage_codec.encodeBytesNoTerm(&end, allocator, partition_id);
     try end.appendSlice(allocator, &.{ 0x00, 0x01 });
 

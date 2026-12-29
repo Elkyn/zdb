@@ -3193,7 +3193,7 @@ test "PartitionEngine multi-op same-record TX combinations without UAF or leaks"
     try testing.expectEqual(@as(usize, 10), events.len);
 }
 
-test "Wave 5 F6: corrupt persisted schema rule fails startup closed and schema_version advances monotonically" {
+test "corrupt persisted schema rule fails startup closed and schema_version advances monotonically" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(9601);
     var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
@@ -3255,7 +3255,7 @@ test "Wave 5 F6: corrupt persisted schema rule fails startup closed and schema_v
     }
 }
 
-test "Wave 5 F3: concurrent multi-threaded FulltextIndex search and writes have zero races" {
+test "concurrent multi-threaded FulltextIndex search and writes have zero races" {
     const testing = std.testing;
     const builtin = @import("builtin");
     if (builtin.single_threaded or builtin.os.tag == .freestanding) return;
@@ -3374,7 +3374,7 @@ test "Wave 5 F3: concurrent multi-threaded FulltextIndex search and writes have 
     try testing.expectEqual(@as(usize, 60), final_hits.len);
 }
 
-test "Wave 15 S2: PartitionMetaCache write-through, historical snapshot isolation, and external LSM auto-invalidation" {
+test "PartitionMetaCache write-through, historical snapshot isolation, and external LSM auto-invalidation" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(1502);
     var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
@@ -3463,7 +3463,7 @@ test "Wave 15 S2: PartitionMetaCache write-through, historical snapshot isolatio
     try testing.expectEqual(@as(u64, 6), res.ok.generation);
 }
 
-test "Wave 17 K5/P2-16: PartitionMetaCache rejects stale seq regression and invalidates siblings on seq gap, and defer_fulltext_catchup defers indexing" {
+test "PartitionMetaCache rejects stale seq regression and invalidates siblings on seq gap, and defer_fulltext_catchup defers indexing" {
     const testing = std.testing;
 
     // 1. PartitionMetaCache hardening: stale putFieldAt cannot regress valid_seq; non-contiguous post_seq clears sibling partitions
@@ -3554,7 +3554,7 @@ test "Wave 17 K5/P2-16: PartitionMetaCache rejects stale seq regression and inva
     }
 }
 
-test "Wave 18 L6: PartitionEngine rejects merged subpath payloads exceeding storage_codec.max_value_depth at write time" {
+test "PartitionEngine rejects merged subpath payloads exceeding storage_codec.max_value_depth at write time" {
     const testing = std.testing;
     const alloc = testing.allocator;
 

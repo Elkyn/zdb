@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const net_util = @import("net_util.zig");
 
 const X25519 = std.crypto.dh.X25519;
 const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
@@ -419,74 +420,9 @@ fn makeNonce(counter: u64) [12]u8 {
     return n;
 }
 
-fn writeAllStream(stream: std.Io.net.Stream, io: std.Io, data: []const u8) !void {
-    var wbuf: [4096]u8 = undefined;
-    var w = stream.writer(io, &wbuf);
-    try w.interface.writeAll(data);
-    try w.interface.flush();
-}
-
-pub fn readExactPoll(
-    stream: std.Io.net.Stream,
-    io: std.Io,
-    stop: *const std.atomic.Value(bool),
-    buf: []u8,
-) !void {
-    var filled: usize = 0;
-    while (filled < buf.len) {
-        if (stop.load(.acquire)) return error.ConnectionClosed;
-        var fds = [_]std.posix.pollfd{.{
-            .fd = stream.socket.handle,
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        }};
-        const ready = std.posix.poll(&fds, 25) catch return error.InputOutput;
-        if (ready == 0) continue;
-        if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0 and
-            (fds[0].revents & std.posix.POLL.IN) == 0)
-        {
-            return error.ConnectionClosed;
-        }
-        var iov = [_][]u8{buf[filled..]};
-        const n = stream.read(io, &iov) catch return error.ConnectionClosed;
-        if (n == 0) return error.UnexpectedEof;
-        filled += n;
-    }
-}
-
-fn readExactPollTimeout(
-    stream: std.Io.net.Stream,
-    io: std.Io,
-    stop: *const std.atomic.Value(bool),
-    buf: []u8,
-    timeout_ms: u32,
-) !void {
-    var filled: usize = 0;
-    var waited_ms: u32 = 0;
-    while (filled < buf.len) {
-        if (stop.load(.acquire)) return error.ConnectionClosed;
-        var fds = [_]std.posix.pollfd{.{
-            .fd = stream.socket.handle,
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        }};
-        const ready = std.posix.poll(&fds, 25) catch return error.InputOutput;
-        if (ready == 0) {
-            waited_ms += 25;
-            if (waited_ms >= timeout_ms) return error.ConnectionClosed;
-            continue;
-        }
-        if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0 and
-            (fds[0].revents & std.posix.POLL.IN) == 0)
-        {
-            return error.ConnectionClosed;
-        }
-        var iov = [_][]u8{buf[filled..]};
-        const n = stream.read(io, &iov) catch return error.ConnectionClosed;
-        if (n == 0) return error.UnexpectedEof;
-        filled += n;
-    }
-}
+const writeAllStream = net_util.writeStreamAll;
+pub const readExactPoll = net_util.readExactPoll;
+const readExactPollTimeout = net_util.readExactPollTimeout;
 
 test "SecureChannel X25519 + ChaCha20-Poly1305 mutual auth handshake and wrong-secret rejection" {
     const testing = std.testing;

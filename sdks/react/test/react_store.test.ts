@@ -94,7 +94,7 @@ test("ZdbReactiveStore: 0ms optimistic mutations + live multi-client WebSocket s
   }
 });
 
-test("Wave 2 Regression (P1-10): ZdbReactiveStore filters optimistic records by where, supports multi-field orderBy and bigint queryKey", async () => {
+test("ZdbReactiveStore filters optimistic records by where, supports multi-field orderBy and bigint queryKey", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zdb-react-where-"));
   const port = 17900 + Math.floor(Math.random() * 1000);
   const proc = spawn(serverBin, [
@@ -180,7 +180,7 @@ test("Wave 2 Regression (P1-10): ZdbReactiveStore filters optimistic records by 
   }
 });
 
-test("Pass 3 #3: ZdbReactiveStore purges previous account records immediately on client.authenticate() switch", async () => {
+test("ZdbReactiveStore purges previous account records immediately on client.authenticate() switch", async () => {
   const crypto = await import("node:crypto");
   const jwtSecret = "react-pass3-account-switch-hs256-secret!";
 

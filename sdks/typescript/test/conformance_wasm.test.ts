@@ -302,7 +302,7 @@ test("WASM eval_query and reconcile_overlay parity with TS offline engine", asyn
   ];
 
   const wasmRec = wasm.reconcileOverlay(baseRecords, outbox);
-  const boundaries = BoundaryRegistryTs.createDefault(8);
+  const boundaries = BoundaryRegistryTs.createAuto();
   const tsMap = new Map<string, RecordEnvelope>(baseRecords.map((r) => [r.path, r]));
   const tsStatuses = outbox.map((m) =>
     applyMutationToRecordMap(tsMap, boundaries, {
@@ -326,4 +326,45 @@ test("WASM eval_query and reconcile_overlay parity with TS offline engine", asyn
   const tsP1 = tsMap.get("/orgs/acme/posts/p1");
   assert.ok(wasmP1 && tsP1);
   assert.deepEqual(wasmP1.payload, tsP1.payload);
+});
+
+test("BoundaryRegistryTs.createAuto matches uniform auto-boundary resolution and opt-in custom rules", () => {
+  const auto = BoundaryRegistryTs.createAuto();
+
+  // Even depth -> document record, partitioned by root segment
+  assert.deepEqual(auto.resolve("/tasks/t1"), {
+    partitionId: "tasks",
+    boundaryPath: "/tasks/t1",
+    subpath: "",
+    rulePattern: "/auto",
+  });
+  assert.deepEqual(auto.resolve("/orgs/acme/posts/p1"), {
+    partitionId: "orgs",
+    boundaryPath: "/orgs/acme/posts/p1",
+    subpath: "",
+    rulePattern: "/auto",
+  });
+  // Odd depth >= 3 -> field subpath on parent document record
+  assert.deepEqual(auto.resolve("/orgs/acme/posts/p1/title"), {
+    partitionId: "orgs",
+    boundaryPath: "/orgs/acme/posts/p1",
+    subpath: "title",
+    rulePattern: "/auto",
+  });
+  // Collection partition resolution (including depth-1 root collections)
+  assert.equal(auto.resolveCollectionPartition("/tasks"), "tasks");
+  assert.equal(auto.resolveCollectionPartition("/orgs/acme/posts"), "orgs");
+
+  // Opt-in custom rule overrides auto-boundary for per-org sharding & bucketing
+  auto.addRule({
+    pattern: "/orgs/$orgId/messages/$messageId",
+    partitionSource: "orgId",
+    bucketVar: "messageId",
+    bucketCount: 8,
+  });
+  const msgRes = auto.resolve("/orgs/acme/messages/m42");
+  assert.ok(msgRes);
+  assert.equal(msgRes.boundaryPath, "/orgs/acme/messages/m42");
+  assert.equal(msgRes.partitionId, `acme#b${bucketFnv1a("m42", 8)}`);
+  assert.equal(auto.resolveCollectionPartition("/orgs/acme/messages"), "acme");
 });

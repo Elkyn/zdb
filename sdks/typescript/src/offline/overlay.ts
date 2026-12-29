@@ -327,7 +327,7 @@ export class ReactiveMirror {
   private readonly watchers = new Map<number, LocalWatchSubscription>();
   private nextWatcherId = 1;
 
-  constructor(cache: NormalizedRecordCache, boundaries = BoundaryRegistryTs.createDefault()) {
+  constructor(cache: NormalizedRecordCache, boundaries = BoundaryRegistryTs.createAuto()) {
     this.cache = cache;
     this.boundaries = boundaries;
   }

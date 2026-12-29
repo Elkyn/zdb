@@ -502,7 +502,7 @@ export function encodeReconcileOverlayInput(
     if (rule.bucketVar) {
       w.writeU8(1);
       w.writeString(rule.bucketVar);
-      w.writeU32Le(rule.bucketCount);
+      w.writeU32Le(rule.bucketCount ?? 0);
     } else {
       w.writeU8(0);
     }

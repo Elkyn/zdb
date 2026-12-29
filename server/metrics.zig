@@ -438,7 +438,7 @@ test "MetricsRegistry records query latency and backup success/failure counters"
     try testing.expect(std.mem.find(u8, prom, "query_latency_p99") != null);
 }
 
-test "Wave 17 K9: HdrHistogram concurrent record/percentile release-acquire ordering and minInt(i64) pending bytes safety" {
+test "HdrHistogram concurrent record/percentile release-acquire ordering and minInt(i64) pending bytes safety" {
     const testing = std.testing;
 
     // 1. addPendingSocketBytes(std.math.minInt(i64)) must not panic on signed negation overflow

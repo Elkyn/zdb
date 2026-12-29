@@ -345,7 +345,7 @@ test "Manifest atomic save/load roundtrip and corruption detection" {
     try testing.expectError(error.CorruptManifest, Manifest.loadOrCreate(testing.allocator, sio, "db"));
 }
 
-test "Wave 17 K4: Manifest.saveWithRenameFlag reports renamed=true when syncDir fails post-rename" {
+test "Manifest.saveWithRenameFlag reports renamed=true when syncDir fails post-rename" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(1706);
     var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});

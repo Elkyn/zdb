@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #ifndef ZDB_H
 #define ZDB_H
 
@@ -63,7 +64,7 @@ void zdb_buffer_free(ZdbBuffer* buf);
 /**
  * Opens an embedded ZDB database at `data_dir`.
  * `config_json_or_null` may be NULL or a UTF-8 JSON object string supporting:
- *   { "allow_anonymous": true, "message_buckets": 8, "sync_wal": true,
+ *   { "allow_anonymous": true, "sync_wal": true,
  *     "max_payload_bytes": 262144, "jwt_hs256_secret": "...",
  *     "jwt_issuer": "...", "jwt_audience": "..." }
  */

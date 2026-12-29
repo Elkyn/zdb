@@ -39,7 +39,7 @@ struct ZdbCodableTests {
     func testCodableRoundTrip() throws {
         let createdAt = Date(timeIntervalSince1970: 1_700_000_000.123456)
         let post = BlogPost(
-            title: "Wave 2 Mobile Parity",
+            title: "Offline-First Mobile Post",
             likes: 42,
             rating: 4.75,
             status: .published,
@@ -59,7 +59,7 @@ struct ZdbCodableTests {
         }
 
         // Verify exact native ZDB tags!
-        #expect(fields["title"] == .string("Wave 2 Mobile Parity"))
+        #expect(fields["title"] == .string("Offline-First Mobile Post"))
         #expect(fields["likes"] == .int64(42))
         #expect(fields["rating"] == .float64(4.75))
         #expect(fields["status"] == .string("published"))

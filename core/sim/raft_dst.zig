@@ -438,7 +438,7 @@ pub fn runRaftSeed(allocator: Allocator, seed: u64) !void {
         }
     }
 
-    // 4. Fault Injection Round 1: Asymmetric partition + isolate a follower, compact leader, heal -> InstallSnapshot!
+    // 4. Asymmetric partition and snapshot recovery: isolate a follower, compact leader, heal -> InstallSnapshot
     const cur_l0 = try waitForLeader(nodes_list, &clock, &leaders_by_term, allocator, 120);
     const lagging_node = blk: {
         for (nodes_list) |n| {
@@ -526,7 +526,7 @@ pub fn runRaftSeed(allocator: Allocator, seed: u64) !void {
     sim_net.healAll();
     try stepCluster(nodes_list, &clock, &leaders_by_term, allocator, 60, 10);
 
-    // 5. Fault Injection Round 2: Kill/crash the current leader mid-flight (during commit & RT replay!)
+    // 5. Leader crash during replay: crash the current leader mid-flight during commit & realtime replay
     const victim_leader = try waitForLeader(nodes_list, &clock, &leaders_by_term, allocator, 150);
     try victim_leader.crash();
 

@@ -135,12 +135,10 @@ node cli/zdb.mjs schema</code></pre>
         </p>
 
         <div class="callout cyan">
-          <strong>Default Boundaries vs. Auto-Boundaries:</strong> Out of the box, ZDB registers 4 explicit default boundaries:
-          <code>/orgs/$orgId</code>, <code>/orgs/$orgId/users/$userId</code>, <code>/orgs/$orgId/posts/$postId</code>, and
-          <code>/orgs/$orgId/messages/$messageId</code> (8 hash buckets).
-          Zero-config <strong>auto-boundary fallback</strong> (<code>/collection/$id</code>) applies <strong>only when no explicit rule matches</strong>.
-          For example, <code>/tasks/t1</code> resolves automatically as its own document, whereas <code>/orgs/acme/tasks/t1</code> matches
-          <code>/orgs/$orgId</code> and becomes a nested field under <code>/orgs/acme</code> unless you declare an explicit boundary rule for <code>/orgs/$orgId/tasks/$taskId</code>.
+          <strong>Zero-Config Auto-Boundaries (Default) &amp; Opt-In Sharding:</strong> Out of the box, ZDB resolves every path uniformly with Firestore-style alternating depth:
+          <strong>even depths</strong> (<code>/tasks/t1</code>, <code>/orgs/acme/posts/p1</code>, <code>/orgs/acme/tasks/t1</code>) are document records, and
+          <strong>odd depths &ge; 3</strong> (<code>/tasks/t1/title</code>, <code>/orgs/acme/posts/p1/likes</code>) address fields inside their parent document, partitioned by root segment.
+          When you need custom per-tenant partition isolation (e.g., partitioning by <code>$orgId</code>) or hotspot hash bucketing (e.g., 8 buckets for high-volume chat messages), register explicit boundary rules in <code>zdb.json</code> or via <code>POST /admin/boundaries</code> — explicit rules take priority for matching paths.
         </div>
 
         <div class="callout emerald">

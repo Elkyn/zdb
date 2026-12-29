@@ -934,7 +934,7 @@ test("E2E live zdb-server WebSocket + batch include ref resolution + offline rec
   }
 });
 
-test("Regression (Bug 3.3): Lost-ACK INCREMENT against real ZdbEmbeddedClient never double-applies", async () => {
+test("Lost-ACK INCREMENT against real ZdbEmbeddedClient never double-applies", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "zdb-lost-ack-"));
   const embedded = ZdbEmbeddedClient.open(tmpDir, { allowAnonymous: true, clientId: "emb-1" });
   try {
@@ -1006,7 +1006,7 @@ test("Regression (Bug 3.3): Lost-ACK INCREMENT against real ZdbEmbeddedClient ne
   }
 });
 
-test("Regression (Bug 3.2b & 3.2c): Multi-partition database_epoch rollback & Step 2 flush retention", async () => {
+test("Multi-partition database_epoch rollback & Step 2 flush retention", async () => {
   class MultiPartServerTransport extends MockOfflineServerTransport {
     private partitionFromPath(p: string): string {
       const segs = p.split("/").filter(Boolean);
@@ -1069,6 +1069,7 @@ test("Regression (Bug 3.2b & 3.2c): Multi-partition database_epoch rollback & St
     clientId: "multi-part-c",
     transport: server,
     online: true,
+    boundaries: [{ pattern: "/orgs/$orgId/posts/$postId", partitionSource: "orgId" }],
   });
 
   // Watch BOTH partitions so both are tracked at epoch 1
@@ -1131,7 +1132,7 @@ test("Regression (Bug 3.2b & 3.2c): Multi-partition database_epoch rollback & St
   await client.close();
 });
 
-test("Regression (Bug 3.1d): Corrupt cache JSON bytes self-heal on init() while preserving outbox", async () => {
+test("Corrupt cache JSON bytes self-heal on init() while preserving outbox", async () => {
   const storage = new MemoryPersistenceAdapter();
   const server = new MockOfflineServerTransport();
   await server.executeMutate({
@@ -1185,7 +1186,7 @@ test("Regression (Bug 3.1d): Corrupt cache JSON bytes self-heal on init() while 
   await c3.close();
 });
 
-test("Regression (Shard 6 Finding 7): reconnect() Step 5 applies wasmBridge.reconcileOverlay output to mirror", async () => {
+test("reconnect() Step 5 applies wasmBridge.reconcileOverlay output to mirror", async () => {
   const channel = new MessageChannel();
   attachWasmWorkerPort(channel.port2 as unknown as WorkerPortLike);
   const wasmClient = new WasmWorkerClient({
@@ -1237,7 +1238,7 @@ test("Regression (Shard 6 Finding 7): reconnect() Step 5 applies wasmBridge.reco
   channel.port2.close();
 });
 
-test("Wave 2 Regression (P0-B, P1-09, P1-11, __zdbJson, IDB tx.oncomplete): restart unique mutationId, N-API restart, auto-boundary, JSON tag safety, IDB oncomplete & CLI exit code", async () => {
+test("Persistence & restart hygiene: unique mutationId, N-API restart, auto-boundary, JSON tag safety, IDB oncomplete & CLI exit code", async () => {
   // 1. Offline restart with identical clientId + same storage MUST preserve BOTH writes
   const sharedStorage = new MemoryPersistenceAdapter();
   const c1 = new OfflineZdbClient({ clientId: "fixed-device", storage: sharedStorage, online: false });

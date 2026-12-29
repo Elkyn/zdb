@@ -186,7 +186,7 @@ pub const Receipts = struct {
     }
 };
 
-test "Wave 5 F6: Receipts.checkIdempotencyOrExpired is 100% independent of physical GC timing" {
+test "Receipts.checkIdempotencyOrExpired is 100% independent of physical GC timing" {
     const testing = std.testing;
     const io_mod = @import("../io/mod.zig");
 
@@ -281,7 +281,7 @@ test "Wave 5 F6: Receipts.checkIdempotencyOrExpired is 100% independent of physi
     try testing.expect(rb_live == .hit and rb_live.hit.revision == 6);
 }
 
-test "Wave 6 G2: Receipts.stageSweepUpToFloor sweeps receipts <= floor atomically and preserves newer/other-partition receipts" {
+test "Receipts.stageSweepUpToFloor sweeps receipts <= floor atomically and preserves newer/other-partition receipts" {
     const testing = std.testing;
     const io_mod = @import("../io/mod.zig");
 
@@ -337,7 +337,7 @@ test "Wave 6 G2: Receipts.stageSweepUpToFloor sweeps receipts <= floor atomicall
     try testing.expect(c_base == .expired);
 }
 
-test "Wave 7 H3: stageSweepUpToFloorBounded enforces count/byte limits with has_more and propagates corrupt receipt decode errors" {
+test "stageSweepUpToFloorBounded enforces count/byte limits with has_more and propagates corrupt receipt decode errors" {
     const testing = std.testing;
     const io_mod = @import("../io/mod.zig");
 

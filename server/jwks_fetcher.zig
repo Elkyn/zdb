@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const zdb_core = @import("core");
+const net_util = @import("net_util.zig");
 const security = zdb_core.security;
 const io_mod = zdb_core.io;
 
@@ -465,49 +466,9 @@ fn fetchHttpJwks(
     return list.toOwnedSlice(allocator);
 }
 
-const SocketDeadlineWatchdog = struct {
-    io: std.Io,
-    stream: std.Io.net.Stream,
-    timeout_ms: u32,
-    timed_out: std.atomic.Value(bool) = .init(false),
-    future: ?std.Io.Future(void) = null,
-
-    fn start(self: *SocketDeadlineWatchdog) FetchError!void {
-        self.future = self.io.concurrent(run, .{self}) catch return error.DeadlineUnavailable;
-    }
-
-    fn stop(self: *SocketDeadlineWatchdog) void {
-        if (self.future) |*f| {
-            f.cancel(self.io);
-            self.future = null;
-        }
-    }
-
-    fn run(self: *SocketDeadlineWatchdog) void {
-        self.io.sleep(.fromMilliseconds(self.timeout_ms), .awake) catch return;
-        self.timed_out.store(true, .release);
-        self.stream.shutdown(self.io, .both) catch {};
-    }
-};
-
-fn isWatchdogTimedOut(watchdog: *const ?SocketDeadlineWatchdog) bool {
-    if (watchdog.*) |*wd| return wd.timed_out.load(.acquire);
-    return false;
-}
-
-fn waitSocketReadable(fd: std.posix.socket_t, deadline_ns: i96, io: std.Io) FetchError!void {
-    const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
-    if (now_ns >= deadline_ns) return error.RequestTimedOut;
-    const rem_ms_i96 = @divTrunc(deadline_ns - now_ns + (std.time.ns_per_ms - 1), std.time.ns_per_ms);
-    const timeout_ms: i32 = @intCast(@min(rem_ms_i96, @as(i96, std.math.maxInt(i32))));
-    var fds = [_]std.posix.pollfd{.{
-        .fd = fd,
-        .events = std.posix.POLL.IN,
-        .revents = 0,
-    }};
-    const ready = std.posix.poll(&fds, timeout_ms) catch return error.HttpError;
-    if (ready == 0) return error.RequestTimedOut;
-}
+const SocketDeadlineWatchdog = net_util.SocketDeadlineWatchdog;
+const isWatchdogTimedOut = net_util.isWatchdogTimedOut;
+const waitSocketReadable = net_util.waitSocketReadable;
 
 // --- Unit Tests ---
 
@@ -680,7 +641,7 @@ test "JwksFetcher fetches JWKS over HTTP loopback with std.http.Client" {
     try testing.expectEqual(@as(usize, 1), fetcher.keyCount());
 }
 
-test "Wave 5A F9: JwksFetcher enforces HTTPS for non-loopback, times out stalled HTTP, and fails closed when deadline timer is unavailable" {
+test "JwksFetcher enforces HTTPS for non-loopback, times out stalled HTTP, and fails closed when deadline timer is unavailable" {
     const testing = std.testing;
 
     // 1. Plaintext http:// to non-loopback hosts must be rejected

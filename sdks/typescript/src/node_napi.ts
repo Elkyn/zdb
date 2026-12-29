@@ -49,7 +49,6 @@ export interface NativeNapiAddon {
 
 export interface EmbeddedOpenOptions {
   allowAnonymous?: boolean;
-  messageBuckets?: number;
   syncWal?: boolean;
   maxPayloadBytes?: number;
   jwtHs256Secret?: string;
@@ -87,7 +86,6 @@ export class ZdbEmbeddedClient implements ZdbTransport {
     const addon = loadAddon(opts.addonPath);
     const cfgPayload: Record<string, unknown> = {};
     if (opts.allowAnonymous !== undefined) cfgPayload.allow_anonymous = opts.allowAnonymous;
-    if (opts.messageBuckets !== undefined) cfgPayload.message_buckets = opts.messageBuckets;
     if (opts.syncWal !== undefined) cfgPayload.sync_wal = opts.syncWal;
     if (opts.maxPayloadBytes !== undefined) cfgPayload.max_payload_bytes = opts.maxPayloadBytes;
     if (opts.jwtHs256Secret !== undefined) cfgPayload.jwt_hs256_secret = opts.jwtHs256Secret;

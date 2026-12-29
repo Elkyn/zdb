@@ -4,6 +4,8 @@ const zdb_core = @import("core");
 const config_mod = @import("config.zig");
 const metrics_mod = @import("metrics.zig");
 const http_ws = @import("http_ws.zig");
+const http_codec = @import("http_codec.zig");
+const net_util = @import("net_util.zig");
 const core_rpc = @import("core_rpc.zig");
 const archive = @import("archive/mod.zig");
 const jwks_fetcher_mod = @import("jwks_fetcher.zig");
@@ -162,7 +164,7 @@ pub const GwWsConn = struct {
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
         if (self.closed.load(.acquire)) return error.ConnectionClosed;
-        try http_ws.writeWsFrame(self.stream, self.io, 0x2, payload);
+        try http_codec.writeWsFrame(self.stream, self.io, 0x2, payload);
     }
 
     fn sendWsBinaryBounded(self: *GwWsConn, payload: []const u8, clock: io_mod.Clock, deadline_ns: i64) !void {
@@ -170,7 +172,7 @@ pub const GwWsConn = struct {
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
         if (self.closed.load(.acquire)) return error.ConnectionClosed;
-        try http_ws.writeWsFrameBounded(self.stream, 0x2, payload, clock, deadline_ns);
+        try http_codec.writeWsFrameBounded(self.stream, 0x2, payload, clock, deadline_ns);
     }
 
     fn sendWsPongBounded(self: *GwWsConn, payload: []const u8, clock: io_mod.Clock, deadline_ns: i64) !void {
@@ -178,19 +180,19 @@ pub const GwWsConn = struct {
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
         if (self.closed.load(.acquire)) return error.ConnectionClosed;
-        try http_ws.writeWsFrameBounded(self.stream, 0xA, payload, clock, deadline_ns);
+        try http_codec.writeWsFrameBounded(self.stream, 0xA, payload, clock, deadline_ns);
     }
 
     fn sendWsCloseBounded(self: *GwWsConn, clock: io_mod.Clock, deadline_ns: i64) void {
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
-        http_ws.writeWsFrameBounded(self.stream, 0x8, &.{}, clock, deadline_ns) catch {};
+        http_codec.writeWsFrameBounded(self.stream, 0x8, &.{}, clock, deadline_ns) catch {};
     }
 
     fn sendWsClose(self: *GwWsConn) void {
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
-        http_ws.writeWsFrame(self.stream, self.io, 0x8, &.{}) catch {};
+        http_codec.writeWsFrame(self.stream, self.io, 0x8, &.{}) catch {};
     }
 };
 
@@ -760,7 +762,7 @@ pub const GatewayServer = struct {
             if ((fds[0].revents & std.posix.POLL.IN) == 0) continue;
 
             const stream = self.net_server.accept(self.io) catch continue;
-            http_ws.enableTcpNoDelay(stream.socket.handle);
+            net_util.enableTcpNoDelay(stream.socket.handle);
             self.threads_mutex.lockUncancelable(self.io);
             const active_threads = self.conn_threads.items.len;
             self.threads_mutex.unlock(self.io);
@@ -1086,7 +1088,7 @@ pub const GatewayServer = struct {
                 return;
             };
             var accept_buf: [28]u8 = undefined;
-            http_ws.computeWsAccept(ws_key, &accept_buf);
+            http_codec.computeWsAccept(ws_key, &accept_buf);
 
             var resp_buf: [512]u8 = undefined;
             const resp = std.fmt.bufPrint(
@@ -1176,9 +1178,27 @@ pub const GatewayServer = struct {
         }
 
         if (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path_no_query, "/metrics")) {
-            if (!self.isMonitoringAuthorized(req.bearer_token)) {
-                writeHttpResp(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"monitoring credentials required\"}") catch {};
-                return;
+            if (self.config.metrics_require_auth and !self.config.allow_anonymous_dev) {
+                const has_jwt_verifier = self.config.jwt_hs256_secret.len > 0 or self.config.jwks_url.len > 0;
+                if (has_jwt_verifier) {
+                    const tok = req.bearer_token orelse {
+                        writeHttpResp(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"monitoring credentials required\"}") catch {};
+                        return;
+                    };
+                    const auth = self.jwks_fetcher.validateToken(self.jwt_validation_cfg, tok, self.clock.clock(), 1) catch {
+                        writeHttpResp(stream, self.io, 401, "application/json", "{\"error\":\"permission_denied\",\"message\":\"invalid bearer token\"}") catch {};
+                        return;
+                    };
+                    defer auth.deinit(self.allocator);
+                    const is_metrics_role = auth.claims == .object and blk_m: {
+                        const role = auth.claims.getField("role");
+                        break :blk_m role == .string and std.mem.eql(u8, role.string, "metrics");
+                    };
+                    if (!security.isAdminClaims(auth) and !is_metrics_role) {
+                        writeHttpResp(stream, self.io, 403, "application/json", "{\"error\":\"permission_denied\",\"message\":\"monitoring or admin role required\"}") catch {};
+                        return;
+                    }
+                }
             }
             const want_json = std.mem.find(u8, req.query, "format=json") != null or
                 (req.accept != null and std.mem.find(u8, req.accept.?, "application/json") != null);
@@ -1220,7 +1240,7 @@ pub const GatewayServer = struct {
         const is_admin_path = std.mem.startsWith(u8, req.path_no_query, "/admin/") or std.mem.eql(u8, req.path_no_query, "/admin");
         if (is_admin_path) {
             if (req.origin) |origin| {
-                if (!http_ws.isAllowedAdminOrigin(origin, req.host, self.config.listen, self.bound_port)) {
+                if (!http_codec.isAllowedAdminOrigin(origin, req.host, self.config.listen, self.bound_port)) {
                     writeHttpResp(stream, self.io, 403, "application/json", "{\"error\":\"csrf_rejected\",\"message\":\"cross-origin admin request rejected\"}") catch {};
                     return;
                 }
@@ -1541,7 +1561,7 @@ pub const GatewayServer = struct {
             }
 
             while (true) {
-                const parsed = http_ws.parseWsFrame(rx_buf.items) catch |err| switch (err) {
+                const parsed = http_codec.parseWsFrame(rx_buf.items) catch |err| switch (err) {
                     error.NeedMoreData => break,
                     error.FrameTooLarge, error.InvalidFrame => {
                         conn.sendWsCloseBounded(self.clock.clock(), self.clock.clock().nowNs() + 250 * std.time.ns_per_ms);
@@ -1912,7 +1932,10 @@ pub const GatewayServer = struct {
             if (ep_count == 1) break;
             if (saw_not_leader_this_round or round < 2) {
                 // Brief election window backoff (~25ms per round, up to ~1s)
-                { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 25) catch {}; }
+                {
+                    var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }};
+                    _ = std.posix.poll(&pfd, 25) catch {};
+                }
             } else {
                 break;
             }
@@ -2016,7 +2039,10 @@ pub const GatewayServer = struct {
             }
             if (ep_count == 1) break;
             if (saw_not_leader or round < 2) {
-                { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 25) catch {}; }
+                {
+                    var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }};
+                    _ = std.posix.poll(&pfd, 25) catch {};
+                }
             } else {
                 break;
             }
@@ -2272,210 +2298,12 @@ fn writeAll(stream: std.Io.net.Stream, io: std.Io, data: []const u8) !void {
     try w.interface.flush();
 }
 
-fn writeHttpResp(stream: std.Io.net.Stream, io: std.Io, status: u16, content_type: []const u8, body: []const u8) !void {
-    const reason: []const u8 = switch (status) {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        408 => "Request Timeout",
-        413 => "Payload Too Large",
-        431 => "Request Header Fields Too Large",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
-        else => "Error",
-    };
-    const is_html = std.mem.startsWith(u8, content_type, "text/html");
-    var hdr_buf: [1024]u8 = undefined;
-    const hdr = if (is_html)
-        try std.fmt.bufPrint(
-            &hdr_buf,
-            "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
-            .{ status, reason, content_type, body.len },
-        )
-    else
-        try std.fmt.bufPrint(
-            &hdr_buf,
-            "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
-            .{ status, reason, content_type, body.len },
-        );
-    var wbuf: [4096]u8 = undefined;
-    var w = stream.writer(io, &wbuf);
-    try w.interface.writeAll(hdr);
-    if (body.len > 0) try w.interface.writeAll(body);
-    try w.interface.flush();
-}
-
-const ParsedHttpHead = struct {
-    method: []const u8,
-    path_no_query: []const u8,
-    query: []const u8,
-    content_length: usize,
-    is_websocket: bool,
-    sec_websocket_key: ?[]const u8,
-    accept: ?[]const u8,
-    bearer_token: ?[]const u8,
-    host: ?[]const u8 = null,
-    origin: ?[]const u8 = null,
-    content_type: ?[]const u8 = null,
-};
-
-fn isValidHttpHeaderName(name: []const u8) bool {
-    if (name.len == 0) return false;
-    for (name) |c| {
-        const ok = (c >= 'a' and c <= 'z') or
-            (c >= 'A' and c <= 'Z') or
-            (c >= '0' and c <= '9') or
-            c == '!' or c == '#' or c == '$' or c == '%' or c == '&' or
-            c == '\'' or c == '*' or c == '+' or c == '-' or c == '.' or
-            c == '^' or c == '_' or c == '`' or c == '|' or c == '~';
-        if (!ok) return false;
-    }
-    return true;
-}
-
-fn isValidHttpHeaderValue(val: []const u8) bool {
-    for (val) |c| {
-        if (c == 0 or c == '\r' or c == '\n' or c == 0x7f) return false;
-        if (c < 0x20 and c != '\t') return false;
-    }
-    return true;
-}
-
-fn hasInvalidLineEndingInHeader(buf: []const u8) bool {
-    for (buf, 0..) |c, i| {
-        if (c == '\n') {
-            if (i == 0 or buf[i - 1] != '\r') return true;
-        } else if (c == '\r') {
-            if (i + 1 < buf.len and buf[i + 1] != '\n') return true;
-        }
-    }
-    return false;
-}
-
-pub fn parseHttpHead(head: []const u8) !ParsedHttpHead {
-    if (head.len < 4 or !std.mem.endsWith(u8, head, "\r\n\r\n")) return error.InvalidHttp;
-    if (hasInvalidLineEndingInHeader(head)) return error.InvalidHttp;
-
-    var lines = std.mem.splitSequence(u8, head[0 .. head.len - 4], "\r\n");
-    const req_line = lines.next() orelse return error.InvalidHttp;
-    if (req_line.len == 0) return error.InvalidHttp;
-    var parts = std.mem.splitScalar(u8, req_line, ' ');
-    const method = parts.next() orelse return error.InvalidHttp;
-    const target = parts.next() orelse return error.InvalidHttp;
-    const version = parts.next() orelse return error.InvalidHttp;
-    if (parts.next() != null) return error.InvalidHttp;
-    if (!isValidHttpHeaderName(method) or target.len == 0) return error.InvalidHttp;
-    for (target) |c| {
-        if (c <= 0x20 or c >= 0x7f) return error.InvalidHttp;
-    }
-    const is_http11 = std.mem.eql(u8, version, "HTTP/1.1");
-    const is_http10 = std.mem.eql(u8, version, "HTTP/1.0");
-    if (!is_http11 and !is_http10) return error.InvalidHttp;
-
-    var path_no_query = target;
-    var query_str: []const u8 = "";
-    if (std.mem.findScalar(u8, target, '?')) |qidx| {
-        path_no_query = target[0..qidx];
-        query_str = target[qidx + 1 ..];
-    }
-
-    var content_length: usize = 0;
-    var seen_content_length = false;
-    var seen_host = false;
-    var host_hdr: ?[]const u8 = null;
-    var origin_hdr: ?[]const u8 = null;
-    var content_type_hdr: ?[]const u8 = null;
-    var has_upgrade_ws = false;
-    var sec_key: ?[]const u8 = null;
-    var accept: ?[]const u8 = null;
-    var bearer_token: ?[]const u8 = null;
-
-    while (lines.next()) |line| {
-        if (line.len == 0) return error.InvalidHttp;
-        // RFC 9112 §5.2: Reject obsolete line folding (obs-fold)
-        if (line[0] == ' ' or line[0] == '\t') return error.InvalidHttp;
-        const colon = std.mem.findScalar(u8, line, ':') orelse return error.InvalidHttp;
-        // RFC 9112 §5.1: No whitespace allowed between field-name and colon
-        const name = line[0..colon];
-        if (!isValidHttpHeaderName(name)) return error.InvalidHttp;
-        const raw_val = line[colon + 1 ..];
-        if (!isValidHttpHeaderValue(raw_val)) return error.InvalidHttp;
-        const val = std.mem.trim(u8, raw_val, " \t");
-
-        if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-            // Strictly reject Transfer-Encoding to eliminate CL.TE / TE.CL / TE.TE request smuggling.
-            return error.InvalidHttp;
-        } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-            if (seen_content_length) return error.InvalidHttp;
-            seen_content_length = true;
-            if (val.len == 0) return error.InvalidHttp;
-            for (val) |c| {
-                if (c < '0' or c > '9') return error.InvalidHttp;
-            }
-            content_length = std.fmt.parseInt(usize, val, 10) catch return error.InvalidHttp;
-        } else if (std.ascii.eqlIgnoreCase(name, "host")) {
-            if (seen_host or val.len == 0) return error.InvalidHttp;
-            seen_host = true;
-            host_hdr = val;
-        } else if (std.ascii.eqlIgnoreCase(name, "origin")) {
-            origin_hdr = val;
-        } else if (std.ascii.eqlIgnoreCase(name, "content-type")) {
-            content_type_hdr = val;
-        } else if (std.ascii.eqlIgnoreCase(name, "upgrade")) {
-            if (std.ascii.eqlIgnoreCase(val, "websocket")) has_upgrade_ws = true;
-        } else if (std.ascii.eqlIgnoreCase(name, "sec-websocket-key")) {
-            sec_key = val;
-        } else if (std.ascii.eqlIgnoreCase(name, "accept")) {
-            accept = val;
-        } else if (std.ascii.eqlIgnoreCase(name, "authorization")) {
-            if (val.len > 7 and std.ascii.eqlIgnoreCase(val[0..7], "Bearer ")) {
-                bearer_token = std.mem.trim(u8, val[7..], " \t");
-            }
-        }
-    }
-
-    // RFC 9112 §3.2: HTTP/1.1 requests MUST include a non-empty Host header.
-    if (is_http11 and !seen_host) return error.InvalidHttp;
-
-    return .{
-        .method = method,
-        .path_no_query = path_no_query,
-        .query = query_str,
-        .content_length = content_length,
-        .is_websocket = has_upgrade_ws,
-        .sec_websocket_key = sec_key,
-        .accept = accept,
-        .bearer_token = bearer_token,
-        .host = host_hdr,
-        .origin = origin_hdr,
-        .content_type = content_type_hdr,
-    };
-}
-
-fn extractQueryParamGateway(query_str: []const u8, key: []const u8) ?[]const u8 {
-    var it = std.mem.splitScalar(u8, query_str, '&');
-    while (it.next()) |pair| {
-        if (pair.len == 0) continue;
-        const eq = std.mem.findScalar(u8, pair, '=') orelse continue;
-        if (std.mem.eql(u8, pair[0..eq], key)) {
-            return pair[eq + 1 ..];
-        }
-    }
-    return null;
-}
-
-fn consumePrefix(list: *std.ArrayList(u8), n: usize) void {
-    if (n == 0) return;
-    if (n >= list.items.len) {
-        list.clearRetainingCapacity();
-        return;
-    }
-    const rem = list.items.len - n;
-    std.mem.copyForwards(u8, list.items[0..rem], list.items[n..]);
-    list.items.len = rem;
-}
+const writeHttpResp = http_codec.writeHttpResponse;
+pub const ParsedHttpHead = http_codec.ParsedHttpHead;
+const hasInvalidLineEndingInHeader = http_codec.hasInvalidLineEndingInHeader;
+pub const parseHttpHead = http_codec.parseHttpHead;
+const extractQueryParamGateway = http_codec.extractQueryParam;
+const consumePrefix = http_codec.consumePrefix;
 
 /// Extracts the returned record count from a wire `QueryResp` frame for Gateway metrics.
 /// Wire `QueryResp` layout: `[snapshot_rev: u64][database_epoch: u64][count: u64][items_len: u32]...`
@@ -2503,7 +2331,7 @@ pub fn loadJwksFromUrl(
     _ = try jwks_fetcher_mod.loadJwksIntoCache(allocator, io, jwks, url, now_ns, jwks_fetcher_mod.default_ttl_ns);
 }
 
-test "Wave 4B D7: extractQueryRespCounts reports truthful returned count without fabricating records_scanned" {
+test "extractQueryRespCounts reports truthful returned count without fabricating records_scanned" {
     const testing = std.testing;
     var payload: [28]u8 = undefined;
     std.mem.writeInt(u64, payload[0..8], 42, .little); // snapshot_rev
@@ -2519,7 +2347,7 @@ test "Wave 4B D7: extractQueryRespCounts reports truthful returned count without
     try testing.expectEqual(@as(u64, 7), counts.returned);
 }
 
-test "Wave 5A F9: Gateway parseHttpHead strictly rejects Transfer-Encoding, duplicate Content-Length, obs-fold, bare LF/CR, and malformed headers" {
+test "Gateway parseHttpHead strictly rejects Transfer-Encoding, duplicate Content-Length, obs-fold, bare LF/CR, and malformed headers" {
     const testing = std.testing;
 
     // Valid HTTP/1.1 request with Content-Length and Bearer token

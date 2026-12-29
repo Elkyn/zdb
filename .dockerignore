@@ -1,0 +1,13 @@
+.git
+.zig-cache
+zig-out
+zdb_data
+node_modules
+sdks/
+docs/
+examples/
+tests/
+bench/
+*.log
+*.tgz
+.env*

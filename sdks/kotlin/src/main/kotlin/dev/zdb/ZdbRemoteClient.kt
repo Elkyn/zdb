@@ -356,7 +356,7 @@ class ZdbRemoteClient(
 
     private fun handleIncomingFrame(bytes: ByteArray) {
         val decoded = try {
-            ZdbWireCodec.decodeFrame(bytes)
+            WireCodec.decodeFrame(bytes)
         } catch (t: Throwable) {
             failAllPending(t)
             return
@@ -365,7 +365,7 @@ class ZdbRemoteClient(
         val payload = decoded.payload
 
         if (hdr.msgType == MsgType.SUBSCRIBE_DELTA) {
-            val delta = runCatching { ZdbWireCodec.decodeSubscribeDelta(payload) }.getOrNull() ?: return
+            val delta = runCatching { WireCodec.decodeSubscribeDelta(payload) }.getOrNull() ?: return
             val sub = subsByServerId[delta.subscriptionId] ?: return
             val last = delta.deltas.lastOrNull()
             if (last != null) {
@@ -384,7 +384,7 @@ class ZdbRemoteClient(
 
         if (hdr.msgType == MsgType.SUBSCRIBE_RESYNC) {
             val pendingFuture = pending.remove(hdr.requestId)
-            val resync = runCatching { ZdbWireCodec.decodeSubscribeResync(payload) }.getOrNull()
+            val resync = runCatching { WireCodec.decodeSubscribeResync(payload) }.getOrNull()
             if (pendingFuture != null) {
                 val ex = if (resync != null) {
                     ZdbException(resync.code, resync.message)
@@ -420,7 +420,7 @@ class ZdbRemoteClient(
 
         val fut = pending.remove(hdr.requestId) ?: return
         if (hdr.msgType == MsgType.ERROR_RESP) {
-            val ex = runCatching { ZdbWireCodec.decodeErrorResp(payload) }
+            val ex = runCatching { WireCodec.decodeErrorResp(payload) }
                 .getOrElse { ZdbException(ZdbStatus.INTERNAL_ERROR, "Malformed ERROR_RESP frame") }
             fut.completeExceptionally(ex)
         } else {
@@ -458,9 +458,9 @@ class ZdbRemoteClient(
     suspend fun authenticateAsync(token: String): AuthResp {
         currentToken.set(token)
         val reqId = nextRequestId()
-        val frame = ZdbWireCodec.encodeAuthReq(reqId, token)
+        val frame = WireCodec.encodeAuthReq(reqId, token)
         val payload = sendRequest(reqId, frame, MsgType.AUTH_RESP)
-        return ZdbWireCodec.decodeAuthResp(payload)
+        return WireCodec.decodeAuthResp(payload)
     }
 
     suspend fun get(path: String, includeRefs: List<String> = emptyList()): ZdbValue {
@@ -535,9 +535,9 @@ class ZdbRemoteClient(
 
     suspend fun query(req: QueryRequest): QueryResponse {
         val reqId = nextRequestId()
-        val frame = ZdbWireCodec.encodeQueryReq(reqId, req)
+        val frame = WireCodec.encodeQueryReq(reqId, req)
         val payload = sendRequest(reqId, frame, MsgType.QUERY_RESP)
-        return ZdbWireCodec.decodeQueryResp(payload)
+        return WireCodec.decodeQueryResp(payload)
     }
 
     suspend fun query(
@@ -567,46 +567,46 @@ class ZdbRemoteClient(
 
     suspend fun explain(req: QueryRequest): ExplainReport {
         val reqId = nextRequestId()
-        val frame = ZdbWireCodec.encodeExplainReq(reqId, req)
+        val frame = WireCodec.encodeExplainReq(reqId, req)
         val payload = sendRequest(reqId, frame, MsgType.EXPLAIN_RESP)
-        return ZdbWireCodec.decodeExplainResp(payload)
+        return WireCodec.decodeExplainResp(payload)
     }
 
     suspend fun mutateAsync(env: MutationEnvelope): MutationReceipt {
         val reqId = nextRequestId()
-        val frame = ZdbWireCodec.encodeMutateReq(reqId, env)
+        val frame = WireCodec.encodeMutateReq(reqId, env)
         val payload = sendRequest(reqId, frame, MsgType.MUTATE_RESP)
-        return ZdbWireCodec.decodeMutationReceipt(payload)
+        return WireCodec.decodeMutationReceipt(payload)
     }
 
     suspend fun transaction(tx: TxRequest): MutationReceipt {
         val reqId = nextRequestId()
-        val frame = ZdbWireCodec.encodeTxReq(reqId, tx)
+        val frame = WireCodec.encodeTxReq(reqId, tx)
         val payload = sendRequest(reqId, frame, MsgType.TX_RESP)
-        return ZdbWireCodec.decodeMutationReceipt(payload)
+        return WireCodec.decodeMutationReceipt(payload)
     }
 
     suspend fun ensureIndex(def: IndexDef): List<IndexDef> {
         val reqId = nextRequestId()
-        val frame = ZdbWireCodec.encodeAdminIndexReq(reqId, AdminIndexAction.ADD, def)
+        val frame = WireCodec.encodeAdminIndexReq(reqId, AdminIndexAction.ADD, def)
         val payload = sendRequest(reqId, frame, MsgType.ADMIN_INDEX_RESP)
-        return ZdbWireCodec.decodeAdminIndexResp(payload)
+        return WireCodec.decodeAdminIndexResp(payload)
     }
 
     suspend fun listIndexes(): List<IndexDef> {
         val reqId = nextRequestId()
         val dummy = IndexDef(id = 0, name = "", collectionPattern = "", fields = emptyList())
-        val frame = ZdbWireCodec.encodeAdminIndexReq(reqId, AdminIndexAction.LIST, dummy)
+        val frame = WireCodec.encodeAdminIndexReq(reqId, AdminIndexAction.LIST, dummy)
         val payload = sendRequest(reqId, frame, MsgType.ADMIN_INDEX_RESP)
-        return ZdbWireCodec.decodeAdminIndexResp(payload)
+        return WireCodec.decodeAdminIndexResp(payload)
     }
 
     suspend fun dropIndex(id: Int): List<IndexDef> {
         val reqId = nextRequestId()
         val dummy = IndexDef(id = id, name = "", collectionPattern = "", fields = emptyList())
-        val frame = ZdbWireCodec.encodeAdminIndexReq(reqId, AdminIndexAction.DROP, dummy)
+        val frame = WireCodec.encodeAdminIndexReq(reqId, AdminIndexAction.DROP, dummy)
         val payload = sendRequest(reqId, frame, MsgType.ADMIN_INDEX_RESP)
-        return ZdbWireCodec.decodeAdminIndexResp(payload)
+        return WireCodec.decodeAdminIndexResp(payload)
     }
 
     suspend fun syncPull(
@@ -616,16 +616,16 @@ class ZdbRemoteClient(
         afterOrdinal: Long? = null
     ): SyncPullResp {
         val reqId = nextRequestId()
-        val frame = ZdbWireCodec.encodeSyncPullReq(reqId, partitionId, afterRevision, expectedEpoch, afterOrdinal)
+        val frame = WireCodec.encodeSyncPullReq(reqId, partitionId, afterRevision, expectedEpoch, afterOrdinal)
         val payload = sendRequest(reqId, frame, MsgType.SYNC_PULL_RESP)
-        return ZdbWireCodec.decodeSyncPullResp(payload)
+        return WireCodec.decodeSyncPullResp(payload)
     }
 
     suspend fun ping(payload: ByteArray = ByteArray(0)): ByteArray {
         val reqId = nextRequestId()
-        val frame = ZdbWireCodec.encodePing(reqId, payload)
+        val frame = WireCodec.encodePing(reqId, payload)
         val resp = sendRequest(reqId, frame, MsgType.PONG)
-        return ZdbWireCodec.decodePong(resp)
+        return WireCodec.decodePong(resp)
     }
 
     suspend fun subscribe(
@@ -635,14 +635,14 @@ class ZdbRemoteClient(
         querySpec: SubscribeQuerySpec? = null
     ): SubscribeAck {
         val reqId = nextRequestId()
-        val frame = ZdbWireCodec.encodeSubscribeReq(reqId, path, kind, cursor, querySpec)
+        val frame = WireCodec.encodeSubscribeReq(reqId, path, kind, cursor, querySpec)
         val payload = sendRequest(reqId, frame, MsgType.SUBSCRIBE_ACK)
-        return ZdbWireCodec.decodeSubscribeAck(payload)
+        return WireCodec.decodeSubscribeAck(payload)
     }
 
     suspend fun unsubscribe(subscriptionId: Long) {
         val reqId = nextRequestId()
-        val frame = ZdbWireCodec.encodeUnsubscribeReq(reqId, subscriptionId)
+        val frame = WireCodec.encodeUnsubscribeReq(reqId, subscriptionId)
         sendRequest(reqId, frame, MsgType.PONG)
     }
 

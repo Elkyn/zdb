@@ -119,7 +119,7 @@ fn readU64Be(input: []const u8, pos: *usize) StorageCodecError!u64 {
 pub fn encodeRecordKey(allocator: Allocator, partition_id: []const u8, path: Path) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.append(allocator, @intFromEnum(KeyFamily.record));
+    try buf.append(allocator, @backingInt(KeyFamily.record));
     try encodeBytes(&buf, allocator, partition_id);
     try encodeBytes(&buf, allocator, path.bytes);
     return buf.toOwnedSlice(allocator);
@@ -149,7 +149,7 @@ fn checkDecodeCount(input: []const u8, pos: usize, count: u32, min_bytes_per_ele
 pub fn encodeRecordPrefixRange(allocator: Allocator, partition_id: []const u8, prefix: Path) Allocator.Error!KeyRange {
     var start: std.ArrayList(u8) = .empty;
     errdefer start.deinit(allocator);
-    try start.append(allocator, @intFromEnum(KeyFamily.record));
+    try start.append(allocator, @backingInt(KeyFamily.record));
     try encodeBytes(&start, allocator, partition_id);
     try encodeBytesNoTerm(&start, allocator, prefix.bytes);
     if (!prefix.isRoot()) {
@@ -186,7 +186,7 @@ pub fn encodeIndexKey(
 ) StorageCodecError![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.append(allocator, @intFromEnum(KeyFamily.index));
+    try buf.append(allocator, @backingInt(KeyFamily.index));
     try encodeBytes(&buf, allocator, partition_id);
     try encodeU32Be(&buf, allocator, index_id);
     for (components) |comp| {
@@ -204,7 +204,7 @@ pub fn encodeChangeJournalKey(
 ) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.append(allocator, @intFromEnum(KeyFamily.change_journal));
+    try buf.append(allocator, @backingInt(KeyFamily.change_journal));
     try encodeBytes(&buf, allocator, partition_id);
     try encodeU64Be(&buf, allocator, revision);
     try encodeU32Be(&buf, allocator, ordinal);
@@ -219,7 +219,7 @@ pub fn encodeReceiptKey(
 ) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.append(allocator, @intFromEnum(KeyFamily.receipt));
+    try buf.append(allocator, @backingInt(KeyFamily.receipt));
     try encodeBytes(&buf, allocator, partition_id);
     try encodeBytes(&buf, allocator, client_id);
     try encodeBytes(&buf, allocator, mutation_id);
@@ -233,7 +233,7 @@ pub fn encodeMetaKey(
 ) Allocator.Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.append(allocator, @intFromEnum(KeyFamily.meta));
+    try buf.append(allocator, @backingInt(KeyFamily.meta));
     try encodeBytes(&buf, allocator, partition_id);
     try encodeBytes(&buf, allocator, meta_key);
     return buf.toOwnedSlice(allocator);
@@ -557,7 +557,7 @@ pub fn encodePayloadValue(buf: *std.ArrayList(u8), allocator: Allocator, val: Va
 
 fn encodePayloadValueDepth(buf: *std.ArrayList(u8), allocator: Allocator, val: Value, depth: usize) StorageCodecError!void {
     if (depth > max_value_depth) return error.MaxDepthExceeded;
-    try buf.append(allocator, @intFromEnum(std.meta.activeTag(val)));
+    try buf.append(allocator, @backingInt(std.meta.activeTag(val)));
     switch (val) {
         .absent, .null => {},
         .boolean => |b| try buf.append(allocator, @intFromBool(b)),
@@ -773,13 +773,13 @@ pub fn encodeReceiptValue(allocator: Allocator, receipt: MutationReceipt) Alloca
     errdefer buf.deinit(allocator);
     try encodeU64Be(&buf, allocator, receipt.revision);
     try encodeU64Be(&buf, allocator, receipt.generation);
-    try encodeU16Be(&buf, allocator, @intFromEnum(receipt.status));
+    try encodeU16Be(&buf, allocator, @backingInt(receipt.status));
     const result_start = buf.items.len;
     encodePayloadValue(&buf, allocator, receipt.result) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             buf.shrinkRetainingCapacity(result_start);
-            try buf.append(allocator, @intFromEnum(ValueTag.absent));
+            try buf.append(allocator, @backingInt(ValueTag.absent));
         },
     };
     return buf.toOwnedSlice(allocator);
@@ -808,7 +808,7 @@ pub fn encodeChangeEventValue(allocator: Allocator, ev: ChangeEvent) StorageCode
     try buf.appendSlice(allocator, ev.mutation_id);
     try encodeU32Be(&buf, allocator, @intCast(ev.record_path.bytes.len));
     try buf.appendSlice(allocator, ev.record_path.bytes);
-    try buf.append(allocator, @intFromEnum(ev.op));
+    try buf.append(allocator, @backingInt(ev.op));
     try encodeU32Be(&buf, allocator, @intCast(ev.changed_fields.len));
     for (ev.changed_fields) |cf| {
         try encodeU32Be(&buf, allocator, @intCast(cf.len));
@@ -922,10 +922,10 @@ test "StorageCodec unified number & total order preservation" {
         .{ .string = "a" },
         .{ .string = "a\x00b" },
         .{ .string = "b" },
-        .{ .bytes = &.{ 0x00 } },
+        .{ .bytes = &.{0x00} },
         .{ .bytes = &.{ 0x00, 0x00 } },
         .{ .bytes = &.{ 0x00, 0xFF } },
-        .{ .bytes = &.{ 0xFF } },
+        .{ .bytes = &.{0xFF} },
         .{ .reference = Path.root },
         .{ .reference = try Path.parse("/orgs/acme") },
         .{ .array = &.{} },
@@ -998,11 +998,11 @@ test "StorageCodec record prefix range and envelope roundtrips" {
 
 test "StorageCodec rejects truncated untrusted u32 counts before allocating" {
     const testing = std.testing;
-    const bad_arr = [_]u8{ @intFromEnum(ValueTag.array), 0xFF, 0xFF, 0xFF, 0xFF };
+    const bad_arr = [_]u8{ @backingInt(ValueTag.array), 0xFF, 0xFF, 0xFF, 0xFF };
     var pos: usize = 0;
     try testing.expectError(error.InvalidEncoding, decodePayloadValue(&bad_arr, &pos, testing.allocator));
 
-    const trunc_obj = [_]u8{ @intFromEnum(ValueTag.object), 0x00, 0x00, 0x03, 0xE8 };
+    const trunc_obj = [_]u8{ @backingInt(ValueTag.object), 0x00, 0x00, 0x03, 0xE8 };
     pos = 0;
     try testing.expectError(error.UnexpectedEof, decodePayloadValue(&trunc_obj, &pos, testing.allocator));
 
@@ -1018,7 +1018,7 @@ test "StorageCodec rejects truncated untrusted u32 counts before allocating" {
     );
 }
 
-test "Wave 16: decodeRecordValueTrusted matches decodeRecordValue and preserves bounds checks" {
+test "decodeRecordValueTrusted matches decodeRecordValue and preserves bounds checks" {
     const testing = std.testing;
     const p = try Path.parse("/orgs/acme/posts/p1");
     const payload = try model.buildCanonicalObject(testing.allocator, &.{
@@ -1058,14 +1058,14 @@ test "Wave 16: decodeRecordValueTrusted matches decodeRecordValue and preserves 
         0, 0, 0, 0, 0, 0, 0, 1, // rev
         0, 0, 0, 0, 0, 0, 0, 1, // gen
         0, // deleted = false
-        @intFromEnum(ValueTag.string),
+        @backingInt(ValueTag.string),
         0, 0, 0, 2, // len = 2
         0xFF, 0xFE, // invalid UTF-8
     };
     try testing.expectError(error.InvalidUtf8, decodeRecordValue(testing.allocator, "acme", p, &bad_utf8));
 }
 
-test "Wave 17 K9: StorageCodec enforces max_value_depth recursion limit without stack overflow" {
+test "StorageCodec enforces max_value_depth recursion limit without stack overflow" {
     const testing = std.testing;
     const alloc = testing.allocator;
 
@@ -1073,10 +1073,10 @@ test "Wave 17 K9: StorageCodec enforces max_value_depth recursion limit without 
     var deep_arr: std.ArrayList(u8) = .empty;
     defer deep_arr.deinit(alloc);
     for (0..max_value_depth + 16) |_| {
-        try deep_arr.append(alloc, @intFromEnum(ValueTag.array));
+        try deep_arr.append(alloc, @backingInt(ValueTag.array));
         try encodeU32Be(&deep_arr, alloc, 1);
     }
-    try deep_arr.append(alloc, @intFromEnum(ValueTag.null));
+    try deep_arr.append(alloc, @backingInt(ValueTag.null));
 
     var pos: usize = 0;
     try testing.expectError(error.MaxDepthExceeded, decodePayloadValue(deep_arr.items, &pos, alloc));
@@ -1087,12 +1087,12 @@ test "Wave 17 K9: StorageCodec enforces max_value_depth recursion limit without 
     var deep_obj: std.ArrayList(u8) = .empty;
     defer deep_obj.deinit(alloc);
     for (0..max_value_depth + 16) |_| {
-        try deep_obj.append(alloc, @intFromEnum(ValueTag.object));
+        try deep_obj.append(alloc, @backingInt(ValueTag.object));
         try encodeU32Be(&deep_obj, alloc, 1);
         try encodeU32Be(&deep_obj, alloc, 1);
         try deep_obj.append(alloc, 'k');
     }
-    try deep_obj.append(alloc, @intFromEnum(ValueTag.null));
+    try deep_obj.append(alloc, @backingInt(ValueTag.null));
 
     pos = 0;
     try testing.expectError(error.MaxDepthExceeded, decodePayloadValue(deep_obj.items, &pos, alloc));
@@ -1116,10 +1116,10 @@ test "Wave 17 K9: StorageCodec enforces max_value_depth recursion limit without 
     var exact_arr: std.ArrayList(u8) = .empty;
     defer exact_arr.deinit(alloc);
     for (0..max_value_depth) |_| {
-        try exact_arr.append(alloc, @intFromEnum(ValueTag.array));
+        try exact_arr.append(alloc, @backingInt(ValueTag.array));
         try encodeU32Be(&exact_arr, alloc, 1);
     }
-    try exact_arr.append(alloc, @intFromEnum(ValueTag.null));
+    try exact_arr.append(alloc, @backingInt(ValueTag.null));
 
     pos = 0;
     const ok_val = try decodePayloadValue(exact_arr.items, &pos, alloc);
@@ -1127,7 +1127,7 @@ test "Wave 17 K9: StorageCodec enforces max_value_depth recursion limit without 
     try testing.expectEqual(exact_arr.items.len, pos);
 }
 
-test "Wave 18 L6: StorageCodec encodePayloadValue and encodeKeyValue enforce max_value_depth symmetrically with decode" {
+test "StorageCodec encodePayloadValue and encodeKeyValue enforce max_value_depth symmetrically with decode" {
     const testing = std.testing;
     const alloc = testing.allocator;
 

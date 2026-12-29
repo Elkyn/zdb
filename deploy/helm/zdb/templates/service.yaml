@@ -1,29 +1,18 @@
-{{- $name := default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
-{{- $fullName := .Release.Name | trunc 63 | trimSuffix "-" -}}
-{{- if .Values.fullnameOverride -}}
-  {{- $fullName = .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
-{{- else if not (contains $name .Release.Name) -}}
-  {{- $fullName = printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" -}}
-{{- end -}}
-{{- $headless := printf "%s-headless" $fullName -}}
+{{- $fullName := include "zdb.fullname" . -}}
+{{- $headless := include "zdb.headlessName" . -}}
+{{- $adminPort := include "zdb.adminPort" . | int -}}
 apiVersion: v1
 kind: Service
 metadata:
   name: {{ $headless }}
   namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/name: {{ $name }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/component: core
-    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    {{- include "zdb.labels" . | nindent 4 }}
 spec:
   clusterIP: None
   publishNotReadyAddresses: true
   selector:
-    app.kubernetes.io/name: {{ $name }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/component: core
+    {{- include "zdb.selectorLabels" . | nindent 4 }}
   ports:
     - name: core-rpc
       port: {{ .Values.service.ports.coreRpc }}
@@ -32,7 +21,7 @@ spec:
       port: {{ .Values.service.ports.raft }}
       targetPort: raft
     - name: http-admin
-      port: {{ .Values.service.ports.httpAdmin }}
+      port: {{ $adminPort }}
       targetPort: http-admin
 ---
 apiVersion: v1
@@ -41,21 +30,15 @@ metadata:
   name: {{ $fullName }}
   namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/name: {{ $name }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/component: core
-    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    {{- include "zdb.labels" . | nindent 4 }}
 spec:
   type: {{ .Values.service.type }}
   selector:
-    app.kubernetes.io/name: {{ $name }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/component: core
+    {{- include "zdb.selectorLabels" . | nindent 4 }}
   ports:
     - name: core-rpc
       port: {{ .Values.service.ports.coreRpc }}
       targetPort: core-rpc
     - name: http-admin
-      port: {{ .Values.service.ports.httpAdmin }}
+      port: {{ $adminPort }}
       targetPort: http-admin

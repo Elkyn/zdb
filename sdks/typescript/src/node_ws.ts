@@ -18,6 +18,15 @@ export interface WebSocketMessageEvent {
   data: unknown;
 }
 
+export interface WebSocketEventMap {
+  open: unknown;
+  message: WebSocketMessageEvent;
+  error: unknown;
+  close: WebSocketCloseEvent;
+}
+
+export type WebSocketEventListener = (event: unknown) => void;
+
 export interface WebSocketLike {
   readonly readyState: number;
   binaryType?: string;
@@ -27,8 +36,8 @@ export interface WebSocketLike {
   onclose?: ((event: WebSocketCloseEvent) => void) | null;
   send(data: Uint8Array | string): void;
   close(code?: number, reason?: string): void;
-  addEventListener?(type: string, listener: (event: any) => void, options?: { once?: boolean }): void;
-  removeEventListener?(type: string, listener: (event: any) => void): void;
+  addEventListener?(type: string, listener: WebSocketEventListener, options?: { once?: boolean }): void;
+  removeEventListener?(type: string, listener: WebSocketEventListener): void;
 }
 
 export interface NodeWebSocketOptions {
@@ -118,7 +127,7 @@ function fillMaskKey(cryptoMod: typeof Crypto, out: Buffer, outOff: number): num
 }
 
 interface ListenerEntry {
-  fn: (event: any) => void;
+  fn: WebSocketEventListener;
   once: boolean;
 }
 
@@ -209,7 +218,7 @@ export class NodeWebSocket implements WebSocketLike {
     return this._readyState;
   }
 
-  addEventListener(type: string, listener: (event: any) => void, options?: { once?: boolean }): void {
+  addEventListener(type: string, listener: WebSocketEventListener, options?: { once?: boolean }): void {
     let list = this.listeners.get(type);
     if (!list) {
       list = [];
@@ -218,7 +227,7 @@ export class NodeWebSocket implements WebSocketLike {
     list.push({ fn: listener, once: options?.once === true });
   }
 
-  removeEventListener(type: string, listener: (event: any) => void): void {
+  removeEventListener(type: string, listener: WebSocketEventListener): void {
     const list = this.listeners.get(type);
     if (!list) return;
     for (let i = list.length - 1; i >= 0; i--) {
@@ -228,15 +237,15 @@ export class NodeWebSocket implements WebSocketLike {
     }
   }
 
-  private dispatch(type: "open" | "message" | "error" | "close", event: any): void {
+  private dispatch<K extends keyof WebSocketEventMap>(type: K, event: WebSocketEventMap[K]): void {
     if (type === "open") {
       this.onopen?.(event);
     } else if (type === "message") {
-      this.onmessage?.(event);
+      this.onmessage?.(event as WebSocketMessageEvent);
     } else if (type === "error") {
       this.onerror?.(event);
     } else if (type === "close") {
-      this.onclose?.(event);
+      this.onclose?.(event as WebSocketCloseEvent);
     }
 
     const list = this.listeners.get(type);

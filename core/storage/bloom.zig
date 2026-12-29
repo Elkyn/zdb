@@ -170,7 +170,7 @@ test "BloomFilter membership, false positive rate, and serialization" {
 
     // Check FP rate on 1000 absent keys (should be < 5%)
     var fps: usize = 0;
-    for (n .. n + 1000) |i| {
+    for (n..n + 1000) |i| {
         const k = try std.fmt.bufPrint(&key_buf, "key-{d:0>6}", .{i});
         if (bf.mayContain(k)) fps += 1;
     }

@@ -1,5 +1,5 @@
 # ZDB Core Kubernetes StatefulSet & Services (3-Node Raft HA)
-# Declarative manifest only (R5: never applied to live cloud clusters).
+# Declarative reference manifest for Kubernetes StatefulSet deployment.
 apiVersion: v1
 kind: Service
 metadata:
@@ -94,12 +94,6 @@ spec:
         - name: zdb-core
           image: ghcr.io/ludoviclafole/zdb-core:0.1.0
           imagePullPolicy: IfNotPresent
-          args:
-            - "--mode=core"
-            - "--data-dir=/var/lib/zdb"
-            - "--listen=0.0.0.0:8080"
-            - "--core-rpc-listen=0.0.0.0:9090"
-            - "--raft-listen=0.0.0.0:9100"
           ports:
             - name: http-admin
               containerPort: 8080
@@ -130,6 +124,16 @@ spec:
               value: core
             - name: ZDB_DATA_DIR
               value: /var/lib/zdb
+            - name: ZDB_HTTP_ADDR
+              value: "0.0.0.0:8080"
+            - name: ZDB_CORE_RPC_ADDR
+              value: "0.0.0.0:9090"
+            - name: ZDB_RAFT_ADDR
+              value: "0.0.0.0:9100"
+            - name: ZDB_BLOCK_CACHE_MB
+              value: "256"
+            - name: ZDB_METRICS_REQUIRE_AUTH
+              value: "true"
             - name: ZDB_RAFT_ENABLED
               value: "true"
             - name: ZDB_RAFT_PEERS

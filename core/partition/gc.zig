@@ -1125,7 +1125,7 @@ test "GcManager runCycle purges dropped-index 0x02 keys in bounded batches, dele
     try testing.expect(reloaded_mgr.getIndex(20) != null);
 }
 
-test "Wave 4A C2: time-based retention_ns protects young revisions and sweepUpToReplicatedFloor respects replicated floor" {
+test "time-based retention_ns protects young revisions and sweepUpToReplicatedFloor respects replicated floor" {
     const testing = std.testing;
     const io_mod = @import("../io/mod.zig");
     const security = @import("../security/mod.zig");
@@ -1210,7 +1210,7 @@ test "Wave 4A C2: time-based retention_ns protects young revisions and sweepUpTo
     try testing.expectEqual(@as(u64, 3), retained_m3.revision);
 }
 
-test "Wave 8 I1: GcManager.sweepReceipts propagates error.CorruptReceipt on corrupt receipt payload" {
+test "GcManager.sweepReceipts propagates error.CorruptReceipt on corrupt receipt payload" {
     const testing = std.testing;
     const io_mod = @import("../io/mod.zig");
     const security = @import("../security/mod.zig");

@@ -195,14 +195,10 @@
 </li>
 <li><strong>Boundary Resolution</strong>:
 <ul>
-<li><code>BoundaryRegistry</code> matches longest/most-specific pattern (most segments, breaking ties by literal segment count).
+<li><strong>Zero-Config Auto-Boundary (Default)</strong>: When no explicit boundary rule matches, <code>BoundaryRegistry</code> resolves paths uniformly using alternating collection/document depth — even depths (<code>2, 4, 6, ...</code>, e.g. <code>/tasks/t1</code>, <code>/orgs/acme/posts/p1</code>) are <code>RECORD</code> boundaries and odd depths (<code>&gt;= 3</code>, e.g. <code>/orgs/acme/posts/p1/likes</code>) are field subpaths of their parent document, partitioned by the root segment.
 </li>
-<li>Example default patterns:
+<li><strong>Opt-In Explicit Boundaries</strong>: Users can register explicit rules via <code>zdb.json</code> or <code>POST /admin/boundaries</code> for custom per-tenant partitioning or hotspot bucketing. Explicit rules take priority by longest/most-specific match (most segments, breaking ties by literal segment count). Examples:
 <ul>
-<li><code>/orgs/$orgId</code> -&gt; <code>partition_id = orgId</code>
-</li>
-<li><code>/orgs/$orgId/users/$userId</code> -&gt; <code>partition_id = orgId</code>
-</li>
 <li><code>/orgs/$orgId/posts/$postId</code> -&gt; <code>partition_id = orgId</code>
 </li>
 <li><code>/orgs/$orgId/messages/$messageId</code> -&gt; <code>partition_id = &quot;{orgId}#b{bucket(messageId, N)}&quot;</code>

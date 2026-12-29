@@ -69,7 +69,7 @@ interface QuerySubEntry {
   error: Error | null;
   subError: Error | null;
   listeners: Set<() => void>;
-  cachedSnapshot: ReactiveQueryState<any>;
+  cachedSnapshot: ReactiveQueryState<unknown>;
   unsubscribeWs?: () => Promise<void>;
   active: boolean;
 }
@@ -84,7 +84,7 @@ interface DocSubEntry {
   error: Error | null;
   subError: Error | null;
   listeners: Set<() => void>;
-  cachedSnapshot: ReactiveDocState<any>;
+  cachedSnapshot: ReactiveDocState<unknown>;
   unsubscribeWs?: () => Promise<void>;
   active: boolean;
 }
@@ -754,7 +754,10 @@ export class ZdbReactiveStore {
   }
 
   private recomputeQuerySnapshot(entry: QuerySubEntry): void {
-    const merged = new Map<string, { path: string; revision: bigint; generation: bigint; data: any; pending?: boolean }>();
+    const merged = new Map<
+      string,
+      { path: string; revision: bigint; generation: bigint; data: unknown; pending?: boolean }
+    >();
     for (const [p, rec] of entry.serverRecords) {
       merged.set(p, { path: p, revision: rec.revision, generation: rec.generation, data: rec.payload });
     }
@@ -769,7 +772,7 @@ export class ZdbReactiveStore {
         const cur = merged.get(pm.path);
         const nextData =
           pm.op === "patch" && cur && typeof cur.data === "object" && cur.data !== null
-            ? { ...cur.data, ...(pm.payload ?? {}) }
+            ? { ...(cur.data as Record<string, unknown>), ...(pm.payload ?? {}) }
             : { ...(pm.payload ?? {}) };
         merged.set(pm.path, {
           path: pm.path,
@@ -796,8 +799,14 @@ export class ZdbReactiveStore {
           if (av === bv) continue;
           if (av == null) return -1 * mult;
           if (bv == null) return 1 * mult;
-          if (av < bv) return -1 * mult;
-          if (av > bv) return 1 * mult;
+          const cmp = compareOrderable(av, bv);
+          if (cmp !== null && cmp !== 0) return cmp * mult;
+          if (typeof av === "boolean" && typeof bv === "boolean") {
+            if (av !== bv) return (av ? 1 : -1) * mult;
+          } else {
+            const sCmp = String(av).localeCompare(String(bv));
+            if (sCmp !== 0) return sCmp * mult;
+          }
         }
         return a.path.localeCompare(b.path);
       });
@@ -816,7 +825,7 @@ export class ZdbReactiveStore {
   }
 
   private recomputeDocSnapshot(entry: DocSubEntry): void {
-    let data: any = entry.serverRecord ? entry.serverRecord.payload : null;
+    let data: unknown = entry.serverRecord ? entry.serverRecord.payload : null;
     let revision = entry.serverRecord ? entry.serverRecord.revision : 0n;
     let generation = entry.serverRecord ? entry.serverRecord.generation : 0n;
     let pending = false;

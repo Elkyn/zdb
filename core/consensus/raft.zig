@@ -71,7 +71,7 @@ pub const RaftConfig = struct {
     auto_compact_threshold: u64 = 256,
     retain_log_entries: u64 = 10_000,
     /// Safety ceiling on log entries retained after a pinned `cached_snapshot.index`
-    /// while a follower is actively downloading snapshot chunks (G5).
+    /// while a follower is actively downloading snapshot chunks.
     max_pinned_log_entries: u64 = 100_000,
     max_cached_results: usize = 1024,
     read_index_timeout_ns: i64 = 5 * std.time.ns_per_s,
@@ -666,7 +666,7 @@ pub const RaftNode = struct {
         last_sent_ns: i64,
         last_progress_ns: i64,
     }) = .empty,
-    /// H4-raft: Peers evicted after 60s without forward InstallSnapshot ACK progress.
+    /// Peers evicted after 60s without forward InstallSnapshot ACK progress.
     /// Value stores last chunk-0 probe timestamp (`last_sent_ns`) for resend throttling.
     /// Evicted peers still receive throttled chunk-0 probes but NEVER pin `cached_snapshot`
     /// or block `compactLog` until they actually send an `InstallSnapshotResp` ACK.
@@ -719,7 +719,7 @@ pub const RaftNode = struct {
         const peers = try peer_list.toOwnedSlice(allocator);
         errdefer allocator.free(peers);
 
-        // Crash-safety (C7/F4): detect and recover incomplete multi-batch snapshot installation
+        // Crash-safety: detect and recover incomplete multi-batch snapshot installation
         // BEFORE opening RaftLog so a 2nd/3rd crash mid-cleanup can never trigger CorruptRaftState.
         const recovered_snap = try raft_snapshot.recoverIncompleteSnapshotInstallPreOpen(
             allocator,
@@ -1375,7 +1375,7 @@ pub const RaftNode = struct {
         }
     }
 
-    /// Returns the highest log index currently safe to compact up to (G5/H4-raft).
+    /// Returns the highest log index currently safe to compact up to.
     /// While any non-evicted follower has active non-stale snapshot transfer progress
     /// against `cached_snapshot`, compaction never advances past `cached_snapshot.?.index`
     /// unless the uncompacted suffix exceeds `config.max_pinned_log_entries`.
@@ -2077,7 +2077,7 @@ pub const RaftNode = struct {
             _ = self.peer_snap_progress.remove(from);
             return;
         }
-        // H4-raft/I2/J2: Validate same-term success against our active `cached_snapshot`
+        // Validate same-term success against our active `cached_snapshot`
         // (`last_included_index == cached_snapshot.index` and `next_offset <= total_bytes`)
         // BEFORE clearing eviction or updating progress, so a delayed same-term success for
         // an obsolete `snapshot_index` NEVER clears eviction or triggers a fresh rebuild!
@@ -2112,7 +2112,7 @@ pub const RaftNode = struct {
                     }
                 }
             } else if (cs_opt) |cs| {
-                // H4-raft/I2/J2: Previously evicted peer just ACKed our active `cached_snapshot`
+                // Previously evicted peer just ACKed our active `cached_snapshot`
                 // chunk-0 probe with `resp.success == true`, matching `cs.index` and valid `next_offset`.
                 // If `cs` is already older than `log.snapshotIndex()` (and no other active peer is pinning it),
                 // immediately rebuild/send an up-to-date snapshot instead of streaming an obsolete one.
@@ -2198,7 +2198,7 @@ pub const RaftNode = struct {
     }
 
     fn onClientProposalReq(self: *RaftNode, from: NodeId, req: raft_transport.ClientProposalReq) anyerror!void {
-        // Security (P0-5): never append raw unvalidated peer bytes directly into the Raft log.
+        // Security: never append raw unvalidated peer bytes directly into the Raft log.
         // Client proposals must enter through validated leader RPCs (`proposeCommand`).
         try raft_transport.sendRpc(self.allocator, self.network, self.node_id, from, .{
             .client_proposal_resp = .{
@@ -2279,7 +2279,7 @@ pub const RaftNode = struct {
         const snap_idx = self.applied_index;
         const snap_term = self.log.termAt(snap_idx) orelse self.log.snapshotTerm();
 
-        // F1/H4-raft/I2: PIN `cached_snapshot` ONLY while at least one non-evicted peer has active
+        // Pin `cached_snapshot` only while at least one non-evicted peer has active
         // non-stale transfer progress! Evicted dead peers never pin `cached_snapshot` AND never
         // rebuild an existing `cached_snapshot` (sending chunk 0 of the cached snapshot with zero
         // capture/encode/disk work until the peer sends a valid `resp.success == true` ACK).
@@ -2353,7 +2353,7 @@ pub const RaftNode = struct {
         defer self.allocator.free(wire_chunk);
 
         if (is_evicted) {
-            // H4-raft: Send chunk-0 probe without re-inserting into `peer_snap_progress` so dead
+            // Send chunk-0 probe without re-inserting into `peer_snap_progress` so dead
             // peers NEVER re-pin `cached_snapshot` or block `compactLog` until they ACK!
             try self.evicted_snap_peers.put(self.allocator, peer, now);
         } else {
@@ -2591,7 +2591,7 @@ pub const RaftNode = struct {
     fn applyDecodedCommand(self: *RaftNode, cmd: RaftCommand, entry_idx: u64) anyerror!?MutateOutcome {
         switch (cmd) {
             .mutate => |m| {
-                // G1/H2: Multi-Raft exact schema determinism — wait for Group 0 if lagging, and
+                // Multi-Raft exact schema determinism — wait for Group 0 if lagging, and
                 // validate strictly against the immutable schema snapshot for exact `min_schema_version`
                 // (including explicit version `0`, which represents an empty dynamic schema rule set).
                 // Propagates `error.SchemaVersionLagging` AND `error.SchemaVersionEvicted` without
@@ -2818,7 +2818,7 @@ pub const RaftNode = struct {
                 var updated_def = existing_def;
                 updated_def.state = s.state;
                 if (s.state == .ready and existing_def.state != .ready) {
-                    // F7-core: Skip redundant synchronous full backfill inside Raft apply if
+                    // Skip redundant synchronous full backfill inside Raft apply if
                     // `OnlineIndexBuilder` has already completed building this index locally.
                     const online_done = try self.pe.isIndexOnlineBuildComplete(updated_def, s.partition_id);
                     if (!online_done) {
@@ -2967,7 +2967,7 @@ pub const RaftNode = struct {
                 defer wb.deinit();
                 var has_more = false;
                 if (eff_floor > 0) {
-                    // G2/H3/I1/J1: Deterministically sweep expired 0x04 receipts (revision <= eff_floor)
+                    // Deterministically sweep expired 0x04 receipts (revision <= eff_floor)
                     // bounded per commit so a single Raft apply NEVER exceeds the 32 MiB WAL frame limit.
                     // ALWAYS publish `gc_floor = eff_floor` and `receipt_sweep_pending` in the SAME
                     // atomic WriteBatch as `stageAppliedIndexUpdate`.
@@ -3119,7 +3119,7 @@ pub const RaftNode = struct {
         // 5. Reload persisted SchemaRegistry rules and schema_version from 0x05 catalog
         try self.pe.loadPersistedSchemas();
 
-        // 6. Ensure built-in fulltext index is synchronized on startup (write/init path, F3)
+        // 6. Ensure built-in fulltext index is synchronized on startup (write/init path)
         if (self.pe.auto_fulltext_enabled and self.pe.fulltext_index == null and self.pe.hasActiveFulltextDef()) {
             _ = try self.pe.backfillBuiltInFulltextAllPartitions();
         }
@@ -4331,7 +4331,7 @@ test "RaftNode streamed multi-chunk InstallSnapshot with 64 KiB chunks and term-
     try testing.expectError(error.FileNotFound, nodes[lag_idx].sim_io.storageIO().open(stage_path, .{ .read = true }));
 }
 
-test "Wave 4A C1/C2/C7/D5: Raft-replicated schemas, advance_gc_floor, deterministic auto-ID, IndexIdConflict, and 512 MiB cap" {
+test "Raft-replicated schemas, advance_gc_floor, deterministic auto-ID, IndexIdConflict, and 512 MiB cap" {
     const testing = std.testing;
 
     // C7 default cap sanity check
@@ -4504,7 +4504,7 @@ test "Wave 4A C1/C2/C7/D5: Raft-replicated schemas, advance_gc_floor, determinis
         try testing.expectEqual(@as(u64, 2), try n.pe.gcFloorRevision("acme", null));
     }
 
-    // 3. D5: Deterministic auto-ID (def.id == 0), idempotency, and IndexIdConflict
+    // 3. Deterministic auto-ID (def.id == 0), idempotency, and IndexIdConflict
     const auto_def_1 = IndexDef{
         .id = 0,
         .name = "posts_likes_auto",
@@ -4584,7 +4584,7 @@ test "Wave 4A C1/C2/C7/D5: Raft-replicated schemas, advance_gc_floor, determinis
     try testing.expect(ok_poll.committed == .ok);
 }
 
-test "Wave 5 F1: lagging follower completes multi-chunk snapshot install and catches up under continuous leader writes" {
+test "lagging follower completes multi-chunk snapshot install and catches up under continuous leader writes" {
     const testing = std.testing;
     // Verify raised default retain_log_entries
     try testing.expectEqual(@as(u64, 10_000), (RaftConfig{}).retain_log_entries);
@@ -4752,7 +4752,7 @@ test "Wave 5 F1: lagging follower completes multi-chunk snapshot install and cat
     try testing.expectEqual(@as(i64, 129), v_live.int64);
 }
 
-test "Wave 5 F4/F6/F7-core: RaftNode pre-open recovery, min_schema_version guard, and OnlineIndexBuilder READY promotion" {
+test "RaftNode pre-open recovery, min_schema_version guard, and OnlineIndexBuilder READY promotion" {
     const testing = std.testing;
     var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
     var rng = io_mod.Rng.init(5707);
@@ -4761,7 +4761,7 @@ test "Wave 5 F4/F6/F7-core: RaftNode pre-open recovery, min_schema_version guard
     var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
     defer sim_io.deinit();
 
-    // 1. F4: Simulate 2nd crash mid-cleanup (log prefix 1..2 deleted, 3..4 remaining, marker present)
+    // 1. Simulate 2nd crash mid-cleanup (log prefix 1..2 deleted, 3..4 remaining, marker present)
     {
         var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "f467_db", .{});
         defer lsm.close();
@@ -4817,7 +4817,7 @@ test "Wave 5 F4/F6/F7-core: RaftNode pre-open recovery, min_schema_version guard
     try node.step();
     try testing.expect(node.isLeader());
 
-    // 2. F6: Propose mutate with min_schema_version = 1 while local schema_version == 0 -> SchemaVersionLagging!
+    // 2. Propose mutate with min_schema_version = 1 while local schema_version == 0 -> SchemaVersionLagging!
     const doc = try model.buildCanonicalObject(testing.allocator, &.{
         .{ .key = "likes", .value = .{ .int64 = 42 } },
         .{ .key = "title", .value = .{ .string = "Schema Guarded" } },
@@ -4855,7 +4855,7 @@ test "Wave 5 F4/F6/F7-core: RaftNode pre-open recovery, min_schema_version guard
     defer p1_likes.deinit(testing.allocator);
     try testing.expectEqual(@as(i64, 42), p1_likes.int64);
 
-    // 3. F7-core: OnlineIndexBuilder completes index 10 -> Raft set_index_state(.ready) MUST skip redundant backfillIndex!
+    // 3. OnlineIndexBuilder completes index 10 -> Raft set_index_state(.ready) MUST skip redundant backfillIndex!
     const idx10 = IndexDef{
         .id = 10,
         .name = "posts_likes_online",
@@ -4908,7 +4908,7 @@ test "Wave 5 F4/F6/F7-core: RaftNode pre-open recovery, min_schema_version guard
     try testing.expectEqual(bf_before + 1, pe.backfill_index_calls);
 }
 
-test "Wave 6 G1: Multi-Raft exact schema versioning keeps Replica A (v5) and Replica B (v6) 100% identical" {
+test "Multi-Raft exact schema versioning keeps Replica A (v5) and Replica B (v6) 100% identical" {
     const testing = std.testing;
     var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
     var rng_a = io_mod.Rng.init(6101);
@@ -5089,7 +5089,7 @@ test "Wave 6 G1: Multi-Raft exact schema versioning keeps Replica A (v5) and Rep
     try testing.expect(poll_b6 == .committed and poll_b6.committed == .err and poll_b6.committed.err == .schema_validation_failed);
 }
 
-test "Wave 6 G2: Two-replica advance_gc_floor deterministically sweeps receipts and yields 100% identical base_revision==0 retry outcome" {
+test "Two-replica advance_gc_floor deterministically sweeps receipts and yields 100% identical base_revision==0 retry outcome" {
     const testing = std.testing;
 
     var rng = Rng.init(6202);
@@ -5270,7 +5270,7 @@ test "Wave 6 G2: Two-replica advance_gc_floor deterministically sweeps receipts 
     try testing.expectEqual(try rep_a.pe.currentRevision("acme", null), try rep_b.pe.currentRevision("acme", null));
 }
 
-test "Wave 6 G5: compactLog protects pinned snapshot suffix during active transfer and avoids cycling into a second snapshot" {
+test "compactLog protects pinned snapshot suffix during active transfer and avoids cycling into a second snapshot" {
     const testing = std.testing;
 
     var rng = Rng.init(6505);
@@ -5459,7 +5459,7 @@ test "Wave 6 G5: compactLog protects pinned snapshot suffix during active transf
     try testing.expectEqual(nodes[li].raft.applied_index, nodes[li].raft.log.snapshotIndex());
 }
 
-test "Wave 7 H2: Multi-Raft v0->v1 transition stamps explicit v0 and both v0 and v1 replicas accept identically" {
+test "Multi-Raft v0->v1 transition stamps explicit v0 and both v0 and v1 replicas accept identically" {
     const testing = std.testing;
 
     var rng_a = Rng.init(7201);
@@ -5595,7 +5595,7 @@ test "Wave 7 H2: Multi-Raft v0->v1 transition stamps explicit v0 and both v0 and
     try testing.expectEqualStrings("hello-v0", val_b.string);
 }
 
-test "Wave 7 H2: Replica lagging >64 schema versions returns SchemaVersionEvicted without advancing applied_index and enforces bounded reload" {
+test "Replica lagging >64 schema versions returns SchemaVersionEvicted without advancing applied_index and enforces bounded reload" {
     const testing = std.testing;
 
     var rng = Rng.init(7203);
@@ -5701,7 +5701,7 @@ test "Wave 7 H2: Replica lagging >64 schema versions returns SchemaVersionEvicte
     try testing.expect(raft.applied_results.get(prop.proposed.index) == null);
 }
 
-test "Wave 7 H4-raft: Dead non-responding follower does not keep cached_snapshot pinned or block compactLog after 60s timeout" {
+test "Dead non-responding follower does not keep cached_snapshot pinned or block compactLog after 60s timeout" {
     const testing = std.testing;
 
     var rng = Rng.init(7404);
@@ -5902,7 +5902,7 @@ test "Wave 7 H4-raft: Dead non-responding follower does not keep cached_snapshot
     try testing.expect(nodes[dead_idx].raft.snapshots_installed >= 1);
 }
 
-test "Wave 8 I1: advance_gc_floor publishes gc_floor atomically on batch 1, blocks replays between passes, and fails closed on CorruptReceipt" {
+test "advance_gc_floor publishes gc_floor atomically on batch 1, blocks replays between passes, and fails closed on CorruptReceipt" {
     const testing = std.testing;
 
     var rng = Rng.init(8101);
@@ -6109,7 +6109,7 @@ test "Wave 8 I1: advance_gc_floor publishes gc_floor atomically on batch 1, bloc
     try testing.expectEqual(applied_before_corrupt, raft.applied_index);
 }
 
-test "Wave 8 I2: Evicted dead follower does not trigger snapshot rebuild storm and failed InstallSnapshotResp does not clear eviction" {
+test "Evicted dead follower does not trigger snapshot rebuild storm and failed InstallSnapshotResp does not clear eviction" {
     const testing = std.testing;
 
     var rng = Rng.init(8202);
@@ -6326,7 +6326,7 @@ test "Wave 8 I2: Evicted dead follower does not trigger snapshot rebuild storm a
     try testing.expectEqual(nodes[li].raft.applied_index, nodes[dead_idx].raft.applied_index);
 }
 
-test "Wave 9 J1: Two-replica asymmetric GC with partial advance_gc_floor sweep never deletes 0x04 locally and preserves 100% identical base_revision==0 retry outcome" {
+test "Two-replica asymmetric GC with partial advance_gc_floor sweep never deletes 0x04 locally and preserves 100% identical base_revision==0 retry outcome" {
     const testing = std.testing;
 
     // 0. Verify backwards-compatible decoding of legacy AdvanceGcFloorCmd (without trailing bounds)
@@ -6564,7 +6564,7 @@ test "Wave 9 J1: Two-replica asymmetric GC with partial advance_gc_floor sweep n
     }
 }
 
-test "Wave 9 J2: Stale InstallSnapshotResp does not clear eviction, AppendEntriesResp heals eviction immediately, and malformed/v1 frames do not abort step()" {
+test "Stale InstallSnapshotResp does not clear eviction, AppendEntriesResp heals eviction immediately, and malformed/v1 frames do not abort step()" {
     const testing = std.testing;
 
     var rng = Rng.init(9202);
@@ -6818,7 +6818,7 @@ test "Wave 9 J2: Stale InstallSnapshotResp does not clear eviction, AppendEntrie
     try testing.expectEqual(target_hb_seq, nodes[li].raft.peer_hb_ack_seq.get(healthy_id).?);
 }
 
-test "Wave 11: proposeCommandBatch + batch-coalesced single-fsync applyCommitted replicates atomically" {
+test "proposeCommandBatch + batch-coalesced single-fsync applyCommitted replicates atomically" {
     const testing = std.testing;
     var rng = Rng.init(1101);
     var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);

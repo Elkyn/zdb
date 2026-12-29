@@ -37,7 +37,6 @@ COPY build.zig build.zig.zon ./
 COPY core ./core
 COPY server ./server
 COPY ffi ./ffi
-COPY bench ./bench
 
 RUN set -eu; \
     case "${TARGETARCH:-amd64}" in \
@@ -62,15 +61,13 @@ COPY --from=builder /out/bin/zdb-server /usr/local/bin/zdb-server
 ENV PORT=8080 \
     ZDB_MODE=gateway \
     ZDB_CORE_ENDPOINTS=zdb-core:9090 \
-    ZDB_HEALTH_PATH=/healthz \
-    ZDB_METRICS_PATH=/metrics \
     ZDB_WS_IDLE_TIMEOUT_SEC=3600 \
     ZDB_WS_MAX_PENDING_BYTES=1048576 \
     ZDB_WS_MAX_SUBS_PER_CONN=256 \
     ZDB_JWT_ISSUER="" \
     ZDB_JWT_AUDIENCE="" \
     ZDB_JWKS_URL="" \
-    ZDB_CLUSTER_SECRET=""
+    ZDB_GATEWAY_SECRET=""
 
 EXPOSE 8080
 
@@ -81,4 +78,4 @@ HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
     CMD curl -fsS "http://127.0.0.1:${PORT:-8080}/healthz" || exit 1
 
 ENTRYPOINT ["/usr/local/bin/zdb-server"]
-CMD ["--mode=gateway"]
+CMD []

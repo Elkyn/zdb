@@ -66,11 +66,35 @@ public struct ResolvedBoundary: Sendable, Equatable {
 public final class BoundaryRegistry: @unchecked Sendable {
     private let lock = NSLock()
     private var rules: [BoundaryRule] = []
+    private var _autoBoundary: Bool
 
-    public init() {}
+    public var autoBoundary: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _autoBoundary
+        }
+        set {
+            lock.lock()
+            _autoBoundary = newValue
+            lock.unlock()
+        }
+    }
 
+    public init(autoBoundary: Bool = false) {
+        self._autoBoundary = autoBoundary
+    }
+
+    /// Creates a zero-config registry using uniform Firestore-style auto-boundaries
+    /// (even depth = document record, odd depth >= 3 = field subpath, partitioned by root segment).
+    /// Explicit boundary rules can be added opt-in for custom sharding or per-tenant partitioning.
+    public static func autoRegistry() -> BoundaryRegistry {
+        BoundaryRegistry(autoBoundary: true)
+    }
+
+    /// Creates a registry pre-populated with `/orgs/$orgId/...` per-org rules plus `autoBoundary` fallback.
     public static func defaultRegistry(messageBuckets: UInt32 = 8) -> BoundaryRegistry {
-        let reg = BoundaryRegistry()
+        let reg = BoundaryRegistry(autoBoundary: true)
         try? reg.addRule(pattern: "/orgs/$orgId", partitionSource: "orgId")
         try? reg.addRule(pattern: "/orgs/$orgId/users/$userId", partitionSource: "orgId")
         try? reg.addRule(pattern: "/orgs/$orgId/posts/$postId", partitionSource: "orgId")
@@ -102,14 +126,7 @@ public final class BoundaryRegistry: @unchecked Sendable {
         lock.unlock()
     }
 
-    public func resolve(_ path: String) -> ResolvedBoundary? {
-        guard ZdbPath.isValid(path), path != "/" else { return nil }
-        let pathSegs = path.dropFirst().split(separator: "/").map(String.init)
-
-        lock.lock()
-        let currentRules = rules
-        lock.unlock()
-
+    private func matchBestRule(for pathSegs: [String], in currentRules: [BoundaryRule]) -> BoundaryRule? {
         var best: BoundaryRule?
         for rule in currentRules {
             if pathSegs.count < rule.segments.count { continue }
@@ -130,9 +147,10 @@ public final class BoundaryRegistry: @unchecked Sendable {
                 best = rule
             }
         }
+        return best
+    }
 
-        guard let rule = best else { return nil }
-
+    private func resolveMatchedRule(_ rule: BoundaryRule, pathSegs: [String]) -> ResolvedBoundary? {
         var basePartition: String? = rule.partitionIsLiteral ? rule.partitionSource : nil
         var bucketVal: String? = nil
         for (idx, rseg) in rule.segments.enumerated() {
@@ -148,7 +166,8 @@ public final class BoundaryRegistry: @unchecked Sendable {
 
         guard let partBase = basePartition else { return nil }
         let partitionId: String
-        if rule.bucketVar != nil && rule.bucketCount > 1, let bval = bucketVal {
+        if rule.bucketVar != nil && rule.bucketCount > 1 {
+            guard let bval = bucketVal else { return nil }
             partitionId = "\(partBase)#b\(ZdbValue.bucket(bval, n: rule.bucketCount))"
         } else {
             partitionId = partBase
@@ -162,6 +181,85 @@ public final class BoundaryRegistry: @unchecked Sendable {
             subpath: subpath,
             rulePattern: rule.pattern
         )
+    }
+
+    public func resolve(_ path: String) -> ResolvedBoundary? {
+        guard ZdbPath.isValid(path), path != "/" else { return nil }
+        let pathSegs = path.dropFirst().split(separator: "/").map(String.init)
+
+        lock.lock()
+        let currentRules = rules
+        let isAuto = _autoBoundary
+        lock.unlock()
+
+        if let rule = matchBestRule(for: pathSegs, in: currentRules) {
+            return resolveMatchedRule(rule, pathSegs: pathSegs)
+        }
+
+        if isAuto && pathSegs.count >= 2 {
+            let docDepth = (pathSegs.count % 2 == 0) ? pathSegs.count : (pathSegs.count - 1)
+            let partitionId = pathSegs[0]
+            let boundaryPath = "/" + pathSegs[0..<docDepth].joined(separator: "/")
+            let subpath = (pathSegs.count > docDepth) ? pathSegs[docDepth] : ""
+            return ResolvedBoundary(
+                partitionId: partitionId,
+                boundaryPath: boundaryPath,
+                subpath: subpath,
+                rulePattern: "/auto"
+            )
+        }
+        return nil
+    }
+
+    /// Resolves the `partitionId` for a collection/subscription target path, matching Zig
+    /// `BoundaryRegistry.resolveCollectionPartition`.
+    public func resolveCollectionPartition(_ path: String) -> String? {
+        guard ZdbPath.isValid(path), path != "/" else { return nil }
+        let segs = path.dropFirst().split(separator: "/").map(String.init)
+        guard !segs.isEmpty else { return nil }
+
+        lock.lock()
+        let currentRules = rules
+        let isAuto = _autoBoundary
+        lock.unlock()
+
+        // 1. Explicit rule whose parent collection prefix matches `path`
+        var bestPrefixRule: BoundaryRule?
+        for rule in currentRules {
+            if rule.segments.count != segs.count + 1 { continue }
+            var matched = true
+            for i in 0..<segs.count {
+                if case .literal(let lit) = rule.segments[i], lit != segs[i] {
+                    matched = false
+                    break
+                }
+            }
+            if !matched { continue }
+            if let existing = bestPrefixRule {
+                if rule.literalCount > existing.literalCount {
+                    bestPrefixRule = rule
+                }
+            } else {
+                bestPrefixRule = rule
+            }
+        }
+        if let rule = bestPrefixRule {
+            if rule.partitionIsLiteral { return rule.partitionSource }
+            for i in 0..<segs.count {
+                if case .param(let pname) = rule.segments[i], pname == rule.partitionSource {
+                    return segs[i]
+                }
+            }
+        }
+
+        // 2. Explicit rule matching `path` directly (without auto-boundary fallback)
+        if let rule = matchBestRule(for: segs, in: currentRules),
+           let resolved = resolveMatchedRule(rule, pathSegs: segs) {
+            return resolved.partitionId
+        }
+
+        // 3. Zero-config auto-boundary fallback: root segment
+        return isAuto ? segs[0] : nil
     }
 }
 
@@ -493,7 +591,7 @@ public final class OfflineStore: @unchecked Sendable {
 
     public init(
         storageDir: URL? = nil,
-        boundaries: BoundaryRegistry = .defaultRegistry(),
+        boundaries: BoundaryRegistry = .autoRegistry(),
         expectedIdentity: OfflineIdentityBinding? = nil
     ) throws {
         self.storageDir = storageDir
@@ -853,6 +951,9 @@ public final class OfflineStore: @unchecked Sendable {
     public func resolvePartitionId(for path: String) -> String? {
         if let res = boundaries.resolve(path) {
             return res.partitionId
+        }
+        if let pid = boundaries.resolveCollectionPartition(path) {
+            return pid
         }
         lock.lock()
         defer { lock.unlock() }

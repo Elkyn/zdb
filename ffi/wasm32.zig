@@ -317,7 +317,7 @@ fn reconcileOverlayImpl(input: []const u8) !u64 {
     const rule_count = try wire.readU32Le(input, &pos);
     if (rule_count > (input.len - pos) / 10) return error.InvalidEncoding;
     var boundaries = if (rule_count == 0)
-        try BoundaryRegistry.initDefault(allocator, 8)
+        BoundaryRegistry.initAuto(allocator)
     else
         BoundaryRegistry.init(allocator);
     defer boundaries.deinit();

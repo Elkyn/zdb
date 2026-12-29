@@ -3067,7 +3067,7 @@ test "RealtimeEngine subscribeQuery supports or_groups and fulltext live Class B
     try testing.expectEqualStrings("/orgs/acme/posts/p1", batch.view_deltas[0].record_path.bytes);
 }
 
-test "Wave 4A C8: ChangeOp.view_exit, ChangeOp.view_invalidate, Class C wire events, and outbound payload stripping" {
+test "ChangeOp.view_exit, ChangeOp.view_invalidate, Class C wire events, and outbound payload stripping" {
     const testing = std.testing;
     const storage = @import("../storage/mod.zig");
 

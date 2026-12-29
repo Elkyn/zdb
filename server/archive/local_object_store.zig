@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const net_util = @import("../net_util.zig");
 const sigv4 = @import("sigv4.zig");
 
 pub const SigV4Credentials = sigv4.Credentials;
@@ -648,7 +649,7 @@ pub const ObjectStoreClient = struct {
                 // Real GCS/S3 buckets are typically pre-provisioned (and GCS rejects `PUT /<bucket>`
                 // without `x-goog-project-id` with 400). Probe with `HEAD /<bucket>` first so
                 // existing cloud buckets succeed without requiring bucket-create permissions.
-                // F25: Propagate transport errors and non-404 HTTP errors (401/403/5xx) directly;
+                // Propagate transport errors and non-404 HTTP errors (401/403/5xx) directly;
                 // ONLY attempt `PUT /<bucket>` creation when `HEAD` explicitly returns 404.
                 const head_meta = try self.executeHttp(.HEAD, path, null, &.{}, .discard, null);
                 if (head_meta.status >= 200 and head_meta.status < 300) return;
@@ -1018,7 +1019,7 @@ pub const ObjectStoreClient = struct {
             .stream = conn.stream_reader.stream,
             .timeout_ms = self.io_timeout_ms,
         } else null;
-        if (watchdog) |*wd| wd.start();
+        if (watchdog) |*wd| wd.startBestEffort();
         defer if (watchdog) |*wd| wd.stop();
 
         if (req_body.len > 0 or method == .PUT) {
@@ -1162,49 +1163,9 @@ pub const ObjectStoreClient = struct {
     }
 };
 
-const SocketDeadlineWatchdog = struct {
-    io: std.Io,
-    stream: std.Io.net.Stream,
-    timeout_ms: u32,
-    timed_out: std.atomic.Value(bool) = .init(false),
-    future: ?std.Io.Future(void) = null,
-
-    fn start(self: *SocketDeadlineWatchdog) void {
-        self.future = self.io.concurrent(run, .{self}) catch null;
-    }
-
-    fn stop(self: *SocketDeadlineWatchdog) void {
-        if (self.future) |*f| {
-            f.cancel(self.io);
-            self.future = null;
-        }
-    }
-
-    fn run(self: *SocketDeadlineWatchdog) void {
-        self.io.sleep(.fromMilliseconds(self.timeout_ms), .awake) catch return;
-        self.timed_out.store(true, .release);
-        self.stream.shutdown(self.io, .both) catch {};
-    }
-};
-
-fn isWatchdogTimedOut(watchdog: *const ?SocketDeadlineWatchdog) bool {
-    if (watchdog.*) |*wd| return wd.timed_out.load(.acquire);
-    return false;
-}
-
-fn waitSocketReadable(fd: std.posix.socket_t, deadline_ns: i96, io: std.Io) ObjectStoreError!void {
-    const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
-    if (now_ns >= deadline_ns) return error.RequestTimedOut;
-    const rem_ms_i96 = @divTrunc(deadline_ns - now_ns + (std.time.ns_per_ms - 1), std.time.ns_per_ms);
-    const timeout_ms: i32 = @intCast(@min(rem_ms_i96, @as(i96, std.math.maxInt(i32))));
-    var fds = [_]std.posix.pollfd{.{
-        .fd = fd,
-        .events = std.posix.POLL.IN,
-        .revents = 0,
-    }};
-    const ready = std.posix.poll(&fds, timeout_ms) catch return error.HttpError;
-    if (ready == 0) return error.RequestTimedOut;
-}
+const SocketDeadlineWatchdog = net_util.SocketDeadlineWatchdog;
+const isWatchdogTimedOut = net_util.isWatchdogTimedOut;
+const waitSocketReadable = net_util.waitSocketReadable;
 
 fn mapWriteErr(
     req: *const std.http.Client.Request,
@@ -1319,17 +1280,7 @@ pub fn parseEndpointUrl(url: []const u8) error{InvalidEndpoint}!ParsedEndpoint {
     return .{ .scheme = scheme, .host = host, .port = port };
 }
 
-pub fn parseListenAddress(listen: []const u8) !std.Io.net.IpAddress {
-    if (std.mem.startsWith(u8, listen, ":")) {
-        const port = try std.fmt.parseInt(u16, listen[1..], 10);
-        return .{ .ip4 = std.Io.net.Ip4Address.unspecified(port) };
-    }
-    if (std.mem.startsWith(u8, listen, "localhost:")) {
-        const port = try std.fmt.parseInt(u16, listen["localhost:".len..], 10);
-        return .{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
-    }
-    return std.Io.net.IpAddress.parseLiteral(listen);
-}
+pub const parseListenAddress = net_util.parseListenAddress;
 
 pub fn parseConnectAddress(addr_str: []const u8) !std.Io.net.IpAddress {
     if (std.mem.startsWith(u8, addr_str, "localhost:")) {
@@ -1717,7 +1668,7 @@ test "parseEndpointUrl preserves scheme, default ports (443/80), and rejects unk
     try testing.expectError(error.InvalidEndpoint, parseEndpointUrl("https://user:pass@archive.example.com"));
 }
 
-test "Finding #9: https:// endpoint fails TLS against plaintext TCP peer and never transmits plaintext HTTP" {
+test "https:// endpoint fails TLS against plaintext TCP peer and never transmits plaintext HTTP" {
     const testing = std.testing;
     const addr = try parseListenAddress("127.0.0.1:0");
     var listener = try addr.listen(testing.io, .{ .reuse_address = true, .kernel_backlog = 8 });
@@ -1775,7 +1726,7 @@ test "Finding #9: https:// endpoint fails TLS against plaintext TCP peer and nev
     try testing.expect(!result.saw_plaintext_http_or_secret);
 }
 
-test "Finding #9: ObjectStoreClient sends configured Authorization bearer header" {
+test "ObjectStoreClient sends configured Authorization bearer header" {
     const testing = std.testing;
     const addr = try parseListenAddress("127.0.0.1:0");
     var listener = try addr.listen(testing.io, .{ .reuse_address = true, .kernel_backlog = 8 });
@@ -1823,7 +1774,7 @@ test "Finding #9: ObjectStoreClient sends configured Authorization bearer header
     try testing.expectError(error.InvalidEndpoint, client.setBearerToken("bad\r\ninjected"));
 }
 
-test "Finding #15: oversized Content-Length, endless chunked response, oversized headers, and stalled peer are rejected" {
+test "oversized Content-Length, endless chunked response, oversized headers, and stalled peer are rejected" {
     const testing = std.testing;
 
     // 1. Declared Content-Length exceeding cap is rejected BEFORE allocation.
@@ -1978,7 +1929,7 @@ test "Finding #15: oversized Content-Length, endless chunked response, oversized
     }
 }
 
-test "Wave 17 F25: ensureBucket does NOT fall back to PUT on 401/403/500 and only creates bucket on HEAD 404" {
+test "ensureBucket does NOT fall back to PUT on 401/403/500 and only creates bucket on HEAD 404" {
     const testing = std.testing;
 
     // 1. HEAD returning 401, 403, or 500 MUST return HttpError immediately without sending PUT!

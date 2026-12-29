@@ -959,7 +959,7 @@ pub const WalArchiver = struct {
             try self.ensureLineageIdLocked();
             try self.ensureRemoteManifestLoadedLocked();
 
-            // K6-archiver: Sample the atomic durable archive fence BEFORE reading WAL files so
+            // Sample the atomic durable archive fence before reading WAL files so
             // WalArchiver NEVER reads or uploads un-synced frames from the OS page cache.
             const fence_opt = self.currentDurableFenceLocked();
 
@@ -1649,7 +1649,7 @@ test "WalArchiver continuous incremental WAL archiving and true PITR restore to 
     }
 }
 
-test "C3: WalArchiver reloads manifest on restart, namespaces by node_id, skips unchanged active segments, and advances LSM WAL pin" {
+test "WalArchiver reloads manifest on restart, namespaces by node_id, skips unchanged active segments, and advances LSM WAL pin" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1799,7 +1799,7 @@ test "C3: WalArchiver reloads manifest on restart, namespaces by node_id, skips 
     }
 }
 
-test "F5: WalArchiver manifest upload failure keeps WAL archival pin unchanged and retries cleanly on next cycle" {
+test "WalArchiver manifest upload failure keeps WAL archival pin unchanged and retries cleanly on next cycle" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1892,7 +1892,7 @@ test "F5: WalArchiver manifest upload failure keeps WAL archival pin unchanged a
     try testing.expectEqual(@as(u64, 1), man.segments[0].segment_id);
 }
 
-test "G4: Immutable versioned segment objects stay intact when manifest PUT fails, and mismatched remote lineage fails closed" {
+test "Immutable versioned segment objects stay intact when manifest PUT fails, and mismatched remote lineage fails closed" {
     const testing = std.testing;
     const backup_restore = @import("backup_restore.zig");
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -1998,7 +1998,7 @@ test "G4: Immutable versioned segment objects stay intact when manifest PUT fail
     try testing.expectError(error.LineageMismatch, rogue_arch.archiveOnce());
 }
 
-test "H4-pitr: strict legacy lineage seeding fails closed by default and superseded _v*.wal objects are deleted after manifest commit" {
+test "strict legacy lineage seeding fails closed by default and superseded _v*.wal objects are deleted after manifest commit" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -2092,7 +2092,7 @@ test "H4-pitr: strict legacy lineage seeding fails closed by default and superse
     try testing.expect((try client.headObject(v1_key)) == null);
 }
 
-test "I3-pitr: WalArchiver enforces ownership validation and 60s restore grace window before deleting superseded WAL segments" {
+test "WalArchiver enforces ownership validation and 60s restore grace window before deleting superseded WAL segments" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -2329,7 +2329,7 @@ test "I3-pitr: WalArchiver enforces ownership validation and 60s restore grace w
     }
 }
 
-test "Wave 17 K6-archiver: WalArchiver enforces durableArchiveFence and never uploads un-synced OS page-cache frames" {
+test "WalArchiver enforces durableArchiveFence and never uploads un-synced OS page-cache frames" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

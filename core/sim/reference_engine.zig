@@ -96,7 +96,7 @@ pub const PartitionState = struct {
     }
 };
 
-/// In-memory Reference Engine implementing all Jalon 0 semantics.
+/// In-memory Reference Engine implementing canonical ZDB semantics.
 /// Acts as the semantic oracle for conformance tests and M1-M5 differential DSTs.
 pub const ReferenceEngine = struct {
     allocator: Allocator,

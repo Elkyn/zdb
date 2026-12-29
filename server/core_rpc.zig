@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const zdb_core = @import("core");
 const http_ws = @import("http_ws.zig");
+const net_util = @import("net_util.zig");
 const archive = @import("archive/mod.zig");
 const cluster_crypto = @import("cluster_crypto.zig");
 const logger = @import("logger.zig");
@@ -236,33 +237,7 @@ const RecvPacket = struct {
     }
 };
 
-fn readExactPoll(
-    stream: std.Io.net.Stream,
-    io: std.Io,
-    stop: *const std.atomic.Value(bool),
-    buf: []u8,
-) !void {
-    var filled: usize = 0;
-    while (filled < buf.len) {
-        if (stop.load(.acquire)) return error.ConnectionClosed;
-        var fds = [_]std.posix.pollfd{.{
-            .fd = stream.socket.handle,
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        }};
-        const ready = std.posix.poll(&fds, 50) catch return error.InputOutput;
-        if (ready == 0) continue;
-        if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0 and
-            (fds[0].revents & std.posix.POLL.IN) == 0)
-        {
-            return error.ConnectionClosed;
-        }
-        var iov = [_][]u8{buf[filled..]};
-        const n = stream.read(io, &iov) catch return error.ConnectionClosed;
-        if (n == 0) return error.UnexpectedEof;
-        filled += n;
-    }
-}
+const readExactPoll = net_util.readExactPoll;
 
 fn recvRpcPacket(
     allocator: Allocator,
@@ -316,7 +291,7 @@ fn recvRpcPacket(
 
 pub fn isAdminAuth(auth_opt: ?AuthContext, allow_anonymous_dev: bool) bool {
     const auth = auth_opt orelse return allow_anonymous_dev;
-    return http_ws.isAdminAuth(auth);
+    return security.isAdminClaims(auth);
 }
 
 // --- Core Side: CoreRpcServer & CoreNode ---
@@ -610,7 +585,7 @@ pub const CoreRpcServer = struct {
             if ((fds[0].revents & std.posix.POLL.IN) == 0) continue;
 
             const stream = self.net_server.accept(self.io) catch continue;
-            http_ws.enableTcpNoDelay(stream.socket.handle);
+            net_util.enableTcpNoDelay(stream.socket.handle);
             self.threads_mutex.lockUncancelable(self.io);
             const active_conns = self.conn_threads.items.len;
             self.threads_mutex.unlock(self.io);
@@ -1037,7 +1012,7 @@ pub const CoreRpcServer = struct {
 
     fn handleBackupRpc(self: *CoreRpcServer, allocator: Allocator, backup_name: []const u8) []u8 {
         const cfg = self.runtime.config;
-        const bucket = if (cfg.archive_bucket.len > 0) cfg.archive_bucket else "zdb-backups";
+        const bucket = cfg.archive_bucket;
 
         var generated_name: ?[]u8 = null;
         defer if (generated_name) |gn| allocator.free(gn);
@@ -1066,7 +1041,7 @@ pub const CoreRpcServer = struct {
         defer client.deinit();
 
         // Capture pinned MVCC checkpoint under a brief shared lock, then release immediately
-        // so streaming SSTable/WAL files never stalls concurrent reads & writes (G4).
+        // so streaming SSTable/WAL files never stalls concurrent reads & writes.
         self.runtime.lockEngineShared();
         const cp = self.runtime.lsm.createCheckpoint(allocator) catch |err| {
             self.runtime.unlockEngineShared();
@@ -1377,9 +1352,9 @@ pub const CoreRpcClient = struct {
         disconnect_cb: ?DisconnectCallback,
     ) !*CoreRpcClient {
         const addr = try archive.local_object_store.resolveConnectAddress(io, endpoint);
-        const stream = try http_ws.connectTcpWithTimeout(addr, 1500);
+        const stream = try net_util.connectTcpWithTimeout(addr, 1500);
         errdefer stream.close(io);
-        http_ws.enableTcpNoDelay(stream.socket.handle);
+        net_util.enableTcpNoDelay(stream.socket.handle);
         const tv = std.posix.timeval{ .sec = 2, .usec = 0 };
         std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
         if (builtin.os.tag == .linux) {
@@ -1653,7 +1628,7 @@ test {
     _ = @import("raft_net.zig");
 }
 
-test "Wave 4B D2: CoreRpcServer Class B filtered live query suppresses non-matching writes, emits view_exit, and Class C count_only emits view_invalidate" {
+test "CoreRpcServer Class B filtered live query suppresses non-matching writes, emits view_exit, and Class C count_only emits view_invalidate" {
     const testing = std.testing;
     const alloc = testing.allocator;
     const io = testing.io;
@@ -1895,7 +1870,7 @@ test "Wave 4B D2: CoreRpcServer Class B filtered live query suppresses non-match
     }
 }
 
-test "Wave 5A F10: CoreRpcServer background flush delivers throttled Class C view_invalidate during idle and admin_security_req propagates revocation" {
+test "CoreRpcServer background flush delivers throttled Class C view_invalidate during idle and admin_security_req propagates revocation" {
     const testing = std.testing;
     const alloc = testing.allocator;
     const io = testing.io;
@@ -2093,7 +2068,7 @@ test "Wave 5A F10: CoreRpcServer background flush delivers throttled Class C vie
     try testing.expectEqual(cur_sec, rt_seen_sec);
 }
 
-test "Wave 18 L2: CoreRpcServer broadcastCoreDeltas and flushLoop drain Phase 2 and never push uncommitted deltas when poisoned" {
+test "CoreRpcServer broadcastCoreDeltas and flushLoop drain Phase 2 and never push uncommitted deltas when poisoned" {
     const testing = std.testing;
     const alloc = testing.allocator;
     const io = testing.io;

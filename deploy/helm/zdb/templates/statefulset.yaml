@@ -1,11 +1,7 @@
-{{- $name := default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
-{{- $fullName := .Release.Name | trunc 63 | trimSuffix "-" -}}
-{{- if .Values.fullnameOverride -}}
-  {{- $fullName = .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
-{{- else if not (contains $name .Release.Name) -}}
-  {{- $fullName = printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" -}}
-{{- end -}}
-{{- $headless := printf "%s-headless" $fullName -}}
+{{- $fullName := include "zdb.fullname" . -}}
+{{- $headless := include "zdb.headlessName" . -}}
+{{- $adminPort := include "zdb.adminPort" . | int -}}
+{{- $coreRpcPort := int .Values.service.ports.coreRpc -}}
 {{- $raftPort := int .Values.service.ports.raft -}}
 apiVersion: apps/v1
 kind: StatefulSet
@@ -13,11 +9,7 @@ metadata:
   name: {{ $fullName }}
   namespace: {{ .Release.Namespace }}
   labels:
-    app.kubernetes.io/name: {{ $name }}
-    app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/component: core
-    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
-    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    {{- include "zdb.labels" . | nindent 4 }}
 spec:
   serviceName: {{ $headless }}
   replicas: {{ .Values.replicaCount }}
@@ -26,18 +18,15 @@ spec:
     type: RollingUpdate
   selector:
     matchLabels:
-      app.kubernetes.io/name: {{ $name }}
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: core
+      {{- include "zdb.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: {{ $name }}
-        app.kubernetes.io/instance: {{ .Release.Name }}
-        app.kubernetes.io/component: core
-      {{- with .Values.podAnnotations }}
+        {{- include "zdb.selectorLabels" . | nindent 8 }}
+      {{- $annotations := include "zdb.podAnnotations" . }}
+      {{- if $annotations }}
       annotations:
-        {{- toYaml . | nindent 8 }}
+        {{- $annotations | nindent 8 }}
       {{- end }}
     spec:
       {{- with .Values.imagePullSecrets }}
@@ -55,30 +44,22 @@ spec:
               podAffinityTerm:
                 labelSelector:
                   matchLabels:
-                    app.kubernetes.io/name: {{ $name }}
-                    app.kubernetes.io/instance: {{ .Release.Name }}
-                    app.kubernetes.io/component: core
+                    {{- include "zdb.selectorLabels" . | nindent 20 }}
                 topologyKey: {{ .Values.podAntiAffinity.topologyKey }}
       {{- end }}
       containers:
         - name: zdb-core
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          args:
-            - "--mode={{ .Values.config.mode }}"
-            - "--data-dir={{ .Values.config.dataDir }}"
-            - "--listen=0.0.0.0:{{ .Values.service.ports.httpAdmin }}"
-            - "--core-rpc-listen=0.0.0.0:{{ .Values.service.ports.coreRpc }}"
-            - "--raft-listen=0.0.0.0:{{ .Values.service.ports.raft }}"
           ports:
             - name: http-admin
-              containerPort: {{ .Values.service.ports.httpAdmin }}
+              containerPort: {{ $adminPort }}
               protocol: TCP
             - name: core-rpc
-              containerPort: {{ .Values.service.ports.coreRpc }}
+              containerPort: {{ $coreRpcPort }}
               protocol: TCP
             - name: raft
-              containerPort: {{ .Values.service.ports.raft }}
+              containerPort: {{ $raftPort }}
               protocol: TCP
           env:
             - name: POD_NAME
@@ -94,11 +75,19 @@ spec:
                 fieldRef:
                   fieldPath: metadata.name
             - name: PORT
-              value: {{ .Values.service.ports.httpAdmin | quote }}
+              value: {{ $adminPort | quote }}
             - name: ZDB_MODE
               value: {{ .Values.config.mode | quote }}
             - name: ZDB_DATA_DIR
               value: {{ .Values.config.dataDir | quote }}
+            - name: ZDB_HTTP_ADDR
+              value: {{ printf "0.0.0.0:%d" $adminPort | quote }}
+            - name: ZDB_CORE_RPC_ADDR
+              value: {{ printf "0.0.0.0:%d" $coreRpcPort | quote }}
+            - name: ZDB_RAFT_ADDR
+              value: {{ printf "0.0.0.0:%d" $raftPort | quote }}
+            - name: ZDB_METRICS_REQUIRE_AUTH
+              value: {{ .Values.metrics.requireAuth | quote }}
             - name: ZDB_RAFT_ENABLED
               value: {{ .Values.config.raftEnabled | quote }}
             - name: ZDB_RAFT_GROUPS
@@ -176,9 +165,7 @@ spec:
     - metadata:
         name: zdb-data
         labels:
-          app.kubernetes.io/name: {{ $name }}
-          app.kubernetes.io/instance: {{ .Release.Name }}
-          app.kubernetes.io/component: core
+          {{- include "zdb.selectorLabels" . | nindent 10 }}
       spec:
         accessModes:
           {{- toYaml .Values.persistence.accessModes | nindent 10 }}

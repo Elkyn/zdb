@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const zdb_core = @import("core");
 const archive = @import("archive/mod.zig");
-const http_ws = @import("http_ws.zig");
+const net_util = @import("net_util.zig");
 const cluster_crypto = @import("cluster_crypto.zig");
 const logger = @import("logger.zig");
 
@@ -577,7 +577,7 @@ pub const PeerTcpRaftNetwork = struct {
                     ps.retry_after_ns = self.clock.nowNs() + backoff_ns;
                     return;
                 };
-                const s = http_ws.connectTcpWithTimeout(addr, 400) catch {
+                const s = net_util.connectTcpWithTimeout(addr, 400) catch {
                     ps.retry_after_ns = self.clock.nowNs() + backoff_ns;
                     return;
                 };
@@ -791,33 +791,7 @@ const GroupNetworkAdapter = struct {
     fn tickImpl(_: *anyopaque) void {}
 };
 
-fn readExactPoll(
-    stream: std.Io.net.Stream,
-    io: std.Io,
-    stop: *const std.atomic.Value(bool),
-    buf: []u8,
-) !void {
-    var filled: usize = 0;
-    while (filled < buf.len) {
-        if (stop.load(.acquire)) return error.ConnectionClosed;
-        var fds = [_]std.posix.pollfd{.{
-            .fd = stream.socket.handle,
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        }};
-        const ready = std.posix.poll(&fds, 25) catch return error.InputOutput;
-        if (ready == 0) continue;
-        if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0 and
-            (fds[0].revents & std.posix.POLL.IN) == 0)
-        {
-            return error.ConnectionClosed;
-        }
-        var iov = [_][]u8{buf[filled..]};
-        const n = stream.read(io, &iov) catch return error.ConnectionClosed;
-        if (n == 0) return error.UnexpectedEof;
-        filled += n;
-    }
-}
+const readExactPoll = net_util.readExactPoll;
 
 pub const RaftStatus = struct {
     group_id: u32 = 0,
@@ -1187,7 +1161,7 @@ pub const CoreRaftEngine = struct {
         } else |err| {
             gs.consecutive_step_errors +|= 1;
             gs.last_step_err = @errorName(err);
-            // G1: Throttle retryable `SchemaVersionLagging` logs to at most once per second per group.
+            // Throttle retryable `SchemaVersionLagging` logs to at most once per second per group.
             const should_log = if (err == error.SchemaVersionLagging) blk: {
                 const now = self.net.clock.nowNs();
                 if (gs.last_schema_lag_log_ns == 0 or (now - gs.last_schema_lag_log_ns) >= std.time.ns_per_s) {
@@ -1853,7 +1827,7 @@ pub const CoreRaftEngine = struct {
     }
 };
 
-test "Wave 4B D1: per-group lock independence keeps Group 1 ticking and committing while Group 0 mutex is held" {
+test "per-group lock independence keeps Group 1 ticking and committing while Group 0 mutex is held" {
     const testing = std.testing;
     const alloc = testing.allocator;
     const io = testing.io;
@@ -1960,7 +1934,7 @@ test "Wave 4B D1: per-group lock independence keeps Group 1 ticking and committi
     try testing.expect(st1_after.applied_index >= 2);
 }
 
-test "Wave 4B D1: condition variable wakeup delivers fast commit and ReadIndex completion" {
+test "condition variable wakeup delivers fast commit and ReadIndex completion" {
     const testing = std.testing;
     const alloc = testing.allocator;
     const io = testing.io;
@@ -2093,7 +2067,7 @@ test "Wave 4B D1: condition variable wakeup delivers fast commit and ReadIndex c
         else => return error.TestUnexpectedResult,
     }
 
-    // Wave 5A F7: Verify idle group skips `engine_mutex` completely (holding `engine_mutex`
+    // Verify idle group skips `engine_mutex` completely (holding `engine_mutex`
     // does NOT stall `tickLoop` or `groupStatus` when the group has no pending work).
     engine_mutex.lockUncancelable(io);
     io.sleep(std.Io.Duration.fromMilliseconds(25), .awake) catch {};
@@ -2106,7 +2080,7 @@ test "Wave 4B D1: condition variable wakeup delivers fast commit and ReadIndex c
     engine_mutex.unlock(io);
 }
 
-test "Wave 6 G5 & G1: idle group with 15,000 applied entries returns hasPendingWorkLocked == false and throttles SchemaVersionLagging logs" {
+test "idle group with 15,000 applied entries returns hasPendingWorkLocked == false and throttles SchemaVersionLagging logs" {
     const testing = std.testing;
     const alloc = testing.allocator;
     const io = testing.io;
@@ -2183,7 +2157,7 @@ test "Wave 6 G5 & G1: idle group with 15,000 applied entries returns hasPendingW
     const orig_applied = g0.raft.applied_index;
     const orig_commit = g0.raft.commit_index;
 
-    // G5: Simulate an idle group with 15,000 applied entries, snapshot_index=5,000,
+    // Simulate an idle group with 15,000 applied entries, snapshot_index=5,000,
     // retain_log_entries=10,000, auto_compact_threshold=256.
     // Profitable compaction requires applied_index > 5,000 + 10,000 + 256 = 15,256!
     try testing.expectEqual(@as(u64, 10_000), g0.raft.config.retain_log_entries);
@@ -2210,7 +2184,7 @@ test "Wave 6 G5 & G1: idle group with 15,000 applied entries returns hasPendingW
     g0.raft.commit_index = orig_commit;
     g0.mutex.unlock(io);
 
-    // G1: Verify retryable SchemaVersionLagging logging is throttled (at most once per second)
+    // Verify retryable SchemaVersionLagging logging is throttled (at most once per second)
     const doc = try model.buildCanonicalObject(alloc, &.{
         .{ .key = "title", .value = .{ .string = "lagging" } },
     });

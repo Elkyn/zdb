@@ -428,7 +428,7 @@
     <div class="brand">
       <div class="logo">Z</div>
       <span>ZDB Studio</span>
-      <span class="v-tag">v2</span>
+      <span class="v-tag">v0.1</span>
       <span id="statusPill" class="pill"><span class="dot"></span>connecting…</span>
     </div>
 
@@ -482,7 +482,7 @@
       <!-- Query Builder Toolbar -->
       <div class="explorer-bar">
         <div class="explorer-row">
-          <input id="qCol" value="/orgs/acme/posts" style="flex:2;min-width:210px;font-family:var(--mono)" placeholder="Collection path, e.g. /notes or /orgs/acme/posts" onchange="onCollectionInputChange()" />
+          <input id="qCol" value="" style="flex:2;min-width:210px;font-family:var(--mono)" placeholder="Collection path, e.g. /notes or /orgs/acme/posts" onchange="onCollectionInputChange()" />
           <input id="qOrderField" placeholder="order_by field" style="width:140px;font-family:var(--mono)" />
           <select id="qOrderDir" style="width:82px">
             <option value="desc">DESC</option>
@@ -591,7 +591,7 @@
         <span class="pill">Ready — click Run Query or pick a collection on the left</span>
       </div>
 
-      <!-- Query Explain & Index Inspector Drawer (v2) -->
+      <!-- Query Explain & Index Inspector Drawer -->
       <div id="explainInspectorDrawer" class="drawer">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
@@ -847,7 +847,7 @@
           <div class="form-row">
             <div style="flex:2;min-width:220px">
               <label class="field-label">Target Document Path</label>
-              <input id="simPath" value="/orgs/acme/posts/post-1" placeholder="/orgs/acme/posts/post-1" style="width:100%;font-family:var(--mono)" />
+              <input id="simPath" value="" placeholder="/orgs/acme/posts/post-1" style="width:100%;font-family:var(--mono)" />
             </div>
             <div style="width:140px">
               <label class="field-label">Operation</label>
@@ -1338,7 +1338,7 @@ function renderDocPreviewHtml(val) {
 
 function insertTypedValue(kind) {
   const ta = document.getElementById("mBody");
-  const curCol = (document.getElementById("qCol").value.trim() || "/orgs/acme/posts").replace(/\/+$/, "");
+  const curCol = (document.getElementById("qCol").value.trim() || "/notes").replace(/\/+$/, "");
   let snippet = "";
   if (kind === "ts") snippet = `{"$ts": ${Date.now()}}`;
   else if (kind === "ref") snippet = `{"$ref": "${curCol}/doc-1"}`;
@@ -2247,6 +2247,20 @@ async function runQuery(resetPage = true) {
     return;
   }
 
+  if (!body.collection) {
+    state.lastQueryBody = body;
+    state.lastExplain = null;
+    state.lastQueryError = null;
+    state.items = [];
+    state.nextCursor = null;
+    document.getElementById("explainStrip").innerHTML =
+      `<span class="pill">Ready — enter a collection path or select one from the sidebar</span>`;
+    document.getElementById("docListPane").innerHTML =
+      `<div class="empty-state">Enter a collection path (e.g. <code>/notes</code>) or click <strong>+ New Doc</strong> to create your first record.</div>`;
+    renderPagination();
+    return;
+  }
+
   state.lastQueryBody = body;
 
   if (document.getElementById("sdkDrawer").classList.contains("open")) {
@@ -2430,7 +2444,7 @@ function selectDoc(it, rerender = true) {
 }
 
 function newDocument() {
-  const col = document.getElementById("qCol").value.trim().replace(/\/+$/, "");
+  const col = (document.getElementById("qCol").value.trim() || "/notes").replace(/\/+$/, "");
   const id = "doc-" + Math.random().toString(36).slice(2, 7);
   state.selectedPath = null;
   state.selectedRevision = null;
@@ -3664,7 +3678,13 @@ window.addEventListener("beforeunload", () => {
     renderSidebarCollections();
   }
 
-  await runQuery(true);
+  if (document.getElementById("qCol").value.trim()) {
+    await runQuery(true);
+  } else {
+    document.getElementById("docListPane").innerHTML =
+      `<div class="empty-state">No collections yet — enter a collection path (e.g. <code>/notes</code>) or click <strong>+ New Doc</strong>.</div>`;
+    renderPagination();
+  }
   updateSdkSnippets();
 
   // Enable real-time WebSocket mode automatically when served over HTTP(S)

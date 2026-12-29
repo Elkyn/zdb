@@ -471,8 +471,8 @@ int main(void) {
     free_obj(rex);
     free(ex.data);
 
-    /* 11. nativePullChanges */
-    jstring jpid = (*env)->NewStringUTF(env, "acme");
+    /* 11. nativePullChanges (auto-boundary routes /orgs/acme/posts/... -> partition "orgs") */
+    jstring jpid = (*env)->NewStringUTF(env, "orgs");
     jbyteArray rpull = Java_dev_zdb_ZdbNative_nativePullChanges(env, NULL, handle, jpid, 0);
     assert(rpull != NULL && rpull->len >= 16 + 36);
     assert(rpull->bytes[3] == 15 /* SYNC_PULL_RESP */);

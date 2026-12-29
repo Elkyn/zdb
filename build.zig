@@ -1,5 +1,45 @@
 const std = @import("std");
 
+const TestSuiteSpec = struct {
+    name: []const u8,
+    path: []const u8,
+    needs_server: bool,
+};
+
+const integration_suites = [_]TestSuiteSpec{
+    .{ .name = "zdb-model-codec-tests", .path = "tests/model_codec_test.zig", .needs_server = false },
+    .{ .name = "zdb-storage-wal-tests", .path = "tests/storage_wal_test.zig", .needs_server = true },
+    .{ .name = "zdb-engine-query-tests", .path = "tests/engine_query_test.zig", .needs_server = false },
+    .{ .name = "zdb-security-auth-rls-tests", .path = "tests/security_auth_rls_test.zig", .needs_server = true },
+    .{ .name = "zdb-realtime-tests", .path = "tests/realtime_test.zig", .needs_server = true },
+    .{ .name = "zdb-index-gc-fulltext-tests", .path = "tests/index_gc_fulltext_test.zig", .needs_server = true },
+    .{ .name = "zdb-raft-tests", .path = "tests/raft_test.zig", .needs_server = true },
+    .{ .name = "zdb-multiraft-tests", .path = "tests/multiraft_test.zig", .needs_server = false },
+    .{ .name = "zdb-server-http-ws-tests", .path = "tests/server_http_ws_test.zig", .needs_server = true },
+    .{ .name = "zdb-gateway-cluster-tests", .path = "tests/gateway_cluster_test.zig", .needs_server = true },
+    .{ .name = "zdb-archive-pitr-tests", .path = "tests/archive_pitr_test.zig", .needs_server = true },
+    .{ .name = "zdb-server-e2e-tests", .path = "tests/server_e2e_test.zig", .needs_server = true },
+    .{ .name = "zdb-cluster-single-raft-tests", .path = "tests/harness/cluster_single_raft.zig", .needs_server = true },
+    .{ .name = "zdb-cluster-multi-raft-tests", .path = "tests/harness/cluster_multi_raft.zig", .needs_server = true },
+};
+
+const SuiteId = enum(usize) {
+    model_codec = 0,
+    storage_wal = 1,
+    engine_query = 2,
+    security_auth_rls = 3,
+    realtime = 4,
+    index_gc_fulltext = 5,
+    raft = 6,
+    multiraft = 7,
+    server_http_ws = 8,
+    gateway_cluster = 9,
+    archive_pitr = 10,
+    server_e2e = 11,
+    cluster_single_raft = 12,
+    cluster_multi_raft = 13,
+};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -11,96 +51,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    // --- Jalon 0 Tests (Model, Codecs, I/O, Reference Engine, Conformance, 1,024-seed DST) ---
+    // --- Unit Tests (Core, Server, C-ABI) ---
     const core_tests = b.addTest(.{
         .name = "zdb-core-tests",
         .root_module = core_mod,
     });
     const run_core_tests = b.addRunArtifact(core_tests);
 
-    // --- Black-box Acceptance Tests (`tests/jalon*.zig`) ---
-    const jalon0_blackbox_tests = b.addTest(.{
-        .name = "zdb-jalon0-blackbox-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/jalon0_blackbox_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "core", .module = core_mod }},
-        }),
-    });
-    const run_jalon0_blackbox_tests = b.addRunArtifact(jalon0_blackbox_tests);
-
-    const jalon1_storage_sec_tests = b.addTest(.{
-        .name = "zdb-jalon1-storage-security-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/jalon1_storage_security_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "core", .module = core_mod }},
-        }),
-    });
-    const run_jalon1_storage_sec_tests = b.addRunArtifact(jalon1_storage_sec_tests);
-
-    const jalon1_engine_tests = b.addTest(.{
-        .name = "zdb-jalon1-engine-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/jalon1_engine_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "core", .module = core_mod }},
-        }),
-    });
-    const run_jalon1_engine_tests = b.addRunArtifact(jalon1_engine_tests);
-
-    const jalon2_blackbox_tests = b.addTest(.{
-        .name = "zdb-jalon2-realtime-wasm-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/jalon2_realtime_wasm_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "core", .module = core_mod }},
-        }),
-    });
-    const run_jalon2_blackbox_tests = b.addRunArtifact(jalon2_blackbox_tests);
-
-    const jalon3_blackbox_tests = b.addTest(.{
-        .name = "zdb-jalon3-ops-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/jalon3_ops_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "core", .module = core_mod }},
-        }),
-    });
-    const run_jalon3_blackbox_tests = b.addRunArtifact(jalon3_blackbox_tests);
-
-    const jalon4_blackbox_tests = b.addTest(.{
-        .name = "zdb-jalon4-raft-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/jalon4_raft_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "core", .module = core_mod }},
-        }),
-    });
-    const run_jalon4_blackbox_tests = b.addRunArtifact(jalon4_blackbox_tests);
-
-    const jalon5_blackbox_tests = b.addTest(.{
-        .name = "zdb-jalon5-multi-raft-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/jalon5_multi_raft_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "core", .module = core_mod }},
-        }),
-    });
-    const run_jalon5_blackbox_tests = b.addRunArtifact(jalon5_blackbox_tests);
-
-    const test_jalon0 = b.step("test-jalon0", "Run Jalon 0 canonical model, codec, IO, conformance, and DST tests");
-    test_jalon0.dependOn(&run_core_tests.step);
-    test_jalon0.dependOn(&run_jalon0_blackbox_tests.step);
-
-    // Pre-wired Jalon 1..5 test steps ready for M1-M5 extensions.
     const server_test_mod = b.createModule(.{
         .root_source_file = b.path("server/main.zig"),
         .target = target,
@@ -113,178 +70,6 @@ pub fn build(b: *std.Build) void {
     });
     const run_server_tests = b.addRunArtifact(server_tests);
 
-    const cluster_single_raft_tests = b.addTest(.{
-        .name = "zdb-cluster-single-raft-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("server/cluster_single_raft.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "core", .module = core_mod }},
-        }),
-    });
-    const run_cluster_single_raft_tests = b.addRunArtifact(cluster_single_raft_tests);
-
-    const cluster_multi_raft_tests = b.addTest(.{
-        .name = "zdb-cluster-multi-raft-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("server/cluster_multi_raft.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "core", .module = core_mod }},
-        }),
-    });
-    const run_cluster_multi_raft_tests = b.addRunArtifact(cluster_multi_raft_tests);
-
-    const test_jalon1 = b.step("test-jalon1", "Run Jalon 1 storage, partition, query, RLS, realtime Class A, and server tests");
-    test_jalon1.dependOn(&run_core_tests.step);
-    test_jalon1.dependOn(&run_server_tests.step);
-    test_jalon1.dependOn(&run_jalon1_storage_sec_tests.step);
-    test_jalon1.dependOn(&run_jalon1_engine_tests.step);
-
-    const test_jalon2 = b.step("test-jalon2", "Run Jalon 2 realtime Class B/C, revocation, backpressure, and DST tests");
-    test_jalon2.dependOn(&run_core_tests.step);
-    test_jalon2.dependOn(&run_jalon2_blackbox_tests.step);
-
-    const test_jalon3 = b.step("test-jalon3", "Run Jalon 3 online indexing, GC, fulltext, archive, and Gateway/Core tests");
-    test_jalon3.dependOn(&run_core_tests.step);
-    test_jalon3.dependOn(&run_server_tests.step);
-    test_jalon3.dependOn(&run_jalon3_blackbox_tests.step);
-
-    const test_jalon4 = b.step("test-jalon4", "Run Jalon 4 Single-Group Raft DST and cluster tests");
-    test_jalon4.dependOn(&run_core_tests.step);
-    test_jalon4.dependOn(&run_cluster_single_raft_tests.step);
-    test_jalon4.dependOn(&run_jalon4_blackbox_tests.step);
-
-    const test_jalon5 = b.step("test-jalon5", "Run Jalon 5 Multi-Raft routing, migration, scatter-gather, and global index tests");
-    test_jalon5.dependOn(&run_core_tests.step);
-    test_jalon5.dependOn(&run_cluster_multi_raft_tests.step);
-    test_jalon5.dependOn(&run_jalon5_blackbox_tests.step);
-
-    // Clean subsystem test step aliases
-    const test_core_step = b.step("test-core", "Run canonical model, codec, IO, conformance, and DST tests");
-    test_core_step.dependOn(test_jalon0);
-
-    const test_storage_step = b.step("test-storage", "Run storage, partition, query, RLS, realtime Class A, and server tests");
-    test_storage_step.dependOn(test_jalon1);
-
-    const test_realtime_step = b.step("test-realtime", "Run realtime Class B/C, revocation, backpressure, and DST tests");
-    test_realtime_step.dependOn(test_jalon2);
-
-    const test_ops_step = b.step("test-ops", "Run online indexing, GC, fulltext, archive, and Gateway/Core tests");
-    test_ops_step.dependOn(test_jalon3);
-
-    const test_raft_step = b.step("test-raft", "Run Single-Group Raft DST and cluster tests");
-    test_raft_step.dependOn(test_jalon4);
-
-    const test_multiraft_step = b.step("test-multiraft", "Run Multi-Raft routing, migration, scatter-gather, and global index tests");
-    test_multiraft_step.dependOn(test_jalon5);
-
-    const challenger_core_tests = b.addTest(.{
-        .name = "zdb-challenger-core-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/challenger_core_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "core", .module = core_mod }},
-        }),
-    });
-    const run_challenger_core_tests = b.addRunArtifact(challenger_core_tests);
-
-    const challenger_dist_tests = b.addTest(.{
-        .name = "zdb-challenger-dist-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/challenger_dist_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "core", .module = core_mod },
-                .{ .name = "server", .module = server_test_mod },
-            },
-        }),
-    });
-    const run_challenger_dist_tests = b.addRunArtifact(challenger_dist_tests);
-
-    const audit_remediation_tests = b.addTest(.{
-        .name = "zdb-audit-remediation-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/audit_remediation_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "core", .module = core_mod },
-                .{ .name = "server", .module = server_test_mod },
-            },
-        }),
-    });
-    const run_audit_remediation_tests = b.addRunArtifact(audit_remediation_tests);
-
-    const wave1_core_tests = b.addTest(.{
-        .name = "zdb-wave1-core-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/wave1_core_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "core", .module = core_mod }},
-        }),
-    });
-    const run_wave1_core_tests = b.addRunArtifact(wave1_core_tests);
-
-    const wave2_server_tests = b.addTest(.{
-        .name = "zdb-wave2-server-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/wave2_server_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "core", .module = core_mod },
-                .{ .name = "server", .module = server_test_mod },
-            },
-        }),
-    });
-    const run_wave2_server_tests = b.addRunArtifact(wave2_server_tests);
-
-    const wave3_scale_tests = b.addTest(.{
-        .name = "zdb-wave3-scale-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/wave3_scale_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "core", .module = core_mod },
-                .{ .name = "server", .module = server_test_mod },
-            },
-        }),
-    });
-    const run_wave3_scale_tests = b.addRunArtifact(wave3_scale_tests);
-
-    const wave4_hardening_tests = b.addTest(.{
-        .name = "zdb-wave4-hardening-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/wave4_hardening_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "core", .module = core_mod },
-                .{ .name = "server", .module = server_test_mod },
-            },
-        }),
-    });
-    const run_wave4_hardening_tests = b.addRunArtifact(wave4_hardening_tests);
-
-    const wave5_production_tests = b.addTest(.{
-        .name = "zdb-wave5-production-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/wave5_production_test.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "core", .module = core_mod },
-                .{ .name = "server", .module = server_test_mod },
-            },
-        }),
-    });
-    const run_wave5_production_tests = b.addRunArtifact(wave5_production_tests);
-
     const c_abi_tests = b.addTest(.{
         .name = "zdb-c-abi-tests",
         .root_module = b.createModule(.{
@@ -296,28 +81,73 @@ pub fn build(b: *std.Build) void {
     });
     const run_c_abi_tests = b.addRunArtifact(c_abi_tests);
 
-    // Default `zig build test` runs Jalon 0+ tests.
-    const test_all = b.step("test", "Run ZDB test suite");
+    // --- Feature-Based Integration & Acceptance Test Suites ---
+    const core_only_imports = [_]std.Build.Module.Import{
+        .{ .name = "core", .module = core_mod },
+    };
+    const server_imports = [_]std.Build.Module.Import{
+        .{ .name = "core", .module = core_mod },
+        .{ .name = "server", .module = server_test_mod },
+    };
+
+    var suite_runs: [integration_suites.len]*std.Build.Step.Run = undefined;
+    for (integration_suites, 0..) |spec, idx| {
+        const test_exe = b.addTest(.{
+            .name = spec.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(spec.path),
+                .target = target,
+                .optimize = optimize,
+                .imports = if (spec.needs_server) &server_imports else &core_only_imports,
+            }),
+        });
+        suite_runs[idx] = b.addRunArtifact(test_exe);
+    }
+
+    // --- Semantic Test Steps ---
+    const test_core_step = b.step("test-core", "Run canonical model, codec, IO, conformance, and core unit tests");
+    test_core_step.dependOn(&run_core_tests.step);
+    test_core_step.dependOn(&suite_runs[@backingInt(SuiteId.model_codec)].step);
+
+    const test_storage_step = b.step("test-storage", "Run core, server, storage/WAL, engine/query, and security/RLS tests");
+    test_storage_step.dependOn(&run_core_tests.step);
+    test_storage_step.dependOn(&run_server_tests.step);
+    test_storage_step.dependOn(&suite_runs[@backingInt(SuiteId.storage_wal)].step);
+    test_storage_step.dependOn(&suite_runs[@backingInt(SuiteId.engine_query)].step);
+    test_storage_step.dependOn(&suite_runs[@backingInt(SuiteId.security_auth_rls)].step);
+
+    const test_security_step = b.step("test-security", "Run authentication, RLS, and gateway/cluster security tests");
+    test_security_step.dependOn(&suite_runs[@backingInt(SuiteId.security_auth_rls)].step);
+    test_security_step.dependOn(&suite_runs[@backingInt(SuiteId.gateway_cluster)].step);
+
+    const test_realtime_step = b.step("test-realtime", "Run realtime Class A/B/C, revocation, and backpressure tests");
+    test_realtime_step.dependOn(&suite_runs[@backingInt(SuiteId.realtime)].step);
+
+    const test_ops_step = b.step("test-ops", "Run online indexing, GC, fulltext, backup, and PITR archive tests");
+    test_ops_step.dependOn(&suite_runs[@backingInt(SuiteId.index_gc_fulltext)].step);
+    test_ops_step.dependOn(&suite_runs[@backingInt(SuiteId.archive_pitr)].step);
+
+    const test_raft_step = b.step("test-raft", "Run Single-Group Raft consensus and cluster harness tests");
+    test_raft_step.dependOn(&suite_runs[@backingInt(SuiteId.raft)].step);
+    test_raft_step.dependOn(&suite_runs[@backingInt(SuiteId.cluster_single_raft)].step);
+
+    const test_multiraft_step = b.step("test-multiraft", "Run Multi-Raft routing, migration, scatter-gather, and cluster harness tests");
+    test_multiraft_step.dependOn(&suite_runs[@backingInt(SuiteId.multiraft)].step);
+    test_multiraft_step.dependOn(&suite_runs[@backingInt(SuiteId.cluster_multi_raft)].step);
+
+    const test_server_step = b.step("test-server", "Run HTTP/WS server, gateway/cluster, and end-to-end server tests");
+    test_server_step.dependOn(&suite_runs[@backingInt(SuiteId.server_http_ws)].step);
+    test_server_step.dependOn(&suite_runs[@backingInt(SuiteId.gateway_cluster)].step);
+    test_server_step.dependOn(&suite_runs[@backingInt(SuiteId.server_e2e)].step);
+
+    // Default `zig build test` runs all unit, integration, and FFI suites.
+    const test_all = b.step("test", "Run full ZDB unit, integration, and FFI test suite");
     test_all.dependOn(&run_core_tests.step);
     test_all.dependOn(&run_c_abi_tests.step);
     test_all.dependOn(&run_server_tests.step);
-    test_all.dependOn(&run_cluster_single_raft_tests.step);
-    test_all.dependOn(&run_cluster_multi_raft_tests.step);
-    test_all.dependOn(&run_jalon0_blackbox_tests.step);
-    test_all.dependOn(&run_jalon1_storage_sec_tests.step);
-    test_all.dependOn(&run_jalon1_engine_tests.step);
-    test_all.dependOn(&run_jalon2_blackbox_tests.step);
-    test_all.dependOn(&run_jalon3_blackbox_tests.step);
-    test_all.dependOn(&run_jalon4_blackbox_tests.step);
-    test_all.dependOn(&run_jalon5_blackbox_tests.step);
-    test_all.dependOn(&run_challenger_core_tests.step);
-    test_all.dependOn(&run_challenger_dist_tests.step);
-    test_all.dependOn(&run_audit_remediation_tests.step);
-    test_all.dependOn(&run_wave1_core_tests.step);
-    test_all.dependOn(&run_wave2_server_tests.step);
-    test_all.dependOn(&run_wave3_scale_tests.step);
-    test_all.dependOn(&run_wave4_hardening_tests.step);
-    test_all.dependOn(&run_wave5_production_tests.step);
+    for (suite_runs) |run_step| {
+        test_all.dependOn(&run_step.step);
+    }
 
     // --- Server Binary ---
     const server_exe = b.addExecutable(.{

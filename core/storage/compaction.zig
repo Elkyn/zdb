@@ -928,7 +928,7 @@ test "Compaction rolls back cleanly on ENOSPC during manifest.save()" {
     try testing.expectEqual(@as(usize, 1), manifest.levels[1].items.len);
 }
 
-test "Wave 17 K4: Compaction retains newly published output SSTables when syncDir fails after MANIFEST rename" {
+test "Compaction retains newly published output SSTables when syncDir fails after MANIFEST rename" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(1707);
     var clock = io_mod.SimClock.init(1_000_000_000);

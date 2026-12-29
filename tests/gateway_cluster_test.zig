@@ -1,0 +1,757 @@
+const std = @import("std");
+const testing = std.testing;
+const core = @import("core");
+const zdb_core = core;
+const server = @import("server");
+const zdb_server = server;
+
+const model = core.model;
+const codec = core.codec;
+const io = core.io;
+const io_mod = io;
+const storage = core.storage;
+const security = core.security;
+const consensus = core.consensus;
+const wire = codec.wire_codec;
+
+const Path = model.Path;
+const Value = model.Value;
+const Field = model.Field;
+const AuthContext = security.AuthContext;
+const RaftNode = consensus.RaftNode;
+const raft_transport = consensus.raft_transport;
+
+const cluster_crypto = server.cluster_crypto;
+const core_rpc = server.core_rpc;
+const http_ws = server.http_ws;
+const gateway_main = server.gateway_main;
+const ServerConfig = server.config.ServerConfig;
+const ServerRuntime = http_ws.ServerRuntime;
+const HttpWsServer = http_ws.HttpWsServer;
+
+const http_helpers = @import("support/http_helpers.zig");
+const sendAll = http_helpers.sendAll;
+const readUntilHttpEnd = http_helpers.readUntilHttpEnd;
+const sendMaskedWsBinary = http_helpers.sendMaskedWsBinary;
+const readNextWsPayload = http_helpers.readNextWsPayload;
+
+test "cluster: non-loopback cluster listeners reject empty or short cluster_secret" {
+    // Non-loopback without secret -> rejected
+    try testing.expectError(
+        error.InsecureClusterSecret,
+        cluster_crypto.validateClusterSecretForAddress("0.0.0.0:9090", ""),
+    );
+    try testing.expectError(
+        error.InsecureClusterSecret,
+        cluster_crypto.validateClusterSecretForAddress(":9100", "too-short-secret"),
+    );
+    try testing.expectError(
+        error.InsecureClusterSecret,
+        cluster_crypto.validateClusterSecretForAddress("10.0.0.12:9090", "31-bytes-is-still-under-minimum"),
+    );
+
+    // Non-loopback with >= 32 bytes -> allowed
+    try cluster_crypto.validateClusterSecretForAddress("0.0.0.0:9090", "0123456789abcdef0123456789abcdef");
+
+    // Loopback -> allowed even without secret for local dev/tests
+    try cluster_crypto.validateClusterSecretForAddress("127.0.0.1:9090", "");
+    try cluster_crypto.validateClusterSecretForAddress("localhost:9090", "");
+    try cluster_crypto.validateClusterSecretForAddress("[::1]:9090", "");
+
+    // CoreRpcServer.bind enforces the check at bind time
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/rpc_sec", .{&tmp.sub_path});
+    defer testing.allocator.free(data_path);
+
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=core",
+        "--listen=127.0.0.1:0",
+        "--core-rpc-listen=0.0.0.0:0",
+        "--data-dir",
+        data_path,
+    }, null);
+    defer cfg.deinit();
+
+    const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+    defer rt.destroy();
+
+    try testing.expectError(error.InsecureClusterSecret, core_rpc.CoreRpcServer.bind(rt));
+}
+
+test "gateway: live 2-Core + 1-Gateway isolates overlapping sub_id=1 and enforces WS auth" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir1 = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/gw_core1", .{&tmp.sub_path});
+    defer testing.allocator.free(dir1);
+    const dir2 = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/gw_core2", .{&tmp.sub_path});
+    defer testing.allocator.free(dir2);
+
+    const cluster_secret = "review-e2e-cluster-secret-minimum-32-bytes!";
+    const jwt_secret = "review-e2e-jwt-hs256-secret-key-256b";
+
+    // Start Core 1 (standalone)
+    var cfg1 = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=core",
+        "--listen=127.0.0.1:0",
+        "--core-rpc-listen=127.0.0.1:0",
+        "--cluster-secret",
+        cluster_secret,
+        "--data-dir",
+        dir1,
+    }, null);
+    defer cfg1.deinit();
+    const rt1 = try ServerRuntime.create(testing.allocator, testing.io, cfg1);
+    defer rt1.destroy();
+    try rt1.rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "auth.authenticated == true",
+        .can_list = "auth.authenticated == true",
+        .can_create = "auth.authenticated == true",
+        .can_update = "auth.authenticated == true",
+    });
+    const core1 = try core_rpc.CoreNode.start(rt1);
+    var core1_stopped = false;
+    const core1_thread = try std.Thread.spawn(.{}, core_rpc.CoreNode.serve, .{core1});
+    defer {
+        if (!core1_stopped) {
+            core1.requestStop();
+            core1_thread.join();
+            core1.deinit();
+        }
+    }
+
+    // Start Core 2 (standalone, independent sub_id counter starting at 1!)
+    var cfg2 = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=core",
+        "--listen=127.0.0.1:0",
+        "--core-rpc-listen=127.0.0.1:0",
+        "--cluster-secret",
+        cluster_secret,
+        "--data-dir",
+        dir2,
+    }, null);
+    defer cfg2.deinit();
+    const rt2 = try ServerRuntime.create(testing.allocator, testing.io, cfg2);
+    defer rt2.destroy();
+    try rt2.rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "auth.authenticated == true",
+        .can_list = "auth.authenticated == true",
+        .can_create = "auth.authenticated == true",
+        .can_update = "auth.authenticated == true",
+    });
+    const core2 = try core_rpc.CoreNode.start(rt2);
+    const core2_thread = try std.Thread.spawn(.{}, core_rpc.CoreNode.serve, .{core2});
+    defer {
+        core2.requestStop();
+        core2_thread.join();
+        core2.deinit();
+    }
+
+    const core_eps = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d},127.0.0.1:{d}", .{ core1.bound_rpc_port, core2.bound_rpc_port });
+    defer testing.allocator.free(core_eps);
+
+    // Start Gateway (allow_anonymous_dev = false, JWT required!)
+    var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=gateway",
+        "--listen=127.0.0.1:0",
+        "--core-endpoints",
+        core_eps,
+        "--cluster-secret",
+        cluster_secret,
+        "--jwt-hs256-secret",
+        jwt_secret,
+    }, null);
+    defer gw_cfg.deinit();
+
+    const gw = try gateway_main.GatewayServer.create(testing.allocator, testing.io, gw_cfg, .{});
+    const gw_thread = try std.Thread.spawn(.{}, gateway_main.GatewayServer.serve, .{gw});
+    defer {
+        gw.requestStop();
+        gw_thread.join();
+        gw.destroy();
+    }
+
+    const gw_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(gw.bound_port) };
+    const now_sec: i64 = @divFloor(gw.clock.clock().nowNs(), std.time.ns_per_s);
+    const jwt_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"alice\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(jwt_claims);
+    const jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"default\"}", jwt_claims, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(jwt);
+
+    // Open a single WebSocket client to Gateway
+    const ws = try gw_addr.connect(testing.io, .{ .mode = .stream });
+    defer ws.close(testing.io);
+    try sendAll(ws, testing.io, "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+
+    var rx: std.ArrayList(u8) = .empty;
+    defer rx.deinit(testing.allocator);
+    const hdr_end = try readUntilHttpEnd(&rx, testing.allocator, ws, testing.io);
+    try testing.expect(std.mem.find(u8, rx.items[0..hdr_end], "101 Switching Protocols") != null);
+    const rem0 = rx.items.len - hdr_end;
+    if (rem0 > 0) std.mem.copyForwards(u8, rx.items[0..rem0], rx.items[hdr_end..]);
+    rx.items.len = rem0;
+
+    // 1. Unauthenticated SubscribeReq over WS MUST be rejected at Gateway edge (fixes WS auth bypass!)
+    {
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(testing.allocator);
+        try wire.writeBytes(&p, testing.allocator, "/orgs/alpha/posts");
+        try p.append(testing.allocator, 1);
+        try p.append(testing.allocator, 0);
+        const f = try wire.encodeFrame(testing.allocator, .subscribe_req, 0, 1, p.items);
+        defer testing.allocator.free(f);
+        try sendMaskedWsBinary(ws, testing.io, f);
+        const resp = try readNextWsPayload(&rx, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(resp);
+        const hdr = try wire.FrameHeader.decode(resp);
+        try testing.expectEqual(wire.MsgType.error_resp, hdr.msg_type);
+        const err_code = std.mem.readInt(u16, resp[wire.header_size..][0..2], .little);
+        try testing.expectEqual(@backingInt(model.ErrorCode.permission_denied), err_code);
+    }
+
+    // 2. Authenticate with valid JWT
+    {
+        var p: std.ArrayList(u8) = .empty;
+        defer p.deinit(testing.allocator);
+        try wire.writeBytes(&p, testing.allocator, jwt);
+        const f = try wire.encodeFrame(testing.allocator, .auth_req, 0, 2, p.items);
+        defer testing.allocator.free(f);
+        try sendMaskedWsBinary(ws, testing.io, f);
+        const resp = try readNextWsPayload(&rx, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(resp);
+        const hdr = try wire.FrameHeader.decode(resp);
+        try testing.expectEqual(wire.MsgType.auth_resp, hdr.msg_type);
+    }
+
+    // 3. Subscribe twice (round-robin hits Core 1 -> core_sub_id=1, then Core 2 -> core_sub_id=1!)
+    var gw_sub_1: u64 = 0;
+    var gw_sub_2: u64 = 0;
+    {
+        var p1: std.ArrayList(u8) = .empty;
+        defer p1.deinit(testing.allocator);
+        try wire.writeBytes(&p1, testing.allocator, "/orgs/alpha/posts");
+        try p1.append(testing.allocator, 1);
+        try p1.append(testing.allocator, 0);
+        const f1 = try wire.encodeFrame(testing.allocator, .subscribe_req, 0, 3, p1.items);
+        defer testing.allocator.free(f1);
+        try sendMaskedWsBinary(ws, testing.io, f1);
+        const r1 = try readNextWsPayload(&rx, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(r1);
+        const h1 = try wire.FrameHeader.decode(r1);
+        try testing.expectEqual(wire.MsgType.subscribe_ack, h1.msg_type);
+        gw_sub_1 = std.mem.readInt(u64, r1[wire.header_size..][0..8], .little);
+    }
+    {
+        var p2: std.ArrayList(u8) = .empty;
+        defer p2.deinit(testing.allocator);
+        try wire.writeBytes(&p2, testing.allocator, "/orgs/beta/posts");
+        try p2.append(testing.allocator, 1);
+        try p2.append(testing.allocator, 0);
+        const f2 = try wire.encodeFrame(testing.allocator, .subscribe_req, 0, 4, p2.items);
+        defer testing.allocator.free(f2);
+        try sendMaskedWsBinary(ws, testing.io, f2);
+        const r2 = try readNextWsPayload(&rx, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(r2);
+        const h2 = try wire.FrameHeader.decode(r2);
+        try testing.expectEqual(wire.MsgType.subscribe_ack, h2.msg_type);
+        gw_sub_2 = std.mem.readInt(u64, r2[wire.header_size..][0..8], .little);
+    }
+
+    // Both Cores assigned core_sub_id=1 internally, yet Gateway issued distinct gw_sub_ids!
+    try testing.expect(gw_sub_1 > 0 and gw_sub_2 > 0);
+    try testing.expect(gw_sub_1 != gw_sub_2);
+
+    // 4. Write directly to Core 1 (/orgs/alpha/posts/a1) and Core 2 (/orgs/beta/posts/b1) and push deltas
+    const doc_a = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "v", .value = .{ .string = "from-core-1" } }});
+    defer doc_a.deinit(testing.allocator);
+    const doc_b = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "v", .value = .{ .string = "from-core-2" } }});
+    defer doc_b.deinit(testing.allocator);
+
+    {
+        rt1.engine_mutex.lockUncancelable(testing.io);
+        const m1 = try rt1.partition_engine.mutate(.{ .client_id = "c", .mutation_id = "m1", .op = .set, .path = try Path.parse("/orgs/alpha/posts/a1"), .payload = doc_a }, null);
+        rt1.engine_mutex.unlock(testing.io);
+        defer m1.deinit(testing.allocator);
+        core1.rpc_srv.broadcastCoreDeltas();
+    }
+    {
+        rt2.engine_mutex.lockUncancelable(testing.io);
+        const m2 = try rt2.partition_engine.mutate(.{ .client_id = "c", .mutation_id = "m2", .op = .set, .path = try Path.parse("/orgs/beta/posts/b1"), .payload = doc_b }, null);
+        rt2.engine_mutex.unlock(testing.io);
+        defer m2.deinit(testing.allocator);
+        core2.rpc_srv.broadcastCoreDeltas();
+    }
+
+    // Receive both deltas and verify exact sub_id isolation (no cross-talk!)
+    var saw_core1_delta = false;
+    var saw_core2_delta = false;
+    for (0..2) |_| {
+        const msg = try readNextWsPayload(&rx, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(msg);
+        const hdr = try wire.FrameHeader.decode(msg);
+        try testing.expectEqual(wire.MsgType.subscribe_delta, hdr.msg_type);
+        const got_sub = std.mem.readInt(u64, msg[wire.header_size..][0..8], .little);
+        if (std.mem.find(u8, msg, "from-core-1") != null) {
+            try testing.expectEqual(gw_sub_1, got_sub);
+            saw_core1_delta = true;
+        } else if (std.mem.find(u8, msg, "from-core-2") != null) {
+            try testing.expectEqual(gw_sub_2, got_sub);
+            saw_core2_delta = true;
+        }
+    }
+    try testing.expect(saw_core1_delta);
+    try testing.expect(saw_core2_delta);
+
+    // 5. Stop Core 1 -> client receives SUBSCRIBE_RESYNC for gw_sub_1 ONLY; Core 2 keeps streaming!
+    core1.requestStop();
+    core1_thread.join();
+    core1.deinit();
+    core1_stopped = true;
+
+    const resync_msg = try readNextWsPayload(&rx, testing.allocator, ws, testing.io);
+    defer testing.allocator.free(resync_msg);
+    const rhdr = try wire.FrameHeader.decode(resync_msg);
+    try testing.expectEqual(wire.MsgType.subscribe_resync, rhdr.msg_type);
+    const resync_sub = std.mem.readInt(u64, resync_msg[wire.header_size..][0..8], .little);
+    try testing.expectEqual(gw_sub_1, resync_sub);
+
+    // Write another record on Core 2 -> gw_sub_2 MUST still receive its live delta!
+    const doc_b2 = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "v", .value = .{ .string = "core-2-still-alive" } }});
+    defer doc_b2.deinit(testing.allocator);
+    {
+        rt2.engine_mutex.lockUncancelable(testing.io);
+        const m3 = try rt2.partition_engine.mutate(.{ .client_id = "c", .mutation_id = "m3", .op = .set, .path = try Path.parse("/orgs/beta/posts/b2"), .payload = doc_b2 }, null);
+        rt2.engine_mutex.unlock(testing.io);
+        defer m3.deinit(testing.allocator);
+        core2.rpc_srv.broadcastCoreDeltas();
+    }
+    const alive_msg = try readNextWsPayload(&rx, testing.allocator, ws, testing.io);
+    defer testing.allocator.free(alive_msg);
+    const ahdr = try wire.FrameHeader.decode(alive_msg);
+    try testing.expectEqual(wire.MsgType.subscribe_delta, ahdr.msg_type);
+    try testing.expectEqual(gw_sub_2, std.mem.readInt(u64, alive_msg[wire.header_size..][0..8], .little));
+    try testing.expect(std.mem.find(u8, alive_msg, "core-2-still-alive") != null);
+
+    // 6. Unsubscribe gw_sub_2 cleanly routes to Core 2 with core_sub_id=1 and echoes gw_sub_2
+    {
+        var up: [8]u8 = undefined;
+        std.mem.writeInt(u64, &up, gw_sub_2, .little);
+        const uf = try wire.encodeFrame(testing.allocator, .unsubscribe_req, 0, 5, &up);
+        defer testing.allocator.free(uf);
+        try sendMaskedWsBinary(ws, testing.io, uf);
+        const uresp = try readNextWsPayload(&rx, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(uresp);
+        const uhdr = try wire.FrameHeader.decode(uresp);
+        try testing.expectEqual(wire.MsgType.pong, uhdr.msg_type);
+        try testing.expectEqual(gw_sub_2, std.mem.readInt(u64, uresp[wire.header_size..][0..8], .little));
+    }
+}
+
+test "gateway: role-bound SecureChannel, Core JWT verification, Raft snapshot cap, Gateway WS deadline, and metrics auth" {
+    // 1. validateRoleSeparatedSecrets rejects identical gateway/raft secrets on non-loopback
+    const shared_32b = "0123456789abcdef0123456789abcdef";
+    const distinct_32b = "fedcba9876543210fedcba9876543210";
+    try testing.expectError(error.InsecureClusterSecret, cluster_crypto.validateRoleSeparatedSecrets("0.0.0.0:9100", shared_32b, shared_32b));
+    try cluster_crypto.validateRoleSeparatedSecrets("0.0.0.0:9100", distinct_32b, shared_32b);
+
+    // 2. Role-bound SecureChannel: gateway_rpc initiator CANNOT authenticate to raft_peer responder even with same secret!
+    {
+        const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+        var srv = try addr.listen(testing.io, .{ .reuse_address = true });
+        defer srv.deinit(testing.io);
+        const port = srv.socket.address.getPort();
+        const connect_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
+
+        const Ctx = struct {
+            srv: *std.Io.net.Server,
+            io: std.Io,
+            sec: []const u8,
+            rejected: bool = false,
+            fn run(c: *@This()) void {
+                const s = c.srv.accept(c.io) catch return;
+                defer s.close(c.io);
+                var stop = std.atomic.Value(bool).init(false);
+                const allowed = [_]u32{ 1, 2 };
+                _ = cluster_crypto.SecureChannel.handshakeResponderForRole(s, c.io, &stop, c.sec, "", .raft_peer, 3, &allowed) catch |err| {
+                    if (err == error.ClusterAuthFailed) c.rejected = true;
+                    return;
+                };
+            }
+        };
+
+        var ctx = Ctx{ .srv = &srv, .io = testing.io, .sec = shared_32b };
+        const th = try std.Thread.spawn(.{}, Ctx.run, .{&ctx});
+        const cli = try connect_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+        defer cli.close(testing.io);
+        const res = cluster_crypto.SecureChannel.handshakeInitiatorForRole(cli, testing.io, shared_32b, .gateway_rpc, 1);
+        try testing.expect(std.meta.isError(res));
+        th.join();
+        try testing.expect(ctx.rejected);
+    }
+
+    // 3. Core with JWT secret configured REJECTS forged bare AuthContext (no JWT) over CoreRpc,
+    // and Gateway protects /metrics + /healthz + enforces short WS pre-auth deadline!
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const core_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/sec_core", .{&tmp.sub_path});
+        defer testing.allocator.free(core_dir);
+        const jwt_sec = "super-secret-jwt-key-for-security-test";
+
+        var core_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+            "--mode=core",
+            "--listen=127.0.0.1:0",
+            "--core-rpc-listen=127.0.0.1:0",
+            "--data-dir",
+            core_dir,
+            "--jwt-hs256-secret",
+            jwt_sec,
+            "--metrics-require-auth",
+        }, null);
+        defer core_cfg.deinit();
+
+        const core_rt = try ServerRuntime.create(testing.allocator, testing.io, core_cfg);
+        defer core_rt.destroy();
+        const core_node = try core_rpc.CoreNode.start(core_rt);
+        const core_th = try std.Thread.spawn(.{}, core_rpc.CoreNode.serve, .{core_node});
+        defer {
+            core_node.requestStop();
+            core_th.join();
+            core_node.deinit();
+        }
+        const rpc_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{core_node.bound_rpc_port});
+        defer testing.allocator.free(rpc_ep);
+
+        // Forged bare admin AuthContext without signed JWT MUST be rejected by Core!
+        {
+            const rpc_cli = try core_rpc.CoreRpcClient.connect(testing.allocator, testing.io, rpc_ep, null);
+            defer rpc_cli.release();
+            const forged_claims = try model.buildCanonicalObject(testing.allocator, &.{
+                .{ .key = "role", .value = .{ .string = "admin" } },
+            });
+            defer forged_claims.deinit(testing.allocator);
+            const forged_admin = AuthContext{
+                .uid = "evil-gateway",
+                .claims = forged_claims,
+                .security_version = 1,
+                .authenticated = true,
+            };
+            const res = try rpc_cli.callAdminSecurity(testing.allocator, forged_admin, @backingInt(http_ws.AdminSecurityAction.register_policy), "{\"pattern\":\"/p/$id\",\"can_get\":\"true\"}");
+            defer testing.allocator.free(res.body);
+            try testing.expectEqual(@as(u16, 403), res.status_code);
+        }
+
+        // Start Gateway with JWT verifier, metrics auth, and 150ms WS pre-auth deadline
+        var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+            "--mode=gateway",
+            "--listen=127.0.0.1:0",
+            "--core-endpoints",
+            rpc_ep,
+            "--jwt-hs256-secret",
+            jwt_sec,
+            "--metrics-require-auth",
+        }, null);
+        defer gw_cfg.deinit();
+        const gw = try gateway_main.GatewayServer.create(testing.allocator, testing.io, gw_cfg, .{
+            .ws_auth_deadline_ms = 150,
+            .max_unauth_ws_connections = 4,
+        });
+        const gw_th = try std.Thread.spawn(.{}, gateway_main.GatewayServer.serve, .{gw});
+        defer {
+            gw.requestStop();
+            gw_th.join();
+            gw.destroy();
+        }
+        const gw_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(gw.bound_port) };
+
+        // Unauthenticated /healthz has NO node_id, /readyz has NO database_epoch, /metrics returns 401
+        {
+            const s = try gw_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+            defer s.close(testing.io);
+            var wbuf: [256]u8 = undefined;
+            var w = s.writer(testing.io, &wbuf);
+            try w.interface.writeAll("GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            try w.interface.flush();
+            var rbuf: [1024]u8 = undefined;
+            var iov = [_][]u8{&rbuf};
+            const n = try s.read(testing.io, &iov);
+            try testing.expect(std.mem.find(u8, rbuf[0..n], "\"status\":\"ok\"") != null);
+            try testing.expect(std.mem.find(u8, rbuf[0..n], "node_id") == null);
+        }
+        {
+            const s = try gw_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+            defer s.close(testing.io);
+            var wbuf: [256]u8 = undefined;
+            var w = s.writer(testing.io, &wbuf);
+            try w.interface.writeAll("GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            try w.interface.flush();
+            var rbuf: [1024]u8 = undefined;
+            var iov = [_][]u8{&rbuf};
+            const n = try s.read(testing.io, &iov);
+            try testing.expect(std.mem.find(u8, rbuf[0..n], "401") != null);
+        }
+
+        // Unauthenticated WS upgrade with Ping frames closes after 150ms deadline without entering ws_conns
+        {
+            const ws = try gw_addr.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+            defer ws.close(testing.io);
+            var wbuf: [512]u8 = undefined;
+            var w = ws.writer(testing.io, &wbuf);
+            try w.interface.writeAll("GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+            try w.interface.flush();
+            var hbuf: [512]u8 = undefined;
+            var iov = [_][]u8{&hbuf};
+            const hn = try ws.read(testing.io, &iov);
+            try testing.expect(std.mem.find(u8, hbuf[0..hn], "101 Switching Protocols") != null);
+
+            // Unauthenticated socket MUST NOT be registered in ws_conns!
+            gw.conns_mutex.lockUncancelable(testing.io);
+            const active_ws_now = gw.ws_conns.items.len;
+            gw.conns_mutex.unlock(testing.io);
+            try testing.expectEqual(@as(usize, 0), active_ws_now);
+
+            // Send Ping frames across 250ms -> server MUST close the socket at deadline
+            var closed_by_server = false;
+            var pbuf: [64]u8 = undefined;
+            for (0..10) |_| {
+                {
+                    var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }};
+                    _ = std.posix.poll(&pfd, 40) catch {};
+                }
+                const ping_frame = [_]u8{ 0x89, 0x80, 0, 0, 0, 0 }; // masked empty Ping
+                w.interface.writeAll(&ping_frame) catch {
+                    closed_by_server = true;
+                    break;
+                };
+                w.interface.flush() catch {
+                    closed_by_server = true;
+                    break;
+                };
+                var pfds = [_]std.posix.pollfd{.{ .fd = ws.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+                const rdy = std.posix.poll(&pfds, 20) catch break;
+                if (rdy > 0) {
+                    var piov = [_][]u8{&pbuf};
+                    const rn = ws.read(testing.io, &piov) catch {
+                        closed_by_server = true;
+                        break;
+                    };
+                    if (rn == 0 or (rn >= 2 and (pbuf[0] & 0x0F) == 0x8)) {
+                        closed_by_server = true;
+                        break;
+                    }
+                }
+            }
+            try testing.expect(closed_by_server);
+        }
+    }
+}
+
+test "gateway: blocks HTTP unsubscribe_req cross-user DoS and bounds pre-auth WS writes and control frames" {
+    // 1. RFC 6455 §5.5 control frame validation (>125 bytes & fragmented control frame rejected)
+    {
+        var oversized_ping: [130]u8 = @splat(0);
+        oversized_ping[0] = 0x89; // FIN + Ping
+        oversized_ping[1] = 126; // 16-bit extended len
+        std.mem.writeInt(u16, oversized_ping[2..4], 126, .big);
+        try testing.expectError(error.InvalidFrame, http_ws.parseWsFrame(&oversized_ping));
+
+        const frag_ping = [_]u8{ 0x09, 0x00 }; // FIN=0 + Ping
+        try testing.expectError(error.InvalidFrame, http_ws.parseWsFrame(&frag_ping));
+    }
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const core_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/p2_gw_sec", .{&tmp.sub_path});
+    defer testing.allocator.free(core_dir);
+    const jwt_sec = "pass2-gw-security-hs256-secret-key!";
+
+    var core_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=core",
+        "--listen=127.0.0.1:0",
+        "--core-rpc-listen=127.0.0.1:0",
+        "--data-dir",
+        core_dir,
+        "--jwt-hs256-secret",
+        jwt_sec,
+    }, null);
+    defer core_cfg.deinit();
+    const core_rt = try ServerRuntime.create(testing.allocator, testing.io, core_cfg);
+    defer core_rt.destroy();
+    try core_rt.rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$id",
+        .can_get = "auth.authenticated",
+        .can_list = "auth.authenticated",
+        .can_create = "auth.authenticated",
+        .can_update = "auth.authenticated",
+    });
+    const core_node = try core_rpc.CoreNode.start(core_rt);
+    const core_th = try std.Thread.spawn(.{}, core_rpc.CoreNode.serve, .{core_node});
+    defer {
+        core_node.requestStop();
+        core_th.join();
+        core_node.deinit();
+    }
+    const rpc_ep = try std.fmt.allocPrint(testing.allocator, "127.0.0.1:{d}", .{core_node.bound_rpc_port});
+    defer testing.allocator.free(rpc_ep);
+
+    var gw_cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=gateway",
+        "--listen=127.0.0.1:0",
+        "--core-endpoints",
+        rpc_ep,
+        "--jwt-hs256-secret",
+        jwt_sec,
+    }, null);
+    defer gw_cfg.deinit();
+    const gw = try gateway_main.GatewayServer.create(testing.allocator, testing.io, gw_cfg, .{
+        .ws_auth_deadline_ms = 120,
+        .max_unauth_ws_connections = 2,
+    });
+    const gw_th = try std.Thread.spawn(.{}, gateway_main.GatewayServer.serve, .{gw});
+    defer {
+        gw.requestStop();
+        gw_th.join();
+        gw.destroy();
+    }
+    const gw_addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(gw.bound_port) };
+    const now_sec: i64 = @divFloor(gw.clock.clock().nowNs(), std.time.ns_per_s);
+
+    const alice_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"alice\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(alice_claims);
+    const alice_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"kid\":\"default\"}", alice_claims, .{ .HS256 = jwt_sec });
+    defer testing.allocator.free(alice_jwt);
+
+    const bob_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"bob\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(bob_claims);
+    const bob_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"kid\":\"default\"}", bob_claims, .{ .HS256 = jwt_sec });
+    defer testing.allocator.free(bob_jwt);
+
+    // 2. Alice subscribes on WS; Bob sends HTTP POST /v1/rpc unsubscribe_req(sub_id=1) -> permission_denied, Alice's sub stays alive!
+    {
+        const ws = try gw_addr.connect(testing.io, .{ .mode = .stream });
+        defer ws.close(testing.io);
+        try sendAll(ws, testing.io, "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+        var rx: std.ArrayList(u8) = .empty;
+        defer rx.deinit(testing.allocator);
+        const hend = try readUntilHttpEnd(&rx, testing.allocator, ws, testing.io);
+        const rem0 = rx.items.len - hend;
+        if (rem0 > 0) std.mem.copyForwards(u8, rx.items[0..rem0], rx.items[hend..]);
+        rx.items.len = rem0;
+
+        // Auth as Alice
+        var ap: std.ArrayList(u8) = .empty;
+        defer ap.deinit(testing.allocator);
+        try wire.writeBytes(&ap, testing.allocator, alice_jwt);
+        const af = try wire.encodeFrame(testing.allocator, .auth_req, 0, 1, ap.items);
+        defer testing.allocator.free(af);
+        try sendMaskedWsBinary(ws, testing.io, af);
+        const ar = try readNextWsPayload(&rx, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(ar);
+        try testing.expectEqual(wire.MsgType.auth_resp, (try wire.FrameHeader.decode(ar)).msg_type);
+
+        // Subscribe to /orgs/acme/posts
+        var sp: std.ArrayList(u8) = .empty;
+        defer sp.deinit(testing.allocator);
+        try wire.writeBytes(&sp, testing.allocator, "/orgs/acme/posts");
+        try sp.append(testing.allocator, 1);
+        try sp.append(testing.allocator, 0);
+        const sf = try wire.encodeFrame(testing.allocator, .subscribe_req, 0, 2, sp.items);
+        defer testing.allocator.free(sf);
+        try sendMaskedWsBinary(ws, testing.io, sf);
+        const sr = try readNextWsPayload(&rx, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(sr);
+        try testing.expectEqual(wire.MsgType.subscribe_ack, (try wire.FrameHeader.decode(sr)).msg_type);
+        const alice_gw_sub = std.mem.readInt(u64, sr[wire.header_size..][0..8], .little);
+
+        // Bob attacks via HTTP POST /v1/rpc unsubscribe_req targeting both sub_id=1 and alice_gw_sub
+        {
+            var up: [8]u8 = undefined;
+            std.mem.writeInt(u64, &up, 1, .little);
+            const uf = try wire.encodeFrame(testing.allocator, .unsubscribe_req, 0, 99, &up);
+            defer testing.allocator.free(uf);
+            const http_req = try std.fmt.allocPrint(
+                testing.allocator,
+                "POST /v1/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+                .{ bob_jwt, uf.len, uf },
+            );
+            defer testing.allocator.free(http_req);
+            const hs = try gw_addr.connect(testing.io, .{ .mode = .stream });
+            defer hs.close(testing.io);
+            try sendAll(hs, testing.io, http_req);
+            var hrx: std.ArrayList(u8) = .empty;
+            defer hrx.deinit(testing.allocator);
+            var htmp: [2048]u8 = undefined;
+            while (true) {
+                var iov = [_][]u8{&htmp};
+                const n = hs.read(testing.io, &iov) catch break;
+                if (n == 0) break;
+                try hrx.appendSlice(testing.allocator, htmp[0..n]);
+            }
+            const hbody_idx = std.mem.find(u8, hrx.items, "\r\n\r\n").? + 4;
+            const hbody = hrx.items[hbody_idx..];
+            const ehdr = try wire.FrameHeader.decode(hbody);
+            try testing.expectEqual(wire.MsgType.error_resp, ehdr.msg_type);
+            const ecode = std.mem.readInt(u16, hbody[wire.header_size..][0..2], .little);
+            try testing.expectEqual(@backingInt(model.ErrorCode.permission_denied), ecode);
+        }
+
+        // Write a post on Core -> Alice's WS subscription MUST still receive the delta!
+        const pdoc = try model.buildCanonicalObject(testing.allocator, &.{.{ .key = "title", .value = .{ .string = "still-subscribed" } }});
+        defer pdoc.deinit(testing.allocator);
+        core_rt.engine_mutex.lockUncancelable(testing.io);
+        const mr = try core_rt.partition_engine.mutate(.{
+            .client_id = "c",
+            .mutation_id = "m-alive",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p1"),
+            .payload = pdoc,
+        }, null);
+        core_rt.engine_mutex.unlock(testing.io);
+        defer mr.deinit(testing.allocator);
+        core_node.rpc_srv.broadcastCoreDeltas();
+
+        const delta = try readNextWsPayload(&rx, testing.allocator, ws, testing.io);
+        defer testing.allocator.free(delta);
+        try testing.expectEqual(wire.MsgType.subscribe_delta, (try wire.FrameHeader.decode(delta)).msg_type);
+        try testing.expectEqual(alice_gw_sub, std.mem.readInt(u64, delta[wire.header_size..][0..8], .little));
+        try testing.expect(std.mem.find(u8, delta, "still-subscribed") != null);
+    }
+
+    // 3. Unauthenticated WS flood (without reading responses!) releases pre-auth slots at deadline
+    {
+        const s1 = try gw_addr.connect(testing.io, .{ .mode = .stream });
+        defer s1.close(testing.io);
+        const s2 = try gw_addr.connect(testing.io, .{ .mode = .stream });
+        defer s2.close(testing.io);
+        const upg = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        try sendAll(s1, testing.io, upg);
+        try sendAll(s2, testing.io, upg);
+
+        // Blast control Ping frames without ever reading responses
+        var ping_frame: [2 + 4 + 125]u8 = undefined;
+        ping_frame[0] = 0x89;
+        ping_frame[1] = 0x80 | 125;
+        @memset(ping_frame[2..], 0x42);
+        for (0..32) |_| {
+            sendAll(s1, testing.io, &ping_frame) catch break;
+            sendAll(s2, testing.io, &ping_frame) catch break;
+        }
+
+        // Wait past the 120ms auth deadline -> Gateway MUST have evicted both and released unauth_ws_count!
+        var released = false;
+        for (0..40) |_| {
+            if (gw.unauth_ws_count.load(.acquire) == 0) {
+                released = true;
+                break;
+            }
+            {
+                var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }};
+                _ = std.posix.poll(&pfd, 25) catch {};
+            }
+        }
+        try testing.expect(released);
+    }
+}

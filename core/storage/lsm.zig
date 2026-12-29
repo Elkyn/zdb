@@ -712,7 +712,7 @@ pub const LsmEngine = struct {
 
     /// Atomically decrements `wal_pipeline_inflight` and broadcasts waiters INSIDE `wal_pipeline_mutex`
     /// so `waitForWalPipelineQuiesce()` can never observe 0 and destroy `wal_pipeline_mutex` while
-    /// the last Phase 2 / abort thread is still unlocking it (L4 / Astra F05).
+    /// the last Phase 2 / abort thread is still unlocking it.
     fn finishWalPipelineSlot(self: *LsmEngine) void {
         self.sync.wal_pipeline_mutex.lock();
         _ = self.sync.wal_pipeline_inflight.fetchSub(1, .acq_rel);
@@ -820,7 +820,7 @@ pub const LsmEngine = struct {
             }
         }
 
-        // K5-4 / L4: In synchronous mode (`!background_compaction`), flush eligible immutable memtables
+        // In synchronous mode (`!background_compaction`), flush eligible immutable memtables
         // that were deferred during Phase 1 once their WAL ticket has synced durably, using `tryLock`
         // so Phase 2 NEVER deadlocks waiting on another thread holding `bg_work_mutex`!
         if (!self.config.background_compaction) {
@@ -1113,7 +1113,7 @@ pub const LsmEngine = struct {
             self.sync.rwlock.unlock();
         };
 
-        // K5-2 / L3 MemTable Flush durability & poison fence (UNCONDITIONAL — NOT gated on `isWalPipelineActive()`!):
+        // MemTable flush durability & poison fence (unconditional — not gated on `isWalPipelineActive()`):
         // NEVER flush an immutable MemTable containing un-synced durable/pipelined WAL entries to an SSTable!
         // If `slot.required_durable_seq > wal_max_detached_seq`, its WAL frames are still undetached
         // inside an open Phase 1 batch (NOT actively syncing in Phase 2!): do NOT block on
@@ -1247,7 +1247,7 @@ pub const LsmEngine = struct {
         var manifest_renamed = false;
         staged.saveWithRenameFlag(&manifest_renamed) catch |err| {
             if (manifest_renamed) {
-                // K4-lsm: `MANIFEST.tmp -> MANIFEST` already succeeded while `syncDir` failed.
+                // `MANIFEST.tmp -> MANIFEST` already succeeded while `syncDir` failed.
                 // NEVER delete the already-referenced SSTable or roll back `next_sst_id`!
                 // Free local handles/meta copy, mark `committed = true`, and poison engine.
                 committed = true;
@@ -1557,7 +1557,7 @@ pub const LsmEngine = struct {
                 return err;
             },
             else => {
-                // H1 / Opus P1-4: WAL append or sync failed after sequence assignment (e.g.
+                // WAL append or sync failed after sequence assignment (e.g.
                 // DurableMetaFailed, InputOutput, AccessDenied, InvalidHandle). Advance `next_seq`
                 // past `seq` and fail-stop (poison engine) so `seq` can NEVER be reused!
                 {
@@ -1782,7 +1782,7 @@ pub const LsmEngine = struct {
                 return err;
             },
             else => {
-                // H1 / Opus P1-4: WAL append/sync failed after sequence assignment.
+                // WAL append/sync failed after sequence assignment.
                 // Advance `next_seq` past all assigned frames and fail-stop (poison engine)
                 // so NO subsequent write can ever reuse a sequence number.
                 {
@@ -1922,7 +1922,7 @@ pub const LsmEngine = struct {
                 return err;
             },
             else => {
-                // H1 / Opus P1-4: WAL append/sync failed after sequence assignment.
+                // WAL append/sync failed after sequence assignment.
                 // Advance `next_seq` past `seq` and fail-stop (poison engine) so `seq` is NEVER reused!
                 {
                     self.sync.rwlock.lock();
@@ -1973,12 +1973,12 @@ pub const LsmEngine = struct {
         self.sync.write_mutex.lock();
         defer self.sync.write_mutex.unlock();
         if (self.isPoisoned()) return error.EnginePoisoned;
-        // Opus P1-7: NEVER allow `syncWal` (which invokes `wal.syncActive()` and clears
+        // Never allow `syncWal` (which invokes `wal.syncActive()` and clears
         // `coalesce_buf`) to run out from under an open Phase 1 pipelined batch!
         if (self.pipeline_batch_open) return error.WriteStall;
 
         self.wal.syncActive() catch |err| {
-            // H1 / Opus P1-4: WAL sync failed; ensure `next_seq` is past all written WAL frames
+            // WAL sync failed; ensure `next_seq` is past all written WAL frames
             // and fail-stop (poison engine) so un-synced frames can never diverge or reuse sequences.
             {
                 self.sync.rwlock.lock();
@@ -2650,7 +2650,7 @@ pub const LsmEngine = struct {
         if (self.isPoisoned()) return error.EnginePoisoned;
         if (self.pipeline_batch_open) return error.WriteStall;
         self.wal.syncActive() catch |err| {
-            // H1 / L4: WAL sync failed; ensure `next_seq` is past all written WAL frames
+            // WAL sync failed; ensure `next_seq` is past all written WAL frames
             // and fail-stop (poison engine) so un-synced frames can never diverge or reuse sequences.
             {
                 self.sync.rwlock.lock();
@@ -3364,7 +3364,7 @@ test "LsmEngine background flush, L0->L1 compaction, and parallel MVCC readers u
     }
 }
 
-test "C6: LsmEngine applyWriteBatchDeferredSync + syncWal tracks durableSeq and fails closed on corruption" {
+test "LsmEngine applyWriteBatchDeferredSync + syncWal tracks durableSeq and fails closed on corruption" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(611);
     var clock = io_mod.SimClock.init(1_000_000_000);
@@ -3422,7 +3422,7 @@ test "C6: LsmEngine applyWriteBatchDeferredSync + syncWal tracks durableSeq and 
     );
 }
 
-test "C6: LsmEngine GroupCommit isolates FrameTooLarge without failing sibling writers" {
+test "LsmEngine GroupCommit isolates FrameTooLarge without failing sibling writers" {
     if (comptime !can_use_threads) return;
     const testing = std.testing;
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -3558,7 +3558,7 @@ test "C6: LsmEngine GroupCommit isolates FrameTooLarge without failing sibling w
     try testing.expect((try db.get("big", null)) == null);
 }
 
-test "D6: Checkpoint retains SstableReaders across concurrent compaction until Checkpoint.deinit()" {
+test "Checkpoint retains SstableReaders across concurrent compaction until Checkpoint.deinit()" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(612);
     var clock = io_mod.SimClock.init(1_000_000_000);
@@ -3609,7 +3609,7 @@ test "D6: Checkpoint retains SstableReaders across concurrent compaction until C
     try testing.expectError(error.FileNotFound, db.store.readSegmentBytes(testing.allocator, old_l0_path));
 }
 
-test "D6: WAL archival pin prevents deleting unarchived sealed WAL segments until setArchivedWalSegment advances" {
+test "WAL archival pin prevents deleting unarchived sealed WAL segments until setArchivedWalSegment advances" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(613);
     var clock = io_mod.SimClock.init(1_000_000_000);
@@ -3665,7 +3665,7 @@ test "D6: WAL archival pin prevents deleting unarchived sealed WAL segments unti
     }
 }
 
-test "D6: Per-memtable refcounting keeps pinned memtable alive for iterator while unpinned retired memtables free immediately" {
+test "Per-memtable refcounting keeps pinned memtable alive for iterator while unpinned retired memtables free immediately" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(614);
     var clock = io_mod.SimClock.init(1_000_000_000);
@@ -3697,7 +3697,7 @@ test "D6: Per-memtable refcounting keeps pinned memtable alive for iterator whil
     try testing.expect((try it.next()) == null);
 }
 
-test "F2: LsmEngine deferred-sync unacknowledged reordered corruption boots cleanly, while post-syncWal final-frame & len corruption fail closed" {
+test "LsmEngine deferred-sync unacknowledged reordered corruption boots cleanly, while post-syncWal final-frame & len corruption fail closed" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(2024);
     var clock = io_mod.SimClock.init(1_000_000_000);
@@ -3792,7 +3792,7 @@ test "F2: LsmEngine deferred-sync unacknowledged reordered corruption boots clea
     );
 }
 
-test "G3: LsmEngine.open rejects missing intermediate unflushed WAL segment and recovers from torn dual-slot wal_durable.meta" {
+test "LsmEngine.open rejects missing intermediate unflushed WAL segment and recovers from torn dual-slot wal_durable.meta" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(3010);
     var clock = io_mod.SimClock.init(1_000_000_000);
@@ -3866,7 +3866,7 @@ test "G3: LsmEngine.open rejects missing intermediate unflushed WAL segment and 
     }
 }
 
-test "Wave 7 H1: DurableMetaFailed after WAL fsync advances next_seq, poisons LSM, blocks duplicate seq, and recovers cleanly" {
+test "DurableMetaFailed after WAL fsync advances next_seq, poisons LSM, blocks duplicate seq, and recovers cleanly" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(7101);
     var clock = io_mod.SimClock.init(1_000_000_000);
@@ -3963,7 +3963,7 @@ test "Wave 7 H1: DurableMetaFailed after WAL fsync advances next_seq, poisons LS
     }
 }
 
-test "Wave 15: Deferred-sync bypasses nested group commit without double-counting group_commit_batches" {
+test "Deferred-sync bypasses nested group commit without double-counting group_commit_batches" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(1501);
     var clock = io_mod.SimClock.init(1_000_000_000);
@@ -3996,7 +3996,7 @@ test "Wave 15: Deferred-sync bypasses nested group commit without double-countin
     try testing.expectEqual(@as(u64, 1), post.group_commit_fsyncs);
 }
 
-test "Wave 15: Binary search L1+, prefix Bloom pruning, lazy LevelConcatIterator, and prefetchKeys" {
+test "Binary search L1+, prefix Bloom pruning, lazy LevelConcatIterator, and prefetchKeys" {
     const testing = std.testing;
     const codec = @import("../codec/mod.zig").storage_codec;
     const Path = @import("../model/mod.zig").Path;
@@ -4167,7 +4167,7 @@ test "Wave 15: Binary search L1+, prefix Bloom pruning, lazy LevelConcatIterator
     try testing.expectEqual(misses_before, db.stats().block_cache_misses);
 }
 
-test "Wave 16: LsmEngine.getPinnedWithCallback zero-copy hits across MemTable, ImmMem, L0/L1 SSTables, tombstones, and snapshots" {
+test "LsmEngine.getPinnedWithCallback zero-copy hits across MemTable, ImmMem, L0/L1 SSTables, tombstones, and snapshots" {
     const testing = std.testing;
     var rng = io_mod.Rng.init(1610);
     var clock = io_mod.SimClock.init(1_000_000_000);
@@ -4256,7 +4256,7 @@ test "Wave 16: LsmEngine.getPinnedWithCallback zero-copy hits across MemTable, I
     }
 }
 
-test "Wave 16: Pipelined 2-Phase Group Commit — durable visibility barrier, failed fsync poison propagation, and counter serialization" {
+test "Pipelined 2-Phase Group Commit — durable visibility barrier, failed fsync poison propagation, and counter serialization" {
     if (comptime !can_use_threads) return;
     const testing = std.testing;
 
@@ -4599,20 +4599,26 @@ test "Wave 16: Pipelined 2-Phase Group Commit — durable visibility barrier, fa
         try testing.expect(db.stats().imm_memtable_count >= 1);
 
         // Give background worker plenty of time to wake; it MUST NOT flush the un-synced imm_mem to L0!
-        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 10) catch {}; }
+        {
+            var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }};
+            _ = std.posix.poll(&pfd, 10) catch {};
+        }
         try testing.expectEqual(@as(usize, 0), db.stats().l0_count);
 
         // Now complete Phase 2 fsync -> background worker unblocks and flushes cleanly!
         try db.syncDetachedWal(&ticket);
         var waits: usize = 0;
         while (db.stats().l0_count == 0 and waits < 500) : (waits += 1) {
-            { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 2) catch {}; }
+            {
+                var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }};
+                _ = std.posix.poll(&pfd, 2) catch {};
+            }
         }
         try testing.expect(db.stats().l0_count >= 1);
     }
 }
 
-test "Wave 17 K5: explicit future snapshot_seq clamped during Phase 2, post-poison reader isolation, bg flush refusal, quiesce, sync-mode flush, and syncWal guard" {
+test "explicit future snapshot_seq clamped during Phase 2, post-poison reader isolation, bg flush refusal, quiesce, sync-mode flush, and syncWal guard" {
     const testing = std.testing;
 
     const FaultIO = struct {
@@ -4730,7 +4736,7 @@ test "Wave 17 K5: explicit future snapshot_seq clamped during Phase 2, post-pois
     };
 
     // 1. Explicit future snapshot_seq (and maxInt(u64)) clamped to durable_seq while Phase 2 is in flight,
-    //    plus Opus P1-7 syncWal guard while pipeline_batch_open is true.
+    //    plus syncWal guard while pipeline_batch_open is true.
     {
         var rng = io_mod.Rng.init(1701);
         var clock = io_mod.SimClock.init(1_000_000_000);
@@ -4757,7 +4763,7 @@ test "Wave 17 K5: explicit future snapshot_seq clamped during Phase 2, post-pois
             try wb.put("k_only_unsynced", "secret");
             _ = try db.applyWriteBatchDeferredSync(&wb);
 
-            // Opus P1-7: syncWal MUST NOT clear coalesce_buf while pipeline_batch_open is true!
+            // syncWal MUST NOT clear coalesce_buf while pipeline_batch_open is true.
             try testing.expectError(error.WriteStall, db.syncWal(1));
         }
         var ticket = try db.detachPendingWal(1);
@@ -4794,8 +4800,8 @@ test "Wave 17 K5: explicit future snapshot_seq clamped during Phase 2, post-pois
         try testing.expectEqualStrings("unsynced-v2", v2);
     }
 
-    // 2. Poisoned engine reader isolation even AFTER wal_pipeline_inflight == 0 (Opus P1-1)
-    //    AND sync-mode imm_mems flush after syncDetachedWal (Astra F12).
+    // 2. Poisoned engine reader isolation even after wal_pipeline_inflight == 0
+    //    and sync-mode imm_mems flush after syncDetachedWal.
     {
         var rng = io_mod.Rng.init(1702);
         var clock = io_mod.SimClock.init(1_000_000_000);
@@ -4814,7 +4820,7 @@ test "Wave 17 K5: explicit future snapshot_seq clamped during Phase 2, post-pois
         _ = try db.applyBatch(&.{.{ .key = "base", .value = "v0" }}, &.{}, true);
         try testing.expectEqual(@as(u64, 1), db.latestDurableSeq());
 
-        // First verify sync-mode imm flush on successful syncDetachedWal (Astra F12)
+        // First verify sync-mode imm flush on successful syncDetachedWal
         db.beginWalPipelineBatch();
         {
             const vis = db.beginAppliedVisibility();
@@ -4934,7 +4940,10 @@ test "Wave 17 K5: explicit future snapshot_seq clamped during Phase 2, post-pois
 
         // Poison early; waitForWalPipelineQuiesce MUST stay blocked while sync_th is still in flight!
         db.setPoisoned();
-        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 10) catch {}; }
+        {
+            var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }};
+            _ = std.posix.poll(&pfd, 10) catch {};
+        }
         try testing.expect(!quiesced.load(.acquire));
 
         // Release blocked fsync (which fails with InputOutput) -> sync_th exits, quiesce_th unblocks!
@@ -4949,11 +4958,14 @@ test "Wave 17 K5: explicit future snapshot_seq clamped during Phase 2, post-pois
         try testing.expectEqual(error.InputOutput, sync_err.?);
 
         // Give background worker time; it MUST NOT publish any L0 SSTable from the poisoned un-synced imm_mem!
-        { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 15) catch {}; }
+        {
+            var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }};
+            _ = std.posix.poll(&pfd, 15) catch {};
+        }
         try testing.expectEqual(@as(usize, 0), db.stats().l0_count);
     }
 
-    // 4. K4-lsm: Manifest rename success + syncDir failure retains live SSTable, preserves next_sst_id,
+    // 4. Manifest rename success + syncDir failure retains live SSTable, preserves next_sst_id,
     //    poisons engine, and recovers cleanly on reopen!
     {
         var rng = io_mod.Rng.init(1704);
@@ -5003,10 +5015,10 @@ test "Wave 17 K5: explicit future snapshot_seq clamped during Phase 2, post-pois
     }
 }
 
-test "Wave 18 L3+L4: Phase 1 under L0 stall never deadlocks bgWorkerMain, flush guards open pipeline batch, and setDatabaseEpoch is locked & fail-closed" {
+test "Phase 1 under L0 stall never deadlocks bgWorkerMain, flush guards open pipeline batch, and setDatabaseEpoch is locked & fail-closed" {
     const testing = std.testing;
 
-    // 1. L3: Phase 1 + bgWorkerMain under L0 stall (small memtable + low l0_stall_count) MUST NEVER deadlock!
+    // 1. Phase 1 + bgWorkerMain under L0 stall (small memtable + low l0_stall_count) MUST NEVER deadlock.
     if (comptime can_use_threads) {
         var rng = io_mod.Rng.init(1801);
         var clock = io_mod.SimClock.init(1_000_000_000);
@@ -5040,11 +5052,11 @@ test "Wave 18 L3+L4: Phase 1 under L0 stall never deadlocks bgWorkerMain, flush 
         try db.startBackgroundWorker();
 
         // Open a Phase 1 batch while L0 is at `l0_stall_count` and write enough to rotate active_mem into imm_mems!
-        // Before L3: bgWorkerMain blocked on wal_pipeline_cond inside flushOneImmUnderBgLock while Phase 1
+        // Prevents bgWorkerMain from blocking on wal_pipeline_cond inside flushOneImmUnderBgLock while Phase 1
         // blocked on l0_stalled waiting for bgWorkerMain's Step 2 compaction -> ABBA circular deadlock!
         db.beginWalPipelineBatch();
         try testing.expect(db.wal.isPipelineBatchOpen());
-        // L4: Calling flush() while pipeline_batch_open is true MUST return WriteStall immediately (no self-wait!)
+        // Calling flush() while pipeline_batch_open is true MUST return WriteStall immediately (no self-wait).
         try testing.expectError(error.WriteStall, db.flush());
 
         {
@@ -5069,7 +5081,10 @@ test "Wave 18 L3+L4: Phase 1 under L0 stall never deadlocks bgWorkerMain, flush 
                 cleared = true;
                 break;
             }
-            { var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }}; _ = std.posix.poll(&pfd, 5) catch {}; }
+            {
+                var pfd = [_]std.posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }};
+                _ = std.posix.poll(&pfd, 5) catch {};
+            }
         }
         try testing.expect(cleared);
 
@@ -5088,7 +5103,7 @@ test "Wave 18 L3+L4: Phase 1 under L0 stall never deadlocks bgWorkerMain, flush 
         }
     }
 
-    // 2. L4: `setDatabaseEpoch` persists atomically under lock and both epoch mutators reject poisoned engines!
+    // 2. `setDatabaseEpoch` persists atomically under lock and both epoch mutators reject poisoned engines.
     {
         var rng = io_mod.Rng.init(1802);
         var clock = io_mod.SimClock.init(1_000_000_000);

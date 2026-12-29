@@ -630,7 +630,7 @@ test "SnapshotRegistry and SnapshotIterator merging across memtables and range t
     try testing.expectEqual(@as(u64, 10), reg.oldestPinnedSeq(10));
 }
 
-test "Wave 15: LiveMemSource lazy 64-entry chunking across 200 keys with live concurrent writes and MVCC isolation" {
+test "LiveMemSource lazy 64-entry chunking across 200 keys with live concurrent writes and MVCC isolation" {
     const testing = std.testing;
     var rwlock = SyncRwLock.init;
     const mem = try MemTable.create(testing.allocator, 1024 * 1024, 99);
@@ -717,7 +717,7 @@ test "Wave 15: LiveMemSource lazy 64-entry chunking across 200 keys with live co
     }
 }
 
-test "Wave 15: LevelConcatSource lazily reads only the active SSTable until EOF" {
+test "LevelConcatSource lazily reads only the active SSTable until EOF" {
     const testing = std.testing;
     const io_mod = @import("../io/mod.zig");
     var rng = io_mod.Rng.init(1515);
