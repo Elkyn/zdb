@@ -46,11 +46,11 @@ zdb apply -f docs/snippets/rls_example.json --url http://127.0.0.1:7654
 | `zdb dev-token` | Generate a local HS256 JWT (`--sub`, `--role`, `--admin`, `--iss`, `--aud`, `--ttl`, `--secret`, `--claims`, `--json`) |
 | `zdb plan -f zdb.json` | Diff declarative config against `/admin/schema` with zero mutations (`--json` for CI) |
 | `zdb apply -f zdb.json` | Apply boundaries, secondary indexes, RLS policies, and memberships |
-| `zdb index create <col> <fields...>` | Create a `scalar`, `composite`, `array_contains`, or `fulltext` index (`--online`, `--sync`, `--wait`) |
+| `zdb index create <col> <fields...>` | Create a `scalar`, `composite`, `array_contains`, `fulltext`, or `vector` index (`--dims`, `--metric`, `--m`, `--ef-construction`, `--online`, `--sync`, `--wait`) |
 | `zdb index list` | List registered secondary indexes (`--json`) |
 | `zdb index drop <id>` | Drop a secondary index by numeric ID |
 | `zdb schema` | Print current live schema, boundaries, indexes, and collections as JSON |
-| `zdb query <col>` | Run an admin query (`--order field:desc`, `--limit 50`) |
+| `zdb query <col>` | Run an admin query (`--order field:desc`, `--limit 50`, `--vector-field`, `--vector`, `--metric`, `--ef-search`, `--max-distance`) |
 | `zdb health` | Query `/healthz` and `/readyz` and print combined status |
 | `zdb compact` | Trigger Raft log compaction via `POST /admin/raft/compact` |
 | `zdb restore <backup>` | Restore a backup snapshot with optional PITR (`--target-time`, `--target-seq`, `--replay-wal`) |
@@ -62,11 +62,24 @@ zdb apply -f docs/snippets/rls_example.json --url http://127.0.0.1:7654
 zdb index create '/orgs/$orgId/posts/$postId' status score:desc \
   --kind composite --name posts_status_score --wait
 
+# Create a vector index (cosine | l2 | dot)
+zdb index create '/orgs/$orgId/docs/$id' embedding \
+  --kind vector --dims 384 --metric cosine --m 16 --ef-construction 100 --wait
+
 # List indexes as JSON
 zdb index list --json
 
 # Query a collection sorted by score descending
 zdb query /orgs/acme/posts --order score:desc --limit 20
+
+# Run a vector similarity query (returns matching documents with `distance`)
+zdb query /orgs/acme/docs \
+  --vector-field embedding \
+  --vector '[0.12, -0.34, 0.56]' \
+  --metric cosine \
+  --ef-search 64 \
+  --max-distance 0.4 \
+  --limit 10
 
 # Point-in-time recovery from a backup archive
 zdb restore auto-1-1735300000-1 \

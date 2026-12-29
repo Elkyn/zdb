@@ -31,6 +31,8 @@ pub const QueryOrderBy = ast_mod.QueryOrderBy;
 pub const PageCursor = ast_mod.PageCursor;
 pub const FulltextQuery = ast_mod.FulltextQuery;
 pub const FulltextMatchMode = ast_mod.FulltextMatchMode;
+pub const VectorQuery = ast_mod.VectorQuery;
+pub const VectorMetric = ast_mod.VectorMetric;
 pub const CostBudget = budgets_mod.CostBudget;
 pub const SuggestedIndex = budgets_mod.SuggestedIndex;
 pub const PlanKind = explain_mod.PlanKind;
@@ -54,6 +56,32 @@ pub const OwnedFulltextQuery = struct {
     pub fn deinit(self: OwnedFulltextQuery, allocator: Allocator) void {
         if (self.field) |f| allocator.free(f);
         allocator.free(self.text);
+    }
+};
+
+pub const OwnedVectorQuery = struct {
+    field: []u8,
+    values: []f32,
+    metric: VectorMetric = .cosine,
+    ef_search: u16 = 0,
+    max_distance: ?f32 = null,
+
+    pub fn fromQuery(allocator: Allocator, q: VectorQuery) Allocator.Error!OwnedVectorQuery {
+        const fld = try allocator.dupe(u8, q.field);
+        errdefer allocator.free(fld);
+        const vals = try allocator.dupe(f32, q.values);
+        return .{
+            .field = fld,
+            .values = vals,
+            .metric = q.metric,
+            .ef_search = q.ef_search,
+            .max_distance = q.max_distance,
+        };
+    }
+
+    pub fn deinit(self: OwnedVectorQuery, allocator: Allocator) void {
+        allocator.free(self.field);
+        allocator.free(self.values);
     }
 };
 
@@ -149,6 +177,7 @@ pub const PhysicalPlan = struct {
     used_unindexed_scan: bool = false,
     suggested_index: ?SuggestedIndex = null,
     fulltext: ?OwnedFulltextQuery = null,
+    vector: ?OwnedVectorQuery = null,
 
     pub fn deinit(self: PhysicalPlan, allocator: Allocator) void {
         allocator.free(self.partition_id);
@@ -164,6 +193,7 @@ pub const PhysicalPlan = struct {
         allocator.free(self.include_refs);
         if (self.suggested_index) |si| si.deinit(allocator);
         if (self.fulltext) |ft| ft.deinit(allocator);
+        if (self.vector) |vq| vq.deinit(allocator);
     }
 };
 
@@ -220,6 +250,21 @@ pub const Planner = struct {
         membership: ?MembershipLookup,
         budget: CostBudget,
         has_fulltext_index: bool,
+    ) anyerror!PlanOutcome {
+        return planWithIndexes(allocator, ast, boundaries, index_mgr, rls, auth, membership, budget, has_fulltext_index, true);
+    }
+
+    pub fn planWithIndexes(
+        allocator: Allocator,
+        ast: QueryAst,
+        boundaries: *const BoundaryRegistry,
+        index_mgr: *const IndexManager,
+        rls: *const RlsEngine,
+        auth: ?AuthContext,
+        membership: ?MembershipLookup,
+        budget: CostBudget,
+        has_fulltext_index: bool,
+        has_vector_index: bool,
     ) anyerror!PlanOutcome {
         if (ast.filters.len > ast_mod.max_query_filters) {
             return .{ .err = .{
@@ -286,6 +331,36 @@ pub const Planner = struct {
                     return .{ .err = .{
                         .code = .invalid_argument,
                         .message = try allocator.dupe(u8, "fulltext field exceeds max_fulltext_field_bytes"),
+                    } };
+                }
+            }
+        }
+        if (ast.vector) |vq| {
+            if (vq.field.len == 0 or vq.field.len > ast_mod.max_vector_field_bytes) {
+                return .{ .err = .{
+                    .code = .invalid_argument,
+                    .message = try allocator.dupe(u8, "vector field must be 1..256 bytes"),
+                } };
+            }
+            if (vq.values.len == 0 or vq.values.len > ast_mod.max_vector_dimensions) {
+                return .{ .err = .{
+                    .code = .invalid_argument,
+                    .message = try allocator.dupe(u8, "vector dimensions must be 1..4096"),
+                } };
+            }
+            for (vq.values) |v| {
+                if (!std.math.isFinite(v)) {
+                    return .{ .err = .{
+                        .code = .invalid_argument,
+                        .message = try allocator.dupe(u8, "vector query contains non-finite value (NaN/Inf)"),
+                    } };
+                }
+            }
+            if (vq.max_distance) |md| {
+                if (!std.math.isFinite(md)) {
+                    return .{ .err = .{
+                        .code = .invalid_argument,
+                        .message = try allocator.dupe(u8, "vector max_distance must be finite"),
                     } };
                 }
             }
@@ -407,8 +482,52 @@ pub const Planner = struct {
         defer if (!plan_transferred) {
             if (plan_fulltext) |ft| ft.deinit(allocator);
         };
+        var plan_vector: ?OwnedVectorQuery = null;
+        defer if (!plan_transferred) {
+            if (plan_vector) |vq| vq.deinit(allocator);
+        };
 
-        if (ast.fulltext) |ftq| {
+        if (ast.vector) |vq| {
+            plan_vector = try OwnedVectorQuery.fromQuery(allocator, vq);
+            if (ast.fulltext) |ftq| {
+                plan_fulltext = try OwnedFulltextQuery.fromQuery(allocator, ftq);
+            }
+            const vec_idx = if (has_vector_index)
+                selectReadyVectorIndex(index_mgr, ast.collection_path, vq)
+            else
+                null;
+            if (vec_idx) |vdef| {
+                chosen_plan_kind = .vector_index_scan;
+                primary_idx_id = vdef.id;
+                primary_idx_name = try allocator.dupe(u8, vdef.name);
+            } else if (budget.unindexed_scan_threshold > 0) {
+                chosen_plan_kind = .primary_scan;
+                used_unindexed_scan = true;
+                plan_suggested = try buildVectorSuggestedIndex(allocator, boundaries, ast.collection_path, vq);
+            } else {
+                const suggested = try buildVectorSuggestedIndex(allocator, boundaries, ast.collection_path, vq);
+                return .{ .err = .{
+                    .code = .index_required,
+                    .suggested_index = suggested,
+                    .message = try allocator.dupe(u8, "no compatible READY vector index found for query"),
+                } };
+            }
+
+            for (branches.items) |branch| {
+                const range = try storage_codec.encodeRecordPrefixRange(allocator, partition_id, ast.collection_path);
+                errdefer range.deinit(allocator);
+                const cloned_filters = try cloneFilters(allocator, branch.items);
+                try scan_ranges.append(allocator, .{
+                    .start_key = range.start,
+                    .end_key = range.end,
+                    .index_def = null,
+                    .branch_filters = cloned_filters,
+                });
+            }
+            if (ast.order_by.len > 0) {
+                needs_sort = true;
+            }
+        } else if (ast.fulltext) |ftq| {
             plan_fulltext = try OwnedFulltextQuery.fromQuery(allocator, ftq);
             const ft_idx = if (has_fulltext_index)
                 selectReadyFulltextIndex(index_mgr, ast.collection_path, ftq.field)
@@ -565,7 +684,7 @@ pub const Planner = struct {
             }
         }
 
-        if (scan_ranges.items.len > 1 and chosen_plan_kind != .fulltext_index_scan) {
+        if (scan_ranges.items.len > 1 and chosen_plan_kind != .fulltext_index_scan and chosen_plan_kind != .vector_index_scan) {
             needs_sort = true;
         }
 
@@ -621,6 +740,7 @@ pub const Planner = struct {
             .used_unindexed_scan = used_unindexed_scan,
             .suggested_index = plan_suggested,
             .fulltext = plan_fulltext,
+            .vector = plan_vector,
         } };
     }
 };
@@ -801,6 +921,66 @@ const IndexCandidate = struct {
     score: usize,
 };
 
+fn selectReadyVectorIndex(
+    index_mgr: *const IndexManager,
+    collection_path: Path,
+    vq: VectorQuery,
+) ?IndexDef {
+    var best: ?IndexDef = null;
+    for (index_mgr.indexes.items) |*owned| {
+        if (owned.state != .ready or owned.kind != .vector) continue;
+        if (owned.fields.len != 1 or !std.mem.eql(u8, owned.fields[0].name, vq.field)) continue;
+        if (owned.vector_dims != vq.values.len or owned.vector_metric != vq.metric) continue;
+        const def = owned.asView();
+        if (!matchCollectionPrefix(def.collection_pattern, collection_path) and
+            !BoundaryRegistry.matchPatternExact(def.collection_pattern, collection_path))
+        {
+            continue;
+        }
+        if (best == null or def.id < best.?.id) {
+            best = def;
+        }
+    }
+    return best;
+}
+
+fn buildVectorSuggestedIndex(
+    allocator: Allocator,
+    boundaries: *const BoundaryRegistry,
+    collection_path: Path,
+    vq: VectorQuery,
+) Allocator.Error!SuggestedIndex {
+    var col_pat: ?[]const u8 = null;
+    for (boundaries.rules.items) |rule| {
+        if (matchCollectionPrefix(rule.pattern, collection_path) or
+            BoundaryRegistry.matchPatternExact(rule.pattern, collection_path))
+        {
+            col_pat = rule.pattern;
+            break;
+        }
+    }
+    const pattern = if (col_pat) |p|
+        try allocator.dupe(u8, p)
+    else
+        try std.fmt.allocPrint(allocator, "{s}/$docId", .{collection_path.bytes});
+    errdefer allocator.free(pattern);
+
+    const fname = try allocator.dupe(u8, vq.field);
+    errdefer allocator.free(fname);
+    const fields = try allocator.alloc(IndexField, 1);
+    errdefer allocator.free(fields);
+    fields[0] = .{ .name = fname, .direction = .asc };
+    const name = try std.fmt.allocPrint(allocator, "idx_{s}_vector", .{vq.field});
+    return .{
+        .name = name,
+        .collection_pattern = pattern,
+        .kind = .vector,
+        .fields = fields,
+        .vector_dims = @intCast(vq.values.len),
+        .vector_metric = vq.metric,
+    };
+}
+
 fn selectBestReadyIndex(
     index_mgr: *const IndexManager,
     collection_path: Path,
@@ -812,7 +992,7 @@ fn selectBestReadyIndex(
     for (index_mgr.indexes.items) |*owned| {
         // STRICT invariant: ONLY READY indexes may ever be selected!
         if (owned.state != .ready) continue;
-        if (owned.kind == .fulltext) continue;
+        if (owned.kind == .fulltext or owned.kind == .vector) continue;
 
         const def = owned.asView();
         if (!matchCollectionPrefix(def.collection_pattern, collection_path) and

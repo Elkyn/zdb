@@ -20,7 +20,8 @@ data class ResultEnvelope<T>(
     val revision: Long,
     val databaseEpoch: Long = 0L,
     val nextPageCursor: PageCursor? = null,
-    val includedRefs: List<RefResult> = emptyList()
+    val includedRefs: List<RefResult> = emptyList(),
+    val distances: List<Float> = emptyList()
 )
 
 data class EmbeddedOpenOptions(
@@ -409,7 +410,8 @@ class ZdbClient(
             revision = resp.snapshotRevision,
             databaseEpoch = resp.databaseEpoch,
             nextPageCursor = resp.nextPageCursor,
-            includedRefs = resp.includedRefs
+            includedRefs = resp.includedRefs,
+            distances = resp.distances
         )
     }
 
@@ -1128,6 +1130,7 @@ class ZdbBuilder internal constructor(
     private var countOnlyVal = false
     private val includeRefsList = ArrayList<String>()
     private var pageCursorVal: PageCursor? = null
+    private var vectorVal: VectorQuery? = null
     private var hasQueryModifiers = false
 
     fun where(field: String, op: FilterOp, value: ZdbValue): ZdbBuilder = apply {
@@ -1180,11 +1183,39 @@ class ZdbBuilder internal constructor(
         pageCursorVal = pc
     }
 
+    fun nearVector(
+        field: String,
+        values: FloatArray,
+        metric: VectorMetric = VectorMetric.COSINE,
+        efSearch: Int = 0,
+        maxDistance: Float? = null
+    ): ZdbBuilder = apply {
+        val vq = VectorQuery(
+            field = field,
+            values = values.copyOf(),
+            metric = metric,
+            efSearch = efSearch,
+            maxDistance = maxDistance
+        )
+        vq.validate()
+        hasQueryModifiers = true
+        vectorVal = vq
+    }
+
+    fun nearVector(
+        field: String,
+        values: List<Float>,
+        metric: VectorMetric = VectorMetric.COSINE,
+        efSearch: Int = 0,
+        maxDistance: Float? = null
+    ): ZdbBuilder = nearVector(field, values.toFloatArray(), metric, efSearch, maxDistance)
+
     fun buildRequest(exactGet: Boolean): QueryRequest = QueryRequest(
         path = path,
         shallow = shallowVal,
         depth = depthVal,
         filters = filters.toList(),
+        vector = vectorVal,
         orderBy = orderByList.toList(),
         limit = limitVal,
         pageCursor = pageCursorVal,

@@ -15,12 +15,34 @@ const __dirname = path.dirname(__filename);
 const args = process.argv.slice(2);
 const cmd = args[0] || "help";
 
-const INDEX_KIND_TO_CODE = { scalar: 0, composite: 1, array_contains: 2, fulltext: 3 };
-const CODE_TO_INDEX_KIND = ["scalar", "composite", "array_contains", "fulltext"];
+const INDEX_KIND_TO_CODE = { scalar: 0, composite: 1, array_contains: 2, fulltext: 3, vector: 4 };
+const CODE_TO_INDEX_KIND = ["scalar", "composite", "array_contains", "fulltext", "vector"];
+const VECTOR_METRIC_TO_CODE = { cosine: 0, l2: 1, dot: 2 };
+const VALID_VECTOR_METRICS = new Set(["cosine", "l2", "dot"]);
 const INDEX_STATE_TO_CODE = { building: 0, ready: 1, dropping: 2 };
 const CODE_TO_INDEX_STATE = ["building", "ready", "dropping"];
 const DIR_TO_CODE = { asc: 0, desc: 1 };
 const CODE_TO_DIR = ["asc", "desc"];
+
+function parseStrictInt(raw, flagName, min, max) {
+  const s = String(raw ?? "").trim();
+  if (!/^-?\d+$/.test(s)) {
+    throw new Error(`Invalid ${flagName} "${raw}"; expected integer ${min}..${max}`);
+  }
+  const n = Number.parseInt(s, 10);
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new Error(`Invalid ${flagName} "${raw}"; expected integer ${min}..${max}`);
+  }
+  return n;
+}
+
+function parseVectorMetric(raw, flagName = "--metric") {
+  const m = String(raw || "cosine").trim().toLowerCase();
+  if (!VALID_VECTOR_METRICS.has(m)) {
+    throw new Error(`Invalid ${flagName} "${raw}"; expected cosine|l2|dot`);
+  }
+  return m;
+}
 
 function hasFlag(name, argv = args) {
   const prefixes = name.length === 1 ? [`-${name}`, `--${name}`] : [`--${name}`];
@@ -147,7 +169,7 @@ function encodeAdminIndexFrame(action, idx, reqId = 1) {
   writeBytes(chunks, idx.collection_pattern || "");
   const rawKind = idx.kind || "scalar";
   if (!(rawKind in INDEX_KIND_TO_CODE)) {
-    throw new Error(`Invalid index kind "${rawKind}"; expected scalar|composite|array_contains|fulltext`);
+    throw new Error(`Invalid index kind "${rawKind}"; expected scalar|composite|array_contains|fulltext|vector`);
   }
   const rawState = idx.state || "ready";
   if (!(rawState in INDEX_STATE_TO_CODE)) {
@@ -164,6 +186,24 @@ function encodeAdminIndexFrame(action, idx, reqId = 1) {
   for (const f of fields) {
     writeBytes(chunks, f.name);
     chunks.push(Buffer.from([DIR_TO_CODE[f.direction || "asc"] ?? 0]));
+  }
+  if (rawKind === "vector") {
+    const dims = parseStrictInt(idx.dimensions ?? idx.dims ?? idx.vector_dims, "dimensions", 1, 4096);
+    const metric = parseVectorMetric(idx.metric ?? idx.vector_metric ?? "cosine", "metric");
+    const m =
+      idx.m !== undefined || idx.vector_m !== undefined
+        ? parseStrictInt(idx.m ?? idx.vector_m, "m", 4, 64)
+        : 16;
+    const efC =
+      idx.ef_construction !== undefined || idx.vector_ef_construction !== undefined
+        ? parseStrictInt(idx.ef_construction ?? idx.vector_ef_construction, "ef_construction", 16, 512)
+        : 100;
+    const vbuf = Buffer.alloc(9);
+    vbuf.writeUInt32LE(dims, 0);
+    vbuf.writeUInt8(VECTOR_METRIC_TO_CODE[metric], 4);
+    vbuf.writeUInt16LE(m, 5);
+    vbuf.writeUInt16LE(efC, 7);
+    chunks.push(vbuf);
   }
   const payload = Buffer.concat(chunks);
   const hdr = Buffer.alloc(16);
@@ -459,6 +499,18 @@ async function cmdPlan() {
     if (!indexFieldsEqual(idx.fields, live.fields)) {
       changes.push(`fields: [${formatIndexFields(live.fields)}] -> [${formatIndexFields(idx.fields)}]`);
     }
+    if (desiredKind === "vector" && liveKind === "vector") {
+      const desiredDims = Number(idx.dimensions ?? idx.dims ?? 0);
+      const liveDims = Number(live.dimensions ?? 0);
+      if (desiredDims > 0 && liveDims > 0 && desiredDims !== liveDims) {
+        changes.push(`dimensions: ${liveDims} -> ${desiredDims}`);
+      }
+      const desiredMetric = String(idx.metric || "cosine").toLowerCase();
+      const liveMetric = String(live.metric || "cosine").toLowerCase();
+      if (desiredMetric !== liveMetric) {
+        changes.push(`metric: "${liveMetric}" -> "${desiredMetric}"`);
+      }
+    }
     if (idx.name && live.name && idx.name !== live.name) {
       changes.push(`name: "${live.name}" -> "${idx.name}"`);
     }
@@ -539,10 +591,14 @@ async function cmdPlan() {
     for (const ix of indexDiffs) {
       const label = ix.id ? `#${ix.id} ${ix.name}` : ix.name || "(unnamed)";
       const kind = ix.desired.kind || (normalizeIndexFields(ix.desired.fields).length > 1 ? "composite" : "scalar");
+      const kindLabel =
+        kind === "vector"
+          ? `vector(${ix.desired.dimensions ?? ix.desired.dims ?? "?"}, ${ix.desired.metric || "cosine"})`
+          : kind;
       const detail =
         ix.action === "update"
           ? ` (${ix.changes.join("; ")})`
-          : ` on ${ix.collection_pattern} [${kind}: ${formatIndexFields(ix.desired.fields)}]`;
+          : ` on ${ix.collection_pattern} [${kindLabel}: ${formatIndexFields(ix.desired.fields)}]`;
       console.log(`  ${symbol(ix.action)}  ${label}${detail}`);
     }
   }
@@ -657,6 +713,11 @@ async function cmdIndex() {
       "token-file",
       "max-array-elements",
       "wait-timeout-ms",
+      "dims",
+      "dimensions",
+      "metric",
+      "m",
+      "ef-construction",
     ]);
     const positionals = collectPositionals(args, 2, valueFlags);
     const collection = positionals[0];
@@ -665,7 +726,7 @@ async function cmdIndex() {
 
     if (!collection || (fieldSpecs.length === 0 && explicitKind !== "fulltext")) {
       throw new Error(
-        "Usage: zdb index create <collection> <field[:asc|desc]...> [--kind scalar|composite|array_contains|fulltext] [--name <name>] [--id <num>] [--online|--sync] [--wait] [--state building|ready]",
+        "Usage: zdb index create <collection> <field[:asc|desc]...> [--kind scalar|composite|array_contains|fulltext|vector] [--dims <N>] [--metric cosine|l2|dot] [--m <4..64>] [--ef-construction <16..512>] [--name <name>] [--id <num>] [--online|--sync] [--wait] [--state building|ready]",
       );
     }
 
@@ -675,6 +736,9 @@ async function cmdIndex() {
     });
 
     const kind = explicitKind || (fields.length > 1 ? "composite" : "scalar");
+    if (!(kind in INDEX_KIND_TO_CODE)) {
+      throw new Error(`Invalid index kind "${kind}"; expected scalar|composite|array_contains|fulltext|vector`);
+    }
     const hasOnline = hasFlag("online");
     const hasSync = hasFlag("sync");
     const explicitState = getFlag("state", "");
@@ -699,6 +763,78 @@ async function cmdIndex() {
 
     const defaultName = `idx_${sanitizeIdentifier(collection)}_${fields.map((f) => sanitizeIdentifier(f.name)).join("_") || kind}`;
     const name = getFlag("name", defaultName);
+
+    if (kind === "vector") {
+      if (fields.length !== 1) {
+        throw new Error("Vector index requires exactly 1 field (e.g. embedding)");
+      }
+      const rawDims = getFlag("dims", getFlag("dimensions", ""));
+      if (!rawDims) {
+        throw new Error("Vector index requires --dims <1..4096>");
+      }
+      const dimensions = parseStrictInt(rawDims, "--dims", 1, 4096);
+      const metric = parseVectorMetric(getFlag("metric", "cosine"), "--metric");
+      const rawM = getFlag("m", "");
+      const vectorM = rawM !== "" ? parseStrictInt(rawM, "--m", 4, 64) : 16;
+      const rawEfC = getFlag("ef-construction", "");
+      const vectorEfConstruction = rawEfC !== "" ? parseStrictInt(rawEfC, "--ef-construction", 16, 512) : 100;
+
+      const payload = {
+        action: "create",
+        ...(id > 0 ? { id } : {}),
+        name,
+        collection_pattern: collection,
+        kind: "vector",
+        state,
+        fields,
+        dimensions,
+        metric,
+        m: vectorM,
+        ef_construction: vectorEfConstruction,
+      };
+
+      const r = await fetch(`${baseUrl}/admin/index`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify(payload),
+      });
+      const txt = await r.text();
+      if (!r.ok) throw new Error(`POST /admin/index failed (${r.status}): ${txt}`);
+      let res = JSON.parse(txt);
+
+      const findCreated = (indexes) =>
+        (indexes || []).find(
+          (x) => (res.id > 0 && x.id === res.id) || (name && x.name === name) || (id > 0 && x.id === id),
+        );
+      let created = findCreated(res.indexes);
+
+      if (hasFlag("wait") && created && created.state === "building") {
+        const timeoutMs = parseInt(getFlag("wait-timeout-ms", "30000"), 10);
+        const deadline = Date.now() + (Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30000);
+        while (created && created.state === "building") {
+          if (Date.now() >= deadline) {
+            throw new Error(`Timed out waiting for index #${created.id} "${created.name}" to become ready`);
+          }
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          const sr = await fetch(`${baseUrl}/admin/schema`, { headers: authHeaders(null) });
+          if (!sr.ok) throw new Error(`GET /admin/schema failed (${sr.status}): ${await sr.text()}`);
+          const schema = await sr.json();
+          res = { ...res, indexes: Array.isArray(schema.indexes) ? schema.indexes : res.indexes };
+          created = findCreated(res.indexes);
+        }
+      }
+
+      const finalId = created?.id ?? res.id ?? id;
+      const finalState = created?.state ?? state;
+      if (hasFlag("json")) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          `Created index #${finalId} "${name}" (vector dims=${dimensions} metric=${metric}, ${finalState}) on ${collection}`,
+        );
+      }
+      return;
+    }
 
     let res = await sendAdminIndexReq(
       0,
@@ -760,7 +896,7 @@ async function cmdIndex() {
 
   throw new Error(
     `Unknown index subcommand "${sub}". Usage:\n` +
-      `  zdb index create <collection> <fields...> [--kind scalar|composite|array_contains|fulltext] [--name ...]\n` +
+      `  zdb index create <collection> <fields...> [--kind scalar|composite|array_contains|fulltext|vector] [--dims <N>] [--metric cosine|l2|dot] [--m <4..64>] [--ef-construction <16..512>] [--name ...]\n` +
       `  zdb index list [--json]\n` +
       `  zdb index drop <id>`,
   );
@@ -780,8 +916,31 @@ async function cmdHealth() {
 }
 
 async function cmdQuery() {
-  const collection = args[1];
-  if (!collection) throw new Error("Usage: zdb query <collection> [--order field:desc] [--limit N]");
+  if (hasFlag("help") || hasFlag("h")) {
+    console.log(
+      'Usage: zdb query <collection> [--order field:desc] [--limit N] [--vector-field <field> --vector "<json-array>" [--metric cosine|l2|dot] [--ef-search <N>] [--max-distance <F>]]',
+    );
+    return;
+  }
+  const valueFlags = new Set([
+    "order",
+    "limit",
+    "url",
+    "token",
+    "token-file",
+    "vector-field",
+    "vector",
+    "metric",
+    "ef-search",
+    "max-distance",
+  ]);
+  const positionals = collectPositionals(args, 1, valueFlags);
+  const collection = positionals[0];
+  if (!collection) {
+    throw new Error(
+      'Usage: zdb query <collection> [--order field:desc] [--limit N] [--vector-field <field> --vector "<json-array>" [--metric cosine|l2|dot] [--ef-search <N>] [--max-distance <F>]]',
+    );
+  }
   const orderFlag = getFlag("order", "");
   const order_by = orderFlag
     ? orderFlag.split(",").map((s) => {
@@ -789,11 +948,61 @@ async function cmdQuery() {
         return { field, direction: dir === "desc" ? "desc" : "asc" };
       })
     : [];
-  const limit = parseInt(getFlag("limit", "50"), 10);
+  const limit = parseStrictInt(getFlag("limit", "50"), "--limit", 1, 100000);
+
+  const vectorField = getFlag("vector-field", "");
+  const vectorRaw = getFlag("vector", "");
+  const metricRaw = getFlag("metric", "");
+  const efSearchRaw = getFlag("ef-search", "");
+  const maxDistanceRaw = getFlag("max-distance", "");
+
+  if ((vectorField && !vectorRaw) || (!vectorField && vectorRaw)) {
+    throw new Error('Vector search requires both --vector-field <field> and --vector "<json-array>"');
+  }
+  if (!vectorField && (metricRaw || efSearchRaw || maxDistanceRaw)) {
+    throw new Error("--metric, --ef-search, and --max-distance require --vector-field and --vector");
+  }
+
+  let vector = undefined;
+  if (vectorField && vectorRaw) {
+    let parsedVec;
+    try {
+      parsedVec = JSON.parse(vectorRaw);
+    } catch (err) {
+      throw new Error(`Invalid --vector JSON array: ${err.message}`);
+    }
+    if (!Array.isArray(parsedVec) || parsedVec.length === 0 || parsedVec.length > 4096) {
+      throw new Error("--vector must be a non-empty JSON array of 1..4096 finite numbers");
+    }
+    for (let i = 0; i < parsedVec.length; i++) {
+      if (typeof parsedVec[i] !== "number" || !Number.isFinite(parsedVec[i])) {
+        throw new Error(`Invalid --vector element at index ${i}; expected finite number`);
+      }
+    }
+    vector = { field: vectorField, values: parsedVec };
+    if (metricRaw) {
+      vector.metric = parseVectorMetric(metricRaw, "--metric");
+    }
+    if (efSearchRaw) {
+      vector.ef_search = parseStrictInt(efSearchRaw, "--ef-search", 0, 1024);
+    }
+    if (maxDistanceRaw) {
+      const md = Number(maxDistanceRaw);
+      if (maxDistanceRaw.trim() === "" || !Number.isFinite(md)) {
+        throw new Error(`Invalid --max-distance "${maxDistanceRaw}"; expected finite number`);
+      }
+      vector.max_distance = md;
+    }
+  }
+
+  const body = { collection, limit };
+  if (order_by.length > 0) body.order_by = order_by;
+  if (vector) body.vector = vector;
+
   const r = await fetch(`${baseUrl}/admin/query`, {
     method: "POST",
     headers: authHeaders(),
-    body: JSON.stringify({ collection, order_by, limit }),
+    body: JSON.stringify(body),
   });
   if (!r.ok) throw new Error(`POST /admin/query failed (${r.status}): ${await r.text()}`);
   console.log(JSON.stringify(await r.json(), null, 2));
@@ -899,12 +1108,16 @@ Usage:
                         [--ttl <sec>] [--secret <secret>] [--claims <json>] [--json]
   zdb plan -f zdb.json  [--url http://127.0.0.1:7654] [--token-file <path> | --token-stdin] [--json]
   zdb apply -f zdb.json [--url http://127.0.0.1:7654] [--token-file <path> | --token-stdin]
-  zdb index create <collection> <fields...> [--kind scalar|composite|array_contains|fulltext] [--name <name>] [--id <num>] [--online|--sync] [--wait] [--state building|ready]
+  zdb index create <collection> <fields...> [--kind scalar|composite|array_contains|fulltext|vector]
+                        [--dims <N>] [--metric cosine|l2|dot] [--m <4..64>] [--ef-construction <16..512>]
+                        [--name <name>] [--id <num>] [--online|--sync] [--wait] [--state building|ready]
   zdb index list        [--json] [--url ...]
   zdb index drop <id>   [--url ...]
   zdb schema            [--url ...] [--token-file <path> | --token-stdin]
   zdb health            [--url ...]
-  zdb query <col>       [--order field:desc] [--limit 50] [--token-file <path> | --token-stdin]
+  zdb query <col>       [--order field:desc] [--limit 50]
+                        [--vector-field <field> --vector "<json-array>" [--metric cosine|l2|dot] [--ef-search <N>] [--max-distance <F>]]
+                        [--token-file <path> | --token-stdin]
   zdb compact           [--url ...] [--token-file <path> | --token-stdin]
   zdb restore <backup>  [--data-dir ./zdb_data] [--archive-endpoint <url|dir>] [--archive-bucket <name>]
                         [--node-id <id>] [--target-time <iso8601|unix-sec|unix-ns>] [--target-seq <u64>] [--replay-wal]
@@ -925,7 +1138,9 @@ Examples:
   export ZDB_TOKEN=$(zdb dev-token --sub alice --role admin --admin)
   zdb plan -f docs/snippets/rls_example.json --url http://127.0.0.1:7654
   zdb index create '/orgs/\$orgId/posts/\$postId' status score:desc --kind composite --name posts_status_score
+  zdb index create '/orgs/\$orgId/docs/\$id' embedding --kind vector --dims 384 --metric cosine --m 16 --ef-construction 100 --wait
   zdb index list
+  zdb query /orgs/acme/docs --vector-field embedding --vector "[0.1,-0.2,0.3]" --metric cosine --ef-search 64 --max-distance 0.4 --limit 10
   zdb restore auto-1-1735300000-1 --data-dir ./zdb_data --archive-endpoint http://127.0.0.1:9000
   zdb restore auto-1-1735300000-1 --data-dir ./zdb_data --target-time 2026-12-27T18:00:00Z
   zdb restore auto-1-1735300000-1 --data-dir ./zdb_data --target-seq 4200 --replay-wal`);

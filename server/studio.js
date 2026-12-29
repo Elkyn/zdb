@@ -1658,14 +1658,25 @@ async function createIndex() {
     .map((f) => ({ name: (f.name || "").trim(), direction: f.direction || "asc" }))
     .filter((f) => f.name.length > 0);
 
-  if (!collection_pattern || fields.length === 0) {
+  if (!collection_pattern || (kind !== "fulltext" && fields.length === 0)) {
     return toast("Collection pattern and at least one field are required", "err");
+  }
+
+  const payload = { action: "create", id, name, collection_pattern, kind, fields };
+  if (kind === "vector") {
+    const dims = parseInt(document.getElementById("idxVecDims")?.value, 10) || 0;
+    const metric = document.getElementById("idxVecMetric")?.value || "cosine";
+    if (dims < 1 || dims > 4096) {
+      return toast("Vector index dimensions must be 1..4096", "err");
+    }
+    payload.dimensions = dims;
+    payload.metric = metric;
   }
 
   const r = await apiJson("/admin/index", {
     method: "POST",
     headers: authHeaders(),
-    body: JSON.stringify({ action: "create", id, name, collection_pattern, kind, fields }),
+    body: JSON.stringify(payload),
   });
   if (!r.ok) {
     return toast(`Create index failed: ${(r.data && (r.data.message || r.data.error)) || r.status}`, "err");
@@ -2620,6 +2631,11 @@ document.addEventListener("input", (e) => {
 });
 
 document.addEventListener("change", (e) => {
+  if (e.target && e.target.id === "idxKind") {
+    const vrow = document.getElementById("idxVecRow");
+    if (vrow) vrow.style.display = e.target.value === "vector" ? "flex" : "none";
+    return;
+  }
   const fRow = e.target.closest("[data-filter-idx]");
   if (fRow) {
     const idx = parseInt(fRow.getAttribute("data-filter-idx"), 10);

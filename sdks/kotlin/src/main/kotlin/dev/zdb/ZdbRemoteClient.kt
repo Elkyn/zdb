@@ -570,6 +570,7 @@ class ZdbRemoteClient(
         filters: List<QueryFilter> = emptyList(),
         orGroups: List<List<QueryFilter>> = emptyList(),
         fulltext: FulltextQuery? = null,
+        vector: VectorQuery? = null,
         orderBy: List<QueryOrderBy> = emptyList(),
         limit: Int? = null,
         pageCursor: PageCursor? = null,
@@ -581,6 +582,7 @@ class ZdbRemoteClient(
             filters = filters,
             orGroups = orGroups,
             fulltext = fulltext,
+            vector = vector,
             orderBy = orderBy,
             limit = limit,
             pageCursor = pageCursor,
@@ -588,6 +590,57 @@ class ZdbRemoteClient(
             includeRefs = includeRefs,
             exactGet = false
         )
+    )
+
+    suspend fun nearVector(
+        path: String,
+        field: String,
+        values: FloatArray,
+        metric: VectorMetric = VectorMetric.COSINE,
+        efSearch: Int = 0,
+        maxDistance: Float? = null,
+        filters: List<QueryFilter> = emptyList(),
+        limit: Int? = null,
+        projection: List<String> = emptyList(),
+        includeRefs: List<String> = emptyList()
+    ): QueryResponse {
+        val vq = VectorQuery(field, values.copyOf(), metric, efSearch, maxDistance)
+        vq.validate()
+        return query(
+            QueryRequest(
+                path = path,
+                filters = filters,
+                vector = vq,
+                limit = limit,
+                projection = projection,
+                includeRefs = includeRefs,
+                exactGet = false
+            )
+        )
+    }
+
+    suspend fun nearVector(
+        path: String,
+        field: String,
+        values: List<Float>,
+        metric: VectorMetric = VectorMetric.COSINE,
+        efSearch: Int = 0,
+        maxDistance: Float? = null,
+        filters: List<QueryFilter> = emptyList(),
+        limit: Int? = null,
+        projection: List<String> = emptyList(),
+        includeRefs: List<String> = emptyList()
+    ): QueryResponse = nearVector(
+        path = path,
+        field = field,
+        values = values.toFloatArray(),
+        metric = metric,
+        efSearch = efSearch,
+        maxDistance = maxDistance,
+        filters = filters,
+        limit = limit,
+        projection = projection,
+        includeRefs = includeRefs
     )
 
     suspend fun explain(req: QueryRequest): ExplainReport {

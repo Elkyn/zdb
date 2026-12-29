@@ -16,6 +16,8 @@ import {
   type ExplainReport,
   type FilterOpInput,
   type FulltextQuery,
+  type VectorQuery,
+  type VectorQueryOptions,
   type MutationEnvelope,
   type MutationReceipt,
   type PageCursor,
@@ -595,6 +597,7 @@ export class ZdbBuilder<T = ZdbValue> {
   private filters: QueryFilter[] | undefined;
   private orGroupsList: QueryFilter[][] | undefined;
   private fulltextVal: FulltextQuery | undefined;
+  private vectorVal: VectorQuery | undefined;
   private orderByList: QueryOrderBy[] | undefined;
   private limitVal: number | undefined;
   private shallowVal = false;
@@ -618,6 +621,16 @@ export class ZdbBuilder<T = ZdbValue> {
         ? this.orGroupsList.map((group) => group.map((f) => ({ ...f })))
         : undefined;
     copy.fulltextVal = this.fulltextVal !== undefined ? { ...this.fulltextVal } : undefined;
+    copy.vectorVal =
+      this.vectorVal !== undefined
+        ? {
+            ...this.vectorVal,
+            values:
+              this.vectorVal.values instanceof Float32Array
+                ? new Float32Array(this.vectorVal.values)
+                : [...this.vectorVal.values],
+          }
+        : undefined;
     copy.orderByList = this.orderByList !== undefined ? this.orderByList.map((o) => ({ ...o })) : undefined;
     copy.limitVal = this.limitVal;
     copy.shallowVal = this.shallowVal;
@@ -657,6 +670,18 @@ export class ZdbBuilder<T = ZdbValue> {
   fulltext(field: string, query: string): this {
     this.hasQueryModifiers = true;
     this.fulltextVal = { field, query };
+    return this;
+  }
+
+  nearVector(field: string, values: Float32Array | readonly number[], opts: VectorQueryOptions = {}): this {
+    this.hasQueryModifiers = true;
+    this.vectorVal = {
+      field,
+      values: values instanceof Float32Array ? new Float32Array(values) : [...values],
+      metric: opts.metric,
+      efSearch: opts.efSearch,
+      maxDistance: opts.maxDistance,
+    };
     return this;
   }
 
@@ -727,6 +752,7 @@ export class ZdbBuilder<T = ZdbValue> {
       filters: this.filters,
       orGroups: this.orGroupsList && this.orGroupsList.length > 0 ? this.orGroupsList : undefined,
       fulltext: this.fulltextVal,
+      vector: this.vectorVal,
       orderBy: this.orderByList,
       limit: this.limitVal,
       pageCursor: this.pageCursorVal,
@@ -778,6 +804,7 @@ export class ZdbBuilder<T = ZdbValue> {
       databaseEpoch: resp.databaseEpoch,
       nextPageCursor: resp.nextPageCursor ?? undefined,
       includedRefs: resp.includedRefs,
+      ...(resp.distances !== undefined ? { distances: resp.distances } : {}),
     };
   }
 
@@ -1200,6 +1227,14 @@ export class ZdbCollectionRef<T = Record<string, ZdbValue>> {
 
   fulltext(field: (keyof T & string) | (string & {}), query: string): ZdbCollectionRef<T> {
     return this.derive((b) => b.fulltext(field, query));
+  }
+
+  nearVector(
+    field: (keyof T & string) | (string & {}),
+    values: Float32Array | readonly number[],
+    opts: VectorQueryOptions = {},
+  ): ZdbCollectionRef<T> {
+    return this.derive((b) => b.nearVector(field, values, opts));
   }
 
   orderBy(field: (keyof T & string) | (string & {}), direction: SortDirectionInput = "asc"): ZdbCollectionRef<T> {

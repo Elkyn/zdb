@@ -15,6 +15,7 @@ public struct ResultEnvelope<T: Sendable>: Sendable {
     public let databaseEpoch: UInt64
     public let nextPageCursor: PageCursor?
     public let includedRefs: [RefResult]
+    public let distances: [Float]
 
     public init(
         data: T,
@@ -24,7 +25,8 @@ public struct ResultEnvelope<T: Sendable>: Sendable {
         revision: UInt64,
         databaseEpoch: UInt64 = 0,
         nextPageCursor: PageCursor? = nil,
-        includedRefs: [RefResult] = []
+        includedRefs: [RefResult] = [],
+        distances: [Float] = []
     ) {
         self.data = data
         self.source = source
@@ -34,6 +36,7 @@ public struct ResultEnvelope<T: Sendable>: Sendable {
         self.databaseEpoch = databaseEpoch
         self.nextPageCursor = nextPageCursor
         self.includedRefs = includedRefs
+        self.distances = distances
     }
 }
 
@@ -375,7 +378,7 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
         defer { lock.unlock() }
         let h = try requireHandleLocked()
         let reqId = nextRequestIdLocked()
-        let frame = WireCodec.encodeQueryReq(requestId: reqId, req: req)
+        let frame = try WireCodec.encodeQueryReq(requestId: reqId, req: req)
         var outBuf = ZdbBuffer()
         defer { zdb_buffer_free(&outBuf) }
 
@@ -392,7 +395,7 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
         defer { lock.unlock() }
         let h = try requireHandleLocked()
         let reqId = nextRequestIdLocked()
-        let frame = WireCodec.encodeExplainReq(requestId: reqId, req: req)
+        let frame = try WireCodec.encodeExplainReq(requestId: reqId, req: req)
         var outBuf = ZdbBuffer()
         defer { zdb_buffer_free(&outBuf) }
 
@@ -794,7 +797,8 @@ public final class ZdbClient: @unchecked Sendable {
             revision: resp.snapshotRevision,
             databaseEpoch: resp.databaseEpoch,
             nextPageCursor: resp.nextPageCursor,
-            includedRefs: resp.includedRefs
+            includedRefs: resp.includedRefs,
+            distances: resp.distances
         )
     }
 
@@ -1552,6 +1556,7 @@ public final class ZdbBuilder: @unchecked Sendable {
     private var countOnlyVal = false
     private var includeRefsList: [String] = []
     private var pageCursorVal: PageCursor?
+    private var vectorVal: VectorQuery?
     private var hasQueryModifiers = false
 
     internal init(client: ZdbClient, path: String) {
@@ -1635,12 +1640,34 @@ public final class ZdbBuilder: @unchecked Sendable {
         return self
     }
 
+    @discardableResult
+    public func nearVector(
+        _ field: String,
+        _ values: [Float],
+        metric: VectorMetric = .cosine,
+        efSearch: UInt16 = 0,
+        maxDistance: Float? = nil
+    ) throws -> ZdbBuilder {
+        let vq = VectorQuery(
+            field: field,
+            values: values,
+            metric: metric,
+            efSearch: efSearch,
+            maxDistance: maxDistance
+        )
+        try vq.validate()
+        hasQueryModifiers = true
+        vectorVal = vq
+        return self
+    }
+
     public func buildRequest(exactGet: Bool) -> QueryRequest {
         QueryRequest(
             path: path,
             shallow: shallowVal,
             depth: depthVal,
             filters: filters,
+            vector: vectorVal,
             orderBy: orderByList,
             limit: limitVal,
             pageCursor: pageCursorVal,

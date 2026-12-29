@@ -352,7 +352,7 @@ fn handleQueryReq(
             var out: std.ArrayList(u8) = .empty;
             errdefer out.deinit(allocator);
             try out.resize(allocator, wire.header_size);
-            try encodeQueryRespPayload(
+            try wire_payloads.encodeQueryRespPayloadWithDistances(
                 &out,
                 allocator,
                 exposed_snap_rev,
@@ -361,6 +361,7 @@ fn handleQueryReq(
                 res.items,
                 res.next_page_cursor,
                 res.included_refs,
+                res.distances,
             );
             return finishWireFrameInPlace(&out, allocator, .query_resp, 0, request_id);
         },
@@ -542,13 +543,16 @@ pub fn executeMutateSingleNode(
         const has_builtin_ft = self.partition_engine.auto_fulltext_enabled and
             self.partition_engine.fulltext_index == null and
             self.partition_engine.hasActiveFulltextDef();
+        const has_builtin_vec = self.partition_engine.auto_vector_enabled and
+            self.partition_engine.vector_index == null and
+            self.partition_engine.hasActiveVectorDef();
 
         const applied_guard = self.lsm.beginAppliedVisibility();
         defer applied_guard.deinit();
 
         if (prev_sync) {
             self.partition_engine.defer_wal_sync = true;
-            if (has_builtin_ft) {
+            if (has_builtin_ft or has_builtin_vec) {
                 self.partition_engine.defer_fulltext_catchup = true;
             }
             self.lsm.beginWalPipelineBatch();
@@ -563,7 +567,7 @@ pub fn executeMutateSingleNode(
             w.result = self.partition_engine.mutate(w.env, w.auth);
             if (self.partition_engine.commit_count > prev_commits) {
                 committed_count += 1;
-                if (prev_sync and has_builtin_ft and ft_pids_len < ft_pids_buf.len) {
+                if (prev_sync and (has_builtin_ft or has_builtin_vec) and ft_pids_len < ft_pids_buf.len) {
                     var resolved_opt: ?model.path.ResolvedBoundary = null;
                     defer if (resolved_opt) |r| r.deinit(self.allocator);
                     const pid_slice: ?[]const u8 = if (w.env.op == .tx)
@@ -656,6 +660,19 @@ pub fn executeMutateSingleNode(
                         logger.Field.str("error", @errorName(err)),
                     });
                     self.metrics.recordFulltextCatchupError(self.io);
+                };
+            }
+        }
+        if (self.partition_engine.auto_vector_enabled and
+            self.partition_engine.vector_index == null and
+            self.partition_engine.hasActiveVectorDef())
+        {
+            for (ft_pids_buf[0..ft_pids_len]) |pid| {
+                self.partition_engine.catchUpBuiltInVector(pid) catch |err| {
+                    logger.warn(self.io, "vector", "deferred built-in vector catch-up failed", &.{
+                        logger.Field.str("partition_id", pid),
+                        logger.Field.str("error", @errorName(err)),
+                    });
                 };
             }
         }
@@ -1402,6 +1419,27 @@ fn handleAdminIndexReq(
         fields[i] = .{ .name = fname, .direction = dir };
     }
 
+    var vector_dims: u32 = 0;
+    var vector_metric: model.VectorMetric = .cosine;
+    var vector_m: u16 = model.default_vector_m;
+    var vector_ef_c: u16 = model.default_vector_ef_construction;
+    if (kind == .vector and pos < payload.len) {
+        vector_dims = wire.readU32Le(payload, &pos) catch {
+            return encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed AdminIndexReq vector_dims", "");
+        };
+        if (pos >= payload.len) {
+            return encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed AdminIndexReq vector_metric", "");
+        }
+        vector_metric = std.enums.fromInt(model.VectorMetric, payload[pos]) orelse {
+            return encodeErrorFrame(allocator, request_id, .invalid_argument, "invalid VectorMetric", "");
+        };
+        pos += 1;
+        if (pos + 4 <= payload.len) {
+            vector_m = wire.readU16Le(payload, &pos) catch model.default_vector_m;
+            vector_ef_c = wire.readU16Le(payload, &pos) catch model.default_vector_ef_construction;
+        }
+    }
+
     // Pre-validate AdminIndexReq before proposing to Raft
     if (action == 0) {
         if (pat.len == 0 or (id != 0 and name.len == 0)) {
@@ -1411,6 +1449,9 @@ fn handleAdminIndexReq(
             return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
         }
         if (kind == .array_contains and fields.len != 1) {
+            return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
+        }
+        if (kind == .vector and (fields.len != 1 or vector_dims == 0 or vector_dims > model.max_vector_dimensions)) {
             return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
         }
     } else if (action == 1 or action == 2) {
@@ -1437,6 +1478,10 @@ fn handleAdminIndexReq(
             .fields = fields,
             .state = state,
             .max_array_index_elements = eff_max_arr,
+            .vector_dims = vector_dims,
+            .vector_metric = vector_metric,
+            .vector_m = vector_m,
+            .vector_ef_construction = vector_ef_c,
         };
         if (self.partition_engine.index_mgr.findMatchingIndex(probe_def) != null) {
             already_exists_idempotent = true;
@@ -1464,6 +1509,10 @@ fn handleAdminIndexReq(
                     .fields = fields,
                     .state = state,
                     .max_array_index_elements = eff_max_arr,
+                    .vector_dims = vector_dims,
+                    .vector_metric = vector_metric,
+                    .vector_m = vector_m,
+                    .vector_ef_construction = vector_ef_c,
                 } },
                 1 => .{ .set_index_state = .{
                     .partition_id = partition.IndexManager.catalog_partition_id,
@@ -1506,6 +1555,10 @@ fn handleAdminIndexReq(
             .fields = fields,
             .state = state,
             .max_array_index_elements = eff_max_arr,
+            .vector_dims = vector_dims,
+            .vector_metric = vector_metric,
+            .vector_m = vector_m,
+            .vector_ef_construction = vector_ef_c,
         };
         const applied_def = if (id != 0)
             self.partition_engine.index_mgr.getIndex(id)
@@ -1536,6 +1589,10 @@ fn handleAdminIndexReq(
                         .fields = fields,
                         .state = state,
                         .max_array_index_elements = eff_max_arr,
+                        .vector_dims = vector_dims,
+                        .vector_metric = vector_metric,
+                        .vector_m = vector_m,
+                        .vector_ef_construction = vector_ef_c,
                     };
                     if (self.partition_engine.index_mgr.findMatchingIndex(probe_def) != null) {
                         already_exists_idempotent = true;
@@ -1556,6 +1613,10 @@ fn handleAdminIndexReq(
                         .fields = fields,
                         .state = state,
                         .max_array_index_elements = eff_max_arr,
+                        .vector_dims = vector_dims,
+                        .vector_metric = vector_metric,
+                        .vector_m = vector_m,
+                        .vector_ef_construction = vector_ef_c,
                     };
                     self.partition_engine.index_mgr.addIndex(new_def) catch |err| {
                         return encodeErrorFrame(allocator, request_id, .invalid_argument, @errorName(err), "");

@@ -222,3 +222,212 @@ test("plan distinguishes unchanged vs create/update boundaries and indexes witho
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("index create --kind vector sends POST /admin/index with vector parameters and supports --wait", async () => {
+  const recorded = [];
+  let schemaPolls = 0;
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      const parsedBody = rawBody ? JSON.parse(rawBody) : null;
+      recorded.push({ method: req.method, url: req.url, body: parsedBody });
+
+      if (req.method === "POST" && req.url === "/admin/index") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            id: 42,
+            created: true,
+            indexes: [
+              {
+                id: 42,
+                name: parsedBody.name,
+                collection_pattern: parsedBody.collection_pattern,
+                kind: "vector",
+                state: "building",
+                fields: parsedBody.fields,
+                dimensions: parsedBody.dimensions,
+                metric: parsedBody.metric,
+                m: parsedBody.m,
+                ef_construction: parsedBody.ef_construction,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "GET" && req.url === "/admin/schema") {
+        schemaPolls += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            indexes: [
+              {
+                id: 42,
+                name: "docs_embedding_cos",
+                collection_pattern: "/orgs/$orgId/docs/$id",
+                kind: "vector",
+                state: "ready",
+                fields: [{ name: "embedding", direction: "asc" }],
+                dimensions: 384,
+                metric: "cosine",
+                m: 24,
+                ef_construction: 128,
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "not_found" }));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const { stdout, stderr } = await runCli([
+      "index",
+      "create",
+      "/orgs/$orgId/docs/$id",
+      "embedding",
+      "--kind",
+      "vector",
+      "--dims",
+      "384",
+      "--metric",
+      "cosine",
+      "--m",
+      "24",
+      "--ef-construction",
+      "128",
+      "--name",
+      "docs_embedding_cos",
+      "--wait",
+      "--url",
+      baseUrl,
+    ]);
+    assert.equal(stderr, "");
+    assert.match(stdout, /Created index #42 "docs_embedding_cos" \(vector dims=384 metric=cosine, ready\)/);
+    assert.equal(schemaPolls, 1);
+    assert.equal(recorded[0].method, "POST");
+    assert.equal(recorded[0].url, "/admin/index");
+    assert.deepEqual(recorded[0].body, {
+      action: "create",
+      name: "docs_embedding_cos",
+      collection_pattern: "/orgs/$orgId/docs/$id",
+      kind: "vector",
+      state: "building",
+      fields: [{ name: "embedding", direction: "asc" }],
+      dimensions: 384,
+      metric: "cosine",
+      m: 24,
+      ef_construction: 128,
+    });
+
+    // Validation: missing --dims fails fast
+    await assert.rejects(
+      () => runCli(["index", "create", "/orgs/$orgId/docs/$id", "embedding", "--kind", "vector", "--url", baseUrl]),
+      (err) => {
+        assert.equal(err.code, 1);
+        assert.match(err.stderr, /requires --dims/);
+        return true;
+      },
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("query supports --vector-field, --vector, --metric, --ef-search, and --max-distance", async () => {
+  const recorded = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const parsedBody = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      recorded.push({ method: req.method, url: req.url, body: parsedBody });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          items: [{ path: "/orgs/acme/docs/d1", distance: 0.12, value: { title: "Guide" } }],
+        }),
+      );
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const { stdout, stderr } = await runCli([
+      "query",
+      "/orgs/acme/docs",
+      "--vector-field",
+      "embedding",
+      "--vector",
+      "[0.1, -0.2, 0.3]",
+      "--metric",
+      "cosine",
+      "--ef-search",
+      "64",
+      "--max-distance",
+      "0.4",
+      "--limit",
+      "10",
+      "--url",
+      baseUrl,
+    ]);
+    assert.equal(stderr, "");
+    const out = JSON.parse(stdout);
+    assert.equal(out.items[0].distance, 0.12);
+    assert.equal(recorded.length, 1);
+    assert.deepEqual(recorded[0], {
+      method: "POST",
+      url: "/admin/query",
+      body: {
+        collection: "/orgs/acme/docs",
+        limit: 10,
+        vector: {
+          field: "embedding",
+          values: [0.1, -0.2, 0.3],
+          metric: "cosine",
+          ef_search: 64,
+          max_distance: 0.4,
+        },
+      },
+    });
+
+    // Validation: negative max-distance allowed (for dot metric), invalid JSON rejected
+    await assert.rejects(
+      () =>
+        runCli([
+          "query",
+          "/orgs/acme/docs",
+          "--vector-field",
+          "embedding",
+          "--vector",
+          "not-json",
+          "--url",
+          baseUrl,
+        ]),
+      (err) => {
+        assert.equal(err.code, 1);
+        assert.match(err.stderr, /Invalid --vector JSON array/);
+        return true;
+      },
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

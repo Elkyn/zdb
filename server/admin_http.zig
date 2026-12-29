@@ -477,7 +477,16 @@ fn appendIndexesJsonLocked(self: *ServerRuntime, out: *std.ArrayList(u8), alloca
             try writeJsonString(out, allocator, f.name);
             try out.print(allocator, ",\"direction\":\"{s}\"}}", .{@tagName(f.direction)});
         }
-        try out.appendSlice(allocator, "]}");
+        if (d.kind == .vector) {
+            try out.print(allocator, "],\"dimensions\":{d},\"metric\":\"{s}\",\"m\":{d},\"ef_construction\":{d}}}", .{
+                d.vector_dims,
+                @tagName(d.vector_metric),
+                d.vector_m,
+                d.vector_ef_construction,
+            });
+        } else {
+            try out.appendSlice(allocator, "]}");
+        }
     }
     try out.append(allocator, ']');
 }
@@ -1095,6 +1104,84 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
         }
     }
 
+    // Parse optional vector similarity query
+    var vector_opt: ?query.ast.VectorQuery = null;
+    var vector_vals_owned: ?[]f32 = null;
+    defer if (vector_vals_owned) |vv| allocator.free(vv);
+    if (obj.get("vector")) |vv| {
+        if (vv != .null) {
+            if (vv != .object) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"vector must be an object\"}") };
+            }
+            const vfield = getJsonOptStr(vv.object, "field") orelse {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"vector requires field\"}") };
+            };
+            if (vfield.len == 0 or vfield.len > query.ast.max_vector_field_bytes) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"vector field must be 1..256 bytes\"}") };
+            }
+            const vals_jv = vv.object.get("values") orelse vv.object.get("query") orelse {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"vector requires values array\"}") };
+            };
+            if (vals_jv != .array or vals_jv.array.items.len == 0 or vals_jv.array.items.len > query.ast.max_vector_dimensions) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"vector values must be a non-empty array of 1..4096 finite numbers\"}") };
+            }
+            const vals = try allocator.alloc(f32, vals_jv.array.items.len);
+            errdefer allocator.free(vals);
+            for (vals_jv.array.items, 0..) |item, vi| {
+                const fv: f32 = switch (item) {
+                    .float => |fl| @floatCast(fl),
+                    .integer => |iv| @floatFromInt(iv),
+                    else => {
+                        allocator.free(vals);
+                        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"vector values must be finite numbers\"}") };
+                    },
+                };
+                if (!std.math.isFinite(fv)) {
+                    allocator.free(vals);
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"vector values must be finite numbers\"}") };
+                }
+                vals[vi] = fv;
+            }
+            vector_vals_owned = vals;
+
+            const vmetric: model.VectorMetric = if (getJsonOptStr(vv.object, "metric")) |ms| blk_m: {
+                if (std.ascii.eqlIgnoreCase(ms, "cosine")) break :blk_m .cosine;
+                if (std.ascii.eqlIgnoreCase(ms, "l2") or std.ascii.eqlIgnoreCase(ms, "euclidean")) break :blk_m .l2;
+                if (std.ascii.eqlIgnoreCase(ms, "dot") or std.ascii.eqlIgnoreCase(ms, "ip")) break :blk_m .dot;
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"unknown vector metric (expected cosine, l2, or dot)\"}") };
+            } else .cosine;
+
+            const vef: u16 = if (vv.object.get("ef_search")) |efv| blk_ef: {
+                if (efv == .null) break :blk_ef 0;
+                if (efv != .integer or efv.integer < 0 or efv.integer > 1024) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"ef_search must be 0..1024\"}") };
+                }
+                break :blk_ef @intCast(efv.integer);
+            } else 0;
+
+            const max_dist: ?f32 = if (vv.object.get("max_distance")) |mdv| blk_md: {
+                if (mdv == .null) break :blk_md null;
+                const mf: f32 = switch (mdv) {
+                    .float => |fl| @floatCast(fl),
+                    .integer => |iv| @floatFromInt(iv),
+                    else => return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"max_distance must be a finite number\"}") },
+                };
+                if (!std.math.isFinite(mf)) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"max_distance must be finite\"}") };
+                }
+                break :blk_md mf;
+            } else null;
+
+            vector_opt = .{
+                .field = vfield,
+                .values = vals,
+                .metric = vmetric,
+                .ef_search = vef,
+                .max_distance = max_dist,
+            };
+        }
+    }
+
     const limit: ?u32 = if (obj.get("limit")) |lv| blk_lim: {
         if (lv == .null) break :blk_lim null;
         if (lv != .integer or lv.integer <= 0) {
@@ -1245,6 +1332,7 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
         .filters = filter_list.items,
         .or_groups = or_groups_slices.items,
         .fulltext = fulltext_opt,
+        .vector = vector_opt,
         .order_by = order_list.items,
         .limit = limit,
         .page_cursor = page_cursor_opt,
@@ -1338,7 +1426,11 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
                 if (i > 0) try out.append(allocator, ',');
                 try out.appendSlice(allocator, "{\"path\":");
                 try writeJsonString(&out, allocator, it.path.bytes);
-                try out.print(allocator, ",\"revision\":{d},\"generation\":{d},\"value\":", .{ it.revision, it.generation });
+                try out.print(allocator, ",\"revision\":{d},\"generation\":{d}", .{ it.revision, it.generation });
+                if (i < res.distances.len) {
+                    try out.print(allocator, ",\"distance\":{d:.6}", .{res.distances[i]});
+                }
+                try out.appendSlice(allocator, ",\"value\":");
                 try writeModelValueJson(&out, allocator, it.payload);
                 try out.append(allocator, '}');
             }
@@ -1642,6 +1734,7 @@ pub fn handleAdminIndexHttp(
         if (std.ascii.eqlIgnoreCase(ks, "composite")) break :blk_k .composite;
         if (std.ascii.eqlIgnoreCase(ks, "array_contains") or std.ascii.eqlIgnoreCase(ks, "array-contains")) break :blk_k .array_contains;
         if (std.ascii.eqlIgnoreCase(ks, "fulltext")) break :blk_k .fulltext;
+        if (std.ascii.eqlIgnoreCase(ks, "vector")) break :blk_k .vector;
         return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"unknown index kind\"}") };
     } else if (fields_list.items.len > 1) .composite else .scalar;
 
@@ -1650,6 +1743,51 @@ pub fn handleAdminIndexHttp(
     }
     if (kind == .array_contains and fields_list.items.len != 1) {
         return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"array_contains index requires exactly 1 field\"}") };
+    }
+
+    var vector_dims: u32 = 0;
+    var vector_metric: model.VectorMetric = .cosine;
+    var vector_m: u16 = model.default_vector_m;
+    var vector_ef_c: u16 = model.default_vector_ef_construction;
+    if (kind == .vector) {
+        if (fields_list.items.len != 1) {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"vector index requires exactly 1 field\"}") };
+        }
+        const dims_v = obj.get("dimensions") orelse obj.get("dims") orelse {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"vector index requires dimensions (1..4096)\"}") };
+        };
+        if (dims_v != .integer or dims_v.integer <= 0 or dims_v.integer > model.max_vector_dimensions) {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"vector dimensions must be 1..4096\"}") };
+        }
+        vector_dims = @intCast(dims_v.integer);
+
+        if (getJsonOptStr(obj, "metric")) |ms| {
+            if (std.ascii.eqlIgnoreCase(ms, "cosine")) {
+                vector_metric = .cosine;
+            } else if (std.ascii.eqlIgnoreCase(ms, "l2") or std.ascii.eqlIgnoreCase(ms, "euclidean")) {
+                vector_metric = .l2;
+            } else if (std.ascii.eqlIgnoreCase(ms, "dot") or std.ascii.eqlIgnoreCase(ms, "ip")) {
+                vector_metric = .dot;
+            } else {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"unknown vector metric (expected cosine, l2, or dot)\"}") };
+            }
+        }
+        if (obj.get("m")) |mv| {
+            if (mv != .null) {
+                if (mv != .integer or mv.integer < model.min_vector_m or mv.integer > model.max_vector_m) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"vector m must be 4..64\"}") };
+                }
+                vector_m = @intCast(mv.integer);
+            }
+        }
+        if (obj.get("ef_construction")) |efv| {
+            if (efv != .null) {
+                if (efv != .integer or efv.integer < model.min_vector_ef_construction or efv.integer > model.max_vector_ef_construction) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"vector ef_construction must be 16..512\"}") };
+                }
+                vector_ef_c = @intCast(efv.integer);
+            }
+        }
     }
 
     const req_id: u32 = if (obj.get("id")) |iv| blk_id: {
@@ -1691,6 +1829,10 @@ pub fn handleAdminIndexHttp(
             .fields = fields_list.items,
             .state = state,
             .max_array_index_elements = max_arr,
+            .vector_dims = vector_dims,
+            .vector_metric = vector_metric,
+            .vector_m = vector_m,
+            .vector_ef_construction = vector_ef_c,
         };
         if (req_id == 0) {
             self.lockEngineShared();
@@ -1710,6 +1852,10 @@ pub fn handleAdminIndexHttp(
                 .fields = fields_list.items,
                 .state = state,
                 .max_array_index_elements = max_arr,
+                .vector_dims = vector_dims,
+                .vector_metric = vector_metric,
+                .vector_m = vector_m,
+                .vector_ef_construction = vector_ef_c,
             } }, 5000) catch |err| switch (err) {
                 error.IndexIdConflict => return .{ .status_code = 409, .body = try allocator.dupe(u8, "{\"error\":\"index_id_conflict\",\"message\":\"index id already exists with different definition\"}") },
                 else => return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"failed to add index\"}") },
@@ -1767,6 +1913,10 @@ pub fn handleAdminIndexHttp(
             .fields = fields_list.items,
             .state = state,
             .max_array_index_elements = max_arr,
+            .vector_dims = vector_dims,
+            .vector_metric = vector_metric,
+            .vector_m = vector_m,
+            .vector_ef_construction = vector_ef_c,
         };
         if (self.partition_engine.index_mgr.findMatchingIndex(probe)) |existing| {
             var out: std.ArrayList(u8) = .empty;
@@ -1790,6 +1940,10 @@ pub fn handleAdminIndexHttp(
         .fields = fields_list.items,
         .state = state,
         .max_array_index_elements = max_arr,
+        .vector_dims = vector_dims,
+        .vector_metric = vector_metric,
+        .vector_m = vector_m,
+        .vector_ef_construction = vector_ef_c,
     };
     self.partition_engine.index_mgr.addIndex(new_def) catch |err| {
         return .{ .status_code = 400, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"invalid_argument\",\"message\":\"{s}\"}}", .{@errorName(err)}) };

@@ -310,6 +310,15 @@
                   <option value="composite">composite</option>
                   <option value="array_contains">array_contains</option>
                   <option value="fulltext">fulltext</option>
+                  <option value="vector">vector</option>
+                </select>
+              </div>
+              <div class="form-row" id="idxVecRow" style="display:none">
+                <input id="idxVecDims" type="number" min="1" max="4096" value="384" placeholder="dims (1..4096)" style="flex:1;font-family:var(--mono)" />
+                <select id="idxVecMetric" style="width:136px">
+                  <option value="cosine">cosine</option>
+                  <option value="l2">l2</option>
+                  <option value="dot">dot</option>
                 </select>
               </div>
               <div class="form-row">

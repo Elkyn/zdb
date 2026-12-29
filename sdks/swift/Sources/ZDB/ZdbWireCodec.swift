@@ -233,6 +233,13 @@ extension WireCodec {
                 w.writeU8(0)
             }
         }
+        if !resp.distances.isEmpty {
+            w.writeU8(0x01)
+            w.writeU32(UInt32(resp.distances.count))
+            for d in resp.distances {
+                w.writeF32(d)
+            }
+        }
         return encodeFrame(msgType: .queryResp, requestId: requestId, payload: w.data)
     }
 
@@ -520,6 +527,62 @@ extension WireCodec {
         let fulltext: FulltextQuery? = hasFulltext
             ? FulltextQuery(field: try r.readString(), query: try r.readString())
             : nil
+        var vector: VectorQuery? = nil
+        if r.remaining >= 1 {
+            let extFlags = try r.readU8()
+            if (extFlags & 0x01) != 0 {
+                let vfield = try r.readString()
+                let vfieldBytes = vfield.utf8.count
+                guard vfieldBytes >= 1 && vfieldBytes <= WireConstants.maxVectorFieldBytes else {
+                    throw ZdbError(
+                        code: .invalidArgument,
+                        message: "VectorQuery field must be 1...\(WireConstants.maxVectorFieldBytes) UTF-8 bytes (got \(vfieldBytes))"
+                    )
+                }
+                let rawMetric = try r.readU8()
+                guard let vmetric = VectorMetric(rawValue: rawMetric) else {
+                    throw ZdbError(code: .invalidArgument, message: "Invalid VectorMetric: \(rawMetric)")
+                }
+                let vefSearch = try r.readU16()
+                let hasMaxDist = (try r.readU8()) != 0
+                let maxDist: Float?
+                if hasMaxDist {
+                    let md = try r.readF32()
+                    guard md.isFinite else {
+                        throw ZdbError(code: .invalidArgument, message: "VectorQuery maxDistance must be finite (got \(md))")
+                    }
+                    maxDist = md
+                } else {
+                    maxDist = nil
+                }
+                let rawDims = try r.readU32()
+                guard rawDims >= 1 && Int(rawDims) <= WireConstants.maxVectorDimensions else {
+                    throw ZdbError(
+                        code: .invalidArgument,
+                        message: "VectorQuery values must have 1...\(WireConstants.maxVectorDimensions) dimensions (got \(rawDims))"
+                    )
+                }
+                let dims = try r.validateCount(rawDims, minElemBytes: 4, estDecodedElemBytes: 4)
+                try r.chargeNodes(1)
+                try r.chargeBytes(dims * 4)
+                var vals: [Float] = []
+                vals.reserveCapacity(dims)
+                for idx in 0..<dims {
+                    let fv = try r.readF32()
+                    guard fv.isFinite else {
+                        throw ZdbError(code: .invalidArgument, message: "VectorQuery values[\(idx)] must be finite (got \(fv))")
+                    }
+                    vals.append(fv)
+                }
+                vector = VectorQuery(
+                    field: vfield,
+                    values: vals,
+                    metric: vmetric,
+                    efSearch: vefSearch,
+                    maxDistance: maxDist
+                )
+            }
+        }
         return QueryRequest(
             path: path,
             shallow: shallow,
@@ -527,6 +590,7 @@ extension WireCodec {
             filters: filters,
             orGroups: orGroups,
             fulltext: fulltext,
+            vector: vector,
             orderBy: orderBy,
             limit: limit,
             pageCursor: pageCursor,

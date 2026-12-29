@@ -53,6 +53,10 @@ pub const DecodedQueryPayload = struct {
             if (ft.field) |fld| allocator.free(fld);
             allocator.free(ft.text);
         }
+        if (self.ast.vector) |vq| {
+            allocator.free(vq.field);
+            allocator.free(vq.values);
+        }
         for (self.ast.order_by) |ob| allocator.free(ob.field);
         allocator.free(self.ast.order_by);
         if (self.ast.page_cursor) |pc| pc.deinit(allocator);
@@ -234,12 +238,61 @@ pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQuery
         fulltext = .{ .field = ft_field, .text = ft_text, .match_mode = .all_terms };
     }
 
+    var vector: ?query.ast.VectorQuery = null;
+    errdefer if (vector) |vq| {
+        allocator.free(vq.field);
+        allocator.free(vq.values);
+    };
+    // Backwards-compatible trailing extension block (`ext_flags` bit 0x01 = vector similarity query)
+    if (pos < input.len) {
+        const ext_flags = input[pos];
+        pos += 1;
+        if ((ext_flags & 0x01) != 0) {
+            const vfield_slice = try wire.readBytesSlice(input, &pos);
+            if (vfield_slice.len == 0 or vfield_slice.len > query.ast.max_vector_field_bytes) return error.InvalidEncoding;
+            if (pos >= input.len) return error.UnexpectedEof;
+            const vmetric = std.enums.fromInt(model.VectorMetric, input[pos]) orelse return error.InvalidEncoding;
+            pos += 1;
+            const vef = try wire.readU16Le(input, &pos);
+            if (pos >= input.len) return error.UnexpectedEof;
+            const has_max_d = input[pos] != 0;
+            pos += 1;
+            var max_dist: ?f32 = null;
+            if (has_max_d) {
+                const mbits = try wire.readU32Le(input, &pos);
+                const mf: f32 = @bitCast(mbits);
+                if (!std.math.isFinite(mf)) return error.InvalidEncoding;
+                max_dist = mf;
+            }
+            const dims = try wire.readU32Le(input, &pos);
+            if (dims == 0 or dims > query.ast.max_vector_dimensions) return error.InvalidEncoding;
+            try checkDecodeCount(input, pos, dims, 4);
+            const vals = try allocator.alloc(f32, dims);
+            errdefer allocator.free(vals);
+            for (0..dims) |di| {
+                const fbits = try wire.readU32Le(input, &pos);
+                const fv: f32 = @bitCast(fbits);
+                if (!std.math.isFinite(fv)) return error.InvalidEncoding;
+                vals[di] = fv;
+            }
+            const vfield = try allocator.dupe(u8, vfield_slice);
+            vector = .{
+                .field = vfield,
+                .values = vals,
+                .metric = vmetric,
+                .ef_search = vef,
+                .max_distance = max_dist,
+            };
+        }
+    }
+
     return .{
         .ast = .{
             .collection_path = path,
             .filters = filters,
             .or_groups = or_groups_const,
             .fulltext = fulltext,
+            .vector = vector,
             .order_by = order_by,
             .limit = limit,
             .page_cursor = page_cursor,
@@ -453,6 +506,36 @@ pub fn encodeQueryRespPayload(
             try encodeWireRecordEnvelope(buf, allocator, rec);
         } else {
             try buf.append(allocator, 0);
+        }
+    }
+}
+
+pub fn encodeQueryRespPayloadWithDistances(
+    buf: *std.ArrayList(u8),
+    allocator: Allocator,
+    snapshot_revision: u64,
+    database_epoch: u64,
+    count: usize,
+    items: []const RecordEnvelope,
+    next_page_cursor: ?wire.PageCursor,
+    included_refs: []const query.RefResult,
+    distances: []const f32,
+) !void {
+    try encodeQueryRespPayload(
+        buf,
+        allocator,
+        snapshot_revision,
+        database_epoch,
+        count,
+        items,
+        next_page_cursor,
+        included_refs,
+    );
+    if (distances.len > 0) {
+        try buf.append(allocator, 0x01); // ext_flags: bit 0 = has_distances
+        try wire.writeU32Le(buf, allocator, @intCast(distances.len));
+        for (distances) |d| {
+            try wire.writeU32Le(buf, allocator, @bitCast(d));
         }
     }
 }
@@ -696,7 +779,16 @@ pub fn formatSuggestedIndexJson(allocator: Allocator, si: query.budgets.Suggeste
         try appendJsonString(&buf, allocator, f.name);
         try buf.print(allocator, ",\"direction\":\"{s}\"}}", .{dir_str});
     }
-    try buf.appendSlice(allocator, "]}");
+    if (si.kind == .vector) {
+        const m_str: []const u8 = switch (si.vector_metric) {
+            .cosine => "cosine",
+            .l2 => "l2",
+            .dot => "dot",
+        };
+        try buf.print(allocator, "],\"dimensions\":{d},\"metric\":\"{s}\"}}", .{ si.vector_dims, m_str });
+    } else {
+        try buf.appendSlice(allocator, "]}");
+    }
     return buf.toOwnedSlice(allocator);
 }
 
@@ -867,5 +959,81 @@ test "security.wire_payloads: decodeQueryPayload and decodeOptionalSubscribeQuer
         try wire.writeBytes(&buf, testing.allocator, &oversized_text);
         var pos: usize = 0;
         try testing.expectError(error.InvalidEncoding, decodeOptionalSubscribeQuerySpec(testing.allocator, buf.items, &pos));
+    }
+}
+
+test "security.wire_payloads: decodeQueryPayload vector trailing extension round-trip and NaN/dim bounds" {
+    const testing = std.testing;
+
+    // 1. Valid vector trailing extension decodes cleanly
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try wire.writeBytes(&buf, testing.allocator, "/orgs/acme/docs");
+        try buf.append(testing.allocator, 0); // flags
+        try wire.writeU32Le(&buf, testing.allocator, 0); // filters
+        try wire.writeU32Le(&buf, testing.allocator, 0); // order_by
+        try wire.writeU32Le(&buf, testing.allocator, 0); // projection
+        try wire.writeU32Le(&buf, testing.allocator, 0); // include_refs
+        try buf.append(testing.allocator, 0x01); // ext_flags: vector
+        try wire.writeBytes(&buf, testing.allocator, "embedding");
+        try buf.append(testing.allocator, @backingInt(model.VectorMetric.cosine));
+        try wire.writeU16Le(&buf, testing.allocator, 64); // ef_search
+        try buf.append(testing.allocator, 1); // has_max_distance
+        try wire.writeU32Le(&buf, testing.allocator, @bitCast(@as(f32, 0.35)));
+        try wire.writeU32Le(&buf, testing.allocator, 3); // dims
+        try wire.writeU32Le(&buf, testing.allocator, @bitCast(@as(f32, 1.0)));
+        try wire.writeU32Le(&buf, testing.allocator, @bitCast(@as(f32, -0.5)));
+        try wire.writeU32Le(&buf, testing.allocator, @bitCast(@as(f32, 0.25)));
+
+        var dec = try decodeQueryPayload(testing.allocator, buf.items);
+        defer dec.deinit(testing.allocator);
+        try testing.expect(dec.ast.vector != null);
+        const vq = dec.ast.vector.?;
+        try testing.expectEqualStrings("embedding", vq.field);
+        try testing.expectEqual(model.VectorMetric.cosine, vq.metric);
+        try testing.expectEqual(@as(u16, 64), vq.ef_search);
+        try testing.expectApproxEqAbs(@as(f32, 0.35), vq.max_distance.?, 1e-6);
+        try testing.expectEqual(@as(usize, 3), vq.values.len);
+        try testing.expectApproxEqAbs(@as(f32, -0.5), vq.values[1], 1e-6);
+    }
+
+    // 2. NaN in vector values -> error.InvalidEncoding
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try wire.writeBytes(&buf, testing.allocator, "/orgs/acme/docs");
+        try buf.append(testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try buf.append(testing.allocator, 0x01);
+        try wire.writeBytes(&buf, testing.allocator, "embedding");
+        try buf.append(testing.allocator, 0);
+        try wire.writeU16Le(&buf, testing.allocator, 0);
+        try buf.append(testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 1);
+        try wire.writeU32Le(&buf, testing.allocator, @bitCast(std.math.nan(f32)));
+        try testing.expectError(error.InvalidEncoding, decodeQueryPayload(testing.allocator, buf.items));
+    }
+
+    // 3. Dimensions > 4096 -> error.InvalidEncoding
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        try wire.writeBytes(&buf, testing.allocator, "/orgs/acme/docs");
+        try buf.append(testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 0);
+        try buf.append(testing.allocator, 0x01);
+        try wire.writeBytes(&buf, testing.allocator, "embedding");
+        try buf.append(testing.allocator, 0);
+        try wire.writeU16Le(&buf, testing.allocator, 0);
+        try buf.append(testing.allocator, 0);
+        try wire.writeU32Le(&buf, testing.allocator, 4097);
+        try testing.expectError(error.InvalidEncoding, decodeQueryPayload(testing.allocator, buf.items));
     }
 }

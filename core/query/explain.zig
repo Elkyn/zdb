@@ -8,6 +8,7 @@ pub const PlanKind = enum(u8) {
     array_index_scan = 3,
     short_circuit_denied = 4,
     fulltext_index_scan = 5,
+    vector_index_scan = 6,
 };
 
 pub const ExplainReport = struct {

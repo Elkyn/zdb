@@ -8,6 +8,8 @@ public enum WireConstants {
     public static let maxDepth: Int = 64
     public static let maxDecodeNodes: Int = 100_000
     public static let maxDecodedBytes: Int = 32 * 1024 * 1024
+    public static let maxVectorFieldBytes: Int = 256
+    public static let maxVectorDimensions: Int = 4096
 }
 
 public enum MsgType: UInt8, Sendable, Equatable {
@@ -253,6 +255,82 @@ public struct FulltextQuery: Sendable, Equatable, Codable {
     }
 }
 
+public enum VectorMetric: UInt8, Sendable, Equatable, Codable {
+    case cosine = 0
+    case l2 = 1
+    case dot = 2
+
+    public var jsonName: String {
+        switch self {
+        case .cosine: return "cosine"
+        case .l2: return "l2"
+        case .dot: return "dot"
+        }
+    }
+
+    public static func parse(_ s: String) throws -> VectorMetric {
+        switch s.lowercased() {
+        case "cosine": return .cosine
+        case "l2", "euclidean": return .l2
+        case "dot", "inner_product": return .dot
+        default:
+            throw ZdbError(code: .invalidArgument, message: "Unknown vector metric: \(s)")
+        }
+    }
+}
+
+public struct VectorQuery: Sendable, Equatable, Codable {
+    public let field: String
+    public let values: [Float]
+    public let metric: VectorMetric
+    public let efSearch: UInt16
+    public let maxDistance: Float?
+
+    public init(
+        field: String,
+        values: [Float],
+        metric: VectorMetric = .cosine,
+        efSearch: UInt16 = 0,
+        maxDistance: Float? = nil
+    ) {
+        self.field = field
+        self.values = values
+        self.metric = metric
+        self.efSearch = efSearch
+        self.maxDistance = maxDistance
+    }
+
+    public func validate() throws {
+        let fieldBytes = field.utf8.count
+        guard fieldBytes >= 1 && fieldBytes <= WireConstants.maxVectorFieldBytes else {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "VectorQuery field must be 1...\(WireConstants.maxVectorFieldBytes) UTF-8 bytes (got \(fieldBytes))"
+            )
+        }
+        guard !values.isEmpty && values.count <= WireConstants.maxVectorDimensions else {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "VectorQuery values must have 1...\(WireConstants.maxVectorDimensions) dimensions (got \(values.count))"
+            )
+        }
+        for (idx, v) in values.enumerated() {
+            guard v.isFinite else {
+                throw ZdbError(
+                    code: .invalidArgument,
+                    message: "VectorQuery values[\(idx)] must be finite (got \(v))"
+                )
+            }
+        }
+        if let maxD = maxDistance, !maxD.isFinite {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "VectorQuery maxDistance must be finite (got \(maxD))"
+            )
+        }
+    }
+}
+
 public struct SubscribeQuerySpec: Sendable, Equatable, Codable {
     public let filters: [QueryFilter]
     public let orGroups: [[QueryFilter]]
@@ -289,6 +367,7 @@ public struct QueryRequest: Sendable, Equatable {
     public let filters: [QueryFilter]
     public let orGroups: [[QueryFilter]]
     public let fulltext: FulltextQuery?
+    public let vector: VectorQuery?
     public let orderBy: [QueryOrderBy]
     public let limit: UInt32?
     public let pageCursor: PageCursor?
@@ -304,6 +383,7 @@ public struct QueryRequest: Sendable, Equatable {
         filters: [QueryFilter] = [],
         orGroups: [[QueryFilter]] = [],
         fulltext: FulltextQuery? = nil,
+        vector: VectorQuery? = nil,
         orderBy: [QueryOrderBy] = [],
         limit: UInt32? = nil,
         pageCursor: PageCursor? = nil,
@@ -318,6 +398,7 @@ public struct QueryRequest: Sendable, Equatable {
         self.filters = filters
         self.orGroups = orGroups
         self.fulltext = fulltext
+        self.vector = vector
         self.orderBy = orderBy
         self.limit = limit
         self.pageCursor = pageCursor
@@ -325,6 +406,39 @@ public struct QueryRequest: Sendable, Equatable {
         self.countOnly = countOnly
         self.includeRefs = includeRefs
         self.exactGet = exactGet
+    }
+
+    public func nearVector(
+        _ field: String,
+        _ values: [Float],
+        metric: VectorMetric = .cosine,
+        efSearch: UInt16 = 0,
+        maxDistance: Float? = nil
+    ) throws -> QueryRequest {
+        let vq = VectorQuery(
+            field: field,
+            values: values,
+            metric: metric,
+            efSearch: efSearch,
+            maxDistance: maxDistance
+        )
+        try vq.validate()
+        return QueryRequest(
+            path: path,
+            shallow: shallow,
+            depth: depth,
+            filters: filters,
+            orGroups: orGroups,
+            fulltext: fulltext,
+            vector: vq,
+            orderBy: orderBy,
+            limit: limit,
+            pageCursor: pageCursor,
+            projection: projection,
+            countOnly: countOnly,
+            includeRefs: includeRefs,
+            exactGet: exactGet
+        )
     }
 }
 
@@ -378,6 +492,7 @@ public struct QueryResponse: Sendable, Equatable {
     public let items: [RecordEnvelope]
     public let nextPageCursor: PageCursor?
     public let includedRefs: [RefResult]
+    public let distances: [Float]
 
     public init(
         snapshotRevision: UInt64,
@@ -385,7 +500,8 @@ public struct QueryResponse: Sendable, Equatable {
         count: UInt64,
         items: [RecordEnvelope],
         nextPageCursor: PageCursor? = nil,
-        includedRefs: [RefResult] = []
+        includedRefs: [RefResult] = [],
+        distances: [Float] = []
     ) {
         self.snapshotRevision = snapshotRevision
         self.databaseEpoch = databaseEpoch
@@ -393,6 +509,7 @@ public struct QueryResponse: Sendable, Equatable {
         self.items = items
         self.nextPageCursor = nextPageCursor
         self.includedRefs = includedRefs
+        self.distances = distances
     }
 }
 
@@ -688,6 +805,16 @@ public struct SyncPullResp: Sendable, Equatable {
     }
 }
 
+public enum PlanKind: UInt8, Sendable, Equatable {
+    case primaryScan = 0
+    case indexScan = 1
+    case multiRangeIndexScan = 2
+    case arrayIndexScan = 3
+    case shortCircuitDenied = 4
+    case fulltextIndexScan = 5
+    case vectorIndexScan = 6
+}
+
 public struct ExplainReport: Sendable, Equatable {
     public let planKind: UInt8
     public let indexId: UInt32?
@@ -724,6 +851,7 @@ public enum IndexKind: UInt8, Sendable, Equatable {
     case composite = 1
     case arrayContains = 2
     case fulltext = 3
+    case vector = 4
 
     public var jsonName: String {
         switch self {
@@ -731,6 +859,7 @@ public enum IndexKind: UInt8, Sendable, Equatable {
         case .composite: return "composite"
         case .arrayContains: return "array_contains"
         case .fulltext: return "fulltext"
+        case .vector: return "vector"
         }
     }
 }
@@ -855,6 +984,10 @@ internal struct ByteWriter {
 
     mutating func writeI64(_ v: Int64) {
         writeU64(UInt64(bitPattern: v))
+    }
+
+    mutating func writeF32(_ v: Float) {
+        writeU32(v.bitPattern)
     }
 
     mutating func writeF64(_ v: Double) {
@@ -989,6 +1122,10 @@ internal struct ByteReader {
 
     mutating func readI64() throws -> Int64 {
         Int64(bitPattern: try readU64())
+    }
+
+    mutating func readF32() throws -> Float {
+        Float(bitPattern: try readU32())
     }
 
     mutating func readF64() throws -> Double {
@@ -1375,7 +1512,7 @@ public enum WireCodec {
         )
     }
 
-    private static func encodeQueryPayload(_ req: QueryRequest) -> Data {
+    private static func encodeQueryPayload(_ req: QueryRequest) throws -> Data {
         var w = ByteWriter(capacity: 256)
         w.writeString(req.path)
         let hasOrGroups = !req.orGroups.isEmpty
@@ -1434,15 +1571,33 @@ public enum WireCodec {
             w.writeString(ft.field)
             w.writeString(ft.query)
         }
+        // Backwards-compatible trailing extension block (ext_flags bit 0x01 = vector similarity query)
+        if let vq = req.vector {
+            try vq.validate()
+            w.writeU8(0x01)
+            w.writeString(vq.field)
+            w.writeU8(vq.metric.rawValue)
+            w.writeU16(vq.efSearch)
+            if let maxD = vq.maxDistance {
+                w.writeU8(1)
+                w.writeF32(maxD)
+            } else {
+                w.writeU8(0)
+            }
+            w.writeU32(UInt32(vq.values.count))
+            for v in vq.values {
+                w.writeF32(v)
+            }
+        }
         return w.data
     }
 
-    public static func encodeQueryReq(requestId: UInt32, req: QueryRequest) -> Data {
-        encodeFrame(msgType: .queryReq, requestId: requestId, payload: encodeQueryPayload(req))
+    public static func encodeQueryReq(requestId: UInt32, req: QueryRequest) throws -> Data {
+        encodeFrame(msgType: .queryReq, requestId: requestId, payload: try encodeQueryPayload(req))
     }
 
-    public static func encodeExplainReq(requestId: UInt32, req: QueryRequest) -> Data {
-        encodeFrame(msgType: .explainReq, requestId: requestId, payload: encodeQueryPayload(req))
+    public static func encodeExplainReq(requestId: UInt32, req: QueryRequest) throws -> Data {
+        encodeFrame(msgType: .explainReq, requestId: requestId, payload: try encodeQueryPayload(req))
     }
 
     public static func decodeQueryResp(_ payload: Data) throws -> QueryResponse {
@@ -1472,13 +1627,26 @@ public enum WireCodec {
             let record = hasRec ? try readRecordEnvelope(from: &r) : nil
             includedRefs.append(RefResult(path: path, status: status, record: record))
         }
+        var distances: [Float] = []
+        if r.remaining >= 1 {
+            let extFlags = try r.readU8()
+            if (extFlags & 0x01) != 0 {
+                let distCount = try r.validateCount(try r.readU32(), minElemBytes: 4, estDecodedElemBytes: 4)
+                try r.chargeBytes(distCount * 4)
+                distances.reserveCapacity(distCount)
+                for _ in 0..<distCount {
+                    distances.append(try r.readF32())
+                }
+            }
+        }
         return QueryResponse(
             snapshotRevision: snapshotRevision,
             databaseEpoch: databaseEpoch,
             count: count,
             items: items,
             nextPageCursor: nextPageCursor,
-            includedRefs: includedRefs
+            includedRefs: includedRefs,
+            distances: distances
         )
     }
 

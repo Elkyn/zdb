@@ -52,6 +52,10 @@ const OwnedIndexDef = struct {
     fields: []IndexField,
     state: IndexState,
     max_array_index_elements: usize,
+    vector_dims: u32 = 0,
+    vector_metric: model.VectorMetric = .cosine,
+    vector_m: u16 = model.default_vector_m,
+    vector_ef_construction: u16 = model.default_vector_ef_construction,
 
     fn fromDef(allocator: Allocator, def: IndexDef) Allocator.Error!OwnedIndexDef {
         const name = try allocator.dupe(u8, def.name);
@@ -79,6 +83,10 @@ const OwnedIndexDef = struct {
             .fields = fields,
             .state = def.state,
             .max_array_index_elements = def.max_array_index_elements,
+            .vector_dims = def.vector_dims,
+            .vector_metric = def.vector_metric,
+            .vector_m = def.vector_m,
+            .vector_ef_construction = def.vector_ef_construction,
         };
     }
 
@@ -98,6 +106,10 @@ const OwnedIndexDef = struct {
             .fields = self.fields,
             .state = self.state,
             .max_array_index_elements = self.max_array_index_elements,
+            .vector_dims = self.vector_dims,
+            .vector_metric = self.vector_metric,
+            .vector_m = self.vector_m,
+            .vector_ef_construction = self.vector_ef_construction,
         };
     }
 };
@@ -130,6 +142,10 @@ pub const IndexManager = struct {
         }
         if (def.kind == .array_contains and def.fields.len != 1) {
             return error.InvalidIndexDef;
+        }
+        if (def.kind == .vector) {
+            if (def.fields.len != 1 or def.fields[0].name.len == 0) return error.InvalidIndexDef;
+            if (def.vector_dims == 0 or def.vector_dims > model.max_vector_dimensions) return error.InvalidIndexDef;
         }
         for (self.indexes.items) |existing| {
             if (existing.id == def.id) return error.DuplicateIndexId;
@@ -214,6 +230,9 @@ pub const IndexManager = struct {
                     break;
                 }
             }
+            if (idx.kind == .vector) {
+                if (idx.vector_dims != def.vector_dims or idx.vector_metric != def.vector_metric) continue;
+            }
             if (all_match) return idx.asView();
         }
         return null;
@@ -240,13 +259,15 @@ pub const IndexManager = struct {
     const index_def_meta_prefix = "index_def:";
     const index_def_meta_end = "index_def;";
     const index_def_codec_version: u8 = 1;
+    const index_def_codec_version_v2: u8 = 2;
 
     /// Serializes an `IndexDef` into a versioned binary catalog record.
     pub fn encodeIndexDefAlloc(allocator: Allocator, def: IndexDef) Allocator.Error![]u8 {
         var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(allocator);
 
-        try buf.append(allocator, index_def_codec_version);
+        const ver: u8 = if (def.kind == .vector) index_def_codec_version_v2 else index_def_codec_version;
+        try buf.append(allocator, ver);
         var hdr: [10]u8 = undefined;
         std.mem.writeInt(u32, hdr[0..4], def.id, .little);
         hdr[4] = @backingInt(def.kind);
@@ -272,12 +293,22 @@ pub const IndexManager = struct {
             try buf.append(allocator, @backingInt(f.direction));
         }
 
+        if (ver == index_def_codec_version_v2) {
+            var vmeta: [9]u8 = undefined;
+            std.mem.writeInt(u32, vmeta[0..4], def.vector_dims, .little);
+            vmeta[4] = @backingInt(def.vector_metric);
+            std.mem.writeInt(u16, vmeta[5..7], def.vector_m, .little);
+            std.mem.writeInt(u16, vmeta[7..9], def.vector_ef_construction, .little);
+            try buf.appendSlice(allocator, &vmeta);
+        }
+
         return buf.toOwnedSlice(allocator);
     }
 
     fn decodeOwnedIndexDef(allocator: Allocator, raw: []const u8) error{ CorruptCatalog, OutOfMemory }!OwnedIndexDef {
         if (raw.len < 1 + 10 + 12) return error.CorruptCatalog;
-        if (raw[0] != index_def_codec_version) return error.CorruptCatalog;
+        const ver = raw[0];
+        if (ver != index_def_codec_version and ver != index_def_codec_version_v2) return error.CorruptCatalog;
         var pos: usize = 1;
 
         const id = std.mem.readInt(u32, raw[pos..][0..4], .little);
@@ -330,6 +361,19 @@ pub const IndexManager = struct {
             init_n += 1;
         }
 
+        var vector_dims: u32 = 0;
+        var vector_metric: model.VectorMetric = .cosine;
+        var vector_m: u16 = model.default_vector_m;
+        var vector_ef_construction: u16 = model.default_vector_ef_construction;
+        if (ver == index_def_codec_version_v2) {
+            if (@as(u64, pos) + 9 > raw.len) return error.CorruptCatalog;
+            vector_dims = std.mem.readInt(u32, raw[pos..][0..4], .little);
+            vector_metric = std.enums.fromInt(model.VectorMetric, raw[pos + 4]) orelse return error.CorruptCatalog;
+            vector_m = std.mem.readInt(u16, raw[pos + 5 ..][0..2], .little);
+            vector_ef_construction = std.mem.readInt(u16, raw[pos + 7 ..][0..2], .little);
+            pos += 9;
+        }
+
         if (pos != raw.len) return error.CorruptCatalog;
         return .{
             .id = id,
@@ -339,6 +383,10 @@ pub const IndexManager = struct {
             .fields = fields,
             .state = state,
             .max_array_index_elements = if (max_arr > 0) max_arr else model.default_max_array_index_elements,
+            .vector_dims = vector_dims,
+            .vector_metric = vector_metric,
+            .vector_m = if (vector_m > 0) vector_m else model.default_vector_m,
+            .vector_ef_construction = if (vector_ef_construction > 0) vector_ef_construction else model.default_vector_ef_construction,
         };
     }
 
@@ -481,7 +529,7 @@ pub const IndexManager = struct {
         if (doc != .object) return try allocator.alloc([]u8, 0);
 
         switch (def.kind) {
-            .fulltext => return try allocator.alloc([]u8, 0),
+            .fulltext, .vector => return try allocator.alloc([]u8, 0),
             .scalar, .composite => {
                 if (def.fields.len == 0) return try allocator.alloc([]u8, 0);
                 const comps = try allocator.alloc(storage_codec.IndexKeyComponent, def.fields.len);
@@ -545,7 +593,7 @@ pub const IndexManager = struct {
         var del_count: u64 = 0;
 
         for (self.indexes.items) |*idx| {
-            if (idx.state == .dropping or idx.kind == .fulltext) continue;
+            if (idx.state == .dropping or idx.kind == .fulltext or idx.kind == .vector) continue;
             if (!BoundaryRegistry.matchCollectionOrRecordPattern(idx.collection_pattern, record_path)) continue;
 
             const def = idx.asView();
@@ -704,7 +752,7 @@ pub const IndexManager = struct {
         const comp_count: usize = switch (index_def.kind) {
             .array_contains => 1,
             .scalar, .composite => index_def.fields.len,
-            .fulltext => return error.InvalidEncoding,
+            .fulltext, .vector => return error.InvalidEncoding,
         };
         if (comp_count > index_def.fields.len) return error.InvalidEncoding;
 
@@ -767,7 +815,7 @@ pub const IndexManager = struct {
         const comp_count: usize = switch (def.kind) {
             .array_contains => 1,
             .scalar, .composite => def.fields.len,
-            .fulltext => return error.InvalidEncoding,
+            .fulltext, .vector => return error.InvalidEncoding,
         };
 
         const values = try allocator.alloc(Value, comp_count);

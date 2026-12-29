@@ -478,4 +478,205 @@ class ZdbWireCodecTest {
             assertEquals(ZdbStatus.INVALID_ARGUMENT, ex.status)
         }
     }
+
+    @Test
+    fun vectorSearchWireRoundTripExactBytesValidationAndBuilder() {
+        // 1. Enum codes match Zig server specification
+        assertEquals(0, VectorMetric.COSINE.code)
+        assertEquals(1, VectorMetric.L2.code)
+        assertEquals(2, VectorMetric.DOT.code)
+        assertEquals(4, IndexKind.VECTOR.code)
+        assertEquals("vector", IndexKind.VECTOR.jsonName)
+        assertEquals(6, PlanKind.VECTOR_INDEX_SCAN.code)
+
+        // Admin index round-trip with IndexKind.VECTOR
+        val vecIdxDef = IndexDef(
+            id = 99,
+            name = "idx_docs_embedding",
+            collectionPattern = "/orgs/\$orgId/docs/\$docId",
+            kind = IndexKind.VECTOR,
+            state = IndexState.READY,
+            fields = listOf(IndexFieldDef("embedding", SortDirection.ASC))
+        )
+        val adminFrame = WireCodec.decodeFrame(WireCodec.encodeAdminIndexReq(200L, AdminIndexAction.ADD, vecIdxDef))
+        val (adminAction, decAdminDef) = WireCodec.decodeAdminIndexReq(adminFrame.payload)
+        assertEquals(AdminIndexAction.ADD.code, adminAction)
+        assertEquals(vecIdxDef, decAdminDef)
+
+        // 2. QUERY_REQ without vector MUST NOT append trailing ext_flags bytes
+        val baseQuery = QueryRequest(
+            path = "/orgs/acme/docs",
+            filters = listOf(QueryFilter("tenant", FilterOp.EQ, ZdbValue.Str("acme"))),
+            orGroups = listOf(listOf(QueryFilter("active", FilterOp.EQ, ZdbValue.Bool(true)))),
+            fulltext = FulltextQuery("body", "semantic search"),
+            limit = 10
+        )
+        val basePayload = WireCodec.decodeFrame(WireCodec.encodeQueryReq(201L, baseQuery)).payload
+        assertEquals(baseQuery, WireCodec.decodeQueryReq(basePayload))
+
+        // 3. QUERY_REQ with vector (combined with orGroups + fulltext) appends exact trailing block AFTER fulltext
+        val vecQuery = baseQuery.copy(
+            vector = VectorQuery(
+                field = "emb",
+                values = floatArrayOf(0.5f, -1.25f, 2.0f),
+                metric = VectorMetric.L2,
+                efSearch = 256,
+                maxDistance = 0.75f
+            )
+        )
+        val vecPayload = WireCodec.decodeFrame(WireCodec.encodeQueryReq(202L, vecQuery)).payload
+        assertEquals(vecQuery, WireCodec.decodeQueryReq(vecPayload))
+
+        // Verify exact trailing byte layout right after basePayload
+        assertTrue(vecPayload.size > basePayload.size)
+        assertArrayEquals(basePayload, vecPayload.copyOfRange(0, basePayload.size))
+        val trailing = vecPayload.copyOfRange(basePayload.size, vecPayload.size)
+        val expectedTrailing = ByteWriter(64).apply {
+            writeU8(0x01)           // ext_flags = 0x01
+            writeString("emb")      // u32 LE 3 + "emb"
+            writeU8(1)              // metric = L2 (1)
+            writeU16(256)           // ef_search = 256 LE (0x00, 0x01)
+            writeU8(1)              // has_max_distance = 1
+            writeF32(0.75f)         // max_distance f32 LE
+            writeU32(3)             // dims = 3
+            writeF32(0.5f)
+            writeF32(-1.25f)
+            writeF32(2.0f)
+        }.toByteArray()
+        assertArrayEquals(expectedTrailing, trailing)
+
+        // 4. QUERY_REQ with maxDistance = null and default cosine/efSearch=0 & dot metric
+        for (metric in listOf(VectorMetric.COSINE, VectorMetric.DOT)) {
+            val noMaxReq = QueryRequest(
+                path = "/docs",
+                vector = VectorQuery(
+                    field = "embedding",
+                    values = floatArrayOf(1.0f, 0.0f),
+                    metric = metric,
+                    efSearch = 0,
+                    maxDistance = null
+                )
+            )
+            val frame = WireCodec.decodeFrame(WireCodec.encodeQueryReq(203L, noMaxReq))
+            assertEquals(noMaxReq, WireCodec.decodeQueryReq(frame.payload))
+        }
+
+        // 5. Validation rejects invalid VectorQuery inputs cleanly before encoding
+        val invalidQueries = listOf(
+            VectorQuery(field = "", values = floatArrayOf(1.0f)),
+            VectorQuery(field = "a".repeat(257), values = floatArrayOf(1.0f)),
+            VectorQuery(field = "emb", values = floatArrayOf()),
+            VectorQuery(field = "emb", values = FloatArray(4097) { 0.1f }),
+            VectorQuery(field = "emb", values = floatArrayOf(0.5f, Float.NaN)),
+            VectorQuery(field = "emb", values = floatArrayOf(Float.POSITIVE_INFINITY)),
+            VectorQuery(field = "emb", values = floatArrayOf(Float.NEGATIVE_INFINITY)),
+            VectorQuery(field = "emb", values = floatArrayOf(1.0f), maxDistance = Float.NaN),
+            VectorQuery(field = "emb", values = floatArrayOf(1.0f), maxDistance = Float.POSITIVE_INFINITY),
+            VectorQuery(field = "emb", values = floatArrayOf(1.0f), efSearch = -1),
+            VectorQuery(field = "emb", values = floatArrayOf(1.0f), efSearch = 70_000)
+        )
+        for (badVec in invalidQueries) {
+            val ex = assertThrows(ZdbException::class.java) {
+                WireCodec.encodeQueryReq(204L, QueryRequest(path = "/docs", vector = badVec))
+            }
+            assertEquals(ZdbStatus.INVALID_ARGUMENT, ex.status)
+        }
+
+        // 6. QUERY_RESP wire decoding: legacy (no trailing bytes) -> empty distances; with distances -> exact floats
+        val rec = RecordEnvelope(
+            partitionId = "acme",
+            path = "/orgs/acme/docs/d1",
+            revision = 5L,
+            generation = 1L,
+            deleted = false,
+            payload = ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Vector Doc")))
+        )
+        val legacyResp = QueryResponse(
+            snapshotRevision = 5L,
+            databaseEpoch = 1L,
+            count = 1L,
+            items = listOf(rec),
+            nextPageCursor = null,
+            includedRefs = emptyList()
+        )
+        val legacyRespFrame = WireCodec.encodeQueryResp(205L, legacyResp)
+        val legacyRespPayload = WireCodec.decodeFrame(legacyRespFrame).payload
+        val decLegacyResp = WireCodec.decodeQueryResp(legacyRespPayload)
+        assertEquals(emptyList<Float>(), decLegacyResp.distances)
+        assertEquals(legacyResp, decLegacyResp)
+
+        val distResp = legacyResp.copy(distances = listOf(0.0f, 0.125f, 0.75f))
+        val distRespPayload = WireCodec.decodeFrame(WireCodec.encodeQueryResp(206L, distResp)).payload
+        assertArrayEquals(legacyRespPayload, distRespPayload.copyOfRange(0, legacyRespPayload.size))
+        val respTrailing = distRespPayload.copyOfRange(legacyRespPayload.size, distRespPayload.size)
+        val expectedRespTrailing = ByteWriter(32).apply {
+            writeU8(0x01)
+            writeU32(3)
+            writeF32(0.0f)
+            writeF32(0.125f)
+            writeF32(0.75f)
+        }.toByteArray()
+        assertArrayEquals(expectedRespTrailing, respTrailing)
+        val decDistResp = WireCodec.decodeQueryResp(distRespPayload)
+        assertEquals(listOf(0.0f, 0.125f, 0.75f), decDistResp.distances)
+        assertEquals(distResp, decDistResp)
+
+        // 7. Fluent QueryRequest.nearVector and ZdbBuilder.nearVector + ResultEnvelope.distances
+        val fluentReq = QueryRequest(path = "/orgs/acme/docs").nearVector(
+            field = "embedding",
+            values = listOf(0.25f, 0.75f),
+            metric = VectorMetric.DOT,
+            efSearch = 64,
+            maxDistance = 0.5f
+        )
+        assertEquals(
+            VectorQuery("embedding", floatArrayOf(0.25f, 0.75f), VectorMetric.DOT, 64, 0.5f),
+            fluentReq.vector
+        )
+
+        var capturedReq: QueryRequest? = null
+        val mockTransport = object : ZdbTransport {
+            override val defaultClientId: String = "vec-test"
+            override fun nextMutationId(): String = "m-1"
+            override fun authenticate(token: String) = AuthResp(true, "u1", 1L)
+            override fun executeQuery(req: QueryRequest): QueryResponse {
+                capturedReq = req
+                return QueryResponse(
+                    snapshotRevision = 7L,
+                    databaseEpoch = 1L,
+                    count = 1L,
+                    items = listOf(rec),
+                    nextPageCursor = null,
+                    includedRefs = emptyList(),
+                    distances = listOf(0.0625f)
+                )
+            }
+            override fun executeExplain(req: QueryRequest) =
+                ExplainReport(PlanKind.VECTOR_INDEX_SCAN.code, 99, "idx_docs_embedding", 10L, 1L, 0L, 42L, 10L)
+            override fun executeMutate(env: MutationEnvelope) = MutationReceipt(1L, 1L, ZdbStatus.OK, ZdbValue.Null)
+            override fun executeTx(tx: TxRequest) = MutationReceipt(1L, 1L, ZdbStatus.OK, ZdbValue.Null)
+            override fun pullChanges(partitionId: String, afterRevision: Long) =
+                SyncPullResp(1L, 1L, 0L, 1L, emptyList())
+            override fun close() {}
+        }
+        val client = ZdbClient(mockTransport)
+        val env = client.at("/orgs/acme/docs")
+            .where("tenant", FilterOp.EQ, ZdbValue.Str("acme"))
+            .nearVector("embedding", floatArrayOf(1.0f, 0.0f), metric = VectorMetric.COSINE, efSearch = 32, maxDistance = 0.4f)
+            .limit(5)
+            .list()
+        assertEquals(listOf(0.0625f), env.distances)
+        assertEquals(1, env.data.size)
+        assertEquals("embedding", capturedReq?.vector?.field)
+        assertEquals(VectorMetric.COSINE, capturedReq?.vector?.metric)
+        assertEquals(32, capturedReq?.vector?.efSearch)
+        assertEquals(0.4f, capturedReq?.vector?.maxDistance)
+        assertArrayEquals(floatArrayOf(1.0f, 0.0f), capturedReq?.vector?.values)
+
+        val explain = client.at("/orgs/acme/docs")
+            .nearVector("embedding", floatArrayOf(1.0f, 0.0f))
+            .explain()
+        assertEquals(PlanKind.VECTOR_INDEX_SCAN.code, explain.planKind)
+        assertEquals(PlanKind.VECTOR_INDEX_SCAN, PlanKind.fromCode(explain.planKind))
+    }
 }

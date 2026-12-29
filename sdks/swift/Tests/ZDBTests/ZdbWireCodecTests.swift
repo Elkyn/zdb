@@ -124,7 +124,7 @@ struct ZdbWireCodecTests {
             includeRefs: ["authorRef"],
             exactGet: false
         )
-        let qReqFrame = ZdbWireCodec.encodeQueryReq(requestId: 2, req: qReq)
+        let qReqFrame = try ZdbWireCodec.encodeQueryReq(requestId: 2, req: qReq)
         let (qh, qp) = try ZdbWireCodec.decodeFrame(qReqFrame)
         #expect(qh.msgType == .queryReq)
         #expect(try ZdbWireCodec.decodeQueryReq(qp) == qReq)
@@ -317,7 +317,7 @@ struct ZdbWireCodecTests {
             orderBy: [QueryOrderBy(field: "score", direction: .desc)],
             limit: 10
         )
-        let extQueryFrame = ZdbWireCodec.encodeQueryReq(requestId: 101, req: extQuery)
+        let extQueryFrame = try ZdbWireCodec.encodeQueryReq(requestId: 101, req: extQuery)
         let (eqHdr, eqPayload) = try ZdbWireCodec.decodeFrame(extQueryFrame)
         #expect(eqHdr.msgType == .queryReq)
         // Verify flags byte immediately after path string sets 0x40 | 0x80
@@ -457,5 +457,221 @@ struct ZdbWireCodecTests {
             }
             #expect(caught?.code == .invalidArgument)
         }
+    }
+
+    @Test("Vector search wire round-trip, exact trailing byte layout, validation, distances, and builder")
+    func testVectorSearchWireRoundTripValidationAndBuilder() async throws {
+        // 1. Enum raw values match Zig server wire spec
+        #expect(VectorMetric.cosine.rawValue == 0)
+        #expect(VectorMetric.l2.rawValue == 1)
+        #expect(VectorMetric.dot.rawValue == 2)
+        #expect(IndexKind.vector.rawValue == 4)
+        #expect(IndexKind.vector.jsonName == "vector")
+        #expect(PlanKind.vectorIndexScan.rawValue == 6)
+
+        // Admin index round-trip with IndexKind.vector
+        let vecIdxDef = IndexDef(
+            id: 99,
+            name: "idx_docs_embedding",
+            collectionPattern: "/orgs/$orgId/docs/$docId",
+            kind: .vector,
+            state: .ready,
+            fields: [IndexFieldDef(name: "embedding", direction: .asc)]
+        )
+        let adminFrame = ZdbWireCodec.encodeAdminIndexReq(requestId: 200, action: .add, def: vecIdxDef)
+        let (_, adminPayload) = try ZdbWireCodec.decodeFrame(adminFrame)
+        let (adminAction, decAdminDef) = try ZdbWireCodec.decodeAdminIndexReq(adminPayload)
+        #expect(adminAction == AdminIndexAction.add.rawValue)
+        #expect(decAdminDef == vecIdxDef)
+
+        // 2. QUERY_REQ without vector MUST NOT append trailing ext_flags bytes
+        let baseQuery = QueryRequest(
+            path: "/orgs/acme/docs",
+            filters: [QueryFilter(field: "tenant", op: .eq, value: .string("acme"))],
+            orGroups: [[QueryFilter(field: "active", op: .eq, value: .bool(true))]],
+            fulltext: FulltextQuery(field: "body", query: "semantic search"),
+            limit: 10
+        )
+        let (_, basePayload) = try ZdbWireCodec.decodeFrame(try ZdbWireCodec.encodeQueryReq(requestId: 201, req: baseQuery))
+        #expect(try ZdbWireCodec.decodeQueryReq(basePayload) == baseQuery)
+
+        // 3. QUERY_REQ with vector (combined with orGroups + fulltext) appends exact trailing block AFTER fulltext
+        let vecQuery = try baseQuery.nearVector(
+            "emb",
+            [0.5, -1.25, 2.0],
+            metric: .l2,
+            efSearch: 256,
+            maxDistance: 0.75
+        )
+        let (_, vecPayload) = try ZdbWireCodec.decodeFrame(try ZdbWireCodec.encodeQueryReq(requestId: 202, req: vecQuery))
+        #expect(try ZdbWireCodec.decodeQueryReq(vecPayload) == vecQuery)
+
+        #expect(vecPayload.count > basePayload.count)
+        #expect(vecPayload.prefix(basePayload.count) == basePayload)
+        let trailing = Data(vecPayload.dropFirst(basePayload.count))
+        var expectedTrailing = ByteWriter(capacity: 64)
+        expectedTrailing.writeU8(0x01)         // ext_flags = 0x01
+        expectedTrailing.writeString("emb")    // u32 LE 3 + "emb"
+        expectedTrailing.writeU8(1)            // metric = l2 (1)
+        expectedTrailing.writeU16(256)         // ef_search = 256 LE (0x00, 0x01)
+        expectedTrailing.writeU8(1)            // has_max_distance = 1
+        expectedTrailing.writeF32(0.75)        // max_distance f32 LE
+        expectedTrailing.writeU32(3)           // dims = 3
+        expectedTrailing.writeF32(0.5)
+        expectedTrailing.writeF32(-1.25)
+        expectedTrailing.writeF32(2.0)
+        #expect(trailing == expectedTrailing.data)
+
+        // 4. QUERY_REQ with maxDistance = nil and cosine/dot metrics
+        for metric in [VectorMetric.cosine, VectorMetric.dot] {
+            let req = QueryRequest(
+                path: "/docs",
+                vector: VectorQuery(
+                    field: "embedding",
+                    values: [1.0, 0.0],
+                    metric: metric,
+                    efSearch: 0,
+                    maxDistance: nil
+                )
+            )
+            let (_, payload) = try ZdbWireCodec.decodeFrame(try ZdbWireCodec.encodeQueryReq(requestId: 203, req: req))
+            #expect(try ZdbWireCodec.decodeQueryReq(payload) == req)
+        }
+
+        // 5. Validation rejects invalid VectorQuery inputs cleanly before encoding
+        let invalidQueries: [VectorQuery] = [
+            VectorQuery(field: "", values: [1.0]),
+            VectorQuery(field: String(repeating: "a", count: 257), values: [1.0]),
+            VectorQuery(field: "emb", values: []),
+            VectorQuery(field: "emb", values: Array(repeating: 0.1, count: 4097)),
+            VectorQuery(field: "emb", values: [0.5, Float.nan]),
+            VectorQuery(field: "emb", values: [Float.infinity]),
+            VectorQuery(field: "emb", values: [-Float.infinity]),
+            VectorQuery(field: "emb", values: [1.0], maxDistance: Float.nan),
+            VectorQuery(field: "emb", values: [1.0], maxDistance: Float.infinity),
+        ]
+        for badVec in invalidQueries {
+            var caught: ZdbError?
+            do {
+                _ = try ZdbWireCodec.encodeQueryReq(requestId: 204, req: QueryRequest(path: "/docs", vector: badVec))
+            } catch let err as ZdbError {
+                caught = err
+            }
+            #expect(caught?.code == .invalidArgument)
+        }
+
+        // 6. QUERY_RESP wire decoding: legacy (no trailing bytes) -> empty distances; with distances -> exact floats
+        let rec = RecordEnvelope(
+            partitionId: "acme",
+            path: "/orgs/acme/docs/d1",
+            revision: 5,
+            generation: 1,
+            deleted: false,
+            payload: .object(["title": .string("Vector Doc")])
+        )
+        let legacyResp = QueryResponse(
+            snapshotRevision: 5,
+            databaseEpoch: 1,
+            count: 1,
+            items: [rec],
+            nextPageCursor: nil,
+            includedRefs: []
+        )
+        let (_, legacyRespPayload) = try ZdbWireCodec.decodeFrame(ZdbWireCodec.encodeQueryResp(requestId: 205, resp: legacyResp))
+        let decLegacyResp = try ZdbWireCodec.decodeQueryResp(legacyRespPayload)
+        #expect(decLegacyResp.distances.isEmpty)
+        #expect(decLegacyResp == legacyResp)
+
+        let distResp = QueryResponse(
+            snapshotRevision: 5,
+            databaseEpoch: 1,
+            count: 1,
+            items: [rec],
+            nextPageCursor: nil,
+            includedRefs: [],
+            distances: [0.0, 0.125, 0.75]
+        )
+        let (_, distRespPayload) = try ZdbWireCodec.decodeFrame(ZdbWireCodec.encodeQueryResp(requestId: 206, resp: distResp))
+        #expect(distRespPayload.prefix(legacyRespPayload.count) == legacyRespPayload)
+        let respTrailing = Data(distRespPayload.dropFirst(legacyRespPayload.count))
+        var expectedRespTrailing = ByteWriter(capacity: 32)
+        expectedRespTrailing.writeU8(0x01)
+        expectedRespTrailing.writeU32(3)
+        expectedRespTrailing.writeF32(0.0)
+        expectedRespTrailing.writeF32(0.125)
+        expectedRespTrailing.writeF32(0.75)
+        #expect(respTrailing == expectedRespTrailing.data)
+        let decDistResp = try ZdbWireCodec.decodeQueryResp(distRespPayload)
+        #expect(decDistResp.distances == [0.0, 0.125, 0.75])
+        #expect(decDistResp == distResp)
+
+        // 7. ZdbBuilder.nearVector + ResultEnvelope.distances + ExplainReport PlanKind.vectorIndexScan
+        final class VectorMockTransport: ZdbTransport, @unchecked Sendable {
+            let defaultClientId = "swift-vec-test"
+            let rec: RecordEnvelope
+            var capturedReq: QueryRequest?
+
+            init(rec: RecordEnvelope) { self.rec = rec }
+            func nextMutationId() -> String { "m-1" }
+            func authenticate(_ token: String) async throws -> AuthResp {
+                AuthResp(authenticated: true, subject: "u1", securityVersion: 1)
+            }
+            func executeQuery(_ req: QueryRequest) async throws -> QueryResponse {
+                capturedReq = req
+                return QueryResponse(
+                    snapshotRevision: 7,
+                    databaseEpoch: 1,
+                    count: 1,
+                    items: [rec],
+                    nextPageCursor: nil,
+                    includedRefs: [],
+                    distances: [0.0625]
+                )
+            }
+            func executeExplain(_ req: QueryRequest) async throws -> ExplainReport {
+                ExplainReport(
+                    planKind: PlanKind.vectorIndexScan.rawValue,
+                    indexId: 99,
+                    indexName: "idx_docs_embedding",
+                    recordsScanned: 10,
+                    resultsReturned: 1,
+                    rlsFiltered: 0,
+                    elapsedUs: 42,
+                    estimatedCost: 10
+                )
+            }
+            func executeMutate(_ env: MutationEnvelope) async throws -> MutationReceipt {
+                MutationReceipt(revision: 1, generation: 1, status: .ok, result: .null)
+            }
+            func executeTx(_ tx: TxRequest) async throws -> MutationReceipt {
+                MutationReceipt(revision: 1, generation: 1, status: .ok, result: .null)
+            }
+            func pullChanges(partitionId: String, afterRevision: UInt64) async throws -> SyncPullResp {
+                SyncPullResp(databaseEpoch: 1, currentRevision: 1, gcFloorRevision: 0, securityVersion: 1, events: [])
+            }
+        }
+
+        let mockTransport = VectorMockTransport(rec: rec)
+        let client = try ZdbClient(transport: mockTransport)
+        let env = try await client.at("/orgs/acme/docs")
+            .where("tenant", .eq, .string("acme"))
+            .nearVector("embedding", [1.0, 0.0], metric: .cosine, efSearch: 32, maxDistance: 0.4)
+            .limit(5)
+            .list()
+        #expect(env.distances == [0.0625])
+        #expect(env.data.count == 1)
+        #expect(mockTransport.capturedReq?.vector == VectorQuery(
+            field: "embedding",
+            values: [1.0, 0.0],
+            metric: .cosine,
+            efSearch: 32,
+            maxDistance: 0.4
+        ))
+
+        let explain = try await client.at("/orgs/acme/docs")
+            .nearVector("embedding", [1.0, 0.0])
+            .explain()
+        #expect(explain.planKind == PlanKind.vectorIndexScan.rawValue)
+        #expect(PlanKind(rawValue: explain.planKind) == .vectorIndexScan)
     }
 }

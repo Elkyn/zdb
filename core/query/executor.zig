@@ -44,6 +44,7 @@ pub const QueryResult = struct {
     included_refs: []RefResult,
     explain: ExplainReport,
     unindexed_scan_warning: bool = false,
+    distances: []f32 = &.{},
     arena: ?*std.heap.ArenaAllocator = null,
 
     pub fn deinit(self: QueryResult, allocator: Allocator) void {
@@ -54,6 +55,7 @@ pub const QueryResult = struct {
             for (self.items) |item| item.deinit(allocator);
             allocator.free(self.items);
         }
+        if (self.distances.len > 0) allocator.free(self.distances);
         if (self.next_page_cursor) |pc| pc.deinit(allocator);
         RefResolver.freeResults(allocator, self.included_refs);
         self.explain.deinit(allocator);
@@ -131,7 +133,8 @@ pub const Executor = struct {
         // Note: Executor runs strictly read-only under shared read lock; `owned_fulltext`
         // is maintained exclusively on write/init/online-build paths.
         const has_ft = engine.activeFulltextIndex() != null;
-        const plan_out = try Planner.planWithFulltext(
+        const has_vec = engine.activeVectorIndex() != null;
+        const plan_out = try Planner.planWithIndexes(
             allocator,
             ast,
             engine.boundaries,
@@ -141,6 +144,7 @@ pub const Executor = struct {
             engine.membership,
             budget,
             has_ft,
+            has_vec,
         );
         switch (plan_out) {
             .err => |fail| return .{ .err = fail },
@@ -342,15 +346,280 @@ pub const Executor = struct {
             ft_query_tokens = toks;
         }
 
+        // Fast path: VectorIndex HNSW lookup or dev-mode SIMD unindexed scan
+        const active_vec = engine.activeVectorIndex();
+        const used_vector_index = (plan.plan_kind == .vector_index_scan and plan.vector != null and active_vec != null and plan.primary_index_id != null);
+
         // Fast path: FulltextIndex inverted index lookup when a READY fulltext index is attached or built-in
         const active_ft = engine.activeFulltextIndex();
         const used_fulltext_index = (plan.plan_kind == .fulltext_index_scan and plan.fulltext != null and active_ft != null);
-        const reported_plan_kind: PlanKind = if (plan.plan_kind == .fulltext_index_scan and !used_fulltext_index)
+        const reported_plan_kind: PlanKind = if (plan.plan_kind == .vector_index_scan and !used_vector_index)
+            .primary_scan
+        else if (plan.plan_kind == .fulltext_index_scan and !used_fulltext_index)
             .primary_scan
         else
             plan.plan_kind;
 
-        if (used_fulltext_index) {
+        var vector_distances: []f32 = &.{};
+        errdefer if (vector_distances.len > 0) allocator.free(vector_distances);
+
+        if (plan.vector) |vq| {
+            const ScoredItem = struct {
+                rec: RecordEnvelope,
+                dist: f32,
+            };
+            var scored: std.ArrayList(ScoredItem) = .empty;
+            defer {
+                if (result_arena_ptr == null) {
+                    for (scored.items) |s| s.rec.deinit(item_alloc);
+                }
+                scored.deinit(allocator);
+            }
+
+            if (used_vector_index) {
+                const vi = active_vec.?;
+                const idx_id = plan.primary_index_id.?;
+                const has_post_filters = rls_residual_active or plan.fulltext != null or blk_hf: {
+                    for (plan.scan_ranges) |sr| {
+                        if (sr.branch_filters.len > 0) break :blk_hf true;
+                    }
+                    break :blk_hf false;
+                };
+                const target_k: usize = if (plan.count_only) partition.vector_index.max_vector_k else @min(eff_limit, partition.vector_index.max_vector_k);
+                var fetch_k: usize = if (has_post_filters or plan.count_only)
+                    @min(@max(target_k * 4, 64), partition.vector_index.max_vector_k)
+                else
+                    @min(@max(target_k, 1), partition.vector_index.max_vector_k);
+
+                var expansion_attempt: usize = 0;
+                while (expansion_attempt < 4) : (expansion_attempt += 1) {
+                    // Clear previous attempt if expanding
+                    if (scored.items.len > 0) {
+                        if (result_arena_ptr == null) {
+                            for (scored.items) |s| s.rec.deinit(item_alloc);
+                        }
+                        scored.clearRetainingCapacity();
+                    }
+                    streamed_count = 0;
+
+                    const hits = vi.searchIndex(
+                        allocator,
+                        plan.partition_id,
+                        idx_id,
+                        vq.values,
+                        fetch_k,
+                        vq.ef_search,
+                        vq.max_distance,
+                    ) catch |err| switch (err) {
+                        error.InvalidVector, error.DimensionMismatch => return .{ .err = .{
+                            .code = .invalid_argument,
+                            .message = try allocator.dupe(u8, "invalid vector query or dimension mismatch"),
+                        } },
+                        error.BudgetExceeded => return .{ .err = .{
+                            .code = .query_too_expensive,
+                            .message = try allocator.dupe(u8, "vector search budget exceeded"),
+                        } },
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    defer {
+                        for (hits) |h| h.deinit(allocator);
+                        allocator.free(hits);
+                    }
+
+                    var branch_rls_filtered: usize = 0;
+                    var branch_non_visible_skipped: usize = 0;
+                    for (hits) |hit| {
+                        records_scanned += 1;
+                        const cand_path = Path.parse(hit.path) catch continue;
+                        if (!cand_path.hasPrefix(plan.collection_path) or cand_path.eql(plan.collection_path)) continue;
+                        if (plan.shallow and cand_path.depth() != base_depth + 1) continue;
+                        if (plan.depth) |md| {
+                            const d = cand_path.depth();
+                            if (d < base_depth or (d - base_depth) > md) continue;
+                        }
+
+                        _ = scratch_arena.reset(.retain_capacity);
+                        const scratch = scratch_arena.allocator();
+                        const rec = (try engine.getEnvelopeDirectWithAllocator(scratch, plan.partition_id, cand_path, snap.seq)) orelse {
+                            if (rls_residual_active) {
+                                branch_non_visible_skipped += 1;
+                                if (branch_non_visible_skipped > eff_max_rls_filtered_per_branch) {
+                                    return .{ .err = .{
+                                        .code = .query_too_expensive,
+                                        .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                    } };
+                                }
+                            }
+                            continue;
+                        };
+                        if (rec.deleted) continue;
+
+                        if (rls_residual_active) {
+                            const allowed = if (prepared_rls) |*prep|
+                                engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
+                            else
+                                engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
+                            if (!allowed) {
+                                rls_filtered += 1;
+                                branch_rls_filtered += 1;
+                                if (branch_rls_filtered > eff_max_rls_filtered_per_branch) {
+                                    return .{ .err = .{
+                                        .code = .query_too_expensive,
+                                        .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                    } };
+                                }
+                                continue;
+                            }
+                        }
+                        authorized_scanned += 1;
+                        if (authorized_scanned > eff_max_scan) {
+                            return .{ .err = .{
+                                .code = .query_too_expensive,
+                                .message = try allocator.dupe(u8, "max_scan_records budget exceeded"),
+                            } };
+                        }
+
+                        if (!matchesAnyBranch(rec.payload, rec.path, plan.scan_ranges)) continue;
+                        if (plan.fulltext) |ftq| {
+                            if (!try matchesFulltext(scratch, rec.payload, ftq.field, ftq.match_mode, ft_query_tokens)) continue;
+                        }
+
+                        // Re-verify live MVCC snapshot vector & exact distance
+                        const fval = partition.index_manager.getFieldByName(rec.payload, vq.field);
+                        const live_vec = (try partition.vector_index.extractVectorFromValueAlloc(scratch, fval, vq.values.len)) orelse continue;
+                        const live_dist = partition.vector_index.computeRawDistance(vq.metric, vq.values, live_vec);
+                        if (vq.max_distance) |md| {
+                            if (live_dist > md) continue;
+                        }
+
+                        if (plan.count_only) {
+                            streamed_count += 1;
+                            continue;
+                        }
+
+                        const owned_rec = try rec.clone(item_alloc);
+                        errdefer if (result_arena_ptr == null) owned_rec.deinit(item_alloc);
+                        try scored.append(allocator, .{ .rec = owned_rec, .dist = live_dist });
+                    }
+
+                    // Stop if we satisfied k, or HNSW returned fewer than fetch_k (no more candidates), or we hit max_vector_k
+                    if (plan.count_only or scored.items.len >= target_k or hits.len < fetch_k or fetch_k >= partition.vector_index.max_vector_k) {
+                        break;
+                    }
+                    fetch_k = @min(fetch_k * 4, partition.vector_index.max_vector_k);
+                }
+            } else {
+                // Dev-mode bounded unindexed SIMD scan
+                for (plan.scan_ranges) |sr| {
+                    var it = try engine.lsm.iterator(sr.start_key, sr.end_key, snap.seq);
+                    defer it.deinit();
+                    var branch_rls_filtered: usize = 0;
+                    while (try it.next()) |kv| {
+                        records_scanned += 1;
+                        _ = scratch_arena.reset(.retain_capacity);
+                        const scratch = scratch_arena.allocator();
+                        const parsed = try partition.partition_engine.decodeRecordKey(scratch, kv.key);
+                        if (!parsed.path.hasPrefix(plan.collection_path) or parsed.path.eql(plan.collection_path)) continue;
+                        if (plan.shallow and parsed.path.depth() != base_depth + 1) continue;
+                        if (plan.depth) |md| {
+                            const d = parsed.path.depth();
+                            if (d < base_depth or (d - base_depth) > md) continue;
+                        }
+                        const rec = try storage_codec.decodeRecordValue(scratch, parsed.partition_id, parsed.path, kv.value);
+                        if (rec.deleted) continue;
+
+                        if (rls_residual_active) {
+                            const allowed = if (prepared_rls) |*prep|
+                                engine.rls.evalPreparedList(prep, auth.?, rec.path, rec.payload, engine.membership)
+                            else
+                                engine.rls.canList(rec.path, auth.?, rec.payload, engine.membership);
+                            if (!allowed) {
+                                rls_filtered += 1;
+                                branch_rls_filtered += 1;
+                                if (branch_rls_filtered > eff_max_rls_filtered_per_branch) {
+                                    return .{ .err = .{
+                                        .code = .query_too_expensive,
+                                        .message = try allocator.dupe(u8, "rls filtered scan budget exceeded"),
+                                    } };
+                                }
+                                continue;
+                            }
+                        }
+                        authorized_scanned += 1;
+                        if (plan.used_unindexed_scan and budget.unindexed_scan_threshold > 0 and authorized_scanned > budget.unindexed_scan_threshold) {
+                            return .{ .err = .{
+                                .code = .index_required,
+                                .suggested_index = if (plan.suggested_index) |si| try si.clone(allocator) else null,
+                                .message = try allocator.dupe(u8, "unindexed vector scan exceeded unindexed_scan_threshold"),
+                            } };
+                        }
+                        if (authorized_scanned > eff_max_scan) {
+                            return .{ .err = .{
+                                .code = .query_too_expensive,
+                                .message = try allocator.dupe(u8, "max_scan_records budget exceeded"),
+                            } };
+                        }
+
+                        if (!matchesAllFilters(rec.payload, rec.path, sr.branch_filters)) continue;
+                        if (plan.fulltext) |ftq| {
+                            if (!try matchesFulltext(scratch, rec.payload, ftq.field, ftq.match_mode, ft_query_tokens)) continue;
+                        }
+                        const fval = partition.index_manager.getFieldByName(rec.payload, vq.field);
+                        const live_vec = (try partition.vector_index.extractVectorFromValueAlloc(scratch, fval, vq.values.len)) orelse continue;
+                        const live_dist = partition.vector_index.computeRawDistance(vq.metric, vq.values, live_vec);
+                        if (vq.max_distance) |md| {
+                            if (live_dist > md) continue;
+                        }
+
+                        if (needs_dedup) {
+                            if (seen_paths.contains(rec.path.bytes)) continue;
+                            const path_key = try allocator.dupe(u8, rec.path.bytes);
+                            errdefer allocator.free(path_key);
+                            try seen_paths.put(allocator, path_key, {});
+                        }
+
+                        if (plan.count_only) {
+                            streamed_count += 1;
+                            continue;
+                        }
+
+                        const owned_rec = try rec.clone(item_alloc);
+                        errdefer if (result_arena_ptr == null) owned_rec.deinit(item_alloc);
+                        try scored.append(allocator, .{ .rec = owned_rec, .dist = live_dist });
+                    }
+                }
+            }
+
+            if (!plan.count_only) {
+                std.mem.sort(ScoredItem, scored.items, {}, struct {
+                    fn less(_: void, a: ScoredItem, b: ScoredItem) bool {
+                        if (a.dist != b.dist) return a.dist < b.dist;
+                        return std.mem.lessThan(u8, a.rec.path.bytes, b.rec.path.bytes);
+                    }
+                }.less);
+
+                const take_n = @min(scored.items.len, eff_limit);
+                if (plan.order_by.len > 0 and take_n > 1) {
+                    const ObSortCtx = struct {
+                        ob: []const QueryOrderBy,
+                        fn less(ctx: @This(), a: ScoredItem, b: ScoredItem) bool {
+                            return compareRecords(a.rec, b.rec, ctx.ob) == .lt;
+                        }
+                    };
+                    std.mem.sort(ScoredItem, scored.items[0..take_n], ObSortCtx{ .ob = plan.order_by }, ObSortCtx.less);
+                }
+                vector_distances = try allocator.alloc(f32, take_n);
+                for (scored.items[0..take_n], 0..) |s, i| {
+                    try candidates.append(item_alloc, s.rec);
+                    vector_distances[i] = s.dist;
+                }
+                if (result_arena_ptr == null) {
+                    for (scored.items[take_n..]) |s| s.rec.deinit(item_alloc);
+                }
+                // Ownership of `0..take_n` transferred to `candidates`
+                scored.clearRetainingCapacity();
+            }
+        } else if (used_fulltext_index) {
             const ftq = plan.fulltext.?;
             const ft_eng = active_ft.?;
             const ft_mode: partition.fulltext.MatchMode = switch (ftq.match_mode) {
@@ -1026,7 +1295,7 @@ pub const Executor = struct {
         }
 
         // In-memory sort + cursor skip if multi-range or array_contains with order_by
-        if (plan.needs_in_memory_sort) {
+        if (plan.needs_in_memory_sort and plan.vector == null) {
             const SortCtx = struct {
                 ob: []const QueryOrderBy,
                 fn lessThan(ctx: @This(), a: RecordEnvelope, b: RecordEnvelope) bool {
@@ -1139,6 +1408,7 @@ pub const Executor = struct {
                     .unindexed_scan_warning = plan.used_unindexed_scan,
                 },
                 .unindexed_scan_warning = plan.used_unindexed_scan,
+                .distances = vector_distances,
                 .arena = result_arena_ptr,
             },
         };

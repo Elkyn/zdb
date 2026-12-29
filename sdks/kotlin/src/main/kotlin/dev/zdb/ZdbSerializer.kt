@@ -140,11 +140,13 @@ class ZdbTypedCollection<T>(
     suspend fun list(
         filters: List<QueryFilter> = emptyList(),
         orderBy: List<QueryOrderBy> = emptyList(),
-        limit: Int? = null
+        limit: Int? = null,
+        vector: VectorQuery? = null
     ): List<T> {
         val req = QueryRequest(
             path = path,
             filters = filters,
+            vector = vector,
             orderBy = orderBy,
             limit = limit,
             exactGet = false

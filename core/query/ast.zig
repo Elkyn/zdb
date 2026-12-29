@@ -20,7 +20,10 @@ pub const max_query_projection_bytes: usize = 4096;
 pub const max_fulltext_query_bytes: usize = 4096;
 pub const max_fulltext_field_bytes: usize = 256;
 pub const max_fulltext_query_tokens: usize = 64;
+pub const max_vector_field_bytes: usize = 256;
+pub const max_vector_dimensions: usize = model.max_vector_dimensions;
 pub const max_suggested_index_fields: usize = 32;
+pub const VectorMetric = model.VectorMetric;
 
 pub const FilterNode = union(enum) {
     predicate: QueryFilter,
@@ -41,6 +44,19 @@ pub const FulltextQuery = struct {
     match_mode: FulltextMatchMode = .all_terms,
 };
 
+pub const VectorQuery = struct {
+    /// Document field name (or dot-path) storing the embedding array or packed f32 bytes.
+    field: []const u8,
+    /// Finite query embedding vector (1..4096 dimensions).
+    values: []const f32,
+    /// Distance metric (`cosine`, `l2`, or `dot`). Smaller distance = closer match.
+    metric: VectorMetric = .cosine,
+    /// Optional HNSW search beam width override (0 = engine default).
+    ef_search: u16 = 0,
+    /// Optional inclusive maximum distance threshold.
+    max_distance: ?f32 = null,
+};
+
 pub const QueryAst = struct {
     collection_path: Path,
     filters: []const QueryFilter = &.{},
@@ -50,6 +66,8 @@ pub const QueryAst = struct {
     or_groups: []const []const QueryFilter = &.{},
     /// Optional full-text search predicate evaluated via `FulltextIndex` (or bounded scan in dev mode).
     fulltext: ?FulltextQuery = null,
+    /// Optional vector similarity search evaluated via `VectorIndex` HNSW (or bounded SIMD scan in dev mode).
+    vector: ?VectorQuery = null,
     order_by: []const QueryOrderBy = &.{},
     limit: ?u32 = null,
     page_cursor: ?PageCursor = null,
@@ -87,6 +105,29 @@ pub fn queryHash(ast: QueryAst) u64 {
             h.update(&.{0x00});
         }
         h.update(ftq.text);
+    }
+    if (ast.vector) |vq| {
+        h.update(&.{ 0x07, @backingInt(vq.metric) });
+        h.update(vq.field);
+        var u16buf: [2]u8 = undefined;
+        std.mem.writeInt(u16, &u16buf, vq.ef_search, .little);
+        h.update(&u16buf);
+        if (vq.max_distance) |md| {
+            h.update(&.{0x01});
+            var fbuf: [4]u8 = undefined;
+            std.mem.writeInt(u32, &fbuf, @bitCast(md), .little);
+            h.update(&fbuf);
+        } else {
+            h.update(&.{0x00});
+        }
+        var dlen: [4]u8 = undefined;
+        std.mem.writeInt(u32, &dlen, @intCast(vq.values.len), .little);
+        h.update(&dlen);
+        for (vq.values) |v| {
+            var fbuf: [4]u8 = undefined;
+            std.mem.writeInt(u32, &fbuf, @bitCast(v), .little);
+            h.update(&fbuf);
+        }
     }
     for (ast.order_by) |ob| {
         h.update(ob.field);

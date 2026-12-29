@@ -62,6 +62,7 @@
         <ul class="sidebar-nav">
           <li><a href="#data-model">Tree Data Model &amp; Queries</a></li>
           <li><a href="#indexes">Secondary Indexes</a></li>
+          <li><a href="#vector-search">Vector &amp; Hybrid Search</a></li>
           <li><a href="#realtime">Realtime &amp; Offline SDKs</a></li>
           <li><a href="#security">Auth &amp; Compiled RLS</a></li>
         </ul>
@@ -112,7 +113,7 @@ zig build server &amp;&amp; ./zig-out/bin/zdb-server --dev</code></pre>
         <h3 id="studio">ZDB Studio &amp; Declarative Config</h3>
         <p>
           Open <strong>ZDB Studio</strong> directly in your browser at <code>http://127.0.0.1:7654/studio</code> to inspect trees, run queries with <code>EXPLAIN</code>, manage indexes, and test RLS rules.
-          The sample config <code>examples/kanban-realtime/zdb.json</code> applies boundaries &amp; composite indexes (its <code>rls</code> array is empty; see <a href="#security">Section 5</a> for a full <code>zdb.json</code> with RLS and memberships).
+          The sample config <code>examples/kanban-realtime/zdb.json</code> applies boundaries &amp; composite indexes (its <code>rls</code> array is empty; see <a href="#security">Section 6</a> for a full <code>zdb.json</code> with RLS and memberships).
         </p>
 
         <div class="code-wrap">
@@ -144,7 +145,7 @@ node cli/zdb.mjs schema</code></pre>
         <div class="callout emerald">
           <strong>Immutable Collection Handles:</strong> <code>client.collection()</code> and <code>offline.collection()</code> return
           <strong>immutable</strong> query handles (<code>ZdbCollectionRef</code> / <code>OfflineZdbCollectionRef</code>): every
-          <code>.where()</code>, <code>.orderBy()</code>, <code>.cursor()</code>, <code>.fulltext()</code>, or <code>.or()</code>
+          <code>.where()</code>, <code>.orderBy()</code>, <code>.cursor()</code>, <code>.fulltext()</code>, <code>.nearVector()</code>, or <code>.or()</code>
           clones state and returns a fresh ref, so reusing a base collection ref across queries is safe. Lower-level
           <code>client.at()</code> (<code>ZdbBuilder</code>) remains mutable — use fresh calls or <code>.clone()</code> for independent queries.
         </div>
@@ -219,7 +220,7 @@ console.<span class="fn">log</span>(res.data, res.includedRefs);
           <table>
             <thead><tr><th>Capability</th><th>Supported Operations</th></tr></thead>
             <tbody>
-              <tr><td><strong>Filter Operators</strong></td><td><code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>in</code>, <code>array-contains</code>, <code>.or(...)</code>, <code>.fulltext(field, query)</code></td></tr>
+              <tr><td><strong>Filter Operators</strong></td><td><code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>in</code>, <code>array-contains</code>, <code>.or(...)</code>, <code>.fulltext(field, query)</code>, <code>.nearVector(field, values, opts)</code></td></tr>
               <tr><td><strong>Sorting, Refs &amp; Pagination</strong></td><td>Multi-field <code>orderBy(field, "asc" | "desc")</code>, <code>limit(N)</code>, <code>.include("refField")</code>, <code>PageCursor</code> via <code>.cursor(res.nextPageCursor)</code> (direct <code>O(log N + page_size)</code> index seek on single-range index scans without in-memory sorting), <code>.count()</code> on collections (<code>countOnly()</code> on <code>client.at()</code>)</td></tr>
               <tr><td><strong>Mutations &amp; Transactions</strong></td><td><code>set</code>, <code>patch</code>, <code>delete</code>, numeric subpath <code>client.at("/.../field").increment(delta)</code>, <code>compareAndSet</code>, multi-op OCC <code>client.at(path).transaction(partitionId, ...)</code> / <code>client.executeTx(req)</code> with idempotent mutation receipts</td></tr>
               <tr><td><strong>Data Safety Invariants</strong></td><td>Safe JS integers (<code>±(2^53 - 1)</code>) round-trip as <code>number</code>, larger <code>i64</code> values as <code>bigint</code>, symmetric <code>max_value_depth = 64</code> across write/encode/decode</td></tr>
@@ -238,14 +239,15 @@ console.<span class="fn">log</span>(res.data, res.includedRefs);
         </p>
 
         <div class="code-wrap">
-          <div class="code-head"><span>CLI — Create composite, array_contains, and fulltext indexes online (index create defaults to "building"; apply defaults to "ready" if state is omitted)</span><button class="copy-btn" type="button">Copy</button></div>
+          <div class="code-head"><span>CLI — Create composite, array_contains, fulltext, and vector indexes online (index create defaults to "building"; apply defaults to "ready" if state is omitted)</span><button class="copy-btn" type="button">Copy</button></div>
           <pre><code><span class="cm"># Single-quote collection patterns so bash does not expand $orgId (matches SDK &amp; zdb.json)</span>
 <span class="cm"># Composite index (non-blocking background build; --wait blocks until READY)</span>
 node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/posts'</span> status:asc score:desc --kind composite --wait
 
-<span class="cm"># Array-contains and fulltext indexes</span>
+<span class="cm"># Array-contains, fulltext, and vector indexes</span>
 node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/posts'</span> tags --kind array_contains --wait
-node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/posts'</span> title --kind fulltext --wait</code></pre>
+node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/posts'</span> title --kind fulltext --wait
+node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/docs/$id'</span> embedding --kind vector --dims <span class="num">384</span> --metric cosine --wait</code></pre>
         </div>
 
         <div class="code-wrap">
@@ -285,9 +287,153 @@ node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/posts'</span> titl
         </div>
       </section>
 
-      <!-- 4. Realtime & Offline SDKs -->
+      <!-- 4. Vector & Hybrid Search -->
+      <section id="vector-search">
+        <h2>4. Vector &amp; Hybrid Search</h2>
+        <p>
+          ZDB includes native similarity search directly inside its storage and query engine — no sidecar vector database required.
+          Distance computation uses pure-Zig <code>@Vector(8, f32)</code> SIMD kernels (AVX2 / ARM NEON), backed by a
+          <strong>deterministic multi-layer HNSW graph</strong> (<code>Wyhash(index_id, path)</code> level assignment for Raft &amp; simulation determinism)
+          with an automatic <strong>adaptive exact SIMD scan</strong> for small partitions (<code>&le; 256</code> vectors).
+        </p>
+
+        <div class="callout cyan">
+          <strong>Zero-Config in <code>--dev</code>, Fail-Closed in Production:</strong>
+          In <code>--dev</code> mode, vector queries work immediately via a bounded SIMD scan and return an actionable
+          <code>SuggestedIndex</code> (including <code>kind: "vector"</code>, <code>dimensions</code>, and <code>metric</code>) when an index would accelerate the query.
+          In production, unindexed vector queries fail closed with <code>ErrorCode.INDEX_REQUIRED</code> so latency stays predictable.
+        </div>
+
+        <div class="callout emerald">
+          <strong>RLS Safety &amp; Zero-Revision Redaction:</strong>
+          Compiled Row-Level Security is evaluated on <strong>every candidate before counting toward <code>k</code> or returning results</strong>.
+          For filtered or RLS-restricted queries, the engine automatically expands HNSW candidate exploration so authorized pages remain full.
+          When zero authorized documents match, ZDB redacts the response revision (<code>snapshot_revision = 0</code>) so unauthorized writes cannot leak metadata.
+        </div>
+
+        <h3>Creating a Vector Index</h3>
+        <p>
+          Create a vector index via the CLI or <code>POST /admin/index</code> by specifying <code>kind: "vector"</code>,
+          a single embedding field, <code>dimensions</code> (<code>1..4096</code>), and a distance <code>metric</code>
+          (<code>cosine</code>, <code>l2</code>, or <code>dot</code>; default <code>cosine</code>). Optional HNSW parameters
+          <code>m</code> (<code>4..64</code>, default <code>16</code>) and <code>ef_construction</code> (<code>16..512</code>, default <code>100</code>)
+          tune recall vs. memory.
+        </p>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>CLI &amp; HTTP — Create a 384-dim cosine vector index</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code><span class="cm"># CLI (builds online in background; --wait blocks until READY)</span>
+node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/docs/$id'</span> embedding \
+  --kind vector --dims <span class="num">384</span> --metric cosine --m <span class="num">16</span> --ef-construction <span class="num">100</span> --wait
+
+<span class="cm"># HTTP API (POST /admin/index)</span>
+curl -fsS -X POST http://127.0.0.1:7654/admin/index \
+  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> \
+  -H <span class="str">"Content-Type: application/json"</span> \
+  -d <span class="str">'{
+    "action": "create",
+    "collection_pattern": "/orgs/$orgId/docs/$id",
+    "kind": "vector",
+    "fields": [{ "name": "embedding", "direction": "asc" }],
+    "dimensions": 384,
+    "metric": "cosine",
+    "m": 16,
+    "ef_construction": 100
+  }'</span></code></pre>
+        </div>
+
+        <h3>Embedding Storage: Packed <code>Float32Array</code> Bytes vs. JSON Arrays</h3>
+        <p>
+          ZDB indexes embeddings stored as either standard JSON number arrays (<code>number[]</code>) or compact
+          <strong>packed little-endian <code>f32</code> bytes</strong> (<code>Uint8Array</code> view over a <code>Float32Array</code>).
+          Packed bytes use 4 bytes per dimension (~3&ndash;4&times; smaller on disk and zero JSON float parsing on read/index).
+        </p>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>TypeScript SDK — Store embeddings &amp; run hybrid where + fulltext + nearVector queries</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code><span class="kw">const</span> docs = () =&gt; client.<span class="fn">collection</span>(<span class="str">"/orgs/acme/docs"</span>);
+
+<span class="cm">// Option A: Compact packed little-endian f32 bytes (recommended for high-dim embeddings)</span>
+<span class="kw">const</span> vec = <span class="kw">new</span> <span class="ty">Float32Array</span>([<span class="num">0.12</span>, -<span class="num">0.34</span>, <span class="num">0.56</span>]);
+<span class="kw">await</span> <span class="fn">docs</span>().<span class="fn">doc</span>(<span class="str">"d1"</span>).<span class="fn">set</span>({
+  title: <span class="str">"Raft Storage Guide"</span>,
+  category: <span class="str">"guide"</span>,
+  embedding: <span class="kw">new</span> <span class="ty">Uint8Array</span>(vec.buffer, vec.byteOffset, vec.byteLength),
+});
+
+<span class="cm">// Option B: Plain JSON number[] (convenient for prototypes &amp; HTTP clients)</span>
+<span class="kw">await</span> <span class="fn">docs</span>().<span class="fn">doc</span>(<span class="str">"d2"</span>).<span class="fn">set</span>({
+  title: <span class="str">"Backup &amp; PITR Guide"</span>,
+  category: <span class="str">"guide"</span>,
+  embedding: [<span class="num">0.11</span>, -<span class="num">0.30</span>, <span class="num">0.52</span>],
+});
+
+<span class="cm">// Hybrid query combining scalar filter, full-text search, and vector similarity</span>
+<span class="kw">const</span> matches = <span class="kw">await</span> <span class="fn">docs</span>()
+  .<span class="fn">where</span>(<span class="str">"category"</span>, <span class="str">"=="</span>, <span class="str">"guide"</span>)
+  .<span class="fn">fulltext</span>(<span class="str">"title"</span>, <span class="str">"storage"</span>)
+  .<span class="fn">nearVector</span>(<span class="str">"embedding"</span>, queryVec, {
+    metric: <span class="str">"cosine"</span>,
+    efSearch: <span class="num">64</span>,
+    maxDistance: <span class="num">0.4</span>,
+  })
+  .<span class="fn">limit</span>(<span class="num">10</span>)
+  .<span class="fn">get</span>();
+
+<span class="cm">// Or call .list() for ResultEnvelope (res.distances &amp; per-record rec.distance)</span>
+<span class="kw">const</span> res = <span class="kw">await</span> <span class="fn">docs</span>()
+  .<span class="fn">where</span>(<span class="str">"category"</span>, <span class="str">"=="</span>, <span class="str">"guide"</span>)
+  .<span class="fn">nearVector</span>(<span class="str">"embedding"</span>, queryVec, { metric: <span class="str">"cosine"</span>, efSearch: <span class="num">64</span>, maxDistance: <span class="num">0.4</span> })
+  .<span class="fn">limit</span>(<span class="num">10</span>)
+  .<span class="fn">list</span>();
+console.<span class="fn">log</span>(res.distances, res.data[<span class="num">0</span>]?.distance);</code></pre>
+        </div>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>HTTP &amp; CLI — Hybrid vector query via POST /admin/query and zdb query</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code><span class="cm"># HTTP API (items include "distance" when "vector" is specified)</span>
+curl -fsS -X POST http://127.0.0.1:7654/admin/query \
+  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> \
+  -H <span class="str">"Content-Type: application/json"</span> \
+  -d <span class="str">'{
+    "collection": "/orgs/acme/docs",
+    "filters": [{ "field": "category", "op": "==", "value": "guide" }],
+    "fulltext": { "field": "title", "text": "storage" },
+    "vector": {
+      "field": "embedding",
+      "values": [0.1, -0.2, 0.3],
+      "metric": "cosine",
+      "ef_search": 64,
+      "max_distance": 0.4
+    },
+    "limit": 10
+  }'</span>
+
+<span class="cm"># CLI</span>
+node cli/zdb.mjs query /orgs/acme/docs \
+  --vector-field embedding \
+  --vector <span class="str">'[0.1, -0.2, 0.3]'</span> \
+  --metric cosine \
+  --ef-search <span class="num">64</span> \
+  --max-distance <span class="num">0.4</span> \
+  --limit <span class="num">10</span></code></pre>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Metric</th><th>Distance Formula</th><th>Best For</th></tr></thead>
+            <tbody>
+              <tr><td><code>cosine</code> (default)</td><td><code>1 - cos(u, v)</code> on pre-normalized unit vectors (<code>0</code> = identical, <code>2</code> = opposite)</td><td>Text &amp; multimodal embeddings where direction matters more than magnitude</td></tr>
+              <tr><td><code>l2</code></td><td>Squared Euclidean distance <code>&Sigma;(u<sub>i</sub> - v<sub>i</sub>)&sup2;</code> (<code>0</code> = identical)</td><td>Spatial coordinates and embeddings trained with Euclidean loss</td></tr>
+              <tr><td><code>dot</code></td><td>Negative inner product <code>-&Sigma;(u<sub>i</sub> &middot; v<sub>i</sub>)</code> (lower distance = higher dot product)</td><td>Maximum inner product search (MIPS) on unnormalized ranking vectors</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 5. Realtime & Offline SDKs -->
       <section id="realtime">
-        <h2>4. Realtime Subscriptions &amp; Offline-First SDKs</h2>
+        <h2>5. Realtime Subscriptions &amp; Offline-First SDKs</h2>
         <p>
           Every subscription runs over ZDB's binary WebSocket wire protocol (on Node.js, <code>@zdb/sdk</code> automatically uses a
           zero-dependency RFC 6455 transport on <code>node:net</code>/<code>node:tls</code>, while browsers/Deno/Workers use standard <code>WebSocket</code>).
@@ -322,9 +468,9 @@ node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/posts'</span> titl
         </div>
       </section>
 
-      <!-- 5. Security & Compiled RLS -->
+      <!-- 6. Security & Compiled RLS -->
       <section id="security">
-        <h2>5. Authentication &amp; Compiled Row-Level Security (RLS)</h2>
+        <h2>6. Authentication &amp; Compiled Row-Level Security (RLS)</h2>
         <p>
           ZDB enforces RFC 8725 JWT verification (<code>HS256</code>, <code>RS256</code>, <code>ES256</code>, <code>EdDSA</code>,
           <code>iss</code>/<code>aud</code>/<code>exp</code>, and HTTPS OIDC JWKS with 5-minute TTL caching &amp; 10-second anti-DoS refresh cooldown).
@@ -421,9 +567,9 @@ console.<span class="fn">log</span>(<span class="str">`${body}.${sig}`</span>);<
         </div>
       </section>
 
-      <!-- 6. Storage & Architecture Internals -->
+      <!-- 7. Storage & Architecture Internals -->
       <section id="internals">
-        <h2>6. Storage Engine &amp; Architecture Internals</h2>
+        <h2>7. Storage Engine &amp; Architecture Internals</h2>
         <div class="code-wrap">
           <div class="code-head"><span>System Topology</span></div>
           <pre><code>          SDKs (TS / React / Swift / Kotlin · Binary WS + RAM Mirror + Outbox)
@@ -453,9 +599,9 @@ console.<span class="fn">log</span>(<span class="str">`${body}.${sig}`</span>);<
         </ul>
       </section>
 
-      <!-- 7. Deploy Topologies & PITR -->
+      <!-- 8. Deploy Topologies & PITR -->
       <section id="deploy">
-        <h2>7. Deployment Topologies, Backups &amp; PITR</h2>
+        <h2>8. Deployment Topologies, Backups &amp; PITR</h2>
         <div class="callout emerald">
           <strong>GCP / Cloud Run Ready:</strong> Ship the stateless Gateway on Cloud Run (scales 1–100, 60-min WS timeout, Direct VPC Egress) backed by a 3-node Kubernetes Raft StatefulSet (<code>deploy/k8s-core-statefulset.yaml</code>) or a single VPS binary.
         </div>
@@ -487,7 +633,7 @@ docker compose -f deploy/docker-compose.yml --profile raft up --build</code></pr
 
         <div class="code-wrap">
           <div class="code-head"><span>Point-in-Time Recovery (PITR) &amp; Verified Backup Restore</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="cm"># 0. Set local dev secrets and mint an admin JWT (using dev-token.mjs from §5)</span>
+          <pre><code><span class="cm"># 0. Set local dev secrets and mint an admin JWT (using dev-token.mjs from §6)</span>
 export ZDB_JWT_HS256_SECRET=<span class="str">"$(openssl rand -hex 32)"</span>
 export ZDB_ARCHIVE_SIGNING_KEY=<span class="str">"$(openssl rand -hex 32)"</span>
 ADMIN_TOKEN=$(node dev-token.mjs alice admin)
@@ -540,9 +686,9 @@ zdb-server restore <span class="str">"$BACKUP_ID"</span> \
         </div>
       </section>
 
-      <!-- 8. CLI & Config Reference -->
+      <!-- 9. CLI & Config Reference -->
       <section id="cli">
-        <h2>8. CLI, Flags &amp; HTTP Reference</h2>
+        <h2>9. CLI, Flags &amp; HTTP Reference</h2>
         <div class="table-wrap">
           <table>
             <thead><tr><th>Flag / Env Var</th><th>Binary Default</th><th>Description</th></tr></thead>
@@ -583,9 +729,9 @@ zdb-server restore <span class="str">"$BACKUP_ID"</span> \
         </div>
       </section>
 
-      <!-- 9. Deep Technical Specs -->
+      <!-- 10. Deep Technical Specs -->
       <section id="specs">
-        <h2>9. Deep Technical Specifications</h2>
+        <h2>10. Deep Technical Specifications</h2>
         <div class="grid-2">
           <a class="card" href="specs/codecs.html">
             <span class="card-tag cyan">Spec</span>
@@ -617,6 +763,7 @@ zdb-server restore <span class="str">"$BACKUP_ID"</span> \
       <a href="#quickstart" class="active" aria-current="location">Quickstart</a>
       <a href="#data-model">Data Model &amp; Queries</a>
       <a href="#indexes">Secondary Indexes</a>
+      <a href="#vector-search">Vector Search</a>
       <a href="#realtime">Realtime &amp; Offline</a>
       <a href="#security">Auth &amp; RLS</a>
       <a href="#internals">Storage Internals</a>

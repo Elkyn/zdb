@@ -8,6 +8,7 @@ import {
   MutationOp,
   SortDirection,
   ValueTag,
+  VectorMetric,
   ZdbError,
   defineOwnField,
   isZdbFloat64,
@@ -38,6 +39,7 @@ import {
   type SubscriptionKind,
   type SyncPullResp,
   type TxRequest,
+  type VectorMetricInput,
   type ZdbValue,
 } from "./types.ts";
 
@@ -366,6 +368,12 @@ export class ByteWriter {
     this.pos = p + 8;
   }
 
+  writeF32Le(v: number): void {
+    this.ensure(4);
+    this.getView().setFloat32(this.pos, v, true);
+    this.pos += 4;
+  }
+
   writeF64Le(v: number): void {
     this.ensure(8);
     this.getView().setFloat64(this.pos, v, true);
@@ -579,6 +587,13 @@ class ByteReader {
       return hi * 0x100000000 + lo;
     }
     return (BigInt(hi) << 32n) | BigInt(lo);
+  }
+
+  readF32Le(): number {
+    this.need(4);
+    const v = this.getView().getFloat32(this.pos, true);
+    this.pos += 4;
+    return v;
   }
 
   readF64Le(): number {
@@ -1291,6 +1306,37 @@ function writeQueryPayload(w: ByteWriter, req: QueryRequest): void {
     w.writeString(req.fulltext.field);
     w.writeString(req.fulltext.query);
   }
+  if (req.vector) {
+    const vq = req.vector;
+    const vals = vq.values;
+    if (!vq.field || vq.field.length === 0) {
+      throw new Error("Vector query requires a non-empty field name");
+    }
+    if (vals.length === 0 || vals.length > 4096) {
+      throw new Error(`Vector query dimensions must be 1..4096 (got ${vals.length})`);
+    }
+    w.writeU8(0x01); // ext_flags: bit 0 = has_vector
+    w.writeString(vq.field);
+    w.writeU8(resolveVectorMetric(vq.metric));
+    w.writeU16Le(vq.efSearch ?? 0);
+    if (vq.maxDistance !== undefined) {
+      if (!Number.isFinite(vq.maxDistance)) {
+        throw new Error("Vector query maxDistance must be finite");
+      }
+      w.writeU8(1);
+      w.writeF32Le(vq.maxDistance);
+    } else {
+      w.writeU8(0);
+    }
+    w.writeU32Le(vals.length);
+    for (let i = 0; i < vals.length; i++) {
+      const f = vals[i];
+      if (!Number.isFinite(f)) {
+        throw new Error(`Vector query value at index ${i} must be finite`);
+      }
+      w.writeF32Le(f);
+    }
+  }
 }
 
 export function encodeQueryReqInto(w: ByteWriter, requestId: number, req: QueryRequest): Uint8Array {
@@ -1369,7 +1415,25 @@ export function decodeQueryResp(payload: Uint8Array): QueryResponse {
       const record = hasRec ? readRecordEnvelope(r) : null;
       includedRefs[i] = { path, status, record };
     }
-    return { snapshotRevision, databaseEpoch, count, items, nextPageCursor, includedRefs };
+    let distances: number[] | undefined;
+    if (r.remaining > 0) {
+      const extFlags = r.readU8();
+      if ((extFlags & 0x01) !== 0) {
+        const distCount = r.readU32Le();
+        r.validateCount(distCount, 4, 4);
+        distances = new Array(distCount);
+        for (let i = 0; i < distCount; i++) {
+          const d = r.readF32Le();
+          distances[i] = d;
+          if (i < items.length) {
+            items[i].distance = d;
+          }
+        }
+      }
+    }
+    return distances !== undefined
+      ? { snapshotRevision, databaseEpoch, count, items, nextPageCursor, includedRefs, distances }
+      : { snapshotRevision, databaseEpoch, count, items, nextPageCursor, includedRefs };
   } finally {
     releaseInterner(interner);
   }
@@ -1681,11 +1745,19 @@ export function decodeSyncPullResp(payload: Uint8Array): SyncPullResp {
   }
 }
 
+function resolveVectorMetric(metric: VectorMetricInput | undefined): VectorMetric {
+  if (metric === undefined || metric === "cosine") return VectorMetric.COSINE;
+  if (metric === "l2") return VectorMetric.L2;
+  if (metric === "dot") return VectorMetric.DOT;
+  return metric;
+}
+
 function resolveIndexKind(kind: IndexDef["kind"]): IndexKind {
   if (kind === undefined || kind === "scalar") return IndexKind.SCALAR;
   if (kind === "composite") return IndexKind.COMPOSITE;
   if (kind === "array_contains") return IndexKind.ARRAY_CONTAINS;
   if (kind === "fulltext") return IndexKind.FULLTEXT;
+  if (kind === "vector") return IndexKind.VECTOR;
   return kind;
 }
 
@@ -1707,7 +1779,8 @@ export function encodeAdminIndexReqInto(
   w.writeU32Le(def.id);
   w.writeString(def.name ?? "");
   w.writeString(def.collectionPattern ?? "");
-  w.writeU8(resolveIndexKind(def.kind));
+  const kindNum = resolveIndexKind(def.kind);
+  w.writeU8(kindNum);
   w.writeU8(resolveIndexState(def.state));
   w.writeU32Le(def.maxArrayIndexElements ?? 64);
   const fields = def.fields ?? [];
@@ -1716,6 +1789,12 @@ export function encodeAdminIndexReqInto(
     w.writeString(f.name);
     const dir = f.direction === "desc" || f.direction === SortDirection.DESC ? SortDirection.DESC : SortDirection.ASC;
     w.writeU8(dir);
+  }
+  if (kindNum === IndexKind.VECTOR) {
+    w.writeU32Le(def.dimensions ?? 0);
+    w.writeU8(resolveVectorMetric(def.metric));
+    w.writeU16Le(def.m ?? 16);
+    w.writeU16Le(def.efConstruction ?? 100);
   }
   return w.finishFrame(MsgType.ADMIN_INDEX_REQ, requestId);
 }

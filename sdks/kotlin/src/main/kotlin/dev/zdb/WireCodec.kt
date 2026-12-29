@@ -16,6 +16,8 @@ object WireConstants {
     const val MAX_DEPTH: Int = 64
     const val MAX_DECODE_NODES: Int = 100_000
     const val MAX_DECODED_BYTES: Int = 32 * 1024 * 1024
+    const val MAX_VECTOR_FIELD_BYTES: Int = 256
+    const val MAX_VECTOR_DIMENSIONS: Int = 4096
 }
 
 enum class MsgType(val code: Int) {
@@ -182,6 +184,88 @@ data class QueryOrderBy(val field: String, val direction: SortDirection = SortDi
 
 data class FulltextQuery(val field: String, val query: String)
 
+enum class VectorMetric(val code: Int, val jsonName: String) {
+    COSINE(0, "cosine"),
+    L2(1, "l2"),
+    DOT(2, "dot");
+
+    companion object {
+        fun fromCode(code: Int): VectorMetric =
+            entries.find { it.code == code }
+                ?: throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid VectorMetric: $code")
+
+        fun parse(s: String): VectorMetric = when (s.lowercase()) {
+            "cosine" -> COSINE
+            "l2", "euclidean" -> L2
+            "dot", "inner_product" -> DOT
+            else -> throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Unknown vector metric: $s")
+        }
+    }
+}
+
+data class VectorQuery(
+    val field: String,
+    val values: FloatArray,
+    val metric: VectorMetric = VectorMetric.COSINE,
+    val efSearch: Int = 0,
+    val maxDistance: Float? = null
+) {
+    fun validate() {
+        val fieldLen = field.toByteArray(StandardCharsets.UTF_8).size
+        if (fieldLen == 0 || fieldLen > WireConstants.MAX_VECTOR_FIELD_BYTES) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "VectorQuery field must be 1..${WireConstants.MAX_VECTOR_FIELD_BYTES} UTF-8 bytes (got $fieldLen)"
+            )
+        }
+        if (values.isEmpty() || values.size > WireConstants.MAX_VECTOR_DIMENSIONS) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "VectorQuery values must have 1..${WireConstants.MAX_VECTOR_DIMENSIONS} dimensions (got ${values.size})"
+            )
+        }
+        for (i in values.indices) {
+            if (!values[i].isFinite()) {
+                throw ZdbException(
+                    ZdbStatus.INVALID_ARGUMENT,
+                    "VectorQuery values[$i] must be finite (got ${values[i]})"
+                )
+            }
+        }
+        if (efSearch < 0 || efSearch > 0xFFFF) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "VectorQuery efSearch must be in 0..65535 (got $efSearch)"
+            )
+        }
+        if (maxDistance != null && !maxDistance.isFinite()) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "VectorQuery maxDistance must be finite (got $maxDistance)"
+            )
+        }
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is VectorQuery) return false
+        return field == other.field &&
+            values.contentEquals(other.values) &&
+            metric == other.metric &&
+            efSearch == other.efSearch &&
+            maxDistance == other.maxDistance
+    }
+
+    override fun hashCode(): Int {
+        var result = field.hashCode()
+        result = 31 * result + values.contentHashCode()
+        result = 31 * result + metric.hashCode()
+        result = 31 * result + efSearch
+        result = 31 * result + (maxDistance?.hashCode() ?: 0)
+        return result
+    }
+}
+
 data class SubscribeQuerySpec(
     val filters: List<QueryFilter> = emptyList(),
     val orGroups: List<List<QueryFilter>> = emptyList(),
@@ -206,6 +290,7 @@ data class QueryRequest(
     val filters: List<QueryFilter> = emptyList(),
     val orGroups: List<List<QueryFilter>> = emptyList(),
     val fulltext: FulltextQuery? = null,
+    val vector: VectorQuery? = null,
     val orderBy: List<QueryOrderBy> = emptyList(),
     val limit: Int? = null,
     val pageCursor: PageCursor? = null,
@@ -213,7 +298,27 @@ data class QueryRequest(
     val countOnly: Boolean = false,
     val includeRefs: List<String> = emptyList(),
     val exactGet: Boolean = false
-)
+) {
+    fun nearVector(
+        field: String,
+        values: FloatArray,
+        metric: VectorMetric = VectorMetric.COSINE,
+        efSearch: Int = 0,
+        maxDistance: Float? = null
+    ): QueryRequest {
+        val vq = VectorQuery(field, values.copyOf(), metric, efSearch, maxDistance)
+        vq.validate()
+        return copy(vector = vq)
+    }
+
+    fun nearVector(
+        field: String,
+        values: List<Float>,
+        metric: VectorMetric = VectorMetric.COSINE,
+        efSearch: Int = 0,
+        maxDistance: Float? = null
+    ): QueryRequest = nearVector(field, values.toFloatArray(), metric, efSearch, maxDistance)
+}
 
 data class RecordEnvelope(
     val partitionId: String,
@@ -244,7 +349,8 @@ data class QueryResponse(
     val count: Long,
     val items: List<RecordEnvelope>,
     val nextPageCursor: PageCursor?,
-    val includedRefs: List<RefResult>
+    val includedRefs: List<RefResult>,
+    val distances: List<Float> = emptyList()
 )
 
 enum class MutationOp(val code: Int) {
@@ -352,6 +458,22 @@ internal fun normalizeUnsignedOrdinal(ordinal: Long?): Long? {
     return if (ordinal == 0xFFFFFFFFL) null else ordinal
 }
 
+enum class PlanKind(val code: Int) {
+    PRIMARY_SCAN(0),
+    INDEX_SCAN(1),
+    MULTI_RANGE_INDEX_SCAN(2),
+    ARRAY_INDEX_SCAN(3),
+    SHORT_CIRCUIT_DENIED(4),
+    FULLTEXT_INDEX_SCAN(5),
+    VECTOR_INDEX_SCAN(6);
+
+    companion object {
+        fun fromCode(code: Int): PlanKind =
+            entries.find { it.code == code }
+                ?: throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid PlanKind: $code")
+    }
+}
+
 data class ExplainReport(
     val planKind: Int,
     val indexId: Int?,
@@ -367,7 +489,8 @@ enum class IndexKind(val code: Int, val jsonName: String) {
     SCALAR(0, "scalar"),
     COMPOSITE(1, "composite"),
     ARRAY_CONTAINS(2, "array_contains"),
-    FULLTEXT(3, "fulltext");
+    FULLTEXT(3, "fulltext"),
+    VECTOR(4, "vector");
 
     companion object {
         fun fromCode(code: Int): IndexKind =
@@ -507,6 +630,10 @@ internal class ByteWriter(initialCap: Int = 256) {
         out.write(tmp, 0, 8)
     }
 
+    fun writeF32(v: Float) {
+        writeU32(java.lang.Float.floatToRawIntBits(v))
+    }
+
     fun writeF64(v: Double) {
         writeU64(java.lang.Double.doubleToRawLongBits(v))
     }
@@ -627,6 +754,8 @@ internal class ByteReader(private val data: ByteArray, enforceFrameLimit: Boolea
         pos += 8
         return v
     }
+
+    fun readF32(): Float = java.lang.Float.intBitsToFloat(readU32())
 
     fun readF64(): Double = java.lang.Double.longBitsToDouble(readU64())
 
@@ -972,6 +1101,24 @@ object WireCodec {
             w.writeString(req.fulltext.field)
             w.writeString(req.fulltext.query)
         }
+        // Backwards-compatible trailing extension block (ext_flags bit 0x01 = vector similarity query)
+        if (req.vector != null) {
+            req.vector.validate()
+            w.writeU8(0x01)
+            w.writeString(req.vector.field)
+            w.writeU8(req.vector.metric.code)
+            w.writeU16(req.vector.efSearch)
+            if (req.vector.maxDistance != null) {
+                w.writeU8(1)
+                w.writeF32(req.vector.maxDistance)
+            } else {
+                w.writeU8(0)
+            }
+            w.writeU32(req.vector.values.size)
+            for (v in req.vector.values) {
+                w.writeF32(v)
+            }
+        }
 
         return w.toByteArray()
     }
@@ -1002,7 +1149,20 @@ object WireCodec {
             val rec = if (hasRec) readRecordEnvelope(r) else null
             refs.add(RefResult(path, status, rec))
         }
-        return QueryResponse(snapRev, epoch, count, items, nextPc, refs)
+        var distances: List<Float> = emptyList()
+        if (r.remaining >= 1) {
+            val extFlags = r.readU8()
+            if ((extFlags and 0x01) != 0) {
+                val distCount = r.validateCount(r.readU32Unsigned(), 4, 4)
+                r.chargeBytes(distCount.toLong() * 4L)
+                val distList = ArrayList<Float>(distCount)
+                for (i in 0 until distCount) {
+                    distList.add(r.readF32())
+                }
+                distances = distList
+            }
+        }
+        return QueryResponse(snapRev, epoch, count, items, nextPc, refs, distances)
     }
 
     fun decodeExplainResp(payload: ByteArray): ExplainReport {
@@ -1580,6 +1740,13 @@ object WireCodec {
                 w.writeU8(0)
             }
         }
+        if (resp.distances.isNotEmpty()) {
+            w.writeU8(0x01)
+            w.writeU32(resp.distances.size)
+            for (d in resp.distances) {
+                w.writeF32(d)
+            }
+        }
         return encodeFrame(MsgType.QUERY_RESP, requestId, w.toByteArray())
     }
 
@@ -1653,6 +1820,57 @@ object WireCodec {
             }
         }
         val fulltext = if (hasFulltext) FulltextQuery(r.readString(), r.readString()) else null
+        var vector: VectorQuery? = null
+        if (r.remaining >= 1) {
+            val extFlags = r.readU8()
+            if ((extFlags and 0x01) != 0) {
+                val vfield = r.readString()
+                val vfieldBytes = vfield.toByteArray(StandardCharsets.UTF_8).size
+                if (vfieldBytes == 0 || vfieldBytes > WireConstants.MAX_VECTOR_FIELD_BYTES) {
+                    throw ZdbException(
+                        ZdbStatus.INVALID_ARGUMENT,
+                        "VectorQuery field must be 1..${WireConstants.MAX_VECTOR_FIELD_BYTES} UTF-8 bytes (got $vfieldBytes)"
+                    )
+                }
+                val vmetric = VectorMetric.fromCode(r.readU8())
+                val vefSearch = r.readU16()
+                val hasMaxDist = r.readU8() != 0
+                val maxDist = if (hasMaxDist) {
+                    val md = r.readF32()
+                    if (!md.isFinite()) {
+                        throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "VectorQuery maxDistance must be finite (got $md)")
+                    }
+                    md
+                } else {
+                    null
+                }
+                val rawDims = r.readU32Unsigned()
+                if (rawDims == 0L || rawDims > WireConstants.MAX_VECTOR_DIMENSIONS.toLong()) {
+                    throw ZdbException(
+                        ZdbStatus.INVALID_ARGUMENT,
+                        "VectorQuery values must have 1..${WireConstants.MAX_VECTOR_DIMENSIONS} dimensions (got $rawDims)"
+                    )
+                }
+                val dims = r.validateCount(rawDims, 4, 4)
+                r.chargeNodes(1)
+                r.chargeBytes(dims.toLong() * 4L)
+                val vals = FloatArray(dims)
+                for (i in 0 until dims) {
+                    val fv = r.readF32()
+                    if (!fv.isFinite()) {
+                        throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "VectorQuery values[$i] must be finite (got $fv)")
+                    }
+                    vals[i] = fv
+                }
+                vector = VectorQuery(
+                    field = vfield,
+                    values = vals,
+                    metric = vmetric,
+                    efSearch = vefSearch,
+                    maxDistance = maxDist
+                )
+            }
+        }
         return QueryRequest(
             path = path,
             shallow = shallow,
@@ -1660,6 +1878,7 @@ object WireCodec {
             filters = filters,
             orGroups = orGroups,
             fulltext = fulltext,
+            vector = vector,
             orderBy = orderBy,
             limit = limit,
             pageCursor = pageCursor,

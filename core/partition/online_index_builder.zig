@@ -411,6 +411,10 @@ pub const OnlineIndexBuilder = struct {
                     try self.pe.syncBuiltInFulltextIndex()
                 else
                     null;
+                const vec_opt = if (def.kind == .vector)
+                    try self.pe.syncBuiltInVectorIndex()
+                else
+                    null;
 
                 {
                     var it = try self.pe.lsm.iterator(seek_start, bounds.end, snap_seq);
@@ -445,6 +449,16 @@ pub const OnlineIndexBuilder = struct {
                         if (def.kind == .fulltext) {
                             if (ft_opt) |ft| {
                                 try ft.indexDocumentDirect(partition_id, rec.path, rec.payload, rec.revision);
+                                entries_written += 1;
+                            }
+                            if (last_path_seen) |prev| self.allocator.free(prev);
+                            last_path_seen = try self.allocator.dupe(u8, parsed.path.bytes);
+                            processed += 1;
+                            continue;
+                        }
+                        if (def.kind == .vector) {
+                            if (vec_opt) |vi| {
+                                try vi.indexDocumentDirect(partition_id, rec.path, rec.payload, rec.revision);
                                 entries_written += 1;
                             }
                             if (last_path_seen) |prev| self.allocator.free(prev);
@@ -571,6 +585,10 @@ pub const OnlineIndexBuilder = struct {
                     try self.pe.syncBuiltInFulltextIndex()
                 else
                     null;
+                const vec_opt = if (def.kind == .vector)
+                    try self.pe.syncBuiltInVectorIndex()
+                else
+                    null;
 
                 var ev_idx: usize = 0;
                 while (ev_idx < events.len) : (ev_idx += 1) {
@@ -595,6 +613,18 @@ pub const OnlineIndexBuilder = struct {
                         if (ft_opt) |ft| {
                             const live_doc: ?Value = if (ev.op != .delete) new_doc else null;
                             try ft.indexDocumentDirect(partition_id, ev.record_path, live_doc, ev.revision);
+                            replay_entries_written += 1;
+                        }
+                        replayed_count += 1;
+                        if (ev_idx + 1 >= events.len or events[ev_idx + 1].revision != ev.revision) {
+                            completed_rev = ev.revision;
+                        }
+                        continue;
+                    }
+                    if (def.kind == .vector) {
+                        if (vec_opt) |vi| {
+                            const live_doc: ?Value = if (ev.op != .delete) new_doc else null;
+                            try vi.indexDocumentDirect(partition_id, ev.record_path, live_doc, ev.revision);
                             replay_entries_written += 1;
                         }
                         replayed_count += 1;
@@ -654,6 +684,9 @@ pub const OnlineIndexBuilder = struct {
                 if (ft_opt) |ft| {
                     try ft.advanceProcessedRevision(partition_id, job.replay_rev);
                 }
+                if (vec_opt) |vi| {
+                    try vi.advanceProcessedRevision(partition_id, job.replay_rev);
+                }
 
                 const latest_live = try self.pe.currentRevision(partition_id, null);
                 if (job.replay_rev >= latest_live) {
@@ -695,6 +728,10 @@ pub const OnlineIndexBuilder = struct {
                 if (def.kind == .fulltext) {
                     if (try self.pe.syncBuiltInFulltextIndex()) |ft| {
                         _ = try ft.catchUp(partition_id, batch_limit);
+                    }
+                } else if (def.kind == .vector) {
+                    if (try self.pe.syncBuiltInVectorIndex()) |vi| {
+                        _ = try vi.catchUp(partition_id, batch_limit);
                     }
                 } else if (self.config.validate_on_complete) {
                     val_errors = try self.validateAndRepairIndex(partition_id, def);

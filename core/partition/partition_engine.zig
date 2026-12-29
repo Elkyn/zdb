@@ -10,6 +10,7 @@ const journal_mod = @import("change_journal.zig");
 const receipts_mod = @import("receipts.zig");
 const tx_mod = @import("tx_executor.zig");
 const fulltext_mod = @import("fulltext.zig");
+const vector_mod = @import("vector_index.zig");
 
 const Path = model.Path;
 const Value = model.Value;
@@ -288,6 +289,10 @@ pub const PartitionEngine = struct {
     owned_fulltext: ?*fulltext_mod.FulltextIndex = null,
     auto_fulltext_enabled: bool = true,
     fulltext_catchup_errors: u64 = 0,
+    vector_index: ?*const vector_mod.VectorIndex = null,
+    owned_vector: ?*vector_mod.VectorIndex = null,
+    auto_vector_enabled: bool = true,
+    vector_catchup_errors: u64 = 0,
     backfill_index_calls: u64 = 0,
     meta_cache: *PartitionMetaCache,
 
@@ -356,6 +361,9 @@ pub const PartitionEngine = struct {
         if (pe.auto_fulltext_enabled and pe.fulltext_index == null and pe.hasActiveFulltextDef()) {
             _ = try pe.backfillBuiltInFulltextAllPartitions();
         }
+        if (pe.auto_vector_enabled and pe.vector_index == null and pe.hasActiveVectorDef()) {
+            _ = try pe.backfillBuiltInVectorAllPartitions();
+        }
         return pe;
     }
 
@@ -364,6 +372,11 @@ pub const PartitionEngine = struct {
             ft.deinit();
             self.allocator.destroy(ft);
             self.owned_fulltext = null;
+        }
+        if (self.owned_vector) |vi| {
+            vi.deinit();
+            self.allocator.destroy(vi);
+            self.owned_vector = null;
         }
         self.listeners.deinit(self.allocator);
         self.meta_cache.destroy();
@@ -484,6 +497,110 @@ pub const PartitionEngine = struct {
         var pit = pids.keyIterator();
         while (pit.next()) |pid| {
             total_processed += @intCast(try ft.catchUp(pid.*, 256));
+        }
+        return total_processed;
+    }
+
+    pub fn attachVectorIndex(self: *PartitionEngine, vi: ?*const vector_mod.VectorIndex) void {
+        self.vector_index = vi;
+    }
+
+    pub fn activeVectorIndex(self: *const PartitionEngine) ?*const vector_mod.VectorIndex {
+        if (self.vector_index) |vi| return vi;
+        if (self.owned_vector) |vi| return vi;
+        return null;
+    }
+
+    pub fn hasActiveVectorDef(self: *const PartitionEngine) bool {
+        for (self.index_mgr.indexes.items) |*idx| {
+            if (idx.kind == .vector and idx.state != .dropping) return true;
+        }
+        return false;
+    }
+
+    pub fn hasReadyVectorDef(self: *const PartitionEngine) bool {
+        for (self.index_mgr.indexes.items) |*idx| {
+            if (idx.kind == .vector and idx.state == .ready) return true;
+        }
+        return false;
+    }
+
+    pub fn resetBuiltInVector(self: *PartitionEngine) void {
+        if (self.owned_vector) |vi| {
+            vi.deinit();
+            self.allocator.destroy(vi);
+            self.owned_vector = null;
+        }
+    }
+
+    pub fn syncBuiltInVectorIndex(self: *PartitionEngine) anyerror!?*vector_mod.VectorIndex {
+        if (!self.auto_vector_enabled or self.vector_index != null) return null;
+
+        var active_count: usize = 0;
+        for (self.index_mgr.indexes.items) |*idx| {
+            if (idx.kind == .vector and idx.state != .dropping) active_count += 1;
+        }
+        if (active_count == 0) {
+            self.resetBuiltInVector();
+            return null;
+        }
+
+        if (self.owned_vector) |vi| {
+            if (vi.hasRemovedDef(&self.index_mgr)) {
+                self.resetBuiltInVector();
+            }
+        }
+
+        if (self.owned_vector == null) {
+            const vi = try self.allocator.create(vector_mod.VectorIndex);
+            errdefer self.allocator.destroy(vi);
+            vi.* = vector_mod.VectorIndex.init(self.allocator, self);
+            errdefer vi.deinit();
+            try vi.syncFromIndexManager();
+            self.owned_vector = vi;
+        } else {
+            self.owned_vector.?.pe = self;
+            try self.owned_vector.?.syncFromIndexManager();
+        }
+        return self.owned_vector.?;
+    }
+
+    pub fn catchUpBuiltInVector(self: *PartitionEngine, partition_id: []const u8) anyerror!void {
+        const vi = (try self.syncBuiltInVectorIndex()) orelse return;
+        _ = try vi.catchUp(partition_id, 256);
+    }
+
+    pub fn backfillBuiltInVectorAllPartitions(self: *PartitionEngine) anyerror!usize {
+        const vi = (try self.syncBuiltInVectorIndex()) orelse return 0;
+
+        var pids: std.StringHashMapUnmanaged(void) = .empty;
+        defer {
+            var kit = pids.keyIterator();
+            while (kit.next()) |k| self.allocator.free(k.*);
+            pids.deinit(self.allocator);
+        }
+
+        const start_key = [_]u8{@backingInt(storage_codec.KeyFamily.record)};
+        const end_key = [_]u8{@backingInt(storage_codec.KeyFamily.record) + 1};
+        {
+            var it = try self.lsm.iterator(&start_key, &end_key, null);
+            defer it.deinit();
+            while (try it.next()) |kv| {
+                if (kv.key.len < 2) continue;
+                var pos: usize = 1;
+                const pid = storage_codec.decodeBytes(kv.key, &pos, self.allocator) catch continue;
+                if (!pids.contains(pid)) {
+                    try pids.put(self.allocator, pid, {});
+                } else {
+                    self.allocator.free(pid);
+                }
+            }
+        }
+
+        var total_processed: usize = 0;
+        var pit = pids.keyIterator();
+        while (pit.next()) |pid| {
+            total_processed += try vi.catchUp(pid.*, 256);
         }
         return total_processed;
     }
@@ -1582,6 +1699,12 @@ pub const PartitionEngine = struct {
                 std.log.warn("zdb: built-in fulltext catchup failed after durable commit on partition '{s}': {s}", .{ part_id, @errorName(err) });
             };
         }
+        if (!self.defer_fulltext_catchup and self.auto_vector_enabled and self.vector_index == null and self.hasActiveVectorDef()) {
+            self.catchUpBuiltInVector(part_id) catch |err| {
+                self.vector_catchup_errors += 1;
+                std.log.warn("zdb: built-in vector catchup failed after durable commit on partition '{s}': {s}", .{ part_id, @errorName(err) });
+            };
+        }
         self.notifyListeners(events.items);
 
         return .{ .ok = try receipt.clone(self.allocator) };
@@ -1594,7 +1717,7 @@ pub const PartitionEngine = struct {
     /// matching `def.collection_pattern` so newly activated indexes never omit historical data.
     /// Propagates all decoding/indexing errors rather than silently dropping entries.
     pub fn stageBackfillIndex(self: *PartitionEngine, wb: *WriteBatch, def: model.IndexDef) anyerror!usize {
-        if (def.kind == .fulltext or def.state == .dropping) return 0;
+        if (def.kind == .fulltext or def.kind == .vector or def.state == .dropping) return 0;
         const start_key = [_]u8{@backingInt(storage_codec.KeyFamily.record)};
         const end_key = [_]u8{@backingInt(storage_codec.KeyFamily.record) + 1};
 
@@ -1645,6 +1768,15 @@ pub const PartitionEngine = struct {
             else
                 false;
             if (!ft_ready) return false;
+        }
+        if (def.kind == .vector) {
+            const vec_ready = if (self.vector_index != null)
+                true
+            else if (self.owned_vector) |vi|
+                vi.hasDefId(def.id)
+            else
+                false;
+            if (!vec_ready) return false;
         }
 
         const state_meta_name = try std.fmt.allocPrint(self.allocator, "index_state:{d}", .{def.id});
@@ -1721,6 +1853,13 @@ pub const PartitionEngine = struct {
             if (self.auto_fulltext_enabled and self.fulltext_index == null) {
                 self.resetBuiltInFulltext();
                 return try self.backfillBuiltInFulltextAllPartitions();
+            }
+            return 0;
+        }
+        if (def.kind == .vector) {
+            if (self.auto_vector_enabled and self.vector_index == null) {
+                self.resetBuiltInVector();
+                return try self.backfillBuiltInVectorAllPartitions();
             }
             return 0;
         }
@@ -2286,6 +2425,12 @@ pub const PartitionEngine = struct {
             self.catchUpBuiltInFulltext(part_id) catch |err| {
                 self.fulltext_catchup_errors += 1;
                 std.log.warn("zdb: built-in fulltext catchup failed after durable commit on partition '{s}': {s}", .{ part_id, @errorName(err) });
+            };
+        }
+        if (!self.defer_fulltext_catchup and self.auto_vector_enabled and self.vector_index == null and self.hasActiveVectorDef()) {
+            self.catchUpBuiltInVector(part_id) catch |err| {
+                self.vector_catchup_errors += 1;
+                std.log.warn("zdb: built-in vector catchup failed after durable commit on partition '{s}': {s}", .{ part_id, @errorName(err) });
             };
         }
         self.notifyListeners(staged_events.items);

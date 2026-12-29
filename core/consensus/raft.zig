@@ -276,6 +276,12 @@ pub fn encodeCommand(allocator: Allocator, cmd: RaftCommand) Allocator.Error![]u
                 try wire.writeBytes(&buf, allocator, f.name);
                 try buf.append(allocator, @backingInt(f.direction));
             }
+            if (def.kind == .vector) {
+                try wire.writeU32Le(&buf, allocator, def.vector_dims);
+                try buf.append(allocator, @backingInt(def.vector_metric));
+                try wire.writeU16Le(&buf, allocator, def.vector_m);
+                try wire.writeU16Le(&buf, allocator, def.vector_ef_construction);
+            }
         },
         .set_index_state => |s| {
             try wire.writeBytes(&buf, allocator, s.partition_id);
@@ -423,6 +429,18 @@ pub fn decodeCommand(backing_allocator: Allocator, bytes: []const u8) !DecodedRa
                 pos += 1;
                 fields[i] = .{ .name = fname, .direction = dir };
             }
+            var vector_dims: u32 = 0;
+            var vector_metric: model.VectorMetric = .cosine;
+            var vector_m: u16 = model.default_vector_m;
+            var vector_ef_c: u16 = model.default_vector_ef_construction;
+            if (kind == .vector and pos < bytes.len) {
+                vector_dims = try wire.readU32Le(bytes, &pos);
+                if (pos >= bytes.len) return error.UnexpectedEof;
+                vector_metric = std.enums.fromInt(model.VectorMetric, bytes[pos]) orelse return error.InvalidEncoding;
+                pos += 1;
+                vector_m = try wire.readU16Le(bytes, &pos);
+                vector_ef_c = try wire.readU16Le(bytes, &pos);
+            }
             break :blk .{ .add_index = .{
                 .id = id,
                 .name = name,
@@ -431,6 +449,10 @@ pub fn decodeCommand(backing_allocator: Allocator, bytes: []const u8) !DecodedRa
                 .fields = fields,
                 .state = state,
                 .max_array_index_elements = max_arr,
+                .vector_dims = vector_dims,
+                .vector_metric = vector_metric,
+                .vector_m = vector_m,
+                .vector_ef_construction = vector_ef_c,
             } };
         },
         .set_index_state => blk: {
@@ -888,6 +910,10 @@ pub const RaftNode = struct {
                 }
                 if (def.kind == .array_contains and def.fields.len != 1) {
                     return error.InvalidIndexDef;
+                }
+                if (def.kind == .vector) {
+                    if (def.fields.len != 1 or def.fields[0].name.len == 0) return error.InvalidIndexDef;
+                    if (def.vector_dims == 0 or def.vector_dims > model.max_vector_dimensions) return error.InvalidIndexDef;
                 }
             },
             .set_index_state => |s| {
@@ -2755,6 +2781,10 @@ pub const RaftNode = struct {
                 if (raw_def.kind == .array_contains and raw_def.fields.len != 1) {
                     return error.InvalidIndexDef;
                 }
+                if (raw_def.kind == .vector) {
+                    if (raw_def.fields.len != 1 or raw_def.fields[0].name.len == 0) return error.InvalidIndexDef;
+                    if (raw_def.vector_dims == 0 or raw_def.vector_dims > model.max_vector_dimensions) return error.InvalidIndexDef;
+                }
 
                 var def = raw_def;
                 var auto_name_buf: ?[]u8 = null;
@@ -2781,7 +2811,7 @@ pub const RaftNode = struct {
                     }
                 }
 
-                if (!already_exists and def.state == .ready and def.kind != .fulltext) {
+                if (!already_exists and def.state == .ready and def.kind != .fulltext and def.kind != .vector) {
                     // Chunked WAL-safe backfill BEFORE committing catalog metadata & applied_index.
                     _ = try self.pe.backfillIndex(def);
                 }
@@ -2807,7 +2837,7 @@ pub const RaftNode = struct {
                         error.DuplicateIndexId => {},
                         else => return err,
                     };
-                    if (def.kind == .fulltext and def.state == .ready) {
+                    if ((def.kind == .fulltext or def.kind == .vector) and def.state == .ready) {
                         _ = try self.pe.backfillIndex(def);
                     }
                 }
@@ -3122,9 +3152,12 @@ pub const RaftNode = struct {
         // 5. Reload persisted SchemaRegistry rules and schema_version from 0x05 catalog
         try self.pe.loadPersistedSchemas();
 
-        // 6. Ensure built-in fulltext index is synchronized on startup (write/init path)
+        // 6. Ensure built-in fulltext & vector indexes are synchronized on startup (write/init path)
         if (self.pe.auto_fulltext_enabled and self.pe.fulltext_index == null and self.pe.hasActiveFulltextDef()) {
             _ = try self.pe.backfillBuiltInFulltextAllPartitions();
+        }
+        if (self.pe.auto_vector_enabled and self.pe.vector_index == null and self.pe.hasActiveVectorDef()) {
+            _ = try self.pe.backfillBuiltInVectorAllPartitions();
         }
     }
 
@@ -3172,6 +3205,9 @@ fn indexDefsCanonicalEqual(a: IndexDef, b: IndexDef) bool {
     if (a.fields.len != b.fields.len) return false;
     for (a.fields, b.fields) |af, bf| {
         if (!std.mem.eql(u8, af.name, bf.name) or af.direction != bf.direction) return false;
+    }
+    if (a.kind == .vector) {
+        if (a.vector_dims != b.vector_dims or a.vector_metric != b.vector_metric) return false;
     }
     return true;
 }
@@ -3289,6 +3325,12 @@ fn encodeIndexDefValue(allocator: Allocator, def: IndexDef) Allocator.Error![]u8
         try wire.writeBytes(&buf, allocator, f.name);
         try buf.append(allocator, @backingInt(f.direction));
     }
+    if (def.kind == .vector) {
+        try wire.writeU32Le(&buf, allocator, def.vector_dims);
+        try buf.append(allocator, @backingInt(def.vector_metric));
+        try wire.writeU16Le(&buf, allocator, def.vector_m);
+        try wire.writeU16Le(&buf, allocator, def.vector_ef_construction);
+    }
     return buf.toOwnedSlice(allocator);
 }
 
@@ -3311,6 +3353,18 @@ fn decodeIndexDefValue(alloc: Allocator, bytes: []const u8) !IndexDef {
         pos += 1;
         fields[i] = .{ .name = fname, .direction = dir };
     }
+    var vector_dims: u32 = 0;
+    var vector_metric: model.VectorMetric = .cosine;
+    var vector_m: u16 = model.default_vector_m;
+    var vector_ef_c: u16 = model.default_vector_ef_construction;
+    if (kind == .vector and pos < bytes.len) {
+        vector_dims = try wire.readU32Le(bytes, &pos);
+        if (pos >= bytes.len) return error.UnexpectedEof;
+        vector_metric = std.enums.fromInt(model.VectorMetric, bytes[pos]) orelse return error.InvalidEncoding;
+        pos += 1;
+        vector_m = try wire.readU16Le(bytes, &pos);
+        vector_ef_c = try wire.readU16Le(bytes, &pos);
+    }
     if (pos != bytes.len) return error.InvalidEncoding;
     return .{
         .id = id,
@@ -3320,6 +3374,10 @@ fn decodeIndexDefValue(alloc: Allocator, bytes: []const u8) !IndexDef {
         .fields = fields,
         .state = state,
         .max_array_index_elements = max_arr,
+        .vector_dims = vector_dims,
+        .vector_metric = vector_metric,
+        .vector_m = vector_m,
+        .vector_ef_construction = vector_ef_c,
     };
 }
 

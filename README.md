@@ -83,13 +83,22 @@ await posts.doc("p1").set({
   score: 42,
 });
 
-// Query with composite filters, sorting, OR, full-text search, and cursor pagination
+// Query with composite filters, sorting, OR, full-text search, vector similarity, and cursor pagination
 const top = await posts
   .where("status", "==", "open")
   .where("score", ">=", 10)
   .orderBy("score", "desc")
   .limit(20)
   .get();
+
+// Hybrid vector search (filters + full-text + HNSW/SIMD similarity, RLS-enforced before top-k)
+const similar = await client
+  .collection("/orgs/acme/docs")
+  .where("category", "==", "guide")
+  .fulltext("body", "replication")
+  .nearVector("embedding", queryVec, { metric: "cosine", efSearch: 64, maxDistance: 0.4 })
+  .limit(10)
+  .list(); // similar.distances and each record's .distance included
 
 // Subscribe to live deltas over binary WebSockets
 const unsubscribe = await posts
@@ -110,10 +119,10 @@ await client.close();
 
 ## Why Developers Pick ZDB
 
-- **Tree paths without Firebase's query walls** — Organize data naturally (`/orgs/acme/posts/p1`), then query it with composite `ORDER BY`, range filters, `OR` clauses, `array_contains`, full-text search, document references (`include`), and cursor pagination.
+- **Tree paths without Firebase's query walls** — Organize data naturally (`/orgs/acme/posts/p1`), then query it with composite `ORDER BY`, range filters, `OR` clauses, `array_contains`, full-text search, native **vector similarity search** (pure-Zig SIMD + deterministic HNSW, hybrid `where` + `fulltext` + `nearVector`, `cosine`/`l2`/`dot`, `Float32Array` bytes or JSON arrays), document references (`include`), and cursor pagination.
 - **Fast on real disks, tiny in memory** — Single ~28 MB static Linux binary (~13 MB macOS arm64), ~19.6 MB RAM at 10k docs (`3.6 MB` idle), durable commits at `0.41 ms` p50 single-client WS / `0.43 ms` p50 embedded (`1.20 ms` p50 at 16 concurrent clients), and predictable performance with explicit indexes.
 - **Real-time & offline built in** — Live filtered views over binary WebSockets (`snapshot`, `delta`, `resync`) plus an `OfflineZdbClient` with synchronous local reads, optimistic mutations, automatic outbox replay, and conflict resolution.
-- **Security rules that actually filter** — Row-Level Security (RLS) rules compile into a fast evaluator enforced **before `LIMIT`**, paired with standard OIDC/JWT auth ([Clerk, Auth0, Supabase, Firebase, BetterAuth](docs/AUTH_PROVIDERS.md)).
+- **Security rules that actually filter** — Row-Level Security (RLS) rules compile into a fast evaluator enforced **before `LIMIT` and vector top-`k`** (with zero-revision redaction when no authorized records match), paired with standard OIDC/JWT auth ([Clerk, Auth0, Supabase, Firebase, BetterAuth](docs/AUTH_PROVIDERS.md)).
 - **Deploy however you want** — Embedded library (WASM / C-ABI / Node N-API), single binary on a VPS ([Caddy TLS example](deploy/Caddyfile.example)), Docker Compose, Cloud Run stateless gateways, or a 3–5 node Multi-Raft Kubernetes cluster with AWS S3 SigV4 backups & Point-in-Time Recovery.
 
 ---
@@ -160,8 +169,10 @@ export ZDB_TOKEN="$(node cli/zdb.mjs dev-token --sub alice --role admin)"
 node cli/zdb.mjs plan  -f docs/snippets/rls_example.json
 node cli/zdb.mjs apply -f docs/snippets/rls_example.json
 
-# Manage secondary indexes (scalar, composite, array_contains, fulltext)
+# Manage secondary indexes (scalar, composite, array_contains, fulltext, vector)
 node cli/zdb.mjs index create '/orgs/$orgId/posts' status:asc score:desc --kind composite --wait
+node cli/zdb.mjs index create '/orgs/$orgId/docs/$id' embedding --kind vector --dims 384 --metric cosine --wait
+node cli/zdb.mjs query /orgs/acme/docs --vector-field embedding --vector '[0.1,-0.2,0.3]' --metric cosine --ef-search 64 --limit 10
 node cli/zdb.mjs index list
 node cli/zdb.mjs schema
 

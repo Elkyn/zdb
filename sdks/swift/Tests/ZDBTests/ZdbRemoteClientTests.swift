@@ -80,12 +80,14 @@ private final class MockZdbServerTransport: ZdbWebSocketTransport, @unchecked Se
     private var _authTokens: [String] = []
     private var _unsubscribedIds: [UInt64] = []
     private var _lastSyncPullReq: SyncPullRequest?
+    private var _lastQueryReq: QueryRequest?
     private var _failNextConnects: Int = 0
 
     var connectCount: Int { lock.withLock { _connectCount } }
     var authTokens: [String] { lock.withLock { _authTokens } }
     var unsubscribedIds: [UInt64] { lock.withLock { _unsubscribedIds } }
     var lastSyncPullReq: SyncPullRequest? { lock.withLock { _lastSyncPullReq } }
+    var lastQueryReq: QueryRequest? { lock.withLock { _lastQueryReq } }
 
     func setFailNextConnects(_ n: Int) {
         lock.withLock { _failNextConnects = n }
@@ -166,6 +168,7 @@ private final class MockZdbServerTransport: ZdbWebSocketTransport, @unchecked Se
         case .queryReq:
             guard let q = try? ZdbWireCodec.decodeQueryReq(payload) else { return }
             let resp: QueryResponse = lock.withLock {
+                _lastQueryReq = q
                 if q.exactGet {
                     let items = _records[q.path].map { [$0] } ?? []
                     return QueryResponse(snapshotRevision: _revision, databaseEpoch: 1, count: UInt64(items.count), items: items)
@@ -174,7 +177,16 @@ private final class MockZdbServerTransport: ZdbWebSocketTransport, @unchecked Se
                     .filter { $0.path.hasPrefix(q.path + "/") }
                     .sorted { $0.path < $1.path }
                 let limited = q.limit.map { Array(items.prefix(Int($0))) } ?? items
-                return QueryResponse(snapshotRevision: _revision, databaseEpoch: 1, count: UInt64(limited.count), items: limited)
+                let distances: [Float] = q.vector != nil
+                    ? limited.enumerated().map { Float($0.offset) * 0.125 }
+                    : []
+                return QueryResponse(
+                    snapshotRevision: _revision,
+                    databaseEpoch: 1,
+                    count: UInt64(limited.count),
+                    items: limited,
+                    distances: distances
+                )
             }
             conn.pushServerFrame(ZdbWireCodec.encodeQueryResp(requestId: reqId, resp: resp))
         case .adminIndexReq:
@@ -492,5 +504,39 @@ struct ZdbRemoteClientTests {
         _ = try await client.set(path: "/orgs/acme/notes/n2", value: n2)
         let fetched: Note? = try await client.get(path: "/orgs/acme/notes/n2")
         #expect(fetched == n2)
+    }
+
+    @Test("Remote client nearVector sends vector wire extension and decodes distances")
+    func testRemoteClientNearVector() async throws {
+        let server = MockZdbServerTransport()
+        let client = ZdbRemoteClient(
+            transport: server,
+            clientId: "swift-remote-vec",
+            reconnectPolicy: ZdbReconnectPolicy(enabled: false)
+        )
+        defer { client.close() }
+
+        try await client.connect(url: "ws://127.0.0.1:7654/v1/ws", token: "valid")
+        _ = try await client.set(path: "/orgs/acme/docs/d1", value: .object(["title": .string("Doc 1")]))
+        _ = try await client.set(path: "/orgs/acme/docs/d2", value: .object(["title": .string("Doc 2")]))
+
+        let resp = try await client.nearVector(
+            path: "/orgs/acme/docs",
+            field: "embedding",
+            values: [0.5, 0.25, -0.5],
+            metric: .l2,
+            efSearch: 64,
+            maxDistance: 1.5,
+            limit: 5
+        )
+        #expect(resp.items.count == 2)
+        #expect(resp.distances == [0.0, 0.125])
+        #expect(server.lastQueryReq?.vector == VectorQuery(
+            field: "embedding",
+            values: [0.5, 0.25, -0.5],
+            metric: .l2,
+            efSearch: 64,
+            maxDistance: 1.5
+        ))
     }
 }

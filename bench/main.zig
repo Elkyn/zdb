@@ -132,7 +132,7 @@ fn parseArgs(args: std.process.Args) !ParsedCli {
                 out.bench.workload_filter = null;
             } else {
                 const wid = try std.fmt.parseInt(u8, val, 10);
-                if (wid < 1 or wid > 12) return error.InvalidWorkloadId;
+                if (wid < 1 or wid > 13) return error.InvalidWorkloadId;
                 out.bench.workload_filter = wid;
             }
         } else if (std.mem.startsWith(u8, arg, "--io=")) {
@@ -205,7 +205,7 @@ fn printUsage() void {
         \\  --subscribers=<N>          Active subscriber count for workloads 7 & 8 (default: 10000/50000, smoke: 500/1000)
         \\  --records=<N>              Base record count for read/query workloads (default: 2000, smoke: 200)
         \\  --offline-mutations=<N>    Offline replay count for workload 10 (default: 1000)
-        \\  --workload=<all|1..12>     Run all workloads or a single workload ID
+        \\  --workload=<all|1..13>     Run all workloads or a single workload ID
         \\  --io=<posix|sim>           StorageIO backend (default: posix)
         \\  --seed=<u64>               Deterministic PRNG seed
         \\

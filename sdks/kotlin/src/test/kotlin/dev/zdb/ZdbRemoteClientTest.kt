@@ -78,6 +78,7 @@ private class MockServerTransport : ZdbWebSocketTransport {
     val authTokens = CopyOnWriteArrayList<String>()
     val unsubscribedIds = CopyOnWriteArrayList<Long>()
     val lastSyncPullReq = AtomicReference<SyncPullRequest?>(null)
+    val lastQueryReq = AtomicReference<QueryRequest?>(null)
 
     fun setFailNextConnects(count: Int) {
         failNextConnects.set(count)
@@ -148,6 +149,7 @@ private class MockServerTransport : ZdbWebSocketTransport {
             }
             MsgType.QUERY_REQ -> {
                 val q = ZdbWireCodec.decodeQueryReq(payload)
+                lastQueryReq.set(q)
                 val resp = synchronized(lock) {
                     val rev = revision.get()
                     if (q.exactGet) {
@@ -156,7 +158,12 @@ private class MockServerTransport : ZdbWebSocketTransport {
                     } else {
                         val items = records.values.filter { it.path.startsWith("${q.path}/") }.sortedBy { it.path }
                         val limited = q.limit?.let { items.take(it) } ?: items
-                        QueryResponse(rev, 1L, limited.size.toLong(), limited, null, emptyList())
+                        val distances = if (q.vector != null) {
+                            limited.indices.map { it.toFloat() * 0.125f }
+                        } else {
+                            emptyList()
+                        }
+                        QueryResponse(rev, 1L, limited.size.toLong(), limited, null, emptyList(), distances)
                     }
                 }
                 conn.pushServerFrame(ZdbWireCodec.encodeQueryResp(reqId, resp))
@@ -399,5 +406,36 @@ class ZdbRemoteClientTest {
         val wireBytes = ZdbWireCodec.encodeValue(zdbVal)
         val decoded = ZdbValueConverter.decodeFromZdbValue(ZdbWireCodec.decodeValue(wireBytes), PostModel.serializer())
         assertEquals(model, decoded)
+    }
+
+    @Test
+    fun remoteClientNearVectorWireRoundTripAndDistances() = runBlocking {
+        val server = MockServerTransport()
+        val client = ZdbRemoteClient(
+            wsTransport = server,
+            defaultClientId = "kt-remote-vec",
+            reconnectPolicy = ReconnectPolicy(enabled = false)
+        )
+        client.use {
+            client.connect("ws://127.0.0.1:7654/v1/ws", token = "valid")
+            client.set("/orgs/acme/docs/d1", ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Doc 1"))))
+            client.set("/orgs/acme/docs/d2", ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Doc 2"))))
+
+            val resp = client.nearVector(
+                path = "/orgs/acme/docs",
+                field = "embedding",
+                values = floatArrayOf(0.5f, 0.25f, -0.5f),
+                metric = VectorMetric.L2,
+                efSearch = 64,
+                maxDistance = 1.5f,
+                limit = 5
+            )
+            assertEquals(2, resp.items.size)
+            assertEquals(listOf(0.0f, 0.125f), resp.distances)
+            assertEquals(
+                VectorQuery("embedding", floatArrayOf(0.5f, 0.25f, -0.5f), VectorMetric.L2, 64, 1.5f),
+                server.lastQueryReq.get()?.vector
+            )
+        }
     }
 }

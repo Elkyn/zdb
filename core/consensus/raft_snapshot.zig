@@ -2448,6 +2448,9 @@ fn applyCatalogMetadataFromParts(
     if (pe.auto_fulltext_enabled and pe.fulltext_index == null and pe.hasActiveFulltextDef()) {
         _ = try pe.backfillBuiltInFulltextAllPartitions();
     }
+    if (pe.auto_vector_enabled and pe.vector_index == null and pe.hasActiveVectorDef()) {
+        _ = try pe.backfillBuiltInVectorAllPartitions();
+    }
 }
 
 test "RaftSnapshot captures and installs 0x01..0x05 preserving ChangeJournal, Receipts, gc_floor, security_version" {

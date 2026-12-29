@@ -34,6 +34,8 @@ pub const SuggestedIndex = struct {
     collection_pattern: []const u8,
     kind: IndexKind,
     fields: []const IndexField,
+    vector_dims: u32 = 0,
+    vector_metric: model.VectorMetric = .cosine,
 
     pub fn kindStr(self: SuggestedIndex) []const u8 {
         return switch (self.kind) {
@@ -41,6 +43,7 @@ pub const SuggestedIndex = struct {
             .composite => "composite",
             .array_contains => "array_contains",
             .fulltext => "fulltext",
+            .vector => "vector",
         };
     }
 
@@ -74,6 +77,8 @@ pub const SuggestedIndex = struct {
             .collection_pattern = pat,
             .kind = self.kind,
             .fields = fields,
+            .vector_dims = self.vector_dims,
+            .vector_metric = self.vector_metric,
         };
     }
 };

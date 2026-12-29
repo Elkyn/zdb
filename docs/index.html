@@ -162,11 +162,12 @@
 
           <article class="card">
             <span class="card-tag cyan">Query Engine</span>
-            <h3>Expressive Queries on a Tree</h3>
+            <h3>Expressive &amp; Vector Queries on a Tree</h3>
             <p>
               Composite <code>ORDER BY</code>, range + equality filters, <code>OR</code> clauses, full-text search,
+              native <strong>vector search</strong> (pure-Zig SIMD + deterministic HNSW with <code>cosine</code>/<code>l2</code>/<code>dot</code> and hybrid <code>where</code> + <code>fulltext</code> + <code>nearVector</code>),
               <code>array-contains</code>, <code>include()</code> refs, <code>count()</code>, and physical
-              <code>PageCursor</code> deep pagination — driven by a deterministic rule-based planner with index scoring.
+              <code>PageCursor</code> deep pagination.
             </p>
           </article>
 
@@ -181,10 +182,10 @@
 
           <article class="card">
             <span class="card-tag">Security</span>
-            <h3>Compiled RLS Before LIMIT</h3>
+            <h3>Compiled RLS Before LIMIT &amp; Top-K</h3>
             <p>
-              Row-Level Security policies compile into fast predicates evaluated <strong>before <code>LIMIT</code></strong>
-              so hidden records never alter page sizes or count results, with <code>PreparedListPolicy</code> fast-paths, RFC 8725 JWT/OIDC JWKS, and AEAD cluster transport.
+              Row-Level Security policies compile into fast predicates evaluated <strong>before <code>LIMIT</code> and vector top-<code>k</code></strong>
+              so hidden records never alter page sizes, distances, or counts, with adaptive expansion, zero-revision redaction, RFC 8725 JWT/OIDC JWKS, and AEAD cluster transport.
             </p>
           </article>
 
@@ -221,6 +222,7 @@
 
         <div class="tabs" role="tablist" aria-label="SDK examples">
           <button id="dx-tab-ts" class="tab-btn active" type="button" data-tab="ts" role="tab" aria-selected="true" aria-controls="dx-panel-ts">TypeScript</button>
+          <button id="dx-tab-vector" class="tab-btn" type="button" data-tab="vector" role="tab" aria-selected="false" aria-controls="dx-panel-vector">Vector &amp; Hybrid</button>
           <button id="dx-tab-react" class="tab-btn" type="button" data-tab="react" role="tab" aria-selected="false" aria-controls="dx-panel-react">React Hooks</button>
           <button id="dx-tab-offline" class="tab-btn" type="button" data-tab="offline" role="tab" aria-selected="false" aria-controls="dx-panel-offline">Offline-First</button>
           <button id="dx-tab-swift" class="tab-btn" type="button" data-tab="swift" role="tab" aria-selected="false" aria-controls="dx-panel-swift">Swift (iOS)</button>
@@ -259,6 +261,38 @@
   .<span class="fn">list</span>();
 
 console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre>
+          </div>
+        </div>
+
+        <div id="dx-panel-vector" class="tab-panel" data-panel="vector" role="tabpanel" aria-labelledby="dx-tab-vector">
+          <div class="code-wrap">
+            <div class="code-head">
+              <span>Vector &amp; Hybrid Search — Pure-Zig SIMD + Deterministic HNSW + RLS Before Top-K</span>
+              <button class="copy-btn" type="button">Copy</button>
+            </div>
+            <pre><code><span class="cm">// Store embeddings as compact packed little-endian f32 bytes (Float32Array) or JSON number[]</span>
+<span class="kw">const</span> embedding = <span class="kw">new</span> <span class="ty">Float32Array</span>([<span class="num">0.12</span>, -<span class="num">0.34</span>, <span class="num">0.56</span>, <span class="cm">/* ...384 dims */</span>]);
+<span class="kw">await</span> client.<span class="fn">collection</span>(<span class="str">"/orgs/acme/docs"</span>).<span class="fn">doc</span>(<span class="str">"d1"</span>).<span class="fn">set</span>({
+  title: <span class="str">"Multi-Raft Consensus Guide"</span>,
+  category: <span class="str">"guide"</span>,
+  embedding: <span class="kw">new</span> <span class="ty">Uint8Array</span>(embedding.buffer, embedding.byteOffset, embedding.byteLength),
+});
+
+<span class="cm">// Hybrid query: scalar filter + full-text + nearVector (cosine | l2 | dot)</span>
+<span class="kw">const</span> res = <span class="kw">await</span> client
+  .<span class="fn">collection</span>(<span class="str">"/orgs/acme/docs"</span>)
+  .<span class="fn">where</span>(<span class="str">"category"</span>, <span class="str">"=="</span>, <span class="str">"guide"</span>)
+  .<span class="fn">fulltext</span>(<span class="str">"title"</span>, <span class="str">"consensus"</span>)
+  .<span class="fn">nearVector</span>(<span class="str">"embedding"</span>, queryVec, {
+    metric: <span class="str">"cosine"</span>,
+    efSearch: <span class="num">64</span>,
+    maxDistance: <span class="num">0.4</span>,
+  })
+  .<span class="fn">limit</span>(<span class="num">10</span>)
+  .<span class="fn">list</span>();
+
+<span class="cm">// Each RecordEnvelope includes .distance, and ResultEnvelope includes .distances</span>
+console.<span class="fn">log</span>(res.data.<span class="fn">map</span>((doc) =&gt; ({ path: doc.path, distance: doc.distance })));</code></pre>
           </div>
         </div>
 

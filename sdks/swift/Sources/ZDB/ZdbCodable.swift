@@ -1075,9 +1075,10 @@ public struct ZdbTypedCollection<T: Codable & Sendable>: Sendable {
     public func list(
         filters: [QueryFilter] = [],
         orderBy: [QueryOrderBy] = [],
-        limit: UInt32? = nil
+        limit: UInt32? = nil,
+        vector: VectorQuery? = nil
     ) async throws -> [T] {
-        let req = QueryRequest(path: path, filters: filters, orderBy: orderBy, limit: limit, exactGet: false)
+        let req = QueryRequest(path: path, filters: filters, vector: vector, orderBy: orderBy, limit: limit, exactGet: false)
         let records = try await ops.listRawRecords(request: req)
         return try records.map { try ZdbCodable.decode(T.self, from: $0.payload) }
     }

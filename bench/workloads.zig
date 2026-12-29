@@ -328,6 +328,9 @@ pub fn runAll(allocator: Allocator, io: std.Io, cfg: BenchConfig) !BenchSummary 
     if (shouldRun(cfg, 12)) {
         try reports.append(allocator, try runWorkload12ContinuousCompactionGc(allocator, io, cfg, wall, &acc));
     }
+    if (shouldRun(cfg, 13)) {
+        try reports.append(allocator, try runWorkload13VectorHnswSimd(allocator, cfg, wall));
+    }
 
     const total_elapsed_ns = elapsedNs(wall, total_start_ns);
     return .{
@@ -1995,5 +1998,116 @@ fn runWorkload12ContinuousCompactionGc(
         .storage_bytes = lstats.storage_bytes,
         .recorder_mem_bytes = recorder_mem_bytes,
         .p99_ratio = p99_ratio,
+    };
+}
+
+// ============================================================================
+// Workload 13: Vector Search HNSW SIMD (128D Cosine Top-10 + Recall@10)
+// ============================================================================
+fn runWorkload13VectorHnswSimd(
+    allocator: Allocator,
+    cfg: BenchConfig,
+    wall: io_mod.Clock,
+) !WorkloadReport {
+    const dims: usize = 128;
+    const n_vecs: usize = if (cfg.smoke) 1000 else 10_000;
+    const n_queries: usize = if (cfg.smoke) 100 else 1000;
+    const k: usize = 10;
+
+    var graph = zdb_core.partition.HnswGraph.init(allocator, 1, dims, .cosine, 16, 100);
+    defer graph.deinit();
+
+    var prng = std.Random.DefaultPrng.init(cfg.seed ^ 0x564543544F52);
+    const rng = prng.random();
+
+    const dataset = try allocator.alloc([dims]f32, n_vecs);
+    defer allocator.free(dataset);
+
+    var pbuf: [64]u8 = undefined;
+    const build_start = wall.nowNs();
+    for (0..n_vecs) |i| {
+        for (0..dims) |j| dataset[i][j] = rng.float(f32) * 2.0 - 1.0;
+        const p = try std.fmt.bufPrint(&pbuf, "/orgs/acme/emb/v_{d:0>5}", .{i});
+        try graph.upsert(p, &dataset[i]);
+    }
+    const build_ns = elapsedNs(wall, build_start);
+
+    // Measure recall@10 on 20 sample queries against exact brute-force ground truth
+    const recall_samples: usize = 20;
+    var recall_hits: usize = 0;
+    const ExactPair = struct { idx: usize, dist: f32 };
+    const exact = try allocator.alloc(ExactPair, n_vecs);
+    defer allocator.free(exact);
+
+    for (0..recall_samples) |_| {
+        var q: [dims]f32 = undefined;
+        for (0..dims) |j| q[j] = rng.float(f32) * 2.0 - 1.0;
+
+        for (0..n_vecs) |i| {
+            exact[i] = .{ .idx = i, .dist = zdb_core.partition.vector_index.computeRawDistance(.cosine, &q, &dataset[i]) };
+        }
+        std.mem.sort(ExactPair, exact, {}, struct {
+            fn less(_: void, a: ExactPair, b: ExactPair) bool {
+                return a.dist < b.dist;
+            }
+        }.less);
+
+        const hits = try graph.search(allocator, &q, k, 128, null);
+        defer {
+            for (hits) |h| h.deinit(allocator);
+            allocator.free(hits);
+        }
+        for (hits) |h| {
+            for (exact[0..k]) |ex| {
+                const ep = try std.fmt.bufPrint(&pbuf, "/orgs/acme/emb/v_{d:0>5}", .{ex.idx});
+                if (std.mem.eql(u8, h.path, ep)) {
+                    recall_hits += 1;
+                    break;
+                }
+            }
+        }
+    }
+    const recall_pct = 100.0 * @as(f64, @floatFromInt(recall_hits)) / @as(f64, @floatFromInt(recall_samples * k));
+
+    // Timed search throughput & latency
+    var lat = LatencyRecorder.init(allocator);
+    defer lat.deinit();
+
+    const queries = try allocator.alloc([dims]f32, n_queries);
+    defer allocator.free(queries);
+    for (0..n_queries) |qi| {
+        for (0..dims) |j| queries[qi][j] = rng.float(f32) * 2.0 - 1.0;
+    }
+
+    const q_start = wall.nowNs();
+    for (0..n_queries) |qi| {
+        const t0 = wall.nowNs();
+        const hits = try graph.search(allocator, &queries[qi], k, 64, null);
+        for (hits) |h| h.deinit(allocator);
+        allocator.free(hits);
+        try lat.recordNs(elapsedNs(wall, t0));
+    }
+    const q_elapsed = elapsedNs(wall, q_start);
+    const sum = lat.summarize();
+
+    const detail = try std.fmt.allocPrint(
+        allocator,
+        "vectors={d}x{d}D, build={d:.1}ms, k={d}, ef=64, recall@10={d:.1}%",
+        .{ n_vecs, dims, @as(f64, @floatFromInt(build_ns)) / 1_000_000.0, k, recall_pct },
+    );
+
+    return .{
+        .id = 13,
+        .name = "Vector Search HNSW SIMD (128D cosine top-10)",
+        .durability_tier = "in_memory_hnsw_simd",
+        .security_tier = "none",
+        .ops = n_queries,
+        .elapsed_ms = @as(f64, @floatFromInt(q_elapsed)) / 1_000_000.0,
+        .ops_per_sec = stats_mod.calcThroughput(n_queries, q_elapsed),
+        .p50_us = sum.p50_us,
+        .p95_us = sum.p95_us,
+        .p99_us = sum.p99_us,
+        .p999_us = sum.p999_us,
+        .detail = detail,
     };
 }

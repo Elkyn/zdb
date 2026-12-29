@@ -5,6 +5,19 @@ const BoundaryRegistry = @import("path.zig").BoundaryRegistry;
 const Value = @import("value.zig").Value;
 
 pub const default_max_array_index_elements: usize = 64;
+pub const max_vector_dimensions: usize = 4096;
+pub const default_vector_m: u16 = 16;
+pub const default_vector_ef_construction: u16 = 100;
+pub const min_vector_m: u16 = 4;
+pub const max_vector_m: u16 = 64;
+pub const min_vector_ef_construction: u16 = 16;
+pub const max_vector_ef_construction: u16 = 512;
+
+pub const VectorMetric = enum(u8) {
+    cosine = 0,
+    l2 = 1,
+    dot = 2,
+};
 
 pub const SortDirection = enum(u8) {
     asc = 0,
@@ -22,6 +35,7 @@ pub const IndexKind = enum(u8) {
     composite = 1,
     array_contains = 2,
     fulltext = 3,
+    vector = 4,
 };
 
 pub const IndexField = struct {
@@ -37,6 +51,10 @@ pub const IndexDef = struct {
     fields: []const IndexField,
     state: IndexState = .ready,
     max_array_index_elements: usize = default_max_array_index_elements,
+    vector_dims: u32 = 0,
+    vector_metric: VectorMetric = .cosine,
+    vector_m: u16 = default_vector_m,
+    vector_ef_construction: u16 = default_vector_ef_construction,
 };
 
 pub const FieldType = enum(u8) {

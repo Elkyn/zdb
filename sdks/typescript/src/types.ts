@@ -174,11 +174,21 @@ export interface SuggestedIndexField {
   direction: "asc" | "desc";
 }
 
+export const VectorMetric = {
+  COSINE: 0,
+  L2: 1,
+  DOT: 2,
+} as const;
+export type VectorMetric = (typeof VectorMetric)[keyof typeof VectorMetric];
+export type VectorMetricInput = VectorMetric | "cosine" | "l2" | "dot";
+
 export interface SuggestedIndex {
   name: string;
   collection_pattern: string;
-  kind?: IndexKind | "scalar" | "composite" | "array_contains" | "fulltext";
+  kind?: IndexKind | "scalar" | "composite" | "array_contains" | "fulltext" | "vector";
   fields: SuggestedIndexField[];
+  dimensions?: number;
+  metric?: VectorMetricInput;
 }
 
 export type EnsureIndexInput =
@@ -226,6 +236,8 @@ export class ZdbError extends Error {
               collection_pattern: candidate.collection_pattern,
               ...(candidate.kind !== undefined ? { kind: candidate.kind as SuggestedIndex["kind"] } : {}),
               fields: candidate.fields as SuggestedIndexField[],
+              ...(typeof candidate.dimensions === "number" ? { dimensions: candidate.dimensions } : {}),
+              ...(candidate.metric !== undefined ? { metric: candidate.metric as VectorMetricInput } : {}),
             };
           }
         } catch {
@@ -245,6 +257,7 @@ export interface ResultEnvelope<T> {
   databaseEpoch?: bigint;
   nextPageCursor?: PageCursor;
   includedRefs?: RefResult[];
+  distances?: number[];
 }
 
 export interface PartitionRevision {
@@ -308,6 +321,20 @@ export interface FulltextQuery {
   query: string;
 }
 
+export interface VectorQuery {
+  field: string;
+  values: Float32Array | readonly number[];
+  metric?: VectorMetricInput;
+  efSearch?: number;
+  maxDistance?: number;
+}
+
+export interface VectorQueryOptions {
+  metric?: VectorMetricInput;
+  efSearch?: number;
+  maxDistance?: number;
+}
+
 export interface SubscribeQuerySpec {
   filters?: QueryFilter[];
   orGroups?: QueryFilter[][];
@@ -324,6 +351,7 @@ export interface QueryRequest {
   filters?: QueryFilter[];
   orGroups?: QueryFilter[][];
   fulltext?: FulltextQuery;
+  vector?: VectorQuery;
   orderBy?: QueryOrderBy[];
   limit?: number;
   pageCursor?: PageCursor;
@@ -340,6 +368,7 @@ export interface RecordEnvelope<T = ZdbValue> {
   generation: bigint;
   deleted: boolean;
   payload: T;
+  distance?: number;
 }
 
 export const RefStatus = {
@@ -362,6 +391,7 @@ export interface QueryResponse {
   items: RecordEnvelope[];
   nextPageCursor: PageCursor | null;
   includedRefs: RefResult[];
+  distances?: number[];
 }
 
 export const MutationOp = {
@@ -516,6 +546,7 @@ export const IndexKind = {
   COMPOSITE: 1,
   ARRAY_CONTAINS: 2,
   FULLTEXT: 3,
+  VECTOR: 4,
 } as const;
 export type IndexKind = (typeof IndexKind)[keyof typeof IndexKind];
 
@@ -535,9 +566,13 @@ export interface IndexDef {
   id: number;
   name: string;
   collectionPattern: string;
-  kind?: IndexKind | "scalar" | "composite" | "array_contains" | "fulltext";
+  kind?: IndexKind | "scalar" | "composite" | "array_contains" | "fulltext" | "vector";
   state?: IndexState | "building" | "ready" | "dropping";
   maxArrayIndexElements?: number;
+  dimensions?: number;
+  metric?: VectorMetricInput;
+  m?: number;
+  efConstruction?: number;
   fields: IndexFieldDef[];
 }
 

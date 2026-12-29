@@ -6,6 +6,7 @@ pub const partition_engine = @import("partition_engine.zig");
 pub const online_index_builder = @import("online_index_builder.zig");
 pub const gc = @import("gc.zig");
 pub const fulltext = @import("fulltext.zig");
+pub const vector_index = @import("vector_index.zig");
 pub const global_index = @import("global_index.zig");
 pub const security_catalog = @import("security_catalog.zig");
 
@@ -37,6 +38,11 @@ pub const GcSweepStats = gc.GcSweepStats;
 pub const FulltextIndex = fulltext.FulltextIndex;
 pub const InvalidationHook = fulltext.InvalidationHook;
 
+pub const VectorIndex = vector_index.VectorIndex;
+pub const HnswGraph = vector_index.HnswGraph;
+pub const VectorHit = vector_index.VectorHit;
+pub const VectorError = vector_index.VectorError;
+
 pub const GlobalIndexDef = global_index.GlobalIndexDef;
 pub const GlobalAggKind = global_index.GlobalAggKind;
 pub const GlobalAggDef = global_index.GlobalAggDef;
@@ -59,6 +65,7 @@ test {
     _ = online_index_builder;
     _ = gc;
     _ = fulltext;
+    _ = vector_index;
     _ = global_index;
     _ = security_catalog;
 }

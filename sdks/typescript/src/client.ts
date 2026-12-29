@@ -165,6 +165,10 @@ export function normalizeEnsureIndexInput(def: EnsureIndexInput): IndexDef {
     kind,
     state: normalizeStateNum(def.state),
     maxArrayIndexElements: def.maxArrayIndexElements,
+    dimensions: def.dimensions,
+    metric: def.metric,
+    m: "m" in def ? def.m : undefined,
+    efConstruction: "efConstruction" in def ? def.efConstruction : undefined,
     fields: def.fields.map((f) => ({
       name: f.name,
       direction: f.direction ?? "asc",
@@ -177,6 +181,7 @@ function normalizeKindNum(kind: IndexDef["kind"]): IndexKind {
   if (kind === "composite") return IndexKind.COMPOSITE;
   if (kind === "array_contains") return IndexKind.ARRAY_CONTAINS;
   if (kind === "fulltext") return IndexKind.FULLTEXT;
+  if (kind === "vector") return IndexKind.VECTOR;
   return kind;
 }
 

@@ -737,6 +737,7 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
         filters: [QueryFilter] = [],
         orGroups: [[QueryFilter]] = [],
         fulltext: FulltextQuery? = nil,
+        vector: VectorQuery? = nil,
         orderBy: [QueryOrderBy] = [],
         limit: UInt32? = nil,
         pageCursor: PageCursor? = nil,
@@ -748,9 +749,41 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
             filters: filters,
             orGroups: orGroups,
             fulltext: fulltext,
+            vector: vector,
             orderBy: orderBy,
             limit: limit,
             pageCursor: pageCursor,
+            projection: projection,
+            includeRefs: includeRefs,
+            exactGet: false
+        ))
+    }
+
+    public func nearVector(
+        path: String,
+        field: String,
+        values: [Float],
+        metric: VectorMetric = .cosine,
+        efSearch: UInt16 = 0,
+        maxDistance: Float? = nil,
+        filters: [QueryFilter] = [],
+        limit: UInt32? = nil,
+        projection: [String] = [],
+        includeRefs: [String] = []
+    ) async throws -> QueryResponse {
+        let vq = VectorQuery(
+            field: field,
+            values: values,
+            metric: metric,
+            efSearch: efSearch,
+            maxDistance: maxDistance
+        )
+        try vq.validate()
+        return try await executeQuery(QueryRequest(
+            path: path,
+            filters: filters,
+            vector: vq,
+            limit: limit,
             projection: projection,
             includeRefs: includeRefs,
             exactGet: false
@@ -956,14 +989,14 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
 
     public func executeQuery(_ req: QueryRequest) async throws -> QueryResponse {
         let reqId = nextRequestId()
-        let frame = WireCodec.encodeQueryReq(requestId: reqId, req: req)
+        let frame = try WireCodec.encodeQueryReq(requestId: reqId, req: req)
         let payload = try await sendRequest(requestId: reqId, frame: frame, expectedType: .queryResp)
         return try WireCodec.decodeQueryResp(payload)
     }
 
     public func executeExplain(_ req: QueryRequest) async throws -> ExplainReport {
         let reqId = nextRequestId()
-        let frame = WireCodec.encodeExplainReq(requestId: reqId, req: req)
+        let frame = try WireCodec.encodeExplainReq(requestId: reqId, req: req)
         let payload = try await sendRequest(requestId: reqId, frame: frame, expectedType: .explainResp)
         return try WireCodec.decodeExplainResp(payload)
     }
