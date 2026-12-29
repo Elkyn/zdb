@@ -99,9 +99,11 @@ Every write submits `MutationEnvelope { client_id, mutation_id, base_revision, r
 - **`transaction(partition_id, read_set, range_reads, ops)`**:
   - Strictly single-partition OCC; cross-partition ops/reads fail with `CROSS_PARTITION_TX_NOT_SUPPORTED`.
   - Validates every `(path, expected_rev, expected_gen)` in `read_set` and every `(index_id, start_key, end_key, snapshot_rev)` in `range_reads` against `ChangeJournal` (`snapshot_rev + 1 .. current_rev`), aborting with `TX_CONFLICT` on point or phantom conflict.
-- **Idempotency & GC Floor**:
-  - Receipt lookup `(partition_id, client_id, mutation_id)` returns stored `MutationReceipt` without re-execution.
-  - Unseen mutations with `base_revision != 0 && base_revision < gc_floor_revision` fail with `RECEIPT_EXPIRED`.
+- **Idempotency, Receipts & GC Floor**:
+  - **Principal-Scoped Receipt Keys**: Post-upgrade mutation receipts are keyed by `(partition_id, principal_key, client_id, mutation_id)` — where `principal_key` is derived from the authenticated caller's `sub` (or the shared anonymous namespace in anonymous `--dev` mode) — preventing cross-principal replay, cache poisoning, or receipt squatting. Matching receipts return the stored `MutationReceipt` without re-execution.
+  - **Safe Legacy Fallback**: If no principal-scoped receipt exists, lookup falls back to the legacy raw key `(partition_id, client_id, mutation_id)` **strictly** for pre-upgrade entries with `request_hash == null`. Post-upgrade entries with a non-null `request_hash` never match across principals.
+  - **SHA-256 Request Fingerprint Validation**: Post-upgrade receipts store a SHA-256 `request_hash` over the canonical operation, path, and payload. Reusing an existing `(partition_id, principal_key, client_id, mutation_id)` with a different payload or operation fails with `IDEMPOTENCY_CONFLICT`.
+  - **Authorization-Before-Expiry Ordering**: Write RLS (`can_create`, `can_update`, `can_delete`) is evaluated **before** checking `base_revision != 0 && base_revision < gc_floor_revision` (`RECEIPT_EXPIRED`) across single-op mutations, transactions (`tx`), and subtree deletions (`deleteSubtree`). Unauthorized callers always receive `PERMISSION_DENIED` rather than `RECEIPT_EXPIRED`, preventing unauthorized probing of `gc_floor_revision` retention watermarks. Unseen authorized mutations with `base_revision != 0 && base_revision < gc_floor_revision` fail with `RECEIPT_EXPIRED`.
 
 ---
 
@@ -143,3 +145,18 @@ Row-Level Security policies (`core/security/rls_parser.zig`, `core/security/rls_
   - `can_create`: `old_record` is `null` (`record == null` evaluates to **`true`** via explicit root nullity check; `record != null` is `false`), while any field access `record.<field>` evaluates to **`absent`** so field checks like `record.x == null` evaluate to **`false`** — check `newRecord.*` for incoming fields. `newRecord = incoming`.
   - `can_update`: `record = existing`, `newRecord = incoming`.
   - `can_delete`: `record = existing`, `newRecord = absent`.
+
+---
+
+## 8. Query & Realtime Resource Budgets
+
+To ensure predictable tail latency and prevent memory exhaustion or side-channel scan-budget oracles, ZDB enforces concrete server-side limits across query execution, reference resolution, fulltext search, and live-query views:
+
+- **Query Complexity Limits**: `max_query_filters = 64`, `max_query_order_by = 16`, `max_query_or_groups = 16`, `max_query_includes = 16`, `max_query_projections = 64`, and `max_query_projection_bytes = 4096`.
+- **`include_refs` Resolution Caps**: Depth-1 reference batch resolution (`core/query/ref_resolver.zig`) caps each query at **`256` distinct canonical targets** and **`4 MiB` cumulative decoded bytes** (returning `QUERY_TOO_EXPENSIVE` when exceeded). Subpath aliases (references that do not address a canonical `RECORD` boundary) and unauthorized targets are rejected as `.not_found` without loading or disclosing parent record existence.
+- **Fulltext Search Limits**: Fulltext queries enforce a maximum **`4096`-byte** query text, **`256`-byte** field name, and **`64` unique query tokens** (`QUERY_TOO_EXPENSIVE` / `INVALID_ARGUMENT`; wire decoders also reject oversized text/field payloads).
+- **Residual-RLS Scan-Budget Isolation**: Query scan-budget accounting isolates per-branch `rls_filtered` records from `authorized_scanned` so OR-branch padding cannot be used as a scan-budget oracle to probe unauthorized records in sibling branches.
+- **Class B Live-Query View Memory Budgets & Revocation**: `ViewMaintainer` (`core/realtime/view_maintainer.zig`) enforces retained view memory ceilings of **`4 MiB` per view**, **`16 MiB` per tenant/principal**, and **`128 MiB` global**:
+  - Exceeding any view memory ceiling emits `FORCE_RESYNC` with `QUERY_TOO_EXPENSIVE` / `backpressure`.
+  - If an RLS policy/membership refresh exceeds view memory budgets, the engine **fails closed** by purging cached view state and keeping `security_version` un-advanced until the client performs a full resync.
+  - Outright RLS revocation immediately detaches stale view state and emits `FORCE_RESYNC` with `security_revoked`.

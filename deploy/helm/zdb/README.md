@@ -103,15 +103,35 @@ kubectl -n zdb create secret generic zdb-cluster-secret \
 
 > **Important — Local Backup Failure Domain**: When `config.archiveEndpoint` is empty (the chart default), ZDB writes backup artifacts only to the pod's local PersistentVolume under `config.dataDir`. Because those files share the same disk, node, and availability zone as primary data, **local backups do not protect against PVC corruption, accidental volume deletion, or zone loss**.
 
-For production disaster recovery and Point-In-Time Recovery (PITR), point `config.archiveEndpoint` at an external S3- or GCS-compatible object store in a separate failure domain:
+For production disaster recovery and Point-In-Time Recovery (PITR), point `config.archiveEndpoint` at an external S3- or GCS-compatible object store in a separate failure domain and wire the archive credentials (and optional HMAC signing key) from your Kubernetes `Secret`:
+
+```bash
+kubectl -n zdb create secret generic zdb-cluster-secret \
+  --from-literal=gateway-secret="$(openssl rand -hex 32)" \
+  --from-literal=raft-secret="$(openssl rand -hex 32)" \
+  --from-literal=archive-access-key-id="$AWS_ACCESS_KEY_ID" \
+  --from-literal=archive-secret-access-key="$AWS_SECRET_ACCESS_KEY" \
+  --from-literal=archive-signing-key="$(openssl rand -hex 32)" \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
 
 ```yaml
 # values-prod.yaml
 config:
   archiveEndpoint: "https://s3.eu-west-1.amazonaws.com"
   archiveBucket: "acme-zdb-prod-backups"
+  archiveRegion: "eu-west-1"
   backupIntervalSec: 3600
   blockCacheMb: 512
+
+secrets:
+  existingSecret: "zdb-cluster-secret"
+  archiveAccessKeyIdKey: "archive-access-key-id"
+  archiveSecretAccessKeyKey: "archive-secret-access-key"
+  # Optional: STS session token (`ZDB_ARCHIVE_SESSION_TOKEN`) or bearer token (`ZDB_ARCHIVE_BEARER_TOKEN`)
+  # archiveSessionTokenKey: "archive-session-token"
+  # Optional: HMAC-SHA256 signing key (`ZDB_ARCHIVE_SIGNING_KEY`) for backup_meta.bin and WAL PITR manifests
+  archiveSigningKeyKey: "archive-signing-key"
 
 persistence:
   enabled: true
@@ -127,6 +147,8 @@ helm upgrade --install zdb deploy/helm/zdb \
   -f values-prod.yaml
 ```
 
+> **Alternative**: If you use IRSA / Workload Identity or a separate Secret, pass additional environment variables or `envFrom` sources via `extraEnv` / `extraEnvFrom`.
+
 ## Key Values
 
 | Parameter | Default | Description |
@@ -134,6 +156,8 @@ helm upgrade --install zdb deploy/helm/zdb \
 | `replicaCount` | `3` | Number of `zdb-core` StatefulSet replicas |
 | `image.repository` | `ghcr.io/ludoviclafole/zdb-core` | Container image repository |
 | `image.tag` | `"0.1.0"` | Container image tag |
+| `podSecurityContext` | `runAsNonRoot: true`, `seccompProfile: RuntimeDefault` | Pod-level security context (`uid/gid/fsGroup: 10001`, `RuntimeDefault` seccomp) |
+| `containerSecurityContext` | `readOnlyRootFilesystem: true`, `drop: [ALL]` | Hardened container security context (`allowPrivilegeEscalation: false`, `runAsNonRoot: true`, `RuntimeDefault` seccomp, paired with writable `/tmp` `emptyDir`) |
 | `service.adminPort` | `""` | Optional override for admin HTTP port (defaults to `service.ports.httpAdmin`) |
 | `service.ports.httpAdmin` | `8080` | Admin HTTP / health / metrics port |
 | `service.ports.coreRpc` | `9090` | Internal binary RPC port for stateless gateways |
@@ -142,11 +166,19 @@ helm upgrade --install zdb deploy/helm/zdb \
 | `metrics.prometheusScrape` | `true` | Emit default `prometheus.io/*` pod annotations |
 | `metrics.prometheusPort` | `""` | Optional override for `prometheus.io/port` (defaults to `service.adminPort` / `httpAdmin`) |
 | `config.blockCacheMb` | `256` | SSTable block cache size in MiB |
-| `config.archiveEndpoint` | `""` | External S3/GCS-compatible archive URL (empty = local PVC only) |
+| `config.archiveEndpoint` | `""` | External S3/GCS-compatible archive URL (empty = local PVC only; also accepts `archive.enabled=true` + `archive.endpoint`) |
 | `config.archiveBucket` | `zdb-backups` | Archive bucket name |
+| `config.archiveRegion` | `""` | Optional S3 region (`ZDB_ARCHIVE_REGION`) for AWS SigV4 signing |
 | `secrets.existingSecret` | `zdb-cluster-secret` | Name of Kubernetes Secret with `gateway-secret` and `raft-secret` |
 | `secrets.gatewaySecretPrevKey` | `""` | Optional Secret key injected as `ZDB_GATEWAY_SECRET_PREV` (`optional: true`) during rolling rotation |
 | `secrets.raftSecretPrevKey` | `""` | Optional Secret key injected as `ZDB_RAFT_SECRET_PREV` (`optional: true`) during rolling rotation |
+| `secrets.archiveAccessKeyIdKey` | `""` | Optional Secret key injected as `ZDB_ARCHIVE_ACCESS_KEY_ID` (AWS SigV4) |
+| `secrets.archiveSecretAccessKeyKey` | `""` | Optional Secret key injected as `ZDB_ARCHIVE_SECRET_ACCESS_KEY` (AWS SigV4) |
+| `secrets.archiveSessionTokenKey` | `""` | Optional Secret key injected as `ZDB_ARCHIVE_SESSION_TOKEN` (`optional: true`) |
+| `secrets.archiveSigningKeyKey` | `""` | Optional Secret key injected as `ZDB_ARCHIVE_SIGNING_KEY` (HMAC-SHA256 backup & WAL PITR integrity) |
+| `secrets.archiveBearerTokenKey` | `""` | Optional Secret key injected as `ZDB_ARCHIVE_BEARER_TOKEN` |
+| `extraEnv` | `[]` | Additional container `env` entries appended to `zdb-core` |
+| `extraEnvFrom` | `[]` | Additional container `envFrom` sources (`secretRef` / `configMapRef`) |
 | `persistence.size` | `100Gi` | PersistentVolumeClaim size per replica |
 
 ## Validation

@@ -3858,3 +3858,217 @@ test "security.http: unauthenticated /readyz in auth mode omits epoch/seq/raft m
         try testing.expect(std.mem.find(u8, r_admin_503.body, "\"database_epoch\":") != null);
     }
 }
+
+test "security.http: deterministic OOM allocation-failure sweep across all admin_http ownership sites leaks 0 bytes" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/admin_http_oom_sweep", .{&tmp.sub_path});
+    defer testing.allocator.free(data_path);
+
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=single-node",
+        "--listen=127.0.0.1:0",
+        "--data-dir",
+        data_path,
+        "--dev",
+    }, null);
+    defer cfg.deinit();
+
+    const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+    defer rt.destroy();
+
+    // Seed a policy, an author doc, and a post doc with references so every parser + execution + serializer path allocates.
+    try rt.rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId",
+        .can_get = "isMember($orgId) && (record.owner == auth.uid || 'editor' in auth.claims.roles)",
+        .can_list = "isMember($orgId) && (record.owner == auth.uid || 'editor' in auth.claims.roles)",
+        .can_create = "isMember($orgId)",
+        .can_update = "isMember($orgId)",
+        .can_delete = "isMember($orgId)",
+    });
+    _ = try rt.membership_store.grantMembership("acme", "alice", "editor");
+
+    {
+        const author_val = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "name", .value = .{ .string = "Alice Author" } },
+        });
+        defer author_val.deinit(testing.allocator);
+        (try rt.partition_engine.mutate(.{
+            .client_id = "seed",
+            .mutation_id = "seed-author",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/users/alice"),
+            .payload = author_val,
+        }, null)).deinit(testing.allocator);
+
+        const post_val = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "author_ref", .value = .{ .reference = try Path.parse("/orgs/acme/users/alice") } },
+            .{ .key = "body", .value = .{ .string = "hello deterministic oom sweep world" } },
+            .{ .key = "owner", .value = .{ .string = "alice" } },
+            .{ .key = "score", .value = .{ .int64 = 42 } },
+            .{ .key = "status", .value = .{ .string = "open" } },
+            .{ .key = "title", .value = .{ .string = "Post One" } },
+        });
+        defer post_val.deinit(testing.allocator);
+        (try rt.partition_engine.mutate(.{
+            .client_id = "seed",
+            .mutation_id = "seed-post-1",
+            .op = .set,
+            .path = try Path.parse("/orgs/acme/posts/p1"),
+            .payload = post_val,
+        }, null)).deinit(testing.allocator);
+    }
+
+    const admin_claims = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "role", .value = .{ .string = "admin" } },
+    });
+    defer admin_claims.deinit(testing.allocator);
+    const admin_auth = AuthContext{
+        .uid = "ops-admin",
+        .claims = admin_claims,
+        .security_version = rt.security_tracker.currentVersion(),
+        .authenticated = true,
+    };
+
+    const admin_http = server.admin_http;
+    const Action = http_ws.AdminSecurityAction;
+
+    // Helper: sweeps every allocation index with FailingAllocator until the handler runs without hitting an induced failure.
+    // Verifies zero leaks and zero double-frees under `testing.allocator` on EVERY single allocation failure point.
+    const SweepHelper = struct {
+        fn sweepAdminSecurity(
+            runtime: *ServerRuntime,
+            auth_opt: ?AuthContext,
+            action: Action,
+            body: []const u8,
+            expected_final_status: u16,
+        ) !usize {
+            var fail_idx: usize = 0;
+            while (fail_idx < 4096) : (fail_idx += 1) {
+                var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_idx });
+                const fa_alloc = fa.allocator();
+                const maybe_res = admin_http.handleAdminSecurity(
+                    runtime,
+                    fa_alloc,
+                    auth_opt,
+                    @backingInt(action),
+                    body,
+                );
+                if (maybe_res) |res| {
+                    defer fa_alloc.free(res.body);
+                    if (!fa.has_induced_failure) {
+                        try testing.expectEqual(expected_final_status, res.status_code);
+                        return fail_idx;
+                    }
+                } else |err| {
+                    try testing.expectEqual(error.OutOfMemory, err);
+                    try testing.expect(fa.has_induced_failure);
+                }
+            }
+            return error.TestUnexpectedResult;
+        }
+    };
+
+    // 1. `/admin/rls/simulate`: exercises BOTH `auth.claims` and `auth.roles` ownership sites (server/admin_http.zig:585-658),
+    //    plus `auth.role`, `record`, `new_record`, `memberships`, and expression simulation.
+    {
+        const sim_body =
+            \\{"path":"/orgs/acme/posts/p1","operation":"update","auth":{"uid":"alice","authenticated":true,"role":"editor","roles":["editor","viewer"],"claims":{"tenant":"acme","dept":"eng","nested":{"tags":["a","b"]}}},"record":{"owner":"alice","title":"old"},"new_record":{"owner":"alice","title":"new"},"memberships":[{"org_id":"acme","uid":"alice","role":"editor"}]}
+        ;
+        const allocs = try SweepHelper.sweepAdminSecurity(rt, admin_auth, .simulate_rls, sim_body, 200);
+        try testing.expect(allocs > 15);
+
+        // Also sweep malformed `auth.claims` and `auth.roles` error paths under OOM
+        const sim_bad_claims =
+            \\{"path":"/orgs/acme/posts/p1","operation":"get","auth":{"uid":"alice","claims":{"ok":"val","bad":{"$ref":"not-a-path"}}}}
+        ;
+        _ = try SweepHelper.sweepAdminSecurity(rt, admin_auth, .simulate_rls, sim_bad_claims, 400);
+
+        const sim_bad_roles =
+            \\{"path":"/orgs/acme/posts/p1","operation":"get","auth":{"uid":"alice","claims":{"ok":"val"},"roles":[{"$ref":"not-a-path"}]}}
+        ;
+        _ = try SweepHelper.sweepAdminSecurity(rt, admin_auth, .simulate_rls, sim_bad_roles, 400);
+    }
+
+    // 2. `/admin/query`: exercises `filters`, `or_groups` (multi-group), `order_by`, `projection` (with duplicates),
+    //    `include_refs`, AND BOTH `impersonate.claims` + `impersonate.roles` ownership sites (server/admin_http.zig:925-1209).
+    {
+        const query_body =
+            \\{"collection":"/orgs/acme/posts","filters":[{"field":"status","op":"==","value":"open"},{"field":"score","op":">=","value":10}],"or_groups":[[{"field":"owner","op":"==","value":"alice"},{"field":"score","op":">","value":1}],[{"field":"title","op":"==","value":"Post One"}]],"order_by":[{"field":"score","direction":"desc"}],"projection":["title","owner","title","score"],"include_refs":["author_ref"],"limit":5,"impersonate":{"uid":"alice","claims":{"tenant":"acme","nested":{"k":["v1","v2"]}},"roles":["editor","viewer"]}}
+        ;
+        const allocs = try SweepHelper.sweepAdminSecurity(rt, admin_auth, .json_query, query_body, 200);
+        try testing.expect(allocs > 25);
+
+        // Also sweep malformed `or_groups`, `impersonate.claims`, and `impersonate.roles` error paths under OOM
+        const query_bad_og =
+            \\{"collection":"/orgs/acme/posts","or_groups":[[{"field":"owner","op":"==","value":"alice"}],[{"field":"x","op":"==","value":"heap-str"},{}]]}
+        ;
+        _ = try SweepHelper.sweepAdminSecurity(rt, admin_auth, .json_query, query_bad_og, 400);
+
+        const query_bad_imp_claims =
+            \\{"collection":"/orgs/acme/posts","impersonate":{"uid":"alice-heap-dup","claims":{"ok":"yes","bad":{"$ref":"not-a-path"}}}}
+        ;
+        _ = try SweepHelper.sweepAdminSecurity(rt, admin_auth, .json_query, query_bad_imp_claims, 400);
+
+        const query_bad_imp_roles =
+            \\{"collection":"/orgs/acme/posts","impersonate":{"uid":"alice-heap-dup","claims":{"ok":"yes"},"roles":[{"$ref":"not-a-path"}]}}
+        ;
+        _ = try SweepHelper.sweepAdminSecurity(rt, admin_auth, .json_query, query_bad_imp_roles, 400);
+    }
+
+    // 3. `/admin/schema` boundary registration, schema rule upsert, index creation, and GET schema inspection
+    {
+        const boundary_body =
+            \\{"pattern":"/orgs/$orgId/docs/$docId","partition_source":"$orgId","partition_is_literal":false,"bucket_count":4}
+        ;
+        const b_allocs = try SweepHelper.sweepAdminSecurity(rt, admin_auth, .register_boundary, boundary_body, 200);
+        try testing.expect(b_allocs > 5);
+
+        const schema_rule_body =
+            \\{"collection_pattern":"/orgs/$orgId/posts/$postId","mode":"strict","strict_fields":false,"fields":[{"name":"title","type":"string","required":true,"nullable":false},{"name":"score","type":"int64","required":false,"nullable":true},{"name":"status","type":"string","required":true,"nullable":false}]}
+        ;
+        var s_fail_idx: usize = 0;
+        while (s_fail_idx < 4096) : (s_fail_idx += 1) {
+            var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = s_fail_idx });
+            const fa_alloc = fa.allocator();
+            const maybe_res = admin_http.handleAdminSchemaRulesHttp(rt, fa_alloc, admin_auth, "POST", "", schema_rule_body);
+            if (maybe_res) |res| {
+                defer fa_alloc.free(res.body);
+                if (!fa.has_induced_failure) {
+                    try testing.expectEqual(@as(u16, 200), res.status_code);
+                    break;
+                }
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                try testing.expect(fa.has_induced_failure);
+            }
+        }
+        try testing.expect(s_fail_idx > 10 and s_fail_idx < 4096);
+
+        const index_body =
+            \\{"id":901,"name":"idx_posts_status_score","collection_pattern":"/orgs/$orgId/posts/$postId","kind":"composite","fields":[{"name":"status","direction":"asc"},{"name":"score","direction":"desc"}]}
+        ;
+        var i_fail_idx: usize = 0;
+        while (i_fail_idx < 4096) : (i_fail_idx += 1) {
+            // Reset index 901 between iterations so every fail_idx exercises the full creation + response path deterministically.
+            _ = rt.partition_engine.index_mgr.removeIndex(901);
+            var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i_fail_idx });
+            const fa_alloc = fa.allocator();
+            const maybe_res = admin_http.handleAdminIndexHttp(rt, fa_alloc, admin_auth, "POST", "", index_body);
+            if (maybe_res) |res| {
+                defer fa_alloc.free(res.body);
+                if (!fa.has_induced_failure) {
+                    try testing.expectEqual(@as(u16, 200), res.status_code);
+                    break;
+                }
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                try testing.expect(fa.has_induced_failure);
+            }
+        }
+        try testing.expect(i_fail_idx > 3 and i_fail_idx < 4096);
+
+        const g_allocs = try SweepHelper.sweepAdminSecurity(rt, admin_auth, .get_schema, "", 200);
+        try testing.expect(g_allocs > 3);
+    }
+}

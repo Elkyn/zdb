@@ -725,7 +725,7 @@ fn runE2ePointGetConcurrent(
     var merged = try LatencyRecorder.initCapacity(allocator, total_ops);
     defer merged.deinit();
     for (workers) |w| {
-        for (w.lat.samples_ns.items) |s| try merged.recordNs(s);
+        try merged.merge(&w.lat);
     }
     const sum = merged.summarize();
 
@@ -960,7 +960,7 @@ fn runE2eWritesConcurrent(
     var merged = try LatencyRecorder.initCapacity(allocator, total_ops);
     defer merged.deinit();
     for (workers) |w| {
-        for (w.lat.samples_ns.items) |s| try merged.recordNs(s);
+        try merged.merge(&w.lat);
     }
     const sum = merged.summarize();
 
@@ -1307,7 +1307,7 @@ fn runE2eRealtimeFanout(
     var merged = try LatencyRecorder.initCapacity(allocator, total_deliveries);
     defer merged.deinit();
     for (subs) |s| {
-        for (s.lat.samples_ns.items) |sample| try merged.recordNs(sample);
+        try merged.merge(&s.lat);
     }
     const sum = merged.summarize();
 
@@ -1691,7 +1691,7 @@ fn runE2eAuthJwtRls(
     var merged = try LatencyRecorder.initCapacity(allocator, total_ops);
     defer merged.deinit();
     for (workers) |w| {
-        for (w.lat.samples_ns.items) |s| try merged.recordNs(s);
+        try merged.merge(&w.lat);
     }
     const sum = merged.summarize();
 

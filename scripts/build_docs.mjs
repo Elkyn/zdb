@@ -89,6 +89,7 @@ const FORBIDDEN_PATTERNS = [
   { regex: /\bZDB_HEALTH_PATH\b/g, reason: "Unsupported/phantom env var ZDB_HEALTH_PATH (/healthz path is fixed)" },
   { regex: /\bZDB_MESSAGE_BUCKETS\b/g, reason: "Deprecated/unused env var ZDB_MESSAGE_BUCKETS" },
   { regex: /--message-buckets\b/g, reason: "Deprecated/unused CLI flag --message-buckets" },
+  { regex: /Gateway serves \/ws\b/g, reason: "Stale Gateway route wording (Gateway serves both /ws and /v1/ws)" },
 ];
 
 const FORBIDDEN_CHECK_FILES = [
@@ -870,8 +871,10 @@ function runChecks() {
   // 5. Verify zero duplicate YAML keys in deploy/docker-compose.yml
   verifyNoDuplicateYamlKeys(path.join(REPO_ROOT, "deploy", "docker-compose.yml"), errors);
 
-  // 6. Verify operational reference parity in docs/docs.html (HTML <-> Markdown security/ops parity)
+  // 6. Verify operational reference parity in docs/docs.html, docs/SPEC_SEMANTIC_CONTRACT.md, and docs/DEPLOY_TOPOLOGIES.md
   verifyDocsHtmlOperationalParity(errors);
+  verifySemanticContractParity(errors);
+  verifyDeployTopologiesParity(errors);
 
   return { errors, checkedHtmlCount: htmlFiles.length, checkedSpecCount: specResults.length };
 }
@@ -884,6 +887,7 @@ function verifyDocsHtmlOperationalParity(errors) {
   }
 
   const decodedText = htmlToDecodedTextPreservingLines(fs.readFileSync(docsHtmlPath, "utf8"));
+  const normalizedText = decodedText.replace(/\s+/g, " ").toLowerCase();
   const requiredTokens = [
     {
       token: "--archive-signing-key-file",
@@ -914,14 +918,204 @@ function verifyDocsHtmlOperationalParity(errors) {
       reason: "Post-upgrade principal-scoped receipt isolation wording missing from docs/docs.html",
     },
     {
+      token: "principal_key",
+      reason: "Principal-scoped receipt key tuple missing from docs/docs.html",
+    },
+    {
       token: "request_hash == null",
       reason: "Pre-upgrade legacy receipt fallback condition (request_hash == null) missing from docs/docs.html",
+    },
+    {
+      token: "IDEMPOTENCY_CONFLICT",
+      reason: "SHA-256 request fingerprint IDEMPOTENCY_CONFLICT semantics missing from docs/docs.html",
+    },
+    {
+      token: "before RECEIPT_EXPIRED",
+      reason: "Write-RLS-before-RECEIPT_EXPIRED ordering missing from docs/docs.html",
+    },
+    {
+      token: "include_refs",
+      reason: "include_refs resource budget documentation missing from docs/docs.html",
+    },
+    {
+      token: "256 distinct canonical targets",
+      reason: "include_refs 256-target cap missing from docs/docs.html",
+    },
+    {
+      token: "4 MiB cumulative decoded bytes",
+      reason: "include_refs 4 MiB decoded byte cap missing from docs/docs.html",
+    },
+    {
+      token: "4096 bytes",
+      reason: "Fulltext 4096-byte query text cap missing from docs/docs.html",
+    },
+    {
+      token: "64",
+      reason: "Fulltext 64 unique query tokens cap missing from docs/docs.html",
+    },
+    {
+      token: "4 MiB per view",
+      reason: "Class B 4 MiB per-view memory budget missing from docs/docs.html",
+    },
+    {
+      token: "16 MiB per tenant/principal",
+      reason: "Class B 16 MiB per-tenant/principal memory budget missing from docs/docs.html",
+    },
+    {
+      token: "128 MiB global",
+      reason: "Class B 128 MiB global memory budget missing from docs/docs.html",
+    },
+    {
+      token: "security_revoked",
+      reason: "Class B immediate FORCE_RESYNC security_revoked behavior missing from docs/docs.html",
+    },
+    {
+      token: "both /ws and /v1/ws",
+      reason: "Gateway /ws and /v1/ws routing parity missing from docs/docs.html",
+    },
+    {
+      token: "single-node, Core, and Gateway",
+      reason: "Unified single-node/Core/Gateway /readyz redaction missing from docs/docs.html",
+    },
+    {
+      token: '{"ready":true}',
+      reason: 'Minimal {"ready":true} unauthenticated /readyz payload missing from docs/docs.html',
+    },
+    {
+      token: '{"ready":false}',
+      reason: 'Minimal {"ready":false} unauthenticated /readyz payload missing from docs/docs.html',
     },
   ];
 
   for (const req of requiredTokens) {
-    if (!decodedText.toLowerCase().includes(req.token.toLowerCase())) {
+    if (!normalizedText.includes(req.token.toLowerCase())) {
       errors.push(`HTML PARITY MISSING: docs/docs.html must document "${req.token}" — ${req.reason}`);
+    }
+  }
+}
+
+function verifySemanticContractParity(errors) {
+  const specPath = path.join(DOCS_DIR, "SPEC_SEMANTIC_CONTRACT.md");
+  if (!fs.existsSync(specPath)) {
+    errors.push("MISSING FILE: docs/SPEC_SEMANTIC_CONTRACT.md not found for spec parity check");
+    return;
+  }
+
+  const normalizedText = fs
+    .readFileSync(specPath, "utf8")
+    .replace(/[`*]/g, "")
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+
+  const requiredTokens = [
+    {
+      token: "(partition_id, principal_key, client_id, mutation_id)",
+      reason: "Principal-scoped receipt key tuple missing from docs/SPEC_SEMANTIC_CONTRACT.md",
+    },
+    {
+      token: "request_hash == null",
+      reason: "Safe legacy receipt fallback (request_hash == null) missing from docs/SPEC_SEMANTIC_CONTRACT.md",
+    },
+    {
+      token: "IDEMPOTENCY_CONFLICT",
+      reason: "SHA-256 request fingerprint IDEMPOTENCY_CONFLICT rule missing from docs/SPEC_SEMANTIC_CONTRACT.md",
+    },
+    {
+      token: "RECEIPT_EXPIRED",
+      reason: "RECEIPT_EXPIRED rule missing from docs/SPEC_SEMANTIC_CONTRACT.md",
+    },
+    {
+      token: "Authorization-Before-Expiry Ordering",
+      reason: "Write-RLS-before-RECEIPT_EXPIRED ordering missing from docs/SPEC_SEMANTIC_CONTRACT.md",
+    },
+    {
+      token: "include_refs",
+      reason: "include_refs budget subsection missing from docs/SPEC_SEMANTIC_CONTRACT.md",
+    },
+    {
+      token: "256 distinct canonical targets",
+      reason: "include_refs 256-target cap missing from docs/SPEC_SEMANTIC_CONTRACT.md",
+    },
+    {
+      token: "4 MiB cumulative decoded bytes",
+      reason: "include_refs 4 MiB decoded byte cap missing from docs/SPEC_SEMANTIC_CONTRACT.md",
+    },
+    {
+      token: "4096-byte",
+      reason: "Fulltext 4096-byte query text cap missing from docs/SPEC_SEMANTIC_CONTRACT.md",
+    },
+    {
+      token: "256-byte",
+      reason: "Fulltext 256-byte field name cap missing from docs/SPEC_SEMANTIC_CONTRACT.md",
+    },
+    {
+      token: "64 unique query tokens",
+      reason: "Fulltext 64 unique query tokens cap missing from docs/SPEC_SEMANTIC_CONTRACT.md",
+    },
+    {
+      token: "rls_filtered",
+      reason: "Residual-RLS rls_filtered isolation missing from docs/SPEC_SEMANTIC_CONTRACT.md",
+    },
+    {
+      token: "authorized_scanned",
+      reason: "Residual-RLS authorized_scanned isolation missing from docs/SPEC_SEMANTIC_CONTRACT.md",
+    },
+    {
+      token: "4 MiB per view",
+      reason: "Class B 4 MiB per-view memory budget missing from docs/SPEC_SEMANTIC_CONTRACT.md",
+    },
+    {
+      token: "16 MiB per tenant/principal",
+      reason: "Class B 16 MiB per-tenant/principal memory budget missing from docs/SPEC_SEMANTIC_CONTRACT.md",
+    },
+    {
+      token: "128 MiB global",
+      reason: "Class B 128 MiB global memory budget missing from docs/SPEC_SEMANTIC_CONTRACT.md",
+    },
+    {
+      token: "security_revoked",
+      reason: "Class B security_revoked FORCE_RESYNC rule missing from docs/SPEC_SEMANTIC_CONTRACT.md",
+    },
+  ];
+
+  for (const req of requiredTokens) {
+    if (!normalizedText.includes(req.token.toLowerCase())) {
+      errors.push(`SPEC PARITY MISSING: docs/SPEC_SEMANTIC_CONTRACT.md must document "${req.token}" — ${req.reason}`);
+    }
+  }
+}
+
+function verifyDeployTopologiesParity(errors) {
+  const deployPath = path.join(DOCS_DIR, "DEPLOY_TOPOLOGIES.md");
+  if (!fs.existsSync(deployPath)) {
+    errors.push("MISSING FILE: docs/DEPLOY_TOPOLOGIES.md not found for /readyz parity check");
+    return;
+  }
+
+  const normalizedText = fs
+    .readFileSync(deployPath, "utf8")
+    .replace(/[`*]/g, "")
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+
+  const requiredTokens = [
+    {
+      token: "single-node, Core, and Gateway",
+      reason: "Unified single-node/Core/Gateway /readyz redaction missing from docs/DEPLOY_TOPOLOGIES.md",
+    },
+    {
+      token: '{"ready":true}',
+      reason: 'Minimal {"ready":true} unauthenticated /readyz payload missing from docs/DEPLOY_TOPOLOGIES.md',
+    },
+    {
+      token: '{"ready":false}',
+      reason: 'Minimal {"ready":false} unauthenticated /readyz payload missing from docs/DEPLOY_TOPOLOGIES.md',
+    },
+  ];
+
+  for (const req of requiredTokens) {
+    if (!normalizedText.includes(req.token.toLowerCase())) {
+      errors.push(`DEPLOY PARITY MISSING: docs/DEPLOY_TOPOLOGIES.md must document "${req.token}" — ${req.reason}`);
     }
   }
 }

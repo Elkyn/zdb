@@ -285,9 +285,11 @@
 </li>
 <li><strong><code>GET /readyz</code></strong>:
 <ul>
+<li><strong>Unified Unauthenticated Redaction (Single-Node, Core &amp; Gateway)</strong>: Across <strong>single-node, Core, and Gateway</strong>, whenever authentication is enabled (a JWT verifier is configured and anonymous dev mode is disabled), unauthenticated <code>/readyz</code> requests return only minimal <code>{&quot;ready&quot;:true}</code> (<code>200 OK</code>) or <code>{&quot;ready&quot;:false}</code> (<code>503 Service Unavailable</code>). Detailed internal diagnostics (<code>database_epoch</code>, <code>current_seq</code>, Raft role/term/leader/group status, or Gateway backend metadata) are returned only when authenticated with a monitoring (<code>role: &quot;metrics&quot;</code>) or admin bearer JWT, <strong>or</strong> when no JWT verifier (<code>ZDB_JWKS_URL</code> / <code>ZDB_JWT_HS256_SECRET</code>) is configured or anonymous dev mode is enabled.
+</li>
 <li><strong>Single-Node &amp; Core modes</strong>: Lock-free readiness probe (<code>server/http_ws.zig</code>) reporting cached runtime readiness (<code>ready_atomic</code>), LSM poison status (<code>!lsm.isPoisoned()</code>), and cached per-group Raft health (<code>consecutive_step_errors &lt; 3</code> across all groups, refreshed asynchronously). It does <strong>not</strong> perform a synchronous quorum round-trip or unconditionally prove a reachable leader on every probe.
 </li>
-<li><strong>Gateway mode</strong>: Pings a configured Core RPC endpoint and returns <code>200 OK</code> (<code>{&quot;ready&quot;:true}</code>) when reachable (<code>503</code> otherwise); detailed backend status (<code>mode</code>, <code>database_epoch</code>, <code>current_seq</code>) is included when authenticated with monitoring (<code>role: &quot;metrics&quot;</code>) or admin JWT credentials, <strong>or</strong> when no JWT verifier (<code>ZDB_JWKS_URL</code> / <code>ZDB_JWT_HS256_SECRET</code>) is configured or anonymous dev mode is enabled.
+<li><strong>Gateway mode</strong>: Pings a configured Core RPC endpoint and returns <code>200 OK</code> when reachable (<code>503</code> otherwise), applying the same authentication redaction rule before including <code>mode</code>, <code>database_epoch</code>, and <code>current_seq</code>.
 </li>
 </ul>
 </li>

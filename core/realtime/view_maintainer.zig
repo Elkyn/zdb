@@ -377,6 +377,7 @@ pub const ViewEvalOutput = struct {
     subscriber_ids: []const u64,
     deltas: []ViewDelta,
     budget_exceeded: bool = false,
+    revoked: bool = false,
 
     pub fn deinit(self: ViewEvalOutput, allocator: Allocator) void {
         for (self.deltas) |d| d.deinit(allocator);
@@ -582,9 +583,13 @@ pub const ViewMaintainer = struct {
         if (self.by_view_key.get(composite_key)) |vid| {
             const view = self.views.get(vid).?;
             if (view.security_version < cur_sec_ver) {
-                const deltas = try self.refreshViewFromStorage(self.allocator, view, cur_sec_ver);
-                for (deltas) |d| d.deinit(self.allocator);
-                self.allocator.free(deltas);
+                if (self.refreshViewFromStorage(self.allocator, view, cur_sec_ver)) |deltas| {
+                    for (deltas) |d| d.deinit(self.allocator);
+                    self.allocator.free(deltas);
+                } else |err| switch (err) {
+                    error.ViewAccessRevoked => {},
+                    else => return err,
+                }
             }
             if (!self.canAttachTenantToExistingView(view, tenant_key)) {
                 return error.ViewMemoryBudgetExceeded;
@@ -1103,6 +1108,15 @@ pub const ViewMaintainer = struct {
             const view = vp.*;
             if (view.security_version >= new_security_version) continue;
             const deltas = self.refreshViewFromStorage(allocator, view, new_security_version) catch |err| switch (err) {
+                error.ViewAccessRevoked => {
+                    try out.append(allocator, .{
+                        .view_id = view.view_id,
+                        .subscriber_ids = view.subscribers.items,
+                        .deltas = try allocator.alloc(ViewDelta, 0),
+                        .revoked = true,
+                    });
+                    continue;
+                },
                 error.ViewMemoryBudgetExceeded => {
                     for (view.items.items) |r| r.deinit(self.allocator);
                     view.items.clearRetainingCapacity();
@@ -1513,7 +1527,7 @@ pub const ViewMaintainer = struct {
         new_sec_ver: u64,
     ) anyerror![]ViewDelta {
         const deltas = self.reconcileViewWithRescan(allocator, view, view.last_revision, view.last_ordinal) catch |err| {
-            // Fail closed on any refresh failure (e.g. ViewMemoryBudgetExceeded or OOM):
+            // Fail closed on any refresh failure (e.g. ViewAccessRevoked, ViewMemoryBudgetExceeded, or OOM):
             // immediately purge stale cached items so no retry can serve revoked rows,
             // and keep `view.security_version` un-advanced so subsequent reconciliation still runs.
             for (view.items.items) |r| r.deinit(self.allocator);
@@ -1536,7 +1550,7 @@ pub const ViewMaintainer = struct {
             for (view.items.items) |r| r.deinit(self.allocator);
             view.items.clearRetainingCapacity();
             self.applyViewRetainedBytes(view, 0);
-            return try allocator.alloc(ViewDelta, 0);
+            return error.ViewAccessRevoked;
         }
         const ast = view.spec.asFullQueryAst(null, null);
         const out = try Executor.execute(self.allocator, self.partition_engine, ast, view.auth, view.budget);
@@ -1545,13 +1559,13 @@ pub const ViewMaintainer = struct {
             for (view.items.items) |r| r.deinit(self.allocator);
             view.items.clearRetainingCapacity();
             self.applyViewRetainedBytes(view, 0);
-            return try allocator.alloc(ViewDelta, 0);
+            return error.ViewAccessRevoked;
         }
         if (out.ok.explain.plan_kind == .short_circuit_denied) {
             for (view.items.items) |r| r.deinit(self.allocator);
             view.items.clearRetainingCapacity();
             self.applyViewRetainedBytes(view, 0);
-            return try allocator.alloc(ViewDelta, 0);
+            return error.ViewAccessRevoked;
         }
 
         const new_items = out.ok.items;

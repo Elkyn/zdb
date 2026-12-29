@@ -3,6 +3,20 @@
 {{- $adminPort := include "zdb.adminPort" . | int -}}
 {{- $coreRpcPort := int .Values.service.ports.coreRpc -}}
 {{- $raftPort := int .Values.service.ports.raft -}}
+{{- $archiveEndpoint := .Values.config.archiveEndpoint -}}
+{{- $archiveBucket := .Values.config.archiveBucket -}}
+{{- $archiveRegion := .Values.config.archiveRegion -}}
+{{- if .Values.archive -}}
+{{- if and (not $archiveEndpoint) .Values.archive.enabled .Values.archive.endpoint -}}
+{{- $archiveEndpoint = .Values.archive.endpoint -}}
+{{- end -}}
+{{- if .Values.archive.bucket -}}
+{{- $archiveBucket = .Values.archive.bucket -}}
+{{- end -}}
+{{- if and (not $archiveRegion) .Values.archive.region -}}
+{{- $archiveRegion = .Values.archive.region -}}
+{{- end -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -51,6 +65,10 @@ spec:
         - name: zdb-core
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.containerSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           ports:
             - name: http-admin
               containerPort: {{ $adminPort }}
@@ -96,11 +114,15 @@ spec:
             - name: ZDB_RAFT_PEERS
               value: "{{- range $i := until (int .Values.replicaCount) -}}{{- if gt $i 0 -}},{{- end -}}{{ add $i 1 }}={{ $fullName }}-{{ $i }}.{{ $headless }}.{{ $.Release.Namespace }}.svc.cluster.local:{{ $raftPort }}{{- end -}}"
             {{- end }}
-            {{- if .Values.config.archiveEndpoint }}
+            {{- if $archiveEndpoint }}
             - name: ZDB_ARCHIVE_ENDPOINT
-              value: {{ .Values.config.archiveEndpoint | quote }}
+              value: {{ $archiveEndpoint | quote }}
             - name: ZDB_ARCHIVE_BUCKET
-              value: {{ .Values.config.archiveBucket | quote }}
+              value: {{ $archiveBucket | quote }}
+            {{- if $archiveRegion }}
+            - name: ZDB_ARCHIVE_REGION
+              value: {{ $archiveRegion | quote }}
+            {{- end }}
             {{- end }}
             - name: ZDB_BACKUP_INTERVAL_SEC
               value: {{ .Values.config.backupIntervalSec | quote }}
@@ -148,6 +170,49 @@ spec:
                   key: {{ .Values.secrets.raftSecretPrevKey }}
                   optional: true
             {{- end }}
+            {{- if .Values.secrets.archiveAccessKeyIdKey }}
+            - name: ZDB_ARCHIVE_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret }}
+                  key: {{ .Values.secrets.archiveAccessKeyIdKey }}
+            {{- end }}
+            {{- if .Values.secrets.archiveSecretAccessKeyKey }}
+            - name: ZDB_ARCHIVE_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret }}
+                  key: {{ .Values.secrets.archiveSecretAccessKeyKey }}
+            {{- end }}
+            {{- if .Values.secrets.archiveSessionTokenKey }}
+            - name: ZDB_ARCHIVE_SESSION_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret }}
+                  key: {{ .Values.secrets.archiveSessionTokenKey }}
+                  optional: true
+            {{- end }}
+            {{- if .Values.secrets.archiveSigningKeyKey }}
+            - name: ZDB_ARCHIVE_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret }}
+                  key: {{ .Values.secrets.archiveSigningKeyKey }}
+            {{- end }}
+            {{- if .Values.secrets.archiveBearerTokenKey }}
+            - name: ZDB_ARCHIVE_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret }}
+                  key: {{ .Values.secrets.archiveBearerTokenKey }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           livenessProbe:
             httpGet:
               path: {{ .Values.probes.liveness.path }}
@@ -169,11 +234,15 @@ spec:
           volumeMounts:
             - name: zdb-data
               mountPath: {{ .Values.config.dataDir }}
-      {{- if not .Values.persistence.enabled }}
+            - name: tmp
+              mountPath: /tmp
       volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if not .Values.persistence.enabled }}
         - name: zdb-data
           emptyDir: {}
-      {{- end }}
+        {{- end }}
   {{- if .Values.persistence.enabled }}
   volumeClaimTemplates:
     - metadata:

@@ -166,9 +166,12 @@ pub fn encodeRecordPrefixRange(allocator: Allocator, partition_id: []const u8, p
         try start.appendSlice(allocator, &.{ 0x00, 0x01 });
     }
 
+    const owned_start = try start.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_start);
+    const owned_end = try end.toOwnedSlice(allocator);
     return .{
-        .start = try start.toOwnedSlice(allocator),
-        .end = try end.toOwnedSlice(allocator),
+        .start = owned_start,
+        .end = owned_end,
     };
 }
 

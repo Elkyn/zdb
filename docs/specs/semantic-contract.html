@@ -277,11 +277,15 @@
 </li>
 </ul>
 </li>
-<li><strong>Idempotency &amp; GC Floor</strong>:
+<li><strong>Idempotency, Receipts &amp; GC Floor</strong>:
 <ul>
-<li>Receipt lookup <code>(partition_id, client_id, mutation_id)</code> returns stored <code>MutationReceipt</code> without re-execution.
+<li><strong>Principal-Scoped Receipt Keys</strong>: Post-upgrade mutation receipts are keyed by <code>(partition_id, principal_key, client_id, mutation_id)</code> — where <code>principal_key</code> is derived from the authenticated caller&#39;s <code>sub</code> (or the shared anonymous namespace in anonymous <code>--dev</code> mode) — preventing cross-principal replay, cache poisoning, or receipt squatting. Matching receipts return the stored <code>MutationReceipt</code> without re-execution.
 </li>
-<li>Unseen mutations with <code>base_revision != 0 &amp;&amp; base_revision &lt; gc_floor_revision</code> fail with <code>RECEIPT_EXPIRED</code>.
+<li><strong>Safe Legacy Fallback</strong>: If no principal-scoped receipt exists, lookup falls back to the legacy raw key <code>(partition_id, client_id, mutation_id)</code> <strong>strictly</strong> for pre-upgrade entries with <code>request_hash == null</code>. Post-upgrade entries with a non-null <code>request_hash</code> never match across principals.
+</li>
+<li><strong>SHA-256 Request Fingerprint Validation</strong>: Post-upgrade receipts store a SHA-256 <code>request_hash</code> over the canonical operation, path, and payload. Reusing an existing <code>(partition_id, principal_key, client_id, mutation_id)</code> with a different payload or operation fails with <code>IDEMPOTENCY_CONFLICT</code>.
+</li>
+<li><strong>Authorization-Before-Expiry Ordering</strong>: Write RLS (<code>can_create</code>, <code>can_update</code>, <code>can_delete</code>) is evaluated <strong>before</strong> checking <code>base_revision != 0 &amp;&amp; base_revision &lt; gc_floor_revision</code> (<code>RECEIPT_EXPIRED</code>) across single-op mutations, transactions (<code>tx</code>), and subtree deletions (<code>deleteSubtree</code>). Unauthorized callers always receive <code>PERMISSION_DENIED</code> rather than <code>RECEIPT_EXPIRED</code>, preventing unauthorized probing of <code>gc_floor_revision</code> retention watermarks. Unseen authorized mutations with <code>base_revision != 0 &amp;&amp; base_revision &lt; gc_floor_revision</code> fail with <code>RECEIPT_EXPIRED</code>.
 </li>
 </ul>
 </li>
@@ -380,6 +384,36 @@
 </ul>
 </li>
 </ul>
+
+<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+
+</section>
+
+<section id="8-query-realtime-resource-budgets">
+<h2>8. Query &amp; Realtime Resource Budgets</h2>
+
+<p>To ensure predictable tail latency and prevent memory exhaustion or side-channel scan-budget oracles, ZDB enforces concrete server-side limits across query execution, reference resolution, fulltext search, and live-query views:</p>
+
+<ul>
+<li><strong>Query Complexity Limits</strong>: <code>max_query_filters = 64</code>, <code>max_query_order_by = 16</code>, <code>max_query_or_groups = 16</code>, <code>max_query_includes = 16</code>, <code>max_query_projections = 64</code>, and <code>max_query_projection_bytes = 4096</code>.
+</li>
+<li><strong><code>include_refs</code> Resolution Caps</strong>: Depth-1 reference batch resolution (<code>core/query/ref_resolver.zig</code>) caps each query at <strong><code>256</code> distinct canonical targets</strong> and <strong><code>4 MiB</code> cumulative decoded bytes</strong> (returning <code>QUERY_TOO_EXPENSIVE</code> when exceeded). Subpath aliases (references that do not address a canonical <code>RECORD</code> boundary) and unauthorized targets are rejected as <code>.not_found</code> without loading or disclosing parent record existence.
+</li>
+<li><strong>Fulltext Search Limits</strong>: Fulltext queries enforce a maximum <strong><code>4096</code>-byte</strong> query text, <strong><code>256</code>-byte</strong> field name, and <strong><code>64</code> unique query tokens</strong> (<code>QUERY_TOO_EXPENSIVE</code> / <code>INVALID_ARGUMENT</code>; wire decoders also reject oversized text/field payloads).
+</li>
+<li><strong>Residual-RLS Scan-Budget Isolation</strong>: Query scan-budget accounting isolates per-branch <code>rls_filtered</code> records from <code>authorized_scanned</code> so OR-branch padding cannot be used as a scan-budget oracle to probe unauthorized records in sibling branches.
+</li>
+<li><strong>Class B Live-Query View Memory Budgets &amp; Revocation</strong>: <code>ViewMaintainer</code> (<code>core/realtime/view_maintainer.zig</code>) enforces retained view memory ceilings of <strong><code>4 MiB</code> per view</strong>, <strong><code>16 MiB</code> per tenant/principal</strong>, and <strong><code>128 MiB</code> global</strong>:
+<ul>
+<li>Exceeding any view memory ceiling emits <code>FORCE_RESYNC</code> with <code>QUERY_TOO_EXPENSIVE</code> / <code>backpressure</code>.
+</li>
+<li>If an RLS policy/membership refresh exceeds view memory budgets, the engine <strong>fails closed</strong> by purging cached view state and keeping <code>security_version</code> un-advanced until the client performs a full resync.
+</li>
+<li>Outright RLS revocation immediately detaches stale view state and emits <code>FORCE_RESYNC</code> with <code>security_revoked</code>.
+</li>
+</ul>
+</li>
+</ul>
 </section>
     </main>
 
@@ -392,6 +426,7 @@
       <a href="#5-mutation-primitives-idempotency-occ-transactions">5. Mutation Primitives, Idempotency &amp; OCC Transactions</a>
       <a href="#6-optional-schemas-explicit-indexes">6. Optional Schemas &amp; Explicit Indexes</a>
       <a href="#7-compiled-v1-rls-evaluation-contract">7. Compiled V1 RLS Evaluation Contract</a>
+      <a href="#8-query-realtime-resource-budgets">8. Query &amp; Realtime Resource Budgets</a>
     </aside>
   </div>
 

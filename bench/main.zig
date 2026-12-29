@@ -355,6 +355,17 @@ fn renderJsonReport(buf: *std.ArrayList(u8), allocator: Allocator, cfg: BenchCon
             .{ r.ops, r.elapsed_ms, r.ops_per_sec, r.p50_us, r.p95_us, r.p99_us, r.p999_us },
         );
         try appendJsonEscaped(buf, allocator, r.detail);
+        if (r.compact_steps) |v| try buf.print(allocator, ", \"compact_steps\": {d}", .{v});
+        if (r.storage_before_bytes) |v| try buf.print(allocator, ", \"storage_before_bytes\": {d}", .{v});
+        if (r.storage_after_bytes) |v| try buf.print(allocator, ", \"storage_after_bytes\": {d}", .{v});
+        if (r.reclaimed_bytes) |v| try buf.print(allocator, ", \"reclaimed_bytes\": {d}", .{v});
+        if (r.compactions) |v| try buf.print(allocator, ", \"compactions\": {d}", .{v});
+        if (r.stalls) |v| try buf.print(allocator, ", \"stalls\": {d}", .{v});
+        if (r.gc_sweeps) |v| try buf.print(allocator, ", \"gc_sweeps\": {d}", .{v});
+        if (r.ssts) |v| try buf.print(allocator, ", \"ssts\": {d}", .{v});
+        if (r.storage_bytes) |v| try buf.print(allocator, ", \"storage_bytes\": {d}", .{v});
+        if (r.recorder_mem_bytes) |v| try buf.print(allocator, ", \"recorder_mem_bytes\": {d}", .{v});
+        if (r.p99_ratio) |v| try buf.print(allocator, ", \"p99_ratio\": {d:.4}", .{v});
         try buf.append(allocator, '}');
     }
 

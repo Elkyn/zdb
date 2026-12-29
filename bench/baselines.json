@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "calibrated_from": "github-actions ubuntu-latest ReleaseFast run 52495225659",
+  "embedded": {
+    "workloads": {
+      "1": {
+        "name": "Local LSM Exact Read",
+        "min_ops_per_sec": 150000,
+        "max_p99_us": 25
+      },
+      "2": {
+        "name": "Insert/Patch Sweep",
+        "min_ops_per_sec": 800
+      },
+      "4": {
+        "name": "Indexed Query Top-20",
+        "max_records_scanned_per_result": 1.5
+      },
+      "11": {
+        "name": "Tombstone Compaction",
+        "min_compact_steps": 1,
+        "require_bytes_reclaimed": true
+      },
+      "12": {
+        "name": "Sustained Compaction & GC",
+        "min_compactions": 1,
+        "max_p99_ratio": 2.5
+      }
+    }
+  },
+  "e2e": {
+    "benchmarks": {
+      "1": {
+        "name": "E1 Point-Get (1 client)",
+        "min_ops_per_sec": 5000,
+        "max_p99_us": 500
+      },
+      "2": {
+        "name": "E2 Point-Get (8 clients)",
+        "min_ops_per_sec": 25000,
+        "max_p99_us": 1500
+      },
+      "4": {
+        "name": "E4 Concurrent Durable Writes (16 clients)",
+        "min_ops_per_sec": 5000,
+        "max_p99_us": 5000
+      },
+      "5": {
+        "name": "E5 Indexed Query Top-20",
+        "min_ops_per_sec": 3000,
+        "max_p99_us": 1000
+      },
+      "7": {
+        "name": "E7 Realtime WS Fan-Out (17 clients)",
+        "min_ops_per_sec": 10000,
+        "max_p99_us": 10000
+      },
+      "8": {
+        "name": "E8 Auth JWT + RLS (8 clients)",
+        "min_ops_per_sec": 5000,
+        "max_p99_us": 10000
+      }
+    }
+  },
+  "memory": {
+    "max_embedded_rss_mb": 512,
+    "max_e2e_rss_mb": 512
+  },
+  "platform_overrides": {
+    "darwin": {
+      "reason": "macOS APFS F_FULLFSYNC barrier latency (~3-4ms/fsync vs ~0.1-0.4ms Linux fdatasync on ubuntu-latest NVMe)",
+      "embedded": {
+        "workloads": {
+          "2": {
+            "min_ops_per_sec": 150
+          }
+        }
+      },
+      "e2e": {
+        "benchmarks": {
+          "4": {
+            "min_ops_per_sec": 1500,
+            "max_p99_us": 15000
+          },
+          "7": {
+            "min_ops_per_sec": 2500
+          },
+          "8": {
+            "min_ops_per_sec": 1200
+          }
+        }
+      }
+    }
+  }
+}

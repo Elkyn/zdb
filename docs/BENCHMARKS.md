@@ -83,13 +83,13 @@ zig build -Doptimize=ReleaseFast bench -- --all --json
 | `--seed=<u64>` | `0x5A4442B34C4` | `0x5A4442B34C4` | Deterministic PRNG seed for key selection and simulated workloads. |
 
 > [!TIP]
-> Reproducible CI performance qualification runs automatically every week and on demand via `.github/workflows/benchmark.yml` (`workflow_dispatch` with `standard` / `quick` modes and `-Doptimize=ReleaseFast`), executing the 12-workload embedded suite and live-server E2E suite (`bench/e2e_server_bench.zig`) and uploading `benchmark-report.txt` plus peak RSS metrics.
+> Reproducible CI performance qualification runs automatically every week and on demand via `.github/workflows/benchmark.yml` (`workflow_dispatch` with `standard`, `extended`, and `quick` profiles and `-Doptimize=ReleaseFast`), executing the 12-workload embedded suite and live-server E2E suite (`bench/e2e_server_bench.zig`), uploading `benchmark-report.txt` plus peak RSS metrics, and enforcing the version-controlled `bench/baselines.json` pass/fail regression gate (`scripts/check_bench_regression.mjs`) across `standard` and `extended` profiles.
 
 ---
 
 ## 3. The 12 Application Workloads
 
-Every workload reports `ops`, `ops/sec`, and exact nanosecond-measured **p50, p95, p99, p99.9** latencies (displayed in microseconds).
+Every workload reports `ops`, `ops/sec`, and nanosecond-measured **p50, p95, p99, p99.9** latencies (displayed in microseconds). Latency recording in `bench/stats.zig` uses an **O(1) bounded-memory log-linear histogram**, keeping memory overhead constant even across multi-hour and 24-hour continuous soak runs without growing unbounded sample arrays.
 
 1. **Exact Key Read (RAM Mirror vs Local LSM)**
    - **Measures**: Normalized in-memory RAM mirror lookups (`95%` hit / `5%` LSM fallback -> `cache_hit_ratio`) side-by-side with direct `PartitionEngine.get` lookups hitting `LsmEngine` SSTables + Bloom filters + MemTable.
@@ -115,9 +115,9 @@ Every workload reports `ops`, `ops/sec`, and exact nanosecond-measured **p50, p9
 10. **Replay of 1,000 Offline Mutations (Idempotency & Conflict Rate)**
     - **Measures**: Replays a mixed offline outbox (`75%` unique writes, `14%` duplicate `mutation_id` idempotency receipt hits, `10%` OCC `tx` with intentional stale `read_set` conflicts), reporting `offline_replay_latency` and `transaction_conflict_rate`.
 11. **Large Subtree Deletion (Bounded Logical Delete + Async Cleanup)**
-    - **Measures**: Confirms synchronous `deleteSubtree` rejects subtrees exceeding `max_sync_delete_records (256)` with `BATCH_LIMIT_EXCEEDED`, then executes an O(1) logical `RangeDelete` tombstone followed by async `LsmEngine.compactStep()` cleanup while verifying sibling subtrees remain intact.
+    - **Measures**: Confirms synchronous `deleteSubtree` rejects subtrees exceeding `max_sync_delete_records (256)` with `BATCH_LIMIT_EXCEEDED`, then executes an O(1) logical `RangeDelete` tombstone followed by async `LsmEngine.compactStep()` cleanup while proving physical compaction reclamation (`compact_steps >= 1`, `reclaimed_bytes > 0`) and verifying sibling subtrees remain intact.
 12. **Continuous Write/Read Load Under Compaction + GC**
-    - **Measures**: Sustained `60% write / 30% read / 10% top-20 query` workload over `--duration` (`1s` smoke, up to `24h` soak) with aggressive MemTable flushes, leveled compaction (`compactStep`), and `GcManager.sweepStep`. Reports first-half vs second-half `p99` latency ratio to verify tail-latency stability without write-stall runaway.
+    - **Measures**: Sustained `60% write / 30% read / 10% top-20 query` workload over `--duration` (`1s` smoke, up to `24h` soak with constant-memory histogram stats) with aggressive MemTable flushes, leveled compaction (`compactStep`), and `GcManager.sweepStep`. Publishes compaction, write-stall (`l0_stall_count`), and storage footprint metrics alongside the first-half vs second-half `p99` latency ratio to verify tail-latency stability without write-stall runaway.
 
 ---
 

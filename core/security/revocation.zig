@@ -169,11 +169,13 @@ pub const MembershipStore = struct {
     ) Allocator.Error!RevocationEvent {
         const lookup_key = MemberKey{ .org_id = org_id, .uid = uid };
         const role_copy = try self.allocator.dupe(u8, role);
-        errdefer self.allocator.free(role_copy);
+        var role_owned = true;
+        errdefer if (role_owned) self.allocator.free(role_copy);
 
         if (self.entries.getPtr(lookup_key)) |existing| {
             self.allocator.free(existing.role);
             existing.role = role_copy;
+            role_owned = false;
         } else {
             const org_copy = try self.allocator.dupe(u8, org_id);
             errdefer self.allocator.free(org_copy);
@@ -184,6 +186,7 @@ pub const MembershipStore = struct {
                 .key = owned_key,
                 .role = role_copy,
             });
+            role_owned = false;
         }
 
         const new_ver = self.tracker.bump();

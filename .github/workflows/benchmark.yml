@@ -3,12 +3,13 @@ name: Benchmark Qualification
 on:
   workflow_dispatch:
     inputs:
-      mode:
-        description: "Benchmark profile ('standard' runs full pinned 12-workload + full E1-E8 E2E; 'quick' runs --smoke)"
+      profile:
+        description: "Benchmark profile ('standard' = 5s + full E1-E8; 'extended' = 30s sustained soak + full E1-E8; 'quick' = --smoke)"
         type: choice
         default: "standard"
         options:
           - standard
+          - extended
           - quick
       release_optimize:
         description: "Zig optimization mode for zdb-bench and zdb-server"
@@ -34,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      BENCH_MODE: ${{ inputs.mode || 'standard' }}
+      BENCH_PROFILE: ${{ inputs.profile || 'standard' }}
       RELEASE_OPTIMIZE: ${{ inputs.release_optimize || 'ReleaseFast' }}
     steps:
       - name: Checkout
@@ -52,7 +53,7 @@ jobs:
           zig build server -Doptimize="${RELEASE_OPTIMIZE}"
           ls -lh ./zig-out/bin/zdb-bench ./zig-out/bin/zdb-server
 
-      - name: Run 12-workload embedded suite and live-server E2E suite
+      - name: Run 12-workload embedded suite, live-server E2E suite, and qualification gate
         run: |
           set -euo pipefail
 
@@ -61,6 +62,9 @@ jobs:
           E2E_TIME="e2e-time.txt"
           EMBED_OUT="embed-out.txt"
           E2E_OUT="e2e-out.txt"
+          EMBED_JSON="embedded.json"
+          E2E_JSON="e2e.json"
+          GATE_MD="gate-summary.md"
 
           {
             echo "================================================================================"
@@ -69,7 +73,7 @@ jobs:
             echo "Date (UTC):      $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
             echo "Git SHA:         ${GITHUB_SHA:-local}"
             echo "Git Ref:         ${GITHUB_REF_NAME:-local}"
-            echo "Mode:            ${BENCH_MODE}"
+            echo "Profile:         ${BENCH_PROFILE}"
             echo "Optimize:        ${RELEASE_OPTIMIZE}"
             echo "Zig Version:     $(zig version)"
             echo "Kernel:          $(uname -srmo)"
@@ -79,12 +83,18 @@ jobs:
             echo ""
           } > "${REPORT}"
 
-          if [ "${BENCH_MODE}" = "quick" ]; then
+          if [ "${BENCH_PROFILE}" = "quick" ]; then
             EMBED_ARGS=(--smoke --json)
             E2E_ARGS=(--e2e --smoke --server-bin=./zig-out/bin/zdb-server --json)
+            GATE_EXTRA_ARGS=(--smoke)
+          elif [ "${BENCH_PROFILE}" = "extended" ]; then
+            EMBED_ARGS=(--duration=30s --connections=100000 --records=2000 --json)
+            E2E_ARGS=(--e2e --server-bin=./zig-out/bin/zdb-server --json)
+            GATE_EXTRA_ARGS=()
           else
             EMBED_ARGS=(--duration=5s --connections=100000 --records=2000 --json)
             E2E_ARGS=(--e2e --server-bin=./zig-out/bin/zdb-server --json)
+            GATE_EXTRA_ARGS=()
           fi
 
           run_with_rss() {
@@ -105,6 +115,25 @@ jobs:
           echo "Running live-server E2E benchmark suite (bench/e2e_server_bench.zig): ./zig-out/bin/zdb-bench ${E2E_ARGS[*]}"
           run_with_rss "${E2E_TIME}" "${E2E_OUT}" ./zig-out/bin/zdb-bench "${E2E_ARGS[@]}"
 
+          # Extract clean standalone JSON artifacts
+          sed -n '/^=== JSON SUMMARY ===$/,/^=== END JSON SUMMARY ===$/p' "${EMBED_OUT}" | sed '1d;$d' > "${EMBED_JSON}"
+          sed -n '/^=== E2E JSON SUMMARY ===$/,/^=== END E2E JSON SUMMARY ===$/p' "${E2E_OUT}" | sed '1d;$d' > "${E2E_JSON}"
+
+          EMBED_RSS_KB=$(sed -n 's/.*max_rss_kb=\([^ ]*\).*/\1/p' "${EMBED_TIME}")
+          E2E_RSS_KB=$(sed -n 's/.*max_rss_kb=\([^ ]*\).*/\1/p' "${E2E_TIME}")
+
+          # Run mandatory pass/fail performance qualification gate (capture exit code so summary is always written)
+          GATE_EXIT=0
+          node scripts/check_bench_regression.mjs \
+            --embedded "${EMBED_JSON}" \
+            --e2e "${E2E_JSON}" \
+            --baselines bench/baselines.json \
+            --platform linux \
+            --embedded-rss-kb "${EMBED_RSS_KB:-n/a}" \
+            --e2e-rss-kb "${E2E_RSS_KB:-n/a}" \
+            --markdown-out "${GATE_MD}" \
+            "${GATE_EXTRA_ARGS[@]}" || GATE_EXIT=$?
+
           {
             echo "## 1. Embedded 12-Workload Suite (zdb-bench ${EMBED_ARGS[*]})"
             echo "Resource Usage: $(cat "${EMBED_TIME}")"
@@ -119,15 +148,20 @@ jobs:
             echo "## 3. Memory / Peak RSS Summary"
             echo "- Embedded 12-workload suite: $(cat "${EMBED_TIME}")"
             echo "- Live-server E2E suite:      $(cat "${E2E_TIME}")"
+            echo ""
+            echo "## 4. Qualification Gate Summary"
+            cat "${GATE_MD}"
           } >> "${REPORT}"
 
-          # Publish concise Markdown summary to GitHub Actions Step Summary
+          # Publish concise Markdown summary + pass/fail qualification table to GitHub Actions Step Summary
           {
-            echo "## ZDB Performance Qualification (\`${BENCH_MODE}\` / \`${RELEASE_OPTIMIZE}\`)"
+            echo "## ZDB Performance Qualification (\`${BENCH_PROFILE}\` / \`${RELEASE_OPTIMIZE}\`)"
             echo ""
             echo "- **Zig**: \`$(zig version)\` | **Commit**: \`${GITHUB_SHA:-local}\` | **Host**: \`$(nproc) vCPU\`"
             echo "- **Embedded 12-Workload Resource Usage**: \`$(cat "${EMBED_TIME}")\`"
             echo "- **Live-Server E2E Resource Usage**: \`$(cat "${E2E_TIME}")\`"
+            echo ""
+            cat "${GATE_MD}"
             echo ""
             echo "### Embedded 12-Workload Table"
             echo '```text'
@@ -141,10 +175,16 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
           cat "${REPORT}"
+          exit "${GATE_EXIT}"
 
-      - name: Upload benchmark report artifact
+      - name: Upload benchmark report and JSON artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: zdb-benchmark-report-${{ inputs.mode || 'standard' }}-${{ inputs.release_optimize || 'ReleaseFast' }}
-          path: benchmark-report.txt
+          name: zdb-benchmark-report-${{ inputs.profile || 'standard' }}-${{ inputs.release_optimize || 'ReleaseFast' }}
+          path: |
+            benchmark-report.txt
+            embedded.json
+            e2e.json
+            gate-summary.md
           retention-days: 90

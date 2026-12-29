@@ -10,6 +10,7 @@ const budgets_mod = @import("budgets.zig");
 const explain_mod = @import("explain.zig");
 const planner_mod = @import("planner.zig");
 const executor_mod = @import("executor.zig");
+const projection_mod = @import("projection.zig");
 const ref_mod = @import("ref_resolver.zig");
 
 const Path = model.Path;
@@ -456,10 +457,10 @@ pub const ScatterGatherExecutor = struct {
 
         if (ast.projection.len > 0) {
             var proj_stack: [ast_mod.max_query_projections][]const u8 = undefined;
-            const unique_proj = try dedupSortProjectionFields(allocator, ast.projection, &proj_stack);
-            defer if (unique_proj.heap_owned) allocator.free(unique_proj.items);
+            const unique_proj = try projection_mod.dedupSortProjectionFields(allocator, ast.projection, &proj_stack);
+            defer unique_proj.deinit(allocator);
             for (merged.items) |*rec| {
-                const projected = try projectPayload(allocator, rec.payload, unique_proj.items);
+                const projected = try projection_mod.projectPayload(allocator, rec.payload, unique_proj.items);
                 rec.payload.deinit(allocator);
                 rec.payload = projected;
             }
@@ -974,74 +975,6 @@ fn buildPageCursor(
         .last_sort_tuple = tuple,
         .last_path = last_path,
     };
-}
-
-const DedupedProjection = struct {
-    items: []const []const u8,
-    heap_owned: bool,
-};
-
-fn dedupSortProjectionFields(
-    allocator: Allocator,
-    fields: []const []const u8,
-    stack_buf: *[ast_mod.max_query_projections][]const u8,
-) Allocator.Error!DedupedProjection {
-    const lessThan = struct {
-        fn cmp(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.cmp;
-
-    if (fields.len <= ast_mod.max_query_projections) {
-        if (fields.len == 0) {
-            return .{ .items = stack_buf[0..0], .heap_owned = false };
-        }
-        @memcpy(stack_buf[0..fields.len], fields);
-        std.mem.sort([]const u8, stack_buf[0..fields.len], {}, lessThan);
-        var unique_len: usize = 1;
-        for (stack_buf[1..fields.len]) |f| {
-            if (!std.mem.eql(u8, stack_buf[unique_len - 1], f)) {
-                stack_buf[unique_len] = f;
-                unique_len += 1;
-            }
-        }
-        return .{ .items = stack_buf[0..unique_len], .heap_owned = false };
-    }
-
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(allocator);
-    var out: std.ArrayList([]const u8) = .empty;
-    errdefer out.deinit(allocator);
-    for (fields) |f| {
-        const gop = try seen.getOrPut(allocator, f);
-        if (!gop.found_existing) {
-            try out.append(allocator, f);
-        }
-    }
-    std.mem.sort([]const u8, out.items, {}, lessThan);
-    return .{ .items = try out.toOwnedSlice(allocator), .heap_owned = true };
-}
-
-fn projectPayload(allocator: Allocator, payload: Value, unique_sorted_fields: []const []const u8) Allocator.Error!Value {
-    if (payload != .object) return payload.clone(allocator);
-    var list: std.ArrayList(model.Field) = .empty;
-    errdefer {
-        for (list.items) |f| {
-            allocator.free(f.key);
-            f.value.deinit(allocator);
-        }
-        list.deinit(allocator);
-    }
-    try list.ensureTotalCapacity(allocator, @min(unique_sorted_fields.len, payload.object.len));
-    for (unique_sorted_fields) |fname| {
-        const v = payload.getField(fname);
-        if (v == .absent) continue;
-        const k = try allocator.dupe(u8, fname);
-        errdefer allocator.free(k);
-        const vc = try v.clone(allocator);
-        try list.append(allocator, .{ .key = k, .value = vc });
-    }
-    return .{ .object = try list.toOwnedSlice(allocator) };
 }
 
 test "ScatterGatherExecutor K-way merge-sort, RLS before LIMIT, PageCursor, TOO_MANY_PARTITIONS, and ExplainReport" {

@@ -2,6 +2,7 @@ pub const ast = @import("ast.zig");
 pub const budgets = @import("budgets.zig");
 pub const explain = @import("explain.zig");
 pub const planner = @import("planner.zig");
+pub const projection = @import("projection.zig");
 pub const ref_resolver = @import("ref_resolver.zig");
 pub const executor = @import("executor.zig");
 pub const scatter_gather = @import("scatter_gather.zig");
@@ -39,6 +40,10 @@ pub const RefStatus = ref_resolver.RefStatus;
 pub const RefResult = ref_resolver.RefResult;
 pub const RefResolver = ref_resolver.RefResolver;
 
+pub const UniqueProjectionFields = projection.UniqueProjectionFields;
+pub const dedupSortProjectionFields = projection.dedupSortProjectionFields;
+pub const projectPayload = projection.projectPayload;
+
 pub const Executor = executor.Executor;
 pub const QueryResult = executor.QueryResult;
 pub const QueryOutcome = executor.QueryOutcome;
@@ -56,6 +61,7 @@ test {
     _ = budgets;
     _ = explain;
     _ = planner;
+    _ = projection;
     _ = ref_resolver;
     _ = executor;
     _ = scatter_gather;

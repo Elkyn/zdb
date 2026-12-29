@@ -157,6 +157,8 @@ const PartitionMetaCache = struct {
             slot.next_rev = next_rev;
             slot.next_tx_id = next_tx_id;
         } else {
+            if (partition_id.len == 0 or partition_id.len > max_cached_partition_id_bytes) return;
+            if (self.entries.count() >= max_cached_partitions) return;
             const kdup = self.allocator.dupe(u8, partition_id) catch return;
             self.entries.put(self.allocator, kdup, .{
                 .next_rev = next_rev,
@@ -193,6 +195,8 @@ const PartitionMetaCache = struct {
         if (self.entries.getPtr(partition_id)) |slot| {
             slot.gc_floor = new_floor;
         } else {
+            if (partition_id.len == 0 or partition_id.len > max_cached_partition_id_bytes) return;
+            if (self.entries.count() >= max_cached_partitions) return;
             const kdup = self.allocator.dupe(u8, partition_id) catch return;
             self.entries.put(self.allocator, kdup, .{
                 .gc_floor = new_floor,

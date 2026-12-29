@@ -471,6 +471,13 @@ pub const Planner = struct {
                         const range = try storage_codec.encodeRecordPrefixRange(allocator, partition_id, ast.collection_path);
                         errdefer range.deinit(allocator);
                         const cloned_filters = try cloneFilters(allocator, branch.items);
+                        errdefer {
+                            for (cloned_filters) |cf| {
+                                allocator.free(cf.field);
+                                cf.value.deinit(allocator);
+                            }
+                            allocator.free(cloned_filters);
+                        }
                         try scan_ranges.append(allocator, .{
                             .start_key = range.start,
                             .end_key = range.end,
@@ -483,10 +490,12 @@ pub const Planner = struct {
 
                     // Fail fast with INDEX_REQUIRED + SuggestedIndex
                     const suggested = try buildSuggestedIndex(allocator, boundaries, ast.collection_path, branch.items, ast.order_by);
+                    errdefer suggested.deinit(allocator);
+                    const msg = try allocator.dupe(u8, "no compatible READY index found for query");
                     return .{ .err = .{
                         .code = .index_required,
                         .suggested_index = suggested,
-                        .message = try allocator.dupe(u8, "no compatible READY index found for query"),
+                        .message = msg,
                     } };
                 }
 
@@ -1187,6 +1196,7 @@ fn buildSuggestedIndex(
             const fname = try allocator.dupe(u8, f.field);
             errdefer allocator.free(fname);
             const fields = try allocator.alloc(IndexField, 1);
+            errdefer allocator.free(fields);
             fields[0] = .{ .name = fname, .direction = .asc };
             const name = try std.fmt.allocPrint(allocator, "idx_{s}_arr", .{f.field});
             return .{
@@ -1278,11 +1288,14 @@ fn buildSuggestedIndex(
         try name_buf.appendSlice(allocator, if (f.direction == .asc) "_asc" else "_desc");
     }
 
+    const owned_name = try name_buf.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_name);
+    const owned_fields = try fields.toOwnedSlice(allocator);
     return .{
-        .name = try name_buf.toOwnedSlice(allocator),
+        .name = owned_name,
         .collection_pattern = pattern,
         .kind = kind,
-        .fields = try fields.toOwnedSlice(allocator),
+        .fields = owned_fields,
     };
 }
 
@@ -1316,7 +1329,12 @@ fn appendFilterToAllBranches(
         }
     }
     for (branches.items) |*b| {
-        try b.append(allocator, try cloneFilter(allocator, f));
+        const cf = try cloneFilter(allocator, f);
+        errdefer {
+            allocator.free(cf.field);
+            cf.value.deinit(allocator);
+        }
+        try b.append(allocator, cf);
     }
     return true;
 }
@@ -1381,30 +1399,39 @@ fn expandOrGroupsIntoBranches(
     if (branches.items.len * or_groups.len > max_or_branches) return false;
 
     var next_branches: std.ArrayList(std.ArrayList(QueryFilter)) = .empty;
-    errdefer deinitBranches(allocator, &next_branches);
+    var next_owned = true;
+    defer if (next_owned) deinitBranches(allocator, &next_branches);
 
     for (or_groups) |grp| {
         for (branches.items) |b| {
             var nb = try cloneBranch(allocator, b.items);
-            errdefer {
+            var nb_owned = true;
+            defer if (nb_owned) {
                 for (nb.items) |f| {
                     allocator.free(f.field);
                     f.value.deinit(allocator);
                 }
                 nb.deinit(allocator);
-            }
+            };
             for (grp) |f| {
                 if (f.op == .in and f.value == .array and f.value.array.len > max_or_branches) {
                     return false;
                 }
-                try nb.append(allocator, try cloneFilter(allocator, f));
+                const cf = try cloneFilter(allocator, f);
+                errdefer {
+                    allocator.free(cf.field);
+                    cf.value.deinit(allocator);
+                }
+                try nb.append(allocator, cf);
             }
             try next_branches.append(allocator, nb);
+            nb_owned = false;
         }
     }
 
     deinitBranches(allocator, branches);
     branches.* = next_branches;
+    next_owned = false;
     return true;
 }
 
@@ -1446,7 +1473,12 @@ fn cloneBranch(allocator: Allocator, branch: []const QueryFilter) Allocator.Erro
         list.deinit(allocator);
     }
     for (branch) |f| {
-        try list.append(allocator, try cloneFilter(allocator, f));
+        const cf = try cloneFilter(allocator, f);
+        errdefer {
+            allocator.free(cf.field);
+            cf.value.deinit(allocator);
+        }
+        try list.append(allocator, cf);
     }
     return list;
 }

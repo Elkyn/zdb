@@ -1624,6 +1624,19 @@ fn runWorkload10OfflineReplay(
 // ============================================================================
 // Workload 11: Large Subtree Deletion (Bounded Logical Delete + Async Cleanup)
 // ============================================================================
+fn fillPseudoRandomAscii(buf: []u8, seed: u64) void {
+    const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_";
+    var s: u64 = seed ^ 0x9E37_79B9_7F4A_7C15;
+    if (s == 0) s = 0xCAFE_BABE_1234_5678;
+    for (buf) |*b| {
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        const r = s *% 2685821657736338717;
+        b.* = alphabet[@intCast((r >> 58) & 0x3F)];
+    }
+}
+
 fn runWorkload11SubtreeDelete(
     allocator: Allocator,
     io: std.Io,
@@ -1634,21 +1647,24 @@ fn runWorkload11SubtreeDelete(
     const db = try BenchDbEnv.open(allocator, io, cfg.io_backend, "w11", cfg.seed + 11, .{
         .max_memtable_bytes = 16 * 1024,
         .l0_compaction_trigger = 2,
-        .auto_compact_on_flush = true,
+        .l0_stall_count = 64,
+        .auto_compact_on_flush = false,
     }, false);
     defer db.close();
 
     db.pe.sync_wal = false;
-    const n_sub: usize = if (cfg.smoke) 350 else @max(cfg.records, 1_000);
+    const n_sub: usize = if (cfg.smoke) 400 else @max(cfg.records, 1_000);
     const n_sibling: usize = 50;
 
     var pbuf: [96]u8 = undefined;
     var mbuf: [32]u8 = undefined;
+    var payload_buf: [448]u8 = undefined;
     for (0..n_sub) |i| {
         const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/projects/p1/tasks/t{d}", .{i});
         const mstr = try std.fmt.bufPrint(&mbuf, "w11-p1-{d}", .{i});
+        fillPseudoRandomAscii(&payload_buf, cfg.seed +% @as(u64, @intCast(i + 1)));
         const doc = try model.buildCanonicalObject(allocator, &.{
-            .{ .key = "body", .value = .{ .string = "Large subtree record payload for range delete compaction benchmark" } },
+            .{ .key = "body", .value = .{ .string = &payload_buf } },
             .{ .key = "seq", .value = .{ .int64 = @intCast(i) } },
         });
         defer doc.deinit(allocator);
@@ -1659,6 +1675,11 @@ fn runWorkload11SubtreeDelete(
             .path = try Path.parse(pstr),
             .payload = doc,
         }, null)).deinit(allocator);
+
+        // Compact early L0 SSTs into L1 during seeding so p1 spans L1 + L0
+        if (db.lsm.stats().l0_count >= 4) {
+            _ = try db.lsm.compactStep();
+        }
     }
     for (0..n_sibling) |i| {
         const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/projects/p2/tasks/t{d}", .{i});
@@ -1686,7 +1707,7 @@ fn runWorkload11SubtreeDelete(
         return error.BenchmarkSubtreeBoundFailed;
     }
 
-    // 2. Bounded logical delete (RangeDelete tombstone) + async compaction cleanup
+    // 2. Bounded logical delete (RangeDelete tombstone) + deterministic physical compaction cleanup
     var lat = LatencyRecorder.init(allocator);
     defer lat.deinit();
 
@@ -1700,32 +1721,48 @@ fn runWorkload11SubtreeDelete(
     const logical_del_ns = elapsedNs(wall, t_log0);
     try lat.recordNs(logical_del_ns);
 
-    var compact_steps: usize = 0;
-    while (compact_steps < 16) : (compact_steps += 1) {
+    var compact_steps: u64 = 0;
+    while (compact_steps < 32) {
         const t_c0 = wall.nowNs();
         const cres = try db.lsm.compactStep();
-        try lat.recordNs(elapsedNs(wall, t_c0));
+        const dt_c = elapsedNs(wall, t_c0);
         if (cres.status == .idle) break;
+        try lat.recordNs(dt_c);
+        if (cres.status == .compacted) compact_steps += 1;
     }
     const elapsed = elapsedNs(wall, start);
 
-    // Verify p1 deleted and p2 sibling preserved
-    const gone = try db.pe.get(try Path.parse("/orgs/acme/projects/p1/tasks/t0"), null, null);
-    defer gone.deinit(allocator);
-    if (gone != .absent) return error.BenchmarkSubtreeDeleteIncomplete;
-
-    const kept = try db.pe.get(try Path.parse("/orgs/acme/projects/p2/tasks/t0"), null, null);
-    defer kept.deinit(allocator);
-    if (kept == .absent) return error.BenchmarkSubtreeSiblingLost;
+    // Assert real physical compaction ran and reclaimed disk bytes
+    if (compact_steps < 1) return error.BenchmarkCompactionDidNotRun;
 
     const bytes_after = db.lsm.stats().storage_bytes;
+    if (bytes_after >= bytes_before) return error.BenchmarkCompactionDidNotReclaimBytes;
+    const reclaimed_bytes: i64 = @as(i64, @intCast(bytes_before)) - @as(i64, @intCast(bytes_after));
+
+    // Verify p1 deleted (first, middle, last) and p2 live siblings preserved
+    const check_del_indices = [_]usize{ 0, n_sub / 2, n_sub - 1 };
+    for (check_del_indices) |idx| {
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/projects/p1/tasks/t{d}", .{idx});
+        const gone = try db.pe.get(try Path.parse(pstr), null, null);
+        defer gone.deinit(allocator);
+        if (gone != .absent) return error.BenchmarkSubtreeDeleteIncomplete;
+    }
+
+    const check_kept_indices = [_]usize{ 0, n_sibling - 1 };
+    for (check_kept_indices) |idx| {
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/projects/p2/tasks/t{d}", .{idx});
+        const kept = try db.pe.get(try Path.parse(pstr), null, null);
+        defer kept.deinit(allocator);
+        if (kept == .absent) return error.BenchmarkSubtreeSiblingLost;
+    }
+
     acc.recordWriteAmp(db.lsm.stats().write_amplification);
     const sum = lat.summarize();
 
     const detail = try std.fmt.allocPrint(
         allocator,
-        "deleted={d} recs, logical_del={d:.2}ms, compact_steps={d}, storage {d}B -> {d}B",
-        .{ n_sub, @as(f64, @floatFromInt(logical_del_ns)) / 1_000_000.0, compact_steps, bytes_before, bytes_after },
+        "deleted={d} recs, logical_del={d:.2}ms, compact_steps={d}, storage_before_bytes={d}, storage_after_bytes={d}, reclaimed_bytes={d}",
+        .{ n_sub, @as(f64, @floatFromInt(logical_del_ns)) / 1_000_000.0, compact_steps, bytes_before, bytes_after, reclaimed_bytes },
     );
 
     return .{
@@ -1741,6 +1778,10 @@ fn runWorkload11SubtreeDelete(
         .p99_us = sum.p99_us,
         .p999_us = sum.p999_us,
         .detail = detail,
+        .compact_steps = compact_steps,
+        .storage_before_bytes = bytes_before,
+        .storage_after_bytes = bytes_after,
+        .reclaimed_bytes = reclaimed_bytes,
     };
 }
 
@@ -1755,10 +1796,10 @@ fn runWorkload12ContinuousCompactionGc(
     acc: *MetricsAccumulator,
 ) !WorkloadReport {
     const db = try BenchDbEnv.open(allocator, io, cfg.io_backend, "w12", cfg.seed + 12, .{
-        .max_memtable_bytes = 16 * 1024,
-        .l0_compaction_trigger = 3,
+        .max_memtable_bytes = 8 * 1024,
+        .l0_compaction_trigger = 2,
         .l0_stall_count = 14,
-        .auto_compact_on_flush = true,
+        .auto_compact_on_flush = false,
     }, false);
     defer db.close();
 
@@ -1781,13 +1822,15 @@ fn runWorkload12ContinuousCompactionGc(
     db.pe.sync_wal = false;
     var pbuf: [64]u8 = undefined;
     var mbuf: [32]u8 = undefined;
+    var body_buf: [192]u8 = undefined;
     const working_set: usize = 100;
     for (0..working_set) |i| {
         const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d}", .{i});
         const mstr = try std.fmt.bufPrint(&mbuf, "w12-s-{d}", .{i});
+        fillPseudoRandomAscii(&body_buf, cfg.seed +% @as(u64, @intCast(i + 1)));
         const doc = try model.buildCanonicalObject(allocator, &.{
             .{ .key = "score", .value = .{ .int64 = @intCast(i * 10) } },
-            .{ .key = "body", .value = .{ .string = "Continuous load under compaction & GC" } },
+            .{ .key = "body", .value = .{ .string = &body_buf } },
         });
         defer doc.deinit(allocator);
         (try db.pe.mutate(.{
@@ -1797,7 +1840,11 @@ fn runWorkload12ContinuousCompactionGc(
             .path = try Path.parse(pstr),
             .payload = doc,
         }, null)).deinit(allocator);
+        if (db.lsm.stats().l0_count >= 4) {
+            _ = try db.lsm.compactStep();
+        }
     }
+    try db.lsm.flush();
 
     db.pe.sync_wal = true;
     const duration_ns: u64 = @max(cfg.duration_sec, 1) * std.time.ns_per_s;
@@ -1819,11 +1866,12 @@ fn runWorkload12ContinuousCompactionGc(
     var ops: u64 = 0;
     var gc_sweeps: u64 = 0;
     var compactions: u64 = 0;
+    var stalls: u64 = 0;
     const start = wall.nowNs();
 
     while (true) {
         const cur_elapsed = elapsedNs(wall, start);
-        if (cur_elapsed >= duration_ns and ops >= 20) break;
+        if (cur_elapsed >= duration_ns and ops >= 40 and (compactions >= 1 or cur_elapsed >= duration_ns * 2)) break;
 
         const slot = ops % working_set;
         const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/posts/p{d}", .{slot});
@@ -1832,10 +1880,11 @@ fn runWorkload12ContinuousCompactionGc(
         const t0 = wall.nowNs();
         const mod10 = ops % 10;
         if (mod10 < 6) {
-            // 60% writes (mix of set, patch, and occasional delete/recreate)
+            // 60% writes
+            fillPseudoRandomAscii(&body_buf, cfg.seed ^ (ops +% 1000));
             const doc = try model.buildCanonicalObject(allocator, &.{
                 .{ .key = "score", .value = .{ .int64 = @intCast((ops * 17) % 10_000) } },
-                .{ .key = "body", .value = .{ .string = "Continuous load under compaction & GC" } },
+                .{ .key = "body", .value = .{ .string = &body_buf } },
             });
             defer doc.deinit(allocator);
             while (true) {
@@ -1847,8 +1896,9 @@ fn runWorkload12ContinuousCompactionGc(
                     .payload = doc,
                 }, null) catch |err| switch (err) {
                     error.WriteStall => {
-                        _ = try db.lsm.compactStep();
-                        compactions += 1;
+                        stalls += 1;
+                        const cres = try db.lsm.compactStep();
+                        if (cres.status == .compacted) compactions += 1;
                         continue;
                     },
                     else => return err,
@@ -1866,12 +1916,14 @@ fn runWorkload12ContinuousCompactionGc(
             defer qres.deinit(allocator);
         }
 
-        if (ops % 20 == 19) {
-            const gres = try gc.sweepStep("acme", null);
-            if (gres.journal_deleted > 0 or gres.receipts_deleted > 0 or gres.tombstones_deleted > 0) {
-                gc_sweeps += 1;
+        if (ops % 10 == 9) {
+            if (ops % 20 == 19) {
+                const gres = try gc.sweepStep("acme", null);
+                if (gres.journal_deleted > 0 or gres.receipts_deleted > 0 or gres.tombstones_deleted > 0) {
+                    gc_sweeps += 1;
+                }
             }
-            if (db.lsm.stats().l0_count >= 3) {
+            if (db.lsm.stats().l0_count >= 2) {
                 const cres = try db.lsm.compactStep();
                 if (cres.status == .compacted) compactions += 1;
             }
@@ -1897,13 +1949,26 @@ fn runWorkload12ContinuousCompactionGc(
     const p99_ratio = if (h1.p99_us <= 0.0) 1.0 else h2.p99_us / h1.p99_us;
 
     const lstats = db.lsm.stats();
+    const recorder_mem_bytes = all_lat.allocatedBytes();
     acc.recordWriteAmp(lstats.write_amplification);
     acc.recordStorageFootprint(lstats.storage_bytes, working_set);
 
     const detail = try std.fmt.allocPrint(
         allocator,
-        "duration={d}s, p99_h1={d:.0}us -> h2={d:.0}us (ratio={d:.2}x), gc_sweeps={d}, ssts={d}, wa={d:.2}",
-        .{ cfg.duration_sec, h1.p99_us, h2.p99_us, p99_ratio, gc_sweeps, lstats.total_sst_count, lstats.write_amplification },
+        "duration={d}s, p99_h1={d:.0}us -> h2={d:.0}us (ratio={d:.2}x), compactions={d}, stalls={d}, gc_sweeps={d}, ssts={d}, storage_bytes={d}, recorder_mem_bytes={d}, wa={d:.2}",
+        .{
+            cfg.duration_sec,
+            h1.p99_us,
+            h2.p99_us,
+            p99_ratio,
+            compactions,
+            stalls,
+            gc_sweeps,
+            lstats.total_sst_count,
+            lstats.storage_bytes,
+            recorder_mem_bytes,
+            lstats.write_amplification,
+        },
     );
 
     return .{
@@ -1919,5 +1984,12 @@ fn runWorkload12ContinuousCompactionGc(
         .p99_us = sum.p99_us,
         .p999_us = sum.p999_us,
         .detail = detail,
+        .compactions = compactions,
+        .stalls = stalls,
+        .gc_sweeps = gc_sweeps,
+        .ssts = lstats.total_sst_count,
+        .storage_bytes = lstats.storage_bytes,
+        .recorder_mem_bytes = recorder_mem_bytes,
+        .p99_ratio = p99_ratio,
     };
 }

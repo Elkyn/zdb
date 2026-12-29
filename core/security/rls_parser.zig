@@ -525,8 +525,10 @@ const Parser = struct {
                 if (self.current.kind != .r_bracket) {
                     while (true) {
                         var elem = try self.parseUnary(depth + 1);
-                        errdefer elem.deinit(self.allocator);
-                        try items.append(self.allocator, elem);
+                        {
+                            errdefer elem.deinit(self.allocator);
+                            try items.append(self.allocator, elem);
+                        }
                         if (self.current.kind == .comma) {
                             _ = try self.advance();
                             continue;
@@ -610,14 +612,20 @@ const Parser = struct {
             _ = try self.advance();
             if (self.current.kind == .string) {
                 const rtok = try self.advance();
-                try roles.append(self.allocator, try unescapeStringAlloc(self.allocator, rtok.lexeme));
+                const r_str = try unescapeStringAlloc(self.allocator, rtok.lexeme);
+                errdefer self.allocator.free(r_str);
+                try roles.append(self.allocator, r_str);
             } else if (self.current.kind == .l_bracket) {
                 _ = try self.advance();
                 if (self.current.kind != .r_bracket) {
                     while (true) {
                         if (self.current.kind != .string) return error.UnsupportedRlsConstruct;
                         const rtok = try self.advance();
-                        try roles.append(self.allocator, try unescapeStringAlloc(self.allocator, rtok.lexeme));
+                        {
+                            const r_str = try unescapeStringAlloc(self.allocator, rtok.lexeme);
+                            errdefer self.allocator.free(r_str);
+                            try roles.append(self.allocator, r_str);
+                        }
                         if (self.current.kind == .comma) {
                             _ = try self.advance();
                             continue;
@@ -636,11 +644,13 @@ const Parser = struct {
         _ = try self.advance();
 
         const org_ptr = try self.allocator.create(Expr);
+        errdefer self.allocator.destroy(org_ptr);
+        const owned_roles = try roles.toOwnedSlice(self.allocator);
         org_ptr.* = org_expr;
         return .{
             .is_member = .{
                 .org_expr = org_ptr,
-                .roles = try roles.toOwnedSlice(self.allocator),
+                .roles = owned_roles,
             },
         };
     }
@@ -660,7 +670,11 @@ const Parser = struct {
             if (self.current.kind == .l_paren) return error.UnsupportedRlsConstruct;
             // Reject CEL macro / indexing syntax
             if (isForbiddenKeyword(seg.lexeme)) return error.UnsupportedRlsConstruct;
-            try segs.append(self.allocator, try self.allocator.dupe(u8, seg.lexeme));
+            {
+                const seg_dup = try self.allocator.dupe(u8, seg.lexeme);
+                errdefer self.allocator.free(seg_dup);
+                try segs.append(self.allocator, seg_dup);
+            }
         }
 
         // Reject dynamic bracket indexing like `record["foo"]` or `auth.claims[k]`

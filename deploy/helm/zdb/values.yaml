@@ -32,6 +32,18 @@ podSecurityContext:
   runAsUser: 10001
   runAsGroup: 10001
   fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  capabilities:
+    drop:
+      - ALL
+  seccompProfile:
+    type: RuntimeDefault
 
 terminationGracePeriodSeconds: 30
 
@@ -56,12 +68,22 @@ config:
   backupIntervalSec: 3600
   archiveEndpoint: ""
   archiveBucket: zdb-backups
+  archiveRegion: ""
   jwtIssuer: "https://auth.example.com/"
   jwtAudience: "zdb-api"
   jwksUrl: "https://auth.example.com/.well-known/jwks.json"
 
-# Existing Kubernetes Secret containing role-separated >=32-byte AEAD secrets
-# (and optional HS256 JWT secret if not using OIDC JWKS exclusively).
+# Optional shorthand archive overrides (equivalent to setting `config.archiveEndpoint`,
+# `config.archiveBucket`, and `config.archiveRegion`).
+archive:
+  enabled: false
+  endpoint: ""
+  bucket: ""
+  region: ""
+
+# Existing Kubernetes Secret containing role-separated >=32-byte AEAD secrets,
+# optional HS256 JWT secret (if not using OIDC JWKS exclusively), and optional
+# S3/GCS archive credentials / HMAC signing key.
 # During 4-phase rolling key rotation, stage the secondary/grace key(s) in
 # `existingSecret` (NEW in Phase 1 while primary=OLD, then OLD in Phase 2 once
 # primary=NEW; e.g., `gateway-secret-prev` / `raft-secret-prev`) and set
@@ -75,6 +97,18 @@ secrets:
   raftSecretKey: raft-secret
   raftSecretPrevKey: ""
   jwtHs256SecretKey: jwt-hs256-secret
+  # Optional Secret keys for external S3/R2/MinIO/GCS archive credentials & HMAC signing.
+  # Leave empty ("") when not used; set to the key name inside `existingSecret` to inject
+  # the corresponding `ZDB_ARCHIVE_*` environment variable via `secretKeyRef`.
+  archiveAccessKeyIdKey: ""
+  archiveSecretAccessKeyKey: ""
+  archiveSessionTokenKey: ""
+  archiveSigningKeyKey: ""
+  archiveBearerTokenKey: ""
+
+# Additional environment variables or envFrom sources appended to the `zdb-core` container.
+extraEnv: []
+extraEnvFrom: []
 
 persistence:
   enabled: true

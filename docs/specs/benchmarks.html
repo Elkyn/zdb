@@ -177,7 +177,7 @@ zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
 
 <div class="callout cyan" role="note">
   <p style="margin:0 0 6px"><strong>Tip</strong></p>
-  <p>Reproducible CI performance qualification runs automatically every week and on demand via <code>.github/workflows/benchmark.yml</code> (<code>workflow_dispatch</code> with <code>standard</code> / <code>quick</code> modes and <code>-Doptimize=ReleaseFast</code>), executing the 12-workload embedded suite and live-server E2E suite (<code>bench/e2e_server_bench.zig</code>) and uploading <code>benchmark-report.txt</code> plus peak RSS metrics.</p>
+  <p>Reproducible CI performance qualification runs automatically every week and on demand via <code>.github/workflows/benchmark.yml</code> (<code>workflow_dispatch</code> with <code>standard</code>, <code>extended</code>, and <code>quick</code> profiles and <code>-Doptimize=ReleaseFast</code>), executing the 12-workload embedded suite and live-server E2E suite (<code>bench/e2e_server_bench.zig</code>), uploading <code>benchmark-report.txt</code> plus peak RSS metrics, and enforcing the version-controlled <code>bench/baselines.json</code> pass/fail regression gate (<code>scripts/check_bench_regression.mjs</code>) across <code>standard</code> and <code>extended</code> profiles.</p>
 </div>
 
 <hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
@@ -187,7 +187,7 @@ zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
 <section id="3-the-12-application-workloads">
 <h2>3. The 12 Application Workloads</h2>
 
-<p>Every workload reports <code>ops</code>, <code>ops/sec</code>, and exact nanosecond-measured <strong>p50, p95, p99, p99.9</strong> latencies (displayed in microseconds).</p>
+<p>Every workload reports <code>ops</code>, <code>ops/sec</code>, and nanosecond-measured <strong>p50, p95, p99, p99.9</strong> latencies (displayed in microseconds). Latency recording in <code>bench/stats.zig</code> uses an <strong>O(1) bounded-memory log-linear histogram</strong>, keeping memory overhead constant even across multi-hour and 24-hour continuous soak runs without growing unbounded sample arrays.</p>
 
 <ol>
 <li><strong>Exact Key Read (RAM Mirror vs Local LSM)</strong>
@@ -260,13 +260,13 @@ zig build -Doptimize=ReleaseFast bench -- --all --json</code></pre>
 </li>
 <li><strong>Large Subtree Deletion (Bounded Logical Delete + Async Cleanup)</strong>
 <ul>
-<li><strong>Measures</strong>: Confirms synchronous <code>deleteSubtree</code> rejects subtrees exceeding <code>max_sync_delete_records (256)</code> with <code>BATCH_LIMIT_EXCEEDED</code>, then executes an O(1) logical <code>RangeDelete</code> tombstone followed by async <code>LsmEngine.compactStep()</code> cleanup while verifying sibling subtrees remain intact.
+<li><strong>Measures</strong>: Confirms synchronous <code>deleteSubtree</code> rejects subtrees exceeding <code>max_sync_delete_records (256)</code> with <code>BATCH_LIMIT_EXCEEDED</code>, then executes an O(1) logical <code>RangeDelete</code> tombstone followed by async <code>LsmEngine.compactStep()</code> cleanup while proving physical compaction reclamation (<code>compact_steps &gt;= 1</code>, <code>reclaimed_bytes &gt; 0</code>) and verifying sibling subtrees remain intact.
 </li>
 </ul>
 </li>
 <li><strong>Continuous Write/Read Load Under Compaction + GC</strong>
 <ul>
-<li><strong>Measures</strong>: Sustained <code>60% write / 30% read / 10% top-20 query</code> workload over <code>--duration</code> (<code>1s</code> smoke, up to <code>24h</code> soak) with aggressive MemTable flushes, leveled compaction (<code>compactStep</code>), and <code>GcManager.sweepStep</code>. Reports first-half vs second-half <code>p99</code> latency ratio to verify tail-latency stability without write-stall runaway.
+<li><strong>Measures</strong>: Sustained <code>60% write / 30% read / 10% top-20 query</code> workload over <code>--duration</code> (<code>1s</code> smoke, up to <code>24h</code> soak with constant-memory histogram stats) with aggressive MemTable flushes, leveled compaction (<code>compactStep</code>), and <code>GcManager.sweepStep</code>. Publishes compaction, write-stall (<code>l0_stall_count</code>), and storage footprint metrics alongside the first-half vs second-half <code>p99</code> latency ratio to verify tail-latency stability without write-stall runaway.
 </li>
 </ul>
 </li>

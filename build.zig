@@ -21,6 +21,7 @@ const integration_suites = [_]TestSuiteSpec{
     .{ .name = "zdb-server-e2e-tests", .path = "tests/server_e2e_test.zig", .needs_server = true },
     .{ .name = "zdb-cluster-single-raft-tests", .path = "tests/harness/cluster_single_raft.zig", .needs_server = true },
     .{ .name = "zdb-cluster-multi-raft-tests", .path = "tests/harness/cluster_multi_raft.zig", .needs_server = true },
+    .{ .name = "zdb-security-fuzz-tests", .path = "tests/security_fuzz_test.zig", .needs_server = true },
 };
 
 const SuiteId = enum(usize) {
@@ -38,6 +39,7 @@ const SuiteId = enum(usize) {
     server_e2e = 11,
     cluster_single_raft = 12,
     cluster_multi_raft = 13,
+    security_fuzz = 14,
 };
 
 pub fn build(b: *std.Build) void {
@@ -130,6 +132,7 @@ pub fn build(b: *std.Build) void {
     test_security_step.dependOn(&suite_runs[@backingInt(SuiteId.gateway_cluster)].step);
     test_security_step.dependOn(&suite_runs[@backingInt(SuiteId.server_http_ws)].step);
     test_security_step.dependOn(&suite_runs[@backingInt(SuiteId.archive_pitr)].step);
+    test_security_step.dependOn(&suite_runs[@backingInt(SuiteId.security_fuzz)].step);
     test_security_step.dependOn(&run_c_abi_tests.step);
 
     const test_realtime_step = b.step("test-realtime", "Run realtime Class A/B/C, revocation, and backpressure tests");
