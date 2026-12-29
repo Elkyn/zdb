@@ -7,6 +7,7 @@ const view_maintainer = @import("view_maintainer.zig");
 
 const ChangeEvent = model.ChangeEvent;
 const ResyncSignal = types.ResyncSignal;
+pub const ResyncReason = codec.wire_codec.SubscribeResyncReason;
 const ViewDelta = view_maintainer.ViewDelta;
 const InvalidateSignal = view_maintainer.InvalidateSignal;
 
@@ -249,6 +250,31 @@ pub const BackpressureManager = struct {
         conn.force_resync_pending = false;
         conn.force_resync_signal = null;
         conn.resync_subs.clearRetainingCapacity();
+    }
+
+    /// Infallibly purges all queued outbound items for `conn_id` and marks the entire
+    /// connection for mandatory `FORCE_RESYNC` with `reason`.
+    pub fn forceResyncConnection(self: *BackpressureManager, conn_id: u64, reason: ResyncReason) void {
+        const cq = self.connections.get(conn_id) orelse return;
+        var freed_bytes: usize = 0;
+        for (cq.queue.items) |it| {
+            freed_bytes += it.byte_size;
+            it.deinit(self.allocator);
+        }
+        self.dropped_events_count += @intCast(cq.queue.items.len);
+        cq.queue.clearRetainingCapacity();
+        self.releaseBytes(cq, freed_bytes);
+        cq.resync_subs.clearRetainingCapacity();
+        cq.force_resync_pending = true;
+        cq.force_resync_signal = .{
+            .code = .force_resync,
+            .reason = reason,
+            .message = switch (reason) {
+                .backpressure => default_backpressure_resync.message,
+                else => "connection forced to resync",
+            },
+        };
+        self.resync_triggered_count += 1;
     }
 
     /// Marks `sub_id` for mandatory `FORCE_RESYNC` with an explicit `ResyncSignal`,

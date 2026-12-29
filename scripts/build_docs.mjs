@@ -871,10 +871,11 @@ function runChecks() {
   // 5. Verify zero duplicate YAML keys in deploy/docker-compose.yml
   verifyNoDuplicateYamlKeys(path.join(REPO_ROOT, "deploy", "docker-compose.yml"), errors);
 
-  // 6. Verify operational reference parity in docs/docs.html, docs/SPEC_SEMANTIC_CONTRACT.md, and docs/DEPLOY_TOPOLOGIES.md
+  // 6. Verify operational reference parity in docs/docs.html, docs/SPEC_SEMANTIC_CONTRACT.md, docs/DEPLOY_TOPOLOGIES.md, and deploy/k8s-core-statefulset.yaml
   verifyDocsHtmlOperationalParity(errors);
   verifySemanticContractParity(errors);
   verifyDeployTopologiesParity(errors);
+  verifyK8sStatefulSetSecurityParity(errors);
 
   return { errors, checkedHtmlCount: htmlFiles.length, checkedSpecCount: specResults.length };
 }
@@ -1120,6 +1121,47 @@ function verifyDeployTopologiesParity(errors) {
   }
 }
 
+function verifyK8sStatefulSetSecurityParity(errors) {
+  const k8sPath = path.join(REPO_ROOT, "deploy", "k8s-core-statefulset.yaml");
+  if (!fs.existsSync(k8sPath)) {
+    errors.push("MISSING FILE: deploy/k8s-core-statefulset.yaml not found for security parity check");
+    return;
+  }
+
+  const content = fs.readFileSync(k8sPath, "utf8");
+  const requiredTokens = [
+    {
+      token: "allowPrivilegeEscalation: false",
+      reason: "Container securityContext must disable privilege escalation (parity with Helm chart)",
+    },
+    {
+      token: "readOnlyRootFilesystem: true",
+      reason: "Container securityContext must enforce read-only root filesystem (parity with Helm chart)",
+    },
+    {
+      token: "RuntimeDefault",
+      reason: "Pod and container securityContext must enforce seccompProfile RuntimeDefault (parity with Helm chart)",
+    },
+    {
+      token: "mountPath: /tmp",
+      reason: "Container must mount writable /tmp emptyDir alongside readOnlyRootFilesystem: true",
+    },
+  ];
+
+  for (const req of requiredTokens) {
+    if (!content.includes(req.token)) {
+      errors.push(`K8S PARITY MISSING: deploy/k8s-core-statefulset.yaml must contain "${req.token}" — ${req.reason}`);
+    }
+  }
+
+  const runtimeDefaultMatches = content.match(/\bRuntimeDefault\b/g) ?? [];
+  if (runtimeDefaultMatches.length < 2) {
+    errors.push(
+      `K8S PARITY MISSING: deploy/k8s-core-statefulset.yaml must set seccompProfile RuntimeDefault at both pod and container level (found ${runtimeDefaultMatches.length})`,
+    );
+  }
+}
+
 function verifyDocsZdbJsonMatchesSnippet(errors) {
   const docsHtmlPath = path.join(DOCS_DIR, "docs.html");
   const snippetPath = path.join(DOCS_DIR, "snippets", "rls_example.json");
@@ -1263,7 +1305,7 @@ function main() {
       process.exit(1);
     }
     console.log(
-      `Docs verification PASSED: ${checkedSpecCount} spec pages up-to-date, ${checkedHtmlCount} HTML files verified (links + anchors + decoded stale-API scan + HTML operational parity), zdb.json matches rls_example.json, 0 duplicate docker-compose YAML keys.`,
+      `Docs verification PASSED: ${checkedSpecCount} spec pages up-to-date, ${checkedHtmlCount} HTML files verified (links + anchors + decoded stale-API scan + HTML operational parity), zdb.json matches rls_example.json, k8s-core-statefulset.yaml security parity verified, 0 duplicate docker-compose YAML keys.`,
     );
     return;
   }

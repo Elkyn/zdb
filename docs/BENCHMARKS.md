@@ -40,7 +40,7 @@ zig build bench -- --smoke --json
 # ReleaseFast production-scale run (all 12 workloads)
 zig build bench -Doptimize=ReleaseFast -- --duration=30s --connections=100000 --subscribers=10000 --records=5000
 
-# 24-hour continuous compaction + GC stability soak (Workload 12)
+# Operator 24-hour continuous compaction + GC stability soak on dedicated hardware (Workload 12)
 zig build bench -Doptimize=ReleaseFast -- --workload=12 --duration=24h
 
 # Single workload with deterministic SimStorageIO (zero disk variance)
@@ -83,13 +83,18 @@ zig build -Doptimize=ReleaseFast bench -- --all --json
 | `--seed=<u64>` | `0x5A4442B34C4` | `0x5A4442B34C4` | Deterministic PRNG seed for key selection and simulated workloads. |
 
 > [!TIP]
-> Reproducible CI performance qualification runs automatically every week and on demand via `.github/workflows/benchmark.yml` (`workflow_dispatch` with `standard`, `extended`, and `quick` profiles and `-Doptimize=ReleaseFast`), executing the 12-workload embedded suite and live-server E2E suite (`bench/e2e_server_bench.zig`), uploading `benchmark-report.txt` plus peak RSS metrics, and enforcing the version-controlled `bench/baselines.json` pass/fail regression gate (`scripts/check_bench_regression.mjs`) across `standard` and `extended` profiles.
+> **CI qualification profiles vs. operator long-duration soaks**: Reproducible CI qualification runs automatically every week and on demand via `.github/workflows/benchmark.yml` (`-Doptimize=ReleaseFast`, uploading `benchmark-report.txt` and peak RSS metrics):
+> - **`standard`** (`5s` Workload 12 embedded + full E2E): routine regression qualification against `bench/baselines.json`.
+> - **`extended`** (`30s` sustained compaction/GC Workload 12 + full E2E): deeper CI qualification run enforcing mandatory `--require-rss` peak-memory verification and explicit Workload 12 `compactions`, `stalls`, `gc_sweeps`, and `p99_ratio` pass/fail gates against tightened `bench/baselines.json` thresholds via `scripts/check_bench_regression.mjs`.
+> - **`quick`**: fast `--smoke` sanity check.
+>
+> CI profiles are intentionally bounded to fit GitHub-hosted runner limits; for multi-hour production stability qualification (e.g., `--workload=12 --duration=1h` or `--duration=24h` on dedicated hardware with datasets larger than cache), run `zig build bench -Doptimize=ReleaseFast` directly — `bench/stats.zig`'s fixed **33,840-byte O(1) HDR histogram** keeps instrumentation memory strictly constant regardless of soak duration.
 
 ---
 
 ## 3. The 12 Application Workloads
 
-Every workload reports `ops`, `ops/sec`, and nanosecond-measured **p50, p95, p99, p99.9** latencies (displayed in microseconds). Latency recording in `bench/stats.zig` uses an **O(1) bounded-memory log-linear histogram**, keeping memory overhead constant even across multi-hour and 24-hour continuous soak runs without growing unbounded sample arrays.
+Every workload reports `ops`, `ops/sec`, and nanosecond-measured **p50, p95, p99, p99.9** latencies (displayed in microseconds). Latency recording in `bench/stats.zig` uses a fixed **33,840-byte O(1) bounded-memory HDR log-linear histogram**, keeping instrumentation memory overhead constant even across multi-hour (`--duration=1h` / `--duration=24h`) operator soak runs without growing unbounded sample arrays.
 
 1. **Exact Key Read (RAM Mirror vs Local LSM)**
    - **Measures**: Normalized in-memory RAM mirror lookups (`95%` hit / `5%` LSM fallback -> `cache_hit_ratio`) side-by-side with direct `PartitionEngine.get` lookups hitting `LsmEngine` SSTables + Bloom filters + MemTable.
@@ -117,7 +122,7 @@ Every workload reports `ops`, `ops/sec`, and nanosecond-measured **p50, p95, p99
 11. **Large Subtree Deletion (Bounded Logical Delete + Async Cleanup)**
     - **Measures**: Confirms synchronous `deleteSubtree` rejects subtrees exceeding `max_sync_delete_records (256)` with `BATCH_LIMIT_EXCEEDED`, then executes an O(1) logical `RangeDelete` tombstone followed by async `LsmEngine.compactStep()` cleanup while proving physical compaction reclamation (`compact_steps >= 1`, `reclaimed_bytes > 0`) and verifying sibling subtrees remain intact.
 12. **Continuous Write/Read Load Under Compaction + GC**
-    - **Measures**: Sustained `60% write / 30% read / 10% top-20 query` workload over `--duration` (`1s` smoke, up to `24h` soak with constant-memory histogram stats) with aggressive MemTable flushes, leveled compaction (`compactStep`), and `GcManager.sweepStep`. Publishes compaction, write-stall (`l0_stall_count`), and storage footprint metrics alongside the first-half vs second-half `p99` latency ratio to verify tail-latency stability without write-stall runaway.
+    - **Measures**: Sustained `60% write / 30% read / 10% top-20 query` workload over `--duration` (`1s` smoke, `5s` CI `standard`, `30s` CI `extended` qualification, or multi-hour `--duration=1h`/`24h` operator soaks on dedicated hardware with datasets larger than cache, backed by `bench/stats.zig`'s fixed 33,840-byte O(1) HDR histogram) with aggressive MemTable flushes, leveled compaction (`compactStep`), and `GcManager.sweepStep`. Publishes `compactions`, `stalls` (write-stall events triggered when L0 files reach the LSM `l0_stall_count` configuration threshold), `gc_sweeps`, `ssts`, `storage_bytes`, `recorder_mem_bytes`, and the first-half vs second-half `p99_ratio` to verify sustained compaction/GC progress and tail-latency stability without write-stall runaway.
 
 ---
 
@@ -130,7 +135,7 @@ These 15 metrics are emitted both by the live server (`/metrics` in Prometheus &
 | `commit_latency_p50` | `us` | Median write commit latency (`WAL + MemTable + Index + ChangeJournal + Receipt`). |
 | `commit_latency_p95` | `us` | 95th-percentile commit latency; tracks group-commit / MemTable rotation smoothness. |
 | `commit_latency_p99` | `us` | 99th-percentile commit latency; watch for spikes during L0 flushes or compaction. |
-| `commit_latency_p999` | `us` | 99.9th-percentile tail latency; detects write stalls (`l0_stall_count`) or `fsync` outliers. |
+| `commit_latency_p999` | `us` | 99.9th-percentile tail latency; detects L0 write stalls (triggered at the `l0_stall_count` LSM threshold; published as `stalls` in Workload 12) or `fsync` outliers. |
 | `write_amplification` | ratio (`physical / logical`) | Ratio of WAL + SSTable physical bytes written to logical key/value bytes. Increases with index count and compaction depth; should stay bounded under leveled compaction. |
 | `index_entries_per_write` | entries/write | Average `0x02` secondary index mutations (`put` + `delete`) per committed write. Scales linearly with explicit index count (0 when unindexed). |
 | `records_scanned_per_result` | ratio (`scanned / returned`) | `~1.0` for selective composite index scans; increases proportionally when selective residual RLS filters out records before `LIMIT`. High values indicate a need for an RLS-aligned composite index. |
@@ -159,7 +164,7 @@ Implemented in `bench/e2e_server_bench.zig`, the `--e2e` suite measures full-sta
 | **E4** | **E2E Writes (`mutate_req`, concurrent)** | 16 concurrent WS clients (`8` in `--smoke`) | Concurrent durable write throughput stressing server mutex/group-commit batching (`GroupCommitQueue` + WAL). |
 | **E5** | **E2E Indexed Query (top-20)** | 1 WS client, `query_req` | Filtered (`status == "open"`) + sorted (`score DESC`) top-20 query over 5,000 seeded documents using a `.ready` composite index. |
 | **E6** | **E2E Deep Cursor Pagination (`PageCursor`)** | 1 WS client, sequential `query_req` + `PageCursor` | Walks every page (`LIMIT 50`, 50 pages) across 2,500 matching documents via physical `PageCursor` seek (`O(log N + page_size)` on single-range index scans without in-memory sorting), comparing page 1 vs final page latency to confirm deep-page stability without offset-scan degradation. |
-| **E7** | **E2E Realtime WS Fan-Out (`commit→delta`)** | 1 writer + 16 active WS subscribers (`8` in `--smoke`) | End-to-end commit→`subscribe_delta` delivery latency (`p50/p95/p99/max` µs) and aggregate fan-out deliveries/sec across live WebSocket subscribers. |
+| **E7** | **E2E Realtime WS Fan-Out (`commit→delta`)** | 1 writer + 16 active WS subscribers (`8` in `--smoke`) | End-to-end `commit→delta` (`subscribe_delta`) delivery latency (`p50/p95/p99/max` µs) and aggregate fan-out deliveries/sec across live WebSocket subscribers. Note that end-to-end `commit→delta` p99 includes the single writer's durable WAL `fdatasync` commit latency alongside the 16-subscriber WebSocket broadcast (`fanout_p99_us` is also reported in E7's detail output). |
 | **E8** | **E2E Authenticated HS256 JWT + RLS** | Always spawns its own dedicated local authenticated `zdb-server` (no `--dev`, ignores `--server-url`), concurrent WS clients (`4` in `--smoke`) | Spawns a dedicated local server (`runE2eAuthJwtRls` in `bench/e2e_server_bench.zig`) with `--jwt-hs256-secret`/`--jwt-issuer`/`--jwt-audience`, mints real HS256 JWTs for `admin`, `alice` (`org alpha`), and `bob` (`org beta`), registers compiled RLS policies (`/admin/rls`), org memberships (`/admin/memberships`), and a composite index `(status ASC, score DESC)`, verifies negative cross-org RLS isolation (alice denied writing to `beta`), and measures concurrent `auth_req` + RLS-checked `mutate_req` + RLS-checked indexed `query_req` throughput and latency. |
 
 > [!NOTE]

@@ -177,6 +177,9 @@ jobs:
       - name: Run CLI tests
         run: node --test cli/zdb.test.mjs
 
+      - name: Run benchmark regression gate tests
+        run: node --test scripts/check_bench_regression.test.mjs
+
       - name: Verify generated docs and links
         run: node scripts/build_docs.mjs --check
 

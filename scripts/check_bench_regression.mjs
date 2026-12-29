@@ -6,7 +6,7 @@
  * live-server E2E benchmark suite (accepting either raw `zdb-bench --json` output with
  * `=== [E2E ]JSON SUMMARY ===` markers or pure extracted JSON files), validates every
  * metric against `bench/baselines.json`, prints a Markdown PASS/FAIL qualification table,
- * and exits with code 1 on any threshold breach.
+ * and exits with code 1 on any threshold breach or missing required measurement.
  */
 
 import fs from "node:fs";
@@ -18,7 +18,12 @@ function parseArgs(argv) {
     e2e: null,
     baselines: "bench/baselines.json",
     embeddedRssKb: null,
+    embeddedRssRaw: null,
+    embeddedRssProvided: false,
     e2eRssKb: null,
+    e2eRssRaw: null,
+    e2eRssProvided: false,
+    requireRss: false,
     markdownOut: null,
     platform: "auto",
     smoke: false,
@@ -38,14 +43,28 @@ function parseArgs(argv) {
       args.baselines = argv[++i];
     } else if (a.startsWith("--baselines=")) {
       args.baselines = a.slice("--baselines=".length);
-    } else if (a === "--embedded-rss-kb" && i + 1 < argv.length) {
-      args.embeddedRssKb = parseOptionalNumber(argv[++i]);
+    } else if (a === "--embedded-rss-kb") {
+      args.embeddedRssProvided = true;
+      const raw = i + 1 < argv.length ? argv[++i] : "";
+      args.embeddedRssRaw = raw;
+      args.embeddedRssKb = parsePositiveNumber(raw);
     } else if (a.startsWith("--embedded-rss-kb=")) {
-      args.embeddedRssKb = parseOptionalNumber(a.slice("--embedded-rss-kb=".length));
-    } else if (a === "--e2e-rss-kb" && i + 1 < argv.length) {
-      args.e2eRssKb = parseOptionalNumber(argv[++i]);
+      args.embeddedRssProvided = true;
+      const raw = a.slice("--embedded-rss-kb=".length);
+      args.embeddedRssRaw = raw;
+      args.embeddedRssKb = parsePositiveNumber(raw);
+    } else if (a === "--e2e-rss-kb") {
+      args.e2eRssProvided = true;
+      const raw = i + 1 < argv.length ? argv[++i] : "";
+      args.e2eRssRaw = raw;
+      args.e2eRssKb = parsePositiveNumber(raw);
     } else if (a.startsWith("--e2e-rss-kb=")) {
-      args.e2eRssKb = parseOptionalNumber(a.slice("--e2e-rss-kb=".length));
+      args.e2eRssProvided = true;
+      const raw = a.slice("--e2e-rss-kb=".length);
+      args.e2eRssRaw = raw;
+      args.e2eRssKb = parsePositiveNumber(raw);
+    } else if (a === "--require-rss") {
+      args.requireRss = true;
     } else if (a === "--markdown-out" && i + 1 < argv.length) {
       args.markdownOut = argv[++i];
     } else if (a.startsWith("--markdown-out=")) {
@@ -59,7 +78,8 @@ function parseArgs(argv) {
     } else if (a === "--help" || a === "-h") {
       console.log(
         "Usage: node scripts/check_bench_regression.mjs --embedded <path> --e2e <path> " +
-          "[--baselines bench/baselines.json] [--embedded-rss-kb <kb>] [--e2e-rss-kb <kb>] " +
+          "[--baselines bench/baselines.json] [--platform <auto|linux|darwin>] " +
+          "[--embedded-rss-kb <kb>] [--e2e-rss-kb <kb>] [--require-rss] " +
           "[--markdown-out <path>] [--smoke]"
       );
       process.exit(0);
@@ -70,10 +90,16 @@ function parseArgs(argv) {
   return args;
 }
 
-function parseOptionalNumber(raw) {
-  if (raw === null || raw === undefined || raw === "" || raw === "n/a") return null;
-  const n = Number(raw);
-  return Number.isFinite(n) ? n : null;
+function parsePositiveNumber(raw) {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = String(raw).trim();
+  if (trimmed === "" || trimmed.toLowerCase() === "n/a") return null;
+  const n = Number(trimmed);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function isFiniteNumber(v) {
+  return typeof v === "number" && Number.isFinite(v);
 }
 
 function loadBenchJson(filePath, beginMarker, endMarker) {
@@ -129,8 +155,12 @@ function main() {
     const emb = loadBenchJson(args.embedded, "=== JSON SUMMARY ===", "=== END JSON SUMMARY ===");
     const isSmoke = args.smoke || emb.mode === "smoke";
     const byId = new Map();
-    for (const w of emb.workloads || []) {
-      byId.set(String(w.id), w);
+    if (Array.isArray(emb.workloads)) {
+      for (const w of emb.workloads) {
+        if (w && w.id !== undefined) {
+          byId.set(String(w.id), w);
+        }
+      }
     }
 
     const rules = (baselines.embedded && baselines.embedded.workloads) || {};
@@ -143,72 +173,75 @@ function main() {
       }
 
       if (rule.min_ops_per_sec !== undefined) {
-        const ok = isSmoke ? true : w.ops_per_sec >= rule.min_ops_per_sec;
+        const hasVal = isFiniteNumber(w.ops_per_sec);
+        const ok = hasVal && (isSmoke ? true : w.ops_per_sec >= rule.min_ops_per_sec);
         addCheck(
           "Embedded",
           `${labelBase} throughput`,
-          `${fmtNum(w.ops_per_sec, 1)} ops/s`,
+          hasVal ? `${fmtNum(w.ops_per_sec, 1)} ops/s` : "MISSING",
           `>= ${fmtNum(rule.min_ops_per_sec, 0)} ops/s`,
           ok,
-          isSmoke && w.ops_per_sec < rule.min_ops_per_sec ? "smoke mode" : ""
+          !hasVal ? "metric missing from JSON" : isSmoke && w.ops_per_sec < rule.min_ops_per_sec ? "smoke mode" : ""
         );
       }
 
       if (rule.max_p99_us !== undefined) {
-        const ok = isSmoke ? true : w.p99_us <= rule.max_p99_us;
+        const hasVal = isFiniteNumber(w.p99_us);
+        const ok = hasVal && (isSmoke ? true : w.p99_us <= rule.max_p99_us);
         addCheck(
           "Embedded",
           `${labelBase} p99`,
-          `${fmtNum(w.p99_us, 2)} us`,
+          hasVal ? `${fmtNum(w.p99_us, 2)} us` : "MISSING",
           `<= ${fmtNum(rule.max_p99_us, 2)} us`,
           ok,
-          isSmoke && w.p99_us > rule.max_p99_us ? "smoke mode" : ""
+          !hasVal ? "metric missing from JSON" : isSmoke && w.p99_us > rule.max_p99_us ? "smoke mode" : ""
         );
       }
 
       if (rule.max_records_scanned_per_result !== undefined) {
+        const obsVal =
+          emb.observability_metrics && isFiniteNumber(emb.observability_metrics.records_scanned_per_result)
+            ? emb.observability_metrics.records_scanned_per_result
+            : null;
         const scannedPerRes =
-          extractNumberFromDetail(w.detail, /records_scanned_per_result=([0-9.]+)/) ??
-          (emb.observability_metrics ? emb.observability_metrics.records_scanned_per_result : null);
+          extractNumberFromDetail(w.detail, /records_scanned_per_result=([0-9.]+)/) ?? obsVal;
         const ok = scannedPerRes !== null && scannedPerRes <= rule.max_records_scanned_per_result;
         addCheck(
           "Embedded",
           `${labelBase} scan/result`,
           scannedPerRes !== null ? fmtNum(scannedPerRes, 3) : "MISSING",
           `<= ${fmtNum(rule.max_records_scanned_per_result, 2)}`,
-          ok
+          ok,
+          scannedPerRes === null ? "metric missing from JSON" : ""
         );
       }
 
       if (rule.min_compact_steps !== undefined) {
-        const steps =
-          typeof w.compact_steps === "number"
-            ? w.compact_steps
-            : extractNumberFromDetail(w.detail, /compact_steps=(\d+)/);
+        const steps = isFiniteNumber(w.compact_steps)
+          ? w.compact_steps
+          : extractNumberFromDetail(w.detail, /compact_steps=(\d+)/);
         const ok = steps !== null && steps >= rule.min_compact_steps;
         addCheck(
           "Embedded",
           `${labelBase} compact_steps`,
           steps !== null ? String(steps) : "MISSING",
           `>= ${rule.min_compact_steps}`,
-          ok
+          ok,
+          steps === null ? "metric missing from JSON" : ""
         );
       }
 
       if (rule.require_bytes_reclaimed) {
-        let reclaimed =
-          typeof w.reclaimed_bytes === "number"
-            ? w.reclaimed_bytes
-            : extractNumberFromDetail(w.detail, /reclaimed_bytes=(-?\d+)/);
+        let reclaimed = isFiniteNumber(w.reclaimed_bytes)
+          ? w.reclaimed_bytes
+          : extractNumberFromDetail(w.detail, /reclaimed_bytes=(-?\d+)/);
         if (reclaimed === null) {
-          const before =
-            typeof w.storage_before_bytes === "number"
-              ? w.storage_before_bytes
-              : extractNumberFromDetail(w.detail, /storage_before_bytes=(\d+)/);
-          const after =
-            typeof w.storage_after_bytes === "number"
-              ? w.storage_after_bytes
-              : extractNumberFromDetail(w.detail, /storage_after_bytes=(\d+)/);
+          const before = isFiniteNumber(w.storage_before_bytes)
+            ? w.storage_before_bytes
+            : extractNumberFromDetail(w.detail, /storage_before_bytes=(\d+)/);
+          const after = isFiniteNumber(w.storage_after_bytes)
+            ? w.storage_after_bytes
+            : extractNumberFromDetail(w.detail, /storage_after_bytes=(\d+)/);
           if (before !== null && after !== null) reclaimed = before - after;
         }
         const ok = reclaimed !== null && reclaimed > 0;
@@ -217,37 +250,95 @@ function main() {
           `${labelBase} reclaimed_bytes`,
           reclaimed !== null ? `${fmtNum(reclaimed, 0)} B` : "MISSING",
           "> 0 B",
-          ok
+          ok,
+          reclaimed === null ? "metric missing from JSON" : ""
         );
       }
 
       if (rule.min_compactions !== undefined) {
-        const compactions =
-          typeof w.compactions === "number"
-            ? w.compactions
-            : extractNumberFromDetail(w.detail, /compactions=(\d+)/);
-        const ok = compactions !== null && compactions >= rule.min_compactions;
+        const compactions = isFiniteNumber(w.compactions)
+          ? w.compactions
+          : extractNumberFromDetail(w.detail, /compactions=(\d+)/);
+        const ok =
+          compactions !== null &&
+          (isSmoke ? compactions >= 1 : compactions >= rule.min_compactions);
         addCheck(
           "Embedded",
           `${labelBase} compactions`,
           compactions !== null ? String(compactions) : "MISSING",
           `>= ${rule.min_compactions}`,
-          ok
+          ok,
+          compactions === null
+            ? "metric missing from JSON"
+            : isSmoke && compactions < rule.min_compactions && compactions >= 1
+              ? "smoke mode"
+              : ""
+        );
+      }
+
+      if (rule.max_stalls !== undefined) {
+        const stalls = isFiniteNumber(w.stalls)
+          ? w.stalls
+          : extractNumberFromDetail(w.detail, /stalls=(\d+)/);
+        const ok = stalls !== null && stalls <= rule.max_stalls;
+        addCheck(
+          "Embedded",
+          `${labelBase} stalls`,
+          stalls !== null ? String(stalls) : "MISSING",
+          `<= ${rule.max_stalls}`,
+          ok,
+          stalls === null ? "metric missing from JSON" : ""
+        );
+      }
+
+      if (rule.min_gc_sweeps !== undefined) {
+        const gcSweeps = isFiniteNumber(w.gc_sweeps)
+          ? w.gc_sweeps
+          : extractNumberFromDetail(w.detail, /gc_sweeps=(\d+)/);
+        const ok =
+          gcSweeps !== null &&
+          (isSmoke ? gcSweeps >= 1 : gcSweeps >= rule.min_gc_sweeps);
+        addCheck(
+          "Embedded",
+          `${labelBase} gc_sweeps`,
+          gcSweeps !== null ? String(gcSweeps) : "MISSING",
+          `>= ${rule.min_gc_sweeps}`,
+          ok,
+          gcSweeps === null
+            ? "metric missing from JSON"
+            : isSmoke && gcSweeps < rule.min_gc_sweeps && gcSweeps >= 1
+              ? "smoke mode"
+              : ""
         );
       }
 
       if (rule.max_p99_ratio !== undefined) {
-        const ratio =
-          typeof w.p99_ratio === "number"
-            ? w.p99_ratio
-            : extractNumberFromDetail(w.detail, /ratio=([0-9.]+)x/);
+        const ratio = isFiniteNumber(w.p99_ratio)
+          ? w.p99_ratio
+          : extractNumberFromDetail(w.detail, /ratio=([0-9.]+)x/);
         const ok = ratio !== null && ratio <= rule.max_p99_ratio;
         addCheck(
           "Embedded",
           `${labelBase} p99 h2/h1 ratio`,
           ratio !== null ? `${fmtNum(ratio, 2)}x` : "MISSING",
           `<= ${fmtNum(rule.max_p99_ratio, 2)}x`,
-          ok
+          ok,
+          ratio === null ? "metric missing from JSON" : ""
+        );
+      }
+
+      if (rule.max_recorder_mem_bytes !== undefined) {
+        const recMem = isFiniteNumber(w.recorder_mem_bytes)
+          ? w.recorder_mem_bytes
+          : extractNumberFromDetail(w.detail, /recorder_mem_bytes=(\d+)/);
+        const ok = recMem !== null && recMem <= rule.max_recorder_mem_bytes;
+        addCheck(
+          "Embedded",
+          `${labelBase} recorder_mem_bytes`,
+          recMem !== null ? `${fmtNum(recMem, 0)} B` : "MISSING",
+          `<= ${fmtNum(rule.max_recorder_mem_bytes, 0)} B`,
+          ok,
+          recMem === null ? "metric missing from JSON" : ""
         );
       }
     }
@@ -258,8 +349,12 @@ function main() {
     const e2e = loadBenchJson(args.e2e, "=== E2E JSON SUMMARY ===", "=== END E2E JSON SUMMARY ===");
     const isSmoke = args.smoke || e2e.mode === "smoke";
     const byId = new Map();
-    for (const b of e2e.e2e_benchmarks || []) {
-      byId.set(String(b.id), b);
+    if (Array.isArray(e2e.e2e_benchmarks)) {
+      for (const b of e2e.e2e_benchmarks) {
+        if (b && b.id !== undefined) {
+          byId.set(String(b.id), b);
+        }
+      }
     }
 
     const rules = (baselines.e2e && baselines.e2e.benchmarks) || {};
@@ -272,52 +367,105 @@ function main() {
       }
 
       if (rule.min_ops_per_sec !== undefined) {
-        const ok = isSmoke ? true : b.ops_per_sec >= rule.min_ops_per_sec;
+        const hasVal = isFiniteNumber(b.ops_per_sec);
+        const ok = hasVal && (isSmoke ? true : b.ops_per_sec >= rule.min_ops_per_sec);
         addCheck(
           "E2E",
           `${labelBase} throughput`,
-          `${fmtNum(b.ops_per_sec, 1)} ops/s`,
+          hasVal ? `${fmtNum(b.ops_per_sec, 1)} ops/s` : "MISSING",
           `>= ${fmtNum(rule.min_ops_per_sec, 0)} ops/s`,
           ok,
-          isSmoke && b.ops_per_sec < rule.min_ops_per_sec ? "smoke mode" : ""
+          !hasVal ? "metric missing from JSON" : isSmoke && b.ops_per_sec < rule.min_ops_per_sec ? "smoke mode" : ""
         );
       }
 
       if (rule.max_p99_us !== undefined) {
-        const ok = isSmoke ? true : b.p99_us <= rule.max_p99_us;
+        const hasVal = isFiniteNumber(b.p99_us);
+        const ok = hasVal && (isSmoke ? true : b.p99_us <= rule.max_p99_us);
         addCheck(
           "E2E",
           `${labelBase} p99`,
-          `${fmtNum(b.p99_us, 2)} us`,
+          hasVal ? `${fmtNum(b.p99_us, 2)} us` : "MISSING",
           `<= ${fmtNum(rule.max_p99_us, 2)} us`,
           ok,
-          isSmoke && b.p99_us > rule.max_p99_us ? "smoke mode" : ""
+          !hasVal ? "metric missing from JSON" : isSmoke && b.p99_us > rule.max_p99_us ? "smoke mode" : ""
         );
       }
     }
   }
 
-  // 3. Validate Peak RSS Ceilings (when provided)
+  // 3. Validate Peak RSS Ceilings (fail-closed when --require-rss or flag provided)
   const memRules = baselines.memory || {};
-  if (args.embeddedRssKb !== null && memRules.max_embedded_rss_mb !== undefined) {
-    const rssMb = args.embeddedRssKb / 1024.0;
-    addCheck(
-      "Memory",
-      "Embedded suite peak RSS",
-      `${fmtNum(rssMb, 1)} MiB`,
-      `<= ${fmtNum(memRules.max_embedded_rss_mb, 0)} MiB`,
-      rssMb <= memRules.max_embedded_rss_mb
-    );
+  const checkEmbeddedRss = (args.requireRss && Boolean(args.embedded)) || args.embeddedRssProvided;
+  if (checkEmbeddedRss) {
+    const maxMb = memRules.max_embedded_rss_mb;
+    if (!isFiniteNumber(maxMb) || maxMb <= 0) {
+      addCheck(
+        "Memory",
+        "Embedded suite peak RSS",
+        "n/a",
+        "configured threshold",
+        false,
+        "missing max_embedded_rss_mb in baselines"
+      );
+    } else if (args.embeddedRssKb === null) {
+      const actualLabel = args.embeddedRssProvided
+        ? `UNAVAILABLE (${args.embeddedRssRaw === "" ? "empty" : args.embeddedRssRaw})`
+        : "MISSING";
+      addCheck(
+        "Memory",
+        "Embedded suite peak RSS",
+        actualLabel,
+        `<= ${fmtNum(maxMb, 0)} MiB`,
+        false,
+        "missing / unavailable RSS measurement"
+      );
+    } else {
+      const rssMb = args.embeddedRssKb / 1024.0;
+      addCheck(
+        "Memory",
+        "Embedded suite peak RSS",
+        `${fmtNum(rssMb, 1)} MiB`,
+        `<= ${fmtNum(maxMb, 0)} MiB`,
+        rssMb <= maxMb
+      );
+    }
   }
-  if (args.e2eRssKb !== null && memRules.max_e2e_rss_mb !== undefined) {
-    const rssMb = args.e2eRssKb / 1024.0;
-    addCheck(
-      "Memory",
-      "E2E suite peak RSS",
-      `${fmtNum(rssMb, 1)} MiB`,
-      `<= ${fmtNum(memRules.max_e2e_rss_mb, 0)} MiB`,
-      rssMb <= memRules.max_e2e_rss_mb
-    );
+
+  const checkE2eRss = (args.requireRss && Boolean(args.e2e)) || args.e2eRssProvided;
+  if (checkE2eRss) {
+    const maxMb = memRules.max_e2e_rss_mb;
+    if (!isFiniteNumber(maxMb) || maxMb <= 0) {
+      addCheck(
+        "Memory",
+        "E2E suite peak RSS",
+        "n/a",
+        "configured threshold",
+        false,
+        "missing max_e2e_rss_mb in baselines"
+      );
+    } else if (args.e2eRssKb === null) {
+      const actualLabel = args.e2eRssProvided
+        ? `UNAVAILABLE (${args.e2eRssRaw === "" ? "empty" : args.e2eRssRaw})`
+        : "MISSING";
+      addCheck(
+        "Memory",
+        "E2E suite peak RSS",
+        actualLabel,
+        `<= ${fmtNum(maxMb, 0)} MiB`,
+        false,
+        "missing / unavailable RSS measurement"
+      );
+    } else {
+      const rssMb = args.e2eRssKb / 1024.0;
+      addCheck(
+        "Memory",
+        "E2E suite peak RSS",
+        `${fmtNum(rssMb, 1)} MiB`,
+        `<= ${fmtNum(maxMb, 0)} MiB`,
+        rssMb <= maxMb
+      );
+    }
   }
 
   const failed = checks.filter((c) => !c.passed);
@@ -328,7 +476,13 @@ function main() {
     "| --- | --- | ---: | ---: | :---: |",
   ];
   for (const c of checks) {
-    const badge = c.passed ? (c.note ? `PASS (${c.note})` : "PASS") : "FAIL";
+    const badge = c.passed
+      ? c.note
+        ? `PASS (${c.note})`
+        : "PASS"
+      : c.note
+        ? `FAIL (${c.note})`
+        : "FAIL";
     lines.push(`| ${c.suite} | ${c.label} | ${c.actualStr} | ${c.thresholdStr} | ${badge} |`);
   }
   lines.push("");

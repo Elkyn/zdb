@@ -2023,19 +2023,7 @@ pub const RealtimeEngine = struct {
                 };
             }
             if (need_conn_fallback) {
-                if (self.backpressure.connections.get(conn_id)) |cq| {
-                    var freed_bytes: usize = 0;
-                    for (cq.queue.items) |it| {
-                        freed_bytes += it.byte_size;
-                        it.deinit(self.backpressure.allocator);
-                    }
-                    self.backpressure.dropped_events_count += @intCast(cq.queue.items.len);
-                    cq.queue.clearRetainingCapacity();
-                    self.releaseBackpressureBytes(cq, freed_bytes);
-                    cq.force_resync_pending = true;
-                    cq.force_resync_signal = oom_sig;
-                    self.backpressure.resync_triggered_count += 1;
-                }
+                self.backpressure.forceResyncConnection(conn_id, .backpressure);
             }
         }
 

@@ -1130,7 +1130,9 @@ fn runE2eRealtimeFanout(
     wall: io_mod.Clock,
 ) !E2eBenchReport {
     const n_subs: usize = @max(cfg.subscribers, 1);
-    const n_writes: usize = if (cfg.smoke) 20 else 60;
+    const warmup_writes: usize = 5;
+    const n_writes: usize = if (cfg.smoke) 20 else 120;
+    const total_writes: usize = warmup_writes + n_writes;
 
     var ready_subs = std.atomic.Value(usize).init(0);
     var round_received = std.atomic.Value(usize).init(0);
@@ -1142,13 +1144,15 @@ fn runE2eRealtimeFanout(
         allocator: Allocator,
         io: std.Io,
         target: ParsedServerTarget,
-        n_writes: usize,
+        warmup_writes: usize,
+        total_writes: usize,
         wall: io_mod.Clock,
         ready_subs: *std.atomic.Value(usize),
         round_received: *std.atomic.Value(usize),
         write_start_ns: *std.atomic.Value(i64),
         stop_flag: *std.atomic.Value(bool),
         failed_flag: *std.atomic.Value(bool),
+        last_recv_ns: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
         lat: LatencyRecorder,
         err: ?anyerror = null,
 
@@ -1178,7 +1182,7 @@ fn runE2eRealtimeFanout(
             _ = s.ready_subs.fetchAdd(1, .acq_rel);
 
             var received: usize = 0;
-            while (received < s.n_writes and !s.stop_flag.load(.acquire)) {
+            while (received < s.total_writes and !s.stop_flag.load(.acquire)) {
                 const frame = try ws.recvWireFrame(s.allocator);
                 const recv_ns = s.wall.nowNs();
                 defer s.allocator.free(frame);
@@ -1186,9 +1190,12 @@ fn runE2eRealtimeFanout(
                 const hdr = try wire.FrameHeader.decode(frame);
                 if (hdr.msg_type != .subscribe_delta) continue;
 
-                const t0 = s.write_start_ns.load(.acquire);
-                const dt: u64 = if (recv_ns > t0) @intCast(recv_ns - t0) else 1;
-                try s.lat.recordNs(dt);
+                if (received >= s.warmup_writes) {
+                    const t0 = s.write_start_ns.load(.acquire);
+                    const dt: u64 = if (recv_ns > t0) @intCast(recv_ns - t0) else 1;
+                    try s.lat.recordNs(dt);
+                    s.last_recv_ns.store(recv_ns, .release);
+                }
                 received += 1;
                 _ = s.round_received.fetchAdd(1, .acq_rel);
             }
@@ -1205,7 +1212,8 @@ fn runE2eRealtimeFanout(
             .allocator = allocator,
             .io = io,
             .target = target,
-            .n_writes = n_writes,
+            .warmup_writes = warmup_writes,
+            .total_writes = total_writes,
             .wall = wall,
             .ready_subs = &ready_subs,
             .round_received = &round_received,
@@ -1247,13 +1255,20 @@ fn runE2eRealtimeFanout(
     var writer = try WsClient.connect(allocator, io, target.host, target.port, target.ws_path);
     defer writer.close();
 
+    const total_deliveries = n_writes * n_subs;
+    var fanout_lat = try LatencyRecorder.initCapacity(allocator, total_deliveries);
+    defer fanout_lat.deinit();
+
     var pbuf: [64]u8 = undefined;
     var mbuf: [48]u8 = undefined;
     var req_buf: std.ArrayList(u8) = .empty;
     defer req_buf.deinit(allocator);
 
-    const start_ns = wall.nowNs();
-    for (0..n_writes) |round| {
+    var start_ns: i64 = wall.nowNs();
+    for (0..total_writes) |round| {
+        if (round == warmup_writes) {
+            start_ns = wall.nowNs();
+        }
         const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/fanout/posts/f_{d}", .{round});
         const mstr = try std.fmt.bufPrint(&mbuf, "fanout-{d}", .{round});
         const doc = try model.buildCanonicalObject(allocator, &.{
@@ -1275,6 +1290,7 @@ fn runE2eRealtimeFanout(
         write_start_ns.store(wall.nowNs(), .release);
 
         const resp = try writer.rpcRoundTrip(allocator, .mutate_req, req_buf.items);
+        const commit_done_ns = wall.nowNs();
         allocator.free(resp);
 
         // Wait for all N subscribers to receive this round's SUBSCRIBE_DELTA
@@ -1295,6 +1311,14 @@ fn runE2eRealtimeFanout(
             }
             std.Thread.yield() catch {};
         }
+
+        if (round >= warmup_writes) {
+            for (subs) |*s| {
+                const recv_ns = s.last_recv_ns.load(.acquire);
+                const fanout_dt: u64 = if (recv_ns > commit_done_ns) @intCast(recv_ns - commit_done_ns) else 0;
+                try fanout_lat.recordNs(fanout_dt);
+            }
+        }
     }
     const elapsed = elapsedNs(wall, start_ns);
 
@@ -1303,18 +1327,18 @@ fn runE2eRealtimeFanout(
         if (s.err) |e| return e;
     }
 
-    const total_deliveries = n_writes * n_subs;
     var merged = try LatencyRecorder.initCapacity(allocator, total_deliveries);
     defer merged.deinit();
     for (subs) |s| {
         try merged.merge(&s.lat);
     }
     const sum = merged.summarize();
+    const fanout_sum = fanout_lat.summarize();
 
     const detail = try std.fmt.allocPrint(
         allocator,
-        "1 writer -> {d} active WS subscribers x {d} commits = {d} end-to-end deltas",
-        .{ n_subs, n_writes, total_deliveries },
+        "1 writer -> {d} active WS subscribers x {d} commits (+{d} warmup) = {d} end-to-end deltas, fanout_p99_us={d:.1}",
+        .{ n_subs, n_writes, warmup_writes, total_deliveries, fanout_sum.p99_us },
     );
     return .{
         .id = 7,
@@ -2110,6 +2134,19 @@ pub fn renderHumanReport(buf: *std.ArrayList(u8), allocator: Allocator, s: E2eBe
     }
 }
 
+fn appendJsonEscaped(buf: *std.ArrayList(u8), allocator: Allocator, s: []const u8) !void {
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try buf.appendSlice(allocator, "\\\""),
+            '\\' => try buf.appendSlice(allocator, "\\\\"),
+            '\n' => try buf.appendSlice(allocator, "\\n"),
+            '\r' => try buf.appendSlice(allocator, "\\r"),
+            '\t' => try buf.appendSlice(allocator, "\\t"),
+            else => try buf.append(allocator, ch),
+        }
+    }
+}
+
 pub fn renderJsonReport(buf: *std.ArrayList(u8), allocator: Allocator, s: E2eBenchSummary) !void {
     try buf.print(
         allocator,
@@ -2125,9 +2162,11 @@ pub fn renderJsonReport(buf: *std.ArrayList(u8), allocator: Allocator, s: E2eBen
         if (idx > 0) try buf.appendSlice(allocator, ",\n");
         try buf.print(
             allocator,
-            "    {{\"id\": {d}, \"name\": \"{s}\", \"clients\": {d}, \"ops\": {d}, \"elapsed_ms\": {d:.3}, \"ops_per_sec\": {d:.2}, \"p50_us\": {d:.3}, \"p95_us\": {d:.3}, \"p99_us\": {d:.3}, \"max_us\": {d:.3}}}",
+            "    {{\"id\": {d}, \"name\": \"{s}\", \"clients\": {d}, \"ops\": {d}, \"elapsed_ms\": {d:.3}, \"ops_per_sec\": {d:.2}, \"p50_us\": {d:.3}, \"p95_us\": {d:.3}, \"p99_us\": {d:.3}, \"max_us\": {d:.3}, \"detail\": \"",
             .{ r.id, r.name, r.clients, r.ops, r.elapsed_ms, r.ops_per_sec, r.p50_us, r.p95_us, r.p99_us, r.max_us },
         );
+        try appendJsonEscaped(buf, allocator, r.detail);
+        try buf.appendSlice(allocator, "\"}");
     }
     try buf.appendSlice(allocator, "\n  ]\n}");
 }

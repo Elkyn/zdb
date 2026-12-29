@@ -90,11 +90,11 @@ jobs:
           elif [ "${BENCH_PROFILE}" = "extended" ]; then
             EMBED_ARGS=(--duration=30s --connections=100000 --records=2000 --json)
             E2E_ARGS=(--e2e --server-bin=./zig-out/bin/zdb-server --json)
-            GATE_EXTRA_ARGS=()
+            GATE_EXTRA_ARGS=(--require-rss)
           else
             EMBED_ARGS=(--duration=5s --connections=100000 --records=2000 --json)
             E2E_ARGS=(--e2e --server-bin=./zig-out/bin/zdb-server --json)
-            GATE_EXTRA_ARGS=()
+            GATE_EXTRA_ARGS=(--require-rss)
           fi
 
           run_with_rss() {

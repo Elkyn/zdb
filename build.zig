@@ -90,6 +90,16 @@ pub fn build(b: *std.Build) void {
     });
     const run_c_abi_tests = b.addRunArtifact(c_abi_tests);
 
+    const bench_stats_tests = b.addTest(.{
+        .name = "bench-stats-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/stats.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_bench_stats_tests = b.addRunArtifact(bench_stats_tests);
+
     // --- Feature-Based Integration & Acceptance Test Suites ---
     const core_only_imports = [_]std.Build.Module.Import{
         .{ .name = "core", .module = core_mod },
@@ -160,6 +170,7 @@ pub fn build(b: *std.Build) void {
     test_all.dependOn(&run_core_tests.step);
     test_all.dependOn(&run_c_abi_tests.step);
     test_all.dependOn(&run_server_tests.step);
+    test_all.dependOn(&run_bench_stats_tests.step);
     for (suite_runs) |run_step| {
         test_all.dependOn(&run_step.step);
     }

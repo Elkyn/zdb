@@ -1041,8 +1041,16 @@ pub const ViewMaintainer = struct {
             new_rec.deinit(self.allocator);
             new_rec_owned = false;
             const rec_deltas = try self.reconcileViewWithRescan(allocator, view, ev.revision, ev.ordinal);
-            for (rec_deltas) |d| try deltas.append(allocator, d);
-            allocator.free(rec_deltas);
+            var rec_deltas_transferred = false;
+            defer {
+                if (!rec_deltas_transferred) {
+                    for (rec_deltas) |d| d.deinit(allocator);
+                }
+                allocator.free(rec_deltas);
+            }
+            try deltas.ensureUnusedCapacity(allocator, rec_deltas.len);
+            deltas.appendSliceAssumeCapacity(rec_deltas);
+            rec_deltas_transferred = true;
             if (deltas.items.len == 0) {
                 deltas.deinit(allocator);
                 return null;

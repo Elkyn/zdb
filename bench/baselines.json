@@ -5,16 +5,16 @@
     "workloads": {
       "1": {
         "name": "Local LSM Exact Read",
-        "min_ops_per_sec": 150000,
-        "max_p99_us": 25
+        "min_ops_per_sec": 450000,
+        "max_p99_us": 10
       },
       "2": {
         "name": "Insert/Patch Sweep",
-        "min_ops_per_sec": 800
+        "min_ops_per_sec": 1500
       },
       "4": {
         "name": "Indexed Query Top-20",
-        "max_records_scanned_per_result": 1.5
+        "max_records_scanned_per_result": 1.25
       },
       "11": {
         "name": "Tombstone Compaction",
@@ -23,8 +23,11 @@
       },
       "12": {
         "name": "Sustained Compaction & GC",
-        "min_compactions": 1,
-        "max_p99_ratio": 2.5
+        "min_compactions": 100,
+        "max_stalls": 0,
+        "min_gc_sweeps": 10,
+        "max_p99_ratio": 1.8,
+        "max_recorder_mem_bytes": 65536
       }
     }
   },
@@ -32,33 +35,33 @@
     "benchmarks": {
       "1": {
         "name": "E1 Point-Get (1 client)",
-        "min_ops_per_sec": 5000,
-        "max_p99_us": 500
+        "min_ops_per_sec": 10000,
+        "max_p99_us": 400
       },
       "2": {
         "name": "E2 Point-Get (8 clients)",
-        "min_ops_per_sec": 25000,
-        "max_p99_us": 1500
+        "min_ops_per_sec": 55000,
+        "max_p99_us": 500
       },
       "4": {
         "name": "E4 Concurrent Durable Writes (16 clients)",
-        "min_ops_per_sec": 5000,
-        "max_p99_us": 5000
+        "min_ops_per_sec": 12000,
+        "max_p99_us": 3000
       },
       "5": {
         "name": "E5 Indexed Query Top-20",
-        "min_ops_per_sec": 3000,
-        "max_p99_us": 1000
+        "min_ops_per_sec": 5500,
+        "max_p99_us": 400
       },
       "7": {
         "name": "E7 Realtime WS Fan-Out (17 clients)",
-        "min_ops_per_sec": 10000,
-        "max_p99_us": 25000
+        "min_ops_per_sec": 15000,
+        "max_p99_us": 10000
       },
       "8": {
         "name": "E8 Auth JWT + RLS (8 clients)",
-        "min_ops_per_sec": 5000,
-        "max_p99_us": 10000
+        "min_ops_per_sec": 12000,
+        "max_p99_us": 3500
       }
     }
   },
@@ -73,6 +76,10 @@
         "workloads": {
           "2": {
             "min_ops_per_sec": 150
+          },
+          "12": {
+            "min_compactions": 10,
+            "min_gc_sweeps": 5
           }
         }
       },
@@ -83,10 +90,12 @@
             "max_p99_us": 15000
           },
           "7": {
-            "min_ops_per_sec": 2500
+            "min_ops_per_sec": 2500,
+            "max_p99_us": 15000
           },
           "8": {
-            "min_ops_per_sec": 1200
+            "min_ops_per_sec": 1200,
+            "max_p99_us": 15000
           }
         }
       }
