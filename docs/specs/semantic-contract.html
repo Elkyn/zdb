@@ -153,15 +153,17 @@
 <ul>
 <li>Persisted <code>object</code> payloads <strong>never</strong> store <code>absent</code> fields.
 </li>
-<li>Any filter (<code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>IN</code>, <code>array_contains</code>) on field <code>f</code> evaluates to <strong><code>false</code></strong> when <code>f</code> is <code>absent</code>:
+<li>Every value-comparison filter (<code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>IN</code>, <code>array_contains</code>, <code>starts_with</code>, <code>array_contains_any</code>, <code>not_in</code>) on field <code>f</code> evaluates to <strong><code>false</code></strong> when <code>f</code> is <code>absent</code>:
 <ul>
-<li><code>where(&quot;age&quot;, &quot;!=&quot;, 18)</code> matches documents with <code>age: null</code> or <code>age: 20</code>, and does <strong>not</strong> match documents lacking <code>age</code>.
+<li><code>where(&quot;age&quot;, &quot;!=&quot;, 18)</code> and <code>not_in</code> match documents with <code>age: null</code> (unless <code>null</code> is in the <code>not_in</code> list) or <code>age: 20</code>, and do <strong>not</strong> match documents lacking <code>age</code>.
 </li>
 <li><code>where(&quot;age&quot;, &quot;==&quot;, null)</code> matches documents with <code>age: null</code> only.
 </li>
+<li><strong><code>exists</code> is the sole operator that inspects field presence</strong>: <code>exists(f, true)</code> matches any non-<code>absent</code> value (including explicit <code>null</code>), while <code>exists(f, false)</code> matches only when <code>f</code> is <code>absent</code> (never matching <code>f: null</code>).
+</li>
 </ul>
 </li>
-<li>Secondary index entries omit records where any indexed scalar field is <code>absent</code>.
+<li>Secondary index entries omit records where any indexed scalar field is <code>absent</code> (sparse indexing).
 </li>
 <li>Filter equality <code>a == b</code> uses <code>Value.compare(a, b) == .eq</code> (so <code>int64(5) == float64(5.0)</code> is <code>true</code>).
 </li>
@@ -299,9 +301,9 @@
 <h2>6. Optional Schemas &amp; Explicit Indexes</h2>
 
 <ul>
-<li>Schemaless by default; optional <code>CollectionSchema</code> per path pattern enforces field types and required fields (<code>SCHEMA_VALIDATION_FAILED</code>).
+<li>Schemaless by default; optional <code>CollectionSchema</code> per path pattern enforces field types (including <code>FieldType.geo</code> for <code>{lat, lng}</code> / <code>{lat, lon}</code> or GeoJSON <code>Point</code>) and required fields (<code>SCHEMA_VALIDATION_FAILED</code>).
 </li>
-<li>Explicit indexes (<code>scalar</code>, <code>composite</code>, <code>array_contains</code>, <code>fulltext</code>).
+<li>Explicit indexes (<code>scalar</code>, <code>composite</code>, <code>array_contains</code>, <code>fulltext</code>, <code>vector</code>, <code>geo</code>), plus <code>collection_group: true</code> index definitions using <code>**/collectionId</code> or <code>**/collectionId/$docId</code> patterns.
 </li>
 <li>Bounded <code>array_contains</code> indexes extract deduplicated scalar elements capped at <code>max_array_index_elements</code> (default <code>64</code>; exceeded -&gt; <code>ARRAY_INDEX_LIMIT_EXCEEDED</code>).
 </li>
@@ -414,6 +416,115 @@
 </ul>
 </li>
 </ul>
+
+<hr style="border:none;border-top:1px solid var(--border);margin:28px 0" />
+
+</section>
+
+<section id="9-advanced-query-semantics-security-invariants">
+<h2>9. Advanced Query Semantics &amp; Security Invariants</h2>
+
+<h3 id="9-1-extended-filter-operators">9.1 Extended Filter Operators</h3>
+
+<p>ZDB extends standard scalar comparisons with four additional filter operators (<code>FilterOp</code> codes <code>8..11</code>), all enforcing strict <code>absent</code>-vs-<code>null</code> rules and pre-<code>LIMIT</code> RLS:</p>
+
+<ul>
+<li><strong><code>startsWith</code> (<code>starts_with</code>, code <code>8</code>)</strong>: Requires a valid UTF-8 string operand (<code>INVALID_ARGUMENT</code> otherwise). Matches string fields whose UTF-8 bytes begin with the prefix (<code>std.mem.startsWith</code>). On compatible <code>scalar</code> or <code>composite</code> indexes, the planner compiles <code>startsWith</code> into a tight byte range <code>[0x05 | enc_bytes_no_term(prefix), 0x05 | enc_bytes_no_term(prefix) | 0xFF)</code> (bitwise-inverted for <code>DESC</code> indexes) and intersects it with any explicit range bounds (<code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>) on the same field.
+</li>
+<li><strong><code>array-contains-any</code> (<code>array_contains_any</code>, code <code>9</code>)</strong>: Requires an <code>array</code> operand (<code>INVALID_ARGUMENT</code> otherwise), capped at <code>max_or_branches</code> (<code>32</code> by default; <code>QUERY_TOO_EXPENSIVE</code> when exceeded, and capped at <code>32</code> elements in subscriptions). Matches documents where the target field is an array containing at least one element equal (<code>Value.compare == .eq</code>) to any candidate in the operand. Empty operand arrays match zero documents. Multi-key index scans over <code>array_contains</code> indexes deduplicate document paths so each document is emitted at most once.
+</li>
+<li><strong><code>not-in</code> (<code>not_in</code>, code <code>10</code>)</strong>: Requires an <code>array</code> operand capped at <code>max_or_branches</code> (<code>32</code> by default; <code>32</code> in subscriptions). Evaluates to <strong><code>false</code></strong> when the field is <code>absent</code> (consistent with <code>!=</code>), and <strong><code>true</code></strong> when the field is present (including explicit <code>null</code>, unless <code>null</code> appears in the exclusion list) and compares unequal to every element in the operand.
+</li>
+<li><strong><code>exists</code> (<code>exists</code>, code <code>11</code>)</strong>: Requires a <code>boolean</code> operand (<code>INVALID_ARGUMENT</code> otherwise). Strictly separates <code>absent</code> from explicit <code>null</code>:
+<ul>
+<li><code>exists(field, true)</code> matches any document where <code>field != .absent</code> (including <code>field: null</code>) and can be served by a sparse <code>scalar</code> or <code>composite</code> index on <code>field</code>.
+</li>
+<li><code>exists(field, false)</code> matches <strong>only</strong> documents where <code>field == .absent</code> (excluding <code>field: null</code>). Because ZDB secondary indexes are sparse and omit <code>absent</code> fields, the planner <strong>never</strong> selects or suggests a sparse index on <code>field</code> to answer <code>exists(field, false)</code>; pair it with another indexed predicate/sort or dev-mode <code>unindexed_scan_threshold</code>.
+</li>
+</ul>
+</li>
+</ul>
+
+<h3 id="9-2-server-side-aggregations">9.2 Server-Side Aggregations</h3>
+
+<p>Server-side aggregations (<code>core/query/aggregate.zig</code>, <code>PlanKind.aggregate_scan</code>) compute <code>count</code>, <code>sum</code>, <code>avg</code>, <code>min</code>, and <code>max</code> (<code>1..8</code> expressions per query with unique 1..64-byte UTF-8 aliases) over an optional <code>group_by</code> tuple (<code>0..4</code> unique fields), with optional <code>group_order_by</code> (referencing <code>group_by</code> fields or aggregate aliases, deterministically tie-broken by canonical <code>group_by</code> values ascending) and <code>group_limit</code> (<code>1..4096</code>):</p>
+
+<ul>
+<li><strong>Exact Integer &amp; Compensated Floating-Point Precision</strong>:
+<ul>
+<li><code>count</code>: <code>field == null</code> counts all authorized matching rows (<code>COUNT(*)</code>); with <code>field</code>, counts rows where <code>field</code> is neither <code>absent</code> nor <code>null</code>. Always returns <code>int64</code> (<code>0</code> for an empty set; checked overflow -&gt; <code>NUMERIC_OVERFLOW</code>).
+</li>
+<li><code>sum</code>: Accumulates integer-only inputs in exact signed <strong><code>i128</code></strong> (order-independent across e.g. <code>[i64::MAX, 1, -1]</code>, returning <code>int64</code> if within <code>i64</code> bounds else <code>NUMERIC_OVERFLOW</code>). When any <code>float64</code> is encountered, transitions to <strong>Neumaier compensated <code>f64</code></strong> summation (<code>sum_f64 + comp_f64</code>), rejecting non-finite inputs or results (<code>NaN</code>/<code>Inf</code>) with <code>NUMERIC_OVERFLOW</code> and non-numeric values with <code>TYPE_MISMATCH</code>. Returns <code>null</code> when zero non-null values exist.
+</li>
+<li><code>avg</code>: Accumulates numeric values with <strong>Neumaier compensated <code>f64</code></strong> summation and divides by <code>non_null_count</code> (<code>float64</code>, or <code>null</code> when zero non-null values exist). Cross-partition scatter-gather merges exact partial accumulators <code>(sum_f64, comp_f64, non_null_count)</code> rather than averaging per-partition averages.
+</li>
+<li><code>min</code> / <code>max</code>: Evaluates canonical <code>Value.compare</code> over non-<code>absent</code>, non-<code>null</code> values; returns <code>null</code> when zero non-null values exist.
+</li>
+</ul>
+</li>
+<li><strong><code>absent</code> vs <code>null</code> Group Keys</strong>: Group keys encode <code>absent</code> (<code>0x00</code>) distinctly from <code>null</code> (<code>0x01</code>) so missing fields and explicit <code>null</code> values never coalesce into the same bucket. JSON responses omit <code>absent</code> properties from group <code>key</code> objects so <code>{}</code> and <code>{&quot;f&quot;: null}</code> remain distinct.
+</li>
+<li><strong>Strict Pre-Aggregation RLS &amp; Redaction</strong>: Row-level <code>can_list</code> is evaluated on every scanned record <strong>strictly before</strong> filters, deduplication, group creation, accumulation, <code>TYPE_MISMATCH</code>, or <code>NUMERIC_OVERFLOW</code> checks — unauthorized documents can never leak via type errors, numeric overflows, or group cardinality. When zero authorized rows match (or on static RLS short-circuit), aggregations return <code>groups: []</code> and redact <code>snapshot_revision = 0</code> for authenticated callers.
+</li>
+<li><strong>Budgets &amp; Streaming Optimization</strong>: Enforces hard ceilings of <code>max_agg_groups = 1_000</code> default (<code>hard_max_agg_groups = 4_096</code>), <code>max_agg_memory_bytes = 4 MiB</code>, <code>max_agg_scan_records = 100_000</code>, and <code>max_agg_rls_filtered_per_branch = 32_768</code> (<code>QUERY_TOO_EXPENSIVE</code> when exceeded). When an eligible <code>READY</code> composite index covers the equality prefix followed by <code>group_by</code> fields (with non-<code>absent</code> guarantees), execution streams groups in index order using <code>O(1)</code> active group memory.
+</li>
+<li><strong>Composability</strong>: Composable with secondary filters, <code>fulltext</code>, <strong>Geo / Spatial Search</strong>, and <strong>Collection Group Queries</strong>; incompatible with <code>count_only</code>, <code>vector</code>, <code>hybrid</code>, <code>include_refs</code>, and <code>projection</code> (<code>INVALID_ARGUMENT</code>).
+</li>
+</ul>
+
+<h3 id="9-3-hybrid-search-bm25-vector-rrf">9.3 Hybrid Search (BM25 + Vector RRF)</h3>
+
+<p>Hybrid Search (<code>PlanKind.hybrid_rrf_scan</code>) fuses lexical <strong>Okapi BM25</strong> (<code>fulltext</code> leg, <code>all_terms</code> or <code>any_term</code>) and <strong>HNSW Vector Similarity</strong> (<code>vector</code> leg) using weighted <strong>Reciprocal Rank Fusion (RRF)</strong>:</p>
+
+<div class="code-wrap">
+  <div class="code-head"><span>text</span><button class="copy-btn" type="button">Copy</button></div>
+  <pre><code>score(d) = bm25_weight / (rrf_k + rank_bm25(d)) + vector_weight / (rrf_k + rank_vector(d))</code></pre>
+</div>
+
+<ul>
+<li><strong>Parameters &amp; Pure BM25 Mode</strong>: <code>rrf_k</code> defaults to <code>60</code> (<code>1..10_000</code>), <code>bm25_weight</code> and <code>vector_weight</code> are finite <code>&gt;= 0</code> with <code>bm25_weight + vector_weight &gt; 0</code>, <code>bm25_k1</code> defaults to <code>1.2</code> (<code>0.0..10.0</code>), <code>bm25_b</code> defaults to <code>0.75</code> (<code>0.0..1.0</code>), <code>candidate_multiplier</code> defaults to <code>4</code> (<code>1..16</code>), and per-leg candidate caps <code>bm25_k</code> / <code>vector_k</code> are bounded by <code>max_hybrid_k = 1_000</code>. Setting <code>bm25_only: true</code> (or <code>fulltext_score: true</code>) runs pure Okapi BM25 lexical ranking without a vector leg (<code>vector == null</code>, <code>vector_weight == 0.0</code>).
+</li>
+<li><strong>Strict Post-RLS IDF, Dense Ranking &amp; <code>bm25_score</code> Omission</strong>: Under active residual RLS (<code>strict_rls_bm25_idf</code>), candidate retrieval avoids pre-RLS truncation oracles, enforces <code>can_list</code> on every candidate <strong>before</strong> computing corpus document frequency (<code>df</code>), average document length (<code>avgdl</code>), and BM25 scores strictly over the authorized candidate set, assigns dense post-RLS 1-based ranks (<code>1, 2, ...</code>) in each leg before RRF fusion, and <strong>omits raw <code>bm25_score</code></strong> from both binary (<code>score_flags = 0x00</code>) and JSON responses so corpus-wide term statistics cannot leak unauthorized documents.
+</li>
+<li><strong>Deterministic Ordering &amp; Redaction</strong>: Results sort deterministically by <code>(score DESC, path ASC)</code> (unless an explicit <code>order_by</code> is requested), support <code>PageCursor</code> pagination and <code>include_refs</code>, and redact <code>snapshot_revision = 0</code> when zero authorized documents match. Cannot be combined with <code>count_only</code>, <code>aggregate</code>, or <code>collection_group</code> in v1.
+</li>
+</ul>
+
+<h3 id="9-4-geo-spatial-search">9.4 Geo / Spatial Search</h3>
+
+<p>Geo / Spatial Search (<code>core/partition/geo.zig</code>, <code>PlanKind.geo_index_scan</code>) indexes geographic points using a deterministic 64-bit 2D <strong>Hilbert space-filling curve</strong> (<code>IndexKind.geo = 5</code>, <code>GeoCurve.hilbert64 = 0</code>, <code>KeyValueTag.geo_cell = 0x0A</code>, default quadtree levels <code>4..20</code>, valid <code>1..30</code>) with optional leading scalar equality prefix fields (<code>1..9</code> total index fields, geo field last):</p>
+
+<ul>
+<li><strong>Coordinate Formats &amp; Validation</strong>: Accepts canonical <code>{ &quot;lat&quot;: &lt;num&gt;, &quot;lng&quot;: &lt;num&gt; }</code> (plus read-only <code>lon</code> alias) and GeoJSON <code>{ &quot;type&quot;: &quot;Point&quot;, &quot;coordinates&quot;: [lng, lat] }</code> with finite WGS-84 bounds <code>lat ∈ [-90, 90]</code>, <code>lng ∈ [-180, 180]</code>.
+</li>
+<li><strong>Predicates &amp; Spherical Geometry</strong>:
+<ul>
+<li><code>near</code>: <code>(lat, lng, radius_meters &gt;= 0)</code> evaluated with exact WGS-84 spherical Haversine distance (<code>R = 6_371_000 m</code>), bounded by <code>default_max_geo_radius_meters = 200_000 m</code> and <code>hard_max_geo_radius_meters = 20_015_086 m</code> (<code>QUERY_TOO_EXPENSIVE</code> when exceeded). Defaults to <code>(distance_m ASC, path ASC)</code> ordering and returns per-item <code>geo_distances_m</code> (<code>distance_m</code> in JSON).
+</li>
+<li><code>within_box</code>: <code>(min_lat, min_lng, max_lat, max_lng)</code> with <code>min_lat &lt;= max_lat</code>.
+</li>
+</ul>
+</li>
+<li><strong>Anti-Meridian &amp; Polar Correctness</strong>: Boxes crossing the <code>±180°</code> anti-meridian (<code>min_lng &gt; max_lng</code>) split cleanly into two non-wrapping longitude boxes; polar caps (<code>|lat| + Δlat &gt;= 90°</code>) and hemisphere radii expand cleanly to full longitude <code>[-180°, 180°]</code> with epsilon safety margins so boundary points are never dropped. Covering Hilbert intervals are bounded (<code>max_geo_ranges = 32</code> per branch, <code>max_geo_total_ranges = 64</code>, <code>max_geo_cover_nodes = 1024</code>).
+</li>
+<li><strong>Strict Pre-Haversine RLS &amp; Composability</strong>: Row-level <code>can_list</code> is evaluated <strong>before</strong> distance evaluation, Top-K sorting, and <code>LIMIT</code>. All Hilbert sub-ranges generated for a single logical OR branch share one logical-branch RLS scan budget (<code>max_rls_filtered_per_branch</code>), paired with <code>max_total_rls_filtered</code> and zero-revision redaction on empty authenticated results. Fully composable with scalar filters, <code>count_only</code>, <strong>Server-Side Aggregations</strong>, and <strong>Collection Group Queries</strong>.
+</li>
+</ul>
+
+<h3 id="9-5-collection-group-queries">9.5 Collection Group Queries</h3>
+
+<p>Collection Group Queries (<code>PlanKind.collection_group_scan</code>) query every sub-collection matching <code>collection_id</code> across arbitrary parent paths and partitions, optionally constrained by <code>scope_prefix</code> and document path depth bounds <code>min_depth</code>/<code>max_depth</code> (<code>2..32</code>, <code>min_depth &lt;= max_depth</code>):</p>
+
+<ul>
+<li><strong>Fail-Closed Static RLS Feasibility Gate</strong>: Before scanning any partition, <code>RlsEngine.isCollectionGroupListFeasible</code> statically checks whether at least one registered policy matching <code>collection_id</code> (and compatible with <code>scope_prefix</code>) can feasibly grant <code>can_list</code> for the caller. If not, the planner immediately short-circuits to <code>.short_circuit_denied</code> with zero storage scans and <code>snapshot_revision = 0</code>.
+</li>
+<li><strong>Mandatory Per-Document <code>can_list</code> (No Single-Parent Policy Reuse)</strong>: Collection group execution <strong>never</strong> reuses a single-parent <code>PreparedListPolicy</code> across records. Every candidate document evaluates full <code>canList(rec.path, auth, rec.payload, membership)</code> against its own concrete path and bound <code>$pathVar</code>s so sibling tenants or nested parent scopes can never cross-authorize.
+</li>
+<li><strong>Collection Group Indexes (<code>collection_group: true</code>)</strong>: Declared with pattern <code>**/collectionId</code> or <code>**/collectionId/$docId</code> across <code>scalar</code>, <code>composite</code>, <code>array_contains</code>, and <code>geo</code> index kinds. Under strict production mode (<code>unindexed_scan_threshold == 0</code>), queries fail fast with <code>INDEX_REQUIRED</code> and a ready-to-apply <code>collection_group: true</code> <code>SuggestedIndex</code> unless a matching <code>READY</code> collection-group index exists.
+</li>
+<li><strong>Cross-Partition Scatter-Gather Budgets &amp; Composability</strong>: Bounded cross-partition fan-out defaults to <code>default_collection_group_max_partitions = 32</code> (<code>TOO_MANY_PARTITIONS</code> when exceeded), <code>max_total_scan_records = 16_000</code>, and <code>max_total_rls_filtered = 16_384</code> (<code>65_536</code> for <code>count_only</code>), with deterministic K-way merge (<code>path ASC</code> tie-breaker), multi-partition <code>PageCursor</code>, and exact scatter-gather partial merging for <strong>Server-Side Aggregations</strong> and <strong>Geo / Spatial Search</strong>. Cannot be combined with <code>vector</code> or <code>hybrid</code> search in v1.
+</li>
+</ul>
 </section>
     </main>
 
@@ -427,6 +538,12 @@
       <a href="#6-optional-schemas-explicit-indexes">6. Optional Schemas &amp; Explicit Indexes</a>
       <a href="#7-compiled-v1-rls-evaluation-contract">7. Compiled V1 RLS Evaluation Contract</a>
       <a href="#8-query-realtime-resource-budgets">8. Query &amp; Realtime Resource Budgets</a>
+      <a href="#9-advanced-query-semantics-security-invariants">9. Advanced Query Semantics &amp; Security Invariants</a>
+      <a href="#9-1-extended-filter-operators" style="padding-left:20px;font-size:0.78rem">9.1 Extended Filter Operators</a>
+      <a href="#9-2-server-side-aggregations" style="padding-left:20px;font-size:0.78rem">9.2 Server-Side Aggregations</a>
+      <a href="#9-3-hybrid-search-bm25-vector-rrf" style="padding-left:20px;font-size:0.78rem">9.3 Hybrid Search (BM25 + Vector RRF)</a>
+      <a href="#9-4-geo-spatial-search" style="padding-left:20px;font-size:0.78rem">9.4 Geo / Spatial Search</a>
+      <a href="#9-5-collection-group-queries" style="padding-left:20px;font-size:0.78rem">9.5 Collection Group Queries</a>
     </aside>
   </div>
 

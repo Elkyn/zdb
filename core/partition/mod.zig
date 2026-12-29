@@ -7,6 +7,7 @@ pub const online_index_builder = @import("online_index_builder.zig");
 pub const gc = @import("gc.zig");
 pub const fulltext = @import("fulltext.zig");
 pub const vector_index = @import("vector_index.zig");
+pub const geo = @import("geo.zig");
 pub const global_index = @import("global_index.zig");
 pub const security_catalog = @import("security_catalog.zig");
 
@@ -66,6 +67,7 @@ test {
     _ = gc;
     _ = fulltext;
     _ = vector_index;
+    _ = geo;
     _ = global_index;
     _ = security_catalog;
 }

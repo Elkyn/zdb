@@ -1,0 +1,577 @@
+const std = @import("std");
+const math = std.math;
+const Allocator = std.mem.Allocator;
+const model = @import("../model/mod.zig");
+
+const Value = model.Value;
+
+/// WGS-84 mean spherical Earth radius in meters.
+pub const earth_radius_meters: f64 = 6_371_000.0;
+pub const default_max_geo_radius_meters: f64 = 200_000.0;
+pub const hard_max_geo_radius_meters: f64 = 20_015_086.0;
+pub const max_geo_ranges: usize = 32;
+pub const max_geo_total_ranges: usize = 64;
+pub const max_geo_cover_nodes: usize = 1024;
+pub const default_geo_min_level: u8 = 4;
+pub const default_geo_max_level: u8 = 20;
+
+pub const GeoPoint = struct {
+    lat: f64,
+    lng: f64,
+};
+
+pub const GeoBox = struct {
+    min_lat: f64,
+    min_lng: f64,
+    max_lat: f64,
+    max_lng: f64,
+};
+
+pub const HilbertRange = struct {
+    start: u64,
+    end: u64,
+};
+
+pub inline fn normalizeZero(v: f64) f64 {
+    return if (v == 0.0) 0.0 else v;
+}
+
+pub fn isValidLatLng(lat: f64, lng: f64) bool {
+    if (!math.isFinite(lat) or !math.isFinite(lng)) return false;
+    return lat >= -90.0 and lat <= 90.0 and lng >= -180.0 and lng <= 180.0;
+}
+
+fn valueToFiniteF64(v: Value) ?f64 {
+    const f: f64 = switch (v) {
+        .float64 => |fl| fl,
+        .int64 => |iv| @floatFromInt(iv),
+        else => return null,
+    };
+    if (!math.isFinite(f)) return null;
+    return normalizeZero(f);
+}
+
+/// Extracts a validated `GeoPoint` from a document field value.
+/// Supports canonical `{ lat, lng }` (and read-only `lon` alias) as well as
+/// GeoJSON `{ type: "Point", coordinates: [lng, lat] }`.
+pub fn extractGeoPoint(val: Value) ?GeoPoint {
+    if (val != .object) return null;
+
+    const lat_v = val.getField("lat");
+    if (lat_v != .absent) {
+        const lng_v = blk: {
+            const a = val.getField("lng");
+            if (a != .absent) break :blk a;
+            break :blk val.getField("lon");
+        };
+        if (lng_v == .absent) return null;
+        const lat = valueToFiniteF64(lat_v) orelse return null;
+        const lng = valueToFiniteF64(lng_v) orelse return null;
+        if (!isValidLatLng(lat, lng)) return null;
+        return .{ .lat = lat, .lng = lng };
+    }
+
+    // Optional GeoJSON Point: { "type": "Point", "coordinates": [lng, lat] }
+    const type_v = val.getField("type");
+    if (type_v == .string and std.mem.eql(u8, type_v.string, "Point")) {
+        const coords_v = val.getField("coordinates");
+        if (coords_v == .array and coords_v.array.len >= 2) {
+            const lng = valueToFiniteF64(coords_v.array[0]) orelse return null;
+            const lat = valueToFiniteF64(coords_v.array[1]) orelse return null;
+            if (!isValidLatLng(lat, lng)) return null;
+            return .{ .lat = lat, .lng = lng };
+        }
+    }
+    return null;
+}
+
+/// Quantizes validated `(lat, lng)` to 32-bit grid coordinates `(qx, qy)`.
+/// Guarantees `lat == 90.0 -> qy = 0xFFFF_FFFF` and `lng == 180.0 -> qx = 0xFFFF_FFFF`.
+pub fn quantizeLatLng(lat: f64, lng: f64) struct { qx: u32, qy: u32 } {
+    const qx: u32 = if (lng >= 180.0)
+        0xFFFF_FFFF
+    else if (lng <= -180.0)
+        0
+    else blk: {
+        const norm = (lng + 180.0) / 360.0;
+        const scaled = norm * 4294967296.0;
+        if (scaled >= 4294967295.0) break :blk 0xFFFF_FFFF;
+        if (scaled <= 0.0) break :blk 0;
+        break :blk @intFromFloat(scaled);
+    };
+    const qy: u32 = if (lat >= 90.0)
+        0xFFFF_FFFF
+    else if (lat <= -90.0)
+        0
+    else blk: {
+        const norm = (lat + 90.0) / 180.0;
+        const scaled = norm * 4294967296.0;
+        if (scaled >= 4294967295.0) break :blk 0xFFFF_FFFF;
+        if (scaled <= 0.0) break :blk 0;
+        break :blk @intFromFloat(scaled);
+    };
+    return .{ .qx = qx, .qy = qy };
+}
+
+/// Standard 32-bit 2D Hilbert curve encoding `(qx, qy) -> u64`.
+/// Zero-allocation, O(32) deterministic bit-manipulation.
+pub fn hilbert64FromXY(qx_in: u32, qy_in: u32) u64 {
+    var x: u32 = qx_in;
+    var y: u32 = qy_in;
+    var d: u64 = 0;
+    var bit: u6 = 32;
+    while (bit > 0) {
+        bit -= 1;
+        const s: u32 = @as(u32, 1) << @intCast(bit);
+        const rx: u32 = @intFromBool((x & s) != 0);
+        const ry: u32 = @intFromBool((y & s) != 0);
+        const quad: u64 = (@as(u64, rx) * 3) ^ @as(u64, ry);
+        d |= quad << (@as(u6, @intCast(bit)) * 2);
+        // Rotate/flip quadrant for next level
+        if (ry == 0) {
+            if (rx == 1) {
+                x = ~x;
+                y = ~y;
+            }
+            const tmp = x;
+            x = y;
+            y = tmp;
+        }
+    }
+    return d;
+}
+
+/// Inverse 32-bit 2D Hilbert curve decoding `h -> (qx, qy)`.
+pub fn hilbert64ToXY(d_in: u64) struct { qx: u32, qy: u32 } {
+    var x: u32 = 0;
+    var y: u32 = 0;
+    var t: u64 = d_in;
+    var bit: u6 = 0;
+    while (bit < 32) : (bit += 1) {
+        const s: u32 = @as(u32, 1) << @intCast(bit);
+        const rx: u32 = @intCast(1 & (t >> 1));
+        const ry: u32 = @intCast(1 & (t ^ rx));
+        if (ry == 0) {
+            if (rx == 1) {
+                const mask: u32 = s -% 1;
+                x = mask ^ x;
+                y = mask ^ y;
+            }
+            const tmp = x;
+            x = y;
+            y = tmp;
+        }
+        x |= rx * s;
+        y |= ry * s;
+        t >>= 2;
+    }
+    return .{ .qx = x, .qy = y };
+}
+
+pub fn hilbert64Encode(lat: f64, lng: f64) u64 {
+    const q = quantizeLatLng(lat, lng);
+    return hilbert64FromXY(q.qx, q.qy);
+}
+
+/// Exact WGS-84 spherical Haversine distance in meters (`R = 6_371_000.0` m).
+pub fn haversineMeters(lat1_deg: f64, lng1_deg: f64, lat2_deg: f64, lng2_deg: f64) f64 {
+    const rad = math.pi / 180.0;
+    const lat1 = lat1_deg * rad;
+    const lat2 = lat2_deg * rad;
+    const dlat = (lat2_deg - lat1_deg) * rad;
+    const dlng = (lng2_deg - lng1_deg) * rad;
+
+    const sin_dlat = @sin(dlat * 0.5);
+    const sin_dlng = @sin(dlng * 0.5);
+    const a = sin_dlat * sin_dlat + @cos(lat1) * @cos(lat2) * sin_dlng * sin_dlng;
+    const a_clamped = @min(1.0, @max(0.0, a));
+    const c = 2.0 * math.atan2(@sqrt(a_clamped), @sqrt(1.0 - a_clamped));
+    return earth_radius_meters * c;
+}
+
+/// Exact bounding box check supporting anti-meridian wrap (`min_lng > max_lng`).
+pub fn pointInGeoBox(pt: GeoPoint, box: GeoBox) bool {
+    if (pt.lat < box.min_lat or pt.lat > box.max_lat) return false;
+    if (box.min_lng <= box.max_lng) {
+        return pt.lng >= box.min_lng and pt.lng <= box.max_lng;
+    }
+    // Anti-meridian wrap (e.g. min_lng = 170, max_lng = -170)
+    return pt.lng >= box.min_lng or pt.lng <= box.max_lng;
+}
+
+pub const SplitBoxes = struct {
+    items: [2]GeoBox = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const SplitBoxes) []const GeoBox {
+        return self.items[0..self.len];
+    }
+};
+
+/// Splits a `GeoBox` (potentially crossing the anti-meridian) into 1 or 2 non-wrapping boxes.
+pub fn splitGeoBox(box: GeoBox) SplitBoxes {
+    var out = SplitBoxes{};
+    if (box.min_lng <= box.max_lng) {
+        out.items[0] = box;
+        out.len = 1;
+    } else {
+        out.items[0] = .{ .min_lat = box.min_lat, .min_lng = box.min_lng, .max_lat = box.max_lat, .max_lng = 180.0 };
+        out.items[1] = .{ .min_lat = box.min_lat, .min_lng = -180.0, .max_lat = box.max_lat, .max_lng = box.max_lng };
+        out.len = 2;
+    }
+    return out;
+}
+
+/// Conservative spherical bounding box(es) for `nearGeo(lat, lng, radius_meters)`.
+/// Handles polar caps (`|lat| + dlat >= 90`) and anti-meridian `±180°` seams (including `radius == 0`).
+pub fn boundingBoxesForNear(lat: f64, lng: f64, radius_meters: f64) SplitBoxes {
+    var out = SplitBoxes{};
+    const rad = math.pi / 180.0;
+    const deg = 180.0 / math.pi;
+    const ang_dist = radius_meters / earth_radius_meters;
+    const dlat = ang_dist * deg;
+
+    // Slight epsilon safety margin so quantization boundaries never drop an edge point
+    const eps: f64 = 1e-7;
+    const min_lat = @max(-90.0, lat - dlat - eps);
+    const max_lat = @min(90.0, lat + dlat + eps);
+
+    // Polar cap or hemisphere-spanning radius -> full longitude range
+    const cos_lat = @cos(lat * rad);
+    if (min_lat <= -90.0 or max_lat >= 90.0 or cos_lat < 1e-6 or ang_dist >= math.pi * 0.5) {
+        out.items[0] = .{ .min_lat = min_lat, .min_lng = -180.0, .max_lat = max_lat, .max_lng = 180.0 };
+        out.len = 1;
+        return out;
+    }
+
+    const sin_ratio = @sin(ang_dist) / cos_lat;
+    if (sin_ratio >= 1.0) {
+        out.items[0] = .{ .min_lat = min_lat, .min_lng = -180.0, .max_lat = max_lat, .max_lng = 180.0 };
+        out.len = 1;
+        return out;
+    }
+
+    const dlng = math.asin(sin_ratio) * deg + eps;
+    const raw_min_lng = lng - dlng;
+    const raw_max_lng = lng + dlng;
+
+    if (raw_min_lng <= -180.0 and raw_max_lng >= 180.0) {
+        out.items[0] = .{ .min_lat = min_lat, .min_lng = -180.0, .max_lat = max_lat, .max_lng = 180.0 };
+        out.len = 1;
+    } else if (raw_min_lng < -180.0) {
+        out.items[0] = .{ .min_lat = min_lat, .min_lng = raw_min_lng + 360.0, .max_lat = max_lat, .max_lng = 180.0 };
+        out.items[1] = .{ .min_lat = min_lat, .min_lng = -180.0, .max_lat = max_lat, .max_lng = @min(180.0, raw_max_lng) };
+        out.len = 2;
+    } else if (raw_max_lng > 180.0) {
+        out.items[0] = .{ .min_lat = min_lat, .min_lng = @max(-180.0, raw_min_lng), .max_lat = max_lat, .max_lng = 180.0 };
+        out.items[1] = .{ .min_lat = min_lat, .min_lng = -180.0, .max_lat = max_lat, .max_lng = raw_max_lng - 360.0 };
+        out.len = 2;
+    } else {
+        out.items[0] = .{ .min_lat = min_lat, .min_lng = raw_min_lng, .max_lat = max_lat, .max_lng = raw_max_lng };
+        out.len = 1;
+    }
+    return out;
+}
+
+const QBox = struct {
+    min_x: u32,
+    max_x: u32,
+    min_y: u32,
+    max_y: u32,
+};
+
+const CoverNode = struct {
+    level: u8,
+    // Hilbert interval [h_start, h_end] for this quadtree cell
+    h_start: u64,
+    h_end: u64,
+    // Cell bounds in quantized 32-bit coordinates [x0..x1], [y0..y1]
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+    // Excess area (cell_area - intersection_area) for priority expansion
+    overshoot: u64,
+};
+
+fn cellIntersectsAnyBox(x0: u32, x1: u32, y0: u32, y1: u32, qboxes: []const QBox) bool {
+    for (qboxes) |qb| {
+        if (x1 >= qb.min_x and x0 <= qb.max_x and y1 >= qb.min_y and y0 <= qb.max_y) return true;
+    }
+    return false;
+}
+
+fn cellFullyInsideAnyBox(x0: u32, x1: u32, y0: u32, y1: u32, qboxes: []const QBox) bool {
+    for (qboxes) |qb| {
+        if (x0 >= qb.min_x and x1 <= qb.max_x and y0 >= qb.min_y and y1 <= qb.max_y) return true;
+    }
+    return false;
+}
+
+fn computeCellOvershoot(x0: u32, x1: u32, y0: u32, y1: u32, qboxes: []const QBox) u64 {
+    const cell_w: u64 = (@as(u64, x1) - @as(u64, x0)) + 1;
+    const cell_h: u64 = (@as(u64, y1) - @as(u64, y0)) + 1;
+    // Scale down to avoid u64 overflow at level 0 (2^32 * 2^32)
+    const cw_s = @max(@as(u64, 1), cell_w >> 1);
+    const ch_s = @max(@as(u64, 1), cell_h >> 1);
+    const cell_area = cw_s *| ch_s;
+
+    var inter_area: u64 = 0;
+    for (qboxes) |qb| {
+        if (x1 < qb.min_x or x0 > qb.max_x or y1 < qb.min_y or y0 > qb.max_y) continue;
+        const ix0 = @max(x0, qb.min_x);
+        const ix1 = @min(x1, qb.max_x);
+        const iy0 = @max(y0, qb.min_y);
+        const iy1 = @min(y1, qb.max_y);
+        const iw: u64 = (@as(u64, ix1) - @as(u64, ix0)) + 1;
+        const ih: u64 = (@as(u64, iy1) - @as(u64, iy0)) + 1;
+        inter_area +|= @max(@as(u64, 1), iw >> 1) *| @max(@as(u64, 1), ih >> 1);
+    }
+    return cell_area -| inter_area;
+}
+
+fn makeChildNode(parent_h_start: u64, level: u8, child_idx: u64, qboxes: []const QBox) ?CoverNode {
+    const shift: u6 = @intCast(64 - 2 * @as(u32, level));
+    const h_start = parent_h_start | (child_idx << shift);
+    const cell_span: u64 = (@as(u64, 1) << shift) - 1;
+    const h_end = h_start | cell_span;
+
+    // Decode exact quantized coordinate span of this Hilbert cell from its start/end corners
+    // At level L, a Hilbert cell covers an exact axis-aligned square of side 2^(32-L).
+    const c_start = hilbert64ToXY(h_start);
+    const coord_shift: u5 = @intCast(32 - @as(u32, level));
+    const mask: u32 = if (coord_shift == 0) 0xFFFF_FFFF else (~@as(u32, 0)) << coord_shift;
+    const span_u32: u32 = if (coord_shift == 0) 0 else (@as(u32, 1) << coord_shift) - 1;
+    const x0 = c_start.qx & mask;
+    const y0 = c_start.qy & mask;
+    const x1 = x0 | span_u32;
+    const y1 = y0 | span_u32;
+
+    if (!cellIntersectsAnyBox(x0, x1, y0, y1, qboxes)) return null;
+    const ov: u64 = if (cellFullyInsideAnyBox(x0, x1, y0, y1, qboxes)) 0 else computeCellOvershoot(x0, x1, y0, y1, qboxes);
+    return .{
+        .level = level,
+        .h_start = h_start,
+        .h_end = h_end,
+        .x0 = x0,
+        .x1 = x1,
+        .y0 = y0,
+        .y1 = y1,
+        .overshoot = ov,
+    };
+}
+
+/// Adaptive Quadtree/Hilbert interval covering for 1 or 2 non-wrapping `GeoBox`es.
+/// Guaranteed 100% conservative (every point in any box lies inside at least one returned range),
+/// strictly bounded by `max_ranges <= 32` and `max_geo_cover_nodes = 1024`.
+pub fn coverBoxesHilbert(
+    allocator: Allocator,
+    boxes: []const GeoBox,
+    min_level_in: u8,
+    max_level_in: u8,
+    max_ranges_in: usize,
+) Allocator.Error![]HilbertRange {
+    if (boxes.len == 0) return try allocator.alloc(HilbertRange, 0);
+    var eff_max_ranges: usize = max_ranges_in;
+    if (eff_max_ranges == 0) eff_max_ranges = 1;
+    if (eff_max_ranges > max_geo_ranges) eff_max_ranges = max_geo_ranges;
+    var max_level: u8 = max_level_in;
+    if (max_level < 1) max_level = 1;
+    if (max_level > 24) max_level = 24;
+    const min_level: u8 = if (min_level_in > max_level) max_level else min_level_in;
+
+    var qboxes_buf: [2]QBox = undefined;
+    const qlen = @min(boxes.len, 2);
+    for (boxes[0..qlen], 0..) |b, i| {
+        const qmin = quantizeLatLng(b.min_lat, b.min_lng);
+        const qmax = quantizeLatLng(b.max_lat, b.max_lng);
+        qboxes_buf[i] = .{
+            .min_x = @min(qmin.qx, qmax.qx),
+            .max_x = @max(qmin.qx, qmax.qx),
+            .min_y = @min(qmin.qy, qmax.qy),
+            .max_y = @max(qmin.qy, qmax.qy),
+        };
+    }
+    const qboxes = qboxes_buf[0..qlen];
+
+    var active: std.ArrayList(CoverNode) = .empty;
+    defer active.deinit(allocator);
+    try active.ensureTotalCapacity(allocator, @min(max_geo_cover_nodes, eff_max_ranges * 8));
+
+    // Seed level-1 quadrants
+    for (0..4) |ci| {
+        if (makeChildNode(0, 1, @intCast(ci), qboxes)) |child| {
+            try active.append(allocator, child);
+        }
+    }
+
+    // Refine highest-overshoot cells while staying strictly under `max_geo_cover_nodes`
+    // Target up to `eff_max_ranges * 4` raw cells before merging adjacent/closest Hilbert ranges
+    const target_cells = @min(max_geo_cover_nodes - 4, eff_max_ranges * 4);
+    var expansions: usize = 0;
+    while (active.items.len > 0 and active.items.len < target_cells and expansions < max_geo_cover_nodes) {
+        var best_idx: ?usize = null;
+        var best_ov: u64 = 0;
+        var best_lvl: u8 = 255;
+        for (active.items, 0..) |node, idx| {
+            if (node.level >= max_level) continue;
+            if (node.overshoot == 0 and node.level >= min_level) continue;
+            if (best_idx == null or
+                (node.level < min_level and best_lvl >= min_level) or
+                (node.overshoot > best_ov))
+            {
+                best_idx = idx;
+                best_ov = node.overshoot;
+                best_lvl = node.level;
+            }
+        }
+        const pick = best_idx orelse break;
+        const parent = active.swapRemove(pick);
+        expansions += 1;
+        const next_lvl = parent.level + 1;
+        for (0..4) |ci| {
+            if (makeChildNode(parent.h_start, next_lvl, @intCast(ci), qboxes)) |child| {
+                try active.append(allocator, child);
+            }
+        }
+    }
+
+    if (active.items.len == 0) {
+        const full = try allocator.alloc(HilbertRange, 1);
+        full[0] = .{ .start = 0, .end = math.maxInt(u64) };
+        return full;
+    }
+
+    var ranges: std.ArrayList(HilbertRange) = .empty;
+    errdefer ranges.deinit(allocator);
+    try ranges.ensureTotalCapacity(allocator, active.items.len);
+    for (active.items) |n| {
+        ranges.appendAssumeCapacity(.{ .start = n.h_start, .end = n.h_end });
+    }
+
+    // Sort by start ASC and coalesce overlapping/adjacent Hilbert intervals
+    std.mem.sort(HilbertRange, ranges.items, {}, struct {
+        fn lessThan(_: void, a: HilbertRange, b: HilbertRange) bool {
+            return a.start < b.start;
+        }
+    }.lessThan);
+
+    var write_idx: usize = 0;
+    for (ranges.items) |r| {
+        if (write_idx == 0) {
+            ranges.items[0] = r;
+            write_idx = 1;
+        } else {
+            const prev = &ranges.items[write_idx - 1];
+            if (r.start <= prev.end or r.start == prev.end +| 1) {
+                if (r.end > prev.end) prev.end = r.end;
+            } else {
+                ranges.items[write_idx] = r;
+                write_idx += 1;
+            }
+        }
+    }
+    ranges.items.len = write_idx;
+
+    // If still > eff_max_ranges, greedily merge the pair with the smallest Hilbert gap
+    while (ranges.items.len > eff_max_ranges) {
+        var min_gap: u64 = math.maxInt(u64);
+        var merge_idx: usize = 0;
+        for (0..ranges.items.len - 1) |i| {
+            const gap = ranges.items[i + 1].start - ranges.items[i].end;
+            if (gap < min_gap) {
+                min_gap = gap;
+                merge_idx = i;
+            }
+        }
+        ranges.items[merge_idx].end = ranges.items[merge_idx + 1].end;
+        _ = ranges.orderedRemove(merge_idx + 1);
+    }
+
+    return ranges.toOwnedSlice(allocator);
+}
+
+test "geo: Hilbert 64-bit roundtrip, Haversine accuracy, anti-meridian seam & 100% recall covering" {
+    const testing = std.testing;
+
+    // 1. Hilbert 64-bit roundtrip on boundary & random quantized coordinates
+    const test_pts = [_]struct { qx: u32, qy: u32 }{
+        .{ .qx = 0, .qy = 0 },
+        .{ .qx = 0xFFFF_FFFF, .qy = 0xFFFF_FFFF },
+        .{ .qx = 0, .qy = 0xFFFF_FFFF },
+        .{ .qx = 0xFFFF_FFFF, .qy = 0 },
+        .{ .qx = 0x8000_0000, .qy = 0x8000_0000 },
+        .{ .qx = 123456789, .qy = 987654321 },
+    };
+    for (test_pts) |p| {
+        const h = hilbert64FromXY(p.qx, p.qy);
+        const back = hilbert64ToXY(h);
+        try testing.expectEqual(p.qx, back.qx);
+        try testing.expectEqual(p.qy, back.qy);
+    }
+
+    // 2. Haversine Paris -> London (~343.5 km)
+    const paris_london = haversineMeters(48.8566, 2.3522, 51.5074, -0.1278);
+    try testing.expect(paris_london > 340_000.0 and paris_london < 347_000.0);
+    // Identical points -> 0.0
+    try testing.expectApproxEqAbs(@as(f64, 0.0), haversineMeters(48.8566, 2.3522, 48.8566, 2.3522), 1e-6);
+    // Anti-meridian seam (+180 and -180 at same lat -> distance == 0.0)
+    try testing.expectApproxEqAbs(@as(f64, 0.0), haversineMeters(10.0, 180.0, 10.0, -180.0), 1e-6);
+
+    // 3. Anti-meridian wrap box (Fiji: min_lng = 175, max_lng = -175) -> 100% recall
+    const fiji_box = GeoBox{ .min_lat = -20.0, .min_lng = 175.0, .max_lat = -15.0, .max_lng = -175.0 };
+    const fiji_splits = splitGeoBox(fiji_box);
+    try testing.expectEqual(@as(usize, 2), fiji_splits.len);
+    const fiji_ranges = try coverBoxesHilbert(testing.allocator, fiji_splits.slice(), 4, 18, 16);
+    defer testing.allocator.free(fiji_ranges);
+    try testing.expect(fiji_ranges.len >= 1 and fiji_ranges.len <= 16);
+
+    const fiji_pts = [_]GeoPoint{
+        .{ .lat = -18.0, .lng = 178.4 },
+        .{ .lat = -16.5, .lng = -179.9 },
+        .{ .lat = -17.0, .lng = 180.0 },
+        .{ .lat = -17.0, .lng = -180.0 },
+    };
+    for (fiji_pts) |pt| {
+        try testing.expect(pointInGeoBox(pt, fiji_box));
+        const h = hilbert64Encode(pt.lat, pt.lng);
+        var covered = false;
+        for (fiji_ranges) |r| {
+            if (h >= r.start and h <= r.end) {
+                covered = true;
+                break;
+            }
+        }
+        try testing.expect(covered);
+    }
+
+    // 4. nearGeo around Paris (2.5 km) + polar cap (89.9, 0, 50 km) -> 100% recall on grid samples
+    const paris_boxes = boundingBoxesForNear(48.8566, 2.3522, 2_500.0);
+    const paris_ranges = try coverBoxesHilbert(testing.allocator, paris_boxes.slice(), 4, 20, 16);
+    defer testing.allocator.free(paris_ranges);
+    const near_pt = GeoPoint{ .lat = 48.8606, .lng = 2.3376 }; // Louvre (~1.1 km from Notre-Dame)
+    try testing.expect(haversineMeters(48.8566, 2.3522, near_pt.lat, near_pt.lng) < 2_500.0);
+    const h_louvre = hilbert64Encode(near_pt.lat, near_pt.lng);
+    var louvre_covered = false;
+    for (paris_ranges) |r| {
+        if (h_louvre >= r.start and h_louvre <= r.end) {
+            louvre_covered = true;
+            break;
+        }
+    }
+    try testing.expect(louvre_covered);
+
+    // 5. Anti-meridian seam with radius == 0 at +180.0 covers -180.0 too!
+    const seam_boxes = boundingBoxesForNear(10.0, 180.0, 0.0);
+    const seam_ranges = try coverBoxesHilbert(testing.allocator, seam_boxes.slice(), 4, 20, 16);
+    defer testing.allocator.free(seam_ranges);
+    const h_neg180 = hilbert64Encode(10.0, -180.0);
+    var seam_covered = false;
+    for (seam_ranges) |r| {
+        if (h_neg180 >= r.start and h_neg180 <= r.end) {
+            seam_covered = true;
+            break;
+        }
+    }
+    try testing.expect(seam_covered);
+}

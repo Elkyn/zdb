@@ -571,6 +571,10 @@ class ZdbRemoteClient(
         orGroups: List<List<QueryFilter>> = emptyList(),
         fulltext: FulltextQuery? = null,
         vector: VectorQuery? = null,
+        hybrid: HybridRrfSpec? = null,
+        aggregate: AggregateSpec? = null,
+        geo: GeoQuery? = null,
+        collectionGroup: CollectionGroupSpec? = null,
         orderBy: List<QueryOrderBy> = emptyList(),
         limit: Int? = null,
         pageCursor: PageCursor? = null,
@@ -578,11 +582,15 @@ class ZdbRemoteClient(
         includeRefs: List<String> = emptyList()
     ): QueryResponse = query(
         QueryRequest(
-            path = path,
+            path = if (collectionGroup != null) (collectionGroup.scopePrefix ?: "/") else path,
             filters = filters,
             orGroups = orGroups,
             fulltext = fulltext,
             vector = vector,
+            hybrid = hybrid,
+            aggregate = aggregate,
+            geo = geo,
+            collectionGroup = collectionGroup,
             orderBy = orderBy,
             limit = limit,
             pageCursor = pageCursor,
@@ -591,6 +599,131 @@ class ZdbRemoteClient(
             exactGet = false
         )
     )
+
+    suspend fun hybridSearch(
+        path: String,
+        fulltext: FulltextQuery,
+        vector: VectorQuery? = null,
+        hybrid: HybridRrfSpec = HybridRrfSpec(),
+        filters: List<QueryFilter> = emptyList(),
+        limit: Int? = null,
+        projection: List<String> = emptyList(),
+        includeRefs: List<String> = emptyList()
+    ): QueryResponse {
+        hybrid.validate()
+        vector?.validate()
+        return query(
+            QueryRequest(
+                path = path,
+                filters = filters,
+                fulltext = fulltext,
+                vector = vector,
+                hybrid = hybrid,
+                limit = limit,
+                projection = projection,
+                includeRefs = includeRefs,
+                exactGet = false
+            )
+        )
+    }
+
+    suspend fun aggregate(
+        path: String,
+        spec: AggregateSpec,
+        filters: List<QueryFilter> = emptyList(),
+        orGroups: List<List<QueryFilter>> = emptyList()
+    ): QueryResponse {
+        spec.validate()
+        return query(
+            QueryRequest(
+                path = path,
+                filters = filters,
+                orGroups = orGroups,
+                aggregate = spec,
+                exactGet = false
+            )
+        )
+    }
+
+    suspend fun nearGeo(
+        path: String,
+        field: String,
+        lat: Double,
+        lng: Double,
+        radiusMeters: Double,
+        filters: List<QueryFilter> = emptyList(),
+        orderBy: List<QueryOrderBy> = emptyList(),
+        limit: Int? = null,
+        projection: List<String> = emptyList()
+    ): QueryResponse {
+        val gq = GeoQuery.near(field, lat, lng, radiusMeters)
+        gq.validate()
+        return query(
+            QueryRequest(
+                path = path,
+                filters = filters,
+                geo = gq,
+                orderBy = orderBy,
+                limit = limit,
+                projection = projection,
+                exactGet = false
+            )
+        )
+    }
+
+    suspend fun withinBox(
+        path: String,
+        field: String,
+        minLat: Double,
+        minLng: Double,
+        maxLat: Double,
+        maxLng: Double,
+        filters: List<QueryFilter> = emptyList(),
+        orderBy: List<QueryOrderBy> = emptyList(),
+        limit: Int? = null,
+        projection: List<String> = emptyList()
+    ): QueryResponse {
+        val gq = GeoQuery.withinBox(field, minLat, minLng, maxLat, maxLng)
+        gq.validate()
+        return query(
+            QueryRequest(
+                path = path,
+                filters = filters,
+                geo = gq,
+                orderBy = orderBy,
+                limit = limit,
+                projection = projection,
+                exactGet = false
+            )
+        )
+    }
+
+    suspend fun collectionGroup(
+        collectionId: String,
+        scopePrefix: String? = null,
+        minDepth: Int? = null,
+        maxDepth: Int? = null,
+        filters: List<QueryFilter> = emptyList(),
+        orderBy: List<QueryOrderBy> = emptyList(),
+        limit: Int? = null,
+        geo: GeoQuery? = null,
+        aggregate: AggregateSpec? = null
+    ): QueryResponse {
+        val cg = CollectionGroupSpec(collectionId, scopePrefix, minDepth, maxDepth)
+        cg.validate()
+        return query(
+            QueryRequest(
+                path = scopePrefix ?: "/",
+                filters = filters,
+                aggregate = aggregate,
+                geo = geo,
+                collectionGroup = cg,
+                orderBy = orderBy,
+                limit = limit,
+                exactGet = false
+            )
+        )
+    }
 
     suspend fun nearVector(
         path: String,
@@ -819,11 +952,40 @@ class ZdbRemoteClient(
         }
     }
 
+    private fun extractField(valItem: ZdbValue, fieldPath: String): ZdbValue {
+        var cur = valItem
+        for (seg in fieldPath.split('.')) {
+            val obj = cur as? ZdbValue.ObjectVal ?: return ZdbValue.Absent
+            cur = obj.fields[seg] ?: return ZdbValue.Absent
+        }
+        return cur
+    }
+
+    private fun utf8StartsWith(str: String, prefix: String): Boolean {
+        val sb = str.toByteArray(java.nio.charset.StandardCharsets.UTF_8)
+        val pb = prefix.toByteArray(java.nio.charset.StandardCharsets.UTF_8)
+        if (pb.size > sb.size) return false
+        for (i in pb.indices) {
+            if (sb[i] != pb[i]) return false
+        }
+        return true
+    }
+
     private fun matchesFilters(event: ChangeEvent, filters: List<QueryFilter>): Boolean {
         if (event.op == ChangeOp.DELETE || event.op == ChangeOp.VIEW_EXIT || event.op == ChangeOp.VIEW_INVALIDATE) return true
-        val fields = (event.afterOrDelta as? ZdbValue.ObjectVal)?.fields ?: return false
+        if (event.afterOrDelta !is ZdbValue.ObjectVal) return false
         for (f in filters) {
-            val fieldVal = fields[f.field] ?: ZdbValue.Absent
+            val fieldVal = if (f.field == "__path__") {
+                ZdbValue.Str(event.recordPath)
+            } else {
+                extractField(event.afterOrDelta, f.field)
+            }
+            if (f.op == FilterOp.EXISTS) {
+                val expected = (f.value as? ZdbValue.Bool)?.value ?: return false
+                if ((fieldVal !is ZdbValue.Absent) != expected) return false
+                continue
+            }
+            if (fieldVal is ZdbValue.Absent) return false
             when (f.op) {
                 FilterOp.EQ -> if (ZdbValue.compare(fieldVal, f.value) != 0) return false
                 FilterOp.NE -> if (ZdbValue.compare(fieldVal, f.value) == 0) return false
@@ -839,6 +1001,23 @@ class ZdbRemoteClient(
                     val items = (fieldVal as? ZdbValue.ArrayVal)?.items ?: return false
                     if (items.none { ZdbValue.compare(it, f.value) == 0 }) return false
                 }
+                FilterOp.STARTS_WITH -> {
+                    val s = (fieldVal as? ZdbValue.Str)?.value ?: return false
+                    val prefix = (f.value as? ZdbValue.Str)?.value ?: return false
+                    if (!utf8StartsWith(s, prefix)) return false
+                }
+                FilterOp.ARRAY_CONTAINS_ANY -> {
+                    val items = (fieldVal as? ZdbValue.ArrayVal)?.items ?: return false
+                    val candidates = (f.value as? ZdbValue.ArrayVal)?.items ?: return false
+                    if (candidates.isEmpty()) return false
+                    val matched = items.any { elem -> candidates.any { cand -> ZdbValue.compare(elem, cand) == 0 } }
+                    if (!matched) return false
+                }
+                FilterOp.NOT_IN -> {
+                    val candidates = (f.value as? ZdbValue.ArrayVal)?.items ?: return false
+                    if (candidates.any { ZdbValue.compare(fieldVal, it) == 0 }) return false
+                }
+                FilterOp.EXISTS -> {}
             }
         }
         return true

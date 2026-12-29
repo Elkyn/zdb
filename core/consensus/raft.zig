@@ -282,6 +282,15 @@ pub fn encodeCommand(allocator: Allocator, cmd: RaftCommand) Allocator.Error![]u
                 try wire.writeU16Le(&buf, allocator, def.vector_m);
                 try wire.writeU16Le(&buf, allocator, def.vector_ef_construction);
             }
+            if (def.kind == .geo or def.collection_group) {
+                var v3_flags: u8 = 0;
+                if (def.kind == .geo) v3_flags |= 0x02;
+                if (def.collection_group) v3_flags |= 0x04;
+                try buf.append(allocator, v3_flags);
+                if (def.kind == .geo) {
+                    try buf.appendSlice(allocator, &.{ @backingInt(def.geo_curve), def.geo_min_level, def.geo_max_level });
+                }
+            }
         },
         .set_index_state => |s| {
             try wire.writeBytes(&buf, allocator, s.partition_id);
@@ -433,6 +442,10 @@ pub fn decodeCommand(backing_allocator: Allocator, bytes: []const u8) !DecodedRa
             var vector_metric: model.VectorMetric = .cosine;
             var vector_m: u16 = model.default_vector_m;
             var vector_ef_c: u16 = model.default_vector_ef_construction;
+            var geo_curve: model.GeoCurve = .hilbert64;
+            var geo_min_level: u8 = model.default_geo_min_level;
+            var geo_max_level: u8 = model.default_geo_max_level;
+            var collection_group: bool = false;
             if (kind == .vector and pos < bytes.len) {
                 vector_dims = try wire.readU32Le(bytes, &pos);
                 if (pos >= bytes.len) return error.UnexpectedEof;
@@ -440,6 +453,18 @@ pub fn decodeCommand(backing_allocator: Allocator, bytes: []const u8) !DecodedRa
                 pos += 1;
                 vector_m = try wire.readU16Le(bytes, &pos);
                 vector_ef_c = try wire.readU16Le(bytes, &pos);
+            }
+            if (pos < bytes.len) {
+                const v3_flags = bytes[pos];
+                pos += 1;
+                collection_group = (v3_flags & 0x04) != 0;
+                if ((v3_flags & 0x02) != 0) {
+                    if (pos + 3 > bytes.len) return error.UnexpectedEof;
+                    geo_curve = std.enums.fromInt(model.GeoCurve, bytes[pos]) orelse return error.InvalidEncoding;
+                    geo_min_level = bytes[pos + 1];
+                    geo_max_level = bytes[pos + 2];
+                    pos += 3;
+                }
             }
             break :blk .{ .add_index = .{
                 .id = id,
@@ -453,6 +478,10 @@ pub fn decodeCommand(backing_allocator: Allocator, bytes: []const u8) !DecodedRa
                 .vector_metric = vector_metric,
                 .vector_m = vector_m,
                 .vector_ef_construction = vector_ef_c,
+                .geo_curve = geo_curve,
+                .geo_min_level = geo_min_level,
+                .geo_max_level = geo_max_level,
+                .collection_group = collection_group,
             } };
         },
         .set_index_state => blk: {

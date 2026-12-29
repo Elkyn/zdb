@@ -330,6 +330,85 @@ pub const RlsEngine = struct {
     /// Resolves a single deterministic `list` policy for all direct children of `collection_path`
     /// once per query. Returns `null` if a more-specific literal child policy or nested collection
     /// prefix policy could override a direct child (causing callers to use `canList`).
+    /// Static fail-closed feasibility gate for `collectionGroup(collection_id)`.
+    /// Returns `true` iff at least one registered policy matching a collection ending in
+    /// `collection_id` (and compatible with `scope_prefix`, if provided) can feasibly allow
+    /// `can_list` for `auth`. When `false`, `Planner` short-circuits to `.short_circuit_denied`
+    /// without scanning any partition.
+    pub fn isCollectionGroupListFeasible(
+        self: *const RlsEngine,
+        collection_id: []const u8,
+        scope_prefix: ?Path,
+        auth: AuthContext,
+        membership: ?MembershipLookup,
+    ) bool {
+        var scope_segs: [model.path.max_depth][]const u8 = undefined;
+        var scope_len: usize = 0;
+        if (scope_prefix) |sp| {
+            if (!sp.isRoot()) {
+                var sit = sp.segments();
+                while (sit.next()) |seg| {
+                    if (scope_len >= model.path.max_depth) break;
+                    scope_segs[scope_len] = seg;
+                    scope_len += 1;
+                }
+            }
+        }
+
+        for (self.policies.items) |*p| {
+            const rule = p.ruleFor(.list) orelse continue;
+            if (p.pattern.len < 2 or p.pattern[0] != '/') continue;
+
+            var pat_segs: [model.path.max_depth][]const u8 = undefined;
+            var pat_len: usize = 0;
+            var overflow = false;
+            var pit = std.mem.splitScalar(u8, p.pattern[1..], '/');
+            while (pit.next()) |s| {
+                if (s.len == 0 or pat_len >= model.path.max_depth) {
+                    overflow = true;
+                    break;
+                }
+                pat_segs[pat_len] = s;
+                pat_len += 1;
+            }
+            if (overflow or pat_len < 2) continue;
+
+            // Second-to-last segment must match collection_id (or wildcard '*' / '$var')
+            const col_seg = pat_segs[pat_len - 2];
+            const col_matches = std.mem.eql(u8, col_seg, collection_id) or
+                std.mem.eql(u8, col_seg, "*") or
+                (col_seg.len > 1 and col_seg[0] == '$');
+            if (!col_matches) continue;
+
+            // Check prefix compatibility with scope_prefix & bind known scope vars
+            var pv_buf: [model.path.max_depth]PathVar = undefined;
+            var pv_len: usize = 0;
+            var compatible = true;
+            if (scope_len > 0) {
+                if (pat_len <= scope_len) {
+                    compatible = false;
+                } else {
+                    for (0..scope_len) |i| {
+                        const ps = pat_segs[i];
+                        const ss = scope_segs[i];
+                        if (ps.len > 1 and ps[0] == '$') {
+                            pv_buf[pv_len] = .{ .name = ps[1..], .value = ss };
+                            pv_len += 1;
+                        } else if (!std.mem.eql(u8, ps, "*") and !std.mem.eql(u8, ps, ss)) {
+                            compatible = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!compatible) continue;
+
+            const dec = evalStaticDecisionForPattern(&rule.root, auth, pv_buf[0..pv_len], membership);
+            if (dec != false) return true;
+        }
+        return false;
+    }
+
     pub fn prepareListPolicy(
         self: *const RlsEngine,
         collection_path: Path,

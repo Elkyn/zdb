@@ -281,6 +281,7 @@ fn handleQueryReq(
 
     const epoch = self.partition_engine.databaseEpoch();
     const query_budget = CostBudget{
+        .max_partitions = if (dec.ast.collection_group != null) query.budgets.default_collection_group_max_partitions else query.budgets.default_max_partitions,
         .unindexed_scan_threshold = self.config.unindexed_scan_threshold,
     };
 
@@ -352,7 +353,7 @@ fn handleQueryReq(
             var out: std.ArrayList(u8) = .empty;
             errdefer out.deinit(allocator);
             try out.resize(allocator, wire.header_size);
-            try wire_payloads.encodeQueryRespPayloadWithDistances(
+            try wire_payloads.encodeQueryRespPayloadWithExt(
                 &out,
                 allocator,
                 exposed_snap_rev,
@@ -361,7 +362,14 @@ fn handleQueryReq(
                 res.items,
                 res.next_page_cursor,
                 res.included_refs,
-                res.distances,
+                .{
+                    .distances = res.distances,
+                    .scores = res.scores,
+                    .bm25_scores = res.bm25_scores,
+                    .has_bm25_scores = res.has_bm25_scores,
+                    .aggregate_result = res.aggregate_result,
+                    .geo_distances = res.geo_distances,
+                },
             );
             return finishWireFrameInPlace(&out, allocator, .query_resp, 0, request_id);
         },
@@ -397,6 +405,7 @@ fn handleExplainReq(
     defer self.unlockEngineShared();
 
     const query_budget = CostBudget{
+        .max_partitions = if (dec.ast.collection_group != null) query.budgets.default_collection_group_max_partitions else query.budgets.default_max_partitions,
         .unindexed_scan_threshold = self.config.unindexed_scan_threshold,
     };
     const outcome = try Executor.execute(allocator, &self.partition_engine, dec.ast, auth, query_budget);
@@ -1423,6 +1432,10 @@ fn handleAdminIndexReq(
     var vector_metric: model.VectorMetric = .cosine;
     var vector_m: u16 = model.default_vector_m;
     var vector_ef_c: u16 = model.default_vector_ef_construction;
+    var geo_curve: model.GeoCurve = .hilbert64;
+    var geo_min_level: u8 = model.default_geo_min_level;
+    var geo_max_level: u8 = model.default_geo_max_level;
+    var collection_group: bool = false;
     if (kind == .vector and pos < payload.len) {
         vector_dims = wire.readU32Le(payload, &pos) catch {
             return encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed AdminIndexReq vector_dims", "");
@@ -1439,19 +1452,41 @@ fn handleAdminIndexReq(
             vector_ef_c = wire.readU16Le(payload, &pos) catch model.default_vector_ef_construction;
         }
     }
+    if (pos < payload.len) {
+        const v3_flags = payload[pos];
+        pos += 1;
+        collection_group = (v3_flags & 0x04) != 0;
+        if ((v3_flags & 0x02) != 0) {
+            if (pos + 3 > payload.len) {
+                return encodeErrorFrame(allocator, request_id, .invalid_argument, "malformed AdminIndexReq geo metadata", "");
+            }
+            geo_curve = std.enums.fromInt(model.GeoCurve, payload[pos]) orelse {
+                return encodeErrorFrame(allocator, request_id, .invalid_argument, "invalid GeoCurve", "");
+            };
+            geo_min_level = payload[pos + 1];
+            geo_max_level = payload[pos + 2];
+            pos += 3;
+        }
+    }
 
     // Pre-validate AdminIndexReq before proposing to Raft
     if (action == 0) {
         if (pat.len == 0 or (id != 0 and name.len == 0)) {
             return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
         }
-        if (kind != .fulltext and fields.len == 0) {
+        if (collection_group and model.BoundaryRegistry.extractCollectionGroupId(pat) == null) {
+            return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
+        }
+        if (kind != .fulltext and !(kind == .scalar and collection_group) and fields.len == 0) {
             return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
         }
         if (kind == .array_contains and fields.len != 1) {
             return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
         }
         if (kind == .vector and (fields.len != 1 or vector_dims == 0 or vector_dims > model.max_vector_dimensions)) {
+            return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
+        }
+        if (kind == .geo and (fields.len == 0 or fields.len > 9 or geo_min_level < 1 or geo_max_level > 30 or geo_min_level > geo_max_level)) {
             return encodeErrorFrame(allocator, request_id, .invalid_argument, "InvalidIndexDef", "");
         }
     } else if (action == 1 or action == 2) {
@@ -1482,6 +1517,10 @@ fn handleAdminIndexReq(
             .vector_metric = vector_metric,
             .vector_m = vector_m,
             .vector_ef_construction = vector_ef_c,
+            .geo_curve = geo_curve,
+            .geo_min_level = geo_min_level,
+            .geo_max_level = geo_max_level,
+            .collection_group = collection_group,
         };
         if (self.partition_engine.index_mgr.findMatchingIndex(probe_def) != null) {
             already_exists_idempotent = true;
@@ -1513,6 +1552,10 @@ fn handleAdminIndexReq(
                     .vector_metric = vector_metric,
                     .vector_m = vector_m,
                     .vector_ef_construction = vector_ef_c,
+                    .geo_curve = geo_curve,
+                    .geo_min_level = geo_min_level,
+                    .geo_max_level = geo_max_level,
+                    .collection_group = collection_group,
                 } },
                 1 => .{ .set_index_state = .{
                     .partition_id = partition.IndexManager.catalog_partition_id,
@@ -1559,6 +1602,10 @@ fn handleAdminIndexReq(
             .vector_metric = vector_metric,
             .vector_m = vector_m,
             .vector_ef_construction = vector_ef_c,
+            .geo_curve = geo_curve,
+            .geo_min_level = geo_min_level,
+            .geo_max_level = geo_max_level,
+            .collection_group = collection_group,
         };
         const applied_def = if (id != 0)
             self.partition_engine.index_mgr.getIndex(id)
@@ -1593,6 +1640,10 @@ fn handleAdminIndexReq(
                         .vector_metric = vector_metric,
                         .vector_m = vector_m,
                         .vector_ef_construction = vector_ef_c,
+                        .geo_curve = geo_curve,
+                        .geo_min_level = geo_min_level,
+                        .geo_max_level = geo_max_level,
+                        .collection_group = collection_group,
                     };
                     if (self.partition_engine.index_mgr.findMatchingIndex(probe_def) != null) {
                         already_exists_idempotent = true;
@@ -1617,6 +1668,10 @@ fn handleAdminIndexReq(
                         .vector_metric = vector_metric,
                         .vector_m = vector_m,
                         .vector_ef_construction = vector_ef_c,
+                        .geo_curve = geo_curve,
+                        .geo_min_level = geo_min_level,
+                        .geo_max_level = geo_max_level,
+                        .collection_group = collection_group,
                     };
                     self.partition_engine.index_mgr.addIndex(new_def) catch |err| {
                         return encodeErrorFrame(allocator, request_id, .invalid_argument, @errorName(err), "");

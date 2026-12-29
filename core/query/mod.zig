@@ -1,4 +1,5 @@
 pub const ast = @import("ast.zig");
+pub const aggregate = @import("aggregate.zig");
 pub const budgets = @import("budgets.zig");
 pub const explain = @import("explain.zig");
 pub const planner = @import("planner.zig");
@@ -17,6 +18,21 @@ pub const FulltextQuery = ast.FulltextQuery;
 pub const FulltextMatchMode = ast.FulltextMatchMode;
 pub const VectorQuery = ast.VectorQuery;
 pub const VectorMetric = ast.VectorMetric;
+pub const HybridRrfSpec = ast.HybridRrfSpec;
+pub const max_hybrid_k = ast.max_hybrid_k;
+pub const GeoBox = ast.GeoBox;
+pub const GeoNear = ast.GeoNear;
+pub const GeoQueryKind = ast.GeoQueryKind;
+pub const GeoQuery = ast.GeoQuery;
+pub const CollectionGroupSpec = ast.CollectionGroupSpec;
+pub const AggOp = ast.AggOp;
+pub const AggExpr = ast.AggExpr;
+pub const AggregateSpec = ast.AggregateSpec;
+pub const OwnedAggregateSpec = aggregate.OwnedAggregateSpec;
+pub const AggAccumulator = aggregate.AggAccumulator;
+pub const AggGroupResult = aggregate.AggGroupResult;
+pub const AggregateResult = aggregate.AggregateResult;
+pub const AggPartialGroup = aggregate.AggPartialGroup;
 pub const queryHash = ast.queryHash;
 pub const max_query_filters = ast.max_query_filters;
 pub const max_query_order_by = ast.max_query_order_by;
@@ -60,6 +76,7 @@ pub const ScatterGatherExecutor = scatter_gather.ScatterGatherExecutor;
 
 test {
     _ = ast;
+    _ = aggregate;
     _ = budgets;
     _ = explain;
     _ = planner;

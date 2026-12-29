@@ -162,12 +162,13 @@
 
           <article class="card">
             <span class="card-tag cyan">Query Engine</span>
-            <h3>Expressive &amp; Vector Queries on a Tree</h3>
+            <h3>Expressive, Hybrid, Geo &amp; Analytics Queries</h3>
             <p>
-              Composite <code>ORDER BY</code>, range + equality filters, <code>OR</code> clauses, full-text search,
-              native <strong>vector search</strong> (pure-Zig SIMD + deterministic HNSW with <code>cosine</code>/<code>l2</code>/<code>dot</code> and hybrid <code>where</code> + <code>fulltext</code> + <code>nearVector</code>),
-              <code>array-contains</code>, <code>include()</code> refs, <code>count()</code>, and physical
-              <code>PageCursor</code> deep pagination.
+              Composite <code>ORDER BY</code>, <code>OR</code> clauses, <strong>Extended Filter Operators</strong> (<code>startsWith</code>, <code>array-contains-any</code>, <code>not-in</code>, <code>exists</code>),
+              <strong>Hybrid Search (BM25 + Vector RRF)</strong> (Okapi BM25 + SIMD/HNSW),
+              <strong>Server-Side Aggregations</strong> (<code>count</code>/<code>sum</code>/<code>avg</code>/<code>min</code>/<code>max</code> + <code>group_by</code>),
+              <strong>Geo / Spatial Search</strong> (64-bit Hilbert + Haversine),
+              <strong>Collection Group Queries</strong>, <code>include()</code> refs, and <code>PageCursor</code> deep pagination.
             </p>
           </article>
 
@@ -182,10 +183,10 @@
 
           <article class="card">
             <span class="card-tag">Security</span>
-            <h3>Compiled RLS Before LIMIT &amp; Top-K</h3>
+            <h3>Compiled RLS Before LIMIT, Top-K &amp; Aggregations</h3>
             <p>
-              Row-Level Security policies compile into fast predicates evaluated <strong>before <code>LIMIT</code> and vector top-<code>k</code></strong>
-              so hidden records never alter page sizes, distances, or counts, with adaptive expansion, zero-revision redaction, RFC 8725 JWT/OIDC JWKS, and AEAD cluster transport.
+              Row-Level Security policies compile into fast predicates evaluated <strong>before <code>LIMIT</code>, vector/hybrid top-<code>k</code>, aggregations, and geo Haversine</strong>
+              — with post-RLS BM25 IDF/rank isolation, fail-closed collection-group feasibility checks, per-document <code>can_list</code>, zero-revision redaction, RFC 8725 JWT/OIDC JWKS, and AEAD cluster transport.
             </p>
           </article>
 
@@ -223,6 +224,7 @@
         <div class="tabs" role="tablist" aria-label="SDK examples">
           <button id="dx-tab-ts" class="tab-btn active" type="button" data-tab="ts" role="tab" aria-selected="true" aria-controls="dx-panel-ts">TypeScript</button>
           <button id="dx-tab-vector" class="tab-btn" type="button" data-tab="vector" role="tab" aria-selected="false" aria-controls="dx-panel-vector">Vector &amp; Hybrid</button>
+          <button id="dx-tab-advanced" class="tab-btn" type="button" data-tab="advanced" role="tab" aria-selected="false" aria-controls="dx-panel-advanced">Aggregations, Geo &amp; Groups</button>
           <button id="dx-tab-react" class="tab-btn" type="button" data-tab="react" role="tab" aria-selected="false" aria-controls="dx-panel-react">React Hooks</button>
           <button id="dx-tab-offline" class="tab-btn" type="button" data-tab="offline" role="tab" aria-selected="false" aria-controls="dx-panel-offline">Offline-First</button>
           <button id="dx-tab-swift" class="tab-btn" type="button" data-tab="swift" role="tab" aria-selected="false" aria-controls="dx-panel-swift">Swift (iOS)</button>
@@ -292,7 +294,52 @@ console.<span class="fn">log</span>(page.data, page.nextPageCursor);</code></pre
   .<span class="fn">list</span>();
 
 <span class="cm">// Each RecordEnvelope includes .distance, and ResultEnvelope includes .distances</span>
-console.<span class="fn">log</span>(res.data.<span class="fn">map</span>((doc) =&gt; ({ path: doc.path, distance: doc.distance })));</code></pre>
+console.<span class="fn">log</span>(res.data.<span class="fn">map</span>((doc) =&gt; ({ path: doc.path, distance: doc.distance })));
+
+<span class="cm">// Hybrid Search (BM25 + Vector RRF) via POST /admin/query (or binary Wire QueryReq ext_flags=0x03)</span>
+<span class="cm">// Fuses Okapi BM25 + HNSW with strict post-RLS IDF &amp; dense ranking</span>
+<span class="kw">const</span> rrf = <span class="kw">await</span> <span class="fn">fetch</span>(<span class="str">"http://127.0.0.1:7654/admin/query"</span>, {
+  method: <span class="str">"POST"</span>,
+  headers: { Authorization: <span class="str">`Bearer ${process.env.ZDB_TOKEN}`</span>, <span class="str">"Content-Type"</span>: <span class="str">"application/json"</span> },
+  body: JSON.<span class="fn">stringify</span>({
+    collection: <span class="str">"/orgs/acme/docs"</span>,
+    fulltext: { field: <span class="str">"title"</span>, text: <span class="str">"raft consensus"</span> },
+    vector: { field: <span class="str">"embedding"</span>, values: Array.<span class="fn">from</span>(queryVec), metric: <span class="str">"cosine"</span> },
+    hybrid: { rrf_k: <span class="num">60</span>, bm25_weight: <span class="num">1.0</span>, vector_weight: <span class="num">1.0</span> },
+    limit: <span class="num">10</span>,
+  }),
+}).<span class="fn">then</span>((r) =&gt; r.<span class="fn">json</span>());</code></pre>
+          </div>
+        </div>
+
+        <div id="dx-panel-advanced" class="tab-panel" data-panel="advanced" role="tabpanel" aria-labelledby="dx-tab-advanced">
+          <div class="code-wrap">
+            <div class="code-head"><span>POST /admin/query — Server-Side Aggregations, Geo / Spatial Search, Extended Filters &amp; Collection Groups</span><button class="copy-btn" type="button">Copy</button></div>
+            <pre><code><span class="cm">// 1. Server-Side Aggregations + Extended Filter Operators (strict pre-aggregation RLS, i128 + Neumaier f64)</span>
+{
+  <span class="str">"collection"</span>: <span class="str">"/orgs/acme/orders"</span>,
+  <span class="str">"filters"</span>: [
+    { <span class="str">"field"</span>: <span class="str">"sku"</span>, <span class="str">"op"</span>: <span class="str">"startsWith"</span>, <span class="str">"value"</span>: <span class="str">"PRO-"</span> },
+    { <span class="str">"field"</span>: <span class="str">"status"</span>, <span class="str">"op"</span>: <span class="str">"not-in"</span>, <span class="str">"value"</span>: [<span class="str">"cancelled"</span>, <span class="str">"refunded"</span>] },
+    { <span class="str">"field"</span>: <span class="str">"paidAt"</span>, <span class="str">"op"</span>: <span class="str">"exists"</span>, <span class="str">"value"</span>: <span class="kw">true</span> }
+  ],
+  <span class="str">"group_by"</span>: [<span class="str">"region"</span>],
+  <span class="str">"aggregations"</span>: [
+    { <span class="str">"alias"</span>: <span class="str">"orders"</span>, <span class="str">"op"</span>: <span class="str">"count"</span> },
+    { <span class="str">"alias"</span>: <span class="str">"revenue"</span>, <span class="str">"op"</span>: <span class="str">"sum"</span>, <span class="str">"field"</span>: <span class="str">"amount"</span> },
+    { <span class="str">"alias"</span>: <span class="str">"avg_ticket"</span>, <span class="str">"op"</span>: <span class="str">"avg"</span>, <span class="str">"field"</span>: <span class="str">"amount"</span> }
+  ],
+  <span class="str">"group_order_by"</span>: [{ <span class="str">"field"</span>: <span class="str">"revenue"</span>, <span class="str">"direction"</span>: <span class="str">"desc"</span> }],
+  <span class="str">"group_limit"</span>: <span class="num">20</span>
+}
+
+<span class="cm">// 2. Geo / Spatial Search + Collection Group Query (64-bit Hilbert index + exact Haversine + per-doc RLS)</span>
+{
+  <span class="str">"collection_group"</span>: { <span class="str">"collection_id"</span>: <span class="str">"stores"</span>, <span class="str">"scope_prefix"</span>: <span class="str">"/orgs/acme"</span> },
+  <span class="str">"filters"</span>: [{ <span class="str">"field"</span>: <span class="str">"tags"</span>, <span class="str">"op"</span>: <span class="str">"array-contains-any"</span>, <span class="str">"value"</span>: [<span class="str">"pickup"</span>, <span class="str">"24h"</span>] }],
+  <span class="str">"geo"</span>: { <span class="str">"field"</span>: <span class="str">"location"</span>, <span class="str">"near"</span>: { <span class="str">"lat"</span>: <span class="num">48.8566</span>, <span class="str">"lng"</span>: <span class="num">2.3522</span>, <span class="str">"radius_meters"</span>: <span class="num">5000</span> } },
+  <span class="str">"limit"</span>: <span class="num">10</span>
+}</code></pre>
           </div>
         </div>
 

@@ -9,6 +9,10 @@ pub const PlanKind = enum(u8) {
     short_circuit_denied = 4,
     fulltext_index_scan = 5,
     vector_index_scan = 6,
+    hybrid_rrf_scan = 7,
+    aggregate_scan = 8,
+    geo_index_scan = 9,
+    collection_group_scan = 10,
 };
 
 pub const ExplainReport = struct {

@@ -1,0 +1,626 @@
+import Testing
+import Foundation
+@testable import ZDB
+
+@Suite("ZDB Swift 5 Query Modes Wire, Builder & OfflineStore Tests")
+struct ZdbQueryModesTests {
+
+    // MARK: - Mode 3: DX Filter Operators
+
+    @Test("Mode 3 FilterOp codes, string aliases, and QueryReq wire round-trip")
+    func testMode3FilterOpWireRoundTrip() throws {
+        #expect(FilterOp.startsWith.rawValue == 8)
+        #expect(FilterOp.arrayContainsAny.rawValue == 9)
+        #expect(FilterOp.notIn.rawValue == 10)
+        #expect(FilterOp.exists.rawValue == 11)
+
+        #expect(try FilterOp.parse("startsWith") == .startsWith)
+        #expect(try FilterOp.parse("starts_with") == .startsWith)
+        #expect(try FilterOp.parse("array-contains-any") == .arrayContainsAny)
+        #expect(try FilterOp.parse("array_contains_any") == .arrayContainsAny)
+        #expect(try FilterOp.parse("not-in") == .notIn)
+        #expect(try FilterOp.parse("not_in") == .notIn)
+        #expect(try FilterOp.parse("exists") == .exists)
+
+        let req = QueryRequest(
+            path: "/orgs/acme/posts",
+            filters: [
+                QueryFilter(field: "title", op: .startsWith, value: .string("ZDB")),
+                QueryFilter(field: "tags", op: .arrayContainsAny, value: .array([.string("swift"), .string("zig")])),
+                QueryFilter(field: "status", op: .notIn, value: .array([.string("archived"), .string("deleted")])),
+                QueryFilter(field: "deletedAt", op: .exists, value: .bool(false)),
+            ]
+        )
+        let frame = try ZdbWireCodec.encodeQueryReq(requestId: 101, req: req)
+        let (hdr, payload) = try ZdbWireCodec.decodeFrame(frame)
+        #expect(hdr.msgType == .queryReq)
+        let decoded = try ZdbWireCodec.decodeQueryReq(payload)
+        #expect(decoded == req)
+    }
+
+    @Test("Mode 3 OfflineStore local evaluation matches Zig matchesAllFilters semantics")
+    func testMode3OfflineStoreEvaluation() throws {
+        let store = try OfflineStore()
+        try store.putRecords([
+            RecordEnvelope(
+                partitionId: "acme",
+                path: "/orgs/acme/items/i1",
+                revision: 1,
+                generation: 1,
+                deleted: false,
+                payload: .object([
+                    "name": .string("alpha-one"),
+                    "tags": .array([.string("swift"), .string("db")]),
+                    "status": .string("active"),
+                    "note": .null,
+                ])
+            ),
+            RecordEnvelope(
+                partitionId: "acme",
+                path: "/orgs/acme/items/i2",
+                revision: 2,
+                generation: 1,
+                deleted: false,
+                payload: .object([
+                    "name": .string("alpha-two"),
+                    "tags": .array([.string("rust")]),
+                    "status": .string("archived"),
+                    // "note" intentionally absent
+                ])
+            ),
+            RecordEnvelope(
+                partitionId: "acme",
+                path: "/orgs/acme/items/i3",
+                revision: 3,
+                generation: 1,
+                deleted: false,
+                payload: .object([
+                    "name": .string("beta-one"),
+                    "tags": .array([.string("zig"), .string("kotlin")]),
+                    // "status" intentionally absent
+                    "note": .string("hello"),
+                ])
+            ),
+        ])
+
+        // EXISTS must be checked BEFORE absent:
+        // - note exists == true -> i1 (.null IS present!) and i3 (.string), NOT i2 (absent)
+        let existsTrue = store.queryWithOverlay(QueryRequest(
+            path: "/orgs/acme/items",
+            filters: [QueryFilter(field: "note", op: .exists, value: .bool(true))]
+        ))
+        #expect(existsTrue.data.map { $0.path } == ["/orgs/acme/items/i1", "/orgs/acme/items/i3"])
+
+        // - note exists == false -> ONLY i2 (absent), NOT i1 (.null)!
+        let existsFalse = store.queryWithOverlay(QueryRequest(
+            path: "/orgs/acme/items",
+            filters: [QueryFilter(field: "note", op: .exists, value: .bool(false))]
+        ))
+        #expect(existsFalse.data.map { $0.path } == ["/orgs/acme/items/i2"])
+
+        // NOT_IN on absent field MUST evaluate to false (matching Zig executor.zig:109)
+        let notIn = store.queryWithOverlay(QueryRequest(
+            path: "/orgs/acme/items",
+            filters: [QueryFilter(field: "status", op: .notIn, value: .array([.string("archived")]))]
+        ))
+        #expect(notIn.data.map { $0.path } == ["/orgs/acme/items/i1"])
+
+        // NOT_IN with empty list matches present fields only (i1, i2), NOT absent (i3)
+        let notInEmpty = store.queryWithOverlay(QueryRequest(
+            path: "/orgs/acme/items",
+            filters: [QueryFilter(field: "status", op: .notIn, value: .array([]))]
+        ))
+        #expect(notInEmpty.data.map { $0.path } == ["/orgs/acme/items/i1", "/orgs/acme/items/i2"])
+
+        // STARTS_WITH
+        let starts = store.queryWithOverlay(QueryRequest(
+            path: "/orgs/acme/items",
+            filters: [QueryFilter(field: "name", op: .startsWith, value: .string("alpha-"))]
+        ))
+        #expect(starts.data.map { $0.path } == ["/orgs/acme/items/i1", "/orgs/acme/items/i2"])
+
+        // ARRAY_CONTAINS_ANY
+        let anyTag = store.queryWithOverlay(QueryRequest(
+            path: "/orgs/acme/items",
+            filters: [QueryFilter(field: "tags", op: .arrayContainsAny, value: .array([.string("swift"), .string("kotlin")]))]
+        ))
+        #expect(anyTag.data.map { $0.path } == ["/orgs/acme/items/i1", "/orgs/acme/items/i3"])
+
+        // ARRAY_CONTAINS_ANY with empty candidate list -> false
+        let anyEmpty = store.queryWithOverlay(QueryRequest(
+            path: "/orgs/acme/items",
+            filters: [QueryFilter(field: "tags", op: .arrayContainsAny, value: .array([]))]
+        ))
+        #expect(anyEmpty.data.isEmpty)
+    }
+
+    // MARK: - Mode 1: Hybrid RRF & BM25-only
+
+    @Test("Mode 1 HybridRrfSpec (0x02) & QueryResp scores/bm25Scores (0x02) wire parity")
+    func testMode1HybridRrfWireRoundTrip() throws {
+        let vec = VectorQuery(field: "embedding", values: [1.0, 0.0, -0.5], metric: .cosine, efSearch: 64)
+        let hyb = HybridRrfSpec(
+            bm25Only: false,
+            rrfK: 60,
+            bm25Weight: 1.5,
+            vectorWeight: 0.75,
+            bm25K1: 1.4,
+            bm25B: 0.65,
+            bm25K: 100,
+            vectorK: 120,
+            candidateMultiplier: 6,
+            ftMatchMode: .anyTerm
+        )
+        let req = QueryRequest(
+            path: "/orgs/acme/docs",
+            fulltext: FulltextQuery(field: "body", query: "distributed consensus"),
+            vector: vec,
+            hybrid: hyb,
+            limit: 10
+        )
+        let frame = try ZdbWireCodec.encodeQueryReq(requestId: 102, req: req)
+        let (_, payload) = try ZdbWireCodec.decodeFrame(frame)
+        let decoded = try ZdbWireCodec.decodeQueryReq(payload)
+        #expect(decoded == req)
+
+        // BM25-only mode: vectorWeight defaults to 0.0 when bm25Only == true
+        let bm25Spec = HybridRrfSpec(bm25Only: true, ftMatchMode: .allTerms)
+        #expect(bm25Spec.vectorWeight == 0.0)
+        let bm25Req = QueryRequest(
+            path: "/orgs/acme/docs",
+            fulltext: FulltextQuery(field: "body", query: "raft"),
+            hybrid: bm25Spec,
+            limit: 5
+        )
+        let bm25Frame = try ZdbWireCodec.encodeQueryReq(requestId: 103, req: bm25Req)
+        let (_, bm25Payload) = try ZdbWireCodec.decodeFrame(bm25Frame)
+        let decBm25 = try ZdbWireCodec.decodeQueryReq(bm25Payload)
+        #expect(decBm25 == bm25Req)
+
+        // Reserved config_flags bits (0xFC) must be rejected on decode
+        var corrupted = bm25Payload
+        let cfgOffset = corrupted.count - 32
+        corrupted[cfgOffset] |= 0x04
+        #expect(throws: ZdbError.self) {
+            _ = try ZdbWireCodec.decodeQueryReq(corrupted)
+        }
+
+        // QueryResp with distances (0x01) + scores & bm25Scores (0x02)
+        let respWithBm25 = QueryResponse(
+            snapshotRevision: 50,
+            databaseEpoch: 3,
+            count: 2,
+            items: [],
+            distances: [0.12, 0.34],
+            scores: [0.032, 0.021],
+            bm25Scores: [4.25, 2.75]
+        )
+        let respFrame = ZdbWireCodec.encodeQueryResp(requestId: 102, resp: respWithBm25)
+        let decResp = try ZdbWireCodec.parseResponseFrame(respFrame, expectedType: .queryResp, decode: ZdbWireCodec.decodeQueryResp)
+        #expect(decResp == respWithBm25)
+
+        // QueryResp with scores only (score_flags = 0x00)
+        let respScoresOnly = QueryResponse(
+            snapshotRevision: 51,
+            databaseEpoch: 3,
+            count: 1,
+            items: [],
+            scores: [0.045]
+        )
+        let respFrame2 = ZdbWireCodec.encodeQueryResp(requestId: 103, resp: respScoresOnly)
+        let decResp2 = try ZdbWireCodec.parseResponseFrame(respFrame2, expectedType: .queryResp, decode: ZdbWireCodec.decodeQueryResp)
+        #expect(decResp2 == respScoresOnly)
+        #expect(decResp2.bm25Scores.isEmpty)
+    }
+
+    // MARK: - Mode 2: Server-Side Aggregations
+
+    @Test("Mode 2 AggregateSpec (0x04) & AggregateResult (0x04) wire parity including absent vs null keys")
+    func testMode2AggregateWireRoundTrip() throws {
+        let aggSpec = AggregateSpec(
+            groupBy: ["region", "tier"],
+            aggs: [
+                .count("total"),
+                .count("with_email", field: "email"),
+                .sum("revenue", field: "amount"),
+                .avg("avg_amount", field: "amount"),
+                .min("min_amount", field: "amount"),
+                .max("max_amount", field: "amount"),
+            ],
+            groupLimit: 25,
+            groupOrderBy: [QueryOrderBy(field: "revenue", direction: .desc)]
+        )
+        let req = QueryRequest(
+            path: "/orgs/acme/orders",
+            aggregate: aggSpec
+        )
+        let frame = try ZdbWireCodec.encodeQueryReq(requestId: 104, req: req)
+        let (_, payload) = try ZdbWireCodec.decodeFrame(frame)
+        let decoded = try ZdbWireCodec.decodeQueryReq(payload)
+        #expect(decoded == req)
+
+        // AggregateResult: group 1 has absent "tier" (omitted from key map), group 2 has .null "tier" (preserved!)
+        let ar = AggregateResult(
+            aliases: ["total", "revenue"],
+            groupBy: ["region", "tier"],
+            groups: [
+                AggregateGroup(
+                    key: ["region": .string("eu")], // "tier" absent -> omitted!
+                    values: ["total": .int64(3), "revenue": .float64(150.5)]
+                ),
+                AggregateGroup(
+                    key: ["region": .string("us"), "tier": .null], // "tier" null -> preserved!
+                    values: ["total": .int64(2), "revenue": .int64(90)]
+                ),
+            ]
+        )
+        let resp = QueryResponse(
+            snapshotRevision: 77,
+            databaseEpoch: 4,
+            count: 2,
+            items: [],
+            aggregateResult: ar
+        )
+        let respFrame = ZdbWireCodec.encodeQueryResp(requestId: 104, resp: resp)
+        let decResp = try ZdbWireCodec.parseResponseFrame(respFrame, expectedType: .queryResp, decode: ZdbWireCodec.decodeQueryResp)
+        #expect(decResp.aggregateResult == ar)
+        #expect(decResp.aggregateResult?.groups[0].key["tier"] == nil)
+        #expect(decResp.aggregateResult?.groups[1].key["tier"] == .null)
+
+        // Empty groups (group_count == 0) still round-trips non-nil AggregateResult
+        let emptyAr = AggregateResult(aliases: ["total"], groupBy: ["region"], groups: [])
+        let emptyResp = QueryResponse(snapshotRevision: 0, databaseEpoch: 4, count: 0, items: [], aggregateResult: emptyAr)
+        let emptyFrame = ZdbWireCodec.encodeQueryResp(requestId: 105, resp: emptyResp)
+        let decEmpty = try ZdbWireCodec.parseResponseFrame(emptyFrame, expectedType: .queryResp, decode: ZdbWireCodec.decodeQueryResp)
+        #expect(decEmpty.aggregateResult == emptyAr)
+    }
+
+    // MARK: - Mode 4: Geo / Spatial
+
+    @Test("Mode 4 GeoQuery (0x08), geoDistances (0x08), and OfflineStore Haversine/Box evaluation")
+    func testMode4GeoWireAndOfflineStore() throws {
+        // 1. Wire round-trip for nearGeo & withinBox (anti-meridian wrap)
+        let nearReq = try QueryRequest(path: "/orgs/acme/places")
+            .nearGeo("loc", lat: 48.8566, lng: 2.3522, radiusMeters: 5_000.0)
+        let nearFrame = try ZdbWireCodec.encodeQueryReq(requestId: 106, req: nearReq)
+        let (_, nearPayload) = try ZdbWireCodec.decodeFrame(nearFrame)
+        #expect(try ZdbWireCodec.decodeQueryReq(nearPayload) == nearReq)
+
+        let boxReq = try QueryRequest(path: "/orgs/acme/places")
+            .withinBox("loc", minLat: -20.0, minLng: 170.0, maxLat: 20.0, maxLng: -170.0)
+        let boxFrame = try ZdbWireCodec.encodeQueryReq(requestId: 107, req: boxReq)
+        let (_, boxPayload) = try ZdbWireCodec.decodeFrame(boxFrame)
+        #expect(try ZdbWireCodec.decodeQueryReq(boxPayload) == boxReq)
+
+        // QueryResp with geoDistances (0x08)
+        let geoResp = QueryResponse(
+            snapshotRevision: 10,
+            databaseEpoch: 1,
+            count: 2,
+            items: [],
+            geoDistances: [120.5, 840.25]
+        )
+        let geoRespFrame = ZdbWireCodec.encodeQueryResp(requestId: 106, resp: geoResp)
+        let decGeoResp = try ZdbWireCodec.parseResponseFrame(geoRespFrame, expectedType: .queryResp, decode: ZdbWireCodec.decodeQueryResp)
+        #expect(decGeoResp == geoResp)
+
+        // 2. Haversine accuracy (matching core/partition/geo.zig)
+        let parisLondon = OfflineStore.haversineMeters(lat1: 48.8566, lng1: 2.3522, lat2: 51.5074, lng2: -0.1278)
+        #expect(abs(parisLondon - 343_556.0) < 1_000.0)
+        #expect(OfflineStore.haversineMeters(lat1: 10.0, lng1: 180.0, lat2: 10.0, lng2: -180.0) < 1e-6)
+
+        // 3. OfflineStore nearGeo & withinBox local evaluation
+        let store = try OfflineStore()
+        try store.putRecords([
+            RecordEnvelope(
+                partitionId: "acme",
+                path: "/orgs/acme/places/louvre",
+                revision: 1,
+                generation: 1,
+                deleted: false,
+                payload: .object([
+                    "name": .string("Louvre"),
+                    "loc": .object(["lat": .float64(48.8606), "lng": .float64(2.3376)]),
+                ])
+            ),
+            RecordEnvelope(
+                partitionId: "acme",
+                path: "/orgs/acme/places/eiffel",
+                revision: 2,
+                generation: 1,
+                deleted: false,
+                payload: .object([
+                    "name": .string("Eiffel"),
+                    // GeoJSON Point [lng, lat]
+                    "loc": .object([
+                        "type": .string("Point"),
+                        "coordinates": .array([.float64(2.2945), .float64(48.8584)]),
+                    ]),
+                ])
+            ),
+            RecordEnvelope(
+                partitionId: "acme",
+                path: "/orgs/acme/places/london",
+                revision: 3,
+                generation: 1,
+                deleted: false,
+                payload: .object([
+                    "name": .string("London"),
+                    "loc": .object(["lat": .float64(51.5074), "lon": .float64(-0.1278)]),
+                ])
+            ),
+            RecordEnvelope(
+                partitionId: "acme",
+                path: "/orgs/acme/places/fiji",
+                revision: 4,
+                generation: 1,
+                deleted: false,
+                payload: .object([
+                    "name": .string("Fiji"),
+                    "loc": .object(["lat": .float64(-17.7134), "lng": .float64(178.0650)]),
+                ])
+            ),
+            RecordEnvelope(
+                partitionId: "acme",
+                path: "/orgs/acme/places/samoa",
+                revision: 5,
+                generation: 1,
+                deleted: false,
+                payload: .object([
+                    "name": .string("Samoa"),
+                    "loc": .object(["lat": .float64(-13.7590), "lng": .float64(-172.1046)]),
+                ])
+            ),
+        ])
+
+        // nearGeo from Notre-Dame (48.8530, 2.3499) radius 5km -> Louvre (~1.2km) before Eiffel (~4.1km), excludes London
+        let nearOut = store.queryWithOverlay(try QueryRequest(path: "/orgs/acme/places")
+            .nearGeo("loc", lat: 48.8530, lng: 2.3499, radiusMeters: 5_000.0))
+        #expect(nearOut.data.map { $0.path } == ["/orgs/acme/places/louvre", "/orgs/acme/places/eiffel"])
+        #expect(nearOut.geoDistances.count == 2)
+        #expect(nearOut.geoDistances[0] < nearOut.geoDistances[1])
+
+        // Anti-meridian withinBox [minLng=170, maxLng=-170] matches Fiji & Samoa
+        let wrapOut = store.queryWithOverlay(boxReq)
+        #expect(wrapOut.data.map { $0.path } == ["/orgs/acme/places/fiji", "/orgs/acme/places/samoa"])
+    }
+
+    // MARK: - Mode 5: Collection Group
+
+    @Test("Mode 5 CollectionGroupSpec (0x10) wire round-trip and OfflineStore matching")
+    func testMode5CollectionGroupWireAndOfflineStore() throws {
+        // Default scope -> path == "/"
+        let cgReq = try QueryRequest.collectionGroup("comments", minDepth: 4, maxDepth: 6)
+        #expect(cgReq.path == "/")
+        let frame = try ZdbWireCodec.encodeQueryReq(requestId: 108, req: cgReq)
+        let (_, payload) = try ZdbWireCodec.decodeFrame(frame)
+        let dec = try ZdbWireCodec.decodeQueryReq(payload)
+        #expect(dec == cgReq)
+
+        // With scopePrefix -> path == scopePrefix
+        let scopedReq = try QueryRequest.collectionGroup("comments", scopePrefix: "/orgs/acme")
+        #expect(scopedReq.path == "/orgs/acme")
+        let sFrame = try ZdbWireCodec.encodeQueryReq(requestId: 109, req: scopedReq)
+        let (_, sPayload) = try ZdbWireCodec.decodeFrame(sFrame)
+        let sDec = try ZdbWireCodec.decodeQueryReq(sPayload)
+        #expect(sDec == scopedReq)
+
+        // OfflineStore cross-parent collectionGroup matching
+        let store = try OfflineStore()
+        try store.putRecords([
+            RecordEnvelope(
+                partitionId: "acme",
+                path: "/orgs/acme/posts/p1/comments/c1",
+                revision: 1,
+                generation: 1,
+                deleted: false,
+                payload: .object(["author": .string("alice"), "likes": .int64(10)])
+            ),
+            RecordEnvelope(
+                partitionId: "beta",
+                path: "/orgs/beta/posts/p2/comments/c2",
+                revision: 2,
+                generation: 1,
+                deleted: false,
+                payload: .object(["author": .string("bob"), "likes": .int64(25)])
+            ),
+            RecordEnvelope(
+                partitionId: "acme",
+                path: "/orgs/acme/posts/p1",
+                revision: 3,
+                generation: 1,
+                deleted: false,
+                payload: .object(["title": .string("Not a comment")])
+            ),
+            RecordEnvelope(
+                partitionId: "acme",
+                path: "/comments/root_c1",
+                revision: 4,
+                generation: 1,
+                deleted: false,
+                payload: .object(["author": .string("carol"), "likes": .int64(5)])
+            ),
+        ])
+
+        // All comments (depth 2..6)
+        let allComments = store.queryWithOverlay(try QueryRequest.collectionGroup("comments"))
+        #expect(allComments.data.map { $0.path } == [
+            "/comments/root_c1",
+            "/orgs/acme/posts/p1/comments/c1",
+            "/orgs/beta/posts/p2/comments/c2",
+        ])
+
+        // Scoped to /orgs/acme
+        let acmeComments = store.queryWithOverlay(scopedReq)
+        #expect(acmeComments.data.map { $0.path } == ["/orgs/acme/posts/p1/comments/c1"])
+
+        // Depth range 6..6 with Mode 3 filter
+        let deepFiltered = store.queryWithOverlay(QueryRequest(
+            path: "/",
+            filters: [QueryFilter(field: "author", op: .startsWith, value: .string("b"))],
+            collectionGroup: CollectionGroupSpec(collectionId: "comments", minDepth: 6, maxDepth: 6)
+        ))
+        #expect(deepFiltered.data.map { $0.path } == ["/orgs/beta/posts/p2/comments/c2"])
+    }
+
+    // MARK: - Combined ext_flags & AdminIndexReq v3
+
+    @Test("All ext_flags (0x1F) & resp_ext_flags (0x0F) round-trip in strict ascending bit order")
+    func testCombinedExtFlagsAscendingOrder() throws {
+        let req = QueryRequest(
+            path: "/orgs/acme",
+            fulltext: FulltextQuery(field: "body", query: "hello"),
+            vector: VectorQuery(field: "emb", values: [0.5, 0.5], metric: .l2, efSearch: 32, maxDistance: 1.5),
+            hybrid: HybridRrfSpec(rrfK: 40, bm25Weight: 1.0, vectorWeight: 2.0, ftMatchMode: .anyTerm),
+            aggregate: AggregateSpec(groupBy: ["cat"], aggs: [.count("n")]),
+            geo: GeoQuery.near(field: "loc", lat: 37.7749, lng: -122.4194, radiusMeters: 1000.0),
+            collectionGroup: CollectionGroupSpec(collectionId: "events", scopePrefix: "/orgs/acme", minDepth: 4, maxDepth: 8)
+        )
+        let frame = try ZdbWireCodec.encodeQueryReq(requestId: 200, req: req)
+        let (_, payload) = try ZdbWireCodec.decodeFrame(frame)
+        let dec = try ZdbWireCodec.decodeQueryReq(payload)
+        #expect(dec == req)
+
+        let resp = QueryResponse(
+            snapshotRevision: 99,
+            databaseEpoch: 5,
+            count: 1,
+            items: [],
+            distances: [0.1],
+            scores: [0.9],
+            bm25Scores: [3.2],
+            aggregateResult: AggregateResult(
+                aliases: ["n"],
+                groupBy: ["cat"],
+                groups: [AggregateGroup(key: ["cat": .string("tech")], values: ["n": .int64(4)])]
+            ),
+            geoDistances: [250.0]
+        )
+        let respFrame = ZdbWireCodec.encodeQueryResp(requestId: 200, resp: resp)
+        let decResp = try ZdbWireCodec.parseResponseFrame(respFrame, expectedType: .queryResp, decode: ZdbWireCodec.decodeQueryResp)
+        #expect(decResp == resp)
+    }
+
+    @Test("AdminIndexReq v3 trailer encodes/decodes GEO (0x02), collectionGroup (0x04), and Vector + v3")
+    func testAdminIndexReqV3Trailer() throws {
+        // 1. Geo + collectionGroup (v3_flags = 0x06)
+        let geoCgDef = IndexDef(
+            id: 42,
+            name: "idx_places_geo_cg",
+            collectionPattern: "**/places/$id",
+            kind: .geo,
+            state: .ready,
+            fields: [IndexFieldDef(name: "loc", direction: .asc)],
+            geoCurve: 0,
+            geoMinLevel: 4,
+            geoMaxLevel: 20,
+            collectionGroup: true
+        )
+        let frame = ZdbWireCodec.encodeAdminIndexReq(requestId: 300, action: .add, def: geoCgDef)
+        let (hdr, payload) = try ZdbWireCodec.decodeFrame(frame)
+        #expect(hdr.msgType == .adminIndexReq)
+        // Last 4 bytes must be [v3_flags=0x06, curve=0, min=4, max=20]
+        let tail = Array(payload.suffix(4))
+        #expect(tail == [0x06, 0x00, 0x04, 0x14])
+        let (action, decDef) = try ZdbWireCodec.decodeAdminIndexReq(payload)
+        #expect(action == AdminIndexAction.add.rawValue)
+        #expect(decDef == geoCgDef)
+
+        // 2. Scalar + collectionGroup (v3_flags = 0x04, no geo bytes)
+        let scalarCgDef = IndexDef(
+            id: 43,
+            name: "idx_comments_cg",
+            collectionPattern: "**/comments/$id",
+            kind: .scalar,
+            state: .ready,
+            fields: [IndexFieldDef(name: "createdAt", direction: .desc)],
+            collectionGroup: true
+        )
+        let frame2 = ZdbWireCodec.encodeAdminIndexReq(requestId: 301, action: .add, def: scalarCgDef)
+        let (_, payload2) = try ZdbWireCodec.decodeFrame(frame2)
+        #expect(payload2.last == 0x04)
+        let (_, decDef2) = try ZdbWireCodec.decodeAdminIndexReq(payload2)
+        #expect(decDef2 == scalarCgDef)
+
+        // 3. Vector index block (dims, metric, m, efConstruction)
+        let vecDef = IndexDef(
+            id: 44,
+            name: "idx_emb",
+            collectionPattern: "/orgs/$org/docs/$id",
+            kind: .vector,
+            state: .ready,
+            fields: [IndexFieldDef(name: "emb", direction: .asc)],
+            vectorDimensions: 384,
+            vectorMetric: .dot,
+            vectorM: 24,
+            vectorEfConstruction: 150
+        )
+        let frame3 = ZdbWireCodec.encodeAdminIndexReq(requestId: 302, action: .add, def: vecDef)
+        let (_, payload3) = try ZdbWireCodec.decodeFrame(frame3)
+        let (_, decDef3) = try ZdbWireCodec.decodeAdminIndexReq(payload3)
+        #expect(decDef3 == vecDef)
+    }
+
+    @Test("Fluent ZdbBuilder produces correct QueryRequest for all 5 query modes")
+    func testZdbBuilderFluentApi() throws {
+        let store = try OfflineStore()
+        let transport = MockQueryModeTransport()
+        let client = try ZdbClient(transport: transport, store: store, isOnline: false)
+
+        let hybReq = try client.at("/orgs/acme/docs")
+            .where("status", "not-in", .array([.string("draft")]))
+            .where("title", "startsWith", .string("ZDB"))
+            .fulltext("vector search", field: "body")
+            .nearVector("emb", [1.0, 0.0], metric: .cosine)
+            .hybrid(HybridRrfSpec(rrfK: 60, bm25Weight: 1.0, vectorWeight: 1.0, ftMatchMode: .anyTerm))
+            .limit(10)
+            .buildRequest(exactGet: false)
+        #expect(hybReq.filters.count == 2)
+        #expect(hybReq.filters[0].op == .notIn)
+        #expect(hybReq.filters[1].op == .startsWith)
+        #expect(hybReq.fulltext == FulltextQuery(field: "body", query: "vector search"))
+        #expect(hybReq.vector != nil)
+        #expect(hybReq.hybrid?.ftMatchMode == .anyTerm)
+
+        let aggReq = try client.at("/orgs/acme/orders")
+            .groupBy("region")
+            .aggregate(.count("n"), .sum("total", field: "amount"))
+            .groupOrderBy("total", "desc")
+            .groupLimit(5)
+            .buildRequest(exactGet: false)
+        #expect(aggReq.aggregate?.groupBy == ["region"])
+        #expect(aggReq.aggregate?.aggs.count == 2)
+        #expect(aggReq.aggregate?.groupLimit == 5)
+        #expect(aggReq.aggregate?.groupOrderBy == [QueryOrderBy(field: "total", direction: .desc)])
+
+        let cgGeoReq = try client.collectionGroup("places", scopePrefix: "/orgs/acme", minDepth: 4, maxDepth: 6)
+            .nearGeo("loc", lat: 48.8566, lng: 2.3522, radiusMeters: 2_000.0)
+            .buildRequest(exactGet: false)
+        #expect(cgGeoReq.path == "/orgs/acme")
+        #expect(cgGeoReq.collectionGroup?.collectionId == "places")
+        #expect(cgGeoReq.geo?.kind == .near)
+    }
+}
+
+private final class MockQueryModeTransport: ZdbTransport, @unchecked Sendable {
+    let defaultClientId = "mock-swift"
+    func nextMutationId() -> String { "m-1" }
+    func authenticate(_ token: String) async throws -> AuthResp {
+        AuthResp(authenticated: true, subject: "tester", securityVersion: 1)
+    }
+    func executeQuery(_ req: QueryRequest) async throws -> QueryResponse {
+        QueryResponse(snapshotRevision: 1, databaseEpoch: 1, count: 0, items: [])
+    }
+    func executeExplain(_ req: QueryRequest) async throws -> ExplainReport {
+        ExplainReport(planKind: 0, indexId: nil, indexName: "", recordsScanned: 0, resultsReturned: 0, rlsFiltered: 0, elapsedUs: 0, estimatedCost: 0)
+    }
+    func executeMutate(_ env: MutationEnvelope) async throws -> MutationReceipt {
+        MutationReceipt(revision: 1, generation: 1, status: .ok, result: .absent)
+    }
+    func executeTx(_ tx: TxRequest) async throws -> MutationReceipt {
+        MutationReceipt(revision: 1, generation: 1, status: .ok, result: .absent)
+    }
+    func pullChanges(partitionId: String, afterRevision: UInt64) async throws -> SyncPullResp {
+        SyncPullResp(databaseEpoch: 1, currentRevision: 1, gcFloorRevision: 0, securityVersion: 1, events: [])
+    }
+}

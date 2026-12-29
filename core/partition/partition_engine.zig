@@ -1047,6 +1047,49 @@ pub const PartitionEngine = struct {
         }
     }
 
+    /// Discovers all active data partition IDs stored in this `LsmEngine` (excluding `__catalog__`),
+    /// sorted deterministically for reproducible cross-partition `collectionGroup` queries.
+    pub fn discoverPartitionsAlloc(
+        self: *const PartitionEngine,
+        allocator: Allocator,
+        snap_seq: ?u64,
+    ) anyerror![][]u8 {
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(allocator);
+        var out: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (out.items) |p| allocator.free(p);
+            out.deinit(allocator);
+        }
+
+        const meta_start = [_]u8{@backingInt(storage_codec.KeyFamily.meta)};
+        const meta_end = [_]u8{@backingInt(storage_codec.KeyFamily.meta) + 1};
+
+        var it = try self.lsm.iterator(&meta_start, &meta_end, snap_seq);
+        defer it.deinit();
+        var scratch_arena = std.heap.ArenaAllocator.init(allocator);
+        defer scratch_arena.deinit();
+        while (try it.next()) |kv| {
+            _ = scratch_arena.reset(.retain_capacity);
+            const scratch = scratch_arena.allocator();
+            var kpos: usize = 1;
+            const pid = storage_codec.decodeBytes(kv.key, &kpos, scratch) catch continue;
+            if (pid.len == 0 or std.mem.eql(u8, pid, index_mod.IndexManager.catalog_partition_id)) continue;
+            if (!seen.contains(pid)) {
+                const dup = try allocator.dupe(u8, pid);
+                errdefer allocator.free(dup);
+                try seen.put(allocator, dup, {});
+                try out.append(allocator, dup);
+            }
+        }
+        std.mem.sort([]u8, out.items, {}, struct {
+            fn lessThan(_: void, a: []u8, b: []u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+        return out.toOwnedSlice(allocator);
+    }
+
     pub fn openSnapshot(self: *PartitionEngine) Allocator.Error!Snapshot {
         return self.lsm.openSnapshot();
     }
@@ -1897,7 +1940,11 @@ pub const PartitionEngine = struct {
                     _ = scratch_arena.reset(.retain_capacity);
                     const scratch = scratch_arena.allocator();
                     const parsed = try decodeRecordKey(scratch, kv.key);
-                    if (!BoundaryRegistry.matchCollectionOrRecordPattern(def.collection_pattern, parsed.path)) continue;
+                    const matched_pat = if (def.collection_group)
+                        BoundaryRegistry.matchCollectionGroupPattern(def.collection_pattern, parsed.path)
+                    else
+                        BoundaryRegistry.matchCollectionOrRecordPattern(def.collection_pattern, parsed.path);
+                    if (!matched_pat) continue;
                     const rec = try storage_codec.decodeRecordValue(scratch, parsed.partition_id, parsed.path, kv.value);
                     if (rec.deleted) continue;
 
@@ -2270,6 +2317,12 @@ pub const PartitionEngine = struct {
                     self.catchUpBuiltInFulltext(part_id) catch |err| {
                         self.fulltext_catchup_errors += 1;
                         std.log.warn("zdb: built-in fulltext catchup failed after durable commit on partition '{s}': {s}", .{ part_id, @errorName(err) });
+                    };
+                }
+                if (!self.defer_fulltext_catchup and self.auto_vector_enabled and self.vector_index == null and self.hasActiveVectorDef()) {
+                    self.catchUpBuiltInVector(part_id) catch |err| {
+                        self.vector_catchup_errors += 1;
+                        std.log.warn("zdb: built-in vector catchup failed after durable commit on partition '{s}': {s}", .{ part_id, @errorName(err) });
                     };
                 }
                 self.notifyListeners(staged_events.items);

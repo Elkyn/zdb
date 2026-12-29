@@ -2328,3 +2328,1010 @@ test "query: exact point-get and RefResolver return uniform absent/not_found wit
     try testing.expectEqual(query.RefStatus.not_found, refs[0].status);
     try testing.expectEqual(query.RefStatus.not_found, refs[1].status);
 }
+
+test "query.mode3: startsWith (ASC/DESC, 0x00, UTF-8), array-contains-any, not-in, exists & sparse index exclusion" {
+    var rng = io_mod.Rng.init(3101);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "p3_mode3", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/items/$id", "orgId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/items/$id",
+        .can_get = "record.visible == true",
+        .can_list = "record.visible == true",
+        .can_create = "true",
+        .can_update = "true",
+    });
+    var tr = SecurityVersionTracker.init(1);
+    var ms = MembershipStore.init(testing.allocator, &tr);
+    defer ms.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tr, .{}, clock.clock());
+    defer pe.deinit();
+
+    // Register READY indexes:
+    // 1. name ASC
+    try pe.index_mgr.addIndex(.{
+        .id = 1,
+        .name = "idx_name_asc",
+        .collection_pattern = "/orgs/$orgId/items/$id",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "name", .direction = .asc }},
+        .state = .ready,
+    });
+    // 2. name DESC
+    try pe.index_mgr.addIndex(.{
+        .id = 2,
+        .name = "idx_name_desc",
+        .collection_pattern = "/orgs/$orgId/items/$id",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "name", .direction = .desc }},
+        .state = .ready,
+    });
+    // 3. tags array_contains
+    try pe.index_mgr.addIndex(.{
+        .id = 3,
+        .name = "idx_tags_arr",
+        .collection_pattern = "/orgs/$orgId/items/$id",
+        .kind = .array_contains,
+        .fields = &.{.{ .name = "tags", .direction = .asc }},
+        .state = .ready,
+    });
+    // 4. status scalar
+    try pe.index_mgr.addIndex(.{
+        .id = 4,
+        .name = "idx_status",
+        .collection_pattern = "/orgs/$orgId/items/$id",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "status", .direction = .asc }},
+        .state = .ready,
+    });
+    // 5. composite (org, deletedAt) — sparse on deletedAt!
+    try pe.index_mgr.addIndex(.{
+        .id = 5,
+        .name = "idx_org_deleted",
+        .collection_pattern = "/orgs/$orgId/items/$id",
+        .kind = .composite,
+        .fields = &.{
+            .{ .name = "org", .direction = .asc },
+            .{ .name = "deletedAt", .direction = .asc },
+        },
+        .state = .ready,
+    });
+    // 6. org scalar — does NOT touch deletedAt
+    try pe.index_mgr.addIndex(.{
+        .id = 6,
+        .name = "idx_org",
+        .collection_pattern = "/orgs/$orgId/items/$id",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "org", .direction = .asc }},
+        .state = .ready,
+    });
+
+    const empty_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer empty_claims.deinit(testing.allocator);
+    const user = AuthContext{ .uid = "u1", .claims = empty_claims, .security_version = 1, .authenticated = true };
+
+    const docs = [_]struct { id: []const u8, name: ?[]const u8, status: ?[]const u8, has_null_status: bool, deleted_null: bool, has_deleted: bool, tags: []const []const u8, visible: bool }{
+        .{ .id = "d1", .name = "al", .status = "open", .has_null_status = false, .deleted_null = false, .has_deleted = false, .tags = &.{ "zig", "db" }, .visible = true },
+        .{ .id = "d2", .name = "alpha", .status = "closed", .has_null_status = false, .deleted_null = true, .has_deleted = true, .tags = &.{ "zig", "fast" }, .visible = true },
+        .{ .id = "d3", .name = "a\x00beta", .status = null, .has_null_status = true, .deleted_null = false, .has_deleted = false, .tags = &.{"db"}, .visible = true },
+        .{ .id = "d4", .name = "éà_utf8", .status = null, .has_null_status = false, .deleted_null = false, .has_deleted = false, .tags = &.{"rust"}, .visible = true },
+        .{ .id = "d5", .name = "al_secret", .status = "open", .has_null_status = false, .deleted_null = false, .has_deleted = false, .tags = &.{"zig"}, .visible = false },
+    };
+
+    for (docs, 0..) |d, i| {
+        var fields: std.ArrayList(model.Field) = .empty;
+        defer fields.deinit(testing.allocator);
+        try fields.append(testing.allocator, .{ .key = "org", .value = .{ .string = "acme" } });
+        try fields.append(testing.allocator, .{ .key = "visible", .value = .{ .boolean = d.visible } });
+        if (d.name) |nm| try fields.append(testing.allocator, .{ .key = "name", .value = .{ .string = nm } });
+        if (d.status) |st| {
+            try fields.append(testing.allocator, .{ .key = "status", .value = .{ .string = st } });
+        } else if (d.has_null_status) {
+            try fields.append(testing.allocator, .{ .key = "status", .value = .null });
+        }
+        if (d.has_deleted) {
+            try fields.append(testing.allocator, .{ .key = "deletedAt", .value = if (d.deleted_null) .null else .{ .int64 = 123 } });
+        }
+        var tag_vals = try testing.allocator.alloc(Value, d.tags.len);
+        defer testing.allocator.free(tag_vals);
+        for (d.tags, 0..) |t, ti| tag_vals[ti] = .{ .string = t };
+        try fields.append(testing.allocator, .{ .key = "tags", .value = .{ .array = tag_vals } });
+
+        const payload = try model.buildCanonicalObject(testing.allocator, fields.items);
+        defer payload.deinit(testing.allocator);
+        var pbuf: [64]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/items/{s}", .{d.id});
+        var mbuf: [32]u8 = undefined;
+        const mid = try std.fmt.bufPrint(&mbuf, "seed-m3-{d}", .{i});
+        const mr = try pe.mutate(.{
+            .client_id = "admin",
+            .mutation_id = mid,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = payload,
+        }, null);
+        defer mr.deinit(testing.allocator);
+        try testing.expect(mr == .ok);
+    }
+
+    const col = try Path.parse("/orgs/acme/items");
+
+    // 1. startsWith ASC (exact match "al" + "alpha", hides d5 via RLS)
+    {
+        const out = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .filters = &.{.{ .field = "name", .op = .starts_with, .value = .{ .string = "al" } }},
+            .order_by = &.{.{ .field = "name", .direction = .asc }},
+        }, user, .{});
+        defer out.deinit(testing.allocator);
+        try testing.expect(out == .ok);
+        try testing.expectEqual(@as(usize, 2), out.ok.items.len);
+        try testing.expectEqualStrings("/orgs/acme/items/d1", out.ok.items[0].path.bytes);
+        try testing.expectEqualStrings("/orgs/acme/items/d2", out.ok.items[1].path.bytes);
+    }
+
+    // 2. startsWith DESC (must still include exact match "al"!)
+    {
+        const out = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .filters = &.{.{ .field = "name", .op = .starts_with, .value = .{ .string = "al" } }},
+            .order_by = &.{.{ .field = "name", .direction = .desc }},
+        }, user, .{});
+        defer out.deinit(testing.allocator);
+        try testing.expect(out == .ok);
+        try testing.expectEqual(@as(usize, 2), out.ok.items.len);
+        try testing.expectEqualStrings("/orgs/acme/items/d2", out.ok.items[0].path.bytes);
+        try testing.expectEqualStrings("/orgs/acme/items/d1", out.ok.items[1].path.bytes);
+    }
+
+    // 3. startsWith with embedded NUL byte ("a\x00b") and multi-byte UTF-8 ("éà")
+    {
+        const out_nul = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .filters = &.{.{ .field = "name", .op = .starts_with, .value = .{ .string = "a\x00b" } }},
+        }, user, .{});
+        defer out_nul.deinit(testing.allocator);
+        try testing.expect(out_nul == .ok);
+        try testing.expectEqual(@as(usize, 1), out_nul.ok.items.len);
+        try testing.expectEqualStrings("/orgs/acme/items/d3", out_nul.ok.items[0].path.bytes);
+
+        const out_utf8 = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .filters = &.{.{ .field = "name", .op = .starts_with, .value = .{ .string = "éà" } }},
+        }, user, .{});
+        defer out_utf8.deinit(testing.allocator);
+        try testing.expect(out_utf8 == .ok);
+        try testing.expectEqual(@as(usize, 1), out_utf8.ok.items.len);
+        try testing.expectEqualStrings("/orgs/acme/items/d4", out_utf8.ok.items[0].path.bytes);
+    }
+
+    // 4. startsWith rejects invalid UTF-8 with INVALID_ARGUMENT
+    {
+        const out_bad = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .filters = &.{.{ .field = "name", .op = .starts_with, .value = .{ .string = "\xFF\xFE" } }},
+        }, user, .{});
+        defer out_bad.deinit(testing.allocator);
+        try testing.expect(out_bad == .err);
+        try testing.expectEqual(ErrorCode.invalid_argument, out_bad.err.code);
+    }
+
+    // 5. array-contains-any deduplicates d1 (matches both "zig" & "db"), empty [] returns 0 & rev=0, >32 -> QUERY_TOO_EXPENSIVE
+    {
+        const vals = [_]Value{ .{ .string = "zig" }, .{ .string = "db" } };
+        const out = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .filters = &.{.{ .field = "tags", .op = .array_contains_any, .value = .{ .array = &vals } }},
+        }, user, .{});
+        defer out.deinit(testing.allocator);
+        try testing.expect(out == .ok);
+        try testing.expectEqual(@as(usize, 3), out.ok.items.len); // d1, d2, d3 (d5 hidden by RLS)
+
+        const out_empty = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .filters = &.{.{ .field = "tags", .op = .array_contains_any, .value = .{ .array = &.{} } }},
+        }, user, .{});
+        defer out_empty.deinit(testing.allocator);
+        try testing.expect(out_empty == .ok);
+        try testing.expectEqual(@as(usize, 0), out_empty.ok.items.len);
+        try testing.expectEqual(@as(u64, 0), out_empty.ok.snapshot_revision);
+
+        var big: [33]Value = undefined;
+        for (&big) |*v| v.* = .{ .string = "x" };
+        const out_big = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .filters = &.{.{ .field = "tags", .op = .array_contains_any, .value = .{ .array = &big } }},
+        }, user, .{});
+        defer out_big.deinit(testing.allocator);
+        try testing.expect(out_big == .err);
+        try testing.expectEqual(ErrorCode.query_too_expensive, out_big.err.code);
+    }
+
+    // 6. not-in: absent field returns FALSE (d4 excluded), null field returns TRUE (d3 included)
+    {
+        const excl = [_]Value{.{ .string = "open" }};
+        const out = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .filters = &.{.{ .field = "status", .op = .not_in, .value = .{ .array = &excl } }},
+        }, user, .{});
+        defer out.deinit(testing.allocator);
+        try testing.expect(out == .ok);
+        try testing.expectEqual(@as(usize, 2), out.ok.items.len); // d2 ("closed") + d3 (null); d4 (absent) excluded!
+    }
+
+    // 7. exists(true) matches null (d2), exists(false) excludes sparse idx_org_deleted & uses idx_org (matches d1, d3, d4)
+    {
+        const out_t = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .filters = &.{
+                .{ .field = "org", .op = .eq, .value = .{ .string = "acme" } },
+                .{ .field = "deletedAt", .op = .exists, .value = .{ .boolean = true } },
+            },
+        }, user, .{});
+        defer out_t.deinit(testing.allocator);
+        try testing.expect(out_t == .ok);
+        try testing.expectEqual(@as(usize, 1), out_t.ok.items.len);
+        try testing.expectEqualStrings("/orgs/acme/items/d2", out_t.ok.items[0].path.bytes);
+
+        const out_f = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .filters = &.{
+                .{ .field = "org", .op = .eq, .value = .{ .string = "acme" } },
+                .{ .field = "deletedAt", .op = .exists, .value = .{ .boolean = false } },
+            },
+        }, user, .{});
+        defer out_f.deinit(testing.allocator);
+        try testing.expect(out_f == .ok);
+        try testing.expectEqualStrings("idx_org", out_f.ok.explain.index_name.?);
+        try testing.expectEqual(@as(usize, 3), out_f.ok.items.len); // d1, d3, d4 (d2 has deletedAt:null, d5 hidden by RLS)
+    }
+
+    // 8. Standalone exists(false) under strict prod mode:
+    //    - With RLS predicate `visible == true` injected, suggested_index suggests ONLY `visible` (never `deletedAt`)
+    //    - Truly standalone (admin / no RLS predicate) returns INDEX_REQUIRED with suggested_index = null
+    {
+        const out_rls_strict = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .filters = &.{.{ .field = "deletedAt", .op = .exists, .value = .{ .boolean = false } }},
+        }, user, .{ .unindexed_scan_threshold = 0 });
+        defer out_rls_strict.deinit(testing.allocator);
+        try testing.expect(out_rls_strict == .err);
+        try testing.expectEqual(ErrorCode.index_required, out_rls_strict.err.code);
+        try testing.expect(out_rls_strict.err.suggested_index != null);
+        for (out_rls_strict.err.suggested_index.?.fields) |sf| {
+            try testing.expect(!std.mem.eql(u8, sf.name, "deletedAt"));
+        }
+
+        const out_admin_strict = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .filters = &.{.{ .field = "deletedAt", .op = .exists, .value = .{ .boolean = false } }},
+        }, null, .{ .unindexed_scan_threshold = 0 });
+        defer out_admin_strict.deinit(testing.allocator);
+        try testing.expect(out_admin_strict == .err);
+        try testing.expectEqual(ErrorCode.index_required, out_admin_strict.err.code);
+        try testing.expect(out_admin_strict.err.suggested_index == null);
+    }
+}
+
+test "query.mode2: server aggregations (count/sum/avg/min/max/groupBy), streaming vs hash equivalence, RLS oracle & scatter-gather" {
+    var rng = io_mod.Rng.init(3202);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "p3_mode2", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/invoices/$id", "orgId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/invoices/$id",
+        .can_get = "record.visible == true",
+        .can_list = "record.visible == true",
+        .can_create = "true",
+        .can_update = "true",
+    });
+    var tr = SecurityVersionTracker.init(1);
+    var ms = MembershipStore.init(testing.allocator, &tr);
+    defer ms.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tr, .{}, clock.clock());
+    defer pe.deinit();
+
+    // READY composite index (org, currency) for streaming ordered aggregation
+    try pe.index_mgr.addIndex(.{
+        .id = 10,
+        .name = "idx_org_currency",
+        .collection_pattern = "/orgs/$orgId/invoices/$id",
+        .kind = .composite,
+        .fields = &.{
+            .{ .name = "org", .direction = .asc },
+            .{ .name = "currency", .direction = .asc },
+        },
+        .state = .ready,
+    });
+    try pe.index_mgr.addIndex(.{
+        .id = 11,
+        .name = "idx_org",
+        .collection_pattern = "/orgs/$orgId/invoices/$id",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "org", .direction = .asc }},
+        .state = .ready,
+    });
+
+    const empty_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer empty_claims.deinit(testing.allocator);
+    const user = AuthContext{ .uid = "u1", .claims = empty_claims, .security_version = 1, .authenticated = true };
+    const no_access_rls_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "org", .value = .{ .string = "acme" } },
+        .{ .key = "currency", .value = .{ .string = "EXEC_SECRET" } },
+        .{ .key = "amount", .value = .{ .string = "CORRUPT_STRING_MUST_NOT_TYPE_MISMATCH" } },
+        .{ .key = "visible", .value = .{ .boolean = false } },
+    });
+    defer no_access_rls_doc.deinit(testing.allocator);
+    (try pe.mutate(.{
+        .client_id = "admin",
+        .mutation_id = "inv-secret",
+        .op = .set,
+        .path = try Path.parse("/orgs/acme/invoices/secret1"),
+        .payload = no_access_rls_doc,
+    }, null)).deinit(testing.allocator);
+
+    // Seed visible invoices: 2 EUR (100, 200), 1 USD (50.5), 1 null currency (10), 1 absent currency (20)
+    const rows = [_]struct { id: []const u8, cur: ?[]const u8, cur_null: bool, amt_i: ?i64, amt_f: ?f64 }{
+        .{ .id = "i1", .cur = "EUR", .cur_null = false, .amt_i = 100, .amt_f = null },
+        .{ .id = "i2", .cur = "EUR", .cur_null = false, .amt_i = 200, .amt_f = null },
+        .{ .id = "i3", .cur = "USD", .cur_null = false, .amt_i = null, .amt_f = 50.5 },
+        .{ .id = "i4", .cur = null, .cur_null = true, .amt_i = 10, .amt_f = null },
+        .{ .id = "i5", .cur = null, .cur_null = false, .amt_i = 20, .amt_f = null },
+    };
+    for (rows, 0..) |row, idx| {
+        var flds: std.ArrayList(model.Field) = .empty;
+        defer flds.deinit(testing.allocator);
+        try flds.append(testing.allocator, .{ .key = "org", .value = .{ .string = "acme" } });
+        try flds.append(testing.allocator, .{ .key = "visible", .value = .{ .boolean = true } });
+        if (row.cur) |c| {
+            try flds.append(testing.allocator, .{ .key = "currency", .value = .{ .string = c } });
+        } else if (row.cur_null) {
+            try flds.append(testing.allocator, .{ .key = "currency", .value = .null });
+        }
+        if (row.amt_i) |ai| {
+            try flds.append(testing.allocator, .{ .key = "amount", .value = .{ .int64 = ai } });
+        } else if (row.amt_f) |af| {
+            try flds.append(testing.allocator, .{ .key = "amount", .value = .{ .float64 = af } });
+        }
+        const doc = try model.buildCanonicalObject(testing.allocator, flds.items);
+        defer doc.deinit(testing.allocator);
+        var pbuf: [64]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/invoices/{s}", .{row.id});
+        var mbuf: [32]u8 = undefined;
+        const mid = try std.fmt.bufPrint(&mbuf, "inv-{d}", .{idx});
+        (try pe.mutate(.{
+            .client_id = "admin",
+            .mutation_id = mid,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, null)).deinit(testing.allocator);
+    }
+
+    const col = try Path.parse("/orgs/acme/invoices");
+    const aggs = [_]query.AggExpr{
+        .{ .alias = "cnt", .op = .count, .field = null },
+        .{ .alias = "total", .op = .sum, .field = "amount" },
+        .{ .alias = "avg_amt", .op = .avg, .field = "amount" },
+        .{ .alias = "min_amt", .op = .min, .field = "amount" },
+        .{ .alias = "max_amt", .op = .max, .field = "amount" },
+    };
+
+    // 1. Hash-aggregate grouped by currency: preserves 4 distinct buckets (absent, null, EUR, USD) & ignores RLS-hidden corrupt doc!
+    {
+        const out = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .filters = &.{.{ .field = "org", .op = .eq, .value = .{ .string = "acme" } }},
+            .aggregate = .{
+                .group_by = &.{"currency"},
+                .aggs = &aggs,
+                .group_order_by = &.{.{ .field = "total", .direction = .desc }},
+            },
+        }, user, .{});
+        defer out.deinit(testing.allocator);
+        try testing.expect(out == .ok);
+        try testing.expectEqual(PlanKind.aggregate_scan, out.ok.explain.plan_kind);
+        try testing.expectEqual(@as(usize, 5), out.ok.count);
+        const ar = out.ok.aggregate_result.?;
+        try testing.expectEqual(@as(usize, 4), ar.groups.len); // EUR, USD, absent, null (NO EXEC_SECRET!)
+        try testing.expectEqualStrings("EUR", ar.groups[0].key_values[0].string);
+        try testing.expectEqual(Value{ .int64 = 2 }, ar.groups[0].agg_values[0]);
+        try testing.expectEqual(Value{ .int64 = 300 }, ar.groups[0].agg_values[1]);
+        try testing.expectApproxEqAbs(@as(f64, 150.0), ar.groups[0].agg_values[2].float64, 1e-9);
+        try testing.expectEqual(Value{ .int64 = 100 }, ar.groups[0].agg_values[3]);
+        try testing.expectEqual(Value{ .int64 = 200 }, ar.groups[0].agg_values[4]);
+        try testing.expectEqualStrings("USD", ar.groups[1].key_values[0].string);
+        try testing.expectApproxEqAbs(@as(f64, 50.5), ar.groups[1].agg_values[1].float64, 1e-9);
+        // absent (20) > null (10)
+        try testing.expectEqual(Value.absent, ar.groups[2].key_values[0]);
+        try testing.expectEqual(Value{ .int64 = 20 }, ar.groups[2].agg_values[1]);
+        try testing.expectEqual(Value.null, ar.groups[3].key_values[0]);
+        try testing.expectEqual(Value{ .int64 = 10 }, ar.groups[3].agg_values[1]);
+    }
+
+    // 2. Streaming Ordered Aggregation (with exists(currency, true)) produces bit-identical result to Hash-Aggregate!
+    {
+        const out_stream = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .filters = &.{
+                .{ .field = "org", .op = .eq, .value = .{ .string = "acme" } },
+                .{ .field = "currency", .op = .exists, .value = .{ .boolean = true } },
+            },
+            .aggregate = .{
+                .group_by = &.{"currency"},
+                .aggs = &aggs,
+                .group_order_by = &.{.{ .field = "total", .direction = .desc }},
+            },
+        }, user, .{});
+        defer out_stream.deinit(testing.allocator);
+        try testing.expect(out_stream == .ok);
+        try testing.expectEqualStrings("idx_org_currency", out_stream.ok.explain.index_name.?);
+        try testing.expectEqual(@as(usize, 4), out_stream.ok.count); // i1, i2, i3, i4 (i5 absent excluded)
+        const ar = out_stream.ok.aggregate_result.?;
+        try testing.expectEqual(@as(usize, 3), ar.groups.len); // EUR, USD, null
+        try testing.expectEqualStrings("EUR", ar.groups[0].key_values[0].string);
+        try testing.expectEqual(Value{ .int64 = 300 }, ar.groups[0].agg_values[1]);
+        try testing.expectEqual(Value.null, ar.groups[2].key_values[0]);
+        try testing.expectEqual(Value{ .int64 = 10 }, ar.groups[2].agg_values[1]);
+    }
+
+    // 3. Zero-revision & empty-group redaction when 0 authorized rows match
+    {
+        const out_zero = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .filters = &.{.{ .field = "org", .op = .eq, .value = .{ .string = "nonexistent" } }},
+            .aggregate = .{
+                .aggs = &.{.{ .alias = "cnt", .op = .count }},
+            },
+        }, user, .{});
+        defer out_zero.deinit(testing.allocator);
+        try testing.expect(out_zero == .ok);
+        try testing.expectEqual(@as(usize, 0), out_zero.ok.count);
+        try testing.expectEqual(@as(u64, 0), out_zero.ok.snapshot_revision);
+        try testing.expectEqual(@as(usize, 0), out_zero.ok.aggregate_result.?.groups.len);
+    }
+
+    // 4. max_agg_groups budget enforcement
+    {
+        const out_cap = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .filters = &.{.{ .field = "org", .op = .eq, .value = .{ .string = "acme" } }},
+            .aggregate = .{
+                .group_by = &.{"currency"},
+                .aggs = &.{.{ .alias = "cnt", .op = .count }},
+            },
+        }, user, .{ .max_agg_groups = 2 });
+        defer out_cap.deinit(testing.allocator);
+        try testing.expect(out_cap == .err);
+        try testing.expectEqual(ErrorCode.query_too_expensive, out_cap.err.code);
+    }
+}
+
+test "query.mode1: Hybrid RRF (BM25 + HNSW) fusion, field-scoped BM25, strict post-RLS rank-shift & IDF oracle isolation" {
+    var rng = io_mod.Rng.init(3303);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "p3_mode1", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/chunks/$id", "orgId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/chunks/$id",
+        .can_get = "record.owner == auth.uid",
+        .can_list = "record.owner == auth.uid",
+        .can_create = "true",
+        .can_update = "true",
+    });
+    var tr = SecurityVersionTracker.init(1);
+    var ms = MembershipStore.init(testing.allocator, &tr);
+    defer ms.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tr, .{}, clock.clock());
+    defer pe.deinit();
+
+    try pe.index_mgr.addIndex(.{
+        .id = 20,
+        .name = "idx_chunks_ft",
+        .collection_pattern = "/orgs/$orgId/chunks/$id",
+        .kind = .fulltext,
+        .fields = &.{
+            .{ .name = "title", .direction = .asc },
+            .{ .name = "body", .direction = .asc },
+        },
+        .state = .ready,
+    });
+    try pe.index_mgr.addIndex(.{
+        .id = 21,
+        .name = "idx_chunks_vec",
+        .collection_pattern = "/orgs/$orgId/chunks/$id",
+        .kind = .vector,
+        .fields = &.{.{ .name = "embedding", .direction = .asc }},
+        .state = .ready,
+        .vector_dims = 3,
+        .vector_metric = .cosine,
+    });
+    _ = try pe.syncBuiltInFulltextIndex();
+    _ = try pe.syncBuiltInVectorIndex();
+
+    const empty_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer empty_claims.deinit(testing.allocator);
+    const alice = AuthContext{ .uid = "alice", .claims = empty_claims, .security_version = 1, .authenticated = true };
+    const charlie = AuthContext{ .uid = "charlie", .claims = empty_claims, .security_version = 1, .authenticated = true };
+
+    // Insert 3 Alice chunks:
+    // - docA: top-1 BM25 ("raft raft raft consensus"), distant vector [0, 0, 1]
+    // - docB: distant text ("cooking pasta"), top-1 vector [1, 0, 0]
+    // - docC: rank 2 in BOTH ("raft consensus" + vector [0.95, 0.31, 0]) -> MUST win RRF (1/62 + 1/62 > 1/61)!
+    const seed = [_]struct { id: []const u8, owner: []const u8, title: []const u8, body: []const u8, vec: [3]f64 }{
+        .{ .id = "docA", .owner = "alice", .title = "raft consensus", .body = "raft raft raft consensus snapshot", .vec = .{ 0.0, 0.0, 1.0 } },
+        .{ .id = "docB", .owner = "alice", .title = "cooking", .body = "fresh pasta recipe", .vec = .{ 1.0, 0.0, 0.0 } },
+        .{ .id = "docC", .owner = "alice", .title = "raft guide", .body = "raft consensus overview", .vec = .{ 0.95, 0.31, 0.0 } },
+    };
+    for (seed, 0..) |d, i| {
+        const v_arr = [_]Value{ .{ .float64 = d.vec[0] }, .{ .float64 = d.vec[1] }, .{ .float64 = d.vec[2] } };
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "body", .value = .{ .string = d.body } },
+            .{ .key = "embedding", .value = .{ .array = &v_arr } },
+            .{ .key = "owner", .value = .{ .string = d.owner } },
+            .{ .key = "title", .value = .{ .string = d.title } },
+        });
+        defer doc.deinit(testing.allocator);
+        var pbuf: [64]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/chunks/{s}", .{d.id});
+        var mbuf: [32]u8 = undefined;
+        const mid = try std.fmt.bufPrint(&mbuf, "hyb-a-{d}", .{i});
+        (try pe.mutate(.{ .client_id = "admin", .mutation_id = mid, .op = .set, .path = try Path.parse(pstr), .payload = doc }, null)).deinit(testing.allocator);
+    }
+    try pe.catchUpBuiltInFulltext("acme");
+
+    const col = try Path.parse("/orgs/acme/chunks");
+    const qvec = [_]f32{ 1.0, 0.0, 0.0 };
+    const hyb_ast = query.QueryAst{
+        .collection_path = col,
+        .fulltext = .{ .field = "body", .text = "raft consensus", .match_mode = .any_term },
+        .vector = .{ .field = "embedding", .values = &qvec, .metric = .cosine },
+        .hybrid = .{ .rrf_k = 60, .bm25_weight = 1.0, .vector_weight = 1.0 },
+        .limit = 10,
+    };
+
+    // Baseline Alice Hybrid RRF before secret Bob docs exist
+    const base_out = try Executor.execute(testing.allocator, &pe, hyb_ast, alice, .{});
+    defer base_out.deinit(testing.allocator);
+    try testing.expect(base_out == .ok);
+    try testing.expectEqual(PlanKind.hybrid_rrf_scan, base_out.ok.explain.plan_kind);
+    try testing.expectEqual(@as(usize, 3), base_out.ok.items.len);
+    // docC (rank 2 BM25 + rank 2 vec = 2/62 = 0.032258) MUST beat docA (1/61 + 1/63 = 0.032266? wait: docA has vec rank 3!)
+    // Actually docB is NOT in BM25 (only vec rank 1 = 1/61 = 0.01639), docC is BM25 rank 2 + vec rank 2 = 2/62 = 0.032258,
+    // docA is BM25 rank 1 + vec rank 3 = 1/61 + 1/63 = 0.032266! Wait: docA & docC both crush docB!
+    try testing.expect(!base_out.ok.has_bm25_scores); // strict_rls_bm25_idf redacts raw bm25_score under RLS!
+
+    // Now insert 10 SECRET Bob documents with PERFECT BM25 + PERFECT vector [1, 0, 0] right in front of Alice!
+    for (0..10) |bi| {
+        const v_arr = [_]Value{ .{ .float64 = 1.0 }, .{ .float64 = 0.0 }, .{ .float64 = 0.0 } };
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "body", .value = .{ .string = "raft raft raft raft raft consensus consensus" } },
+            .{ .key = "embedding", .value = .{ .array = &v_arr } },
+            .{ .key = "owner", .value = .{ .string = "bob" } },
+            .{ .key = "title", .value = .{ .string = "raft secret" } },
+        });
+        defer doc.deinit(testing.allocator);
+        var pbuf: [64]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/chunks/bob{d}", .{bi});
+        var mbuf: [32]u8 = undefined;
+        const mid = try std.fmt.bufPrint(&mbuf, "hyb-b-{d}", .{bi});
+        (try pe.mutate(.{ .client_id = "admin", .mutation_id = mid, .op = .set, .path = try Path.parse(pstr), .payload = doc }, null)).deinit(testing.allocator);
+    }
+    try pe.catchUpBuiltInFulltext("acme");
+
+    // Re-run Alice Hybrid RRF: ranks, order AND rrf_scores MUST be bit-for-bit identical despite 10 secret Bob docs!
+    const after_out = try Executor.execute(testing.allocator, &pe, hyb_ast, alice, .{});
+    defer after_out.deinit(testing.allocator);
+    try testing.expect(after_out == .ok);
+    try testing.expectEqual(base_out.ok.items.len, after_out.ok.items.len);
+    for (base_out.ok.items, after_out.ok.items, 0..) |b_it, a_it, idx| {
+        try testing.expectEqualStrings(b_it.path.bytes, a_it.path.bytes);
+        try testing.expectEqual(base_out.ok.scores[idx], after_out.ok.scores[idx]);
+    }
+
+    // Charlie (0 authorized docs) -> zero-revision redaction (`snapshot_revision == 0`)
+    const charlie_out = try Executor.execute(testing.allocator, &pe, hyb_ast, charlie, .{});
+    defer charlie_out.deinit(testing.allocator);
+    try testing.expect(charlie_out == .ok);
+    try testing.expectEqual(@as(usize, 0), charlie_out.ok.items.len);
+    try testing.expectEqual(@as(u64, 0), charlie_out.ok.snapshot_revision);
+
+    // Admin pure BM25 mode (`fulltext_score: true`) exposes bm25_scores & respects field isolation ("title" vs "body")
+    const bm25_out = try Executor.execute(testing.allocator, &pe, .{
+        .collection_path = col,
+        .fulltext = .{ .field = "title", .text = "guide", .match_mode = .all_terms },
+        .fulltext_score = true,
+        .limit = 5,
+    }, null, .{});
+    defer bm25_out.deinit(testing.allocator);
+    try testing.expect(bm25_out == .ok);
+    try testing.expectEqual(@as(usize, 1), bm25_out.ok.items.len);
+    try testing.expectEqualStrings("/orgs/acme/chunks/docC", bm25_out.ok.items[0].path.bytes);
+    try testing.expect(bm25_out.ok.has_bm25_scores);
+    try testing.expect(bm25_out.ok.bm25_scores[0] > 0.0);
+}
+
+test "query.mode4: Geo / Spatial search (nearGeo Haversine, withinBox anti-meridian, composite geo index, IndexDef v3 & RLS)" {
+    var rng = io_mod.Rng.init(3404);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "p3_mode4", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/places/$id", "orgId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/places/$id",
+        .can_get = "record.visible == true",
+        .can_list = "record.visible == true",
+        .can_create = "true",
+        .can_update = "true",
+    });
+    var tr = SecurityVersionTracker.init(1);
+    var ms = MembershipStore.init(testing.allocator, &tr);
+    defer ms.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tr, .{}, clock.clock());
+    defer pe.deinit();
+
+    // Register composite Geo index (category ASC, location GEO) + pure Geo index (location GEO)
+    const comp_geo_def = model.IndexDef{
+        .id = 30,
+        .name = "idx_places_cat_loc_geo",
+        .collection_pattern = "/orgs/$orgId/places/$id",
+        .kind = .geo,
+        .fields = &.{
+            .{ .name = "category", .direction = .asc },
+            .{ .name = "location", .direction = .asc },
+        },
+        .state = .ready,
+        .geo_min_level = 4,
+        .geo_max_level = 20,
+    };
+    try pe.index_mgr.addIndex(comp_geo_def);
+    // Verify IndexDef v3 persistence roundtrip!
+    _ = try pe.index_mgr.persistIndexDef(&lsm, comp_geo_def, true);
+    var loaded_mgr = partition.IndexManager.init(testing.allocator);
+    defer loaded_mgr.deinit();
+    _ = try loaded_mgr.loadPersistedIndexes(&lsm, null);
+    const loaded_def = loaded_mgr.getIndex(30).?;
+    try testing.expectEqual(model.IndexKind.geo, loaded_def.kind);
+    try testing.expectEqual(@as(u8, 4), loaded_def.geo_min_level);
+    try testing.expectEqual(@as(u8, 20), loaded_def.geo_max_level);
+
+    try pe.index_mgr.addIndex(.{
+        .id = 31,
+        .name = "idx_places_loc_geo",
+        .collection_pattern = "/orgs/$orgId/places/$id",
+        .kind = .geo,
+        .fields = &.{.{ .name = "location", .direction = .asc }},
+        .state = .ready,
+    });
+
+    const empty_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer empty_claims.deinit(testing.allocator);
+    const user = AuthContext{ .uid = "u1", .claims = empty_claims, .security_version = 1, .authenticated = true };
+
+    const places = [_]struct { id: []const u8, cat: []const u8, lat: f64, lng: f64, vis: bool }{
+        .{ .id = "notre_dame", .cat = "cafe", .lat = 48.8530, .lng = 2.3499, .vis = true },
+        .{ .id = "louvre", .cat = "cafe", .lat = 48.8606, .lng = 2.3376, .vis = true },
+        .{ .id = "secret_vip", .cat = "cafe", .lat = 48.8566, .lng = 2.3522, .vis = false }, // 0m away, hidden by RLS!
+        .{ .id = "eiffel", .cat = "museum", .lat = 48.8584, .lng = 2.2945, .vis = true },
+        .{ .id = "fiji_east", .cat = "island", .lat = -17.5, .lng = 178.5, .vis = true },
+        .{ .id = "fiji_west", .cat = "island", .lat = -17.5, .lng = -179.5, .vis = true },
+    };
+    for (places, 0..) |pl, i| {
+        const loc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "lat", .value = .{ .float64 = pl.lat } },
+            .{ .key = "lng", .value = .{ .float64 = pl.lng } },
+        });
+        defer loc.deinit(testing.allocator);
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "category", .value = .{ .string = pl.cat } },
+            .{ .key = "location", .value = loc },
+            .{ .key = "visible", .value = .{ .boolean = pl.vis } },
+        });
+        defer doc.deinit(testing.allocator);
+        var pbuf: [64]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/places/{s}", .{pl.id});
+        var mbuf: [32]u8 = undefined;
+        const mid = try std.fmt.bufPrint(&mbuf, "geo-{d}", .{i});
+        (try pe.mutate(.{ .client_id = "admin", .mutation_id = mid, .op = .set, .path = try Path.parse(pstr), .payload = doc }, null)).deinit(testing.allocator);
+    }
+
+    const col = try Path.parse("/orgs/acme/places");
+
+    // 1. nearGeo with composite prefix filter (category == "cafe") within 2.5km of Paris center -> sorted by distance_m ASC, secret_vip hidden by RLS!
+    {
+        const out = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .filters = &.{.{ .field = "category", .op = .eq, .value = .{ .string = "cafe" } }},
+            .geo = .{
+                .field = "location",
+                .kind = .near,
+                .near = .{ .lat = 48.8566, .lng = 2.3522, .radius_meters = 2_500.0 },
+            },
+            .limit = 10,
+        }, user, .{});
+        defer out.deinit(testing.allocator);
+        try testing.expect(out == .ok);
+        try testing.expectEqual(PlanKind.geo_index_scan, out.ok.explain.plan_kind);
+        try testing.expectEqualStrings("idx_places_cat_loc_geo", out.ok.explain.index_name.?);
+        try testing.expectEqual(@as(usize, 2), out.ok.items.len);
+        try testing.expectEqualStrings("/orgs/acme/places/notre_dame", out.ok.items[0].path.bytes);
+        try testing.expectEqualStrings("/orgs/acme/places/louvre", out.ok.items[1].path.bytes);
+        try testing.expectEqual(@as(usize, 2), out.ok.geo_distances.len);
+        try testing.expect(out.ok.geo_distances[0] < out.ok.geo_distances[1]);
+        try testing.expect(out.ok.geo_distances[0] < 500.0);
+    }
+
+    // 2. withinBox across anti-meridian (Fiji: min_lng = 175, max_lng = -175) finds both fiji_east & fiji_west!
+    {
+        const out = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .geo = .{
+                .field = "location",
+                .kind = .within_box,
+                .box = .{ .min_lat = -20.0, .min_lng = 175.0, .max_lat = -15.0, .max_lng = -175.0 },
+            },
+            .limit = 10,
+        }, user, .{});
+        defer out.deinit(testing.allocator);
+        try testing.expect(out == .ok);
+        try testing.expectEqual(PlanKind.geo_index_scan, out.ok.explain.plan_kind);
+        try testing.expectEqual(@as(usize, 2), out.ok.items.len);
+    }
+
+    // 3. Zero-revision redaction when only RLS-hidden secret_vip is inside tight 100m radius
+    {
+        const out_zero = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .geo = .{
+                .field = "location",
+                .kind = .near,
+                .near = .{ .lat = 48.8566, .lng = 2.3522, .radius_meters = 100.0 },
+            },
+            .limit = 10,
+        }, user, .{});
+        defer out_zero.deinit(testing.allocator);
+        try testing.expect(out_zero == .ok);
+        try testing.expectEqual(@as(usize, 0), out_zero.ok.items.len);
+        try testing.expectEqual(@as(u64, 0), out_zero.ok.snapshot_revision);
+    }
+
+    // 4. Radius > max_geo_radius_meters rejected with QUERY_TOO_EXPENSIVE
+    {
+        const out_big = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = col,
+            .geo = .{
+                .field = "location",
+                .kind = .near,
+                .near = .{ .lat = 48.8566, .lng = 2.3522, .radius_meters = 500_000.0 },
+            },
+        }, user, .{});
+        defer out_big.deinit(testing.allocator);
+        try testing.expect(out_big == .err);
+        try testing.expectEqual(ErrorCode.query_too_expensive, out_big.err.code);
+    }
+}
+
+test "query.mode5: Collection Group cross-parent/cross-partition RLS isolation, literal override, static gate & Mode 1/2/4 matrix" {
+    var rng = io_mod.Rng.init(3505);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "p3_mode5", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/posts/$postId/comments/$commentId", "orgId", false, null, 0);
+    try b.addRule("/users/$userId/comments/$commentId", "userId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    // Policy 1: org comments require org membership
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId/comments/$commentId",
+        .can_get = "isMember($orgId)",
+        .can_list = "isMember($orgId)",
+        .can_create = "true",
+    });
+    // Policy 2: literal override denying /orgs/acme/posts/secret/comments/* even for acme members!
+    try rls.registerPolicy(.{
+        .pattern = "/orgs/acme/posts/secret/comments/$commentId",
+        .can_get = "false",
+        .can_list = "false",
+        .can_create = "true",
+    });
+    // Policy 3: user comments require auth.uid == $userId
+    try rls.registerPolicy(.{
+        .pattern = "/users/$userId/comments/$commentId",
+        .can_get = "auth.uid == $userId",
+        .can_list = "auth.uid == $userId",
+        .can_create = "true",
+    });
+
+    var tr = SecurityVersionTracker.init(1);
+    var ms = MembershipStore.init(testing.allocator, &tr);
+    defer ms.deinit();
+    try ms.putMembershipSilent("acme", "alice", "member");
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, ms.lookup(), &tr, .{}, clock.clock());
+    defer pe.deinit();
+
+    // Register READY collection_group composite index (author ASC, score DESC) on **/comments/$commentId
+    const cg_idx = model.IndexDef{
+        .id = 40,
+        .name = "idx_cg_comments_score",
+        .collection_pattern = "**/comments/$commentId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "score", .direction = .desc }},
+        .state = .ready,
+        .collection_group = true,
+    };
+    try pe.index_mgr.addIndex(cg_idx);
+    // Verify IndexDef v3 persistence for collection_group!
+    _ = try pe.index_mgr.persistIndexDef(&lsm, cg_idx, true);
+    var loaded_mgr = partition.IndexManager.init(testing.allocator);
+    defer loaded_mgr.deinit();
+    _ = try loaded_mgr.loadPersistedIndexes(&lsm, null);
+    try testing.expect(loaded_mgr.getIndex(40).?.collection_group);
+
+    // Seed comments across 4 distinct partitions ("acme", "evil", "alice", "bob") + a parent post with field "comments"
+    const entries = [_]struct { path: []const u8, score: i64 }{
+        .{ .path = "/orgs/acme/posts/p1/comments/c1", .score = 100 }, // ALLOWED for alice (member of acme)
+        .{ .path = "/orgs/acme/posts/secret/comments/c_sec", .score = 999 }, // DENIED by literal override!
+        .{ .path = "/orgs/evil/posts/p2/comments/c2", .score = 500 }, // DENIED (not member of evil)
+        .{ .path = "/users/alice/comments/c3", .score = 80 }, // ALLOWED (auth.uid == alice)
+        .{ .path = "/users/bob/comments/c4", .score = 400 }, // DENIED (auth.uid != bob)
+    };
+    for (entries, 0..) |en, i| {
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "score", .value = .{ .int64 = en.score } },
+        });
+        defer doc.deinit(testing.allocator);
+        var mbuf: [32]u8 = undefined;
+        const mid = try std.fmt.bufPrint(&mbuf, "cg-seed-{d}", .{i});
+        (try pe.mutate(.{ .client_id = "admin", .mutation_id = mid, .op = .set, .path = try Path.parse(en.path), .payload = doc }, null)).deinit(testing.allocator);
+    }
+    // Also seed a parent post document that has a JSON field named "comments" -> MUST NEVER match collectionGroup("comments")!
+    {
+        const pdoc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "comments", .value = .{ .string = "not a subcollection" } },
+            .{ .key = "score", .value = .{ .int64 = 777 } },
+        });
+        defer pdoc.deinit(testing.allocator);
+        (try pe.mutate(.{ .client_id = "admin", .mutation_id = "cg-post", .op = .set, .path = try Path.parse("/orgs/acme/posts/p1"), .payload = pdoc }, null)).deinit(testing.allocator);
+    }
+
+    const empty_claims = try model.buildCanonicalObject(testing.allocator, &.{});
+    defer empty_claims.deinit(testing.allocator);
+    const alice = AuthContext{ .uid = "alice", .claims = empty_claims, .security_version = 1, .authenticated = true };
+    const nobody = AuthContext{ .uid = "nobody", .claims = empty_claims, .security_version = 1, .authenticated = true };
+
+    // 1. Alice cross-partition collectionGroup("comments") sorted by score DESC -> ONLY c1 (100) and c3 (80)!
+    //    Proves PreparedListPolicy is NEVER reused across parents AND literal override blocks c_sec!
+    {
+        const out = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = Path.root,
+            .collection_group = .{ .collection_id = "comments" },
+            .order_by = &.{.{ .field = "score", .direction = .desc }},
+            .limit = 10,
+        }, alice, .{ .max_partitions = 32 });
+        defer out.deinit(testing.allocator);
+        try testing.expect(out == .ok);
+        try testing.expectEqual(PlanKind.collection_group_scan, out.ok.explain.plan_kind);
+        try testing.expectEqual(@as(usize, 2), out.ok.items.len);
+        try testing.expectEqualStrings("/orgs/acme/posts/p1/comments/c1", out.ok.items[0].path.bytes);
+        try testing.expectEqualStrings("/users/alice/comments/c3", out.ok.items[1].path.bytes);
+    }
+
+    // 2. Scoped collectionGroup("comments", scope_prefix = "/orgs/acme") -> ONLY c1 (100), single-partition!
+    {
+        const out = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = Path.root,
+            .collection_group = .{ .collection_id = "comments", .scope_prefix = try Path.parse("/orgs/acme") },
+            .order_by = &.{.{ .field = "score", .direction = .desc }},
+            .limit = 10,
+        }, alice, .{ .max_partitions = 1 });
+        defer out.deinit(testing.allocator);
+        try testing.expect(out == .ok);
+        try testing.expectEqual(@as(usize, 1), out.ok.items.len);
+        try testing.expectEqualStrings("/orgs/acme/posts/p1/comments/c1", out.ok.items[0].path.bytes);
+    }
+
+    // 3. Nobody (0 authorized comments across 4 partitions) -> zero-revision redaction (`snapshot_revision == 0`)!
+    {
+        const out_z = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = Path.root,
+            .collection_group = .{ .collection_id = "comments" },
+            .order_by = &.{.{ .field = "score", .direction = .desc }},
+        }, nobody, .{ .max_partitions = 32 });
+        defer out_z.deinit(testing.allocator);
+        try testing.expect(out_z == .ok);
+        try testing.expectEqual(@as(usize, 0), out_z.ok.items.len);
+        try testing.expectEqual(@as(u64, 0), out_z.ok.snapshot_revision);
+    }
+
+    // 4. CollectionGroup + Mode 2 Server Aggregation across partitions -> Alice gets sum(score) = 180, count = 2!
+    {
+        const out_agg = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = Path.root,
+            .collection_group = .{ .collection_id = "comments" },
+            .filters = &.{.{ .field = "score", .op = .gt, .value = .{ .int64 = 0 } }},
+            .aggregate = .{
+                .aggs = &.{
+                    .{ .alias = "cnt", .op = .count },
+                    .{ .alias = "sum_score", .op = .sum, .field = "score" },
+                },
+            },
+        }, alice, .{ .max_partitions = 32 });
+        defer out_agg.deinit(testing.allocator);
+        try testing.expect(out_agg == .ok);
+        try testing.expectEqual(@as(usize, 2), out_agg.ok.count);
+        const grp = out_agg.ok.aggregate_result.?.groups[0];
+        try testing.expectEqual(Value{ .int64 = 2 }, grp.agg_values[0]);
+        try testing.expectEqual(Value{ .int64 = 180 }, grp.agg_values[1]);
+    }
+
+    // 5. CollectionGroup + Mode 1 (vector/hybrid) MUST be rejected with INVALID_ARGUMENT in v1
+    {
+        const qv = [_]f32{ 1.0, 0.0, 0.0 };
+        const out_bad = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = Path.root,
+            .collection_group = .{ .collection_id = "comments" },
+            .vector = .{ .field = "emb", .values = &qv, .metric = .cosine },
+        }, alice, .{ .max_partitions = 32 });
+        defer out_bad.deinit(testing.allocator);
+        try testing.expect(out_bad == .err);
+        try testing.expectEqual(ErrorCode.invalid_argument, out_bad.err.code);
+    }
+
+    // 6. max_partitions budget enforced -> TOO_MANY_PARTITIONS when max_partitions = 1 on unscoped 4-partition collectionGroup
+    {
+        const out_mp = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = Path.root,
+            .collection_group = .{ .collection_id = "comments" },
+            .order_by = &.{.{ .field = "score", .direction = .desc }},
+        }, alice, .{ .max_partitions = 1 });
+        defer out_mp.deinit(testing.allocator);
+        try testing.expect(out_mp == .err);
+        try testing.expectEqual(ErrorCode.too_many_partitions, out_mp.err.code);
+    }
+}

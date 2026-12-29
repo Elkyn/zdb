@@ -147,6 +147,19 @@ fn evalQueryImpl(input: []const u8) !u64 {
         const op = std.enums.fromInt(FilterOp, input[pos]) orelse return error.InvalidEncoding;
         pos += 1;
         const val = try wire.decodeValue(input, &pos, allocator);
+        errdefer val.deinit(allocator);
+        switch (op) {
+            .starts_with => {
+                if (val != .string or !std.unicode.utf8ValidateSlice(val.string)) return error.InvalidEncoding;
+            },
+            .exists => {
+                if (val != .boolean) return error.InvalidEncoding;
+            },
+            .array_contains_any, .not_in => {
+                if (val != .array or val.array.len > 32) return error.InvalidEncoding;
+            },
+            else => {},
+        }
         filters[i] = .{ .field = field, .op = op, .value = val };
         flt_init += 1;
     }

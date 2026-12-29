@@ -181,7 +181,7 @@ pub const SubscriptionIndex = struct {
                             has_selective_pred = true;
                         }
                     },
-                    .in => {
+                    .in, .array_contains_any => {
                         if (f.value == .array and f.value.array.len > 0 and f.value.array.len <= 32) {
                             for (f.value.array) |cand| {
                                 if (cand == .absent) continue;

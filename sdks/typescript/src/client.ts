@@ -1,5 +1,6 @@
 import {
   ZdbBuilder,
+  ZdbCollectionGroupRef,
   ZdbCollectionRef,
   ZdbDocRef,
   type AuthChangeListener,
@@ -16,6 +17,7 @@ import {
   SortDirection,
   ZdbError,
   type AuthResp,
+  type CollectionGroupOptions,
   type ConnectionState,
   type ConnectionStateListener,
   type Cursor,
@@ -158,6 +160,9 @@ export function normalizeEnsureIndexInput(def: EnsureIndexInput): IndexDef {
       : def.fields.length > 1
         ? IndexKind.COMPOSITE
         : IndexKind.SCALAR;
+  const collectionGroup =
+    ("collectionGroup" in def && typeof def.collectionGroup === "boolean" ? def.collectionGroup : undefined) ??
+    ("collection_group" in def && typeof def.collection_group === "boolean" ? def.collection_group : undefined);
   return {
     id: def.id ?? 0,
     name: def.name,
@@ -169,6 +174,10 @@ export function normalizeEnsureIndexInput(def: EnsureIndexInput): IndexDef {
     metric: def.metric,
     m: "m" in def ? def.m : undefined,
     efConstruction: "efConstruction" in def ? def.efConstruction : undefined,
+    geoCurve: "geoCurve" in def ? def.geoCurve : undefined,
+    geoMinLevel: "geoMinLevel" in def ? def.geoMinLevel : undefined,
+    geoMaxLevel: "geoMaxLevel" in def ? def.geoMaxLevel : undefined,
+    ...(collectionGroup !== undefined ? { collectionGroup } : {}),
     fields: def.fields.map((f) => ({
       name: f.name,
       direction: f.direction ?? "asc",
@@ -182,6 +191,7 @@ function normalizeKindNum(kind: IndexDef["kind"]): IndexKind {
   if (kind === "array_contains") return IndexKind.ARRAY_CONTAINS;
   if (kind === "fulltext") return IndexKind.FULLTEXT;
   if (kind === "vector") return IndexKind.VECTOR;
+  if (kind === "geo") return IndexKind.GEO;
   return kind;
 }
 
@@ -954,6 +964,13 @@ export class ZdbClient implements ZdbTransport {
 
   collection<T = Record<string, ZdbValue>>(path: string): ZdbCollectionRef<T> {
     return new ZdbCollectionRef<T>(this, path);
+  }
+
+  collectionGroup<T = Record<string, ZdbValue>>(
+    collectionId: string,
+    opts: CollectionGroupOptions = {},
+  ): ZdbCollectionGroupRef<T> {
+    return new ZdbCollectionGroupRef<T>(this, collectionId, opts);
   }
 
   doc<T = Record<string, ZdbValue>>(path: string): ZdbDocRef<T> {

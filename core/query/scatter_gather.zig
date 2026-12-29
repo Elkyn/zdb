@@ -6,6 +6,7 @@ const partition = @import("../partition/mod.zig");
 const security = @import("../security/mod.zig");
 const consensus = @import("../consensus/mod.zig");
 const ast_mod = @import("ast.zig");
+const agg_mod = @import("aggregate.zig");
 const budgets_mod = @import("budgets.zig");
 const explain_mod = @import("explain.zig");
 const planner_mod = @import("planner.zig");
@@ -38,6 +39,24 @@ const Executor = executor_mod.Executor;
 const RefStatus = ref_mod.RefStatus;
 const RefResult = ref_mod.RefResult;
 const RefResolver = ref_mod.RefResolver;
+
+fn mapScatterAggError(allocator: Allocator, err: agg_mod.AggError) Allocator.Error!ScatterGatherOutcome {
+    return switch (err) {
+        error.TypeMismatch => .{ .err = .{
+            .code = .type_mismatch,
+            .message = try allocator.dupe(u8, "aggregate encountered non-numeric value for sum/avg"),
+        } },
+        error.NumericOverflow => .{ .err = .{
+            .code = .numeric_overflow,
+            .message = try allocator.dupe(u8, "aggregate arithmetic overflow or non-finite float"),
+        } },
+        error.BudgetExceeded => .{ .err = .{
+            .code = .query_too_expensive,
+            .message = try allocator.dupe(u8, "aggregate group count or memory budget exceeded"),
+        } },
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
 
 pub const ExecutionMode = enum(u8) {
     single_partition = 0,
@@ -72,6 +91,8 @@ pub const ScatterGatherResult = struct {
     sync_cursor: Cursor,
     included_refs: []RefResult,
     explain: ScatterExplainReport,
+    aggregate_result: ?agg_mod.AggregateResult = null,
+    geo_distances: []f32 = &.{},
 
     pub fn deinit(self: ScatterGatherResult, allocator: Allocator) void {
         for (self.items) |item| item.deinit(allocator);
@@ -80,6 +101,8 @@ pub const ScatterGatherResult = struct {
         self.sync_cursor.deinit(allocator);
         RefResolver.freeResults(allocator, self.included_refs);
         self.explain.deinit(allocator);
+        if (self.aggregate_result) |ar| ar.deinit(allocator);
+        if (self.geo_distances.len > 0) allocator.free(self.geo_distances);
     }
 };
 
@@ -102,12 +125,19 @@ const PartitionStream = struct {
     snapshot_revision: u64,
     had_more: bool,
     explain: ExplainReport,
+    agg_partials: ?[]agg_mod.AggPartialGroup = null,
+    geo_distances: []f32 = &.{},
 
     fn deinit(self: *PartitionStream, allocator: Allocator) void {
         allocator.free(self.partition_id);
         for (self.items[self.cursor_idx..]) |it| it.deinit(allocator);
         allocator.free(self.items);
         self.explain.deinit(allocator);
+        if (self.agg_partials) |partials| {
+            for (partials) |*p| p.deinit(allocator);
+            allocator.free(partials);
+        }
+        if (self.geo_distances.len > 0) allocator.free(self.geo_distances);
     }
 };
 
@@ -178,7 +208,10 @@ pub const ScatterGatherExecutor = struct {
 
         var total_count: usize = 0;
         var total_scanned: usize = 0;
+        var total_authorized_scanned: usize = 0;
         var total_rls_filtered: usize = 0;
+        const eff_max_total_scan = budget.max_total_scan_records;
+        const eff_max_total_rls = if (ast.count_only) budget.max_count_total_rls_filtered else budget.max_total_rls_filtered;
         var db_epoch: u64 = 0;
         var max_sec_ver: u64 = 1;
         var sort_fields_from_index: ?[]QueryOrderBy = null;
@@ -192,12 +225,15 @@ pub const ScatterGatherExecutor = struct {
             db_epoch = @max(db_epoch, t.engine.databaseEpoch());
             max_sec_ver = @max(max_sec_ver, t.engine.currentSecurityVersion());
 
-            // Resolve concrete collection_path if query contains wildcard '*'
-            const concrete_path_owned = try instantiateWildcardCollectionPath(
-                allocator,
-                ast.collection_path,
-                t.storage_partition_id,
-            );
+            // Resolve concrete collection_path if query contains wildcard '*' (skip for collection_group)
+            const concrete_path_owned = if (ast.collection_group == null)
+                try instantiateWildcardCollectionPath(
+                    allocator,
+                    ast.collection_path,
+                    t.storage_partition_id,
+                )
+            else
+                null;
             defer if (concrete_path_owned) |cp| cp.deinit(allocator);
             const eff_col_path = concrete_path_owned orelse ast.collection_path;
 
@@ -259,24 +295,44 @@ pub const ScatterGatherExecutor = struct {
                         sort_fields_from_index = sf;
                     }
 
-                    const exec_out = try Executor.executePlan(
-                        allocator,
-                        t.engine,
-                        plan,
-                        ast.page_cursor,
-                        auth,
-                        part_budget,
-                        start_ns,
-                    );
+                    const exec_out = if (ast.aggregate != null)
+                        try Executor.executePlanAggregatePartials(
+                            allocator,
+                            t.engine,
+                            plan,
+                            auth,
+                            part_budget,
+                            start_ns,
+                        )
+                    else
+                        try Executor.executePlan(
+                            allocator,
+                            t.engine,
+                            plan,
+                            ast.page_cursor,
+                            auth,
+                            part_budget,
+                            start_ns,
+                        );
                     switch (exec_out) {
                         .err => |fail| return .{ .err = fail },
                         .ok => |res| {
                             total_scanned += res.explain.records_scanned;
+                            total_authorized_scanned += res.authorized_scanned;
                             total_rls_filtered += res.explain.rls_filtered;
                             total_count += res.count;
 
+                            if (ast.collection_group != null and (total_authorized_scanned > eff_max_total_scan or total_rls_filtered > eff_max_total_rls)) {
+                                res.deinit(allocator);
+                                return .{ .err = .{
+                                    .code = .query_too_expensive,
+                                    .message = try allocator.dupe(u8, "collection_group cross-partition scan or RLS budget exceeded"),
+                                } };
+                            }
+
                             const has_more_part = res.next_page_cursor != null;
                             if (res.next_page_cursor) |pc| pc.deinit(allocator);
+                            if (res.aggregate_result) |ar| ar.deinit(allocator);
                             RefResolver.freeResults(allocator, res.included_refs);
 
                             try streams.append(allocator, .{
@@ -285,6 +341,8 @@ pub const ScatterGatherExecutor = struct {
                                 .snapshot_revision = res.snapshot_revision,
                                 .had_more = has_more_part,
                                 .explain = res.explain,
+                                .agg_partials = res.agg_partials,
+                                .geo_distances = res.geo_distances,
                             });
                         },
                     }
@@ -336,6 +394,68 @@ pub const ScatterGatherExecutor = struct {
         };
         errdefer sync_cursor.deinit(allocator);
 
+        if (ast.aggregate) |agg_spec| {
+            const owned_spec = try agg_mod.OwnedAggregateSpec.fromSpec(allocator, agg_spec);
+            defer owned_spec.deinit(allocator);
+
+            const eff_max_groups = @min(budget.max_agg_groups, budgets_mod.hard_max_agg_groups);
+            const eff_max_mem = budget.max_agg_memory_bytes;
+            var global_table = agg_mod.AggTable.init(eff_max_groups, eff_max_mem);
+            defer global_table.deinit(allocator);
+
+            var key_buf: std.ArrayList(u8) = .empty;
+            defer key_buf.deinit(allocator);
+
+            if (total_count > 0) {
+                for (streams.items) |st| {
+                    if (st.agg_partials) |partials| {
+                        for (partials) |pg| {
+                            key_buf.clearRetainingCapacity();
+                            try agg_mod.encodeGroupKey(&key_buf, allocator, pg.key_values);
+                            const grp = global_table.getOrCreateGroup(allocator, key_buf.items, pg.key_values, owned_spec.aggs.len) catch |err| {
+                                return mapScatterAggError(allocator, err);
+                            };
+                            for (owned_spec.aggs, 0..) |expr, ai| {
+                                grp.accs[ai].mergeFrom(allocator, expr.op, pg.accs[ai], &global_table.agg_bytes, eff_max_mem) catch |err| {
+                                    return mapScatterAggError(allocator, err);
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+
+            const agg_res = if (total_count == 0)
+                try agg_mod.buildEmptyAggregateResult(allocator, owned_spec)
+            else
+                global_table.finalizeResult(allocator, owned_spec) catch |err| return mapScatterAggError(allocator, err);
+            errdefer agg_res.deinit(allocator);
+
+            if (auth != null and total_count == 0) {
+                sync_cursor.revision = 0;
+                for (part_cursors) |*pc| pc.revision = 0;
+            }
+            const end_ns = targets[0].engine.clock.nowNs();
+            const elapsed_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
+            return .{ .ok = .{
+                .items = try allocator.alloc(RecordEnvelope, 0),
+                .count = total_count,
+                .next_page_cursor = null,
+                .sync_cursor = sync_cursor,
+                .included_refs = try allocator.alloc(RefResult, 0),
+                .explain = .{
+                    .execution = .parallel_range_scan_merge,
+                    .partitions_scanned = streams.items.len,
+                    .records_scanned = total_scanned,
+                    .results_returned = agg_res.groups.len,
+                    .rls_filtered = total_rls_filtered,
+                    .elapsed_us = elapsed_us,
+                    .per_partition = per_part_explain,
+                },
+                .aggregate_result = agg_res,
+            } };
+        }
+
         if (ast.count_only) {
             if (auth != null and total_count == 0) {
                 sync_cursor.revision = 0;
@@ -374,6 +494,10 @@ pub const ScatterGatherExecutor = struct {
             for (merged.items) |r| r.deinit(allocator);
             merged.deinit(allocator);
         }
+        const merge_geo_dists = (ast.geo != null and ast.geo.?.kind == .near);
+        const sort_by_geo_dist = (merge_geo_dists and ast.order_by.len == 0);
+        var merged_geo_dists: std.ArrayList(f32) = .empty;
+        defer merged_geo_dists.deinit(allocator);
 
         var seen_paths: std.StringHashMapUnmanaged(void) = .empty;
         defer seen_paths.deinit(allocator);
@@ -394,7 +518,13 @@ pub const ScatterGatherExecutor = struct {
                 if (best_stream_idx) |bsi| {
                     const a = st.items[st.cursor_idx];
                     const b = streams.items[bsi].items[streams.items[bsi].cursor_idx];
-                    if (compareRecords(a, b, eff_sort) == .lt) {
+                    const is_better = if (sort_by_geo_dist and st.cursor_idx < st.geo_distances.len and streams.items[bsi].cursor_idx < streams.items[bsi].geo_distances.len) blk_gd: {
+                        const da = st.geo_distances[st.cursor_idx];
+                        const db = streams.items[bsi].geo_distances[streams.items[bsi].cursor_idx];
+                        if (da != db) break :blk_gd da < db;
+                        break :blk_gd std.mem.order(u8, a.path.bytes, b.path.bytes) == .lt;
+                    } else compareRecords(a, b, eff_sort) == .lt;
+                    if (is_better) {
                         best_stream_idx = si;
                     }
                 } else {
@@ -403,7 +533,9 @@ pub const ScatterGatherExecutor = struct {
             }
 
             const chosen_idx = best_stream_idx orelse break;
-            const rec = streams.items[chosen_idx].items[streams.items[chosen_idx].cursor_idx];
+            const cidx = streams.items[chosen_idx].cursor_idx;
+            const rec = streams.items[chosen_idx].items[cidx];
+            const rec_gd: f32 = if (cidx < streams.items[chosen_idx].geo_distances.len) streams.items[chosen_idx].geo_distances[cidx] else 0.0;
             streams.items[chosen_idx].cursor_idx += 1;
 
             if (seen_paths.contains(rec.path.bytes)) {
@@ -420,10 +552,23 @@ pub const ScatterGatherExecutor = struct {
 
             try seen_paths.put(allocator, rec.path.bytes, {});
             try merged.append(allocator, rec);
+            if (merge_geo_dists) try merged_geo_dists.append(allocator, rec_gd);
         }
 
-        const next_pc: ?PageCursor = if (has_more and merged.items.len > 0)
-            try buildPageCursor(
+        const next_pc: ?PageCursor = if (has_more and merged.items.len > 0) blk_pc: {
+            if (sort_by_geo_dist and merged_geo_dists.items.len == merged.items.len) {
+                const tup = try allocator.alloc(Value, 1);
+                tup[0] = .{ .float64 = @as(f64, merged_geo_dists.items[merged.items.len - 1]) };
+                break :blk_pc PageCursor{
+                    .database_epoch = db_epoch,
+                    .query_hash = global_qhash,
+                    .security_version = max_sec_ver,
+                    .snapshot_revision = max_snap_rev,
+                    .last_sort_tuple = tup,
+                    .last_path = try merged.items[merged.items.len - 1].path.clone(allocator),
+                };
+            }
+            break :blk_pc try buildPageCursor(
                 allocator,
                 db_epoch,
                 global_qhash,
@@ -431,9 +576,8 @@ pub const ScatterGatherExecutor = struct {
                 max_snap_rev,
                 eff_sort,
                 merged.items[merged.items.len - 1],
-            )
-        else
-            null;
+            );
+        } else null;
         errdefer if (next_pc) |pc| pc.deinit(allocator);
 
         // Resolve include_refs across cluster/target engines before applying projection
@@ -467,6 +611,14 @@ pub const ScatterGatherExecutor = struct {
         }
 
         const out_items = try merged.toOwnedSlice(allocator);
+        errdefer {
+            for (out_items) |r| r.deinit(allocator);
+            allocator.free(out_items);
+        }
+        const out_geo_dists: []f32 = if (merge_geo_dists and merged_geo_dists.items.len > 0)
+            try merged_geo_dists.toOwnedSlice(allocator)
+        else
+            &.{};
         if (auth != null and out_items.len == 0) {
             sync_cursor.revision = 0;
             for (part_cursors) |*pc| pc.revision = 0;
@@ -489,6 +641,7 @@ pub const ScatterGatherExecutor = struct {
                 .elapsed_us = elapsed_us,
                 .per_partition = per_part_explain,
             },
+            .geo_distances = out_geo_dists,
         } };
     }
 
@@ -501,7 +654,8 @@ pub const ScatterGatherExecutor = struct {
         auth: ?AuthContext,
         budget: CostBudget,
     ) anyerror!ScatterGatherOutcome {
-        const resolved = try cluster.router.resolveCollectionPartitions(allocator, cluster.boundaries, ast.collection_path);
+        const resolve_path = if (ast.collection_group) |cg| (cg.scope_prefix orelse Path.root) else ast.collection_path;
+        const resolved = try cluster.router.resolveCollectionPartitions(allocator, cluster.boundaries, resolve_path);
         defer {
             for (resolved) |r| r.deinit(allocator);
             allocator.free(resolved);

@@ -16,6 +16,10 @@ public struct ResultEnvelope<T: Sendable>: Sendable {
     public let nextPageCursor: PageCursor?
     public let includedRefs: [RefResult]
     public let distances: [Float]
+    public let scores: [Float]
+    public let bm25Scores: [Float]
+    public let aggregateResult: AggregateResult?
+    public let geoDistances: [Float]
 
     public init(
         data: T,
@@ -26,7 +30,11 @@ public struct ResultEnvelope<T: Sendable>: Sendable {
         databaseEpoch: UInt64 = 0,
         nextPageCursor: PageCursor? = nil,
         includedRefs: [RefResult] = [],
-        distances: [Float] = []
+        distances: [Float] = [],
+        scores: [Float] = [],
+        bm25Scores: [Float] = [],
+        aggregateResult: AggregateResult? = nil,
+        geoDistances: [Float] = []
     ) {
         self.data = data
         self.source = source
@@ -37,6 +45,10 @@ public struct ResultEnvelope<T: Sendable>: Sendable {
         self.nextPageCursor = nextPageCursor
         self.includedRefs = includedRefs
         self.distances = distances
+        self.scores = scores
+        self.bm25Scores = bm25Scores
+        self.aggregateResult = aggregateResult
+        self.geoDistances = geoDistances
     }
 }
 
@@ -291,7 +303,7 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
         let fieldsJson: [[String: Any]] = def.fields.map {
             ["name": $0.name, "direction": $0.direction == .desc ? "desc" : "asc"]
         }
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "id": Int(def.id),
             "name": def.name,
             "collection_pattern": def.collectionPattern,
@@ -300,6 +312,19 @@ public final class ZdbEmbeddedEngine: ZdbTransport, @unchecked Sendable {
             "max_array_index_elements": Int(def.maxArrayIndexElements),
             "fields": fieldsJson,
         ]
+        if def.kind == .vector {
+            payload["dimensions"] = Int(def.vectorDimensions)
+            payload["metric"] = def.vectorMetric.jsonName
+            payload["m"] = Int(def.vectorM)
+            payload["ef_construction"] = Int(def.vectorEfConstruction)
+        }
+        if def.kind == .geo {
+            payload["geo_min_level"] = Int(def.geoMinLevel)
+            payload["geo_max_level"] = Int(def.geoMaxLevel)
+        }
+        if def.collectionGroup {
+            payload["collection_group"] = true
+        }
         let jsonData = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         let status = jsonData.withUnsafeBytes { buf in
             zdb_register_index(h, buf.bindMemory(to: UInt8.self).baseAddress, jsonData.count)
@@ -732,6 +757,16 @@ public final class ZdbClient: @unchecked Sendable {
         ZdbBuilder(client: self, path: path)
     }
 
+    public func collectionGroup(
+        _ collectionId: String,
+        scopePrefix: String? = nil,
+        minDepth: UInt16? = nil,
+        maxDepth: UInt16? = nil
+    ) throws -> ZdbBuilder {
+        try ZdbBuilder(client: self, path: scopePrefix ?? "/")
+            .collectionGroup(collectionId, scopePrefix: scopePrefix, minDepth: minDepth, maxDepth: maxDepth)
+    }
+
     internal func executeExactGet(_ req: QueryRequest) async throws -> ResultEnvelope<ZdbValue> {
         let session = try store.requireUnlockedSession("reading cached records")
         if !isOnline {
@@ -787,7 +822,8 @@ public final class ZdbClient: @unchecked Sendable {
             try store.putRecords(resp.items, databaseEpoch: resp.databaseEpoch, expectedGeneration: session.authGeneration)
         }
         try store.assertSessionCurrent(session, operation: "listing cached records")
-        let hasPending = store.hasPendingWrites(at: req.path)
+        let scopePath = req.collectionGroup?.scopePrefix ?? req.path
+        let hasPending = store.hasPendingWrites(at: scopePath)
         let finalItems = hasPending ? store.overlayServerList(resp.items, req: req) : resp.items
         return ResultEnvelope(
             data: finalItems,
@@ -798,7 +834,36 @@ public final class ZdbClient: @unchecked Sendable {
             databaseEpoch: resp.databaseEpoch,
             nextPageCursor: resp.nextPageCursor,
             includedRefs: resp.includedRefs,
-            distances: resp.distances
+            distances: resp.distances,
+            scores: resp.scores,
+            bm25Scores: resp.bm25Scores,
+            aggregateResult: resp.aggregateResult,
+            geoDistances: resp.geoDistances
+        )
+    }
+
+    internal func executeAggregate(_ req: QueryRequest) async throws -> ResultEnvelope<AggregateResult> {
+        let session = try store.requireUnlockedSession("aggregating records")
+        guard isOnline else {
+            throw ZdbError(code: .invalidArgument, message: "Server-side aggregations require an online connection")
+        }
+        let resp = try await transport.executeQuery(req)
+        try store.assertSessionCurrent(session, operation: "aggregating records")
+        try store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration: session.authGeneration)
+        try store.assertSessionCurrent(session, operation: "aggregating records")
+        let ar = resp.aggregateResult ?? AggregateResult(
+            aliases: req.aggregate?.aggs.map { $0.alias } ?? [],
+            groupBy: req.aggregate?.groupBy ?? [],
+            groups: []
+        )
+        return ResultEnvelope(
+            data: ar,
+            source: .server,
+            complete: true,
+            pendingWrites: false,
+            revision: resp.snapshotRevision,
+            databaseEpoch: resp.databaseEpoch,
+            aggregateResult: ar
         )
     }
 
@@ -1548,6 +1613,8 @@ public final class ZdbBuilder: @unchecked Sendable {
     private let client: ZdbClient
     private let path: String
     private var filters: [QueryFilter] = []
+    private var orGroupsList: [[QueryFilter]] = []
+    private var fulltextVal: FulltextQuery?
     private var orderByList: [QueryOrderBy] = []
     private var limitVal: UInt32?
     private var shallowVal = false
@@ -1557,6 +1624,13 @@ public final class ZdbBuilder: @unchecked Sendable {
     private var includeRefsList: [String] = []
     private var pageCursorVal: PageCursor?
     private var vectorVal: VectorQuery?
+    private var hybridVal: HybridRrfSpec?
+    private var aggExprs: [AggExpr] = []
+    private var groupByFields: [String] = []
+    private var groupOrderByList: [QueryOrderBy] = []
+    private var groupLimitVal: UInt32?
+    private var geoVal: GeoQuery?
+    private var collectionGroupVal: CollectionGroupSpec?
     private var hasQueryModifiers = false
 
     internal init(client: ZdbClient, path: String) {
@@ -1575,6 +1649,20 @@ public final class ZdbBuilder: @unchecked Sendable {
     public func `where`(_ field: String, _ op: String, _ value: ZdbValue) throws -> ZdbBuilder {
         hasQueryModifiers = true
         filters.append(QueryFilter(field: field, op: try FilterOp.parse(op), value: value))
+        return self
+    }
+
+    @discardableResult
+    public func or(_ groups: [[QueryFilter]]) -> ZdbBuilder {
+        hasQueryModifiers = true
+        orGroupsList.append(contentsOf: groups)
+        return self
+    }
+
+    @discardableResult
+    public func fulltext(_ query: String, field: String = "") -> ZdbBuilder {
+        hasQueryModifiers = true
+        fulltextVal = FulltextQuery(field: field, query: query)
         return self
     }
 
@@ -1661,13 +1749,164 @@ public final class ZdbBuilder: @unchecked Sendable {
         return self
     }
 
+    @discardableResult
+    public func hybrid(_ spec: HybridRrfSpec = HybridRrfSpec()) throws -> ZdbBuilder {
+        try spec.validate()
+        hasQueryModifiers = true
+        hybridVal = spec
+        return self
+    }
+
+    @discardableResult
+    public func bm25(
+        rrfK: UInt32 = 60,
+        k1: Float = 1.2,
+        b: Float = 0.75,
+        bm25K: UInt32 = 0,
+        candidateMultiplier: UInt16 = 4,
+        ftMatchMode: FulltextMatchMode = .allTerms
+    ) throws -> ZdbBuilder {
+        let spec = HybridRrfSpec(
+            bm25Only: true,
+            rrfK: rrfK,
+            bm25Weight: 1.0,
+            vectorWeight: 0.0,
+            bm25K1: k1,
+            bm25B: b,
+            bm25K: bm25K,
+            vectorK: 0,
+            candidateMultiplier: candidateMultiplier,
+            ftMatchMode: ftMatchMode
+        )
+        return try hybrid(spec)
+    }
+
+    @discardableResult
+    public func aggregate(_ aggs: [AggExpr]) throws -> ZdbBuilder {
+        let candidate = AggregateSpec(
+            groupBy: groupByFields,
+            aggs: aggExprs + aggs,
+            groupLimit: groupLimitVal,
+            groupOrderBy: groupOrderByList
+        )
+        try candidate.validate()
+        hasQueryModifiers = true
+        aggExprs.append(contentsOf: aggs)
+        return self
+    }
+
+    @discardableResult
+    public func aggregate(_ aggs: AggExpr...) throws -> ZdbBuilder {
+        try aggregate(aggs)
+    }
+
+    @discardableResult
+    public func groupBy(_ fields: [String]) -> ZdbBuilder {
+        hasQueryModifiers = true
+        groupByFields.append(contentsOf: fields)
+        return self
+    }
+
+    @discardableResult
+    public func groupBy(_ fields: String...) -> ZdbBuilder {
+        groupBy(fields)
+    }
+
+    @discardableResult
+    public func groupOrderBy(_ field: String, _ direction: SortDirection = .asc) -> ZdbBuilder {
+        hasQueryModifiers = true
+        groupOrderByList.append(QueryOrderBy(field: field, direction: direction))
+        return self
+    }
+
+    @discardableResult
+    public func groupOrderBy(_ field: String, _ direction: String) throws -> ZdbBuilder {
+        groupOrderBy(field, try SortDirection.parse(direction))
+    }
+
+    @discardableResult
+    public func groupLimit(_ n: UInt32) -> ZdbBuilder {
+        hasQueryModifiers = true
+        groupLimitVal = n
+        return self
+    }
+
+    @discardableResult
+    public func nearGeo(
+        _ field: String,
+        lat: Double,
+        lng: Double,
+        radiusMeters: Double
+    ) throws -> ZdbBuilder {
+        let gq = GeoQuery.near(field: field, lat: lat, lng: lng, radiusMeters: radiusMeters)
+        try gq.validate()
+        hasQueryModifiers = true
+        geoVal = gq
+        return self
+    }
+
+    @discardableResult
+    public func withinBox(
+        _ field: String,
+        minLat: Double,
+        minLng: Double,
+        maxLat: Double,
+        maxLng: Double
+    ) throws -> ZdbBuilder {
+        let gq = GeoQuery.withinBox(
+            field: field,
+            minLat: minLat,
+            minLng: minLng,
+            maxLat: maxLat,
+            maxLng: maxLng
+        )
+        try gq.validate()
+        hasQueryModifiers = true
+        geoVal = gq
+        return self
+    }
+
+    @discardableResult
+    public func collectionGroup(
+        _ collectionId: String,
+        scopePrefix: String? = nil,
+        minDepth: UInt16? = nil,
+        maxDepth: UInt16? = nil
+    ) throws -> ZdbBuilder {
+        let cg = CollectionGroupSpec(
+            collectionId: collectionId,
+            scopePrefix: scopePrefix,
+            minDepth: minDepth,
+            maxDepth: maxDepth
+        )
+        try cg.validate()
+        hasQueryModifiers = true
+        collectionGroupVal = cg
+        return self
+    }
+
     public func buildRequest(exactGet: Bool) -> QueryRequest {
-        QueryRequest(
-            path: path,
+        let aggSpec: AggregateSpec? = aggExprs.isEmpty
+            ? nil
+            : AggregateSpec(
+                groupBy: groupByFields,
+                aggs: aggExprs,
+                groupLimit: groupLimitVal,
+                groupOrderBy: groupOrderByList
+            )
+        let effectivePath = collectionGroupVal != nil ? (collectionGroupVal!.scopePrefix ?? "/") : path
+        return QueryRequest(
+            path: effectivePath,
             shallow: shallowVal,
             depth: depthVal,
             filters: filters,
+            orGroups: orGroupsList,
+            fulltext: fulltextVal,
             vector: vectorVal,
+            hybrid: hybridVal,
+            aggregate: aggSpec,
+            geo: geoVal,
+            collectionGroup: collectionGroupVal,
             orderBy: orderByList,
             limit: limitVal,
             pageCursor: pageCursorVal,
@@ -1684,6 +1923,10 @@ public final class ZdbBuilder: @unchecked Sendable {
 
     public func list() async throws -> ResultEnvelope<[RecordEnvelope]> {
         try await client.executeList(buildRequest(exactGet: false))
+    }
+
+    public func executeAggregate() async throws -> ResultEnvelope<AggregateResult> {
+        try await client.executeAggregate(buildRequest(exactGet: false))
     }
 
     public func count() async throws -> ResultEnvelope<UInt64> {

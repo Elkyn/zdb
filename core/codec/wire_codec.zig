@@ -150,6 +150,10 @@ pub const FilterOp = enum(u8) {
     ge = 5,
     in = 6,
     array_contains = 7,
+    starts_with = 8,
+    array_contains_any = 9,
+    not_in = 10,
+    exists = 11,
 };
 
 pub const QueryFilter = struct {

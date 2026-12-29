@@ -2,31 +2,50 @@ import { ZdbBuilder, type AuthChangePhase, type WatchEvent, type ZdbTransport } 
 import {
   ABSENT,
   ChangeOp,
+  ErrorCode,
   FilterOp,
+  GeoQueryKind,
   MutationOp,
   SortDirection,
   SubscriptionKind,
+  ZdbError,
+  type AggExprDef,
+  type AggregateGroup,
+  type CollectionGroupSpec,
   type ConnectionState,
   type FilterOpInput,
+  type FulltextQuery,
+  type GeoQuery,
+  type HybridRrfSpec,
   type MutationReceipt,
   type QueryFilter,
   type RecordEnvelope,
   type SortDirectionInput,
   type SubscribeQuerySpec,
+  type VectorQuery,
   type ZdbValue,
 } from "../../typescript/src/types.ts";
 import { hasSubscribeQuerySpec, normalizeFilterOp, normalizeSortDirection } from "../../typescript/src/wire.ts";
 
-export type ReactiveFilterOp =
-  | FilterOpInput
-  | "array-contains-any"
-  | "array_contains_any"
-  | "prefix";
+export type ReactiveFilterOp = FilterOpInput | "prefix";
+
+export interface ReactiveAggregateOptions {
+  aggs: Record<string, AggExprDef>;
+  groupBy?: string[];
+  groupOrderBy?: Array<{ field: string; direction?: SortDirectionInput }>;
+  groupLimit?: number;
+}
 
 export interface ReactiveQueryOptions {
   where?: Array<{ field: string; op: ReactiveFilterOp; value: ZdbValue }>;
   orderBy?: Array<{ field: string; direction?: SortDirectionInput }>;
   limit?: number;
+  fulltext?: FulltextQuery;
+  vector?: VectorQuery;
+  hybrid?: HybridRrfSpec;
+  aggregate?: ReactiveAggregateOptions;
+  geo?: GeoQuery;
+  collectionGroup?: CollectionGroupSpec;
   realtime?: boolean;
 }
 
@@ -35,12 +54,27 @@ export interface ReactiveDocOptions {
 }
 
 export interface ReactiveQueryState<T = ZdbValue> {
-  items: Array<{ path: string; revision: bigint; generation: bigint; data: T; pending?: boolean }>;
+  items: Array<{
+    path: string;
+    revision: bigint;
+    generation: bigint;
+    data: T;
+    pending?: boolean;
+    distance?: number;
+    score?: number;
+    bm25Score?: number;
+    geoDistanceM?: number;
+  }>;
   loading: boolean;
   error: Error | null;
   subError: Error | null;
   connectionState: ConnectionState;
   pendingCount: number;
+  distances?: number[];
+  scores?: number[];
+  bm25Scores?: number[];
+  groups?: AggregateGroup[];
+  geoDistancesM?: number[];
 }
 
 export interface ReactiveDocState<T = ZdbValue> {
@@ -66,6 +100,11 @@ interface QuerySubEntry {
   opts: ReactiveQueryOptions;
   serverRecords: Map<string, RecordEnvelope>;
   lastKnownGeneration: Map<string, bigint>;
+  distances?: number[];
+  scores?: number[];
+  bm25Scores?: number[];
+  groups?: AggregateGroup[];
+  geoDistancesM?: number[];
   loading: boolean;
   error: Error | null;
   subError: Error | null;
@@ -267,6 +306,20 @@ export class ZdbReactiveStore {
         where: opts.where ?? [],
         orderBy: opts.orderBy ?? [],
         limit: opts.limit ?? null,
+        fulltext: opts.fulltext ?? null,
+        vector: opts.vector
+          ? {
+              field: opts.vector.field,
+              values: Array.from(opts.vector.values),
+              metric: opts.vector.metric ?? null,
+              efSearch: opts.vector.efSearch ?? null,
+              maxDistance: opts.vector.maxDistance ?? null,
+            }
+          : null,
+        hybrid: opts.hybrid ?? null,
+        aggregate: opts.aggregate ?? null,
+        geo: opts.geo ?? null,
+        collectionGroup: opts.collectionGroup ?? null,
         realtime: opts.realtime ?? true,
       },
       (_k, v) => (typeof v === "bigint" ? `${v.toString()}n` : v),
@@ -490,7 +543,7 @@ export class ZdbReactiveStore {
       .filter((w) => canEncodeWireFilterOp(w.op))
       .map((w): QueryFilter => ({
         field: w.field,
-        op: normalizeFilterOp(w.op as FilterOpInput),
+        op: normalizeFilterOp(w.op === "prefix" ? "startsWith" : (w.op as FilterOpInput)),
         value: w.value,
       }));
     const orderBy = (opts.orderBy ?? []).map((ob) => ({
@@ -501,6 +554,7 @@ export class ZdbReactiveStore {
       filters: filters.length > 0 ? filters : undefined,
       orderBy: orderBy.length > 0 ? orderBy : undefined,
       limit: opts.limit,
+      fulltext: opts.fulltext ? { ...opts.fulltext } : undefined,
     };
     return hasSubscribeQuerySpec(spec) ? spec : undefined;
   }
@@ -508,6 +562,16 @@ export class ZdbReactiveStore {
   private async startQuery(entry: QuerySubEntry, expectedGen: number): Promise<void> {
     await this.refreshQuery(entry, expectedGen);
     if (!entry.active || expectedGen !== this.authGeneration) return;
+
+    const unsupportedRealtimeMode = getUnsupportedRealtimeMode(entry.opts);
+    if (entry.opts.realtime !== false && unsupportedRealtimeMode !== null) {
+      entry.subError = new ZdbError(
+        ErrorCode.INVALID_ARGUMENT,
+        `Realtime subscriptions are not supported on ${unsupportedRealtimeMode} queries; set realtime: false`,
+      );
+      this.recomputeQuerySnapshot(entry);
+      return;
+    }
 
     if (entry.opts.realtime !== false && typeof this.transport.subscribe === "function") {
       try {
@@ -539,10 +603,48 @@ export class ZdbReactiveStore {
 
   private async refreshQuery(entry: QuerySubEntry, expectedGen: number): Promise<void> {
     try {
-      const b = new ZdbBuilder(this.transport, entry.collection);
+      const basePath = entry.opts.collectionGroup ? (entry.opts.collectionGroup.scopePrefix ?? "/") : entry.collection;
+      const b = new ZdbBuilder(this.transport, basePath);
+      if (entry.opts.collectionGroup) {
+        b.collectionGroup(entry.opts.collectionGroup.collectionId, entry.opts.collectionGroup);
+      }
       for (const w of entry.opts.where ?? []) {
         if (canEncodeWireFilterOp(w.op)) {
-          b.where(w.field, w.op as FilterOpInput, w.value);
+          b.where(w.field, w.op === "prefix" ? "startsWith" : (w.op as FilterOpInput), w.value);
+        }
+      }
+      if (entry.opts.fulltext) {
+        b.fulltext(entry.opts.fulltext.field, entry.opts.fulltext.query, {
+          matchMode: entry.opts.fulltext.matchMode,
+        });
+      }
+      if (entry.opts.vector) {
+        b.nearVector(entry.opts.vector.field, entry.opts.vector.values, {
+          metric: entry.opts.vector.metric,
+          efSearch: entry.opts.vector.efSearch,
+          maxDistance: entry.opts.vector.maxDistance,
+        });
+      }
+      if (entry.opts.hybrid) {
+        b.hybrid(entry.opts.hybrid);
+      }
+      if (entry.opts.aggregate) {
+        b.aggregate(entry.opts.aggregate.aggs);
+        if (entry.opts.aggregate.groupBy && entry.opts.aggregate.groupBy.length > 0) {
+          b.groupBy(...entry.opts.aggregate.groupBy);
+        }
+        for (const gob of entry.opts.aggregate.groupOrderBy ?? []) {
+          b.groupOrderBy(gob.field, gob.direction ?? "asc");
+        }
+        if (entry.opts.aggregate.groupLimit !== undefined) {
+          b.groupLimit(entry.opts.aggregate.groupLimit);
+        }
+      }
+      if (entry.opts.geo) {
+        if (entry.opts.geo.kind === GeoQueryKind.NEAR && entry.opts.geo.near) {
+          b.nearGeo(entry.opts.geo.field, entry.opts.geo.near);
+        } else if (entry.opts.geo.kind === GeoQueryKind.WITHIN_BOX && entry.opts.geo.box) {
+          b.withinBox(entry.opts.geo.field, entry.opts.geo.box);
         }
       }
       for (const ob of entry.opts.orderBy ?? []) b.orderBy(ob.field, ob.direction ?? "asc");
@@ -557,6 +659,11 @@ export class ZdbReactiveStore {
           entry.lastKnownGeneration.set(item.path, item.generation);
         }
       }
+      entry.distances = res.distances;
+      entry.scores = res.scores;
+      entry.bm25Scores = res.bm25Scores;
+      entry.groups = res.groups;
+      entry.geoDistancesM = res.geoDistancesM;
       entry.loading = false;
       entry.error = null;
       this.recomputeQuerySnapshot(entry);
@@ -564,6 +671,11 @@ export class ZdbReactiveStore {
       if (!entry.active || expectedGen !== this.authGeneration) return;
       // Never retain prior records when a refresh fails (e.g., PERMISSION_DENIED after auth change)
       entry.serverRecords.clear();
+      entry.distances = undefined;
+      entry.scores = undefined;
+      entry.bm25Scores = undefined;
+      entry.groups = undefined;
+      entry.geoDistancesM = undefined;
       entry.loading = false;
       entry.error = err instanceof Error ? err : new Error(String(err));
       this.recomputeQuerySnapshot(entry);
@@ -757,36 +869,60 @@ export class ZdbReactiveStore {
   private recomputeQuerySnapshot(entry: QuerySubEntry): void {
     const merged = new Map<
       string,
-      { path: string; revision: bigint; generation: bigint; data: unknown; pending?: boolean }
+      {
+        path: string;
+        revision: bigint;
+        generation: bigint;
+        data: unknown;
+        pending?: boolean;
+        distance?: number;
+        score?: number;
+        bm25Score?: number;
+        geoDistanceM?: number;
+      }
     >();
     for (const [p, rec] of entry.serverRecords) {
-      merged.set(p, { path: p, revision: rec.revision, generation: rec.generation, data: rec.payload });
+      merged.set(p, {
+        path: p,
+        revision: rec.revision,
+        generation: rec.generation,
+        data: rec.payload,
+        ...(rec.distance !== undefined ? { distance: rec.distance } : {}),
+        ...(rec.score !== undefined ? { score: rec.score } : {}),
+        ...(rec.bm25Score !== undefined ? { bm25Score: rec.bm25Score } : {}),
+        ...(rec.geoDistanceM !== undefined ? { geoDistanceM: rec.geoDistanceM } : {}),
+      });
     }
 
     let pendingCount = 0;
-    for (const pm of this.pendingMutations.values()) {
-      if (!pm.path.startsWith(entry.collection + "/")) continue;
-      pendingCount++;
-      if (pm.op === "delete") {
-        merged.delete(pm.path);
-      } else {
-        const cur = merged.get(pm.path);
-        const nextData =
-          pm.op === "patch" && cur && typeof cur.data === "object" && cur.data !== null
-            ? { ...(cur.data as Record<string, unknown>), ...(pm.payload ?? {}) }
-            : { ...(pm.payload ?? {}) };
-        merged.set(pm.path, {
-          path: pm.path,
-          revision: cur?.revision ?? 0n,
-          generation: cur?.generation ?? 0n,
-          data: nextData,
-          pending: true,
-        });
+    const isServerComputedMode = Boolean(
+      entry.opts.aggregate || entry.opts.collectionGroup || entry.opts.vector || entry.opts.hybrid || entry.opts.geo,
+    );
+    if (!isServerComputedMode) {
+      for (const pm of this.pendingMutations.values()) {
+        if (!pm.path.startsWith(entry.collection + "/")) continue;
+        pendingCount++;
+        if (pm.op === "delete") {
+          merged.delete(pm.path);
+        } else {
+          const cur = merged.get(pm.path);
+          const nextData =
+            pm.op === "patch" && cur && typeof cur.data === "object" && cur.data !== null
+              ? { ...(cur.data as Record<string, unknown>), ...(pm.payload ?? {}) }
+              : { ...(pm.payload ?? {}) };
+          merged.set(pm.path, {
+            path: pm.path,
+            revision: cur?.revision ?? 0n,
+            generation: cur?.generation ?? 0n,
+            data: nextData,
+            pending: true,
+          });
+        }
       }
     }
 
     let items = Array.from(merged.values());
-    if (entry.opts.where && entry.opts.where.length > 0) {
+    if (!entry.opts.aggregate && entry.opts.where && entry.opts.where.length > 0) {
       items = items.filter((item) => matchesWhereClauses(item.data, entry.opts.where!));
     }
     if (entry.opts.orderBy && entry.opts.orderBy.length > 0) {
@@ -820,6 +956,11 @@ export class ZdbReactiveStore {
       subError: entry.subError,
       connectionState: this.getConnectionState(),
       pendingCount,
+      ...(entry.distances !== undefined ? { distances: entry.distances } : {}),
+      ...(entry.scores !== undefined ? { scores: entry.scores } : {}),
+      ...(entry.bm25Scores !== undefined ? { bm25Scores: entry.bm25Scores } : {}),
+      ...(entry.groups !== undefined ? { groups: entry.groups } : {}),
+      ...(entry.geoDistancesM !== undefined ? { geoDistancesM: entry.geoDistancesM } : {}),
     };
 
     for (const fn of entry.listeners) fn();
@@ -858,6 +999,15 @@ export class ZdbReactiveStore {
   }
 }
 
+function getUnsupportedRealtimeMode(opts: ReactiveQueryOptions): string | null {
+  if (opts.hybrid !== undefined) return "hybrid";
+  if (opts.vector !== undefined) return "vector";
+  if (opts.aggregate !== undefined) return "aggregate";
+  if (opts.collectionGroup !== undefined) return "collectionGroup";
+  if (opts.geo !== undefined) return "geo";
+  return null;
+}
+
 function canEncodeWireFilterOp(op: ReactiveFilterOp): boolean {
   if (typeof op === "number") return true;
   return (
@@ -869,7 +1019,15 @@ function canEncodeWireFilterOp(op: ReactiveFilterOp): boolean {
     op === ">=" ||
     op === "in" ||
     op === "array-contains" ||
-    op === "array_contains"
+    op === "array_contains" ||
+    op === "startsWith" ||
+    op === "starts_with" ||
+    op === "prefix" ||
+    op === "array-contains-any" ||
+    op === "array_contains_any" ||
+    op === "not-in" ||
+    op === "not_in" ||
+    op === "exists"
   );
 }
 
@@ -892,12 +1050,22 @@ function normalizeReactiveOp(op: ReactiveFilterOp): string {
         return "in";
       case FilterOp.ARRAY_CONTAINS:
         return "array-contains";
+      case FilterOp.STARTS_WITH:
+        return "startsWith";
+      case FilterOp.ARRAY_CONTAINS_ANY:
+        return "array-contains-any";
+      case FilterOp.NOT_IN:
+        return "not-in";
+      case FilterOp.EXISTS:
+        return "exists";
       default:
         return "__unknown__";
     }
   }
   if (op === "array_contains") return "array-contains";
   if (op === "array_contains_any") return "array-contains-any";
+  if (op === "starts_with" || op === "prefix") return "startsWith";
+  if (op === "not_in") return "not-in";
   return op;
 }
 
@@ -944,9 +1112,15 @@ function matchesWhereClauses(
 ): boolean {
   for (const c of clauses) {
     const v = getNestedField(data, c.field);
-    // ZDB SPEC §3.1: any comparison involving an absent (undefined) field evaluates to false.
-    if (v === undefined) return false;
     const op = normalizeReactiveOp(c.op);
+    if (op === "exists") {
+      if (typeof c.value !== "boolean") return false;
+      const isPresent = v !== undefined && v !== ABSENT;
+      if (isPresent !== c.value) return false;
+      continue;
+    }
+    // ZDB SPEC §3.1 / executor.zig matchesAllFilters: any non-exists comparison involving an absent (undefined) field evaluates to false.
+    if (v === undefined || v === ABSENT) return false;
     switch (op) {
       case "==":
         if (!valuesEqual(v, c.value)) return false;
@@ -977,13 +1151,16 @@ function matchesWhereClauses(
       case "in":
         if (!Array.isArray(c.value) || !c.value.some((x) => valuesEqual(v, x))) return false;
         break;
+      case "not-in":
+        if (!Array.isArray(c.value) || c.value.some((x) => valuesEqual(v, x))) return false;
+        break;
       case "array-contains":
         if (!Array.isArray(v) || !v.some((x) => valuesEqual(x, c.value))) return false;
         break;
       case "array-contains-any":
-        if (!Array.isArray(v) || !Array.isArray(c.value) || !c.value.some((x) => v.some((y) => valuesEqual(y, x)))) return false;
+        if (!Array.isArray(v) || !Array.isArray(c.value) || c.value.length === 0 || !c.value.some((x) => v.some((y) => valuesEqual(y, x)))) return false;
         break;
-      case "prefix":
+      case "startsWith":
         if (typeof v !== "string" || typeof c.value !== "string" || !v.startsWith(c.value)) return false;
         break;
       default:

@@ -582,6 +582,59 @@ pub const BoundaryRegistry = struct {
             if (!std.mem.eql(u8, ps, vs)) return false;
         }
     }
+
+    /// Validates a single collection segment ID for `collectionGroup(collection_id)`.
+    pub fn isValidCollectionGroupId(cid: []const u8) bool {
+        if (cid.len == 0 or cid.len > max_segment_bytes) return false;
+        if (!std.unicode.utf8ValidateSlice(cid)) return false;
+        if (std.mem.eql(u8, cid, ".") or std.mem.eql(u8, cid, "..") or std.mem.eql(u8, cid, "*")) return false;
+        if (cid[0] == '$') return false;
+        for (cid) |c| {
+            if (c == '/' or c == 0) return false;
+        }
+        return true;
+    }
+
+    /// Extracts `collection_id` from a canonical collection-group index pattern:
+    /// `"**/{collection_id}"` or `"**/{collection_id}/$docId"`.
+    /// Returns `null` if `pattern` is not a valid collection-group pattern.
+    pub fn extractCollectionGroupId(pattern: []const u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, pattern, "**/")) return null;
+        const rest = pattern[3..];
+        if (rest.len == 0) return null;
+        if (std.mem.findScalar(u8, rest, '/')) |slash_idx| {
+            const cid = rest[0..slash_idx];
+            const tail = rest[slash_idx + 1 ..];
+            if (tail.len == 0 or std.mem.findScalar(u8, tail, '/') != null) return null;
+            if (!isValidCollectionGroupId(cid)) return null;
+            // Trailing segment must be a wildcard `$var` or `*`
+            if (!(tail[0] == '$' and tail.len > 1) and !std.mem.eql(u8, tail, "*")) return null;
+            return cid;
+        } else {
+            if (!isValidCollectionGroupId(rest)) return null;
+            return rest;
+        }
+    }
+
+    /// Matches a record path against a collection-group pattern (`**/comments` or `**/comments/$id`).
+    /// Requires direct parent basename == `collection_id` and non-root parent (`depth >= 2`).
+    pub fn matchCollectionGroupPattern(pattern: []const u8, record_path: Path) bool {
+        const cid = extractCollectionGroupId(pattern) orelse return false;
+        const parent = record_path.parent() orelse return false;
+        if (parent.isRoot()) return false;
+        return std.mem.eql(u8, parent.basename(), cid);
+    }
+
+    /// Checks whether `record_path` is an exact record boundary (zero-allocation check).
+    pub fn isRecordBoundary(self: *const BoundaryRegistry, record_path: Path) bool {
+        if (record_path.isRoot()) return false;
+        const d = record_path.depth();
+        if (d < 2) return false;
+        for (self.rules.items) |rule| {
+            if (matchPatternExact(rule.pattern, record_path)) return true;
+        }
+        return (d % 2) == 0;
+    }
 };
 
 test "Path grammar and utilities" {

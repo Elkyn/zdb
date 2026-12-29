@@ -48,10 +48,11 @@ Every value in ZDB (storage, wire, WASM, N-API, C-ABI, and SDKs) conforms to the
 ## 3. `absent` vs `null` Semantics
 
 - Persisted `object` payloads **never** store `absent` fields.
-- Any filter (`==`, `!=`, `<`, `<=`, `>`, `>=`, `IN`, `array_contains`) on field `f` evaluates to **`false`** when `f` is `absent`:
-  - `where("age", "!=", 18)` matches documents with `age: null` or `age: 20`, and does **not** match documents lacking `age`.
+- Every value-comparison filter (`==`, `!=`, `<`, `<=`, `>`, `>=`, `IN`, `array_contains`, `starts_with`, `array_contains_any`, `not_in`) on field `f` evaluates to **`false`** when `f` is `absent`:
+  - `where("age", "!=", 18)` and `not_in` match documents with `age: null` (unless `null` is in the `not_in` list) or `age: 20`, and do **not** match documents lacking `age`.
   - `where("age", "==", null)` matches documents with `age: null` only.
-- Secondary index entries omit records where any indexed scalar field is `absent`.
+  - **`exists` is the sole operator that inspects field presence**: `exists(f, true)` matches any non-`absent` value (including explicit `null`), while `exists(f, false)` matches only when `f` is `absent` (never matching `f: null`).
+- Secondary index entries omit records where any indexed scalar field is `absent` (sparse indexing).
 - Filter equality `a == b` uses `Value.compare(a, b) == .eq` (so `int64(5) == float64(5.0)` is `true`).
 - In `patch(path, fields)`, a field value of `absent` deletes that key (`deleteField`), while `null` sets the key to `Value.null`.
 
@@ -109,8 +110,8 @@ Every write submits `MutationEnvelope { client_id, mutation_id, base_revision, r
 
 ## 6. Optional Schemas & Explicit Indexes
 
-- Schemaless by default; optional `CollectionSchema` per path pattern enforces field types and required fields (`SCHEMA_VALIDATION_FAILED`).
-- Explicit indexes (`scalar`, `composite`, `array_contains`, `fulltext`).
+- Schemaless by default; optional `CollectionSchema` per path pattern enforces field types (including `FieldType.geo` for `{lat, lng}` / `{lat, lon}` or GeoJSON `Point`) and required fields (`SCHEMA_VALIDATION_FAILED`).
+- Explicit indexes (`scalar`, `composite`, `array_contains`, `fulltext`, `vector`, `geo`), plus `collection_group: true` index definitions using `**/collectionId` or `**/collectionId/$docId` patterns.
 - Bounded `array_contains` indexes extract deduplicated scalar elements capped at `max_array_index_elements` (default `64`; exceeded -> `ARRAY_INDEX_LIMIT_EXCEEDED`).
 - Only `READY` indexes may be selected by query planners (`BUILDING` and `DROPPING` are excluded).
 
@@ -160,3 +161,59 @@ To ensure predictable tail latency and prevent memory exhaustion or side-channel
   - Exceeding any view memory ceiling emits `FORCE_RESYNC` with `QUERY_TOO_EXPENSIVE` / `backpressure`.
   - If an RLS policy/membership refresh exceeds view memory budgets, the engine **fails closed** by purging cached view state and keeping `security_version` un-advanced until the client performs a full resync.
   - Outright RLS revocation immediately detaches stale view state and emits `FORCE_RESYNC` with `security_revoked`.
+
+---
+
+## 9. Advanced Query Semantics & Security Invariants
+
+### 9.1 Extended Filter Operators
+ZDB extends standard scalar comparisons with four additional filter operators (`FilterOp` codes `8..11`), all enforcing strict `absent`-vs-`null` rules and pre-`LIMIT` RLS:
+
+- **`startsWith` (`starts_with`, code `8`)**: Requires a valid UTF-8 string operand (`INVALID_ARGUMENT` otherwise). Matches string fields whose UTF-8 bytes begin with the prefix (`std.mem.startsWith`). On compatible `scalar` or `composite` indexes, the planner compiles `startsWith` into a tight byte range `[0x05 | enc_bytes_no_term(prefix), 0x05 | enc_bytes_no_term(prefix) | 0xFF)` (bitwise-inverted for `DESC` indexes) and intersects it with any explicit range bounds (`<`, `<=`, `>`, `>=`) on the same field.
+- **`array-contains-any` (`array_contains_any`, code `9`)**: Requires an `array` operand (`INVALID_ARGUMENT` otherwise), capped at `max_or_branches` (`32` by default; `QUERY_TOO_EXPENSIVE` when exceeded, and capped at `32` elements in subscriptions). Matches documents where the target field is an array containing at least one element equal (`Value.compare == .eq`) to any candidate in the operand. Empty operand arrays match zero documents. Multi-key index scans over `array_contains` indexes deduplicate document paths so each document is emitted at most once.
+- **`not-in` (`not_in`, code `10`)**: Requires an `array` operand capped at `max_or_branches` (`32` by default; `32` in subscriptions). Evaluates to **`false`** when the field is `absent` (consistent with `!=`), and **`true`** when the field is present (including explicit `null`, unless `null` appears in the exclusion list) and compares unequal to every element in the operand.
+- **`exists` (`exists`, code `11`)**: Requires a `boolean` operand (`INVALID_ARGUMENT` otherwise). Strictly separates `absent` from explicit `null`:
+  - `exists(field, true)` matches any document where `field != .absent` (including `field: null`) and can be served by a sparse `scalar` or `composite` index on `field`.
+  - `exists(field, false)` matches **only** documents where `field == .absent` (excluding `field: null`). Because ZDB secondary indexes are sparse and omit `absent` fields, the planner **never** selects or suggests a sparse index on `field` to answer `exists(field, false)`; pair it with another indexed predicate/sort or dev-mode `unindexed_scan_threshold`.
+
+### 9.2 Server-Side Aggregations
+Server-side aggregations (`core/query/aggregate.zig`, `PlanKind.aggregate_scan`) compute `count`, `sum`, `avg`, `min`, and `max` (`1..8` expressions per query with unique 1..64-byte UTF-8 aliases) over an optional `group_by` tuple (`0..4` unique fields), with optional `group_order_by` (referencing `group_by` fields or aggregate aliases, deterministically tie-broken by canonical `group_by` values ascending) and `group_limit` (`1..4096`):
+
+- **Exact Integer & Compensated Floating-Point Precision**:
+  - `count`: `field == null` counts all authorized matching rows (`COUNT(*)`); with `field`, counts rows where `field` is neither `absent` nor `null`. Always returns `int64` (`0` for an empty set; checked overflow -> `NUMERIC_OVERFLOW`).
+  - `sum`: Accumulates integer-only inputs in exact signed **`i128`** (order-independent across e.g. `[i64::MAX, 1, -1]`, returning `int64` if within `i64` bounds else `NUMERIC_OVERFLOW`). When any `float64` is encountered, transitions to **Neumaier compensated `f64`** summation (`sum_f64 + comp_f64`), rejecting non-finite inputs or results (`NaN`/`Inf`) with `NUMERIC_OVERFLOW` and non-numeric values with `TYPE_MISMATCH`. Returns `null` when zero non-null values exist.
+  - `avg`: Accumulates numeric values with **Neumaier compensated `f64`** summation and divides by `non_null_count` (`float64`, or `null` when zero non-null values exist). Cross-partition scatter-gather merges exact partial accumulators `(sum_f64, comp_f64, non_null_count)` rather than averaging per-partition averages.
+  - `min` / `max`: Evaluates canonical `Value.compare` over non-`absent`, non-`null` values; returns `null` when zero non-null values exist.
+- **`absent` vs `null` Group Keys**: Group keys encode `absent` (`0x00`) distinctly from `null` (`0x01`) so missing fields and explicit `null` values never coalesce into the same bucket. JSON responses omit `absent` properties from group `key` objects so `{}` and `{"f": null}` remain distinct.
+- **Strict Pre-Aggregation RLS & Redaction**: Row-level `can_list` is evaluated on every scanned record **strictly before** filters, deduplication, group creation, accumulation, `TYPE_MISMATCH`, or `NUMERIC_OVERFLOW` checks — unauthorized documents can never leak via type errors, numeric overflows, or group cardinality. When zero authorized rows match (or on static RLS short-circuit), aggregations return `groups: []` and redact `snapshot_revision = 0` for authenticated callers.
+- **Budgets & Streaming Optimization**: Enforces hard ceilings of `max_agg_groups = 1_000` default (`hard_max_agg_groups = 4_096`), `max_agg_memory_bytes = 4 MiB`, `max_agg_scan_records = 100_000`, and `max_agg_rls_filtered_per_branch = 32_768` (`QUERY_TOO_EXPENSIVE` when exceeded). When an eligible `READY` composite index covers the equality prefix followed by `group_by` fields (with non-`absent` guarantees), execution streams groups in index order using `O(1)` active group memory.
+- **Composability**: Composable with secondary filters, `fulltext`, **Geo / Spatial Search**, and **Collection Group Queries**; incompatible with `count_only`, `vector`, `hybrid`, `include_refs`, and `projection` (`INVALID_ARGUMENT`).
+
+### 9.3 Hybrid Search (BM25 + Vector RRF)
+Hybrid Search (`PlanKind.hybrid_rrf_scan`) fuses lexical **Okapi BM25** (`fulltext` leg, `all_terms` or `any_term`) and **HNSW Vector Similarity** (`vector` leg) using weighted **Reciprocal Rank Fusion (RRF)**:
+
+```text
+score(d) = bm25_weight / (rrf_k + rank_bm25(d)) + vector_weight / (rrf_k + rank_vector(d))
+```
+
+- **Parameters & Pure BM25 Mode**: `rrf_k` defaults to `60` (`1..10_000`), `bm25_weight` and `vector_weight` are finite `>= 0` with `bm25_weight + vector_weight > 0`, `bm25_k1` defaults to `1.2` (`0.0..10.0`), `bm25_b` defaults to `0.75` (`0.0..1.0`), `candidate_multiplier` defaults to `4` (`1..16`), and per-leg candidate caps `bm25_k` / `vector_k` are bounded by `max_hybrid_k = 1_000`. Setting `bm25_only: true` (or `fulltext_score: true`) runs pure Okapi BM25 lexical ranking without a vector leg (`vector == null`, `vector_weight == 0.0`).
+- **Strict Post-RLS IDF, Dense Ranking & `bm25_score` Omission**: Under active residual RLS (`strict_rls_bm25_idf`), candidate retrieval avoids pre-RLS truncation oracles, enforces `can_list` on every candidate **before** computing corpus document frequency (`df`), average document length (`avgdl`), and BM25 scores strictly over the authorized candidate set, assigns dense post-RLS 1-based ranks (`1, 2, ...`) in each leg before RRF fusion, and **omits raw `bm25_score`** from both binary (`score_flags = 0x00`) and JSON responses so corpus-wide term statistics cannot leak unauthorized documents.
+- **Deterministic Ordering & Redaction**: Results sort deterministically by `(score DESC, path ASC)` (unless an explicit `order_by` is requested), support `PageCursor` pagination and `include_refs`, and redact `snapshot_revision = 0` when zero authorized documents match. Cannot be combined with `count_only`, `aggregate`, or `collection_group` in v1.
+
+### 9.4 Geo / Spatial Search
+Geo / Spatial Search (`core/partition/geo.zig`, `PlanKind.geo_index_scan`) indexes geographic points using a deterministic 64-bit 2D **Hilbert space-filling curve** (`IndexKind.geo = 5`, `GeoCurve.hilbert64 = 0`, `KeyValueTag.geo_cell = 0x0A`, default quadtree levels `4..20`, valid `1..30`) with optional leading scalar equality prefix fields (`1..9` total index fields, geo field last):
+
+- **Coordinate Formats & Validation**: Accepts canonical `{ "lat": <num>, "lng": <num> }` (plus read-only `lon` alias) and GeoJSON `{ "type": "Point", "coordinates": [lng, lat] }` with finite WGS-84 bounds `lat ∈ [-90, 90]`, `lng ∈ [-180, 180]`.
+- **Predicates & Spherical Geometry**:
+  - `near`: `(lat, lng, radius_meters >= 0)` evaluated with exact WGS-84 spherical Haversine distance (`R = 6_371_000 m`), bounded by `default_max_geo_radius_meters = 200_000 m` and `hard_max_geo_radius_meters = 20_015_086 m` (`QUERY_TOO_EXPENSIVE` when exceeded). Defaults to `(distance_m ASC, path ASC)` ordering and returns per-item `geo_distances_m` (`distance_m` in JSON).
+  - `within_box`: `(min_lat, min_lng, max_lat, max_lng)` with `min_lat <= max_lat`.
+- **Anti-Meridian & Polar Correctness**: Boxes crossing the `±180°` anti-meridian (`min_lng > max_lng`) split cleanly into two non-wrapping longitude boxes; polar caps (`|lat| + Δlat >= 90°`) and hemisphere radii expand cleanly to full longitude `[-180°, 180°]` with epsilon safety margins so boundary points are never dropped. Covering Hilbert intervals are bounded (`max_geo_ranges = 32` per branch, `max_geo_total_ranges = 64`, `max_geo_cover_nodes = 1024`).
+- **Strict Pre-Haversine RLS & Composability**: Row-level `can_list` is evaluated **before** distance evaluation, Top-K sorting, and `LIMIT`. All Hilbert sub-ranges generated for a single logical OR branch share one logical-branch RLS scan budget (`max_rls_filtered_per_branch`), paired with `max_total_rls_filtered` and zero-revision redaction on empty authenticated results. Fully composable with scalar filters, `count_only`, **Server-Side Aggregations**, and **Collection Group Queries**.
+
+### 9.5 Collection Group Queries
+Collection Group Queries (`PlanKind.collection_group_scan`) query every sub-collection matching `collection_id` across arbitrary parent paths and partitions, optionally constrained by `scope_prefix` and document path depth bounds `min_depth`/`max_depth` (`2..32`, `min_depth <= max_depth`):
+
+- **Fail-Closed Static RLS Feasibility Gate**: Before scanning any partition, `RlsEngine.isCollectionGroupListFeasible` statically checks whether at least one registered policy matching `collection_id` (and compatible with `scope_prefix`) can feasibly grant `can_list` for the caller. If not, the planner immediately short-circuits to `.short_circuit_denied` with zero storage scans and `snapshot_revision = 0`.
+- **Mandatory Per-Document `can_list` (No Single-Parent Policy Reuse)**: Collection group execution **never** reuses a single-parent `PreparedListPolicy` across records. Every candidate document evaluates full `canList(rec.path, auth, rec.payload, membership)` against its own concrete path and bound `$pathVar`s so sibling tenants or nested parent scopes can never cross-authorize.
+- **Collection Group Indexes (`collection_group: true`)**: Declared with pattern `**/collectionId` or `**/collectionId/$docId` across `scalar`, `composite`, `array_contains`, and `geo` index kinds. Under strict production mode (`unindexed_scan_threshold == 0`), queries fail fast with `INDEX_REQUIRED` and a ready-to-apply `collection_group: true` `SuggestedIndex` unless a matching `READY` collection-group index exists.
+- **Cross-Partition Scatter-Gather Budgets & Composability**: Bounded cross-partition fan-out defaults to `default_collection_group_max_partitions = 32` (`TOO_MANY_PARTITIONS` when exceeded), `max_total_scan_records = 16_000`, and `max_total_rls_filtered = 16_384` (`65_536` for `count_only`), with deterministic K-way merge (`path ASC` tie-breaker), multi-partition `PageCursor`, and exact scatter-gather partial merging for **Server-Side Aggregations** and **Geo / Spatial Search**. Cannot be combined with `vector` or `hybrid` search in v1.

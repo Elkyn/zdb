@@ -1,21 +1,34 @@
 import {
   ABSENT,
+  AggOp,
   ChangeOp,
   ErrorCode,
   FilterOp,
+  GeoQueryKind,
   MutationOp,
   SortDirection,
   SubscriptionKind,
   ZdbError,
   hasOwn,
   isZdbTaggedValue,
+  type AggExpr,
+  type AggExprDef,
+  type AggregateSpec,
   type ChangeEvent,
+  type CollectionGroupOptions,
+  type CollectionGroupSpec,
   type ConnectionState,
   type ConnectionStateListener,
   type Cursor,
   type ExplainReport,
   type FilterOpInput,
+  type FulltextMatchModeInput,
   type FulltextQuery,
+  type GeoBox,
+  type GeoNear,
+  type GeoQuery,
+  type HybridQueryOptions,
+  type HybridRrfSpec,
   type VectorQuery,
   type VectorQueryOptions,
   type MutationEnvelope,
@@ -38,9 +51,28 @@ import {
 import {
   compareValues,
   hasSubscribeQuerySpec,
+  normalizeAggOp,
   normalizeFilterOp,
   normalizeSortDirection,
 } from "./wire.ts";
+
+export const agg = {
+  count(field?: string): AggExprDef {
+    return field !== undefined ? { op: AggOp.COUNT, field } : { op: AggOp.COUNT };
+  },
+  sum(field: string): AggExprDef {
+    return { op: AggOp.SUM, field };
+  },
+  avg(field: string): AggExprDef {
+    return { op: AggOp.AVG, field };
+  },
+  min(field: string): AggExprDef {
+    return { op: AggOp.MIN, field };
+  },
+  max(field: string): AggExprDef {
+    return { op: AggOp.MAX, field };
+  },
+} as const;
 
 export interface MutationOptions {
   clientId?: string;
@@ -214,6 +246,10 @@ export function getFieldValueByPath(payload: ZdbValue, fieldPath: string): ZdbVa
 
 export function matchesQueryFilter(payload: ZdbValue, recordPath: string, filter: QueryFilter): boolean {
   const actual = filter.field === "__path__" ? recordPath : getFieldValueByPath(payload, filter.field);
+  if (filter.op === FilterOp.EXISTS) {
+    if (typeof filter.value !== "boolean") return false;
+    return (actual !== ABSENT && actual !== undefined) === filter.value;
+  }
   if (actual === ABSENT || actual === undefined) {
     return false;
   }
@@ -243,6 +279,24 @@ export function matchesQueryFilter(payload: ZdbValue, recordPath: string, filter
         if (compareValues(item, filter.value) === 0) return true;
       }
       return false;
+    }
+    case FilterOp.STARTS_WITH:
+      return typeof actual === "string" && typeof filter.value === "string" && actual.startsWith(filter.value);
+    case FilterOp.ARRAY_CONTAINS_ANY: {
+      if (!Array.isArray(actual) || !Array.isArray(filter.value) || filter.value.length === 0) return false;
+      for (const elem of actual) {
+        for (const cand of filter.value) {
+          if (compareValues(elem, cand) === 0) return true;
+        }
+      }
+      return false;
+    }
+    case FilterOp.NOT_IN: {
+      if (!Array.isArray(filter.value)) return false;
+      for (const cand of filter.value) {
+        if (compareValues(actual, cand) === 0) return false;
+      }
+      return true;
     }
     default:
       return false;
@@ -598,6 +652,13 @@ export class ZdbBuilder<T = ZdbValue> {
   private orGroupsList: QueryFilter[][] | undefined;
   private fulltextVal: FulltextQuery | undefined;
   private vectorVal: VectorQuery | undefined;
+  private hybridVal: HybridRrfSpec | undefined;
+  private aggregateAggs: AggExpr[] | undefined;
+  private aggregateGroupBy: string[] | undefined;
+  private aggregateGroupOrderBy: QueryOrderBy[] | undefined;
+  private aggregateGroupLimit: number | undefined;
+  private geoVal: GeoQuery | undefined;
+  private collectionGroupVal: CollectionGroupSpec | undefined;
   private orderByList: QueryOrderBy[] | undefined;
   private limitVal: number | undefined;
   private shallowVal = false;
@@ -631,6 +692,21 @@ export class ZdbBuilder<T = ZdbValue> {
                 : [...this.vectorVal.values],
           }
         : undefined;
+    copy.hybridVal = this.hybridVal !== undefined ? { ...this.hybridVal } : undefined;
+    copy.aggregateAggs = this.aggregateAggs !== undefined ? this.aggregateAggs.map((a) => ({ ...a })) : undefined;
+    copy.aggregateGroupBy = this.aggregateGroupBy !== undefined ? [...this.aggregateGroupBy] : undefined;
+    copy.aggregateGroupOrderBy =
+      this.aggregateGroupOrderBy !== undefined ? this.aggregateGroupOrderBy.map((o) => ({ ...o })) : undefined;
+    copy.aggregateGroupLimit = this.aggregateGroupLimit;
+    copy.geoVal =
+      this.geoVal !== undefined
+        ? {
+            ...this.geoVal,
+            ...(this.geoVal.near ? { near: { ...this.geoVal.near } } : {}),
+            ...(this.geoVal.box ? { box: { ...this.geoVal.box } } : {}),
+          }
+        : undefined;
+    copy.collectionGroupVal = this.collectionGroupVal !== undefined ? { ...this.collectionGroupVal } : undefined;
     copy.orderByList = this.orderByList !== undefined ? this.orderByList.map((o) => ({ ...o })) : undefined;
     copy.limitVal = this.limitVal;
     copy.shallowVal = this.shallowVal;
@@ -667,9 +743,9 @@ export class ZdbBuilder<T = ZdbValue> {
     return this;
   }
 
-  fulltext(field: string, query: string): this {
+  fulltext(field: string, query: string, opts?: { matchMode?: FulltextMatchModeInput }): this {
     this.hasQueryModifiers = true;
-    this.fulltextVal = { field, query };
+    this.fulltextVal = opts?.matchMode !== undefined ? { field, query, matchMode: opts.matchMode } : { field, query };
     return this;
   }
 
@@ -681,6 +757,98 @@ export class ZdbBuilder<T = ZdbValue> {
       metric: opts.metric,
       efSearch: opts.efSearch,
       maxDistance: opts.maxDistance,
+    };
+    return this;
+  }
+
+  hybrid(opts: HybridQueryOptions = {}): this {
+    this.hasQueryModifiers = true;
+    this.hybridVal = { ...opts };
+    return this;
+  }
+
+  aggregate(spec: Record<string, AggExprDef>): this {
+    const entries = Object.entries(spec);
+    if (entries.length === 0) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "aggregate() requires at least one aggregation expression");
+    }
+    this.hasQueryModifiers = true;
+    const list = this.aggregateAggs ?? (this.aggregateAggs = []);
+    for (const [alias, def] of entries) {
+      const expr: AggExpr = {
+        alias,
+        op: normalizeAggOp(def.op),
+        ...(def.field !== undefined ? { field: def.field } : {}),
+      };
+      const existingIdx = list.findIndex((item) => item.alias === alias);
+      if (existingIdx >= 0) {
+        list[existingIdx] = expr;
+      } else {
+        list.push(expr);
+      }
+    }
+    return this;
+  }
+
+  groupBy(...fields: string[]): this {
+    this.hasQueryModifiers = true;
+    const list = this.aggregateGroupBy ?? (this.aggregateGroupBy = []);
+    list.push(...fields);
+    return this;
+  }
+
+  groupOrderBy(field: string, direction: SortDirectionInput = "asc"): this {
+    this.hasQueryModifiers = true;
+    const list = this.aggregateGroupOrderBy ?? (this.aggregateGroupOrderBy = []);
+    list.push({
+      field,
+      direction: normalizeSortDirection(direction),
+    });
+    return this;
+  }
+
+  groupLimit(n: number): this {
+    this.hasQueryModifiers = true;
+    this.aggregateGroupLimit = n;
+    return this;
+  }
+
+  nearGeo(field: string, opts: GeoNear): this {
+    this.hasQueryModifiers = true;
+    this.geoVal = {
+      field,
+      kind: GeoQueryKind.NEAR,
+      near: {
+        lat: opts.lat,
+        lng: opts.lng,
+        radiusMeters: opts.radiusMeters,
+      },
+    };
+    return this;
+  }
+
+  withinBox(field: string, opts: GeoBox): this {
+    this.hasQueryModifiers = true;
+    this.geoVal = {
+      field,
+      kind: GeoQueryKind.WITHIN_BOX,
+      box: {
+        minLat: opts.minLat,
+        minLng: opts.minLng,
+        maxLat: opts.maxLat,
+        maxLng: opts.maxLng,
+      },
+    };
+    return this;
+  }
+
+  collectionGroup(collectionId: string, opts: CollectionGroupOptions = {}): this {
+    this.hasQueryModifiers = true;
+    this.collectionGroupVal = {
+      collectionId,
+      ...(opts.scopePrefix !== undefined ? { scopePrefix: opts.scopePrefix } : {}),
+      ...(opts.minDepth !== undefined ? { minDepth: opts.minDepth } : {}),
+      ...(opts.maxDepth !== undefined ? { maxDepth: opts.maxDepth } : {}),
     };
     return this;
   }
@@ -745,14 +913,44 @@ export class ZdbBuilder<T = ZdbValue> {
         exactGet,
       };
     }
+    const hasAggs = this.aggregateAggs !== undefined && this.aggregateAggs.length > 0;
+    if (
+      !hasAggs &&
+      ((this.aggregateGroupBy !== undefined && this.aggregateGroupBy.length > 0) ||
+        (this.aggregateGroupOrderBy !== undefined && this.aggregateGroupOrderBy.length > 0) ||
+        this.aggregateGroupLimit !== undefined)
+    ) {
+      throw new ZdbError(
+        ErrorCode.INVALID_ARGUMENT,
+        "groupBy(), groupOrderBy(), and groupLimit() require aggregate()",
+      );
+    }
+    const aggregate: AggregateSpec | undefined = hasAggs
+      ? {
+          aggs: this.aggregateAggs!,
+          ...(this.aggregateGroupBy !== undefined && this.aggregateGroupBy.length > 0
+            ? { groupBy: this.aggregateGroupBy }
+            : {}),
+          ...(this.aggregateGroupLimit !== undefined ? { groupLimit: this.aggregateGroupLimit } : {}),
+          ...(this.aggregateGroupOrderBy !== undefined && this.aggregateGroupOrderBy.length > 0
+            ? { groupOrderBy: this.aggregateGroupOrderBy }
+            : {}),
+        }
+      : undefined;
+    const effectivePath =
+      this.collectionGroupVal !== undefined ? (this.collectionGroupVal.scopePrefix ?? "/") : this.path;
     return {
-      path: this.path,
+      path: effectivePath,
       shallow: this.shallowVal,
       depth: this.depthVal,
       filters: this.filters,
       orGroups: this.orGroupsList && this.orGroupsList.length > 0 ? this.orGroupsList : undefined,
       fulltext: this.fulltextVal,
       vector: this.vectorVal,
+      hybrid: this.hybridVal,
+      aggregate,
+      geo: this.geoVal,
+      collectionGroup: this.collectionGroupVal,
       orderBy: this.orderByList,
       limit: this.limitVal,
       pageCursor: this.pageCursorVal,
@@ -805,6 +1003,10 @@ export class ZdbBuilder<T = ZdbValue> {
       nextPageCursor: resp.nextPageCursor ?? undefined,
       includedRefs: resp.includedRefs,
       ...(resp.distances !== undefined ? { distances: resp.distances } : {}),
+      ...(resp.scores !== undefined ? { scores: resp.scores } : {}),
+      ...(resp.bm25Scores !== undefined ? { bm25Scores: resp.bm25Scores } : {}),
+      ...(resp.groups !== undefined ? { groups: resp.groups } : {}),
+      ...(resp.geoDistancesM !== undefined ? { geoDistancesM: resp.geoDistancesM } : {}),
     };
   }
 
@@ -827,6 +1029,26 @@ export class ZdbBuilder<T = ZdbValue> {
   }
 
   async watch(cb: WatchCallback<T>, opts: WatchOptions = {}): Promise<() => Promise<void>> {
+    if (this.hybridVal !== undefined) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "watch() is not supported on hybrid queries");
+    }
+    if (this.vectorVal !== undefined) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "watch() is not supported on vector queries");
+    }
+    if (
+      (this.aggregateAggs !== undefined && this.aggregateAggs.length > 0) ||
+      (this.aggregateGroupBy !== undefined && this.aggregateGroupBy.length > 0) ||
+      (this.aggregateGroupOrderBy !== undefined && this.aggregateGroupOrderBy.length > 0) ||
+      this.aggregateGroupLimit !== undefined
+    ) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "watch() is not supported on aggregate queries");
+    }
+    if (this.collectionGroupVal !== undefined) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "watch() is not supported on collectionGroup queries");
+    }
+    if (this.geoVal !== undefined) {
+      throw new ZdbError(ErrorCode.INVALID_ARGUMENT, "watch() is not supported on geo queries");
+    }
     if (!this.transport.subscribe) {
       throw new Error("watch() is only supported on live WebSocket transports");
     }
@@ -1225,8 +1447,12 @@ export class ZdbCollectionRef<T = Record<string, ZdbValue>> {
     return this.derive((b) => b.or(...branches));
   }
 
-  fulltext(field: (keyof T & string) | (string & {}), query: string): ZdbCollectionRef<T> {
-    return this.derive((b) => b.fulltext(field, query));
+  fulltext(
+    field: (keyof T & string) | (string & {}),
+    query: string,
+    opts?: { matchMode?: FulltextMatchModeInput },
+  ): ZdbCollectionRef<T> {
+    return this.derive((b) => b.fulltext(field, query, opts));
   }
 
   nearVector(
@@ -1235,6 +1461,34 @@ export class ZdbCollectionRef<T = Record<string, ZdbValue>> {
     opts: VectorQueryOptions = {},
   ): ZdbCollectionRef<T> {
     return this.derive((b) => b.nearVector(field, values, opts));
+  }
+
+  hybrid(opts: HybridQueryOptions = {}): ZdbCollectionRef<T> {
+    return this.derive((b) => b.hybrid(opts));
+  }
+
+  aggregate(spec: Record<string, AggExprDef>): ZdbCollectionRef<T> {
+    return this.derive((b) => b.aggregate(spec));
+  }
+
+  groupBy(...fields: Array<(keyof T & string) | (string & {})>): ZdbCollectionRef<T> {
+    return this.derive((b) => b.groupBy(...fields));
+  }
+
+  groupOrderBy(field: string, direction: SortDirectionInput = "asc"): ZdbCollectionRef<T> {
+    return this.derive((b) => b.groupOrderBy(field, direction));
+  }
+
+  groupLimit(n: number): ZdbCollectionRef<T> {
+    return this.derive((b) => b.groupLimit(n));
+  }
+
+  nearGeo(field: (keyof T & string) | (string & {}), opts: GeoNear): ZdbCollectionRef<T> {
+    return this.derive((b) => b.nearGeo(field, opts));
+  }
+
+  withinBox(field: (keyof T & string) | (string & {}), opts: GeoBox): ZdbCollectionRef<T> {
+    return this.derive((b) => b.withinBox(field, opts));
   }
 
   orderBy(field: (keyof T & string) | (string & {}), direction: SortDirectionInput = "asc"): ZdbCollectionRef<T> {
@@ -1284,6 +1538,132 @@ export class ZdbCollectionRef<T = Record<string, ZdbValue>> {
 
   async watch(cb: WatchCallback<T>, opts: Omit<WatchOptions, "kind"> = {}): Promise<() => Promise<void>> {
     return this.builder.watch(cb, { ...opts, kind: SubscriptionKind.DIRECT_COLLECTION });
+  }
+}
+
+/**
+ * Immutable, strongly-typed, read-only collection group query handle returned by
+ * `client.collectionGroup<T>(collectionId, opts)`. Spans all sub-collections named
+ * `collectionId` across parents/partitions without exposing document write methods (`doc`/`set`/`delete`).
+ */
+export class ZdbCollectionGroupRef<T = Record<string, ZdbValue>> {
+  readonly collectionId: string;
+  readonly scopePrefix?: string;
+  readonly minDepth?: number;
+  readonly maxDepth?: number;
+  private readonly transport: ZdbTransport;
+  private readonly builder: ZdbBuilder<T>;
+
+  constructor(
+    transport: ZdbTransport,
+    collectionId: string,
+    opts: CollectionGroupOptions = {},
+    builder?: ZdbBuilder<T>,
+  ) {
+    this.transport = transport;
+    this.collectionId = collectionId;
+    this.scopePrefix = opts.scopePrefix;
+    this.minDepth = opts.minDepth;
+    this.maxDepth = opts.maxDepth;
+    if (builder) {
+      this.builder = builder;
+    } else {
+      const b = new ZdbBuilder<T>(transport, opts.scopePrefix ?? "/");
+      b.collectionGroup(collectionId, opts);
+      this.builder = b;
+    }
+  }
+
+  private derive(configure: (builder: ZdbBuilder<T>) => void): ZdbCollectionGroupRef<T> {
+    const next = this.builder.clone();
+    configure(next);
+    return new ZdbCollectionGroupRef<T>(
+      this.transport,
+      this.collectionId,
+      {
+        scopePrefix: this.scopePrefix,
+        minDepth: this.minDepth,
+        maxDepth: this.maxDepth,
+      },
+      next,
+    );
+  }
+
+  where(field: (keyof T & string) | (string & {}), op: FilterOpInput, value: ZdbValue): ZdbCollectionGroupRef<T> {
+    return this.derive((b) => b.where(field, op, value));
+  }
+
+  or(...branches: OrBranchInput[]): ZdbCollectionGroupRef<T> {
+    return this.derive((b) => b.or(...branches));
+  }
+
+  fulltext(
+    field: (keyof T & string) | (string & {}),
+    query: string,
+    opts?: { matchMode?: FulltextMatchModeInput },
+  ): ZdbCollectionGroupRef<T> {
+    return this.derive((b) => b.fulltext(field, query, opts));
+  }
+
+  aggregate(spec: Record<string, AggExprDef>): ZdbCollectionGroupRef<T> {
+    return this.derive((b) => b.aggregate(spec));
+  }
+
+  groupBy(...fields: Array<(keyof T & string) | (string & {})>): ZdbCollectionGroupRef<T> {
+    return this.derive((b) => b.groupBy(...fields));
+  }
+
+  groupOrderBy(field: string, direction: SortDirectionInput = "asc"): ZdbCollectionGroupRef<T> {
+    return this.derive((b) => b.groupOrderBy(field, direction));
+  }
+
+  groupLimit(n: number): ZdbCollectionGroupRef<T> {
+    return this.derive((b) => b.groupLimit(n));
+  }
+
+  nearGeo(field: (keyof T & string) | (string & {}), opts: GeoNear): ZdbCollectionGroupRef<T> {
+    return this.derive((b) => b.nearGeo(field, opts));
+  }
+
+  withinBox(field: (keyof T & string) | (string & {}), opts: GeoBox): ZdbCollectionGroupRef<T> {
+    return this.derive((b) => b.withinBox(field, opts));
+  }
+
+  orderBy(field: (keyof T & string) | (string & {}), direction: SortDirectionInput = "asc"): ZdbCollectionGroupRef<T> {
+    return this.derive((b) => b.orderBy(field, direction));
+  }
+
+  limit(n: number): ZdbCollectionGroupRef<T> {
+    return this.derive((b) => b.limit(n));
+  }
+
+  select(...fields: Array<(keyof T & string) | (string & {})>): ZdbCollectionGroupRef<T> {
+    return this.derive((b) => b.select(...fields));
+  }
+
+  include(...refFields: string[]): ZdbCollectionGroupRef<T> {
+    return this.derive((b) => b.include(...refFields));
+  }
+
+  cursor(pc: PageCursor): ZdbCollectionGroupRef<T> {
+    return this.derive((b) => b.cursor(pc));
+  }
+
+  async get(): Promise<RecordEnvelope<T>[]> {
+    const env = await this.builder.list();
+    return env.data;
+  }
+
+  async list(): Promise<ResultEnvelope<RecordEnvelope<T>[]>> {
+    return this.builder.list();
+  }
+
+  async count(): Promise<ResultEnvelope<bigint>> {
+    return this.builder.clone().count();
+  }
+
+  async explain(): Promise<ExplainReport> {
+    return this.builder.explain();
   }
 }
 

@@ -590,3 +590,246 @@ test("React store: VIEW_EXIT removes card from filtered query only without affec
   unsubDoc();
   store.dispose();
 });
+
+test("React store: Mode 3 DX operators (startsWith, array-contains-any, not-in, exists) work in live subscriptions & optimistic updates", async () => {
+  const docs: RecordEnvelope[] = [
+    {
+      partitionId: "acme",
+      path: "/orgs/acme/items/i1",
+      revision: 1n,
+      generation: 1n,
+      deleted: false,
+      payload: { slug: "zig-db", status: "open", tags: ["zig", "fast"], note: null },
+    },
+    {
+      partitionId: "acme",
+      path: "/orgs/acme/items/i2",
+      revision: 2n,
+      generation: 1n,
+      deleted: false,
+      payload: { slug: "zig-sdk", status: "draft", tags: ["ts", "react"] },
+    },
+    {
+      partitionId: "acme",
+      path: "/orgs/acme/items/i3",
+      revision: 3n,
+      generation: 1n,
+      deleted: false,
+      payload: { slug: "rust-cli", status: "closed", tags: ["rust"], note: "done" },
+    },
+    {
+      partitionId: "acme",
+      path: "/orgs/acme/items/i4",
+      revision: 4n,
+      generation: 1n,
+      deleted: false,
+      payload: { slug: "zig-nostatus", tags: ["zig"] },
+    },
+  ];
+
+  const capturedSpecs: Array<unknown> = [];
+  const transport: ZdbTransport = {
+    defaultClientId: "react-dx",
+    nextMutationId: () => "m-dx",
+    async executeQuery(): Promise<QueryResponse> {
+      return {
+        snapshotRevision: 4n,
+        databaseEpoch: 1n,
+        count: BigInt(docs.length),
+        items: docs,
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate(): Promise<MutationReceipt> {
+      return { revision: 5n, generation: 1n, status: ErrorCode.OK, result: ABSENT };
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+    async subscribe(_path, _kind, _cb, _cursor, spec) {
+      capturedSpecs.push(spec);
+      return {
+        ack: { subscriptionId: 1n, cursor: makeMockCursor(), snapshot: docs, deltas: [] },
+        unsubscribe: async () => {},
+      };
+    },
+  };
+
+  const store = new ZdbReactiveStore(transport);
+
+  async function runQuery(where: Array<{ field: string; op: any; value: ZdbValue }>) {
+    const opts = { where, realtime: true };
+    const unsub = store.subscribeQuery("/orgs/acme/items", opts, () => {});
+    for (let i = 0; i < 20; i++) {
+      if (!store.getQuerySnapshot("/orgs/acme/items", opts).loading) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const snap = store.getQuerySnapshot("/orgs/acme/items", opts);
+    unsub();
+    return snap;
+  }
+
+  // startsWith
+  const swSnap = await runQuery([{ field: "slug", op: "startsWith", value: "zig-" }]);
+  assert.deepEqual(
+    swSnap.items.map((x) => x.path).sort(),
+    ["/orgs/acme/items/i1", "/orgs/acme/items/i2", "/orgs/acme/items/i4"],
+  );
+
+  // array-contains-any
+  const acaSnap = await runQuery([{ field: "tags", op: "array-contains-any", value: ["react", "rust"] }]);
+  assert.deepEqual(
+    acaSnap.items.map((x) => x.path).sort(),
+    ["/orgs/acme/items/i2", "/orgs/acme/items/i3"],
+  );
+
+  // not-in: rejects absent field (i4), excludes draft/closed (i2, i3) -> only i1
+  const notInSnap = await runQuery([{ field: "status", op: "not-in", value: ["draft", "closed"] }]);
+  assert.deepEqual(
+    notInSnap.items.map((x) => x.path),
+    ["/orgs/acme/items/i1"],
+  );
+
+  // exists: true matches note: null (i1) & note: "done" (i3); exists: false matches absent (i2, i4)
+  const exTrue = await runQuery([{ field: "note", op: "exists", value: true }]);
+  assert.deepEqual(
+    exTrue.items.map((x) => x.path).sort(),
+    ["/orgs/acme/items/i1", "/orgs/acme/items/i3"],
+  );
+  const exFalse = await runQuery([{ field: "note", op: "exists", value: false }]);
+  assert.deepEqual(
+    exFalse.items.map((x) => x.path).sort(),
+    ["/orgs/acme/items/i2", "/orgs/acme/items/i4"],
+  );
+
+  // Verify wire FilterOp codes were sent to transport.subscribe
+  assert.equal(capturedSpecs.length, 5);
+  assert.equal((capturedSpecs[0] as any).filters[0].op, FilterOp.STARTS_WITH);
+  assert.equal((capturedSpecs[1] as any).filters[0].op, FilterOp.ARRAY_CONTAINS_ANY);
+  assert.equal((capturedSpecs[2] as any).filters[0].op, FilterOp.NOT_IN);
+  assert.equal((capturedSpecs[3] as any).filters[0].op, FilterOp.EXISTS);
+
+  store.dispose();
+});
+
+test("React store: rejects realtime subscriptions on hybrid/vector/aggregate/geo/collectionGroup while supporting one-shot queries", async () => {
+  let subscribeCalls = 0;
+  const capturedReqs: QueryRequest[] = [];
+  const transport: ZdbTransport = {
+    defaultClientId: "react-adv",
+    nextMutationId: () => "m-adv",
+    async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+      capturedReqs.push(req);
+      if (req.aggregate) {
+        return {
+          snapshotRevision: 10n,
+          databaseEpoch: 1n,
+          count: 0n,
+          items: [],
+          nextPageCursor: null,
+          includedRefs: [],
+          groups: [{ key: { dept: "eng" }, values: { total: 300 } }],
+        };
+      }
+      return {
+        snapshotRevision: 10n,
+        databaseEpoch: 1n,
+        count: 1n,
+        items: [
+          {
+            partitionId: "p0",
+            path: "/orgs/acme/docs/d1",
+            revision: 10n,
+            generation: 1n,
+            deleted: false,
+            payload: { title: "Hit" },
+            score: 0.91,
+            bm25Score: 2.4,
+            geoDistanceM: 120.5,
+          },
+        ],
+        nextPageCursor: null,
+        includedRefs: [],
+        scores: [0.91],
+        bm25Scores: [2.4],
+        geoDistancesM: [120.5],
+      };
+    },
+    async executeExplain() {
+      throw new Error("unused");
+    },
+    async executeMutate() {
+      throw new Error("unused");
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+    async subscribe() {
+      subscribeCalls++;
+      throw new Error("should never be called for unsupported realtime modes");
+    },
+  };
+
+  const store = new ZdbReactiveStore(transport);
+
+  // Realtime=true on aggregate -> surfaces ZdbError(INVALID_ARGUMENT) in subError and never calls subscribe()
+  const liveAggOpts = {
+    aggregate: { aggs: { total: { op: "sum" as const, field: "amount" } }, groupBy: ["dept"] },
+    realtime: true,
+  };
+  const unsub1 = store.subscribeQuery("/orgs/acme/orders", liveAggOpts, () => {});
+  for (let i = 0; i < 20; i++) {
+    const s = store.getQuerySnapshot("/orgs/acme/orders", liveAggOpts);
+    if (!s.loading && s.subError) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  const liveSnap = store.getQuerySnapshot("/orgs/acme/orders", liveAggOpts);
+  assert.equal(subscribeCalls, 0);
+  assert.ok(liveSnap.subError instanceof ZdbError);
+  assert.equal(liveSnap.subError.code, ErrorCode.INVALID_ARGUMENT);
+  assert.deepEqual(liveSnap.groups, [{ key: { dept: "eng" }, values: { total: 300 } }]);
+  unsub1();
+
+  // One-shot (realtime: false) hybrid query returns scores & bm25Scores with subError === null
+  const oneShotHybridOpts = {
+    fulltext: { field: "body", query: "zig" },
+    vector: { field: "emb", values: [1, 0] },
+    hybrid: { rrfK: 60 },
+    realtime: false,
+  };
+  const unsub2 = store.subscribeQuery("/orgs/acme/docs", oneShotHybridOpts, () => {});
+  for (let i = 0; i < 20; i++) {
+    if (!store.getQuerySnapshot("/orgs/acme/docs", oneShotHybridOpts).loading) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  const hybSnap = store.getQuerySnapshot("/orgs/acme/docs", oneShotHybridOpts);
+  assert.equal(subscribeCalls, 0);
+  assert.equal(hybSnap.subError, null);
+  assert.equal(hybSnap.error, null);
+  assert.deepEqual(hybSnap.scores, [0.91]);
+  assert.deepEqual(hybSnap.bm25Scores, [2.4]);
+  assert.equal(hybSnap.items[0].score, 0.91);
+  assert.equal(hybSnap.items[0].geoDistanceM, 120.5);
+  unsub2();
+
+  // Realtime=true on collectionGroup -> rejected cleanly
+  const cgOpts = { collectionGroup: { collectionId: "comments", scopePrefix: "/orgs/acme" }, realtime: true };
+  const unsub3 = store.subscribeQuery("/", cgOpts, () => {});
+  for (let i = 0; i < 20; i++) {
+    const s = store.getQuerySnapshot("/", cgOpts);
+    if (!s.loading && s.subError) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  const cgSnap = store.getQuerySnapshot("/", cgOpts);
+  assert.equal(subscribeCalls, 0);
+  assert.ok(cgSnap.subError instanceof ZdbError);
+  assert.equal(cgSnap.subError.code, ErrorCode.INVALID_ARGUMENT);
+  assert.equal(capturedReqs[capturedReqs.length - 1].collectionGroup?.collectionId, "comments");
+  unsub3();
+
+  store.dispose();
+});

@@ -19,6 +19,13 @@ pub const VectorMetric = enum(u8) {
     dot = 2,
 };
 
+pub const GeoCurve = enum(u8) {
+    hilbert64 = 0,
+};
+
+pub const default_geo_min_level: u8 = 4;
+pub const default_geo_max_level: u8 = 20;
+
 pub const SortDirection = enum(u8) {
     asc = 0,
     desc = 1,
@@ -36,6 +43,7 @@ pub const IndexKind = enum(u8) {
     array_contains = 2,
     fulltext = 3,
     vector = 4,
+    geo = 5,
 };
 
 pub const IndexField = struct {
@@ -55,6 +63,10 @@ pub const IndexDef = struct {
     vector_metric: VectorMetric = .cosine,
     vector_m: u16 = default_vector_m,
     vector_ef_construction: u16 = default_vector_ef_construction,
+    geo_curve: GeoCurve = .hilbert64,
+    geo_min_level: u8 = default_geo_min_level,
+    geo_max_level: u8 = default_geo_max_level,
+    collection_group: bool = false,
 };
 
 pub const FieldType = enum(u8) {
@@ -70,6 +82,7 @@ pub const FieldType = enum(u8) {
     reference = 9,
     array = 10,
     object = 11,
+    geo = 12,
 
     pub fn matches(self: FieldType, val: Value) bool {
         return switch (self) {
@@ -85,9 +98,53 @@ pub const FieldType = enum(u8) {
             .reference => val == .reference,
             .array => val == .array,
             .object => val == .object,
+            .geo => isValidGeoValue(val),
         };
     }
 };
+
+fn isValidGeoValue(val: Value) bool {
+    if (val != .object) return false;
+    const lat_v = val.getField("lat");
+    if (lat_v != .absent) {
+        const lng_v = blk: {
+            const a = val.getField("lng");
+            if (a != .absent) break :blk a;
+            break :blk val.getField("lon");
+        };
+        const lat: f64 = switch (lat_v) {
+            .float64 => |fl| fl,
+            .int64 => |iv| @floatFromInt(iv),
+            else => return false,
+        };
+        const lng: f64 = switch (lng_v) {
+            .float64 => |fl| fl,
+            .int64 => |iv| @floatFromInt(iv),
+            else => return false,
+        };
+        return std.math.isFinite(lat) and std.math.isFinite(lng) and
+            lat >= -90.0 and lat <= 90.0 and lng >= -180.0 and lng <= 180.0;
+    }
+    const type_v = val.getField("type");
+    if (type_v == .string and std.mem.eql(u8, type_v.string, "Point")) {
+        const coords_v = val.getField("coordinates");
+        if (coords_v == .array and coords_v.array.len >= 2) {
+            const lng: f64 = switch (coords_v.array[0]) {
+                .float64 => |fl| fl,
+                .int64 => |iv| @floatFromInt(iv),
+                else => return false,
+            };
+            const lat: f64 = switch (coords_v.array[1]) {
+                .float64 => |fl| fl,
+                .int64 => |iv| @floatFromInt(iv),
+                else => return false,
+            };
+            return std.math.isFinite(lat) and std.math.isFinite(lng) and
+                lat >= -90.0 and lat <= 90.0 and lng >= -180.0 and lng <= 180.0;
+        }
+    }
+    return false;
+}
 
 pub const FieldRule = struct {
     name: []const u8,

@@ -393,6 +393,10 @@ pub fn parseJsonFilterOp(s: []const u8) error{InvalidArgument}!wire.FilterOp {
     if (std.mem.eql(u8, s, ">=") or std.ascii.eqlIgnoreCase(s, "ge")) return .ge;
     if (std.ascii.eqlIgnoreCase(s, "in")) return .in;
     if (std.ascii.eqlIgnoreCase(s, "array_contains") or std.ascii.eqlIgnoreCase(s, "array-contains")) return .array_contains;
+    if (std.ascii.eqlIgnoreCase(s, "startsWith") or std.ascii.eqlIgnoreCase(s, "starts_with") or std.ascii.eqlIgnoreCase(s, "prefix")) return .starts_with;
+    if (std.ascii.eqlIgnoreCase(s, "array_contains_any") or std.ascii.eqlIgnoreCase(s, "array-contains-any")) return .array_contains_any;
+    if (std.ascii.eqlIgnoreCase(s, "not_in") or std.ascii.eqlIgnoreCase(s, "not-in")) return .not_in;
+    if (std.ascii.eqlIgnoreCase(s, "exists")) return .exists;
     return error.InvalidArgument;
 }
 

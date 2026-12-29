@@ -180,6 +180,30 @@ pub const IndexKeyComponent = struct {
     direction: SortDirection = .asc,
 };
 
+/// Encodes a `0x02` Geo index key:
+/// `0x02 | enc_bytes(partition_id) | index_id (u32 BE) | [prefix_comps...] | 0x0A | hilbert_u64_be | enc_bytes(record_path)`
+pub fn encodeGeoIndexKey(
+    allocator: Allocator,
+    partition_id: []const u8,
+    index_id: u32,
+    prefix_comps: []const IndexKeyComponent,
+    hilbert_u64: u64,
+    record_path: Path,
+) StorageCodecError![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    try buf.append(allocator, @backingInt(KeyFamily.index));
+    try encodeBytes(&buf, allocator, partition_id);
+    try encodeU32Be(&buf, allocator, index_id);
+    for (prefix_comps) |comp| {
+        try encodeKeyValueDirected(&buf, allocator, comp.value, comp.direction);
+    }
+    try buf.append(allocator, KeyValueTag.geo_cell);
+    try encodeU64Be(&buf, allocator, hilbert_u64);
+    try encodeBytes(&buf, allocator, record_path.bytes);
+    return buf.toOwnedSlice(allocator);
+}
+
 pub fn encodeIndexKey(
     allocator: Allocator,
     partition_id: []const u8,
@@ -254,6 +278,7 @@ pub const KeyValueTag = struct {
     pub const reference: u8 = 0x07;
     pub const array: u8 = 0x08;
     pub const object: u8 = 0x09;
+    pub const geo_cell: u8 = 0x0A;
 };
 
 const NumSubTag = struct {

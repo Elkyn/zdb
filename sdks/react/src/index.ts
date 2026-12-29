@@ -3,6 +3,7 @@ import type { ZdbTransport } from "../../typescript/src/builder.ts";
 import type { ConnectionState, MutationReceipt, ZdbValue } from "../../typescript/src/types.ts";
 import {
   ZdbReactiveStore,
+  type ReactiveAggregateOptions,
   type ReactiveDocOptions,
   type ReactiveDocState,
   type ReactiveFilterOp,
@@ -12,6 +13,7 @@ import {
 
 export {
   ZdbReactiveStore,
+  type ReactiveAggregateOptions,
   type ReactiveDocOptions,
   type ReactiveDocState,
   type ReactiveFilterOp,

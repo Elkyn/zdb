@@ -10,6 +10,15 @@ public enum WireConstants {
     public static let maxDecodedBytes: Int = 32 * 1024 * 1024
     public static let maxVectorFieldBytes: Int = 256
     public static let maxVectorDimensions: Int = 4096
+    public static let maxGeoFieldBytes: Int = 256
+    public static let maxAggGroupByFields: Int = 4
+    public static let maxAggExpressions: Int = 8
+    public static let maxAggAliasBytes: Int = 64
+    public static let maxQueryOrderBy: Int = 16
+    public static let defaultVectorM: UInt16 = 16
+    public static let defaultVectorEfConstruction: UInt16 = 100
+    public static let defaultGeoMinLevel: UInt8 = 4
+    public static let defaultGeoMaxLevel: UInt8 = 20
 }
 
 public enum MsgType: UInt8, Sendable, Equatable {
@@ -192,6 +201,10 @@ public enum FilterOp: UInt8, Sendable, Equatable, Codable {
     case ge = 5
     case `in` = 6
     case arrayContains = 7
+    case startsWith = 8
+    case arrayContainsAny = 9
+    case notIn = 10
+    case exists = 11
 
     public static func parse(_ s: String) throws -> FilterOp {
         switch s {
@@ -203,6 +216,10 @@ public enum FilterOp: UInt8, Sendable, Equatable, Codable {
         case ">=": return .ge
         case "in", "IN": return .in
         case "array-contains", "array_contains": return .arrayContains
+        case "startsWith", "starts_with", "starts-with": return .startsWith
+        case "array-contains-any", "array_contains_any", "arrayContainsAny": return .arrayContainsAny
+        case "not-in", "not_in", "notIn", "NOT_IN": return .notIn
+        case "exists", "EXISTS": return .exists
         default:
             throw ZdbError(code: .invalidArgument, message: "Unknown filter operator: \(s)")
         }
@@ -331,6 +348,333 @@ public struct VectorQuery: Sendable, Equatable, Codable {
     }
 }
 
+public enum FulltextMatchMode: UInt8, Sendable, Equatable, Codable {
+    case allTerms = 0
+    case anyTerm = 1
+
+    public static func parse(_ s: String) throws -> FulltextMatchMode {
+        switch s.lowercased() {
+        case "all", "all_terms", "allterms": return .allTerms
+        case "any", "any_term", "anyterm": return .anyTerm
+        default:
+            throw ZdbError(code: .invalidArgument, message: "Unknown FulltextMatchMode: \(s)")
+        }
+    }
+}
+
+public struct HybridRrfSpec: Sendable, Equatable, Codable {
+    public let bm25Only: Bool
+    public let rrfK: UInt32
+    public let bm25Weight: Float
+    public let vectorWeight: Float
+    public let bm25K1: Float
+    public let bm25B: Float
+    public let bm25K: UInt32
+    public let vectorK: UInt32
+    public let candidateMultiplier: UInt16
+    public let ftMatchMode: FulltextMatchMode
+
+    public init(
+        bm25Only: Bool = false,
+        rrfK: UInt32 = 60,
+        bm25Weight: Float = 1.0,
+        vectorWeight: Float? = nil,
+        bm25K1: Float = 1.2,
+        bm25B: Float = 0.75,
+        bm25K: UInt32 = 0,
+        vectorK: UInt32 = 0,
+        candidateMultiplier: UInt16 = 4,
+        ftMatchMode: FulltextMatchMode = .allTerms
+    ) {
+        self.bm25Only = bm25Only
+        self.rrfK = rrfK
+        self.bm25Weight = bm25Weight
+        self.vectorWeight = vectorWeight ?? (bm25Only ? 0.0 : 1.0)
+        self.bm25K1 = bm25K1
+        self.bm25B = bm25B
+        self.bm25K = bm25K
+        self.vectorK = vectorK
+        self.candidateMultiplier = candidateMultiplier
+        self.ftMatchMode = ftMatchMode
+    }
+
+    public func validate() throws {
+        guard bm25Weight.isFinite && vectorWeight.isFinite && bm25K1.isFinite && bm25B.isFinite else {
+            throw ZdbError(code: .invalidArgument, message: "HybridRrfSpec float parameters must be finite")
+        }
+    }
+}
+
+public enum AggOp: UInt8, Sendable, Equatable, Codable {
+    case count = 0
+    case sum = 1
+    case avg = 2
+    case min = 3
+    case max = 4
+
+    public static func parse(_ s: String) throws -> AggOp {
+        switch s.lowercased() {
+        case "count": return .count
+        case "sum": return .sum
+        case "avg": return .avg
+        case "min": return .min
+        case "max": return .max
+        default:
+            throw ZdbError(code: .invalidArgument, message: "Unknown AggOp: \(s)")
+        }
+    }
+}
+
+public struct AggExpr: Sendable, Equatable, Codable {
+    public let alias: String
+    public let op: AggOp
+    public let field: String?
+
+    public init(alias: String, op: AggOp, field: String? = nil) {
+        self.alias = alias
+        self.op = op
+        self.field = field
+    }
+
+    public static func count(_ alias: String = "count", field: String? = nil) -> AggExpr {
+        AggExpr(alias: alias, op: .count, field: field)
+    }
+
+    public static func sum(_ alias: String, field: String) -> AggExpr {
+        AggExpr(alias: alias, op: .sum, field: field)
+    }
+
+    public static func avg(_ alias: String, field: String) -> AggExpr {
+        AggExpr(alias: alias, op: .avg, field: field)
+    }
+
+    public static func min(_ alias: String, field: String) -> AggExpr {
+        AggExpr(alias: alias, op: .min, field: field)
+    }
+
+    public static func max(_ alias: String, field: String) -> AggExpr {
+        AggExpr(alias: alias, op: .max, field: field)
+    }
+}
+
+public struct AggregateSpec: Sendable, Equatable, Codable {
+    public let groupBy: [String]
+    public let aggs: [AggExpr]
+    public let groupLimit: UInt32?
+    public let groupOrderBy: [QueryOrderBy]
+
+    public init(
+        groupBy: [String] = [],
+        aggs: [AggExpr],
+        groupLimit: UInt32? = nil,
+        groupOrderBy: [QueryOrderBy] = []
+    ) {
+        self.groupBy = groupBy
+        self.aggs = aggs
+        self.groupLimit = groupLimit
+        self.groupOrderBy = groupOrderBy
+    }
+
+    public func validate() throws {
+        guard groupBy.count <= WireConstants.maxAggGroupByFields else {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "AggregateSpec groupBy exceeds max \(WireConstants.maxAggGroupByFields) fields"
+            )
+        }
+        for g in groupBy {
+            let n = g.utf8.count
+            guard n >= 1 && n <= 256 else {
+                throw ZdbError(code: .invalidArgument, message: "AggregateSpec groupBy field must be 1...256 UTF-8 bytes")
+            }
+        }
+        guard !aggs.isEmpty && aggs.count <= WireConstants.maxAggExpressions else {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "AggregateSpec aggs must have 1...\(WireConstants.maxAggExpressions) expressions"
+            )
+        }
+        for a in aggs {
+            let alen = a.alias.utf8.count
+            guard alen >= 1 && alen <= WireConstants.maxAggAliasBytes else {
+                throw ZdbError(
+                    code: .invalidArgument,
+                    message: "AggExpr alias must be 1...\(WireConstants.maxAggAliasBytes) UTF-8 bytes"
+                )
+            }
+            if let fld = a.field {
+                let flen = fld.utf8.count
+                guard flen >= 1 && flen <= 256 else {
+                    throw ZdbError(code: .invalidArgument, message: "AggExpr field must be 1...256 UTF-8 bytes")
+                }
+            }
+        }
+        guard groupOrderBy.count <= WireConstants.maxQueryOrderBy else {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "AggregateSpec groupOrderBy exceeds max \(WireConstants.maxQueryOrderBy) fields"
+            )
+        }
+    }
+}
+
+public struct AggregateGroup: Sendable, Equatable, Codable {
+    public let key: [String: ZdbValue]
+    public let values: [String: ZdbValue]
+
+    public init(key: [String: ZdbValue], values: [String: ZdbValue]) {
+        self.key = key
+        self.values = values
+    }
+}
+
+public struct AggregateResult: Sendable, Equatable, Codable {
+    public let aliases: [String]
+    public let groupBy: [String]
+    public let groups: [AggregateGroup]
+
+    public init(aliases: [String], groupBy: [String], groups: [AggregateGroup]) {
+        self.aliases = aliases
+        self.groupBy = groupBy
+        self.groups = groups
+    }
+}
+
+public enum GeoQueryKind: UInt8, Sendable, Equatable, Codable {
+    case near = 0
+    case withinBox = 1
+}
+
+public struct GeoNear: Sendable, Equatable, Codable {
+    public let lat: Double
+    public let lng: Double
+    public let radiusMeters: Double
+
+    public init(lat: Double, lng: Double, radiusMeters: Double) {
+        self.lat = lat
+        self.lng = lng
+        self.radiusMeters = radiusMeters
+    }
+}
+
+public struct GeoBox: Sendable, Equatable, Codable {
+    public let minLat: Double
+    public let minLng: Double
+    public let maxLat: Double
+    public let maxLng: Double
+
+    public init(minLat: Double, minLng: Double, maxLat: Double, maxLng: Double) {
+        self.minLat = minLat
+        self.minLng = minLng
+        self.maxLat = maxLat
+        self.maxLng = maxLng
+    }
+}
+
+public struct GeoQuery: Sendable, Equatable, Codable {
+    public let field: String
+    public let kind: GeoQueryKind
+    public let near: GeoNear?
+    public let box: GeoBox?
+
+    public init(field: String, kind: GeoQueryKind, near: GeoNear? = nil, box: GeoBox? = nil) {
+        self.field = field
+        self.kind = kind
+        self.near = near
+        self.box = box
+    }
+
+    public static func near(field: String, lat: Double, lng: Double, radiusMeters: Double) -> GeoQuery {
+        GeoQuery(field: field, kind: .near, near: GeoNear(lat: lat, lng: lng, radiusMeters: radiusMeters))
+    }
+
+    public static func withinBox(
+        field: String,
+        minLat: Double,
+        minLng: Double,
+        maxLat: Double,
+        maxLng: Double
+    ) -> GeoQuery {
+        GeoQuery(field: field, kind: .withinBox, box: GeoBox(minLat: minLat, minLng: minLng, maxLat: maxLat, maxLng: maxLng))
+    }
+
+    public func validate() throws {
+        let fieldBytes = field.utf8.count
+        guard fieldBytes >= 1 && fieldBytes <= WireConstants.maxGeoFieldBytes else {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "GeoQuery field must be 1...\(WireConstants.maxGeoFieldBytes) UTF-8 bytes (got \(fieldBytes))"
+            )
+        }
+        switch kind {
+        case .near:
+            guard let gn = near else {
+                throw ZdbError(code: .invalidArgument, message: "GeoQuery.near requires near parameters")
+            }
+            guard gn.lat.isFinite && gn.lng.isFinite && gn.radiusMeters.isFinite else {
+                throw ZdbError(code: .invalidArgument, message: "GeoQuery.near values must be finite")
+            }
+            guard gn.lat >= -90.0 && gn.lat <= 90.0 && gn.lng >= -180.0 && gn.lng <= 180.0 && gn.radiusMeters >= 0.0 else {
+                throw ZdbError(code: .invalidArgument, message: "GeoQuery.near coordinates or radius out of range")
+            }
+        case .withinBox:
+            guard let gb = box else {
+                throw ZdbError(code: .invalidArgument, message: "GeoQuery.withinBox requires box parameters")
+            }
+            guard gb.minLat.isFinite && gb.minLng.isFinite && gb.maxLat.isFinite && gb.maxLng.isFinite else {
+                throw ZdbError(code: .invalidArgument, message: "GeoQuery.withinBox values must be finite")
+            }
+            guard gb.minLat >= -90.0 && gb.minLat <= 90.0 && gb.maxLat >= -90.0 && gb.maxLat <= 90.0
+                && gb.minLng >= -180.0 && gb.minLng <= 180.0 && gb.maxLng >= -180.0 && gb.maxLng <= 180.0
+                && gb.minLat <= gb.maxLat else {
+                throw ZdbError(code: .invalidArgument, message: "GeoQuery.withinBox coordinates out of range")
+            }
+        }
+    }
+}
+
+public struct CollectionGroupSpec: Sendable, Equatable, Codable {
+    public let collectionId: String
+    public let scopePrefix: String?
+    public let minDepth: UInt16?
+    public let maxDepth: UInt16?
+
+    public init(
+        collectionId: String,
+        scopePrefix: String? = nil,
+        minDepth: UInt16? = nil,
+        maxDepth: UInt16? = nil
+    ) {
+        self.collectionId = collectionId
+        self.scopePrefix = scopePrefix
+        self.minDepth = minDepth
+        self.maxDepth = maxDepth
+    }
+
+    public static func isValidCollectionGroupId(_ cid: String) -> Bool {
+        let bytes = Array(cid.utf8)
+        guard !bytes.isEmpty && bytes.count <= ZdbPath.maxSegmentBytes else { return false }
+        if cid == "." || cid == ".." || cid == "*" { return false }
+        if bytes[0] == UInt8(ascii: "$") { return false }
+        for b in bytes {
+            if b == UInt8(ascii: "/") || b == 0 { return false }
+        }
+        return true
+    }
+
+    public func validate() throws {
+        guard Self.isValidCollectionGroupId(collectionId) else {
+            throw ZdbError(code: .invalidArgument, message: "Invalid collectionGroup collectionId: \(collectionId)")
+        }
+        if let sp = scopePrefix {
+            try ZdbPath.validate(sp)
+        }
+        if let minD = minDepth, let maxD = maxDepth, minD > maxD {
+            throw ZdbError(code: .invalidArgument, message: "CollectionGroupSpec minDepth (\(minD)) > maxDepth (\(maxD))")
+        }
+    }
+}
+
 public struct SubscribeQuerySpec: Sendable, Equatable, Codable {
     public let filters: [QueryFilter]
     public let orGroups: [[QueryFilter]]
@@ -368,6 +712,10 @@ public struct QueryRequest: Sendable, Equatable {
     public let orGroups: [[QueryFilter]]
     public let fulltext: FulltextQuery?
     public let vector: VectorQuery?
+    public let hybrid: HybridRrfSpec?
+    public let aggregate: AggregateSpec?
+    public let geo: GeoQuery?
+    public let collectionGroup: CollectionGroupSpec?
     public let orderBy: [QueryOrderBy]
     public let limit: UInt32?
     public let pageCursor: PageCursor?
@@ -384,6 +732,10 @@ public struct QueryRequest: Sendable, Equatable {
         orGroups: [[QueryFilter]] = [],
         fulltext: FulltextQuery? = nil,
         vector: VectorQuery? = nil,
+        hybrid: HybridRrfSpec? = nil,
+        aggregate: AggregateSpec? = nil,
+        geo: GeoQuery? = nil,
+        collectionGroup: CollectionGroupSpec? = nil,
         orderBy: [QueryOrderBy] = [],
         limit: UInt32? = nil,
         pageCursor: PageCursor? = nil,
@@ -399,6 +751,10 @@ public struct QueryRequest: Sendable, Equatable {
         self.orGroups = orGroups
         self.fulltext = fulltext
         self.vector = vector
+        self.hybrid = hybrid
+        self.aggregate = aggregate
+        self.geo = geo
+        self.collectionGroup = collectionGroup
         self.orderBy = orderBy
         self.limit = limit
         self.pageCursor = pageCursor
@@ -431,6 +787,10 @@ public struct QueryRequest: Sendable, Equatable {
             orGroups: orGroups,
             fulltext: fulltext,
             vector: vq,
+            hybrid: hybrid,
+            aggregate: aggregate,
+            geo: geo,
+            collectionGroup: collectionGroup,
             orderBy: orderBy,
             limit: limit,
             pageCursor: pageCursor,
@@ -439,6 +799,137 @@ public struct QueryRequest: Sendable, Equatable {
             includeRefs: includeRefs,
             exactGet: exactGet
         )
+    }
+
+    public func hybrid(_ spec: HybridRrfSpec = HybridRrfSpec()) throws -> QueryRequest {
+        try spec.validate()
+        return QueryRequest(
+            path: path,
+            shallow: shallow,
+            depth: depth,
+            filters: filters,
+            orGroups: orGroups,
+            fulltext: fulltext,
+            vector: vector,
+            hybrid: spec,
+            aggregate: aggregate,
+            geo: geo,
+            collectionGroup: collectionGroup,
+            orderBy: orderBy,
+            limit: limit,
+            pageCursor: pageCursor,
+            projection: projection,
+            countOnly: countOnly,
+            includeRefs: includeRefs,
+            exactGet: exactGet
+        )
+    }
+
+    public func aggregate(_ spec: AggregateSpec) throws -> QueryRequest {
+        try spec.validate()
+        return QueryRequest(
+            path: path,
+            shallow: shallow,
+            depth: depth,
+            filters: filters,
+            orGroups: orGroups,
+            fulltext: fulltext,
+            vector: vector,
+            hybrid: hybrid,
+            aggregate: spec,
+            geo: geo,
+            collectionGroup: collectionGroup,
+            orderBy: orderBy,
+            limit: limit,
+            pageCursor: pageCursor,
+            projection: projection,
+            countOnly: countOnly,
+            includeRefs: includeRefs,
+            exactGet: exactGet
+        )
+    }
+
+    public func nearGeo(
+        _ field: String,
+        lat: Double,
+        lng: Double,
+        radiusMeters: Double
+    ) throws -> QueryRequest {
+        let gq = GeoQuery.near(field: field, lat: lat, lng: lng, radiusMeters: radiusMeters)
+        try gq.validate()
+        return QueryRequest(
+            path: path,
+            shallow: shallow,
+            depth: depth,
+            filters: filters,
+            orGroups: orGroups,
+            fulltext: fulltext,
+            vector: vector,
+            hybrid: hybrid,
+            aggregate: aggregate,
+            geo: gq,
+            collectionGroup: collectionGroup,
+            orderBy: orderBy,
+            limit: limit,
+            pageCursor: pageCursor,
+            projection: projection,
+            countOnly: countOnly,
+            includeRefs: includeRefs,
+            exactGet: exactGet
+        )
+    }
+
+    public func withinBox(
+        _ field: String,
+        minLat: Double,
+        minLng: Double,
+        maxLat: Double,
+        maxLng: Double
+    ) throws -> QueryRequest {
+        let gq = GeoQuery.withinBox(
+            field: field,
+            minLat: minLat,
+            minLng: minLng,
+            maxLat: maxLat,
+            maxLng: maxLng
+        )
+        try gq.validate()
+        return QueryRequest(
+            path: path,
+            shallow: shallow,
+            depth: depth,
+            filters: filters,
+            orGroups: orGroups,
+            fulltext: fulltext,
+            vector: vector,
+            hybrid: hybrid,
+            aggregate: aggregate,
+            geo: gq,
+            collectionGroup: collectionGroup,
+            orderBy: orderBy,
+            limit: limit,
+            pageCursor: pageCursor,
+            projection: projection,
+            countOnly: countOnly,
+            includeRefs: includeRefs,
+            exactGet: exactGet
+        )
+    }
+
+    public static func collectionGroup(
+        _ collectionId: String,
+        scopePrefix: String? = nil,
+        minDepth: UInt16? = nil,
+        maxDepth: UInt16? = nil
+    ) throws -> QueryRequest {
+        let cg = CollectionGroupSpec(
+            collectionId: collectionId,
+            scopePrefix: scopePrefix,
+            minDepth: minDepth,
+            maxDepth: maxDepth
+        )
+        try cg.validate()
+        return QueryRequest(path: scopePrefix ?? "/", collectionGroup: cg)
     }
 }
 
@@ -493,6 +984,10 @@ public struct QueryResponse: Sendable, Equatable {
     public let nextPageCursor: PageCursor?
     public let includedRefs: [RefResult]
     public let distances: [Float]
+    public let scores: [Float]
+    public let bm25Scores: [Float]
+    public let aggregateResult: AggregateResult?
+    public let geoDistances: [Float]
 
     public init(
         snapshotRevision: UInt64,
@@ -501,7 +996,11 @@ public struct QueryResponse: Sendable, Equatable {
         items: [RecordEnvelope],
         nextPageCursor: PageCursor? = nil,
         includedRefs: [RefResult] = [],
-        distances: [Float] = []
+        distances: [Float] = [],
+        scores: [Float] = [],
+        bm25Scores: [Float] = [],
+        aggregateResult: AggregateResult? = nil,
+        geoDistances: [Float] = []
     ) {
         self.snapshotRevision = snapshotRevision
         self.databaseEpoch = databaseEpoch
@@ -510,6 +1009,10 @@ public struct QueryResponse: Sendable, Equatable {
         self.nextPageCursor = nextPageCursor
         self.includedRefs = includedRefs
         self.distances = distances
+        self.scores = scores
+        self.bm25Scores = bm25Scores
+        self.aggregateResult = aggregateResult
+        self.geoDistances = geoDistances
     }
 }
 
@@ -813,6 +1316,10 @@ public enum PlanKind: UInt8, Sendable, Equatable {
     case shortCircuitDenied = 4
     case fulltextIndexScan = 5
     case vectorIndexScan = 6
+    case hybridRrfScan = 7
+    case aggregateScan = 8
+    case geoIndexScan = 9
+    case collectionGroupScan = 10
 }
 
 public struct ExplainReport: Sendable, Equatable {
@@ -852,6 +1359,7 @@ public enum IndexKind: UInt8, Sendable, Equatable {
     case arrayContains = 2
     case fulltext = 3
     case vector = 4
+    case geo = 5
 
     public var jsonName: String {
         switch self {
@@ -860,6 +1368,7 @@ public enum IndexKind: UInt8, Sendable, Equatable {
         case .arrayContains: return "array_contains"
         case .fulltext: return "fulltext"
         case .vector: return "vector"
+        case .geo: return "geo"
         }
     }
 }
@@ -896,6 +1405,14 @@ public struct IndexDef: Sendable, Equatable {
     public let state: IndexState
     public let maxArrayIndexElements: UInt32
     public let fields: [IndexFieldDef]
+    public let vectorDimensions: UInt32
+    public let vectorMetric: VectorMetric
+    public let vectorM: UInt16
+    public let vectorEfConstruction: UInt16
+    public let geoCurve: UInt8
+    public let geoMinLevel: UInt8
+    public let geoMaxLevel: UInt8
+    public let collectionGroup: Bool
 
     public init(
         id: UInt32,
@@ -904,7 +1421,15 @@ public struct IndexDef: Sendable, Equatable {
         kind: IndexKind = .scalar,
         state: IndexState = .ready,
         maxArrayIndexElements: UInt32 = 64,
-        fields: [IndexFieldDef]
+        fields: [IndexFieldDef],
+        vectorDimensions: UInt32 = 0,
+        vectorMetric: VectorMetric = .cosine,
+        vectorM: UInt16 = WireConstants.defaultVectorM,
+        vectorEfConstruction: UInt16 = WireConstants.defaultVectorEfConstruction,
+        geoCurve: UInt8 = 0,
+        geoMinLevel: UInt8 = WireConstants.defaultGeoMinLevel,
+        geoMaxLevel: UInt8 = WireConstants.defaultGeoMaxLevel,
+        collectionGroup: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -913,6 +1438,14 @@ public struct IndexDef: Sendable, Equatable {
         self.state = state
         self.maxArrayIndexElements = maxArrayIndexElements
         self.fields = fields
+        self.vectorDimensions = vectorDimensions
+        self.vectorMetric = vectorMetric
+        self.vectorM = vectorM
+        self.vectorEfConstruction = vectorEfConstruction
+        self.geoCurve = geoCurve
+        self.geoMinLevel = geoMinLevel
+        self.geoMaxLevel = geoMaxLevel
+        self.collectionGroup = collectionGroup
     }
 }
 
@@ -1514,7 +2047,8 @@ public enum WireCodec {
 
     private static func encodeQueryPayload(_ req: QueryRequest) throws -> Data {
         var w = ByteWriter(capacity: 256)
-        w.writeString(req.path)
+        let wirePath = req.collectionGroup != nil ? (req.collectionGroup!.scopePrefix ?? "/") : req.path
+        w.writeString(wirePath)
         let hasOrGroups = !req.orGroups.isEmpty
         let hasFulltext = req.fulltext != nil
         var flags: UInt8 = 0
@@ -1571,22 +2105,109 @@ public enum WireCodec {
             w.writeString(ft.field)
             w.writeString(ft.query)
         }
-        // Backwards-compatible trailing extension block (ext_flags bit 0x01 = vector similarity query)
-        if let vq = req.vector {
-            try vq.validate()
-            w.writeU8(0x01)
-            w.writeString(vq.field)
-            w.writeU8(vq.metric.rawValue)
-            w.writeU16(vq.efSearch)
-            if let maxD = vq.maxDistance {
-                w.writeU8(1)
-                w.writeF32(maxD)
-            } else {
-                w.writeU8(0)
+        // Backwards-compatible trailing extension block (`ext_flags` in strict ascending bit order):
+        // 0x01 = VectorQuery, 0x02 = HybridRrfSpec, 0x04 = AggregateSpec, 0x08 = GeoQuery, 0x10 = CollectionGroupSpec
+        var extFlags: UInt8 = 0
+        if req.vector != nil { extFlags |= 0x01 }
+        if req.hybrid != nil { extFlags |= 0x02 }
+        if req.aggregate != nil { extFlags |= 0x04 }
+        if req.geo != nil { extFlags |= 0x08 }
+        if req.collectionGroup != nil { extFlags |= 0x10 }
+        if extFlags != 0 {
+            w.writeU8(extFlags)
+            if let vq = req.vector {
+                try vq.validate()
+                w.writeString(vq.field)
+                w.writeU8(vq.metric.rawValue)
+                w.writeU16(vq.efSearch)
+                if let maxD = vq.maxDistance {
+                    w.writeU8(1)
+                    w.writeF32(maxD)
+                } else {
+                    w.writeU8(0)
+                }
+                w.writeU32(UInt32(vq.values.count))
+                for v in vq.values {
+                    w.writeF32(v)
+                }
             }
-            w.writeU32(UInt32(vq.values.count))
-            for v in vq.values {
-                w.writeF32(v)
+            if let hyb = req.hybrid {
+                try hyb.validate()
+                let cfgFlags: UInt8 = hyb.bm25Only ? 0x01 : 0x00
+                w.writeU8(cfgFlags)
+                w.writeU32(hyb.rrfK)
+                w.writeF32(hyb.bm25Weight)
+                w.writeF32(hyb.vectorWeight)
+                w.writeF32(hyb.bm25K1)
+                w.writeF32(hyb.bm25B)
+                w.writeU32(hyb.bm25K)
+                w.writeU32(hyb.vectorK)
+                w.writeU16(hyb.candidateMultiplier)
+                w.writeU8(hyb.ftMatchMode.rawValue)
+            }
+            if let agg = req.aggregate {
+                try agg.validate()
+                w.writeU32(UInt32(agg.groupBy.count))
+                for gb in agg.groupBy {
+                    w.writeString(gb)
+                }
+                w.writeU32(UInt32(agg.aggs.count))
+                for a in agg.aggs {
+                    w.writeString(a.alias)
+                    w.writeU8(a.op.rawValue)
+                    if let fld = a.field {
+                        w.writeU8(1)
+                        w.writeString(fld)
+                    } else {
+                        w.writeU8(0)
+                    }
+                }
+                if let gl = agg.groupLimit {
+                    w.writeU8(1)
+                    w.writeU32(gl)
+                } else {
+                    w.writeU8(0)
+                }
+                w.writeU32(UInt32(agg.groupOrderBy.count))
+                for ob in agg.groupOrderBy {
+                    w.writeString(ob.field)
+                    w.writeU8(ob.direction.rawValue)
+                }
+            }
+            if let gq = req.geo {
+                try gq.validate()
+                w.writeString(gq.field)
+                w.writeU8(gq.kind.rawValue)
+                switch gq.kind {
+                case .near:
+                    let gn = gq.near!
+                    w.writeF64(gn.lat)
+                    w.writeF64(gn.lng)
+                    w.writeF64(gn.radiusMeters)
+                case .withinBox:
+                    let gb = gq.box!
+                    w.writeF64(gb.minLat)
+                    w.writeF64(gb.minLng)
+                    w.writeF64(gb.maxLat)
+                    w.writeF64(gb.maxLng)
+                }
+            }
+            if let cg = req.collectionGroup {
+                try cg.validate()
+                w.writeString(cg.collectionId)
+                if let sp = cg.scopePrefix {
+                    w.writeU8(1)
+                    w.writeString(sp)
+                } else {
+                    w.writeU8(0)
+                }
+                if cg.minDepth != nil || cg.maxDepth != nil {
+                    w.writeU8(1)
+                    w.writeU16(cg.minDepth ?? 0)
+                    w.writeU16(cg.maxDepth ?? 0)
+                } else {
+                    w.writeU8(0)
+                }
             }
         }
         return w.data
@@ -1628,6 +2249,10 @@ public enum WireCodec {
             includedRefs.append(RefResult(path: path, status: status, record: record))
         }
         var distances: [Float] = []
+        var scores: [Float] = []
+        var bm25Scores: [Float] = []
+        var aggregateResult: AggregateResult? = nil
+        var geoDistances: [Float] = []
         if r.remaining >= 1 {
             let extFlags = try r.readU8()
             if (extFlags & 0x01) != 0 {
@@ -1638,6 +2263,66 @@ public enum WireCodec {
                     distances.append(try r.readF32())
                 }
             }
+            if (extFlags & 0x02) != 0 {
+                let scoreFlags = try r.readU8()
+                let hasBm25 = (scoreFlags & 0x01) != 0
+                let elemBytes = hasBm25 ? 8 : 4
+                let scoreCount = try r.validateCount(try r.readU32(), minElemBytes: elemBytes, estDecodedElemBytes: elemBytes)
+                try r.chargeBytes(scoreCount * elemBytes)
+                scores.reserveCapacity(scoreCount)
+                if hasBm25 { bm25Scores.reserveCapacity(scoreCount) }
+                for _ in 0..<scoreCount {
+                    scores.append(try r.readF32())
+                    if hasBm25 {
+                        bm25Scores.append(try r.readF32())
+                    }
+                }
+            }
+            if (extFlags & 0x04) != 0 {
+                let rawGroupCount = try r.readU32()
+                let aliasCount = try r.validateCount(try r.readU32(), minElemBytes: 4, estDecodedElemBytes: 16)
+                var aliases: [String] = []
+                aliases.reserveCapacity(aliasCount)
+                for _ in 0..<aliasCount {
+                    try r.chargeNodes(1)
+                    aliases.append(try r.readString())
+                }
+                let gbCount = try r.validateCount(try r.readU32(), minElemBytes: 4, estDecodedElemBytes: 16)
+                var groupBy: [String] = []
+                groupBy.reserveCapacity(gbCount)
+                for _ in 0..<gbCount {
+                    try r.chargeNodes(1)
+                    groupBy.append(try r.readString())
+                }
+                let minGroupBytes = max(1, gbCount + aliasCount)
+                let groupCount = try r.validateCount(rawGroupCount, minElemBytes: minGroupBytes, estDecodedElemBytes: max(16, (gbCount + aliasCount) * 16))
+                var groups: [AggregateGroup] = []
+                groups.reserveCapacity(groupCount)
+                for _ in 0..<groupCount {
+                    try r.chargeNodes(1)
+                    var keyMap: [String: ZdbValue] = [:]
+                    for gb in groupBy {
+                        let kv = try readValue(from: &r, depth: 0)
+                        if !kv.isAbsent {
+                            keyMap[gb] = kv
+                        }
+                    }
+                    var valMap: [String: ZdbValue] = [:]
+                    for al in aliases {
+                        valMap[al] = try readValue(from: &r, depth: 0)
+                    }
+                    groups.append(AggregateGroup(key: keyMap, values: valMap))
+                }
+                aggregateResult = AggregateResult(aliases: aliases, groupBy: groupBy, groups: groups)
+            }
+            if (extFlags & 0x08) != 0 {
+                let gdCount = try r.validateCount(try r.readU32(), minElemBytes: 4, estDecodedElemBytes: 4)
+                try r.chargeBytes(gdCount * 4)
+                geoDistances.reserveCapacity(gdCount)
+                for _ in 0..<gdCount {
+                    geoDistances.append(try r.readF32())
+                }
+            }
         }
         return QueryResponse(
             snapshotRevision: snapshotRevision,
@@ -1646,7 +2331,11 @@ public enum WireCodec {
             items: items,
             nextPageCursor: nextPageCursor,
             includedRefs: includedRefs,
-            distances: distances
+            distances: distances,
+            scores: scores,
+            bm25Scores: bm25Scores,
+            aggregateResult: aggregateResult,
+            geoDistances: geoDistances
         )
     }
 
@@ -1922,6 +2611,23 @@ public enum WireCodec {
         for f in def.fields {
             w.writeString(f.name)
             w.writeU8(f.direction.rawValue)
+        }
+        if def.kind == .vector {
+            w.writeU32(def.vectorDimensions)
+            w.writeU8(def.vectorMetric.rawValue)
+            w.writeU16(def.vectorM)
+            w.writeU16(def.vectorEfConstruction)
+        }
+        if def.kind == .geo || def.collectionGroup {
+            var v3Flags: UInt8 = 0
+            if def.kind == .geo { v3Flags |= 0x02 }
+            if def.collectionGroup { v3Flags |= 0x04 }
+            w.writeU8(v3Flags)
+            if (v3Flags & 0x02) != 0 {
+                w.writeU8(def.geoCurve)
+                w.writeU8(def.geoMinLevel)
+                w.writeU8(def.geoMaxLevel)
+            }
         }
         return w.data
     }

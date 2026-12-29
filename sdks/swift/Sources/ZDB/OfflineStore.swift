@@ -246,6 +246,27 @@ public final class BoundaryRegistry: @unchecked Sendable {
         // 3. Zero-config auto-boundary fallback: root segment
         return isAuto ? segs[0] : nil
     }
+
+    /// Checks whether `path` is an exact record boundary (matching Zig `BoundaryRegistry.isRecordBoundary`).
+    public func isRecordBoundary(_ path: String) -> Bool {
+        guard ZdbPath.isValid(path), path != "/" else { return false }
+        let segs = path.dropFirst().split(separator: "/").map(String.init)
+        guard segs.count >= 2 else { return false }
+        lock.lock()
+        let currentRules = rules
+        lock.unlock()
+        for rule in currentRules where rule.segments.count == segs.count {
+            var matched = true
+            for (idx, rseg) in rule.segments.enumerated() {
+                if case .literal(let lit) = rseg, segs[idx] != lit {
+                    matched = false
+                    break
+                }
+            }
+            if matched { return true }
+        }
+        return (segs.count % 2) == 0
+    }
 }
 
 public struct PendingMutation: Sendable, Equatable, Codable {
@@ -1442,8 +1463,9 @@ public final class OfflineStore: @unchecked Sendable {
         }
 
         let overlaidRecords = buildOverlaidRecordsLocked(startingFrom: records)
-        let matches = filterSortLimitRecords(overlaidRecords.values, req: req)
-        let pending = hasPendingWritesLocked(at: req.path)
+        let (matches, geoDistances) = filterSortLimitRecordsWithGeo(overlaidRecords.values, req: req)
+        let scopePath = req.collectionGroup?.scopePrefix ?? req.path
+        let pending = hasPendingWritesLocked(at: scopePath)
         let refs = req.includeRefs.isEmpty
             ? []
             : resolveIncludedRefsLocked(items: matches, includeRefs: req.includeRefs, records: overlaidRecords)
@@ -1455,7 +1477,8 @@ public final class OfflineStore: @unchecked Sendable {
             pendingWrites: pending,
             revision: maxRevisionLocked(),
             databaseEpoch: meta.databaseEpoch,
-            includedRefs: refs
+            includedRefs: refs,
+            geoDistances: geoDistances
         )
     }
 
@@ -1470,37 +1493,88 @@ public final class OfflineStore: @unchecked Sendable {
             base[item.path] = item
         }
         let overlaid = buildOverlaidRecordsLocked(startingFrom: base)
-        return filterSortLimitRecords(overlaid.values, req: req)
+        return filterSortLimitRecordsWithGeo(overlaid.values, req: req).items
     }
 
-    private func filterSortLimitRecords<S: Sequence>(_ items: S, req: QueryRequest) -> [RecordEnvelope]
-    where S.Element == RecordEnvelope {
-        let prefix = req.path
-        var matches: [RecordEnvelope] = []
+    private func filterSortLimitRecordsWithGeo<S: Sequence>(
+        _ items: S,
+        req: QueryRequest
+    ) -> (items: [RecordEnvelope], geoDistances: [Float]) where S.Element == RecordEnvelope {
+        var candidates: [(env: RecordEnvelope, geoDist: Float?)] = []
         for env in items where !env.deleted {
-            if Self.matchesCollectionScope(recordPath: env.path, queryPath: prefix, shallow: req.shallow, depth: req.depth) {
-                if Self.matchesFilters(env: env, filters: req.filters) {
-                    matches.append(env)
+            if let cg = req.collectionGroup {
+                if !matchesCollectionGroupPath(cg, recordPath: env.path) { continue }
+            } else {
+                if !Self.matchesCollectionScope(recordPath: env.path, queryPath: req.path, shallow: req.shallow, depth: req.depth) {
+                    continue
                 }
             }
+            if !Self.matchesFilters(env: env, filters: req.filters) { continue }
+            if !req.orGroups.isEmpty {
+                let anyOrMatched = req.orGroups.contains { grp in
+                    Self.matchesFilters(env: env, filters: grp)
+                }
+                if !anyOrMatched { continue }
+            }
+            var geoDist: Float? = nil
+            if let gq = req.geo {
+                let fval = Self.extractField(from: env.payload, fieldPath: gq.field)
+                guard let pt = Self.extractGeoPoint(from: fval) else { continue }
+                switch gq.kind {
+                case .near:
+                    guard let gn = gq.near else { continue }
+                    let d = Self.haversineMeters(lat1: gn.lat, lng1: gn.lng, lat2: pt.lat, lng2: pt.lng)
+                    if d > gn.radiusMeters { continue }
+                    geoDist = Float(d)
+                case .withinBox:
+                    guard let gb = gq.box else { continue }
+                    if !Self.pointInGeoBox(lat: pt.lat, lng: pt.lng, box: gb) { continue }
+                }
+            }
+            candidates.append((env, geoDist))
         }
 
-        matches.sort { a, b in
+        let sortByGeoDistance = (req.geo?.kind == .near && req.orderBy.isEmpty)
+        candidates.sort { a, b in
+            if sortByGeoDistance {
+                let da = a.geoDist ?? Float.greatestFiniteMagnitude
+                let db = b.geoDist ?? Float.greatestFiniteMagnitude
+                if da != db { return da < db }
+                return a.env.path < b.env.path
+            }
             for ob in req.orderBy {
-                let va = Self.extractField(from: a.payload, fieldPath: ob.field)
-                let vb = Self.extractField(from: b.payload, fieldPath: ob.field)
+                let va = Self.extractField(from: a.env.payload, fieldPath: ob.field)
+                let vb = Self.extractField(from: b.env.payload, fieldPath: ob.field)
                 let ord = ZdbValue.compare(va, vb)
                 if ord != .orderedSame {
                     return ob.direction == .asc ? (ord == .orderedAscending) : (ord == .orderedDescending)
                 }
             }
-            return a.path < b.path
+            return a.env.path < b.env.path
         }
 
-        if let limit = req.limit, matches.count > Int(limit) {
-            matches = Array(matches.prefix(Int(limit)))
+        if let limit = req.limit, candidates.count > Int(limit) {
+            candidates = Array(candidates.prefix(Int(limit)))
         }
-        return matches
+        let outItems = candidates.map { $0.env }
+        let outDists: [Float] = (req.geo?.kind == .near) ? candidates.compactMap { $0.geoDist } : []
+        return (outItems, outDists)
+    }
+
+    internal func matchesCollectionGroupPath(_ cg: CollectionGroupSpec, recordPath: String) -> Bool {
+        guard ZdbPath.isValid(recordPath), recordPath != "/" else { return false }
+        let segs = recordPath.dropFirst().split(separator: "/").map(String.init)
+        guard segs.count >= 2 else { return false }
+        // Direct parent basename must equal collectionId (and parent is non-root since segs.count >= 2)
+        guard segs[segs.count - 2] == cg.collectionId else { return false }
+        guard boundaries.isRecordBoundary(recordPath) else { return false }
+        if let sp = cg.scopePrefix, sp != "/" {
+            guard Self.isPrefix(sp, of: recordPath), recordPath != sp else { return false }
+        }
+        let d = UInt16(segs.count)
+        if let minD = cg.minDepth, d < minD { return false }
+        if let maxD = cg.maxDepth, d > maxD { return false }
+        return true
     }
 
     private func resolveIncludedRefsLocked(
@@ -1850,7 +1924,16 @@ public final class OfflineStore: @unchecked Sendable {
 
     private static func matchesFilters(env: RecordEnvelope, filters: [QueryFilter]) -> Bool {
         for f in filters {
-            let fieldVal = extractField(from: env.payload, fieldPath: f.field)
+            let fieldVal: ZdbValue = (f.field == "__path__")
+                ? .string(env.path)
+                : extractField(from: env.payload, fieldPath: f.field)
+            // MUST check `.exists` BEFORE checking `.absent` (matching core/query/executor.zig)
+            if f.op == .exists {
+                guard case .bool(let expected) = f.value else { return false }
+                let present = !fieldVal.isAbsent
+                if present != expected { return false }
+                continue
+            }
             if fieldVal.isAbsent { return false }
             let cmp = ZdbValue.compare(fieldVal, f.value)
             switch f.op {
@@ -1866,9 +1949,87 @@ public final class OfflineStore: @unchecked Sendable {
             case .arrayContains:
                 guard case .array(let items) = fieldVal else { return false }
                 if !items.contains(where: { ZdbValue.compare($0, f.value) == .orderedSame }) { return false }
+            case .startsWith:
+                guard case .string(let s) = fieldVal, case .string(let prefix) = f.value else { return false }
+                if !s.utf8.starts(with: prefix.utf8) { return false }
+            case .arrayContainsAny:
+                guard case .array(let items) = fieldVal,
+                      case .array(let cands) = f.value,
+                      !cands.isEmpty else { return false }
+                let matched = items.contains { elem in
+                    cands.contains { ZdbValue.compare(elem, $0) == .orderedSame }
+                }
+                if !matched { return false }
+            case .notIn:
+                guard case .array(let cands) = f.value else { return false }
+                if cands.contains(where: { ZdbValue.compare(fieldVal, $0) == .orderedSame }) { return false }
+            case .exists:
+                break
             }
         }
         return true
+    }
+
+    /// WGS-84 mean spherical Earth radius in meters (matching `core/partition/geo.zig`).
+    public static let earthRadiusMeters: Double = 6_371_000.0
+
+    /// Exact WGS-84 spherical Haversine distance in meters.
+    public static func haversineMeters(lat1: Double, lng1: Double, lat2: Double, lng2: Double) -> Double {
+        let rad = Double.pi / 180.0
+        let rLat1 = lat1 * rad
+        let rLat2 = lat2 * rad
+        let dLat = (lat2 - lat1) * rad
+        let dLng = (lng2 - lng1) * rad
+        let sinDLat = sin(dLat * 0.5)
+        let sinDLng = sin(dLng * 0.5)
+        let a = sinDLat * sinDLat + cos(rLat1) * cos(rLat2) * sinDLng * sinDLng
+        let aClamped = min(1.0, max(0.0, a))
+        let c = 2.0 * atan2(sqrt(aClamped), sqrt(1.0 - aClamped))
+        return earthRadiusMeters * c
+    }
+
+    /// Exact bounding box check supporting anti-meridian wrap (`minLng > maxLng`).
+    public static func pointInGeoBox(lat: Double, lng: Double, box: GeoBox) -> Bool {
+        if lat < box.minLat || lat > box.maxLat { return false }
+        if box.minLng <= box.maxLng {
+            return lng >= box.minLng && lng <= box.maxLng
+        }
+        return lng >= box.minLng || lng <= box.maxLng
+    }
+
+    private static func valueToFiniteDouble(_ v: ZdbValue) -> Double? {
+        let d: Double
+        switch v {
+        case .float64(let f): d = f
+        case .int64(let i): d = Double(i)
+        default: return nil
+        }
+        guard d.isFinite else { return nil }
+        return d == 0.0 ? 0.0 : d
+    }
+
+    /// Extracts a validated `(lat, lng)` from `{ lat, lng }` / `{ lat, lon }` or GeoJSON Point `{ type: "Point", coordinates: [lng, lat] }`.
+    public static func extractGeoPoint(from val: ZdbValue) -> (lat: Double, lng: Double)? {
+        guard case .object(let fields) = val else { return nil }
+        if let latV = fields["lat"], !latV.isAbsent {
+            let lngV = fields["lng"].flatMap({ $0.isAbsent ? nil : $0 }) ?? fields["lon"]
+            guard let lv = lngV, !lv.isAbsent,
+                  let lat = valueToFiniteDouble(latV),
+                  let lng = valueToFiniteDouble(lv),
+                  lat >= -90.0 && lat <= 90.0 && lng >= -180.0 && lng <= 180.0 else {
+                return nil
+            }
+            return (lat, lng)
+        }
+        if case .string("Point") = fields["type"],
+           case .array(let coords) = fields["coordinates"],
+           coords.count >= 2,
+           let lng = valueToFiniteDouble(coords[0]),
+           let lat = valueToFiniteDouble(coords[1]),
+           lat >= -90.0 && lat <= 90.0 && lng >= -180.0 && lng <= 180.0 {
+            return (lat, lng)
+        }
+        return nil
     }
 
     private static func isPrefix(_ prefix: String, of path: String) -> Bool {

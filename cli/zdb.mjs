@@ -15,14 +15,27 @@ const __dirname = path.dirname(__filename);
 const args = process.argv.slice(2);
 const cmd = args[0] || "help";
 
-const INDEX_KIND_TO_CODE = { scalar: 0, composite: 1, array_contains: 2, fulltext: 3, vector: 4 };
-const CODE_TO_INDEX_KIND = ["scalar", "composite", "array_contains", "fulltext", "vector"];
+const INDEX_KIND_TO_CODE = { scalar: 0, composite: 1, array_contains: 2, fulltext: 3, vector: 4, geo: 5 };
+const CODE_TO_INDEX_KIND = ["scalar", "composite", "array_contains", "fulltext", "vector", "geo"];
 const VECTOR_METRIC_TO_CODE = { cosine: 0, l2: 1, dot: 2 };
 const VALID_VECTOR_METRICS = new Set(["cosine", "l2", "dot"]);
 const INDEX_STATE_TO_CODE = { building: 0, ready: 1, dropping: 2 };
 const CODE_TO_INDEX_STATE = ["building", "ready", "dropping"];
 const DIR_TO_CODE = { asc: 0, desc: 1 };
 const CODE_TO_DIR = ["asc", "desc"];
+
+function parseStrictFloat(raw, flagName, min = -Infinity, max = Infinity) {
+  const s = String(raw ?? "").trim();
+  if (!s) {
+    throw new Error(`Invalid ${flagName} "${raw}"; expected finite number`);
+  }
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < min || n > max) {
+    const range = Number.isFinite(min) || Number.isFinite(max) ? ` in ${min}..${max}` : "";
+    throw new Error(`Invalid ${flagName} "${raw}"; expected finite number${range}`);
+  }
+  return n;
+}
 
 function parseStrictInt(raw, flagName, min, max) {
   const s = String(raw ?? "").trim();
@@ -63,6 +76,149 @@ function getFlag(name, fallback = "", argv = args) {
     }
   }
   return fallback;
+}
+
+function getAllFlags(name, argv = args) {
+  const prefixes = name.length === 1 ? [`-${name}`, `--${name}`] : [`--${name}`];
+  const out = [];
+  for (let i = 1; i < argv.length; i++) {
+    for (const p of prefixes) {
+      if (argv[i] === p && i + 1 < argv.length) {
+        out.push(argv[i + 1]);
+        i++;
+        break;
+      }
+      if (argv[i].startsWith(`${p}=`)) {
+        out.push(argv[i].slice(p.length + 1));
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+function parseScalarCliValue(raw) {
+  const s = String(raw ?? "").trim();
+  if (s === "") return "";
+  if (s === "true") return true;
+  if (s === "false") return false;
+  if (s === "null") return null;
+  if (/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(s)) {
+    const n = Number(s);
+    if (Number.isFinite(n)) return n;
+  }
+  if ((s.startsWith("{") && s.endsWith("}")) || (s.startsWith("[") && s.endsWith("]")) || (s.startsWith('"') && s.endsWith('"'))) {
+    try {
+      return JSON.parse(s);
+    } catch {
+      /* fall through to plain string */
+    }
+  }
+  return s;
+}
+
+const WHERE_OP_ALIASES = {
+  "==": "==",
+  eq: "==",
+  "!=": "!=",
+  ne: "!=",
+  "<": "<",
+  lt: "<",
+  "<=": "<=",
+  le: "<=",
+  ">": ">",
+  gt: ">",
+  ">=": ">=",
+  ge: ">=",
+  in: "in",
+  "not-in": "not-in",
+  not_in: "not-in",
+  "array-contains": "array_contains",
+  array_contains: "array_contains",
+  "array-contains-any": "array-contains-any",
+  array_contains_any: "array-contains-any",
+  startswith: "startsWith",
+  starts_with: "startsWith",
+  prefix: "startsWith",
+  exists: "exists",
+};
+
+function parseWhereClause(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) throw new Error("Empty --where clause");
+
+  let field = "";
+  let opRaw = "";
+  let valRaw = "";
+
+  const m = s.match(/^(\S+)\s+(\S+)(?:\s+([\s\S]*))?$/);
+  if (m) {
+    field = m[1];
+    opRaw = m[2];
+    valRaw = m[3] !== undefined ? m[3].trim() : "";
+  } else {
+    const compact = s.match(/^([^\s!=<>]+)(==|!=|<=|>=|<|>)(.+)$/);
+    if (!compact) {
+      throw new Error(`Invalid --where clause "${raw}"; expected "<field> <op> <value>"`);
+    }
+    field = compact[1].trim();
+    opRaw = compact[2];
+    valRaw = compact[3].trim();
+  }
+
+  const canonicalOp = WHERE_OP_ALIASES[opRaw.toLowerCase()];
+  if (!canonicalOp) {
+    throw new Error(
+      `Invalid --where operator "${opRaw}"; expected ==|!=|<|<=|>|>=|in|not-in|array-contains|array-contains-any|startsWith|exists`,
+    );
+  }
+
+  let value;
+  if (canonicalOp === "exists") {
+    if (valRaw === "") {
+      value = true;
+    } else {
+      const low = valRaw.toLowerCase();
+      if (low === "true" || low === "1") value = true;
+      else if (low === "false" || low === "0") value = false;
+      else throw new Error(`Invalid boolean value "${valRaw}" for exists operator; expected true|false`);
+    }
+  } else if (canonicalOp === "startsWith") {
+    if (valRaw.startsWith('"') && valRaw.endsWith('"')) {
+      try {
+        const parsed = JSON.parse(valRaw);
+        value = typeof parsed === "string" ? parsed : valRaw;
+      } catch {
+        value = valRaw;
+      }
+    } else {
+      value = valRaw;
+    }
+  } else if (canonicalOp === "in" || canonicalOp === "not-in" || canonicalOp === "array-contains-any") {
+    if (!valRaw) {
+      value = [];
+    } else if (valRaw.startsWith("[")) {
+      let parsed;
+      try {
+        parsed = JSON.parse(valRaw);
+      } catch (err) {
+        throw new Error(`Invalid JSON array for ${canonicalOp}: ${err.message}`);
+      }
+      if (!Array.isArray(parsed)) {
+        throw new Error(`Operator ${canonicalOp} requires a JSON array or comma-separated list`);
+      }
+      value = parsed;
+    } else {
+      value = valRaw.split(",").map((p) => parseScalarCliValue(p));
+    }
+  } else {
+    if (valRaw === "") {
+      throw new Error(`Missing value in --where clause "${raw}"`);
+    }
+    value = parseScalarCliValue(valRaw);
+  }
+
+  return { field, op: canonicalOp, value };
 }
 
 function collectPositionals(argv, startIndex, valueFlags) {
@@ -169,7 +325,7 @@ function encodeAdminIndexFrame(action, idx, reqId = 1) {
   writeBytes(chunks, idx.collection_pattern || "");
   const rawKind = idx.kind || "scalar";
   if (!(rawKind in INDEX_KIND_TO_CODE)) {
-    throw new Error(`Invalid index kind "${rawKind}"; expected scalar|composite|array_contains|fulltext|vector`);
+    throw new Error(`Invalid index kind "${rawKind}"; expected scalar|composite|array_contains|fulltext|vector|geo`);
   }
   const rawState = idx.state || "ready";
   if (!(rawState in INDEX_STATE_TO_CODE)) {
@@ -204,6 +360,22 @@ function encodeAdminIndexFrame(action, idx, reqId = 1) {
     vbuf.writeUInt16LE(m, 5);
     vbuf.writeUInt16LE(efC, 7);
     chunks.push(vbuf);
+  }
+  const isGeo = rawKind === "geo";
+  const isCg = Boolean(idx.collection_group);
+  if (isGeo || isCg) {
+    let v3Flags = 0;
+    if (isGeo) v3Flags |= 0x02;
+    if (isCg) v3Flags |= 0x04;
+    chunks.push(Buffer.from([v3Flags]));
+    if (isGeo) {
+      const minL = idx.geo_min_level !== undefined ? parseStrictInt(idx.geo_min_level, "geo_min_level", 1, 30) : 4;
+      const maxL = idx.geo_max_level !== undefined ? parseStrictInt(idx.geo_max_level, "geo_max_level", 1, 30) : 20;
+      if (minL > maxL) {
+        throw new Error(`geo_min_level (${minL}) must be <= geo_max_level (${maxL})`);
+      }
+      chunks.push(Buffer.from([0, minL, maxL]));
+    }
   }
   const payload = Buffer.concat(chunks);
   const hdr = Buffer.alloc(16);
@@ -511,6 +683,17 @@ async function cmdPlan() {
         changes.push(`metric: "${liveMetric}" -> "${desiredMetric}"`);
       }
     }
+    if (desiredKind === "geo" && liveKind === "geo") {
+      const desiredMin = Number(idx.geo_min_level ?? 4);
+      const liveMin = Number(live.geo_min_level ?? 4);
+      if (desiredMin !== liveMin) changes.push(`geo_min_level: ${liveMin} -> ${desiredMin}`);
+      const desiredMax = Number(idx.geo_max_level ?? 20);
+      const liveMax = Number(live.geo_max_level ?? 20);
+      if (desiredMax !== liveMax) changes.push(`geo_max_level: ${liveMax} -> ${desiredMax}`);
+    }
+    if (Boolean(idx.collection_group) !== Boolean(live.collection_group)) {
+      changes.push(`collection_group: ${Boolean(live.collection_group)} -> ${Boolean(idx.collection_group)}`);
+    }
     if (idx.name && live.name && idx.name !== live.name) {
       changes.push(`name: "${live.name}" -> "${idx.name}"`);
     }
@@ -594,11 +777,14 @@ async function cmdPlan() {
       const kindLabel =
         kind === "vector"
           ? `vector(${ix.desired.dimensions ?? ix.desired.dims ?? "?"}, ${ix.desired.metric || "cosine"})`
-          : kind;
+          : kind === "geo"
+            ? `geo(${ix.desired.geo_min_level ?? 4}..${ix.desired.geo_max_level ?? 20})`
+            : kind;
+      const cgTag = ix.desired.collection_group ? " [collection_group]" : "";
       const detail =
         ix.action === "update"
           ? ` (${ix.changes.join("; ")})`
-          : ` on ${ix.collection_pattern} [${kindLabel}: ${formatIndexFields(ix.desired.fields)}]`;
+          : ` on ${ix.collection_pattern}${cgTag} [${kindLabel}: ${formatIndexFields(ix.desired.fields)}]`;
       console.log(`  ${symbol(ix.action)}  ${label}${detail}`);
     }
   }
@@ -685,19 +871,43 @@ async function cmdApply() {
 async function cmdIndex() {
   const sub = args[1] || "";
   if (sub === "list" || sub === "ls") {
-    const res = await sendAdminIndexReq(3, {}, 201);
+    let indexes = null;
+    try {
+      const sr = await fetch(`${baseUrl}/admin/schema`, { headers: authHeaders(null) });
+      if (sr.ok) {
+        const schema = await sr.json();
+        if (Array.isArray(schema.indexes)) indexes = schema.indexes;
+      }
+    } catch {
+      /* fallback to wire RPC below */
+    }
+    if (indexes === null) {
+      const res = await sendAdminIndexReq(3, {}, 201);
+      indexes = res.indexes;
+    }
     if (hasFlag("json")) {
-      console.log(JSON.stringify(res.indexes, null, 2));
+      console.log(JSON.stringify(indexes, null, 2));
       return;
     }
-    if (res.indexes.length === 0) {
+    if (indexes.length === 0) {
       console.log("No secondary indexes registered.");
       return;
     }
-    console.log("ID\tSTATE\t\tKIND\t\tNAME\t\tCOLLECTION\t\tFIELDS");
-    for (const idx of res.indexes) {
-      const fstr = idx.fields.map((f) => `${f.name}:${f.direction}`).join(", ") || "(fulltext)";
-      console.log(`${idx.id}\t${idx.state}\t\t${idx.kind}\t\t${idx.name}\t\t${idx.collection_pattern}\t\t${fstr}`);
+    console.log("ID\tSTATE\t\tKIND\t\tSCOPE\t\tNAME\t\tCOLLECTION\t\tFIELDS");
+    for (const idx of indexes) {
+      const fstr =
+        (idx.fields || []).map((f) => `${f.name}:${f.direction}`).join(", ") ||
+        (idx.collection_group ? "(collection_group)" : "(fulltext)");
+      let kindStr = idx.kind;
+      if (idx.kind === "geo") {
+        kindStr = `geo(${idx.geo_min_level ?? 4}..${idx.geo_max_level ?? 20})`;
+      } else if (idx.kind === "vector" && idx.dimensions) {
+        kindStr = `vector(${idx.dimensions}D/${idx.metric || "cosine"})`;
+      }
+      const scopeStr = idx.collection_group ? "collection_group" : "collection";
+      console.log(
+        `${idx.id}\t${idx.state}\t\t${kindStr}\t\t${scopeStr}\t\t${idx.name}\t\t${idx.collection_pattern}\t\t${fstr}`,
+      );
     }
     return;
   }
@@ -718,15 +928,21 @@ async function cmdIndex() {
       "metric",
       "m",
       "ef-construction",
+      "geo-min-level",
+      "geo-max-level",
     ]);
     const positionals = collectPositionals(args, 2, valueFlags);
     const collection = positionals[0];
     const fieldSpecs = positionals.slice(1);
     const explicitKind = getFlag("kind", "");
+    const collectionGroup = hasFlag("collection-group");
 
-    if (!collection || (fieldSpecs.length === 0 && explicitKind !== "fulltext")) {
+    const allowEmptyFields =
+      explicitKind === "fulltext" || (collectionGroup && (!explicitKind || explicitKind === "scalar"));
+
+    if (!collection || (fieldSpecs.length === 0 && !allowEmptyFields)) {
       throw new Error(
-        "Usage: zdb index create <collection> <field[:asc|desc]...> [--kind scalar|composite|array_contains|fulltext|vector] [--dims <N>] [--metric cosine|l2|dot] [--m <4..64>] [--ef-construction <16..512>] [--name <name>] [--id <num>] [--online|--sync] [--wait] [--state building|ready]",
+        "Usage: zdb index create <collection> <field[:asc|desc]...> [--kind scalar|composite|array_contains|fulltext|vector|geo] [--dims <N>] [--metric cosine|l2|dot] [--m <4..64>] [--ef-construction <16..512>] [--geo-min-level <1..30>] [--geo-max-level <1..30>] [--collection-group] [--name <name>] [--id <num>] [--online|--sync] [--wait] [--state building|ready]",
       );
     }
 
@@ -737,7 +953,7 @@ async function cmdIndex() {
 
     const kind = explicitKind || (fields.length > 1 ? "composite" : "scalar");
     if (!(kind in INDEX_KIND_TO_CODE)) {
-      throw new Error(`Invalid index kind "${kind}"; expected scalar|composite|array_contains|fulltext|vector`);
+      throw new Error(`Invalid index kind "${kind}"; expected scalar|composite|array_contains|fulltext|vector|geo`);
     }
     const hasOnline = hasFlag("online");
     const hasSync = hasFlag("sync");
@@ -764,34 +980,62 @@ async function cmdIndex() {
     const defaultName = `idx_${sanitizeIdentifier(collection)}_${fields.map((f) => sanitizeIdentifier(f.name)).join("_") || kind}`;
     const name = getFlag("name", defaultName);
 
-    if (kind === "vector") {
-      if (fields.length !== 1) {
-        throw new Error("Vector index requires exactly 1 field (e.g. embedding)");
-      }
-      const rawDims = getFlag("dims", getFlag("dimensions", ""));
-      if (!rawDims) {
-        throw new Error("Vector index requires --dims <1..4096>");
-      }
-      const dimensions = parseStrictInt(rawDims, "--dims", 1, 4096);
-      const metric = parseVectorMetric(getFlag("metric", "cosine"), "--metric");
-      const rawM = getFlag("m", "");
-      const vectorM = rawM !== "" ? parseStrictInt(rawM, "--m", 4, 64) : 16;
-      const rawEfC = getFlag("ef-construction", "");
-      const vectorEfConstruction = rawEfC !== "" ? parseStrictInt(rawEfC, "--ef-construction", 16, 512) : 100;
+    const rawGeoMin = getFlag("geo-min-level", "");
+    const rawGeoMax = getFlag("geo-max-level", "");
+    if (kind !== "geo" && (rawGeoMin !== "" || rawGeoMax !== "")) {
+      throw new Error("--geo-min-level and --geo-max-level require --kind geo");
+    }
 
+    if (kind === "vector" || kind === "geo" || collectionGroup) {
       const payload = {
         action: "create",
         ...(id > 0 ? { id } : {}),
         name,
         collection_pattern: collection,
-        kind: "vector",
+        kind,
         state,
         fields,
-        dimensions,
-        metric,
-        m: vectorM,
-        ef_construction: vectorEfConstruction,
       };
+      let extraSummary = kind;
+
+      if (kind === "vector") {
+        if (fields.length !== 1) {
+          throw new Error("Vector index requires exactly 1 field (e.g. embedding)");
+        }
+        const rawDims = getFlag("dims", getFlag("dimensions", ""));
+        if (!rawDims) {
+          throw new Error("Vector index requires --dims <1..4096>");
+        }
+        const dimensions = parseStrictInt(rawDims, "--dims", 1, 4096);
+        const metric = parseVectorMetric(getFlag("metric", "cosine"), "--metric");
+        const rawM = getFlag("m", "");
+        const vectorM = rawM !== "" ? parseStrictInt(rawM, "--m", 4, 64) : 16;
+        const rawEfC = getFlag("ef-construction", "");
+        const vectorEfConstruction = rawEfC !== "" ? parseStrictInt(rawEfC, "--ef-construction", 16, 512) : 100;
+
+        payload.dimensions = dimensions;
+        payload.metric = metric;
+        payload.m = vectorM;
+        payload.ef_construction = vectorEfConstruction;
+        extraSummary = `vector dims=${dimensions} metric=${metric}`;
+      } else if (kind === "geo") {
+        if (fields.length < 1 || fields.length > 9) {
+          throw new Error("Geo index requires 1..9 fields (optional prefix fields + final geo field)");
+        }
+        const geoMinLevel = rawGeoMin !== "" ? parseStrictInt(rawGeoMin, "--geo-min-level", 1, 30) : 4;
+        const geoMaxLevel = rawGeoMax !== "" ? parseStrictInt(rawGeoMax, "--geo-max-level", 1, 30) : 20;
+        if (geoMinLevel > geoMaxLevel) {
+          throw new Error(`Invalid geo levels: --geo-min-level (${geoMinLevel}) must be <= --geo-max-level (${geoMaxLevel})`);
+        }
+        payload.geo_min_level = geoMinLevel;
+        payload.geo_max_level = geoMaxLevel;
+        extraSummary = `geo levels=${geoMinLevel}..${geoMaxLevel}`;
+      }
+
+      if (collectionGroup) {
+        payload.collection_group = true;
+        extraSummary += " collection_group";
+      }
 
       const r = await fetch(`${baseUrl}/admin/index`, {
         method: "POST",
@@ -829,9 +1073,7 @@ async function cmdIndex() {
       if (hasFlag("json")) {
         console.log(JSON.stringify(res, null, 2));
       } else {
-        console.log(
-          `Created index #${finalId} "${name}" (vector dims=${dimensions} metric=${metric}, ${finalState}) on ${collection}`,
-        );
+        console.log(`Created index #${finalId} "${name}" (${extraSummary}, ${finalState}) on ${collection}`);
       }
       return;
     }
@@ -896,7 +1138,7 @@ async function cmdIndex() {
 
   throw new Error(
     `Unknown index subcommand "${sub}". Usage:\n` +
-      `  zdb index create <collection> <fields...> [--kind scalar|composite|array_contains|fulltext|vector] [--dims <N>] [--metric cosine|l2|dot] [--m <4..64>] [--ef-construction <16..512>] [--name ...]\n` +
+      `  zdb index create <collection> <fields...> [--kind scalar|composite|array_contains|fulltext|vector|geo] [--dims <N>] [--metric cosine|l2|dot] [--m <4..64>] [--ef-construction <16..512>] [--geo-min-level <1..30>] [--geo-max-level <1..30>] [--collection-group] [--name ...]\n` +
       `  zdb index list [--json]\n` +
       `  zdb index drop <id>`,
   );
@@ -916,31 +1158,64 @@ async function cmdHealth() {
 }
 
 async function cmdQuery() {
+  const usageStr =
+    'Usage: zdb query [<collection>] [--where "<field> <op> <value>"]... [--order field:desc] [--limit N]\n' +
+    '  [--fulltext <text> [--fulltext-field <field>] [--match-mode all_terms|any_term] [--fulltext-score]]\n' +
+    '  [--vector-field <field> --vector "<json-array>" [--metric cosine|l2|dot] [--ef-search <N>] [--max-distance <F>]]\n' +
+    '  [--hybrid | --bm25-only] [--rrf-k <N>] [--bm25-weight <F>] [--vector-weight <F>]\n' +
+    '  [--group-by <f1,f2>] [--count <alias[:field]>] [--sum <alias:field>] [--avg <alias:field>] [--min <alias:field>] [--max <alias:field>] [--group-order-by <field:dir>] [--group-limit <N>]\n' +
+    '  [--near-geo <field:lat,lng,radius_m> | --within-box <field:minLat,minLng,maxLat,maxLng>]\n' +
+    '  [--collection-group <id> [--scope <prefix>] [--min-depth <N>] [--max-depth <N>]]';
+
   if (hasFlag("help") || hasFlag("h")) {
-    console.log(
-      'Usage: zdb query <collection> [--order field:desc] [--limit N] [--vector-field <field> --vector "<json-array>" [--metric cosine|l2|dot] [--ef-search <N>] [--max-distance <F>]]',
-    );
+    console.log(usageStr);
     return;
   }
   const valueFlags = new Set([
+    "where",
     "order",
     "limit",
     "url",
     "token",
     "token-file",
+    "fulltext",
+    "fulltext-field",
+    "match-mode",
     "vector-field",
     "vector",
     "metric",
     "ef-search",
     "max-distance",
+    "rrf-k",
+    "bm25-weight",
+    "vector-weight",
+    "group-by",
+    "count",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "group-order-by",
+    "group-limit",
+    "near-geo",
+    "within-box",
+    "collection-group",
+    "scope",
+    "min-depth",
+    "max-depth",
   ]);
   const positionals = collectPositionals(args, 1, valueFlags);
-  const collection = positionals[0];
-  if (!collection) {
-    throw new Error(
-      'Usage: zdb query <collection> [--order field:desc] [--limit N] [--vector-field <field> --vector "<json-array>" [--metric cosine|l2|dot] [--ef-search <N>] [--max-distance <F>]]',
-    );
+  const collection = positionals[0] || "";
+  const cgId = getFlag("collection-group", "");
+
+  if (!collection && !cgId) {
+    throw new Error(usageStr);
   }
+
+  // Filters (--where repeatable)
+  const whereFlags = getAllFlags("where");
+  const filters = whereFlags.map((w) => parseWhereClause(w));
+
   const orderFlag = getFlag("order", "");
   const order_by = orderFlag
     ? orderFlag.split(",").map((s) => {
@@ -950,6 +1225,26 @@ async function cmdQuery() {
     : [];
   const limit = parseStrictInt(getFlag("limit", "50"), "--limit", 1, 100000);
 
+  // Fulltext
+  const ftText = getFlag("fulltext", "");
+  const ftField = getFlag("fulltext-field", "");
+  const matchModeRaw = getFlag("match-mode", "");
+  if (!ftText && (ftField || matchModeRaw)) {
+    throw new Error("--fulltext-field and --match-mode require --fulltext <text>");
+  }
+  let fulltext = undefined;
+  if (ftText) {
+    fulltext = { text: ftText };
+    if (ftField) fulltext.field = ftField;
+    if (matchModeRaw) {
+      const low = matchModeRaw.trim().toLowerCase();
+      if (low === "all" || low === "all_terms") fulltext.match_mode = "all_terms";
+      else if (low === "any" || low === "any_term") fulltext.match_mode = "any_term";
+      else throw new Error(`Invalid --match-mode "${matchModeRaw}"; expected all_terms|any_term`);
+    }
+  }
+
+  // Vector
   const vectorField = getFlag("vector-field", "");
   const vectorRaw = getFlag("vector", "");
   const metricRaw = getFlag("metric", "");
@@ -995,9 +1290,163 @@ async function cmdQuery() {
     }
   }
 
-  const body = { collection, limit };
+  // Hybrid RRF / BM25 scoring
+  const hasHybridFlag = hasFlag("hybrid");
+  const hasBm25OnlyFlag = hasFlag("bm25-only");
+  const hasFulltextScoreFlag = hasFlag("fulltext-score");
+  const rrfKRaw = getFlag("rrf-k", "");
+  const bm25WeightRaw = getFlag("bm25-weight", "");
+  const vectorWeightRaw = getFlag("vector-weight", "");
+
+  let hybrid = undefined;
+  let fulltextScore = false;
+  if (hasHybridFlag || hasBm25OnlyFlag || rrfKRaw !== "" || bm25WeightRaw !== "" || vectorWeightRaw !== "") {
+    if (hasBm25OnlyFlag) {
+      if (!fulltext) throw new Error("--bm25-only requires --fulltext <text>");
+    } else if (!fulltext || !vector) {
+      throw new Error("Hybrid RRF requires both --fulltext <text> and --vector-field/--vector (or use --bm25-only)");
+    }
+    hybrid = {
+      rrf_k: rrfKRaw !== "" ? parseStrictInt(rrfKRaw, "--rrf-k", 1, 10000) : 60,
+      bm25_weight: bm25WeightRaw !== "" ? parseStrictFloat(bm25WeightRaw, "--bm25-weight", 0) : 1.0,
+      vector_weight: hasBm25OnlyFlag
+        ? 0.0
+        : vectorWeightRaw !== ""
+          ? parseStrictFloat(vectorWeightRaw, "--vector-weight", 0)
+          : 1.0,
+      bm25_only: hasBm25OnlyFlag,
+    };
+  }
+  if (hasFulltextScoreFlag) {
+    if (!fulltext) throw new Error("--fulltext-score requires --fulltext <text>");
+    fulltextScore = true;
+  }
+
+  // Server-side Aggregations
+  const aggregations = [];
+  for (const raw of getAllFlags("count")) {
+    const idx = raw.indexOf(":");
+    if (idx > 0) {
+      const alias = raw.slice(0, idx).trim();
+      const field = raw.slice(idx + 1).trim();
+      if (!alias || !field) throw new Error(`Invalid --count "${raw}"; expected <alias> or <alias:field>`);
+      aggregations.push({ alias, op: "count", field });
+    } else {
+      const alias = raw.trim();
+      if (!alias) throw new Error('Invalid --count ""; expected <alias>');
+      aggregations.push({ alias, op: "count" });
+    }
+  }
+  for (const op of ["sum", "avg", "min", "max"]) {
+    for (const raw of getAllFlags(op)) {
+      const idx = raw.indexOf(":");
+      if (idx <= 0 || idx === raw.length - 1) {
+        throw new Error(`Invalid --${op} "${raw}"; expected <alias:field>`);
+      }
+      const alias = raw.slice(0, idx).trim();
+      const field = raw.slice(idx + 1).trim();
+      if (!alias || !field) {
+        throw new Error(`Invalid --${op} "${raw}"; expected <alias:field>`);
+      }
+      aggregations.push({ alias, op, field });
+    }
+  }
+  const groupBy = [];
+  for (const raw of getAllFlags("group-by")) {
+    for (const part of raw.split(",")) {
+      const f = part.trim();
+      if (f) groupBy.push(f);
+    }
+  }
+  const groupOrderBy = [];
+  for (const raw of getAllFlags("group-order-by")) {
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const [field, dir] = trimmed.split(":");
+      groupOrderBy.push({ field: field.trim(), direction: dir && dir.trim().toLowerCase() === "desc" ? "desc" : "asc" });
+    }
+  }
+  const groupLimitRaw = getFlag("group-limit", "");
+  const groupLimit = groupLimitRaw !== "" ? parseStrictInt(groupLimitRaw, "--group-limit", 1, 100000) : undefined;
+  if (aggregations.length === 0 && (groupBy.length > 0 || groupOrderBy.length > 0 || groupLimit !== undefined)) {
+    throw new Error("--group-by, --group-order-by, and --group-limit require at least one aggregation (--count|--sum|--avg|--min|--max)");
+  }
+
+  // Geo / Spatial Search
+  const nearGeoRaw = getFlag("near-geo", "");
+  const withinBoxRaw = getFlag("within-box", "");
+  if (nearGeoRaw && withinBoxRaw) {
+    throw new Error("Cannot pass both --near-geo and --within-box");
+  }
+  let geo = undefined;
+  if (nearGeoRaw) {
+    const colon = nearGeoRaw.indexOf(":");
+    if (colon <= 0) throw new Error(`Invalid --near-geo "${nearGeoRaw}"; expected <field:lat,lng,radius_m>`);
+    const field = nearGeoRaw.slice(0, colon).trim();
+    const parts = nearGeoRaw.slice(colon + 1).split(",");
+    if (parts.length !== 3) throw new Error(`Invalid --near-geo "${nearGeoRaw}"; expected <field:lat,lng,radius_m>`);
+    const lat = parseStrictFloat(parts[0], "--near-geo lat", -90, 90);
+    const lng = parseStrictFloat(parts[1], "--near-geo lng", -180, 180);
+    const radius_meters = parseStrictFloat(parts[2], "--near-geo radius_m", 0);
+    if (radius_meters <= 0) throw new Error("--near-geo radius_m must be > 0");
+    geo = { field, near: { lat, lng, radius_meters } };
+  } else if (withinBoxRaw) {
+    const colon = withinBoxRaw.indexOf(":");
+    if (colon <= 0) throw new Error(`Invalid --within-box "${withinBoxRaw}"; expected <field:minLat,minLng,maxLat,maxLng>`);
+    const field = withinBoxRaw.slice(0, colon).trim();
+    const parts = withinBoxRaw.slice(colon + 1).split(",");
+    if (parts.length !== 4) {
+      throw new Error(`Invalid --within-box "${withinBoxRaw}"; expected <field:minLat,minLng,maxLat,maxLng>`);
+    }
+    const min_lat = parseStrictFloat(parts[0], "--within-box minLat", -90, 90);
+    const min_lng = parseStrictFloat(parts[1], "--within-box minLng", -180, 180);
+    const max_lat = parseStrictFloat(parts[2], "--within-box maxLat", -90, 90);
+    const max_lng = parseStrictFloat(parts[3], "--within-box maxLng", -180, 180);
+    if (min_lat > max_lat) throw new Error("--within-box minLat must be <= maxLat");
+    geo = { field, within_box: { min_lat, min_lng, max_lat, max_lng } };
+  }
+
+  // Collection Group
+  const cgScope = getFlag("scope", "");
+  const cgMinDepthRaw = getFlag("min-depth", "");
+  const cgMaxDepthRaw = getFlag("max-depth", "");
+  if (!cgId && (cgScope || cgMinDepthRaw !== "" || cgMaxDepthRaw !== "")) {
+    throw new Error("--scope, --min-depth, and --max-depth require --collection-group <id>");
+  }
+  let collection_group = undefined;
+  if (cgId) {
+    const minDepth = cgMinDepthRaw !== "" ? parseStrictInt(cgMinDepthRaw, "--min-depth", 2, 32) : undefined;
+    const maxDepth = cgMaxDepthRaw !== "" ? parseStrictInt(cgMaxDepthRaw, "--max-depth", 2, 32) : undefined;
+    if (minDepth !== undefined && maxDepth !== undefined && minDepth > maxDepth) {
+      throw new Error(`Invalid depth range: --min-depth (${minDepth}) must be <= --max-depth (${maxDepth})`);
+    }
+    if (cgScope || minDepth !== undefined || maxDepth !== undefined) {
+      collection_group = { collection_id: cgId };
+      if (cgScope) collection_group.scope_prefix = cgScope;
+      if (minDepth !== undefined) collection_group.min_depth = minDepth;
+      if (maxDepth !== undefined) collection_group.max_depth = maxDepth;
+    } else {
+      collection_group = cgId;
+    }
+  }
+
+  const body = { limit };
+  if (collection) body.collection = collection;
+  if (filters.length > 0) body.filters = filters;
   if (order_by.length > 0) body.order_by = order_by;
+  if (fulltext) body.fulltext = fulltext;
   if (vector) body.vector = vector;
+  if (hybrid) body.hybrid = hybrid;
+  if (fulltextScore) body.fulltext_score = true;
+  if (aggregations.length > 0) {
+    body.aggregations = aggregations;
+    if (groupBy.length > 0) body.group_by = groupBy;
+    if (groupOrderBy.length > 0) body.group_order_by = groupOrderBy;
+    if (groupLimit !== undefined) body.group_limit = groupLimit;
+  }
+  if (geo) body.geo = geo;
+  if (collection_group !== undefined) body.collection_group = collection_group;
 
   const r = await fetch(`${baseUrl}/admin/query`, {
     method: "POST",
@@ -1108,15 +1557,21 @@ Usage:
                         [--ttl <sec>] [--secret <secret>] [--claims <json>] [--json]
   zdb plan -f zdb.json  [--url http://127.0.0.1:7654] [--token-file <path> | --token-stdin] [--json]
   zdb apply -f zdb.json [--url http://127.0.0.1:7654] [--token-file <path> | --token-stdin]
-  zdb index create <collection> <fields...> [--kind scalar|composite|array_contains|fulltext|vector]
+  zdb index create <collection> <fields...> [--kind scalar|composite|array_contains|fulltext|vector|geo]
                         [--dims <N>] [--metric cosine|l2|dot] [--m <4..64>] [--ef-construction <16..512>]
+                        [--geo-min-level <1..30>] [--geo-max-level <1..30>] [--collection-group]
                         [--name <name>] [--id <num>] [--online|--sync] [--wait] [--state building|ready]
   zdb index list        [--json] [--url ...]
   zdb index drop <id>   [--url ...]
   zdb schema            [--url ...] [--token-file <path> | --token-stdin]
   zdb health            [--url ...]
-  zdb query <col>       [--order field:desc] [--limit 50]
+  zdb query [<col>]     [--where "<field> <op> <val>"]... [--order field:desc] [--limit 50]
+                        [--fulltext <text> [--fulltext-field <field>] [--match-mode all_terms|any_term] [--fulltext-score]]
                         [--vector-field <field> --vector "<json-array>" [--metric cosine|l2|dot] [--ef-search <N>] [--max-distance <F>]]
+                        [--hybrid | --bm25-only] [--rrf-k <N>] [--bm25-weight <F>] [--vector-weight <F>]
+                        [--group-by <fields>] [--count <alias>] [--sum|--avg|--min|--max <alias:field>] [--group-order-by <f:dir>] [--group-limit <N>]
+                        [--near-geo <field:lat,lng,radius_m> | --within-box <field:minLat,minLng,maxLat,maxLng>]
+                        [--collection-group <id> [--scope <prefix>] [--min-depth <N>] [--max-depth <N>]]
                         [--token-file <path> | --token-stdin]
   zdb compact           [--url ...] [--token-file <path> | --token-stdin]
   zdb restore <backup>  [--data-dir ./zdb_data] [--archive-endpoint <url|dir>] [--archive-bucket <name>]

@@ -617,11 +617,30 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
         }
     }
 
+    private static func extractField(from val: ZdbValue, fieldPath: String) -> ZdbValue {
+        var cur = val
+        for seg in fieldPath.split(separator: ".") {
+            guard case .object(let map) = cur, let next = map[String(seg)] else {
+                return .absent
+            }
+            cur = next
+        }
+        return cur
+    }
+
     private static func matchesFilters(event: ZdbChangeEvent, filters: [QueryFilter]) -> Bool {
         if event.op == .delete || event.op == .viewExit || event.op == .viewInvalidate { return true }
-        guard case .object(let fields) = event.afterOrDelta else { return false }
+        guard case .object = event.afterOrDelta else { return false }
         for f in filters {
-            let fieldVal = fields[f.field] ?? .absent
+            let fieldVal: ZdbValue = (f.field == "__path__")
+                ? .string(event.recordPath)
+                : extractField(from: event.afterOrDelta, fieldPath: f.field)
+            if f.op == .exists {
+                guard case .bool(let expected) = f.value else { return false }
+                if (!fieldVal.isAbsent) != expected { return false }
+                continue
+            }
+            if fieldVal.isAbsent { return false }
             switch f.op {
             case .eq:
                 if ZdbValue.compare(fieldVal, f.value) != .orderedSame { return false }
@@ -643,6 +662,22 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
             case .arrayContains:
                 guard case .array(let items) = fieldVal else { return false }
                 if !items.contains(where: { ZdbValue.compare($0, f.value) == .orderedSame }) { return false }
+            case .startsWith:
+                guard case .string(let s) = fieldVal, case .string(let prefix) = f.value else { return false }
+                if !s.utf8.starts(with: prefix.utf8) { return false }
+            case .arrayContainsAny:
+                guard case .array(let items) = fieldVal,
+                      case .array(let candidates) = f.value,
+                      !candidates.isEmpty else { return false }
+                let matched = items.contains { elem in
+                    candidates.contains { ZdbValue.compare(elem, $0) == .orderedSame }
+                }
+                if !matched { return false }
+            case .notIn:
+                guard case .array(let candidates) = f.value else { return false }
+                if candidates.contains(where: { ZdbValue.compare(fieldVal, $0) == .orderedSame }) { return false }
+            case .exists:
+                break
             }
         }
         return true
@@ -738,6 +773,10 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
         orGroups: [[QueryFilter]] = [],
         fulltext: FulltextQuery? = nil,
         vector: VectorQuery? = nil,
+        hybrid: HybridRrfSpec? = nil,
+        aggregate: AggregateSpec? = nil,
+        geo: GeoQuery? = nil,
+        collectionGroup: CollectionGroupSpec? = nil,
         orderBy: [QueryOrderBy] = [],
         limit: UInt32? = nil,
         pageCursor: PageCursor? = nil,
@@ -745,16 +784,140 @@ public final class ZdbRemoteClient: ZdbTransport, ZdbDocumentOperations, @unchec
         includeRefs: [String] = []
     ) async throws -> QueryResponse {
         try await executeQuery(QueryRequest(
-            path: path,
+            path: collectionGroup != nil ? (collectionGroup!.scopePrefix ?? "/") : path,
             filters: filters,
             orGroups: orGroups,
             fulltext: fulltext,
             vector: vector,
+            hybrid: hybrid,
+            aggregate: aggregate,
+            geo: geo,
+            collectionGroup: collectionGroup,
             orderBy: orderBy,
             limit: limit,
             pageCursor: pageCursor,
             projection: projection,
             includeRefs: includeRefs,
+            exactGet: false
+        ))
+    }
+
+    public func hybridSearch(
+        path: String,
+        fulltext: FulltextQuery,
+        vector: VectorQuery? = nil,
+        hybrid: HybridRrfSpec = HybridRrfSpec(),
+        filters: [QueryFilter] = [],
+        limit: UInt32? = nil,
+        projection: [String] = [],
+        includeRefs: [String] = []
+    ) async throws -> QueryResponse {
+        try hybrid.validate()
+        if let vq = vector { try vq.validate() }
+        return try await executeQuery(QueryRequest(
+            path: path,
+            filters: filters,
+            fulltext: fulltext,
+            vector: vector,
+            hybrid: hybrid,
+            limit: limit,
+            projection: projection,
+            includeRefs: includeRefs,
+            exactGet: false
+        ))
+    }
+
+    public func aggregate(
+        path: String,
+        spec: AggregateSpec,
+        filters: [QueryFilter] = [],
+        orGroups: [[QueryFilter]] = []
+    ) async throws -> QueryResponse {
+        try spec.validate()
+        return try await executeQuery(QueryRequest(
+            path: path,
+            filters: filters,
+            orGroups: orGroups,
+            aggregate: spec,
+            exactGet: false
+        ))
+    }
+
+    public func nearGeo(
+        path: String,
+        field: String,
+        lat: Double,
+        lng: Double,
+        radiusMeters: Double,
+        filters: [QueryFilter] = [],
+        orderBy: [QueryOrderBy] = [],
+        limit: UInt32? = nil,
+        projection: [String] = []
+    ) async throws -> QueryResponse {
+        let gq = GeoQuery.near(field: field, lat: lat, lng: lng, radiusMeters: radiusMeters)
+        try gq.validate()
+        return try await executeQuery(QueryRequest(
+            path: path,
+            filters: filters,
+            geo: gq,
+            orderBy: orderBy,
+            limit: limit,
+            projection: projection,
+            exactGet: false
+        ))
+    }
+
+    public func withinBox(
+        path: String,
+        field: String,
+        minLat: Double,
+        minLng: Double,
+        maxLat: Double,
+        maxLng: Double,
+        filters: [QueryFilter] = [],
+        orderBy: [QueryOrderBy] = [],
+        limit: UInt32? = nil,
+        projection: [String] = []
+    ) async throws -> QueryResponse {
+        let gq = GeoQuery.withinBox(field: field, minLat: minLat, minLng: minLng, maxLat: maxLat, maxLng: maxLng)
+        try gq.validate()
+        return try await executeQuery(QueryRequest(
+            path: path,
+            filters: filters,
+            geo: gq,
+            orderBy: orderBy,
+            limit: limit,
+            projection: projection,
+            exactGet: false
+        ))
+    }
+
+    public func collectionGroup(
+        _ collectionId: String,
+        scopePrefix: String? = nil,
+        minDepth: UInt16? = nil,
+        maxDepth: UInt16? = nil,
+        filters: [QueryFilter] = [],
+        orderBy: [QueryOrderBy] = [],
+        limit: UInt32? = nil,
+        geo: GeoQuery? = nil,
+        aggregate: AggregateSpec? = nil
+    ) async throws -> QueryResponse {
+        let cg = CollectionGroupSpec(
+            collectionId: collectionId,
+            scopePrefix: scopePrefix,
+            minDepth: minDepth,
+            maxDepth: maxDepth
+        )
+        try cg.validate()
+        return try await executeQuery(QueryRequest(
+            path: scopePrefix ?? "/",
+            filters: filters,
+            aggregate: aggregate,
+            geo: geo,
+            collectionGroup: cg,
+            orderBy: orderBy,
+            limit: limit,
             exactGet: false
         ))
     }

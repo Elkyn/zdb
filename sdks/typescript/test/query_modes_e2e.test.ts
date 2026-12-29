@@ -1,0 +1,975 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+import { ZdbClient } from "../src/client.ts";
+import {
+  agg,
+  matchesQueryFilter,
+  ZdbBuilder,
+  ZdbCollectionGroupRef,
+  type ZdbTransport,
+} from "../src/builder.ts";
+import { matchesFilter as matchesOfflineFilter } from "../src/offline/cache.ts";
+import {
+  ABSENT,
+  AggOp,
+  ErrorCode,
+  FilterOp,
+  GeoCurve,
+  GeoQueryKind,
+  IndexKind,
+  SortDirection,
+  ValueTag,
+  VectorMetric,
+  ZdbError,
+  type QueryRequest,
+  type QueryResponse,
+} from "../src/types.ts";
+import {
+  ByteWriter,
+  decodeFrame,
+  decodeQueryResp,
+  encodeAdminIndexReq,
+  encodeQueryReq,
+  encodeSubscribeReq,
+  normalizeFilterOp,
+} from "../src/wire.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../../..");
+const SERVER_BIN = path.join(REPO_ROOT, "zig-out", "bin", "zdb-server");
+
+function base64url(input: string | Buffer): string {
+  return Buffer.from(input).toString("base64").replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+}
+
+function signHs256(payload: Record<string, unknown>, secret: string): string {
+  const hdr = base64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const body = base64url(JSON.stringify(payload));
+  const sig = base64url(crypto.createHmac("sha256", secret).update(`${hdr}.${body}`).digest());
+  return `${hdr}.${body}.${sig}`;
+}
+
+async function waitReady(port: number, timeoutMs = 10000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/readyz`);
+      if (r.status === 200) return;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  throw new Error(`zdb-server on port ${port} did not become ready`);
+}
+
+async function adminPost(port: number, route: string, body: unknown, token?: string) {
+  const res = await fetch(`http://127.0.0.1:${port}${route}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  let json: any = null;
+  try {
+    json = JSON.parse(text);
+  } catch {}
+  return { status: res.status, text, json };
+}
+
+function makeDummyTransport(capture: QueryRequest[] = []): ZdbTransport {
+  return {
+    defaultClientId: "unit-client",
+    nextMutationId: () => "m1",
+    async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+      capture.push(req);
+      return {
+        snapshotRevision: 1n,
+        databaseEpoch: 1n,
+        count: 0n,
+        items: [],
+        nextPageCursor: null,
+        includedRefs: [],
+      };
+    },
+    async executeExplain() {
+      return {
+        planKind: 0,
+        indexId: null,
+        indexName: "",
+        recordsScanned: 0n,
+        resultsReturned: 0n,
+        rlsFiltered: 0n,
+        elapsedUs: 0n,
+        estimatedCost: 0n,
+      };
+    },
+    async executeMutate() {
+      throw new Error("unused");
+    },
+    async executeTx() {
+      throw new Error("unused");
+    },
+    async subscribe() {
+      throw new Error("subscribe should not be called");
+    },
+  };
+}
+
+// ============================================================================
+// Unit Tests: Wire Codec, Local Filter Parity, Builder Ergonomics & Guards
+// ============================================================================
+
+test("Mode 3 unit: FilterOp normalization, wire encoding, and Zig-identical local evaluation", () => {
+  assert.equal(normalizeFilterOp("startsWith"), FilterOp.STARTS_WITH);
+  assert.equal(normalizeFilterOp("starts_with"), FilterOp.STARTS_WITH);
+  assert.equal(normalizeFilterOp("array-contains-any"), FilterOp.ARRAY_CONTAINS_ANY);
+  assert.equal(normalizeFilterOp("array_contains_any"), FilterOp.ARRAY_CONTAINS_ANY);
+  assert.equal(normalizeFilterOp("not-in"), FilterOp.NOT_IN);
+  assert.equal(normalizeFilterOp("not_in"), FilterOp.NOT_IN);
+  assert.equal(normalizeFilterOp("exists"), FilterOp.EXISTS);
+
+  assert.equal(FilterOp.STARTS_WITH, 8);
+  assert.equal(FilterOp.ARRAY_CONTAINS_ANY, 9);
+  assert.equal(FilterOp.NOT_IN, 10);
+  assert.equal(FilterOp.EXISTS, 11);
+
+  const docWithNull = { name: "alice", status: null, tags: ["zig", "db"] };
+  const docAbsent = { name: "bob", tags: ["rust"] };
+
+  for (const evalFn of [matchesQueryFilter, matchesOfflineFilter]) {
+    // EXISTS handles absent vs null identically to Zig executor.zig:103-107
+    assert.equal(evalFn(docWithNull, "/u/1", { field: "status", op: FilterOp.EXISTS, value: true }), true);
+    assert.equal(evalFn(docWithNull, "/u/1", { field: "status", op: FilterOp.EXISTS, value: false }), false);
+    assert.equal(evalFn(docAbsent, "/u/2", { field: "status", op: FilterOp.EXISTS, value: true }), false);
+    assert.equal(evalFn(docAbsent, "/u/2", { field: "status", op: FilterOp.EXISTS, value: false }), true);
+    assert.equal(evalFn(docAbsent, "/u/2", { field: "status", op: FilterOp.EXISTS, value: "yes" }), false);
+
+    // NOT_IN: absent field evaluates to false (Zig executor.zig:109), null evaluates to true when not in list
+    assert.equal(evalFn(docAbsent, "/u/2", { field: "status", op: FilterOp.NOT_IN, value: ["draft", "archived"] }), false);
+    assert.equal(evalFn(docWithNull, "/u/1", { field: "status", op: FilterOp.NOT_IN, value: ["draft", "archived"] }), true);
+    assert.equal(evalFn(docWithNull, "/u/1", { field: "status", op: FilterOp.NOT_IN, value: [null, "draft"] }), false);
+    assert.equal(evalFn(docWithNull, "/u/1", { field: "name", op: FilterOp.NOT_IN, value: ["bob", "charlie"] }), true);
+    assert.equal(evalFn(docWithNull, "/u/1", { field: "name", op: FilterOp.NOT_IN, value: ["alice", "bob"] }), false);
+
+    // STARTS_WITH
+    assert.equal(evalFn(docWithNull, "/u/1", { field: "name", op: FilterOp.STARTS_WITH, value: "ali" }), true);
+    assert.equal(evalFn(docWithNull, "/u/1", { field: "name", op: FilterOp.STARTS_WITH, value: "bob" }), false);
+    assert.equal(evalFn(docAbsent, "/u/2", { field: "missing", op: FilterOp.STARTS_WITH, value: "a" }), false);
+
+    // ARRAY_CONTAINS_ANY
+    assert.equal(evalFn(docWithNull, "/u/1", { field: "tags", op: FilterOp.ARRAY_CONTAINS_ANY, value: ["go", "zig"] }), true);
+    assert.equal(evalFn(docWithNull, "/u/1", { field: "tags", op: FilterOp.ARRAY_CONTAINS_ANY, value: ["go", "rust"] }), false);
+    assert.equal(evalFn(docWithNull, "/u/1", { field: "tags", op: FilterOp.ARRAY_CONTAINS_ANY, value: [] }), false);
+    assert.equal(evalFn(docAbsent, "/u/2", { field: "missing", op: FilterOp.ARRAY_CONTAINS_ANY, value: ["zig"] }), false);
+  }
+
+  // SubscribeReq encodes all 4 Mode 3 filter ops cleanly
+  const subFrame = encodeSubscribeReq(7, "/items", 1, undefined, {
+    filters: [
+      { field: "name", op: FilterOp.STARTS_WITH, value: "pre" },
+      { field: "tags", op: FilterOp.ARRAY_CONTAINS_ANY, value: ["a", "b"] },
+      { field: "status", op: FilterOp.NOT_IN, value: ["deleted"] },
+      { field: "deletedAt", op: FilterOp.EXISTS, value: false },
+    ],
+  });
+  const decSub = decodeFrame(subFrame);
+  assert.equal(decSub.header.requestId, 7);
+  assert.ok(decSub.payload.length > 20);
+});
+
+test("Modes 1, 2, 4, 5 unit: QueryReq ext_flags & QueryResp resp_ext_flags wire codecs + AdminIndexReq v3 trailer", () => {
+  // Combined ext_flags: 0x01 | 0x02 | 0x04 | 0x08 | 0x10 = 0x1F
+  const qFrame = encodeQueryReq(101, {
+    path: "/orgs/acme",
+    fulltext: { field: "body", query: "zig search" },
+    vector: { field: "emb", values: [1, 0], metric: "cosine" },
+    hybrid: { rrfK: 60, bm25Weight: 1.5, vectorWeight: 0.5, bm25K1: 1.2, bm25B: 0.75, matchMode: "any" },
+    aggregate: {
+      groupBy: ["dept"],
+      aggs: [
+        { alias: "cnt", op: AggOp.COUNT },
+        { alias: "total", op: AggOp.SUM, field: "amount" },
+      ],
+      groupLimit: 10,
+      groupOrderBy: [{ field: "total", direction: SortDirection.DESC }],
+    },
+    geo: { field: "loc", kind: GeoQueryKind.NEAR, near: { lat: 48.8566, lng: 2.3522, radiusMeters: 1000 } },
+    collectionGroup: { collectionId: "comments", scopePrefix: "/orgs/acme", minDepth: 4, maxDepth: 8 },
+  });
+  const decQ = decodeFrame(qFrame);
+  assert.equal(decQ.header.requestId, 101);
+  assert.ok(decQ.payload.length > 80);
+
+  // Validate non-finite rejections
+  assert.throws(() =>
+    encodeQueryReq(102, {
+      path: "/x",
+      hybrid: { bm25Weight: Number.NaN },
+    }),
+  );
+  assert.throws(() =>
+    encodeQueryReq(103, {
+      path: "/x",
+      geo: { field: "loc", kind: GeoQueryKind.NEAR, near: { lat: Number.POSITIVE_INFINITY, lng: 0, radiusMeters: 10 } },
+    }),
+  );
+
+  // Synthesize QueryResp payload with ALL 4 resp_ext_flags bits (0x01 | 0x02 | 0x04 | 0x08 = 0x0F)
+  const w = new ByteWriter(512);
+  w.writeU64Le(12n); // snapshotRevision
+  w.writeU64Le(3n); // databaseEpoch
+  w.writeU64Le(1n); // count
+  w.writeU32Le(1); // items.len = 1
+  w.writeString("p0");
+  w.writeString("/docs/d1");
+  w.writeU64Le(12n);
+  w.writeU64Le(1n);
+  w.writeU8(0); // deleted = false
+  w.writeU8(ValueTag.OBJECT);
+  w.writeU32Le(0);
+  w.writeU8(0); // hasPc = false
+  w.writeU32Le(0); // includedRefs = 0
+  // resp_ext_flags = 0x0F
+  w.writeU8(0x0f);
+  // 0x01: distances
+  w.writeU32Le(1);
+  w.writeF32Le(0.125);
+  // 0x02: hybrid scores (with bm25_score)
+  w.writeU8(0x01); // score_flags: has_bm25_score
+  w.writeU32Le(1);
+  w.writeF32Le(0.875);
+  w.writeF32Le(3.5);
+  // 0x04: AggregateResult with 2 groups: one with absent key, one with null key!
+  w.writeU32Le(2); // group_count
+  w.writeU32Le(1); // alias_count
+  w.writeString("cnt");
+  w.writeU32Le(1); // gb_count
+  w.writeString("dept");
+  // Group 0: key = ABSENT (omitted from JS object!), agg = 5
+  w.writeU8(ValueTag.ABSENT);
+  w.writeU8(ValueTag.INT64);
+  w.writeSafeInt64Le(5);
+  // Group 1: key = NULL (preserved as null!), agg = 2
+  w.writeU8(ValueTag.NULL);
+  w.writeU8(ValueTag.INT64);
+  w.writeSafeInt64Le(2);
+  // 0x08: geo_distances_m
+  w.writeU32Le(1);
+  w.writeF32Le(420.5);
+
+  const resp = decodeQueryResp(w.finish());
+  assert.deepEqual(resp.distances, [0.125]);
+  assert.equal(resp.items[0].distance, 0.125);
+  assert.deepEqual(resp.scores, [0.875]);
+  assert.deepEqual(resp.bm25Scores, [3.5]);
+  assert.equal(resp.items[0].score, 0.875);
+  assert.equal(resp.items[0].bm25Score, 3.5);
+  assert.deepEqual(resp.geoDistancesM, [420.5]);
+  assert.equal(resp.items[0].geoDistanceM, 420.5);
+  assert.ok(resp.groups && resp.groups.length === 2);
+  assert.deepEqual(resp.groups[0].key, {});
+  assert.equal("dept" in resp.groups[0].key, false, "absent group key must be omitted");
+  assert.equal(resp.groups[0].values.cnt, 5);
+  assert.deepEqual(resp.groups[1].key, { dept: null });
+  assert.equal(resp.groups[1].key.dept, null, "null group key must be preserved");
+  assert.equal(resp.groups[1].values.cnt, 2);
+
+  // AdminIndexReq v3 trailer: GEO + collectionGroup
+  const geoIdxFrame = encodeAdminIndexReq(201, 0, {
+    id: 0,
+    name: "idx_geo",
+    collectionPattern: "**/places/$id",
+    kind: IndexKind.GEO,
+    geoCurve: GeoCurve.HILBERT64,
+    geoMinLevel: 5,
+    geoMaxLevel: 18,
+    collectionGroup: true,
+    fields: [{ name: "loc" }],
+  });
+  const decGeoIdx = decodeFrame(geoIdxFrame);
+  // Last 4 bytes must be v3_flags (0x06), curve (0), min_level (5), max_level (18)
+  const tail = decGeoIdx.payload.subarray(decGeoIdx.payload.length - 4);
+  assert.deepEqual(Array.from(tail), [0x06, 0, 5, 18]);
+
+  // ZdbError preserves collection_group / collectionGroup on suggestedIndex
+  const err = new ZdbError(
+    ErrorCode.INDEX_REQUIRED,
+    "index required",
+    JSON.stringify({
+      name: "idx_cg_comments",
+      collection_pattern: "**/comments/$id",
+      kind: "scalar",
+      fields: [{ name: "status", direction: "asc" }],
+      collection_group: true,
+    }),
+  );
+  assert.equal(err.suggestedIndex?.collection_group, true);
+  assert.equal(err.suggestedIndex?.collectionGroup, true);
+});
+
+test("Builder guards: watch() rejects hybrid/vector/aggregate/collectionGroup/geo & collectionGroup is read-only", async () => {
+  const captured: QueryRequest[] = [];
+  const transport = makeDummyTransport(captured);
+
+  await assert.rejects(
+    () => new ZdbBuilder(transport, "/docs").fulltext("body", "zig").hybrid().watch(() => {}),
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.INVALID_ARGUMENT,
+  );
+  await assert.rejects(
+    () => new ZdbBuilder(transport, "/docs").nearVector("emb", [1, 0]).watch(() => {}),
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.INVALID_ARGUMENT,
+  );
+  await assert.rejects(
+    () => new ZdbBuilder(transport, "/docs").aggregate({ cnt: agg.count() }).watch(() => {}),
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.INVALID_ARGUMENT,
+  );
+  await assert.rejects(
+    () => new ZdbBuilder(transport, "/").collectionGroup("comments").watch(() => {}),
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.INVALID_ARGUMENT,
+  );
+  await assert.rejects(
+    () => new ZdbBuilder(transport, "/places").nearGeo("loc", { lat: 0, lng: 0, radiusMeters: 100 }).watch(() => {}),
+    (err: unknown) => err instanceof ZdbError && err.code === ErrorCode.INVALID_ARGUMENT,
+  );
+
+  // ZdbCollectionGroupRef is strictly read-only & immutable
+  const cg = new ZdbCollectionGroupRef(transport, "comments", { scopePrefix: "/orgs/acme", minDepth: 4, maxDepth: 6 });
+  assert.equal("doc" in cg, false);
+  assert.equal("set" in cg, false);
+  assert.equal("delete" in cg, false);
+  assert.equal("watch" in cg, false);
+
+  const cg1 = cg.where("status", "==", "open").limit(5);
+  const cg2 = cg.where("status", "==", "closed").limit(10);
+  await cg1.list();
+  await cg2.list();
+  assert.equal(captured.length, 2);
+  assert.equal(captured[0].path, "/orgs/acme");
+  assert.equal(captured[0].collectionGroup?.collectionId, "comments");
+  assert.equal(captured[0].limit, 5);
+  assert.equal(captured[1].limit, 10);
+  assert.equal(captured[0].filters?.[0].value, "open");
+  assert.equal(captured[1].filters?.[0].value, "closed");
+});
+
+// ============================================================================
+// Live E2E Tests against real zdb-server (All 5 Query Modes + Wire + HTTP + RLS)
+// ============================================================================
+
+test(
+  "E2E Live Server (Prod + JWT + RLS): All 5 Query Modes across Wire & HTTP",
+  { skip: !fs.existsSync(SERVER_BIN) },
+  async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zdb-qmodes-e2e-"));
+    const port = 20100 + Math.floor(Math.random() * 800);
+    const jwtSecret = "zdb-query-modes-e2e-hs256-secret-32b!";
+    const secretFile = path.join(tmpDir, "jwt.sec");
+    fs.writeFileSync(secretFile, jwtSecret, { mode: 0o600 });
+
+    const srv = spawn(
+      SERVER_BIN,
+      [
+        `--data-dir=${path.join(tmpDir, "data")}`,
+        `--listen=127.0.0.1:${port}`,
+        `--jwt-hs256-secret-file=${secretFile}`,
+        "--jwt-issuer=zdb-qm",
+        "--jwt-audience=zdb",
+      ],
+      { stdio: "ignore" },
+    );
+
+    try {
+      await waitReady(port);
+      const now = Math.floor(Date.now() / 1000);
+      const adminJwt = signHs256(
+        { sub: "admin", role: "admin", roles: ["admin"], iss: "zdb-qm", aud: "zdb", iat: now, exp: now + 3600 },
+        jwtSecret,
+      );
+      const aliceJwt = signHs256(
+        { sub: "alice", role: "member", iss: "zdb-qm", aud: "zdb", iat: now, exp: now + 3600 },
+        jwtSecret,
+      );
+      const bobJwt = signHs256(
+        { sub: "bob", role: "member", iss: "zdb-qm", aud: "zdb", iat: now, exp: now + 3600 },
+        jwtSecret,
+      );
+
+      // Register RLS policies
+      for (const pattern of [
+        "/orgs/$orgId/articles/$id",
+        "/orgs/$orgId/orders/$id",
+        "/orgs/$orgId/places/$id",
+        "/orgs/$orgId/posts/$postId/comments/$id",
+        "/orgs/$orgId/posts/$postId/threads/$threadId/comments/$id",
+      ]) {
+        const r = await adminPost(
+          port,
+          "/admin/rls",
+          {
+            pattern,
+            can_get: 'record.owner == auth.uid || auth.uid == "admin"',
+            can_list: 'record.owner == auth.uid || auth.uid == "admin"',
+            can_create: 'newRecord.owner == auth.uid || auth.uid == "admin"',
+            can_update: 'record.owner == auth.uid || auth.uid == "admin"',
+            can_delete: 'record.owner == auth.uid || auth.uid == "admin"',
+          },
+          adminJwt,
+        );
+        assert.equal(r.status, 200, `RLS setup failed for ${pattern}: ${r.text}`);
+      }
+
+      const admin = new ZdbClient({ url: `ws://127.0.0.1:${port}/v1/ws`, clientId: "qm-admin", autoReconnect: false });
+      const alice = new ZdbClient({ url: `ws://127.0.0.1:${port}/v1/ws`, clientId: "qm-alice", autoReconnect: false });
+      const bob = new ZdbClient({ url: `ws://127.0.0.1:${port}/v1/ws`, clientId: "qm-bob", autoReconnect: false });
+      await Promise.all([admin.connect(), alice.connect(), bob.connect()]);
+      await Promise.all([admin.authenticate(adminJwt), alice.authenticate(aliceJwt), bob.authenticate(bobJwt)]);
+
+      try {
+        // ------------------------------------------------------------------
+        // MODE 1 (Hybrid RRF + BM25) & MODE 3 (DX Filter Operators)
+        // ------------------------------------------------------------------
+        await admin.ensureIndex({
+          name: "idx_articles_ft",
+          collectionPattern: "/orgs/$orgId/articles/$id",
+          kind: IndexKind.FULLTEXT,
+          fields: [{ name: "body" }],
+        });
+        await admin.ensureIndex({
+          name: "idx_articles_vec",
+          collectionPattern: "/orgs/$orgId/articles/$id",
+          kind: IndexKind.VECTOR,
+          dimensions: 4,
+          metric: VectorMetric.COSINE,
+          fields: [{ name: "emb" }],
+        });
+        await admin.ensureIndex({
+          name: "idx_articles_slug",
+          collectionPattern: "/orgs/$orgId/articles/$id",
+          kind: IndexKind.SCALAR,
+          fields: [{ name: "slug", direction: "asc" }],
+        });
+        await admin.ensureIndex({
+          name: "idx_articles_tags",
+          collectionPattern: "/orgs/$orgId/articles/$id",
+          kind: IndexKind.ARRAY_CONTAINS,
+          fields: [{ name: "tags" }],
+        });
+        await admin.ensureIndex({
+          name: "idx_articles_status",
+          collectionPattern: "/orgs/$orgId/articles/$id",
+          kind: IndexKind.SCALAR,
+          fields: [{ name: "status", direction: "asc" }],
+        });
+
+        await alice.doc("/orgs/acme/articles/a1").set({
+          owner: "alice",
+          slug: "zig-hybrid-search",
+          status: "published",
+          tags: ["zig", "search"],
+          note: null,
+          body: "zig database hybrid bm25 vector search engine",
+          emb: [1, 0, 0, 0],
+        });
+        await alice.doc("/orgs/acme/articles/a2").set({
+          owner: "alice",
+          slug: "zig-storage-lsm",
+          status: "draft",
+          tags: ["zig", "storage"],
+          body: "zig lsm tree wal storage durability",
+          emb: [0.8, 0.6, 0, 0],
+        });
+        await alice.doc("/orgs/acme/articles/a3").set({
+          owner: "alice",
+          slug: "rust-cooking",
+          status: "archived",
+          tags: ["cooking", "recipes"],
+          note: "keep",
+          body: "italian pasta cooking recipes",
+          emb: [0, 0, 0, 1],
+        });
+        await bob.doc("/orgs/acme/articles/b1").set({
+          owner: "bob",
+          slug: "zig-secret-bob",
+          status: "published",
+          tags: ["zig", "secret"],
+          body: "zig database hybrid bm25 vector search secret bob",
+          emb: [1, 0, 0, 0],
+        });
+
+        // Mode 1A: Hybrid RRF (BM25 + HNSW) with RLS isolation
+        const hybEnv = await alice
+          .collection<{ owner: string; slug: string }>("/orgs/acme/articles")
+          .fulltext("body", "zig hybrid search")
+          .nearVector("emb", [1, 0, 0, 0], { metric: "cosine" })
+          .hybrid({ rrfK: 60, bm25Weight: 1.0, vectorWeight: 1.0, matchMode: "any" })
+          .limit(5)
+          .list();
+
+        assert.ok(hybEnv.data.length >= 2);
+        assert.equal(hybEnv.data[0].path, "/orgs/acme/articles/a1");
+        assert.ok(hybEnv.data.every((r) => r.payload.owner === "alice"), "RLS must hide Bob's matching article");
+        assert.ok(hybEnv.scores && hybEnv.scores.length === hybEnv.data.length);
+        assert.ok(hybEnv.scores[0] > hybEnv.scores[1]);
+        assert.equal(hybEnv.data[0].score, hybEnv.scores[0]);
+        assert.ok(hybEnv.distances && hybEnv.distances.length === hybEnv.data.length);
+        assert.equal(hybEnv.data[0].distance, hybEnv.distances[0]);
+        assert.equal(
+          hybEnv.bm25Scores,
+          undefined,
+          "RLS residual must redact raw bm25Scores to prevent corpus IDF oracle",
+        );
+
+        // Mode 1B: Pure BM25 (bm25Only: true) without vector leg
+        const bm25Env = await alice
+          .collection<{ slug: string }>("/orgs/acme/articles")
+          .fulltext("body", "zig lsm storage")
+          .hybrid({ bm25Only: true, matchMode: "any" })
+          .limit(5)
+          .list();
+        assert.ok(bm25Env.data.length >= 1);
+        assert.equal(bm25Env.data[0].path, "/orgs/acme/articles/a2");
+        assert.ok(bm25Env.scores && bm25Env.scores[0] > 0);
+
+        // Mode 1C: HTTP POST /admin/query hybrid parity
+        const httpHyb = await adminPost(
+          port,
+          "/admin/query",
+          {
+            collection: "/orgs/acme/articles",
+            fulltext: { field: "body", text: "zig hybrid search", match_mode: "any" },
+            vector: { field: "emb", values: [1, 0, 0, 0], metric: "cosine" },
+            hybrid: { rrf_k: 60, bm25_weight: 1.0, vector_weight: 1.0 },
+            limit: 3,
+          },
+          aliceJwt,
+        );
+        assert.equal(httpHyb.status, 200, httpHyb.text);
+        assert.equal(httpHyb.json.items[0].path, "/orgs/acme/articles/a1");
+        assert.ok(typeof httpHyb.json.items[0].score === "number" && httpHyb.json.items[0].score > 0);
+
+        // Mode 3: DX Filter Operators (startsWith, array-contains-any, not-in, exists) + RLS + Live Watch
+        const sw = await alice
+          .collection<{ slug: string }>("/orgs/acme/articles")
+          .where("slug", "startsWith", "zig-")
+          .orderBy("slug", "asc")
+          .list();
+        assert.deepEqual(
+          sw.data.map((r) => r.path),
+          ["/orgs/acme/articles/a1", "/orgs/acme/articles/a2"],
+        );
+
+        const aca = await alice
+          .collection("/orgs/acme/articles")
+          .where("tags", "array-contains-any", ["storage", "recipes"])
+          .list();
+        assert.deepEqual(
+          aca.data.map((r) => r.path).sort(),
+          ["/orgs/acme/articles/a2", "/orgs/acme/articles/a3"],
+        );
+
+        const notIn = await alice
+          .collection("/orgs/acme/articles")
+          .where("status", "not-in", ["archived", "draft"])
+          .list();
+        assert.deepEqual(
+          notIn.data.map((r) => r.path),
+          ["/orgs/acme/articles/a1"],
+        );
+
+        // exists: true matches note: null (a1) AND note: "keep" (a3), excludes absent (a2)
+        await admin.ensureIndex({
+          name: "idx_articles_note",
+          collectionPattern: "/orgs/$orgId/articles/$id",
+          kind: IndexKind.SCALAR,
+          fields: [{ name: "note", direction: "asc" }],
+        });
+        const exTrue = await alice.collection("/orgs/acme/articles").where("note", "exists", true).list();
+        assert.deepEqual(
+          exTrue.data.map((r) => r.path).sort(),
+          ["/orgs/acme/articles/a1", "/orgs/acme/articles/a3"],
+        );
+        const exFalse = await alice
+          .collection("/orgs/acme/articles")
+          .where("slug", "startsWith", "zig-")
+          .where("note", "exists", false)
+          .list();
+        assert.deepEqual(
+          exFalse.data.map((r) => r.path),
+          ["/orgs/acme/articles/a2"],
+        );
+
+        // Mode 3 Live Watch with startsWith!
+        const watchSnapshots: string[][] = [];
+        const unsubWatch = await alice
+          .collection<{ slug: string }>("/orgs/acme/articles")
+          .where("slug", "startsWith", "zig-")
+          .watch((ev) => {
+            if (ev.snapshot) watchSnapshots.push(ev.snapshot.map((r) => r.path).sort());
+          });
+        await alice.doc("/orgs/acme/articles/a4").set({
+          owner: "alice",
+          slug: "zig-realtime-dx",
+          status: "published",
+          tags: ["zig"],
+          body: "realtime",
+          emb: [0, 1, 0, 0],
+        });
+        await alice.doc("/orgs/acme/articles/a5").set({
+          owner: "alice",
+          slug: "go-ignored",
+          status: "published",
+          tags: ["go"],
+          body: "ignored",
+          emb: [0, 1, 0, 0],
+        });
+        for (let i = 0; i < 30; i++) {
+          if (watchSnapshots.some((s) => s.includes("/orgs/acme/articles/a4"))) break;
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        await unsubWatch();
+        const latestWatch = watchSnapshots[watchSnapshots.length - 1];
+        assert.ok(latestWatch.includes("/orgs/acme/articles/a4"));
+        assert.equal(latestWatch.includes("/orgs/acme/articles/a5"), false);
+
+        // Mode 3 HTTP parity
+        const httpDx = await adminPost(
+          port,
+          "/admin/query",
+          {
+            collection: "/orgs/acme/articles",
+            filters: [{ field: "slug", op: "startsWith", value: "zig-" }],
+          },
+          aliceJwt,
+        );
+        assert.equal(httpDx.status, 200, httpDx.text);
+        assert.equal(httpDx.json.items.length, 3); // a1, a2, a4
+
+        // ------------------------------------------------------------------
+        // MODE 2 (Server-Side Aggregations + groupBy + Post-RLS)
+        // ------------------------------------------------------------------
+        await admin.ensureIndex({
+          name: "idx_orders_dept",
+          collectionPattern: "/orgs/$orgId/orders/$id",
+          kind: IndexKind.SCALAR,
+          fields: [{ name: "dept", direction: "asc" }],
+        });
+        await alice.doc("/orgs/acme/orders/o1").set({ owner: "alice", dept: "eng", amount: 100 });
+        await alice.doc("/orgs/acme/orders/o2").set({ owner: "alice", dept: "eng", amount: 200 });
+        await alice.doc("/orgs/acme/orders/o3").set({ owner: "alice", dept: "sales", amount: 50 });
+        await alice.doc("/orgs/acme/orders/o4").set({ owner: "alice", dept: null, amount: 25 });
+        await alice.doc("/orgs/acme/orders/o5").set({ owner: "alice", amount: 10 }); // dept absent!
+        // Bob's hidden high-value orders MUST NOT leak into Alice's aggregates!
+        await bob.doc("/orgs/acme/orders/b1").set({ owner: "bob", dept: "eng", amount: 999999 });
+        await bob.doc("/orgs/acme/orders/b2").set({ owner: "bob", dept: "exec_secret", amount: 888888 });
+
+        // Global aggregation (ungrouped)
+        const globalAgg = await alice
+          .collection("/orgs/acme/orders")
+          .aggregate({
+            cnt: agg.count(),
+            total: agg.sum("amount"),
+            avgAmt: agg.avg("amount"),
+            minAmt: agg.min("amount"),
+            maxAmt: agg.max("amount"),
+          })
+          .list();
+        assert.ok(globalAgg.groups && globalAgg.groups.length === 1);
+        assert.deepEqual(globalAgg.groups[0].key, {});
+        assert.equal(globalAgg.groups[0].values.cnt, 5);
+        assert.equal(globalAgg.groups[0].values.total, 385);
+        assert.equal(globalAgg.groups[0].values.avgAmt, 77);
+        assert.equal(globalAgg.groups[0].values.minAmt, 10);
+        assert.equal(globalAgg.groups[0].values.maxAmt, 200);
+
+        // Grouped aggregation with streaming index (where dept exists -> includes null, excludes absent) + groupOrderBy + groupLimit + RLS
+        const groupedAgg = await alice
+          .collection("/orgs/acme/orders")
+          .where("dept", "exists", true)
+          .groupBy("dept")
+          .aggregate({
+            cnt: agg.count(),
+            total: agg.sum("amount"),
+          })
+          .groupOrderBy("total", "desc")
+          .list();
+        assert.ok(groupedAgg.groups && groupedAgg.groups.length === 3);
+        assert.deepEqual(groupedAgg.groups[0], { key: { dept: "eng" }, values: { cnt: 2, total: 300 } });
+        assert.deepEqual(groupedAgg.groups[1], { key: { dept: "sales" }, values: { cnt: 1, total: 50 } });
+        assert.deepEqual(groupedAgg.groups[2], { key: { dept: null }, values: { cnt: 1, total: 25 } });
+        assert.equal(
+          groupedAgg.groups.some((g) => g.key.dept === "exec_secret"),
+          false,
+          "RLS must never reveal Bob's secret group",
+        );
+
+        const top2Agg = await alice
+          .collection("/orgs/acme/orders")
+          .where("dept", "exists", true)
+          .groupBy("dept")
+          .aggregate({ total: agg.sum("amount") })
+          .groupOrderBy("total", "desc")
+          .groupLimit(2)
+          .list();
+        assert.equal(top2Agg.groups?.length, 2);
+
+        // Mode 2 HTTP parity
+        const httpAgg = await adminPost(
+          port,
+          "/admin/query",
+          {
+            collection: "/orgs/acme/orders",
+            filters: [{ field: "dept", op: "exists", value: true }],
+            group_by: ["dept"],
+            aggregations: [
+              { alias: "cnt", op: "count" },
+              { alias: "total", op: "sum", field: "amount" },
+            ],
+            group_order_by: [{ field: "total", direction: "desc" }],
+            group_limit: 2,
+          },
+          aliceJwt,
+        );
+        assert.equal(httpAgg.status, 200, httpAgg.text);
+        assert.equal(httpAgg.json.groups.length, 2);
+        assert.equal(httpAgg.json.groups[0].key.dept, "eng");
+        assert.equal(httpAgg.json.groups[0].values.total, 300);
+
+        // ------------------------------------------------------------------
+        // MODE 4 (Geo / Spatial: INDEX_REQUIRED -> ensureIndex -> nearGeo + withinBox + RLS)
+        // ------------------------------------------------------------------
+        await alice.doc("/orgs/acme/places/louvre").set({ owner: "alice", name: "Louvre", loc: { lat: 48.8606, lng: 2.3376 } });
+        await alice.doc("/orgs/acme/places/notre_dame").set({ owner: "alice", name: "Notre Dame", loc: { lat: 48.853, lng: 2.3499 } });
+        await alice.doc("/orgs/acme/places/london").set({ owner: "alice", name: "London", loc: { lat: 51.5074, lng: -0.1278 } });
+        await bob.doc("/orgs/acme/places/bob_paris").set({ owner: "bob", name: "Bob Secret", loc: { lat: 48.8566, lng: 2.3522 } });
+
+        // Prod mode requires Geo index first!
+        let geoSuggested: any = null;
+        try {
+          await alice
+            .collection("/orgs/acme/places")
+            .nearGeo("loc", { lat: 48.8566, lng: 2.3522, radiusMeters: 5000 })
+            .limit(10)
+            .list();
+          assert.fail("Expected INDEX_REQUIRED before Geo index exists");
+        } catch (err) {
+          assert.ok(err instanceof ZdbError);
+          assert.equal(err.code, ErrorCode.INDEX_REQUIRED);
+          assert.ok(err.suggestedIndex);
+          assert.equal(err.suggestedIndex.kind, "geo");
+          geoSuggested = err.suggestedIndex;
+        }
+
+        // Create Geo index directly from err.suggestedIndex via binary WS ensureIndex (v3 trailer!)
+        await admin.ensureIndex(geoSuggested);
+
+        const nearParis = await alice
+          .collection<{ owner: string; name: string }>("/orgs/acme/places")
+          .nearGeo("loc", { lat: 48.8566, lng: 2.3522, radiusMeters: 5000 })
+          .limit(10)
+          .list();
+        assert.deepEqual(
+          nearParis.data.map((r) => r.path),
+          ["/orgs/acme/places/notre_dame", "/orgs/acme/places/louvre"],
+        );
+        assert.ok(nearParis.geoDistancesM && nearParis.geoDistancesM.length === 2);
+        assert.ok(nearParis.geoDistancesM[0] < nearParis.geoDistancesM[1]);
+        assert.equal(nearParis.data[0].geoDistanceM, nearParis.geoDistancesM[0]);
+        assert.ok(nearParis.geoDistancesM[0] < 1000);
+
+        const boxParis = await alice
+          .collection<{ name: string }>("/orgs/acme/places")
+          .withinBox("loc", { minLat: 48.8, minLng: 2.2, maxLat: 48.9, maxLng: 2.5 })
+          .limit(10)
+          .list();
+        assert.deepEqual(
+          boxParis.data.map((r) => r.path).sort(),
+          ["/orgs/acme/places/louvre", "/orgs/acme/places/notre_dame"],
+        );
+
+        // Mode 4 HTTP parity
+        const httpGeo = await adminPost(
+          port,
+          "/admin/query",
+          {
+            collection: "/orgs/acme/places",
+            geo: { field: "loc", near: { lat: 48.8566, lng: 2.3522, radius_meters: 5000 } },
+            limit: 10,
+          },
+          aliceJwt,
+        );
+        assert.equal(httpGeo.status, 200, httpGeo.text);
+        assert.equal(httpGeo.json.items.length, 2);
+        assert.ok(typeof httpGeo.json.items[0].distance_m === "number");
+
+        // ------------------------------------------------------------------
+        // MODE 5 (Collection Group: INDEX_REQUIRED -> ensureIndex -> scopePrefix + depth + pagination + RLS)
+        // ------------------------------------------------------------------
+        await alice.doc("/orgs/o1/posts/p1/comments/c1").set({ owner: "alice", status: "open", score: 10 });
+        await alice.doc("/orgs/o1/posts/p2/comments/c2").set({ owner: "alice", status: "open", score: 20 });
+        await alice.doc("/orgs/o2/posts/p3/comments/c3").set({ owner: "alice", status: "open", score: 30 });
+        await alice.doc("/orgs/o1/posts/p1/threads/t1/comments/c4").set({ owner: "alice", status: "open", score: 40 });
+        await bob.doc("/orgs/o1/posts/p1/comments/c_bob").set({ owner: "bob", status: "open", score: 99 });
+
+        // Prod mode requires collection_group index!
+        let cgSuggested: any = null;
+        try {
+          await alice
+            .collectionGroup("comments")
+            .where("status", "==", "open")
+            .orderBy("score", "asc")
+            .list();
+          assert.fail("Expected INDEX_REQUIRED before collectionGroup index exists");
+        } catch (err) {
+          assert.ok(err instanceof ZdbError);
+          assert.equal(err.code, ErrorCode.INDEX_REQUIRED);
+          assert.ok(err.suggestedIndex);
+          assert.equal(err.suggestedIndex.collection_group, true);
+          assert.equal(err.suggestedIndex.collectionGroup, true);
+          cgSuggested = err.suggestedIndex;
+        }
+
+        // Create collectionGroup index directly from err.suggestedIndex via binary WS ensureIndex!
+        await admin.ensureIndex(cgSuggested);
+
+        // Cross-org / cross-partition paginated collectionGroup query + RLS
+        const cgPage1 = await alice
+          .collectionGroup<{ owner: string; status: string; score: number }>("comments")
+          .where("status", "==", "open")
+          .orderBy("score", "asc")
+          .limit(2)
+          .list();
+        assert.equal(cgPage1.data.length, 2);
+        assert.deepEqual(
+          cgPage1.data.map((r) => r.payload.score),
+          [10, 20],
+        );
+        assert.ok(cgPage1.nextPageCursor, "Expected pagination cursor on page 1");
+
+        const cgPage2 = await alice
+          .collectionGroup<{ owner: string; status: string; score: number }>("comments")
+          .where("status", "==", "open")
+          .orderBy("score", "asc")
+          .limit(2)
+          .cursor(cgPage1.nextPageCursor!)
+          .list();
+        assert.equal(cgPage2.data.length, 2);
+        assert.deepEqual(
+          cgPage2.data.map((r) => r.payload.score),
+          [30, 40],
+        );
+        assert.ok(cgPage2.data.every((r) => r.payload.owner === "alice"), "Bob's comment must stay hidden");
+
+        // scopePrefix + maxDepth filtering
+        const cgScoped = await alice
+          .collectionGroup<{ score: number }>("comments", { scopePrefix: "/orgs/o1", maxDepth: 6 })
+          .where("status", "==", "open")
+          .orderBy("score", "asc")
+          .list();
+        assert.deepEqual(
+          cgScoped.data.map((r) => r.path),
+          ["/orgs/o1/posts/p1/comments/c1", "/orgs/o1/posts/p2/comments/c2"],
+        );
+
+        // CollectionGroup + Aggregate
+        const cgAgg = await alice
+          .collectionGroup("comments")
+          .where("status", "==", "open")
+          .aggregate({ cnt: agg.count(), totalScore: agg.sum("score") })
+          .list();
+        assert.ok(cgAgg.groups && cgAgg.groups.length === 1);
+        assert.equal(cgAgg.groups[0].values.cnt, 4);
+        assert.equal(cgAgg.groups[0].values.totalScore, 100);
+
+        // Mode 5 HTTP parity
+        const httpCg = await adminPost(
+          port,
+          "/admin/query",
+          {
+            collection_group: { collection_id: "comments", scope_prefix: "/orgs/o1", max_depth: 6 },
+            filters: [{ field: "status", op: "==", value: "open" }],
+            order_by: [{ field: "score", direction: "asc" }],
+          },
+          aliceJwt,
+        );
+        assert.equal(httpCg.status, 200, httpCg.text);
+        assert.equal(httpCg.json.items.length, 2);
+      } finally {
+        await Promise.all([admin.close(), alice.close(), bob.close()]);
+      }
+    } finally {
+      srv.kill("SIGTERM");
+      await new Promise((r) => srv.once("exit", r));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "E2E Live Server (Dev Mode): Hybrid exposes bm25Scores + zero-config Geo & Aggregate",
+  { skip: !fs.existsSync(SERVER_BIN) },
+  async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zdb-qmodes-dev-"));
+    const port = 20900 + Math.floor(Math.random() * 800);
+    const srv = spawn(
+      SERVER_BIN,
+      [`--data-dir=${path.join(tmpDir, "data")}`, `--listen=127.0.0.1:${port}`, "--dev"],
+      { stdio: "ignore" },
+    );
+
+    try {
+      await waitReady(port);
+      const client = new ZdbClient({ url: `ws://127.0.0.1:${port}/v1/ws`, clientId: "qm-dev", autoReconnect: false });
+      await client.connect();
+      try {
+        await client.doc("/docs/d1").set({ body: "zig database hybrid search", emb: [1, 0, 0], note: null });
+        await client.doc("/docs/d2").set({ body: "zig storage engine", emb: [0.6, 0.8, 0] });
+
+        const devHyb = await client
+          .collection("/docs")
+          .fulltext("body", "zig hybrid search")
+          .nearVector("emb", [1, 0, 0], { metric: "cosine" })
+          .hybrid({ rrfK: 60, matchMode: "any" })
+          .limit(2)
+          .list();
+        assert.equal(devHyb.data.length, 2);
+        assert.equal(devHyb.data[0].path, "/docs/d1");
+        assert.ok(devHyb.scores && devHyb.scores[0] > devHyb.scores[1]);
+        assert.ok(devHyb.bm25Scores && devHyb.bm25Scores[0] > 0);
+        assert.equal(devHyb.data[0].bm25Score, devHyb.bm25Scores[0]);
+
+        const devExFalse = await client.collection("/docs").where("note", "exists", false).list();
+        assert.deepEqual(
+          devExFalse.data.map((r) => r.path),
+          ["/docs/d2"],
+        );
+
+        // Dev-mode grouped aggregate verifies absent ({}) vs null ({ note: null }) key distinction end-to-end
+        const devAgg = await client
+          .collection("/docs")
+          .groupBy("note")
+          .aggregate({ cnt: agg.count() })
+          .list();
+        assert.equal(devAgg.groups?.length, 2);
+        const absentGrp = devAgg.groups!.find((g) => !("note" in g.key));
+        const nullGrp = devAgg.groups!.find((g) => "note" in g.key && g.key.note === null);
+        assert.ok(absentGrp && absentGrp.values.cnt === 1, "Expected absent group with omitted key");
+        assert.ok(nullGrp && nullGrp.values.cnt === 1, "Expected null group with preserved null key");
+      } finally {
+        await client.close();
+      }
+    } finally {
+      srv.kill("SIGTERM");
+      await new Promise((r) => srv.once("exit", r));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  },
+);

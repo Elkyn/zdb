@@ -889,6 +889,12 @@ fn finalizeQueryMatches(
 pub fn matchesAllFilters(doc: Value, filters: []const QueryFilter) bool {
     for (filters) |f| {
         const v = model.schema.getFieldByPath(doc, f.field);
+        if (f.op == .exists) {
+            if (f.value != .boolean) return false;
+            const is_present = (v != .absent);
+            if (is_present != f.value.boolean) return false;
+            continue;
+        }
         if (v == .absent) return false;
         const ok = switch (f.op) {
             .eq => Value.compare(v, f.value) == .eq,
@@ -919,6 +925,35 @@ pub fn matchesAllFilters(doc: Value, filters: []const QueryFilter) bool {
                 }
                 break :blk found;
             },
+            .starts_with => blk: {
+                if (v != .string or f.value != .string) break :blk false;
+                break :blk std.mem.startsWith(u8, v.string, f.value.string);
+            },
+            .array_contains_any => blk: {
+                if (v != .array or f.value != .array or f.value.array.len == 0) break :blk false;
+                var found = false;
+                outer: for (v.array) |elem| {
+                    for (f.value.array) |cand| {
+                        if (Value.compare(elem, cand) == .eq) {
+                            found = true;
+                            break :outer;
+                        }
+                    }
+                }
+                break :blk found;
+            },
+            .not_in => blk: {
+                if (f.value != .array) break :blk false;
+                var matched = false;
+                for (f.value.array) |cand| {
+                    if (Value.compare(v, cand) == .eq) {
+                        matched = true;
+                        break;
+                    }
+                }
+                break :blk !matched;
+            },
+            .exists => unreachable,
         };
         if (!ok) return false;
     }

@@ -5,6 +5,7 @@ const codec = @import("../codec/mod.zig");
 const partition = @import("../partition/mod.zig");
 const security = @import("../security/mod.zig");
 const ast_mod = @import("ast.zig");
+const agg_mod = @import("aggregate.zig");
 const budgets_mod = @import("budgets.zig");
 const explain_mod = @import("explain.zig");
 
@@ -85,11 +86,58 @@ pub const OwnedVectorQuery = struct {
     }
 };
 
+pub const OwnedCollectionGroupSpec = struct {
+    collection_id: []u8,
+    scope_prefix: ?Path = null,
+    min_depth: ?u16 = null,
+    max_depth: ?u16 = null,
+
+    pub fn fromSpec(allocator: Allocator, s: ast_mod.CollectionGroupSpec) Allocator.Error!OwnedCollectionGroupSpec {
+        const cid = try allocator.dupe(u8, s.collection_id);
+        errdefer allocator.free(cid);
+        const sp: ?Path = if (s.scope_prefix) |p| try p.clone(allocator) else null;
+        return .{
+            .collection_id = cid,
+            .scope_prefix = sp,
+            .min_depth = s.min_depth,
+            .max_depth = s.max_depth,
+        };
+    }
+
+    pub fn deinit(self: OwnedCollectionGroupSpec, allocator: Allocator) void {
+        allocator.free(self.collection_id);
+        if (self.scope_prefix) |sp| sp.deinit(allocator);
+    }
+};
+
+pub const OwnedGeoQuery = struct {
+    field: []u8,
+    kind: ast_mod.GeoQueryKind,
+    near: ?ast_mod.GeoNear = null,
+    box: ?ast_mod.GeoBox = null,
+
+    pub fn fromQuery(allocator: Allocator, q: ast_mod.GeoQuery) Allocator.Error!OwnedGeoQuery {
+        return .{
+            .field = try allocator.dupe(u8, q.field),
+            .kind = q.kind,
+            .near = q.near,
+            .box = q.box,
+        };
+    }
+
+    pub fn deinit(self: OwnedGeoQuery, allocator: Allocator) void {
+        allocator.free(self.field);
+    }
+};
+
 pub const ScanRange = struct {
     start_key: []u8,
     end_key: []u8,
     index_def: ?OwnedIndexMeta = null,
     branch_filters: []QueryFilter,
+    /// Logical OR branch ID so grouped sub-ranges (e.g. Hilbert geo cells) share
+    /// a single per-branch RLS budget rather than multiplying the budget by 32x.
+    logical_branch_id: u16 = 0,
 
     pub fn deinit(self: ScanRange, allocator: Allocator) void {
         allocator.free(self.start_key);
@@ -163,6 +211,7 @@ pub const PhysicalPlan = struct {
     plan_kind: PlanKind,
     primary_index_id: ?u32 = null,
     primary_index_name: ?[]u8 = null,
+    secondary_index_id: ?u32 = null,
     scan_ranges: []ScanRange,
     order_by: []QueryOrderBy,
     needs_in_memory_sort: bool,
@@ -178,6 +227,11 @@ pub const PhysicalPlan = struct {
     suggested_index: ?SuggestedIndex = null,
     fulltext: ?OwnedFulltextQuery = null,
     vector: ?OwnedVectorQuery = null,
+    hybrid: ?ast_mod.HybridRrfSpec = null,
+    aggregate: ?agg_mod.OwnedAggregateSpec = null,
+    geo: ?OwnedGeoQuery = null,
+    collection_group: ?OwnedCollectionGroupSpec = null,
+    streaming_ordered_agg: bool = false,
 
     pub fn deinit(self: PhysicalPlan, allocator: Allocator) void {
         allocator.free(self.partition_id);
@@ -194,6 +248,9 @@ pub const PhysicalPlan = struct {
         if (self.suggested_index) |si| si.deinit(allocator);
         if (self.fulltext) |ft| ft.deinit(allocator);
         if (self.vector) |vq| vq.deinit(allocator);
+        if (self.aggregate) |ag| ag.deinit(allocator);
+        if (self.geo) |gq| gq.deinit(allocator);
+        if (self.collection_group) |cg| cg.deinit(allocator);
     }
 };
 
@@ -272,6 +329,14 @@ pub const Planner = struct {
                 .message = try allocator.dupe(u8, "query filters exceed max_query_filters"),
             } };
         }
+        if (try validateFilterSlice(allocator, ast.filters, budget.max_or_branches)) |fail| {
+            return .{ .err = fail };
+        }
+        if (ast.filter_tree) |ft| {
+            if (try validateFilterNode(allocator, ft, budget.max_or_branches)) |fail| {
+                return .{ .err = fail };
+            }
+        }
         if (ast.order_by.len > ast_mod.max_query_order_by) {
             return .{ .err = .{
                 .code = .invalid_argument,
@@ -290,6 +355,9 @@ pub const Planner = struct {
                     .code = .invalid_argument,
                     .message = try allocator.dupe(u8, "query or_group filters exceed max_query_filters"),
                 } };
+            }
+            if (try validateFilterSlice(allocator, grp, budget.max_or_branches)) |fail| {
+                return .{ .err = fail };
             }
         }
         if (ast.include_refs.len > ast_mod.max_query_includes) {
@@ -317,6 +385,11 @@ pub const Planner = struct {
                     .code = .invalid_argument,
                     .message = try allocator.dupe(u8, "query projection bytes exceed max_query_projection_bytes"),
                 } };
+            }
+        }
+        if (ast.aggregate) |agg| {
+            if (try validateAggregateSpec(allocator, ast, agg)) |fail| {
+                return .{ .err = fail };
             }
         }
         if (ast.fulltext) |ftq| {
@@ -366,6 +439,50 @@ pub const Planner = struct {
             }
         }
 
+        if (ast.collection_group) |cg| {
+            if (!BoundaryRegistry.isValidCollectionGroupId(cg.collection_id)) {
+                return .{ .err = .{
+                    .code = .invalid_argument,
+                    .message = try allocator.dupe(u8, "invalid collection_group collection_id"),
+                } };
+            }
+            if (cg.min_depth) |md| {
+                if (md < 2 or md > model.path.max_depth) {
+                    return .{ .err = .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "collection_group min_depth must be in 2..32") } };
+                }
+            }
+            if (cg.max_depth) |md| {
+                if (md < 2 or md > model.path.max_depth) {
+                    return .{ .err = .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "collection_group max_depth must be in 2..32") } };
+                }
+                if (cg.min_depth) |min_d| {
+                    if (min_d > md) {
+                        return .{ .err = .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "collection_group min_depth must be <= max_depth") } };
+                    }
+                }
+            }
+            // Compatibility matrix (§4.4): reject collection_group + Mode 1 (hybrid/vector/fulltext_score) in v1
+            if (ast.vector != null or ast.hybrid != null or ast.fulltext_score) {
+                return .{ .err = .{
+                    .code = .invalid_argument,
+                    .message = try allocator.dupe(u8, "collection_group cannot be combined with vector or hybrid search in v1"),
+                } };
+            }
+        }
+        if (ast.geo) |gq| {
+            if (try validateGeoQuery(allocator, gq, budget)) |fail| {
+                return .{ .err = fail };
+            }
+        }
+        if (ast.hybrid != null or ast.fulltext_score) {
+            const eff_hyb: ast_mod.HybridRrfSpec = ast.hybrid orelse .{
+                .bm25_only = true,
+                .vector_weight = 0.0,
+            };
+            if (try validateHybridSpec(allocator, ast, eff_hyb)) |fail| {
+                return .{ .err = fail };
+            }
+        }
         if (budget.max_partitions == 0) {
             return .{ .err = .{
                 .code = .too_many_partitions,
@@ -373,15 +490,23 @@ pub const Planner = struct {
             } };
         }
 
-        // Check if collection_path spans a bucketed multi-partition boundary rule
-        if (spansMultiplePartitions(boundaries, ast.collection_path, budget.max_partitions)) {
+        // Check if collection_path spans a bucketed multi-partition boundary rule (skip for collection_group which uses its own scope/fan-out)
+        if (ast.collection_group == null and spansMultiplePartitions(boundaries, ast.collection_path, budget.max_partitions)) {
             return .{ .err = .{
                 .code = .too_many_partitions,
                 .message = try allocator.dupe(u8, "collection query spans multiple partitions"),
             } };
         }
 
-        const partition_id = resolveCollectionPartition(allocator, boundaries, ast.collection_path) catch |err| switch (err) {
+        const partition_id = if (ast.collection_group) |cg| blk_cg_pid: {
+            const scope = cg.scope_prefix orelse Path.root;
+            if (!scope.isRoot()) {
+                if (resolveCollectionPartition(allocator, boundaries, scope)) |spid| {
+                    break :blk_cg_pid spid;
+                } else |_| {}
+            }
+            break :blk_cg_pid try allocator.dupe(u8, "default");
+        } else resolveCollectionPartition(allocator, boundaries, ast.collection_path) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NoMatchingBoundary => {
                 if (ast.collection_path.isRoot() and budget.max_partitions <= 1) {
@@ -439,21 +564,29 @@ pub const Planner = struct {
         // 2. Mandatory RLS injection BEFORE LIMIT, pagination, and count
         var apply_rls_residual = false;
         if (auth) |ctx| {
-            const constraint = try rls.extractListPredicates(allocator, ast.collection_path, ctx, membership);
-            defer constraint.deinit(allocator);
+            if (ast.collection_group) |cg| {
+                // Static fail-closed gate for collectionGroup (NEVER reuse single-parent RLS predicates across parents!)
+                if (!rls.isCollectionGroupListFeasible(cg.collection_id, cg.scope_prefix, ctx, membership)) {
+                    return .{ .ok = try buildShortCircuitPlan(allocator, partition_id, ast) };
+                }
+                apply_rls_residual = true;
+            } else {
+                const constraint = try rls.extractListPredicates(allocator, ast.collection_path, ctx, membership);
+                defer constraint.deinit(allocator);
 
-            if (!constraint.allowed) {
-                return .{ .ok = try buildShortCircuitPlan(allocator, partition_id, ast) };
-            }
+                if (!constraint.allowed) {
+                    return .{ .ok = try buildShortCircuitPlan(allocator, partition_id, ast) };
+                }
 
-            apply_rls_residual = true;
-            for (constraint.predicates) |pred| {
-                const qf = predicateToQueryFilter(pred);
-                if (!try appendFilterToAllBranches(allocator, &branches, qf, budget.max_or_branches)) {
-                    return .{ .err = .{
-                        .code = .query_too_expensive,
-                        .message = try allocator.dupe(u8, "RLS IN expansion exceeded max_or_branches"),
-                    } };
+                apply_rls_residual = true;
+                for (constraint.predicates) |pred| {
+                    const qf = predicateToQueryFilter(pred);
+                    if (!try appendFilterToAllBranches(allocator, &branches, qf, budget.max_or_branches)) {
+                        return .{ .err = .{
+                            .code = .query_too_expensive,
+                            .message = try allocator.dupe(u8, "RLS IN expansion exceeded max_or_branches"),
+                        } };
+                    }
                 }
             }
         }
@@ -469,6 +602,7 @@ pub const Planner = struct {
         var chosen_plan_kind: PlanKind = .primary_scan;
         var primary_idx_id: ?u32 = null;
         var primary_idx_name: ?[]u8 = null;
+        var secondary_idx_id: ?u32 = null;
         defer if (!plan_transferred) {
             if (primary_idx_name) |n| allocator.free(n);
         };
@@ -486,8 +620,151 @@ pub const Planner = struct {
         defer if (!plan_transferred) {
             if (plan_vector) |vq| vq.deinit(allocator);
         };
+        var plan_aggregate: ?agg_mod.OwnedAggregateSpec = null;
+        defer if (!plan_transferred) {
+            if (plan_aggregate) |ag| ag.deinit(allocator);
+        };
+        var plan_hybrid: ?ast_mod.HybridRrfSpec = null;
+        var plan_geo: ?OwnedGeoQuery = null;
+        defer if (!plan_transferred) {
+            if (plan_geo) |gq| gq.deinit(allocator);
+        };
+        var plan_cg: ?OwnedCollectionGroupSpec = null;
+        defer if (!plan_transferred) {
+            if (plan_cg) |cg| cg.deinit(allocator);
+        };
+        var streaming_ordered_agg = false;
+        if (ast.aggregate) |agg| {
+            plan_aggregate = try agg_mod.OwnedAggregateSpec.fromSpec(allocator, agg);
+        }
+        if (ast.geo) |gq| {
+            plan_geo = try OwnedGeoQuery.fromQuery(allocator, gq);
+        }
+        if (ast.collection_group) |cg| {
+            plan_cg = try OwnedCollectionGroupSpec.fromSpec(allocator, cg);
+        }
 
-        if (ast.vector) |vq| {
+        if (ast.collection_group) |cg| {
+            if (!BoundaryRegistry.isValidCollectionGroupId(cg.collection_id)) {
+                return .{ .err = .{
+                    .code = .invalid_argument,
+                    .message = try allocator.dupe(u8, "invalid collection_group collection_id"),
+                } };
+            }
+            if (cg.min_depth) |md| {
+                if (md < 2 or md > model.path.max_depth) {
+                    return .{ .err = .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "collection_group min_depth must be in 2..32") } };
+                }
+            }
+            if (cg.max_depth) |md| {
+                if (md < 2 or md > model.path.max_depth) {
+                    return .{ .err = .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "collection_group max_depth must be in 2..32") } };
+                }
+                if (cg.min_depth) |min_d| {
+                    if (min_d > md) {
+                        return .{ .err = .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "collection_group min_depth must be <= max_depth") } };
+                    }
+                }
+            }
+            // Compatibility matrix (§4.4): reject collection_group + Mode 1 (hybrid/vector/fulltext_score) in v1
+            if (ast.vector != null or ast.hybrid != null or ast.fulltext_score) {
+                return .{ .err = .{
+                    .code = .invalid_argument,
+                    .message = try allocator.dupe(u8, "collection_group cannot be combined with vector or hybrid search in v1"),
+                } };
+            }
+        }
+        if (ast.geo) |gq| {
+            if (try validateGeoQuery(allocator, gq, budget)) |fail| {
+                return .{ .err = fail };
+            }
+        }
+        if (ast.hybrid != null or ast.fulltext_score) {
+            const eff_hyb: ast_mod.HybridRrfSpec = ast.hybrid orelse .{
+                .bm25_only = true,
+                .vector_weight = 0.0,
+            };
+            plan_hybrid = eff_hyb;
+            const ftq = ast.fulltext.?;
+            plan_fulltext = try OwnedFulltextQuery.fromQuery(allocator, ftq);
+            const ft_idx = if (has_fulltext_index)
+                selectReadyFulltextIndex(index_mgr, ast.collection_path, ftq.field)
+            else
+                null;
+            if (eff_hyb.bm25_only) {
+                if (ft_idx) |fdef| {
+                    chosen_plan_kind = .hybrid_rrf_scan;
+                    primary_idx_id = fdef.id;
+                    primary_idx_name = try allocator.dupe(u8, fdef.name);
+                } else if (budget.unindexed_scan_threshold > 0) {
+                    chosen_plan_kind = .hybrid_rrf_scan;
+                    used_unindexed_scan = true;
+                    plan_suggested = try buildFulltextSuggestedIndex(allocator, boundaries, ast.collection_path, ftq);
+                } else {
+                    const suggested = try buildFulltextSuggestedIndex(allocator, boundaries, ast.collection_path, ftq);
+                    return .{ .err = .{
+                        .code = .index_required,
+                        .suggested_index = suggested,
+                        .message = try allocator.dupe(u8, "no compatible READY fulltext index found for BM25 query"),
+                    } };
+                }
+            } else {
+                const vq = ast.vector.?;
+                plan_vector = try OwnedVectorQuery.fromQuery(allocator, vq);
+                const vec_idx = if (has_vector_index)
+                    selectReadyVectorIndex(index_mgr, ast.collection_path, vq)
+                else
+                    null;
+                if (vec_idx != null and ft_idx != null) {
+                    chosen_plan_kind = .hybrid_rrf_scan;
+                    primary_idx_id = vec_idx.?.id;
+                    primary_idx_name = try allocator.dupe(u8, vec_idx.?.name);
+                    secondary_idx_id = ft_idx.?.id;
+                } else if (budget.unindexed_scan_threshold > 0) {
+                    chosen_plan_kind = .hybrid_rrf_scan;
+                    used_unindexed_scan = true;
+                    if (vec_idx) |vdef| {
+                        primary_idx_id = vdef.id;
+                        primary_idx_name = try allocator.dupe(u8, vdef.name);
+                    }
+                    if (ft_idx) |fdef| {
+                        secondary_idx_id = fdef.id;
+                    }
+                    if (vec_idx == null) {
+                        plan_suggested = try buildVectorSuggestedIndex(allocator, boundaries, ast.collection_path, vq);
+                    } else {
+                        plan_suggested = try buildFulltextSuggestedIndex(allocator, boundaries, ast.collection_path, ftq);
+                    }
+                } else if (vec_idx == null) {
+                    const suggested = try buildVectorSuggestedIndex(allocator, boundaries, ast.collection_path, vq);
+                    return .{ .err = .{
+                        .code = .index_required,
+                        .suggested_index = suggested,
+                        .message = try allocator.dupe(u8, "no compatible READY vector index found for hybrid query"),
+                    } };
+                } else {
+                    const suggested = try buildFulltextSuggestedIndex(allocator, boundaries, ast.collection_path, ftq);
+                    return .{ .err = .{
+                        .code = .index_required,
+                        .suggested_index = suggested,
+                        .message = try allocator.dupe(u8, "no compatible READY fulltext index found for hybrid query"),
+                    } };
+                }
+            }
+
+            for (branches.items) |branch| {
+                const range = try storage_codec.encodeRecordPrefixRange(allocator, partition_id, ast.collection_path);
+                errdefer range.deinit(allocator);
+                const cloned_filters = try cloneFilters(allocator, branch.items);
+                try scan_ranges.append(allocator, .{
+                    .start_key = range.start,
+                    .end_key = range.end,
+                    .index_def = null,
+                    .branch_filters = cloned_filters,
+                });
+            }
+            if (ast.order_by.len > 0) needs_sort = true;
+        } else if (ast.vector) |vq| {
             plan_vector = try OwnedVectorQuery.fromQuery(allocator, vq);
             if (ast.fulltext) |ftq| {
                 plan_fulltext = try OwnedFulltextQuery.fromQuery(allocator, ftq);
@@ -564,9 +841,134 @@ pub const Planner = struct {
             if (hasNonPathAscOrderBy(ast.order_by)) {
                 needs_sort = true;
             }
+        } else if (ast.geo) |gq| {
+            const boxes = switch (gq.kind) {
+                .near => partition.geo.boundingBoxesForNear(gq.near.?.lat, gq.near.?.lng, gq.near.?.radius_meters),
+                .within_box => partition.geo.splitGeoBox(.{
+                    .min_lat = gq.box.?.min_lat,
+                    .min_lng = gq.box.?.min_lng,
+                    .max_lat = gq.box.?.max_lat,
+                    .max_lng = gq.box.?.max_lng,
+                }),
+            };
+
+            for (branches.items, 0..) |branch, br_idx| {
+                const geo_idx = if (ast.collection_group) |cg|
+                    selectReadyGeoCollectionGroupIndex(index_mgr, cg.collection_id, gq.field, branch.items)
+                else
+                    selectReadyGeoIndex(index_mgr, ast.collection_path, gq.field, branch.items);
+                if (geo_idx) |gdef| {
+                    chosen_plan_kind = .geo_index_scan;
+                    if (primary_idx_id == null) {
+                        primary_idx_id = gdef.id;
+                        primary_idx_name = try allocator.dupe(u8, gdef.name);
+                    }
+                    const branch_denom: usize = if (branches.items.len > 0) branches.items.len else 1;
+                    const div_ranges: usize = partition.geo.max_geo_total_ranges / branch_denom;
+                    var max_per_branch: usize = if (div_ranges < partition.geo.max_geo_ranges) div_ranges else partition.geo.max_geo_ranges;
+                    if (max_per_branch < 1) max_per_branch = 1;
+                    const h_ranges = try partition.geo.coverBoxesHilbert(
+                        allocator,
+                        boxes.slice(),
+                        gdef.geo_min_level,
+                        gdef.geo_max_level,
+                        max_per_branch,
+                    );
+                    defer allocator.free(h_ranges);
+
+                    const prefix_len = gdef.fields.len - 1;
+                    const eq_comps = try allocator.alloc(storage_codec.IndexKeyComponent, prefix_len);
+                    defer allocator.free(eq_comps);
+                    for (gdef.fields[0..prefix_len], 0..) |pf, pi| {
+                        const eq_val = findFilterValue(branch.items, pf.name, .eq).?;
+                        eq_comps[pi] = .{ .value = eq_val, .direction = pf.direction };
+                    }
+
+                    for (h_ranges) |hr| {
+                        if (scan_ranges.items.len >= partition.geo.max_geo_total_ranges) {
+                            return .{ .err = .{
+                                .code = .query_too_expensive,
+                                .message = try allocator.dupe(u8, "geo query scan ranges exceeded max_geo_total_ranges (64)"),
+                            } };
+                        }
+                        const bounds = try buildGeoHilbertBounds(allocator, partition_id, gdef.id, eq_comps, hr.start, hr.end);
+                        errdefer bounds.deinit(allocator);
+                        const meta = try OwnedIndexMeta.fromDef(allocator, gdef);
+                        errdefer meta.deinit(allocator);
+                        const cloned_filters = try cloneFilters(allocator, branch.items);
+                        try scan_ranges.append(allocator, .{
+                            .start_key = bounds.start,
+                            .end_key = bounds.end,
+                            .index_def = meta,
+                            .branch_filters = cloned_filters,
+                            .logical_branch_id = @intCast(br_idx),
+                        });
+                    }
+                } else if (budget.unindexed_scan_threshold > 0) {
+                    used_unindexed_scan = true;
+                    if (plan_suggested == null) {
+                        const sug_col = if (ast.collection_group) |cg|
+                            Path{ .bytes = cg.collection_id }
+                        else
+                            ast.collection_path;
+                        plan_suggested = try buildGeoSuggestedIndex(allocator, boundaries, sug_col, gq.field, branch.items, ast.collection_group != null);
+                    }
+                    const scan_prefix = if (ast.collection_group) |cg| (cg.scope_prefix orelse Path.root) else ast.collection_path;
+                    const range = try storage_codec.encodeRecordPrefixRange(allocator, partition_id, scan_prefix);
+                    errdefer range.deinit(allocator);
+                    const cloned_filters = try cloneFilters(allocator, branch.items);
+                    try scan_ranges.append(allocator, .{
+                        .start_key = range.start,
+                        .end_key = range.end,
+                        .index_def = null,
+                        .branch_filters = cloned_filters,
+                        .logical_branch_id = @intCast(br_idx),
+                    });
+                } else {
+                    const sug_col = if (ast.collection_group) |cg|
+                        Path{ .bytes = cg.collection_id }
+                    else
+                        ast.collection_path;
+                    const suggested = try buildGeoSuggestedIndex(allocator, boundaries, sug_col, gq.field, branch.items, ast.collection_group != null);
+                    return .{ .err = .{
+                        .code = .index_required,
+                        .suggested_index = suggested,
+                        .message = try allocator.dupe(u8, "no compatible READY geo index found for query"),
+                    } };
+                }
+            }
+            if (gq.kind == .near or scan_ranges.items.len > 1 or hasNonPathAscOrderBy(ast.order_by)) {
+                needs_sort = true;
+            }
         } else {
             for (branches.items) |branch| {
-                const needs_secondary = requiresSecondaryIndex(branch.items, ast.order_by);
+                const agg_gb: []const []const u8 = if (ast.aggregate) |agg| agg.group_by else &.{};
+                var agg_ob_buf: [ast_mod.max_agg_group_by_fields]QueryOrderBy = undefined;
+                var agg_ob_slice: []const QueryOrderBy = ast.order_by;
+                const all_gb_non_absent = blk_gb: {
+                    if (ast.aggregate == null or agg_gb.len == 0) break :blk_gb false;
+                    for (agg_gb) |gf| {
+                        if (!isFieldGuaranteedNonAbsent(branch.items, gf)) break :blk_gb false;
+                    }
+                    break :blk_gb true;
+                };
+                if (ast.aggregate != null and agg_gb.len > 0) {
+                    for (agg_gb, 0..) |gf, gi| {
+                        var dir: SortDirection = .asc;
+                        for (ast.aggregate.?.group_order_by) |gob| {
+                            if (std.mem.eql(u8, gob.field, gf)) {
+                                dir = gob.direction;
+                                break;
+                            }
+                        }
+                        agg_ob_buf[gi] = .{ .field = gf, .direction = dir };
+                    }
+                    if (all_gb_non_absent or branch.items.len == 0) {
+                        agg_ob_slice = agg_ob_buf[0..agg_gb.len];
+                    }
+                }
+
+                const needs_secondary = if (ast.collection_group != null) true else requiresSecondaryIndex(branch.items, agg_ob_slice);
                 if (!needs_secondary) {
                     const range = try storage_codec.encodeRecordPrefixRange(allocator, partition_id, ast.collection_path);
                     errdefer range.deinit(allocator);
@@ -580,14 +982,23 @@ pub const Planner = struct {
                     continue;
                 }
 
-                const candidate = selectBestReadyIndex(index_mgr, ast.collection_path, branch.items, ast.order_by);
+                const candidate = if (ast.collection_group) |cg|
+                    selectBestReadyCollectionGroupIndex(index_mgr, cg.collection_id, branch.items, agg_ob_slice)
+                else if (ast.aggregate != null and agg_gb.len > 0 and !all_gb_non_absent and branch.items.len == 0)
+                    null
+                else
+                    selectBestReadyIndex(index_mgr, ast.collection_path, branch.items, agg_ob_slice);
                 if (candidate == null) {
                     if (budget.unindexed_scan_threshold > 0) {
                         used_unindexed_scan = true;
                         if (plan_suggested == null) {
-                            plan_suggested = try buildSuggestedIndex(allocator, boundaries, ast.collection_path, branch.items, ast.order_by);
+                            plan_suggested = if (ast.collection_group) |cg|
+                                try buildCollectionGroupSuggestedIndex(allocator, cg.collection_id, branch.items, if (ast.aggregate != null and agg_gb.len > 0) agg_ob_buf[0..agg_gb.len] else ast.order_by)
+                            else
+                                try buildSuggestedIndex(allocator, boundaries, ast.collection_path, branch.items, if (ast.aggregate != null and agg_gb.len > 0) agg_ob_buf[0..agg_gb.len] else ast.order_by);
                         }
-                        const range = try storage_codec.encodeRecordPrefixRange(allocator, partition_id, ast.collection_path);
+                        const scan_prefix = if (ast.collection_group) |cg| (cg.scope_prefix orelse Path.root) else ast.collection_path;
+                        const range = try storage_codec.encodeRecordPrefixRange(allocator, partition_id, scan_prefix);
                         errdefer range.deinit(allocator);
                         const cloned_filters = try cloneFilters(allocator, branch.items);
                         errdefer {
@@ -608,9 +1019,20 @@ pub const Planner = struct {
                     }
 
                     // Fail fast with INDEX_REQUIRED + SuggestedIndex
-                    const suggested = try buildSuggestedIndex(allocator, boundaries, ast.collection_path, branch.items, ast.order_by);
-                    errdefer suggested.deinit(allocator);
-                    const msg = try allocator.dupe(u8, "no compatible READY index found for query");
+                    const suggested = if (ast.collection_group) |cg|
+                        try buildCollectionGroupSuggestedIndex(allocator, cg.collection_id, branch.items, if (ast.aggregate != null and agg_gb.len > 0) agg_ob_buf[0..agg_gb.len] else ast.order_by)
+                    else
+                        try buildSuggestedIndex(allocator, boundaries, ast.collection_path, branch.items, if (ast.aggregate != null and agg_gb.len > 0) agg_ob_buf[0..agg_gb.len] else ast.order_by);
+                    errdefer if (suggested) |s| s.deinit(allocator);
+                    const msg = try allocator.dupe(
+                        u8,
+                        if (suggested == null)
+                            "exists(field, false) cannot be served by a sparse index on that field; pair with an indexed filter/order_by or enable unindexed_scan_threshold in dev"
+                        else if (ast.collection_group != null)
+                            "no compatible READY collection_group index found for query"
+                        else
+                            "no compatible READY index found for query",
+                    );
                     return .{ .err = .{
                         .code = .index_required,
                         .suggested_index = suggested,
@@ -626,26 +1048,77 @@ pub const Planner = struct {
                     primary_idx_name = try allocator.dupe(u8, idx_def.name);
                 }
 
+                if (ast.aggregate != null and branches.items.len == 1 and
+                    (idx_def.kind == .scalar or idx_def.kind == .composite) and
+                    sel.in_field_idx == null and agg_gb.len > 0 and all_gb_non_absent)
+                {
+                    if (isStreamingOrderedAggEligible(idx_def, sel.eq_len, agg_gb, branch.items)) {
+                        streaming_ordered_agg = true;
+                    }
+                }
+
                 if (idx_def.kind == .array_contains) {
-                    chosen_plan_kind = if (branches.items.len > 1) .multi_range_index_scan else .array_index_scan;
                     if (ast.order_by.len > 0) needs_sort = true;
-                    const target_val = findArrayContainsValue(branch.items, idx_def.fields[0].name).?;
-                    const bounds = try buildSinglePrefixBounds(
-                        allocator,
-                        partition_id,
-                        idx_def.id,
-                        &.{.{ .value = target_val, .direction = idx_def.fields[0].direction }},
-                    );
-                    errdefer bounds.deinit(allocator);
-                    const meta = try OwnedIndexMeta.fromDef(allocator, idx_def);
-                    errdefer meta.deinit(allocator);
-                    const cloned_filters = try cloneFilters(allocator, branch.items);
-                    try scan_ranges.append(allocator, .{
-                        .start_key = bounds.start,
-                        .end_key = bounds.end,
-                        .index_def = meta,
-                        .branch_filters = cloned_filters,
-                    });
+                    if (findArrayContainsValue(branch.items, idx_def.fields[0].name)) |target_val| {
+                        chosen_plan_kind = if (branches.items.len > 1) .multi_range_index_scan else .array_index_scan;
+                        const bounds = try buildSinglePrefixBounds(
+                            allocator,
+                            partition_id,
+                            idx_def.id,
+                            &.{.{ .value = target_val, .direction = idx_def.fields[0].direction }},
+                        );
+                        errdefer bounds.deinit(allocator);
+                        const meta = try OwnedIndexMeta.fromDef(allocator, idx_def);
+                        errdefer meta.deinit(allocator);
+                        const cloned_filters = try cloneFilters(allocator, branch.items);
+                        try scan_ranges.append(allocator, .{
+                            .start_key = bounds.start,
+                            .end_key = bounds.end,
+                            .index_def = meta,
+                            .branch_filters = cloned_filters,
+                        });
+                    } else if (findArrayContainsAnyValues(branch.items, idx_def.fields[0].name)) |any_vals| {
+                        var added_ranges: usize = 0;
+                        for (any_vals, 0..) |cand_val, ci| {
+                            var dup_val = false;
+                            for (any_vals[0..ci]) |prev_val| {
+                                if (Value.compare(prev_val, cand_val) == .eq) {
+                                    dup_val = true;
+                                    break;
+                                }
+                            }
+                            if (dup_val) continue;
+                            if (scan_ranges.items.len >= budget.max_or_branches) {
+                                return .{ .err = .{
+                                    .code = .query_too_expensive,
+                                    .message = try allocator.dupe(u8, "array-contains-any scan ranges exceeded max_or_branches"),
+                                } };
+                            }
+                            const bounds = try buildSinglePrefixBounds(
+                                allocator,
+                                partition_id,
+                                idx_def.id,
+                                &.{.{ .value = cand_val, .direction = idx_def.fields[0].direction }},
+                            );
+                            errdefer bounds.deinit(allocator);
+                            const meta = try OwnedIndexMeta.fromDef(allocator, idx_def);
+                            errdefer meta.deinit(allocator);
+                            const cloned_filters = try cloneFilters(allocator, branch.items);
+                            try scan_ranges.append(allocator, .{
+                                .start_key = bounds.start,
+                                .end_key = bounds.end,
+                                .index_def = meta,
+                                .branch_filters = cloned_filters,
+                            });
+                            added_ranges += 1;
+                        }
+                        if (added_ranges > 1 or branches.items.len > 1) {
+                            chosen_plan_kind = .multi_range_index_scan;
+                            needs_sort = true;
+                        } else {
+                            chosen_plan_kind = .array_index_scan;
+                        }
+                    }
                     continue;
                 }
 
@@ -684,8 +1157,14 @@ pub const Planner = struct {
             }
         }
 
-        if (scan_ranges.items.len > 1 and chosen_plan_kind != .fulltext_index_scan and chosen_plan_kind != .vector_index_scan) {
+        if (scan_ranges.items.len > 1 and chosen_plan_kind != .fulltext_index_scan and chosen_plan_kind != .vector_index_scan and chosen_plan_kind != .hybrid_rrf_scan) {
             needs_sort = true;
+            streaming_ordered_agg = false;
+        }
+        if (plan_aggregate != null) {
+            chosen_plan_kind = .aggregate_scan;
+        } else if (plan_cg != null and chosen_plan_kind != .geo_index_scan and chosen_plan_kind != .primary_scan) {
+            chosen_plan_kind = .collection_group_scan;
         }
 
         const qhash = ast_mod.queryHash(ast);
@@ -726,6 +1205,7 @@ pub const Planner = struct {
             .plan_kind = chosen_plan_kind,
             .primary_index_id = primary_idx_id,
             .primary_index_name = primary_idx_name,
+            .secondary_index_id = secondary_idx_id,
             .scan_ranges = owned_ranges,
             .order_by = owned_ob,
             .needs_in_memory_sort = needs_sort,
@@ -741,11 +1221,493 @@ pub const Planner = struct {
             .suggested_index = plan_suggested,
             .fulltext = plan_fulltext,
             .vector = plan_vector,
+            .hybrid = plan_hybrid,
+            .aggregate = plan_aggregate,
+            .geo = plan_geo,
+            .collection_group = plan_cg,
+            .streaming_ordered_agg = streaming_ordered_agg,
         } };
     }
 };
 
+fn selectReadyGeoCollectionGroupIndex(
+    index_mgr: *const IndexManager,
+    collection_id: []const u8,
+    geo_field: []const u8,
+    filters: []const QueryFilter,
+) ?IndexDef {
+    var best: ?IndexDef = null;
+    var best_score: usize = 0;
+    for (index_mgr.indexes.items) |*idx| {
+        if (idx.state != .ready or idx.kind != .geo or !idx.collection_group) continue;
+        const cid = BoundaryRegistry.extractCollectionGroupId(idx.collection_pattern) orelse continue;
+        if (!std.mem.eql(u8, cid, collection_id)) continue;
+        if (idx.fields.len == 0) continue;
+        const last = idx.fields[idx.fields.len - 1];
+        if (!std.mem.eql(u8, last.name, geo_field)) continue;
+        const prefix_len = idx.fields.len - 1;
+        var all_eq = true;
+        for (idx.fields[0..prefix_len]) |pf| {
+            if (!hasFilterOp(filters, pf.name, .eq)) {
+                all_eq = false;
+                break;
+            }
+        }
+        if (!all_eq) continue;
+        const score = 1 + prefix_len * 10;
+        if (best == null or score > best_score) {
+            best = idx.asView();
+            best_score = score;
+        }
+    }
+    return best;
+}
+
+fn selectBestReadyCollectionGroupIndex(
+    index_mgr: *const IndexManager,
+    collection_id: []const u8,
+    filters: []const QueryFilter,
+    order_by: []const QueryOrderBy,
+) ?IndexCandidate {
+    var best: ?IndexCandidate = null;
+    const needs_specific = requiresSecondaryIndex(filters, order_by);
+    for (index_mgr.indexes.items) |*idx| {
+        if (idx.state != .ready or !idx.collection_group) continue;
+        if (idx.kind == .fulltext or idx.kind == .vector or idx.kind == .geo) continue;
+        const cid = BoundaryRegistry.extractCollectionGroupId(idx.collection_pattern) orelse continue;
+        if (!std.mem.eql(u8, cid, collection_id)) continue;
+
+        const def = idx.asView();
+        // Pure collection-group presence index (`fields.len == 0`) serves unfiltered / path-ordered scans
+        if (def.fields.len == 0) {
+            if (!needs_specific) {
+                const cand = IndexCandidate{
+                    .def = def,
+                    .score = 1,
+                    .eq_len = 0,
+                    .in_field_idx = null,
+                    .preserves_order = !hasNonPathAscOrderBy(order_by),
+                };
+                if (best == null or cand.score > best.?.score) best = cand;
+            }
+            continue;
+        }
+        if (evaluateIndexCompatibility(def, filters, order_by)) |cand| {
+            if (best == null or cand.score > best.?.score) best = cand;
+        }
+    }
+    return best;
+}
+
+fn buildCollectionGroupSuggestedIndex(
+    allocator: Allocator,
+    collection_id: []const u8,
+    filters: []const QueryFilter,
+    order_by: []const QueryOrderBy,
+) Allocator.Error!?SuggestedIndex {
+    const pattern = try std.fmt.allocPrint(allocator, "**/{s}/$docId", .{collection_id});
+    errdefer allocator.free(pattern);
+
+    for (filters) |f| {
+        if (f.op == .array_contains or f.op == .array_contains_any) {
+            const fname = try allocator.dupe(u8, f.field);
+            errdefer allocator.free(fname);
+            const fields = try allocator.alloc(IndexField, 1);
+            fields[0] = .{ .name = fname, .direction = .asc };
+            const name = try std.fmt.allocPrint(allocator, "idx_cg_{s}_{s}_arr", .{ collection_id, f.field });
+            return .{
+                .name = name,
+                .collection_pattern = pattern,
+                .kind = .array_contains,
+                .fields = fields,
+                .collection_group = true,
+            };
+        }
+    }
+
+    var fields: std.ArrayList(IndexField) = .empty;
+    errdefer {
+        for (fields.items) |f| allocator.free(f.name);
+        fields.deinit(allocator);
+    }
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(allocator);
+    var order_by_dir: std.StringHashMapUnmanaged(SortDirection) = .empty;
+    defer order_by_dir.deinit(allocator);
+    for (order_by) |ob| {
+        if (!order_by_dir.contains(ob.field)) try order_by_dir.put(allocator, ob.field, ob.direction);
+    }
+
+    for (filters) |f| {
+        if (fields.items.len >= ast_mod.max_suggested_index_fields) break;
+        if (std.mem.eql(u8, f.field, "__path__")) continue;
+        if (f.op == .eq or f.op == .in) {
+            const gop = try seen.getOrPut(allocator, f.field);
+            if (!gop.found_existing) {
+                try fields.append(allocator, .{ .name = try allocator.dupe(u8, f.field), .direction = .asc });
+            }
+        }
+    }
+    if (fields.items.len < ast_mod.max_suggested_index_fields) {
+        for (filters) |f| {
+            if (std.mem.eql(u8, f.field, "__path__")) continue;
+            const is_exists_true = (f.op == .exists and f.value == .boolean and f.value.boolean);
+            switch (f.op) {
+                .lt, .le, .gt, .ge, .ne, .starts_with, .not_in => {
+                    const gop = try seen.getOrPut(allocator, f.field);
+                    if (!gop.found_existing) {
+                        const dir = order_by_dir.get(f.field) orelse .asc;
+                        try fields.append(allocator, .{ .name = try allocator.dupe(u8, f.field), .direction = dir });
+                        break;
+                    }
+                },
+                .exists => if (is_exists_true) {
+                    const gop = try seen.getOrPut(allocator, f.field);
+                    if (!gop.found_existing) {
+                        const dir = order_by_dir.get(f.field) orelse .asc;
+                        try fields.append(allocator, .{ .name = try allocator.dupe(u8, f.field), .direction = dir });
+                        break;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+    for (order_by) |ob| {
+        if (fields.items.len >= ast_mod.max_suggested_index_fields) break;
+        if (std.mem.eql(u8, ob.field, "__path__")) continue;
+        const gop = try seen.getOrPut(allocator, ob.field);
+        if (!gop.found_existing) {
+            try fields.append(allocator, .{ .name = try allocator.dupe(u8, ob.field), .direction = ob.direction });
+        }
+    }
+
+    const kind: IndexKind = if (fields.items.len <= 1) .scalar else .composite;
+    const name = try std.fmt.allocPrint(allocator, "idx_cg_{s}", .{collection_id});
+    errdefer allocator.free(name);
+    return .{
+        .name = name,
+        .collection_pattern = pattern,
+        .kind = kind,
+        .fields = try fields.toOwnedSlice(allocator),
+        .collection_group = true,
+    };
+}
+
+fn validateGeoQuery(allocator: Allocator, gq: ast_mod.GeoQuery, budget: CostBudget) Allocator.Error!?PlanFailure {
+    if (gq.field.len == 0 or gq.field.len > ast_mod.max_geo_field_bytes or !std.unicode.utf8ValidateSlice(gq.field)) {
+        return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "geo field must be 1..256 UTF-8 bytes") };
+    }
+    switch (gq.kind) {
+        .near => {
+            const gn = gq.near orelse return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "nearGeo requires lat, lng, radius_meters") };
+            if (!partition.geo.isValidLatLng(gn.lat, gn.lng)) {
+                return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "nearGeo lat must be in [-90, 90] and lng in [-180, 180]") };
+            }
+            if (!std.math.isFinite(gn.radius_meters) or gn.radius_meters < 0.0) {
+                return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "nearGeo radius_meters must be finite >= 0") };
+            }
+            const eff_max_r = @min(budget.max_geo_radius_meters, budgets_mod.hard_max_geo_radius_meters);
+            if (gn.radius_meters > eff_max_r) {
+                return .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "nearGeo radius_meters exceeds max_geo_radius_meters budget") };
+            }
+        },
+        .within_box => {
+            const gb = gq.box orelse return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "withinBox requires min_lat, min_lng, max_lat, max_lng") };
+            if (!partition.geo.isValidLatLng(gb.min_lat, gb.min_lng) or !partition.geo.isValidLatLng(gb.max_lat, gb.max_lng)) {
+                return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "withinBox coordinates must be finite and within lat [-90, 90], lng [-180, 180]") };
+            }
+            if (gb.min_lat > gb.max_lat) {
+                return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "withinBox min_lat must be <= max_lat") };
+            }
+        },
+    }
+    return null;
+}
+
+fn selectReadyGeoIndex(
+    index_mgr: *const IndexManager,
+    collection_path: Path,
+    geo_field: []const u8,
+    filters: []const QueryFilter,
+) ?IndexDef {
+    var best: ?IndexDef = null;
+    var best_score: usize = 0;
+    for (index_mgr.indexes.items) |*idx| {
+        if (idx.state != .ready or idx.kind != .geo or idx.collection_group) continue;
+        if (!matchCollectionPrefix(idx.collection_pattern, collection_path) and
+            !BoundaryRegistry.matchPatternExact(idx.collection_pattern, collection_path)) continue;
+        if (idx.fields.len == 0) continue;
+        const last = idx.fields[idx.fields.len - 1];
+        if (!std.mem.eql(u8, last.name, geo_field)) continue;
+        const prefix_len = idx.fields.len - 1;
+        var all_eq = true;
+        for (idx.fields[0..prefix_len]) |pf| {
+            if (!hasFilterOp(filters, pf.name, .eq)) {
+                all_eq = false;
+                break;
+            }
+        }
+        if (!all_eq) continue;
+        const score = 1 + prefix_len * 10;
+        if (best == null or score > best_score) {
+            best = idx.asView();
+            best_score = score;
+        }
+    }
+    return best;
+}
+
+fn buildGeoHilbertBounds(
+    allocator: Allocator,
+    partition_id: []const u8,
+    index_id: u32,
+    eq_comps: []const storage_codec.IndexKeyComponent,
+    h_start: u64,
+    h_end: u64,
+) anyerror!KeyBounds {
+    var start: std.ArrayList(u8) = .empty;
+    errdefer start.deinit(allocator);
+    try buildPrefixHeader(&start, allocator, partition_id, index_id, eq_comps);
+    try start.append(allocator, storage_codec.KeyValueTag.geo_cell);
+    try storage_codec.encodeU64Be(&start, allocator, h_start);
+
+    var end: std.ArrayList(u8) = .empty;
+    errdefer end.deinit(allocator);
+    try buildPrefixHeader(&end, allocator, partition_id, index_id, eq_comps);
+    try end.append(allocator, storage_codec.KeyValueTag.geo_cell);
+    try storage_codec.encodeU64Be(&end, allocator, h_end);
+    try end.append(allocator, 0xFF);
+
+    return .{
+        .start = try start.toOwnedSlice(allocator),
+        .end = try end.toOwnedSlice(allocator),
+    };
+}
+
+fn buildGeoSuggestedIndex(
+    allocator: Allocator,
+    boundaries: *const BoundaryRegistry,
+    collection_path: Path,
+    geo_field: []const u8,
+    filters: []const QueryFilter,
+    is_collection_group: bool,
+) Allocator.Error!SuggestedIndex {
+    const pattern = if (is_collection_group)
+        try std.fmt.allocPrint(allocator, "**/{s}/$docId", .{collection_path.basename()})
+    else blk_p: {
+        var col_pat: ?[]const u8 = null;
+        for (boundaries.rules.items) |rule| {
+            if (matchCollectionPrefix(rule.pattern, collection_path) or
+                BoundaryRegistry.matchPatternExact(rule.pattern, collection_path))
+            {
+                col_pat = rule.pattern;
+                break;
+            }
+        }
+        break :blk_p if (col_pat) |p|
+            try allocator.dupe(u8, p)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/$docId", .{collection_path.bytes});
+    };
+    errdefer allocator.free(pattern);
+
+    var fields: std.ArrayList(IndexField) = .empty;
+    errdefer {
+        for (fields.items) |f| allocator.free(f.name);
+        fields.deinit(allocator);
+    }
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(allocator);
+    for (filters) |f| {
+        if (fields.items.len >= 4) break;
+        if (f.op == .eq and !std.mem.eql(u8, f.field, "__path__") and !std.mem.eql(u8, f.field, geo_field)) {
+            const gop = try seen.getOrPut(allocator, f.field);
+            if (!gop.found_existing) {
+                try fields.append(allocator, .{ .name = try allocator.dupe(u8, f.field), .direction = .asc });
+            }
+        }
+    }
+    try fields.append(allocator, .{ .name = try allocator.dupe(u8, geo_field), .direction = .asc });
+    const name = try std.fmt.allocPrint(allocator, "idx_{s}_geo", .{geo_field});
+    errdefer allocator.free(name);
+    return .{
+        .name = name,
+        .collection_pattern = pattern,
+        .kind = .geo,
+        .fields = try fields.toOwnedSlice(allocator),
+        .collection_group = is_collection_group,
+    };
+}
+
+fn validateHybridSpec(allocator: Allocator, ast: QueryAst, hyb: ast_mod.HybridRrfSpec) Allocator.Error!?PlanFailure {
+    if (ast.count_only) {
+        return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "hybrid/BM25 ranking cannot be combined with count_only") };
+    }
+    if (ast.aggregate != null) {
+        return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "hybrid/BM25 ranking cannot be combined with aggregate") };
+    }
+    if (ast.fulltext == null) {
+        return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "hybrid/BM25 ranking requires fulltext query") };
+    }
+    if (hyb.bm25_only or ast.fulltext_score) {
+        if (ast.vector != null) {
+            return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "bm25_only/fulltext_score mode cannot specify vector query") };
+        }
+        if (!std.math.isFinite(hyb.vector_weight) or hyb.vector_weight != 0.0) {
+            return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "bm25_only mode requires vector_weight == 0.0") };
+        }
+    } else {
+        if (ast.vector == null) {
+            return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "hybrid RRF requires both fulltext and vector queries") };
+        }
+    }
+    if (hyb.rrf_k == 0 or hyb.rrf_k > 10_000) {
+        return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "hybrid rrf_k must be in 1..10000") };
+    }
+    if (hyb.candidate_multiplier == 0 or hyb.candidate_multiplier > 16) {
+        return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "hybrid candidate_multiplier must be in 1..16") };
+    }
+    if (hyb.bm25_k > ast_mod.max_hybrid_k or hyb.vector_k > ast_mod.max_hybrid_k) {
+        return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "hybrid bm25_k and vector_k must be <= 1000") };
+    }
+    if (!std.math.isFinite(hyb.bm25_weight) or hyb.bm25_weight < 0.0 or
+        !std.math.isFinite(hyb.vector_weight) or hyb.vector_weight < 0.0 or
+        (hyb.bm25_weight + hyb.vector_weight) <= 0.0)
+    {
+        return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "hybrid weights must be finite, >= 0, and sum > 0") };
+    }
+    if (!std.math.isFinite(hyb.bm25_k1) or hyb.bm25_k1 < 0.0 or hyb.bm25_k1 > 10.0) {
+        return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "bm25_k1 must be finite in [0.0, 10.0]") };
+    }
+    if (!std.math.isFinite(hyb.bm25_b) or hyb.bm25_b < 0.0 or hyb.bm25_b > 1.0) {
+        return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "bm25_b must be finite in [0.0, 1.0]") };
+    }
+    if (ast.limit) |lim| {
+        if (lim > ast_mod.max_hybrid_k) {
+            return .{ .code = .query_too_expensive, .message = try allocator.dupe(u8, "hybrid limit exceeds max_hybrid_k (1000)") };
+        }
+    }
+    return null;
+}
+
+fn validateAggregateSpec(allocator: Allocator, ast: QueryAst, agg: ast_mod.AggregateSpec) Allocator.Error!?PlanFailure {
+    if (ast.count_only) {
+        return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "aggregate cannot be combined with count_only") };
+    }
+    if (ast.vector != null) {
+        return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "aggregate cannot be combined with vector search") };
+    }
+    if (ast.include_refs.len > 0) {
+        return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "aggregate cannot be combined with include_refs") };
+    }
+    if (ast.projection.len > 0) {
+        return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "aggregate cannot be combined with projection") };
+    }
+    if (agg.aggs.len == 0 or agg.aggs.len > ast_mod.max_agg_expressions) {
+        return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "aggregate requires 1..8 expressions") };
+    }
+    if (agg.group_by.len > ast_mod.max_agg_group_by_fields) {
+        return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "group_by exceeds max 4 fields") };
+    }
+    if (agg.group_limit) |gl| {
+        if (gl == 0 or gl > budgets_mod.hard_max_agg_groups) {
+            return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "group_limit must be 1..4096") };
+        }
+    }
+    for (agg.group_by, 0..) |gf, i| {
+        if (gf.len == 0 or !std.unicode.utf8ValidateSlice(gf)) {
+            return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "group_by field must be non-empty UTF-8") };
+        }
+        for (agg.group_by[0..i]) |prev| {
+            if (std.mem.eql(u8, prev, gf)) {
+                return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "duplicate group_by field") };
+            }
+        }
+    }
+    for (agg.aggs, 0..) |expr, i| {
+        if (expr.alias.len == 0 or expr.alias.len > ast_mod.max_agg_alias_bytes or !std.unicode.utf8ValidateSlice(expr.alias)) {
+            return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "aggregate alias must be 1..64 UTF-8 bytes") };
+        }
+        for (agg.aggs[0..i]) |prev| {
+            if (std.mem.eql(u8, prev.alias, expr.alias)) {
+                return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "duplicate aggregate alias") };
+            }
+        }
+        if (expr.op != .count) {
+            const fld = expr.field orelse {
+                return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "sum/avg/min/max aggregate requires a field") };
+            };
+            if (fld.len == 0) {
+                return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "sum/avg/min/max aggregate requires a non-empty field") };
+            }
+        }
+    }
+    if (agg.group_order_by.len > ast_mod.max_query_order_by) {
+        return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "group_order_by exceeds max_query_order_by") };
+    }
+    for (agg.group_order_by) |ob| {
+        var found = false;
+        for (agg.group_by) |gf| {
+            if (std.mem.eql(u8, gf, ob.field)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            for (agg.aggs) |expr| {
+                if (std.mem.eql(u8, expr.alias, ob.field)) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            return .{ .code = .invalid_argument, .message = try allocator.dupe(u8, "group_order_by field must reference a group_by field or aggregate alias") };
+        }
+    }
+    return null;
+}
+
+fn isFieldGuaranteedNonAbsent(filters: []const QueryFilter, field: []const u8) bool {
+    for (filters) |f| {
+        if (!std.mem.eql(u8, f.field, field)) continue;
+        switch (f.op) {
+            .eq, .ne, .lt, .le, .gt, .ge, .in, .starts_with, .not_in, .array_contains, .array_contains_any => return true,
+            .exists => if (f.value == .boolean and f.value.boolean) return true,
+        }
+    }
+    return false;
+}
+
+fn isStreamingOrderedAggEligible(
+    idx_def: IndexDef,
+    eq_len: usize,
+    group_by: []const []const u8,
+    filters: []const QueryFilter,
+) bool {
+    if (eq_len + group_by.len > idx_def.fields.len) return false;
+    for (group_by, 0..) |gf, i| {
+        if (!std.mem.eql(u8, idx_def.fields[eq_len + i].name, gf)) return false;
+    }
+    // Check that no earlier index field has a range filter breaking group_by[0] contiguity
+    for (idx_def.fields[0..eq_len]) |eq_f| {
+        if (!hasFilterOp(filters, eq_f.name, .eq)) return false;
+    }
+    // Every field in def.fields[eq_len..] must be guaranteed non-absent by `filters`
+    // because 0x02 indexes omit documents with any `.absent` indexed field.
+    for (idx_def.fields[eq_len..]) |idx_f| {
+        if (!isFieldGuaranteedNonAbsent(filters, idx_f.name)) return false;
+    }
+    return true;
+}
+
 fn buildShortCircuitPlan(allocator: Allocator, partition_id: []const u8, ast: QueryAst) Allocator.Error!PhysicalPlan {
+    const agg_owned: ?agg_mod.OwnedAggregateSpec = if (ast.aggregate) |agg|
+        try agg_mod.OwnedAggregateSpec.fromSpec(allocator, agg)
+    else
+        null;
+    errdefer if (agg_owned) |a| a.deinit(allocator);
     return .{
         .partition_id = try allocator.dupe(u8, partition_id),
         .collection_path = try ast.collection_path.clone(allocator),
@@ -764,6 +1726,7 @@ fn buildShortCircuitPlan(allocator: Allocator, partition_id: []const u8, ast: Qu
         .include_refs = try cloneStrings(allocator, ast.include_refs),
         .apply_rls_residual = false,
         .estimated_cost = 0,
+        .aggregate = agg_owned,
     };
 }
 
@@ -992,7 +1955,7 @@ fn selectBestReadyIndex(
     for (index_mgr.indexes.items) |*owned| {
         // STRICT invariant: ONLY READY indexes may ever be selected!
         if (owned.state != .ready) continue;
-        if (owned.kind == .fulltext or owned.kind == .vector) continue;
+        if (owned.kind == .fulltext or owned.kind == .vector or owned.kind == .geo or owned.collection_group) continue;
 
         const def = owned.asView();
         if (!matchCollectionPrefix(def.collection_pattern, collection_path) and
@@ -1018,14 +1981,33 @@ fn evaluateIndexCompatibility(
     filters: []const QueryFilter,
     order_by: []const QueryOrderBy,
 ) ?IndexCandidate {
+    // CRITICAL sparse-index safety rule: a `0x02` index omits any document where ANY indexed
+    // field is `.absent`. Therefore, if a branch has `exists(f, false)`, we MUST reject any
+    // index containing `f` or any dotted sub-field `f.*` at ANY position.
+    for (filters) |flt| {
+        if (flt.op == .exists and flt.value == .boolean and !flt.value.boolean) {
+            for (def.fields) |idx_f| {
+                if (std.mem.eql(u8, idx_f.name, flt.field)) return null;
+                if (idx_f.name.len > flt.field.len and
+                    std.mem.startsWith(u8, idx_f.name, flt.field) and
+                    idx_f.name[flt.field.len] == '.')
+                {
+                    return null;
+                }
+            }
+        }
+    }
+
     if (def.kind == .array_contains) {
         if (def.fields.len == 0) return null;
-        if (findArrayContainsValue(filters, def.fields[0].name) == null) return null;
+        const has_ac = findArrayContainsValue(filters, def.fields[0].name) != null;
+        const has_aca = findArrayContainsAnyValues(filters, def.fields[0].name) != null;
+        if (!has_ac and !has_aca) return null;
         return .{
             .def = def,
             .eq_len = 0,
             .in_field_idx = null,
-            .preserves_order = order_by.len == 0,
+            .preserves_order = order_by.len == 0 and !has_aca,
             .score = 150,
         };
     }
@@ -1047,14 +2029,17 @@ fn evaluateIndexCompatibility(
         }
     }
 
-    // Check if the field at `eq_len` matches range (<, <=, >, >=) or !=
+    // Check if the field at `eq_len` matches range (<, <=, >, >=, startsWith), !=, not_in, or exists(true)
     var range_matched: usize = 0;
     var ne_matched: usize = 0;
     if (eq_len < def.fields.len) {
         const rf = def.fields[eq_len].name;
         if (hasRangeFilter(filters, rf)) {
             range_matched = 1;
-        } else if (hasFilterOp(filters, rf, .ne)) {
+        } else if (hasFilterOp(filters, rf, .ne) or
+            hasFilterOp(filters, rf, .not_in) or
+            hasExistsTrueFilter(filters, rf))
+        {
             ne_matched = 1;
         }
     }
@@ -1128,9 +2113,18 @@ fn hasRangeFilter(filters: []const QueryFilter, field: []const u8) bool {
     for (filters) |f| {
         if (std.mem.eql(u8, f.field, field)) {
             switch (f.op) {
-                .lt, .le, .gt, .ge => return true,
+                .lt, .le, .gt, .ge, .starts_with => return true,
                 else => {},
             }
+        }
+    }
+    return false;
+}
+
+fn hasExistsTrueFilter(filters: []const QueryFilter, field: []const u8) bool {
+    for (filters) |f| {
+        if (f.op == .exists and std.mem.eql(u8, f.field, field) and f.value == .boolean and f.value.boolean) {
+            return true;
         }
     }
     return false;
@@ -1141,6 +2135,84 @@ fn findArrayContainsValue(filters: []const QueryFilter, field: []const u8) ?Valu
         if (f.op == .array_contains and std.mem.eql(u8, f.field, field)) return f.value;
     }
     return null;
+}
+
+fn findArrayContainsAnyValues(filters: []const QueryFilter, field: []const u8) ?[]const Value {
+    for (filters) |f| {
+        if (f.op == .array_contains_any and std.mem.eql(u8, f.field, field) and f.value == .array) return f.value.array;
+    }
+    return null;
+}
+
+fn validateFilterSlice(allocator: Allocator, filters: []const QueryFilter, max_or_branches: usize) Allocator.Error!?PlanFailure {
+    for (filters) |f| {
+        switch (f.op) {
+            .starts_with => {
+                if (f.value != .string or !std.unicode.utf8ValidateSlice(f.value.string)) {
+                    return .{
+                        .code = .invalid_argument,
+                        .message = try allocator.dupe(u8, "startsWith filter requires a valid UTF-8 string value"),
+                    };
+                }
+            },
+            .exists => {
+                if (f.value != .boolean) {
+                    return .{
+                        .code = .invalid_argument,
+                        .message = try allocator.dupe(u8, "exists filter requires a boolean value"),
+                    };
+                }
+            },
+            .array_contains_any => {
+                if (f.value != .array) {
+                    return .{
+                        .code = .invalid_argument,
+                        .message = try allocator.dupe(u8, "array-contains-any filter requires an array value"),
+                    };
+                }
+                if (f.value.array.len > max_or_branches) {
+                    return .{
+                        .code = .query_too_expensive,
+                        .message = try allocator.dupe(u8, "array-contains-any values exceed max_or_branches"),
+                    };
+                }
+            },
+            .not_in => {
+                if (f.value != .array) {
+                    return .{
+                        .code = .invalid_argument,
+                        .message = try allocator.dupe(u8, "not-in filter requires an array value"),
+                    };
+                }
+                if (f.value.array.len > max_or_branches) {
+                    return .{
+                        .code = .query_too_expensive,
+                        .message = try allocator.dupe(u8, "not-in values exceed max_or_branches"),
+                    };
+                }
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn validateFilterNode(allocator: Allocator, node: FilterNode, max_or_branches: usize) Allocator.Error!?PlanFailure {
+    return switch (node) {
+        .predicate => |f| validateFilterSlice(allocator, &.{f}, max_or_branches),
+        .and_nodes => |nodes| blk: {
+            for (nodes) |n| {
+                if (try validateFilterNode(allocator, n, max_or_branches)) |fail| break :blk fail;
+            }
+            break :blk null;
+        },
+        .or_nodes => |nodes| blk: {
+            for (nodes) |n| {
+                if (try validateFilterNode(allocator, n, max_or_branches)) |fail| break :blk fail;
+            }
+            break :blk null;
+        },
+    };
 }
 
 fn findFilterValue(filters: []const QueryFilter, field: []const u8, op: FilterOp) ?Value {
@@ -1272,10 +2344,18 @@ fn buildPrefixWithRangeBounds(
     var lower_inc: bool = false;
     var upper_val: ?Value = null;
     var upper_inc: bool = false;
+    var starts_with_prefix: ?[]const u8 = null;
 
     for (filters) |f| {
         if (!std.mem.eql(u8, f.field, range_field.name)) continue;
         switch (f.op) {
+            .starts_with => {
+                if (f.value == .string) {
+                    if (starts_with_prefix == null or f.value.string.len > starts_with_prefix.?.len) {
+                        starts_with_prefix = f.value.string;
+                    }
+                }
+            },
             .gt => {
                 if (lower_val == null or Value.compare(f.value, lower_val.?) == .gt or
                     (Value.compare(f.value, lower_val.?) == .eq and lower_inc))
@@ -1341,6 +2421,48 @@ fn buildPrefixWithRangeBounds(
         }
     }
 
+    if (starts_with_prefix) |sw_pfx| {
+        var sw_start: std.ArrayList(u8) = .empty;
+        defer sw_start.deinit(allocator);
+        try sw_start.appendSlice(allocator, prefix.items);
+
+        var sw_end: std.ArrayList(u8) = .empty;
+        defer sw_end.deinit(allocator);
+        try sw_end.appendSlice(allocator, prefix.items);
+
+        var enc_str: std.ArrayList(u8) = .empty;
+        defer enc_str.deinit(allocator);
+        try enc_str.append(allocator, storage_codec.KeyValueTag.string);
+        try storage_codec.encodeBytesNoTerm(&enc_str, allocator, sw_pfx);
+
+        if (range_field.direction == .asc) {
+            try sw_start.appendSlice(allocator, enc_str.items);
+            try sw_end.appendSlice(allocator, enc_str.items);
+            try sw_end.append(allocator, 0xFF);
+        } else {
+            const s0 = sw_start.items.len;
+            try sw_start.appendSlice(allocator, enc_str.items);
+            for (sw_start.items[s0..]) |*b| b.* ^= 0xFF;
+            try sw_end.appendSlice(allocator, sw_start.items[s0..]);
+            try sw_end.appendSlice(allocator, &.{ 0xFF, 0xFF, 0xFF });
+        }
+
+        // Intersect [start, end) with [sw_start, sw_end)
+        if (std.mem.order(u8, sw_start.items, start.items) == .gt) {
+            start.clearRetainingCapacity();
+            try start.appendSlice(allocator, sw_start.items);
+        }
+        if (std.mem.order(u8, sw_end.items, end.items) == .lt) {
+            end.clearRetainingCapacity();
+            try end.appendSlice(allocator, sw_end.items);
+        }
+        // Guard inverted empty range so LSM iterator stays valid (start == end -> 0 rows)
+        if (std.mem.order(u8, start.items, end.items) == .gt) {
+            end.clearRetainingCapacity();
+            try end.appendSlice(allocator, start.items);
+        }
+    }
+
     return .{
         .start = try start.toOwnedSlice(allocator),
         .end = try end.toOwnedSlice(allocator),
@@ -1353,7 +2475,7 @@ fn buildSuggestedIndex(
     collection_path: Path,
     filters: []const QueryFilter,
     order_by: []const QueryOrderBy,
-) Allocator.Error!SuggestedIndex {
+) Allocator.Error!?SuggestedIndex {
     // Derive collection pattern
     var col_pat: ?[]const u8 = null;
     for (boundaries.rules.items) |rule| {
@@ -1370,9 +2492,9 @@ fn buildSuggestedIndex(
         try std.fmt.allocPrint(allocator, "{s}/$docId", .{collection_path.bytes});
     errdefer allocator.free(pattern);
 
-    // Check if an array_contains filter is present without conflicting order_by
+    // Check if an array_contains or array_contains_any filter is present without conflicting order_by
     for (filters) |f| {
-        if (f.op == .array_contains) {
+        if (f.op == .array_contains or f.op == .array_contains_any) {
             const fname = try allocator.dupe(u8, f.field);
             errdefer allocator.free(fname);
             const fields = try allocator.alloc(IndexField, 1);
@@ -1421,12 +2543,26 @@ fn buildSuggestedIndex(
             }
         }
     }
-    // 2. Range / ne field
+    // 2. Range / ne / starts_with / not_in / exists(true) field (NEVER suggest sparse index for exists(false))
     if (fields.items.len < ast_mod.max_suggested_index_fields) {
         for (filters) |f| {
             if (std.mem.eql(u8, f.field, "__path__")) continue;
+            const is_exists_true = (f.op == .exists and f.value == .boolean and f.value.boolean);
             switch (f.op) {
-                .lt, .le, .gt, .ge, .ne => {
+                .lt, .le, .gt, .ge, .ne, .starts_with, .not_in => {
+                    const gop = try seen.getOrPut(allocator, f.field);
+                    if (!gop.found_existing) {
+                        const dir: SortDirection = order_by_dir.get(f.field) orelse .asc;
+                        const dup = try allocator.dupe(u8, f.field);
+                        errdefer allocator.free(dup);
+                        try fields.append(allocator, .{
+                            .name = dup,
+                            .direction = dir,
+                        });
+                        break;
+                    }
+                },
+                .exists => if (is_exists_true) {
                     const gop = try seen.getOrPut(allocator, f.field);
                     if (!gop.found_existing) {
                         const dir: SortDirection = order_by_dir.get(f.field) orelse .asc;
@@ -1456,6 +2592,12 @@ fn buildSuggestedIndex(
                 .direction = ob.direction,
             });
         }
+    }
+
+    if (fields.items.len == 0) {
+        fields.deinit(allocator);
+        allocator.free(pattern);
+        return null;
     }
 
     const kind: IndexKind = if (fields.items.len <= 1) .scalar else .composite;
@@ -1755,7 +2897,7 @@ test "Planner rejects excessive filters/order_by/or_groups/includes and buildSug
         names[i] = try std.fmt.allocPrint(testing.allocator, "field_{d}", .{i});
         many_ob[i] = .{ .field = names[i], .direction = .desc };
     }
-    const suggested = try buildSuggestedIndex(testing.allocator, &boundaries, col, &.{}, many_ob);
+    const suggested = (try buildSuggestedIndex(testing.allocator, &boundaries, col, &.{}, many_ob)).?;
     defer suggested.deinit(testing.allocator);
     try testing.expectEqual(ast_mod.max_suggested_index_fields, suggested.fields.len);
     try testing.expectEqualStrings("field_0", suggested.fields[0].name);

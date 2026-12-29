@@ -233,11 +233,54 @@ extension WireCodec {
                 w.writeU8(0)
             }
         }
-        if !resp.distances.isEmpty {
-            w.writeU8(0x01)
-            w.writeU32(UInt32(resp.distances.count))
-            for d in resp.distances {
-                w.writeF32(d)
+        var respExtFlags: UInt8 = 0
+        if !resp.distances.isEmpty { respExtFlags |= 0x01 }
+        if !resp.scores.isEmpty { respExtFlags |= 0x02 }
+        if resp.aggregateResult != nil { respExtFlags |= 0x04 }
+        if !resp.geoDistances.isEmpty { respExtFlags |= 0x08 }
+        if respExtFlags != 0 {
+            w.writeU8(respExtFlags)
+            if (respExtFlags & 0x01) != 0 {
+                w.writeU32(UInt32(resp.distances.count))
+                for d in resp.distances {
+                    w.writeF32(d)
+                }
+            }
+            if (respExtFlags & 0x02) != 0 {
+                let emitBm25 = !resp.bm25Scores.isEmpty && resp.bm25Scores.count == resp.scores.count
+                w.writeU8(emitBm25 ? 0x01 : 0x00)
+                w.writeU32(UInt32(resp.scores.count))
+                for i in 0..<resp.scores.count {
+                    w.writeF32(resp.scores[i])
+                    if emitBm25 {
+                        w.writeF32(resp.bm25Scores[i])
+                    }
+                }
+            }
+            if (respExtFlags & 0x04) != 0, let ar = resp.aggregateResult {
+                w.writeU32(UInt32(ar.groups.count))
+                w.writeU32(UInt32(ar.aliases.count))
+                for al in ar.aliases {
+                    w.writeString(al)
+                }
+                w.writeU32(UInt32(ar.groupBy.count))
+                for gb in ar.groupBy {
+                    w.writeString(gb)
+                }
+                for grp in ar.groups {
+                    for gb in ar.groupBy {
+                        writeValue(grp.key[gb] ?? .absent, to: &w)
+                    }
+                    for al in ar.aliases {
+                        writeValue(grp.values[al] ?? .null, to: &w)
+                    }
+                }
+            }
+            if (respExtFlags & 0x08) != 0 {
+                w.writeU32(UInt32(resp.geoDistances.count))
+                for gd in resp.geoDistances {
+                    w.writeF32(gd)
+                }
             }
         }
         return encodeFrame(msgType: .queryResp, requestId: requestId, payload: w.data)
@@ -528,6 +571,10 @@ extension WireCodec {
             ? FulltextQuery(field: try r.readString(), query: try r.readString())
             : nil
         var vector: VectorQuery? = nil
+        var hybrid: HybridRrfSpec? = nil
+        var aggregate: AggregateSpec? = nil
+        var geo: GeoQuery? = nil
+        var collectionGroup: CollectionGroupSpec? = nil
         if r.remaining >= 1 {
             let extFlags = try r.readU8()
             if (extFlags & 0x01) != 0 {
@@ -582,6 +629,139 @@ extension WireCodec {
                     maxDistance: maxDist
                 )
             }
+            if (extFlags & 0x02) != 0 {
+                let cfgFlags = try r.readU8()
+                guard (cfgFlags & 0xFC) == 0 else {
+                    throw ZdbError(code: .invalidArgument, message: "Invalid HybridRrfSpec config_flags: \(cfgFlags)")
+                }
+                let bm25Only = (cfgFlags & 0x01) != 0
+                let rrfK = try r.readU32()
+                let bm25W = try r.readF32()
+                let vecW = try r.readF32()
+                let k1 = try r.readF32()
+                let b = try r.readF32()
+                let bm25K = try r.readU32()
+                let vecK = try r.readU32()
+                let mult = try r.readU16()
+                let rawMm = try r.readU8()
+                guard let ftMm = FulltextMatchMode(rawValue: rawMm) else {
+                    throw ZdbError(code: .invalidArgument, message: "Invalid FulltextMatchMode: \(rawMm)")
+                }
+                let spec = HybridRrfSpec(
+                    bm25Only: bm25Only,
+                    rrfK: rrfK,
+                    bm25Weight: bm25W,
+                    vectorWeight: vecW,
+                    bm25K1: k1,
+                    bm25B: b,
+                    bm25K: bm25K,
+                    vectorK: vecK,
+                    candidateMultiplier: mult,
+                    ftMatchMode: ftMm
+                )
+                try spec.validate()
+                hybrid = spec
+            }
+            if (extFlags & 0x04) != 0 {
+                let rawGb = try r.readU32()
+                guard Int(rawGb) <= WireConstants.maxAggGroupByFields else {
+                    throw ZdbError(code: .invalidArgument, message: "AggregateSpec groupBy count exceeds max")
+                }
+                let gbCount = try r.validateCount(rawGb, minElemBytes: 4, estDecodedElemBytes: 16)
+                var gb: [String] = []
+                gb.reserveCapacity(gbCount)
+                for _ in 0..<gbCount {
+                    gb.append(try r.readString())
+                }
+                let rawAgg = try r.readU32()
+                guard rawAgg >= 1 && Int(rawAgg) <= WireConstants.maxAggExpressions else {
+                    throw ZdbError(code: .invalidArgument, message: "AggregateSpec agg_count out of bounds: \(rawAgg)")
+                }
+                let aggCount = try r.validateCount(rawAgg, minElemBytes: 6, estDecodedElemBytes: 24)
+                var aggs: [AggExpr] = []
+                aggs.reserveCapacity(aggCount)
+                for _ in 0..<aggCount {
+                    let alias = try r.readString()
+                    let rawOp = try r.readU8()
+                    guard let op = AggOp(rawValue: rawOp) else {
+                        throw ZdbError(code: .invalidArgument, message: "Invalid AggOp: \(rawOp)")
+                    }
+                    let hasField = (try r.readU8()) != 0
+                    let field = hasField ? try r.readString() : nil
+                    aggs.append(AggExpr(alias: alias, op: op, field: field))
+                }
+                let hasGl = (try r.readU8()) != 0
+                let groupLimit = hasGl ? try r.readU32() : nil
+                let rawGob = try r.readU32()
+                guard Int(rawGob) <= WireConstants.maxQueryOrderBy else {
+                    throw ZdbError(code: .invalidArgument, message: "AggregateSpec groupOrderBy count exceeds max")
+                }
+                let gobCount = try r.validateCount(rawGob, minElemBytes: 5, estDecodedElemBytes: 24)
+                var gob: [QueryOrderBy] = []
+                gob.reserveCapacity(gobCount)
+                for _ in 0..<gobCount {
+                    let fname = try r.readString()
+                    let rawDir = try r.readU8()
+                    guard let dir = SortDirection(rawValue: rawDir) else {
+                        throw ZdbError(code: .invalidArgument, message: "Invalid SortDirection: \(rawDir)")
+                    }
+                    gob.append(QueryOrderBy(field: fname, direction: dir))
+                }
+                let spec = AggregateSpec(groupBy: gb, aggs: aggs, groupLimit: groupLimit, groupOrderBy: gob)
+                try spec.validate()
+                aggregate = spec
+            }
+            if (extFlags & 0x08) != 0 {
+                let gfield = try r.readString()
+                let rawKind = try r.readU8()
+                guard let gkind = GeoQueryKind(rawValue: rawKind) else {
+                    throw ZdbError(code: .invalidArgument, message: "Invalid GeoQueryKind: \(rawKind)")
+                }
+                let gq: GeoQuery
+                switch gkind {
+                case .near:
+                    let lat = try r.readF64()
+                    let lng = try r.readF64()
+                    let rad = try r.readF64()
+                    gq = GeoQuery.near(field: gfield, lat: lat, lng: lng, radiusMeters: rad)
+                case .withinBox:
+                    let minLat = try r.readF64()
+                    let minLng = try r.readF64()
+                    let maxLat = try r.readF64()
+                    let maxLng = try r.readF64()
+                    gq = GeoQuery.withinBox(
+                        field: gfield,
+                        minLat: minLat,
+                        minLng: minLng,
+                        maxLat: maxLat,
+                        maxLng: maxLng
+                    )
+                }
+                try gq.validate()
+                geo = gq
+            }
+            if (extFlags & 0x10) != 0 {
+                let cid = try r.readString()
+                let hasScope = (try r.readU8()) != 0
+                let scopePrefix = hasScope ? try r.readString() : nil
+                let hasDepth = (try r.readU8()) != 0
+                var minDepth: UInt16? = nil
+                var maxDepth: UInt16? = nil
+                if hasDepth {
+                    let rawMin = try r.readU16()
+                    let rawMax = try r.readU16()
+                    if rawMin > 0 { minDepth = rawMin }
+                    if rawMax > 0 { maxDepth = rawMax }
+                }
+                let spec = CollectionGroupSpec(
+                    collectionId: cid,
+                    scopePrefix: scopePrefix,
+                    minDepth: minDepth,
+                    maxDepth: maxDepth
+                )
+                try spec.validate()
+                collectionGroup = spec
+            }
         }
         return QueryRequest(
             path: path,
@@ -591,6 +771,10 @@ extension WireCodec {
             orGroups: orGroups,
             fulltext: fulltext,
             vector: vector,
+            hybrid: hybrid,
+            aggregate: aggregate,
+            geo: geo,
+            collectionGroup: collectionGroup,
             orderBy: orderBy,
             limit: limit,
             pageCursor: pageCursor,
@@ -627,6 +811,36 @@ extension WireCodec {
             }
             fields.append(IndexFieldDef(name: fname, direction: dir))
         }
+        var vectorDimensions: UInt32 = 0
+        var vectorMetric: VectorMetric = .cosine
+        var vectorM: UInt16 = WireConstants.defaultVectorM
+        var vectorEfConstruction: UInt16 = WireConstants.defaultVectorEfConstruction
+        var geoCurve: UInt8 = 0
+        var geoMinLevel: UInt8 = WireConstants.defaultGeoMinLevel
+        var geoMaxLevel: UInt8 = WireConstants.defaultGeoMaxLevel
+        var collectionGroup = false
+
+        if kind == .vector && r.remaining > 0 {
+            vectorDimensions = try r.readU32()
+            let rawMetric = try r.readU8()
+            guard let vm = VectorMetric(rawValue: rawMetric) else {
+                throw ZdbError(code: .invalidArgument, message: "Invalid VectorMetric: \(rawMetric)")
+            }
+            vectorMetric = vm
+            if r.remaining >= 4 {
+                vectorM = try r.readU16()
+                vectorEfConstruction = try r.readU16()
+            }
+        }
+        if r.remaining >= 1 {
+            let v3Flags = try r.readU8()
+            collectionGroup = (v3Flags & 0x04) != 0
+            if (v3Flags & 0x02) != 0 {
+                geoCurve = try r.readU8()
+                geoMinLevel = try r.readU8()
+                geoMaxLevel = try r.readU8()
+            }
+        }
         return (
             action,
             IndexDef(
@@ -636,7 +850,15 @@ extension WireCodec {
                 kind: kind,
                 state: state,
                 maxArrayIndexElements: maxArr,
-                fields: fields
+                fields: fields,
+                vectorDimensions: vectorDimensions,
+                vectorMetric: vectorMetric,
+                vectorM: vectorM,
+                vectorEfConstruction: vectorEfConstruction,
+                geoCurve: geoCurve,
+                geoMinLevel: geoMinLevel,
+                geoMaxLevel: geoMaxLevel,
+                collectionGroup: collectionGroup
             )
         )
     }

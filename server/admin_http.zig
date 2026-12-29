@@ -477,16 +477,25 @@ fn appendIndexesJsonLocked(self: *ServerRuntime, out: *std.ArrayList(u8), alloca
             try writeJsonString(out, allocator, f.name);
             try out.print(allocator, ",\"direction\":\"{s}\"}}", .{@tagName(f.direction)});
         }
+        try out.append(allocator, ']');
         if (d.kind == .vector) {
-            try out.print(allocator, "],\"dimensions\":{d},\"metric\":\"{s}\",\"m\":{d},\"ef_construction\":{d}}}", .{
+            try out.print(allocator, ",\"dimensions\":{d},\"metric\":\"{s}\",\"m\":{d},\"ef_construction\":{d}", .{
                 d.vector_dims,
                 @tagName(d.vector_metric),
                 d.vector_m,
                 d.vector_ef_construction,
             });
-        } else {
-            try out.appendSlice(allocator, "]}");
+        } else if (d.kind == .geo) {
+            try out.print(allocator, ",\"geo_curve\":\"{s}\",\"geo_min_level\":{d},\"geo_max_level\":{d}", .{
+                @tagName(d.geo_curve),
+                d.geo_min_level,
+                d.geo_max_level,
+            });
         }
+        if (d.collection_group) {
+            try out.appendSlice(allocator, ",\"collection_group\":true");
+        }
+        try out.append(allocator, '}');
     }
     try out.append(allocator, ']');
 }
@@ -916,9 +925,63 @@ fn handleGetSchemaJson(self: *ServerRuntime, allocator: Allocator) !AdminHttpRes
 }
 
 fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContext, obj: std.json.ObjectMap) !AdminHttpResult {
-    const col_str = getJsonOptStr(obj, "collection") orelse {
+    // Parse optional collection_group (string shorthand `"comments"` or object `{ collection_id, scope_prefix?, min_depth?, max_depth? }`)
+    var cg_opt: ?query.ast.CollectionGroupSpec = null;
+    if (obj.get("collection_group")) |cgv| {
+        if (cgv != .null) {
+            if (cgv == .string) {
+                if (!model.BoundaryRegistry.isValidCollectionGroupId(cgv.string)) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid collection_group collection_id\"}") };
+                }
+                cg_opt = .{ .collection_id = cgv.string };
+            } else if (cgv == .object) {
+                const cid = getJsonOptStr(cgv.object, "collection_id") orelse getJsonOptStr(cgv.object, "id") orelse {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"collection_group requires collection_id\"}") };
+                };
+                if (!model.BoundaryRegistry.isValidCollectionGroupId(cid)) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"invalid collection_group collection_id\"}") };
+                }
+                var scope_opt: ?Path = null;
+                if (getJsonOptStr(cgv.object, "scope_prefix")) |sp_s| {
+                    if (sp_s.len > 0) {
+                        scope_opt = Path.parse(sp_s) catch {
+                            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_path\",\"message\":\"invalid collection_group scope_prefix\"}") };
+                        };
+                    }
+                }
+                var min_d: ?u16 = null;
+                if (cgv.object.get("min_depth")) |dv| {
+                    if (dv != .null) {
+                        if (dv != .integer or dv.integer < 2 or dv.integer > 32) {
+                            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"min_depth must be 2..32\"}") };
+                        }
+                        min_d = @intCast(dv.integer);
+                    }
+                }
+                var max_d: ?u16 = null;
+                if (cgv.object.get("max_depth")) |dv| {
+                    if (dv != .null) {
+                        if (dv != .integer or dv.integer < 2 or dv.integer > 32) {
+                            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"max_depth must be 2..32\"}") };
+                        }
+                        max_d = @intCast(dv.integer);
+                    }
+                }
+                cg_opt = .{
+                    .collection_id = cid,
+                    .scope_prefix = scope_opt,
+                    .min_depth = min_d,
+                    .max_depth = max_d,
+                };
+            } else {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"collection_group must be a string or object\"}") };
+            }
+        }
+    }
+
+    const col_str = getJsonOptStr(obj, "collection") orelse (if (cg_opt != null) "/" else {
         return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"missing collection\"}") };
-    };
+    });
     const col_path = Path.parse(col_str) catch {
         return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_path\",\"message\":\"invalid collection path\"}") };
     };
@@ -1182,6 +1245,222 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
         }
     }
 
+    // Parse optional Hybrid RRF / BM25 scoring config (`hybrid` object and/or `fulltext_score: true`)
+    var hybrid_opt: ?query.ast.HybridRrfSpec = null;
+    const fulltext_score_opt: bool = if (obj.get("fulltext_score")) |fsv| (fsv == .bool and fsv.bool) else false;
+    if (obj.get("hybrid")) |hv| {
+        if (hv != .null) {
+            if (hv != .object) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"hybrid must be an object\"}") };
+            }
+            var spec = query.ast.HybridRrfSpec{};
+            if (hv.object.get("bm25_only")) |bv| {
+                if (bv != .bool) return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"hybrid.bm25_only must be boolean\"}") };
+                spec.bm25_only = bv.bool;
+                if (spec.bm25_only) spec.vector_weight = 0.0;
+            }
+            if (hv.object.get("rrf_k")) |rv| {
+                if (rv != .integer or rv.integer <= 0 or rv.integer > 10_000) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"hybrid.rrf_k must be 1..10000\"}") };
+                }
+                spec.rrf_k = @intCast(rv.integer);
+            }
+            if (hv.object.get("bm25_weight")) |wv| {
+                const f: f32 = switch (wv) {
+                    .float => |fl| @floatCast(fl),
+                    .integer => |iv| @floatFromInt(iv),
+                    else => return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"hybrid.bm25_weight must be a finite number\"}") },
+                };
+                if (!std.math.isFinite(f) or f < 0.0) return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"hybrid.bm25_weight must be finite >= 0\"}") };
+                spec.bm25_weight = f;
+            }
+            if (hv.object.get("vector_weight")) |wv| {
+                const f: f32 = switch (wv) {
+                    .float => |fl| @floatCast(fl),
+                    .integer => |iv| @floatFromInt(iv),
+                    else => return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"hybrid.vector_weight must be a finite number\"}") },
+                };
+                if (!std.math.isFinite(f) or f < 0.0) return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"hybrid.vector_weight must be finite >= 0\"}") };
+                spec.vector_weight = f;
+            }
+            if (hv.object.get("bm25_k1")) |kv| {
+                const f: f32 = switch (kv) {
+                    .float => |fl| @floatCast(fl),
+                    .integer => |iv| @floatFromInt(iv),
+                    else => return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"hybrid.bm25_k1 must be a finite number\"}") },
+                };
+                spec.bm25_k1 = f;
+            }
+            if (hv.object.get("bm25_b")) |bv| {
+                const f: f32 = switch (bv) {
+                    .float => |fl| @floatCast(fl),
+                    .integer => |iv| @floatFromInt(iv),
+                    else => return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"hybrid.bm25_b must be a finite number\"}") },
+                };
+                spec.bm25_b = f;
+            }
+            if (hv.object.get("bm25_k")) |kv| {
+                if (kv != .integer or kv.integer < 0 or kv.integer > 1000) return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"hybrid.bm25_k must be 0..1000\"}") };
+                spec.bm25_k = @intCast(kv.integer);
+            }
+            if (hv.object.get("vector_k")) |kv| {
+                if (kv != .integer or kv.integer < 0 or kv.integer > 1000) return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"hybrid.vector_k must be 0..1000\"}") };
+                spec.vector_k = @intCast(kv.integer);
+            }
+            if (hv.object.get("candidate_multiplier")) |mv| {
+                if (mv != .integer or mv.integer <= 0 or mv.integer > 16) return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"hybrid.candidate_multiplier must be 1..16\"}") };
+                spec.candidate_multiplier = @intCast(mv.integer);
+            }
+            hybrid_opt = spec;
+        }
+    }
+
+    // Parse optional server-side aggregations (`aggregations` / `aggregate`, `group_by`, `group_order_by`, `group_limit`)
+    var agg_spec_opt: ?query.ast.AggregateSpec = null;
+    var agg_gb_list: std.ArrayList([]const u8) = .empty;
+    defer agg_gb_list.deinit(allocator);
+    var agg_expr_list: std.ArrayList(query.ast.AggExpr) = .empty;
+    defer agg_expr_list.deinit(allocator);
+    var agg_ob_list: std.ArrayList(wire.QueryOrderBy) = .empty;
+    defer agg_ob_list.deinit(allocator);
+    if (obj.get("aggregations") orelse obj.get("aggregate")) |aggv| {
+        if (aggv != .null) {
+            const aggs_arr = if (aggv == .array)
+                aggv.array.items
+            else if (aggv == .object)
+                if (aggv.object.get("aggregations") orelse aggv.object.get("aggs")) |inner|
+                    if (inner == .array) inner.array.items else {
+                        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"aggregations must be an array\"}") };
+                    }
+                else
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"aggregate object requires aggregations array\"}") }
+            else
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"aggregations must be an array or object\"}") };
+
+            if (aggs_arr.len == 0 or aggs_arr.len > query.ast.max_agg_expressions) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"aggregations requires 1..8 expressions\"}") };
+            }
+            for (aggs_arr) |item| {
+                if (item != .object) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"aggregation entry must be an object\"}") };
+                }
+                const alias = getJsonOptStr(item.object, "alias") orelse {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"aggregation requires alias\"}") };
+                };
+                const op_str = getJsonOptStr(item.object, "op") orelse {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"aggregation requires op\"}") };
+                };
+                const op: query.ast.AggOp = if (std.ascii.eqlIgnoreCase(op_str, "count"))
+                    .count
+                else if (std.ascii.eqlIgnoreCase(op_str, "sum"))
+                    .sum
+                else if (std.ascii.eqlIgnoreCase(op_str, "avg"))
+                    .avg
+                else if (std.ascii.eqlIgnoreCase(op_str, "min"))
+                    .min
+                else if (std.ascii.eqlIgnoreCase(op_str, "max"))
+                    .max
+                else {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"unknown aggregation op (expected count, sum, avg, min, max)\"}") };
+                };
+                const fld = getJsonOptStr(item.object, "field");
+                try agg_expr_list.append(allocator, .{ .alias = alias, .op = op, .field = fld });
+            }
+
+            const gb_jv = obj.get("group_by") orelse (if (aggv == .object) aggv.object.get("group_by") else null);
+            if (gb_jv) |gbv| {
+                if (gbv != .null) {
+                    if (gbv != .array) {
+                        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"group_by must be an array\"}") };
+                    }
+                    if (gbv.array.items.len > query.ast.max_agg_group_by_fields) {
+                        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"group_by exceeds max 4 fields\"}") };
+                    }
+                    for (gbv.array.items) |gi| {
+                        if (gi != .string or gi.string.len == 0) {
+                            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"group_by entries must be non-empty strings\"}") };
+                        }
+                        try agg_gb_list.append(allocator, gi.string);
+                    }
+                }
+            }
+
+            const gob_jv = obj.get("group_order_by") orelse (if (aggv == .object) aggv.object.get("group_order_by") else null);
+            if (gob_jv) |gobv| {
+                if (gobv != .null) {
+                    if (gobv != .array) {
+                        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"group_order_by must be an array\"}") };
+                    }
+                    if (gobv.array.items.len > max_query_order_by) {
+                        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"group_order_by exceeds max 16\"}") };
+                    }
+                    for (gobv.array.items) |item| {
+                        if (item != .object) continue;
+                        const fname = getJsonOptStr(item.object, "field") orelse continue;
+                        const dir_str = getJsonOptStr(item.object, "direction") orelse "asc";
+                        const dir: SortDirection = if (std.ascii.eqlIgnoreCase(dir_str, "desc")) .desc else .asc;
+                        try agg_ob_list.append(allocator, .{ .field = fname, .direction = dir });
+                    }
+                }
+            }
+
+            const gl_jv = obj.get("group_limit") orelse (if (aggv == .object) aggv.object.get("group_limit") else null);
+            const group_limit: ?u32 = if (gl_jv) |glv| blk_gl: {
+                if (glv == .null) break :blk_gl null;
+                if (glv != .integer or glv.integer <= 0) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"group_limit must be a positive integer\"}") };
+                }
+                break :blk_gl std.math.cast(u32, glv.integer) orelse {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"group_limit out of range\"}") };
+                };
+            } else null;
+
+            agg_spec_opt = .{
+                .group_by = agg_gb_list.items,
+                .aggs = agg_expr_list.items,
+                .group_limit = group_limit,
+                .group_order_by = agg_ob_list.items,
+            };
+        }
+    }
+
+    // Parse optional Geo / Spatial query (`geo`: `{ field, near: { lat, lng, radius_meters } | within_box: { min_lat, min_lng, max_lat, max_lng } }`)
+    var geo_opt: ?query.ast.GeoQuery = null;
+    if (obj.get("geo")) |gv| {
+        if (gv != .null) {
+            if (gv != .object) {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo must be an object\"}") };
+            }
+            const gfield = getJsonOptStr(gv.object, "field") orelse {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo requires field\"}") };
+            };
+            if (gv.object.get("near")) |nv| {
+                if (nv != .object) return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo.near must be an object\"}") };
+                const lat = jsonNumToF64(nv.object.get("lat")) orelse return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo.near requires numeric lat\"}") };
+                const lng = jsonNumToF64(nv.object.get("lng") orelse nv.object.get("lon")) orelse return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo.near requires numeric lng\"}") };
+                const rad = jsonNumToF64(nv.object.get("radius_meters") orelse nv.object.get("radiusMeters")) orelse return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo.near requires numeric radius_meters\"}") };
+                geo_opt = .{
+                    .field = gfield,
+                    .kind = .near,
+                    .near = .{ .lat = lat, .lng = lng, .radius_meters = rad },
+                };
+            } else if (gv.object.get("within_box") orelse gv.object.get("withinBox") orelse gv.object.get("box")) |bv| {
+                if (bv != .object) return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo.within_box must be an object\"}") };
+                const min_lat = jsonNumToF64(bv.object.get("min_lat") orelse bv.object.get("minLat")) orelse return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo.within_box requires min_lat\"}") };
+                const min_lng = jsonNumToF64(bv.object.get("min_lng") orelse bv.object.get("minLng")) orelse return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo.within_box requires min_lng\"}") };
+                const max_lat = jsonNumToF64(bv.object.get("max_lat") orelse bv.object.get("maxLat")) orelse return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo.within_box requires max_lat\"}") };
+                const max_lng = jsonNumToF64(bv.object.get("max_lng") orelse bv.object.get("maxLng")) orelse return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo.within_box requires max_lng\"}") };
+                geo_opt = .{
+                    .field = gfield,
+                    .kind = .within_box,
+                    .box = .{ .min_lat = min_lat, .min_lng = min_lng, .max_lat = max_lat, .max_lng = max_lng },
+                };
+            } else {
+                return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo requires near or within_box\"}") };
+            }
+        }
+    }
+
     const limit: ?u32 = if (obj.get("limit")) |lv| blk_lim: {
         if (lv == .null) break :blk_lim null;
         if (lv != .integer or lv.integer <= 0) {
@@ -1325,6 +1604,7 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
     defer self.unlockEngineShared();
 
     const query_budget = CostBudget{
+        .max_partitions = if (cg_opt != null) query.budgets.default_collection_group_max_partitions else query.budgets.default_max_partitions,
         .unindexed_scan_threshold = self.config.unindexed_scan_threshold,
     };
     const outcome = try Executor.execute(allocator, &self.partition_engine, .{
@@ -1333,6 +1613,11 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
         .or_groups = or_groups_slices.items,
         .fulltext = fulltext_opt,
         .vector = vector_opt,
+        .hybrid = hybrid_opt,
+        .fulltext_score = fulltext_score_opt,
+        .aggregate = agg_spec_opt,
+        .geo = geo_opt,
+        .collection_group = cg_opt,
         .order_by = order_list.items,
         .limit = limit,
         .page_cursor = page_cursor_opt,
@@ -1427,17 +1712,65 @@ fn handleJsonQuery(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContex
                 try out.appendSlice(allocator, "{\"path\":");
                 try writeJsonString(&out, allocator, it.path.bytes);
                 try out.print(allocator, ",\"revision\":{d},\"generation\":{d}", .{ it.revision, it.generation });
-                if (i < res.distances.len) {
+                if (i < res.distances.len and std.math.isFinite(res.distances[i])) {
                     try out.print(allocator, ",\"distance\":{d:.6}", .{res.distances[i]});
+                }
+                if (i < res.geo_distances.len and std.math.isFinite(res.geo_distances[i])) {
+                    try out.print(allocator, ",\"distance_m\":{d:.2}", .{res.geo_distances[i]});
+                }
+                if (i < res.scores.len) {
+                    try out.print(allocator, ",\"score\":{d:.6}", .{res.scores[i]});
+                }
+                if (res.has_bm25_scores and i < res.bm25_scores.len) {
+                    try out.print(allocator, ",\"bm25_score\":{d:.6}", .{res.bm25_scores[i]});
                 }
                 try out.appendSlice(allocator, ",\"value\":");
                 try writeModelValueJson(&out, allocator, it.payload);
                 try out.append(allocator, '}');
             }
-            try out.appendSlice(allocator, "]}");
+            try out.append(allocator, ']');
+            if (res.aggregate_result) |ar| {
+                try out.appendSlice(allocator, ",\"groups\":[");
+                for (ar.groups, 0..) |grp, gi| {
+                    if (gi > 0) try out.append(allocator, ',');
+                    try out.appendSlice(allocator, "{\"key\":{");
+                    var first_k = true;
+                    for (ar.group_by, 0..) |gb_name, ki| {
+                        const kv = grp.key_values[ki];
+                        // Omit `.absent` properties from JSON key object so `{}` vs `{"f":null}` remain distinct!
+                        if (kv == .absent) continue;
+                        if (!first_k) try out.append(allocator, ',');
+                        first_k = false;
+                        try writeJsonString(&out, allocator, gb_name);
+                        try out.append(allocator, ':');
+                        try writeModelValueJson(&out, allocator, kv);
+                    }
+                    try out.appendSlice(allocator, "},\"values\":{");
+                    for (ar.aliases, 0..) |al, ai| {
+                        if (ai > 0) try out.append(allocator, ',');
+                        try writeJsonString(&out, allocator, al);
+                        try out.append(allocator, ':');
+                        try writeModelValueJson(&out, allocator, grp.agg_values[ai]);
+                    }
+                    try out.appendSlice(allocator, "}}");
+                }
+                try out.append(allocator, ']');
+            }
+            try out.append(allocator, '}');
             return .{ .status_code = 200, .body = try out.toOwnedSlice(allocator) };
         },
     }
+}
+
+fn jsonNumToF64(opt_v: ?std.json.Value) ?f64 {
+    const v = opt_v orelse return null;
+    const f: f64 = switch (v) {
+        .float => |fl| fl,
+        .integer => |iv| @floatFromInt(iv),
+        else => return null,
+    };
+    if (!std.math.isFinite(f)) return null;
+    return f;
 }
 
 fn handleJsonMutate(self: *ServerRuntime, allocator: Allocator, auth: ?AuthContext, obj: std.json.ObjectMap) !AdminHttpResult {
@@ -1735,14 +2068,47 @@ pub fn handleAdminIndexHttp(
         if (std.ascii.eqlIgnoreCase(ks, "array_contains") or std.ascii.eqlIgnoreCase(ks, "array-contains")) break :blk_k .array_contains;
         if (std.ascii.eqlIgnoreCase(ks, "fulltext")) break :blk_k .fulltext;
         if (std.ascii.eqlIgnoreCase(ks, "vector")) break :blk_k .vector;
+        if (std.ascii.eqlIgnoreCase(ks, "geo")) break :blk_k .geo;
         return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"unknown index kind\"}") };
     } else if (fields_list.items.len > 1) .composite else .scalar;
 
-    if (kind != .fulltext and fields_list.items.len == 0) {
+    const is_collection_group: bool = if (obj.get("collection_group")) |cgv| (cgv == .bool and cgv.bool) else false;
+    if (is_collection_group and model.BoundaryRegistry.extractCollectionGroupId(pat) == null) {
+        return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"collection_group index requires pattern '**/collectionId' or '**/collectionId/$docId'\"}") };
+    }
+
+    if (kind != .fulltext and !(kind == .scalar and is_collection_group) and fields_list.items.len == 0) {
         return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"index requires at least one field\"}") };
     }
     if (kind == .array_contains and fields_list.items.len != 1) {
         return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"array_contains index requires exactly 1 field\"}") };
+    }
+
+    var geo_min_level: u8 = model.default_geo_min_level;
+    var geo_max_level: u8 = model.default_geo_max_level;
+    if (kind == .geo) {
+        if (fields_list.items.len == 0 or fields_list.items.len > 9) {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo index requires 1..9 fields (optional prefixes + final geo field)\"}") };
+        }
+        if (obj.get("geo_min_level")) |gv| {
+            if (gv != .null) {
+                if (gv != .integer or gv.integer < 1 or gv.integer > 30) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo_min_level must be 1..30\"}") };
+                }
+                geo_min_level = @intCast(gv.integer);
+            }
+        }
+        if (obj.get("geo_max_level")) |gv| {
+            if (gv != .null) {
+                if (gv != .integer or gv.integer < 1 or gv.integer > 30) {
+                    return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo_max_level must be 1..30\"}") };
+                }
+                geo_max_level = @intCast(gv.integer);
+            }
+        }
+        if (geo_min_level > geo_max_level) {
+            return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"geo_min_level must be <= geo_max_level\"}") };
+        }
     }
 
     var vector_dims: u32 = 0;
@@ -1833,6 +2199,9 @@ pub fn handleAdminIndexHttp(
             .vector_metric = vector_metric,
             .vector_m = vector_m,
             .vector_ef_construction = vector_ef_c,
+            .geo_min_level = geo_min_level,
+            .geo_max_level = geo_max_level,
+            .collection_group = is_collection_group,
         };
         if (req_id == 0) {
             self.lockEngineShared();
@@ -1856,6 +2225,9 @@ pub fn handleAdminIndexHttp(
                 .vector_metric = vector_metric,
                 .vector_m = vector_m,
                 .vector_ef_construction = vector_ef_c,
+                .geo_min_level = geo_min_level,
+                .geo_max_level = geo_max_level,
+                .collection_group = is_collection_group,
             } }, 5000) catch |err| switch (err) {
                 error.IndexIdConflict => return .{ .status_code = 409, .body = try allocator.dupe(u8, "{\"error\":\"index_id_conflict\",\"message\":\"index id already exists with different definition\"}") },
                 else => return .{ .status_code = 400, .body = try allocator.dupe(u8, "{\"error\":\"invalid_argument\",\"message\":\"failed to add index\"}") },
@@ -1917,6 +2289,9 @@ pub fn handleAdminIndexHttp(
             .vector_metric = vector_metric,
             .vector_m = vector_m,
             .vector_ef_construction = vector_ef_c,
+            .geo_min_level = geo_min_level,
+            .geo_max_level = geo_max_level,
+            .collection_group = is_collection_group,
         };
         if (self.partition_engine.index_mgr.findMatchingIndex(probe)) |existing| {
             var out: std.ArrayList(u8) = .empty;
@@ -1944,6 +2319,9 @@ pub fn handleAdminIndexHttp(
         .vector_metric = vector_metric,
         .vector_m = vector_m,
         .vector_ef_construction = vector_ef_c,
+        .geo_min_level = geo_min_level,
+        .geo_max_level = geo_max_level,
+        .collection_group = is_collection_group,
     };
     self.partition_engine.index_mgr.addIndex(new_def) catch |err| {
         return .{ .status_code = 400, .body = try std.fmt.allocPrint(allocator, "{{\"error\":\"invalid_argument\",\"message\":\"{s}\"}}", .{@errorName(err)}) };

@@ -210,6 +210,28 @@ class BoundaryRegistry(autoBoundary: Boolean = false) {
         return if (isAuto) segs[0] else null
     }
 
+    /**
+     * Checks whether `path` is an exact record boundary (matching Zig `BoundaryRegistry.isRecordBoundary`).
+     */
+    fun isRecordBoundary(path: String): Boolean {
+        if (!ZdbPath.isValid(path) || path == "/") return false
+        val segs = path.substring(1).split("/")
+        if (segs.size < 2) return false
+        val currentRules = synchronized(lock) { rules.toList() }
+        for (rule in currentRules) {
+            if (rule.segments.size != segs.size) continue
+            var matched = true
+            for ((idx, rseg) in rule.segments.withIndex()) {
+                if (rseg is BoundarySegment.Literal && segs[idx] != rseg.value) {
+                    matched = false
+                    break
+                }
+            }
+            if (matched) return true
+        }
+        return (segs.size % 2) == 0
+    }
+
     companion object {
         /**
          * Creates a zero-config registry using uniform Firestore-style auto-boundaries
@@ -1292,8 +1314,9 @@ class OfflineStore(
             )
         }
         val overlaid = buildOverlaidRecordsLocked(records)
-        val matches = filterSortLimitRecords(overlaid.values, req)
-        val pending = hasPendingWritesLocked(req.path)
+        val (matches, geoDistances) = filterSortLimitRecordsWithGeo(overlaid.values, req)
+        val scopePath = req.collectionGroup?.scopePrefix ?: req.path
+        val pending = hasPendingWritesLocked(scopePath)
         val refs = if (req.includeRefs.isEmpty()) emptyList() else resolveIncludedRefsLocked(matches, req.includeRefs, overlaid)
         ResultEnvelope(
             data = matches,
@@ -1302,7 +1325,8 @@ class OfflineStore(
             pendingWrites = pending,
             revision = maxRevisionLocked(),
             databaseEpoch = meta.databaseEpoch,
-            includedRefs = refs
+            includedRefs = refs,
+            geoDistances = geoDistances
         )
     }
 
@@ -1311,22 +1335,88 @@ class OfflineStore(
         val base = LinkedHashMap(records)
         for (item in serverItems) base[item.path] = item
         val overlaid = buildOverlaidRecordsLocked(base)
-        filterSortLimitRecords(overlaid.values, req)
+        filterSortLimitRecordsWithGeo(overlaid.values, req).first
     }
 
-    private fun filterSortLimitRecords(items: Collection<RecordEnvelope>, req: QueryRequest): List<RecordEnvelope> {
-        val matches = items
-            .filter { !it.deleted && matchesCollectionScope(it.path, req.path, req.shallow, req.depth) && matchesFilters(it, req.filters) }
-            .sortedWith { a, b ->
-                for (ob in req.orderBy) {
-                    val va = extractField(a.payload, ob.field)
-                    val vb = extractField(b.payload, ob.field)
-                    val cmp = ZdbValue.compare(va, vb)
-                    if (cmp != 0) return@sortedWith if (ob.direction == SortDirection.ASC) cmp else -cmp
-                }
-                a.path.compareTo(b.path)
+    private fun filterSortLimitRecordsWithGeo(
+        items: Collection<RecordEnvelope>,
+        req: QueryRequest
+    ): Pair<List<RecordEnvelope>, List<Float>> {
+        val candidates = ArrayList<Pair<RecordEnvelope, Float?>>()
+        for (env in items) {
+            if (env.deleted) continue
+            if (req.collectionGroup != null) {
+                if (!matchesCollectionGroupPath(req.collectionGroup, env.path)) continue
+            } else {
+                if (!matchesCollectionScope(env.path, req.path, req.shallow, req.depth)) continue
             }
-        return if (req.limit != null && matches.size > req.limit) matches.subList(0, req.limit) else matches
+            if (!matchesFilters(env, req.filters)) continue
+            if (req.orGroups.isNotEmpty() && req.orGroups.none { grp -> matchesFilters(env, grp) }) continue
+            var geoDist: Float? = null
+            if (req.geo != null) {
+                val fval = extractField(env.payload, req.geo.field)
+                val pt = extractGeoPoint(fval) ?: continue
+                when (req.geo.kind) {
+                    GeoQueryKind.NEAR -> {
+                        val gn = req.geo.near ?: continue
+                        val d = haversineMeters(gn.lat, gn.lng, pt.first, pt.second)
+                        if (d > gn.radiusMeters) continue
+                        geoDist = d.toFloat()
+                    }
+                    GeoQueryKind.WITHIN_BOX -> {
+                        val gb = req.geo.box ?: continue
+                        if (!pointInGeoBox(pt.first, pt.second, gb)) continue
+                    }
+                }
+            }
+            candidates.add(env to geoDist)
+        }
+
+        val sortByGeoDistance = (req.geo?.kind == GeoQueryKind.NEAR && req.orderBy.isEmpty())
+        candidates.sortWith { a, b ->
+            if (sortByGeoDistance) {
+                val da = a.second ?: Float.MAX_VALUE
+                val db = b.second ?: Float.MAX_VALUE
+                val dcmp = da.compareTo(db)
+                if (dcmp != 0) return@sortWith dcmp
+                return@sortWith a.first.path.compareTo(b.first.path)
+            }
+            for (ob in req.orderBy) {
+                val va = extractField(a.first.payload, ob.field)
+                val vb = extractField(b.first.payload, ob.field)
+                val cmp = ZdbValue.compare(va, vb)
+                if (cmp != 0) return@sortWith if (ob.direction == SortDirection.ASC) cmp else -cmp
+            }
+            a.first.path.compareTo(b.first.path)
+        }
+
+        val limited = if (req.limit != null && candidates.size > req.limit) {
+            candidates.subList(0, req.limit)
+        } else {
+            candidates
+        }
+        val outItems = limited.map { it.first }
+        val outDists = if (req.geo?.kind == GeoQueryKind.NEAR) {
+            limited.mapNotNull { it.second }
+        } else {
+            emptyList()
+        }
+        return outItems to outDists
+    }
+
+    internal fun matchesCollectionGroupPath(cg: CollectionGroupSpec, recordPath: String): Boolean {
+        if (!ZdbPath.isValid(recordPath) || recordPath == "/") return false
+        val segs = recordPath.substring(1).split("/")
+        if (segs.size < 2) return false
+        if (segs[segs.size - 2] != cg.collectionId) return false
+        if (!boundaries.isRecordBoundary(recordPath)) return false
+        if (cg.scopePrefix != null && cg.scopePrefix != "/") {
+            if (!isPrefix(cg.scopePrefix, recordPath) || recordPath == cg.scopePrefix) return false
+        }
+        val d = segs.size
+        if (cg.minDepth != null && d < cg.minDepth) return false
+        if (cg.maxDepth != null && d > cg.maxDepth) return false
+        return true
     }
 
     private fun resolveIncludedRefsLocked(
@@ -1692,7 +1782,18 @@ class OfflineStore(
 
         private fun matchesFilters(env: RecordEnvelope, filters: List<QueryFilter>): Boolean {
             for (f in filters) {
-                val fv = extractField(env.payload, f.field)
+                val fv = if (f.field == "__path__") {
+                    ZdbValue.Str(env.path)
+                } else {
+                    extractField(env.payload, f.field)
+                }
+                // MUST check EXISTS BEFORE checking Absent (matching core/query/executor.zig)
+                if (f.op == FilterOp.EXISTS) {
+                    val expected = (f.value as? ZdbValue.Bool)?.value ?: return false
+                    val present = fv !is ZdbValue.Absent
+                    if (present != expected) return false
+                    continue
+                }
                 if (fv is ZdbValue.Absent) return false
                 val cmp = ZdbValue.compare(fv, f.value)
                 when (f.op) {
@@ -1710,9 +1811,99 @@ class OfflineStore(
                         val arr = (fv as? ZdbValue.ArrayVal)?.items ?: return false
                         if (arr.none { ZdbValue.compare(it, f.value) == 0 }) return false
                     }
+                    FilterOp.STARTS_WITH -> {
+                        val s = (fv as? ZdbValue.Str)?.value ?: return false
+                        val prefix = (f.value as? ZdbValue.Str)?.value ?: return false
+                        if (!utf8StartsWith(s, prefix)) return false
+                    }
+                    FilterOp.ARRAY_CONTAINS_ANY -> {
+                        val arr = (fv as? ZdbValue.ArrayVal)?.items ?: return false
+                        val cands = (f.value as? ZdbValue.ArrayVal)?.items ?: return false
+                        if (cands.isEmpty()) return false
+                        val matched = arr.any { elem -> cands.any { cand -> ZdbValue.compare(elem, cand) == 0 } }
+                        if (!matched) return false
+                    }
+                    FilterOp.NOT_IN -> {
+                        val cands = (f.value as? ZdbValue.ArrayVal)?.items ?: return false
+                        if (cands.any { ZdbValue.compare(fv, it) == 0 }) return false
+                    }
+                    FilterOp.EXISTS -> {}
                 }
             }
             return true
+        }
+
+        private fun utf8StartsWith(str: String, prefix: String): Boolean {
+            val sb = str.toByteArray(StandardCharsets.UTF_8)
+            val pb = prefix.toByteArray(StandardCharsets.UTF_8)
+            if (pb.size > sb.size) return false
+            for (i in pb.indices) {
+                if (sb[i] != pb[i]) return false
+            }
+            return true
+        }
+
+        /** WGS-84 mean spherical Earth radius in meters (matching `core/partition/geo.zig`). */
+        const val EARTH_RADIUS_METERS: Double = 6_371_000.0
+
+        /** Exact WGS-84 spherical Haversine distance in meters. */
+        fun haversineMeters(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Double {
+            val rad = Math.PI / 180.0
+            val rLat1 = lat1 * rad
+            val rLat2 = lat2 * rad
+            val dLat = (lat2 - lat1) * rad
+            val dLng = (lng2 - lng1) * rad
+            val sinDLat = Math.sin(dLat * 0.5)
+            val sinDLng = Math.sin(dLng * 0.5)
+            val a = sinDLat * sinDLat + Math.cos(rLat1) * Math.cos(rLat2) * sinDLng * sinDLng
+            val aClamped = minOf(1.0, maxOf(0.0, a))
+            val c = 2.0 * Math.atan2(Math.sqrt(aClamped), Math.sqrt(1.0 - aClamped))
+            return EARTH_RADIUS_METERS * c
+        }
+
+        /** Exact bounding box check supporting anti-meridian wrap (`minLng > maxLng`). */
+        fun pointInGeoBox(lat: Double, lng: Double, box: GeoBox): Boolean {
+            if (lat < box.minLat || lat > box.maxLat) return false
+            return if (box.minLng <= box.maxLng) {
+                lng >= box.minLng && lng <= box.maxLng
+            } else {
+                lng >= box.minLng || lng <= box.maxLng
+            }
+        }
+
+        private fun valueToFiniteDouble(v: ZdbValue): Double? {
+            val d = when (v) {
+                is ZdbValue.Float64 -> v.value
+                is ZdbValue.Int64 -> v.value.toDouble()
+                else -> return null
+            }
+            if (!d.isFinite()) return null
+            return if (d == 0.0) 0.0 else d
+        }
+
+        /** Extracts validated `(lat, lng)` from `{ lat, lng }` / `{ lat, lon }` or GeoJSON Point. */
+        fun extractGeoPoint(valItem: ZdbValue): Pair<Double, Double>? {
+            val fields = (valItem as? ZdbValue.ObjectVal)?.fields ?: return null
+            val latV = fields["lat"]
+            if (latV != null && latV !is ZdbValue.Absent) {
+                val lngV = fields["lng"]?.takeIf { it !is ZdbValue.Absent } ?: fields["lon"]
+                if (lngV == null || lngV is ZdbValue.Absent) return null
+                val lat = valueToFiniteDouble(latV) ?: return null
+                val lng = valueToFiniteDouble(lngV) ?: return null
+                if (lat < -90.0 || lat > 90.0 || lng < -180.0 || lng > 180.0) return null
+                return lat to lng
+            }
+            val typeV = fields["type"] as? ZdbValue.Str
+            if (typeV != null && typeV.value == "Point") {
+                val coords = (fields["coordinates"] as? ZdbValue.ArrayVal)?.items ?: return null
+                if (coords.size >= 2) {
+                    val lng = valueToFiniteDouble(coords[0]) ?: return null
+                    val lat = valueToFiniteDouble(coords[1]) ?: return null
+                    if (lat < -90.0 || lat > 90.0 || lng < -180.0 || lng > 180.0) return null
+                    return lat to lng
+                }
+            }
+            return null
         }
 
         private fun isPrefix(prefix: String, path: String): Boolean {

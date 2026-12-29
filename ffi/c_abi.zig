@@ -444,7 +444,7 @@ pub const ZdbHandle = struct {
             .ok => |res| {
                 var out: std.ArrayList(u8) = .empty;
                 defer out.deinit(abi_alloc);
-                encodeQueryRespPayload(
+                wire_payloads.encodeQueryRespPayloadWithExt(
                     &out,
                     abi_alloc,
                     res.snapshot_revision,
@@ -453,6 +453,14 @@ pub const ZdbHandle = struct {
                     res.items,
                     res.next_page_cursor,
                     res.included_refs,
+                    .{
+                        .distances = res.distances,
+                        .scores = res.scores,
+                        .bm25_scores = res.bm25_scores,
+                        .has_bm25_scores = res.has_bm25_scores,
+                        .aggregate_result = res.aggregate_result,
+                        .geo_distances = res.geo_distances,
+                    },
                 ) catch return .{ .status = .internal_error, .frame = null };
                 const frame = wire.encodeFrame(abi_alloc, .query_resp, 0, hdr.request_id, out.items) catch return .{ .status = .internal_error, .frame = null };
                 return .{ .status = .ok, .frame = frame };
@@ -636,7 +644,19 @@ pub const ZdbHandle = struct {
             var kind: IndexKind = .scalar;
             if (obj.get("kind")) |kv| {
                 if (kv == .string) {
-                    if (std.mem.eql(u8, kv.string, "composite")) kind = .composite else if (std.mem.eql(u8, kv.string, "array_contains")) kind = .array_contains else if (std.mem.eql(u8, kv.string, "fulltext")) kind = .fulltext;
+                    if (std.mem.eql(u8, kv.string, "composite")) {
+                        kind = .composite;
+                    } else if (std.mem.eql(u8, kv.string, "array_contains")) {
+                        kind = .array_contains;
+                    } else if (std.mem.eql(u8, kv.string, "fulltext")) {
+                        kind = .fulltext;
+                    } else if (std.mem.eql(u8, kv.string, "vector")) {
+                        kind = .vector;
+                    } else if (std.mem.eql(u8, kv.string, "geo")) {
+                        kind = .geo;
+                    } else if (!std.mem.eql(u8, kv.string, "scalar")) {
+                        return .invalid_argument;
+                    }
                 }
             }
 
@@ -651,6 +671,48 @@ pub const ZdbHandle = struct {
             if (obj.get("max_array_index_elements")) |mv| {
                 if (mv != .integer or mv.integer <= 0) return .invalid_argument;
                 max_arr = std.math.cast(usize, mv.integer) orelse return .invalid_argument;
+            }
+
+            var vector_dims: u32 = 0;
+            var vector_metric: model.VectorMetric = .cosine;
+            var vector_m: u16 = model.default_vector_m;
+            var vector_ef_construction: u16 = model.default_vector_ef_construction;
+            if (kind == .vector) {
+                const dv = obj.get("dimensions") orelse return .invalid_argument;
+                if (dv != .integer or dv.integer <= 0 or dv.integer > model.max_vector_dimensions) return .invalid_argument;
+                vector_dims = @intCast(dv.integer);
+                if (obj.get("metric")) |mv| {
+                    if (mv == .string) {
+                        if (std.mem.eql(u8, mv.string, "cosine")) vector_metric = .cosine else if (std.mem.eql(u8, mv.string, "euclidean") or std.mem.eql(u8, mv.string, "l2")) vector_metric = .l2 else if (std.mem.eql(u8, mv.string, "dot")) vector_metric = .dot else return .invalid_argument;
+                    }
+                }
+                if (obj.get("m")) |mv| {
+                    if (mv != .integer or mv.integer <= 0 or mv.integer > std.math.maxInt(u16)) return .invalid_argument;
+                    vector_m = @intCast(mv.integer);
+                }
+                if (obj.get("ef_construction")) |efv| {
+                    if (efv != .integer or efv.integer <= 0 or efv.integer > std.math.maxInt(u16)) return .invalid_argument;
+                    vector_ef_construction = @intCast(efv.integer);
+                }
+            }
+
+            var geo_min_level: u8 = model.default_geo_min_level;
+            var geo_max_level: u8 = model.default_geo_max_level;
+            if (kind == .geo) {
+                if (obj.get("geo_min_level")) |glv| {
+                    if (glv != .integer or glv.integer < 1 or glv.integer > 20) return .invalid_argument;
+                    geo_min_level = @intCast(glv.integer);
+                }
+                if (obj.get("geo_max_level")) |glv| {
+                    if (glv != .integer or glv.integer < 1 or glv.integer > 20) return .invalid_argument;
+                    geo_max_level = @intCast(glv.integer);
+                }
+            }
+
+            var collection_group: bool = false;
+            if (obj.get("collection_group")) |cgv| {
+                if (cgv != .bool) return .invalid_argument;
+                collection_group = cgv.bool;
             }
 
             const fields_v = obj.get("fields") orelse return .invalid_argument;
@@ -678,6 +740,13 @@ pub const ZdbHandle = struct {
                 .fields = fields,
                 .state = state,
                 .max_array_index_elements = max_arr,
+                .vector_dims = vector_dims,
+                .vector_metric = vector_metric,
+                .vector_m = vector_m,
+                .vector_ef_construction = vector_ef_construction,
+                .geo_min_level = geo_min_level,
+                .geo_max_level = geo_max_level,
+                .collection_group = collection_group,
             };
             self.partition_engine.index_mgr.addIndex(new_def) catch return .invalid_argument;
             _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, new_def, self.partition_engine.sync_wal) catch {
@@ -714,6 +783,40 @@ pub const ZdbHandle = struct {
             fields[i] = .{ .name = fname, .direction = dir };
         }
 
+        var vector_dims: u32 = 0;
+        var vector_metric: model.VectorMetric = .cosine;
+        var vector_m: u16 = model.default_vector_m;
+        var vector_ef_construction: u16 = model.default_vector_ef_construction;
+        if (kind == .vector and pos < def_bytes.len) {
+            if (pos + 5 > def_bytes.len) return .invalid_argument;
+            vector_dims = wire.readU32Le(def_bytes, &pos) catch return .invalid_argument;
+            vector_metric = std.enums.fromInt(model.VectorMetric, def_bytes[pos]) orelse return .invalid_argument;
+            pos += 1;
+            if (pos + 4 <= def_bytes.len) {
+                vector_m = wire.readU16Le(def_bytes, &pos) catch return .invalid_argument;
+                vector_ef_construction = wire.readU16Le(def_bytes, &pos) catch return .invalid_argument;
+            }
+        }
+        var geo_curve: model.GeoCurve = .hilbert64;
+        var geo_min_level: u8 = model.default_geo_min_level;
+        var geo_max_level: u8 = model.default_geo_max_level;
+        var collection_group: bool = false;
+        if (pos < def_bytes.len) {
+            const v3_flags = def_bytes[pos];
+            pos += 1;
+            if ((v3_flags & 0xF9) != 0) return .invalid_argument;
+            if ((v3_flags & 0x02) != 0) {
+                if (pos + 3 > def_bytes.len) return .invalid_argument;
+                geo_curve = std.enums.fromInt(model.GeoCurve, def_bytes[pos]) orelse return .invalid_argument;
+                pos += 1;
+                geo_min_level = def_bytes[pos];
+                pos += 1;
+                geo_max_level = def_bytes[pos];
+                pos += 1;
+            }
+            collection_group = (v3_flags & 0x04) != 0;
+        }
+
         switch (action) {
             0 => {
                 const new_def = IndexDef{
@@ -724,6 +827,14 @@ pub const ZdbHandle = struct {
                     .fields = fields,
                     .state = state,
                     .max_array_index_elements = if (max_arr > 0) max_arr else model.default_max_array_index_elements,
+                    .vector_dims = vector_dims,
+                    .vector_metric = vector_metric,
+                    .vector_m = vector_m,
+                    .vector_ef_construction = vector_ef_construction,
+                    .geo_curve = geo_curve,
+                    .geo_min_level = geo_min_level,
+                    .geo_max_level = geo_max_level,
+                    .collection_group = collection_group,
                 };
                 self.partition_engine.index_mgr.addIndex(new_def) catch return .invalid_argument;
                 _ = self.partition_engine.index_mgr.persistIndexDef(&self.lsm, new_def, self.partition_engine.sync_wal) catch {

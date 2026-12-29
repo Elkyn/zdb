@@ -431,3 +431,423 @@ test("query supports --vector-field, --vector, --metric, --ef-search, and --max-
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("index create --kind geo and --collection-group send POST /admin/index and index list displays metadata", async () => {
+  const recorded = [];
+  const createdIndexes = [];
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      const parsedBody = rawBody ? JSON.parse(rawBody) : null;
+      recorded.push({ method: req.method, url: req.url, body: parsedBody });
+
+      if (req.method === "POST" && req.url === "/admin/index") {
+        const id = 50 + createdIndexes.length;
+        const entry = {
+          id,
+          name: parsedBody.name,
+          collection_pattern: parsedBody.collection_pattern,
+          kind: parsedBody.kind,
+          state: "ready",
+          fields: parsedBody.fields || [],
+          ...(parsedBody.kind === "geo"
+            ? {
+                geo_curve: "hilbert64",
+                geo_min_level: parsedBody.geo_min_level ?? 4,
+                geo_max_level: parsedBody.geo_max_level ?? 20,
+              }
+            : {}),
+          ...(parsedBody.collection_group ? { collection_group: true } : {}),
+        };
+        createdIndexes.push(entry);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, id, created: true, indexes: createdIndexes }));
+        return;
+      }
+
+      if (req.method === "GET" && req.url === "/admin/schema") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ indexes: createdIndexes }));
+        return;
+      }
+
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "not_found" }));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Geo index with custom min/max levels and collection_group
+    const geoRes = await runCli([
+      "index",
+      "create",
+      "**/places/$id",
+      "category",
+      "loc",
+      "--kind",
+      "geo",
+      "--geo-min-level",
+      "6",
+      "--geo-max-level",
+      "18",
+      "--collection-group",
+      "--name",
+      "cg_places_loc",
+      "--sync",
+      "--url",
+      baseUrl,
+    ]);
+    assert.equal(geoRes.stderr, "");
+    assert.match(geoRes.stdout, /Created index #50 "cg_places_loc" \(geo levels=6\.\.18 collection_group, ready\)/);
+    assert.deepEqual(recorded[0].body, {
+      action: "create",
+      name: "cg_places_loc",
+      collection_pattern: "**/places/$id",
+      kind: "geo",
+      state: "ready",
+      fields: [
+        { name: "category", direction: "asc" },
+        { name: "loc", direction: "asc" },
+      ],
+      geo_min_level: 6,
+      geo_max_level: 18,
+      collection_group: true,
+    });
+
+    // 2. Collection-group scalar index with 0 fields allowed
+    const cgRes = await runCli([
+      "index",
+      "create",
+      "**/comments/$id",
+      "--collection-group",
+      "--name",
+      "cg_comments_all",
+      "--url",
+      baseUrl,
+    ]);
+    assert.equal(cgRes.stderr, "");
+    assert.deepEqual(recorded[1].body, {
+      action: "create",
+      name: "cg_comments_all",
+      collection_pattern: "**/comments/$id",
+      kind: "scalar",
+      state: "building",
+      fields: [],
+      collection_group: true,
+    });
+
+    // 3. index list displays geo levels and collection_group scope
+    const listRes = await runCli(["index", "list", "--url", baseUrl]);
+    assert.equal(listRes.stderr, "");
+    assert.match(listRes.stdout, /geo\(6\.\.18\)/);
+    assert.match(listRes.stdout, /collection_group/);
+    assert.match(listRes.stdout, /cg_places_loc/);
+    assert.match(listRes.stdout, /cg_comments_all/);
+
+    // 4. Validation: geo_min_level > geo_max_level rejected
+    await assert.rejects(
+      () =>
+        runCli([
+          "index",
+          "create",
+          "/orgs/$orgId/places/$id",
+          "loc",
+          "--kind",
+          "geo",
+          "--geo-min-level",
+          "22",
+          "--geo-max-level",
+          "10",
+          "--url",
+          baseUrl,
+        ]),
+      (err) => {
+        assert.equal(err.code, 1);
+        assert.match(err.stderr, /must be <= --geo-max-level/);
+        return true;
+      },
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("query supports DX filter operators (--where startsWith, array-contains-any, not-in, exists)", async () => {
+  const recorded = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      recorded.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ items: [] }));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const { stderr } = await runCli([
+      "query",
+      "/orgs/acme/users",
+      "--where",
+      "code startsWith 007",
+      "--where",
+      "tags array-contains-any zig,rust",
+      "--where",
+      'status not-in ["deleted","banned"]',
+      "--where",
+      "email exists true",
+      "--where",
+      "deleted_at exists false",
+      "--url",
+      baseUrl,
+    ]);
+    assert.equal(stderr, "");
+    assert.deepEqual(recorded[0], {
+      limit: 50,
+      collection: "/orgs/acme/users",
+      filters: [
+        { field: "code", op: "startsWith", value: "007" },
+        { field: "tags", op: "array-contains-any", value: ["zig", "rust"] },
+        { field: "status", op: "not-in", value: ["deleted", "banned"] },
+        { field: "email", op: "exists", value: true },
+        { field: "deleted_at", op: "exists", value: false },
+      ],
+    });
+
+    await assert.rejects(
+      () => runCli(["query", "/orgs/acme/users", "--where", "email exists maybe", "--url", baseUrl]),
+      (err) => {
+        assert.equal(err.code, 1);
+        assert.match(err.stderr, /Invalid boolean value/);
+        return true;
+      },
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("query supports aggregations, hybrid RRF, geo, and collection-group modes", async () => {
+  const recorded = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      recorded.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ items: [], groups: [{ key: { status: "paid" }, values: { total: 420 } }] }));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Server-side Aggregations
+    await runCli([
+      "query",
+      "/orgs/acme/orders",
+      "--group-by",
+      "status,region",
+      "--count",
+      "cnt",
+      "--sum",
+      "total:amount",
+      "--avg",
+      "avg_amt:amount",
+      "--min",
+      "min_amt:amount",
+      "--max",
+      "max_amt:amount",
+      "--group-order-by",
+      "total:desc",
+      "--group-limit",
+      "20",
+      "--url",
+      baseUrl,
+    ]);
+    assert.deepEqual(recorded[0], {
+      limit: 50,
+      collection: "/orgs/acme/orders",
+      aggregations: [
+        { alias: "cnt", op: "count" },
+        { alias: "total", op: "sum", field: "amount" },
+        { alias: "avg_amt", op: "avg", field: "amount" },
+        { alias: "min_amt", op: "min", field: "amount" },
+        { alias: "max_amt", op: "max", field: "amount" },
+      ],
+      group_by: ["status", "region"],
+      group_order_by: [{ field: "total", direction: "desc" }],
+      group_limit: 20,
+    });
+
+    // 2. Hybrid RRF
+    await runCli([
+      "query",
+      "/orgs/acme/docs",
+      "--fulltext",
+      "zig consensus raft",
+      "--fulltext-field",
+      "body",
+      "--match-mode",
+      "any_term",
+      "--vector-field",
+      "embedding",
+      "--vector",
+      "[0.5, 0.5]",
+      "--hybrid",
+      "--rrf-k",
+      "40",
+      "--bm25-weight",
+      "1.5",
+      "--vector-weight",
+      "0.8",
+      "--fulltext-score",
+      "--limit",
+      "10",
+      "--url",
+      baseUrl,
+    ]);
+    assert.deepEqual(recorded[1], {
+      limit: 10,
+      collection: "/orgs/acme/docs",
+      fulltext: { text: "zig consensus raft", field: "body", match_mode: "any_term" },
+      vector: { field: "embedding", values: [0.5, 0.5] },
+      hybrid: { rrf_k: 40, bm25_weight: 1.5, vector_weight: 0.8, bm25_only: false },
+      fulltext_score: true,
+    });
+
+    // 3. BM25-only scoring
+    await runCli([
+      "query",
+      "/orgs/acme/docs",
+      "--fulltext",
+      "distributed storage",
+      "--bm25-only",
+      "--url",
+      baseUrl,
+    ]);
+    assert.deepEqual(recorded[2], {
+      limit: 50,
+      collection: "/orgs/acme/docs",
+      fulltext: { text: "distributed storage" },
+      hybrid: { rrf_k: 60, bm25_weight: 1.0, vector_weight: 0.0, bm25_only: true },
+    });
+
+    // 4. Geo near-geo & within-box
+    await runCli([
+      "query",
+      "/orgs/acme/places",
+      "--near-geo",
+      "loc:48.8566,2.3522,5000",
+      "--url",
+      baseUrl,
+    ]);
+    assert.deepEqual(recorded[3], {
+      limit: 50,
+      collection: "/orgs/acme/places",
+      geo: { field: "loc", near: { lat: 48.8566, lng: 2.3522, radius_meters: 5000 } },
+    });
+
+    await runCli([
+      "query",
+      "/orgs/acme/places",
+      "--within-box",
+      "loc:48.8,2.2,48.9,2.4",
+      "--url",
+      baseUrl,
+    ]);
+    assert.deepEqual(recorded[4], {
+      limit: 50,
+      collection: "/orgs/acme/places",
+      geo: { field: "loc", within_box: { min_lat: 48.8, min_lng: 2.2, max_lat: 48.9, max_lng: 2.4 } },
+    });
+
+    // 5. Collection Group (shorthand without collection, and full object with scope/depths)
+    await runCli(["query", "--collection-group", "comments", "--limit", "25", "--url", baseUrl]);
+    assert.deepEqual(recorded[5], {
+      limit: 25,
+      collection_group: "comments",
+    });
+
+    await runCli([
+      "query",
+      "--collection-group",
+      "comments",
+      "--scope",
+      "/orgs/acme",
+      "--min-depth",
+      "4",
+      "--max-depth",
+      "6",
+      "--where",
+      "author == alice",
+      "--url",
+      baseUrl,
+    ]);
+    assert.deepEqual(recorded[6], {
+      limit: 50,
+      filters: [{ field: "author", op: "==", value: "alice" }],
+      collection_group: {
+        collection_id: "comments",
+        scope_prefix: "/orgs/acme",
+        min_depth: 4,
+        max_depth: 6,
+      },
+    });
+
+    // 6. Validation errors
+    await assert.rejects(
+      () =>
+        runCli([
+          "query",
+          "/orgs/acme/places",
+          "--near-geo",
+          "loc:48.8,2.3,1000",
+          "--within-box",
+          "loc:48,2,49,3",
+          "--url",
+          baseUrl,
+        ]),
+      (err) => {
+        assert.equal(err.code, 1);
+        assert.match(err.stderr, /Cannot pass both --near-geo and --within-box/);
+        return true;
+      },
+    );
+
+    await assert.rejects(
+      () =>
+        runCli([
+          "query",
+          "--collection-group",
+          "comments",
+          "--min-depth",
+          "8",
+          "--max-depth",
+          "4",
+          "--url",
+          baseUrl,
+        ]),
+      (err) => {
+        assert.equal(err.code, 1);
+        assert.match(err.stderr, /must be <= --max-depth/);
+        return true;
+      },
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

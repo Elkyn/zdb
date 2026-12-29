@@ -63,6 +63,7 @@
           <li><a href="#data-model">Tree Data Model &amp; Queries</a></li>
           <li><a href="#indexes">Secondary Indexes</a></li>
           <li><a href="#vector-search">Vector &amp; Hybrid Search</a></li>
+          <li><a href="#advanced-queries">Aggregations, Geo &amp; Groups</a></li>
           <li><a href="#realtime">Realtime &amp; Offline SDKs</a></li>
           <li><a href="#security">Auth &amp; Compiled RLS</a></li>
         </ul>
@@ -113,7 +114,7 @@ zig build server &amp;&amp; ./zig-out/bin/zdb-server --dev</code></pre>
         <h3 id="studio">ZDB Studio &amp; Declarative Config</h3>
         <p>
           Open <strong>ZDB Studio</strong> directly in your browser at <code>http://127.0.0.1:7654/studio</code> to inspect trees, run queries with <code>EXPLAIN</code>, manage indexes, and test RLS rules.
-          The sample config <code>examples/kanban-realtime/zdb.json</code> applies boundaries &amp; composite indexes (its <code>rls</code> array is empty; see <a href="#security">Section 6</a> for a full <code>zdb.json</code> with RLS and memberships).
+          The sample config <code>examples/kanban-realtime/zdb.json</code> applies boundaries &amp; composite indexes (its <code>rls</code> array is empty; see <a href="#security">Section 7</a> for a full <code>zdb.json</code> with RLS and memberships).
         </p>
 
         <div class="code-wrap">
@@ -220,7 +221,7 @@ console.<span class="fn">log</span>(res.data, res.includedRefs);
           <table>
             <thead><tr><th>Capability</th><th>Supported Operations</th></tr></thead>
             <tbody>
-              <tr><td><strong>Filter Operators</strong></td><td><code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>in</code>, <code>array-contains</code>, <code>.or(...)</code>, <code>.fulltext(field, query)</code>, <code>.nearVector(field, values, opts)</code></td></tr>
+              <tr><td><strong>Filter Operators</strong></td><td><code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>in</code>, <code>array-contains</code>, <code>.or(...)</code>, <code>.fulltext(field, query)</code>, <code>.nearVector(field, values, opts)</code>, plus <strong>Extended Filter Operators</strong> (binary wire &amp; HTTP <code>POST /admin/query</code>): <code>startsWith</code> (UTF-8 prefix range), <code>array-contains-any</code> (deduplicated multi-value array match), <code>not-in</code> (excludes listed values; <code>false</code> on <code>absent</code>), and <code>exists</code> (<code>true</code> matches non-<code>absent</code> including <code>null</code>; <code>false</code> matches <code>absent</code> only and never uses a sparse index on that field)</td></tr>
               <tr><td><strong>Sorting, Refs &amp; Pagination</strong></td><td>Multi-field <code>orderBy(field, "asc" | "desc")</code>, <code>limit(N)</code>, <code>.include("refField")</code>, <code>PageCursor</code> via <code>.cursor(res.nextPageCursor)</code> (direct <code>O(log N + page_size)</code> index seek on single-range index scans without in-memory sorting), <code>.count()</code> on collections (<code>countOnly()</code> on <code>client.at()</code>)</td></tr>
               <tr><td><strong>Mutations &amp; Transactions</strong></td><td><code>set</code>, <code>patch</code>, <code>delete</code>, numeric subpath <code>client.at("/.../field").increment(delta)</code>, <code>compareAndSet</code>, multi-op OCC <code>client.at(path).transaction(partitionId, ...)</code> / <code>client.executeTx(req)</code> with idempotent mutation receipts</td></tr>
               <tr><td><strong>Data Safety Invariants</strong></td><td>Safe JS integers (<code>±(2^53 - 1)</code>) round-trip as <code>number</code>, larger <code>i64</code> values as <code>bigint</code>, symmetric <code>max_value_depth = 64</code> across write/encode/decode</td></tr>
@@ -284,6 +285,40 @@ node cli/zdb.mjs index create <span class="str">'/orgs/$orgId/docs/$id'</span> e
     <span class="kw">throw</span> err;
   }
 }</code></pre>
+        </div>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>HTTP — Create Geo (64-bit Hilbert) and Collection Group indexes via POST /admin/index</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code><span class="cm"># Geo / Spatial index (optional leading equality prefix fields + final geo field; 1..9 fields)</span>
+curl -fsS -X POST http://127.0.0.1:7654/admin/index \
+  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> -H <span class="str">"Content-Type: application/json"</span> \
+  -d <span class="str">'{
+    "action": "create",
+    "name": "stores_category_geo",
+    "collection_pattern": "/orgs/$orgId/stores/$id",
+    "kind": "geo",
+    "fields": [
+      { "name": "category", "direction": "asc" },
+      { "name": "location", "direction": "asc" }
+    ],
+    "geo_min_level": 4,
+    "geo_max_level": 20
+  }'</span>
+
+<span class="cm"># Collection Group index (pattern "**/collectionId" or "**/collectionId/$docId")</span>
+curl -fsS -X POST http://127.0.0.1:7654/admin/index \
+  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> -H <span class="str">"Content-Type: application/json"</span> \
+  -d <span class="str">'{
+    "action": "create",
+    "name": "cg_comments_status_created",
+    "collection_pattern": "**/comments/$docId",
+    "kind": "composite",
+    "collection_group": true,
+    "fields": [
+      { "name": "status", "direction": "asc" },
+      { "name": "createdAt", "direction": "desc" }
+    ]
+  }'</span></code></pre>
         </div>
       </section>
 
@@ -429,11 +464,164 @@ node cli/zdb.mjs query /orgs/acme/docs \
             </tbody>
           </table>
         </div>
+
+        <h3 id="hybrid-rrf">Hybrid Search (BM25 + Vector RRF) &amp; Pure BM25 Scoring</h3>
+        <p>
+          Beyond filtered vector search, ZDB supports <strong>Hybrid Search (BM25 + Vector RRF)</strong> via <code>POST /admin/query</code> (and binary wire <code>QueryReq</code> <code>ext_flags &amp; 0x02</code>), fusing lexical <strong>Okapi BM25</strong> (<code>fulltext</code> leg) and <strong>HNSW Vector Similarity</strong> (<code>vector</code> leg) with weighted <strong>Reciprocal Rank Fusion</strong>:
+          <code>score(d) = bm25_weight / (rrf_k + rank_bm25(d)) + vector_weight / (rrf_k + rank_vector(d))</code>.
+          Pass <code>hybrid.bm25_only: true</code> (or top-level <code>fulltext_score: true</code>) for pure BM25 lexical ranking without a vector leg.
+        </p>
+
+        <div class="callout emerald">
+          <strong>Strict Post-RLS BM25 IDF &amp; Score Redaction (Default):</strong>
+          Under active residual RLS, ZDB enforces <code>can_list</code> on candidates <strong>before</strong> computing BM25 corpus statistics (<code>N</code>, <code>df</code>, <code>avgdl</code>) and dense 1-based leg ranks, and omits raw <code>bm25_score</code> from responses (binary <code>score_flags = 0x00</code>) so corpus-wide term frequencies cannot leak unauthorized documents.
+        </div>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>HTTP — Hybrid Search (BM25 + Vector RRF) &amp; pure BM25 scoring via POST /admin/query</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code><span class="cm"># Hybrid RRF query (returns item.score, item.distance, and item.bm25_score when no residual RLS applies)</span>
+curl -fsS -X POST http://127.0.0.1:7654/admin/query \
+  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> -H <span class="str">"Content-Type: application/json"</span> \
+  -d <span class="str">'{
+    "collection": "/orgs/acme/docs",
+    "filters": [{ "field": "category", "op": "==", "value": "guide" }],
+    "fulltext": { "field": "body", "text": "multi-raft failover" },
+    "vector": { "field": "embedding", "values": [0.1, -0.2, 0.3], "metric": "cosine" },
+    "hybrid": {
+      "rrf_k": 60,
+      "bm25_weight": 1.0,
+      "vector_weight": 1.0,
+      "bm25_k1": 1.2,
+      "bm25_b": 0.75,
+      "candidate_multiplier": 4
+    },
+    "limit": 10
+  }'</span>
+
+<span class="cm"># Pure BM25 lexical ranking (no vector leg required)</span>
+curl -fsS -X POST http://127.0.0.1:7654/admin/query \
+  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> -H <span class="str">"Content-Type: application/json"</span> \
+  -d <span class="str">'{
+    "collection": "/orgs/acme/docs",
+    "fulltext": { "field": "body", "text": "point-in-time recovery" },
+    "fulltext_score": true,
+    "limit": 10
+  }'</span></code></pre>
+        </div>
       </section>
 
-      <!-- 5. Realtime & Offline SDKs -->
+      <!-- 5. Server-Side Aggregations, Geo / Spatial Search & Collection Group Queries -->
+      <section id="advanced-queries">
+        <h2>5. Server-Side Aggregations, Geo &amp; Collection Group Queries</h2>
+        <p>
+          ZDB executes analytics, spatial lookups, and cross-partition sub-collection queries natively inside the Zig engine
+          (via <code>POST /admin/query</code> and the binary wire protocol) — all with strict pre-execution RLS, deterministic ordering, and hard resource budgets.
+        </p>
+
+        <h3 id="aggregations">Server-Side Aggregations</h3>
+        <p>
+          Compute <code>count</code> (<code>COUNT(*)</code> or non-null <code>COUNT(field)</code>), <code>sum</code>, <code>avg</code>, <code>min</code>, and <code>max</code>
+          (<code>1..8</code> expressions) grouped by <code>0..4</code> fields, with <code>group_order_by</code> (by group field or alias) and <code>group_limit</code> (<code>1..4096</code>).
+          Integer-only sums accumulate in exact signed <strong><code>i128</code></strong> (order-independent, checked <code>i64</code> bounds on finalize), while floating-point <code>sum</code> and <code>avg</code> use <strong>Neumaier compensated summation</strong> (and exact weighted partial merging across partitions).
+        </p>
+        <ul>
+          <li><strong>Pre-Aggregation RLS &amp; Redaction:</strong> Row-level <code>can_list</code> runs strictly before filters, grouping, type validation (<code>TYPE_MISMATCH</code>), and overflow checks (<code>NUMERIC_OVERFLOW</code>). Empty authorized results return <code>groups: []</code> with <code>snapshot_revision = 0</code>.</li>
+          <li><strong><code>absent</code> vs. <code>null</code> Groups:</strong> Missing group fields are distinct from explicit <code>null</code> values (omitted from JSON group <code>key</code> objects so <code>{}</code> and <code>{"region": null}</code> never collide).</li>
+          <li><strong>Hard Budgets &amp; Streaming:</strong> Default <code>1,000</code> groups (hard cap <code>4,096</code>), <code>4 MiB</code> aggregate memory, <code>100,000</code> scanned rows, and <code>32,768</code> RLS-filtered rows per branch; eligible composite indexes covering equality prefix + <code>group_by</code> stream in <code>O(1)</code> active group memory.</li>
+        </ul>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>HTTP — Grouped Server-Side Aggregation with Extended Filter Operators</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>curl -fsS -X POST http://127.0.0.1:7654/admin/query \
+  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> -H <span class="str">"Content-Type: application/json"</span> \
+  -d <span class="str">'{
+    "collection": "/orgs/acme/orders",
+    "filters": [
+      { "field": "sku", "op": "startsWith", "value": "ENT-" },
+      { "field": "status", "op": "not-in", "value": ["cancelled", "draft"] },
+      { "field": "paidAt", "op": "exists", "value": true }
+    ],
+    "group_by": ["region"],
+    "aggregations": [
+      { "alias": "orders", "op": "count" },
+      { "alias": "revenue", "op": "sum", "field": "amount" },
+      { "alias": "avg_order", "op": "avg", "field": "amount" },
+      { "alias": "max_order", "op": "max", "field": "amount" }
+    ],
+    "group_order_by": [{ "field": "revenue", "direction": "desc" }],
+    "group_limit": 20
+  }'</span></code></pre>
+        </div>
+
+        <h3 id="geo-search">Geo / Spatial Search</h3>
+        <p>
+          Index geographic coordinates with a 64-bit <strong>Hilbert space-filling curve</strong> (<code>kind: "geo"</code>, optional leading equality prefix fields) supporting both canonical <code>{ "lat": 48.8566, "lng": 2.3522 }</code> (or read-only <code>lon</code>) and GeoJSON <code>{ "type": "Point", "coordinates": [lng, lat] }</code>.
+          Query via <code>geo.near</code> (exact WGS-84 spherical Haversine distance in meters, default cap <code>200 km</code>, hard cap <code>20,015 km</code>, sorted by <code>distance_m ASC, path ASC</code>) or <code>geo.within_box</code>.
+          Bounding boxes crossing the <code>&plusmn;180&deg;</code> anti-meridian (<code>min_lng &gt; max_lng</code>) and polar caps are handled seamlessly, RLS runs strictly before Haversine/Top-K, and Geo queries compose cleanly with filters, <strong>Server-Side Aggregations</strong>, and <strong>Collection Group Queries</strong>.
+        </p>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>HTTP — Geo / Spatial radius (near) and bounding-box (within_box) queries</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code><span class="cm"># Radius search (items include "distance_m" in meters)</span>
+curl -fsS -X POST http://127.0.0.1:7654/admin/query \
+  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> -H <span class="str">"Content-Type: application/json"</span> \
+  -d <span class="str">'{
+    "collection": "/orgs/acme/stores",
+    "filters": [{ "field": "category", "op": "==", "value": "coffee" }],
+    "geo": {
+      "field": "location",
+      "near": { "lat": 48.8566, "lng": 2.3522, "radius_meters": 3000 }
+    },
+    "limit": 10
+  }'</span>
+
+<span class="cm"># Anti-meridian-safe bounding box (min_lng &gt; max_lng wraps across ±180°)</span>
+curl -fsS -X POST http://127.0.0.1:7654/admin/query \
+  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> -H <span class="str">"Content-Type: application/json"</span> \
+  -d <span class="str">'{
+    "collection": "/orgs/acme/vessels",
+    "geo": {
+      "field": "location",
+      "within_box": { "min_lat": -20.0, "min_lng": 175.0, "max_lat": 20.0, "max_lng": -175.0 }
+    },
+    "limit": 50
+  }'</span></code></pre>
+        </div>
+
+        <h3 id="collection-groups">Collection Group Queries</h3>
+        <p>
+          Query all sub-collections sharing a <code>collection_id</code> (e.g., every <code>comments</code> sub-collection across <code>/orgs/$orgId/posts/$postId/comments</code>) in one bounded cross-partition scatter-gather query — optionally restricted by <code>scope_prefix</code> and document depth bounds (<code>min_depth</code> / <code>max_depth</code> in <code>2..32</code>).
+        </p>
+        <ul>
+          <li><strong>Fail-Closed Static RLS Feasibility Gate:</strong> Before scanning any partition, the planner verifies at least one registered policy matching <code>collection_id</code> (and <code>scope_prefix</code>) can statically allow <code>can_list</code>; otherwise it short-circuits with zero storage reads and <code>snapshot_revision = 0</code>.</li>
+          <li><strong>Mandatory Per-Document <code>can_list</code>:</strong> Collection group execution never reuses a single-parent policy across documents; every candidate evaluates full <code>canList</code> against its own concrete path and bound <code>$pathVar</code>s.</li>
+          <li><strong>Indexes &amp; Budgets:</strong> Requires a matching <code>READY</code> <code>collection_group: true</code> index in production (<code>**/collectionId/$docId</code>) and enforces cross-partition budgets (default <code>max_partitions = 32</code>, <code>max_total_scan_records = 16,000</code>). Composable with filters, <strong>Server-Side Aggregations</strong>, and <strong>Geo / Spatial Search</strong> (not combinable with vector/hybrid search in v1).</li>
+        </ul>
+
+        <div class="code-wrap">
+          <div class="code-head"><span>HTTP — Collection Group Query with scope_prefix and Extended Filter Operators</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>curl -fsS -X POST http://127.0.0.1:7654/admin/query \
+  -H <span class="str">"Authorization: Bearer $ZDB_TOKEN"</span> -H <span class="str">"Content-Type: application/json"</span> \
+  -d <span class="str">'{
+    "collection_group": {
+      "collection_id": "comments",
+      "scope_prefix": "/orgs/acme",
+      "min_depth": 4,
+      "max_depth": 6
+    },
+    "filters": [
+      { "field": "status", "op": "==", "value": "published" },
+      { "field": "tags", "op": "array-contains-any", "value": ["featured", "pinned"] }
+    ],
+    "order_by": [{ "field": "createdAt", "direction": "desc" }],
+    "limit": 25
+  }'</span></code></pre>
+        </div>
+      </section>
+
+      <!-- 6. Realtime & Offline SDKs -->
       <section id="realtime">
-        <h2>5. Realtime Subscriptions &amp; Offline-First SDKs</h2>
+        <h2>6. Realtime Subscriptions &amp; Offline-First SDKs</h2>
         <p>
           Every subscription runs over ZDB's binary WebSocket wire protocol (on Node.js, <code>@zdb/sdk</code> automatically uses a
           zero-dependency RFC 6455 transport on <code>node:net</code>/<code>node:tls</code>, while browsers/Deno/Workers use standard <code>WebSocket</code>).
@@ -468,9 +656,9 @@ node cli/zdb.mjs query /orgs/acme/docs \
         </div>
       </section>
 
-      <!-- 6. Security & Compiled RLS -->
+      <!-- 7. Security & Compiled RLS -->
       <section id="security">
-        <h2>6. Authentication &amp; Compiled Row-Level Security (RLS)</h2>
+        <h2>7. Authentication &amp; Compiled Row-Level Security (RLS)</h2>
         <p>
           ZDB enforces RFC 8725 JWT verification (<code>HS256</code>, <code>RS256</code>, <code>ES256</code>, <code>EdDSA</code>,
           <code>iss</code>/<code>aud</code>/<code>exp</code>, and HTTPS OIDC JWKS with 5-minute TTL caching &amp; 10-second anti-DoS refresh cooldown).
@@ -567,9 +755,9 @@ console.<span class="fn">log</span>(<span class="str">`${body}.${sig}`</span>);<
         </div>
       </section>
 
-      <!-- 7. Storage & Architecture Internals -->
+      <!-- 8. Storage & Architecture Internals -->
       <section id="internals">
-        <h2>7. Storage Engine &amp; Architecture Internals</h2>
+        <h2>8. Storage Engine &amp; Architecture Internals</h2>
         <div class="code-wrap">
           <div class="code-head"><span>System Topology</span></div>
           <pre><code>          SDKs (TS / React / Swift / Kotlin · Binary WS + RAM Mirror + Outbox)
@@ -599,9 +787,9 @@ console.<span class="fn">log</span>(<span class="str">`${body}.${sig}`</span>);<
         </ul>
       </section>
 
-      <!-- 8. Deploy Topologies & PITR -->
+      <!-- 9. Deploy Topologies & PITR -->
       <section id="deploy">
-        <h2>8. Deployment Topologies, Backups &amp; PITR</h2>
+        <h2>9. Deployment Topologies, Backups &amp; PITR</h2>
         <div class="callout emerald">
           <strong>GCP / Cloud Run Ready:</strong> Ship the stateless Gateway on Cloud Run (scales 1–100, 60-min WS timeout, Direct VPC Egress) backed by a 3-node Kubernetes Raft StatefulSet (<code>deploy/k8s-core-statefulset.yaml</code>) or a single VPS binary.
         </div>
@@ -633,7 +821,7 @@ docker compose -f deploy/docker-compose.yml --profile raft up --build</code></pr
 
         <div class="code-wrap">
           <div class="code-head"><span>Point-in-Time Recovery (PITR) &amp; Verified Backup Restore</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="cm"># 0. Set local dev secrets and mint an admin JWT (using dev-token.mjs from §6)</span>
+          <pre><code><span class="cm"># 0. Set local dev secrets and mint an admin JWT (using dev-token.mjs from §7)</span>
 export ZDB_JWT_HS256_SECRET=<span class="str">"$(openssl rand -hex 32)"</span>
 export ZDB_ARCHIVE_SIGNING_KEY=<span class="str">"$(openssl rand -hex 32)"</span>
 ADMIN_TOKEN=$(node dev-token.mjs alice admin)
@@ -686,9 +874,9 @@ zdb-server restore <span class="str">"$BACKUP_ID"</span> \
         </div>
       </section>
 
-      <!-- 9. CLI & Config Reference -->
+      <!-- 10. CLI & Config Reference -->
       <section id="cli">
-        <h2>9. CLI, Flags &amp; HTTP Reference</h2>
+        <h2>10. CLI, Flags &amp; HTTP Reference</h2>
         <div class="table-wrap">
           <table>
             <thead><tr><th>Flag / Env Var</th><th>Binary Default</th><th>Description</th></tr></thead>
@@ -729,9 +917,9 @@ zdb-server restore <span class="str">"$BACKUP_ID"</span> \
         </div>
       </section>
 
-      <!-- 10. Deep Technical Specs -->
+      <!-- 11. Deep Technical Specs -->
       <section id="specs">
-        <h2>10. Deep Technical Specifications</h2>
+        <h2>11. Deep Technical Specifications</h2>
         <div class="grid-2">
           <a class="card" href="specs/codecs.html">
             <span class="card-tag cyan">Spec</span>
@@ -763,7 +951,8 @@ zdb-server restore <span class="str">"$BACKUP_ID"</span> \
       <a href="#quickstart" class="active" aria-current="location">Quickstart</a>
       <a href="#data-model">Data Model &amp; Queries</a>
       <a href="#indexes">Secondary Indexes</a>
-      <a href="#vector-search">Vector Search</a>
+      <a href="#vector-search">Vector &amp; Hybrid Search</a>
+      <a href="#advanced-queries">Aggregations, Geo &amp; Groups</a>
       <a href="#realtime">Realtime &amp; Offline</a>
       <a href="#security">Auth &amp; RLS</a>
       <a href="#internals">Storage Internals</a>

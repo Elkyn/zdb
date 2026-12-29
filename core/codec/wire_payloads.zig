@@ -57,6 +57,24 @@ pub const DecodedQueryPayload = struct {
             allocator.free(vq.field);
             allocator.free(vq.values);
         }
+        if (self.ast.aggregate) |agg| {
+            for (agg.group_by) |g| allocator.free(g);
+            if (agg.group_by.len > 0) allocator.free(agg.group_by);
+            for (agg.aggs) |a| {
+                allocator.free(a.alias);
+                if (a.field) |fld| allocator.free(fld);
+            }
+            if (agg.aggs.len > 0) allocator.free(agg.aggs);
+            for (agg.group_order_by) |ob| allocator.free(ob.field);
+            if (agg.group_order_by.len > 0) allocator.free(agg.group_order_by);
+        }
+        if (self.ast.geo) |gq| {
+            allocator.free(gq.field);
+        }
+        if (self.ast.collection_group) |cg| {
+            allocator.free(cg.collection_id);
+            if (cg.scope_prefix) |sp| sp.deinit(allocator);
+        }
         for (self.ast.order_by) |ob| allocator.free(ob.field);
         allocator.free(self.ast.order_by);
         if (self.ast.page_cursor) |pc| pc.deinit(allocator);
@@ -66,6 +84,22 @@ pub const DecodedQueryPayload = struct {
         allocator.free(self.ast.include_refs);
     }
 };
+
+fn validateWireFilter(op: wire.FilterOp, val: Value, enforce_array_cap: bool) !void {
+    switch (op) {
+        .starts_with => {
+            if (val != .string or !std.unicode.utf8ValidateSlice(val.string)) return error.InvalidEncoding;
+        },
+        .exists => {
+            if (val != .boolean) return error.InvalidEncoding;
+        },
+        .array_contains_any, .not_in => {
+            if (val != .array) return error.InvalidEncoding;
+            if (enforce_array_cap and val.array.len > 32) return error.InvalidEncoding;
+        },
+        else => {},
+    }
+}
 
 pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQueryPayload {
     @setRuntimeSafety(true);
@@ -109,6 +143,8 @@ pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQuery
         const op = std.enums.fromInt(wire.FilterOp, input[pos]) orelse return error.InvalidEncoding;
         pos += 1;
         const val = try wire.decodeValueWithBudget(input, &pos, allocator, &budget);
+        errdefer val.deinit(allocator);
+        try validateWireFilter(op, val, false);
         filters[i] = .{ .field = fname, .op = op, .value = val };
         f_init += 1;
     }
@@ -211,6 +247,8 @@ pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQuery
                     const op = std.enums.fromInt(wire.FilterOp, input[pos]) orelse return error.InvalidEncoding;
                     pos += 1;
                     const val = try wire.decodeValueWithBudget(input, &pos, allocator, &budget);
+                    errdefer val.deinit(allocator);
+                    try validateWireFilter(op, val, false);
                     grp[fi] = .{ .field = fname, .op = op, .value = val };
                     g_init += 1;
                 }
@@ -243,7 +281,29 @@ pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQuery
         allocator.free(vq.field);
         allocator.free(vq.values);
     };
-    // Backwards-compatible trailing extension block (`ext_flags` bit 0x01 = vector similarity query)
+    var hybrid: ?query.ast.HybridRrfSpec = null;
+    var fulltext_score: bool = false;
+    var aggregate: ?query.ast.AggregateSpec = null;
+    errdefer if (aggregate) |agg| {
+        for (agg.group_by) |g| allocator.free(g);
+        if (agg.group_by.len > 0) allocator.free(agg.group_by);
+        for (agg.aggs) |a| {
+            allocator.free(a.alias);
+            if (a.field) |fld| allocator.free(fld);
+        }
+        if (agg.aggs.len > 0) allocator.free(agg.aggs);
+        for (agg.group_order_by) |ob| allocator.free(ob.field);
+        if (agg.group_order_by.len > 0) allocator.free(agg.group_order_by);
+    };
+    var geo_q: ?query.ast.GeoQuery = null;
+    errdefer if (geo_q) |gq| allocator.free(gq.field);
+    var col_group: ?query.ast.CollectionGroupSpec = null;
+    errdefer if (col_group) |cg| {
+        allocator.free(cg.collection_id);
+        if (cg.scope_prefix) |sp| sp.deinit(allocator);
+    };
+    // Backwards-compatible trailing extension block (`ext_flags` decoded in ascending bit order):
+    // 0x01 = VectorQuery, 0x02 = HybridRrfConfig, 0x04 = AggregateSpec, 0x08 = GeoQuery, 0x10 = CollectionGroupSpec
     if (pos < input.len) {
         const ext_flags = input[pos];
         pos += 1;
@@ -284,6 +344,192 @@ pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQuery
                 .max_distance = max_dist,
             };
         }
+        if ((ext_flags & 0x02) != 0) {
+            if (pos >= input.len) return error.UnexpectedEof;
+            const cfg_flags = input[pos];
+            pos += 1;
+            if ((cfg_flags & 0xFC) != 0) return error.InvalidEncoding; // reserved bits must be 0
+            const bm25_only = (cfg_flags & 0x01) != 0;
+            const rrf_k = try wire.readU32Le(input, &pos);
+            const bm25_w: f32 = @bitCast(try wire.readU32Le(input, &pos));
+            const vec_w: f32 = @bitCast(try wire.readU32Le(input, &pos));
+            const k1: f32 = @bitCast(try wire.readU32Le(input, &pos));
+            const b_param: f32 = @bitCast(try wire.readU32Le(input, &pos));
+            const bm25_k = try wire.readU32Le(input, &pos);
+            const vec_k = try wire.readU32Le(input, &pos);
+            const mult = try wire.readU16Le(input, &pos);
+            if (pos >= input.len) return error.UnexpectedEof;
+            const ft_mm_raw = input[pos];
+            pos += 1;
+            const ft_mm = std.enums.fromInt(query.ast.FulltextMatchMode, ft_mm_raw) orelse return error.InvalidEncoding;
+            if (!std.math.isFinite(bm25_w) or !std.math.isFinite(vec_w) or !std.math.isFinite(k1) or !std.math.isFinite(b_param)) {
+                return error.InvalidEncoding;
+            }
+            if (fulltext) |*ft| {
+                ft.match_mode = ft_mm;
+            }
+            fulltext_score = bm25_only;
+            hybrid = .{
+                .rrf_k = rrf_k,
+                .bm25_weight = bm25_w,
+                .vector_weight = vec_w,
+                .bm25_k1 = k1,
+                .bm25_b = b_param,
+                .bm25_k = bm25_k,
+                .vector_k = vec_k,
+                .candidate_multiplier = mult,
+                .bm25_only = bm25_only,
+            };
+        }
+        if ((ext_flags & 0x04) != 0) {
+            const gb_count = try wire.readU32Le(input, &pos);
+            if (gb_count > query.ast.max_agg_group_by_fields) return error.InvalidEncoding;
+            try checkDecodeCount(input, pos, gb_count, 4);
+            const gb = try allocator.alloc([]const u8, gb_count);
+            var gb_init: usize = 0;
+            errdefer {
+                for (gb[0..gb_init]) |g| allocator.free(g);
+                allocator.free(gb);
+            }
+            for (0..gb_count) |gi| {
+                const gs = try wire.readBytesSlice(input, &pos);
+                if (gs.len == 0 or gs.len > 256 or !std.unicode.utf8ValidateSlice(gs)) return error.InvalidEncoding;
+                gb[gi] = try allocator.dupe(u8, gs);
+                gb_init += 1;
+            }
+
+            const agg_count = try wire.readU32Le(input, &pos);
+            if (agg_count == 0 or agg_count > query.ast.max_agg_expressions) return error.InvalidEncoding;
+            try checkDecodeCount(input, pos, agg_count, 6);
+            const aggs = try allocator.alloc(query.ast.AggExpr, agg_count);
+            var a_init: usize = 0;
+            errdefer {
+                for (aggs[0..a_init]) |a| {
+                    allocator.free(a.alias);
+                    if (a.field) |fld| allocator.free(fld);
+                }
+                allocator.free(aggs);
+            }
+            for (0..agg_count) |ai| {
+                const alias_s = try wire.readBytesSlice(input, &pos);
+                if (alias_s.len == 0 or alias_s.len > query.ast.max_agg_alias_bytes or !std.unicode.utf8ValidateSlice(alias_s)) return error.InvalidEncoding;
+                const alias_dup = try allocator.dupe(u8, alias_s);
+                errdefer allocator.free(alias_dup);
+                if (pos >= input.len) return error.UnexpectedEof;
+                const aop = std.enums.fromInt(query.ast.AggOp, input[pos]) orelse return error.InvalidEncoding;
+                pos += 1;
+                if (pos >= input.len) return error.UnexpectedEof;
+                const has_field = input[pos] != 0;
+                pos += 1;
+                var afld: ?[]u8 = null;
+                if (has_field) {
+                    const fs = try wire.readBytesSlice(input, &pos);
+                    if (fs.len == 0 or fs.len > 256 or !std.unicode.utf8ValidateSlice(fs)) return error.InvalidEncoding;
+                    afld = try allocator.dupe(u8, fs);
+                }
+                aggs[ai] = .{ .alias = alias_dup, .op = aop, .field = afld };
+                a_init += 1;
+            }
+
+            if (pos >= input.len) return error.UnexpectedEof;
+            const has_gl = input[pos] != 0;
+            pos += 1;
+            const gl: ?u32 = if (has_gl) try wire.readU32Le(input, &pos) else null;
+
+            const gob_count = try wire.readU32Le(input, &pos);
+            if (gob_count > query.ast.max_query_order_by) return error.InvalidEncoding;
+            try checkDecodeCount(input, pos, gob_count, 5);
+            const gob = try allocator.alloc(wire.QueryOrderBy, gob_count);
+            var gob_init: usize = 0;
+            errdefer {
+                for (gob[0..gob_init]) |o| allocator.free(o.field);
+                allocator.free(gob);
+            }
+            for (0..gob_count) |oi| {
+                const fname = try wire.readBytesDup(input, &pos, allocator);
+                errdefer allocator.free(fname);
+                if (pos >= input.len) return error.UnexpectedEof;
+                const dir = std.enums.fromInt(SortDirection, input[pos]) orelse return error.InvalidEncoding;
+                pos += 1;
+                gob[oi] = .{ .field = fname, .direction = dir };
+                gob_init += 1;
+            }
+
+            aggregate = .{
+                .group_by = gb,
+                .aggs = aggs,
+                .group_limit = gl,
+                .group_order_by = gob,
+            };
+        }
+        if ((ext_flags & 0x08) != 0) {
+            const gfield_slice = try wire.readBytesSlice(input, &pos);
+            if (gfield_slice.len == 0 or gfield_slice.len > query.ast.max_geo_field_bytes or !std.unicode.utf8ValidateSlice(gfield_slice)) return error.InvalidEncoding;
+            if (pos >= input.len) return error.UnexpectedEof;
+            const gkind = std.enums.fromInt(query.ast.GeoQueryKind, input[pos]) orelse return error.InvalidEncoding;
+            pos += 1;
+            switch (gkind) {
+                .near => {
+                    const lat: f64 = @bitCast(try wire.readU64Le(input, &pos));
+                    const lng: f64 = @bitCast(try wire.readU64Le(input, &pos));
+                    const rad: f64 = @bitCast(try wire.readU64Le(input, &pos));
+                    if (!std.math.isFinite(lat) or !std.math.isFinite(lng) or !std.math.isFinite(rad)) return error.InvalidEncoding;
+                    geo_q = .{
+                        .field = try allocator.dupe(u8, gfield_slice),
+                        .kind = .near,
+                        .near = .{ .lat = lat, .lng = lng, .radius_meters = rad },
+                    };
+                },
+                .within_box => {
+                    const min_lat: f64 = @bitCast(try wire.readU64Le(input, &pos));
+                    const min_lng: f64 = @bitCast(try wire.readU64Le(input, &pos));
+                    const max_lat: f64 = @bitCast(try wire.readU64Le(input, &pos));
+                    const max_lng: f64 = @bitCast(try wire.readU64Le(input, &pos));
+                    if (!std.math.isFinite(min_lat) or !std.math.isFinite(min_lng) or !std.math.isFinite(max_lat) or !std.math.isFinite(max_lng)) return error.InvalidEncoding;
+                    geo_q = .{
+                        .field = try allocator.dupe(u8, gfield_slice),
+                        .kind = .within_box,
+                        .box = .{ .min_lat = min_lat, .min_lng = min_lng, .max_lat = max_lat, .max_lng = max_lng },
+                    };
+                },
+            }
+        }
+        if ((ext_flags & 0x10) != 0) {
+            const cid_slice = try wire.readBytesSlice(input, &pos);
+            if (!model.BoundaryRegistry.isValidCollectionGroupId(cid_slice)) return error.InvalidEncoding;
+            const cid_dup = try allocator.dupe(u8, cid_slice);
+            errdefer allocator.free(cid_dup);
+
+            if (pos >= input.len) return error.UnexpectedEof;
+            const has_scope = input[pos] != 0;
+            pos += 1;
+            var scope_opt: ?Path = null;
+            errdefer if (scope_opt) |sp| sp.deinit(allocator);
+            if (has_scope) {
+                const sp_raw = try wire.readBytesDup(input, &pos, allocator);
+                errdefer allocator.free(sp_raw);
+                scope_opt = Path.parse(sp_raw) catch return error.InvalidPath;
+            }
+
+            if (pos >= input.len) return error.UnexpectedEof;
+            const has_cg_depth = input[pos] != 0;
+            pos += 1;
+            var min_d: ?u16 = null;
+            var max_d: ?u16 = null;
+            if (has_cg_depth) {
+                const raw_min = try wire.readU16Le(input, &pos);
+                const raw_max = try wire.readU16Le(input, &pos);
+                if (raw_min > 0) min_d = raw_min;
+                if (raw_max > 0) max_d = raw_max;
+            }
+
+            col_group = .{
+                .collection_id = cid_dup,
+                .scope_prefix = scope_opt,
+                .min_depth = min_d,
+                .max_depth = max_d,
+            };
+        }
     }
 
     return .{
@@ -293,6 +539,11 @@ pub fn decodeQueryPayload(allocator: Allocator, input: []const u8) !DecodedQuery
             .or_groups = or_groups_const,
             .fulltext = fulltext,
             .vector = vector,
+            .hybrid = hybrid,
+            .fulltext_score = fulltext_score,
+            .aggregate = aggregate,
+            .geo = geo_q,
+            .collection_group = col_group,
             .order_by = order_by,
             .limit = limit,
             .page_cursor = page_cursor,
@@ -372,6 +623,8 @@ pub fn decodeOptionalSubscribeQuerySpec(
         const op = std.enums.fromInt(wire.FilterOp, input[pos.*]) orelse return error.InvalidEncoding;
         pos.* += 1;
         const val = try wire.decodeValueWithBudget(input, pos, allocator, &budget);
+        errdefer val.deinit(allocator);
+        try validateWireFilter(op, val, true);
         filters[i] = .{ .field = fname, .op = op, .value = val };
         f_init += 1;
     }
@@ -435,6 +688,8 @@ pub fn decodeOptionalSubscribeQuerySpec(
             const op = std.enums.fromInt(wire.FilterOp, input[pos.*]) orelse return error.InvalidEncoding;
             pos.* += 1;
             const val = try wire.decodeValueWithBudget(input, pos, allocator, &budget);
+            errdefer val.deinit(allocator);
+            try validateWireFilter(op, val, true);
             grp[fi] = .{ .field = fname, .op = op, .value = val };
             g_init += 1;
         }
@@ -461,6 +716,12 @@ pub fn decodeOptionalSubscribeQuerySpec(
     var count_only = false;
     if (pos.* < input.len) {
         count_only = input[pos.*] != 0;
+        pos.* += 1;
+    }
+    // Reject unsupported trailing subscription query extensions (e.g. aggregate/hybrid/collection_group)
+    if (pos.* < input.len) {
+        const sub_ext_flags = input[pos.*];
+        if (sub_ext_flags != 0) return error.InvalidEncoding;
         pos.* += 1;
     }
 
@@ -510,7 +771,16 @@ pub fn encodeQueryRespPayload(
     }
 }
 
-pub fn encodeQueryRespPayloadWithDistances(
+pub const QueryRespExt = struct {
+    distances: []const f32 = &.{},
+    scores: []const f32 = &.{},
+    bm25_scores: []const f32 = &.{},
+    has_bm25_scores: bool = false,
+    aggregate_result: ?query.AggregateResult = null,
+    geo_distances: []const f32 = &.{},
+};
+
+pub fn encodeQueryRespPayloadWithExt(
     buf: *std.ArrayList(u8),
     allocator: Allocator,
     snapshot_revision: u64,
@@ -519,7 +789,7 @@ pub fn encodeQueryRespPayloadWithDistances(
     items: []const RecordEnvelope,
     next_page_cursor: ?wire.PageCursor,
     included_refs: []const query.RefResult,
-    distances: []const f32,
+    ext: QueryRespExt,
 ) !void {
     try encodeQueryRespPayload(
         buf,
@@ -531,13 +801,82 @@ pub fn encodeQueryRespPayloadWithDistances(
         next_page_cursor,
         included_refs,
     );
-    if (distances.len > 0) {
-        try buf.append(allocator, 0x01); // ext_flags: bit 0 = has_distances
-        try wire.writeU32Le(buf, allocator, @intCast(distances.len));
-        for (distances) |d| {
-            try wire.writeU32Le(buf, allocator, @bitCast(d));
+    var resp_ext_flags: u8 = 0;
+    if (ext.distances.len > 0) resp_ext_flags |= 0x01;
+    if (ext.scores.len > 0) resp_ext_flags |= 0x02;
+    if (ext.aggregate_result != null) resp_ext_flags |= 0x04;
+    if (ext.geo_distances.len > 0) resp_ext_flags |= 0x08;
+    if (resp_ext_flags != 0) {
+        try buf.append(allocator, resp_ext_flags);
+        if ((resp_ext_flags & 0x01) != 0) {
+            try wire.writeU32Le(buf, allocator, @intCast(ext.distances.len));
+            for (ext.distances) |d| {
+                try wire.writeU32Le(buf, allocator, @bitCast(d));
+            }
+        }
+        if ((resp_ext_flags & 0x02) != 0) {
+            const emit_bm25 = ext.has_bm25_scores and ext.bm25_scores.len == ext.scores.len;
+            const score_flags: u8 = if (emit_bm25) 0x01 else 0x00;
+            try buf.append(allocator, score_flags);
+            try wire.writeU32Le(buf, allocator, @intCast(ext.scores.len));
+            for (ext.scores, 0..) |s, si| {
+                try wire.writeU32Le(buf, allocator, @bitCast(s));
+                if (emit_bm25) {
+                    try wire.writeU32Le(buf, allocator, @bitCast(ext.bm25_scores[si]));
+                }
+            }
+        }
+        if ((resp_ext_flags & 0x04) != 0) {
+            const ar = ext.aggregate_result.?;
+            try wire.writeU32Le(buf, allocator, @intCast(ar.groups.len));
+            try wire.writeU32Le(buf, allocator, @intCast(ar.aliases.len));
+            for (ar.aliases) |al| {
+                try wire.writeBytes(buf, allocator, al);
+            }
+            try wire.writeU32Le(buf, allocator, @intCast(ar.group_by.len));
+            for (ar.group_by) |gb| {
+                try wire.writeBytes(buf, allocator, gb);
+            }
+            for (ar.groups) |grp| {
+                for (grp.key_values) |kv| {
+                    try wire.encodeValue(buf, allocator, kv);
+                }
+                for (grp.agg_values) |av| {
+                    try wire.encodeValue(buf, allocator, av);
+                }
+            }
+        }
+        if ((resp_ext_flags & 0x08) != 0) {
+            try wire.writeU32Le(buf, allocator, @intCast(ext.geo_distances.len));
+            for (ext.geo_distances) |gd| {
+                try wire.writeU32Le(buf, allocator, @bitCast(gd));
+            }
         }
     }
+}
+
+pub fn encodeQueryRespPayloadWithDistances(
+    buf: *std.ArrayList(u8),
+    allocator: Allocator,
+    snapshot_revision: u64,
+    database_epoch: u64,
+    count: usize,
+    items: []const RecordEnvelope,
+    next_page_cursor: ?wire.PageCursor,
+    included_refs: []const query.RefResult,
+    distances: []const f32,
+) !void {
+    try encodeQueryRespPayloadWithExt(
+        buf,
+        allocator,
+        snapshot_revision,
+        database_epoch,
+        count,
+        items,
+        next_page_cursor,
+        included_refs,
+        .{ .distances = distances },
+    );
 }
 
 pub fn encodeWireRecordEnvelope(buf: *std.ArrayList(u8), allocator: Allocator, rec: RecordEnvelope) !void {
@@ -785,10 +1124,14 @@ pub fn formatSuggestedIndexJson(allocator: Allocator, si: query.budgets.Suggeste
             .l2 => "l2",
             .dot => "dot",
         };
-        try buf.print(allocator, "],\"dimensions\":{d},\"metric\":\"{s}\"}}", .{ si.vector_dims, m_str });
+        try buf.print(allocator, "],\"dimensions\":{d},\"metric\":\"{s}\"", .{ si.vector_dims, m_str });
     } else {
-        try buf.appendSlice(allocator, "]}");
+        try buf.append(allocator, ']');
     }
+    if (si.collection_group) {
+        try buf.appendSlice(allocator, ",\"collection_group\":true");
+    }
+    try buf.append(allocator, '}');
     return buf.toOwnedSlice(allocator);
 }
 

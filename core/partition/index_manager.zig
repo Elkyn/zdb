@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const model = @import("../model/mod.zig");
 const codec = @import("../codec/mod.zig");
 const storage = @import("../storage/mod.zig");
+const geo = @import("geo.zig");
 
 const Path = model.Path;
 const Value = model.Value;
@@ -56,6 +57,10 @@ const OwnedIndexDef = struct {
     vector_metric: model.VectorMetric = .cosine,
     vector_m: u16 = model.default_vector_m,
     vector_ef_construction: u16 = model.default_vector_ef_construction,
+    geo_curve: model.GeoCurve = .hilbert64,
+    geo_min_level: u8 = model.default_geo_min_level,
+    geo_max_level: u8 = model.default_geo_max_level,
+    collection_group: bool = false,
 
     fn fromDef(allocator: Allocator, def: IndexDef) Allocator.Error!OwnedIndexDef {
         const name = try allocator.dupe(u8, def.name);
@@ -87,6 +92,10 @@ const OwnedIndexDef = struct {
             .vector_metric = def.vector_metric,
             .vector_m = def.vector_m,
             .vector_ef_construction = def.vector_ef_construction,
+            .geo_curve = def.geo_curve,
+            .geo_min_level = def.geo_min_level,
+            .geo_max_level = def.geo_max_level,
+            .collection_group = def.collection_group,
         };
     }
 
@@ -110,6 +119,10 @@ const OwnedIndexDef = struct {
             .vector_metric = self.vector_metric,
             .vector_m = self.vector_m,
             .vector_ef_construction = self.vector_ef_construction,
+            .geo_curve = self.geo_curve,
+            .geo_min_level = self.geo_min_level,
+            .geo_max_level = self.geo_max_level,
+            .collection_group = self.collection_group,
         };
     }
 };
@@ -137,7 +150,12 @@ pub const IndexManager = struct {
         if (def.id == 0 or def.name.len == 0 or def.collection_pattern.len == 0) {
             return error.InvalidIndexDef;
         }
-        if (def.kind != .fulltext and def.fields.len == 0) {
+        if (def.collection_group) {
+            if (BoundaryRegistry.extractCollectionGroupId(def.collection_pattern) == null) {
+                return error.InvalidIndexDef;
+            }
+        }
+        if (def.kind != .fulltext and !(def.kind == .scalar and def.collection_group) and def.fields.len == 0) {
             return error.InvalidIndexDef;
         }
         if (def.kind == .array_contains and def.fields.len != 1) {
@@ -146,6 +164,11 @@ pub const IndexManager = struct {
         if (def.kind == .vector) {
             if (def.fields.len != 1 or def.fields[0].name.len == 0) return error.InvalidIndexDef;
             if (def.vector_dims == 0 or def.vector_dims > model.max_vector_dimensions) return error.InvalidIndexDef;
+        }
+        if (def.kind == .geo) {
+            if (def.fields.len == 0 or def.fields.len > 9) return error.InvalidIndexDef;
+            if (def.fields[def.fields.len - 1].name.len == 0 or def.fields[def.fields.len - 1].direction != .asc) return error.InvalidIndexDef;
+            if (def.geo_min_level < 1 or def.geo_max_level > 30 or def.geo_min_level > def.geo_max_level) return error.InvalidIndexDef;
         }
         for (self.indexes.items) |existing| {
             if (existing.id == def.id) return error.DuplicateIndexId;
@@ -260,13 +283,20 @@ pub const IndexManager = struct {
     const index_def_meta_end = "index_def;";
     const index_def_codec_version: u8 = 1;
     const index_def_codec_version_v2: u8 = 2;
+    const index_def_codec_version_v3: u8 = 3;
 
-    /// Serializes an `IndexDef` into a versioned binary catalog record.
+    /// Serializes an `IndexDef` into a versioned binary catalog record (`v1`/`v2`/`v3`).
     pub fn encodeIndexDefAlloc(allocator: Allocator, def: IndexDef) Allocator.Error![]u8 {
         var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(allocator);
 
-        const ver: u8 = if (def.kind == .vector) index_def_codec_version_v2 else index_def_codec_version;
+        const use_v3 = (def.kind == .geo) or def.collection_group;
+        const ver: u8 = if (use_v3)
+            index_def_codec_version_v3
+        else if (def.kind == .vector)
+            index_def_codec_version_v2
+        else
+            index_def_codec_version;
         try buf.append(allocator, ver);
         var hdr: [10]u8 = undefined;
         std.mem.writeInt(u32, hdr[0..4], def.id, .little);
@@ -300,6 +330,23 @@ pub const IndexManager = struct {
             std.mem.writeInt(u16, vmeta[5..7], def.vector_m, .little);
             std.mem.writeInt(u16, vmeta[7..9], def.vector_ef_construction, .little);
             try buf.appendSlice(allocator, &vmeta);
+        } else if (ver == index_def_codec_version_v3) {
+            var meta_flags: u8 = 0;
+            if (def.kind == .vector) meta_flags |= 0x01;
+            if (def.kind == .geo) meta_flags |= 0x02;
+            if (def.collection_group) meta_flags |= 0x04;
+            try buf.append(allocator, meta_flags);
+            if ((meta_flags & 0x01) != 0) {
+                var vmeta: [9]u8 = undefined;
+                std.mem.writeInt(u32, vmeta[0..4], def.vector_dims, .little);
+                vmeta[4] = @backingInt(def.vector_metric);
+                std.mem.writeInt(u16, vmeta[5..7], def.vector_m, .little);
+                std.mem.writeInt(u16, vmeta[7..9], def.vector_ef_construction, .little);
+                try buf.appendSlice(allocator, &vmeta);
+            }
+            if ((meta_flags & 0x02) != 0) {
+                try buf.appendSlice(allocator, &.{ @backingInt(def.geo_curve), def.geo_min_level, def.geo_max_level });
+            }
         }
 
         return buf.toOwnedSlice(allocator);
@@ -308,7 +355,7 @@ pub const IndexManager = struct {
     fn decodeOwnedIndexDef(allocator: Allocator, raw: []const u8) error{ CorruptCatalog, OutOfMemory }!OwnedIndexDef {
         if (raw.len < 1 + 10 + 12) return error.CorruptCatalog;
         const ver = raw[0];
-        if (ver != index_def_codec_version and ver != index_def_codec_version_v2) return error.CorruptCatalog;
+        if (ver != index_def_codec_version and ver != index_def_codec_version_v2 and ver != index_def_codec_version_v3) return error.CorruptCatalog;
         var pos: usize = 1;
 
         const id = std.mem.readInt(u32, raw[pos..][0..4], .little);
@@ -365,6 +412,10 @@ pub const IndexManager = struct {
         var vector_metric: model.VectorMetric = .cosine;
         var vector_m: u16 = model.default_vector_m;
         var vector_ef_construction: u16 = model.default_vector_ef_construction;
+        var geo_curve: model.GeoCurve = .hilbert64;
+        var geo_min_level: u8 = model.default_geo_min_level;
+        var geo_max_level: u8 = model.default_geo_max_level;
+        var collection_group: bool = false;
         if (ver == index_def_codec_version_v2) {
             if (@as(u64, pos) + 9 > raw.len) return error.CorruptCatalog;
             vector_dims = std.mem.readInt(u32, raw[pos..][0..4], .little);
@@ -372,6 +423,26 @@ pub const IndexManager = struct {
             vector_m = std.mem.readInt(u16, raw[pos + 5 ..][0..2], .little);
             vector_ef_construction = std.mem.readInt(u16, raw[pos + 7 ..][0..2], .little);
             pos += 9;
+        } else if (ver == index_def_codec_version_v3) {
+            if (pos >= raw.len) return error.CorruptCatalog;
+            const meta_flags = raw[pos];
+            pos += 1;
+            collection_group = (meta_flags & 0x04) != 0;
+            if ((meta_flags & 0x01) != 0) {
+                if (@as(u64, pos) + 9 > raw.len) return error.CorruptCatalog;
+                vector_dims = std.mem.readInt(u32, raw[pos..][0..4], .little);
+                vector_metric = std.enums.fromInt(model.VectorMetric, raw[pos + 4]) orelse return error.CorruptCatalog;
+                vector_m = std.mem.readInt(u16, raw[pos + 5 ..][0..2], .little);
+                vector_ef_construction = std.mem.readInt(u16, raw[pos + 7 ..][0..2], .little);
+                pos += 9;
+            }
+            if ((meta_flags & 0x02) != 0) {
+                if (@as(u64, pos) + 3 > raw.len) return error.CorruptCatalog;
+                geo_curve = std.enums.fromInt(model.GeoCurve, raw[pos]) orelse return error.CorruptCatalog;
+                geo_min_level = raw[pos + 1];
+                geo_max_level = raw[pos + 2];
+                pos += 3;
+            }
         }
 
         if (pos != raw.len) return error.CorruptCatalog;
@@ -387,6 +458,10 @@ pub const IndexManager = struct {
             .vector_metric = vector_metric,
             .vector_m = if (vector_m > 0) vector_m else model.default_vector_m,
             .vector_ef_construction = if (vector_ef_construction > 0) vector_ef_construction else model.default_vector_ef_construction,
+            .geo_curve = geo_curve,
+            .geo_min_level = if (geo_min_level > 0) geo_min_level else model.default_geo_min_level,
+            .geo_max_level = if (geo_max_level > 0) geo_max_level else model.default_geo_max_level,
+            .collection_group = collection_group,
         };
     }
 
@@ -531,7 +606,15 @@ pub const IndexManager = struct {
         switch (def.kind) {
             .fulltext, .vector => return try allocator.alloc([]u8, 0),
             .scalar, .composite => {
-                if (def.fields.len == 0) return try allocator.alloc([]u8, 0);
+                if (def.fields.len == 0) {
+                    if (!def.collection_group) return try allocator.alloc([]u8, 0);
+                    // Pure collection-group presence index: 0x02 | pid | index_id | enc_bytes(path)
+                    const key = try storage_codec.encodeIndexKey(allocator, partition_id, def.id, &.{}, record_path);
+                    errdefer allocator.free(key);
+                    const out = try allocator.alloc([]u8, 1);
+                    out[0] = key;
+                    return out;
+                }
                 const comps = try allocator.alloc(storage_codec.IndexKeyComponent, def.fields.len);
                 defer allocator.free(comps);
 
@@ -544,6 +627,26 @@ pub const IndexManager = struct {
                 }
 
                 const key = try storage_codec.encodeIndexKey(allocator, partition_id, def.id, comps, record_path);
+                errdefer allocator.free(key);
+                const out = try allocator.alloc([]u8, 1);
+                out[0] = key;
+                return out;
+            },
+            .geo => {
+                if (def.fields.len == 0) return try allocator.alloc([]u8, 0);
+                const prefix_len = def.fields.len - 1;
+                const geo_field = def.fields[prefix_len];
+                const geo_val = getFieldByName(doc, geo_field.name);
+                const pt = geo.extractGeoPoint(geo_val) orelse return try allocator.alloc([]u8, 0);
+                const comps = try allocator.alloc(storage_codec.IndexKeyComponent, prefix_len);
+                defer allocator.free(comps);
+                for (def.fields[0..prefix_len], 0..) |f, i| {
+                    const fv = getFieldByName(doc, f.name);
+                    if (fv == .absent) return try allocator.alloc([]u8, 0);
+                    comps[i] = .{ .value = fv, .direction = f.direction };
+                }
+                const h64 = geo.hilbert64Encode(pt.lat, pt.lng);
+                const key = try storage_codec.encodeGeoIndexKey(allocator, partition_id, def.id, comps, h64, record_path);
                 errdefer allocator.free(key);
                 const out = try allocator.alloc([]u8, 1);
                 out[0] = key;
@@ -594,7 +697,11 @@ pub const IndexManager = struct {
 
         for (self.indexes.items) |*idx| {
             if (idx.state == .dropping or idx.kind == .fulltext or idx.kind == .vector) continue;
-            if (!BoundaryRegistry.matchCollectionOrRecordPattern(idx.collection_pattern, record_path)) continue;
+            const matched = if (idx.collection_group)
+                BoundaryRegistry.matchCollectionGroupPattern(idx.collection_pattern, record_path)
+            else
+                BoundaryRegistry.matchCollectionOrRecordPattern(idx.collection_pattern, record_path);
+            if (!matched) continue;
 
             const def = idx.asView();
             const old_keys = try buildRecordIndexKeys(allocator, partition_id, record_path, old_doc_opt, def);
@@ -695,7 +802,9 @@ pub const IndexManager = struct {
                     else => return error.InvalidEncoding,
                 }
             },
-            storage_codec.KeyValueTag.timestamp => {
+            storage_codec.KeyValueTag.timestamp,
+            storage_codec.KeyValueTag.geo_cell,
+            => {
                 if (pos.* + 8 > input.len) return error.UnexpectedEof;
                 pos.* += 8;
             },
@@ -751,7 +860,7 @@ pub const IndexManager = struct {
 
         const comp_count: usize = switch (index_def.kind) {
             .array_contains => 1,
-            .scalar, .composite => index_def.fields.len,
+            .scalar, .composite, .geo => index_def.fields.len,
             .fulltext, .vector => return error.InvalidEncoding,
         };
         if (comp_count > index_def.fields.len) return error.InvalidEncoding;
@@ -815,6 +924,7 @@ pub const IndexManager = struct {
         const comp_count: usize = switch (def.kind) {
             .array_contains => 1,
             .scalar, .composite => def.fields.len,
+            .geo => if (def.fields.len > 0) def.fields.len - 1 else 0,
             .fulltext, .vector => return error.InvalidEncoding,
         };
 
@@ -828,6 +938,9 @@ pub const IndexManager = struct {
         for (0..comp_count) |i| {
             values[i] = try decodeDirectedComponent(key, &pos, def.fields[i].direction, allocator);
             init_count += 1;
+        }
+        if (def.kind == .geo) {
+            try skipKeyValueDirected(key, &pos, .asc);
         }
 
         const raw_path = try storage_codec.decodeBytes(key, &pos, allocator);

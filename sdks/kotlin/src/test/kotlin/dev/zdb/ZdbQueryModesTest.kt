@@ -1,0 +1,695 @@
+package dev.zdb
+
+import org.junit.jupiter.api.Assertions.assertArrayEquals
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import kotlin.math.abs
+
+class ZdbQueryModesTest {
+
+    // --- Mode 3: DX Filter Operators ---
+
+    @Test
+    fun mode3FilterOpCodesAliasesAndWireRoundTrip() {
+        assertEquals(8, FilterOp.STARTS_WITH.code)
+        assertEquals(9, FilterOp.ARRAY_CONTAINS_ANY.code)
+        assertEquals(10, FilterOp.NOT_IN.code)
+        assertEquals(11, FilterOp.EXISTS.code)
+
+        assertEquals(FilterOp.STARTS_WITH, FilterOp.parse("startsWith"))
+        assertEquals(FilterOp.STARTS_WITH, FilterOp.parse("starts_with"))
+        assertEquals(FilterOp.ARRAY_CONTAINS_ANY, FilterOp.parse("array-contains-any"))
+        assertEquals(FilterOp.ARRAY_CONTAINS_ANY, FilterOp.parse("array_contains_any"))
+        assertEquals(FilterOp.NOT_IN, FilterOp.parse("not-in"))
+        assertEquals(FilterOp.NOT_IN, FilterOp.parse("not_in"))
+        assertEquals(FilterOp.EXISTS, FilterOp.parse("exists"))
+
+        val req = QueryRequest(
+            path = "/orgs/acme/posts",
+            filters = listOf(
+                QueryFilter("title", FilterOp.STARTS_WITH, ZdbValue.Str("ZDB")),
+                QueryFilter("tags", FilterOp.ARRAY_CONTAINS_ANY, ZdbValue.ArrayVal(listOf(ZdbValue.Str("kotlin"), ZdbValue.Str("zig")))),
+                QueryFilter("status", FilterOp.NOT_IN, ZdbValue.ArrayVal(listOf(ZdbValue.Str("archived"), ZdbValue.Str("deleted")))),
+                QueryFilter("deletedAt", FilterOp.EXISTS, ZdbValue.Bool(false))
+            )
+        )
+        val frame = ZdbWireCodec.encodeQueryReq(101L, req)
+        val decodedFrame = ZdbWireCodec.decodeFrame(frame)
+        assertEquals(MsgType.QUERY_REQ, decodedFrame.header.msgType)
+        assertEquals(req, ZdbWireCodec.decodeQueryReq(decodedFrame.payload))
+    }
+
+    @Test
+    fun mode3OfflineStoreMatchesZigMatchesAllFiltersSemantics() {
+        val store = OfflineStore()
+        store.putRecords(
+            listOf(
+                RecordEnvelope(
+                    partitionId = "acme",
+                    path = "/orgs/acme/items/i1",
+                    revision = 1L,
+                    generation = 1L,
+                    deleted = false,
+                    payload = ZdbValue.ObjectVal(
+                        mapOf(
+                            "name" to ZdbValue.Str("alpha-one"),
+                            "tags" to ZdbValue.ArrayVal(listOf(ZdbValue.Str("kotlin"), ZdbValue.Str("db"))),
+                            "status" to ZdbValue.Str("active"),
+                            "note" to ZdbValue.Null
+                        )
+                    )
+                ),
+                RecordEnvelope(
+                    partitionId = "acme",
+                    path = "/orgs/acme/items/i2",
+                    revision = 2L,
+                    generation = 1L,
+                    deleted = false,
+                    payload = ZdbValue.ObjectVal(
+                        mapOf(
+                            "name" to ZdbValue.Str("alpha-two"),
+                            "tags" to ZdbValue.ArrayVal(listOf(ZdbValue.Str("rust"))),
+                            "status" to ZdbValue.Str("archived")
+                            // "note" intentionally absent
+                        )
+                    )
+                ),
+                RecordEnvelope(
+                    partitionId = "acme",
+                    path = "/orgs/acme/items/i3",
+                    revision = 3L,
+                    generation = 1L,
+                    deleted = false,
+                    payload = ZdbValue.ObjectVal(
+                        mapOf(
+                            "name" to ZdbValue.Str("beta-one"),
+                            "tags" to ZdbValue.ArrayVal(listOf(ZdbValue.Str("zig"), ZdbValue.Str("swift"))),
+                            // "status" intentionally absent
+                            "note" to ZdbValue.Str("hello")
+                        )
+                    )
+                )
+            )
+        )
+
+        // EXISTS checked BEFORE Absent:
+        // note exists == true -> i1 (Null IS present) and i3, NOT i2 (Absent)
+        val existsTrue = store.queryWithOverlay(
+            QueryRequest(
+                path = "/orgs/acme/items",
+                filters = listOf(QueryFilter("note", FilterOp.EXISTS, ZdbValue.Bool(true)))
+            )
+        )
+        assertEquals(listOf("/orgs/acme/items/i1", "/orgs/acme/items/i3"), existsTrue.data.map { it.path })
+
+        // note exists == false -> ONLY i2 (Absent), NOT i1 (Null)
+        val existsFalse = store.queryWithOverlay(
+            QueryRequest(
+                path = "/orgs/acme/items",
+                filters = listOf(QueryFilter("note", FilterOp.EXISTS, ZdbValue.Bool(false)))
+            )
+        )
+        assertEquals(listOf("/orgs/acme/items/i2"), existsFalse.data.map { it.path })
+
+        // NOT_IN on absent field evaluates to false (matching Zig executor.zig:109)
+        val notIn = store.queryWithOverlay(
+            QueryRequest(
+                path = "/orgs/acme/items",
+                filters = listOf(QueryFilter("status", FilterOp.NOT_IN, ZdbValue.ArrayVal(listOf(ZdbValue.Str("archived")))))
+            )
+        )
+        assertEquals(listOf("/orgs/acme/items/i1"), notIn.data.map { it.path })
+
+        // NOT_IN with empty list matches present fields only (i1, i2), NOT absent (i3)
+        val notInEmpty = store.queryWithOverlay(
+            QueryRequest(
+                path = "/orgs/acme/items",
+                filters = listOf(QueryFilter("status", FilterOp.NOT_IN, ZdbValue.ArrayVal(emptyList())))
+            )
+        )
+        assertEquals(listOf("/orgs/acme/items/i1", "/orgs/acme/items/i2"), notInEmpty.data.map { it.path })
+
+        // STARTS_WITH
+        val starts = store.queryWithOverlay(
+            QueryRequest(
+                path = "/orgs/acme/items",
+                filters = listOf(QueryFilter("name", FilterOp.STARTS_WITH, ZdbValue.Str("alpha-")))
+            )
+        )
+        assertEquals(listOf("/orgs/acme/items/i1", "/orgs/acme/items/i2"), starts.data.map { it.path })
+
+        // ARRAY_CONTAINS_ANY
+        val anyTag = store.queryWithOverlay(
+            QueryRequest(
+                path = "/orgs/acme/items",
+                filters = listOf(
+                    QueryFilter(
+                        "tags",
+                        FilterOp.ARRAY_CONTAINS_ANY,
+                        ZdbValue.ArrayVal(listOf(ZdbValue.Str("kotlin"), ZdbValue.Str("swift")))
+                    )
+                )
+            )
+        )
+        assertEquals(listOf("/orgs/acme/items/i1", "/orgs/acme/items/i3"), anyTag.data.map { it.path })
+
+        // ARRAY_CONTAINS_ANY with empty candidates -> false
+        val anyEmpty = store.queryWithOverlay(
+            QueryRequest(
+                path = "/orgs/acme/items",
+                filters = listOf(QueryFilter("tags", FilterOp.ARRAY_CONTAINS_ANY, ZdbValue.ArrayVal(emptyList())))
+            )
+        )
+        assertTrue(anyEmpty.data.isEmpty())
+    }
+
+    // --- Mode 1: Hybrid RRF & BM25-only ---
+
+    @Test
+    fun mode1HybridRrfAndResponseScoresWireRoundTrip() {
+        val vec = VectorQuery(field = "embedding", values = floatArrayOf(1.0f, 0.0f, -0.5f), metric = VectorMetric.COSINE, efSearch = 64)
+        val hyb = HybridRrfSpec(
+            bm25Only = false,
+            rrfK = 60,
+            bm25Weight = 1.5f,
+            vectorWeight = 0.75f,
+            bm25K1 = 1.4f,
+            bm25B = 0.65f,
+            bm25K = 100,
+            vectorK = 120,
+            candidateMultiplier = 6,
+            ftMatchMode = FulltextMatchMode.ANY_TERM
+        )
+        val req = QueryRequest(
+            path = "/orgs/acme/docs",
+            fulltext = FulltextQuery(field = "body", query = "distributed consensus"),
+            vector = vec,
+            hybrid = hyb,
+            limit = 10
+        )
+        val dec = ZdbWireCodec.decodeQueryReq(ZdbWireCodec.decodeFrame(ZdbWireCodec.encodeQueryReq(102L, req)).payload)
+        assertEquals(req, dec)
+
+        // BM25-only mode defaults vectorWeight to 0.0f
+        val bm25Spec = HybridRrfSpec(bm25Only = true, ftMatchMode = FulltextMatchMode.ALL_TERMS)
+        assertEquals(0.0f, bm25Spec.vectorWeight)
+        val bm25Req = QueryRequest(
+            path = "/orgs/acme/docs",
+            fulltext = FulltextQuery(field = "body", query = "raft"),
+            hybrid = bm25Spec,
+            limit = 5
+        )
+        val decBm25 = ZdbWireCodec.decodeQueryReq(ZdbWireCodec.decodeFrame(ZdbWireCodec.encodeQueryReq(103L, bm25Req)).payload)
+        assertEquals(bm25Req, decBm25)
+
+        // Reserved config_flags bits (0xFC) must be rejected on decode
+        val rawPayload = ZdbWireCodec.decodeFrame(ZdbWireCodec.encodeQueryReq(103L, bm25Req)).payload
+        val corrupted = rawPayload.copyOf()
+        // HybridRrfSpec is 32 bytes right after ext_flags (0x02): [ext_flags, cfg_flags, ...]
+        val cfgOffset = corrupted.size - 32
+        corrupted[cfgOffset] = (corrupted[cfgOffset].toInt() or 0x04).toByte()
+        assertThrows(ZdbException::class.java) {
+            ZdbWireCodec.decodeQueryReq(corrupted)
+        }
+
+        // QueryResp with distances (0x01) + scores & bm25Scores (0x02)
+        val respWithBm25 = QueryResponse(
+            snapshotRevision = 50L,
+            databaseEpoch = 3L,
+            count = 2L,
+            items = emptyList(),
+            nextPageCursor = null,
+            includedRefs = emptyList(),
+            distances = listOf(0.12f, 0.34f),
+            scores = listOf(0.032f, 0.021f),
+            bm25Scores = listOf(4.25f, 2.75f)
+        )
+        val parsed = ZdbWireCodec.parseResponseFrame(
+            ZdbWireCodec.encodeQueryResp(102L, respWithBm25),
+            MsgType.QUERY_RESP,
+            ZdbWireCodec::decodeQueryResp
+        )
+        assertEquals(respWithBm25, parsed)
+
+        // QueryResp with scores only (score_flags = 0x00)
+        val respScoresOnly = QueryResponse(
+            snapshotRevision = 51L,
+            databaseEpoch = 3L,
+            count = 1L,
+            items = emptyList(),
+            nextPageCursor = null,
+            includedRefs = emptyList(),
+            scores = listOf(0.045f)
+        )
+        val parsed2 = ZdbWireCodec.parseResponseFrame(
+            ZdbWireCodec.encodeQueryResp(103L, respScoresOnly),
+            MsgType.QUERY_RESP,
+            ZdbWireCodec::decodeQueryResp
+        )
+        assertEquals(respScoresOnly, parsed2)
+        assertTrue(parsed2.bm25Scores.isEmpty())
+    }
+
+    // --- Mode 2: Server-Side Aggregations ---
+
+    @Test
+    fun mode2AggregateSpecAndResultWireRoundTripWithAbsentVsNullKeys() {
+        val aggSpec = AggregateSpec(
+            groupBy = listOf("region", "tier"),
+            aggs = listOf(
+                AggExpr.count("total"),
+                AggExpr.count("with_email", field = "email"),
+                AggExpr.sum("revenue", field = "amount"),
+                AggExpr.avg("avg_amount", field = "amount"),
+                AggExpr.min("min_amount", field = "amount"),
+                AggExpr.max("max_amount", field = "amount")
+            ),
+            groupLimit = 25,
+            groupOrderBy = listOf(QueryOrderBy("revenue", SortDirection.DESC))
+        )
+        val req = QueryRequest(path = "/orgs/acme/orders", aggregate = aggSpec)
+        val dec = ZdbWireCodec.decodeQueryReq(ZdbWireCodec.decodeFrame(ZdbWireCodec.encodeQueryReq(104L, req)).payload)
+        assertEquals(req, dec)
+
+        val ar = AggregateResult(
+            aliases = listOf("total", "revenue"),
+            groupBy = listOf("region", "tier"),
+            groups = listOf(
+                AggregateGroup(
+                    key = mapOf("region" to ZdbValue.Str("eu")), // "tier" absent -> omitted!
+                    values = mapOf("total" to ZdbValue.Int64(3L), "revenue" to ZdbValue.Float64(150.5))
+                ),
+                AggregateGroup(
+                    key = mapOf("region" to ZdbValue.Str("us"), "tier" to ZdbValue.Null), // "tier" null -> preserved!
+                    values = mapOf("total" to ZdbValue.Int64(2L), "revenue" to ZdbValue.Int64(90L))
+                )
+            )
+        )
+        val resp = QueryResponse(
+            snapshotRevision = 77L,
+            databaseEpoch = 4L,
+            count = 2L,
+            items = emptyList(),
+            nextPageCursor = null,
+            includedRefs = emptyList(),
+            aggregateResult = ar
+        )
+        val decResp = ZdbWireCodec.parseResponseFrame(
+            ZdbWireCodec.encodeQueryResp(104L, resp),
+            MsgType.QUERY_RESP,
+            ZdbWireCodec::decodeQueryResp
+        )
+        assertEquals(ar, decResp.aggregateResult)
+        assertNull(decResp.aggregateResult!!.groups[0].key["tier"])
+        assertEquals(ZdbValue.Null, decResp.aggregateResult!!.groups[1].key["tier"])
+
+        // Empty groups (group_count == 0) still round-trips non-null AggregateResult
+        val emptyAr = AggregateResult(aliases = listOf("total"), groupBy = listOf("region"), groups = emptyList())
+        val emptyResp = QueryResponse(0L, 4L, 0L, emptyList(), null, emptyList(), aggregateResult = emptyAr)
+        val decEmpty = ZdbWireCodec.parseResponseFrame(
+            ZdbWireCodec.encodeQueryResp(105L, emptyResp),
+            MsgType.QUERY_RESP,
+            ZdbWireCodec::decodeQueryResp
+        )
+        assertEquals(emptyAr, decEmpty.aggregateResult)
+    }
+
+    // --- Mode 4: Geo / Spatial ---
+
+    @Test
+    fun mode4GeoWireRoundTripAndOfflineStoreHaversineBox() {
+        val nearReq = QueryRequest(path = "/orgs/acme/places")
+            .nearGeo("loc", 48.8566, 2.3522, 5_000.0)
+        assertEquals(
+            nearReq,
+            ZdbWireCodec.decodeQueryReq(ZdbWireCodec.decodeFrame(ZdbWireCodec.encodeQueryReq(106L, nearReq)).payload)
+        )
+
+        val boxReq = QueryRequest(path = "/orgs/acme/places")
+            .withinBox("loc", -20.0, 170.0, 20.0, -170.0)
+        assertEquals(
+            boxReq,
+            ZdbWireCodec.decodeQueryReq(ZdbWireCodec.decodeFrame(ZdbWireCodec.encodeQueryReq(107L, boxReq)).payload)
+        )
+
+        val geoResp = QueryResponse(10L, 1L, 2L, emptyList(), null, emptyList(), geoDistances = listOf(120.5f, 840.25f))
+        val decGeoResp = ZdbWireCodec.parseResponseFrame(
+            ZdbWireCodec.encodeQueryResp(106L, geoResp),
+            MsgType.QUERY_RESP,
+            ZdbWireCodec::decodeQueryResp
+        )
+        assertEquals(geoResp, decGeoResp)
+
+        // Haversine accuracy (matching core/partition/geo.zig)
+        val parisLondon = OfflineStore.haversineMeters(48.8566, 2.3522, 51.5074, -0.1278)
+        assertTrue(abs(parisLondon - 343_556.0) < 1_000.0)
+        assertTrue(OfflineStore.haversineMeters(10.0, 180.0, 10.0, -180.0) < 1e-6)
+
+        val store = OfflineStore()
+        store.putRecords(
+            listOf(
+                RecordEnvelope(
+                    "acme",
+                    "/orgs/acme/places/louvre",
+                    1L,
+                    1L,
+                    false,
+                    ZdbValue.ObjectVal(
+                        mapOf(
+                            "name" to ZdbValue.Str("Louvre"),
+                            "loc" to ZdbValue.ObjectVal(mapOf("lat" to ZdbValue.Float64(48.8606), "lng" to ZdbValue.Float64(2.3376)))
+                        )
+                    )
+                ),
+                RecordEnvelope(
+                    "acme",
+                    "/orgs/acme/places/eiffel",
+                    2L,
+                    1L,
+                    false,
+                    ZdbValue.ObjectVal(
+                        mapOf(
+                            "name" to ZdbValue.Str("Eiffel"),
+                            "loc" to ZdbValue.ObjectVal(
+                                mapOf(
+                                    "type" to ZdbValue.Str("Point"),
+                                    "coordinates" to ZdbValue.ArrayVal(listOf(ZdbValue.Float64(2.2945), ZdbValue.Float64(48.8584)))
+                                )
+                            )
+                        )
+                    )
+                ),
+                RecordEnvelope(
+                    "acme",
+                    "/orgs/acme/places/london",
+                    3L,
+                    1L,
+                    false,
+                    ZdbValue.ObjectVal(
+                        mapOf(
+                            "name" to ZdbValue.Str("London"),
+                            "loc" to ZdbValue.ObjectVal(mapOf("lat" to ZdbValue.Float64(51.5074), "lon" to ZdbValue.Float64(-0.1278)))
+                        )
+                    )
+                ),
+                RecordEnvelope(
+                    "acme",
+                    "/orgs/acme/places/fiji",
+                    4L,
+                    1L,
+                    false,
+                    ZdbValue.ObjectVal(
+                        mapOf(
+                            "name" to ZdbValue.Str("Fiji"),
+                            "loc" to ZdbValue.ObjectVal(mapOf("lat" to ZdbValue.Float64(-17.7134), "lng" to ZdbValue.Float64(178.0650)))
+                        )
+                    )
+                ),
+                RecordEnvelope(
+                    "acme",
+                    "/orgs/acme/places/samoa",
+                    5L,
+                    1L,
+                    false,
+                    ZdbValue.ObjectVal(
+                        mapOf(
+                            "name" to ZdbValue.Str("Samoa"),
+                            "loc" to ZdbValue.ObjectVal(mapOf("lat" to ZdbValue.Float64(-13.7590), "lng" to ZdbValue.Float64(-172.1046)))
+                        )
+                    )
+                )
+            )
+        )
+
+        val nearOut = store.queryWithOverlay(
+            QueryRequest(path = "/orgs/acme/places").nearGeo("loc", 48.8530, 2.3499, 5_000.0)
+        )
+        assertEquals(listOf("/orgs/acme/places/louvre", "/orgs/acme/places/eiffel"), nearOut.data.map { it.path })
+        assertEquals(2, nearOut.geoDistances.size)
+        assertTrue(nearOut.geoDistances[0] < nearOut.geoDistances[1])
+
+        // Anti-meridian wrap box
+        val wrapOut = store.queryWithOverlay(boxReq)
+        assertEquals(listOf("/orgs/acme/places/fiji", "/orgs/acme/places/samoa"), wrapOut.data.map { it.path })
+    }
+
+    // --- Mode 5: Collection Group ---
+
+    @Test
+    fun mode5CollectionGroupWireRoundTripAndOfflineStore() {
+        val cgReq = QueryRequest.collectionGroup("comments", minDepth = 4, maxDepth = 6)
+        assertEquals("/", cgReq.path)
+        assertEquals(
+            cgReq,
+            ZdbWireCodec.decodeQueryReq(ZdbWireCodec.decodeFrame(ZdbWireCodec.encodeQueryReq(108L, cgReq)).payload)
+        )
+
+        val scopedReq = QueryRequest.collectionGroup("comments", scopePrefix = "/orgs/acme")
+        assertEquals("/orgs/acme", scopedReq.path)
+        assertEquals(
+            scopedReq,
+            ZdbWireCodec.decodeQueryReq(ZdbWireCodec.decodeFrame(ZdbWireCodec.encodeQueryReq(109L, scopedReq)).payload)
+        )
+
+        val store = OfflineStore()
+        store.putRecords(
+            listOf(
+                RecordEnvelope(
+                    "acme",
+                    "/orgs/acme/posts/p1/comments/c1",
+                    1L,
+                    1L,
+                    false,
+                    ZdbValue.ObjectVal(mapOf("author" to ZdbValue.Str("alice"), "likes" to ZdbValue.Int64(10L)))
+                ),
+                RecordEnvelope(
+                    "beta",
+                    "/orgs/beta/posts/p2/comments/c2",
+                    2L,
+                    1L,
+                    false,
+                    ZdbValue.ObjectVal(mapOf("author" to ZdbValue.Str("bob"), "likes" to ZdbValue.Int64(25L)))
+                ),
+                RecordEnvelope(
+                    "acme",
+                    "/orgs/acme/posts/p1",
+                    3L,
+                    1L,
+                    false,
+                    ZdbValue.ObjectVal(mapOf("title" to ZdbValue.Str("Not a comment")))
+                ),
+                RecordEnvelope(
+                    "acme",
+                    "/comments/root_c1",
+                    4L,
+                    1L,
+                    false,
+                    ZdbValue.ObjectVal(mapOf("author" to ZdbValue.Str("carol"), "likes" to ZdbValue.Int64(5L)))
+                )
+            )
+        )
+
+        val allComments = store.queryWithOverlay(QueryRequest.collectionGroup("comments"))
+        assertEquals(
+            listOf("/comments/root_c1", "/orgs/acme/posts/p1/comments/c1", "/orgs/beta/posts/p2/comments/c2"),
+            allComments.data.map { it.path }
+        )
+
+        val acmeComments = store.queryWithOverlay(scopedReq)
+        assertEquals(listOf("/orgs/acme/posts/p1/comments/c1"), acmeComments.data.map { it.path })
+
+        val deepFiltered = store.queryWithOverlay(
+            QueryRequest(
+                path = "/",
+                filters = listOf(QueryFilter("author", FilterOp.STARTS_WITH, ZdbValue.Str("b"))),
+                collectionGroup = CollectionGroupSpec("comments", minDepth = 6, maxDepth = 6)
+            )
+        )
+        assertEquals(listOf("/orgs/beta/posts/p2/comments/c2"), deepFiltered.data.map { it.path })
+    }
+
+    // --- Combined ext_flags & AdminIndexReq v3 ---
+
+    @Test
+    fun combinedExtFlagsAndRespExtFlagsAscendingBitOrder() {
+        val req = QueryRequest(
+            path = "/orgs/acme",
+            fulltext = FulltextQuery("body", "hello"),
+            vector = VectorQuery("emb", floatArrayOf(0.5f, 0.5f), VectorMetric.L2, 32, 1.5f),
+            hybrid = HybridRrfSpec(rrfK = 40, bm25Weight = 1.0f, vectorWeight = 2.0f, ftMatchMode = FulltextMatchMode.ANY_TERM),
+            aggregate = AggregateSpec(groupBy = listOf("cat"), aggs = listOf(AggExpr.count("n"))),
+            geo = GeoQuery.near("loc", 37.7749, -122.4194, 1000.0),
+            collectionGroup = CollectionGroupSpec("events", scopePrefix = "/orgs/acme", minDepth = 4, maxDepth = 8)
+        )
+        val dec = ZdbWireCodec.decodeQueryReq(ZdbWireCodec.decodeFrame(ZdbWireCodec.encodeQueryReq(200L, req)).payload)
+        assertEquals(req, dec)
+
+        val resp = QueryResponse(
+            snapshotRevision = 99L,
+            databaseEpoch = 5L,
+            count = 1L,
+            items = emptyList(),
+            nextPageCursor = null,
+            includedRefs = emptyList(),
+            distances = listOf(0.1f),
+            scores = listOf(0.9f),
+            bm25Scores = listOf(3.2f),
+            aggregateResult = AggregateResult(
+                aliases = listOf("n"),
+                groupBy = listOf("cat"),
+                groups = listOf(AggregateGroup(mapOf("cat" to ZdbValue.Str("tech")), mapOf("n" to ZdbValue.Int64(4L))))
+            ),
+            geoDistances = listOf(250.0f)
+        )
+        val decResp = ZdbWireCodec.parseResponseFrame(
+            ZdbWireCodec.encodeQueryResp(200L, resp),
+            MsgType.QUERY_RESP,
+            ZdbWireCodec::decodeQueryResp
+        )
+        assertEquals(resp, decResp)
+    }
+
+    @Test
+    fun adminIndexReqV3TrailerGeoCollectionGroupAndVector() {
+        val geoCgDef = IndexDef(
+            id = 42,
+            name = "idx_places_geo_cg",
+            collectionPattern = "**/places/\$id",
+            kind = IndexKind.GEO,
+            state = IndexState.READY,
+            fields = listOf(IndexFieldDef("loc", SortDirection.ASC)),
+            geoCurve = 0,
+            geoMinLevel = 4,
+            geoMaxLevel = 20,
+            collectionGroup = true
+        )
+        val frame = ZdbWireCodec.encodeAdminIndexReq(300L, AdminIndexAction.ADD, geoCgDef)
+        val decodedFrame = ZdbWireCodec.decodeFrame(frame)
+        assertEquals(MsgType.ADMIN_INDEX_REQ, decodedFrame.header.msgType)
+        val payload = decodedFrame.payload
+        assertArrayEquals(
+            byteArrayOf(0x06, 0x00, 0x04, 0x14),
+            payload.copyOfRange(payload.size - 4, payload.size)
+        )
+        val (action, decDef) = ZdbWireCodec.decodeAdminIndexReq(payload)
+        assertEquals(AdminIndexAction.ADD.code, action)
+        assertEquals(geoCgDef, decDef)
+
+        val scalarCgDef = IndexDef(
+            id = 43,
+            name = "idx_comments_cg",
+            collectionPattern = "**/comments/\$id",
+            kind = IndexKind.SCALAR,
+            state = IndexState.READY,
+            fields = listOf(IndexFieldDef("createdAt", SortDirection.DESC)),
+            collectionGroup = true
+        )
+        val payload2 = ZdbWireCodec.decodeFrame(ZdbWireCodec.encodeAdminIndexReq(301L, AdminIndexAction.ADD, scalarCgDef)).payload
+        assertEquals(0x04.toByte(), payload2[payload2.size - 1])
+        assertEquals(scalarCgDef, ZdbWireCodec.decodeAdminIndexReq(payload2).second)
+
+        val vecDef = IndexDef(
+            id = 44,
+            name = "idx_emb",
+            collectionPattern = "/orgs/\$org/docs/\$id",
+            kind = IndexKind.VECTOR,
+            state = IndexState.READY,
+            fields = listOf(IndexFieldDef("emb", SortDirection.ASC)),
+            vectorDimensions = 384,
+            vectorMetric = VectorMetric.DOT,
+            vectorM = 24,
+            vectorEfConstruction = 150
+        )
+        val payload3 = ZdbWireCodec.decodeFrame(ZdbWireCodec.encodeAdminIndexReq(302L, AdminIndexAction.ADD, vecDef)).payload
+        assertEquals(vecDef, ZdbWireCodec.decodeAdminIndexReq(payload3).second)
+    }
+
+    @Test
+    fun zdbBuilderFluentApiForAllFiveQueryModes() {
+        val store = OfflineStore()
+        val transport = MockQueryModeTransport()
+        val client = ZdbClient(transport = transport, store = store, online = true)
+
+        val hybReq = client.at("/orgs/acme/docs")
+            .where("status", "not-in", ZdbValue.ArrayVal(listOf(ZdbValue.Str("draft"))))
+            .where("title", "startsWith", ZdbValue.Str("ZDB"))
+            .fulltext("vector search", field = "body")
+            .nearVector("emb", floatArrayOf(1.0f, 0.0f), metric = VectorMetric.COSINE)
+            .hybrid(HybridRrfSpec(rrfK = 60, bm25Weight = 1.0f, vectorWeight = 1.0f, ftMatchMode = FulltextMatchMode.ANY_TERM))
+            .limit(10)
+            .buildRequest(exactGet = false)
+        assertEquals(2, hybReq.filters.size)
+        assertEquals(FilterOp.NOT_IN, hybReq.filters[0].op)
+        assertEquals(FilterOp.STARTS_WITH, hybReq.filters[1].op)
+        assertEquals(FulltextQuery("body", "vector search"), hybReq.fulltext)
+        assertNotNull(hybReq.vector)
+        assertEquals(FulltextMatchMode.ANY_TERM, hybReq.hybrid?.ftMatchMode)
+
+        val aggReq = client.at("/orgs/acme/orders")
+            .groupBy("region")
+            .aggregate(AggExpr.count("n"), AggExpr.sum("total", field = "amount"))
+            .groupOrderBy("total", "desc")
+            .groupLimit(5)
+            .buildRequest(exactGet = false)
+        assertEquals(listOf("region"), aggReq.aggregate?.groupBy)
+        assertEquals(2, aggReq.aggregate?.aggs?.size)
+        assertEquals(5, aggReq.aggregate?.groupLimit)
+        assertEquals(listOf(QueryOrderBy("total", SortDirection.DESC)), aggReq.aggregate?.groupOrderBy)
+
+        val aggEnv = client.at("/orgs/acme/orders")
+            .groupBy("region")
+            .aggregate(AggExpr.count("n"))
+            .executeAggregate()
+        assertEquals(listOf("n"), aggEnv.data.aliases)
+        assertEquals(1, aggEnv.data.groups.size)
+
+        val cgGeoReq = client.collectionGroup("places", scopePrefix = "/orgs/acme", minDepth = 4, maxDepth = 6)
+            .nearGeo("loc", 48.8566, 2.3522, 2_000.0)
+            .buildRequest(exactGet = false)
+        assertEquals("/orgs/acme", cgGeoReq.path)
+        assertEquals("places", cgGeoReq.collectionGroup?.collectionId)
+        assertEquals(GeoQueryKind.NEAR, cgGeoReq.geo?.kind)
+    }
+
+    private class MockQueryModeTransport : ZdbTransport {
+        override val defaultClientId: String = "mock-kotlin"
+        override fun nextMutationId(): String = "m-1"
+        override fun authenticate(token: String): AuthResp = AuthResp(true, "tester", 1L)
+        override fun executeQuery(req: QueryRequest): QueryResponse {
+            val ar = req.aggregate?.let { spec ->
+                AggregateResult(
+                    aliases = spec.aggs.map { it.alias },
+                    groupBy = spec.groupBy,
+                    groups = listOf(
+                        AggregateGroup(
+                            key = mapOf("region" to ZdbValue.Str("eu")),
+                            values = mapOf("n" to ZdbValue.Int64(7L))
+                        )
+                    )
+                )
+            }
+            return QueryResponse(
+                snapshotRevision = 1L,
+                databaseEpoch = 1L,
+                count = 0L,
+                items = emptyList(),
+                nextPageCursor = null,
+                includedRefs = emptyList(),
+                aggregateResult = ar
+            )
+        }
+        override fun executeExplain(req: QueryRequest): ExplainReport =
+            ExplainReport(0, null, "", 0L, 0L, 0L, 0L, 0L)
+        override fun executeMutate(env: MutationEnvelope): MutationReceipt =
+            MutationReceipt(1L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+        override fun executeTx(tx: TxRequest): MutationReceipt =
+            MutationReceipt(1L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+        override fun pullChanges(partitionId: String, afterRevision: Long): SyncPullResp =
+            SyncPullResp(1L, 1L, 0L, 1L, emptyList())
+        override fun close() {}
+    }
+}

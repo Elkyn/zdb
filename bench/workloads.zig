@@ -331,6 +331,21 @@ pub fn runAll(allocator: Allocator, io: std.Io, cfg: BenchConfig) !BenchSummary 
     if (shouldRun(cfg, 13)) {
         try reports.append(allocator, try runWorkload13VectorHnswSimd(allocator, cfg, wall));
     }
+    if (shouldRun(cfg, 14)) {
+        try reports.append(allocator, try runWorkload14DxFilterOperators(allocator, io, cfg, wall, &acc));
+    }
+    if (shouldRun(cfg, 15)) {
+        try reports.append(allocator, try runWorkload15ServerAggregations(allocator, io, cfg, wall, &acc));
+    }
+    if (shouldRun(cfg, 16)) {
+        try reports.append(allocator, try runWorkload16HybridRrf(allocator, io, cfg, wall, &acc));
+    }
+    if (shouldRun(cfg, 17)) {
+        try reports.append(allocator, try runWorkload17GeoSpatial(allocator, io, cfg, wall, &acc));
+    }
+    if (shouldRun(cfg, 18)) {
+        try reports.append(allocator, try runWorkload18CollectionGroup(allocator, io, cfg, wall, &acc));
+    }
 
     const total_elapsed_ns = elapsedNs(wall, total_start_ns);
     return .{
@@ -2104,6 +2119,725 @@ fn runWorkload13VectorHnswSimd(
         .ops = n_queries,
         .elapsed_ms = @as(f64, @floatFromInt(q_elapsed)) / 1_000_000.0,
         .ops_per_sec = stats_mod.calcThroughput(n_queries, q_elapsed),
+        .p50_us = sum.p50_us,
+        .p95_us = sum.p95_us,
+        .p99_us = sum.p99_us,
+        .p999_us = sum.p999_us,
+        .detail = detail,
+    };
+}
+
+// ============================================================================
+// Workload 14: DX Filter Operators (startsWith + array-contains-any + exists)
+// ============================================================================
+fn runWorkload14DxFilterOperators(
+    allocator: Allocator,
+    io: std.Io,
+    cfg: BenchConfig,
+    wall: io_mod.Clock,
+    acc: *MetricsAccumulator,
+) !WorkloadReport {
+    const db = try BenchDbEnv.open(allocator, io, cfg.io_backend, "w14", cfg.seed + 14, .{
+        .max_memtable_bytes = 32 * 1024,
+        .auto_compact_on_flush = true,
+    }, false);
+    defer db.close();
+
+    try db.pe.index_mgr.addIndex(.{
+        .id = 1,
+        .name = "items_code",
+        .collection_pattern = "/orgs/$orgId/items/$itemId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "code", .direction = .asc }},
+        .state = .ready,
+    });
+    try db.pe.index_mgr.addIndex(.{
+        .id = 2,
+        .name = "items_tags_arr",
+        .collection_pattern = "/orgs/$orgId/items/$itemId",
+        .kind = .array_contains,
+        .fields = &.{.{ .name = "tags", .direction = .asc }},
+        .state = .ready,
+    });
+    try db.pe.index_mgr.addIndex(.{
+        .id = 3,
+        .name = "items_email",
+        .collection_pattern = "/orgs/$orgId/items/$itemId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "email", .direction = .asc }},
+        .state = .ready,
+    });
+
+    db.pe.sync_wal = false;
+    const n_recs: usize = @max(cfg.records, 200);
+    const prefixes = [_][]const u8{ "prod-", "dev-", "ops-" };
+    const tag_sets = [_][2][]const u8{
+        .{ "zig", "db" },
+        .{ "rust", "net" },
+        .{ "go", "cloud" },
+        .{ "ts", "ui" },
+    };
+
+    var pbuf: [64]u8 = undefined;
+    var mbuf: [32]u8 = undefined;
+    var cbuf: [32]u8 = undefined;
+    for (0..n_recs) |i| {
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/items/it{d}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "w14-{d}", .{i});
+        const cstr = try std.fmt.bufPrint(&cbuf, "{s}{d:0>4}", .{ prefixes[i % prefixes.len], i });
+        const ts = tag_sets[i % tag_sets.len];
+        const tag_vals = [_]Value{ .{ .string = ts[0] }, .{ .string = ts[1] } };
+        const has_email = (i % 2 == 0);
+        const doc = if (has_email)
+            try model.buildCanonicalObject(allocator, &.{
+                .{ .key = "code", .value = .{ .string = cstr } },
+                .{ .key = "email", .value = .{ .string = "user@acme.test" } },
+                .{ .key = "tags", .value = .{ .array = &tag_vals } },
+            })
+        else
+            try model.buildCanonicalObject(allocator, &.{
+                .{ .key = "code", .value = .{ .string = cstr } },
+                .{ .key = "tags", .value = .{ .array = &tag_vals } },
+            });
+        defer doc.deinit(allocator);
+        (try db.pe.mutate(.{
+            .client_id = "bench",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, null)).deinit(allocator);
+    }
+    try db.lsm.flush();
+
+    const col = try Path.parse("/orgs/acme/items");
+    const q_prefix = QueryAst{
+        .collection_path = col,
+        .filters = &.{.{ .field = "code", .op = .starts_with, .value = .{ .string = "prod-" } }},
+        .limit = 20,
+    };
+    const any_tags = [_]Value{ .{ .string = "zig" }, .{ .string = "rust" } };
+    const q_any = QueryAst{
+        .collection_path = col,
+        .filters = &.{.{ .field = "tags", .op = .array_contains_any, .value = .{ .array = &any_tags } }},
+        .limit = 20,
+    };
+    const q_exists = QueryAst{
+        .collection_path = col,
+        .filters = &.{.{ .field = "email", .op = .exists, .value = .{ .boolean = true } }},
+        .limit = 20,
+    };
+
+    const n_queries: usize = if (cfg.smoke) 30 else 300;
+    var lat = try LatencyRecorder.initCapacity(allocator, n_queries);
+    defer lat.deinit();
+    var scanned_sum: u64 = 0;
+    var returned_sum: u64 = 0;
+
+    const start = wall.nowNs();
+    for (0..n_queries) |qi| {
+        const q = switch (qi % 3) {
+            0 => q_prefix,
+            1 => q_any,
+            else => q_exists,
+        };
+        const t0 = wall.nowNs();
+        const res = try Executor.execute(allocator, &db.pe, q, null, .{});
+        const dt = elapsedNs(wall, t0);
+        defer res.deinit(allocator);
+        if (res != .ok or res.ok.items.len == 0) return error.BenchmarkQueryFailed;
+
+        scanned_sum += res.ok.explain.records_scanned;
+        returned_sum += res.ok.explain.results_returned;
+        try lat.recordNs(dt);
+    }
+    const elapsed = elapsedNs(wall, start);
+    const sum = lat.summarize();
+
+    acc.scanned_total += scanned_sum;
+    acc.results_total += returned_sum;
+
+    const scanned_per_res = if (returned_sum == 0) 0.0 else @as(f64, @floatFromInt(scanned_sum)) / @as(f64, @floatFromInt(returned_sum));
+    const detail = try std.fmt.allocPrint(
+        allocator,
+        "startsWith+array-contains-any+exists: scanned/res={d:.2} (scanned={d}, returned={d})",
+        .{ scanned_per_res, scanned_sum, returned_sum },
+    );
+
+    return .{
+        .id = 14,
+        .name = "DX Filters (startsWith, any-tag, exists)",
+        .durability_tier = "local_indexed_query",
+        .security_tier = "none",
+        .ops = n_queries,
+        .elapsed_ms = @as(f64, @floatFromInt(elapsed)) / 1_000_000.0,
+        .ops_per_sec = stats_mod.calcThroughput(n_queries, elapsed),
+        .p50_us = sum.p50_us,
+        .p95_us = sum.p95_us,
+        .p99_us = sum.p99_us,
+        .p999_us = sum.p999_us,
+        .detail = detail,
+    };
+}
+
+// ============================================================================
+// Workload 15: Server Aggregations (Streaming ordered groupBy + sum/avg + RLS)
+// ============================================================================
+fn runWorkload15ServerAggregations(
+    allocator: Allocator,
+    io: std.Io,
+    cfg: BenchConfig,
+    wall: io_mod.Clock,
+    acc: *MetricsAccumulator,
+) !WorkloadReport {
+    const db = try BenchDbEnv.open(allocator, io, cfg.io_backend, "w15", cfg.seed + 15, .{
+        .max_memtable_bytes = 32 * 1024,
+        .auto_compact_on_flush = true,
+    }, false);
+    defer db.close();
+
+    try db.boundaries.addRule("/orgs/$orgId/orders/$orderId", "orgId", false, null, 0);
+    _ = try db.membership.grantMembership("acme", "alice", "member");
+    try db.rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/orders/$orderId",
+        .can_get = "isMember($orgId)",
+        .can_list = "isMember($orgId) && record.visibility == 'public'",
+        .can_create = "isMember($orgId)",
+    });
+
+    try db.pe.index_mgr.addIndex(.{
+        .id = 1,
+        .name = "orders_status_asc",
+        .collection_pattern = "/orgs/$orgId/orders/$orderId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "status", .direction = .asc }},
+        .state = .ready,
+    });
+
+    const claims = try model.buildCanonicalObject(allocator, &.{});
+    defer claims.deinit(allocator);
+    const alice = AuthContext{
+        .uid = "alice",
+        .claims = claims,
+        .security_version = db.tracker.currentVersion(),
+        .authenticated = true,
+    };
+
+    db.pe.sync_wal = false;
+    const n_recs: usize = @max(cfg.records, 200);
+    const statuses = [_][]const u8{ "open", "paid", "shipped", "refunded" };
+    var pbuf: [64]u8 = undefined;
+    var mbuf: [32]u8 = undefined;
+    for (0..n_recs) |i| {
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/orders/o{d}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "w15-{d}", .{i});
+        const vis: []const u8 = if ((i / statuses.len) % 2 == 0) "public" else "private";
+        const doc = try model.buildCanonicalObject(allocator, &.{
+            .{ .key = "amount", .value = .{ .int64 = @intCast((i % 50 + 1) * 10) } },
+            .{ .key = "status", .value = .{ .string = statuses[i % statuses.len] } },
+            .{ .key = "visibility", .value = .{ .string = vis } },
+        });
+        defer doc.deinit(allocator);
+        (try db.pe.mutate(.{
+            .client_id = "bench",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, alice)).deinit(allocator);
+    }
+    try db.lsm.flush();
+
+    const agg_exprs = [_]query.ast.AggExpr{
+        .{ .alias = "cnt", .op = .count },
+        .{ .alias = "total", .op = .sum, .field = "amount" },
+        .{ .alias = "avg_amt", .op = .avg, .field = "amount" },
+    };
+    const q = QueryAst{
+        .collection_path = try Path.parse("/orgs/acme/orders"),
+        .filters = &.{.{ .field = "status", .op = .exists, .value = .{ .boolean = true } }},
+        .aggregate = .{
+            .group_by = &.{"status"},
+            .aggs = &agg_exprs,
+            .group_limit = 10,
+            .group_order_by = &.{.{ .field = "total", .direction = .desc }},
+        },
+    };
+
+    const n_queries: usize = if (cfg.smoke) 20 else 200;
+    var lat = try LatencyRecorder.initCapacity(allocator, n_queries);
+    defer lat.deinit();
+    var scanned_sum: u64 = 0;
+    var rls_filtered_sum: u64 = 0;
+    var group_count: usize = 0;
+
+    const start = wall.nowNs();
+    for (0..n_queries) |_| {
+        const t0 = wall.nowNs();
+        const res = try Executor.execute(allocator, &db.pe, q, alice, .{ .max_scan_records = 5000 });
+        const dt = elapsedNs(wall, t0);
+        defer res.deinit(allocator);
+        if (res != .ok) return error.BenchmarkQueryFailed;
+        const ar = res.ok.aggregate_result orelse return error.BenchmarkQueryFailed;
+        if (ar.groups.len != statuses.len) return error.BenchmarkQueryFailed;
+        group_count = ar.groups.len;
+        scanned_sum += res.ok.explain.records_scanned;
+        rls_filtered_sum += res.ok.explain.rls_filtered;
+        try lat.recordNs(dt);
+    }
+    const elapsed = elapsedNs(wall, start);
+    const sum = lat.summarize();
+
+    acc.scanned_total += scanned_sum;
+    acc.results_total += @as(u64, @intCast(n_queries * group_count));
+
+    const detail = try std.fmt.allocPrint(
+        allocator,
+        "streaming groupBy(status) count/sum/avg + RLS: groups={d}, scanned={d}, rls_filtered={d}",
+        .{ group_count, scanned_sum, rls_filtered_sum },
+    );
+
+    return .{
+        .id = 15,
+        .name = "Server Aggregations (groupBy+sum/avg+RLS)",
+        .durability_tier = "local_indexed_agg",
+        .security_tier = "rls_post_filter",
+        .ops = n_queries,
+        .elapsed_ms = @as(f64, @floatFromInt(elapsed)) / 1_000_000.0,
+        .ops_per_sec = stats_mod.calcThroughput(n_queries, elapsed),
+        .p50_us = sum.p50_us,
+        .p95_us = sum.p95_us,
+        .p99_us = sum.p99_us,
+        .p999_us = sum.p999_us,
+        .detail = detail,
+    };
+}
+
+// ============================================================================
+// Workload 16: Hybrid RRF (Okapi BM25 + HNSW Vector Fusion with RLS)
+// ============================================================================
+fn runWorkload16HybridRrf(
+    allocator: Allocator,
+    io: std.Io,
+    cfg: BenchConfig,
+    wall: io_mod.Clock,
+    acc: *MetricsAccumulator,
+) !WorkloadReport {
+    const db = try BenchDbEnv.open(allocator, io, cfg.io_backend, "w16", cfg.seed + 16, .{
+        .max_memtable_bytes = 64 * 1024,
+        .auto_compact_on_flush = true,
+    }, false);
+    defer db.close();
+
+    const dims: usize = 32;
+    _ = try db.membership.grantMembership("acme", "alice", "member");
+    try db.rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/docs/$docId",
+        .can_get = "isMember($orgId)",
+        .can_list = "isMember($orgId) && record.visibility == 'public'",
+        .can_create = "isMember($orgId)",
+    });
+
+    try db.pe.index_mgr.addIndex(.{
+        .id = 1,
+        .name = "docs_body_ft",
+        .collection_pattern = "/orgs/$orgId/docs/$docId",
+        .kind = .fulltext,
+        .fields = &.{.{ .name = "body", .direction = .asc }},
+        .state = .ready,
+    });
+    try db.pe.index_mgr.addIndex(.{
+        .id = 2,
+        .name = "docs_emb_vec",
+        .collection_pattern = "/orgs/$orgId/docs/$docId",
+        .kind = .vector,
+        .fields = &.{.{ .name = "embedding", .direction = .asc }},
+        .state = .ready,
+        .vector_dims = dims,
+        .vector_metric = .cosine,
+        .vector_m = 16,
+        .vector_ef_construction = 64,
+    });
+
+    const claims = try model.buildCanonicalObject(allocator, &.{});
+    defer claims.deinit(allocator);
+    const alice = AuthContext{
+        .uid = "alice",
+        .claims = claims,
+        .security_version = db.tracker.currentVersion(),
+        .authenticated = true,
+    };
+
+    const corpus = [_][]const u8{
+        "zig lsm compaction raft consensus distributed storage engine",
+        "vector hnsw cosine similarity search hybrid rrf ranking",
+        "geo hilbert spatial haversine radius bounding box queries",
+        "realtime websocket delta sync offline replay security rls",
+    };
+
+    var prng = std.Random.DefaultPrng.init(cfg.seed ^ 0x485942524944);
+    const rng = prng.random();
+
+    db.pe.sync_wal = false;
+    const n_recs: usize = if (cfg.smoke) 120 else @min(cfg.records, 800);
+    var pbuf: [64]u8 = undefined;
+    var mbuf: [32]u8 = undefined;
+    var emb_vals: [dims]Value = undefined;
+    for (0..n_recs) |i| {
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/docs/d{d}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "w16-{d}", .{i});
+        for (0..dims) |d| {
+            const base: f64 = if (d % 4 == i % 4) 0.7 else 0.1;
+            emb_vals[d] = .{ .float64 = base + rng.float(f64) * 0.25 };
+        }
+        const vis: []const u8 = if (i % 5 == 0) "private" else "public";
+        const doc = try model.buildCanonicalObject(allocator, &.{
+            .{ .key = "body", .value = .{ .string = corpus[i % corpus.len] } },
+            .{ .key = "embedding", .value = .{ .array = &emb_vals } },
+            .{ .key = "visibility", .value = .{ .string = vis } },
+        });
+        defer doc.deinit(allocator);
+        (try db.pe.mutate(.{
+            .client_id = "bench",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, alice)).deinit(allocator);
+    }
+    try db.lsm.flush();
+
+    var qvec: [dims]f32 = undefined;
+    for (0..dims) |d| qvec[d] = if (d % 4 == 0) 0.8 else 0.1;
+
+    const q = QueryAst{
+        .collection_path = try Path.parse("/orgs/acme/docs"),
+        .fulltext = .{ .field = "body", .text = "zig raft vector search", .match_mode = .any_term },
+        .vector = .{ .field = "embedding", .values = &qvec, .metric = .cosine, .ef_search = 64 },
+        .hybrid = .{ .rrf_k = 60, .bm25_weight = 1.0, .vector_weight = 1.0 },
+        .limit = 10,
+    };
+
+    const n_queries: usize = if (cfg.smoke) 20 else 200;
+    var lat = try LatencyRecorder.initCapacity(allocator, n_queries);
+    defer lat.deinit();
+    var scanned_sum: u64 = 0;
+    var returned_sum: u64 = 0;
+    var rls_filtered_sum: u64 = 0;
+
+    const start = wall.nowNs();
+    for (0..n_queries) |_| {
+        const t0 = wall.nowNs();
+        const res = try Executor.execute(allocator, &db.pe, q, alice, .{ .max_scan_records = 4000 });
+        const dt = elapsedNs(wall, t0);
+        defer res.deinit(allocator);
+        if (res != .ok or res.ok.items.len == 0 or res.ok.scores.len != res.ok.items.len) {
+            return error.BenchmarkQueryFailed;
+        }
+        scanned_sum += res.ok.explain.records_scanned;
+        returned_sum += res.ok.explain.results_returned;
+        rls_filtered_sum += res.ok.explain.rls_filtered;
+        try lat.recordNs(dt);
+    }
+    const elapsed = elapsedNs(wall, start);
+    const sum = lat.summarize();
+
+    acc.scanned_total += scanned_sum;
+    acc.results_total += returned_sum;
+
+    const detail = try std.fmt.allocPrint(
+        allocator,
+        "BM25+HNSW({d}D) RRF top-10 + RLS: docs={d}, returned={d}, rls_filtered={d}",
+        .{ dims, n_recs, returned_sum, rls_filtered_sum },
+    );
+
+    return .{
+        .id = 16,
+        .name = "Hybrid RRF (Okapi BM25 + HNSW + RLS)",
+        .durability_tier = "local_hybrid_rrf",
+        .security_tier = "rls_post_filter",
+        .ops = n_queries,
+        .elapsed_ms = @as(f64, @floatFromInt(elapsed)) / 1_000_000.0,
+        .ops_per_sec = stats_mod.calcThroughput(n_queries, elapsed),
+        .p50_us = sum.p50_us,
+        .p95_us = sum.p95_us,
+        .p99_us = sum.p99_us,
+        .p999_us = sum.p999_us,
+        .detail = detail,
+    };
+}
+
+// ============================================================================
+// Workload 17: Geo / Spatial Search (Hilbert64 + Haversine nearGeo + RLS)
+// ============================================================================
+fn runWorkload17GeoSpatial(
+    allocator: Allocator,
+    io: std.Io,
+    cfg: BenchConfig,
+    wall: io_mod.Clock,
+    acc: *MetricsAccumulator,
+) !WorkloadReport {
+    const db = try BenchDbEnv.open(allocator, io, cfg.io_backend, "w17", cfg.seed + 17, .{
+        .max_memtable_bytes = 32 * 1024,
+        .auto_compact_on_flush = true,
+    }, false);
+    defer db.close();
+
+    try db.boundaries.addRule("/orgs/$orgId/places/$placeId", "orgId", false, null, 0);
+    _ = try db.membership.grantMembership("acme", "alice", "member");
+    try db.rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/places/$placeId",
+        .can_get = "isMember($orgId)",
+        .can_list = "isMember($orgId) && record.visibility == 'public'",
+        .can_create = "isMember($orgId)",
+    });
+
+    try db.pe.index_mgr.addIndex(.{
+        .id = 1,
+        .name = "places_loc_geo",
+        .collection_pattern = "/orgs/$orgId/places/$placeId",
+        .kind = .geo,
+        .fields = &.{.{ .name = "loc", .direction = .asc }},
+        .state = .ready,
+        .geo_min_level = 4,
+        .geo_max_level = 20,
+    });
+
+    const claims = try model.buildCanonicalObject(allocator, &.{});
+    defer claims.deinit(allocator);
+    const alice = AuthContext{
+        .uid = "alice",
+        .claims = claims,
+        .security_version = db.tracker.currentVersion(),
+        .authenticated = true,
+    };
+
+    var prng = std.Random.DefaultPrng.init(cfg.seed ^ 0x47454F3634);
+    const rng = prng.random();
+
+    db.pe.sync_wal = false;
+    const n_recs: usize = @max(cfg.records, 200);
+    var pbuf: [64]u8 = undefined;
+    var mbuf: [32]u8 = undefined;
+    for (0..n_recs) |i| {
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/acme/places/pl{d}", .{i});
+        const mstr = try std.fmt.bufPrint(&mbuf, "w17-{d}", .{i});
+        // Place ~25% near central Paris (~1.5km) and 75% across wider metro (~15km)
+        const spread: f64 = if (i % 4 == 0) 0.015 else 0.15;
+        const lat: f64 = 48.8566 + (rng.float(f64) * 2.0 - 1.0) * spread;
+        const lng: f64 = 2.3522 + (rng.float(f64) * 2.0 - 1.0) * spread;
+        const vis: []const u8 = if (i % 5 == 0) "private" else "public";
+
+        const loc_obj = try model.buildCanonicalObject(allocator, &.{
+            .{ .key = "lat", .value = .{ .float64 = lat } },
+            .{ .key = "lng", .value = .{ .float64 = lng } },
+        });
+        defer loc_obj.deinit(allocator);
+
+        const doc = try model.buildCanonicalObject(allocator, &.{
+            .{ .key = "loc", .value = loc_obj },
+            .{ .key = "visibility", .value = .{ .string = vis } },
+        });
+        defer doc.deinit(allocator);
+
+        (try db.pe.mutate(.{
+            .client_id = "bench",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, alice)).deinit(allocator);
+    }
+    try db.lsm.flush();
+
+    const q = QueryAst{
+        .collection_path = try Path.parse("/orgs/acme/places"),
+        .geo = .{
+            .field = "loc",
+            .kind = .near,
+            .near = .{ .lat = 48.8566, .lng = 2.3522, .radius_meters = 3000.0 },
+        },
+        .limit = 20,
+    };
+
+    const n_queries: usize = if (cfg.smoke) 25 else 250;
+    var lat = try LatencyRecorder.initCapacity(allocator, n_queries);
+    defer lat.deinit();
+    var scanned_sum: u64 = 0;
+    var returned_sum: u64 = 0;
+    var rls_filtered_sum: u64 = 0;
+
+    const start = wall.nowNs();
+    for (0..n_queries) |_| {
+        const t0 = wall.nowNs();
+        const res = try Executor.execute(allocator, &db.pe, q, alice, .{ .max_scan_records = 4000 });
+        const dt = elapsedNs(wall, t0);
+        defer res.deinit(allocator);
+        if (res != .ok or res.ok.items.len == 0 or res.ok.geo_distances.len != res.ok.items.len) {
+            return error.BenchmarkQueryFailed;
+        }
+        scanned_sum += res.ok.explain.records_scanned;
+        returned_sum += res.ok.explain.results_returned;
+        rls_filtered_sum += res.ok.explain.rls_filtered;
+        try lat.recordNs(dt);
+    }
+    const elapsed = elapsedNs(wall, start);
+    const sum = lat.summarize();
+
+    acc.scanned_total += scanned_sum;
+    acc.results_total += returned_sum;
+
+    const scanned_per_res = if (returned_sum == 0) 0.0 else @as(f64, @floatFromInt(scanned_sum)) / @as(f64, @floatFromInt(returned_sum));
+    const detail = try std.fmt.allocPrint(
+        allocator,
+        "Hilbert64 nearGeo(3km) + Haversine + RLS: scanned/res={d:.2}, returned={d}, rls_filtered={d}",
+        .{ scanned_per_res, returned_sum, rls_filtered_sum },
+    );
+
+    return .{
+        .id = 17,
+        .name = "Geo Spatial (Hilbert64 + Haversine + RLS)",
+        .durability_tier = "local_geo_hilbert",
+        .security_tier = "rls_post_filter",
+        .ops = n_queries,
+        .elapsed_ms = @as(f64, @floatFromInt(elapsed)) / 1_000_000.0,
+        .ops_per_sec = stats_mod.calcThroughput(n_queries, elapsed),
+        .p50_us = sum.p50_us,
+        .p95_us = sum.p95_us,
+        .p99_us = sum.p99_us,
+        .p999_us = sum.p999_us,
+        .detail = detail,
+    };
+}
+
+// ============================================================================
+// Workload 18: Collection Group Query (Cross-Partition Fan-Out + Per-Doc RLS)
+// ============================================================================
+fn runWorkload18CollectionGroup(
+    allocator: Allocator,
+    io: std.Io,
+    cfg: BenchConfig,
+    wall: io_mod.Clock,
+    acc: *MetricsAccumulator,
+) !WorkloadReport {
+    const db = try BenchDbEnv.open(allocator, io, cfg.io_backend, "w18", cfg.seed + 18, .{
+        .max_memtable_bytes = 32 * 1024,
+        .auto_compact_on_flush = true,
+    }, false);
+    defer db.close();
+
+    try db.boundaries.addRule("/orgs/$orgId/posts/$postId/comments/$commentId", "orgId", false, null, 0);
+
+    // Alice belongs to org0, org1, org2 — NOT org3 (verifies cross-partition per-doc RLS isolation)
+    _ = try db.membership.grantMembership("org0", "alice", "member");
+    _ = try db.membership.grantMembership("org1", "alice", "member");
+    _ = try db.membership.grantMembership("org2", "alice", "member");
+    try db.rls.registerPolicy(.{
+        .pattern = "/orgs/$orgId/posts/$postId/comments/$commentId",
+        .can_get = "isMember($orgId)",
+        .can_list = "isMember($orgId) && record.visibility == 'public'",
+        .can_create = "true",
+    });
+
+    try db.pe.index_mgr.addIndex(.{
+        .id = 1,
+        .name = "cg_comments_score_desc",
+        .collection_pattern = "**/comments/$id",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "score", .direction = .desc }},
+        .state = .ready,
+        .collection_group = true,
+    });
+
+    const claims = try model.buildCanonicalObject(allocator, &.{});
+    defer claims.deinit(allocator);
+    const alice = AuthContext{
+        .uid = "alice",
+        .claims = claims,
+        .security_version = db.tracker.currentVersion(),
+        .authenticated = true,
+    };
+
+    const orgs = [_][]const u8{ "org0", "org1", "org2", "org3" };
+    db.pe.sync_wal = false;
+    const n_recs: usize = @max(cfg.records, 200);
+    var pbuf: [96]u8 = undefined;
+    var mbuf: [32]u8 = undefined;
+    for (0..n_recs) |i| {
+        const org = orgs[i % orgs.len];
+        const post_idx = (i / orgs.len) % 4;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/{s}/posts/p{d}/comments/c{d}", .{ org, post_idx, i });
+        const mstr = try std.fmt.bufPrint(&mbuf, "w18-{d}", .{i});
+        const vis: []const u8 = if (i % 4 == 3) "private" else "public";
+        const doc = try model.buildCanonicalObject(allocator, &.{
+            .{ .key = "score", .value = .{ .int64 = @intCast((i * 29) % 10_000) } },
+            .{ .key = "visibility", .value = .{ .string = vis } },
+        });
+        defer doc.deinit(allocator);
+        (try db.pe.mutate(.{
+            .client_id = "bench",
+            .mutation_id = mstr,
+            .op = .set,
+            .path = try Path.parse(pstr),
+            .payload = doc,
+        }, alice)).deinit(allocator);
+    }
+    try db.lsm.flush();
+
+    const q = QueryAst{
+        .collection_path = Path.root,
+        .collection_group = .{ .collection_id = "comments" },
+        .order_by = &.{.{ .field = "score", .direction = .desc }},
+        .limit = 20,
+    };
+
+    const n_queries: usize = if (cfg.smoke) 20 else 200;
+    var lat = try LatencyRecorder.initCapacity(allocator, n_queries);
+    defer lat.deinit();
+    var scanned_sum: u64 = 0;
+    var returned_sum: u64 = 0;
+    var rls_filtered_sum: u64 = 0;
+
+    const start = wall.nowNs();
+    for (0..n_queries) |_| {
+        const t0 = wall.nowNs();
+        const res = try Executor.execute(allocator, &db.pe, q, alice, .{
+            .max_partitions = 16,
+            .max_scan_records = 4000,
+        });
+        const dt = elapsedNs(wall, t0);
+        defer res.deinit(allocator);
+        if (res != .ok or res.ok.items.len == 0) return error.BenchmarkQueryFailed;
+        for (res.ok.items) |it| {
+            if (std.mem.startsWith(u8, it.path.bytes, "/orgs/org3/")) {
+                return error.BenchmarkRlsViolation;
+            }
+        }
+        scanned_sum += res.ok.explain.records_scanned;
+        returned_sum += res.ok.explain.results_returned;
+        rls_filtered_sum += res.ok.explain.rls_filtered;
+        try lat.recordNs(dt);
+    }
+    const elapsed = elapsedNs(wall, start);
+    const sum = lat.summarize();
+
+    acc.scanned_total += scanned_sum;
+    acc.results_total += returned_sum;
+
+    const detail = try std.fmt.allocPrint(
+        allocator,
+        "collection_group(comments) across 4 partitions + per-doc RLS: returned={d}, rls_filtered={d}",
+        .{ returned_sum, rls_filtered_sum },
+    );
+
+    return .{
+        .id = 18,
+        .name = "Collection Group (multi-part fanout+RLS)",
+        .durability_tier = "cross_partition_cg",
+        .security_tier = "per_doc_rls",
+        .ops = n_queries,
+        .elapsed_ms = @as(f64, @floatFromInt(elapsed)) / 1_000_000.0,
+        .ops_per_sec = stats_mod.calcThroughput(n_queries, elapsed),
         .p50_us = sum.p50_us,
         .p95_us = sum.p95_us,
         .p99_us = sum.p99_us,

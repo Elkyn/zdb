@@ -26,9 +26,108 @@ pub const MatchMode = enum {
 
 pub const max_search_candidates: usize = 65_536;
 pub const max_search_comparisons: usize = 1_000_000;
+pub const max_fulltext_tokens_per_doc: usize = 16_384;
 pub const SearchError = Allocator.Error || error{BudgetExceeded};
 
-const PostingSet = std.StringHashMapUnmanaged(void);
+const PostingSet = std.StringHashMapUnmanaged(u32);
+
+pub const TermTf = struct {
+    token: []const u8,
+    tf: u32,
+};
+
+pub const DocTermStats = struct {
+    dl: u32 = 0,
+    terms: []TermTf = &.{},
+
+    pub fn deinit(self: DocTermStats, allocator: Allocator) void {
+        for (self.terms) |t| allocator.free(t.token);
+        if (self.terms.len > 0) allocator.free(self.terms);
+    }
+};
+
+pub const Bm25Hit = struct {
+    path: Path,
+    score: f32,
+
+    pub fn deinit(self: Bm25Hit, allocator: Allocator) void {
+        self.path.deinit(allocator);
+    }
+};
+
+const ScopedInverted = struct {
+    doc_count: u64 = 0,
+    total_tokens: u64 = 0,
+    postings: std.StringHashMapUnmanaged(PostingSet) = .empty,
+    doc_entries: std.StringHashMapUnmanaged(DocTermStats) = .empty,
+
+    fn clear(self: *ScopedInverted, allocator: Allocator) void {
+        var pit = self.postings.iterator();
+        while (pit.next()) |e| {
+            allocator.free(e.key_ptr.*);
+            var kit = e.value_ptr.keyIterator();
+            while (kit.next()) |p| allocator.free(p.*);
+            e.value_ptr.deinit(allocator);
+        }
+        self.postings.clearRetainingCapacity();
+
+        var dit = self.doc_entries.iterator();
+        while (dit.next()) |e| {
+            allocator.free(e.key_ptr.*);
+            e.value_ptr.deinit(allocator);
+        }
+        self.doc_entries.clearRetainingCapacity();
+        self.doc_count = 0;
+        self.total_tokens = 0;
+    }
+
+    fn deinit(self: *ScopedInverted, allocator: Allocator) void {
+        self.clear(allocator);
+        self.postings.deinit(allocator);
+        self.doc_entries.deinit(allocator);
+    }
+
+    fn removeDoc(self: *ScopedInverted, allocator: Allocator, path_bytes: []const u8) ?DocTermStats {
+        const removed = self.doc_entries.fetchRemove(path_bytes) orelse return null;
+        allocator.free(removed.key);
+        const old_stats = removed.value;
+        self.doc_count -|= 1;
+        self.total_tokens -|= old_stats.dl;
+        for (old_stats.terms) |tt| {
+            if (self.postings.getPtr(tt.token)) |pset| {
+                if (pset.fetchRemove(path_bytes)) |rm| {
+                    allocator.free(rm.key);
+                }
+                if (pset.count() == 0) {
+                    if (self.postings.fetchRemove(tt.token)) |rm_tok| {
+                        var empty_set = rm_tok.value;
+                        empty_set.deinit(allocator);
+                        allocator.free(rm_tok.key);
+                    }
+                }
+            }
+        }
+        return old_stats;
+    }
+
+    fn insertDoc(self: *ScopedInverted, allocator: Allocator, path_bytes: []const u8, stats: DocTermStats) Allocator.Error!void {
+        if (stats.terms.len == 0 or stats.dl == 0) return;
+        for (stats.terms) |tt| {
+            const pset = try getOrCreatePostingSet(allocator, &self.postings, tt.token);
+            const gop = try pset.getOrPut(allocator, path_bytes);
+            if (!gop.found_existing) {
+                errdefer _ = pset.remove(path_bytes);
+                gop.key_ptr.* = try allocator.dupe(u8, path_bytes);
+            }
+            gop.value_ptr.* = tt.tf;
+        }
+        const pkey = try allocator.dupe(u8, path_bytes);
+        errdefer allocator.free(pkey);
+        try self.doc_entries.put(allocator, pkey, stats);
+        self.doc_count += 1;
+        self.total_tokens += stats.dl;
+    }
+};
 
 pub const InvalidationEvent = struct {
     sub_id: ?u64,
@@ -91,10 +190,14 @@ const OwnedFtDef = struct {
 
 const PartitionInverted = struct {
     processed_rev: u64 = 0,
-    // token -> set of owned record paths (O(1) insert/remove/intersect)
+    doc_count: u64 = 0,
+    total_tokens: u64 = 0,
+    // token -> (owned record path -> term frequency tf)
     postings: std.StringHashMapUnmanaged(PostingSet) = .empty,
-    // record_path -> list of owned tokens
-    doc_tokens: std.StringHashMapUnmanaged([][]u8) = .empty,
+    // record_path -> DocTermStats (dl + owned (token, tf) slice)
+    doc_tokens: std.StringHashMapUnmanaged(DocTermStats) = .empty,
+    // per-field inverted index scopes for field-restricted Okapi BM25
+    by_field: std.StringHashMapUnmanaged(ScopedInverted) = .empty,
 
     fn clear(self: *PartitionInverted, allocator: Allocator) void {
         var pit = self.postings.iterator();
@@ -109,16 +212,25 @@ const PartitionInverted = struct {
         var dit = self.doc_tokens.iterator();
         while (dit.next()) |e| {
             allocator.free(e.key_ptr.*);
-            for (e.value_ptr.*) |t| allocator.free(t);
-            allocator.free(e.value_ptr.*);
+            e.value_ptr.deinit(allocator);
         }
         self.doc_tokens.clearRetainingCapacity();
+
+        var fit = self.by_field.iterator();
+        while (fit.next()) |e| {
+            allocator.free(e.key_ptr.*);
+            e.value_ptr.deinit(allocator);
+        }
+        self.by_field.clearRetainingCapacity();
+        self.doc_count = 0;
+        self.total_tokens = 0;
     }
 
     fn deinit(self: *PartitionInverted, allocator: Allocator) void {
         self.clear(allocator);
         self.postings.deinit(allocator);
         self.doc_tokens.deinit(allocator);
+        self.by_field.deinit(allocator);
     }
 };
 
@@ -600,6 +712,249 @@ pub const FulltextIndex = struct {
         allocator.free(paths);
     }
 
+    pub fn freeBm25Hits(allocator: Allocator, hits: []Bm25Hit) void {
+        for (hits) |h| h.deinit(allocator);
+        allocator.free(hits);
+    }
+
+    /// Okapi BM25 ranking over `FulltextIndex` (per-field scope when `field_opt != null`,
+    /// or global multi-field scope when `field_opt == null`).
+    /// Returns up to `max_hits` results sorted deterministically by `(score DESC, path ASC)`.
+    pub fn searchBm25Bounded(
+        self: *const FulltextIndex,
+        partition_id: []const u8,
+        query_text: []const u8,
+        field_opt: ?[]const u8,
+        mode: MatchMode,
+        k1: f32,
+        b: f32,
+        max_hits: usize,
+        allocator: Allocator,
+    ) SearchError![]Bm25Hit {
+        @constCast(&self.rwlock).lockShared();
+        defer @constCast(&self.rwlock).unlockShared();
+
+        const part = self.partitions.get(partition_id) orelse return try allocator.alloc(Bm25Hit, 0);
+        const q_tokens = try tokenizeAlloc(allocator, query_text);
+        defer freeTokenSlice(allocator, q_tokens);
+        if (q_tokens.len == 0 or max_hits == 0) return try allocator.alloc(Bm25Hit, 0);
+
+        const scope_postings: *const std.StringHashMapUnmanaged(PostingSet) = if (field_opt) |fld| blk_f: {
+            if (fld.len == 0) break :blk_f &part.postings;
+            const sc = part.by_field.getPtr(fld) orelse return try allocator.alloc(Bm25Hit, 0);
+            break :blk_f &sc.postings;
+        } else &part.postings;
+        const scope_docs: *const std.StringHashMapUnmanaged(DocTermStats) = if (field_opt) |fld| blk_d: {
+            if (fld.len == 0) break :blk_d &part.doc_tokens;
+            const sc = part.by_field.getPtr(fld) orelse return try allocator.alloc(Bm25Hit, 0);
+            break :blk_d &sc.doc_entries;
+        } else &part.doc_tokens;
+        const n_docs: u64 = if (field_opt) |fld| blk_n: {
+            if (fld.len == 0) break :blk_n part.doc_count;
+            const sc = part.by_field.getPtr(fld) orelse return try allocator.alloc(Bm25Hit, 0);
+            break :blk_n sc.doc_count;
+        } else part.doc_count;
+        const total_toks: u64 = if (field_opt) |fld| blk_t: {
+            if (fld.len == 0) break :blk_t part.total_tokens;
+            const sc = part.by_field.getPtr(fld) orelse return try allocator.alloc(Bm25Hit, 0);
+            break :blk_t sc.total_tokens;
+        } else part.total_tokens;
+
+        if (n_docs == 0 or total_toks == 0) return try allocator.alloc(Bm25Hit, 0);
+        const avgdl: f64 = @as(f64, @floatFromInt(total_toks)) / @as(f64, @floatFromInt(n_docs));
+        const n_f: f64 = @floatFromInt(n_docs);
+
+        const ScoredPath = struct { path: []const u8, score: f32 };
+        var scored: std.ArrayList(ScoredPath) = .empty;
+        defer scored.deinit(allocator);
+
+        switch (mode) {
+            .all_terms => {
+                const psets = try allocator.alloc(*const PostingSet, q_tokens.len);
+                defer allocator.free(psets);
+                const idfs = try allocator.alloc(f64, q_tokens.len);
+                defer allocator.free(idfs);
+                var min_idx: usize = 0;
+                for (q_tokens, 0..) |tok, i| {
+                    const ps = scope_postings.getPtr(tok) orelse return try allocator.alloc(Bm25Hit, 0);
+                    if (ps.count() == 0) return try allocator.alloc(Bm25Hit, 0);
+                    psets[i] = ps;
+                    const df_f: f64 = @floatFromInt(ps.count());
+                    idfs[i] = @log(1.0 + (n_f - df_f + 0.5) / (df_f + 0.5));
+                    if (ps.count() < psets[min_idx].count()) min_idx = i;
+                }
+                const base_set = psets[min_idx];
+                var comparisons: usize = 0;
+                var it = base_set.iterator();
+                while (it.next()) |e| {
+                    const p_bytes = e.key_ptr.*;
+                    const dl_f: f64 = @floatFromInt(if (scope_docs.get(p_bytes)) |ds| ds.dl else 1);
+                    const denom_base: f64 = @as(f64, k1) * (1.0 - @as(f64, b) + @as(f64, b) * (dl_f / avgdl));
+                    var total_score: f64 = 0.0;
+                    var in_all = true;
+                    for (psets, 0..) |ps, i| {
+                        comparisons += 1;
+                        if (comparisons > max_search_comparisons) return error.BudgetExceeded;
+                        const tf_u32 = if (i == min_idx) e.value_ptr.* else (ps.get(p_bytes) orelse {
+                            in_all = false;
+                            break;
+                        });
+                        const tf_f: f64 = @floatFromInt(tf_u32);
+                        total_score += idfs[i] * ((tf_f * (@as(f64, k1) + 1.0)) / (tf_f + denom_base));
+                    }
+                    if (in_all) {
+                        if (scored.items.len >= max_search_candidates) return error.BudgetExceeded;
+                        try scored.append(allocator, .{ .path = p_bytes, .score = @floatCast(total_score) });
+                    }
+                }
+            },
+            .any_term => {
+                var acc: std.StringHashMapUnmanaged(f64) = .empty;
+                defer acc.deinit(allocator);
+                var comparisons: usize = 0;
+                for (q_tokens) |tok| {
+                    const ps = scope_postings.getPtr(tok) orelse continue;
+                    if (ps.count() == 0) continue;
+                    const df_f: f64 = @floatFromInt(ps.count());
+                    const idf = @log(1.0 + (n_f - df_f + 0.5) / (df_f + 0.5));
+                    var it = ps.iterator();
+                    while (it.next()) |e| {
+                        comparisons += 1;
+                        if (comparisons > max_search_comparisons) return error.BudgetExceeded;
+                        const p_bytes = e.key_ptr.*;
+                        const tf_f: f64 = @floatFromInt(e.value_ptr.*);
+                        const dl_f: f64 = @floatFromInt(if (scope_docs.get(p_bytes)) |ds| ds.dl else 1);
+                        const denom_base: f64 = @as(f64, k1) * (1.0 - @as(f64, b) + @as(f64, b) * (dl_f / avgdl));
+                        const contrib = idf * ((tf_f * (@as(f64, k1) + 1.0)) / (tf_f + denom_base));
+                        const gop = try acc.getOrPut(allocator, p_bytes);
+                        if (!gop.found_existing) {
+                            if (acc.count() > max_search_candidates) return error.BudgetExceeded;
+                            gop.value_ptr.* = contrib;
+                        } else {
+                            gop.value_ptr.* += contrib;
+                        }
+                    }
+                }
+                try scored.ensureTotalCapacity(allocator, acc.count());
+                var ait = acc.iterator();
+                while (ait.next()) |e| {
+                    scored.appendAssumeCapacity(.{ .path = e.key_ptr.*, .score = @floatCast(e.value_ptr.*) });
+                }
+            },
+        }
+
+        std.mem.sort(ScoredPath, scored.items, {}, struct {
+            fn lessThan(_: void, a: ScoredPath, b_item: ScoredPath) bool {
+                if (a.score != b_item.score) return a.score > b_item.score;
+                return std.mem.order(u8, a.path, b_item.path) == .lt;
+            }
+        }.lessThan);
+
+        const out_len = @min(scored.items.len, max_hits);
+        const out = try allocator.alloc(Bm25Hit, out_len);
+        var init_c: usize = 0;
+        errdefer {
+            for (out[0..init_c]) |h| h.deinit(allocator);
+            allocator.free(out);
+        }
+        for (scored.items[0..out_len], 0..) |s, i| {
+            out[i] = .{
+                .path = .{ .bytes = try allocator.dupe(u8, s.path) },
+                .score = s.score,
+            };
+            init_c += 1;
+        }
+        return out;
+    }
+
+    /// Collects deduplicated candidate paths matching `query_text` (in `field_opt` or global scope)
+    /// WITHOUT pre-RLS truncation or pre-RLS ranking, for strict post-RLS BM25 IDF scoring.
+    pub fn collectStrictRlsCandidates(
+        self: *const FulltextIndex,
+        partition_id: []const u8,
+        query_text: []const u8,
+        field_opt: ?[]const u8,
+        mode: MatchMode,
+        allocator: Allocator,
+    ) Allocator.Error![]Path {
+        @constCast(&self.rwlock).lockShared();
+        defer @constCast(&self.rwlock).unlockShared();
+
+        const part = self.partitions.get(partition_id) orelse return try allocator.alloc(Path, 0);
+        const q_tokens = try tokenizeAlloc(allocator, query_text);
+        defer freeTokenSlice(allocator, q_tokens);
+        if (q_tokens.len == 0) return try allocator.alloc(Path, 0);
+
+        const scope_postings: *const std.StringHashMapUnmanaged(PostingSet) = if (field_opt) |fld| blk_f: {
+            if (fld.len == 0) break :blk_f &part.postings;
+            const sc = part.by_field.getPtr(fld) orelse return try allocator.alloc(Path, 0);
+            break :blk_f &sc.postings;
+        } else &part.postings;
+
+        var result_paths: std.ArrayList([]const u8) = .empty;
+        defer result_paths.deinit(allocator);
+
+        switch (mode) {
+            .all_terms => {
+                const psets = try allocator.alloc(*const PostingSet, q_tokens.len);
+                defer allocator.free(psets);
+                var min_idx: usize = 0;
+                for (q_tokens, 0..) |tok, i| {
+                    const ps = scope_postings.getPtr(tok) orelse return try allocator.alloc(Path, 0);
+                    if (ps.count() == 0) return try allocator.alloc(Path, 0);
+                    psets[i] = ps;
+                    if (ps.count() < psets[min_idx].count()) min_idx = i;
+                }
+                var kit = psets[min_idx].keyIterator();
+                while (kit.next()) |k| {
+                    const pb = k.*;
+                    var ok = true;
+                    for (psets, 0..) |ps, i| {
+                        if (i == min_idx) continue;
+                        if (!ps.contains(pb)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) try result_paths.append(allocator, pb);
+                }
+            },
+            .any_term => {
+                var seen: std.StringHashMapUnmanaged(void) = .empty;
+                defer seen.deinit(allocator);
+                for (q_tokens) |tok| {
+                    const ps = scope_postings.getPtr(tok) orelse continue;
+                    var kit = ps.keyIterator();
+                    while (kit.next()) |k| {
+                        const pb = k.*;
+                        const gop = try seen.getOrPut(allocator, pb);
+                        if (!gop.found_existing) {
+                            try result_paths.append(allocator, pb);
+                        }
+                    }
+                }
+            },
+        }
+
+        std.mem.sort([]const u8, result_paths.items, {}, struct {
+            fn lessThan(_: void, a: []const u8, b_item: []const u8) bool {
+                return std.mem.order(u8, a, b_item) == .lt;
+            }
+        }.lessThan);
+
+        const out = try allocator.alloc(Path, result_paths.items.len);
+        var init_c: usize = 0;
+        errdefer {
+            for (out[0..init_c]) |p| p.deinit(allocator);
+            allocator.free(out);
+        }
+        for (result_paths.items, 0..) |pb, i| {
+            out[i] = .{ .bytes = try allocator.dupe(u8, pb) };
+            init_c += 1;
+        }
+        return out;
+    }
+
     fn rebuildPartitionFromSnapshot(self: *FulltextIndex, partition_id: []const u8, part: *PartitionInverted) anyerror!void {
         part.clear(self.allocator);
 
@@ -643,37 +998,61 @@ pub const FulltextIndex = struct {
         new_doc_opt: ?Value,
         revision: u64,
     ) Allocator.Error!usize {
-        // 1. Extract new tokens for matching fulltext indexes
-        const new_tokens = if (new_doc_opt) |doc|
-            try self.extractTokensForRecord(record_path, doc)
+        // 1. Extract global + per-field (token, tf) counts for matching fulltext indexes
+        const new_global = if (new_doc_opt) |doc|
+            try self.extractTokenStatsForRecord(record_path, doc, null)
         else
-            try self.allocator.alloc([]u8, 0);
-        var new_tokens_owned = true;
-        defer if (new_tokens_owned) freeTokenSlice(self.allocator, new_tokens);
+            DocTermStats{};
+        var new_global_owned = true;
+        defer if (new_global_owned) new_global.deinit(self.allocator);
 
-        // 2. Remove old tokens from inverted postings
-        var old_tokens: [][]u8 = &.{};
-        var old_tokens_owned = false;
-        defer if (old_tokens_owned) freeTokenSlice(self.allocator, old_tokens);
+        // 2. Remove old tokens from global postings + doc_tokens
+        var old_global: DocTermStats = .{};
+        var old_global_owned = false;
+        defer if (old_global_owned) old_global.deinit(self.allocator);
 
         if (part.doc_tokens.fetchRemove(record_path.bytes)) |removed| {
             self.allocator.free(removed.key);
-            old_tokens = removed.value;
-            old_tokens_owned = true;
-            for (old_tokens) |tok| {
-                if (part.postings.getPtr(tok)) |pset| {
+            old_global = removed.value;
+            old_global_owned = true;
+            part.doc_count -|= 1;
+            part.total_tokens -|= old_global.dl;
+            for (old_global.terms) |tt| {
+                if (part.postings.getPtr(tt.token)) |pset| {
                     if (pset.fetchRemove(record_path.bytes)) |rm| {
                         self.allocator.free(rm.key);
                     }
                     // Prune empty posting sets immediately so vocabulary churn on a single
                     // document cannot retain unbounded dead token keys in RAM.
                     if (pset.count() == 0) {
-                        if (part.postings.fetchRemove(tok)) |rm_tok| {
+                        if (part.postings.fetchRemove(tt.token)) |rm_tok| {
                             var empty_set = rm_tok.value;
                             empty_set.deinit(self.allocator);
                             self.allocator.free(rm_tok.key);
                         }
                     }
+                }
+            }
+        }
+
+        // 2b. Remove old per-field stats from all existing field scopes (pruning empty scopes cleanly)
+        {
+            var empty_fields: std.ArrayList([]const u8) = .empty;
+            defer empty_fields.deinit(self.allocator);
+            var fit = part.by_field.iterator();
+            while (fit.next()) |fe| {
+                if (fe.value_ptr.removeDoc(self.allocator, record_path.bytes)) |old_fs| {
+                    old_fs.deinit(self.allocator);
+                }
+                if (fe.value_ptr.doc_count == 0 and fe.value_ptr.postings.count() == 0) {
+                    try empty_fields.append(self.allocator, fe.key_ptr.*);
+                }
+            }
+            for (empty_fields.items) |ef_name| {
+                if (part.by_field.fetchRemove(ef_name)) |rm_f| {
+                    var sc = rm_f.value;
+                    sc.deinit(self.allocator);
+                    self.allocator.free(rm_f.key);
                 }
             }
         }
@@ -687,46 +1066,79 @@ pub const FulltextIndex = struct {
         if (self.hooks.items.len > 0) {
             var old_set: std.StringHashMapUnmanaged(void) = .empty;
             defer old_set.deinit(self.allocator);
-            try old_set.ensureTotalCapacity(self.allocator, @intCast(old_tokens.len));
-            for (old_tokens) |ot| {
-                old_set.putAssumeCapacity(ot, {});
+            try old_set.ensureTotalCapacity(self.allocator, @intCast(old_global.terms.len));
+            for (old_global.terms) |ot| {
+                old_set.putAssumeCapacity(ot.token, {});
             }
 
             var new_set: std.StringHashMapUnmanaged(void) = .empty;
             defer new_set.deinit(self.allocator);
-            try new_set.ensureTotalCapacity(self.allocator, @intCast(new_tokens.len));
-            for (new_tokens) |nt| {
-                new_set.putAssumeCapacity(nt, {});
+            try new_set.ensureTotalCapacity(self.allocator, @intCast(new_global.terms.len));
+            for (new_global.terms) |nt| {
+                new_set.putAssumeCapacity(nt.token, {});
             }
 
-            for (old_tokens) |ot| {
-                if (!new_set.contains(ot)) {
-                    try changed.append(self.allocator, ot);
-                    try changed_set.put(self.allocator, ot, {});
+            for (old_global.terms) |ot| {
+                if (!new_set.contains(ot.token)) {
+                    try changed.append(self.allocator, ot.token);
+                    try changed_set.put(self.allocator, ot.token, {});
                 }
             }
-            for (new_tokens) |nt| {
-                if (!old_set.contains(nt)) {
-                    try changed.append(self.allocator, nt);
-                    try changed_set.put(self.allocator, nt, {});
+            for (new_global.terms) |nt| {
+                if (!old_set.contains(nt.token)) {
+                    try changed.append(self.allocator, nt.token);
+                    try changed_set.put(self.allocator, nt.token, {});
                 }
             }
         }
 
-        // 4. Insert new tokens into postings + doc_tokens
-        if (new_tokens.len > 0) {
-            for (new_tokens) |tok| {
-                const pset = try getOrCreatePostingSet(self.allocator, &part.postings, tok);
+        // 4. Insert new global tokens into postings + doc_tokens
+        if (new_global.terms.len > 0 and new_global.dl > 0) {
+            for (new_global.terms) |tt| {
+                const pset = try getOrCreatePostingSet(self.allocator, &part.postings, tt.token);
                 const gop = try pset.getOrPut(self.allocator, record_path.bytes);
                 if (!gop.found_existing) {
                     errdefer _ = pset.remove(record_path.bytes);
                     gop.key_ptr.* = try self.allocator.dupe(u8, record_path.bytes);
                 }
+                gop.value_ptr.* = tt.tf;
             }
             const pkey = try self.allocator.dupe(u8, record_path.bytes);
             errdefer self.allocator.free(pkey);
-            try part.doc_tokens.put(self.allocator, pkey, new_tokens);
-            new_tokens_owned = false;
+            try part.doc_tokens.put(self.allocator, pkey, new_global);
+            part.doc_count += 1;
+            part.total_tokens += new_global.dl;
+            new_global_owned = false;
+        }
+
+        // 4b. Insert new per-field tokens for each declared field in matching fulltext defs
+        if (new_doc_opt) |doc| {
+            if (doc == .object) {
+                var seen_fields: std.StringHashMapUnmanaged(void) = .empty;
+                defer seen_fields.deinit(self.allocator);
+                for (self.defs.items) |def| {
+                    if (!BoundaryRegistry.matchCollectionOrRecordPattern(def.collection_pattern, record_path)) continue;
+                    for (def.fields) |f| {
+                        const fgop = try seen_fields.getOrPut(self.allocator, f.name);
+                        if (fgop.found_existing) continue;
+                        const fv = index_mod.getFieldByName(doc, f.name);
+                        if (fv == .absent) continue;
+                        const fstats = try collectValueTokenStats(self.allocator, fv);
+                        var fstats_owned = true;
+                        defer if (fstats_owned) fstats.deinit(self.allocator);
+                        if (fstats.terms.len > 0 and fstats.dl > 0) {
+                            const sgop = try part.by_field.getOrPut(self.allocator, f.name);
+                            if (!sgop.found_existing) {
+                                errdefer _ = part.by_field.remove(f.name);
+                                sgop.key_ptr.* = try self.allocator.dupe(u8, f.name);
+                                sgop.value_ptr.* = .{};
+                            }
+                            try sgop.value_ptr.insertDoc(self.allocator, record_path.bytes, fstats);
+                            fstats_owned = false;
+                        }
+                    }
+                }
+            }
         }
 
         if (changed.items.len == 0 or self.hooks.items.len == 0) {
@@ -779,33 +1191,48 @@ pub const FulltextIndex = struct {
         return emitted;
     }
 
-    fn extractTokensForRecord(self: *const FulltextIndex, record_path: Path, doc: Value) Allocator.Error![][]u8 {
-        if (doc != .object) return try self.allocator.alloc([]u8, 0);
+    fn extractTokenStatsForRecord(self: *const FulltextIndex, record_path: Path, doc: Value, only_field: ?[]const u8) Allocator.Error!DocTermStats {
+        if (doc != .object) return .{};
 
-        var uniq: std.StringHashMapUnmanaged(void) = .empty;
-        defer uniq.deinit(self.allocator);
-        var list: std.ArrayList([]u8) = .empty;
-        errdefer {
-            for (list.items) |t| self.allocator.free(t);
-            list.deinit(self.allocator);
+        var counts: std.StringHashMapUnmanaged(u32) = .empty;
+        defer {
+            var kit = counts.keyIterator();
+            while (kit.next()) |k| self.allocator.free(k.*);
+            counts.deinit(self.allocator);
         }
+        var dl: u32 = 0;
 
-        for (self.defs.items) |def| {
-            if (!BoundaryRegistry.matchCollectionOrRecordPattern(def.collection_pattern, record_path)) continue;
-            if (def.fields.len == 0) {
-                // Index all string fields in object
-                try collectValueTokens(self.allocator, doc, &uniq, &list);
-            } else {
-                for (def.fields) |f| {
-                    const fv = index_mod.getFieldByName(doc, f.name);
-                    if (fv != .absent) {
-                        try collectValueTokens(self.allocator, fv, &uniq, &list);
+        if (only_field) |fld| {
+            const fv = index_mod.getFieldByName(doc, fld);
+            if (fv != .absent) {
+                try collectValueTokenCounts(self.allocator, fv, &counts, &dl);
+            }
+        } else {
+            for (self.defs.items) |def| {
+                if (!BoundaryRegistry.matchCollectionOrRecordPattern(def.collection_pattern, record_path)) continue;
+                if (def.fields.len == 0) {
+                    try collectValueTokenCounts(self.allocator, doc, &counts, &dl);
+                } else {
+                    for (def.fields) |f| {
+                        const fv = index_mod.getFieldByName(doc, f.name);
+                        if (fv != .absent) {
+                            try collectValueTokenCounts(self.allocator, fv, &counts, &dl);
+                        }
                     }
                 }
             }
         }
 
-        return list.toOwnedSlice(self.allocator);
+        if (counts.count() == 0 or dl == 0) return .{};
+        const terms = try self.allocator.alloc(TermTf, counts.count());
+        var i: usize = 0;
+        var it = counts.iterator();
+        while (it.next()) |e| {
+            terms[i] = .{ .token = e.key_ptr.*, .tf = e.value_ptr.* };
+            i += 1;
+        }
+        counts.clearRetainingCapacity(); // ownership of keys transferred to `terms`
+        return .{ .dl = dl, .terms = terms };
     }
 
     fn getOrCreatePartition(self: *FulltextIndex, partition_id: []const u8) Allocator.Error!*PartitionInverted {
@@ -872,6 +1299,122 @@ fn tokenizeIntoSet(
             try list.append(allocator, dup);
         }
     }
+}
+
+pub fn collectValueTokenStats(allocator: Allocator, val: Value) Allocator.Error!DocTermStats {
+    var counts: std.StringHashMapUnmanaged(u32) = .empty;
+    defer {
+        var kit = counts.keyIterator();
+        while (kit.next()) |k| allocator.free(k.*);
+        counts.deinit(allocator);
+    }
+    var dl: u32 = 0;
+    try collectValueTokenCounts(allocator, val, &counts, &dl);
+    if (counts.count() == 0 or dl == 0) return .{};
+    const terms = try allocator.alloc(TermTf, counts.count());
+    var i: usize = 0;
+    var it = counts.iterator();
+    while (it.next()) |e| {
+        terms[i] = .{ .token = e.key_ptr.*, .tf = e.value_ptr.* };
+        i += 1;
+    }
+    counts.clearRetainingCapacity();
+    return .{ .dl = dl, .terms = terms };
+}
+
+fn tokenizeIntoCounts(
+    allocator: Allocator,
+    text: []const u8,
+    counts: *std.StringHashMapUnmanaged(u32),
+    dl: *u32,
+) Allocator.Error!void {
+    var tok: std.ArrayList(u8) = .empty;
+    defer tok.deinit(allocator);
+
+    for (text) |c| {
+        const is_alnum = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c >= 0x80;
+        if (is_alnum) {
+            const lc = if (c >= 'A' and c <= 'Z') c + 32 else c;
+            if (tok.items.len < 128) {
+                try tok.append(allocator, lc);
+            }
+        } else if (tok.items.len > 0) {
+            if (dl.* < max_fulltext_tokens_per_doc) {
+                dl.* +|= 1;
+                const gop = try counts.getOrPut(allocator, tok.items);
+                if (!gop.found_existing) {
+                    errdefer _ = counts.remove(tok.items);
+                    gop.key_ptr.* = try allocator.dupe(u8, tok.items);
+                    gop.value_ptr.* = 1;
+                } else {
+                    gop.value_ptr.* +|= 1;
+                }
+            }
+            tok.clearRetainingCapacity();
+        }
+    }
+    if (tok.items.len > 0 and dl.* < max_fulltext_tokens_per_doc) {
+        dl.* +|= 1;
+        const gop = try counts.getOrPut(allocator, tok.items);
+        if (!gop.found_existing) {
+            errdefer _ = counts.remove(tok.items);
+            gop.key_ptr.* = try allocator.dupe(u8, tok.items);
+            gop.value_ptr.* = 1;
+        } else {
+            gop.value_ptr.* +|= 1;
+        }
+    }
+}
+
+pub fn collectValueTokenCounts(
+    allocator: Allocator,
+    val: Value,
+    counts: *std.StringHashMapUnmanaged(u32),
+    dl: *u32,
+) Allocator.Error!void {
+    switch (val) {
+        .string => |s| try tokenizeIntoCounts(allocator, s, counts, dl),
+        .array => |items| {
+            for (items) |it| {
+                try collectValueTokenCounts(allocator, it, counts, dl);
+            }
+        },
+        .object => |fields| {
+            for (fields) |f| {
+                try collectValueTokenCounts(allocator, f.value, counts, dl);
+            }
+        },
+        else => {},
+    }
+}
+
+/// Computes exact Okapi BM25 score for a document given query term frequencies `q_tfs`,
+/// document frequencies `q_dfs`, corpus size `n_docs`, average document length `avgdl`,
+/// document length `dl`, and BM25 parameters `(k1, b)`.
+pub fn computeOkapiBm25(
+    q_tfs: []const u32,
+    q_dfs: []const u64,
+    n_docs: u64,
+    avgdl: f64,
+    dl: u32,
+    k1: f32,
+    b: f32,
+) f32 {
+    if (n_docs == 0 or avgdl <= 0.0 or dl == 0) return 0.0;
+    const n_f: f64 = @floatFromInt(n_docs);
+    const dl_f: f64 = @floatFromInt(dl);
+    const k1_f: f64 = k1;
+    const b_f: f64 = b;
+    const denom_base = k1_f * (1.0 - b_f + b_f * (dl_f / avgdl));
+    var score: f64 = 0.0;
+    for (q_tfs, q_dfs) |tf, df| {
+        if (tf == 0 or df == 0) continue;
+        const df_f: f64 = @floatFromInt(df);
+        const tf_f: f64 = @floatFromInt(tf);
+        const idf = @log(1.0 + (n_f - df_f + 0.5) / (df_f + 0.5));
+        score += idf * ((tf_f * (k1_f + 1.0)) / (tf_f + denom_base));
+    }
+    return @floatCast(score);
 }
 
 fn collectValueTokens(

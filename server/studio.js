@@ -3,6 +3,7 @@
 const state = {
   tab: "explorer",
   items: [],
+  groups: null,
   selectedPath: null,
   selectedGeneration: null,
   selectedRevision: null,
@@ -363,8 +364,16 @@ function clearAllFilters() {
 }
 
 function parseFilterValue(raw, op) {
+  if (op === "startsWith") {
+    return String(raw ?? "");
+  }
   const s = String(raw ?? "").trim();
-  if (op === "in") {
+  if (op === "exists") {
+    const low = s.toLowerCase();
+    if (low === "false" || low === "0") return false;
+    return true;
+  }
+  if (op === "in" || op === "not-in" || op === "array-contains-any") {
     if (s.startsWith("[")) {
       try {
         const parsed = JSON.parse(s);
@@ -400,20 +409,33 @@ function renderFilters() {
     return;
   }
   wrap.classList.add("open");
-  const ops = ["==", "!=", "<", "<=", ">", ">=", "in", "array_contains"];
+  const ops = [
+    "==",
+    "!=",
+    "<",
+    "<=",
+    ">",
+    ">=",
+    "in",
+    "not-in",
+    "array_contains",
+    "array-contains-any",
+    "startsWith",
+    "exists",
+  ];
   wrap.innerHTML = state.filters.map((f, idx) => `
     <div class="filter-row" data-filter-idx="${idx}">
       <span style="font-size:11px;font-family:var(--mono);color:var(--brand-2);width:42px">${idx === 0 ? "WHERE" : "AND"}</span>
       <input type="text" data-f-part="field" value="${escapeHtml(f.field)}" placeholder="field (e.g. status)" style="width:165px;font-family:var(--mono)" />
-      <select data-f-part="op" style="width:132px;font-family:var(--mono)">
+      <select data-f-part="op" style="width:154px;font-family:var(--mono)">
         ${ops.map((o) => `<option value="${escapeHtml(o)}" ${f.op === o ? "selected" : ""}>${escapeHtml(o)}</option>`).join("")}
       </select>
-      <input type="text" data-f-part="rawVal" value="${escapeHtml(f.rawVal)}" placeholder='value (e.g. active, 42, ["a","b"], {"$ts":...})' style="flex:1;min-width:190px;font-family:var(--mono)" />
+      <input type="text" data-f-part="rawVal" value="${escapeHtml(f.rawVal)}" placeholder='value (e.g. active, 42, true, ["a","b"])' style="flex:1;min-width:190px;font-family:var(--mono)" />
       <button type="button" class="btn btn-ghost btn-xs" data-remove-filter="${idx}" title="Remove filter">×</button>
     </div>
   `).join("") + `
     <div style="display:flex;justify-content:space-between;align-items:center;margin-top:2px">
-      <span style="font-size:11px;color:var(--dim)">Numbers, booleans, JSON arrays &amp; typed envelopes (<code>{"$ts":...}</code>, <code>{"$f64":...}</code>, <code>{"$ref":...}</code>) are auto-parsed.</span>
+      <span style="font-size:11px;color:var(--dim)"><code>startsWith</code> keeps raw strings, <code>exists</code> parses boolean, <code>in</code>/<code>not-in</code>/<code>array-contains-any</code> accept JSON or comma lists.</span>
       <button type="button" class="btn btn-ghost btn-xs" data-action="clearAllFilters">Clear all</button>
     </div>
   `;
@@ -504,6 +526,96 @@ function openRlsSimulatorInExplorer() {
    Build Query Body & Snippets
    =========================== */
 
+function parseAggExprsInput(raw, strictValidate = false) {
+  const s = String(raw || "").trim();
+  if (!s) return [];
+  if (s.startsWith("[")) {
+    try {
+      const arr = JSON.parse(s);
+      if (Array.isArray(arr)) return arr;
+    } catch (e) {
+      if (strictValidate) throw new Error("Invalid aggregations JSON: " + e.message);
+      return [];
+    }
+  }
+  const out = [];
+  const validOps = new Set(["count", "sum", "avg", "min", "max"]);
+  for (const part of s.split(",")) {
+    const item = part.trim();
+    if (!item) continue;
+    const eqIdx = item.indexOf("=");
+    let alias = "";
+    let rhs = item;
+    if (eqIdx > 0) {
+      alias = item.slice(0, eqIdx).trim();
+      rhs = item.slice(eqIdx + 1).trim();
+    }
+    const colIdx = rhs.indexOf(":");
+    const op = (colIdx >= 0 ? rhs.slice(0, colIdx) : rhs).trim().toLowerCase();
+    const field = colIdx >= 0 ? rhs.slice(colIdx + 1).trim() : "";
+    if (!validOps.has(op)) {
+      if (strictValidate) throw new Error(`Invalid aggregation "${item}"; expected alias=count or alias=sum|avg|min|max:field`);
+      continue;
+    }
+    if (op !== "count" && !field) {
+      if (strictValidate) throw new Error(`Aggregation "${item}" requires a field (e.g. total=${op}:amount)`);
+      continue;
+    }
+    const effAlias = alias || (field ? `${op}_${field}` : op);
+    out.push(field ? { alias: effAlias, op, field } : { alias: effAlias, op });
+  }
+  return out;
+}
+
+function updateGeoModeRows() {
+  const mode = (document.getElementById("qGeoMode") && document.getElementById("qGeoMode").value) || "";
+  const nearRow = document.getElementById("qGeoNearRow");
+  const boxRow = document.getElementById("qGeoBoxRow");
+  if (nearRow) nearRow.style.display = mode === "near" ? "flex" : "none";
+  if (boxRow) boxRow.style.display = mode === "within_box" ? "flex" : "none";
+}
+
+function updateAdvModesBadge() {
+  const badge = document.getElementById("advModesBadge");
+  if (!badge) return;
+  const tags = [];
+  if ((document.getElementById("qCgId")?.value || "").trim()) tags.push("CG");
+  if ((document.getElementById("qGeoMode")?.value || "").trim()) tags.push("Geo");
+  if (
+    document.getElementById("qHybridEnabled")?.checked ||
+    document.getElementById("qBm25Only")?.checked ||
+    (document.getElementById("qVecField")?.value || "").trim()
+  ) {
+    tags.push("Hybrid");
+  }
+  if ((document.getElementById("qAggExprs")?.value || "").trim()) tags.push("Agg");
+  badge.textContent = tags.length > 0 ? `(${tags.join("·")})` : "";
+}
+
+function resetAdvQueryModes() {
+  const clearIds = [
+    "qCgId", "qCgScope", "qCgMinDepth", "qCgMaxDepth",
+    "qGeoField", "qGeoLat", "qGeoLng", "qGeoRadius",
+    "qGeoMinLat", "qGeoMinLng", "qGeoMaxLat", "qGeoMaxLng",
+    "qVecField", "qVecValues", "qRrfK", "qBm25Weight", "qVecWeight",
+    "qAggExprs", "qAggGroupBy", "qAggOrderBy", "qAggGroupLimit",
+  ];
+  for (const id of clearIds) {
+    const el = document.getElementById(id);
+    if (el) el.value = "";
+  }
+  if (document.getElementById("qGeoMode")) document.getElementById("qGeoMode").value = "";
+  if (document.getElementById("qFtMatchMode")) document.getElementById("qFtMatchMode").value = "all_terms";
+  for (const cbId of ["qHybridEnabled", "qBm25Only", "qFulltextScore"]) {
+    const cb = document.getElementById(cbId);
+    if (cb) cb.checked = false;
+  }
+  updateGeoModeRows();
+  updateAdvModesBadge();
+  updateSdkSnippets();
+  toast("Reset advanced query modes", "ok");
+}
+
 function buildQueryRequestBody(includeCursor = true, strictValidate = false) {
   const collection = document.getElementById("qCol").value.trim();
   const orderField = document.getElementById("qOrderField").value.trim();
@@ -511,6 +623,7 @@ function buildQueryRequestBody(includeCursor = true, strictValidate = false) {
   const limit = parseInt(document.getElementById("qLimit").value, 10) || 50;
   const ftField = document.getElementById("qFtField").value.trim();
   const ftText = document.getElementById("qFtText").value.trim();
+  const ftMatchMode = (document.getElementById("qFtMatchMode")?.value || "all_terms").trim();
 
   const filters = [];
   for (const f of state.filters) {
@@ -524,14 +637,139 @@ function buildQueryRequestBody(includeCursor = true, strictValidate = false) {
   }
 
   const body = {
-    collection,
     filters,
     order_by: orderField ? [{ field: orderField, direction: orderDir }] : [],
     limit,
   };
+  if (collection) {
+    body.collection = collection;
+  }
 
+  // Collection Group
+  const cgId = (document.getElementById("qCgId")?.value || "").trim();
+  if (cgId) {
+    const cgScope = (document.getElementById("qCgScope")?.value || "").trim();
+    const minDRaw = (document.getElementById("qCgMinDepth")?.value || "").trim();
+    const maxDRaw = (document.getElementById("qCgMaxDepth")?.value || "").trim();
+    const minD = minDRaw ? parseInt(minDRaw, 10) : null;
+    const maxD = maxDRaw ? parseInt(maxDRaw, 10) : null;
+    if (strictValidate && minD !== null && (minD < 2 || minD > 32)) {
+      throw new Error("Collection Group min_depth must be 2..32");
+    }
+    if (strictValidate && maxD !== null && (maxD < 2 || maxD > 32)) {
+      throw new Error("Collection Group max_depth must be 2..32");
+    }
+    if (cgScope || minD !== null || maxD !== null) {
+      const cgObj = { collection_id: cgId };
+      if (cgScope) cgObj.scope_prefix = cgScope;
+      if (minD !== null) cgObj.min_depth = minD;
+      if (maxD !== null) cgObj.max_depth = maxD;
+      body.collection_group = cgObj;
+    } else {
+      body.collection_group = cgId;
+    }
+  } else if (!body.collection) {
+    body.collection = "";
+  }
+
+  // Fulltext
   if (ftText) {
     body.fulltext = ftField ? { field: ftField, text: ftText } : { text: ftText };
+    if (ftMatchMode && ftMatchMode !== "all_terms") {
+      body.fulltext.match_mode = ftMatchMode;
+    }
+  }
+
+  // Vector
+  const vecField = (document.getElementById("qVecField")?.value || "").trim();
+  const vecRaw = (document.getElementById("qVecValues")?.value || "").trim();
+  if (vecField || vecRaw) {
+    if (vecField && vecRaw) {
+      try {
+        const parsed = JSON.parse(vecRaw);
+        if (!Array.isArray(parsed) || parsed.length === 0) {
+          if (strictValidate) throw new Error("Vector values must be a non-empty JSON number array");
+        } else {
+          body.vector = { field: vecField, values: parsed };
+        }
+      } catch (e) {
+        if (strictValidate) throw new Error("Invalid vector JSON array: " + e.message);
+      }
+    } else if (strictValidate) {
+      throw new Error("Vector query requires both vector field and JSON array values");
+    }
+  }
+
+  // Hybrid RRF / BM25 scoring
+  const hybridOn = Boolean(document.getElementById("qHybridEnabled")?.checked);
+  const bm25Only = Boolean(document.getElementById("qBm25Only")?.checked);
+  const ftScore = Boolean(document.getElementById("qFulltextScore")?.checked);
+  if (hybridOn || bm25Only) {
+    const rrfKRaw = (document.getElementById("qRrfK")?.value || "").trim();
+    const bm25WRaw = (document.getElementById("qBm25Weight")?.value || "").trim();
+    const vecWRaw = (document.getElementById("qVecWeight")?.value || "").trim();
+    const rrfK = rrfKRaw ? parseInt(rrfKRaw, 10) : 60;
+    const bm25W = bm25WRaw ? Number(bm25WRaw) : 1.0;
+    const vecW = bm25Only ? 0.0 : (vecWRaw ? Number(vecWRaw) : 1.0);
+    body.hybrid = {
+      rrf_k: Number.isFinite(rrfK) && rrfK > 0 ? rrfK : 60,
+      bm25_weight: Number.isFinite(bm25W) ? bm25W : 1.0,
+      vector_weight: Number.isFinite(vecW) ? vecW : 1.0,
+      bm25_only: bm25Only,
+    };
+  }
+  if (ftScore) {
+    body.fulltext_score = true;
+  }
+
+  // Geo / Spatial
+  const geoMode = (document.getElementById("qGeoMode")?.value || "").trim();
+  if (geoMode) {
+    const geoField = (document.getElementById("qGeoField")?.value || "").trim() || "loc";
+    if (geoMode === "near") {
+      const lat = Number(document.getElementById("qGeoLat")?.value);
+      const lng = Number(document.getElementById("qGeoLng")?.value);
+      const rad = Number(document.getElementById("qGeoRadius")?.value);
+      if (Number.isFinite(lat) && Number.isFinite(lng) && Number.isFinite(rad) && rad > 0) {
+        body.geo = { field: geoField, near: { lat, lng, radius_meters: rad } };
+      } else if (strictValidate) {
+        throw new Error("Geo near query requires finite lat, lng, and radius_meters > 0");
+      }
+    } else if (geoMode === "within_box") {
+      const minLat = Number(document.getElementById("qGeoMinLat")?.value);
+      const minLng = Number(document.getElementById("qGeoMinLng")?.value);
+      const maxLat = Number(document.getElementById("qGeoMaxLat")?.value);
+      const maxLng = Number(document.getElementById("qGeoMaxLng")?.value);
+      if (Number.isFinite(minLat) && Number.isFinite(minLng) && Number.isFinite(maxLat) && Number.isFinite(maxLng)) {
+        body.geo = { field: geoField, within_box: { min_lat: minLat, min_lng: minLng, max_lat: maxLat, max_lng: maxLng } };
+      } else if (strictValidate) {
+        throw new Error("Geo within_box query requires finite min_lat, min_lng, max_lat, max_lng");
+      }
+    }
+  }
+
+  // Server Aggregations
+  const aggExprs = parseAggExprsInput(document.getElementById("qAggExprs")?.value, strictValidate);
+  if (aggExprs.length > 0) {
+    body.aggregations = aggExprs;
+    const gbRaw = (document.getElementById("qAggGroupBy")?.value || "").trim();
+    if (gbRaw) {
+      const gb = gbRaw.split(",").map((x) => x.trim()).filter(Boolean);
+      if (gb.length > 0) body.group_by = gb;
+    }
+    const gobRaw = (document.getElementById("qAggOrderBy")?.value || "").trim();
+    if (gobRaw) {
+      const gob = gobRaw.split(",").map((x) => {
+        const [fld, dir] = x.trim().split(":");
+        return fld ? { field: fld.trim(), direction: dir && dir.trim().toLowerCase() === "desc" ? "desc" : "asc" } : null;
+      }).filter(Boolean);
+      if (gob.length > 0) body.group_order_by = gob;
+    }
+    const glRaw = (document.getElementById("qAggGroupLimit")?.value || "").trim();
+    if (glRaw) {
+      const gl = parseInt(glRaw, 10);
+      if (Number.isFinite(gl) && gl > 0) body.group_limit = gl;
+    }
   }
 
   if (includeCursor && state.pageCursor) {
@@ -548,18 +786,63 @@ function buildQueryRequestBody(includeCursor = true, strictValidate = false) {
 
 function updateSdkSnippets() {
   const body = buildQueryRequestBody(true, false);
-  const lines = [`const res = await db`, `  .collection(${JSON.stringify(body.collection)})`];
-  for (const f of body.filters) {
+  const lines = [`const res = await db`];
+  if (body.collection_group) {
+    if (typeof body.collection_group === "string") {
+      lines.push(`  .collectionGroup(${JSON.stringify(body.collection_group)})`);
+    } else {
+      const opts = {};
+      if (body.collection_group.scope_prefix) opts.scopePrefix = body.collection_group.scope_prefix;
+      if (body.collection_group.min_depth !== undefined) opts.minDepth = body.collection_group.min_depth;
+      if (body.collection_group.max_depth !== undefined) opts.maxDepth = body.collection_group.max_depth;
+      lines.push(`  .collectionGroup(${JSON.stringify(body.collection_group.collection_id)}, ${JSON.stringify(opts)})`);
+    }
+  } else {
+    lines.push(`  .collection(${JSON.stringify(body.collection || "")})`);
+  }
+  for (const f of body.filters || []) {
     lines.push(`  .where(${JSON.stringify(f.field)}, ${JSON.stringify(f.op)}, ${JSON.stringify(f.value)})`);
   }
   if (body.fulltext) {
-    lines.push(`  .fulltext(${JSON.stringify(body.fulltext.field || "")}, ${JSON.stringify(body.fulltext.text)})`);
+    const mmArg = body.fulltext.match_mode ? `, { matchMode: ${JSON.stringify(body.fulltext.match_mode)} }` : "";
+    lines.push(`  .fulltext(${JSON.stringify(body.fulltext.field || "")}, ${JSON.stringify(body.fulltext.text)}${mmArg})`);
   }
-  for (const ob of body.order_by) {
-    lines.push(`  .orderBy(${JSON.stringify(ob.field)}, ${JSON.stringify(ob.direction)})`);
+  if (body.vector) {
+    lines.push(`  .vector(${JSON.stringify(body.vector.field)}, ${JSON.stringify(body.vector.values)})`);
   }
-  if (body.limit) {
-    lines.push(`  .limit(${body.limit})`);
+  if (body.hybrid) {
+    lines.push(`  .hybrid(${JSON.stringify(body.hybrid)})`);
+  } else if (body.fulltext_score) {
+    lines.push(`  .fulltextScore(true)`);
+  }
+  if (body.geo) {
+    if (body.geo.near) {
+      lines.push(`  .nearGeo(${JSON.stringify(body.geo.field)}, ${body.geo.near.lat}, ${body.geo.near.lng}, ${body.geo.near.radius_meters})`);
+    } else if (body.geo.within_box) {
+      const b = body.geo.within_box;
+      lines.push(`  .withinBox(${JSON.stringify(body.geo.field)}, ${b.min_lat}, ${b.min_lng}, ${b.max_lat}, ${b.max_lng})`);
+    }
+  }
+  if (body.group_by && body.group_by.length > 0) {
+    lines.push(`  .groupBy(${body.group_by.map((g) => JSON.stringify(g)).join(", ")})`);
+  }
+  if (body.aggregations && body.aggregations.length > 0) {
+    lines.push(`  .aggregate(${JSON.stringify(body.aggregations)})`);
+    if (body.group_order_by && body.group_order_by.length > 0) {
+      for (const ob of body.group_order_by) {
+        lines.push(`  .groupOrderBy(${JSON.stringify(ob.field)}, ${JSON.stringify(ob.direction)})`);
+      }
+    }
+    if (body.group_limit) {
+      lines.push(`  .groupLimit(${body.group_limit})`);
+    }
+  } else {
+    for (const ob of body.order_by || []) {
+      lines.push(`  .orderBy(${JSON.stringify(ob.field)}, ${JSON.stringify(ob.direction)})`);
+    }
+    if (body.limit) {
+      lines.push(`  .limit(${body.limit})`);
+    }
   }
   if (body.page_cursor) {
     lines.push(`  .cursor(prevPage.nextCursor)`);
@@ -974,8 +1257,21 @@ function inferCollectionPattern(collectionPath) {
 }
 
 function inferSuggestedIndexFromQuery(body) {
-  if (!body || !body.collection) return null;
-  const colPattern = inferCollectionPattern(body.collection);
+  if (!body || (!body.collection && !body.collection_group)) return null;
+  const isCg = Boolean(body.collection_group);
+  const cgId = typeof body.collection_group === "string"
+    ? body.collection_group
+    : (body.collection_group && body.collection_group.collection_id) || "";
+  const colPattern = isCg ? `**/${cgId}/$id` : inferCollectionPattern(body.collection);
+  if (body.geo && body.geo.field) {
+    return {
+      name: `idx_geo_${body.geo.field}`,
+      collection_pattern: colPattern,
+      kind: "geo",
+      fields: [{ name: body.geo.field, direction: "asc" }],
+      ...(isCg ? { collection_group: true } : {}),
+    };
+  }
   if (body.fulltext && body.fulltext.text) {
     const ftField = body.fulltext.field || "body";
     return {
@@ -983,19 +1279,32 @@ function inferSuggestedIndexFromQuery(body) {
       collection_pattern: colPattern,
       kind: "fulltext",
       fields: [{ name: ftField, direction: "asc" }],
+      ...(isCg ? { collection_group: true } : {}),
     };
   }
   const filters = Array.isArray(body.filters) ? body.filters : [];
   const orderBy = Array.isArray(body.order_by) ? body.order_by : [];
-  if (filters.length === 0 && orderBy.length === 0) return null;
+  if (filters.length === 0 && orderBy.length === 0) {
+    if (isCg) {
+      return {
+        name: `idx_cg_${cgId}`,
+        collection_pattern: colPattern,
+        kind: "scalar",
+        fields: [],
+        collection_group: true,
+      };
+    }
+    return null;
+  }
 
-  const arrFilter = filters.find((f) => f.op === "array_contains");
+  const arrFilter = filters.find((f) => f.op === "array_contains" || f.op === "array-contains-any");
   if (arrFilter && filters.length === 1 && orderBy.length === 0) {
     return {
       name: `idx_${arrFilter.field}_arr`,
       collection_pattern: colPattern,
       kind: "array_contains",
       fields: [{ name: arrFilter.field, direction: "asc" }],
+      ...(isCg ? { collection_group: true } : {}),
     };
   }
 
@@ -1022,6 +1331,7 @@ function inferSuggestedIndexFromQuery(body) {
     collection_pattern: colPattern,
     kind: fields.length > 1 ? "composite" : "scalar",
     fields,
+    ...(isCg ? { collection_group: true } : {}),
   };
 }
 
@@ -1167,6 +1477,8 @@ async function createSuggestedIndexAndRerun() {
     collection_pattern: si.collection_pattern || document.getElementById("qCol").value.trim(),
     kind,
     fields: fields.map((f) => ({ name: f.name, direction: (f.direction || "asc").toLowerCase() })),
+    ...(si.collection_group ? { collection_group: true } : {}),
+    ...(kind === "geo" ? { geo_min_level: si.geo_min_level ?? 4, geo_max_level: si.geo_max_level ?? 20 } : {}),
   };
   const r = await apiJson("/admin/index", {
     method: "POST",
@@ -1202,14 +1514,15 @@ async function runQuery(resetPage = true) {
     return;
   }
 
-  if (!body.collection) {
+  if (!body.collection && !body.collection_group) {
     state.lastQueryBody = body;
     state.lastExplain = null;
     state.lastQueryError = null;
     state.items = [];
+    state.groups = null;
     state.nextCursor = null;
     document.getElementById("explainStrip").innerHTML =
-      `<span class="pill">Ready — enter a collection path or select one from the sidebar</span>`;
+      `<span class="pill">Ready — enter a collection path, set a Collection Group, or select one from the sidebar</span>`;
     document.getElementById("docListPane").innerHTML =
       `<div class="empty-state">Enter a collection path (e.g. <code>/notes</code>) or click <strong>+ New Doc</strong> to create your first record.</div>`;
     renderPagination();
@@ -1257,6 +1570,7 @@ async function runQuery(resetPage = true) {
     }
     renderExplainInspector();
     state.items = [];
+    state.groups = null;
     state.nextCursor = null;
     renderDocTable();
     renderPagination();
@@ -1266,8 +1580,9 @@ async function runQuery(resetPage = true) {
   hideIndexRequiredBanner();
   state.lastQueryError = null;
   state.items = Array.isArray(r.data.items) ? r.data.items : [];
+  state.groups = Array.isArray(r.data.groups) ? r.data.groups : null;
   state.nextCursor = r.data.next_cursor || null;
-  document.getElementById("navDocCount").textContent = state.items.length;
+  document.getElementById("navDocCount").textContent = state.groups ? state.groups.length : state.items.length;
 
   const ex = r.data.explain || {};
   const us = ex.elapsed_us ?? 0;
@@ -1331,6 +1646,13 @@ async function runQuery(resetPage = true) {
 }
 
 function renderPagination() {
+  if (Array.isArray(state.groups)) {
+    const gcount = state.groups.length;
+    document.getElementById("pageMeta").textContent = `Aggregated · ${gcount} group${gcount === 1 ? "" : "s"}`;
+    document.getElementById("btnResetPage").disabled = true;
+    document.getElementById("btnNextPage").disabled = true;
+    return;
+  }
   const count = state.items.length;
   document.getElementById("pageMeta").textContent = `Page ${state.pageNum} · ${count} document${count === 1 ? "" : "s"}${state.nextCursor ? " (more available)" : ""}`;
   document.getElementById("btnResetPage").disabled = state.pageNum <= 1 && !state.pageCursor;
@@ -1355,6 +1677,58 @@ function resetToPage1() {
 function renderDocTable() {
   const pane = document.getElementById("docListPane");
   const filter = (document.getElementById("qSearch").value || "").trim().toLowerCase();
+
+  // Render Aggregated Groups table when server returned `groups`
+  if (Array.isArray(state.groups)) {
+    const groups = filter
+      ? state.groups.filter((g) => JSON.stringify(g).toLowerCase().includes(filter))
+      : state.groups;
+    if (groups.length === 0) {
+      pane.innerHTML = `<div class="empty-state">
+        <div style="font-size:15px;color:var(--text);font-weight:600;margin-bottom:6px">No aggregation groups returned</div>
+        <div>No matching records contributed to this aggregation query.</div>
+      </div>`;
+      return;
+    }
+    const keyCols = [];
+    const valCols = [];
+    for (const g of groups) {
+      for (const k of Object.keys(g.key || {})) {
+        if (!keyCols.includes(k)) keyCols.push(k);
+      }
+      for (const v of Object.keys(g.values || {})) {
+        if (!valCols.includes(v)) valCols.push(v);
+      }
+    }
+    let html = `<table class="doc-table"><thead><tr>`;
+    if (keyCols.length === 0) {
+      html += `<th>Group</th>`;
+    } else {
+      for (const kc of keyCols) html += `<th>Group: ${escapeHtml(kc)}</th>`;
+    }
+    for (const vc of valCols) html += `<th style="text-align:right">${escapeHtml(vc)}</th>`;
+    html += `</tr></thead><tbody>`;
+    for (const g of groups) {
+      html += `<tr>`;
+      if (keyCols.length === 0) {
+        html += `<td style="font-family:var(--mono);color:var(--muted)">(all)</td>`;
+      } else {
+        for (const kc of keyCols) {
+          const hasK = g.key && Object.prototype.hasOwnProperty.call(g.key, kc);
+          html += `<td>${hasK ? renderValueInlineHtml(g.key[kc]) : '<span style="color:var(--dim);font-style:italic">absent</span>'}</td>`;
+        }
+      }
+      for (const vc of valCols) {
+        const val = g.values && Object.prototype.hasOwnProperty.call(g.values, vc) ? g.values[vc] : null;
+        html += `<td style="text-align:right;font-family:var(--mono)">${renderValueInlineHtml(val)}</td>`;
+      }
+      html += `</tr>`;
+    }
+    html += `</tbody></table>`;
+    pane.innerHTML = html;
+    return;
+  }
+
   const rows = filter
     ? state.items.filter((it) => it.path.toLowerCase().includes(filter) || JSON.stringify(it.value).toLowerCase().includes(filter))
     : state.items;
@@ -1362,17 +1736,34 @@ function renderDocTable() {
   if (rows.length === 0) {
     pane.innerHTML = `<div class="empty-state">
       <div style="font-size:15px;color:var(--text);font-weight:600;margin-bottom:6px">No documents found</div>
-      <div>Click <strong>+ New Doc</strong> to insert a record into <code>${escapeHtml(document.getElementById("qCol").value)}</code>.</div>
+      <div>Click <strong>+ New Doc</strong> to insert a record into <code>${escapeHtml(document.getElementById("qCol").value || "/")}</code>.</div>
     </div>`;
     return;
   }
 
-  let html = `<table class="doc-table"><thead><tr><th>Document ID</th><th>Fields &amp; Typed Values</th><th style="width:105px;text-align:right">Rev / Gen</th></tr></thead><tbody>`;
+  const isCgQuery = Boolean(state.lastQueryBody && state.lastQueryBody.collection_group);
+  let html = `<table class="doc-table"><thead><tr><th>Document ID</th><th>Fields &amp; Typed Values</th><th style="width:120px;text-align:right">Rev / Gen</th></tr></thead><tbody>`;
   for (const it of rows) {
     const id = it.path.split("/").pop();
     const sel = it.path === state.selectedPath ? "selected" : "";
+    const badges = [];
+    if (typeof it.score === "number" && Number.isFinite(it.score)) {
+      badges.push(`<span class="pill ok" style="padding:1px 6px;font-size:10.5px" title="Hybrid RRF / BM25 score">score ${it.score.toFixed(4)}</span>`);
+    }
+    if (typeof it.bm25_score === "number" && Number.isFinite(it.bm25_score)) {
+      badges.push(`<span class="pill brand" style="padding:1px 6px;font-size:10.5px" title="Okapi BM25 lexical score">bm25 ${it.bm25_score.toFixed(3)}</span>`);
+    }
+    if (typeof it.distance_m === "number" && Number.isFinite(it.distance_m)) {
+      const distStr = it.distance_m >= 1000 ? `${(it.distance_m / 1000).toFixed(2)} km` : `${it.distance_m.toFixed(1)} m`;
+      badges.push(`<span class="pill cyan" style="padding:1px 6px;font-size:10.5px" title="Haversine distance (${it.distance_m} m)">📍 ${escapeHtml(distStr)}</span>`);
+    }
+    if (typeof it.distance === "number" && Number.isFinite(it.distance)) {
+      badges.push(`<span class="pill purple" style="padding:1px 6px;font-size:10.5px" title="Vector distance">dist ${it.distance.toFixed(4)}</span>`);
+    }
+    const badgesHtml = badges.length > 0 ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px">${badges.join("")}</div>` : "";
+    const parentSubHtml = isCgQuery ? `<div style="font-size:10.5px;color:var(--dim);font-family:var(--mono);margin-top:2px">${escapeHtml(parentCollectionOf(it.path))}</div>` : "";
     html += `<tr class="doc-row ${sel}" data-doc-path="${escapeHtml(it.path)}">
-      <td><div class="doc-id">${escapeHtml(id)}</div></td>
+      <td><div class="doc-id">${escapeHtml(id)}</div>${parentSubHtml}${badgesHtml}</td>
       <td>${renderDocPreviewHtml(it.value)}</td>
       <td style="text-align:right;font-family:var(--mono);color:var(--dim);font-size:11.5px">#${escapeHtml(it.revision)} · g${escapeHtml(it.generation)}</td>
     </tr>`;
@@ -1580,13 +1971,24 @@ function renderSchemaCards() {
   `).join("") || '<div class="empty-state" style="padding:18px">No explicit boundaries (zero-config mode active)</div>';
 
   // Indexes
-  document.getElementById("indexesCards").innerHTML = state.indexes.map((ix) => `
+  document.getElementById("indexesCards").innerHTML = state.indexes.map((ix) => {
+    const extraPills = [];
+    if (ix.collection_group) {
+      extraPills.push(`<span class="pill purple">collection_group</span>`);
+    }
+    if (ix.kind === "geo") {
+      extraPills.push(`<span class="pill cyan">${escapeHtml(ix.geo_curve || "hilbert64")} L${escapeHtml(ix.geo_min_level ?? 4)}..${escapeHtml(ix.geo_max_level ?? 20)}</span>`);
+    } else if (ix.kind === "vector" && ix.dimensions) {
+      extraPills.push(`<span class="pill cyan">${escapeHtml(ix.dimensions)}D · ${escapeHtml(ix.metric || "cosine")}</span>`);
+    }
+    return `
     <div class="item-card">
       <div style="min-width:0">
         <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
           <strong style="font-family:var(--mono)">#${escapeHtml(ix.id)} ${escapeHtml(ix.name || "unnamed")}</strong>
           <span class="pill ${ix.state === "ready" ? "ok" : "warn"}">${escapeHtml(ix.state || "ready")}</span>
           <span class="pill">${escapeHtml(ix.kind || "scalar")}</span>
+          ${extraPills.join("")}
         </div>
         <div style="margin-top:5px">${renderPatternTokens(ix.collection_pattern)}</div>
         <div style="margin-top:5px;display:flex;gap:5px;flex-wrap:wrap">
@@ -1595,7 +1997,8 @@ function renderSchemaCards() {
       </div>
       <button class="btn btn-danger btn-xs" data-drop-idx="${escapeHtml(ix.id)}" data-drop-idx-name="${escapeHtml(ix.name || ("#" + ix.id))}">Drop</button>
     </div>
-  `).join("") || '<div style="color:var(--muted);padding:12px 0;font-size:12.5px">No secondary indexes registered yet.</div>';
+  `;
+  }).join("") || '<div style="color:var(--muted);padding:12px 0;font-size:12.5px">No secondary indexes registered yet.</div>';
 
   // Schema Validation Rules
   document.getElementById("schemaRulesCards").innerHTML = state.schemas.map((sr, i) => {
@@ -1654,15 +2057,20 @@ async function createIndex() {
   const name = document.getElementById("idxName").value.trim();
   const collection_pattern = document.getElementById("idxPat").value.trim();
   const kind = document.getElementById("idxKind").value;
+  const collection_group = Boolean(document.getElementById("idxColGroup")?.checked);
   const fields = idxFormFields
     .map((f) => ({ name: (f.name || "").trim(), direction: f.direction || "asc" }))
     .filter((f) => f.name.length > 0);
 
-  if (!collection_pattern || (kind !== "fulltext" && fields.length === 0)) {
+  const allowEmpty = kind === "fulltext" || (kind === "scalar" && collection_group);
+  if (!collection_pattern || (!allowEmpty && fields.length === 0)) {
     return toast("Collection pattern and at least one field are required", "err");
   }
 
   const payload = { action: "create", id, name, collection_pattern, kind, fields };
+  if (collection_group) {
+    payload.collection_group = true;
+  }
   if (kind === "vector") {
     const dims = parseInt(document.getElementById("idxVecDims")?.value, 10) || 0;
     const metric = document.getElementById("idxVecMetric")?.value || "cosine";
@@ -1671,6 +2079,14 @@ async function createIndex() {
     }
     payload.dimensions = dims;
     payload.metric = metric;
+  } else if (kind === "geo") {
+    const minL = parseInt(document.getElementById("idxGeoMinLevel")?.value, 10) || 4;
+    const maxL = parseInt(document.getElementById("idxGeoMaxLevel")?.value, 10) || 20;
+    if (minL < 1 || minL > 30 || maxL < 1 || maxL > 30 || minL > maxL) {
+      return toast("Geo levels must be 1..30 with geo_min_level <= geo_max_level", "err");
+    }
+    payload.geo_min_level = minL;
+    payload.geo_max_level = maxL;
   }
 
   const r = await apiJson("/admin/index", {
@@ -2560,6 +2976,7 @@ document.addEventListener("click", (e) => {
       case "runRlsSimulate": runRlsSimulate(); return;
       case "compactRaft": compactRaft(); return;
       case "createSuggestedIndexAndRerun": createSuggestedIndexAndRerun(); return;
+      case "resetAdvQueryModes": resetAdvQueryModes(); return;
       default: break;
     }
   }
@@ -2625,7 +3042,14 @@ document.addEventListener("input", (e) => {
     if (idxFormFields[idx] && part) idxFormFields[idx][part] = e.target.value;
     return;
   }
-  if (["qCol", "qOrderField", "qOrderDir", "qLimit", "qFtField", "qFtText"].includes(e.target.id)) {
+  if ([
+    "qCol", "qOrderField", "qOrderDir", "qLimit", "qFtField", "qFtText", "qFtMatchMode",
+    "qCgId", "qCgScope", "qCgMinDepth", "qCgMaxDepth",
+    "qGeoMode", "qGeoField", "qGeoLat", "qGeoLng", "qGeoRadius", "qGeoMinLat", "qGeoMinLng", "qGeoMaxLat", "qGeoMaxLng",
+    "qVecField", "qVecValues", "qRrfK", "qBm25Weight", "qVecWeight",
+    "qAggExprs", "qAggGroupBy", "qAggOrderBy", "qAggGroupLimit",
+  ].includes(e.target.id)) {
+    updateAdvModesBadge();
     if (document.getElementById("sdkDrawer").classList.contains("open")) updateSdkSnippets();
   }
 });
@@ -2634,6 +3058,19 @@ document.addEventListener("change", (e) => {
   if (e.target && e.target.id === "idxKind") {
     const vrow = document.getElementById("idxVecRow");
     if (vrow) vrow.style.display = e.target.value === "vector" ? "flex" : "none";
+    const grow = document.getElementById("idxGeoRow");
+    if (grow) grow.style.display = e.target.value === "geo" ? "flex" : "none";
+    return;
+  }
+  if (e.target && e.target.id === "qGeoMode") {
+    updateGeoModeRows();
+    updateAdvModesBadge();
+    if (document.getElementById("sdkDrawer").classList.contains("open")) updateSdkSnippets();
+    return;
+  }
+  if (e.target && ["qFtMatchMode", "qHybridEnabled", "qBm25Only", "qFulltextScore"].includes(e.target.id)) {
+    updateAdvModesBadge();
+    if (document.getElementById("sdkDrawer").classList.contains("open")) updateSdkSnippets();
     return;
   }
   const fRow = e.target.closest("[data-filter-idx]");
@@ -2662,7 +3099,7 @@ document.addEventListener("keydown", (e) => {
       runQuery(true);
     }
   } else if (e.key === "Escape") {
-    for (const [d, b] of [["rlsSimDrawer", "rlsSimToggleBtn"], ["explainInspectorDrawer", "explainDrawerBtn"], ["sdkDrawer", "sdkDrawerBtn"], ["liveFeedDrawer", "liveFeedBtn"]]) {
+    for (const [d, b] of [["advModesDrawer", "advModesBtn"], ["rlsSimDrawer", "rlsSimToggleBtn"], ["explainInspectorDrawer", "explainDrawerBtn"], ["sdkDrawer", "sdkDrawerBtn"], ["liveFeedDrawer", "liveFeedBtn"]]) {
       const drawerEl = document.getElementById(d);
       if (drawerEl) drawerEl.classList.remove("open");
       const btn = document.getElementById(b);

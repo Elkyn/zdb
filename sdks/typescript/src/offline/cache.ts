@@ -276,6 +276,10 @@ export function getFieldByPath(payload: ZdbValue, fieldPath: string): ZdbValue {
 
 export function matchesFilter(payload: ZdbValue, recordPath: string, filter: QueryFilter): boolean {
   const actual = filter.field === "__path__" ? recordPath : getFieldByPath(payload, filter.field);
+  if (filter.op === FilterOp.EXISTS) {
+    if (typeof filter.value !== "boolean") return false;
+    return (actual !== ABSENT && actual !== undefined) === filter.value;
+  }
   if (actual === ABSENT || actual === undefined) {
     return false;
   }
@@ -305,6 +309,24 @@ export function matchesFilter(payload: ZdbValue, recordPath: string, filter: Que
         if (compareValues(item, filter.value) === 0) return true;
       }
       return false;
+    }
+    case FilterOp.STARTS_WITH:
+      return typeof actual === "string" && typeof filter.value === "string" && actual.startsWith(filter.value);
+    case FilterOp.ARRAY_CONTAINS_ANY: {
+      if (!Array.isArray(actual) || !Array.isArray(filter.value) || filter.value.length === 0) return false;
+      for (const elem of actual) {
+        for (const cand of filter.value) {
+          if (compareValues(elem, cand) === 0) return true;
+        }
+      }
+      return false;
+    }
+    case FilterOp.NOT_IN: {
+      if (!Array.isArray(filter.value)) return false;
+      for (const cand of filter.value) {
+        if (compareValues(actual, cand) === 0) return false;
+      }
+      return true;
     }
     default:
       return false;
@@ -506,6 +528,11 @@ function isFullUnfilteredCollectionQuery(req: QueryRequest): boolean {
   if (req.filters && req.filters.length > 0) return false;
   if (req.orGroups && req.orGroups.length > 0) return false;
   if (req.fulltext !== undefined) return false;
+  if (req.vector !== undefined) return false;
+  if (req.hybrid !== undefined) return false;
+  if (req.aggregate !== undefined) return false;
+  if (req.geo !== undefined) return false;
+  if (req.collectionGroup !== undefined) return false;
   if (req.limit !== undefined) return false;
   if (req.projection && req.projection.length > 0) return false;
   return true;
@@ -589,6 +616,19 @@ export function canonicalQueryKey(req: QueryRequest): string {
       })),
     ),
     fulltext: req.fulltext ?? null,
+    vector: req.vector
+      ? {
+          field: req.vector.field,
+          values: Array.from(req.vector.values),
+          metric: req.vector.metric ?? null,
+          efSearch: req.vector.efSearch ?? null,
+          maxDistance: req.vector.maxDistance ?? null,
+        }
+      : null,
+    hybrid: req.hybrid ?? null,
+    aggregate: req.aggregate ?? null,
+    geo: req.geo ?? null,
+    collectionGroup: req.collectionGroup ?? null,
     orderBy: req.orderBy ?? [],
     limit: req.limit ?? null,
     countOnly: Boolean(req.countOnly),

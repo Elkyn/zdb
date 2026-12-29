@@ -18,6 +18,15 @@ object WireConstants {
     const val MAX_DECODED_BYTES: Int = 32 * 1024 * 1024
     const val MAX_VECTOR_FIELD_BYTES: Int = 256
     const val MAX_VECTOR_DIMENSIONS: Int = 4096
+    const val MAX_GEO_FIELD_BYTES: Int = 256
+    const val MAX_AGG_GROUP_BY_FIELDS: Int = 4
+    const val MAX_AGG_EXPRESSIONS: Int = 8
+    const val MAX_AGG_ALIAS_BYTES: Int = 64
+    const val MAX_QUERY_ORDER_BY: Int = 16
+    const val DEFAULT_VECTOR_M: Int = 16
+    const val DEFAULT_VECTOR_EF_CONSTRUCTION: Int = 100
+    const val DEFAULT_GEO_MIN_LEVEL: Int = 4
+    const val DEFAULT_GEO_MAX_LEVEL: Int = 20
 }
 
 enum class MsgType(val code: Int) {
@@ -140,7 +149,11 @@ enum class FilterOp(val code: Int) {
     GT(4),
     GE(5),
     IN(6),
-    ARRAY_CONTAINS(7);
+    ARRAY_CONTAINS(7),
+    STARTS_WITH(8),
+    ARRAY_CONTAINS_ANY(9),
+    NOT_IN(10),
+    EXISTS(11);
 
     companion object {
         fun fromCode(code: Int): FilterOp =
@@ -156,6 +169,10 @@ enum class FilterOp(val code: Int) {
             ">=" -> GE
             "in", "IN" -> IN
             "array-contains", "array_contains" -> ARRAY_CONTAINS
+            "startsWith", "starts_with", "starts-with" -> STARTS_WITH
+            "array-contains-any", "array_contains_any", "arrayContainsAny" -> ARRAY_CONTAINS_ANY
+            "not-in", "not_in", "notIn", "NOT_IN" -> NOT_IN
+            "exists", "EXISTS" -> EXISTS
             else -> throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Unknown filter operator: $s")
         }
     }
@@ -266,6 +283,257 @@ data class VectorQuery(
     }
 }
 
+enum class FulltextMatchMode(val code: Int) {
+    ALL_TERMS(0),
+    ANY_TERM(1);
+
+    companion object {
+        fun fromCode(code: Int): FulltextMatchMode =
+            entries.find { it.code == code }
+                ?: throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid FulltextMatchMode: $code")
+
+        fun parse(s: String): FulltextMatchMode = when (s.lowercase()) {
+            "all", "all_terms", "allterms" -> ALL_TERMS
+            "any", "any_term", "anyterm" -> ANY_TERM
+            else -> throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Unknown FulltextMatchMode: $s")
+        }
+    }
+}
+
+data class HybridRrfSpec(
+    val bm25Only: Boolean = false,
+    val rrfK: Int = 60,
+    val bm25Weight: Float = 1.0f,
+    val vectorWeight: Float = if (bm25Only) 0.0f else 1.0f,
+    val bm25K1: Float = 1.2f,
+    val bm25B: Float = 0.75f,
+    val bm25K: Int = 0,
+    val vectorK: Int = 0,
+    val candidateMultiplier: Int = 4,
+    val ftMatchMode: FulltextMatchMode = FulltextMatchMode.ALL_TERMS
+) {
+    fun validate() {
+        if (!bm25Weight.isFinite() || !vectorWeight.isFinite() || !bm25K1.isFinite() || !bm25B.isFinite()) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "HybridRrfSpec float parameters must be finite")
+        }
+        if (candidateMultiplier < 0 || candidateMultiplier > 0xFFFF) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "HybridRrfSpec candidateMultiplier must be in 0..65535 (got $candidateMultiplier)"
+            )
+        }
+    }
+}
+
+enum class AggOp(val code: Int) {
+    COUNT(0),
+    SUM(1),
+    AVG(2),
+    MIN(3),
+    MAX(4);
+
+    companion object {
+        fun fromCode(code: Int): AggOp =
+            entries.find { it.code == code }
+                ?: throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid AggOp: $code")
+
+        fun parse(s: String): AggOp = when (s.lowercase()) {
+            "count" -> COUNT
+            "sum" -> SUM
+            "avg" -> AVG
+            "min" -> MIN
+            "max" -> MAX
+            else -> throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Unknown AggOp: $s")
+        }
+    }
+}
+
+data class AggExpr(
+    val alias: String,
+    val op: AggOp,
+    val field: String? = null
+) {
+    companion object {
+        fun count(alias: String = "count", field: String? = null): AggExpr = AggExpr(alias, AggOp.COUNT, field)
+        fun sum(alias: String, field: String): AggExpr = AggExpr(alias, AggOp.SUM, field)
+        fun avg(alias: String, field: String): AggExpr = AggExpr(alias, AggOp.AVG, field)
+        fun min(alias: String, field: String): AggExpr = AggExpr(alias, AggOp.MIN, field)
+        fun max(alias: String, field: String): AggExpr = AggExpr(alias, AggOp.MAX, field)
+    }
+}
+
+data class AggregateSpec(
+    val groupBy: List<String> = emptyList(),
+    val aggs: List<AggExpr>,
+    val groupLimit: Int? = null,
+    val groupOrderBy: List<QueryOrderBy> = emptyList()
+) {
+    fun validate() {
+        if (groupBy.size > WireConstants.MAX_AGG_GROUP_BY_FIELDS) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "AggregateSpec groupBy exceeds max ${WireConstants.MAX_AGG_GROUP_BY_FIELDS} fields"
+            )
+        }
+        for (g in groupBy) {
+            val n = g.toByteArray(StandardCharsets.UTF_8).size
+            if (n == 0 || n > 256) {
+                throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "AggregateSpec groupBy field must be 1..256 UTF-8 bytes")
+            }
+        }
+        if (aggs.isEmpty() || aggs.size > WireConstants.MAX_AGG_EXPRESSIONS) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "AggregateSpec aggs must have 1..${WireConstants.MAX_AGG_EXPRESSIONS} expressions"
+            )
+        }
+        for (a in aggs) {
+            val alen = a.alias.toByteArray(StandardCharsets.UTF_8).size
+            if (alen == 0 || alen > WireConstants.MAX_AGG_ALIAS_BYTES) {
+                throw ZdbException(
+                    ZdbStatus.INVALID_ARGUMENT,
+                    "AggExpr alias must be 1..${WireConstants.MAX_AGG_ALIAS_BYTES} UTF-8 bytes"
+                )
+            }
+            if (a.field != null) {
+                val flen = a.field.toByteArray(StandardCharsets.UTF_8).size
+                if (flen == 0 || flen > 256) {
+                    throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "AggExpr field must be 1..256 UTF-8 bytes")
+                }
+            }
+        }
+        if (groupOrderBy.size > WireConstants.MAX_QUERY_ORDER_BY) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "AggregateSpec groupOrderBy exceeds max ${WireConstants.MAX_QUERY_ORDER_BY} fields"
+            )
+        }
+    }
+}
+
+data class AggregateGroup(
+    val key: Map<String, ZdbValue>,
+    val values: Map<String, ZdbValue>
+)
+
+data class AggregateResult(
+    val aliases: List<String>,
+    val groupBy: List<String>,
+    val groups: List<AggregateGroup>
+)
+
+enum class GeoQueryKind(val code: Int) {
+    NEAR(0),
+    WITHIN_BOX(1);
+
+    companion object {
+        fun fromCode(code: Int): GeoQueryKind =
+            entries.find { it.code == code }
+                ?: throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid GeoQueryKind: $code")
+    }
+}
+
+data class GeoNear(val lat: Double, val lng: Double, val radiusMeters: Double)
+
+data class GeoBox(val minLat: Double, val minLng: Double, val maxLat: Double, val maxLng: Double)
+
+data class GeoQuery(
+    val field: String,
+    val kind: GeoQueryKind,
+    val near: GeoNear? = null,
+    val box: GeoBox? = null
+) {
+    fun validate() {
+        val fieldLen = field.toByteArray(StandardCharsets.UTF_8).size
+        if (fieldLen == 0 || fieldLen > WireConstants.MAX_GEO_FIELD_BYTES) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "GeoQuery field must be 1..${WireConstants.MAX_GEO_FIELD_BYTES} UTF-8 bytes (got $fieldLen)"
+            )
+        }
+        when (kind) {
+            GeoQueryKind.NEAR -> {
+                val gn = near
+                    ?: throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "GeoQuery.NEAR requires near parameters")
+                if (!gn.lat.isFinite() || !gn.lng.isFinite() || !gn.radiusMeters.isFinite()) {
+                    throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "GeoQuery.NEAR values must be finite")
+                }
+                if (gn.lat < -90.0 || gn.lat > 90.0 || gn.lng < -180.0 || gn.lng > 180.0 || gn.radiusMeters < 0.0) {
+                    throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "GeoQuery.NEAR coordinates or radius out of range")
+                }
+            }
+            GeoQueryKind.WITHIN_BOX -> {
+                val gb = box
+                    ?: throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "GeoQuery.WITHIN_BOX requires box parameters")
+                if (!gb.minLat.isFinite() || !gb.minLng.isFinite() || !gb.maxLat.isFinite() || !gb.maxLng.isFinite()) {
+                    throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "GeoQuery.WITHIN_BOX values must be finite")
+                }
+                if (gb.minLat < -90.0 || gb.minLat > 90.0 || gb.maxLat < -90.0 || gb.maxLat > 90.0 ||
+                    gb.minLng < -180.0 || gb.minLng > 180.0 || gb.maxLng < -180.0 || gb.maxLng > 180.0 ||
+                    gb.minLat > gb.maxLat
+                ) {
+                    throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "GeoQuery.WITHIN_BOX coordinates out of range")
+                }
+            }
+        }
+    }
+
+    companion object {
+        fun near(field: String, lat: Double, lng: Double, radiusMeters: Double): GeoQuery =
+            GeoQuery(field = field, kind = GeoQueryKind.NEAR, near = GeoNear(lat, lng, radiusMeters))
+
+        fun withinBox(
+            field: String,
+            minLat: Double,
+            minLng: Double,
+            maxLat: Double,
+            maxLng: Double
+        ): GeoQuery = GeoQuery(
+            field = field,
+            kind = GeoQueryKind.WITHIN_BOX,
+            box = GeoBox(minLat, minLng, maxLat, maxLng)
+        )
+    }
+}
+
+data class CollectionGroupSpec(
+    val collectionId: String,
+    val scopePrefix: String? = null,
+    val minDepth: Int? = null,
+    val maxDepth: Int? = null
+) {
+    fun validate() {
+        if (!isValidCollectionGroupId(collectionId)) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid collectionGroup collectionId: $collectionId")
+        }
+        if (scopePrefix != null) {
+            ZdbPath.validate(scopePrefix)
+        }
+        if (minDepth != null && (minDepth < 0 || minDepth > 0xFFFF)) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "CollectionGroupSpec minDepth out of u16 range: $minDepth")
+        }
+        if (maxDepth != null && (maxDepth < 0 || maxDepth > 0xFFFF)) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "CollectionGroupSpec maxDepth out of u16 range: $maxDepth")
+        }
+        if (minDepth != null && maxDepth != null && minDepth > maxDepth) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "CollectionGroupSpec minDepth ($minDepth) > maxDepth ($maxDepth)")
+        }
+    }
+
+    companion object {
+        fun isValidCollectionGroupId(cid: String): Boolean {
+            val bytes = cid.toByteArray(StandardCharsets.UTF_8)
+            if (bytes.isEmpty() || bytes.size > ZdbPath.MAX_SEGMENT_BYTES) return false
+            if (cid == "." || cid == ".." || cid == "*") return false
+            if (bytes[0] == '$'.code.toByte()) return false
+            for (b in bytes) {
+                if (b == '/'.code.toByte() || b == 0.toByte()) return false
+            }
+            return true
+        }
+    }
+}
+
 data class SubscribeQuerySpec(
     val filters: List<QueryFilter> = emptyList(),
     val orGroups: List<List<QueryFilter>> = emptyList(),
@@ -291,6 +559,10 @@ data class QueryRequest(
     val orGroups: List<List<QueryFilter>> = emptyList(),
     val fulltext: FulltextQuery? = null,
     val vector: VectorQuery? = null,
+    val hybrid: HybridRrfSpec? = null,
+    val aggregate: AggregateSpec? = null,
+    val geo: GeoQuery? = null,
+    val collectionGroup: CollectionGroupSpec? = null,
     val orderBy: List<QueryOrderBy> = emptyList(),
     val limit: Int? = null,
     val pageCursor: PageCursor? = null,
@@ -318,6 +590,47 @@ data class QueryRequest(
         efSearch: Int = 0,
         maxDistance: Float? = null
     ): QueryRequest = nearVector(field, values.toFloatArray(), metric, efSearch, maxDistance)
+
+    fun hybrid(spec: HybridRrfSpec = HybridRrfSpec()): QueryRequest {
+        spec.validate()
+        return copy(hybrid = spec)
+    }
+
+    fun aggregate(spec: AggregateSpec): QueryRequest {
+        spec.validate()
+        return copy(aggregate = spec)
+    }
+
+    fun nearGeo(field: String, lat: Double, lng: Double, radiusMeters: Double): QueryRequest {
+        val gq = GeoQuery.near(field, lat, lng, radiusMeters)
+        gq.validate()
+        return copy(geo = gq)
+    }
+
+    fun withinBox(
+        field: String,
+        minLat: Double,
+        minLng: Double,
+        maxLat: Double,
+        maxLng: Double
+    ): QueryRequest {
+        val gq = GeoQuery.withinBox(field, minLat, minLng, maxLat, maxLng)
+        gq.validate()
+        return copy(geo = gq)
+    }
+
+    companion object {
+        fun collectionGroup(
+            collectionId: String,
+            scopePrefix: String? = null,
+            minDepth: Int? = null,
+            maxDepth: Int? = null
+        ): QueryRequest {
+            val cg = CollectionGroupSpec(collectionId, scopePrefix, minDepth, maxDepth)
+            cg.validate()
+            return QueryRequest(path = scopePrefix ?: "/", collectionGroup = cg)
+        }
+    }
 }
 
 data class RecordEnvelope(
@@ -350,7 +663,11 @@ data class QueryResponse(
     val items: List<RecordEnvelope>,
     val nextPageCursor: PageCursor?,
     val includedRefs: List<RefResult>,
-    val distances: List<Float> = emptyList()
+    val distances: List<Float> = emptyList(),
+    val scores: List<Float> = emptyList(),
+    val bm25Scores: List<Float> = emptyList(),
+    val aggregateResult: AggregateResult? = null,
+    val geoDistances: List<Float> = emptyList()
 )
 
 enum class MutationOp(val code: Int) {
@@ -465,7 +782,11 @@ enum class PlanKind(val code: Int) {
     ARRAY_INDEX_SCAN(3),
     SHORT_CIRCUIT_DENIED(4),
     FULLTEXT_INDEX_SCAN(5),
-    VECTOR_INDEX_SCAN(6);
+    VECTOR_INDEX_SCAN(6),
+    HYBRID_RRF_SCAN(7),
+    AGGREGATE_SCAN(8),
+    GEO_INDEX_SCAN(9),
+    COLLECTION_GROUP_SCAN(10);
 
     companion object {
         fun fromCode(code: Int): PlanKind =
@@ -490,7 +811,8 @@ enum class IndexKind(val code: Int, val jsonName: String) {
     COMPOSITE(1, "composite"),
     ARRAY_CONTAINS(2, "array_contains"),
     FULLTEXT(3, "fulltext"),
-    VECTOR(4, "vector");
+    VECTOR(4, "vector"),
+    GEO(5, "geo");
 
     companion object {
         fun fromCode(code: Int): IndexKind =
@@ -520,7 +842,15 @@ data class IndexDef(
     val kind: IndexKind = IndexKind.SCALAR,
     val state: IndexState = IndexState.READY,
     val maxArrayIndexElements: Int = 64,
-    val fields: List<IndexFieldDef>
+    val fields: List<IndexFieldDef>,
+    val vectorDimensions: Int = 0,
+    val vectorMetric: VectorMetric = VectorMetric.COSINE,
+    val vectorM: Int = WireConstants.DEFAULT_VECTOR_M,
+    val vectorEfConstruction: Int = WireConstants.DEFAULT_VECTOR_EF_CONSTRUCTION,
+    val geoCurve: Int = 0,
+    val geoMinLevel: Int = WireConstants.DEFAULT_GEO_MIN_LEVEL,
+    val geoMaxLevel: Int = WireConstants.DEFAULT_GEO_MAX_LEVEL,
+    val collectionGroup: Boolean = false
 )
 
 data class MembershipGrant(val orgId: String, val uid: String, val role: String)
@@ -1050,7 +1380,8 @@ object WireCodec {
 
     private fun encodeQueryPayload(req: QueryRequest): ByteArray {
         val w = ByteWriter(256)
-        w.writeString(req.path)
+        val wirePath = if (req.collectionGroup != null) (req.collectionGroup.scopePrefix ?: "/") else req.path
+        w.writeString(wirePath)
         val hasOrGroups = req.orGroups.isNotEmpty()
         val hasFulltext = req.fulltext != null
         var flags = 0
@@ -1101,22 +1432,111 @@ object WireCodec {
             w.writeString(req.fulltext.field)
             w.writeString(req.fulltext.query)
         }
-        // Backwards-compatible trailing extension block (ext_flags bit 0x01 = vector similarity query)
-        if (req.vector != null) {
-            req.vector.validate()
-            w.writeU8(0x01)
-            w.writeString(req.vector.field)
-            w.writeU8(req.vector.metric.code)
-            w.writeU16(req.vector.efSearch)
-            if (req.vector.maxDistance != null) {
-                w.writeU8(1)
-                w.writeF32(req.vector.maxDistance)
-            } else {
-                w.writeU8(0)
+        // Backwards-compatible trailing extension block (`ext_flags` in strict ascending bit order):
+        // 0x01 = VectorQuery, 0x02 = HybridRrfSpec, 0x04 = AggregateSpec, 0x08 = GeoQuery, 0x10 = CollectionGroupSpec
+        var extFlags = 0
+        if (req.vector != null) extFlags = extFlags or 0x01
+        if (req.hybrid != null) extFlags = extFlags or 0x02
+        if (req.aggregate != null) extFlags = extFlags or 0x04
+        if (req.geo != null) extFlags = extFlags or 0x08
+        if (req.collectionGroup != null) extFlags = extFlags or 0x10
+        if (extFlags != 0) {
+            w.writeU8(extFlags)
+            if (req.vector != null) {
+                req.vector.validate()
+                w.writeString(req.vector.field)
+                w.writeU8(req.vector.metric.code)
+                w.writeU16(req.vector.efSearch)
+                if (req.vector.maxDistance != null) {
+                    w.writeU8(1)
+                    w.writeF32(req.vector.maxDistance)
+                } else {
+                    w.writeU8(0)
+                }
+                w.writeU32(req.vector.values.size)
+                for (v in req.vector.values) {
+                    w.writeF32(v)
+                }
             }
-            w.writeU32(req.vector.values.size)
-            for (v in req.vector.values) {
-                w.writeF32(v)
+            if (req.hybrid != null) {
+                req.hybrid.validate()
+                val cfgFlags = if (req.hybrid.bm25Only) 0x01 else 0x00
+                w.writeU8(cfgFlags)
+                w.writeU32(req.hybrid.rrfK)
+                w.writeF32(req.hybrid.bm25Weight)
+                w.writeF32(req.hybrid.vectorWeight)
+                w.writeF32(req.hybrid.bm25K1)
+                w.writeF32(req.hybrid.bm25B)
+                w.writeU32(req.hybrid.bm25K)
+                w.writeU32(req.hybrid.vectorK)
+                w.writeU16(req.hybrid.candidateMultiplier)
+                w.writeU8(req.hybrid.ftMatchMode.code)
+            }
+            if (req.aggregate != null) {
+                req.aggregate.validate()
+                w.writeU32(req.aggregate.groupBy.size)
+                for (gb in req.aggregate.groupBy) {
+                    w.writeString(gb)
+                }
+                w.writeU32(req.aggregate.aggs.size)
+                for (a in req.aggregate.aggs) {
+                    w.writeString(a.alias)
+                    w.writeU8(a.op.code)
+                    if (a.field != null) {
+                        w.writeU8(1)
+                        w.writeString(a.field)
+                    } else {
+                        w.writeU8(0)
+                    }
+                }
+                if (req.aggregate.groupLimit != null) {
+                    w.writeU8(1)
+                    w.writeU32(req.aggregate.groupLimit)
+                } else {
+                    w.writeU8(0)
+                }
+                w.writeU32(req.aggregate.groupOrderBy.size)
+                for (ob in req.aggregate.groupOrderBy) {
+                    w.writeString(ob.field)
+                    w.writeU8(ob.direction.code)
+                }
+            }
+            if (req.geo != null) {
+                req.geo.validate()
+                w.writeString(req.geo.field)
+                w.writeU8(req.geo.kind.code)
+                when (req.geo.kind) {
+                    GeoQueryKind.NEAR -> {
+                        val gn = req.geo.near!!
+                        w.writeF64(gn.lat)
+                        w.writeF64(gn.lng)
+                        w.writeF64(gn.radiusMeters)
+                    }
+                    GeoQueryKind.WITHIN_BOX -> {
+                        val gb = req.geo.box!!
+                        w.writeF64(gb.minLat)
+                        w.writeF64(gb.minLng)
+                        w.writeF64(gb.maxLat)
+                        w.writeF64(gb.maxLng)
+                    }
+                }
+            }
+            if (req.collectionGroup != null) {
+                req.collectionGroup.validate()
+                w.writeString(req.collectionGroup.collectionId)
+                if (req.collectionGroup.scopePrefix != null) {
+                    w.writeU8(1)
+                    w.writeString(req.collectionGroup.scopePrefix)
+                } else {
+                    w.writeU8(0)
+                }
+                if (req.collectionGroup.minDepth != null || req.collectionGroup.maxDepth != null) {
+                    w.writeU8(1)
+                    w.writeU16(req.collectionGroup.minDepth ?: 0)
+                    w.writeU16(req.collectionGroup.maxDepth ?: 0)
+                } else {
+                    w.writeU8(0)
+                }
             }
         }
 
@@ -1150,6 +1570,10 @@ object WireCodec {
             refs.add(RefResult(path, status, rec))
         }
         var distances: List<Float> = emptyList()
+        var scores: List<Float> = emptyList()
+        var bm25Scores: List<Float> = emptyList()
+        var aggregateResult: AggregateResult? = null
+        var geoDistances: List<Float> = emptyList()
         if (r.remaining >= 1) {
             val extFlags = r.readU8()
             if ((extFlags and 0x01) != 0) {
@@ -1161,8 +1585,81 @@ object WireCodec {
                 }
                 distances = distList
             }
+            if ((extFlags and 0x02) != 0) {
+                val scoreFlags = r.readU8()
+                val hasBm25 = (scoreFlags and 0x01) != 0
+                val elemBytes = if (hasBm25) 8 else 4
+                val scoreCount = r.validateCount(r.readU32Unsigned(), elemBytes, elemBytes)
+                r.chargeBytes(scoreCount.toLong() * elemBytes.toLong())
+                val scoreList = ArrayList<Float>(scoreCount)
+                val bm25List = if (hasBm25) ArrayList<Float>(scoreCount) else null
+                for (i in 0 until scoreCount) {
+                    scoreList.add(r.readF32())
+                    if (bm25List != null) {
+                        bm25List.add(r.readF32())
+                    }
+                }
+                scores = scoreList
+                if (bm25List != null) bm25Scores = bm25List
+            }
+            if ((extFlags and 0x04) != 0) {
+                val rawGroupCount = r.readU32Unsigned()
+                val aliasCount = r.validateCount(r.readU32Unsigned(), 4, 16)
+                val aliases = ArrayList<String>(aliasCount)
+                for (i in 0 until aliasCount) {
+                    r.chargeNodes(1)
+                    aliases.add(r.readString())
+                }
+                val gbCount = r.validateCount(r.readU32Unsigned(), 4, 16)
+                val groupBy = ArrayList<String>(gbCount)
+                for (i in 0 until gbCount) {
+                    r.chargeNodes(1)
+                    groupBy.add(r.readString())
+                }
+                val minGroupBytes = maxOf(1, gbCount + aliasCount)
+                val estGroupBytes = maxOf(16, (gbCount + aliasCount) * 16)
+                val groupCount = r.validateCount(rawGroupCount, minGroupBytes, estGroupBytes)
+                val groups = ArrayList<AggregateGroup>(groupCount)
+                for (i in 0 until groupCount) {
+                    r.chargeNodes(1)
+                    val keyMap = LinkedHashMap<String, ZdbValue>(gbCount)
+                    for (gb in groupBy) {
+                        val kv = readValue(r, 0)
+                        if (kv !is ZdbValue.Absent) {
+                            keyMap[gb] = kv
+                        }
+                    }
+                    val valMap = LinkedHashMap<String, ZdbValue>(aliasCount)
+                    for (al in aliases) {
+                        valMap[al] = readValue(r, 0)
+                    }
+                    groups.add(AggregateGroup(keyMap, valMap))
+                }
+                aggregateResult = AggregateResult(aliases, groupBy, groups)
+            }
+            if ((extFlags and 0x08) != 0) {
+                val gdCount = r.validateCount(r.readU32Unsigned(), 4, 4)
+                r.chargeBytes(gdCount.toLong() * 4L)
+                val gdList = ArrayList<Float>(gdCount)
+                for (i in 0 until gdCount) {
+                    gdList.add(r.readF32())
+                }
+                geoDistances = gdList
+            }
         }
-        return QueryResponse(snapRev, epoch, count, items, nextPc, refs, distances)
+        return QueryResponse(
+            snapshotRevision = snapRev,
+            databaseEpoch = epoch,
+            count = count,
+            items = items,
+            nextPageCursor = nextPc,
+            includedRefs = refs,
+            distances = distances,
+            scores = scores,
+            bm25Scores = bm25Scores,
+            aggregateResult = aggregateResult,
+            geoDistances = geoDistances
+        )
     }
 
     fun decodeExplainResp(payload: ByteArray): ExplainReport {
@@ -1626,6 +2123,23 @@ object WireCodec {
             w.writeString(f.name)
             w.writeU8(f.direction.code)
         }
+        if (def.kind == IndexKind.VECTOR) {
+            w.writeU32(def.vectorDimensions)
+            w.writeU8(def.vectorMetric.code)
+            w.writeU16(def.vectorM)
+            w.writeU16(def.vectorEfConstruction)
+        }
+        if (def.kind == IndexKind.GEO || def.collectionGroup) {
+            var v3Flags = 0
+            if (def.kind == IndexKind.GEO) v3Flags = v3Flags or 0x02
+            if (def.collectionGroup) v3Flags = v3Flags or 0x04
+            w.writeU8(v3Flags)
+            if ((v3Flags and 0x02) != 0) {
+                w.writeU8(def.geoCurve)
+                w.writeU8(def.geoMinLevel)
+                w.writeU8(def.geoMaxLevel)
+            }
+        }
         return encodeFrame(MsgType.ADMIN_INDEX_REQ, requestId, w.toByteArray())
     }
 
@@ -1644,7 +2158,49 @@ object WireCodec {
             r.chargeNodes(1)
             fields.add(IndexFieldDef(r.readString(), SortDirection.fromCode(r.readU8())))
         }
-        return action to IndexDef(id, name, collectionPattern, kind, state, maxArr, fields)
+        var vectorDimensions = 0
+        var vectorMetric = VectorMetric.COSINE
+        var vectorM = WireConstants.DEFAULT_VECTOR_M
+        var vectorEfConstruction = WireConstants.DEFAULT_VECTOR_EF_CONSTRUCTION
+        var geoCurve = 0
+        var geoMinLevel = WireConstants.DEFAULT_GEO_MIN_LEVEL
+        var geoMaxLevel = WireConstants.DEFAULT_GEO_MAX_LEVEL
+        var collectionGroup = false
+
+        if (kind == IndexKind.VECTOR && r.remaining > 0) {
+            vectorDimensions = r.readU32()
+            vectorMetric = VectorMetric.fromCode(r.readU8())
+            if (r.remaining >= 4) {
+                vectorM = r.readU16()
+                vectorEfConstruction = r.readU16()
+            }
+        }
+        if (r.remaining >= 1) {
+            val v3Flags = r.readU8()
+            collectionGroup = (v3Flags and 0x04) != 0
+            if ((v3Flags and 0x02) != 0) {
+                geoCurve = r.readU8()
+                geoMinLevel = r.readU8()
+                geoMaxLevel = r.readU8()
+            }
+        }
+        return action to IndexDef(
+            id = id,
+            name = name,
+            collectionPattern = collectionPattern,
+            kind = kind,
+            state = state,
+            maxArrayIndexElements = maxArr,
+            fields = fields,
+            vectorDimensions = vectorDimensions,
+            vectorMetric = vectorMetric,
+            vectorM = vectorM,
+            vectorEfConstruction = vectorEfConstruction,
+            geoCurve = geoCurve,
+            geoMinLevel = geoMinLevel,
+            geoMaxLevel = geoMaxLevel,
+            collectionGroup = collectionGroup
+        )
     }
 
     fun decodeAdminIndexResp(payload: ByteArray): List<IndexDef> {
@@ -1740,11 +2296,55 @@ object WireCodec {
                 w.writeU8(0)
             }
         }
-        if (resp.distances.isNotEmpty()) {
-            w.writeU8(0x01)
-            w.writeU32(resp.distances.size)
-            for (d in resp.distances) {
-                w.writeF32(d)
+        var respExtFlags = 0
+        if (resp.distances.isNotEmpty()) respExtFlags = respExtFlags or 0x01
+        if (resp.scores.isNotEmpty()) respExtFlags = respExtFlags or 0x02
+        if (resp.aggregateResult != null) respExtFlags = respExtFlags or 0x04
+        if (resp.geoDistances.isNotEmpty()) respExtFlags = respExtFlags or 0x08
+        if (respExtFlags != 0) {
+            w.writeU8(respExtFlags)
+            if ((respExtFlags and 0x01) != 0) {
+                w.writeU32(resp.distances.size)
+                for (d in resp.distances) {
+                    w.writeF32(d)
+                }
+            }
+            if ((respExtFlags and 0x02) != 0) {
+                val emitBm25 = resp.bm25Scores.isNotEmpty() && resp.bm25Scores.size == resp.scores.size
+                w.writeU8(if (emitBm25) 0x01 else 0x00)
+                w.writeU32(resp.scores.size)
+                for (i in resp.scores.indices) {
+                    w.writeF32(resp.scores[i])
+                    if (emitBm25) {
+                        w.writeF32(resp.bm25Scores[i])
+                    }
+                }
+            }
+            if ((respExtFlags and 0x04) != 0 && resp.aggregateResult != null) {
+                val ar = resp.aggregateResult
+                w.writeU32(ar.groups.size)
+                w.writeU32(ar.aliases.size)
+                for (al in ar.aliases) {
+                    w.writeString(al)
+                }
+                w.writeU32(ar.groupBy.size)
+                for (gb in ar.groupBy) {
+                    w.writeString(gb)
+                }
+                for (grp in ar.groups) {
+                    for (gb in ar.groupBy) {
+                        writeValue(w, grp.key[gb] ?: ZdbValue.Absent, preserveObjectAbsent = false)
+                    }
+                    for (al in ar.aliases) {
+                        writeValue(w, grp.values[al] ?: ZdbValue.Null, preserveObjectAbsent = false)
+                    }
+                }
+            }
+            if ((respExtFlags and 0x08) != 0) {
+                w.writeU32(resp.geoDistances.size)
+                for (gd in resp.geoDistances) {
+                    w.writeF32(gd)
+                }
             }
         }
         return encodeFrame(MsgType.QUERY_RESP, requestId, w.toByteArray())
@@ -1821,6 +2421,10 @@ object WireCodec {
         }
         val fulltext = if (hasFulltext) FulltextQuery(r.readString(), r.readString()) else null
         var vector: VectorQuery? = null
+        var hybrid: HybridRrfSpec? = null
+        var aggregate: AggregateSpec? = null
+        var geo: GeoQuery? = null
+        var collectionGroup: CollectionGroupSpec? = null
         if (r.remaining >= 1) {
             val extFlags = r.readU8()
             if ((extFlags and 0x01) != 0) {
@@ -1870,6 +2474,114 @@ object WireCodec {
                     maxDistance = maxDist
                 )
             }
+            if ((extFlags and 0x02) != 0) {
+                val cfgFlags = r.readU8()
+                if ((cfgFlags and 0xFC) != 0) {
+                    throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Invalid HybridRrfSpec config_flags: $cfgFlags")
+                }
+                val bm25Only = (cfgFlags and 0x01) != 0
+                val rrfK = r.readU32()
+                val bm25W = r.readF32()
+                val vecW = r.readF32()
+                val k1 = r.readF32()
+                val b = r.readF32()
+                val bm25K = r.readU32()
+                val vecK = r.readU32()
+                val mult = r.readU16()
+                val ftMm = FulltextMatchMode.fromCode(r.readU8())
+                val spec = HybridRrfSpec(
+                    bm25Only = bm25Only,
+                    rrfK = rrfK,
+                    bm25Weight = bm25W,
+                    vectorWeight = vecW,
+                    bm25K1 = k1,
+                    bm25B = b,
+                    bm25K = bm25K,
+                    vectorK = vecK,
+                    candidateMultiplier = mult,
+                    ftMatchMode = ftMm
+                )
+                spec.validate()
+                hybrid = spec
+            }
+            if ((extFlags and 0x04) != 0) {
+                val rawGb = r.readU32Unsigned()
+                if (rawGb > WireConstants.MAX_AGG_GROUP_BY_FIELDS.toLong()) {
+                    throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "AggregateSpec groupBy count exceeds max")
+                }
+                val gbCount = r.validateCount(rawGb, 4, 16)
+                val gb = ArrayList<String>(gbCount)
+                for (i in 0 until gbCount) {
+                    gb.add(r.readString())
+                }
+                val rawAgg = r.readU32Unsigned()
+                if (rawAgg == 0L || rawAgg > WireConstants.MAX_AGG_EXPRESSIONS.toLong()) {
+                    throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "AggregateSpec agg_count out of bounds: $rawAgg")
+                }
+                val aggCount = r.validateCount(rawAgg, 6, 24)
+                val aggs = ArrayList<AggExpr>(aggCount)
+                for (i in 0 until aggCount) {
+                    val alias = r.readString()
+                    val op = AggOp.fromCode(r.readU8())
+                    val hasField = r.readU8() != 0
+                    val field = if (hasField) r.readString() else null
+                    aggs.add(AggExpr(alias, op, field))
+                }
+                val hasGl = r.readU8() != 0
+                val groupLimit = if (hasGl) r.readU32() else null
+                val rawGob = r.readU32Unsigned()
+                if (rawGob > WireConstants.MAX_QUERY_ORDER_BY.toLong()) {
+                    throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "AggregateSpec groupOrderBy count exceeds max")
+                }
+                val gobCount = r.validateCount(rawGob, 5, 24)
+                val gob = ArrayList<QueryOrderBy>(gobCount)
+                for (i in 0 until gobCount) {
+                    val fname = r.readString()
+                    val dir = SortDirection.fromCode(r.readU8())
+                    gob.add(QueryOrderBy(fname, dir))
+                }
+                val spec = AggregateSpec(gb, aggs, groupLimit, gob)
+                spec.validate()
+                aggregate = spec
+            }
+            if ((extFlags and 0x08) != 0) {
+                val gfield = r.readString()
+                val gkind = GeoQueryKind.fromCode(r.readU8())
+                val gq = when (gkind) {
+                    GeoQueryKind.NEAR -> {
+                        val lat = r.readF64()
+                        val lng = r.readF64()
+                        val rad = r.readF64()
+                        GeoQuery.near(gfield, lat, lng, rad)
+                    }
+                    GeoQueryKind.WITHIN_BOX -> {
+                        val minLat = r.readF64()
+                        val minLng = r.readF64()
+                        val maxLat = r.readF64()
+                        val maxLng = r.readF64()
+                        GeoQuery.withinBox(gfield, minLat, minLng, maxLat, maxLng)
+                    }
+                }
+                gq.validate()
+                geo = gq
+            }
+            if ((extFlags and 0x10) != 0) {
+                val cid = r.readString()
+                val hasScope = r.readU8() != 0
+                val scopePrefix = if (hasScope) r.readString() else null
+                val hasCgDepth = r.readU8() != 0
+                var minDepth: Int? = null
+                var maxDepth: Int? = null
+                if (hasCgDepth) {
+                    val rawMin = r.readU16()
+                    val rawMax = r.readU16()
+                    if (rawMin > 0) minDepth = rawMin
+                    if (rawMax > 0) maxDepth = rawMax
+                }
+                val spec = CollectionGroupSpec(cid, scopePrefix, minDepth, maxDepth)
+                spec.validate()
+                collectionGroup = spec
+            }
         }
         return QueryRequest(
             path = path,
@@ -1879,6 +2591,10 @@ object WireCodec {
             orGroups = orGroups,
             fulltext = fulltext,
             vector = vector,
+            hybrid = hybrid,
+            aggregate = aggregate,
+            geo = geo,
+            collectionGroup = collectionGroup,
             orderBy = orderBy,
             limit = limit,
             pageCursor = pageCursor,

@@ -2499,7 +2499,7 @@ fn extractJsonAdminRouteHash(action_raw: u8, json_body: []const u8) ?u64 {
     const act = std.enums.fromInt(http_ws.AdminSecurityAction, action_raw) orelse return null;
     const key_needle: []const u8 = switch (act) {
         .json_mutate => "\"path\"",
-        .json_query => "\"collection\"",
+        .json_query => if (std.mem.find(u8, json_body, "\"scope_prefix\"") != null) "\"scope_prefix\"" else "\"collection\"",
         else => return null,
     };
     const is_doc_path = (act == .json_mutate);

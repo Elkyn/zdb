@@ -132,7 +132,7 @@ fn parseArgs(args: std.process.Args) !ParsedCli {
                 out.bench.workload_filter = null;
             } else {
                 const wid = try std.fmt.parseInt(u8, val, 10);
-                if (wid < 1 or wid > 13) return error.InvalidWorkloadId;
+                if (wid < 1 or wid > 18) return error.InvalidWorkloadId;
                 out.bench.workload_filter = wid;
             }
         } else if (std.mem.startsWith(u8, arg, "--io=")) {
@@ -192,9 +192,9 @@ fn parseDurationSeconds(raw: []const u8) !u64 {
 fn printUsage() void {
     std.debug.print(
         \\Usage: zdb-bench [options]
-        \\  --smoke                    Fast deterministic CI mode running all 12 workloads
+        \\  --smoke                    Fast deterministic CI mode running all 18 workloads
         \\  --e2e                      Run real live-server TCP+WebSocket E2E benchmark suite
-        \\  --all                      Run both embedded 12-workload suite and live-server E2E suite
+        \\  --all                      Run both embedded 18-workload suite and live-server E2E suite
         \\  --server-url=<ws://...>    Connect E2E suite to an existing live zdb-server (else auto-spawns)
         \\  --server-bin=<path>        Server binary path for E2E auto-spawn (default: ./zig-out/bin/zdb-server)
         \\  --e2e-clients=<N>          Concurrent WS client count for E2E point-get & write benchmarks
@@ -205,7 +205,7 @@ fn printUsage() void {
         \\  --subscribers=<N>          Active subscriber count for workloads 7 & 8 (default: 10000/50000, smoke: 500/1000)
         \\  --records=<N>              Base record count for read/query workloads (default: 2000, smoke: 200)
         \\  --offline-mutations=<N>    Offline replay count for workload 10 (default: 1000)
-        \\  --workload=<all|1..13>     Run all workloads or a single workload ID
+        \\  --workload=<all|1..18>     Run all workloads or a single workload ID
         \\  --io=<posix|sim>           StorageIO backend (default: posix)
         \\  --seed=<u64>               Deterministic PRNG seed
         \\

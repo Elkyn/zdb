@@ -185,10 +185,12 @@ export type VectorMetricInput = VectorMetric | "cosine" | "l2" | "dot";
 export interface SuggestedIndex {
   name: string;
   collection_pattern: string;
-  kind?: IndexKind | "scalar" | "composite" | "array_contains" | "fulltext" | "vector";
+  kind?: IndexKind | "scalar" | "composite" | "array_contains" | "fulltext" | "vector" | "geo";
   fields: SuggestedIndexField[];
   dimensions?: number;
   metric?: VectorMetricInput;
+  collection_group?: boolean;
+  collectionGroup?: boolean;
 }
 
 export type EnsureIndexInput =
@@ -231,6 +233,12 @@ export class ZdbError extends Error {
             typeof candidate.collection_pattern === "string" &&
             Array.isArray(candidate.fields)
           ) {
+            const cgFlag =
+              typeof candidate.collection_group === "boolean"
+                ? candidate.collection_group
+                : typeof candidate.collectionGroup === "boolean"
+                  ? candidate.collectionGroup
+                  : undefined;
             this.suggestedIndex = {
               name: candidate.name,
               collection_pattern: candidate.collection_pattern,
@@ -238,6 +246,7 @@ export class ZdbError extends Error {
               fields: candidate.fields as SuggestedIndexField[],
               ...(typeof candidate.dimensions === "number" ? { dimensions: candidate.dimensions } : {}),
               ...(candidate.metric !== undefined ? { metric: candidate.metric as VectorMetricInput } : {}),
+              ...(cgFlag !== undefined ? { collection_group: cgFlag, collectionGroup: cgFlag } : {}),
             };
           }
         } catch {
@@ -258,6 +267,10 @@ export interface ResultEnvelope<T> {
   nextPageCursor?: PageCursor;
   includedRefs?: RefResult[];
   distances?: number[];
+  scores?: number[];
+  bm25Scores?: number[];
+  groups?: AggregateGroup[];
+  geoDistancesM?: number[];
 }
 
 export interface PartitionRevision {
@@ -292,10 +305,31 @@ export const FilterOp = {
   GE: 5,
   IN: 6,
   ARRAY_CONTAINS: 7,
+  STARTS_WITH: 8,
+  ARRAY_CONTAINS_ANY: 9,
+  NOT_IN: 10,
+  EXISTS: 11,
 } as const;
 export type FilterOp = (typeof FilterOp)[keyof typeof FilterOp];
 
-export type FilterOpInput = FilterOp | "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "array-contains" | "array_contains";
+export type FilterOpInput =
+  | FilterOp
+  | "=="
+  | "!="
+  | "<"
+  | "<="
+  | ">"
+  | ">="
+  | "in"
+  | "array-contains"
+  | "array_contains"
+  | "startsWith"
+  | "starts_with"
+  | "array-contains-any"
+  | "array_contains_any"
+  | "not-in"
+  | "not_in"
+  | "exists";
 
 export const SortDirection = {
   ASC: 0,
@@ -316,9 +350,17 @@ export interface QueryOrderBy {
   direction: SortDirection;
 }
 
+export const FulltextMatchMode = {
+  ALL_TERMS: 0,
+  ANY_TERM: 1,
+} as const;
+export type FulltextMatchMode = (typeof FulltextMatchMode)[keyof typeof FulltextMatchMode];
+export type FulltextMatchModeInput = FulltextMatchMode | "all" | "all_terms" | "any" | "any_term";
+
 export interface FulltextQuery {
   field: string;
   query: string;
+  matchMode?: FulltextMatchModeInput;
 }
 
 export interface VectorQuery {
@@ -333,6 +375,95 @@ export interface VectorQueryOptions {
   metric?: VectorMetricInput;
   efSearch?: number;
   maxDistance?: number;
+}
+
+export interface HybridRrfSpec {
+  bm25Only?: boolean;
+  rrfK?: number;
+  bm25Weight?: number;
+  vectorWeight?: number;
+  bm25K1?: number;
+  bm25B?: number;
+  bm25K?: number;
+  vectorK?: number;
+  candidateMultiplier?: number;
+  matchMode?: FulltextMatchModeInput;
+}
+export type HybridQueryOptions = HybridRrfSpec;
+
+export const AggOp = {
+  COUNT: 0,
+  SUM: 1,
+  AVG: 2,
+  MIN: 3,
+  MAX: 4,
+} as const;
+export type AggOp = (typeof AggOp)[keyof typeof AggOp];
+export type AggOpInput = AggOp | "count" | "sum" | "avg" | "min" | "max";
+
+export interface AggExprDef {
+  op: AggOpInput;
+  field?: string;
+}
+
+export interface AggExpr {
+  alias: string;
+  op: AggOp;
+  field?: string;
+}
+
+export interface AggregateSpec {
+  groupBy?: string[];
+  aggs: AggExpr[];
+  groupLimit?: number;
+  groupOrderBy?: QueryOrderBy[];
+}
+
+export interface AggregateGroup {
+  key: Record<string, ZdbValue>;
+  values: Record<string, ZdbValue>;
+}
+
+export const GeoCurve = {
+  HILBERT64: 0,
+} as const;
+export type GeoCurve = (typeof GeoCurve)[keyof typeof GeoCurve];
+export type GeoCurveInput = GeoCurve | "hilbert64";
+
+export const GeoQueryKind = {
+  NEAR: 0,
+  WITHIN_BOX: 1,
+} as const;
+export type GeoQueryKind = (typeof GeoQueryKind)[keyof typeof GeoQueryKind];
+
+export interface GeoNear {
+  lat: number;
+  lng: number;
+  radiusMeters: number;
+}
+
+export interface GeoBox {
+  minLat: number;
+  minLng: number;
+  maxLat: number;
+  maxLng: number;
+}
+
+export interface GeoQuery {
+  field: string;
+  kind: GeoQueryKind;
+  near?: GeoNear;
+  box?: GeoBox;
+}
+
+export interface CollectionGroupOptions {
+  scopePrefix?: string;
+  minDepth?: number;
+  maxDepth?: number;
+}
+
+export interface CollectionGroupSpec extends CollectionGroupOptions {
+  collectionId: string;
 }
 
 export interface SubscribeQuerySpec {
@@ -352,6 +483,10 @@ export interface QueryRequest {
   orGroups?: QueryFilter[][];
   fulltext?: FulltextQuery;
   vector?: VectorQuery;
+  hybrid?: HybridRrfSpec;
+  aggregate?: AggregateSpec;
+  geo?: GeoQuery;
+  collectionGroup?: CollectionGroupSpec;
   orderBy?: QueryOrderBy[];
   limit?: number;
   pageCursor?: PageCursor;
@@ -369,6 +504,9 @@ export interface RecordEnvelope<T = ZdbValue> {
   deleted: boolean;
   payload: T;
   distance?: number;
+  score?: number;
+  bm25Score?: number;
+  geoDistanceM?: number;
 }
 
 export const RefStatus = {
@@ -392,6 +530,10 @@ export interface QueryResponse {
   nextPageCursor: PageCursor | null;
   includedRefs: RefResult[];
   distances?: number[];
+  scores?: number[];
+  bm25Scores?: number[];
+  groups?: AggregateGroup[];
+  geoDistancesM?: number[];
 }
 
 export const MutationOp = {
@@ -547,6 +689,7 @@ export const IndexKind = {
   ARRAY_CONTAINS: 2,
   FULLTEXT: 3,
   VECTOR: 4,
+  GEO: 5,
 } as const;
 export type IndexKind = (typeof IndexKind)[keyof typeof IndexKind];
 
@@ -566,13 +709,17 @@ export interface IndexDef {
   id: number;
   name: string;
   collectionPattern: string;
-  kind?: IndexKind | "scalar" | "composite" | "array_contains" | "fulltext" | "vector";
+  kind?: IndexKind | "scalar" | "composite" | "array_contains" | "fulltext" | "vector" | "geo";
   state?: IndexState | "building" | "ready" | "dropping";
   maxArrayIndexElements?: number;
   dimensions?: number;
   metric?: VectorMetricInput;
   m?: number;
   efConstruction?: number;
+  geoCurve?: GeoCurveInput;
+  geoMinLevel?: number;
+  geoMaxLevel?: number;
+  collectionGroup?: boolean;
   fields: IndexFieldDef[];
 }
 

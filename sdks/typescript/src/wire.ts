@@ -1,8 +1,12 @@
 import {
   ABSENT,
+  AggOp,
   ChangeOp,
   ErrorCode,
   FilterOp,
+  FulltextMatchMode,
+  GeoCurve,
+  GeoQueryKind,
   IndexKind,
   IndexState,
   MutationOp,
@@ -17,10 +21,14 @@ import {
   isZdbTimestamp,
   zdbRef,
   zdbTimestamp,
+  type AggOpInput,
+  type AggregateGroup,
   type AuthResp,
   type ChangeEvent,
   type Cursor,
   type ExplainReport,
+  type FulltextMatchModeInput,
+  type GeoCurveInput,
   type IndexDef,
   type MutationEnvelope,
   type MutationReceipt,
@@ -1228,7 +1236,11 @@ export function decodeAuthResp(payload: Uint8Array): AuthResp {
 }
 
 function writeQueryPayload(w: ByteWriter, req: QueryRequest): void {
-  w.writeString(req.path);
+  const effectivePath =
+    req.collectionGroup !== undefined && (!req.path || req.path.length === 0)
+      ? (req.collectionGroup.scopePrefix ?? "/")
+      : req.path;
+  w.writeString(effectivePath);
   const orGroups = req.orGroups;
   const hasOrGroups = orGroups !== undefined && orGroups.length > 0;
   const hasFulltext = req.fulltext !== undefined;
@@ -1306,35 +1318,177 @@ function writeQueryPayload(w: ByteWriter, req: QueryRequest): void {
     w.writeString(req.fulltext.field);
     w.writeString(req.fulltext.query);
   }
-  if (req.vector) {
-    const vq = req.vector;
-    const vals = vq.values;
-    if (!vq.field || vq.field.length === 0) {
-      throw new Error("Vector query requires a non-empty field name");
-    }
-    if (vals.length === 0 || vals.length > 4096) {
-      throw new Error(`Vector query dimensions must be 1..4096 (got ${vals.length})`);
-    }
-    w.writeU8(0x01); // ext_flags: bit 0 = has_vector
-    w.writeString(vq.field);
-    w.writeU8(resolveVectorMetric(vq.metric));
-    w.writeU16Le(vq.efSearch ?? 0);
-    if (vq.maxDistance !== undefined) {
-      if (!Number.isFinite(vq.maxDistance)) {
-        throw new Error("Vector query maxDistance must be finite");
+
+  // Backwards-compatible trailing ext_flags block (strict ascending bit order):
+  // 0x01 = VectorQuery, 0x02 = HybridRrfSpec, 0x04 = AggregateSpec, 0x08 = GeoQuery, 0x10 = CollectionGroupSpec
+  let extFlags = 0;
+  if (req.vector !== undefined) extFlags |= 0x01;
+  if (req.hybrid !== undefined) extFlags |= 0x02;
+  if (req.aggregate !== undefined) extFlags |= 0x04;
+  if (req.geo !== undefined) extFlags |= 0x08;
+  if (req.collectionGroup !== undefined) extFlags |= 0x10;
+
+  if (extFlags !== 0) {
+    w.writeU8(extFlags);
+    if (req.vector !== undefined) {
+      const vq = req.vector;
+      const vals = vq.values;
+      if (!vq.field || vq.field.length === 0) {
+        throw new Error("Vector query requires a non-empty field name");
       }
-      w.writeU8(1);
-      w.writeF32Le(vq.maxDistance);
-    } else {
-      w.writeU8(0);
-    }
-    w.writeU32Le(vals.length);
-    for (let i = 0; i < vals.length; i++) {
-      const f = vals[i];
-      if (!Number.isFinite(f)) {
-        throw new Error(`Vector query value at index ${i} must be finite`);
+      if (vals.length === 0 || vals.length > 4096) {
+        throw new Error(`Vector query dimensions must be 1..4096 (got ${vals.length})`);
       }
-      w.writeF32Le(f);
+      w.writeString(vq.field);
+      w.writeU8(resolveVectorMetric(vq.metric));
+      w.writeU16Le(vq.efSearch ?? 0);
+      if (vq.maxDistance !== undefined) {
+        if (!Number.isFinite(vq.maxDistance)) {
+          throw new Error("Vector query maxDistance must be finite");
+        }
+        w.writeU8(1);
+        w.writeF32Le(vq.maxDistance);
+      } else {
+        w.writeU8(0);
+      }
+      w.writeU32Le(vals.length);
+      for (let i = 0; i < vals.length; i++) {
+        const f = vals[i];
+        if (!Number.isFinite(f)) {
+          throw new Error(`Vector query value at index ${i} must be finite`);
+        }
+        w.writeF32Le(f);
+      }
+    }
+    if (req.hybrid !== undefined) {
+      const h = req.hybrid;
+      const bm25Only = Boolean(h.bm25Only);
+      const configFlags = bm25Only ? 0x01 : 0x00;
+      const rrfK = h.rrfK ?? 60;
+      const bm25Weight = h.bm25Weight ?? 1.0;
+      const vectorWeight = h.vectorWeight ?? (bm25Only ? 0.0 : 1.0);
+      const bm25K1 = h.bm25K1 ?? 1.2;
+      const bm25B = h.bm25B ?? 0.75;
+      const bm25K = h.bm25K ?? 0;
+      const vectorK = h.vectorK ?? 0;
+      const candidateMultiplier = h.candidateMultiplier ?? 4;
+      const ftMatchMode = resolveFulltextMatchMode(
+        h.matchMode ?? req.fulltext?.matchMode,
+        FulltextMatchMode.ANY_TERM,
+      );
+      if (
+        !Number.isFinite(bm25Weight) ||
+        !Number.isFinite(vectorWeight) ||
+        !Number.isFinite(bm25K1) ||
+        !Number.isFinite(bm25B)
+      ) {
+        throw new Error("Hybrid query weights and BM25 parameters must be finite numbers");
+      }
+      w.writeU8(configFlags);
+      w.writeU32Le(rrfK);
+      w.writeF32Le(bm25Weight);
+      w.writeF32Le(vectorWeight);
+      w.writeF32Le(bm25K1);
+      w.writeF32Le(bm25B);
+      w.writeU32Le(bm25K);
+      w.writeU32Le(vectorK);
+      w.writeU16Le(candidateMultiplier);
+      w.writeU8(ftMatchMode);
+    }
+    if (req.aggregate !== undefined) {
+      const ag = req.aggregate;
+      const gb = ag.groupBy ?? [];
+      w.writeU32Le(gb.length);
+      for (let i = 0; i < gb.length; i++) {
+        w.writeString(gb[i]);
+      }
+      const aggs = ag.aggs;
+      if (!aggs || aggs.length === 0) {
+        throw new Error("Aggregate query requires at least one aggregation expression");
+      }
+      w.writeU32Le(aggs.length);
+      for (let i = 0; i < aggs.length; i++) {
+        const expr = aggs[i];
+        w.writeString(expr.alias);
+        w.writeU8(resolveAggOp(expr.op));
+        if (expr.field !== undefined && expr.field.length > 0) {
+          w.writeU8(1);
+          w.writeString(expr.field);
+        } else {
+          w.writeU8(0);
+        }
+      }
+      if (ag.groupLimit !== undefined) {
+        w.writeU8(1);
+        w.writeU32Le(ag.groupLimit);
+      } else {
+        w.writeU8(0);
+      }
+      const gob = ag.groupOrderBy ?? [];
+      w.writeU32Le(gob.length);
+      for (let i = 0; i < gob.length; i++) {
+        w.writeString(gob[i].field);
+        w.writeU8(gob[i].direction);
+      }
+    }
+    if (req.geo !== undefined) {
+      const gq = req.geo;
+      if (!gq.field || gq.field.length === 0) {
+        throw new Error("Geo query requires a non-empty field name");
+      }
+      w.writeString(gq.field);
+      w.writeU8(gq.kind);
+      if (gq.kind === GeoQueryKind.NEAR) {
+        if (!gq.near) {
+          throw new Error("Geo NEAR query requires near parameters");
+        }
+        const { lat, lng, radiusMeters } = gq.near;
+        if (!Number.isFinite(lat) || !Number.isFinite(lng) || !Number.isFinite(radiusMeters)) {
+          throw new Error("Geo NEAR query parameters must be finite numbers");
+        }
+        w.writeF64Le(lat);
+        w.writeF64Le(lng);
+        w.writeF64Le(radiusMeters);
+      } else if (gq.kind === GeoQueryKind.WITHIN_BOX) {
+        if (!gq.box) {
+          throw new Error("Geo WITHIN_BOX query requires box parameters");
+        }
+        const { minLat, minLng, maxLat, maxLng } = gq.box;
+        if (
+          !Number.isFinite(minLat) ||
+          !Number.isFinite(minLng) ||
+          !Number.isFinite(maxLat) ||
+          !Number.isFinite(maxLng)
+        ) {
+          throw new Error("Geo WITHIN_BOX query parameters must be finite numbers");
+        }
+        w.writeF64Le(minLat);
+        w.writeF64Le(minLng);
+        w.writeF64Le(maxLat);
+        w.writeF64Le(maxLng);
+      } else {
+        throw new Error(`Unknown GeoQueryKind: ${String(gq.kind)}`);
+      }
+    }
+    if (req.collectionGroup !== undefined) {
+      const cg = req.collectionGroup;
+      if (!cg.collectionId || cg.collectionId.length === 0) {
+        throw new Error("CollectionGroup query requires a non-empty collectionId");
+      }
+      w.writeString(cg.collectionId);
+      if (cg.scopePrefix !== undefined && cg.scopePrefix.length > 0) {
+        w.writeU8(1);
+        w.writeString(cg.scopePrefix);
+      } else {
+        w.writeU8(0);
+      }
+      if (cg.minDepth !== undefined || cg.maxDepth !== undefined) {
+        w.writeU8(1);
+        w.writeU16Le(cg.minDepth ?? 0);
+        w.writeU16Le(cg.maxDepth ?? 0);
+      } else {
+        w.writeU8(0);
+      }
     }
   }
 }
@@ -1416,6 +1570,10 @@ export function decodeQueryResp(payload: Uint8Array): QueryResponse {
       includedRefs[i] = { path, status, record };
     }
     let distances: number[] | undefined;
+    let scores: number[] | undefined;
+    let bm25Scores: number[] | undefined;
+    let groups: AggregateGroup[] | undefined;
+    let geoDistancesM: number[] | undefined;
     if (r.remaining > 0) {
       const extFlags = r.readU8();
       if ((extFlags & 0x01) !== 0) {
@@ -1430,10 +1588,95 @@ export function decodeQueryResp(payload: Uint8Array): QueryResponse {
           }
         }
       }
+      if ((extFlags & 0x02) !== 0) {
+        const scoreFlags = r.readU8();
+        const hasBm25 = (scoreFlags & 0x01) !== 0;
+        const scoreCount = r.readU32Le();
+        r.validateCount(scoreCount, hasBm25 ? 8 : 4, hasBm25 ? 8 : 4);
+        scores = new Array(scoreCount);
+        if (hasBm25) {
+          bm25Scores = new Array(scoreCount);
+        }
+        for (let i = 0; i < scoreCount; i++) {
+          const s = r.readF32Le();
+          scores[i] = s;
+          if (i < items.length) {
+            items[i].score = s;
+          }
+          if (hasBm25) {
+            const b = r.readF32Le();
+            bm25Scores![i] = b;
+            if (i < items.length) {
+              items[i].bm25Score = b;
+            }
+          }
+        }
+      }
+      if ((extFlags & 0x04) !== 0) {
+        const groupCount = r.readU32Le();
+        const aliasCount = r.readU32Le();
+        r.validateCount(aliasCount, 4, 24);
+        const aliases: string[] = new Array(aliasCount);
+        for (let i = 0; i < aliasCount; i++) {
+          r.chargeNodes(1);
+          aliases[i] = r.readInternedString();
+        }
+        const gbCount = r.readU32Le();
+        r.validateCount(gbCount, 4, 24);
+        const groupBy: string[] = new Array(gbCount);
+        for (let i = 0; i < gbCount; i++) {
+          r.chargeNodes(1);
+          groupBy[i] = r.readInternedString();
+        }
+        const minValuesPerGroup = Math.max(1, gbCount + aliasCount);
+        r.validateCount(groupCount, minValuesPerGroup, minValuesPerGroup * 16);
+        groups = new Array(groupCount);
+        for (let gi = 0; gi < groupCount; gi++) {
+          const key: Record<string, ZdbValue> = {};
+          for (let ki = 0; ki < gbCount; ki++) {
+            const kv = readValue(r, 0);
+            if (kv !== ABSENT) {
+              const gbName = groupBy[ki];
+              if (gbName === "__proto__") {
+                defineOwnField(key, gbName, kv);
+              } else {
+                key[gbName] = kv;
+              }
+            }
+          }
+          const values: Record<string, ZdbValue> = {};
+          for (let ai = 0; ai < aliasCount; ai++) {
+            const av = readValue(r, 0);
+            const aliasName = aliases[ai];
+            if (aliasName === "__proto__") {
+              defineOwnField(values, aliasName, av);
+            } else {
+              values[aliasName] = av;
+            }
+          }
+          groups[gi] = { key, values };
+        }
+      }
+      if ((extFlags & 0x08) !== 0) {
+        const geoCount = r.readU32Le();
+        r.validateCount(geoCount, 4, 4);
+        geoDistancesM = new Array(geoCount);
+        for (let i = 0; i < geoCount; i++) {
+          const gd = r.readF32Le();
+          geoDistancesM[i] = gd;
+          if (i < items.length) {
+            items[i].geoDistanceM = gd;
+          }
+        }
+      }
     }
-    return distances !== undefined
-      ? { snapshotRevision, databaseEpoch, count, items, nextPageCursor, includedRefs, distances }
-      : { snapshotRevision, databaseEpoch, count, items, nextPageCursor, includedRefs };
+    const resp: QueryResponse = { snapshotRevision, databaseEpoch, count, items, nextPageCursor, includedRefs };
+    if (distances !== undefined) resp.distances = distances;
+    if (scores !== undefined) resp.scores = scores;
+    if (bm25Scores !== undefined) resp.bm25Scores = bm25Scores;
+    if (groups !== undefined) resp.groups = groups;
+    if (geoDistancesM !== undefined) resp.geoDistancesM = geoDistancesM;
+    return resp;
   } finally {
     releaseInterner(interner);
   }
@@ -1752,12 +1995,51 @@ function resolveVectorMetric(metric: VectorMetricInput | undefined): VectorMetri
   return metric;
 }
 
+function resolveFulltextMatchMode(
+  mode: FulltextMatchModeInput | undefined,
+  defaultMode: FulltextMatchMode,
+): FulltextMatchMode {
+  if (mode === undefined) return defaultMode;
+  if (typeof mode === "number") return mode;
+  if (mode === "all" || mode === "all_terms") return FulltextMatchMode.ALL_TERMS;
+  if (mode === "any" || mode === "any_term") return FulltextMatchMode.ANY_TERM;
+  throw new Error(`Unknown fulltext match mode: ${String(mode)}`);
+}
+
+export function normalizeAggOp(op: AggOpInput): AggOp {
+  if (typeof op === "number") return op;
+  switch (op) {
+    case "count":
+      return AggOp.COUNT;
+    case "sum":
+      return AggOp.SUM;
+    case "avg":
+      return AggOp.AVG;
+    case "min":
+      return AggOp.MIN;
+    case "max":
+      return AggOp.MAX;
+    default:
+      throw new Error(`Unknown aggregation operator: ${String(op)}`);
+  }
+}
+
+function resolveAggOp(op: AggOpInput): AggOp {
+  return normalizeAggOp(op);
+}
+
+function resolveGeoCurve(curve: GeoCurveInput | undefined): GeoCurve {
+  if (curve === undefined || curve === "hilbert64") return GeoCurve.HILBERT64;
+  return curve;
+}
+
 function resolveIndexKind(kind: IndexDef["kind"]): IndexKind {
   if (kind === undefined || kind === "scalar") return IndexKind.SCALAR;
   if (kind === "composite") return IndexKind.COMPOSITE;
   if (kind === "array_contains") return IndexKind.ARRAY_CONTAINS;
   if (kind === "fulltext") return IndexKind.FULLTEXT;
   if (kind === "vector") return IndexKind.VECTOR;
+  if (kind === "geo") return IndexKind.GEO;
   return kind;
 }
 
@@ -1795,6 +2077,19 @@ export function encodeAdminIndexReqInto(
     w.writeU8(resolveVectorMetric(def.metric));
     w.writeU16Le(def.m ?? 16);
     w.writeU16Le(def.efConstruction ?? 100);
+  }
+  const isGeo = kindNum === IndexKind.GEO;
+  const isCollectionGroup = Boolean(def.collectionGroup);
+  if (isGeo || isCollectionGroup) {
+    let v3Flags = 0;
+    if (isGeo) v3Flags |= 0x02;
+    if (isCollectionGroup) v3Flags |= 0x04;
+    w.writeU8(v3Flags);
+    if (isGeo) {
+      w.writeU8(resolveGeoCurve(def.geoCurve));
+      w.writeU8(def.geoMinLevel ?? 4);
+      w.writeU8(def.geoMaxLevel ?? 20);
+    }
   }
   return w.finishFrame(MsgType.ADMIN_INDEX_REQ, requestId);
 }
@@ -1867,6 +2162,17 @@ export function normalizeFilterOp(op: FilterOp | string): FilterOp {
     case "array-contains":
     case "array_contains":
       return FilterOp.ARRAY_CONTAINS;
+    case "startsWith":
+    case "starts_with":
+      return FilterOp.STARTS_WITH;
+    case "array-contains-any":
+    case "array_contains_any":
+      return FilterOp.ARRAY_CONTAINS_ANY;
+    case "not-in":
+    case "not_in":
+      return FilterOp.NOT_IN;
+    case "exists":
+      return FilterOp.EXISTS;
     default:
       throw new Error(`Unknown filter operator: ${op}`);
   }

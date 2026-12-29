@@ -21,7 +21,11 @@ data class ResultEnvelope<T>(
     val databaseEpoch: Long = 0L,
     val nextPageCursor: PageCursor? = null,
     val includedRefs: List<RefResult> = emptyList(),
-    val distances: List<Float> = emptyList()
+    val distances: List<Float> = emptyList(),
+    val scores: List<Float> = emptyList(),
+    val bm25Scores: List<Float> = emptyList(),
+    val aggregateResult: AggregateResult? = null,
+    val geoDistances: List<Float> = emptyList()
 )
 
 data class EmbeddedOpenOptions(
@@ -130,7 +134,17 @@ class ZdbEmbeddedEngine private constructor(
             val dir = if (f.direction == SortDirection.DESC) "desc" else "asc"
             """{"name":"${escapeJson(f.name)}","direction":"$dir"}"""
         }
-        val json = """{"id":${def.id},"name":"${escapeJson(def.name)}","collection_pattern":"${escapeJson(def.collectionPattern)}","kind":"${def.kind.jsonName}","state":"${def.state.jsonName}","max_array_index_elements":${def.maxArrayIndexElements},"fields":[$fieldsJson]}"""
+        val extra = StringBuilder()
+        if (def.kind == IndexKind.VECTOR) {
+            extra.append(""","dimensions":${def.vectorDimensions},"metric":"${def.vectorMetric.jsonName}","m":${def.vectorM},"ef_construction":${def.vectorEfConstruction}""")
+        }
+        if (def.kind == IndexKind.GEO) {
+            extra.append(""","geo_min_level":${def.geoMinLevel},"geo_max_level":${def.geoMaxLevel}""")
+        }
+        if (def.collectionGroup) {
+            extra.append(""","collection_group":true""")
+        }
+        val json = """{"id":${def.id},"name":"${escapeJson(def.name)}","collection_pattern":"${escapeJson(def.collectionPattern)}","kind":"${def.kind.jsonName}","state":"${def.state.jsonName}","max_array_index_elements":${def.maxArrayIndexElements},"fields":[$fieldsJson]$extra}"""
         val status = ZdbStatus.fromCode(ZdbNative.nativeRegisterIndex(h, json.toByteArray(StandardCharsets.UTF_8)))
         if (status != ZdbStatus.OK) {
             throw ZdbException(status, "zdb_register_index failed for ${def.name}")
@@ -341,6 +355,14 @@ class ZdbClient(
 
     fun at(path: String): ZdbBuilder = ZdbBuilder(this, path)
 
+    fun collectionGroup(
+        collectionId: String,
+        scopePrefix: String? = null,
+        minDepth: Int? = null,
+        maxDepth: Int? = null
+    ): ZdbBuilder = ZdbBuilder(this, scopePrefix ?: "/")
+        .collectionGroup(collectionId, scopePrefix, minDepth, maxDepth)
+
     override fun close() {
         transport.close()
     }
@@ -400,7 +422,8 @@ class ZdbClient(
             store.putRecords(resp.items, resp.databaseEpoch, expectedGeneration = session.authGeneration)
         }
         store.assertSessionCurrent(session, "listing cached records")
-        val hasPending = store.hasPendingWrites(req.path)
+        val scopePath = req.collectionGroup?.scopePrefix ?: req.path
+        val hasPending = store.hasPendingWrites(scopePath)
         val finalItems = if (hasPending) store.overlayServerList(resp.items, req) else resp.items
         return ResultEnvelope(
             data = finalItems,
@@ -411,7 +434,36 @@ class ZdbClient(
             databaseEpoch = resp.databaseEpoch,
             nextPageCursor = resp.nextPageCursor,
             includedRefs = resp.includedRefs,
-            distances = resp.distances
+            distances = resp.distances,
+            scores = resp.scores,
+            bm25Scores = resp.bm25Scores,
+            aggregateResult = resp.aggregateResult,
+            geoDistances = resp.geoDistances
+        )
+    }
+
+    internal fun executeAggregate(req: QueryRequest): ResultEnvelope<AggregateResult> {
+        val session = store.requireUnlockedSession("aggregating records")
+        if (!_isOnline) {
+            throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Server-side aggregations require an online connection")
+        }
+        val resp = transport.executeQuery(req)
+        store.assertSessionCurrent(session, "aggregating records")
+        store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration = session.authGeneration)
+        store.assertSessionCurrent(session, "aggregating records")
+        val ar = resp.aggregateResult ?: AggregateResult(
+            aliases = req.aggregate?.aggs?.map { it.alias } ?: emptyList(),
+            groupBy = req.aggregate?.groupBy ?: emptyList(),
+            groups = emptyList()
+        )
+        return ResultEnvelope(
+            data = ar,
+            source = ResultSource.SERVER,
+            complete = true,
+            pendingWrites = false,
+            revision = resp.snapshotRevision,
+            databaseEpoch = resp.databaseEpoch,
+            aggregateResult = ar
         )
     }
 
@@ -1122,6 +1174,8 @@ class ZdbBuilder internal constructor(
     private val path: String
 ) {
     private val filters = ArrayList<QueryFilter>()
+    private val orGroupsList = ArrayList<List<QueryFilter>>()
+    private var fulltextVal: FulltextQuery? = null
     private val orderByList = ArrayList<QueryOrderBy>()
     private var limitVal: Int? = null
     private var shallowVal = false
@@ -1131,6 +1185,13 @@ class ZdbBuilder internal constructor(
     private val includeRefsList = ArrayList<String>()
     private var pageCursorVal: PageCursor? = null
     private var vectorVal: VectorQuery? = null
+    private var hybridVal: HybridRrfSpec? = null
+    private val aggExprs = ArrayList<AggExpr>()
+    private val groupByFields = ArrayList<String>()
+    private val groupOrderByList = ArrayList<QueryOrderBy>()
+    private var groupLimitVal: Int? = null
+    private var geoVal: GeoQuery? = null
+    private var collectionGroupVal: CollectionGroupSpec? = null
     private var hasQueryModifiers = false
 
     fun where(field: String, op: FilterOp, value: ZdbValue): ZdbBuilder = apply {
@@ -1140,6 +1201,16 @@ class ZdbBuilder internal constructor(
 
     fun where(field: String, op: String, value: ZdbValue): ZdbBuilder =
         where(field, FilterOp.parse(op), value)
+
+    fun or(groups: List<List<QueryFilter>>): ZdbBuilder = apply {
+        hasQueryModifiers = true
+        orGroupsList.addAll(groups)
+    }
+
+    fun fulltext(query: String, field: String = ""): ZdbBuilder = apply {
+        hasQueryModifiers = true
+        fulltextVal = FulltextQuery(field = field, query = query)
+    }
 
     fun orderBy(field: String, direction: SortDirection = SortDirection.ASC): ZdbBuilder = apply {
         hasQueryModifiers = true
@@ -1210,24 +1281,139 @@ class ZdbBuilder internal constructor(
         maxDistance: Float? = null
     ): ZdbBuilder = nearVector(field, values.toFloatArray(), metric, efSearch, maxDistance)
 
-    fun buildRequest(exactGet: Boolean): QueryRequest = QueryRequest(
-        path = path,
-        shallow = shallowVal,
-        depth = depthVal,
-        filters = filters.toList(),
-        vector = vectorVal,
-        orderBy = orderByList.toList(),
-        limit = limitVal,
-        pageCursor = pageCursorVal,
-        projection = projectionList.toList(),
-        countOnly = countOnlyVal,
-        includeRefs = includeRefsList.toList(),
-        exactGet = exactGet
+    fun hybrid(spec: HybridRrfSpec = HybridRrfSpec()): ZdbBuilder = apply {
+        spec.validate()
+        hasQueryModifiers = true
+        hybridVal = spec
+    }
+
+    fun bm25(
+        rrfK: Int = 60,
+        k1: Float = 1.2f,
+        b: Float = 0.75f,
+        bm25K: Int = 0,
+        candidateMultiplier: Int = 4,
+        ftMatchMode: FulltextMatchMode = FulltextMatchMode.ALL_TERMS
+    ): ZdbBuilder = hybrid(
+        HybridRrfSpec(
+            bm25Only = true,
+            rrfK = rrfK,
+            bm25Weight = 1.0f,
+            vectorWeight = 0.0f,
+            bm25K1 = k1,
+            bm25B = b,
+            bm25K = bm25K,
+            vectorK = 0,
+            candidateMultiplier = candidateMultiplier,
+            ftMatchMode = ftMatchMode
+        )
     )
+
+    fun aggregate(aggs: List<AggExpr>): ZdbBuilder = apply {
+        val candidate = AggregateSpec(
+            groupBy = groupByFields.toList(),
+            aggs = aggExprs + aggs,
+            groupLimit = groupLimitVal,
+            groupOrderBy = groupOrderByList.toList()
+        )
+        candidate.validate()
+        hasQueryModifiers = true
+        aggExprs.addAll(aggs)
+    }
+
+    fun aggregate(vararg aggs: AggExpr): ZdbBuilder = aggregate(aggs.toList())
+
+    fun groupBy(fields: List<String>): ZdbBuilder = apply {
+        hasQueryModifiers = true
+        groupByFields.addAll(fields)
+    }
+
+    fun groupBy(vararg fields: String): ZdbBuilder = groupBy(fields.toList())
+
+    fun groupOrderBy(field: String, direction: SortDirection = SortDirection.ASC): ZdbBuilder = apply {
+        hasQueryModifiers = true
+        groupOrderByList.add(QueryOrderBy(field, direction))
+    }
+
+    fun groupOrderBy(field: String, direction: String): ZdbBuilder =
+        groupOrderBy(field, SortDirection.parse(direction))
+
+    fun groupLimit(n: Int): ZdbBuilder = apply {
+        hasQueryModifiers = true
+        groupLimitVal = n
+    }
+
+    fun nearGeo(field: String, lat: Double, lng: Double, radiusMeters: Double): ZdbBuilder = apply {
+        val gq = GeoQuery.near(field, lat, lng, radiusMeters)
+        gq.validate()
+        hasQueryModifiers = true
+        geoVal = gq
+    }
+
+    fun withinBox(
+        field: String,
+        minLat: Double,
+        minLng: Double,
+        maxLat: Double,
+        maxLng: Double
+    ): ZdbBuilder = apply {
+        val gq = GeoQuery.withinBox(field, minLat, minLng, maxLat, maxLng)
+        gq.validate()
+        hasQueryModifiers = true
+        geoVal = gq
+    }
+
+    fun collectionGroup(
+        collectionId: String,
+        scopePrefix: String? = null,
+        minDepth: Int? = null,
+        maxDepth: Int? = null
+    ): ZdbBuilder = apply {
+        val cg = CollectionGroupSpec(collectionId, scopePrefix, minDepth, maxDepth)
+        cg.validate()
+        hasQueryModifiers = true
+        collectionGroupVal = cg
+    }
+
+    fun buildRequest(exactGet: Boolean): QueryRequest {
+        val aggSpec = if (aggExprs.isEmpty()) {
+            null
+        } else {
+            AggregateSpec(
+                groupBy = groupByFields.toList(),
+                aggs = aggExprs.toList(),
+                groupLimit = groupLimitVal,
+                groupOrderBy = groupOrderByList.toList()
+            )
+        }
+        val effectivePath = if (collectionGroupVal != null) (collectionGroupVal!!.scopePrefix ?: "/") else path
+        return QueryRequest(
+            path = effectivePath,
+            shallow = shallowVal,
+            depth = depthVal,
+            filters = filters.toList(),
+            orGroups = orGroupsList.toList(),
+            fulltext = fulltextVal,
+            vector = vectorVal,
+            hybrid = hybridVal,
+            aggregate = aggSpec,
+            geo = geoVal,
+            collectionGroup = collectionGroupVal,
+            orderBy = orderByList.toList(),
+            limit = limitVal,
+            pageCursor = pageCursorVal,
+            projection = projectionList.toList(),
+            countOnly = countOnlyVal,
+            includeRefs = includeRefsList.toList(),
+            exactGet = exactGet
+        )
+    }
 
     fun get(): ResultEnvelope<ZdbValue> = client.executeExactGet(buildRequest(exactGet = true))
 
     fun list(): ResultEnvelope<List<RecordEnvelope>> = client.executeList(buildRequest(exactGet = false))
+
+    fun executeAggregate(): ResultEnvelope<AggregateResult> = client.executeAggregate(buildRequest(exactGet = false))
 
     fun count(): ResultEnvelope<Long> {
         countOnlyVal = true
