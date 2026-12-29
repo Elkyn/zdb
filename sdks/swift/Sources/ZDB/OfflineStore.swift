@@ -1647,24 +1647,39 @@ public final class OfflineStore: @unchecked Sendable {
         return compareUtf8(env.path, pc.lastPath) == .orderedDescending
     }
 
-    private static func tokenizeFulltext(_ text: String) -> [String] {
-        var tokens: [String] = []
-        var current = ""
-        for ch in text {
-            if ch.isLetter || ch.isNumber || ch == "_" {
-                current.append(ch.lowercased())
-            } else if !current.isEmpty {
-                tokens.append(current)
-                current.removeAll(keepingCapacity: true)
+    private static let maxFulltextTokenBytes = 128
+
+    /// Server-identical UTF-8 byte tokenizer matching `core/partition/fulltext.zig`:
+    /// - Token bytes: ASCII alphanumeric (`a-z`, `A-Z`, `0-9`), `_`, or any byte `>= 0x80`.
+    /// - Case folding: ASCII-only (`A-Z` -> `a-z`); non-ASCII bytes `>= 0x80` stay untouched.
+    /// - Max token length: 128 UTF-8 bytes (bytes beyond 128 in the same token are truncated).
+    internal static func tokenizeFulltext(_ text: String) -> [[UInt8]] {
+        var tokens: [[UInt8]] = []
+        var cur: [UInt8] = []
+        cur.reserveCapacity(32)
+        for c in text.utf8 {
+            let isAlnum = (c >= 0x61 && c <= 0x7A)
+                || (c >= 0x41 && c <= 0x5A)
+                || (c >= 0x30 && c <= 0x39)
+                || c == 0x5F
+                || c >= 0x80
+            if isAlnum {
+                let lc: UInt8 = (c >= 0x41 && c <= 0x5A) ? (c + 32) : c
+                if cur.count < maxFulltextTokenBytes {
+                    cur.append(lc)
+                }
+            } else if !cur.isEmpty {
+                tokens.append(cur)
+                cur.removeAll(keepingCapacity: true)
             }
         }
-        if !current.isEmpty {
-            tokens.append(current)
+        if !cur.isEmpty {
+            tokens.append(cur)
         }
         return tokens
     }
 
-    private static func collectValueTokens(from val: ZdbValue, into set: inout Set<String>) {
+    private static func collectValueTokens(from val: ZdbValue, into set: inout Set<[UInt8]>) {
         switch val {
         case .string(let s):
             for tok in tokenizeFulltext(s) {
@@ -1683,12 +1698,12 @@ public final class OfflineStore: @unchecked Sendable {
         }
     }
 
-    private static func matchesFulltext(payload: ZdbValue, ft: FulltextQuery) -> Bool {
+    internal static func matchesFulltext(payload: ZdbValue, ft: FulltextQuery) -> Bool {
         let queryTokens = tokenizeFulltext(ft.query)
         guard !queryTokens.isEmpty else { return false }
         let targetVal = ft.field.isEmpty ? payload : extractField(from: payload, fieldPath: ft.field)
         guard !targetVal.isAbsent else { return false }
-        var docTokens = Set<String>()
+        var docTokens = Set<[UInt8]>()
         collectValueTokens(from: targetVal, into: &docTokens)
         guard !docTokens.isEmpty else { return false }
         return queryTokens.allSatisfy { docTokens.contains($0) }

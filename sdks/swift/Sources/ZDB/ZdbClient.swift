@@ -824,11 +824,21 @@ public final class ZdbClient: @unchecked Sendable {
         }
     }
 
+    private static func validateOnlinePageCursor(_ req: QueryRequest) throws {
+        if let pc = req.pageCursor, pc.queryHash == 0 {
+            throw ZdbError(
+                code: .invalidArgument,
+                message: "offline-generated pageCursor cannot be resumed on server; restart pagination"
+            )
+        }
+    }
+
     internal func executeExactGet(_ req: QueryRequest) async throws -> ResultEnvelope<ZdbValue> {
         let session = try store.requireUnlockedSession("reading cached records")
         if !isOnline {
             return store.readWithOverlay(at: req.path, includeRefs: req.includeRefs)
         }
+        try Self.validateOnlinePageCursor(req)
         let resp = try await transport.executeQuery(req)
         try store.assertSessionCurrent(session, operation: "reading cached records")
         try store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration: session.authGeneration)
@@ -872,6 +882,7 @@ public final class ZdbClient: @unchecked Sendable {
         if !isOnline {
             return try store.queryWithOverlay(req)
         }
+        try Self.validateOnlinePageCursor(req)
         let resp = try await transport.executeQuery(req)
         try store.assertSessionCurrent(session, operation: "listing cached records")
         try store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration: session.authGeneration)
@@ -915,6 +926,7 @@ public final class ZdbClient: @unchecked Sendable {
         guard isOnline else {
             throw ZdbError(code: .invalidArgument, message: "Server-side aggregations require an online connection")
         }
+        try Self.validateOnlinePageCursor(req)
         let resp = try await transport.executeQuery(req)
         try store.assertSessionCurrent(session, operation: "aggregating records")
         try store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration: session.authGeneration)
@@ -940,6 +952,7 @@ public final class ZdbClient: @unchecked Sendable {
         if !isOnline {
             return try store.countWithOverlay(req)
         }
+        try Self.validateOnlinePageCursor(req)
         let resp = try await transport.executeQuery(req)
         try store.assertSessionCurrent(session, operation: "counting cached records")
         try store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration: session.authGeneration)
@@ -1417,6 +1430,7 @@ public final class ZdbClient: @unchecked Sendable {
     /// 6. Emit updated snapshots to UI subscribers
     internal func executeExplain(_ req: QueryRequest) async throws -> ExplainReport {
         _ = try store.requireUnlockedSession("explaining query")
+        try Self.validateOnlinePageCursor(req)
         return try await transport.executeExplain(req)
     }
 

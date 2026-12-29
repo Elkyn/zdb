@@ -525,6 +525,28 @@ export class ReactiveMirror {
     };
   }
 
+  /**
+   * Computes overlaid count for an online `countOnly` query ONLY when the un-overlaid
+   * local cache matches the authoritative server baseline (`BigInt(baseCount) === serverCount`).
+   * Returns `null` when local cache is incomplete so callers preserve the authoritative server count.
+   */
+  countOverlayIfComplete(serverCount: bigint, req: QueryRequest): bigint | null {
+    const baseEval = evalQueryRecords(
+      this.cache.getAllRecords(),
+      { ...req, countOnly: true },
+      this.boundaries,
+    );
+    if (BigInt(baseEval.count) !== serverCount) {
+      return null;
+    }
+    const overlaidEval = evalQueryRecords(
+      this.overlayMap.values(),
+      { ...req, countOnly: true },
+      this.boundaries,
+    );
+    return BigInt(overlaidEval.count);
+  }
+
   resolveRefsSync(records: readonly RecordEnvelope[], includeRefs: readonly string[]): RefResult[] {
     if (includeRefs.length === 0 || records.length === 0) return [];
     const seen = new Set<string>();

@@ -806,10 +806,12 @@ const OwnedVecDef = struct {
     }
 };
 
+const unsynced_catalog_gen: u64 = std.math.maxInt(u64);
+
 const PartitionVectorState = struct {
     processed_rev: u64 = 0,
     /// `IndexManager.catalogGeneration()` at which all active vector defs in this partition were synced
-    synced_catalog_gen: u64 = 0,
+    synced_catalog_gen: u64 = unsynced_catalog_gen,
     /// index_id -> HnswGraph
     graphs: std.AutoHashMapUnmanaged(u32, *HnswGraph) = .empty,
     /// index_ids already synced for this partition (even if 0 records matched)
@@ -823,7 +825,7 @@ const PartitionVectorState = struct {
         }
         self.graphs.clearRetainingCapacity();
         self.synced_def_ids.clearRetainingCapacity();
-        self.synced_catalog_gen = 0;
+        self.synced_catalog_gen = unsynced_catalog_gen;
     }
 
     fn deinit(self: *PartitionVectorState, allocator: Allocator) void {
@@ -839,7 +841,8 @@ pub const VectorIndex = struct {
     rwlock: SyncRwLock = .init,
     defs: std.ArrayList(OwnedVecDef) = .empty,
     partitions: std.StringHashMapUnmanaged(*PartitionVectorState) = .empty,
-    synced_catalog_gen: u64 = 0,
+    synced_catalog_gen: u64 = unsynced_catalog_gen,
+    sync_count: u64 = 0,
     rebuild_count: u64 = 0,
 
     pub fn init(allocator: Allocator, pe: *PartitionEngine) VectorIndex {
@@ -903,6 +906,13 @@ pub const VectorIndex = struct {
         }
     }
 
+    pub fn isSyncedWithCatalog(self: *const VectorIndex, catalog_gen: u64) bool {
+        const rw = @constCast(&self.rwlock);
+        rw.lockShared();
+        defer rw.unlockShared();
+        return catalog_gen != unsynced_catalog_gen and self.synced_catalog_gen == catalog_gen;
+    }
+
     /// Marks `def_id` as synced in `partition_id` (creating partition state if needed),
     /// e.g. when `OnlineIndexBuilder` finishes backfilling/replaying a `.vector` index.
     pub fn markDefSynced(self: *VectorIndex, partition_id: []const u8, def_id: u32) Allocator.Error!void {
@@ -910,7 +920,7 @@ pub const VectorIndex = struct {
         defer self.rwlock.unlock();
         const ps = try self.getOrCreatePartitionLocked(partition_id);
         try ps.synced_def_ids.put(self.allocator, def_id, {});
-        if (self.synced_catalog_gen != 0 and self.allDefsSyncedLocked(ps)) {
+        if (self.synced_catalog_gen != unsynced_catalog_gen and self.allDefsSyncedLocked(ps)) {
             ps.synced_catalog_gen = self.synced_catalog_gen;
         }
     }
@@ -936,7 +946,7 @@ pub const VectorIndex = struct {
         defer self.rwlock.unlock();
         const ps = self.partitions.get(partition_id) orelse return false;
         if (ps.processed_rev != expected_prev_rev) return false;
-        if (catalog_gen == 0 or ps.synced_catalog_gen != catalog_gen) return false;
+        if (catalog_gen == unsynced_catalog_gen or ps.synced_catalog_gen != catalog_gen) return false;
         if (new_rev > ps.processed_rev) {
             ps.processed_rev = new_rev;
         }
@@ -947,6 +957,10 @@ pub const VectorIndex = struct {
     pub fn syncFromIndexManager(self: *VectorIndex) Allocator.Error!void {
         self.rwlock.lock();
         defer self.rwlock.unlock();
+
+        const cur_gen = self.pe.index_mgr.catalogGeneration();
+        if (cur_gen != unsynced_catalog_gen and self.synced_catalog_gen == cur_gen) return;
+        self.sync_count += 1;
 
         for (self.pe.index_mgr.indexes.items) |*idx| {
             if (idx.kind != .vector or idx.state == .dropping) continue;
@@ -965,16 +979,15 @@ pub const VectorIndex = struct {
         }
 
         if (self.hasRemovedDef(&self.pe.index_mgr)) {
-            self.synced_catalog_gen = 0;
+            self.synced_catalog_gen = unsynced_catalog_gen;
         } else {
-            const cur_gen = self.pe.index_mgr.catalogGeneration();
             self.synced_catalog_gen = cur_gen;
             var pit = self.partitions.valueIterator();
             while (pit.next()) |ps_ptr| {
                 if (self.allDefsSyncedLocked(ps_ptr.*)) {
                     ps_ptr.*.synced_catalog_gen = cur_gen;
                 } else {
-                    ps_ptr.*.synced_catalog_gen = 0;
+                    ps_ptr.*.synced_catalog_gen = unsynced_catalog_gen;
                 }
             }
         }
@@ -1450,4 +1463,68 @@ test "VectorIndex synced_def_ids prevents repeated full rebuilds when unrelated 
     try testing.expectEqual(pe.index_mgr.catalogGeneration(), vi.partitions.get("acme").?.synced_catalog_gen);
     _ = try vi.catchUp("acme", 256);
     try testing.expectEqual(@as(u64, 2), vi.rebuild_count);
+}
+
+test "VectorIndex.syncFromIndexManager is an O(1) no-op when catalog_generation is unchanged" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    var rng = io_mod.Rng.init(9910);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "vec_o1_sync", .{});
+    defer lsm.close();
+    var boundaries = try model.BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    var vi = VectorIndex.init(testing.allocator, &pe);
+    defer vi.deinit();
+
+    // Very first sync MUST run even when catalog_generation == 0
+    try testing.expectEqual(@as(u64, 0), pe.index_mgr.catalogGeneration());
+    try testing.expectEqual(unsynced_catalog_gen, vi.synced_catalog_gen);
+    try vi.syncFromIndexManager();
+    try testing.expectEqual(@as(u64, 1), vi.sync_count);
+    try testing.expectEqual(@as(u64, 0), vi.synced_catalog_gen);
+
+    // Repeated sync with unchanged generation == 0 is a true O(1) no-op
+    try vi.syncFromIndexManager();
+    try vi.syncFromIndexManager();
+    try testing.expectEqual(@as(u64, 1), vi.sync_count);
+
+    // Adding a vector index bumps catalog_generation -> sync runs once, then stays O(1) no-op
+    try pe.index_mgr.addIndex(.{
+        .id = 50,
+        .name = "docs_emb",
+        .collection_pattern = "/orgs/$orgId/docs/$id",
+        .kind = .vector,
+        .fields = &.{.{ .name = "emb", .direction = .asc }},
+        .state = .ready,
+        .vector_dims = 4,
+        .vector_metric = .cosine,
+    });
+    try vi.syncFromIndexManager();
+    try testing.expectEqual(@as(u64, 2), vi.sync_count);
+    try testing.expectEqual(@as(usize, 1), vi.defs.items.len);
+
+    // No-op setIndexState (.ready -> .ready) does not bump catalog_generation -> sync stays O(1) no-op
+    try pe.index_mgr.setIndexState(50, .ready);
+    try vi.syncFromIndexManager();
+    try testing.expectEqual(@as(u64, 2), vi.sync_count);
+
+    // syncBuiltInVectorIndex also short-circuits in O(1) when generation is unchanged
+    const built_in = (try pe.syncBuiltInVectorIndex()).?;
+    const built_in_syncs = built_in.sync_count;
+    const built_in_2 = (try pe.syncBuiltInVectorIndex()).?;
+    try testing.expectEqual(built_in, built_in_2);
+    try testing.expectEqual(built_in_syncs, built_in.sync_count);
 }

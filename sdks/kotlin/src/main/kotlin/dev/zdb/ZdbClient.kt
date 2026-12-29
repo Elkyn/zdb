@@ -414,11 +414,22 @@ class ZdbClient(
         transport.close()
     }
 
+    private fun validateOnlinePageCursor(req: QueryRequest) {
+        val pc = req.pageCursor
+        if (pc != null && pc.queryHash == 0L) {
+            throw ZdbException(
+                ZdbStatus.INVALID_ARGUMENT,
+                "offline-generated pageCursor cannot be resumed on server; restart pagination"
+            )
+        }
+    }
+
     internal fun executeExactGet(req: QueryRequest): ResultEnvelope<ZdbValue> {
         val session = store.requireUnlockedSession("reading cached records")
         if (!_isOnline) {
             return store.readWithOverlay(req.path, req.includeRefs)
         }
+        validateOnlinePageCursor(req)
         val resp = transport.executeQuery(req)
         store.assertSessionCurrent(session, "reading cached records")
         store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration = session.authGeneration)
@@ -462,6 +473,7 @@ class ZdbClient(
         if (!_isOnline) {
             return store.queryWithOverlay(req)
         }
+        validateOnlinePageCursor(req)
         val resp = transport.executeQuery(req)
         store.assertSessionCurrent(session, "listing cached records")
         store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration = session.authGeneration)
@@ -501,6 +513,7 @@ class ZdbClient(
         if (!_isOnline) {
             throw ZdbException(ZdbStatus.INVALID_ARGUMENT, "Server-side aggregations require an online connection")
         }
+        validateOnlinePageCursor(req)
         val resp = transport.executeQuery(req)
         store.assertSessionCurrent(session, "aggregating records")
         store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration = session.authGeneration)
@@ -526,6 +539,7 @@ class ZdbClient(
         if (!_isOnline) {
             return store.countWithOverlay(req)
         }
+        validateOnlinePageCursor(req)
         val resp = transport.executeQuery(req)
         store.assertSessionCurrent(session, "counting cached records")
         store.checkAndResetOnEpochChange(resp.databaseEpoch, expectedGeneration = session.authGeneration)
@@ -965,6 +979,7 @@ class ZdbClient(
 
     internal fun executeExplain(req: QueryRequest): ExplainReport {
         store.requireUnlockedSession("explaining query")
+        validateOnlinePageCursor(req)
         return transport.executeExplain(req)
     }
 

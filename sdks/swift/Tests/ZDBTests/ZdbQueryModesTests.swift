@@ -943,6 +943,115 @@ struct ZdbQueryModesTests {
         let onCountIncomplete = try await offlineClient.at("/places").count()
         #expect(onCountIncomplete.data == 50)
     }
+
+    @Test("Tour 3: Zig-identical fulltext UTF-8 tokenizer and offline pageCursor online-dispatch guard")
+    func testTour3TokenizerAndOfflinePageCursorGuard() async throws {
+        // 1. Opus #8 / Astra M6: Server-identical UTF-8 byte tokenizer parity with core/partition/fulltext.zig
+        // "CAFÉ": ASCII C,A,F fold to c,a,f; non-ASCII É (0xC3 0x89) stays untouched!
+        let cafeTokens = OfflineStore.tokenizeFulltext("CAFÉ")
+        #expect(cafeTokens == [[0x63, 0x61, 0x66, 0xC3, 0x89]])
+        #expect(OfflineStore.matchesFulltext(payload: .object(["body": .string("CAFÉ")]), ft: FulltextQuery(field: "body", query: "cafÉ")))
+        #expect(!OfflineStore.matchesFulltext(payload: .object(["body": .string("CAFÉ")]), ft: FulltextQuery(field: "body", query: "café")))
+
+        // Smart apostrophe U+2019 (UTF-8 0xE2 0x80 0x99 >= 0x80) stays 1 token; ASCII apostrophe splits into ["don", "t"]
+        let smartTokens = OfflineStore.tokenizeFulltext("don\u{2019}t")
+        #expect(smartTokens == [Array("don\u{2019}t".utf8)])
+        #expect(OfflineStore.matchesFulltext(payload: .object(["body": .string("don\u{2019}t")]), ft: FulltextQuery(field: "body", query: "don\u{2019}t")))
+        #expect(!OfflineStore.matchesFulltext(payload: .object(["body": .string("don\u{2019}t")]), ft: FulltextQuery(field: "body", query: "don")))
+
+        let asciiTokens = OfflineStore.tokenizeFulltext("don't")
+        #expect(asciiTokens == [Array("don".utf8), Array("t".utf8)])
+        #expect(OfflineStore.matchesFulltext(payload: .object(["body": .string("don't")]), ft: FulltextQuery(field: "body", query: "don t")))
+
+        // "car" vs "cart"
+        #expect(!OfflineStore.matchesFulltext(payload: .object(["body": .string("cart")]), ft: FulltextQuery(field: "body", query: "car")))
+        #expect(OfflineStore.matchesFulltext(payload: .object(["body": .string("car")]), ft: FulltextQuery(field: "body", query: "car")))
+
+        // 150-byte token truncated to 128 bytes
+        let long150 = String(repeating: "A", count: 150)
+        let longTokens = OfflineStore.tokenizeFulltext(long150)
+        #expect(longTokens.count == 1)
+        #expect(longTokens[0].count == 128)
+        #expect(longTokens[0] == Array(String(repeating: "a", count: 128).utf8))
+        #expect(OfflineStore.matchesFulltext(
+            payload: .object(["body": .string(long150)]),
+            ft: FulltextQuery(field: "body", query: String(repeating: "a", count: 128))
+        ))
+
+        // 2. Opus #9 / Astra M5: Offline pageCursor works offline and throws .invalidArgument on online dispatch
+        let store = try OfflineStore()
+        try store.putRecords([
+            RecordEnvelope(partitionId: "notes", path: "/notes/n1", revision: 1, generation: 1, deleted: false, payload: .object(["rank": .int64(1)])),
+            RecordEnvelope(partitionId: "notes", path: "/notes/n2", revision: 2, generation: 1, deleted: false, payload: .object(["rank": .int64(2)])),
+        ], databaseEpoch: 1)
+
+        let countingTransport = CountingCursorMockTransport()
+        let client = try ZdbClient(transport: countingTransport, store: store, isOnline: false)
+
+        let page1 = try await client.at("/notes").orderBy("rank", .asc).limit(1).list()
+        #expect(page1.data.map(\.path) == ["/notes/n1"])
+        let offlineCursor = try #require(page1.nextPageCursor)
+        #expect(offlineCursor.queryHash == 0)
+
+        // Offline continuation succeeds seamlessly
+        let page2 = try await client.at("/notes").orderBy("rank", .asc).limit(1).cursor(offlineCursor).list()
+        #expect(page2.data.map(\.path) == ["/notes/n2"])
+        #expect(page2.nextPageCursor == nil)
+
+        // Reconnect: passing offline cursor to online query/count/explain throws .invalidArgument without hitting transport
+        client.setOnline(true)
+        do {
+            _ = try await client.at("/notes").orderBy("rank", .asc).limit(1).cursor(offlineCursor).list()
+            Issue.record("Expected ZdbError.invalidArgument for online list with offline cursor")
+        } catch let err as ZdbError {
+            #expect(err.code == .invalidArgument)
+            #expect(err.message.contains("offline-generated pageCursor cannot be resumed on server; restart pagination"))
+        }
+
+        do {
+            _ = try await client.at("/notes").cursor(offlineCursor).count()
+            Issue.record("Expected ZdbError.invalidArgument for online count with offline cursor")
+        } catch let err as ZdbError {
+            #expect(err.code == .invalidArgument)
+        }
+
+        do {
+            _ = try await client.at("/notes").cursor(offlineCursor).explain()
+            Issue.record("Expected ZdbError.invalidArgument for online explain with offline cursor")
+        } catch let err as ZdbError {
+            #expect(err.code == .invalidArgument)
+        }
+
+        #expect(countingTransport.queryCalls == 0)
+        #expect(countingTransport.explainCalls == 0)
+    }
+}
+
+private final class CountingCursorMockTransport: ZdbTransport, @unchecked Sendable {
+    let defaultClientId = "mock-cursor"
+    var queryCalls = 0
+    var explainCalls = 0
+    func nextMutationId() -> String { "mc-cur-1" }
+    func authenticate(_ token: String) async throws -> AuthResp {
+        AuthResp(authenticated: true, subject: "tester", securityVersion: 1)
+    }
+    func executeQuery(_ req: QueryRequest) async throws -> QueryResponse {
+        queryCalls += 1
+        return QueryResponse(snapshotRevision: 10, databaseEpoch: 1, count: 0, items: [])
+    }
+    func executeExplain(_ req: QueryRequest) async throws -> ExplainReport {
+        explainCalls += 1
+        return ExplainReport(planKind: 0, indexId: nil, indexName: "", recordsScanned: 0, resultsReturned: 0, rlsFiltered: 0, elapsedUs: 0, estimatedCost: 0)
+    }
+    func executeMutate(_ env: MutationEnvelope) async throws -> MutationReceipt {
+        MutationReceipt(revision: 1, generation: 1, status: .ok, result: .absent)
+    }
+    func executeTx(_ tx: TxRequest) async throws -> MutationReceipt {
+        MutationReceipt(revision: 1, generation: 1, status: .ok, result: .absent)
+    }
+    func pullChanges(partitionId: String, afterRevision: UInt64) async throws -> SyncPullResp {
+        SyncPullResp(databaseEpoch: 1, currentRevision: 1, gcFloorRevision: 0, securityVersion: 1, events: [])
+    }
 }
 
 private final class CountMockTransport: ZdbTransport, @unchecked Sendable {

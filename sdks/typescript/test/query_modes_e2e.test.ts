@@ -12,6 +12,7 @@ import {
   agg,
   matchesFulltextQuery,
   matchesQueryFilter,
+  tokenizeFulltext,
   ZdbBuilder,
   ZdbCollectionGroupRef,
   type ZdbTransport,
@@ -1655,5 +1656,245 @@ test("Tour 2 parity: H6 collectionGroup revision isolation, H7 mutation guards, 
     assert.equal(stored!.score, undefined);
     assert.equal(stored!.bm25Score, undefined);
     assert.equal(stored!.geoDistanceM, undefined);
+  }
+});
+
+test("Tour 3 Cross-SDK unit: online count() completeness check, Zig-identical fulltext tokenizer, and offline pageCursor guard", async () => {
+  const enc = new TextEncoder();
+
+  // --- 1. Astra M1 / Opus #5: TypeScript online count() completeness check ---
+  {
+    let serverCount = 42n;
+    const transport: ZdbTransport = {
+      defaultClientId: "t-tour3-count",
+      nextMutationId: () => "m-t3",
+      async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+        if (req.countOnly) {
+          return {
+            snapshotRevision: 50n,
+            databaseEpoch: 1n,
+            count: serverCount,
+            items: [],
+            nextPageCursor: null,
+            includedRefs: [],
+          };
+        }
+        return {
+          snapshotRevision: 50n,
+          databaseEpoch: 1n,
+          count: 1n,
+          items: [
+            {
+              partitionId: "items",
+              path: "/items/d1",
+              revision: 10n,
+              generation: 1n,
+              deleted: false,
+              payload: { status: "active" },
+            },
+          ],
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      },
+      async executeExplain() {
+        return {
+          planKind: 0,
+          indexId: null,
+          indexName: "",
+          recordsScanned: 0n,
+          resultsReturned: 0n,
+          rlsFiltered: 0n,
+          elapsedUs: 0n,
+          estimatedCost: 0n,
+        };
+      },
+      async executeMutate() {
+        throw new Error("unused");
+      },
+      async executeTx() {
+        throw new Error("unused");
+      },
+    };
+
+    const offline = new OfflineZdbClient({
+      storage: new MemoryStorage(),
+      transport,
+    });
+    await offline.init();
+    // Seed 1 cached doc + 1 pending offline write in /items
+    await offline.connect();
+    await offline.executeQuery({ path: "/items", limit: 1 });
+    await offline.simulateOffline();
+    await offline.executeMutate({
+      clientId: "t-tour3-count",
+      mutationId: "m-pending-1",
+      op: 0,
+      path: "/items/d2",
+      payload: { status: "active" },
+    });
+    await offline.connect();
+
+    // Astra M1: Server count = 42, local cache only has 1 base doc + 1 pending write
+    // -> MUST preserve authoritative 42n with complete: false, pendingWrites: true!
+    const incompleteCount = await offline.executeCountEnvelope({
+      path: "/items",
+      filters: [{ field: "status", op: FilterOp.EQ, value: "active" }],
+    });
+    assert.equal(incompleteCount.data, 42n);
+    assert.equal(incompleteCount.source, "server");
+    assert.equal(incompleteCount.complete, false);
+    assert.equal(incompleteCount.pendingWrites, true);
+
+    // Complete baseline case: server count = 1 matches local base cache count (1)
+    // -> MUST return overlaid count (2n) with complete: true, pendingWrites: true!
+    serverCount = 1n;
+    const completeCount = await offline.executeCountEnvelope({
+      path: "/items",
+      filters: [{ field: "status", op: FilterOp.EQ, value: "active" }],
+    });
+    assert.equal(completeCount.data, 2n);
+    assert.equal(completeCount.complete, true);
+    assert.equal(completeCount.pendingWrites, true);
+  }
+
+  // --- 2. Opus #8 / Astra M6: Server-identical UTF-8 byte fulltext tokenizer ---
+  {
+    // "CAFÉ": ASCII 'C','A','F' fold to 'c','a','f'; non-ASCII 'É' (0xC3 0x89) stays untouched!
+    const cafeUpper = tokenizeFulltext("CAFÉ");
+    assert.equal(cafeUpper.length, 1);
+    assert.deepEqual(cafeUpper[0], new Uint8Array([0x63, 0x61, 0x66, 0xc3, 0x89]));
+    assert.equal(matchesFulltextQuery({ body: "CAFÉ" }, { field: "body", query: "cafÉ" }), true);
+    assert.equal(matchesFulltextQuery({ body: "CAFÉ" }, { field: "body", query: "CAFÉ" }), true);
+    assert.equal(matchesFulltextQuery({ body: "CAFÉ" }, { field: "body", query: "café" }), false);
+
+    // Smart apostrophe U+2019 (0xE2 0x80 0x99 >= 0x80) stays 1 token; ASCII apostrophe splits into ["don", "t"]
+    const smartApos = tokenizeFulltext("don\u2019t");
+    assert.equal(smartApos.length, 1);
+    assert.deepEqual(smartApos[0], enc.encode("don\u2019t"));
+    assert.equal(matchesFulltextQuery({ body: "don\u2019t" }, { field: "body", query: "don\u2019t" }), true);
+    assert.equal(matchesFulltextQuery({ body: "don\u2019t" }, { field: "body", query: "don" }), false);
+
+    const asciiApos = tokenizeFulltext("don't");
+    assert.equal(asciiApos.length, 2);
+    assert.deepEqual(asciiApos[0], enc.encode("don"));
+    assert.deepEqual(asciiApos[1], enc.encode("t"));
+    assert.equal(matchesFulltextQuery({ body: "don't" }, { field: "body", query: "don t" }), true);
+
+    // Exact token boundary: "car" vs "cart"
+    assert.equal(matchesFulltextQuery({ body: "cart" }, { field: "body", query: "car" }), false);
+    assert.equal(matchesFulltextQuery({ body: "car" }, { field: "body", query: "car" }), true);
+
+    // 150-byte token truncated at exactly 128 UTF-8 bytes
+    const long150 = "A".repeat(150);
+    const longTokens = tokenizeFulltext(long150);
+    assert.equal(longTokens.length, 1);
+    assert.equal(longTokens[0].length, 128);
+    assert.deepEqual(longTokens[0], enc.encode("a".repeat(128)));
+    assert.equal(
+      matchesFulltextQuery({ body: long150 }, { field: "body", query: "a".repeat(128) }),
+      true,
+    );
+    assert.equal(
+      matchesFulltextQuery({ body: long150 }, { field: "body", query: "a".repeat(140) }),
+      true,
+    );
+  }
+
+  // --- 3. Opus #9 / Astra M5: Offline-generated pageCursor rejected cleanly on online dispatch ---
+  {
+    let wireQueries = 0;
+    const transport: ZdbTransport = {
+      defaultClientId: "t-tour3-cursor",
+      nextMutationId: () => "m-c1",
+      async executeQuery(req: QueryRequest): Promise<QueryResponse> {
+        wireQueries++;
+        return {
+          snapshotRevision: 10n,
+          databaseEpoch: 1n,
+          count: 2n,
+          items: [
+            { partitionId: "notes", path: "/notes/n1", revision: 1n, generation: 1n, deleted: false, payload: { rank: 1 } },
+            { partitionId: "notes", path: "/notes/n2", revision: 2n, generation: 1n, deleted: false, payload: { rank: 2 } },
+          ],
+          nextPageCursor: null,
+          includedRefs: [],
+        };
+      },
+      async executeExplain() {
+        wireQueries++;
+        return {
+          planKind: 0,
+          indexId: null,
+          indexName: "",
+          recordsScanned: 0n,
+          resultsReturned: 0n,
+          rlsFiltered: 0n,
+          elapsedUs: 0n,
+          estimatedCost: 0n,
+        };
+      },
+      async executeMutate() {
+        throw new Error("unused");
+      },
+      async executeTx() {
+        throw new Error("unused");
+      },
+    };
+
+    const offline = new OfflineZdbClient({
+      storage: new MemoryStorage(),
+      transport,
+    });
+    await offline.init();
+    await offline.connect();
+    await offline.executeQuery({ path: "/notes" });
+    await offline.simulateOffline();
+
+    // Offline pagination produces queryHash === 0n cursor and works seamlessly offline
+    const offPage1 = await offline.executeQuery({
+      path: "/notes",
+      orderBy: [{ field: "rank", direction: SortDirection.ASC }],
+      limit: 1,
+    });
+    assert.equal(offPage1.items.map((r) => r.path).join(","), "/notes/n1");
+    assert.ok(offPage1.nextPageCursor !== null);
+    assert.equal(offPage1.nextPageCursor!.queryHash, 0n);
+
+    const offPage2 = await offline.executeQuery({
+      path: "/notes",
+      orderBy: [{ field: "rank", direction: SortDirection.ASC }],
+      limit: 1,
+      pageCursor: offPage1.nextPageCursor!,
+    });
+    assert.equal(offPage2.items.map((r) => r.path).join(","), "/notes/n2");
+    assert.equal(offPage2.nextPageCursor, null);
+
+    // Reconnect: passing offline cursor to online query/envelope/count/explain MUST throw INVALID_ARGUMENT without hitting transport!
+    await offline.connect();
+    const wireBefore = wireQueries;
+    const offlineCursor = offPage1.nextPageCursor!;
+    const checkErr = (err: unknown): boolean =>
+      err instanceof ZdbError &&
+      err.code === ErrorCode.INVALID_ARGUMENT &&
+      err.message.includes("offline-generated pageCursor cannot be resumed on server; restart pagination");
+
+    await assert.rejects(
+      () => offline.executeQuery({ path: "/notes", pageCursor: offlineCursor }),
+      checkErr,
+    );
+    await assert.rejects(
+      () => offline.executeQueryEnvelope({ path: "/notes", pageCursor: offlineCursor }),
+      checkErr,
+    );
+    await assert.rejects(
+      () => offline.executeCountEnvelope({ path: "/notes", pageCursor: offlineCursor }),
+      checkErr,
+    );
+    await assert.rejects(
+      () => offline.executeExplain({ path: "/notes", pageCursor: offlineCursor }),
+      checkErr,
+    );
+    assert.equal(wireQueries, wireBefore);
   }
 });

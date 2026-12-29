@@ -536,6 +536,13 @@ pub const PartitionEngine = struct {
     pub fn syncBuiltInVectorIndex(self: *PartitionEngine) anyerror!?*vector_mod.VectorIndex {
         if (!self.auto_vector_enabled or self.vector_index != null) return null;
 
+        if (self.owned_vector) |vi| {
+            vi.pe = self;
+            if (vi.isSyncedWithCatalog(self.index_mgr.catalogGeneration())) {
+                return vi;
+            }
+        }
+
         var active_count: usize = 0;
         for (self.index_mgr.indexes.items) |*idx| {
             if (idx.kind == .vector and idx.state != .dropping) active_count += 1;

@@ -56,11 +56,173 @@ pub const Bm25Hit = struct {
     }
 };
 
+const CollectionStats = struct {
+    shallow_doc_count: u64 = 0,
+    shallow_total_tokens: u64 = 0,
+    recursive_doc_count: u64 = 0,
+    recursive_total_tokens: u64 = 0,
+    shallow_term_df: std.StringHashMapUnmanaged(u32) = .empty,
+    recursive_term_df: std.StringHashMapUnmanaged(u32) = .empty,
+
+    fn deinit(self: *CollectionStats, allocator: Allocator) void {
+        var sit = self.shallow_term_df.keyIterator();
+        while (sit.next()) |k| allocator.free(k.*);
+        self.shallow_term_df.deinit(allocator);
+
+        var rit = self.recursive_term_df.keyIterator();
+        while (rit.next()) |k| allocator.free(k.*);
+        self.recursive_term_df.deinit(allocator);
+    }
+};
+
+fn extractDirectCollection(path: []const u8) []const u8 {
+    if (path.len <= 1 or path[0] != '/' or path[path.len - 1] == '/') return "";
+    var i: usize = path.len - 1;
+    while (i > 0) : (i -= 1) {
+        if (path[i] == '/') return path[0..i];
+    }
+    return "/";
+}
+
+const CollectionPrefixIterator = struct {
+    path: []const u8,
+    end: usize,
+    done: bool,
+
+    fn init(path: []const u8) CollectionPrefixIterator {
+        if (path.len <= 1 or path[0] != '/' or path[path.len - 1] == '/') {
+            return .{ .path = path, .end = 0, .done = true };
+        }
+        return .{ .path = path, .end = path.len, .done = false };
+    }
+
+    fn next(self: *CollectionPrefixIterator) ?struct { prefix: []const u8, is_direct: bool } {
+        if (self.done) return null;
+        const is_direct = (self.end == self.path.len);
+        var i: usize = self.end - 1;
+        while (i > 0) : (i -= 1) {
+            if (self.path[i] == '/') {
+                self.end = i;
+                return .{ .prefix = self.path[0..i], .is_direct = is_direct };
+            }
+        }
+        self.done = true;
+        return .{ .prefix = "/", .is_direct = is_direct };
+    }
+};
+
+fn incrementTermDf(
+    allocator: Allocator,
+    map: *std.StringHashMapUnmanaged(u32),
+    token: []const u8,
+) Allocator.Error!void {
+    const gop = try map.getOrPut(allocator, token);
+    if (!gop.found_existing) {
+        errdefer _ = map.remove(token);
+        gop.key_ptr.* = try allocator.dupe(u8, token);
+        gop.value_ptr.* = 1;
+    } else {
+        gop.value_ptr.* +|= 1;
+    }
+}
+
+fn decrementTermDf(
+    allocator: Allocator,
+    map: *std.StringHashMapUnmanaged(u32),
+    token: []const u8,
+) void {
+    if (map.getPtr(token)) |df_ptr| {
+        if (df_ptr.* <= 1) {
+            if (map.fetchRemove(token)) |rm| {
+                allocator.free(rm.key);
+            }
+        } else {
+            df_ptr.* -= 1;
+        }
+    }
+}
+
+fn addDocToCollectionStats(
+    allocator: Allocator,
+    by_collection: *std.StringHashMapUnmanaged(CollectionStats),
+    path_bytes: []const u8,
+    stats: DocTermStats,
+) Allocator.Error!void {
+    if (stats.terms.len == 0 or stats.dl == 0) return;
+    var pit = CollectionPrefixIterator.init(path_bytes);
+    while (pit.next()) |item| {
+        const gop = try by_collection.getOrPut(allocator, item.prefix);
+        if (!gop.found_existing) {
+            errdefer _ = by_collection.remove(item.prefix);
+            gop.key_ptr.* = try allocator.dupe(u8, item.prefix);
+            gop.value_ptr.* = .{};
+        }
+        const cs = gop.value_ptr;
+        cs.recursive_doc_count += 1;
+        cs.recursive_total_tokens += stats.dl;
+        for (stats.terms) |tt| {
+            try incrementTermDf(allocator, &cs.recursive_term_df, tt.token);
+        }
+        if (item.is_direct) {
+            cs.shallow_doc_count += 1;
+            cs.shallow_total_tokens += stats.dl;
+            for (stats.terms) |tt| {
+                try incrementTermDf(allocator, &cs.shallow_term_df, tt.token);
+            }
+        }
+    }
+}
+
+fn removeDocFromCollectionStats(
+    allocator: Allocator,
+    by_collection: *std.StringHashMapUnmanaged(CollectionStats),
+    path_bytes: []const u8,
+    stats: DocTermStats,
+) void {
+    if (stats.terms.len == 0 or stats.dl == 0) return;
+    var pit = CollectionPrefixIterator.init(path_bytes);
+    while (pit.next()) |item| {
+        const cs = by_collection.getPtr(item.prefix) orelse continue;
+        cs.recursive_doc_count -|= 1;
+        cs.recursive_total_tokens -|= stats.dl;
+        for (stats.terms) |tt| {
+            decrementTermDf(allocator, &cs.recursive_term_df, tt.token);
+        }
+        if (item.is_direct) {
+            cs.shallow_doc_count -|= 1;
+            cs.shallow_total_tokens -|= stats.dl;
+            for (stats.terms) |tt| {
+                decrementTermDf(allocator, &cs.shallow_term_df, tt.token);
+            }
+        }
+        if (cs.recursive_doc_count == 0) {
+            if (by_collection.fetchRemove(item.prefix)) |rm| {
+                var removed_cs = rm.value;
+                removed_cs.deinit(allocator);
+                allocator.free(rm.key);
+            }
+        }
+    }
+}
+
+fn clearCollectionStats(
+    allocator: Allocator,
+    by_collection: *std.StringHashMapUnmanaged(CollectionStats),
+) void {
+    var cit = by_collection.iterator();
+    while (cit.next()) |e| {
+        allocator.free(e.key_ptr.*);
+        e.value_ptr.deinit(allocator);
+    }
+    by_collection.clearRetainingCapacity();
+}
+
 const ScopedInverted = struct {
     doc_count: u64 = 0,
     total_tokens: u64 = 0,
     postings: std.StringHashMapUnmanaged(PostingSet) = .empty,
     doc_entries: std.StringHashMapUnmanaged(DocTermStats) = .empty,
+    by_collection: std.StringHashMapUnmanaged(CollectionStats) = .empty,
 
     fn clear(self: *ScopedInverted, allocator: Allocator) void {
         var pit = self.postings.iterator();
@@ -78,6 +240,7 @@ const ScopedInverted = struct {
             e.value_ptr.deinit(allocator);
         }
         self.doc_entries.clearRetainingCapacity();
+        clearCollectionStats(allocator, &self.by_collection);
         self.doc_count = 0;
         self.total_tokens = 0;
     }
@@ -86,6 +249,7 @@ const ScopedInverted = struct {
         self.clear(allocator);
         self.postings.deinit(allocator);
         self.doc_entries.deinit(allocator);
+        self.by_collection.deinit(allocator);
     }
 
     fn removeDoc(self: *ScopedInverted, allocator: Allocator, path_bytes: []const u8) ?DocTermStats {
@@ -94,6 +258,7 @@ const ScopedInverted = struct {
         const old_stats = removed.value;
         self.doc_count -|= 1;
         self.total_tokens -|= old_stats.dl;
+        removeDocFromCollectionStats(allocator, &self.by_collection, path_bytes, old_stats);
         for (old_stats.terms) |tt| {
             if (self.postings.getPtr(tt.token)) |pset| {
                 if (pset.fetchRemove(path_bytes)) |rm| {
@@ -122,6 +287,8 @@ const ScopedInverted = struct {
             }
             gop.value_ptr.* = tt.tf;
         }
+        try addDocToCollectionStats(allocator, &self.by_collection, path_bytes, stats);
+        errdefer removeDocFromCollectionStats(allocator, &self.by_collection, path_bytes, stats);
         const pkey = try allocator.dupe(u8, path_bytes);
         errdefer allocator.free(pkey);
         try self.doc_entries.put(allocator, pkey, stats);
@@ -197,6 +364,8 @@ const PartitionInverted = struct {
     postings: std.StringHashMapUnmanaged(PostingSet) = .empty,
     // record_path -> DocTermStats (dl + owned (token, tf) slice)
     doc_tokens: std.StringHashMapUnmanaged(DocTermStats) = .empty,
+    // incremental per-collection BM25 corpus/DF stats for global scope
+    by_collection: std.StringHashMapUnmanaged(CollectionStats) = .empty,
     // per-field inverted index scopes for field-restricted Okapi BM25
     by_field: std.StringHashMapUnmanaged(ScopedInverted) = .empty,
 
@@ -216,6 +385,7 @@ const PartitionInverted = struct {
             e.value_ptr.deinit(allocator);
         }
         self.doc_tokens.clearRetainingCapacity();
+        clearCollectionStats(allocator, &self.by_collection);
 
         var fit = self.by_field.iterator();
         while (fit.next()) |e| {
@@ -231,6 +401,7 @@ const PartitionInverted = struct {
         self.clear(allocator);
         self.postings.deinit(allocator);
         self.doc_tokens.deinit(allocator);
+        self.by_collection.deinit(allocator);
         self.by_field.deinit(allocator);
     }
 };
@@ -806,18 +977,22 @@ pub const FulltextIndex = struct {
 
         const scope_postings: *const std.StringHashMapUnmanaged(PostingSet) = if (scope_opt) |sc| &sc.postings else &part.postings;
         const scope_docs: *const std.StringHashMapUnmanaged(DocTermStats) = if (scope_opt) |sc| &sc.doc_entries else &part.doc_tokens;
+        const scope_collections: *const std.StringHashMapUnmanaged(CollectionStats) = if (scope_opt) |sc| &sc.by_collection else &part.by_collection;
 
         var comparisons: usize = 0;
         var n_docs: u64 = 0;
         var total_toks: u64 = 0;
+        var col_stats_opt: ?*const CollectionStats = null;
         if (collection_path) |cp| {
-            var dit = scope_docs.iterator();
-            while (dit.next()) |de| {
-                comparisons += 1;
-                if (comparisons > max_search_comparisons) return error.BudgetExceeded;
-                if (!hasCollectionPrefix(de.key_ptr.*, cp, shallow)) continue;
-                n_docs += 1;
-                total_toks += de.value_ptr.dl;
+            const lookup_cp = if (cp.len == 0) "/" else cp;
+            const cs = scope_collections.getPtr(lookup_cp) orelse return try allocator.alloc(Bm25Hit, 0);
+            col_stats_opt = cs;
+            if (shallow) {
+                n_docs = cs.shallow_doc_count;
+                total_toks = cs.shallow_total_tokens;
+            } else {
+                n_docs = cs.recursive_doc_count;
+                total_toks = cs.recursive_total_tokens;
             }
         } else {
             n_docs = if (scope_opt) |sc| sc.doc_count else part.doc_count;
@@ -859,13 +1034,9 @@ pub const FulltextIndex = struct {
                     if (ps.count() == 0) return try allocator.alloc(Bm25Hit, 0);
                     psets[i] = ps;
                     var scoped_df: usize = 0;
-                    if (collection_path) |cp| {
-                        var kit = ps.keyIterator();
-                        while (kit.next()) |k| {
-                            comparisons += 1;
-                            if (comparisons > max_search_comparisons) return error.BudgetExceeded;
-                            if (hasCollectionPrefix(k.*, cp, shallow)) scoped_df += 1;
-                        }
+                    if (col_stats_opt) |cs| {
+                        const df_map = if (shallow) &cs.shallow_term_df else &cs.recursive_term_df;
+                        scoped_df = df_map.get(tok) orelse return try allocator.alloc(Bm25Hit, 0);
                         if (scoped_df == 0) return try allocator.alloc(Bm25Hit, 0);
                     } else {
                         scoped_df = ps.count();
@@ -918,13 +1089,9 @@ pub const FulltextIndex = struct {
                     const ps = scope_postings.getPtr(tok) orelse continue;
                     if (ps.count() == 0) continue;
                     var scoped_df: usize = 0;
-                    if (collection_path) |cp| {
-                        var kit = ps.keyIterator();
-                        while (kit.next()) |k| {
-                            comparisons += 1;
-                            if (comparisons > max_search_comparisons) return error.BudgetExceeded;
-                            if (hasCollectionPrefix(k.*, cp, shallow)) scoped_df += 1;
-                        }
+                    if (col_stats_opt) |cs| {
+                        const df_map = if (shallow) &cs.shallow_term_df else &cs.recursive_term_df;
+                        scoped_df = df_map.get(tok) orelse continue;
                         if (scoped_df == 0) continue;
                     } else {
                         scoped_df = ps.count();
@@ -1305,6 +1472,7 @@ pub const FulltextIndex = struct {
             old_global_owned = true;
             part.doc_count -|= 1;
             part.total_tokens -|= old_global.dl;
+            removeDocFromCollectionStats(self.allocator, &part.by_collection, record_path.bytes, old_global);
             for (old_global.terms) |tt| {
                 if (part.postings.getPtr(tt.token)) |pset| {
                     if (pset.fetchRemove(record_path.bytes)) |rm| {
@@ -1391,6 +1559,8 @@ pub const FulltextIndex = struct {
                 }
                 gop.value_ptr.* = tt.tf;
             }
+            try addDocToCollectionStats(self.allocator, &part.by_collection, record_path.bytes, new_global);
+            errdefer removeDocFromCollectionStats(self.allocator, &part.by_collection, record_path.bytes, new_global);
             const pkey = try self.allocator.dupe(u8, record_path.bytes);
             errdefer self.allocator.free(pkey);
             try part.doc_tokens.put(self.allocator, pkey, new_global);
@@ -2348,4 +2518,165 @@ test "FulltextIndex strict field scoping, cross-collection non-shadowing, shallo
         try testing.expectEqualStrings("/orgs/acme/posts/p1", after_any[0].path.bytes);
         try testing.expectEqual(baseline_any_term_score, after_any[0].score);
     }
+}
+
+test "FulltextIndex O(1) incremental collection-scoped BM25 stats with 10k sibling docs and zero leaks on churn" {
+    const testing = std.testing;
+    const io_mod = @import("../io/mod.zig");
+    const security = @import("../security/mod.zig");
+
+    try testing.expectEqualStrings("/orgs/acme/articles", extractDirectCollection("/orgs/acme/articles/a1"));
+    try testing.expectEqualStrings("/", extractDirectCollection("/doc1"));
+    try testing.expectEqualStrings("", extractDirectCollection("/"));
+
+    var rng = io_mod.Rng.init(9905);
+    var clock = io_mod.SimClock.init(1_700_000_000_000_000_000);
+    var sim_io = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim_io.deinit();
+
+    var lsm = try storage.LsmEngine.open(testing.allocator, sim_io.storageIO(), clock.clock(), "ft_o1_col_stats", .{});
+    defer lsm.close();
+    var boundaries = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer boundaries.deinit();
+    var schemas = model.SchemaRegistry.init(testing.allocator);
+    defer schemas.deinit();
+    var rls = security.RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &boundaries, &schemas, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    var ft = FulltextIndex.init(testing.allocator, &pe);
+    defer ft.deinit();
+
+    try ft.registerIndex(.{
+        .id = 1,
+        .name = "articles_ft",
+        .collection_pattern = "/orgs/$orgId/articles/$articleId",
+        .kind = .fulltext,
+        .fields = &.{.{ .name = "body" }},
+        .state = .ready,
+    });
+    try ft.registerIndex(.{
+        .id = 2,
+        .name = "logs_ft",
+        .collection_pattern = "/orgs/$orgId/logs/$logId",
+        .kind = .fulltext,
+        .fields = &.{.{ .name = "body" }},
+        .state = .ready,
+    });
+    try ft.registerIndex(.{
+        .id = 3,
+        .name = "article_notes_ft",
+        .collection_pattern = "/orgs/$orgId/articles/$articleId/notes/$noteId",
+        .kind = .fulltext,
+        .fields = &.{.{ .name = "body" }},
+        .state = .ready,
+    });
+
+    const a1 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "needle alpha beta" } },
+    });
+    defer a1.deinit(testing.allocator);
+    const a2 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "needle needle gamma delta epsilon" } },
+    });
+    defer a2.deinit(testing.allocator);
+    const a3 = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "ordinary article without target" } },
+    });
+    defer a3.deinit(testing.allocator);
+    const sub_note = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "needle needle needle subnote" } },
+    });
+    defer sub_note.deinit(testing.allocator);
+
+    try ft.indexDocumentDirect("acme", try Path.parse("/orgs/acme/articles/a1"), a1, 1);
+    try ft.indexDocumentDirect("acme", try Path.parse("/orgs/acme/articles/a2"), a2, 2);
+    try ft.indexDocumentDirect("acme", try Path.parse("/orgs/acme/articles/a3"), a3, 3);
+    try ft.indexDocumentDirect("acme", try Path.parse("/orgs/acme/articles/a1/notes/n1"), sub_note, 4);
+
+    // Exact expected BM25 scores for shallow "/orgs/acme/articles":
+    // 3 direct docs: dl(a1)=3 (tf=1), dl(a2)=5 (tf=2), dl(a3)=4 (tf=0); total_tokens=12, avgdl=4.0, df("needle")=2
+    const exp_a1_shallow = computeOkapiBm25(&.{1}, &.{2}, 3, 4.0, 3, 1.2, 0.75);
+    const exp_a2_shallow = computeOkapiBm25(&.{2}, &.{2}, 3, 4.0, 5, 1.2, 0.75);
+    // Exact expected BM25 scores for recursive "/orgs/acme/articles" (includes subnote: dl=4, tf=3):
+    // 4 recursive docs: total_tokens=16, avgdl=4.0, df("needle")=3
+    const exp_sub_recursive = computeOkapiBm25(&.{3}, &.{3}, 4, 4.0, 4, 1.2, 0.75);
+
+    // Populate 10,000 docs in sibling collection "/orgs/acme/logs/*"
+    const sibling_doc = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "sibling telemetry log entry with unrelated payload tokens" } },
+    });
+    defer sibling_doc.deinit(testing.allocator);
+
+    const part = ft.partitions.get("acme").?;
+    var pbuf: [64]u8 = undefined;
+    for (0..10_000) |i| {
+        const p_str = try std.fmt.bufPrint(&pbuf, "/orgs/acme/logs/l{d:0>5}", .{i});
+        _ = try ft.applyDocumentUpdate("acme", part, try Path.parse(p_str), sibling_doc, 10 + i);
+    }
+
+    // Verify incremental collection stats counters directly
+    const body_scope = part.by_field.getPtr("body").?;
+    const art_cs = body_scope.by_collection.getPtr("/orgs/acme/articles").?;
+    try testing.expectEqual(@as(u64, 3), art_cs.shallow_doc_count);
+    try testing.expectEqual(@as(u64, 12), art_cs.shallow_total_tokens);
+    try testing.expectEqual(@as(u64, 4), art_cs.recursive_doc_count);
+    try testing.expectEqual(@as(u64, 16), art_cs.recursive_total_tokens);
+    try testing.expectEqual(@as(u32, 2), art_cs.shallow_term_df.get("needle").?);
+    try testing.expectEqual(@as(u32, 3), art_cs.recursive_term_df.get("needle").?);
+
+    // Verify searchBm25BoundedScoped returns exact collection-scoped scores without scanning 10k sibling docs
+    const q_needle = [_][]const u8{"needle"};
+    {
+        const hits_all = try ft.searchBm25BoundedScoped(testing.allocator, "acme", "body", &q_needle, .all_terms, 1.2, 0.75, 10, "/orgs/acme/articles", true, false);
+        defer FulltextIndex.freeBm25Hits(testing.allocator, hits_all);
+        try testing.expectEqual(@as(usize, 2), hits_all.len);
+        try testing.expectEqualStrings("/orgs/acme/articles/a2", hits_all[0].path.bytes);
+        try testing.expectEqualStrings("/orgs/acme/articles/a1", hits_all[1].path.bytes);
+        try testing.expectApproxEqAbs(exp_a2_shallow, hits_all[0].score, 1e-6);
+        try testing.expectApproxEqAbs(exp_a1_shallow, hits_all[1].score, 1e-6);
+
+        const hits_any = try ft.searchBm25BoundedScoped(testing.allocator, "acme", "body", &q_needle, .any_term, 1.2, 0.75, 10, "/orgs/acme/articles", true, false);
+        defer FulltextIndex.freeBm25Hits(testing.allocator, hits_any);
+        try testing.expectEqual(@as(usize, 2), hits_any.len);
+        try testing.expectApproxEqAbs(exp_a2_shallow, hits_any[0].score, 1e-6);
+        try testing.expectApproxEqAbs(exp_a1_shallow, hits_any[1].score, 1e-6);
+
+        // Global fallback scope (use_global_fallback=true) also matches exact collection-scoped BM25 scores
+        const hits_global = try ft.searchBm25BoundedScoped(testing.allocator, "acme", null, &q_needle, .all_terms, 1.2, 0.75, 10, "/orgs/acme/articles", true, true);
+        defer FulltextIndex.freeBm25Hits(testing.allocator, hits_global);
+        try testing.expectEqual(@as(usize, 2), hits_global.len);
+        try testing.expectApproxEqAbs(exp_a2_shallow, hits_global[0].score, 1e-6);
+        try testing.expectApproxEqAbs(exp_a1_shallow, hits_global[1].score, 1e-6);
+
+        // Recursive search includes subnote with exact recursive stats
+        const hits_rec = try ft.searchBm25BoundedScoped(testing.allocator, "acme", "body", &q_needle, .all_terms, 1.2, 0.75, 10, "/orgs/acme/articles", false, false);
+        defer FulltextIndex.freeBm25Hits(testing.allocator, hits_rec);
+        try testing.expectEqual(@as(usize, 3), hits_rec.len);
+        try testing.expectEqualStrings("/orgs/acme/articles/a1/notes/n1", hits_rec[0].path.bytes);
+        try testing.expectApproxEqAbs(exp_sub_recursive, hits_rec[0].score, 1e-6);
+
+        // Non-existent collection returns empty immediately in O(1)
+        const hits_missing = try ft.searchBm25BoundedScoped(testing.allocator, "acme", "body", &q_needle, .all_terms, 1.2, 0.75, 10, "/orgs/acme/nonexistent", true, false);
+        defer FulltextIndex.freeBm25Hits(testing.allocator, hits_missing);
+        try testing.expectEqual(@as(usize, 0), hits_missing.len);
+    }
+
+    // Update a2 to remove "needle" -> df drops to 1 and score updates accurately
+    const a2_updated = try model.buildCanonicalObject(testing.allocator, &.{
+        .{ .key = "body", .value = .{ .string = "replaced content gamma" } },
+    });
+    defer a2_updated.deinit(testing.allocator);
+    try ft.indexDocumentDirect("acme", try Path.parse("/orgs/acme/articles/a2"), a2_updated, 20_000);
+    try testing.expectEqual(@as(u32, 1), art_cs.shallow_term_df.get("needle").?);
+    try testing.expectEqual(@as(u64, 10), art_cs.shallow_total_tokens);
+
+    // Delete all articles & subnote -> "/orgs/acme/articles" entry is pruned cleanly from by_collection
+    try ft.indexDocumentDirect("acme", try Path.parse("/orgs/acme/articles/a1"), null, 20_001);
+    try ft.indexDocumentDirect("acme", try Path.parse("/orgs/acme/articles/a2"), null, 20_002);
+    try ft.indexDocumentDirect("acme", try Path.parse("/orgs/acme/articles/a3"), null, 20_003);
+    try ft.indexDocumentDirect("acme", try Path.parse("/orgs/acme/articles/a1/notes/n1"), null, 20_004);
+    try testing.expect(part.by_collection.get("/orgs/acme/articles") == null);
+    try testing.expect(body_scope.by_collection.get("/orgs/acme/articles") == null);
 }

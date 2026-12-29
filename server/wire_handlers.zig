@@ -287,8 +287,12 @@ fn ensureLinearizableReadForQuery(
                 return awaitLinearizableReadGroupFrame(re, allocator, request_id, re.groupForPartition(spid));
             }
 
-            // Multi-partition collection_group fan-out: discover actual target partitions under shared lock
-            // and linearize ONLY the distinct targeted Raft groups (never blindly iterating 0..gcount).
+            // Multi-partition collection_group fan-out when `gcount > 1`:
+            // 1. Optional bounded discovery fast-fail for `too_many_partitions`.
+            // 2. 0ms upfront leadership pre-check across ALL `0..gcount` groups.
+            // 3. Linearize ALL `0..gcount` groups (deduplicating Group 0 since `awaitLinearizableRead(gi > 0)`
+            //    already linearizes Group 0 internally when this node leads Group 0), guaranteeing a lagging
+            //    replica can never miss a newly committed partition on another group.
             const pids = self.partition_engine.discoverPartitionsBoundedAlloc(allocator, budget.max_partitions +| 1) catch |err| {
                 self.unlockEngineShared();
                 return err;
@@ -303,60 +307,28 @@ fn ensureLinearizableReadForQuery(
                 return try encodeErrorFrame(allocator, request_id, .too_many_partitions, "collection_group exceeds max_partitions", "");
             }
 
-            var target_gids: std.ArrayList(u32) = .empty;
-            defer target_gids.deinit(allocator);
-            for (pids) |pid| {
-                const gid = re.groupForPartition(pid);
-                var seen = false;
-                for (target_gids.items) |existing| {
-                    if (existing == gid) {
-                        seen = true;
-                        break;
-                    }
-                }
-                if (!seen) try target_gids.append(allocator, gid);
-            }
-            if (target_gids.items.len == 0) {
-                try target_gids.append(allocator, re.groupForPartition("default"));
-            }
-            std.mem.sort(u32, target_gids.items, {}, std.sort.asc(u32));
-
-            // Pre-check leadership across ALL targeted groups upfront (0ms fast-fail)
-            // before awaiting any 3s ReadIndex barrier.
-            var has_group0 = false;
-            var has_nonzero = false;
             var g0_term_before: u64 = 0;
-            for (target_gids.items) |gid| {
-                const st = re.groupStatus(gid);
+            var gi: u32 = 0;
+            while (gi < gcount) : (gi += 1) {
+                const st = re.groupStatus(gi);
                 if (st.role != .leader) {
                     return try encodeNotLeaderFrame(allocator, request_id, st.leader_id);
                 }
-                if (gid == 0) {
-                    has_group0 = true;
+                if (gi == 0) {
                     g0_term_before = st.term;
-                } else {
-                    has_nonzero = true;
                 }
             }
 
-            // Await deduplicated nonzero groups first; when this node leads Group 0,
-            // `awaitLinearizableRead(gid > 0)` already linearizes Group 0 internally, so
-            // avoid repeating Group 0 unless Group 0 leadership/term changed concurrently.
-            for (target_gids.items) |gid| {
-                if (gid == 0) continue;
-                if (try awaitLinearizableReadGroupFrame(re, allocator, request_id, gid)) |err_frame| {
+            gi = 1;
+            while (gi < gcount) : (gi += 1) {
+                if (try awaitLinearizableReadGroupFrame(re, allocator, request_id, gi)) |err_frame| {
                     return err_frame;
                 }
             }
-            if (has_group0) {
-                const need_g0_barrier = if (!has_nonzero) true else blk_g0: {
-                    const st0_after = re.groupStatus(0);
-                    break :blk_g0 (st0_after.role != .leader or st0_after.term != g0_term_before);
-                };
-                if (need_g0_barrier) {
-                    if (try awaitLinearizableReadGroupFrame(re, allocator, request_id, 0)) |err_frame| {
-                        return err_frame;
-                    }
+            const st0_after = re.groupStatus(0);
+            if (st0_after.role != .leader or st0_after.term != g0_term_before) {
+                if (try awaitLinearizableReadGroupFrame(re, allocator, request_id, 0)) |err_frame| {
+                    return err_frame;
                 }
             }
             return null;
@@ -412,16 +384,29 @@ fn handleQueryReq(
     var holding_shared_lock = false;
     defer if (holding_shared_lock) self.unlockEngineShared();
 
-    // Linearizable ReadIndex barrier when Raft consensus is active (bypassed when static RLS denies collection_group).
-    if (self.raft_engine != null) {
+    // Linearizable ReadIndex barrier when Raft consensus is active (shortcut for static RLS denial
+    // ONLY when Group 0 is leader and linearized, so a partitioned follower returns not_leader).
+    if (self.raft_engine) |re| {
         if (!dec.exact_get) {
             if (dec.ast.collection_group) |cg| {
                 if (auth) |ctx| {
                     self.lockEngineShared();
-                    if (!self.rls.isCollectionGroupListFeasible(cg.collection_id, cg.scope_prefix, ctx, self.membership_store.lookup())) {
-                        holding_shared_lock = true;
-                    } else {
-                        self.unlockEngineShared();
+                    const static_infeasible = !self.rls.isCollectionGroupListFeasible(cg.collection_id, cg.scope_prefix, ctx, self.membership_store.lookup());
+                    self.unlockEngineShared();
+                    if (static_infeasible) {
+                        const st0 = re.groupStatus(0);
+                        if (st0.role != .leader) {
+                            return try encodeNotLeaderFrame(allocator, request_id, st0.leader_id);
+                        }
+                        if (try awaitLinearizableReadGroupFrame(re, allocator, request_id, 0)) |err_frame| {
+                            return err_frame;
+                        }
+                        self.lockEngineShared();
+                        if (!self.rls.isCollectionGroupListFeasible(cg.collection_id, cg.scope_prefix, ctx, self.membership_store.lookup())) {
+                            holding_shared_lock = true;
+                        } else {
+                            self.unlockEngineShared();
+                        }
                     }
                 }
             }
@@ -564,14 +549,26 @@ fn handleExplainReq(
     var holding_shared_lock = false;
     defer if (holding_shared_lock) self.unlockEngineShared();
 
-    if (self.raft_engine != null) {
+    if (self.raft_engine) |re| {
         if (dec.ast.collection_group) |cg| {
             if (auth) |ctx| {
                 self.lockEngineShared();
-                if (!self.rls.isCollectionGroupListFeasible(cg.collection_id, cg.scope_prefix, ctx, self.membership_store.lookup())) {
-                    holding_shared_lock = true;
-                } else {
-                    self.unlockEngineShared();
+                const static_infeasible = !self.rls.isCollectionGroupListFeasible(cg.collection_id, cg.scope_prefix, ctx, self.membership_store.lookup());
+                self.unlockEngineShared();
+                if (static_infeasible) {
+                    const st0 = re.groupStatus(0);
+                    if (st0.role != .leader) {
+                        return try encodeNotLeaderFrame(allocator, request_id, st0.leader_id);
+                    }
+                    if (try awaitLinearizableReadGroupFrame(re, allocator, request_id, 0)) |err_frame| {
+                        return err_frame;
+                    }
+                    self.lockEngineShared();
+                    if (!self.rls.isCollectionGroupListFeasible(cg.collection_id, cg.scope_prefix, ctx, self.membership_store.lookup())) {
+                        holding_shared_lock = true;
+                    } else {
+                        self.unlockEngineShared();
+                    }
                 }
             }
         }

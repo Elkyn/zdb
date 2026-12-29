@@ -2,11 +2,13 @@ package dev.zdb
 
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.nio.charset.StandardCharsets
 import kotlin.math.abs
 
 class ZdbQueryModesTest {
@@ -1011,6 +1013,150 @@ class ZdbQueryModesTest {
         offlineClient.isOnline = true
         val onCountIncomplete = offlineClient.at("/places").count()
         assertEquals(50L, onCountIncomplete.data)
+    }
+
+    @Test
+    fun tour3ZigIdenticalFulltextTokenizerAndOfflinePageCursorGuard() {
+        // 1. Opus #8 / Astra M6: Server-identical UTF-8 byte tokenizer parity with core/partition/fulltext.zig
+        // "CAFÉ": ASCII C,A,F fold to c,a,f; non-ASCII É (0xC3 0x89) stays untouched!
+        val cafeTokens = OfflineStore.tokenizeFulltext("CAFÉ")
+        assertEquals(1, cafeTokens.size)
+        assertArrayEquals(
+            byteArrayOf(0x63, 0x61, 0x66, 0xC3.toByte(), 0x89.toByte()),
+            cafeTokens[0]
+        )
+        assertTrue(
+            OfflineStore.matchesFulltext(
+                ZdbValue.ObjectVal(mapOf("body" to ZdbValue.Str("CAFÉ"))),
+                FulltextQuery("body", "cafÉ")
+            )
+        )
+        assertFalse(
+            OfflineStore.matchesFulltext(
+                ZdbValue.ObjectVal(mapOf("body" to ZdbValue.Str("CAFÉ"))),
+                FulltextQuery("body", "café")
+            )
+        )
+
+        // Smart apostrophe U+2019 (UTF-8 0xE2 0x80 0x99 >= 0x80) stays 1 token; ASCII apostrophe splits into ["don", "t"]
+        val smartTokens = OfflineStore.tokenizeFulltext("don\u2019t")
+        assertEquals(1, smartTokens.size)
+        assertArrayEquals("don\u2019t".toByteArray(StandardCharsets.UTF_8), smartTokens[0])
+        assertTrue(
+            OfflineStore.matchesFulltext(
+                ZdbValue.ObjectVal(mapOf("body" to ZdbValue.Str("don\u2019t"))),
+                FulltextQuery("body", "don\u2019t")
+            )
+        )
+        assertFalse(
+            OfflineStore.matchesFulltext(
+                ZdbValue.ObjectVal(mapOf("body" to ZdbValue.Str("don\u2019t"))),
+                FulltextQuery("body", "don")
+            )
+        )
+
+        val asciiTokens = OfflineStore.tokenizeFulltext("don't")
+        assertEquals(2, asciiTokens.size)
+        assertArrayEquals("don".toByteArray(StandardCharsets.UTF_8), asciiTokens[0])
+        assertArrayEquals("t".toByteArray(StandardCharsets.UTF_8), asciiTokens[1])
+        assertTrue(
+            OfflineStore.matchesFulltext(
+                ZdbValue.ObjectVal(mapOf("body" to ZdbValue.Str("don't"))),
+                FulltextQuery("body", "don t")
+            )
+        )
+
+        // "car" vs "cart"
+        assertFalse(
+            OfflineStore.matchesFulltext(
+                ZdbValue.ObjectVal(mapOf("body" to ZdbValue.Str("cart"))),
+                FulltextQuery("body", "car")
+            )
+        )
+        assertTrue(
+            OfflineStore.matchesFulltext(
+                ZdbValue.ObjectVal(mapOf("body" to ZdbValue.Str("car"))),
+                FulltextQuery("body", "car")
+            )
+        )
+
+        // 150-byte token truncated to 128 bytes
+        val long150 = "A".repeat(150)
+        val longTokens = OfflineStore.tokenizeFulltext(long150)
+        assertEquals(1, longTokens.size)
+        assertEquals(128, longTokens[0].size)
+        assertArrayEquals("a".repeat(128).toByteArray(StandardCharsets.UTF_8), longTokens[0])
+        assertTrue(
+            OfflineStore.matchesFulltext(
+                ZdbValue.ObjectVal(mapOf("body" to ZdbValue.Str(long150))),
+                FulltextQuery("body", "a".repeat(128))
+            )
+        )
+
+        // 2. Opus #9 / Astra M5: Offline pageCursor works offline and throws INVALID_ARGUMENT on online dispatch
+        val store = OfflineStore()
+        store.putRecords(
+            listOf(
+                RecordEnvelope("notes", "/notes/n1", 1L, 1L, false, ZdbValue.ObjectVal(mapOf("rank" to ZdbValue.Int64(1L)))),
+                RecordEnvelope("notes", "/notes/n2", 2L, 1L, false, ZdbValue.ObjectVal(mapOf("rank" to ZdbValue.Int64(2L))))
+            ),
+            databaseEpoch = 1L
+        )
+        val countingTransport = CountingCursorMockTransport()
+        val client = ZdbClient(countingTransport, store, online = false)
+
+        val page1 = client.at("/notes").orderBy("rank", SortDirection.ASC).limit(1).list()
+        assertEquals(listOf("/notes/n1"), page1.data.map { it.path })
+        val offlineCursor = requireNotNull(page1.nextPageCursor)
+        assertEquals(0L, offlineCursor.queryHash)
+
+        // Offline continuation succeeds seamlessly
+        val page2 = client.at("/notes").orderBy("rank", SortDirection.ASC).limit(1).cursor(offlineCursor).list()
+        assertEquals(listOf("/notes/n2"), page2.data.map { it.path })
+        assertNull(page2.nextPageCursor)
+
+        // Reconnect: passing offline cursor to online query/count/explain throws INVALID_ARGUMENT without hitting transport
+        client.isOnline = true
+        val listEx = assertThrows(ZdbException::class.java) {
+            client.at("/notes").orderBy("rank", SortDirection.ASC).limit(1).cursor(offlineCursor).list()
+        }
+        assertEquals(ZdbStatus.INVALID_ARGUMENT, listEx.status)
+        assertTrue(listEx.message!!.contains("offline-generated pageCursor cannot be resumed on server; restart pagination"))
+
+        val countEx = assertThrows(ZdbException::class.java) {
+            client.at("/notes").cursor(offlineCursor).count()
+        }
+        assertEquals(ZdbStatus.INVALID_ARGUMENT, countEx.status)
+
+        val explainEx = assertThrows(ZdbException::class.java) {
+            client.at("/notes").cursor(offlineCursor).explain()
+        }
+        assertEquals(ZdbStatus.INVALID_ARGUMENT, explainEx.status)
+        assertEquals(0, countingTransport.queryCalls)
+        assertEquals(0, countingTransport.explainCalls)
+    }
+
+    private class CountingCursorMockTransport : ZdbTransport {
+        var queryCalls: Int = 0
+        var explainCalls: Int = 0
+        override val defaultClientId: String = "mock-cursor"
+        override fun nextMutationId(): String = "mc-cur-1"
+        override fun authenticate(token: String): AuthResp = AuthResp(true, "tester", 1L)
+        override fun executeQuery(req: QueryRequest): QueryResponse {
+            queryCalls += 1
+            return QueryResponse(10L, 1L, 0L, emptyList(), null, emptyList())
+        }
+        override fun executeExplain(req: QueryRequest): ExplainReport {
+            explainCalls += 1
+            return ExplainReport(0, null, "", 0L, 0L, 0L, 0L, 0L)
+        }
+        override fun executeMutate(env: MutationEnvelope): MutationReceipt =
+            MutationReceipt(1L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+        override fun executeTx(tx: TxRequest): MutationReceipt =
+            MutationReceipt(1L, 1L, ZdbStatus.OK, ZdbValue.Absent)
+        override fun pullChanges(partitionId: String, afterRevision: Long): SyncPullResp =
+            SyncPullResp(1L, 1L, 0L, 1L, emptyList())
+        override fun close() {}
     }
 
     private class CountMockTransport(private val serverCount: Long) : ZdbTransport {

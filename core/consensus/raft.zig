@@ -3244,7 +3244,13 @@ fn indexDefsCanonicalEqual(a: IndexDef, b: IndexDef) bool {
         if (!std.mem.eql(u8, af.name, bf.name) or af.direction != bf.direction) return false;
     }
     if (a.kind == .vector) {
-        if (a.vector_dims != b.vector_dims or a.vector_metric != b.vector_metric) return false;
+        if (a.vector_dims != b.vector_dims or
+            a.vector_metric != b.vector_metric or
+            a.vector_m != b.vector_m or
+            a.vector_ef_construction != b.vector_ef_construction) return false;
+    }
+    if (a.kind == .array_contains) {
+        if (a.max_array_index_elements != b.max_array_index_elements) return false;
     }
     if (a.kind == .geo) {
         if (a.geo_curve != b.geo_curve or a.geo_min_level != b.geo_min_level or a.geo_max_level != b.geo_max_level) return false;

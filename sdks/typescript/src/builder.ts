@@ -327,17 +327,55 @@ export function matchesOrGroups(
   return false;
 }
 
-function tokenizeFulltext(text: string): string[] {
-  return text
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}_]+/u)
-    .filter((tok) => tok.length > 0);
+const MAX_FULLTEXT_TOKEN_BYTES = 128;
+
+/**
+ * Server-identical UTF-8 byte tokenizer matching `core/partition/fulltext.zig`:
+ * - Token bytes: ASCII alphanumeric (`a-z`, `A-Z`, `0-9`), `_`, or any byte `>= 0x80`.
+ * - Case folding: ASCII-only (`A-Z` -> `a-z`); non-ASCII bytes `>= 0x80` stay untouched.
+ * - Max token length: 128 UTF-8 bytes (bytes beyond 128 in the same token are truncated).
+ */
+export function tokenizeFulltext(text: string): Uint8Array[] {
+  const bytes = utf8Encoder.encode(text);
+  const tokens: Uint8Array[] = [];
+  const cur: number[] = [];
+  for (let i = 0; i < bytes.length; i++) {
+    const c = bytes[i];
+    const isAlnum =
+      (c >= 0x61 && c <= 0x7a) ||
+      (c >= 0x41 && c <= 0x5a) ||
+      (c >= 0x30 && c <= 0x39) ||
+      c === 0x5f ||
+      c >= 0x80;
+    if (isAlnum) {
+      const lc = c >= 0x41 && c <= 0x5a ? c + 32 : c;
+      if (cur.length < MAX_FULLTEXT_TOKEN_BYTES) {
+        cur.push(lc);
+      }
+    } else if (cur.length > 0) {
+      tokens.push(Uint8Array.from(cur));
+      cur.length = 0;
+    }
+  }
+  if (cur.length > 0) {
+    tokens.push(Uint8Array.from(cur));
+  }
+  return tokens;
+}
+
+function tokenBytesKey(tok: Uint8Array): string {
+  // Bijective 1-byte -> 1-UTF-16-code-unit mapping preserves exact raw bytes even if truncated mid-UTF-8.
+  let s = "";
+  for (let i = 0; i < tok.length; i++) {
+    s += String.fromCharCode(tok[i]);
+  }
+  return s;
 }
 
 function collectValueTokensIntoSet(val: ZdbValue, tokens: Set<string>): void {
   if (typeof val === "string") {
     for (const tok of tokenizeFulltext(val)) {
-      tokens.add(tok);
+      tokens.add(tokenBytesKey(tok));
     }
   } else if (Array.isArray(val)) {
     for (const item of val) {
@@ -378,12 +416,12 @@ export function matchesFulltextQuery(payload: ZdbValue, ft: FulltextQuery): bool
 
   if (isAnyTerm) {
     for (const tok of queryTokens) {
-      if (docTokens.has(tok)) return true;
+      if (docTokens.has(tokenBytesKey(tok))) return true;
     }
     return false;
   }
   for (const tok of queryTokens) {
-    if (!docTokens.has(tok)) return false;
+    if (!docTokens.has(tokenBytesKey(tok))) return false;
   }
   return true;
 }

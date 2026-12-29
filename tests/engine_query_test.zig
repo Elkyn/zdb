@@ -1534,10 +1534,7 @@ test "query: OR predicates and Fulltext queries enforce RLS before LIMIT" {
         .name = "posts_ft",
         .collection_pattern = "/orgs/$orgId/posts/$postId",
         .kind = .fulltext,
-        .fields = &.{
-            .{ .name = "title" },
-            .{ .name = "body" },
-        },
+        .fields = &.{},
         .state = .ready,
     };
     try pe.index_mgr.addIndex(ft_def);
@@ -4899,5 +4896,303 @@ test "query.tour2: cg exists(false) presence index + cursor seek, cg range empty
         try testing.expect(out_auto == .ok);
         try testing.expectEqual(@as(usize, 1), out_auto.ok.items.len);
         try testing.expectEqualStrings("/projects/p1/comments/c1", out_auto.ok.items[0].path.bytes);
+    }
+}
+
+test "query.tour3: collection_group equality query keeps O(limit) early_stop over >1000 matching docs" {
+    var rng = io_mod.Rng.init(4301);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "tour3_cg_eq_early", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/posts/$postId/comments/$commentId", "orgId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    const status_idx = IndexDef{
+        .id = 810,
+        .name = "idx_cg_comments_status",
+        .collection_pattern = "**/comments/$commentId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "status", .direction = .asc }},
+        .state = .ready,
+        .collection_group = true,
+    };
+    try pe.index_mgr.addIndex(status_idx);
+
+    // Seed 1050 matching docs across orgA and orgB (525 each)
+    for (0..1050) |i| {
+        const org = if (i < 525) "orgA" else "orgB";
+        var pbuf: [80]u8 = undefined;
+        var mbuf: [32]u8 = undefined;
+        const pstr = try std.fmt.bufPrint(&pbuf, "/orgs/{s}/posts/p1/comments/c{d:0>4}", .{ org, i });
+        const mid = try std.fmt.bufPrint(&mbuf, "eq-{d}", .{i});
+        const doc = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "status", .value = .{ .string = "published" } },
+        });
+        defer doc.deinit(testing.allocator);
+        (try pe.mutate(.{ .client_id = "c", .mutation_id = mid, .op = .set, .path = try Path.parse(pstr), .payload = doc }, null)).deinit(testing.allocator);
+    }
+
+    // Tight max_scan_records (50 << 1050): must succeed via O(limit) early-stop without sorting!
+    const page1 = try Executor.execute(testing.allocator, &pe, .{
+        .collection_path = Path.root,
+        .collection_group = .{ .collection_id = "comments" },
+        .filters = &.{.{ .field = "status", .op = .eq, .value = .{ .string = "published" } }},
+        .limit = 2,
+    }, null, .{ .max_partitions = 8, .max_scan_records = 50 });
+    defer page1.deinit(testing.allocator);
+    try testing.expect(page1 == .ok);
+    try testing.expectEqual(@as(usize, 2), page1.ok.items.len);
+    try testing.expectEqualStrings("/orgs/orgA/posts/p1/comments/c0000", page1.ok.items[0].path.bytes);
+    try testing.expectEqualStrings("/orgs/orgA/posts/p1/comments/c0001", page1.ok.items[1].path.bytes);
+    // Across 2 partitions with limit=2, early-stop scans at most 3 entries per partition (<= 10 total).
+    try testing.expect(page1.ok.explain.records_scanned <= 10);
+    try testing.expect(page1.ok.next_page_cursor != null);
+
+    // Page 2 with cursor seek also stays O(limit) and returns c0002, c0003 in strict path ASC order.
+    const page2 = try Executor.execute(testing.allocator, &pe, .{
+        .collection_path = Path.root,
+        .collection_group = .{ .collection_id = "comments" },
+        .filters = &.{.{ .field = "status", .op = .eq, .value = .{ .string = "published" } }},
+        .limit = 2,
+        .page_cursor = page1.ok.next_page_cursor,
+    }, null, .{ .max_partitions = 8, .max_scan_records = 50 });
+    defer page2.deinit(testing.allocator);
+    try testing.expect(page2 == .ok);
+    try testing.expectEqual(@as(usize, 2), page2.ok.items.len);
+    try testing.expectEqualStrings("/orgs/orgA/posts/p1/comments/c0002", page2.ok.items[0].path.bytes);
+    try testing.expectEqualStrings("/orgs/orgA/posts/p1/comments/c0003", page2.ok.items[1].path.bytes);
+    try testing.expect(page2.ok.explain.records_scanned <= 10);
+}
+
+test "query.tour3: collection_group order_by __path__ ASC + exists(false) prefers presence index over unrelated sparse index" {
+    var rng = io_mod.Rng.init(4302);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "tour3_cg_path_presence", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/posts/$postId/comments/$commentId", "orgId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    // Register BOTH an unrelated sparse index on `score` (lower id!) AND a 0-field presence index.
+    const sparse_score_idx = IndexDef{
+        .id = 820,
+        .name = "idx_cg_comments_score_sparse",
+        .collection_pattern = "**/comments/$commentId",
+        .kind = .scalar,
+        .fields = &.{.{ .name = "score", .direction = .asc }},
+        .state = .ready,
+        .collection_group = true,
+    };
+    const presence_idx = IndexDef{
+        .id = 821,
+        .name = "idx_cg_comments_presence",
+        .collection_pattern = "**/comments/$commentId",
+        .kind = .scalar,
+        .fields = &.{},
+        .state = .ready,
+        .collection_group = true,
+    };
+    try pe.index_mgr.addIndex(sparse_score_idx);
+    try pe.index_mgr.addIndex(presence_idx);
+
+    // c1: missing BOTH `deletedAt` and `score` -> WOULD BE DROPPED if sparse_score_idx were chosen!
+    {
+        const d1 = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "body", .value = .{ .string = "no score, not deleted" } },
+        });
+        defer d1.deinit(testing.allocator);
+        (try pe.mutate(.{ .client_id = "c", .mutation_id = "p1", .op = .set, .path = try Path.parse("/orgs/orgA/posts/p1/comments/c1"), .payload = d1 }, null)).deinit(testing.allocator);
+    }
+    // c2: has `score`, missing `deletedAt`
+    {
+        const d2 = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "score", .value = .{ .int64 = 10 } },
+        });
+        defer d2.deinit(testing.allocator);
+        (try pe.mutate(.{ .client_id = "c", .mutation_id = "p2", .op = .set, .path = try Path.parse("/orgs/orgA/posts/p1/comments/c2"), .payload = d2 }, null)).deinit(testing.allocator);
+    }
+    // c3: has `score` AND `deletedAt` -> filtered out by exists(deletedAt, false)
+    {
+        const d3 = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "deletedAt", .value = .{ .int64 = 123 } },
+            .{ .key = "score", .value = .{ .int64 = 20 } },
+        });
+        defer d3.deinit(testing.allocator);
+        (try pe.mutate(.{ .client_id = "c", .mutation_id = "p3", .op = .set, .path = try Path.parse("/orgs/orgB/posts/p2/comments/c3"), .payload = d3 }, null)).deinit(testing.allocator);
+    }
+    // c4: in orgB, missing BOTH `deletedAt` and `score`
+    {
+        const d4 = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "body", .value = .{ .string = "orgB no score" } },
+        });
+        defer d4.deinit(testing.allocator);
+        (try pe.mutate(.{ .client_id = "c", .mutation_id = "p4", .op = .set, .path = try Path.parse("/orgs/orgB/posts/p2/comments/c4"), .payload = d4 }, null)).deinit(testing.allocator);
+    }
+
+    const res = try Executor.execute(testing.allocator, &pe, .{
+        .collection_path = Path.root,
+        .collection_group = .{ .collection_id = "comments" },
+        .filters = &.{.{ .field = "deletedAt", .op = .exists, .value = .{ .boolean = false } }},
+        .order_by = &.{.{ .field = "__path__", .direction = .asc }},
+    }, null, .{ .max_partitions = 8 });
+    defer res.deinit(testing.allocator);
+    try testing.expect(res == .ok);
+    try testing.expectEqual(@as(?u32, 821), res.ok.explain.index_id);
+    try testing.expectEqual(@as(usize, 3), res.ok.items.len);
+    try testing.expectEqualStrings("/orgs/orgA/posts/p1/comments/c1", res.ok.items[0].path.bytes);
+    try testing.expectEqualStrings("/orgs/orgA/posts/p1/comments/c2", res.ok.items[1].path.bytes);
+    try testing.expectEqualStrings("/orgs/orgB/posts/p2/comments/c4", res.ok.items[2].path.bytes);
+}
+
+test "query.tour3: unrestricted fulltext (field == null) rejects declared-field-only index and never misses body matches" {
+    var rng = io_mod.Rng.init(4303);
+    var clock = io_mod.SimClock.init(1_700_000_000 * std.time.ns_per_s);
+    var sim = io_mod.SimStorageIO.init(testing.allocator, &rng, .{});
+    defer sim.deinit();
+
+    var lsm = try LsmEngine.open(testing.allocator, sim.storageIO(), clock.clock(), "tour3_ft_all_fields", .{});
+    defer lsm.close();
+    var b = try BoundaryRegistry.initDefault(testing.allocator, 8);
+    defer b.deinit();
+    try b.addRule("/orgs/$orgId/articles/$articleId", "orgId", false, null, 0);
+    var s = SchemaRegistry.init(testing.allocator);
+    defer s.deinit();
+    var rls = RlsEngine.init(testing.allocator);
+    defer rls.deinit();
+    var pe = try PartitionEngine.init(testing.allocator, &lsm, &b, &s, &rls, null, null, .{}, clock.clock());
+    defer pe.deinit();
+
+    // Register ONLY a declared-field-only fulltext index on `title` (NOT all-fields!)
+    const title_ft = IndexDef{
+        .id = 830,
+        .name = "idx_articles_ft_title",
+        .collection_pattern = "/orgs/$orgId/articles/$articleId",
+        .kind = .fulltext,
+        .fields = &.{.{ .name = "title", .direction = .asc }},
+        .state = .ready,
+    };
+    try pe.index_mgr.addIndex(title_ft);
+
+    // Seed two docs: a1 has "quantum" in title, a2 has "quantum" ONLY in body!
+    {
+        const d1 = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "body", .value = .{ .string = "introductory overview" } },
+            .{ .key = "category", .value = .{ .string = "science" } },
+            .{ .key = "title", .value = .{ .string = "quantum mechanics" } },
+        });
+        defer d1.deinit(testing.allocator);
+        (try pe.mutate(.{ .client_id = "c", .mutation_id = "ft1", .op = .set, .path = try Path.parse("/orgs/acme/articles/a1"), .payload = d1 }, null)).deinit(testing.allocator);
+    }
+    {
+        const d2 = try model.buildCanonicalObject(testing.allocator, &.{
+            .{ .key = "body", .value = .{ .string = "deep dive into quantum entanglement" } },
+            .{ .key = "category", .value = .{ .string = "science" } },
+            .{ .key = "title", .value = .{ .string = "physics notes" } },
+        });
+        defer d2.deinit(testing.allocator);
+        (try pe.mutate(.{ .client_id = "c", .mutation_id = "ft2", .op = .set, .path = try Path.parse("/orgs/acme/articles/a2"), .payload = d2 }, null)).deinit(testing.allocator);
+    }
+
+    // 1. Field-restricted query (`field = "title"`) CAN use the declared-field index and returns a1.
+    {
+        const res_title = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/articles"),
+            .fulltext = .{ .text = "quantum", .field = "title", .match_mode = .all_terms },
+        }, null, .{});
+        defer res_title.deinit(testing.allocator);
+        try testing.expect(res_title == .ok);
+        try testing.expectEqual(@as(?u32, 830), res_title.ok.explain.index_id);
+        try testing.expectEqual(@as(usize, 1), res_title.ok.items.len);
+        try testing.expectEqualStrings("/orgs/acme/articles/a1", res_title.ok.items[0].path.bytes);
+    }
+
+    // 2. Unrestricted query (`field == null`) with strict index mode MUST REJECT the title-only index
+    //    and suggest an all-fields (`fields.len == 0`) fulltext index!
+    {
+        const res_strict = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/articles"),
+            .fulltext = .{ .text = "quantum", .field = null, .match_mode = .all_terms },
+        }, null, .{ .unindexed_scan_threshold = 0 });
+        defer res_strict.deinit(testing.allocator);
+        try testing.expect(res_strict == .err);
+        try testing.expectEqual(ErrorCode.index_required, res_strict.err.code);
+        try testing.expect(res_strict.err.suggested_index != null);
+        try testing.expectEqual(IndexKind.fulltext, res_strict.err.suggested_index.?.kind);
+        try testing.expectEqual(@as(usize, 0), res_strict.err.suggested_index.?.fields.len);
+    }
+
+    // 3. Unrestricted query (`field == null`) in dev unindexed fallback MUST return BOTH a1 (title) and a2 (body)!
+    {
+        const res_dev = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/articles"),
+            .fulltext = .{ .text = "quantum", .field = null, .match_mode = .all_terms },
+        }, null, .{ .unindexed_scan_threshold = 100 });
+        defer res_dev.deinit(testing.allocator);
+        try testing.expect(res_dev == .ok);
+        try testing.expectEqual(@as(?u32, null), res_dev.ok.explain.index_id);
+        try testing.expectEqual(@as(usize, 2), res_dev.ok.items.len);
+        try testing.expectEqualStrings("/orgs/acme/articles/a1", res_dev.ok.items[0].path.bytes);
+        try testing.expectEqualStrings("/orgs/acme/articles/a2", res_dev.ok.items[1].path.bytes);
+    }
+
+    // 4. Unrestricted fulltext + aggregate in dev fallback MUST count BOTH a1 and a2 (count == 2, never 1)!
+    {
+        const res_agg = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/articles"),
+            .fulltext = .{ .text = "quantum", .field = null, .match_mode = .all_terms },
+            .aggregate = .{
+                .group_by = &.{"category"},
+                .aggs = &.{.{ .op = .count, .alias = "n" }},
+            },
+        }, null, .{ .unindexed_scan_threshold = 100 });
+        defer res_agg.deinit(testing.allocator);
+        try testing.expect(res_agg == .ok);
+        try testing.expect(res_agg.ok.aggregate_result != null);
+        try testing.expectEqual(@as(usize, 1), res_agg.ok.aggregate_result.?.groups.len);
+        try testing.expectEqual(@as(i64, 2), res_agg.ok.aggregate_result.?.groups[0].agg_values[0].int64);
+    }
+
+    // 5. Once an all-fields fulltext index (`fields = &.{}`) is added and backfilled, unrestricted
+    //    fulltext (`field == null`) selects IT (not the declared-field index) and finds BOTH a1 and a2!
+    const all_fields_ft = IndexDef{
+        .id = 831,
+        .name = "idx_articles_ft_all",
+        .collection_pattern = "/orgs/$orgId/articles/$articleId",
+        .kind = .fulltext,
+        .fields = &.{},
+        .state = .ready,
+    };
+    try pe.index_mgr.addIndex(all_fields_ft);
+    _ = try pe.backfillIndex(all_fields_ft);
+    {
+        const res_all = try Executor.execute(testing.allocator, &pe, .{
+            .collection_path = try Path.parse("/orgs/acme/articles"),
+            .fulltext = .{ .text = "quantum", .field = null, .match_mode = .all_terms },
+        }, null, .{ .unindexed_scan_threshold = 0 });
+        defer res_all.deinit(testing.allocator);
+        try testing.expect(res_all == .ok);
+        try testing.expectEqual(@as(?u32, 831), res_all.ok.explain.index_id);
+        try testing.expectEqual(@as(usize, 2), res_all.ok.items.len);
+        try testing.expectEqualStrings("/orgs/acme/articles/a1", res_all.ok.items[0].path.bytes);
+        try testing.expectEqualStrings("/orgs/acme/articles/a2", res_all.ok.items[1].path.bytes);
     }
 }

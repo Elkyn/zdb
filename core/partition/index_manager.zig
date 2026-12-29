@@ -217,8 +217,10 @@ pub const IndexManager = struct {
     pub fn setIndexState(self: *IndexManager, index_id: u32, state: IndexState) error{IndexNotFound}!void {
         for (self.indexes.items) |*idx| {
             if (idx.id == index_id) {
-                idx.state = state;
-                self.catalog_generation += 1;
+                if (idx.state != state) {
+                    idx.state = state;
+                    self.catalog_generation += 1;
+                }
                 return;
             }
         }
@@ -277,13 +279,20 @@ pub const IndexManager = struct {
                     break;
                 }
             }
+            if (!all_match) continue;
             if (idx.kind == .vector) {
-                if (idx.vector_dims != def.vector_dims or idx.vector_metric != def.vector_metric) continue;
+                if (idx.vector_dims != def.vector_dims or
+                    idx.vector_metric != def.vector_metric or
+                    idx.vector_m != def.vector_m or
+                    idx.vector_ef_construction != def.vector_ef_construction) continue;
+            }
+            if (idx.kind == .array_contains) {
+                if (idx.max_array_index_elements != def.max_array_index_elements) continue;
             }
             if (idx.kind == .geo) {
                 if (idx.geo_curve != def.geo_curve or idx.geo_min_level != def.geo_min_level or idx.geo_max_level != def.geo_max_level) continue;
             }
-            if (all_match) return idx.asView();
+            return idx.asView();
         }
         return null;
     }
@@ -617,7 +626,10 @@ pub const IndexManager = struct {
                 defer self.allocator.free(raw);
                 if (raw.len >= 1) {
                     if (std.enums.fromInt(IndexState, raw[0])) |st| {
-                        idx.state = st;
+                        if (idx.state != st) {
+                            idx.state = st;
+                            self.catalog_generation += 1;
+                        }
                     }
                 }
             }
@@ -1400,4 +1412,62 @@ test "IndexManager.loadPersistedIndexes validates defs and propagates OutOfMemor
     var oom_mgr = IndexManager.init(failing.allocator());
     defer oom_mgr.deinit();
     try testing.expectError(error.OutOfMemory, oom_mgr.loadPersistedIndexes(&lsm, null));
+}
+
+test "IndexManager.setIndexState no-op preserves catalog_generation and findMatchingIndex compares vector/array params" {
+    const testing = std.testing;
+    var mgr = IndexManager.init(testing.allocator);
+    defer mgr.deinit();
+
+    const vec_def = IndexDef{
+        .id = 20,
+        .name = "emb_idx",
+        .collection_pattern = "/orgs/$orgId/articles/$id",
+        .kind = .vector,
+        .fields = &.{.{ .name = "emb", .direction = .asc }},
+        .state = .ready,
+        .vector_dims = 8,
+        .vector_metric = .cosine,
+        .vector_m = 16,
+        .vector_ef_construction = 128,
+    };
+    try mgr.addIndex(vec_def);
+
+    // No-op setIndexState (.ready -> .ready) must NOT bump catalog_generation
+    const gen_ready = mgr.catalogGeneration();
+    try mgr.setIndexState(20, .ready);
+    try testing.expectEqual(gen_ready, mgr.catalogGeneration());
+
+    // Actual state transition (.ready -> .building -> .ready) DOES bump catalog_generation
+    try mgr.setIndexState(20, .building);
+    try testing.expectEqual(gen_ready + 1, mgr.catalogGeneration());
+    try mgr.setIndexState(20, .building);
+    try testing.expectEqual(gen_ready + 1, mgr.catalogGeneration());
+    try mgr.setIndexState(20, .ready);
+    try testing.expectEqual(gen_ready + 2, mgr.catalogGeneration());
+
+    // findMatchingIndex distinguishes vector_m and vector_ef_construction
+    try testing.expect(mgr.findMatchingIndex(vec_def) != null);
+    var vec_diff_m = vec_def;
+    vec_diff_m.vector_m = 32;
+    try testing.expect(mgr.findMatchingIndex(vec_diff_m) == null);
+    var vec_diff_ef = vec_def;
+    vec_diff_ef.vector_ef_construction = 256;
+    try testing.expect(mgr.findMatchingIndex(vec_diff_ef) == null);
+
+    // findMatchingIndex distinguishes max_array_index_elements for .array_contains
+    const arr_def = IndexDef{
+        .id = 21,
+        .name = "tags_arr",
+        .collection_pattern = "/orgs/$orgId/articles/$id",
+        .kind = .array_contains,
+        .fields = &.{.{ .name = "tags", .direction = .asc }},
+        .state = .ready,
+        .max_array_index_elements = 32,
+    };
+    try mgr.addIndex(arr_def);
+    try testing.expect(mgr.findMatchingIndex(arr_def) != null);
+    var arr_diff = arr_def;
+    arr_diff.max_array_index_elements = 128;
+    try testing.expect(mgr.findMatchingIndex(arr_diff) == null);
 }

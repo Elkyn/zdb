@@ -538,8 +538,32 @@ pub const Executor = struct {
             budget.max_rls_filtered_per_branch;
         const cg_needs_path_sort = plan.collection_group != null and plan.order_by.len == 0 and blk_cg_ps: {
             if (plan.scan_ranges.len != 1) break :blk_cg_ps true;
-            const id = plan.scan_ranges[0].index_def orelse break :blk_cg_ps false;
-            break :blk_cg_ps id.fields.len > 0;
+            const sr0 = plan.scan_ranges[0];
+            const id = sr0.index_def orelse break :blk_cg_ps false;
+            if (id.fields.len == 0) break :blk_cg_ps false;
+            if (id.kind == .array_contains) {
+                var has_ac = false;
+                for (sr0.branch_filters) |f| {
+                    if (f.op == .array_contains and std.mem.eql(u8, f.field, id.fields[0].name)) {
+                        has_ac = true;
+                        break;
+                    }
+                }
+                break :blk_cg_ps !has_ac;
+            }
+            // If ALL fields of the scalar/composite index are fixed by exact `==`,
+            // the physical index scan is already in strict `path ASC` order.
+            for (id.fields) |idx_f| {
+                var eq_bound = false;
+                for (sr0.branch_filters) |f| {
+                    if (f.op == .eq and std.mem.eql(u8, f.field, idx_f.name)) {
+                        eq_bound = true;
+                        break;
+                    }
+                }
+                if (!eq_bound) break :blk_cg_ps true;
+            }
+            break :blk_cg_ps false;
         };
         const eff_needs_sort = plan.needs_in_memory_sort or cg_needs_path_sort;
         const can_early_stop = !eff_needs_sort and !plan.count_only;
@@ -725,9 +749,11 @@ pub const Executor = struct {
 
                     for (hits) |hit| {
                         if (seen_vec_paths.contains(hit.path)) continue;
-                        const seen_key = try allocator.dupe(u8, hit.path);
-                        errdefer allocator.free(seen_key);
-                        try seen_vec_paths.put(allocator, seen_key, {});
+                        {
+                            const seen_key = try allocator.dupe(u8, hit.path);
+                            errdefer allocator.free(seen_key);
+                            try seen_vec_paths.put(allocator, seen_key, {});
+                        }
 
                         records_scanned += 1;
                         const cand_path = Path.parse(hit.path) catch continue;
@@ -1976,9 +2002,11 @@ pub const Executor = struct {
                 }
 
                 if (seen_paths.contains(rec.path.bytes)) continue;
-                const pk = try allocator.dupe(u8, rec.path.bytes);
-                errdefer allocator.free(pk);
-                try seen_paths.put(allocator, pk, {});
+                {
+                    const pk = try allocator.dupe(u8, rec.path.bytes);
+                    errdefer allocator.free(pk);
+                    try seen_paths.put(allocator, pk, {});
+                }
 
                 if (page_cursor) |pc| {
                     const after_c = if (sort_by_distance) blk_dc: {
@@ -2550,9 +2578,11 @@ pub const Executor = struct {
 
                     for (hits) |hit| {
                         if (seen_vec_paths.contains(hit.path)) continue;
-                        const seen_key = try allocator.dupe(u8, hit.path);
-                        errdefer allocator.free(seen_key);
-                        try seen_vec_paths.put(allocator, seen_key, {});
+                        {
+                            const seen_key = try allocator.dupe(u8, hit.path);
+                            errdefer allocator.free(seen_key);
+                            try seen_vec_paths.put(allocator, seen_key, {});
+                        }
 
                         records_scanned += 1;
                         const cand_path = Path.parse(hit.path) catch continue;
@@ -3040,28 +3070,35 @@ pub const Executor = struct {
             if (plan.primary_index_id != null and plan.geo == null) {
                 if (engine.activeFulltextIndex()) |active_ft| {
                     const fi = @constCast(active_ft);
-                    const ft_idx_fields_len: usize = blk_fl: {
-                        const fid = plan.primary_index_id orelse break :blk_fl 0;
-                        const idx_def = engine.index_mgr.getIndex(fid) orelse break :blk_fl 0;
-                        break :blk_fl idx_def.fields.len;
+                    const ft_idx_opt: ?model.IndexDef = blk_fi: {
+                        const fid = plan.primary_index_id orelse break :blk_fi null;
+                        const idx_def = engine.index_mgr.getIndex(fid) orelse break :blk_fi null;
+                        if (idx_def.kind != .fulltext) break :blk_fi null;
+                        const is_field_restricted = if (ftq.field) |fld| fld.len > 0 else false;
+                        // Unrestricted fulltext search across all fields MUST ONLY use an all-fields
+                        // fulltext index (`fields.len == 0`), never a declared-field-only index.
+                        if (!is_field_restricted and idx_def.fields.len > 0) break :blk_fi null;
+                        break :blk_fi idx_def;
                     };
-                    const ft_use_global_fallback = (ft_idx_fields_len == 0);
                     const ft_cand_cap = eff_max_scan +| eff_max_rls_filtered +| 1;
-                    const ft_cands_opt: ?[]const []u8 = fi.collectStrictRlsCandidatesScoped(
-                        allocator,
-                        plan.partition_id,
-                        if (ft_use_global_fallback) null else ftq.field,
-                        ft_query_tokens,
-                        ftq.match_mode,
-                        plan.collection_path.bytes,
-                        plan.shallow,
-                        ft_use_global_fallback,
-                        ft_cand_cap,
-                        partition.fulltext.max_search_comparisons,
-                    ) catch |err| switch (err) {
-                        error.BudgetExceeded => null,
-                        error.OutOfMemory => return error.OutOfMemory,
-                    };
+                    const ft_cands_opt: ?[]const []u8 = if (ft_idx_opt) |ft_idx_def| blk_fc: {
+                        const ft_use_global_fallback = (ft_idx_def.fields.len == 0);
+                        break :blk_fc fi.collectStrictRlsCandidatesScoped(
+                            allocator,
+                            plan.partition_id,
+                            if (ft_use_global_fallback) null else ftq.field,
+                            ft_query_tokens,
+                            ftq.match_mode,
+                            plan.collection_path.bytes,
+                            plan.shallow,
+                            ft_use_global_fallback,
+                            ft_cand_cap,
+                            partition.fulltext.max_search_comparisons,
+                        ) catch |err| switch (err) {
+                            error.BudgetExceeded => null,
+                            error.OutOfMemory => return error.OutOfMemory,
+                        };
+                    } else null;
                     if (ft_cands_opt) |ft_cands| {
                         defer {
                             for (ft_cands) |p| allocator.free(p);
@@ -3920,7 +3957,7 @@ test "auto-maintained FulltextIndex, honest EXPLAIN, count_only > 1000, and limi
         .name = "posts_ft",
         .collection_pattern = "/orgs/$orgId/posts/$postId",
         .kind = .fulltext,
-        .fields = &.{.{ .name = "title" }},
+        .fields = &.{},
         .state = .ready,
     });
 
@@ -4404,7 +4441,7 @@ test "security.executor: fulltext query caps, repeated-token pre-tokenization, i
         .name = "posts_body_ft",
         .collection_pattern = "/orgs/$orgId/posts/$postId",
         .kind = .fulltext,
-        .fields = &.{.{ .name = "body" }},
+        .fields = &.{},
         .state = .ready,
     });
 

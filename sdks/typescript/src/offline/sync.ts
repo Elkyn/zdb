@@ -82,6 +82,15 @@ import {
 import { ReactiveMirror, applyMutationToRecordMap } from "./overlay.ts";
 import { WasmWorkerClient } from "./wasm_bridge.ts";
 
+function assertOnlinePageCursorAllowed(req: QueryRequest): void {
+  if (req.pageCursor !== undefined && req.pageCursor.queryHash === 0n) {
+    throw new ZdbError(
+      ErrorCode.INVALID_ARGUMENT,
+      "offline-generated pageCursor cannot be resumed on server; restart pagination",
+    );
+  }
+}
+
 export interface OfflineTransport extends ZdbTransport {
   readonly url?: string;
   connect?(): Promise<void>;
@@ -1071,6 +1080,7 @@ export class OfflineZdbClient implements ZdbTransport {
     this.assertIdentityUnlocked("query");
     const session = this.captureSession();
     if (this.isOnline() && this.transport) {
+      assertOnlinePageCursorAllowed(req);
       const resp = await this.transport.executeQuery(req);
       this.assertSessionCurrent(session, "query");
       const epochReset = await this.cache.applyQueryResponse(req, resp, session.authGeneration);
@@ -1139,6 +1149,7 @@ export class OfflineZdbClient implements ZdbTransport {
     this.assertIdentityUnlocked("query");
     const session = this.captureSession();
     if (this.isOnline() && this.transport) {
+      assertOnlinePageCursorAllowed(req);
       try {
         const resp = await this.transport.executeQuery(req);
         this.assertSessionCurrent(session, "query");
@@ -1205,6 +1216,7 @@ export class OfflineZdbClient implements ZdbTransport {
     this.assertIdentityUnlocked("count");
     const session = this.captureSession();
     if (this.isOnline() && this.transport) {
+      assertOnlinePageCursorAllowed(req);
       const resp = await this.transport.executeQuery({ ...req, countOnly: true });
       this.assertSessionCurrent(session, "count");
       const epochReset = await this.cache.applyQueryResponse({ ...req, countOnly: true }, resp, session.authGeneration);
@@ -1226,6 +1238,28 @@ export class OfflineZdbClient implements ZdbTransport {
           databaseEpoch: resp.databaseEpoch,
         };
       }
+      // Pending local outbox writes affect this scope: only overlay if the un-overlaid local
+      // cache matches the authoritative server baseline (`baseCount === resp.count`).
+      const overlaidCount = this.mirror.countOverlayIfComplete(resp.count, req);
+      if (overlaidCount !== null) {
+        const synced = this.mirror.countSync(req);
+        return {
+          ...synced,
+          data: overlaidCount,
+          complete: true,
+          pendingWrites: true,
+          revision: resp.snapshotRevision > synced.revision ? resp.snapshotRevision : synced.revision,
+          databaseEpoch: resp.databaseEpoch,
+        };
+      }
+      return {
+        data: resp.count,
+        source: "server",
+        complete: false,
+        pendingWrites: true,
+        revision: resp.snapshotRevision,
+        databaseEpoch: resp.databaseEpoch,
+      };
     }
     await this.cache.assertStorageOwnership(session.authGeneration);
     return this.mirror.countSync(req);
@@ -1237,6 +1271,7 @@ export class OfflineZdbClient implements ZdbTransport {
     if (!this.transport) {
       throw new ZdbError(ErrorCode.INTERNAL_ERROR, "explain() requires an online transport");
     }
+    assertOnlinePageCursorAllowed(req);
     return this.transport.executeExplain(req);
   }
 

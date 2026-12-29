@@ -1586,7 +1586,7 @@ export class NormalizedRecordCache {
       this.bootstrapPartitionCheckpointFromCollectionQuery(pid, req, resp.snapshotRevision);
     }
 
-    if (!req.pageCursor) {
+    if (!req.pageCursor && !req.countOnly) {
       await this.assertStorageOwnership(gen);
       const qKey = canonicalQueryKey(req);
       const cov: QueryCoverageEntry = {

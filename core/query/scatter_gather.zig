@@ -791,6 +791,10 @@ pub const ScatterGatherExecutor = struct {
                 allocator.free(all_leaf);
             }
             const spid = single_pid_opt.?;
+            var split_leaves: std.StringHashMapUnmanaged(void) = .empty;
+            defer split_leaves.deinit(allocator);
+            try collectRouterSplitLeaves(&cluster.router, allocator, &split_leaves, spid, 0);
+
             const LeafType = @TypeOf(all_leaf[0]);
             var filtered: std.ArrayList(LeafType) = .empty;
             errdefer {
@@ -798,17 +802,14 @@ pub const ScatterGatherExecutor = struct {
                 filtered.deinit(allocator);
             }
             for (all_leaf) |r| {
-                const is_split_child = r.partition_id.len > spid.len + 2 and
-                    std.mem.startsWith(u8, r.partition_id, spid) and
-                    r.partition_id[spid.len] == '#' and
-                    r.partition_id[spid.len + 1] == 's';
+                const is_split_leaf = split_leaves.contains(r.partition_id);
                 if (std.mem.eql(u8, r.partition_id, spid) or
                     std.mem.eql(u8, r.storage_partition_id, spid) or
-                    is_split_child)
+                    is_split_leaf)
                 {
                     const pid_dup = try allocator.dupe(u8, r.partition_id);
                     errdefer allocator.free(pid_dup);
-                    const spid_dup = try allocator.dupe(u8, r.storage_partition_id);
+                    const spid_dup = try allocator.dupe(u8, if (is_split_leaf) spid else r.storage_partition_id);
                     errdefer allocator.free(spid_dup);
                     const gid_dup = try allocator.dupe(u8, r.group_id);
                     errdefer allocator.free(gid_dup);
@@ -846,6 +847,24 @@ pub const ScatterGatherExecutor = struct {
         return executeTargetsWithCluster(allocator, targets.items, cluster, ast, auth, budget);
     }
 };
+
+fn collectRouterSplitLeaves(
+    router: *const consensus.PartitionRouter,
+    allocator: Allocator,
+    leaf_set: *std.StringHashMapUnmanaged(void),
+    pid: []const u8,
+    depth: usize,
+) anyerror!void {
+    if (depth > 32) return error.SplitCycleDetected;
+    const r = router.getRoute(pid) orelse return;
+    if (r.state == .splitting and r.split_children != null) {
+        const ch = r.split_children.?;
+        try collectRouterSplitLeaves(router, allocator, leaf_set, ch[0], depth + 1);
+        try collectRouterSplitLeaves(router, allocator, leaf_set, ch[1], depth + 1);
+        return;
+    }
+    try leaf_set.put(allocator, r.partition_id, {});
+}
 
 fn instantiateWildcardCollectionPath(
     allocator: Allocator,

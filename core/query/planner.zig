@@ -1024,7 +1024,7 @@ pub const Planner = struct {
                 }
 
                 if (idx_def.kind == .array_contains) {
-                    if (ast.order_by.len > 0 or (ast.collection_group != null and ast.order_by.len == 0)) needs_sort = true;
+                    if (ast.order_by.len > 0 or !sel.preserves_order) needs_sort = true;
                     if (findArrayContainsValue(branch.items, idx_def.fields[0].name)) |target_val| {
                         chosen_plan_kind = if (branches.items.len > 1) .multi_range_index_scan else .array_index_scan;
                         const bounds = try buildSinglePrefixBounds(
@@ -1119,9 +1119,6 @@ pub const Planner = struct {
                 } else {
                     chosen_plan_kind = .index_scan;
                     if (!sel.preserves_order) needs_sort = true;
-                    if (ast.collection_group != null and ast.order_by.len == 0 and idx_def.fields.len > 0) {
-                        needs_sort = true;
-                    }
                 }
             }
         }
@@ -1259,12 +1256,19 @@ fn selectBestReadyCollectionGroupIndex(
                     .in_field_idx = null,
                     .preserves_order = !hasNonPathAscOrderBy(order_by),
                 };
-                if (best == null or cand.score > best.?.score) best = cand;
+                if (best == null or cand.score > best.?.score or (cand.score == best.?.score and cand.def.id < best.?.def.id)) {
+                    best = cand;
+                }
             }
             continue;
         }
-        if (evaluateIndexCompatibility(def, filters, order_by, require_all_fields_non_absent)) |cand| {
-            if (best == null or cand.score > best.?.score) best = cand;
+        // When `allow_presence` is true (`order_by` has only `__path__ ASC` / empty and filters only
+        // reference `__path__` or `exists(f, false)`), never let an unrelated sparse index whose fields
+        // are not proven non-absent outrank or substitute for the 0-field presence index.
+        if (evaluateIndexCompatibility(def, filters, order_by, require_all_fields_non_absent or allow_presence)) |cand| {
+            if (best == null or cand.score > best.?.score or (cand.score == best.?.score and cand.def.id < best.?.def.id)) {
+                best = cand;
+            }
         }
     }
     return best;
@@ -2029,8 +2033,10 @@ fn selectReadyFulltextIndex(
         {
             continue;
         }
-        if (target_field) |tf| {
-            if (tf.len > 0 and def.fields.len > 0) {
+        const is_field_restricted = if (target_field) |tf| tf.len > 0 else false;
+        if (is_field_restricted) {
+            const tf = target_field.?;
+            if (def.fields.len > 0) {
                 var field_covered = false;
                 for (def.fields) |f| {
                     if (std.mem.eql(u8, f.name, tf)) {
@@ -2040,6 +2046,10 @@ fn selectReadyFulltextIndex(
                 }
                 if (!field_covered) continue;
             }
+        } else {
+            // Unrestricted fulltext search across all fields MUST ONLY accept an all-fields
+            // fulltext index (`def.fields.len == 0`), never a declared-field-only index.
+            if (def.fields.len > 0) continue;
         }
         if (best == null or def.id < best.?.id) {
             best = def;
@@ -2279,6 +2289,7 @@ fn evaluateIndexCompatibility(
     // Check order_by compatibility: remaining non-constant order_by items must match idx.fields[eq_len..]
     var ob_idx: usize = 0;
     var idx_pos: usize = eq_len;
+    var matched_non_path_ob: usize = 0;
     while (ob_idx < order_by.len) : (ob_idx += 1) {
         const ob = order_by[ob_idx];
         if (std.mem.eql(u8, ob.field, "__path__") and ob.direction == .asc) {
@@ -2287,26 +2298,27 @@ fn evaluateIndexCompatibility(
         }
         // If this order_by field is fixed to a single constant value by ==, it's a no-op for ordering
         if (isExactEqBound(def.fields[0..eq_len], filters, ob.field)) {
+            matched_non_path_ob += 1;
             continue;
         }
         if (idx_pos >= def.fields.len) return null;
         if (!std.mem.eql(u8, def.fields[idx_pos].name, ob.field)) return null;
         if (def.fields[idx_pos].direction != ob.direction) return null;
         idx_pos += 1;
+        matched_non_path_ob += 1;
     }
 
-    // Require the index to actually serve at least one filter or order_by
-    if (eq_len == 0 and range_matched == 0 and ne_matched == 0 and order_by.len == 0) {
-        return null;
-    }
-    if (order_by.len == 0 and eq_len == 0 and range_matched == 0 and ne_matched == 0) {
+    // Require the index to actually serve at least one filter or non-__path__ order_by field.
+    // A sparse index with fields.len > 0 must NEVER match a query that only orders by `__path__ ASC`
+    // without constraining any indexed field, as it would silently omit documents missing its fields.
+    if (eq_len == 0 and range_matched == 0 and ne_matched == 0 and matched_non_path_ob == 0) {
         return null;
     }
 
     const preserves_order = (in_field_idx == null) and (idx_pos == def.fields.len);
 
     // Score: prefer more equality matches, then range match, then order_by match, then order-preserving, then fewer unused fields
-    const order_bonus: usize = if (order_by.len > 0) 50 else 0;
+    const order_bonus: usize = if (matched_non_path_ob > 0) 50 else 0;
     const preserve_bonus: usize = if (preserves_order) 25 else 0;
     const score = (exact_eq_fields * 100) + (if (in_field_idx != null) @as(usize, 60) else 0) +
         (range_matched * 40) + (ne_matched * 20) + order_bonus + preserve_bonus + (16 -| def.fields.len);

@@ -2037,26 +2037,51 @@ class OfflineStore(
             return compareUtf8(env.path, pc.lastPath) > 0
         }
 
-        private fun tokenizeFulltext(text: String): List<String> {
-            val tokens = ArrayList<String>()
-            val sb = StringBuilder()
-            for (ch in text) {
-                if (ch.isLetterOrDigit() || ch == '_') {
-                    sb.append(ch)
-                } else if (sb.isNotEmpty()) {
-                    tokens.add(sb.toString().lowercase(java.util.Locale.ROOT))
-                    sb.setLength(0)
+        private const val MAX_FULLTEXT_TOKEN_BYTES = 128
+
+        /**
+         * Server-identical UTF-8 byte tokenizer matching `core/partition/fulltext.zig`:
+         * - Token bytes: ASCII alphanumeric (`a-z`, `A-Z`, `0-9`), `_`, or any byte `>= 0x80`.
+         * - Case folding: ASCII-only (`A-Z` -> `a-z`); non-ASCII bytes `>= 0x80` stay untouched.
+         * - Max token length: 128 UTF-8 bytes (bytes beyond 128 in the same token are truncated).
+         */
+        internal fun tokenizeFulltext(text: String): List<ByteArray> {
+            val bytes = text.toByteArray(StandardCharsets.UTF_8)
+            val tokens = ArrayList<ByteArray>()
+            val cur = ByteArray(MAX_FULLTEXT_TOKEN_BYTES)
+            var curLen = 0
+            for (b in bytes) {
+                val c = b.toInt() and 0xFF
+                val isAlnum = (c in 0x61..0x7A) ||
+                    (c in 0x41..0x5A) ||
+                    (c in 0x30..0x39) ||
+                    c == 0x5F ||
+                    c >= 0x80
+                if (isAlnum) {
+                    val lc = if (c in 0x41..0x5A) c + 32 else c
+                    if (curLen < MAX_FULLTEXT_TOKEN_BYTES) {
+                        cur[curLen++] = lc.toByte()
+                    }
+                } else if (curLen > 0) {
+                    tokens.add(cur.copyOf(curLen))
+                    curLen = 0
                 }
             }
-            if (sb.isNotEmpty()) {
-                tokens.add(sb.toString().lowercase(java.util.Locale.ROOT))
+            if (curLen > 0) {
+                tokens.add(cur.copyOf(curLen))
             }
             return tokens
         }
 
+        private fun tokenBytesKey(tok: ByteArray): String = String(tok, StandardCharsets.ISO_8859_1)
+
         private fun collectValueTokens(valItem: ZdbValue, tokens: MutableSet<String>) {
             when (valItem) {
-                is ZdbValue.Str -> tokens.addAll(tokenizeFulltext(valItem.value))
+                is ZdbValue.Str -> {
+                    for (tok in tokenizeFulltext(valItem.value)) {
+                        tokens.add(tokenBytesKey(tok))
+                    }
+                }
                 is ZdbValue.ArrayVal -> {
                     for (item in valItem.items) {
                         collectValueTokens(item, tokens)
@@ -2071,7 +2096,7 @@ class OfflineStore(
             }
         }
 
-        private fun matchesFulltext(payload: ZdbValue, ft: FulltextQuery): Boolean {
+        internal fun matchesFulltext(payload: ZdbValue, ft: FulltextQuery): Boolean {
             val queryTokens = tokenizeFulltext(ft.query)
             if (queryTokens.isEmpty()) return false
             val targetVal = if (ft.field.isEmpty()) payload else extractField(payload, ft.field)
@@ -2079,7 +2104,7 @@ class OfflineStore(
             val docTokens = HashSet<String>()
             collectValueTokens(targetVal, docTokens)
             if (docTokens.isEmpty()) return false
-            return queryTokens.all { it in docTokens }
+            return queryTokens.all { tokenBytesKey(it) in docTokens }
         }
 
         /** WGS-84 mean spherical Earth radius in meters (matching `core/partition/geo.zig`). */
