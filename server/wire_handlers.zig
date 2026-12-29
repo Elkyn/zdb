@@ -172,6 +172,9 @@ fn handleAuthReq(
             conn.auth = null;
             conn.setAuthExp(null);
             _ = conn.auth_generation.fetchAdd(1, .acq_rel);
+            self.rebindWsConnTenant(conn.id, null) catch |err| {
+                return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
+            };
         }
         const sec_ver = self.security_tracker.currentVersion();
         var out: std.ArrayList(u8) = .empty;
@@ -208,6 +211,12 @@ fn handleAuthReq(
             // Explicit same-subject refresh: rebind active subscriptions with refreshed claims & exp.
             self.rebindWsConnSubscriptions(conn, cloned);
         }
+
+        // Bind connection to its principal-isolated realtime backpressure quota bucket.
+        self.rebindWsConnTenant(conn.id, cloned) catch |err| {
+            const code: ErrorCode = if (err == error.QuotaExceeded) .batch_limit_exceeded else .internal_error;
+            return encodeErrorFrame(allocator, request_id, code, @errorName(err), "");
+        };
     }
 
     var out: std.ArrayList(u8) = .empty;
@@ -918,12 +927,11 @@ fn handleSubscribeReq(
     }
 
     self.lockEngineExclusiveDrained();
-    if (self.realtime_engine.backpressure.connections.get(conn.id) == null) {
-        self.realtime_engine.registerConnection(conn.id, "default") catch |err| {
-            self.unlockEngineExclusive();
-            return encodeErrorFrame(allocator, request_id, .internal_error, @errorName(err), "");
-        };
-    }
+    self.rebindWsConnTenantLocked(conn.id, auth) catch |err| {
+        self.unlockEngineExclusive();
+        const code: ErrorCode = if (err == error.QuotaExceeded) .batch_limit_exceeded else .internal_error;
+        return encodeErrorFrame(allocator, request_id, code, @errorName(err), "");
+    };
     const outcome = (if (is_query_sub) blk_q: {
         const spec = sub_query_spec.?;
         const ast = QueryAst{
@@ -943,7 +951,7 @@ fn handleSubscribeReq(
             error.QueryTooExpensive => .query_too_expensive,
             error.TooManyPartitions => .too_many_partitions,
             error.PermissionDenied => .permission_denied,
-            error.MaxSubscriptionsExceeded => .batch_limit_exceeded,
+            error.MaxSubscriptionsExceeded, error.QuotaExceeded => .batch_limit_exceeded,
             else => .internal_error,
         };
         return encodeErrorFrame(allocator, request_id, code, @errorName(err), "");

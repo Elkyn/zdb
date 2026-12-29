@@ -3135,3 +3135,170 @@ test "http_ws: sameAuthIdentity preserves subscriptions on ephemeral JWT refresh
         try testing.expectEqual(@as(u32, 99), nhdr.request_id);
     }
 }
+
+test "http_ws: per-principal realtime subscription tenant isolation prevents Alice from exhausting Bob's quota (CWE-863/CWE-770)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const data_path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/ws_tenant_iso", .{&tmp.sub_path});
+    defer testing.allocator.free(data_path);
+
+    const jwt_secret = "zdb-ws-tenant-isolation-secret-key-32b";
+    var cfg = try ServerConfig.parseSlice(testing.allocator, &.{
+        "--mode=single-node",
+        "--listen=127.0.0.1:0",
+        "--data-dir",
+        data_path,
+        "--jwt-hs256-secret",
+        jwt_secret,
+    }, null);
+    defer cfg.deinit();
+
+    const rt = try ServerRuntime.create(testing.allocator, testing.io, cfg);
+    defer rt.destroy();
+
+    // Configure a tight per-principal tenant cap (2/conn, 3/tenant) so Alice can saturate
+    // her entire tenant quota across 2 connections in milliseconds.
+    rt.lockEngineExclusiveDrained();
+    rt.realtime_engine.backpressure.config.max_subscriptions_per_conn = 2;
+    rt.realtime_engine.backpressure.config.max_subscriptions_per_tenant = 3;
+    rt.unlockEngineExclusive();
+
+    var srv = try HttpWsServer.bind(rt);
+    const th = try std.Thread.spawn(.{}, HttpWsServer.serve, .{&srv});
+    defer {
+        srv.requestStop();
+        th.join();
+        srv.deinit();
+    }
+    const addr = std.Io.net.IpAddress{ .ip4 = std.Io.net.Ip4Address.loopback(srv.bound_port) };
+
+    const now_sec: i64 = @divFloor(rt.clock.clock().nowNs(), std.time.ns_per_s);
+    const admin_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"admin1\",\"role\":\"admin\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(admin_claims);
+    const admin_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"kid\":\"default\"}", admin_claims, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(admin_jwt);
+
+    const alice_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"alice\",\"role\":\"member\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(alice_claims);
+    const alice_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"kid\":\"default\"}", alice_claims, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(alice_jwt);
+
+    const bob_claims = try std.fmt.allocPrint(testing.allocator, "{{\"sub\":\"bob\",\"role\":\"member\",\"exp\":{d}}}", .{now_sec + 3600});
+    defer testing.allocator.free(bob_claims);
+    const bob_jwt = try security.signCompactJwt(testing.allocator, "{\"alg\":\"HS256\",\"kid\":\"default\"}", bob_claims, .{ .HS256 = jwt_secret });
+    defer testing.allocator.free(bob_jwt);
+
+    // Allow authenticated members to list/get `/orgs/$orgId/items/$id`
+    {
+        const p = try sendHttpJsonBearer(
+            testing.allocator,
+            testing.io,
+            addr,
+            "POST",
+            "/admin/rls",
+            admin_jwt,
+            "{\"pattern\":\"/orgs/$orgId/items/$id\",\"can_get\":\"auth.authenticated\",\"can_list\":\"auth.authenticated\",\"can_create\":\"auth.claims.role == 'admin'\",\"can_update\":\"auth.claims.role == 'admin'\",\"can_delete\":\"auth.claims.role == 'admin'\"}",
+        );
+        defer p.deinit(testing.allocator);
+        try testing.expectEqual(@as(u16, 200), p.status);
+    }
+
+    const openWsAndAuth = struct {
+        fn call(
+            a: std.Io.net.IpAddress,
+            port: u16,
+            jwt: []const u8,
+            rx: *std.ArrayList(u8),
+        ) !std.Io.net.Stream {
+            const s = try a.connect(testing.io, .{ .mode = .stream, .protocol = .tcp });
+            errdefer s.close(testing.io);
+            const upgrade = try std.fmt.allocPrint(
+                testing.allocator,
+                "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                .{port},
+            );
+            defer testing.allocator.free(upgrade);
+            try sendAll(s, testing.io, upgrade);
+            {
+                var tmp_b: [1024]u8 = undefined;
+                while (std.mem.find(u8, rx.items, "\r\n\r\n") == null) {
+                    var iov = [_][]u8{&tmp_b};
+                    const n = try s.read(testing.io, &iov);
+                    try testing.expect(n > 0);
+                    try rx.appendSlice(testing.allocator, tmp_b[0..n]);
+                }
+                const hend = std.mem.find(u8, rx.items, "\r\n\r\n").?;
+                try testing.expect(std.mem.find(u8, rx.items[0..hend], "101 Switching Protocols") != null);
+                consumeHead(rx, hend + 4);
+            }
+
+            var ap: std.ArrayList(u8) = .empty;
+            defer ap.deinit(testing.allocator);
+            try wire.writeBytes(&ap, testing.allocator, jwt);
+            const af = try wire.encodeFrame(testing.allocator, .auth_req, 0, 1, ap.items);
+            defer testing.allocator.free(af);
+            try sendMaskedWsBinary(s, testing.io, af);
+            const resp = try readNextWsPayload(rx, testing.allocator, s, testing.io);
+            defer testing.allocator.free(resp);
+            const hdr = try wire.FrameHeader.decode(resp);
+            try testing.expectEqual(wire.MsgType.auth_resp, hdr.msg_type);
+            return s;
+        }
+    }.call;
+
+    const sendClassASub = struct {
+        fn call(
+            s: std.Io.net.Stream,
+            rx: *std.ArrayList(u8),
+            req_id: u32,
+            path: []const u8,
+        ) !wire.MsgType {
+            var sp: std.ArrayList(u8) = .empty;
+            defer sp.deinit(testing.allocator);
+            try wire.writeBytes(&sp, testing.allocator, path);
+            try sp.append(testing.allocator, @backingInt(core.realtime.SubscriptionKind.exact_path));
+            try sp.append(testing.allocator, 0); // has_cursor = false
+            const sf = try wire.encodeFrame(testing.allocator, .subscribe_req, 0, req_id, sp.items);
+            defer testing.allocator.free(sf);
+            try sendMaskedWsBinary(s, testing.io, sf);
+            const resp = try readNextWsPayload(rx, testing.allocator, s, testing.io);
+            defer testing.allocator.free(resp);
+            const hdr = try wire.FrameHeader.decode(resp);
+            return hdr.msg_type;
+        }
+    }.call;
+
+    var rx_a1: std.ArrayList(u8) = .empty;
+    defer rx_a1.deinit(testing.allocator);
+    const alice_ws1 = try openWsAndAuth(addr, srv.bound_port, alice_jwt, &rx_a1);
+    defer alice_ws1.close(testing.io);
+
+    var rx_a2: std.ArrayList(u8) = .empty;
+    defer rx_a2.deinit(testing.allocator);
+    const alice_ws2 = try openWsAndAuth(addr, srv.bound_port, alice_jwt, &rx_a2);
+    defer alice_ws2.close(testing.io);
+
+    var rx_b1: std.ArrayList(u8) = .empty;
+    defer rx_b1.deinit(testing.allocator);
+    const bob_ws1 = try openWsAndAuth(addr, srv.bound_port, bob_jwt, &rx_b1);
+    defer bob_ws1.close(testing.io);
+
+    // Alice fills her entire tenant quota (3 subscriptions across 2 connections):
+    try testing.expectEqual(wire.MsgType.subscribe_ack, try sendClassASub(alice_ws1, &rx_a1, 10, "/orgs/acme/items/i1"));
+    try testing.expectEqual(wire.MsgType.subscribe_ack, try sendClassASub(alice_ws1, &rx_a1, 11, "/orgs/acme/items/i2"));
+    try testing.expectEqual(wire.MsgType.subscribe_ack, try sendClassASub(alice_ws2, &rx_a2, 12, "/orgs/acme/items/i3"));
+
+    // Alice's 4th subscription MUST be rejected (quota exhausted for u:alice)
+    try testing.expectEqual(wire.MsgType.error_resp, try sendClassASub(alice_ws2, &rx_a2, 13, "/orgs/acme/items/i4"));
+
+    // Bob's quota bucket (u:bob) is completely isolated: Bob MUST still subscribe cleanly!
+    try testing.expectEqual(wire.MsgType.subscribe_ack, try sendClassASub(bob_ws1, &rx_b1, 20, "/orgs/acme/items/i1"));
+    try testing.expectEqual(wire.MsgType.subscribe_ack, try sendClassASub(bob_ws1, &rx_b1, 21, "/orgs/acme/items/i2"));
+
+    // Verify backpressure tenant isolation state directly: zero shared "default" bucket!
+    rt.lockEngineShared();
+    defer rt.unlockEngineShared();
+    try testing.expect(rt.realtime_engine.backpressure.tenants.get("default") == null);
+    try testing.expectEqual(@as(usize, 3), rt.realtime_engine.backpressure.tenants.get("u:alice").?.sub_count);
+    try testing.expectEqual(@as(usize, 2), rt.realtime_engine.backpressure.tenants.get("u:bob").?.sub_count);
+}

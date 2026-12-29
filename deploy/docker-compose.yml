@@ -49,10 +49,10 @@ services:
       ZDB_GC_INTERVAL_SEC: "60"
       ZDB_GC_RETENTION_SEC: "86400"
       ZDB_LOG_FORMAT: json
-      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
+      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:?Set ZDB_GATEWAY_SECRET (>=32 bytes) before starting}
       ZDB_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
       ZDB_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
-      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:-zdb-local-dev-jwt-secret-change-in-prod-32b}
+      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:?Set ZDB_JWT_HS256_SECRET (>=32 bytes) before starting}
       ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "127.0.0.1:8081:8080"
@@ -79,7 +79,7 @@ services:
       ZDB_MODE: gateway
       ZDB_NODE_ID: "gw-1"
       ZDB_CORE_ENDPOINTS: zdb-core:9090
-      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
+      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:?Set ZDB_GATEWAY_SECRET (>=32 bytes) before starting}
       ZDB_LOG_FORMAT: json
       ZDB_WS_IDLE_TIMEOUT_SEC: "3600"
       ZDB_WS_MAX_PENDING_BYTES: "1048576"
@@ -120,7 +120,7 @@ services:
       ZDB_LOG_FORMAT: json
       ZDB_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
       ZDB_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
-      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:-zdb-local-dev-jwt-secret-change-in-prod-32b}
+      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:?Set ZDB_JWT_HS256_SECRET (>=32 bytes) before starting}
       ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "127.0.0.1:8082:8080"
@@ -159,11 +159,11 @@ services:
       ZDB_GC_INTERVAL_SEC: "60"
       ZDB_GC_RETENTION_SEC: "86400"
       ZDB_LOG_FORMAT: json
-      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
-      ZDB_RAFT_SECRET: ${ZDB_RAFT_SECRET:-zdb-local-dev-raft-only-secret-change-in-prod-32b}
+      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:?Set ZDB_GATEWAY_SECRET (>=32 bytes) before starting}
+      ZDB_RAFT_SECRET: ${ZDB_RAFT_SECRET:?Set ZDB_RAFT_SECRET (>=32 bytes) before starting}
       ZDB_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
       ZDB_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
-      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:-zdb-local-dev-jwt-secret-change-in-prod-32b}
+      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:?Set ZDB_JWT_HS256_SECRET (>=32 bytes) before starting}
       ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "127.0.0.1:18081:8080"
@@ -202,11 +202,11 @@ services:
       ZDB_GC_INTERVAL_SEC: "60"
       ZDB_GC_RETENTION_SEC: "86400"
       ZDB_LOG_FORMAT: json
-      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
-      ZDB_RAFT_SECRET: ${ZDB_RAFT_SECRET:-zdb-local-dev-raft-only-secret-change-in-prod-32b}
+      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:?Set ZDB_GATEWAY_SECRET (>=32 bytes) before starting}
+      ZDB_RAFT_SECRET: ${ZDB_RAFT_SECRET:?Set ZDB_RAFT_SECRET (>=32 bytes) before starting}
       ZDB_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
       ZDB_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
-      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:-zdb-local-dev-jwt-secret-change-in-prod-32b}
+      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:?Set ZDB_JWT_HS256_SECRET (>=32 bytes) before starting}
       ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "127.0.0.1:18082:8080"
@@ -245,11 +245,11 @@ services:
       ZDB_GC_INTERVAL_SEC: "60"
       ZDB_GC_RETENTION_SEC: "86400"
       ZDB_LOG_FORMAT: json
-      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
-      ZDB_RAFT_SECRET: ${ZDB_RAFT_SECRET:-zdb-local-dev-raft-only-secret-change-in-prod-32b}
+      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:?Set ZDB_GATEWAY_SECRET (>=32 bytes) before starting}
+      ZDB_RAFT_SECRET: ${ZDB_RAFT_SECRET:?Set ZDB_RAFT_SECRET (>=32 bytes) before starting}
       ZDB_JWT_ISSUER: ${ZDB_JWT_ISSUER:-https://auth.zdb.local/}
       ZDB_JWT_AUDIENCE: ${ZDB_JWT_AUDIENCE:-zdb-api}
-      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:-zdb-local-dev-jwt-secret-change-in-prod-32b}
+      ZDB_JWT_HS256_SECRET: ${ZDB_JWT_HS256_SECRET:?Set ZDB_JWT_HS256_SECRET (>=32 bytes) before starting}
       ZDB_JWKS_URL: ${ZDB_JWKS_URL:-}
     ports:
       - "127.0.0.1:18083:8080"
@@ -278,7 +278,7 @@ services:
       ZDB_NODE_ID: "gw-raft-1"
       ZDB_CORE_ENDPOINTS: zdb-core-1:9090,zdb-core-2:9090,zdb-core-3:9090
       # Gateway ONLY receives ZDB_GATEWAY_SECRET (never ZDB_RAFT_SECRET) and is isolated from zdb-raft-net
-      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:-zdb-local-dev-gateway-secret-change-in-prod-32b}
+      ZDB_GATEWAY_SECRET: ${ZDB_GATEWAY_SECRET:?Set ZDB_GATEWAY_SECRET (>=32 bytes) before starting}
       ZDB_LOG_FORMAT: json
       ZDB_WS_IDLE_TIMEOUT_SEC: "3600"
       ZDB_WS_MAX_PENDING_BYTES: "1048576"

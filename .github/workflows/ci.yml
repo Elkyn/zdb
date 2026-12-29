@@ -229,6 +229,9 @@ jobs:
         env:
           MINIO_ROOT_USER: ci
           MINIO_ROOT_PASSWORD: cisecret
+          ZDB_GATEWAY_SECRET: ci-test-gateway-secret-0123456789abcdef
+          ZDB_JWT_HS256_SECRET: ci-test-jwt-secret-0123456789abcdef0123
+          ZDB_RAFT_SECRET: ci-test-raft-secret-0123456789abcdef01
         run: docker compose -f deploy/docker-compose.yml config -q
 
       - name: Setup Helm

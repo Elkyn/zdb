@@ -462,22 +462,26 @@ console.<span class="fn">log</span>(<span class="str">`${body}.${sig}`</span>);<
 
         <div class="code-wrap">
           <div class="code-head"><span>Docker Compose (Core + Gateway + MinIO / Single-Node / 3-Node Raft HA)</span><button class="copy-btn" type="button">Copy</button></div>
-          <pre><code><span class="cm"># Default profile: Stateless Gateway (:8080) + Core (:8081) + MinIO (:9000 / console :9001)</span>
-MINIO_ROOT_USER=zdbadmin MINIO_ROOT_PASSWORD=zdbsecret \
-  docker compose -f deploy/docker-compose.yml up --build
+          <pre><code><span class="cm"># Export mandatory local credentials &amp; random &gt;=32-byte secrets (zero hardcoded Compose defaults)</span>
+export MINIO_ROOT_USER=zdbadmin
+export MINIO_ROOT_PASSWORD=<span class="str">"$(openssl rand -hex 16)"</span>
+export ZDB_GATEWAY_SECRET=<span class="str">"$(openssl rand -hex 32)"</span>
+export ZDB_JWT_HS256_SECRET=<span class="str">"$(openssl rand -hex 32)"</span>
+export ZDB_RAFT_SECRET=<span class="str">"$(openssl rand -hex 32)"</span> <span class="cm"># required for --profile raft</span>
+
+<span class="cm"># Default profile: Stateless Gateway (:8080) + Core (:8081) + MinIO (:9000 / console :9001)</span>
+docker compose -f deploy/docker-compose.yml up --build
 
 <span class="cm"># Unified Single-Node profile (:8082)</span>
-MINIO_ROOT_USER=zdbadmin MINIO_ROOT_PASSWORD=zdbsecret \
-  docker compose -f deploy/docker-compose.yml --profile single-node up --build
+docker compose -f deploy/docker-compose.yml --profile single-node up --build
 
 <span class="cm"># Full 3-Node Raft HA cluster (Core :18081..18083) + isolated Raft Gateway (:8088)</span>
-MINIO_ROOT_USER=zdbadmin MINIO_ROOT_PASSWORD=zdbsecret \
-  docker compose -f deploy/docker-compose.yml --profile raft up --build</code></pre>
+docker compose -f deploy/docker-compose.yml --profile raft up --build</code></pre>
         </div>
 
         <div class="callout">
           <strong>Local Development Only — Docker Compose Security &amp; Profiles:</strong>
-          <code>deploy/docker-compose.yml</code> is strictly for local development: it sets a default HS256 dev secret (<code>zdb-local-dev-jwt-secret-change-in-prod-32b</code>, issuer <code>https://auth.zdb.local/</code>, audience <code>zdb-api</code>) on Core / single-node services (while <code>zdb-gateway</code> and <code>zdb-gateway-raft</code> omit <code>ZDB_JWT_HS256_SECRET</code> because split Gateway/Core requires asymmetric <code>ZDB_JWKS_URL</code> by default) and exposes service ports on the host (<code>:8080</code> Gateway, <code>:8081</code> Core, <code>:8082</code> single-node, <code>:8088</code> Raft Gateway). Use <code>--profile single-node</code> for local HS256 dev, and replace or remove all dev secrets before any non-local exposure.
+          <code>deploy/docker-compose.yml</code> fails closed unless you explicitly export <code>MINIO_ROOT_USER</code>, <code>MINIO_ROOT_PASSWORD</code>, <code>ZDB_GATEWAY_SECRET</code>, <code>ZDB_JWT_HS256_SECRET</code>, and (for <code>--profile raft</code>) <code>ZDB_RAFT_SECRET</code> (zero hardcoded default credentials). Core / single-node services accept <code>ZDB_JWT_HS256_SECRET</code> (issuer <code>https://auth.zdb.local/</code>, audience <code>zdb-api</code>), while <code>zdb-gateway</code> and <code>zdb-gateway-raft</code> omit <code>ZDB_JWT_HS256_SECRET</code> because split Gateway/Core requires asymmetric <code>ZDB_JWKS_URL</code> by default. Exposed host ports are <code>:8080</code> Gateway, <code>:8081</code> Core, <code>:8082</code> single-node, and <code>:8088</code> Raft Gateway; use <code>--profile single-node</code> for local HS256 dev.
           Note that <code>--profile single-node</code> and <code>--profile raft</code> start their profiled services <strong>alongside</strong> the unprofiled default services (<code>zdb-core</code>, <code>zdb-gateway</code>, <code>archive-emulator</code>). MinIO (<code>archive-emulator</code>) is only a local S3-compatible emulator — local file-backed archival via <code>--archive-endpoint ./archive</code> works out-of-the-box without MinIO.
         </div>
 

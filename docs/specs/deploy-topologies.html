@@ -528,7 +528,7 @@ curl -fsS http://127.0.0.1:8081/metrics</code></pre>
 
 <h3 id="6-3-local-containerized-verification-when-docker-engine-is-installed-locally">6.3 Local Containerized Verification (When Docker Engine Is Installed Locally)</h3>
 
-<p><code>deploy/docker-compose.yml</code> requires <code>MINIO_ROOT_USER</code> and <code>MINIO_ROOT_PASSWORD</code> to be exported before interpolation (<code>config</code> or <code>up</code>). Exposed host ports by profile:</p>
+<p><code>deploy/docker-compose.yml</code> requires <code>MINIO_ROOT_USER</code>, <code>MINIO_ROOT_PASSWORD</code>, <code>ZDB_GATEWAY_SECRET</code>, and <code>ZDB_JWT_HS256_SECRET</code> (plus <code>ZDB_RAFT_SECRET</code> for <code>--profile raft</code>) to be exported before interpolation (<code>config</code> or <code>up</code>) — zero hardcoded signing credentials are embedded in Compose defaults. Exposed host ports by profile:</p>
 
 <div class="table-wrap">
 <table>
@@ -549,7 +549,7 @@ curl -fsS http://127.0.0.1:8081/metrics</code></pre>
 <ul>
 <li><strong>Profiles</strong>: Passing <code>--profile single-node</code> or <code>--profile raft</code> to <code>docker compose</code> <strong>adds</strong> those profiled services alongside the unprofiled default services (<code>zdb-core</code>, <code>zdb-gateway</code>, <code>archive-emulator</code>).
 </li>
-<li><strong>Gateway <code>:8080</code> Auth &amp; Dev-Secret Warning</strong>: <code>deploy/docker-compose.yml</code> configures Core/single-node services with a known local dev HS256 JWT secret (<code>ZDB_JWT_HS256_SECRET</code>) and dev <code>ZDB_GATEWAY_SECRET</code> for disposable local testing only, while the default split Compose profile intentionally omits <code>ZDB_JWT_HS256_SECRET</code> from <code>zdb-gateway</code> and <code>zdb-gateway-raft</code> (enforcing <code>UnsafeGatewayHs256</code>). Consequently, authenticated client requests through Gateway <code>:8080</code> require setting <code>ZDB_JWKS_URL</code> (pointing to an asymmetric <code>RS256</code>/<code>ES256</code>/<code>EdDSA</code> JWKS endpoint); for quick local HS256 testing with <code>zdb dev-token</code>, use <code>--profile single-node</code> (<code>:8082</code>) — or explicitly set <code>ZDB_UNSAFE_GATEWAY_HS256=true</code> alongside <code>ZDB_JWT_HS256_SECRET</code> for local dev only. Replace or remove all dev secrets and restrict published ports before any non-local exposure.
+<li><strong>Gateway <code>:8080</code> Auth &amp; Explicit Secrets</strong>: <code>deploy/docker-compose.yml</code> fails closed unless you explicitly export <code>ZDB_GATEWAY_SECRET</code>, <code>ZDB_JWT_HS256_SECRET</code>, and (for <code>--profile raft</code>) <code>ZDB_RAFT_SECRET</code> (each ≥ 32 bytes), while the default split Compose profile intentionally omits <code>ZDB_JWT_HS256_SECRET</code> from <code>zdb-gateway</code> and <code>zdb-gateway-raft</code> (enforcing <code>UnsafeGatewayHs256</code>). Consequently, authenticated client requests through Gateway <code>:8080</code> require setting <code>ZDB_JWKS_URL</code> (pointing to an asymmetric <code>RS256</code>/<code>ES256</code>/<code>EdDSA</code> JWKS endpoint); for quick local HS256 testing with <code>zdb dev-token</code>, use <code>--profile single-node</code> (<code>:8082</code>) — or explicitly set <code>ZDB_UNSAFE_GATEWAY_HS256=true</code> alongside <code>ZDB_JWT_HS256_SECRET</code> for local dev only. Restrict published ports before any non-local exposure.
 </li>
 <li><strong>Archive emulator</strong>: MinIO in Docker Compose creates the <code>zdb-backups</code> bucket on boot and wires <code>ZDB_ARCHIVE_ACCESS_KEY_ID</code> / <code>ZDB_ARCHIVE_SECRET_ACCESS_KEY</code> from <code>MINIO_ROOT_USER</code> / <code>MINIO_ROOT_PASSWORD</code>. ZDB natively signs S3/R2/MinIO/GCS requests with pure-Zig AWS SigV4 (<code>server/archive/sigv4.zig</code>) whenever access keys are configured (and also supports bearer token auth via <code>ZDB_ARCHIVE_BEARER_TOKEN</code>). For filesystem-only local backup and PITR testing without containers, pass a local directory directly via <code>--archive-endpoint ./archive</code>.
 </li>
@@ -560,9 +560,12 @@ curl -fsS http://127.0.0.1:8081/metrics</code></pre>
 
 <div class="code-wrap">
   <div class="code-head"><span>bash</span><button class="copy-btn" type="button">Copy</button></div>
-  <pre><code># Export mandatory archive-emulator credentials before running Compose
+  <pre><code># Export mandatory archive-emulator credentials &amp; random 32-byte signing secrets before running Compose
 export MINIO_ROOT_USER=zdbadmin
-export MINIO_ROOT_PASSWORD=zdbsecret
+export MINIO_ROOT_PASSWORD=&quot;$(openssl rand -hex 16)&quot;
+export ZDB_GATEWAY_SECRET=&quot;$(openssl rand -hex 32)&quot;
+export ZDB_JWT_HS256_SECRET=&quot;$(openssl rand -hex 32)&quot;
+export ZDB_RAFT_SECRET=&quot;$(openssl rand -hex 32)&quot; # required for --profile raft
 
 # Validate Compose syntax without starting containers
 docker compose -f deploy/docker-compose.yml config

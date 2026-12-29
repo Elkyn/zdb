@@ -819,8 +819,11 @@ pub const ServerRuntime = struct {
     }
 
     pub fn registerWsConn(self: *ServerRuntime, conn: *WsConnection) !void {
+        var pre_auth_buf: [64]u8 = undefined;
+        const pre_auth_tenant = std.fmt.bufPrint(&pre_auth_buf, "unauth:{d}", .{conn.id}) catch "unauth";
+
         self.lockEngineExclusiveDrained();
-        self.realtime_engine.registerConnection(conn.id, "default") catch |err| {
+        self.realtime_engine.registerConnection(conn.id, pre_auth_tenant) catch |err| {
             self.unlockEngineExclusive();
             return err;
         };
@@ -1146,6 +1149,30 @@ pub const ServerRuntime = struct {
         json_body: []const u8,
     ) !AdminHttpResult {
         return admin_http.handleAdminGcHttp(self, allocator, auth_opt, json_body);
+    }
+
+    pub fn rebindWsConnTenantLocked(
+        self: *ServerRuntime,
+        conn_id: u64,
+        auth: ?AuthContext,
+    ) error{ ConnectionNotFound, QuotaExceeded, OutOfMemory }!void {
+        const tenant_key = try deriveWsQuotaTenantAlloc(self.allocator, auth);
+        defer self.allocator.free(tenant_key);
+        if (self.realtime_engine.backpressure.connections.get(conn_id) == null) {
+            try self.realtime_engine.registerConnection(conn_id, tenant_key);
+        } else {
+            try self.realtime_engine.rebindConnectionTenant(conn_id, tenant_key);
+        }
+    }
+
+    pub fn rebindWsConnTenant(
+        self: *ServerRuntime,
+        conn_id: u64,
+        auth: ?AuthContext,
+    ) error{ ConnectionNotFound, QuotaExceeded, OutOfMemory }!void {
+        self.lockEngineExclusiveDrained();
+        defer self.unlockEngineExclusive();
+        try self.rebindWsConnTenantLocked(conn_id, auth);
     }
 
     pub fn revokeWsConnSubscriptions(self: *ServerRuntime, conn: *WsConnection) void {
@@ -2590,6 +2617,28 @@ fn isEphemeralJwtClaim(key: []const u8) bool {
         std.mem.eql(u8, key, "nbf") or
         std.mem.eql(u8, key, "jti") or
         std.mem.eql(u8, key, "auth_time");
+}
+
+/// Derives a principal-isolated realtime backpressure quota tenant key from `auth`.
+/// Authenticated principals each receive an independent bucket (scoped by optional
+/// tenant/org claim + `uid`) so one user cannot exhaust another user's subscription
+/// or pending-bytes quota; anonymous `--dev` sessions share `"anon"`.
+pub fn deriveWsQuotaTenantAlloc(allocator: Allocator, auth: ?AuthContext) Allocator.Error![]u8 {
+    if (auth) |ctx| {
+        if (ctx.authenticated) {
+            if (ctx.claims == .object) {
+                const tenant_claim_keys = [_][]const u8{ "tenant", "tenant_id", "org_id", "org" };
+                for (tenant_claim_keys) |k| {
+                    const v = ctx.claims.getField(k);
+                    if (v == .string and v.string.len > 0) {
+                        return std.fmt.allocPrint(allocator, "t:{d}:{s}:u:{s}", .{ v.string.len, v.string, ctx.uid });
+                    }
+                }
+            }
+            return std.fmt.allocPrint(allocator, "u:{s}", .{ctx.uid});
+        }
+    }
+    return allocator.dupe(u8, "anon");
 }
 
 pub fn sameAuthIdentity(a: AuthContext, b: AuthContext) bool {

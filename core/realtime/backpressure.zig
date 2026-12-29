@@ -120,6 +120,7 @@ pub const DrainResult = struct {
 
 const TenantState = struct {
     tenant_id: []u8,
+    conn_count: usize = 0,
     sub_count: usize = 0,
     pending_bytes: usize = 0,
 
@@ -239,15 +240,58 @@ pub const BackpressureManager = struct {
 
     pub fn registerConnection(self: *BackpressureManager, conn_id: u64, tenant_id: []const u8) Allocator.Error!void {
         if (self.connections.contains(conn_id)) return;
-        _ = try self.getOrCreateTenant(tenant_id);
+        const t = try self.getOrCreateTenant(tenant_id);
+        errdefer self.pruneTenantIfEmpty(tenant_id);
 
         const cq = try self.allocator.create(ConnQueue);
         errdefer self.allocator.destroy(cq);
+        const tid_copy = try self.allocator.dupe(u8, tenant_id);
+        errdefer self.allocator.free(tid_copy);
         cq.* = .{
             .conn_id = conn_id,
-            .tenant_id = try self.allocator.dupe(u8, tenant_id),
+            .tenant_id = tid_copy,
         };
         try self.connections.put(self.allocator, conn_id, cq);
+        t.conn_count += 1;
+    }
+
+    /// Atomically moves `conn_id` from its current tenant quota bucket to `new_tenant_id`,
+    /// enforcing `max_subscriptions_per_tenant` before mutating state and pruning the old
+    /// tenant entry when it becomes empty.
+    pub fn rebindConnectionTenant(
+        self: *BackpressureManager,
+        conn_id: u64,
+        new_tenant_id: []const u8,
+    ) error{ ConnectionNotFound, QuotaExceeded, OutOfMemory }!void {
+        const cq = self.connections.get(conn_id) orelse return error.ConnectionNotFound;
+        if (std.mem.eql(u8, cq.tenant_id, new_tenant_id)) return;
+
+        const subs_moved = cq.sub_ids.items.len;
+        if (subs_moved > 0 and self.config.max_subscriptions_per_tenant > 0) {
+            const existing_subs = if (self.tenants.get(new_tenant_id)) |nt| nt.sub_count else 0;
+            if (existing_subs +| subs_moved > self.config.max_subscriptions_per_tenant) {
+                return error.QuotaExceeded;
+            }
+        }
+
+        const new_tid_dup = try self.allocator.dupe(u8, new_tenant_id);
+        errdefer self.allocator.free(new_tid_dup);
+        const new_t = try self.getOrCreateTenant(new_tenant_id);
+
+        // Infallible atomic transfer from old tenant bucket to new tenant bucket.
+        const bytes_moved = cq.pending_bytes;
+        if (self.tenants.get(cq.tenant_id)) |old_t| {
+            old_t.sub_count -|= subs_moved;
+            old_t.pending_bytes -|= bytes_moved;
+            old_t.conn_count -|= 1;
+            self.pruneTenantIfEmpty(cq.tenant_id);
+        }
+        new_t.sub_count += subs_moved;
+        new_t.pending_bytes += bytes_moved;
+        new_t.conn_count += 1;
+
+        self.allocator.free(cq.tenant_id);
+        cq.tenant_id = new_tid_dup;
     }
 
     pub fn unregisterConnection(self: *BackpressureManager, conn_id: u64) void {
@@ -257,6 +301,8 @@ pub const BackpressureManager = struct {
         if (self.tenants.get(cq.tenant_id)) |t| {
             t.sub_count -|= cq.sub_ids.items.len;
             t.pending_bytes -|= cq.pending_bytes;
+            t.conn_count -|= 1;
+            self.pruneTenantIfEmpty(cq.tenant_id);
         }
         self.total_pending_socket_bytes -|= cq.pending_bytes;
 
@@ -606,6 +652,16 @@ pub const BackpressureManager = struct {
         try self.tenants.put(self.allocator, tid_dup, t);
         return t;
     }
+
+    fn pruneTenantIfEmpty(self: *BackpressureManager, tenant_id: []const u8) void {
+        const t = self.tenants.get(tenant_id) orelse return;
+        if (t.sub_count == 0 and t.pending_bytes == 0 and t.conn_count == 0) {
+            if (self.tenants.fetchRemove(tenant_id)) |removed| {
+                removed.value.deinit(self.allocator);
+                self.allocator.destroy(removed.value);
+            }
+        }
+    }
 };
 
 pub fn estimateEventBytes(ev: ChangeEvent) usize {
@@ -753,4 +809,57 @@ test "BackpressureManager charges full recursive trigger_doc bytes on Invalidate
     defer drained.deinit(testing.allocator);
     try testing.expect(drained.force_resync != null);
     try testing.expectEqual(model.ErrorCode.force_resync, drained.force_resync.?.code);
+}
+
+test "BackpressureManager rebindConnectionTenant isolates principals, transfers counts, enforces quotas, and prunes empty buckets" {
+    const testing = std.testing;
+    var bp = BackpressureManager.init(testing.allocator, .{
+        .max_pending_bytes = 1024,
+        .max_tenant_pending_bytes = 2048,
+        .max_subscriptions_per_conn = 2,
+        .max_subscriptions_per_tenant = 3,
+    });
+    defer bp.deinit();
+
+    // Register pre-auth connections under isolated per-connection buckets
+    try bp.registerConnection(1, "unauth:1");
+    try bp.registerConnection(2, "unauth:2");
+    try bp.registerConnection(3, "unauth:3");
+    try testing.expectEqual(@as(usize, 3), bp.tenants.count());
+
+    // Authenticate conns 1 & 2 as Alice, conn 3 as Bob -> old unauth:* buckets pruned
+    try bp.rebindConnectionTenant(1, "u:alice");
+    try bp.rebindConnectionTenant(2, "u:alice");
+    try bp.rebindConnectionTenant(3, "u:bob");
+    try testing.expectEqual(@as(usize, 2), bp.tenants.count());
+    try testing.expect(bp.tenants.get("unauth:1") == null);
+    try testing.expect(bp.tenants.get("unauth:2") == null);
+    try testing.expect(bp.tenants.get("unauth:3") == null);
+
+    // Alice fills her entire tenant quota (3 subs across 2 connections)
+    try bp.addSubscription(1, 101);
+    try bp.addSubscription(1, 102);
+    try bp.addSubscription(2, 103);
+    try testing.expectError(error.QuotaExceeded, bp.addSubscription(2, 104));
+
+    // Bob's isolated bucket is completely unaffected by Alice exhausting her quota!
+    try bp.addSubscription(3, 201);
+    try bp.addSubscription(3, 202);
+
+    // Rebinding conn 3 (2 subs) into full u:alice (3 subs > cap 3) MUST fail atomically without mutating either bucket
+    try testing.expectError(error.QuotaExceeded, bp.rebindConnectionTenant(3, "u:alice"));
+    try testing.expectEqual(@as(usize, 3), bp.tenants.get("u:alice").?.sub_count);
+    try testing.expectEqual(@as(usize, 2), bp.tenants.get("u:bob").?.sub_count);
+
+    // Rebinding conn 3 (2 subs) into fresh u:carol transfers sub_count and prunes empty u:bob
+    try bp.rebindConnectionTenant(3, "u:carol");
+    try testing.expect(bp.tenants.get("u:bob") == null);
+    try testing.expectEqual(@as(usize, 2), bp.tenants.get("u:carol").?.sub_count);
+    try testing.expectEqual(@as(usize, 1), bp.tenants.get("u:carol").?.conn_count);
+
+    // Unregistering all connections prunes all tenant buckets cleanly
+    bp.unregisterConnection(1);
+    bp.unregisterConnection(2);
+    bp.unregisterConnection(3);
+    try testing.expectEqual(@as(usize, 0), bp.tenants.count());
 }

@@ -262,7 +262,7 @@ pub const LocalObjectStoreServer = struct {
             if (std.mem.eql(u8, req.method, "HEAD")) {
                 self.dir_mutex.lockUncancelable(self.io);
                 const exists = blk: {
-                    var bdir = self.base_dir.openDir(self.io, bucket, .{}) catch |err| switch (err) {
+                    var bdir = openNoFollowSubdir(self.io, self.base_dir, bucket, false) catch |err| switch (err) {
                         error.FileNotFound => break :blk false,
                         else => {
                             self.dir_mutex.unlock(self.io);
@@ -284,10 +284,11 @@ pub const LocalObjectStoreServer = struct {
             if (std.mem.eql(u8, req.method, "PUT")) {
                 self.dir_mutex.lockUncancelable(self.io);
                 defer self.dir_mutex.unlock(self.io);
-                self.base_dir.createDirPath(self.io, bucket) catch {
+                var bdir = openNoFollowSubdir(self.io, self.base_dir, bucket, true) catch {
                     writeHttpResp(stream, self.io, 500, "text/plain", "Mkdir Failed", null, false) catch {};
                     return;
                 };
+                bdir.close(self.io);
                 writeHttpResp(stream, self.io, 200, "text/plain", "", null, false) catch {};
                 return;
             }
@@ -365,7 +366,7 @@ pub const LocalObjectStoreServer = struct {
         if (std.mem.eql(u8, req.method, "DELETE")) {
             self.dir_mutex.lockUncancelable(self.io);
             defer self.dir_mutex.unlock(self.io);
-            self.base_dir.deleteFile(self.io, rel_path) catch |err| {
+            deleteFileNoFollow(self.io, self.base_dir, rel_path) catch |err| {
                 if (err == error.FileNotFound) {
                     writeHttpResp(stream, self.io, 404, "text/plain", "NoSuchKey", null, false) catch {};
                 } else {
@@ -664,9 +665,11 @@ pub const ObjectStoreClient = struct {
                 if (meta.status >= 400) return error.HttpError;
             },
             .local_dir => |ld| {
-                const full = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ ld.root_path, ld.bucket });
-                defer self.allocator.free(full);
-                try std.Io.Dir.cwd().createDirPath(self.io, full);
+                try std.Io.Dir.cwd().createDirPath(self.io, ld.root_path);
+                var root_dir = try std.Io.Dir.cwd().openDir(self.io, ld.root_path, .{ .iterate = true });
+                defer root_dir.close(self.io);
+                var bdir = try openNoFollowSubdir(self.io, root_dir, ld.bucket, true);
+                bdir.close(self.io);
             },
         }
     }
@@ -681,10 +684,10 @@ pub const ObjectStoreClient = struct {
                 if (meta.status >= 400) return error.HttpError;
             },
             .local_dir => |ld| {
-                const bpath = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ ld.root_path, ld.bucket });
-                defer self.allocator.free(bpath);
-                try std.Io.Dir.cwd().createDirPath(self.io, bpath);
-                var bdir = try std.Io.Dir.cwd().openDir(self.io, bpath, .{ .iterate = true });
+                try std.Io.Dir.cwd().createDirPath(self.io, ld.root_path);
+                var root_dir = try std.Io.Dir.cwd().openDir(self.io, ld.root_path, .{ .iterate = true });
+                defer root_dir.close(self.io);
+                var bdir = try openNoFollowSubdir(self.io, root_dir, ld.bucket, true);
                 defer bdir.close(self.io);
                 try writeFileAtomic(self.allocator, self.io, bdir, key, data);
             },
@@ -729,9 +732,12 @@ pub const ObjectStoreClient = struct {
                 return out;
             },
             .local_dir => |ld| {
-                const bpath = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ ld.root_path, ld.bucket });
-                defer self.allocator.free(bpath);
-                var bdir = std.Io.Dir.cwd().openDir(self.io, bpath, .{ .iterate = true }) catch |err| switch (err) {
+                var root_dir = std.Io.Dir.cwd().openDir(self.io, ld.root_path, .{ .iterate = true }) catch |err| switch (err) {
+                    error.FileNotFound => return error.NotFound,
+                    else => return err,
+                };
+                defer root_dir.close(self.io);
+                var bdir = openNoFollowSubdir(self.io, root_dir, ld.bucket, false) catch |err| switch (err) {
                     error.FileNotFound => return error.NotFound,
                     else => return err,
                 };
@@ -780,14 +786,17 @@ pub const ObjectStoreClient = struct {
                 };
             },
             .local_dir => |ld| {
-                const bpath = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ ld.root_path, ld.bucket });
-                defer self.allocator.free(bpath);
-                var bdir = std.Io.Dir.cwd().openDir(self.io, bpath, .{ .iterate = true }) catch |err| switch (err) {
+                var root_dir = std.Io.Dir.cwd().openDir(self.io, ld.root_path, .{ .iterate = true }) catch |err| switch (err) {
+                    error.FileNotFound => return error.NotFound,
+                    else => return err,
+                };
+                defer root_dir.close(self.io);
+                var bdir = openNoFollowSubdir(self.io, root_dir, ld.bucket, false) catch |err| switch (err) {
                     error.FileNotFound => return error.NotFound,
                     else => return err,
                 };
                 defer bdir.close(self.io);
-                const src = bdir.openFile(self.io, key, .{ .mode = .read_only }) catch |err| switch (err) {
+                const src = openFileNoFollow(self.io, bdir, key) catch |err| switch (err) {
                     error.FileNotFound => return error.NotFound,
                     else => return err,
                 };
@@ -831,9 +840,17 @@ pub const ObjectStoreClient = struct {
                 return meta.content_length;
             },
             .local_dir => |ld| {
-                const full = try std.fmt.allocPrint(self.allocator, "{s}/{s}/{s}", .{ ld.root_path, ld.bucket, key });
-                defer self.allocator.free(full);
-                const f = std.Io.Dir.cwd().openFile(self.io, full, .{ .mode = .read_only }) catch |err| switch (err) {
+                var root_dir = std.Io.Dir.cwd().openDir(self.io, ld.root_path, .{ .iterate = true }) catch |err| switch (err) {
+                    error.FileNotFound => return null,
+                    else => return err,
+                };
+                defer root_dir.close(self.io);
+                var bdir = openNoFollowSubdir(self.io, root_dir, ld.bucket, false) catch |err| switch (err) {
+                    error.FileNotFound => return null,
+                    else => return err,
+                };
+                defer bdir.close(self.io);
+                const f = openFileNoFollow(self.io, bdir, key) catch |err| switch (err) {
                     error.FileNotFound => return null,
                     else => return err,
                 };
@@ -854,9 +871,17 @@ pub const ObjectStoreClient = struct {
                 if (meta.status >= 400) return error.HttpError;
             },
             .local_dir => |ld| {
-                const full = try std.fmt.allocPrint(self.allocator, "{s}/{s}/{s}", .{ ld.root_path, ld.bucket, key });
-                defer self.allocator.free(full);
-                std.Io.Dir.cwd().deleteFile(self.io, full) catch |err| switch (err) {
+                var root_dir = std.Io.Dir.cwd().openDir(self.io, ld.root_path, .{ .iterate = true }) catch |err| switch (err) {
+                    error.FileNotFound => return error.NotFound,
+                    else => return err,
+                };
+                defer root_dir.close(self.io);
+                var bdir = openNoFollowSubdir(self.io, root_dir, ld.bucket, false) catch |err| switch (err) {
+                    error.FileNotFound => return error.NotFound,
+                    else => return err,
+                };
+                defer bdir.close(self.io);
+                deleteFileNoFollow(self.io, bdir, key) catch |err| switch (err) {
                     error.FileNotFound => return error.NotFound,
                     else => return err,
                 };
@@ -1447,6 +1472,130 @@ fn isSafeRelativePath(path: []const u8) bool {
     return true;
 }
 
+/// Opens a single child directory segment strictly without following symlinks (`O_NOFOLLOW`),
+/// optionally creating missing segments. Any symlink segment is rejected with `error.SymlinkNotAllowed`.
+fn openChildDirNoFollow(
+    io: std.Io,
+    parent: std.Io.Dir,
+    seg: []const u8,
+    create_missing: bool,
+) !std.Io.Dir {
+    if (!isSafePathSegment(seg)) return error.InvalidPath;
+    return parent.openDir(io, seg, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.SymLinkLoop => return error.SymlinkNotAllowed,
+        error.NotDir => {
+            if (parent.statFile(io, seg, .{ .follow_symlinks = false })) |st| {
+                if (st.kind == .sym_link) return error.SymlinkNotAllowed;
+            } else |_| {}
+            return error.NotDir;
+        },
+        error.FileNotFound => {
+            if (!create_missing) return error.FileNotFound;
+            parent.createDir(io, seg, .default_dir) catch |mk_err| switch (mk_err) {
+                error.PathAlreadyExists => {},
+                else => return mk_err,
+            };
+            return parent.openDir(io, seg, .{ .iterate = true, .follow_symlinks = false }) catch |open_err| switch (open_err) {
+                error.SymLinkLoop => error.SymlinkNotAllowed,
+                error.NotDir => blk: {
+                    if (parent.statFile(io, seg, .{ .follow_symlinks = false })) |st| {
+                        if (st.kind == .sym_link) break :blk error.SymlinkNotAllowed;
+                    } else |_| {}
+                    break :blk error.NotDir;
+                },
+                else => open_err,
+            };
+        },
+        else => return err,
+    };
+}
+
+/// Walks every `/` segment of `rel_dir_path` below `base_dir` with `follow_symlinks = false`,
+/// rejecting any symlink component with `error.SymlinkNotAllowed`. Caller owns the returned `Dir`.
+fn openNoFollowSubdir(
+    io: std.Io,
+    base_dir: std.Io.Dir,
+    rel_dir_path: []const u8,
+    create_missing: bool,
+) !std.Io.Dir {
+    if (!isSafeRelativePath(rel_dir_path)) return error.InvalidPath;
+    var cur = base_dir;
+    var owns_cur = false;
+    errdefer if (owns_cur) cur.close(io);
+
+    var it = std.mem.splitScalar(u8, rel_dir_path, '/');
+    while (it.next()) |seg| {
+        const next = try openChildDirNoFollow(io, cur, seg, create_missing);
+        if (owns_cur) cur.close(io);
+        cur = next;
+        owns_cur = true;
+    }
+    return cur;
+}
+
+const ResolvedParent = struct {
+    dir: std.Io.Dir,
+    owns_dir: bool,
+    leaf: []const u8,
+
+    fn deinit(self: ResolvedParent, io: std.Io) void {
+        if (self.owns_dir) self.dir.close(io);
+    }
+};
+
+fn resolveParentNoFollow(
+    io: std.Io,
+    base_dir: std.Io.Dir,
+    rel_path: []const u8,
+    create_missing: bool,
+) !ResolvedParent {
+    if (!isSafeRelativePath(rel_path)) return error.InvalidPath;
+    if (std.mem.findScalarLast(u8, rel_path, '/')) |slash| {
+        const parent_rel = rel_path[0..slash];
+        const leaf = rel_path[slash + 1 ..];
+        const pdir = try openNoFollowSubdir(io, base_dir, parent_rel, create_missing);
+        return .{ .dir = pdir, .owns_dir = true, .leaf = leaf };
+    }
+    return .{ .dir = base_dir, .owns_dir = false, .leaf = rel_path };
+}
+
+fn openFileNoFollow(
+    io: std.Io,
+    base_dir: std.Io.Dir,
+    rel_path: []const u8,
+) !std.Io.File {
+    const rp = try resolveParentNoFollow(io, base_dir, rel_path, false);
+    defer rp.deinit(io);
+    return rp.dir.openFile(io, rp.leaf, .{
+        .mode = .read_only,
+        .follow_symlinks = false,
+        .allow_directory = false,
+    }) catch |err| switch (err) {
+        error.SymLinkLoop => error.SymlinkNotAllowed,
+        else => err,
+    };
+}
+
+fn deleteFileNoFollow(
+    io: std.Io,
+    base_dir: std.Io.Dir,
+    rel_path: []const u8,
+) !void {
+    const rp = try resolveParentNoFollow(io, base_dir, rel_path, false);
+    defer rp.deinit(io);
+    const st = rp.dir.statFile(io, rp.leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.SymLinkLoop => return error.SymlinkNotAllowed,
+        else => return err,
+    };
+    switch (st.kind) {
+        .sym_link => return error.SymlinkNotAllowed,
+        .directory => return error.IsDir,
+        .file => {},
+        else => return error.SymlinkNotAllowed,
+    }
+    try rp.dir.deleteFile(io, rp.leaf);
+}
+
 fn writeFileAtomic(
     allocator: Allocator,
     io: std.Io,
@@ -1454,26 +1603,73 @@ fn writeFileAtomic(
     rel_path: []const u8,
     data: []const u8,
 ) !void {
-    if (std.mem.findScalarLast(u8, rel_path, '/')) |slash| {
-        const parent = rel_path[0..slash];
-        if (parent.len > 0) {
-            try base_dir.createDirPath(io, parent);
-        }
-    }
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{rel_path});
-    defer allocator.free(tmp_path);
+    const rp = try resolveParentNoFollow(io, base_dir, rel_path, true);
+    defer rp.deinit(io);
 
-    const f = try base_dir.createFile(io, tmp_path, .{ .read = true, .truncate = true });
+    // Reject a pre-existing symlink or directory at the target leaf.
+    if (rp.dir.statFile(io, rp.leaf, .{ .follow_symlinks = false })) |st| {
+        switch (st.kind) {
+            .sym_link => return error.SymlinkNotAllowed,
+            .directory => return error.IsDir,
+            .file => {},
+            else => return error.SymlinkNotAllowed,
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        error.SymLinkLoop => return error.SymlinkNotAllowed,
+        else => return err,
+    }
+
+    const tmp_leaf = try std.fmt.allocPrint(allocator, "{s}.tmp", .{rp.leaf});
+    defer allocator.free(tmp_leaf);
+
+    // Inspect `<leaf>.tmp` without following symlinks: reject planted symlinks (CWE-61)
+    // and directories (returning `error.IsDir`), reclaiming only a stale regular file.
+    if (rp.dir.statFile(io, tmp_leaf, .{ .follow_symlinks = false })) |st| {
+        switch (st.kind) {
+            .sym_link => return error.SymlinkNotAllowed,
+            .directory => return error.IsDir,
+            .file => {
+                rp.dir.deleteFile(io, tmp_leaf) catch |del_err| switch (del_err) {
+                    error.FileNotFound => {},
+                    else => return del_err,
+                };
+            },
+            else => return error.SymlinkNotAllowed,
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        error.SymLinkLoop => return error.SymlinkNotAllowed,
+        else => return err,
+    }
+
+    // Use `O_CREAT | O_EXCL` (`exclusive = true`) so even a concurrent TOCTOU symlink
+    // planted at `<leaf>.tmp` can NEVER be followed or truncated.
+    const f = rp.dir.createFile(io, tmp_leaf, .{
+        .read = true,
+        .truncate = true,
+        .exclusive = true,
+    }) catch |err| switch (err) {
+        error.PathAlreadyExists => {
+            if (rp.dir.statFile(io, tmp_leaf, .{ .follow_symlinks = false })) |st| {
+                if (st.kind == .sym_link) return error.SymlinkNotAllowed;
+                if (st.kind == .directory) return error.IsDir;
+            } else |_| {}
+            return error.PathAlreadyExists;
+        },
+        error.SymLinkLoop => return error.SymlinkNotAllowed,
+        else => return err,
+    };
     errdefer {
         f.close(io);
-        base_dir.deleteFile(io, tmp_path) catch {};
+        rp.dir.deleteFile(io, tmp_leaf) catch {};
     }
     if (data.len > 0) {
         try f.writePositionalAll(io, data, 0);
     }
     try f.sync(io);
     f.close(io);
-    try base_dir.rename(tmp_path, base_dir, rel_path, io);
+    try rp.dir.rename(tmp_leaf, rp.dir, rp.leaf, io);
 }
 
 fn readFileAll(
@@ -1492,7 +1688,7 @@ fn readFileAllBounded(
     rel_path: []const u8,
     max_bytes: usize,
 ) ![]u8 {
-    const f = try base_dir.openFile(io, rel_path, .{ .mode = .read_only });
+    const f = try openFileNoFollow(io, base_dir, rel_path);
     defer f.close(io);
     const sz = try f.length(io);
     if (sz > max_bytes) return error.ResponseTooLarge;
@@ -1512,7 +1708,7 @@ fn listBucketObjects(
     bucket: []const u8,
     prefix: []const u8,
 ) ![][]u8 {
-    var bdir = try base_dir.openDir(io, bucket, .{ .iterate = true });
+    var bdir = try openNoFollowSubdir(io, base_dir, bucket, false);
     defer bdir.close(io);
 
     var keys: std.ArrayList([]u8) = .empty;
@@ -1549,7 +1745,13 @@ fn walkDirRecursive(
 
         switch (entry.kind) {
             .directory => {
-                var sub = try dir.openDir(io, entry.name, .{ .iterate = true });
+                var sub = dir.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+                    error.SymLinkLoop => {
+                        allocator.free(full_rel);
+                        continue;
+                    },
+                    else => return err,
+                };
                 defer sub.close(io);
                 try walkDirRecursive(allocator, io, sub, full_rel, filter_prefix, out);
                 allocator.free(full_rel);
@@ -2110,4 +2312,79 @@ test "ObjectStoreClient signs PUT/GET/HEAD/DELETE/LIST requests with AWS SigV4 (
     try testing.expect(cap.all_have_sec_token);
     try testing.expect(!cap.saw_static_bearer);
     try testing.expect(cap.put_payload_hash_ok);
+}
+
+test "local_dir archive containment rejects planted .tmp symlinks, target symlinks, and symlinked subdirectories (CWE-61)" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // Create an external directory & sentinel file outside the archive root.
+    try tmp.dir.createDir(testing.io, "outside", .default_dir);
+    {
+        const sf = try tmp.dir.createFile(testing.io, "outside/sentinel.txt", .{ .truncate = true });
+        defer sf.close(testing.io);
+        try sf.writePositionalAll(testing.io, "UNTOUCHED-SENTINEL", 0);
+    }
+
+    const outside_abs = try tmp.dir.realPathFileAlloc(testing.io, "outside", testing.allocator);
+    defer testing.allocator.free(outside_abs);
+    const sentinel_abs = try std.fmt.allocPrint(testing.allocator, "{s}/sentinel.txt", .{outside_abs});
+    defer testing.allocator.free(sentinel_abs);
+
+    const archive_root = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/archive", .{&tmp.sub_path});
+    defer testing.allocator.free(archive_root);
+
+    var client = try ObjectStoreClient.initLocalDir(testing.allocator, testing.io, archive_root, "zdb-bkt");
+    defer client.deinit();
+    try client.ensureBucket();
+
+    const bkt_path = try std.fmt.allocPrint(testing.allocator, "{s}/zdb-bkt", .{archive_root});
+    defer testing.allocator.free(bkt_path);
+    var bdir = try std.Io.Dir.cwd().openDir(testing.io, bkt_path, .{ .iterate = true });
+    defer bdir.close(testing.io);
+
+    // 1. Plant a symlink at `<key>.tmp` pointing to external sentinel file -> putObject MUST fail closed!
+    try bdir.symLink(testing.io, sentinel_abs, "victim.bin.tmp", .{});
+    try testing.expectError(error.SymlinkNotAllowed, client.putObject("victim.bin", "OVERWRITTEN"));
+    try testing.expectError(error.NotFound, client.getObject(testing.allocator, "victim.bin"));
+
+    // 2. Plant a symlink directly at `<key>` pointing to external sentinel file -> put/get/head/delete MUST fail closed!
+    try bdir.symLink(testing.io, sentinel_abs, "linked.bin", .{});
+    try testing.expectError(error.SymlinkNotAllowed, client.putObject("linked.bin", "OVERWRITTEN"));
+    try testing.expectError(error.SymlinkNotAllowed, client.getObject(testing.allocator, "linked.bin"));
+    try testing.expectError(error.SymlinkNotAllowed, client.headObject("linked.bin"));
+    try testing.expectError(error.SymlinkNotAllowed, client.deleteObject("linked.bin"));
+    {
+        const sink_file = try tmp.dir.createFile(testing.io, "sink.bin", .{ .read = true, .truncate = true });
+        defer sink_file.close(testing.io);
+        try testing.expectError(error.SymlinkNotAllowed, client.getObjectToFile("linked.bin", sink_file, 1024));
+    }
+
+    // 3. Plant a symlinked subdirectory pointing to `outside/` -> put/get/head/delete MUST fail closed!
+    try bdir.symLink(testing.io, outside_abs, "escape_dir", .{});
+    try testing.expectError(error.SymlinkNotAllowed, client.putObject("escape_dir/sentinel.txt", "PWNED"));
+    try testing.expectError(error.SymlinkNotAllowed, client.getObject(testing.allocator, "escape_dir/sentinel.txt"));
+    try testing.expectError(error.SymlinkNotAllowed, client.headObject("escape_dir/sentinel.txt"));
+    try testing.expectError(error.SymlinkNotAllowed, client.deleteObject("escape_dir/sentinel.txt"));
+    {
+        const sink_file = try tmp.dir.createFile(testing.io, "sink2.bin", .{ .read = true, .truncate = true });
+        defer sink_file.close(testing.io);
+        try testing.expectError(error.SymlinkNotAllowed, client.getObjectToFile("escape_dir/sentinel.txt", sink_file, 1024));
+    }
+
+    // 4. listObjects must never leak or traverse symlinked files/dirs outside the archive.
+    try client.putObject("safe/ok.bin", "hello");
+    const listed = try client.listObjects(testing.allocator, "");
+    defer {
+        for (listed) |k| testing.allocator.free(k);
+        testing.allocator.free(listed);
+    }
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqualStrings("safe/ok.bin", listed[0]);
+
+    // 5. Verify external sentinel file remains 100% intact!
+    const sentinel_read = try readFileAllBounded(testing.allocator, testing.io, tmp.dir, "outside/sentinel.txt", 1024);
+    defer testing.allocator.free(sentinel_read);
+    try testing.expectEqualStrings("UNTOUCHED-SENTINEL", sentinel_read);
 }

@@ -347,6 +347,14 @@ pub const RealtimeEngine = struct {
         try self.backpressure.registerConnection(conn_id, tenant_id);
     }
 
+    pub fn rebindConnectionTenant(
+        self: *RealtimeEngine,
+        conn_id: u64,
+        new_tenant_id: []const u8,
+    ) error{ ConnectionNotFound, QuotaExceeded, OutOfMemory }!void {
+        try self.backpressure.rebindConnectionTenant(conn_id, new_tenant_id);
+    }
+
     pub fn unregisterConnection(self: *RealtimeEngine, conn_id: u64) void {
         if (self.backpressure.connections.get(conn_id)) |cq| {
             // O(subs on conn_id) cleanup instead of scanning all subscriptions globally
