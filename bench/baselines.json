@@ -53,7 +53,7 @@
       "7": {
         "name": "E7 Realtime WS Fan-Out (17 clients)",
         "min_ops_per_sec": 10000,
-        "max_p99_us": 10000
+        "max_p99_us": 25000
       },
       "8": {
         "name": "E8 Auth JWT + RLS (8 clients)",

@@ -1980,8 +1980,10 @@ pub fn handleAdminSchemaRulesHttp(
                 };
                 const req = if (item.object.get("required")) |rv| (rv == .bool and rv.bool) else false;
                 const nullable = if (item.object.get("nullable")) |nv| (nv == .bool and nv.bool) else false;
+                const fname_dup = try allocator.dupe(u8, fname);
+                errdefer allocator.free(fname_dup);
                 try rules_list.append(allocator, .{
-                    .name = try allocator.dupe(u8, fname),
+                    .name = fname_dup,
                     .field_type = ftype,
                     .required = req,
                     .nullable = nullable,
